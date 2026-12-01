@@ -217,7 +217,7 @@ impl AutoLoopRunner {
             git_sha_prefix: self.config.git_sha_prefix,
             dataset_hash_prefix,
             schema_hash: self.config.schema_hash,
-            trained_at_ms: now_ms / 1000,
+            trained_at_ms: now_ms,
         };
         let mut stamped_meta = stamp_wmd1_footer(&mut candidate_bytes, base_meta)
             .map_err(|e| format!("WMD1 footer stamp/verify failed: {e}"))?;
@@ -225,7 +225,9 @@ impl AutoLoopRunner {
         let eval = lockbox_eval_fn(&candidate_bytes)?;
         if stamped_meta.val_score == 0.0 && eval.trimmed_mean_top_k.is_finite() {
             stamped_meta.val_score = eval.trimmed_mean_top_k;
-            stamped_meta.append_to(&mut candidate_bytes);
+            // Upgrade val_score in-place via idempotent `stamp_wmd1_footer` (never double-appends!).
+            stamped_meta = stamp_wmd1_footer(&mut candidate_bytes, stamped_meta)
+                .map_err(|e| format!("WMD1 footer val_score update failed: {e}"))?;
         }
 
         // Step 5: Atomically promote into ChampionStore (triggers VerifiedEngine hot-reload + warmup).
@@ -261,7 +263,10 @@ mod tests {
         Arc,
     };
     use std::thread;
-    use watt_rl_sdk::{schema_hash_fields, DecisionHead, HeadKind, MultiHeadPolicy};
+    use watt_rl_sdk::{
+        schema_hash_fields, DecisionHead, HeadKind, MultiHeadPolicy, VerifiedPolicy,
+        POLICY_FOOTER_BYTES,
+    };
 
     fn make_raw_wrl6() -> Vec<u8> {
         let pol = MultiHeadPolicy::new(
@@ -296,9 +301,37 @@ mod tests {
         let srv = thread::spawn(move || {
             for stream in listener.incoming().take(7) {
                 let mut s = stream.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
                 let first = req.lines().next().unwrap_or("");
                 if first.starts_with("HEAD ") {
                     let _ = s.write_all(
@@ -433,9 +466,22 @@ mod tests {
         assert_eq!(outcome.job_id, "job-42");
         assert_eq!(outcome.manifest_url, "r2://quant/manifest.json");
         assert_eq!(outcome.meta.schema_hash, schema_hash);
+        assert!((outcome.meta.val_score - 1.1).abs() < 1e-6);
         assert_eq!(outcome.promote, PromoteOutcome::Promoted { generation: 1 });
         assert_eq!(r2_puts.load(Ordering::Relaxed), 2); // shard + manifest.json
         assert!(store.champion_path().exists());
+
+        // Regression guard: promoted file has EXACTLY one 56-byte WMD1 footer and loads via VerifiedPolicy!
+        let promoted_bytes = std::fs::read(store.champion_path()).unwrap();
+        assert_eq!(
+            promoted_bytes.len(),
+            candidate_raw.len() + POLICY_FOOTER_BYTES
+        );
+        let (_pol, verified_meta) =
+            VerifiedPolicy::from_bytes_verified(&promoted_bytes, schema_hash, 4)
+                .expect("promoted checkpoint passes VerifiedPolicy::from_bytes_verified");
+        assert_eq!(verified_meta.schema_hash, schema_hash);
+        assert!((verified_meta.val_score - 1.1).abs() < 1e-6);
 
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);

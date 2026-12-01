@@ -697,9 +697,37 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for stream in listener.incoming().take(2) {
                 let mut s = stream.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
                 let first = req.lines().next().unwrap_or("");
                 if first.starts_with("HEAD ") {
                     let _ = s.write_all(
