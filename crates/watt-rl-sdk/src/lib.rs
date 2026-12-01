@@ -80,8 +80,8 @@ pub use math::{
     normalize_obs_f32,
 };
 pub use meta::{
-    sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, PolicyMetadata,
-    POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
+    sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
+    PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,

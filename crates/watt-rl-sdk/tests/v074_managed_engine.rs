@@ -148,6 +148,16 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
         managed.step_keyed(1, &[1.1, 2.0, 0.5, -0.5], day_ts + 10_002, &mut act_a)
     });
     assert_eq!(allocs_keyed, 0, "warm step_keyed must allocate 0");
+    assert_eq!(managed.last_obs(), &[1.1, 2.0, 0.5, -0.5]);
+
+    // Verify seed_if_missing does NOT overwrite existing champion & stamp_wmd1_for_codec_with_shape works on raw .bin
+    assert!(!managed.seed_if_missing(b"should-not-overwrite").unwrap());
+    let mut raw_bin = vec![0u8; watt_rl_sdk::expected_bin_bytes(4, 8, 1, 3)];
+    let bin_meta =
+        watt_rl_sdk::stamp_wmd1_for_codec_with_shape::<TestCodec, [f32; 4]>(&mut raw_bin, 8, 1, 3, 0.77)
+            .unwrap();
+    assert_eq!((bin_meta.obs_dim, bin_meta.hidden_size, bin_meta.num_layers, bin_meta.num_actions), (4, 8, 1, 3));
+    assert_eq!(bin_meta.schema_hash, TestCodec::schema_hash());
 
     let snap = managed.telemetry_snapshot();
     assert!(snap.loaded);

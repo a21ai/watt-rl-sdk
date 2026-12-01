@@ -277,6 +277,38 @@ where
     stamp_wmd1_footer(bytes, meta)
 }
 
+/// Same as [`stamp_wmd1_for_codec`], with explicit `(hidden_size, num_layers, num_actions)`
+/// for raw PufferLib `.bin` checkpoints that have no self-describing `WRL6` header.
+pub fn stamp_wmd1_for_codec_with_shape<C, I>(
+    bytes: &mut Vec<u8>,
+    hidden_size: u32,
+    num_layers: u16,
+    num_actions: u16,
+    val_score: f32,
+) -> Result<PolicyMetadata, PolicyError>
+where
+    C: FeatureCodec<I>,
+{
+    let (sdk_major, sdk_minor, sdk_patch) = sdk_version_tuple();
+    let trained_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let meta = PolicyMetadata {
+        obs_dim: C::OBS_DIM as u32,
+        hidden_size,
+        num_layers,
+        num_actions,
+        sdk_major,
+        sdk_minor,
+        sdk_patch,
+        val_score,
+        schema_hash: C::schema_hash(),
+        trained_at_ms,
+        ..PolicyMetadata::default()
+    };
+    stamp_wmd1_footer(bytes, meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

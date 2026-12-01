@@ -234,6 +234,7 @@ where
     reward_join: RewardJoinMonitor,
     entity_states: HashMap<u64, MinGruState>,
     obs_buf: Vec<f32>,
+    last_obs_in_engine: bool,
     wt02_buf: Vec<u8>,
     next_seq: u64,
     total_steps: u64,
@@ -270,6 +271,7 @@ where
             reward_join: RewardJoinMonitor::new(),
             entity_states: HashMap::new(),
             obs_buf: vec![0.0; C::OBS_DIM],
+            last_obs_in_engine: false,
             wt02_buf: Vec::with_capacity(64 + C::OBS_DIM * 4 + 256),
             next_seq: 1,
             total_steps: 0,
@@ -304,6 +306,36 @@ where
     #[inline]
     pub fn attach_obs_monitor(&mut self, monitor: ObsMonitor) {
         self.obs_monitor = Some(monitor);
+    }
+
+    /// Seed `store.champion_path()` atomically from embedded fallback bytes ONLY if no champion
+    /// file exists on disk yet (so newer promoted champions are never overwritten).
+    pub fn seed_if_missing(&self, fallback_bytes: &[u8]) -> io::Result<bool> {
+        let champ = self.store.champion_path();
+        if champ.exists() || fallback_bytes.is_empty() {
+            return Ok(false);
+        }
+        crate::autoloop::atomic_write_bytes(&champ, fallback_bytes)?;
+        Ok(true)
+    }
+
+    /// Builder variant of [`Self::seed_if_missing`] for 1-line `include_bytes!(...)` fallback setup.
+    pub fn with_fallback_bytes(self, fallback_bytes: &[u8]) -> io::Result<Self> {
+        let _ = self.seed_if_missing(fallback_bytes)?;
+        Ok(self)
+    }
+
+    /// Zero-allocation borrow of the most recently encoded observation vector from
+    /// [`Self::step_or_cold_start`] or [`Self::step_keyed`] (avoids double-encoding for UI ring buffers).
+    #[inline]
+    #[must_use]
+    pub fn last_obs(&self) -> &[f32] {
+        if self.last_obs_in_engine {
+            if let Some(eng) = self.engine.as_ref() {
+                return eng.last_obs();
+            }
+        }
+        &self.obs_buf
     }
 
     #[inline]
@@ -471,6 +503,7 @@ where
         self.total_steps += 1;
 
         if let Some(eng) = self.engine.as_mut() {
+            self.last_obs_in_engine = true;
             let _ = eng.step(ctx, ts_ms, Some(entity_id));
             let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
             let drift = if let Some(mon) = self.obs_monitor.as_mut() {
@@ -508,6 +541,7 @@ where
                 drift,
             }
         } else {
+            self.last_obs_in_engine = false;
             self.obs_buf.fill(0.0);
             self.codec.encode(ctx, &mut self.obs_buf);
             if let Some(sink) = self.sink.as_mut() {
@@ -555,6 +589,7 @@ where
         self.next_seq = self.next_seq.wrapping_add(1);
         self.total_steps += 1;
 
+        self.last_obs_in_engine = false;
         self.obs_buf.fill(0.0);
         self.codec.encode(ctx, &mut self.obs_buf);
 
