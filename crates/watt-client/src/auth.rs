@@ -6,7 +6,7 @@ use std::time::Duration;
 /// Default Watt Mission Control base URL.
 pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
 /// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
-pub const USER_AGENT: &str = "watt-client/0.7.2 (area21.io)";
+pub const USER_AGENT: &str = "watt-client/0.7.3 (area21.io)";
 
 #[derive(Debug, Clone)]
 pub struct WattConfig {
@@ -82,7 +82,7 @@ impl WattConfig {
 
     pub(crate) fn agent(&self) -> ureq::Agent {
         let ua = match &self.service_name {
-            Some(svc) if !svc.is_empty() => format!("watt-client/0.7.2 ({svc}; area21.io)"),
+            Some(svc) if !svc.is_empty() => format!("watt-client/0.7.3 ({svc}; area21.io)"),
             _ => USER_AGENT.to_string(),
         };
         ureq::AgentBuilder::new()
