@@ -25,7 +25,7 @@ use crate::auth::WattConfig;
 use crate::dataset::{
     IncrementalDataset, IncrementalSyncReport, PartitionRef, R2Config, R2Publisher,
 };
-use crate::sandbox::WattSandboxClient;
+use crate::sandbox::{SandboxJobStatus, WattSandboxClient};
 
 /// Role passed to `lockbox_eval_fn` so evaluators explicitly distinguish candidate vs incumbent
 /// evaluations without fragile `RefCell` call-order assumptions.
@@ -117,12 +117,17 @@ pub struct AutoLoopRunOutcome {
 /// Supports both **keyless `WATT_API_KEY`-only** uploads (`AutoLoopRunner::new_keyless` /
 /// `AutoLoopRunner::new_auto`) via `watt-mc`'s `POST /v1/datasets/presign` broker AND
 /// direct S3v4 `R2Config` uploads (`AutoLoopRunner::new`).
+/// Progress callback invoked on job submission and whenever `(status, node)` changes.
+pub type StatusCallback = Box<dyn Fn(&SandboxJobStatus) + Send + Sync>;
+
 pub struct AutoLoopRunner {
     pub config: AutoLoopRunConfig,
     pub r2: Option<R2Config>,
     pub publisher: R2Publisher,
     pub sandbox: WattSandboxClient,
     pub store: ChampionStore,
+    /// Optional progress callback fired on job submission and whenever `(status, node)` changes.
+    pub on_status: Option<StatusCallback>,
 }
 
 impl AutoLoopRunner {
@@ -143,6 +148,7 @@ impl AutoLoopRunner {
             publisher,
             sandbox,
             store,
+            on_status: None,
         }
     }
 
@@ -162,6 +168,7 @@ impl AutoLoopRunner {
             publisher,
             sandbox,
             store,
+            on_status: None,
         }
     }
 
@@ -181,7 +188,24 @@ impl AutoLoopRunner {
             publisher,
             sandbox,
             store,
+            on_status: None,
         }
+    }
+
+    /// Attach a progress callback invoked on job submission and whenever `status` or `node` changes.
+    #[must_use]
+    pub fn with_on_status(
+        mut self,
+        f: impl Fn(&SandboxJobStatus) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_status = Some(Box::new(f));
+        self
+    }
+
+    /// Attach concise `stderr` progress logging (`[autoloop] job_id=... status=... node=...`).
+    #[must_use]
+    pub fn with_stderr_progress(self) -> Self {
+        self.with_on_status(print_stderr_progress)
     }
 
     /// Execute the full 5-step pull-based self-improvement pipeline once:
@@ -293,6 +317,7 @@ impl AutoLoopRunner {
             now_ms,
             replay_audit_fn,
             lockbox_eval_fn,
+            self.on_status.as_deref(),
         )
     }
 
@@ -366,6 +391,109 @@ impl AutoLoopRunner {
             now_ms,
             replay_audit_fn,
             lockbox_eval_fn,
+            self.on_status.as_deref(),
+        )?;
+        Ok((sync, outcome))
+    }
+
+    fn run_once_with_stderr_default<E, L>(
+        &self,
+        export_fn: E,
+        mut lockbox_eval_fn: L,
+    ) -> Result<AutoLoopRunOutcome, String>
+    where
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        if self.on_status.is_some() {
+            return self.run_once(export_fn, lockbox_eval_fn);
+        }
+        validate_train_cmd(&self.config.retrain.train_cmd)?;
+        let project = &self.config.retrain.vertical_id;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let dataset = export_fn()?;
+        if !dataset.pii_scrubbed {
+            return Err(format!(
+                "refusing AutoLoopRunner upload for `{project}`: pii_scrubbed must be true"
+            ));
+        }
+        let total_bytes: usize = dataset.shards.iter().map(|s| s.bytes.len()).sum();
+        if dataset.shards.is_empty() || total_bytes <= 12 {
+            return Err(format!(
+                "refusing AutoLoopRunner upload for `{project}`: empty dataset ({} shards, {total_bytes} bytes <= 12)",
+                dataset.shards.len()
+            ));
+        }
+        let shard_refs: Vec<(&str, &[u8])> = dataset
+            .shards
+            .iter()
+            .map(|s| (s.name.as_str(), s.bytes.as_slice()))
+            .collect();
+        let publish =
+            self.publisher
+                .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
+        self.finish_from_manifest(
+            publish.manifest_url,
+            publish.dataset_hash_prefix,
+            now_ms,
+            None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+            |_role, bytes| lockbox_eval_fn(bytes),
+            Some(&print_stderr_progress),
+        )
+    }
+
+    fn run_once_incremental_with_stderr_default<F, L>(
+        &self,
+        ledger_path: &Path,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        mut lockbox_eval_fn: L,
+    ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        if self.on_status.is_some() {
+            return self.run_once_incremental(
+                ledger_path,
+                scrub_policy,
+                partitions,
+                read_bytes_fn,
+                None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+                lockbox_eval_fn,
+            );
+        }
+        validate_train_cmd(&self.config.retrain.train_cmd)?;
+        if partitions.is_empty() {
+            return Err(format!(
+                "refusing AutoLoopRunner incremental run for `{}`: 0 partitions provided",
+                self.config.retrain.vertical_id
+            ));
+        }
+        let project = &self.config.retrain.vertical_id;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let inc = IncrementalDataset::open(ledger_path, self.publisher.clone())
+            .map_err(|e| format!("open incremental ledger: {e}"))?;
+        let sync = inc.sync_partitions(project, scrub_policy, partitions, read_bytes_fn)?;
+        let total_bytes: u64 = sync.manifest.shards.iter().map(|s| s.bytes).sum();
+        if sync.manifest.shards.is_empty() || total_bytes <= 12 {
+            return Err(format!(
+                "refusing AutoLoopRunner incremental run for `{project}`: empty dataset ({} shards, {total_bytes} bytes <= 12)",
+                sync.manifest.shards.len()
+            ));
+        }
+        let outcome = self.finish_from_manifest(
+            sync.manifest_url.clone(),
+            sync.dataset_hash_prefix,
+            now_ms,
+            None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+            |_role, bytes| lockbox_eval_fn(bytes),
+            Some(&print_stderr_progress),
         )?;
         Ok((sync, outcome))
     }
@@ -377,6 +505,7 @@ impl AutoLoopRunner {
         now_ms: i64,
         replay_audit_fn: Option<A>,
         mut lockbox_eval_fn: L,
+        progress_cb: Option<&(dyn Fn(&SandboxJobStatus) + Send + Sync)>,
     ) -> Result<AutoLoopRunOutcome, String>
     where
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
@@ -396,10 +525,18 @@ impl AutoLoopRunner {
         }
 
         let submitted = self.sandbox.submit(&spec)?;
-        let done = self.sandbox.wait_until_done(
+        if let Some(cb) = progress_cb {
+            cb(&submitted);
+        }
+        let done = self.sandbox.wait_until_done_with_progress(
             &submitted.id,
             self.config.poll_interval,
             self.config.max_wait,
+            |st| {
+                if let Some(cb) = progress_cb {
+                    cb(st);
+                }
+            },
         )?;
         if !done.is_success() {
             return Err(format!(
@@ -522,7 +659,7 @@ impl AutoLoopRunner {
         let out = match cmd {
             AutoLoopCommand::Help => AutoLoopCli::usage("autoloop"),
             AutoLoopCommand::RunOnce => {
-                let res = self.run_once(export_fn, lockbox_eval_fn)?;
+                let res = self.run_once_with_stderr_default(export_fn, lockbox_eval_fn)?;
                 format_run_once_summary(&res, None)
             }
             AutoLoopCommand::PublishOnly => {
@@ -582,12 +719,11 @@ impl AutoLoopRunner {
         let out = match cmd {
             AutoLoopCommand::Help => AutoLoopCli::usage("autoloop"),
             AutoLoopCommand::RunOnce => {
-                let (sync, res) = self.run_once_incremental(
+                let (sync, res) = self.run_once_incremental_with_stderr_default(
                     ledger_ref,
                     scrub_policy,
                     partitions,
                     read_bytes_fn,
-                    None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
                     lockbox_eval_fn,
                 )?;
                 format_run_once_summary(&res, Some(&sync))
@@ -905,6 +1041,21 @@ impl AutoLoopDaemon {
     #[inline]
     pub fn stop(&mut self) {
         self.scheduler.stop();
+    }
+}
+
+fn print_stderr_progress(st: &SandboxJobStatus) {
+    match st.node.as_deref() {
+        Some(node) if !node.is_empty() => {
+            eprintln!("[autoloop] job_id={} status={} node={node}", st.id, st.status);
+        }
+        _ => {
+            if st.status.is_empty() || st.status == "queued" {
+                eprintln!("[autoloop] submitted job_id={} status={}", st.id, st.status);
+            } else {
+                eprintln!("[autoloop] job_id={} status={}", st.id, st.status);
+            }
+        }
     }
 }
 
@@ -1341,6 +1492,60 @@ mod tests {
         assert!(
             err.contains("HTTP 400") && err.contains("invalid image tag: no-such-image"),
             "expected HTTP 400 body in sandbox submit error, got: {err}"
+        );
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn v074_wait_until_done_with_progress_emits_status_and_node_changes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        // 4 polls: queued (no node) -> running (aspen-006) -> running (aspen-006, duplicate!) -> succeeded (aspen-006)
+        let bodies = [
+            r#"{"id":"job-q1","status":"queued"}"#,
+            r#"{"id":"job-q1","status":"running","node":"aspen-006"}"#,
+            r#"{"id":"job-q1","status":"running","node":"aspen-006"}"#,
+            r#"{"id":"job-q1","status":"succeeded","node":"aspen-006","exit_code":0}"#,
+        ];
+        let srv = std::thread::spawn(move || {
+            for body in bodies {
+                let mut s = listener.incoming().next().unwrap().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = WattSandboxClient::new(WattConfig::new(&base, "watt_test"));
+        let mut events: Vec<(String, Option<String>)> = Vec::new();
+        let done = client
+            .wait_until_done_with_progress(
+                "job-q1",
+                Duration::from_millis(5),
+                Duration::from_secs(5),
+                |st| events.push((st.status.clone(), st.node.clone())),
+            )
+            .expect("poll succeeds");
+        assert!(done.is_success());
+        assert_eq!(done.node.as_deref(), Some("aspen-006"));
+        // Duplicate ("running", Some("aspen-006")) poll must be deduplicated -> 3 distinct transitions
+        assert_eq!(
+            events,
+            vec![
+                ("queued".to_string(), None),
+                ("running".to_string(), Some("aspen-006".to_string())),
+                ("succeeded".to_string(), Some("aspen-006".to_string())),
+            ]
         );
         let _ = srv.join();
     }

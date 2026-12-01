@@ -28,6 +28,9 @@ pub struct SandboxJobResponse {
     pub error: Option<String>,
 }
 
+/// Alias for [`SandboxJobResponse`] representing a polled job status snapshot (including `node`).
+pub type SandboxJobStatus = SandboxJobResponse;
+
 impl SandboxJobResponse {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
@@ -97,9 +100,30 @@ impl WattSandboxClient {
         poll_interval: Duration,
         max_wait: Duration,
     ) -> Result<SandboxJobResponse, String> {
+        self.wait_until_done_with_progress(job_id, poll_interval, max_wait, |_| {})
+    }
+
+    /// Poll `status(job_id)` until terminal state or `max_wait`, invoking `on_status(&st)`
+    /// whenever `st.status` or `st.node` changes (including the first poll and terminal state).
+    pub fn wait_until_done_with_progress<F>(
+        &self,
+        job_id: &str,
+        poll_interval: Duration,
+        max_wait: Duration,
+        mut on_status: F,
+    ) -> Result<SandboxJobResponse, String>
+    where
+        F: FnMut(&SandboxJobStatus),
+    {
         let start = Instant::now();
+        let mut last_state: Option<(String, Option<String>)> = None;
         loop {
             let st = self.status(job_id)?;
+            let cur = (st.status.clone(), st.node.clone());
+            if last_state.as_ref() != Some(&cur) {
+                on_status(&st);
+                last_state = Some(cur);
+            }
             if st.is_terminal() {
                 return Ok(st);
             }

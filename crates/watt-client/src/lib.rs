@@ -33,4 +33,4 @@ pub use dataset::{
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
-pub use sandbox::{SandboxJobResponse, WattSandboxClient};
+pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
