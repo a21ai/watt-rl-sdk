@@ -104,15 +104,20 @@ pub struct AutoLoopRunOutcome {
 }
 
 /// Canonical pull-based 5-step autonomous self-improvement runner.
+///
+/// Supports both **keyless `WATT_API_KEY`-only** uploads (`AutoLoopRunner::new_keyless` /
+/// `AutoLoopRunner::new_auto`) via `watt-mc`'s `POST /v1/datasets/presign` broker AND
+/// direct S3v4 `R2Config` uploads (`AutoLoopRunner::new`).
 pub struct AutoLoopRunner {
     pub config: AutoLoopRunConfig,
-    pub r2: R2Config,
+    pub r2: Option<R2Config>,
+    pub publisher: R2Publisher,
     pub sandbox: WattSandboxClient,
     pub store: ChampionStore,
-    agent: ureq::Agent,
 }
 
 impl AutoLoopRunner {
+    /// Construct a runner with explicit direct `R2Config` credentials (backwards-compatible).
     #[must_use]
     pub fn new(
         config: AutoLoopRunConfig,
@@ -121,13 +126,52 @@ impl AutoLoopRunner {
         store: ChampionStore,
     ) -> Self {
         let agent = watt_cfg.agent();
+        let publisher = R2Publisher::with_agent(r2.clone(), agent);
         let sandbox = WattSandboxClient::new(watt_cfg);
         Self {
             config,
-            r2,
+            r2: Some(r2),
+            publisher,
             sandbox,
             store,
-            agent,
+        }
+    }
+
+    /// Construct a **keyless** runner using only `WATT_API_KEY` + `WATT_BASE_URL`
+    /// (`POST /v1/datasets/presign`, zero `WATT_R2_*` credentials required).
+    #[must_use]
+    pub fn new_keyless(
+        config: AutoLoopRunConfig,
+        watt_cfg: WattConfig,
+        store: ChampionStore,
+    ) -> Self {
+        let publisher = R2Publisher::from_watt_config(&watt_cfg);
+        let sandbox = WattSandboxClient::new(watt_cfg);
+        Self {
+            config,
+            r2: None,
+            publisher,
+            sandbox,
+            store,
+        }
+    }
+
+    /// Construct a runner that auto-selects keyless `POST /v1/datasets/presign` whenever
+    /// `WATT_R2_ACCESS_KEY_ID` is unset, or direct R2 if explicitly configured in env.
+    #[must_use]
+    pub fn new_auto(
+        config: AutoLoopRunConfig,
+        watt_cfg: WattConfig,
+        store: ChampionStore,
+    ) -> Self {
+        let publisher = R2Publisher::auto(&watt_cfg.base_url, &watt_cfg.api_key);
+        let sandbox = WattSandboxClient::new(watt_cfg);
+        Self {
+            config,
+            r2: None,
+            publisher,
+            sandbox,
+            store,
         }
     }
 
@@ -183,8 +227,9 @@ impl AutoLoopRunner {
             .iter()
             .map(|s| (s.name.as_str(), s.bytes.as_slice()))
             .collect();
-        let publisher = R2Publisher::with_agent(self.r2.clone(), self.agent.clone());
-        let publish = publisher.publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
+        let publish =
+            self.publisher
+                .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
         let dataset_hash_prefix = publish.dataset_hash_prefix;
         let manifest_url = publish.manifest_url;
 
@@ -219,8 +264,7 @@ impl AutoLoopRunner {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let publisher = R2Publisher::with_agent(self.r2.clone(), self.agent.clone());
-        let inc = IncrementalDataset::open(ledger_path, publisher)
+        let inc = IncrementalDataset::open(ledger_path, self.publisher.clone())
             .map_err(|e| format!("open incremental ledger: {e}"))?;
         let sync = inc.sync_partitions(project, scrub_policy, partitions, read_bytes_fn)?;
         let outcome = self.finish_from_manifest(
