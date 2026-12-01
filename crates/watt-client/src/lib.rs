@@ -21,7 +21,8 @@ pub mod sandbox;
 
 pub use auth::WattConfig;
 pub use autoloop_runner::{
-    AutoLoopRunConfig, AutoLoopRunOutcome, AutoLoopRunner, ExportedDataset, ExportedShard,
+    AutoLoopCli, AutoLoopCommand, AutoLoopRunConfig, AutoLoopRunOutcome, AutoLoopRunner,
+    ExportedDataset, ExportedShard,
 };
 pub use dataset::{
     DatasetCache, DatasetManifest, DatasetShard, DatasetTransport, IncrementalDataset,

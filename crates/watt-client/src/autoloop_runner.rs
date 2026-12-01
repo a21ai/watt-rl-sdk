@@ -12,7 +12,7 @@
 //!    (impossible to promote without passing a real local sealed-lockbox gate!).
 //! 5. Atomically promote into `ChampionStore` so `VerifiedEngine` hot-reloads + auto-warms.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use watt_rl_sdk::{
@@ -390,6 +390,361 @@ impl AutoLoopRunner {
             promote,
         })
     }
+
+    /// Zero-boilerplate CLI entrypoint for manual & local triggers (`run-once`, `publish-only`,
+    /// `eval-only <path>`, `status`, `--help`). Prints and returns a crisp 1-line summary.
+    pub fn run_cli<I, S, E, L>(
+        &self,
+        args: I,
+        export_fn: E,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        let cmd = AutoLoopCommand::parse(args)?;
+        let out = match cmd {
+            AutoLoopCommand::Help => AutoLoopCli::usage("autoloop"),
+            AutoLoopCommand::RunOnce => {
+                let res = self.run_once(export_fn, lockbox_eval_fn)?;
+                format_run_once_summary(&res, None)
+            }
+            AutoLoopCommand::PublishOnly => {
+                let project = &self.config.retrain.vertical_id;
+                let dataset = export_fn()?;
+                if !dataset.pii_scrubbed {
+                    return Err(format!(
+                        "refusing publish-only upload for `{project}`: pii_scrubbed must be true"
+                    ));
+                }
+                let shard_refs: Vec<(&str, &[u8])> = dataset
+                    .shards
+                    .iter()
+                    .map(|s| (s.name.as_str(), s.bytes.as_slice()))
+                    .collect();
+                let rep =
+                    self.publisher
+                        .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
+                serde_json::json!({
+                    "cmd": "publish-only",
+                    "project": project,
+                    "manifest_url": rep.manifest_url,
+                    "uploaded": rep.shards_uploaded,
+                    "deduped": rep.shards_deduped,
+                    "total_shards": rep.manifest.shards.len(),
+                })
+                .to_string()
+            }
+            AutoLoopCommand::EvalCandidate(path) => {
+                self.eval_candidate_readonly(&path, lockbox_eval_fn)?
+            }
+            AutoLoopCommand::Status => self.status_summary(None),
+        };
+        println!("{out}");
+        Ok(out)
+    }
+
+    /// Zero-boilerplate CLI entrypoint backed by [`IncrementalDataset`] (`published.json`
+    /// sealed-partition ledger). Prints and returns a crisp 1-line summary.
+    pub fn run_cli_incremental<I, S, F, L>(
+        &self,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        let cmd = AutoLoopCommand::parse(args)?;
+        let ledger_ref = ledger_path.as_ref();
+        let out = match cmd {
+            AutoLoopCommand::Help => AutoLoopCli::usage("autoloop"),
+            AutoLoopCommand::RunOnce => {
+                let (sync, res) = self.run_once_incremental(
+                    ledger_ref,
+                    scrub_policy,
+                    partitions,
+                    read_bytes_fn,
+                    None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+                    lockbox_eval_fn,
+                )?;
+                format_run_once_summary(&res, Some(&sync))
+            }
+            AutoLoopCommand::PublishOnly => {
+                let project = &self.config.retrain.vertical_id;
+                let inc = IncrementalDataset::open(ledger_ref, self.publisher.clone())
+                    .map_err(|e| format!("open incremental ledger: {e}"))?;
+                let sync = inc.sync_partitions(project, scrub_policy, partitions, read_bytes_fn)?;
+                serde_json::json!({
+                    "cmd": "publish-only",
+                    "project": project,
+                    "manifest_url": sync.manifest_url,
+                    "uploaded": sync.uploaded,
+                    "deduped": sync.deduped_via_head,
+                    "skipped_sealed": sync.skipped_sealed,
+                    "skipped_unchanged_open": sync.skipped_unchanged_open,
+                    "total_shards": sync.total_shards,
+                })
+                .to_string()
+            }
+            AutoLoopCommand::EvalCandidate(path) => {
+                self.eval_candidate_readonly(&path, lockbox_eval_fn)?
+            }
+            AutoLoopCommand::Status => self.status_summary(Some(ledger_ref)),
+        };
+        println!("{out}");
+        Ok(out)
+    }
+
+    fn eval_candidate_readonly<L>(
+        &self,
+        path: &Path,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        let mut bytes =
+            std::fs::read(path).map_err(|e| format!("read candidate {}: {e}", path.display()))?;
+        let (obs_dim, hidden_size, num_layers, num_actions) =
+            self.config.shape_hint.unwrap_or((0, 0, 0, 0));
+        let base_meta = PolicyMetadata {
+            obs_dim,
+            hidden_size,
+            num_layers,
+            num_actions,
+            sdk_major: 0,
+            sdk_minor: 7,
+            sdk_patch: 2,
+            flags: 0,
+            val_score: 0.0,
+            git_sha_prefix: self.config.git_sha_prefix,
+            dataset_hash_prefix: 0,
+            schema_hash: self.config.schema_hash,
+            trained_at_ms: 0,
+        };
+        let meta = stamp_wmd1_footer(&mut bytes, base_meta)
+            .map_err(|e| format!("WMD1 verify/stamp failed: {e}"))?;
+        let eval = lockbox_eval_fn(&bytes)?;
+        let passes_gate = eval.passes_lockbox_gate(
+            self.config.retrain.min_active_rate,
+            self.config.retrain.max_allowed_drawdown,
+        );
+        let beats_incumbent = self.config.incumbent_eval.as_ref().is_none_or(|inc| {
+            eval.trimmed_mean_top_k
+                >= inc.trimmed_mean_top_k + self.config.retrain.min_improvement_delta
+        });
+        let verdict = if !passes_gate {
+            "reject_lockbox_gate"
+        } else if !beats_incumbent {
+            "reject_did_not_beat_champion"
+        } else {
+            "would_promote"
+        };
+        Ok(serde_json::json!({
+            "cmd": "eval-only",
+            "path": path.display().to_string(),
+            "schema_hash": format!("0x{:016x}", meta.schema_hash),
+            "episodes": eval.num_episodes,
+            "mean_return": eval.mean_return,
+            "trimmed_mean_top_k": eval.trimmed_mean_top_k,
+            "active_rate": eval.active_rate,
+            "max_drawdown": eval.max_drawdown,
+            "passes_gate": passes_gate,
+            "verdict": verdict,
+        })
+        .to_string())
+    }
+
+    fn status_summary(&self, ledger_path: Option<&Path>) -> String {
+        let champ_path = self.store.champion_path();
+        let generation = self.store.champion_generation();
+        let meta = std::fs::read(&champ_path)
+            .ok()
+            .and_then(|b| PolicyMetadata::strip_from(&b).map(|(_, m)| m));
+
+        let ledger_json = ledger_path.and_then(|lp| {
+            let inc = IncrementalDataset::open(lp, self.publisher.clone()).ok()?;
+            let map = inc.load_ledger().ok()?;
+            let sealed = map.values().filter(|e| e.sealed).count();
+            let open = map.len().saturating_sub(sealed);
+            Some(serde_json::json!({
+                "path": inc.ledger_path().display().to_string(),
+                "total": map.len(),
+                "sealed": sealed,
+                "open": open,
+            }))
+        });
+
+        serde_json::json!({
+            "cmd": "status",
+            "project": self.config.retrain.vertical_id,
+            "keyless": self.publisher.is_keyless(),
+            "champion_path": champ_path.display().to_string(),
+            "champion_exists": champ_path.exists(),
+            "generation": generation,
+            "schema_hash": meta.map(|m| format!("0x{:016x}", m.schema_hash)),
+            "val_score": meta.map(|m| m.val_score),
+            "trained_at_ms": meta.map(|m| m.trained_at_ms),
+            "published_ledger": ledger_json,
+        })
+        .to_string()
+    }
+}
+
+/// Parsed CLI subcommand for [`AutoLoopCli`] / [`AutoLoopRunner::run_cli`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoLoopCommand {
+    /// Run full 5-step pipeline (default when no subcommand is given).
+    RunOnce,
+    /// Export & publish shards + `manifest.json` without submitting a GPU job.
+    PublishOnly,
+    /// Stamp/verify `WMD1` + run local `lockbox_eval_fn` on a candidate file without promoting.
+    EvalCandidate(PathBuf),
+    /// Print current champion metadata (`schema_hash`, `val_score`, `trained_at_ms`) + ledger status.
+    Status,
+    /// Print CLI usage help.
+    Help,
+}
+
+impl AutoLoopCommand {
+    /// Parse subcommand arguments (e.g. `std::env::args().skip(1)`) with zero external deps.
+    pub fn parse<I, S>(args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut iter = args.into_iter();
+        let Some(first_raw) = iter.next() else {
+            return Ok(Self::RunOnce);
+        };
+        let first = first_raw.as_ref().trim();
+        let cmd = match first {
+            "" | "run-once" => Self::RunOnce,
+            "publish-only" => Self::PublishOnly,
+            "status" => Self::Status,
+            "help" | "-h" | "--help" => Self::Help,
+            "eval-only" => {
+                let Some(path_raw) = iter.next() else {
+                    return Err(
+                        "eval-only requires <path> (e.g. `eval-only ./candidate.wrl6`)".into(),
+                    );
+                };
+                let p = path_raw.as_ref().trim();
+                if p.is_empty() || p.starts_with('-') {
+                    return Err(format!("invalid candidate path for eval-only: `{p}`"));
+                }
+                Self::EvalCandidate(PathBuf::from(p))
+            }
+            other => {
+                return Err(format!(
+                    "unknown command or flag `{other}`\n{}",
+                    AutoLoopCli::usage("autoloop")
+                ));
+            }
+        };
+        if let Some(extra) = iter.next() {
+            return Err(format!(
+                "unexpected extra argument `{}`\n{}",
+                extra.as_ref(),
+                AutoLoopCli::usage("autoloop")
+            ));
+        }
+        Ok(cmd)
+    }
+}
+
+/// Zero-dependency CLI dispatcher namespace for [`AutoLoopRunner`].
+pub struct AutoLoopCli;
+
+impl AutoLoopCli {
+    #[must_use]
+    pub fn usage(bin_name: &str) -> String {
+        format!(
+            "Usage: {bin_name} [run-once | publish-only | eval-only <path> | status | --help]\n\
+             \n\
+             Commands:\n\
+               run-once           Export, publish to R2, submit & wait, pull, eval, and promote (default)\n\
+               publish-only       Export and publish shards + manifest.json without submitting a job\n\
+               eval-only <path>   Verify/stamp WMD1 and run local lockbox eval without promoting\n\
+               status             Show active champion metadata and incremental ledger status\n\
+               --help, -h         Show this help message"
+        )
+    }
+
+    /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli`].
+    pub fn run<I, S, E, L>(
+        runner: &AutoLoopRunner,
+        args: I,
+        export_fn: E,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        runner.run_cli(args, export_fn, lockbox_eval_fn)
+    }
+
+    /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli_incremental`].
+    pub fn run_incremental<I, S, F, L>(
+        runner: &AutoLoopRunner,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        runner.run_cli_incremental(
+            args,
+            ledger_path,
+            scrub_policy,
+            partitions,
+            read_bytes_fn,
+            lockbox_eval_fn,
+        )
+    }
+}
+
+fn format_run_once_summary(
+    res: &AutoLoopRunOutcome,
+    sync: Option<&IncrementalSyncReport>,
+) -> String {
+    let promote_str = match res.promote {
+        PromoteOutcome::Promoted { generation } => format!("promoted:gen={generation}"),
+        PromoteOutcome::RejectedLiveGuard => "rejected:live_guard".into(),
+        PromoteOutcome::RejectedLockboxGate => "rejected:lockbox_gate".into(),
+        PromoteOutcome::RejectedDidNotBeatChampion => "rejected:did_not_beat_champion".into(),
+    };
+    serde_json::json!({
+        "cmd": "run-once",
+        "job_id": res.job_id,
+        "manifest_url": res.manifest_url,
+        "schema_hash": format!("0x{:016x}", res.meta.schema_hash),
+        "trimmed_mean_top_k": res.eval.trimmed_mean_top_k,
+        "promote": promote_str,
+        "skipped_sealed": sync.map(|s| s.skipped_sealed),
+        "uploaded": sync.map(|s| s.uploaded),
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -623,6 +978,93 @@ mod tests {
         assert!((verified_meta.val_score - 1.1).abs() < 1e-6);
 
         let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoloop_cli_parses_all_commands_and_dispatches_eval_and_status() {
+        // 1. Argument parsing
+        assert_eq!(
+            AutoLoopCommand::parse(Vec::<String>::new()).unwrap(),
+            AutoLoopCommand::RunOnce
+        );
+        assert_eq!(
+            AutoLoopCommand::parse(["run-once"]).unwrap(),
+            AutoLoopCommand::RunOnce
+        );
+        assert_eq!(
+            AutoLoopCommand::parse(["publish-only"]).unwrap(),
+            AutoLoopCommand::PublishOnly
+        );
+        assert_eq!(
+            AutoLoopCommand::parse(["eval-only", "/tmp/cand.wrl6"]).unwrap(),
+            AutoLoopCommand::EvalCandidate(PathBuf::from("/tmp/cand.wrl6"))
+        );
+        assert_eq!(
+            AutoLoopCommand::parse(["status"]).unwrap(),
+            AutoLoopCommand::Status
+        );
+        assert_eq!(
+            AutoLoopCommand::parse(["--help"]).unwrap(),
+            AutoLoopCommand::Help
+        );
+        assert!(AutoLoopCommand::parse(["eval-only"]).is_err());
+        assert!(AutoLoopCommand::parse(["eval-only", "--bogus"]).is_err());
+        assert!(AutoLoopCommand::parse(["--unknown-flag"]).is_err());
+        assert!(AutoLoopCommand::parse(["status", "extra"]).is_err());
+
+        // 2. End-to-end eval-only & status dispatch without mutating champion
+        let dir = std::env::temp_dir().join(format!("watt_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChampionStore::open(&dir).unwrap();
+        let cand_path = dir.join("candidate.wrl6");
+        std::fs::write(&cand_path, make_raw_wrl6()).unwrap();
+
+        let schema_hash = schema_hash_fields(1, 4, &["f0", "f1", "f2", "f3"]);
+        let run_cfg = AutoLoopRunConfig::new(
+            AutoRetrainConfig::default_for("quant", "https://github.com/a21ai/quant"),
+            schema_hash,
+        );
+        let runner =
+            AutoLoopRunner::new_keyless(run_cfg, WattConfig::new("http://127.0.0.1:1", "k"), store.clone());
+
+        let eval_out = runner
+            .run_cli(
+                ["eval-only", cand_path.to_str().unwrap()],
+                || unreachable!("eval-only must not call export_fn"),
+                |bytes| {
+                    let (_, m) = PolicyMetadata::strip_from(bytes).expect("WMD1 stamped");
+                    assert_eq!(m.schema_hash, schema_hash);
+                    Ok(EvalSummary {
+                        num_episodes: 10,
+                        num_active: 9,
+                        mean_return: 1.2,
+                        median_return: 1.0,
+                        median_active_return: 1.1,
+                        trimmed_mean_top_k: 0.9,
+                        win_rate: 0.8,
+                        active_rate: 0.9,
+                        max_drawdown: 0.04,
+                        worst_episode: -0.1,
+                        best_episode: 2.0,
+                    })
+                },
+            )
+            .expect("eval-only succeeds");
+        assert!(eval_out.contains("\"verdict\":\"would_promote\""));
+        assert!(!store.champion_path().exists(), "eval-only must not mutate champion");
+
+        let status_out = AutoLoopCli::run(
+            &runner,
+            ["status"],
+            || unreachable!(),
+            |_| unreachable!(),
+        )
+        .expect("status succeeds");
+        assert!(status_out.contains("\"cmd\":\"status\""));
+        assert!(status_out.contains("\"keyless\":true"));
+        assert!(status_out.contains("\"champion_exists\":false"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
