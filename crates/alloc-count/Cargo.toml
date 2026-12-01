@@ -1,0 +1,9 @@
+[package]
+name = "watt-alloc-count"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The one counting allocator the workspace's allocation-budget tests measure with"
+
+# Dev-only: never in a crate's [dependencies].
+[dependencies]

@@ -1,0 +1,308 @@
+//! `watt-rl-sdk` — Canonical zero-dependency Watt RL C-ABI v1 SDK & PufferLib 4.0 `MinGRU` runtime.
+//!
+//! Shared across all Watt RL verticals (Quant, Clip RL, Client Ops / ASG / Shreddy's,
+//! Frog Fighter 2, Watt Fleet Scheduler):
+//!
+//! - [`Env`], [`MultiActionEnv`], [`EnvSpec`], [`EpisodeStats`], [`WattLog`], and [`VecEnv`]
+//!   matching `product/fleet/deploy/sandbox/rl/watt_cabi.h` bit-for-bit.
+//! - [`export_watt_cabi!`] and [`export_watt_cabi_multi!`] zero-dep macros exporting
+//!   `{prefix}_create`, `{prefix}_free`, `{prefix}_reset`, and `{prefix}_step` with zero per-step
+//!   heap allocations and `OnceLock`-friendly shared tape patterns.
+//! - [`MinGruPolicy`] & [`MinGruState`]: zero-dependency, zero-allocation pure-Rust inference
+//!   matching PufferLib 4.0 `src/models.cu` (`mingru_gate`) bit-for-bit (supports both
+//!   `puffer4_mingru` v5 JSON and raw `.bin` checkpoints).
+//! - [`Rng`] (`Xoshiro256**`) and [`SplitMix64`]: deterministic, `Copy` PRNGs.
+//! - [`TapeSplit`] and [`SplitKind`]: chronological `Train / Walk-Forward Val / Sealed Lockbox`
+//!   slicer aligned with `param0` (`0=train, 1=val, 2=lockbox, 3=full`).
+//!
+//! ## Stability & Surface-Area Guardrails (v0.6 Foundation)
+//! - **Zero external dependencies** and `#![forbid(unsafe_code)]` are permanent invariants so
+//!   every platform (`macos`, `windows`, `linux`, `linux-x86_64`, `--offline` CUDA sandboxes)
+//!   builds cleanly in `< 1s`.
+//! - **Two-business rule:** Only add new public primitives to `watt-rl-sdk` when at least two
+//!   independent verticals need the same abstraction; keep vertical-specific logic in each repo.
+//! - **Canonical binary formats first:** Standardize production weights & tapes on compact
+//!   little-endian binary (`WRL6` `.wrl6`, PufferLib `.bin`, `WT02`, `WRS1`, `4+D` `int8`
+//!   Matryoshka, `obs/act/rew/done.bin`); JSON loaders are kept only as legacy/debug fallbacks.
+
+#![forbid(unsafe_code)]
+
+pub mod autoloop;
+pub mod embed;
+pub mod env;
+pub mod eval;
+pub mod export;
+pub mod guard;
+pub mod index;
+mod json;
+pub mod math;
+pub mod meta;
+pub mod multihead;
+pub mod policy;
+pub mod rng;
+pub mod shadow;
+pub mod split;
+pub mod tape;
+pub mod text;
+
+pub use guard::{
+    guard_continuous_outputs, schema_hash_fields, FeatureCodec, GuardReport, OutputBound,
+    WarmupReport, STREAM_ALL, STREAM_DECISION, STREAM_SSL_EVENT,
+};
+
+pub use autoloop::{
+    AutoLoopScheduler, AutoLoopStats, AutoRetrainConfig, ChampionStore, PromoteOutcome,
+    RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
+};
+pub use embed::{
+    build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
+    parse_embed_response_quantized, quantize_matryoshka_into, top_k_cosine_i8, Detection,
+    EmbedInput, QuantizedVec, QuantizedVecRef, DEFAULT_MATRYOSHKA_DIMS,
+    DEFAULT_WATT_EMBED_BASE_URL, WATT_AUDIO_MODEL, WATT_EMBED_MODEL,
+};
+pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
+pub use eval::{latency_decay_ok, summarize_episodes, summarize_episodes_in_place, EvalSummary};
+pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
+pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
+pub use math::{fast_exp_neg_f32, fast_ln_f32, fast_tanh_f32, normalize_obs_f32};
+pub use meta::{PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC};
+pub use multihead::{
+    clamped_continuous, ConstraintMask, DecisionHead, HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC,
+};
+pub use policy::{
+    expected_bin_bytes, expected_bin_f32_count, MinGruPolicy, MinGruState, PolicyError,
+};
+pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
+pub use shadow::{
+    decode_state_checkpoint, encode_state_checkpoint, CheckpointMeta, LogError, ShadowLogger,
+    STATE_CKPT_MAGIC,
+};
+pub use split::{SplitKind, TapeSplit};
+pub use tape::{
+    encode_record_slices, encode_record_slices_magic, record_flags, yyyymmdd_from_ts_ms,
+    RecordKind, SlidingWindowExtractor, TapeError, TapeKey, TapeRecord, TapeRecordRef,
+    TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES,
+};
+pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
+
+/// Export the 4 Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`, `{prefix}_reset`,
+/// `{prefix}_step`) for a discrete-action [`Env`] implementation.
+///
+/// Zero external dependencies and zero per-step heap allocations. Multiple invocations with
+/// distinct prefixes can coexist in the same `cdylib` crate without symbol collisions.
+///
+/// The `factory_fn` signature is `fn(seed: u64, env_id: i32, num_envs: i32, param0: i32) -> EnvType`.
+///
+/// Note: Because `extern "C"` FFI entry points dereference raw pointers supplied by
+/// `watt_cabi.h`, crates invoking this macro should use `#![deny(unsafe_code)]` (not `forbid`)
+/// at the crate root; the macro scopes `#[allow(unsafe_code)]` strictly to the generated C-ABI shims.
+///
+/// # Example
+/// ```ignore
+/// use std::sync::{Arc, OnceLock};
+/// use watt_rl_sdk::{export_watt_cabi, Env, EnvSpec, EpisodeStats, Rng, TapeSplit};
+///
+/// static DATASET: OnceLock<MyDataset> = OnceLock::new();
+///
+/// fn make_env(_seed: u64, _env_id: i32, _num_envs: i32, param0: i32) -> MyEnv {
+///     let full = DATASET.get_or_init(MyDataset::load);
+///     let range = TapeSplit::DEFAULT.bounds_for_param0(full.len(), param0);
+///     MyEnv::new(full, range)
+/// }
+///
+/// export_watt_cabi!(my_env, MyEnv, make_env);
+/// ```
+#[macro_export]
+macro_rules! export_watt_cabi {
+    ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
+        const _: () = {
+            pub struct __WattCabiHandle {
+                env: $env_ty,
+                rng: $crate::Rng,
+                obs_dim: usize,
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_create")]
+            pub extern "C" fn __watt_cabi_create(
+                seed: u64,
+                env_id: i32,
+                num_envs: i32,
+                param0: i32,
+            ) -> *mut __WattCabiHandle {
+                let env: $env_ty = ($factory)(seed, env_id, num_envs, param0);
+                let obs_dim = <$env_ty as $crate::Env>::spec(&env).obs_dim;
+                let rng = $crate::Rng::for_env(seed, env_id);
+                ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattCabiHandle {
+                    env,
+                    rng,
+                    obs_dim,
+                }))
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_free")]
+            pub unsafe extern "C" fn __watt_cabi_free(handle: *mut __WattCabiHandle) {
+                if !handle.is_null() {
+                    drop(::std::boxed::Box::from_raw(handle));
+                }
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_reset")]
+            pub unsafe extern "C" fn __watt_cabi_reset(
+                handle: *mut __WattCabiHandle,
+                obs_out: *mut f32,
+            ) {
+                if handle.is_null() || obs_out.is_null() {
+                    return;
+                }
+                let h = &mut *handle;
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_step")]
+            pub unsafe extern "C" fn __watt_cabi_step(
+                handle: *mut __WattCabiHandle,
+                actions: *const f32,
+                obs_out: *mut f32,
+                rew_out: *mut f32,
+                term_out: *mut f32,
+                log_out: *mut $crate::WattLog,
+            ) {
+                if handle.is_null()
+                    || actions.is_null()
+                    || obs_out.is_null()
+                    || rew_out.is_null()
+                    || term_out.is_null()
+                {
+                    return;
+                }
+                let h = &mut *handle;
+                let act = (*actions).round() as i32;
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                let (rew, term, trunc) =
+                    <$env_ty as $crate::Env>::step(&mut h.env, act, &mut h.rng, obs);
+                *rew_out = rew;
+                let done = term || trunc;
+                *term_out = if done { 1.0 } else { 0.0 };
+                if done {
+                    if !log_out.is_null() {
+                        let st = <$env_ty as $crate::Env>::episode_stats(&h.env);
+                        (*log_out).accumulate(&st);
+                    }
+                    <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+                }
+            }
+        };
+    };
+}
+
+/// Export the 4 Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`, `{prefix}_reset`,
+/// `{prefix}_step`) for a MultiDiscrete [`MultiActionEnv`] implementation (up to 16 action heads,
+/// stack-buffered with zero per-step heap allocations).
+#[macro_export]
+macro_rules! export_watt_cabi_multi {
+    ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
+        const _: () = {
+            pub struct __WattCabiMultiHandle {
+                env: $env_ty,
+                rng: $crate::Rng,
+                obs_dim: usize,
+                num_heads: usize,
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_create")]
+            pub extern "C" fn __watt_cabi_multi_create(
+                seed: u64,
+                env_id: i32,
+                num_envs: i32,
+                param0: i32,
+            ) -> *mut __WattCabiMultiHandle {
+                let env: $env_ty = ($factory)(seed, env_id, num_envs, param0);
+                let obs_dim = <$env_ty as $crate::MultiActionEnv>::obs_dim(&env);
+                let num_heads = <$env_ty as $crate::MultiActionEnv>::num_action_heads(&env);
+                assert!(
+                    (1..=16).contains(&num_heads),
+                    "export_watt_cabi_multi! supports 1..=16 action heads, got {}",
+                    num_heads
+                );
+                let rng = $crate::Rng::for_env(seed, env_id);
+                ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattCabiMultiHandle {
+                    env,
+                    rng,
+                    obs_dim,
+                    num_heads,
+                }))
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_free")]
+            pub unsafe extern "C" fn __watt_cabi_multi_free(handle: *mut __WattCabiMultiHandle) {
+                if !handle.is_null() {
+                    drop(::std::boxed::Box::from_raw(handle));
+                }
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_reset")]
+            pub unsafe extern "C" fn __watt_cabi_multi_reset(
+                handle: *mut __WattCabiMultiHandle,
+                obs_out: *mut f32,
+            ) {
+                if handle.is_null() || obs_out.is_null() {
+                    return;
+                }
+                let h = &mut *handle;
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                <$env_ty as $crate::MultiActionEnv>::reset(&mut h.env, &mut h.rng, obs);
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_step")]
+            pub unsafe extern "C" fn __watt_cabi_multi_step(
+                handle: *mut __WattCabiMultiHandle,
+                actions: *const f32,
+                obs_out: *mut f32,
+                rew_out: *mut f32,
+                term_out: *mut f32,
+                log_out: *mut $crate::WattLog,
+            ) {
+                if handle.is_null()
+                    || actions.is_null()
+                    || obs_out.is_null()
+                    || rew_out.is_null()
+                    || term_out.is_null()
+                {
+                    return;
+                }
+                let h = &mut *handle;
+                let act_f = ::std::slice::from_raw_parts(actions, h.num_heads);
+                let mut act_buf = [0i32; 16];
+                for i in 0..h.num_heads {
+                    act_buf[i] = act_f[i].round() as i32;
+                }
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                let (rew, term, trunc) = <$env_ty as $crate::MultiActionEnv>::step(
+                    &mut h.env,
+                    &act_buf[..h.num_heads],
+                    &mut h.rng,
+                    obs,
+                );
+                *rew_out = rew;
+                let done = term || trunc;
+                *term_out = if done { 1.0 } else { 0.0 };
+                if done {
+                    if !log_out.is_null() {
+                        let st = <$env_ty as $crate::MultiActionEnv>::episode_stats(&h.env);
+                        (*log_out).accumulate(&st);
+                    }
+                    <$env_ty as $crate::MultiActionEnv>::reset(&mut h.env, &mut h.rng, obs);
+                }
+            }
+        };
+    };
+}

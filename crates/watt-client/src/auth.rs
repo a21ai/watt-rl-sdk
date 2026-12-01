@@ -1,0 +1,126 @@
+//! Unified Watt API key & endpoint discovery with Cloudflare-safe `User-Agent`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Default Watt Mission Control base URL.
+pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
+/// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
+pub const USER_AGENT: &str = "watt-client/0.7.1 (area21.io)";
+
+#[derive(Debug, Clone)]
+pub struct WattConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub timeout: Duration,
+    pub max_retries: usize,
+    pub service_name: Option<String>,
+}
+
+fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/v1")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+impl WattConfig {
+    /// Discover a per-service Watt API key strictly in order:
+    /// 1. `WATT_API_KEY` env var
+    /// 2. `WATT_API_KEY_FILE` env var (file path)
+    /// 3. `~/.config/watt/<service_name>.key` (when `service_name` is `Some`)
+    /// 4. `~/.config/watt/api.key` (ONLY when `service_name` is `None`)
+    ///
+    /// Base URL checks `WATT_BASE_URL` then `WATT_MISSION_CONTROL_URL` (stripping trailing `/v1`).
+    /// **Never** falls back to `shared-dogfood.key` so per-service token & request
+    /// attribution stays clean across all verticals.
+    pub fn from_env(service_name: Option<&str>) -> Result<Self, String> {
+        let base_url = std::env::var("WATT_BASE_URL")
+            .or_else(|_| std::env::var("WATT_MISSION_CONTROL_URL"))
+            .ok()
+            .map(|s| normalize_base_url(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+
+        let api_key = std::env::var("WATT_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(read_key_env_file)
+            .or_else(|| read_key_file(service_name))
+            .ok_or_else(|| match service_name {
+                Some(svc) => format!(
+                    "WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/{svc}.key not found"
+                ),
+                None => {
+                    "WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/api.key not found"
+                        .to_string()
+                }
+            })?;
+
+        Ok(Self {
+            base_url,
+            api_key,
+            timeout: Duration::from_secs(45),
+            max_retries: 3,
+            service_name: service_name.map(str::to_string),
+        })
+    }
+
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: normalize_base_url(&base_url.into()),
+            api_key: api_key.into(),
+            timeout: Duration::from_secs(45),
+            max_retries: 3,
+            service_name: None,
+        }
+    }
+
+    pub(crate) fn agent(&self) -> ureq::Agent {
+        let ua = match &self.service_name {
+            Some(svc) if !svc.is_empty() => format!("watt-client/0.7.1 ({svc}; area21.io)"),
+            _ => USER_AGENT.to_string(),
+        };
+        ureq::AgentBuilder::new()
+            .timeout(self.timeout)
+            .user_agent(&ua)
+            .build()
+    }
+}
+
+fn read_key_env_file() -> Option<String> {
+    let path = std::env::var("WATT_API_KEY_FILE").ok()?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(trimmed).ok()?;
+    let key = text.trim();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    }
+}
+
+fn read_key_file(service_name: Option<&str>) -> Option<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
+    let dir = PathBuf::from(home).join(".config").join("watt");
+    let candidate = match service_name {
+        Some(svc) => dir.join(format!("{svc}.key")),
+        None => dir.join("api.key"),
+    };
+    let text = std::fs::read_to_string(candidate).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
