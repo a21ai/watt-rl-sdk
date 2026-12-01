@@ -18,13 +18,13 @@ use watt_rl_sdk::multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 use watt_rl_sdk::policy::MinGruPolicy;
 use watt_rl_sdk::rng::Rng;
 use watt_rl_sdk::tape::{
-    encode_record_slices_tagged, RecordKind, TapeKey, TapeRecordRef, Wt02ShardReader,
-    Wt02ShardWriter,
+    encode_record_slices_tagged, DailyWt02Sink, RecordKind, TapeKey, TapeRecordRef,
+    Wt02ShardReader, Wt02ShardWriter,
 };
 use watt_rl_sdk::{
     expected_bin_bytes, schema_hash_fields, stamp_wmd1_footer, AutoRetrainConfig, ChampionStore,
-    EpisodeExporter, EpisodeReset, EvalSummary, FeatureCodec, OutputBound, PolicyMetadata,
-    ShadowLogger, VerifiedEngine,
+    EpisodeExporter, EpisodeReset, EvalSummary, FeatureCodec, ObsFingerprintBuilder, ObsMonitor,
+    OutputBound, PolicyMetadata, RewardJoinMonitor, ShadowLogger, VerifiedEngine,
 };
 use watt_store::MemoryKvStore;
 
@@ -277,6 +277,50 @@ fn main() {
         black_box(v_eng.step(black_box(&bctx), ts_cursor, Some(1)));
     });
 
+    // 4b. v0.7.3 ObsMonitor + ObsFingerprintBuilder + RewardJoinMonitor
+    let mut fp_b48 = ObsFingerprintBuilder::new(48, BenchCodec::schema_hash());
+    for _ in 0..64 {
+        fp_b48.push(&obs48);
+    }
+    let fp48 = fp_b48.finish();
+    let mut v_eng_mon = VerifiedEngine::load_and_warmup(
+        &stamped128,
+        BenchCodec,
+        vec![],
+        0,
+        EpisodeReset::InactivitySecs(300),
+        core::iter::empty::<(u8, &[f32])>(),
+        0,
+    )
+    .unwrap()
+    .with_obs_monitor(ObsMonitor::new(fp48));
+    bench("VerifiedEngine::step + ObsMonitor (48->128x2)", 20_000, || {
+        ts_cursor += 1000;
+        black_box(v_eng_mon.step(black_box(&bctx), ts_cursor, Some(1)));
+    });
+
+    let mut fp_b152 = ObsFingerprintBuilder::new(152, 0xABCD);
+    for _ in 0..64 {
+        fp_b152.push(&obs152);
+    }
+    let fp152 = fp_b152.finish();
+    let mut mon152 = ObsMonitor::new(fp152);
+    for _ in 0..64 {
+        mon152.observe(&obs152);
+    }
+    bench("v0.7.3 ObsMonitor::observe (152d, warm)", 500_000, || {
+        black_box(mon152.observe(black_box(&obs152)));
+    });
+    let mut fp_live = ObsFingerprintBuilder::new(152, 0xABCD);
+    bench("v0.7.3 ObsFingerprintBuilder::push (152d)", 500_000, || {
+        fp_live.push(black_box(&obs152));
+    });
+    let rj_mon = RewardJoinMonitor::new();
+    bench("v0.7.3 RewardJoinMonitor::record+report", 2_000_000, || {
+        rj_mon.record_decision();
+        black_box(rj_mon.report());
+    });
+
     println!("\n=== HOT PATHS: Int8Index / SIMD / Math / WT02 / Poll ===");
 
     // 5. Int8Index::top_k_into_excluding (4K, 60K, 175K x 128d, k=16)
@@ -410,6 +454,14 @@ fn main() {
         }
         black_box(sum);
     });
+    let daily_dir = std::env::temp_dir().join(format!("watt_bench_daily_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&daily_dir);
+    let mut dsink = DailyWt02Sink::open(&daily_dir).unwrap();
+    dsink.append_raw(1_796_136_000_000, &wt_buf).unwrap();
+    bench("v0.7.3 DailyWt02Sink::append_raw (1 rec)", 200_000, || {
+        dsink.append_raw(1_796_136_000_000, black_box(&wt_buf)).unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&daily_dir);
 
     // 11. EpisodeExporter + ShadowLogger bulk (1,000 steps)
     let exp_dir = std::env::temp_dir().join(format!("watt_bench_exp_{}", std::process::id()));

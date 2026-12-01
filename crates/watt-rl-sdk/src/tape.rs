@@ -1443,11 +1443,17 @@ impl<R: Read> Wt02ShardStreamReader<R> {
 pub struct DailyWt02Sink {
     dir: PathBuf,
     current_day: [u8; 8],
+    /// Cached UTC day bounds `[day_start_ms, day_end_ms)` so same-day appends skip
+    /// `yyyymmdd_from_ts_ms` calendar division/modulo completely (2 integer comparisons).
+    day_start_ms: i64,
+    day_end_ms: i64,
     writer: Option<Wt02ShardWriter<File>>,
     scratch: Vec<u8>,
 }
 
 impl DailyWt02Sink {
+    const MS_PER_DAY: i64 = 86_400_000;
+
     /// Open (or create) a directory of daily `YYYYMMDD.wt02` shards.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
@@ -1455,12 +1461,19 @@ impl DailyWt02Sink {
         Ok(Self {
             dir,
             current_day: [0u8; 8],
+            day_start_ms: i64::MAX,
+            day_end_ms: i64::MIN,
             writer: None,
             scratch: Vec::with_capacity(1024),
         })
     }
 
-    fn ensure_day(&mut self, day: [u8; 8]) -> io::Result<&mut Wt02ShardWriter<File>> {
+    #[cold]
+    fn rotate_day(&mut self, ts_ms: i64) -> io::Result<()> {
+        let day = yyyymmdd_from_ts_ms(ts_ms);
+        let day_index = ts_ms.div_euclid(Self::MS_PER_DAY);
+        let start = day_index.saturating_mul(Self::MS_PER_DAY);
+        let end = start.saturating_add(Self::MS_PER_DAY);
         if self.writer.is_none() || self.current_day != day {
             if let Some(mut prev) = self.writer.take() {
                 let _ = prev.flush();
@@ -1472,16 +1485,22 @@ impl DailyWt02Sink {
             self.writer = Some(Wt02ShardWriter::with_header(file, is_empty)?);
             self.current_day = day;
         }
-        Ok(self.writer.as_mut().expect("writer initialized"))
+        self.day_start_ms = start;
+        self.day_end_ms = end;
+        Ok(())
     }
 
     /// Append one pre-encoded `WT02` record slice into the `YYYYMMDD.wt02` shard for `ts_ms`
     /// (`0` heap allocations while staying on the same UTC day).
     #[inline]
     pub fn append_raw(&mut self, ts_ms: i64, wt02_bytes: &[u8]) -> io::Result<()> {
-        let day = yyyymmdd_from_ts_ms(ts_ms);
-        let w = self.ensure_day(day)?;
-        w.write_raw_record(wt02_bytes)
+        if ts_ms < self.day_start_ms || ts_ms >= self.day_end_ms || self.writer.is_none() {
+            self.rotate_day(ts_ms)?;
+        }
+        self.writer
+            .as_mut()
+            .expect("writer initialized")
+            .write_raw_record(wt02_bytes)
     }
 
     /// Encode and append one canonical `WT02` record into the `YYYYMMDD.wt02` shard for `ts_ms`.
@@ -1516,9 +1535,8 @@ impl DailyWt02Sink {
             &mut self.scratch,
         )
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let day = yyyymmdd_from_ts_ms(ts_ms);
-        if self.writer.is_none() || self.current_day != day {
-            let _ = self.ensure_day(day)?;
+        if ts_ms < self.day_start_ms || ts_ms >= self.day_end_ms || self.writer.is_none() {
+            self.rotate_day(ts_ms)?;
         }
         self.writer
             .as_mut()

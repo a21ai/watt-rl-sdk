@@ -317,7 +317,7 @@ impl DecisionHead {
             if *v == f32::NEG_INFINITY {
                 *v = 0.0;
             } else {
-                let e = (*v - max_v).exp();
+                let e = crate::policy::fast_exp_neg_accurate(max_v - *v);
                 *v = e;
                 sum += e;
             }

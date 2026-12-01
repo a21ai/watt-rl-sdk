@@ -61,13 +61,11 @@ pub(crate) const fn align16(offset_bytes: usize) -> usize {
     (offset_bytes + 15) & !15
 }
 
-/// High-accuracy branchless `exp(-x)` for `x >= 0.0` (`max_abs_err < 2.8e-6`,
-/// zero `libm::expf` call overhead — inlineable in MinGRU gate loops).
+/// High-accuracy 100% branchless `exp(-x)` for `x >= 0.0` (`max_abs_err < 2.8e-6`,
+/// zero `libm::expf` call overhead — inlineable in MinGRU gate and softmax loops).
 #[inline(always)]
-fn fast_exp_neg_accurate(x: f32) -> f32 {
-    if x >= 88.0 {
-        return 0.0;
-    }
+pub(crate) fn fast_exp_neg_accurate(x: f32) -> f32 {
+    let x = x.min(88.7);
     let z = x * core::f32::consts::LOG2_E;
     let k = z.floor();
     let f = z - k;
@@ -928,14 +926,36 @@ impl MinGruPolicy {
         let x_slice = &state.x[..h_dim];
         let mut best_act = 0usize;
         let mut best_logit = f32::NEG_INFINITY;
-        for (a, slot) in logits_out.iter_mut().enumerate().take(self.num_actions) {
+        let n_act = self.num_actions;
+        let mut a = 0usize;
+        while a + 4 <= n_act {
+            let b0 = a * h_dim;
+            let (d0, d1, d2, d3) = dot4_f32_fma8(
+                &self.w_dec[b0..b0 + h_dim],
+                &self.w_dec[b0 + h_dim..b0 + 2 * h_dim],
+                &self.w_dec[b0 + 2 * h_dim..b0 + 3 * h_dim],
+                &self.w_dec[b0 + 3 * h_dim..b0 + 4 * h_dim],
+                x_slice,
+            );
+            let ds = [d0, d1, d2, d3];
+            for (k, &acc) in ds.iter().enumerate() {
+                logits_out[a + k] = acc;
+                if acc > best_logit {
+                    best_logit = acc;
+                    best_act = a + k;
+                }
+            }
+            a += 4;
+        }
+        while a < n_act {
             let w_row = &self.w_dec[a * h_dim..(a + 1) * h_dim];
             let acc = dot_f32_fma8(w_row, x_slice);
-            *slot = acc;
+            logits_out[a] = acc;
             if acc > best_logit {
                 best_logit = acc;
                 best_act = a;
             }
+            a += 1;
         }
         let value = self
             .w_val
@@ -1174,7 +1194,7 @@ fn softmax_into(logits: &[f32], probs: &mut [f32], temperature: f32) -> usize {
     }
     let mut sum = 0.0f32;
     for (p, &v) in probs.iter_mut().zip(logits.iter()) {
-        let e = (v * inv_t - max_val).exp();
+        let e = fast_exp_neg_accurate(max_val - v * inv_t);
         *p = e;
         sum += e;
     }

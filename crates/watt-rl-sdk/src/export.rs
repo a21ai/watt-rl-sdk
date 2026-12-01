@@ -344,15 +344,21 @@ impl EpisodeExporter {
             });
         }
         let obs_bytes = obs.len() * 4;
-        self.scratch.resize(obs_bytes, 0);
-        for (chunk, &v) in self.scratch.as_chunks_mut::<4>().0.iter_mut().zip(obs.iter()) {
+        let act_bytes = actions.len() * 4;
+        let need = obs_bytes.max(act_bytes);
+        if self.scratch.len() < need {
+            self.scratch.resize(need, 0);
+        }
+        for (chunk, &v) in self.scratch[..obs_bytes]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(obs.iter())
+        {
             *chunk = v.to_le_bytes();
         }
-        self.obs_w.write_all(&self.scratch)?;
-        let act_bytes = actions.len() * 4;
-        self.scratch.resize(act_bytes, 0);
-        for (chunk, &a) in self
-            .scratch
+        self.obs_w.write_all(&self.scratch[..obs_bytes])?;
+        for (chunk, &a) in self.scratch[..act_bytes]
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
@@ -360,7 +366,7 @@ impl EpisodeExporter {
         {
             *chunk = a.to_le_bytes();
         }
-        self.act_w.write_all(&self.scratch)?;
+        self.act_w.write_all(&self.scratch[..act_bytes])?;
         if self.options.join_delayed_rewards {
             self.rewards_buf.push(reward);
         } else {

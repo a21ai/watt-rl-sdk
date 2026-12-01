@@ -164,23 +164,50 @@ impl ObsFingerprintBuilder {
     /// Accumulate one observation slice (`0` heap allocations).
     #[inline]
     pub fn push(&mut self, obs: &[f32]) {
-        if obs.len() < self.obs_dim {
+        let d = self.obs_dim;
+        if obs.len() < d {
             return;
         }
         self.samples += 1;
         let inv_n = 1.0 / (self.samples as f64);
-        for (i, &v) in obs.iter().enumerate().take(self.obs_dim) {
-            if !v.is_finite() {
-                continue;
+        let obs = &obs[..d];
+        let mean = &mut self.mean[..d];
+        let m2 = &mut self.m2[..d];
+        let nonzero = &mut self.nonzero[..d];
+
+        if obs.iter().all(|v| v.is_finite()) {
+            // Branchless fast path (99.999% of training observations): zero bounds checks,
+            // auto-vectorizable FMA Welford update.
+            for (((&v, m), s2), nz) in obs
+                .iter()
+                .zip(mean.iter_mut())
+                .zip(m2.iter_mut())
+                .zip(nonzero.iter_mut())
+            {
+                *nz += u64::from(v.abs() > 1e-9);
+                let x = f64::from(v);
+                let delta = x - *m;
+                let new_m = delta.mul_add(inv_n, *m);
+                *m = new_m;
+                *s2 = delta.mul_add(x - new_m, *s2);
             }
-            if v.abs() > 1e-9 {
-                self.nonzero[i] += 1;
+        } else {
+            for (((&v, m), s2), nz) in obs
+                .iter()
+                .zip(mean.iter_mut())
+                .zip(m2.iter_mut())
+                .zip(nonzero.iter_mut())
+            {
+                if !v.is_finite() {
+                    continue;
+                }
+                *nz += u64::from(v.abs() > 1e-9);
+                let x = f64::from(v);
+                let delta = x - *m;
+                let new_m = delta.mul_add(inv_n, *m);
+                *m = new_m;
+                *s2 = delta.mul_add(x - new_m, *s2);
             }
-            let x = f64::from(v);
-            let delta = x - self.mean[i];
-            self.mean[i] += delta * inv_n;
-            let delta2 = x - self.mean[i];
-            self.m2[i] += delta * delta2;
         }
     }
 
@@ -275,6 +302,14 @@ pub struct ObsMonitor {
     sigma_threshold: f32,
     min_samples: u64,
     samples: u64,
+    has_any_nan: bool,
+    /// Precomputed pure-`f32` SoA training stats for fused branchless SIMD live drift checks.
+    train_mean: Vec<f32>,
+    train_inv_std: Vec<f32>,
+    /// Dropout threshold (`0.0` when `train_nz > 0.05`, else `-1.0` so `live_nz <= min` never trips).
+    train_nz_min: Vec<f32>,
+    /// Unexpected-active threshold (`0.05` when `train_nz == 0.0`, else `2.0` so `live_nz > max` never trips).
+    train_nz_max: Vec<f32>,
     live_mean: Vec<f32>,
     live_nonzero_rate: Vec<f32>,
     live_nan_seen: Vec<u8>,
@@ -286,12 +321,36 @@ impl ObsMonitor {
     #[must_use]
     pub fn new(fingerprint: ObsFingerprint) -> Self {
         let d = fingerprint.obs_dim;
+        let mut train_mean = Vec::with_capacity(d);
+        let mut train_inv_std = Vec::with_capacity(d);
+        let mut train_nz_min = Vec::with_capacity(d);
+        let mut train_nz_max = Vec::with_capacity(d);
+        for s in &fingerprint.slots {
+            train_mean.push(s.mean);
+            let denom = if s.std > 1e-6 { s.std } else { 1e-6 };
+            train_inv_std.push(1.0 / denom);
+            if s.nonzero_rate > 0.05 {
+                train_nz_min.push(0.0);
+                train_nz_max.push(2.0);
+            } else if s.nonzero_rate == 0.0 {
+                train_nz_min.push(-1.0);
+                train_nz_max.push(0.05);
+            } else {
+                train_nz_min.push(-1.0);
+                train_nz_max.push(2.0);
+            }
+        }
         Self {
             fingerprint,
             alpha: 2.0 / 257.0,
             sigma_threshold: 5.0,
             min_samples: 32,
             samples: 0,
+            has_any_nan: false,
+            train_mean,
+            train_inv_std,
+            train_nz_min,
+            train_nz_max,
             live_mean: vec![0.0; d],
             live_nonzero_rate: vec![0.0; d],
             live_nan_seen: vec![0; d],
@@ -327,6 +386,7 @@ impl ObsMonitor {
     #[inline]
     pub fn reset(&mut self) {
         self.samples = 0;
+        self.has_any_nan = false;
         self.live_mean.fill(0.0);
         self.live_nonzero_rate.fill(0.0);
         self.live_nan_seen.fill(0);
@@ -335,14 +395,57 @@ impl ObsMonitor {
     /// Ingest one live observation vector and return the updated [`DriftReport`] (`0` allocs).
     #[inline]
     pub fn observe(&mut self, obs: &[f32]) -> DriftReport {
-        let d = self.fingerprint.obs_dim.min(obs.len());
+        let obs_dim = self.fingerprint.obs_dim;
+        let d = obs_dim.min(obs.len());
         let first = self.samples == 0;
         let a = self.alpha;
         let inv_a = 1.0 - a;
+        self.samples += 1;
 
+        // Fused single-pass pure-f32 auto-vectorizable fast path: full-width obs, warmed up, no prior NaNs.
+        if d == obs_dim && !first && !self.has_any_nan && self.samples >= self.min_samples {
+            let obs_s = &obs[..d];
+            if obs_s.iter().all(|v| v.is_finite()) {
+                let sigma_th = self.sigma_threshold;
+                let lm = &mut self.live_mean[..d];
+                let lnz = &mut self.live_nonzero_rate[..d];
+                let tm = &self.train_mean[..d];
+                let tinv = &self.train_inv_std[..d];
+                let nmin = &self.train_nz_min[..d];
+                let nmax = &self.train_nz_max[..d];
+
+                let mut max_z = 0.0f32;
+                let mut any_alarm = 0u32;
+                for i in 0..d {
+                    let v = obs_s[i];
+                    let nz = if v.abs() > 1e-9 { 1.0f32 } else { 0.0f32 };
+                    let new_m = a.mul_add(v, inv_a * lm[i]);
+                    let new_nz = a.mul_add(nz, inv_a * lnz[i]);
+                    lm[i] = new_m;
+                    lnz[i] = new_nz;
+
+                    let z = (new_m - tm[i]).abs() * tinv[i];
+                    max_z = max_z.max(z);
+                    let bad = (z > sigma_th) | (new_nz <= nmin[i]) | (new_nz > nmax[i]);
+                    any_alarm |= u32::from(bad);
+                }
+
+                if any_alarm == 0 {
+                    return DriftReport {
+                        samples_observed: self.samples,
+                        max_z_score: max_z,
+                        ..DriftReport::default()
+                    };
+                }
+                return self.report();
+            }
+        }
+
+        // General path (first sample, truncated obs, or prior NaNs already recorded).
         for (i, &v) in obs.iter().enumerate().take(d) {
             if !v.is_finite() {
                 self.live_nan_seen[i] = 1;
+                self.has_any_nan = true;
                 continue;
             }
             let nz = if v.abs() > 1e-9 { 1.0f32 } else { 0.0f32 };
@@ -354,7 +457,6 @@ impl ObsMonitor {
                 self.live_nonzero_rate[i] = a.mul_add(nz, inv_a * self.live_nonzero_rate[i]);
             }
         }
-        self.samples += 1;
         self.report()
     }
 
@@ -368,8 +470,9 @@ impl ObsMonitor {
         };
         let check_dist = self.samples >= self.min_samples;
         let sigma_th = self.sigma_threshold;
+        let d = self.train_mean.len();
 
-        for (i, train) in self.fingerprint.slots.iter().enumerate() {
+        for i in 0..d {
             let mut tripped = false;
             if self.live_nan_seen[i] != 0 {
                 rep.nan_or_inf_slots += 1;
@@ -379,15 +482,14 @@ impl ObsMonitor {
                 }
             } else if check_dist {
                 let live_nz = self.live_nonzero_rate[i];
-                if train.nonzero_rate > 0.05 && live_nz == 0.0 {
+                if live_nz <= self.train_nz_min[i] {
                     rep.dropout_slots += 1;
                     tripped = true;
-                } else if train.nonzero_rate == 0.0 && live_nz > 0.05 {
+                } else if live_nz > self.train_nz_max[i] {
                     rep.unexpected_active_slots += 1;
                     tripped = true;
                 }
-                let denom = if train.std > 1e-6 { train.std } else { 1e-6 };
-                let z = (self.live_mean[i] - train.mean).abs() / denom;
+                let z = (self.live_mean[i] - self.train_mean[i]).abs() * self.train_inv_std[i];
                 if z > rep.max_z_score {
                     rep.max_z_score = z;
                     if z > sigma_th {
