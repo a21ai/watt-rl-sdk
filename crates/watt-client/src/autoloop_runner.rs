@@ -12,15 +12,18 @@
 //!    (impossible to promote without passing a real local sealed-lockbox gate!).
 //! 5. Atomically promote into `ChampionStore` so `VerifiedEngine` hot-reloads + auto-warms.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use watt_rl_sdk::{
     stamp_wmd1_footer, AutoRetrainConfig, ChampionStore, EvalSummary, PolicyMetadata,
-    PromoteOutcome, SandboxJobSpec,
+    PromoteOutcome, ReplayAuditReport, SandboxJobSpec,
 };
 
 use crate::auth::WattConfig;
-use crate::dataset::{R2Config, R2Publisher};
+use crate::dataset::{
+    IncrementalDataset, IncrementalSyncReport, PartitionRef, R2Config, R2Publisher,
+};
 use crate::sandbox::WattSandboxClient;
 
 /// One PII-scrubbed dataset shard produced by `export_fn` for R2 upload.
@@ -87,7 +90,7 @@ impl AutoLoopRunConfig {
     }
 }
 
-/// Complete audit trail returned by [`AutoLoopRunner::run_once`].
+/// Complete audit trail returned by [`AutoLoopRunner::run_once`] / [`AutoLoopRunner::run_once_audited`].
 #[derive(Debug, Clone)]
 pub struct AutoLoopRunOutcome {
     pub job_id: String,
@@ -96,6 +99,7 @@ pub struct AutoLoopRunOutcome {
     pub candidate_bytes: usize,
     pub meta: PolicyMetadata,
     pub eval: EvalSummary,
+    pub replay_audit: Option<ReplayAuditReport>,
     pub promote: PromoteOutcome,
 }
 
@@ -142,6 +146,26 @@ impl AutoLoopRunner {
         E: FnOnce() -> Result<ExportedDataset, String>,
         L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
     {
+        self.run_once_audited(
+            export_fn,
+            None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+            lockbox_eval_fn,
+        )
+    }
+
+    /// Same as [`Self::run_once`], with an optional pre-flight `verify_replay_determinism`
+    /// audit (`replay_audit_fn`) that blocks promotion if `live_logits != replayed_logits`.
+    pub fn run_once_audited<E, A, L>(
+        &self,
+        export_fn: E,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<AutoLoopRunOutcome, String>
+    where
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
         let project = &self.config.retrain.vertical_id;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -164,6 +188,63 @@ impl AutoLoopRunner {
         let dataset_hash_prefix = publish.dataset_hash_prefix;
         let manifest_url = publish.manifest_url;
 
+        // Step 2..5: Submit -> wait -> pull -> stamp/eval/audit -> promote.
+        self.finish_from_manifest(
+            manifest_url,
+            dataset_hash_prefix,
+            now_ms,
+            replay_audit_fn,
+            lockbox_eval_fn,
+        )
+    }
+
+    /// Optional incremental export helper backed by [`IncrementalDataset`] (`published.json`
+    /// sealed-partition ledger): skips already-sealed partitions with 0 disk I/O, 0 hashes, and
+    /// 0 network calls, then runs Steps 2–5 (submit → wait → pull → stamp/eval/audit → promote).
+    pub fn run_once_incremental<F, A, L>(
+        &self,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
+        let project = &self.config.retrain.vertical_id;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let publisher = R2Publisher::with_agent(self.r2.clone(), self.agent.clone());
+        let inc = IncrementalDataset::open(ledger_path, publisher)
+            .map_err(|e| format!("open incremental ledger: {e}"))?;
+        let sync = inc.sync_partitions(project, scrub_policy, partitions, read_bytes_fn)?;
+        let outcome = self.finish_from_manifest(
+            sync.manifest_url.clone(),
+            sync.dataset_hash_prefix,
+            now_ms,
+            replay_audit_fn,
+            lockbox_eval_fn,
+        )?;
+        Ok((sync, outcome))
+    }
+
+    fn finish_from_manifest<A, L>(
+        &self,
+        manifest_url: String,
+        dataset_hash_prefix: u64,
+        now_ms: i64,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<AutoLoopRunOutcome, String>
+    where
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+    {
         // Step 2: Submit pull-based SandboxJobSpec -> wait_until_done.
         let mut spec =
             SandboxJobSpec::from_config(&self.config.retrain, self.config.job_timeout_secs);
@@ -230,6 +311,19 @@ impl AutoLoopRunner {
                 .map_err(|e| format!("WMD1 footer val_score update failed: {e}"))?;
         }
 
+        let replay_audit = if let Some(audit_fn) = replay_audit_fn {
+            let report = audit_fn(&candidate_bytes)?;
+            if !report.ok {
+                return Err(format!(
+                    "pre-flight replay determinism audit failed: checked={}, action_mismatches={}, max_logit_diff={:.2e}",
+                    report.checked, report.action_mismatches, report.max_logit_diff
+                ));
+            }
+            Some(report)
+        } else {
+            None
+        };
+
         // Step 5: Atomically promote into ChampionStore (triggers VerifiedEngine hot-reload + warmup).
         let promote = self
             .store
@@ -248,6 +342,7 @@ impl AutoLoopRunner {
             candidate_bytes: candidate_bytes.len(),
             meta: stamped_meta,
             eval,
+            replay_audit,
             promote,
         })
     }

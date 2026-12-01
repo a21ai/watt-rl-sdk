@@ -11,9 +11,13 @@ use std::marker::PhantomData;
 use crate::autoloop::ChampionStore;
 use crate::guard::{FeatureCodec, GuardReport, OutputBound, WarmupReport};
 use crate::meta::PolicyMetadata;
+use crate::monitor::{DriftReport, ObsMonitor};
 use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruPolicy, MinGruState, PolicyError};
-use crate::tape::{encode_record_slices_tagged, RecordKind, TapeError, TapeRecordRef};
+use crate::tape::{
+    encode_record_slices_tagged, encode_record_slices_with_logits, RecordKind, TapeError,
+    TapeRecordRef, Wt02ShardReader,
+};
 
 /// Episode boundary reset rule enforced automatically by [`VerifiedEngine::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +194,8 @@ where
     steps_in_episode: usize,
     total_steps: u64,
     last_warmup: WarmupReport,
+    obs_monitor: Option<ObsMonitor>,
+    last_drift: DriftReport,
     _ctx: PhantomData<fn(&Ctx)>,
 }
 
@@ -240,6 +246,8 @@ where
             steps_in_episode: 0,
             total_steps: 0,
             last_warmup: WarmupReport::default(),
+            obs_monitor: None,
+            last_drift: DriftReport::default(),
             _ctx: PhantomData,
         };
         engine.last_warmup = engine.warmup_from_tape(tape_steps, min_warmup_steps);
@@ -408,6 +416,36 @@ where
         should_reset
     }
 
+    /// Attach a zero-alloc [`ObsMonitor`] to automatically check every [`Self::step`] for
+    /// upstream feature dropouts, `> 5σ` distribution drift, and `NaN`/`Inf` emissions.
+    #[inline]
+    #[must_use]
+    pub fn with_obs_monitor(mut self, monitor: ObsMonitor) -> Self {
+        self.obs_monitor = Some(monitor);
+        self
+    }
+
+    /// Replace or clear the attached [`ObsMonitor`].
+    #[inline]
+    pub fn set_obs_monitor(&mut self, monitor: Option<ObsMonitor>) {
+        self.obs_monitor = monitor;
+        self.last_drift = DriftReport::default();
+    }
+
+    /// Most recent [`DriftReport`] emitted by the attached [`ObsMonitor`] (`0` allocations).
+    #[inline]
+    #[must_use]
+    pub const fn last_drift(&self) -> DriftReport {
+        self.last_drift
+    }
+
+    /// Borrow the attached [`ObsMonitor`], if configured.
+    #[inline]
+    #[must_use]
+    pub fn obs_monitor(&self) -> Option<&ObsMonitor> {
+        self.obs_monitor.as_ref()
+    }
+
     /// Encode `ctx` via `C::encode`, apply [`EpisodeReset`] if due, and step the recurrent
     /// trunk with **`0` heap allocations**.
     ///
@@ -416,6 +454,9 @@ where
     pub fn step(&mut self, ctx: &Ctx, ts_ms: i64, entity_id: Option<u64>) -> bool {
         let did_reset = self.maybe_reset(ts_ms, entity_id);
         self.codec.encode(ctx, &mut self.obs_buf);
+        if let Some(ref mut mon) = self.obs_monitor {
+            self.last_drift = mon.observe(&self.obs_buf);
+        }
         self.policy.step_trunk(&self.obs_buf, &mut self.state);
         self.last_ts_ms = Some(ts_ms);
         self.last_entity_id = entity_id;
@@ -438,6 +479,9 @@ where
         let did_reset = self.maybe_reset(ts_ms, entity_id);
         let obs = &mut obs_buf[..C::OBS_DIM];
         self.codec.encode(ctx, obs);
+        if let Some(ref mut mon) = self.obs_monitor {
+            self.last_drift = mon.observe(obs);
+        }
         self.policy.step_trunk(obs, &mut self.state);
         self.obs_buf.copy_from_slice(obs);
         self.last_ts_ms = Some(ts_ms);
@@ -445,6 +489,62 @@ where
         self.steps_in_episode += 1;
         self.total_steps += 1;
         did_reset
+    }
+
+    /// Step the trunk directly from an already-encoded observation slice (`0` allocs, used by
+    /// offline replay audits).
+    #[inline]
+    pub fn step_raw_obs(&mut self, obs: &[f32], ts_ms: i64, entity_id: Option<u64>) -> bool {
+        debug_assert!(obs.len() >= C::OBS_DIM);
+        let did_reset = self.maybe_reset(ts_ms, entity_id);
+        self.obs_buf.copy_from_slice(&obs[..C::OBS_DIM]);
+        if let Some(ref mut mon) = self.obs_monitor {
+            self.last_drift = mon.observe(&self.obs_buf);
+        }
+        self.policy.step_trunk(&self.obs_buf, &mut self.state);
+        self.last_ts_ms = Some(ts_ms);
+        self.last_entity_id = entity_id;
+        self.steps_in_episode += 1;
+        self.total_steps += 1;
+        did_reset
+    }
+
+    /// Encode the most recent observation + actions + live logits into a stream- and
+    /// schema-tagged `WT02` record for [`verify_replay_determinism`] audits (`0` heap allocs).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn encode_last_step_wt02_with_logits(
+        &mut self,
+        kind: RecordKind,
+        flags: u16,
+        ts_ms: i64,
+        tenant_id: u32,
+        actions: &[i32],
+        logits: &[f32],
+        include_hidden: bool,
+        reward: f32,
+    ) -> Result<&[u8], TapeError> {
+        let hidden = if include_hidden {
+            self.state.hidden.as_slice()
+        } else {
+            &[]
+        };
+        encode_record_slices_with_logits(
+            kind,
+            flags,
+            ts_ms,
+            tenant_id,
+            u16::from(self.stream_id),
+            C::schema_hash(),
+            &self.obs_buf,
+            None,
+            actions,
+            hidden,
+            logits,
+            reward,
+            &mut self.wt02_buf,
+        )?;
+        Ok(&self.wt02_buf)
     }
 
     /// Encode the most recent observation + actions + optional hidden state into a
@@ -611,4 +711,147 @@ where
     pub fn bounds(&self) -> &[OutputBound] {
         &self.bounds
     }
+}
+
+/// Summary returned by [`verify_replay_determinism`] proving `live_logits == replayed_logits`
+/// (`< 1e-5`) and catching warmup, episode-reset, or hidden-state divergence bugs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReplayAuditReport {
+    /// Number of recent live decisions audited from the `WT02` shard.
+    pub checked: usize,
+    /// Maximum absolute logit difference across all audited steps (`0.0` if exact).
+    pub max_logit_diff: f32,
+    /// Number of audited steps where replayed greedy action disagreed with logged live action.
+    pub action_mismatches: usize,
+    /// `true` when `checked > 0 && action_mismatches == 0 && max_logit_diff < tol`.
+    pub ok: bool,
+}
+
+/// Replay a framed `WTS1` (`WT02`) shard through a fresh [`VerifiedEngine`] and audit the last
+/// `sample_tail` (e.g. `10`) decisions against their logged live actions and logits (`< max_logit_tol`).
+///
+/// Catches warmup omissions, `EpisodeReset` mismatches (`PerEntity` / `InactivitySecs` /
+/// `FixedSteps`), and hidden-state serialization bugs before promoting a candidate.
+pub fn verify_replay_determinism<C, Ctx>(
+    policy_bytes: &[u8],
+    codec: C,
+    stream_id: u8,
+    reset_policy: EpisodeReset,
+    wt02_shard_bytes: &[u8],
+    sample_tail: usize,
+    max_logit_tol: f32,
+) -> Result<ReplayAuditReport, PolicyError>
+where
+    C: FeatureCodec<Ctx>,
+{
+    let mut engine = VerifiedEngine::load_and_warmup(
+        policy_bytes,
+        codec,
+        Vec::new(),
+        stream_id,
+        reset_policy,
+        core::iter::empty::<(u8, &[f32])>(),
+        0,
+    )?;
+
+    let expected_stream = u16::from(stream_id);
+    let expected_schema = C::schema_hash();
+
+    // Pass 1: count matching decision records so we audit the exact trailing `sample_tail`.
+    let mut total_matching = 0usize;
+    {
+        let mut r = Wt02ShardReader::new(wt02_shard_bytes)
+            .map_err(|e| PolicyError::Parse(format!("invalid WT02 shard: {e}")))?;
+        while let Some(res) = r.next_record() {
+            let rec = res.map_err(|e| PolicyError::Parse(format!("corrupt WT02 record: {e}")))?;
+            let schema_ok = rec.schema_hash() == 0 || rec.schema_hash() == expected_schema;
+            if rec.kind == RecordKind::Decision
+                && rec.stream_id == expected_stream
+                && schema_ok
+                && rec.num_features() == C::OBS_DIM
+            {
+                total_matching += 1;
+            }
+        }
+    }
+    if total_matching == 0 {
+        return Ok(ReplayAuditReport::default());
+    }
+    let audit_start = total_matching.saturating_sub(sample_tail.max(1));
+
+    // Pass 2: chronologically replay all matching decisions with EpisodeReset & audit tail.
+    let mut obs_buf = vec![0.0f32; C::OBS_DIM];
+    let mut live_logits = Vec::new();
+    let mut replay_logits = Vec::new();
+    let mut seen = 0usize;
+    let mut checked = 0usize;
+    let mut max_logit_diff = 0.0f32;
+    let mut action_mismatches = 0usize;
+
+    let mut r = Wt02ShardReader::new(wt02_shard_bytes)
+        .map_err(|e| PolicyError::Parse(format!("invalid WT02 shard: {e}")))?;
+    while let Some(res) = r.next_record() {
+        let rec = res.map_err(|e| PolicyError::Parse(format!("corrupt WT02 record: {e}")))?;
+        let schema_ok = rec.schema_hash() == 0 || rec.schema_hash() == expected_schema;
+        if rec.kind != RecordKind::Decision
+            || rec.stream_id != expected_stream
+            || !schema_ok
+            || rec.num_features() != C::OBS_DIM
+        {
+            continue;
+        }
+        rec.copy_features_into(&mut obs_buf);
+        engine.step_raw_obs(&obs_buf, rec.ts_ms, Some(u64::from(rec.tenant_id)));
+
+        if seen >= audit_start {
+            checked += 1;
+            if let Some(live_act) = rec.action(0) {
+                let replayed_act = engine.argmax() as i32;
+                if replayed_act != live_act {
+                    action_mismatches += 1;
+                }
+            }
+            let nlog = rec.num_logits();
+            if nlog > 0 {
+                live_logits.resize(nlog, 0.0);
+                rec.copy_logits_into(&mut live_logits);
+                match engine.policy() {
+                    VerifiedPolicy::MinGru(_) => {
+                        let rlog = engine.logits();
+                        for (&a, &b) in live_logits.iter().zip(rlog.iter()) {
+                            let d = (a - b).abs();
+                            if d > max_logit_diff {
+                                max_logit_diff = d;
+                            }
+                        }
+                    }
+                    VerifiedPolicy::MultiHead(p) => {
+                        if let Some(h0) = p.heads.first() {
+                            replay_logits.resize(h0.num_actions, 0.0);
+                            p.head_logits(0, engine.state(), &mut replay_logits);
+                            for (&a, &b) in live_logits.iter().zip(replay_logits.iter()) {
+                                let d = (a - b).abs();
+                                if d > max_logit_diff {
+                                    max_logit_diff = d;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seen += 1;
+    }
+
+    let ok = checked > 0
+        && action_mismatches == 0
+        && max_logit_diff.is_finite()
+        && max_logit_diff < max_logit_tol;
+    Ok(ReplayAuditReport {
+        checked,
+        max_logit_diff,
+        action_mismatches,
+        ok,
+    })
 }

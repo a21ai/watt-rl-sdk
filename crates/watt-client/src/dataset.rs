@@ -11,6 +11,7 @@
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
@@ -307,6 +308,260 @@ impl R2Publisher {
             dataset_hash_prefix,
             shards_uploaded: uploaded,
             shards_deduped: deduped,
+            manifest,
+        })
+    }
+}
+
+/// Reference to one dataset partition (e.g. daily `20261201.wt02.zst`, `20261201.qtap.zst`,
+/// or individual VOD `<vod_id>.cliptl04.zst`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionRef {
+    pub name: String,
+    /// `true` once the partition is immutable/closed (never re-read, re-hashed, or `HEAD`-checked
+    /// once recorded in `published.json`).
+    pub sealed: bool,
+}
+
+impl PartitionRef {
+    #[must_use]
+    pub fn sealed(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            sealed: true,
+        }
+    }
+
+    #[must_use]
+    pub fn open(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            sealed: false,
+        }
+    }
+}
+
+/// One entry persisted in the local `published.json` sealed-partition ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublishedEntry {
+    pub sha256: String,
+    pub bytes: u64,
+    pub sealed: bool,
+}
+
+/// Audit summary returned by [`IncrementalDataset::sync_partitions`].
+#[derive(Debug, Clone)]
+pub struct IncrementalSyncReport {
+    pub manifest_url: String,
+    pub dataset_hash_prefix: u64,
+    /// Sealed partitions already in `published.json` (0 disk reads, 0 hashes, 0 network calls).
+    pub skipped_sealed: usize,
+    /// Open partitions whose local SHA-256 + byte length matched `published.json` (0 network calls).
+    pub skipped_unchanged_open: usize,
+    /// New or modified partitions uploaded to R2 via S3v4 `PUT`.
+    pub uploaded: usize,
+    /// Partitions deduped against R2 via S3v4 `HEAD`.
+    pub deduped_via_head: usize,
+    /// Total active shards written into the sorted `manifest.json`.
+    pub total_shards: usize,
+    pub manifest: DatasetManifest,
+}
+
+/// Generalized zero-waste incremental R2 dataset publisher backed by a local atomic
+/// `published.json` sealed-partition ledger (`partition_key -> { sha256, bytes, sealed }`).
+#[derive(Clone)]
+pub struct IncrementalDataset {
+    ledger_path: PathBuf,
+    publisher: R2Publisher,
+}
+
+impl IncrementalDataset {
+    /// Open (or initialize) an incremental dataset ledger at `ledger_path` (if a directory is
+    /// passed, stores `published.json` inside it).
+    pub fn open(
+        ledger_path: impl AsRef<Path>,
+        publisher: R2Publisher,
+    ) -> std::io::Result<Self> {
+        let p = ledger_path.as_ref();
+        let file_path = if p.extension().is_some_and(|e| e == "json") {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            p.to_path_buf()
+        } else {
+            fs::create_dir_all(p)?;
+            p.join("published.json")
+        };
+        Ok(Self {
+            ledger_path: file_path,
+            publisher,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ledger_path(&self) -> &Path {
+        &self.ledger_path
+    }
+
+    /// Load the persisted `published.json` ledger (returns an empty map if not yet created).
+    pub fn load_ledger(&self) -> Result<BTreeMap<String, PublishedEntry>, String> {
+        let Ok(raw) = fs::read(&self.ledger_path) else {
+            return Ok(BTreeMap::new());
+        };
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse {}: {e}", self.ledger_path.display()))
+    }
+
+    /// Incrementally sync `partitions` to R2 with zero wasted disk I/O, CPU, or network:
+    /// - Partitions already in `published.json` with `sealed: true` are skipped completely
+    ///   (`read_bytes_fn` is NEVER called, no SHA-256, no `HEAD` request).
+    /// - New or open (`sealed: false`) partitions call `read_bytes_fn(name)`, enforce
+    ///   `*lockbox*` rejection + `pii_scrubbed: true`, SHA-256 + `HEAD` dedup + S3v4 `PUT`.
+    /// - Atomically updates `published.json` and uploads the full sorted `manifest.json`.
+    pub fn sync_partitions<F>(
+        &self,
+        project: &str,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        mut read_bytes_fn: F,
+    ) -> Result<IncrementalSyncReport, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        if project.trim().is_empty() {
+            return Err("IncrementalDataset: project name must not be empty".into());
+        }
+        if scrub_policy.trim().is_empty() {
+            return Err(format!(
+                "refusing IncrementalDataset sync for `{project}`: scrub_policy must be non-empty"
+            ));
+        }
+        if partitions.is_empty() {
+            return Err(format!(
+                "refusing IncrementalDataset sync for `{project}`: 0 partitions provided"
+            ));
+        }
+        for p in partitions {
+            DatasetCache::validate_shard_name(&p.name)?;
+        }
+
+        let mut ledger = self.load_ledger()?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+
+        let mut skipped_sealed = 0usize;
+        let mut skipped_unchanged_open = 0usize;
+        let mut uploaded = 0usize;
+        let mut deduped_via_head = 0usize;
+        let mut active_shards: Vec<DatasetShard> = Vec::with_capacity(partitions.len());
+
+        for p in partitions {
+            let r2_key = format!("{project}/{}", p.name);
+            if let Some(existing) = ledger.get(&p.name) {
+                if existing.sealed {
+                    skipped_sealed += 1;
+                    active_shards.push(DatasetShard {
+                        name: p.name.clone(),
+                        sha256: existing.sha256.clone(),
+                        bytes: existing.bytes,
+                        r2_key,
+                    });
+                    continue;
+                }
+            }
+
+            let bytes = read_bytes_fn(&p.name)?;
+            let digest_bytes: [u8; 32] = Sha256::digest(&bytes).into();
+            let digest_hex = hex_encode_32(&digest_bytes);
+            let sha256 = std::str::from_utf8(&digest_hex).unwrap_or("").to_string();
+            let nbytes = bytes.len() as u64;
+
+            let unchanged = ledger
+                .get(&p.name)
+                .is_some_and(|e| e.sha256 == sha256 && e.bytes == nbytes);
+            if unchanged {
+                skipped_unchanged_open += 1;
+            } else if self
+                .publisher
+                .r2
+                .head_object_matches(&self.publisher.agent, &r2_key, nbytes)
+            {
+                deduped_via_head += 1;
+            } else {
+                self.publisher
+                    .r2
+                    .put_object(&self.publisher.agent, &r2_key, &bytes)?;
+                uploaded += 1;
+            }
+
+            ledger.insert(
+                p.name.clone(),
+                PublishedEntry {
+                    sha256: sha256.clone(),
+                    bytes: nbytes,
+                    sealed: p.sealed,
+                },
+            );
+            active_shards.push(DatasetShard {
+                name: p.name.clone(),
+                sha256,
+                bytes: nbytes,
+                r2_key,
+            });
+        }
+
+        // Canonical sorted manifest over all active shards
+        active_shards.sort_by(|a, b| a.name.cmp(&b.name));
+        let manifest = DatasetManifest {
+            project: project.to_string(),
+            version: 1,
+            updated_ms: now_ms,
+            pii_scrubbed: true,
+            scrub_policy: scrub_policy.to_string(),
+            shards: active_shards,
+        };
+        manifest.validate_for_upload()?;
+
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
+        let manifest_digest = Sha256::digest(&manifest_bytes);
+        let dataset_hash_prefix = u64::from_le_bytes([
+            manifest_digest[0],
+            manifest_digest[1],
+            manifest_digest[2],
+            manifest_digest[3],
+            manifest_digest[4],
+            manifest_digest[5],
+            manifest_digest[6],
+            manifest_digest[7],
+        ]);
+        let manifest_key = format!("{project}/manifest.json");
+        self.publisher
+            .r2
+            .put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
+
+        // Atomically persist updated `published.json` ledger (tmp -> rename)
+        let ledger_bytes =
+            serde_json::to_vec_pretty(&ledger).map_err(|e| format!("serialize ledger: {e}"))?;
+        let tmp_path = self.ledger_path.with_extension("json.tmp");
+        fs::write(&tmp_path, &ledger_bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &self.ledger_path)
+            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))?;
+
+        let total_shards = manifest.shards.len();
+        Ok(IncrementalSyncReport {
+            manifest_url: format!("r2://{project}/manifest.json"),
+            dataset_hash_prefix,
+            skipped_sealed,
+            skipped_unchanged_open,
+            uploaded,
+            deduped_via_head,
+            total_shards,
             manifest,
         })
     }
@@ -754,5 +1009,132 @@ mod tests {
         assert_eq!(rep.shards_uploaded, 0);
         assert_eq!(rep.manifest_url, "r2://worth/manifest.json");
         let _ = srv.join();
+    }
+
+    #[test]
+    fn incremental_dataset_skips_sealed_partitions_with_zero_io_or_network() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_srv = Arc::clone(&req_count);
+
+        // Run 1: HEAD+PUT (day1) + HEAD+PUT (day2) + PUT (manifest) = 5 reqs
+        // Run 2: day1 sealed (0 reqs!) + HEAD+PUT (day2 updated) + PUT (manifest) = 3 reqs
+        // Total = 8 reqs
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                req_srv.fetch_add(1, Ordering::Relaxed);
+                let req = String::from_utf8_lossy(&req_bytes);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("HEAD ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("watt_inc_ds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pubr = R2Publisher::new(R2Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "watt-rl-datasets".into(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SEC".into(),
+        });
+        let inc = IncrementalDataset::open(&dir, pubr).unwrap();
+
+        // Guard: *lockbox* rejected before reading
+        assert!(inc
+            .sync_partitions(
+                "quant",
+                "no-pii-v1",
+                &[PartitionRef::sealed("20261201_lockbox.qtap.zst")],
+                |_| unreachable!("must reject lockbox before reading"),
+            )
+            .is_err());
+
+        // Run 1: upload 1 sealed + 1 open partition
+        let parts = [
+            PartitionRef::sealed("20261130.qtap.zst"),
+            PartitionRef::open("20261201.qtap.zst"),
+        ];
+        let mut read_day1 = 0usize;
+        let r1 = inc
+            .sync_partitions("quant", "no-pii-v1", &parts, |name| {
+                if name == "20261130.qtap.zst" {
+                    read_day1 += 1;
+                    Ok(b"day1-sealed-bytes".to_vec())
+                } else {
+                    Ok(b"day2-v1".to_vec())
+                }
+            })
+            .expect("run 1");
+        assert_eq!(read_day1, 1);
+        assert_eq!(r1.skipped_sealed, 0);
+        assert_eq!(r1.uploaded, 2);
+        assert_eq!(r1.total_shards, 2);
+        assert_eq!(req_count.load(Ordering::Relaxed), 5);
+
+        // Run 2: day1 is sealed -> MUST NOT call read_bytes_fn or send HEAD/PUT!
+        let r2 = inc
+            .sync_partitions("quant", "no-pii-v1", &parts, |name| {
+                if name == "20261130.qtap.zst" {
+                    panic!("sealed partition must never be re-read!");
+                }
+                Ok(b"day2-v2-grown".to_vec())
+            })
+            .expect("run 2");
+        assert_eq!(r2.skipped_sealed, 1);
+        assert_eq!(r2.uploaded, 1);
+        assert_eq!(r2.total_shards, 2);
+        assert_eq!(r2.manifest.shards[0].name, "20261130.qtap.zst");
+        assert_eq!(r2.manifest.shards[1].name, "20261201.qtap.zst");
+        assert_eq!(req_count.load(Ordering::Relaxed), 8);
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

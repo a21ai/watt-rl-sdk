@@ -218,6 +218,8 @@ pub mod record_flags {
     pub const HAS_SCHEMA_HASH: u16 = 1 << 4;
     /// Bit 5: Record carries a trailing compact `int8` embedding (`scale:f32 | len:u16 | q:[i8; len]`).
     pub const HAS_EMB_I8: u16 = 1 << 5;
+    /// Bit 6: Record carries trailing live policy logits (`len:u16 | logits:[f32; len]`) for replay audits.
+    pub const HAS_LOGITS: u16 = 1 << 6;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -552,6 +554,92 @@ pub fn encode_record_slices_full(
     Ok(())
 }
 
+/// Encode a canonical `WT02` record carrying `(stream_id, schema_hash)` + `obs` + optional
+/// `emb_i8` + `actions` + `hidden` + live `logits` (for `verify_replay_determinism` audits)
+/// (`0` heap allocations once `buf` has capacity).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_record_slices_with_logits(
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    schema_hash: u64,
+    features: &[f32],
+    emb_i8: Option<(f32, &[i8])>,
+    actions: &[i32],
+    hidden: &[f32],
+    logits: &[f32],
+    reward: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let nl = u16::try_from(logits.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let emb_len = match emb_i8 {
+        Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
+        None => None,
+    };
+    let has_schema = schema_hash != 0;
+    let has_logits = !logits.is_empty();
+    let mut flags =
+        flags & !(record_flags::HAS_SCHEMA_HASH | record_flags::HAS_EMB_I8 | record_flags::HAS_LOGITS);
+    if has_schema {
+        flags |= record_flags::HAS_SCHEMA_HASH;
+    }
+    if emb_len.is_some() {
+        flags |= record_flags::HAS_EMB_I8;
+    }
+    if has_logits {
+        flags |= record_flags::HAS_LOGITS;
+    }
+    let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
+    let logits_bytes = if has_logits { 2 + logits.len() * 4 } else { 0 };
+    let total = 4
+        + TAPE_HEADER_BYTES
+        + (features.len() + actions.len() + hidden.len()) * 4
+        + if has_schema { 8 } else { 0 }
+        + emb_bytes
+        + logits_bytes;
+    buf.resize(total, 0);
+    buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
+    let mut pos = 4 + write_wt02_body(
+        &mut buf[4..total],
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        nf,
+        na,
+        nh,
+        reward,
+        features,
+        actions,
+        hidden,
+    );
+    if has_schema {
+        buf[pos..pos + 8].copy_from_slice(&schema_hash.to_le_bytes());
+        pos += 8;
+    }
+    if let (Some((scale, q)), Some(qlen)) = (emb_i8, emb_len) {
+        buf[pos..pos + 4].copy_from_slice(&scale.to_le_bytes());
+        buf[pos + 4..pos + 6].copy_from_slice(&qlen.to_le_bytes());
+        pos += 6;
+        for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q.iter()) {
+            *dst = b as u8;
+        }
+        pos += q.len();
+    }
+    if has_logits {
+        buf[pos..pos + 2].copy_from_slice(&nl.to_le_bytes());
+        pos += 2;
+        write_f32_le_slice(&mut buf[pos..pos + logits.len() * 4], logits);
+    }
+    Ok(())
+}
+
 /// Zero-copy, zero-allocation borrowed view directly over a RocksDB `CF_TAPE` value slice.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeRecordRef<'a> {
@@ -564,6 +652,7 @@ pub struct TapeRecordRef<'a> {
     schema_hash: u64,
     emb_scale: f32,
     emb_bytes: &'a [u8],
+    logits_bytes: &'a [u8],
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -653,9 +742,24 @@ impl<'a> TapeRecordRef<'a> {
                 return Err(TapeError::Truncated);
             }
             let slice = &bytes[cursor..cursor + elen];
+            cursor += elen;
             (scale, slice)
         } else {
             (0.0, &bytes[0..0])
+        };
+        let logits_bytes = if (flags & record_flags::HAS_LOGITS) != 0 {
+            if bytes.len() < cursor + 2 {
+                return Err(TapeError::Truncated);
+            }
+            let nlog = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+            cursor += 2;
+            let lbytes = nlog * 4;
+            if bytes.len() < cursor + lbytes {
+                return Err(TapeError::Truncated);
+            }
+            &bytes[cursor..cursor + lbytes]
+        } else {
+            &bytes[0..0]
         };
 
         Ok(Self {
@@ -668,10 +772,34 @@ impl<'a> TapeRecordRef<'a> {
             schema_hash,
             emb_scale,
             emb_bytes,
+            logits_bytes,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
         })
+    }
+
+    /// Number of logged live policy logits carried in this `WT02` record (`0` if absent).
+    #[inline]
+    #[must_use]
+    pub const fn num_logits(&self) -> usize {
+        self.logits_bytes.len() / 4
+    }
+
+    /// Copy logged live policy logits into `dst` (`0` allocations).
+    #[inline]
+    pub fn copy_logits_into(&self, dst: &mut [f32]) -> usize {
+        let n = dst.len().min(self.num_logits());
+        for (i, slot) in dst.iter_mut().take(n).enumerate() {
+            let off = i * 4;
+            *slot = f32::from_le_bytes([
+                self.logits_bytes[off],
+                self.logits_bytes[off + 1],
+                self.logits_bytes[off + 2],
+                self.logits_bytes[off + 3],
+            ]);
+        }
+        n
     }
 
     /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged/legacy).

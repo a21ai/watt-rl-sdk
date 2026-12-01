@@ -24,7 +24,8 @@ pub use autoloop_runner::{
     AutoLoopRunConfig, AutoLoopRunOutcome, AutoLoopRunner, ExportedDataset, ExportedShard,
 };
 pub use dataset::{
-    DatasetCache, DatasetManifest, DatasetShard, R2Config, R2PublishReport, R2Publisher,
+    DatasetCache, DatasetManifest, DatasetShard, IncrementalDataset, IncrementalSyncReport,
+    PartitionRef, PublishedEntry, R2Config, R2PublishReport, R2Publisher,
 };
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;

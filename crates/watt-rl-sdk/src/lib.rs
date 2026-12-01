@@ -38,6 +38,7 @@ pub mod index;
 mod json;
 pub mod math;
 pub mod meta;
+pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod rng;
@@ -61,7 +62,9 @@ pub use embed::{
     EmbedInput, QuantizedVec, QuantizedVecRef, DEFAULT_MATRYOSHKA_DIMS,
     DEFAULT_WATT_EMBED_BASE_URL, WATT_AUDIO_MODEL, WATT_EMBED_MODEL,
 };
-pub use engine::{EpisodeReset, VerifiedEngine, VerifiedPolicy};
+pub use engine::{
+    verify_replay_determinism, EpisodeReset, ReplayAuditReport, VerifiedEngine, VerifiedPolicy,
+};
 pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
 pub use eval::{latency_decay_ok, summarize_episodes, summarize_episodes_in_place, EvalSummary};
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
@@ -71,6 +74,10 @@ pub use math::{
     normalize_obs_f32,
 };
 pub use meta::{stamp_wmd1_footer, PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC};
+pub use monitor::{
+    DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
+    RewardJoinReport, SlotStats, OBS_FINGERPRINT_MAGIC,
+};
 pub use multihead::{
     clamped_continuous, ConstraintMask, DecisionHead, HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC,
 };
@@ -85,10 +92,10 @@ pub use shadow::{
 pub use split::{SplitKind, TapeSplit};
 pub use tape::{
     encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
-    encode_record_slices_tagged, record_flags, yyyymmdd_from_ts_ms, RecordKind,
-    SlidingWindowExtractor, TapeError, TapeKey, TapeRecord, TapeRecordRef, Wt02ShardReader,
-    Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION,
-    TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
+    encode_record_slices_tagged, encode_record_slices_with_logits, record_flags,
+    yyyymmdd_from_ts_ms, RecordKind, SlidingWindowExtractor, TapeError, TapeKey, TapeRecord,
+    TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC,
+    TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 
