@@ -321,8 +321,8 @@ fn autoloop_scheduler_trigger_now_fires_immediately() {
     // Manual trigger handle fires immediately!
     let handle = sched.trigger_handle();
     handle.trigger_now();
-    for _ in 0..40 {
-        if submitted.load(Ordering::SeqCst) >= 1 {
+    for _ in 0..80 {
+        if sched.stats().last_job_id.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -331,4 +331,26 @@ fn autoloop_scheduler_trigger_now_fires_immediately() {
     assert_eq!(sched.stats().last_job_id.as_deref(), Some("job-manual-1"));
     sched.stop();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_clone_wt02_default_omits_repo_from_sandbox_job_json() {
+    let cfg = AutoRetrainConfig::wt02_default("shreddys", 1);
+    assert!(cfg.repo_url.is_empty());
+    assert_eq!(
+        cfg.train_cmd,
+        "watt-puffer train-wt02 --datasets ${WATT_DATASETS_DIR:-/datasets}/shreddys --stream 1 --out candidate.wrl6"
+    );
+    let spec = watt_rl_sdk::SandboxJobSpec::from_config(&cfg, 900);
+    let json = spec.to_json();
+    assert!(!json.contains("\"repo\":"), "zero-clone job must omit repo: {json}");
+    assert!(!json.contains("\"branch\":"), "zero-clone job must omit empty branch: {json}");
+    assert!(json.contains("\"image\":\"rust-rl\""));
+    assert!(json.contains("watt-puffer train-wt02 --datasets ${WATT_DATASETS_DIR:-/datasets}/shreddys --stream 1 --out candidate.wrl6"));
+
+    // Standard repo-backed config still emits `"repo"` and `"branch"`.
+    let repo_cfg = AutoRetrainConfig::default_for("quant", "https://github.com/a21ai/quant.git");
+    let repo_json = watt_rl_sdk::SandboxJobSpec::from_config(&repo_cfg, 900).to_json();
+    assert!(repo_json.contains("\"repo\":\"https://github.com/a21ai/quant.git\""));
+    assert!(repo_json.contains("\"branch\":\"main\""));
 }

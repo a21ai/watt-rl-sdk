@@ -1293,8 +1293,36 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for stream in listener.incoming().take(1) {
                 let mut s = stream.unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
                 let body = r#"{"error":"invalid image tag: no-such-image"}"#;
                 let resp = format!(
                     "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",

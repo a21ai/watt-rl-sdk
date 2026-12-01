@@ -135,6 +135,20 @@ impl AutoRetrainConfig {
         }
     }
 
+    /// 1-line zero-clone config for canonical `WT02` verticals trained with `watt-puffer train-wt02`
+    /// (leaves `repo_url` empty so `SandboxJobSpec::to_json()` omits `"repo"` for zero-clone sandboxes).
+    #[must_use]
+    pub fn wt02_default(vertical_id: impl Into<String>, stream_id: u16) -> Self {
+        let vid = vertical_id.into();
+        let train_cmd = format!(
+            "watt-puffer train-wt02 --datasets ${{WATT_DATASETS_DIR:-/datasets}}/{vid} --stream {stream_id} --out candidate.wrl6"
+        );
+        let mut cfg = Self::default_for(vid, "");
+        cfg.branch.clear();
+        cfg.train_cmd = train_cmd;
+        cfg
+    }
+
     /// Preset for event-heavy verticals (e.g. Shreddy's Tacos, ASG Glass, OW API)
     /// that log thousands of SSL events/day with fewer discrete decisions.
     #[must_use]
@@ -359,16 +373,26 @@ impl SandboxJobSpec {
     }
 
     /// Serialize to a compact JSON body ready for `POST {watt_base_url}/sandbox`.
+    ///
+    /// Omits `"repo"` (and empty `"branch"`) when `repo_url` is empty, enabling zero-clone
+    /// GPU sandbox execution (e.g. `watt-puffer train-wt02` or prebuilt `env.so` shards).
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(512);
         out.push_str("{\"name\":\"autoloop-");
         push_json_escaped(&mut out, &self.vertical_id);
-        out.push_str("\",\"repo\":\"");
-        push_json_escaped(&mut out, &self.repo_url);
-        out.push_str("\",\"branch\":\"");
-        push_json_escaped(&mut out, &self.branch);
-        out.push_str("\",\"image\":\"");
+        out.push('"');
+        if !self.repo_url.trim().is_empty() {
+            out.push_str(",\"repo\":\"");
+            push_json_escaped(&mut out, &self.repo_url);
+            out.push('"');
+        }
+        if !self.branch.trim().is_empty() {
+            out.push_str(",\"branch\":\"");
+            push_json_escaped(&mut out, &self.branch);
+            out.push('"');
+        }
+        out.push_str(",\"image\":\"");
         push_json_escaped(&mut out, &self.image);
         out.push_str("\",\"command\":\"");
         push_json_escaped(&mut out, &self.command);
