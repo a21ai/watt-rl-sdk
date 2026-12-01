@@ -149,7 +149,8 @@ impl R2Config {
         url
     }
 
-    /// Upload `bytes` to `object_key` using an S3v4 presigned `PUT` URL.
+    /// Upload `bytes` to `object_key` using an S3v4 presigned `PUT` URL with transient retry
+    /// (`429`/`500`/`502`/`503`/`504` and transport errors) and full HTTP error body reporting.
     pub fn put_object(
         &self,
         agent: &ureq::Agent,
@@ -157,12 +158,13 @@ impl R2Config {
         bytes: &[u8],
     ) -> Result<(), String> {
         let url = self.presign_url("PUT", object_key, 900);
-        agent
-            .put(&url)
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(bytes)
-            .map_err(|e| format!("R2 PUT {object_key} failed: {e}"))?;
-        Ok(())
+        put_bytes_with_retry(
+            agent,
+            &url,
+            &format!("R2 PUT {object_key}"),
+            "application/octet-stream",
+            bytes,
+        )
     }
 
     /// Check whether `object_key` already exists in R2 with the exact `expected_bytes` size
@@ -237,25 +239,71 @@ struct PresignBatchResp {
     objects: Vec<PresignObjectResp>,
 }
 
+/// Maximum objects per `POST /v1/datasets/presign` batch (`watt-mc` enforces `1..=256`).
+pub const PRESIGN_MAX_BATCH: usize = 256;
+/// Default R2 `PUT` timeout in seconds (sized for 50–250 MB shards without premature timeout).
+pub const R2_DEFAULT_PUT_TIMEOUT_SECS: u64 = 300;
+/// Default bounded concurrent worker threads for multi-shard R2 `PUT` batches.
+pub const R2_DEFAULT_MAX_CONCURRENT_PUTS: usize = 8;
+
+fn is_transient_put_status(code: u16) -> bool {
+    matches!(code, 429 | 500 | 502 | 503 | 504)
+}
+
+fn put_bytes_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    ctx: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    const MAX_ATTEMPTS: usize = 4;
+    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
+    let mut attempt = 0usize;
+    loop {
+        match agent
+            .put(url)
+            .set("Content-Type", content_type)
+            .send_bytes(bytes)
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let retryable = match &err {
+                    ureq::Error::Status(code, _) => is_transient_put_status(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(crate::auth::format_ureq_error(ctx, err));
+            }
+        }
+    }
+}
+
 /// Canonical R2 dataset shard publisher supporting BOTH keyless `WATT_API_KEY` uploads
 /// (`POST /v1/datasets/presign`) and direct S3v4 `R2Config` uploads.
 #[derive(Clone)]
 pub struct R2Publisher {
     transport: DatasetTransport,
     agent: ureq::Agent,
+    max_concurrency: usize,
 }
 
 impl R2Publisher {
-    /// Create a direct S3v4 publisher from explicit [`R2Config`] credentials.
+    /// Create a direct S3v4 publisher from explicit [`R2Config`] credentials (`300s` PUT timeout).
     #[must_use]
     pub fn new(r2: R2Config) -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(R2_DEFAULT_PUT_TIMEOUT_SECS))
             .user_agent(crate::auth::USER_AGENT)
             .build();
         Self {
             transport: DatasetTransport::Direct(r2),
             agent,
+            max_concurrency: R2_DEFAULT_MAX_CONCURRENT_PUTS,
         }
     }
 
@@ -264,21 +312,35 @@ impl R2Publisher {
         Self {
             transport: DatasetTransport::Direct(r2),
             agent,
+            max_concurrency: R2_DEFAULT_MAX_CONCURRENT_PUTS,
         }
     }
 
+    /// Override bounded concurrent PUT worker count (default `8`, clamped to `1..=32`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, workers: usize) -> Self {
+        self.max_concurrency = workers.clamp(1, 32);
+        self
+    }
+
     /// Create a **keyless** publisher using `watt-mc`'s `POST {base_url}/v1/datasets/presign`
-    /// broker with only `WATT_API_KEY` (zero `WATT_R2_*` credentials required).
+    /// broker with only `WATT_API_KEY` (zero `WATT_R2_*` credentials required, `>= 300s` PUT timeout).
     #[must_use]
     pub fn from_watt(base_url: impl AsRef<str>, api_key: impl AsRef<str>) -> Self {
         let cfg = crate::auth::WattConfig::new(base_url.as_ref(), api_key.as_ref());
         Self::from_watt_config(&cfg)
     }
 
-    /// Create a **keyless** publisher directly from a [`crate::auth::WattConfig`].
+    /// Create a **keyless** publisher directly from a [`crate::auth::WattConfig`]
+    /// (ensuring at least a `300s` PUT timeout for large shards).
     #[must_use]
     pub fn from_watt_config(cfg: &crate::auth::WattConfig) -> Self {
-        let agent = cfg.agent();
+        let timeout = cfg
+            .timeout
+            .max(std::time::Duration::from_secs(R2_DEFAULT_PUT_TIMEOUT_SECS));
+        let mut r2_cfg = cfg.clone();
+        r2_cfg.timeout = timeout;
+        let agent = r2_cfg.agent();
         let base = cfg.base_url.trim_end_matches('/');
         Self {
             transport: DatasetTransport::WattPresign {
@@ -286,6 +348,7 @@ impl R2Publisher {
                 auth_header: format!("Bearer {}", cfg.api_key),
             },
             agent,
+            max_concurrency: R2_DEFAULT_MAX_CONCURRENT_PUTS,
         }
     }
 
@@ -324,16 +387,32 @@ impl R2Publisher {
         project: &str,
         objects: &[PresignObjectReq<'_>],
     ) -> Result<PresignBatchResp, String> {
-        let body = PresignBatchReq { project, objects };
-        let resp = self
-            .agent
-            .post(presign_url)
-            .set("Authorization", auth_header)
-            .set("Content-Type", "application/json")
-            .send_json(&body)
-            .map_err(|e| format!("dataset presign request failed: {e}"))?;
-        resp.into_json::<PresignBatchResp>()
-            .map_err(|e| format!("dataset presign json decode failed: {e}"))
+        let mut all_objects = Vec::with_capacity(objects.len());
+        let mut manifest_url: Option<String> = None;
+        for chunk in objects.chunks(PRESIGN_MAX_BATCH) {
+            let body = PresignBatchReq {
+                project,
+                objects: chunk,
+            };
+            let resp = self
+                .agent
+                .post(presign_url)
+                .set("Authorization", auth_header)
+                .set("Content-Type", "application/json")
+                .send_json(&body)
+                .map_err(|e| crate::auth::format_ureq_error("dataset presign request failed", e))?;
+            let batch = resp
+                .into_json::<PresignBatchResp>()
+                .map_err(|e| format!("dataset presign json decode failed: {e}"))?;
+            if let Some(murl) = batch.manifest_url {
+                manifest_url = Some(murl);
+            }
+            all_objects.extend(batch.objects);
+        }
+        Ok(PresignBatchResp {
+            manifest_url,
+            objects: all_objects,
+        })
     }
 
     fn put_presigned_url(
@@ -343,11 +422,62 @@ impl R2Publisher {
         content_type: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
-        self.agent
-            .put(put_url)
-            .set("Content-Type", content_type)
-            .send_bytes(bytes)
-            .map_err(|e| format!("R2 presigned PUT {key} failed: {e}"))?;
+        put_bytes_with_retry(
+            &self.agent,
+            put_url,
+            &format!("R2 presigned PUT {key}"),
+            content_type,
+            bytes,
+        )
+    }
+
+    /// Execute a batch of `(put_url, key, content_type, payload)` PUTs using bounded
+    /// `std::thread::scope` concurrency (up to `self.max_concurrency` workers for `len > 1`).
+    fn put_batch_concurrent(&self, jobs: &[(&str, &str, &str, &[u8])]) -> Result<(), String> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if jobs.len() == 1 || self.max_concurrency <= 1 {
+            for &(url, key, ct, bytes) in jobs {
+                self.put_presigned_url(url, key, ct, bytes)?;
+            }
+            return Ok(());
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let workers = self.max_concurrency.min(jobs.len());
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let (url, key, ct, bytes) = jobs[idx];
+                    if let Err(e) = self.put_presigned_url(url, key, ct, bytes) {
+                        failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = first_err.lock() {
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -428,15 +558,24 @@ impl R2Publisher {
         let mut deduped = 0usize;
         let manifest_url = match &self.transport {
             DatasetTransport::Direct(r2) => {
+                let mut put_jobs: Vec<(String, &str, &[u8])> = Vec::new();
                 for &(name, bytes) in shards {
                     let r2_key = format!("{project}/{name}");
                     if r2.head_object_matches(&self.agent, &r2_key, bytes.len() as u64) {
                         deduped += 1;
                     } else {
-                        r2.put_object(&self.agent, &r2_key, bytes)?;
-                        uploaded += 1;
+                        let url = r2.presign_url("PUT", &r2_key, 900);
+                        put_jobs.push((url, name, bytes));
                     }
                 }
+                let job_refs: Vec<(&str, &str, &str, &[u8])> = put_jobs
+                    .iter()
+                    .map(|(url, name, bytes)| {
+                        (url.as_str(), *name, "application/octet-stream", *bytes)
+                    })
+                    .collect();
+                self.put_batch_concurrent(&job_refs)?;
+                uploaded += job_refs.len();
                 let manifest_key = format!("{project}/manifest.json");
                 r2.put_object(&self.agent, &manifest_key, &manifest_bytes)?;
                 format!("r2://{project}/manifest.json")
@@ -464,6 +603,8 @@ impl R2Publisher {
                 });
 
                 let resp = self.request_presign(presign_url, auth_header, project, &req_objs)?;
+                let mut manifest_put_url: Option<&str> = None;
+                let mut shard_jobs: Vec<(&str, &str, &str, &[u8])> = Vec::new();
                 for obj in &resp.objects {
                     if obj.key == "manifest.json" {
                         if obj.status == "upload" {
@@ -471,12 +612,7 @@ impl R2Publisher {
                                 "presign returned status=upload for manifest.json without put_url"
                                     .to_string()
                             })?;
-                            self.put_presigned_url(
-                                url,
-                                "manifest.json",
-                                "application/json",
-                                &manifest_bytes,
-                            )?;
+                            manifest_put_url = Some(url);
                         }
                         continue;
                     }
@@ -493,19 +629,28 @@ impl R2Publisher {
                             .iter()
                             .find(|&&(n, _)| n == obj.key)
                             .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        self.put_presigned_url(
+                        shard_jobs.push((
                             url,
-                            &obj.key,
+                            obj.key.as_str(),
                             "application/octet-stream",
-                            payload,
-                        )?;
-                        uploaded += 1;
+                            *payload,
+                        ));
                     } else {
                         return Err(format!(
                             "presign returned unexpected status `{}` for `{}`",
                             obj.status, obj.key
                         ));
                     }
+                }
+                self.put_batch_concurrent(&shard_jobs)?;
+                uploaded += shard_jobs.len();
+                if let Some(murl) = manifest_put_url {
+                    self.put_presigned_url(
+                        murl,
+                        "manifest.json",
+                        "application/json",
+                        &manifest_bytes,
+                    )?;
                 }
                 resp.manifest_url
                     .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
@@ -585,14 +730,27 @@ pub struct IncrementalDataset {
 }
 
 impl IncrementalDataset {
-    /// Open (or initialize) an incremental dataset ledger at `ledger_path` (if a directory is
-    /// passed, stores `published.json` inside it).
+    /// Open (or initialize) an incremental dataset ledger at `ledger_path`.
+    ///
+    /// - If `ledger_path` ends with `.json` (or is an existing file), uses it directly and rejects
+    ///   it immediately if an existing directory occupies that path (catching broken bind mounts).
+    /// - Otherwise treats `ledger_path` as a directory and stores `published.json` inside it
+    ///   (also rejecting if `published.json` is an existing directory).
     pub fn open(
         ledger_path: impl AsRef<Path>,
         publisher: R2Publisher,
     ) -> std::io::Result<Self> {
         let p = ledger_path.as_ref();
-        let file_path = if p.extension().is_some_and(|e| e == "json") {
+        let file_path = if p.is_file() || p.extension().is_some_and(|e| e == "json") {
+            if p.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "IncrementalDataset ledger_path `{}` is an existing directory, expected a file",
+                        p.display()
+                    ),
+                ));
+            }
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
@@ -601,7 +759,17 @@ impl IncrementalDataset {
             p.to_path_buf()
         } else {
             fs::create_dir_all(p)?;
-            p.join("published.json")
+            let fp = p.join("published.json");
+            if fp.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "IncrementalDataset ledger_path `{}` is an existing directory, expected a file",
+                        fp.display()
+                    ),
+                ));
+            }
+            fp
         };
         Ok(Self {
             ledger_path: file_path,
@@ -746,15 +914,24 @@ impl IncrementalDataset {
 
         let manifest_url = match &self.publisher.transport {
             DatasetTransport::Direct(r2) => {
+                let mut put_jobs: Vec<(String, &str, &[u8])> = Vec::new();
                 for (name, _sha, bytes, _overwrite) in &pending_uploads {
                     let r2_key = format!("{project}/{name}");
                     if r2.head_object_matches(&self.publisher.agent, &r2_key, bytes.len() as u64) {
                         deduped_via_head += 1;
                     } else {
-                        r2.put_object(&self.publisher.agent, &r2_key, bytes)?;
-                        uploaded += 1;
+                        let url = r2.presign_url("PUT", &r2_key, 900);
+                        put_jobs.push((url, name.as_str(), bytes.as_slice()));
                     }
                 }
+                let job_refs: Vec<(&str, &str, &str, &[u8])> = put_jobs
+                    .iter()
+                    .map(|(url, name, bytes)| {
+                        (url.as_str(), *name, "application/octet-stream", *bytes)
+                    })
+                    .collect();
+                self.publisher.put_batch_concurrent(&job_refs)?;
+                uploaded += job_refs.len();
                 let manifest_key = format!("{project}/manifest.json");
                 r2.put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
                 format!("r2://{project}/manifest.json")
@@ -784,6 +961,8 @@ impl IncrementalDataset {
                 let resp = self
                     .publisher
                     .request_presign(presign_url, auth_header, project, &req_objs)?;
+                let mut manifest_put_url: Option<&str> = None;
+                let mut shard_jobs: Vec<(&str, &str, &str, &[u8])> = Vec::new();
                 for obj in &resp.objects {
                     if obj.key == "manifest.json" {
                         if obj.status == "upload" {
@@ -791,12 +970,7 @@ impl IncrementalDataset {
                                 "presign returned status=upload for manifest.json without put_url"
                                     .to_string()
                             })?;
-                            self.publisher.put_presigned_url(
-                                url,
-                                "manifest.json",
-                                "application/json",
-                                &manifest_bytes,
-                            )?;
+                            manifest_put_url = Some(url);
                         }
                         continue;
                     }
@@ -813,19 +987,28 @@ impl IncrementalDataset {
                             .iter()
                             .find(|(n, _, _, _)| n == &obj.key)
                             .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        self.publisher.put_presigned_url(
+                        shard_jobs.push((
                             url,
-                            &obj.key,
+                            obj.key.as_str(),
                             "application/octet-stream",
-                            payload,
-                        )?;
-                        uploaded += 1;
+                            payload.as_slice(),
+                        ));
                     } else {
                         return Err(format!(
                             "presign returned unexpected status `{}` for `{}`",
                             obj.status, obj.key
                         ));
                     }
+                }
+                self.publisher.put_batch_concurrent(&shard_jobs)?;
+                uploaded += shard_jobs.len();
+                if let Some(murl) = manifest_put_url {
+                    self.publisher.put_presigned_url(
+                        murl,
+                        "manifest.json",
+                        "application/json",
+                        &manifest_bytes,
+                    )?;
                 }
                 resp.manifest_url
                     .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
@@ -852,6 +1035,57 @@ impl IncrementalDataset {
             total_shards,
             manifest,
         })
+    }
+}
+
+/// Lazy daily `WT02` shard partitioner for [`IncrementalDataset`] (`v0.7.4`).
+///
+/// Structurally holds out the trailing `lockbox_days` shards locally (via
+/// `watt_rl_sdk::tape::split_train_val_and_lockbox_shards`) and marks every past UTC day
+/// (`YYYYMMDD < today`) as [`PartitionRef::sealed`] without reading or compressing any file.
+pub struct Wt02Partitioner;
+
+impl Wt02Partitioner {
+    /// Build a lazy `(PartitionRef, PathBuf)` list for all train+val daily `.wt02` / `.wt02.zst`
+    /// shards in `dir`, holding out the trailing `lockbox_days` shards and sealing every past day
+    /// relative to the current UTC clock.
+    pub fn train_val_partitions(
+        dir: impl AsRef<Path>,
+        lockbox_days: usize,
+    ) -> std::io::Result<Vec<(PartitionRef, PathBuf)>> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Self::train_val_partitions_at(dir, lockbox_days, now_ms)
+    }
+
+    /// Deterministic version of [`Self::train_val_partitions`] taking an explicit UTC `now_ms`.
+    pub fn train_val_partitions_at(
+        dir: impl AsRef<Path>,
+        lockbox_days: usize,
+        now_ms: i64,
+    ) -> std::io::Result<Vec<(PartitionRef, PathBuf)>> {
+        let (train_val, _lockbox) =
+            watt_rl_sdk::tape::split_train_val_and_lockbox_shards(dir, lockbox_days)?;
+        let today_bytes = watt_rl_sdk::tape::yyyymmdd_from_ts_ms(now_ms);
+        let today = std::str::from_utf8(&today_bytes).unwrap_or("99999999");
+
+        let mut out = Vec::with_capacity(train_val.len());
+        for path in train_val {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let prefix = name.get(..8).unwrap_or("");
+            let is_valid_day = prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_digit());
+            let sealed = is_valid_day && prefix < today;
+            let pref = if sealed {
+                PartitionRef::sealed(name)
+            } else {
+                PartitionRef::open(name)
+            };
+            out.push((pref, path));
+        }
+        Ok(out)
     }
 }
 
@@ -1611,6 +1845,197 @@ mod tests {
         assert_eq!(r2.total_shards, 2);
         assert_eq!(presign_calls.load(Ordering::Relaxed), 3);
         assert_eq!(put_calls.load(Ordering::Relaxed), 7); // 2 + 3 + 2
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v074_presign_auto_chunks_256_retries_500_surfaces_4xx_and_validates_ledger_and_partitioner()
+    {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        // 1. IncrementalDataset::open rejects an existing directory at `ledger.json`
+        let dir = std::env::temp_dir().join(format!("watt_v074_ds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bad_ledger_dir = dir.join("r2-ledger.json");
+        fs::create_dir_all(&bad_ledger_dir).unwrap();
+        let dummy_pub = R2Publisher::from_watt("http://127.0.0.1:1", "k");
+        let err = IncrementalDataset::open(&bad_ledger_dir, dummy_pub)
+            .err()
+            .expect("must reject existing directory at ledger.json");
+        assert!(err.to_string().contains("existing directory"));
+
+        // 2. Wt02Partitioner holds out lockbox_days and seals past UTC days without reading files
+        let wt02_dir = dir.join("wt02");
+        fs::create_dir_all(&wt02_dir).unwrap();
+        for name in [
+            "20261128.wt02",
+            "20261129.wt02",
+            "20261130.wt02",
+            "20261201.wt02",
+            "20261202.wt02",
+        ] {
+            fs::write(wt02_dir.join(name), b"dummy").unwrap();
+        }
+        // now_ms = 2026-12-01 UTC -> 20261202 held out as lockbox (1 day); 1128/1129/1130 sealed; 1201 open
+        let now_20261201_ms = 1_796_083_200_000i64;
+        let parts = Wt02Partitioner::train_val_partitions_at(&wt02_dir, 1, now_20261201_ms)
+            .expect("partitioner");
+        assert_eq!(parts.len(), 4);
+        assert!(parts[0].0.sealed && parts[0].0.name == "20261128.wt02");
+        assert!(parts[1].0.sealed && parts[1].0.name == "20261129.wt02");
+        assert!(parts[2].0.sealed && parts[2].0.name == "20261130.wt02");
+        assert!(!parts[3].0.sealed && parts[3].0.name == "20261201.wt02");
+
+        // 3. Auto-chunking 260 shards (+ manifest = 261 objs -> 2 presign POSTs: 256 + 5) +
+        //    transient 500 retry on first PUT + 400 error body surfacing!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let presign_batches = Arc::new(AtomicUsize::new(0));
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let pb_srv = Arc::clone(&presign_batches);
+        let rh_srv = Arc::clone(&retry_hits);
+        let base_srv = base.clone();
+
+        // Expected: 2 presign POSTs (256 + 5), 2 PUTs for shard_0 (first returns 500, second 200),
+        // 1 PUT for manifest.json, and 1 failing POST returning 400 with custom JSON error body.
+        // Total = 6 requests.
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(6) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+                let body_bytes = &req_bytes[he..];
+
+                if first.starts_with("POST /v1/datasets/presign") {
+                    let req_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+                    let project = req_json["project"].as_str().unwrap();
+                    if project == "bad-project" {
+                        let err_body = r#"{"error":"project bad-project quota exceeded"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    let objs = req_json["objects"].as_array().unwrap();
+                    assert!(
+                        objs.len() <= PRESIGN_MAX_BATCH,
+                        "presign batch exceeded 256: {}",
+                        objs.len()
+                    );
+                    pb_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut resp_objs = Vec::with_capacity(objs.len());
+                    for o in objs {
+                        let key = o["key"].as_str().unwrap();
+                        if key == "shard_000.wt02" || key == "manifest.json" {
+                            resp_objs.push(serde_json::json!({
+                                "key": key,
+                                "status": "upload",
+                                "put_url": format!("{base_srv}/r2-put/{key}")
+                            }));
+                        } else {
+                            resp_objs.push(serde_json::json!({
+                                "key": key,
+                                "status": "exists"
+                            }));
+                        }
+                    }
+                    let resp_body = serde_json::json!({
+                        "project": project,
+                        "manifest_url": format!("r2://{project}/manifest.json"),
+                        "objects": resp_objs
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if first.starts_with("PUT /r2-put/shard_000.wt02") {
+                    let hit = rh_srv.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 14\r\n\r\ntransient-r2-5",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                } else if first.starts_with("PUT /r2-put/manifest.json") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let pubr = R2Publisher::from_watt(&base, "watt_test_key").with_max_concurrency(4);
+        let owned: Vec<(String, Vec<u8>)> = (0..260)
+            .map(|i| (format!("shard_{i:03}.wt02"), format!("payload-{i}").into_bytes()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let rep = pubr
+            .publish_shards("shreddys", "no-pii-v1", &refs)
+            .expect("chunked + retried publish succeeds");
+        assert_eq!(presign_batches.load(Ordering::SeqCst), 2);
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(rep.shards_uploaded, 1);
+        assert_eq!(rep.shards_deduped, 259);
+
+        // Verify HTTP 400 response body is surfaced in error string!
+        let err_400 = pubr
+            .publish_shards("bad-project", "no-pii-v1", &[("a.wt02", b"123")])
+            .unwrap_err();
+        assert!(
+            err_400.contains("HTTP 400") && err_400.contains("quota exceeded"),
+            "expected HTTP 400 body surfaced, got: {err_400}"
+        );
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);

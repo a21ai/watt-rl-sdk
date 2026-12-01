@@ -36,6 +36,7 @@ pub mod export;
 pub mod guard;
 pub mod index;
 mod json;
+pub mod managed;
 pub mod math;
 pub mod meta;
 pub mod monitor;
@@ -53,8 +54,8 @@ pub use guard::{
 };
 
 pub use autoloop::{
-    AutoLoopScheduler, AutoLoopStats, AutoRetrainConfig, ChampionStore, PromoteOutcome,
-    RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
+    atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
+    ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
@@ -67,14 +68,21 @@ pub use engine::{
     VerifiedEngine, VerifiedPolicy,
 };
 pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
-pub use eval::{latency_decay_ok, summarize_episodes, summarize_episodes_in_place, EvalSummary};
+pub use eval::{
+    latency_decay_ok, summarize_episodes, summarize_episodes_in_place, CorrelatedEvalReport,
+    EvalSummary, Wt02LockboxEvaluator,
+};
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
+pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{
     fast_exp_neg_f32, fast_ln_f32, fast_ln_pos_4, fast_ln_pos_f32, fast_tanh_f32, fclamp,
     normalize_obs_f32,
 };
-pub use meta::{stamp_wmd1_footer, PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC};
+pub use meta::{
+    sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, PolicyMetadata,
+    POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
+};
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
     RewardJoinReport, SlotStats, OBS_FINGERPRINT_MAGIC,
@@ -83,7 +91,8 @@ pub use multihead::{
     clamped_continuous, ConstraintMask, DecisionHead, HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC,
 };
 pub use policy::{
-    expected_bin_bytes, expected_bin_f32_count, MinGruPolicy, MinGruState, PolicyError,
+    expected_bin_bytes, expected_bin_f32_count, MinGruPolicy, MinGruState, MultiDiscrete,
+    PolicyError,
 };
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
 pub use shadow::{

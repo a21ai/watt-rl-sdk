@@ -169,3 +169,144 @@ pub fn latency_decay_ok(returns_by_delay: &[(usize, f32)], min_positive_delay: u
     }
     checked
 }
+
+/// Audit report returned by [`Wt02LockboxEvaluator::evaluate_correlated`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorrelatedEvalReport {
+    pub summary: EvalSummary,
+    pub decisions_seen: usize,
+    pub rewards_seen: usize,
+    pub matched_decisions: usize,
+    pub unmatched_decisions: usize,
+}
+
+/// Strictly sequence-correlated `WT02` lockbox evaluator (`v0.7.4`).
+///
+/// Joins `RecordKind::Reward` records onto `RecordKind::Decision` records **strictly by
+/// `decision_seq`** (`TapeRecordRef::correlated_decision_seq` ↔ `TapeRecordRef::decision_seq`
+/// or `TapeKey::seq`), eliminating array-index mismatch bugs when rewards arrive out of order
+/// or some decisions never receive delayed rewards.
+pub struct Wt02LockboxEvaluator;
+
+impl Wt02LockboxEvaluator {
+    /// Evaluate raw `WT02` records (e.g. from `Wt02ShardReader`) by joining `RecordKind::Reward`
+    /// onto `RecordKind::Decision` strictly by embedded `decision_seq` (`HAS_DECISION_SEQ`).
+    ///
+    /// For every matched `(decision_record, joined_reward)` pair, invokes `score_fn(&rec, joined_reward)`
+    /// to obtain the candidate's scalar return and summarizes all returns with `trim_top_k`.
+    pub fn evaluate_correlated<'a, F>(
+        records: &[&'a [u8]],
+        trim_top_k: usize,
+        mut score_fn: F,
+    ) -> CorrelatedEvalReport
+    where
+        F: FnMut(&crate::tape::TapeRecordRef<'a>, f32) -> f32,
+    {
+        use crate::tape::{RecordKind, TapeRecordRef};
+        use std::collections::HashMap;
+
+        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::new();
+        let mut rewards_seen = 0usize;
+        for raw in records {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind == RecordKind::Reward {
+                rewards_seen += 1;
+                if let Some(seq) = rec.correlated_decision_seq() {
+                    *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+                }
+            }
+        }
+
+        let mut decisions_seen = 0usize;
+        let mut unmatched_decisions = 0usize;
+        let mut returns: Vec<f32> = Vec::new();
+        for raw in records {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind != RecordKind::Decision {
+                continue;
+            }
+            decisions_seen += 1;
+            let Some(seq) = rec.decision_seq() else {
+                unmatched_decisions += 1;
+                continue;
+            };
+            let Some(&joined_reward) = rewards_by_seq.get(&seq) else {
+                unmatched_decisions += 1;
+                continue;
+            };
+            returns.push(score_fn(&rec, joined_reward));
+        }
+
+        let matched_decisions = returns.len();
+        let summary = summarize_episodes_in_place(&mut returns, trim_top_k);
+        CorrelatedEvalReport {
+            summary,
+            decisions_seen,
+            rewards_seen,
+            matched_decisions,
+            unmatched_decisions,
+        }
+    }
+
+    /// Same as [`Self::evaluate_correlated`] for `(TapeKey, &[u8])` streams (e.g. RocksDB
+    /// `CF_TAPE`), matching `RecordKind::Reward::correlated_decision_seq()` against either the
+    /// record's embedded `decision_seq()` OR `key.seq()`.
+    pub fn evaluate_keyed_correlated<'a, F>(
+        entries: &[(crate::tape::TapeKey, &'a [u8])],
+        trim_top_k: usize,
+        mut score_fn: F,
+    ) -> CorrelatedEvalReport
+    where
+        F: FnMut(&crate::tape::TapeRecordRef<'a>, f32) -> f32,
+    {
+        use crate::tape::{RecordKind, TapeRecordRef};
+        use std::collections::HashMap;
+
+        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::new();
+        let mut rewards_seen = 0usize;
+        for &(_key, raw) in entries {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind == RecordKind::Reward {
+                rewards_seen += 1;
+                if let Some(seq) = rec.correlated_decision_seq() {
+                    *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+                }
+            }
+        }
+
+        let mut decisions_seen = 0usize;
+        let mut unmatched_decisions = 0usize;
+        let mut returns: Vec<f32> = Vec::new();
+        for &(key, raw) in entries {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind != RecordKind::Decision {
+                continue;
+            }
+            decisions_seen += 1;
+            let seq = rec.decision_seq().unwrap_or_else(|| key.seq());
+            let Some(&joined_reward) = rewards_by_seq.get(&seq) else {
+                unmatched_decisions += 1;
+                continue;
+            };
+            returns.push(score_fn(&rec, joined_reward));
+        }
+
+        let matched_decisions = returns.len();
+        let summary = summarize_episodes_in_place(&mut returns, trim_top_k);
+        CorrelatedEvalReport {
+            summary,
+            decisions_seen,
+            rewards_seen,
+            matched_decisions,
+            unmatched_decisions,
+        }
+    }
+}

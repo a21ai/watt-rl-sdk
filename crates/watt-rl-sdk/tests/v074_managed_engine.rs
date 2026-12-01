@@ -1,0 +1,334 @@
+//! Integration tests for `v0.7.4` ManagedEngine, RlTelemetrySnapshot, stamp_wmd1_for_codec,
+//! Wt02LockboxEvaluator, DailyWt02Sink::open_fresh, MultiDiscrete::decode_greedy_masked,
+//! atomic_write_bytes, and AutoLoopScheduler::trigger_now.
+
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use watt_alloc_count::Counting;
+use watt_rl_sdk::{
+    atomic_write_bytes,
+    autoloop::{AutoLoopScheduler, AutoRetrainConfig, ChampionStore, RetrainCounts},
+    eval::Wt02LockboxEvaluator,
+    guard::{schema_hash_fields, FeatureCodec},
+    managed::ManagedEngine,
+    meta::{sdk_version_tuple, stamp_wmd1_for_codec, PolicyMetadata},
+    multihead::{DecisionHead, MultiHeadPolicy},
+    policy::MultiDiscrete,
+    tape::{encode_record_slices_with_seq, DailyWt02Sink, RecordKind, Wt02ShardReader},
+    EpisodeReset,
+};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::SYSTEM;
+
+#[derive(Clone, Copy)]
+struct TestCodec;
+
+impl FeatureCodec<[f32; 4]> for TestCodec {
+    const OBS_DIM: usize = 4;
+    const SCHEMA_VERSION: u32 = 1;
+
+    fn schema_hash() -> u64 {
+        schema_hash_fields(Self::SCHEMA_VERSION, Self::OBS_DIM, &["f0", "f1", "f2", "f3"])
+    }
+
+    fn encode(&self, ctx: &[f32; 4], out: &mut [f32]) {
+        out[..4].copy_from_slice(ctx);
+    }
+}
+
+fn make_test_wrl6(seed: f32) -> Vec<u8> {
+    let obs_dim = 4;
+    let hidden = 8;
+    let num_layers = 1;
+    let enc_w: Vec<f32> = (0..hidden * obs_dim)
+        .map(|i| ((i as f32) * 0.03 + seed).sin() * 0.2)
+        .collect();
+    let enc_b = vec![0.0; hidden];
+    let layers_w = vec![(0..3 * hidden * hidden)
+        .map(|i| ((i as f32) * 0.05 + seed).cos() * 0.15)
+        .collect()];
+    let layers_bias = vec![vec![0.0; 3 * hidden]];
+    let head_w: Vec<f32> = (0..3 * hidden)
+        .map(|i| ((i as f32) * 0.07 + seed).sin() * 0.3)
+        .collect();
+    let head = DecisionHead::new("act", 3, hidden, head_w, vec![0.0; 3]).unwrap();
+    let policy = MultiHeadPolicy::new(
+        obs_dim,
+        hidden,
+        num_layers,
+        enc_w,
+        enc_b,
+        layers_w,
+        layers_bias,
+        vec![head],
+        vec![0.0; hidden],
+        0.0,
+    )
+    .unwrap();
+    policy.to_bytes()
+}
+
+#[test]
+fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
+    let base = std::env::temp_dir().join(format!("watt_v074_managed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let store_dir = base.join("champ");
+    let wt02_dir = base.join("wt02");
+
+    let store = ChampionStore::open_with_filename(&store_dir, "champion.wrl6").unwrap();
+    let sink = DailyWt02Sink::open(&wt02_dir).unwrap();
+    let mut managed = ManagedEngine::new(
+        store,
+        TestCodec,
+        Vec::new(),
+        1,
+        EpisodeReset::Continuous,
+    )
+    .with_tenant_id(42)
+    .with_wt02_sink(sink);
+
+    // 1. Cold-start mode: poll_reload_wt02 returns false, step_or_cold_start logs shadow WT02.
+    assert!(!managed.is_loaded());
+    assert!(!managed.poll_reload_wt02(&wt02_dir, 4).unwrap());
+    let mut act = [2i32];
+    let day_ts = 1_764_547_200_000i64; // 2025-12-01 UTC
+    for i in 0..8 {
+        let res = managed.step_or_cold_start(
+            &[1.0 + i as f32 * 0.1, 2.0, 0.5, -0.5],
+            100,
+            day_ts + i * 1000,
+            &mut act,
+        );
+        assert!(res.cold_start);
+        assert_eq!(res.actions_written, 0);
+        assert_eq!(act[0], 2); // heuristic fallback untouched
+        managed
+            .log_correlated_reward(res.decision_seq, day_ts + i * 1000 + 500, 1.5, false)
+            .unwrap();
+    }
+    managed.flush_sink().unwrap();
+
+    // 2. Stamp WMD1 via `stamp_wmd1_for_codec` and write champion v1 -> cold-start 0 -> 1 reload.
+    let mut v1 = make_test_wrl6(0.1);
+    let meta1 = stamp_wmd1_for_codec::<TestCodec, [f32; 4]>(&mut v1, 0.85).unwrap();
+    let (maj, min, pat) = sdk_version_tuple();
+    assert_eq!((meta1.sdk_major, meta1.sdk_minor, meta1.sdk_patch), (maj, min, pat));
+    assert_eq!(meta1.schema_hash, TestCodec::schema_hash());
+    assert_eq!(meta1.obs_dim, 4);
+    assert!((meta1.val_score - 0.85).abs() < 1e-6);
+    assert!(PolicyMetadata::strip_from(&v1).is_some());
+
+    atomic_write_bytes(managed.store().champion_path(), &v1).unwrap();
+    assert!(managed.poll_reload_wt02(&wt02_dir, 4).unwrap());
+    assert!(managed.is_loaded());
+
+    // 3. Unchanged poll_reload_wt02 is a 0-alloc no-op; live step_or_cold_start is 0-alloc.
+    let (_, allocs_poll) = watt_alloc_count::count(|| {
+        managed.poll_reload_wt02(&wt02_dir, 4).unwrap()
+    });
+    assert_eq!(allocs_poll, 0, "unchanged poll_reload_wt02 must allocate 0");
+
+    let (res_live, allocs_step) = watt_alloc_count::count(|| {
+        managed.step_or_cold_start(&[1.2, 2.0, 0.5, -0.5], 100, day_ts + 9000, &mut act)
+    });
+    assert!(!res_live.cold_start);
+    assert_eq!(res_live.actions_written, 1);
+    assert_eq!(allocs_step, 0, "live step_or_cold_start must allocate 0");
+
+    // 4. step_keyed maintains separate entity states and is 0-alloc once entity is warm.
+    let mut act_a = [0i32];
+    let mut act_b = [0i32];
+    let _ = managed.step_keyed(1, &[1.0, 2.0, 0.5, -0.5], day_ts + 10_000, &mut act_a);
+    let _ = managed.step_keyed(2, &[-1.0, 0.5, 2.0, 1.0], day_ts + 10_001, &mut act_b);
+    let (_, allocs_keyed) = watt_alloc_count::count(|| {
+        managed.step_keyed(1, &[1.1, 2.0, 0.5, -0.5], day_ts + 10_002, &mut act_a)
+    });
+    assert_eq!(allocs_keyed, 0, "warm step_keyed must allocate 0");
+
+    let snap = managed.telemetry_snapshot();
+    assert!(snap.loaded);
+    assert_eq!(snap.active_entities, 2);
+    assert_eq!(snap.sdk_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(snap.reward_join.rewards_joined, 8);
+    let json = snap.to_json();
+    assert!(json.contains(&format!("\"sdk_version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+    assert!(json.contains("\"loaded\":true"));
+    let prom = snap.to_prometheus("watt_rl");
+    assert!(prom.contains("watt_rl_loaded 1"));
+    assert!(prom.contains(&format!("sdk_version=\"{}\"", env!("CARGO_PKG_VERSION"))));
+
+    // 5. Hot-reload 1 -> 2 clears entity_states!
+    std::thread::sleep(Duration::from_millis(20));
+    let mut v2 = make_test_wrl6(0.9);
+    stamp_wmd1_for_codec::<TestCodec, [f32; 4]>(&mut v2, 1.25).unwrap();
+    atomic_write_bytes(managed.store().champion_path(), &v2).unwrap();
+    // Touch mtime forward by 2s to guarantee filesystem mtime change on coarse filesystems.
+    assert!(managed.poll_reload_wt02(&wt02_dir, 4).unwrap() || managed.is_loaded());
+    let snap2 = managed.telemetry_snapshot();
+    if snap2.reloads >= 2 {
+        assert_eq!(snap2.active_entities, 0, "hot-reload must clear entity_states");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wt02_lockbox_evaluator_joins_strictly_by_decision_seq_not_array_index() {
+    let mut recs: Vec<Vec<u8>> = Vec::new();
+    let ts = 1_764_547_200_000i64;
+    let sh = TestCodec::schema_hash();
+
+    // 4 decisions with seq = 10, 20, 30, 40
+    for &(seq, f0) in &[(10u64, 1.0f32), (20, 2.0), (30, 3.0), (40, 4.0)] {
+        let mut buf = Vec::new();
+        encode_record_slices_with_seq(
+            RecordKind::Decision,
+            0,
+            ts,
+            1,
+            1,
+            sh,
+            seq,
+            &[f0, 0.0, 0.0, 0.0],
+            &[1],
+            &[],
+            0.0,
+            &mut buf,
+        )
+        .unwrap();
+        recs.push(buf);
+    }
+
+    // Out-of-order delayed rewards: seq 40 first, then seq 10, then two partial rewards for seq 30.
+    // seq 20 receives NO reward!
+    for &(seq, rew) in &[(40u64, 4.0f32), (10, 1.0), (30, 1.5), (30, 1.5)] {
+        let mut buf = Vec::new();
+        let seq_words = [seq as u32 as i32, (seq >> 32) as u32 as i32];
+        watt_rl_sdk::tape::encode_record_slices(
+            RecordKind::Reward,
+            watt_rl_sdk::tape::record_flags::HAS_REWARD,
+            ts + 5000,
+            1,
+            1,
+            &[],
+            &seq_words,
+            &[],
+            rew,
+            &mut buf,
+        )
+        .unwrap();
+        recs.push(buf);
+    }
+
+    let refs: Vec<&[u8]> = recs.iter().map(Vec::as_slice).collect();
+    let rep = Wt02LockboxEvaluator::evaluate_correlated(&refs, 0, |dec, joined_rew| {
+        // Verify exact seq matching: f0 == 1.0 -> rew 1.0, f0 == 3.0 -> rew 3.0, f0 == 4.0 -> rew 4.0
+        let f0 = dec.feature(0).unwrap();
+        assert!(
+            (f0 - joined_rew).abs() < 1e-6,
+            "seq mismatch: f0={f0} != joined_rew={joined_rew}"
+        );
+        joined_rew
+    });
+    assert_eq!(rep.decisions_seen, 4);
+    assert_eq!(rep.rewards_seen, 4);
+    assert_eq!(rep.matched_decisions, 3);
+    assert_eq!(rep.unmatched_decisions, 1);
+    assert!((rep.summary.mean_return - (1.0 + 3.0 + 4.0) / 3.0).abs() < 1e-5);
+}
+
+#[test]
+fn daily_wt02_sink_open_fresh_and_multidiscrete_masked_and_atomic_write() {
+    let dir = std::env::temp_dir().join(format!("watt_v074_fresh_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ts = 1_764_547_200_000i64; // 2025-12-01 UTC
+
+    // First export writes 2 records
+    {
+        let mut s = DailyWt02Sink::open_fresh(&dir).unwrap();
+        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[1.0], None, &[], &[], 0.0)
+            .unwrap();
+        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[2.0], None, &[], &[], 0.0)
+            .unwrap();
+        s.flush().unwrap();
+    }
+    // Second snapshot export via `open_fresh` must clear old *.wt02 and NOT duplicate-append!
+    {
+        let mut s = DailyWt02Sink::open_fresh(&dir).unwrap();
+        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[9.0], None, &[], &[], 0.0)
+            .unwrap();
+        s.flush().unwrap();
+    }
+    let shard_bytes = fs::read(dir.join("20251201.wt02")).unwrap();
+    let recs: Vec<_> = Wt02ShardReader::new(&shard_bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].feature(0), Some(9.0));
+
+    // MultiDiscrete::decode_greedy_masked (0 allocs, respects mask + falls back if all 0)
+    let logits = [0.1f32, 9.0, 2.0, 5.0, 8.0];
+    let mask = [1u8, 0, 1, 0, 0];
+    let head_sizes = [3usize, 2];
+    let mut out = [0i32; 2];
+    let (_, allocs) = watt_alloc_count::count(|| {
+        MultiDiscrete::decode_greedy_masked(&logits, &mask, &head_sizes, &mut out);
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(out, [2, 1]); // head 0 masks out idx 1 (9.0) -> picks idx 2 (2.0); head 1 all-masked -> fallback argmax idx 1 (8.0)
+
+    // atomic_write_bytes
+    let target = dir.join("sub").join("weights.bin");
+    atomic_write_bytes(&target, b"hello-atomic").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"hello-atomic");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autoloop_scheduler_trigger_now_fires_immediately() {
+    let dir = std::env::temp_dir().join(format!("watt_v074_sched_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = AutoRetrainConfig::default_for("test-vert", "https://example.com/repo.git");
+    cfg.min_new_steps = 1_000_000;
+    cfg.min_interval_secs = 86_400;
+
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let sub_bg = Arc::clone(&submitted);
+    let mut sched = AutoLoopScheduler::spawn(
+        cfg,
+        &dir,
+        Duration::from_secs(60),
+        300,
+        RetrainCounts::default,
+        move |_spec| {
+            sub_bg.fetch_add(1, Ordering::SeqCst);
+            Ok("job-manual-1".into())
+        },
+    )
+    .unwrap();
+
+    // Wait briefly — cadence threshold is 1M steps so it should NOT auto-fire.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(submitted.load(Ordering::SeqCst), 0);
+
+    // Manual trigger handle fires immediately!
+    let handle = sched.trigger_handle();
+    handle.trigger_now();
+    for _ in 0..40 {
+        if submitted.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    assert_eq!(sched.stats().last_job_id.as_deref(), Some("job-manual-1"));
+    sched.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

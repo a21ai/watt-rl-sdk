@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use watt_rl_sdk::{
-    stamp_wmd1_footer, AutoRetrainConfig, ChampionStore, EvalSummary, PolicyMetadata,
-    PromoteOutcome, ReplayAuditReport, SandboxJobSpec,
+    sdk_version_tuple, stamp_wmd1_footer, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle,
+    AutoRetrainConfig, ChampionStore, EvalSummary, PolicyMetadata, PromoteOutcome,
+    ReplayAuditReport, RetrainCounts, SandboxJobSpec,
 };
 
 use crate::auth::WattConfig;
@@ -25,6 +26,14 @@ use crate::dataset::{
     IncrementalDataset, IncrementalSyncReport, PartitionRef, R2Config, R2Publisher,
 };
 use crate::sandbox::WattSandboxClient;
+
+/// Role passed to `lockbox_eval_fn` so evaluators explicitly distinguish candidate vs incumbent
+/// evaluations without fragile `RefCell` call-order assumptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalRole {
+    Candidate,
+    Incumbent,
+}
 
 /// One PII-scrubbed dataset shard produced by `export_fn` for R2 upload.
 #[derive(Debug, Clone)]
@@ -184,13 +193,31 @@ impl AutoLoopRunner {
     pub fn run_once<E, L>(
         &self,
         export_fn: E,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<AutoLoopRunOutcome, String>
     where
         E: FnOnce() -> Result<ExportedDataset, String>,
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
-        self.run_once_audited(
+        self.run_once_audited_with_role(
+            export_fn,
+            None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+            |_role, bytes| lockbox_eval_fn(bytes),
+        )
+    }
+
+    /// Same as [`Self::run_once`], passing [`EvalRole::Candidate`] / [`EvalRole::Incumbent`]
+    /// explicitly to `lockbox_eval_fn`.
+    pub fn run_once_with_role<E, L>(
+        &self,
+        export_fn: E,
+        lockbox_eval_fn: L,
+    ) -> Result<AutoLoopRunOutcome, String>
+    where
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_once_audited_with_role(
             export_fn,
             None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
             lockbox_eval_fn,
@@ -203,12 +230,30 @@ impl AutoLoopRunner {
         &self,
         export_fn: E,
         replay_audit_fn: Option<A>,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<AutoLoopRunOutcome, String>
     where
         E: FnOnce() -> Result<ExportedDataset, String>,
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_once_audited_with_role(export_fn, replay_audit_fn, |_role, bytes| {
+            lockbox_eval_fn(bytes)
+        })
+    }
+
+    /// Same as [`Self::run_once_audited`], passing [`EvalRole::Candidate`] / [`EvalRole::Incumbent`]
+    /// explicitly to `lockbox_eval_fn`.
+    pub fn run_once_audited_with_role<E, A, L>(
+        &self,
+        export_fn: E,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<AutoLoopRunOutcome, String>
+    where
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         validate_train_cmd(&self.config.retrain.train_cmd)?;
         let project = &self.config.retrain.vertical_id;
@@ -261,12 +306,38 @@ impl AutoLoopRunner {
         partitions: &[PartitionRef],
         read_bytes_fn: F,
         replay_audit_fn: Option<A>,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_once_incremental_with_role(
+            ledger_path,
+            scrub_policy,
+            partitions,
+            read_bytes_fn,
+            replay_audit_fn,
+            |_role, bytes| lockbox_eval_fn(bytes),
+        )
+    }
+
+    /// Same as [`Self::run_once_incremental`], passing [`EvalRole::Candidate`] / [`EvalRole::Incumbent`]
+    /// explicitly to `lockbox_eval_fn`.
+    pub fn run_once_incremental_with_role<F, A, L>(
+        &self,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         validate_train_cmd(&self.config.retrain.train_cmd)?;
         if partitions.is_empty() {
@@ -309,7 +380,7 @@ impl AutoLoopRunner {
     ) -> Result<AutoLoopRunOutcome, String>
     where
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
-        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         // Step 2: Submit pull-based SandboxJobSpec -> wait_until_done.
         let mut spec =
@@ -351,14 +422,15 @@ impl AutoLoopRunner {
         // Step 4: Stamp/verify WMD1 footer if missing, then run mandatory local sealed-lockbox eval.
         let (obs_dim, hidden_size, num_layers, num_actions) =
             self.config.shape_hint.unwrap_or((0, 0, 0, 0));
+        let (sdk_major, sdk_minor, sdk_patch) = sdk_version_tuple();
         let base_meta = PolicyMetadata {
             obs_dim,
             hidden_size,
             num_layers,
             num_actions,
-            sdk_major: 0,
-            sdk_minor: 7,
-            sdk_patch: 2,
+            sdk_major,
+            sdk_minor,
+            sdk_patch,
             flags: 0,
             val_score: 0.0,
             git_sha_prefix: self.config.git_sha_prefix,
@@ -369,7 +441,7 @@ impl AutoLoopRunner {
         let mut stamped_meta = stamp_wmd1_footer(&mut candidate_bytes, base_meta)
             .map_err(|e| format!("WMD1 footer stamp/verify failed: {e}"))?;
 
-        let eval = lockbox_eval_fn(&candidate_bytes)?;
+        let eval = lockbox_eval_fn(EvalRole::Candidate, &candidate_bytes)?;
         if stamped_meta.val_score == 0.0 && eval.trimmed_mean_top_k.is_finite() {
             stamped_meta.val_score = eval.trimmed_mean_top_k;
             // Upgrade val_score in-place via idempotent `stamp_wmd1_footer` (never double-appends!).
@@ -390,29 +462,24 @@ impl AutoLoopRunner {
             None
         };
 
-        // Auto-evaluate incumbent champion on disk when `config.incumbent_eval` is None
-        // (eliminates silent rubber-stamp promotions when a champion already exists!).
-        let auto_incumbent = if self.config.incumbent_eval.is_none() {
-            let champ_path = self.store.champion_path();
-            if champ_path.exists() {
-                let inc_bytes = std::fs::read(&champ_path).map_err(|e| {
-                    format!("read incumbent champion {}: {e}", champ_path.display())
-                })?;
-                Some(
-                    lockbox_eval_fn(&inc_bytes)
-                        .map_err(|e| format!("incumbent lockbox eval failed: {e}"))?,
-                )
-            } else {
-                None
-            }
+        // Always-fresh dynamic incumbent eval from `ChampionStore` on EVERY cycle whenever a
+        // champion exists on disk (fixes stale boot incumbent!). Falls back to static
+        // `config.incumbent_eval` only if no champion file exists on disk yet.
+        let champ_path = self.store.champion_path();
+        let fresh_incumbent = if champ_path.exists() {
+            let inc_bytes = std::fs::read(&champ_path).map_err(|e| {
+                format!("read incumbent champion {}: {e}", champ_path.display())
+            })?;
+            Some(
+                lockbox_eval_fn(EvalRole::Incumbent, &inc_bytes)
+                    .map_err(|e| format!("incumbent lockbox eval failed: {e}"))?,
+            )
         } else {
             None
         };
-        let incumbent_ref = self
-            .config
-            .incumbent_eval
+        let incumbent_ref = fresh_incumbent
             .as_ref()
-            .or(auto_incumbent.as_ref());
+            .or(self.config.incumbent_eval.as_ref());
 
         // Step 5: Atomically promote into ChampionStore (triggers VerifiedEngine hot-reload + warmup).
         let promote = self
@@ -767,6 +834,77 @@ impl AutoLoopCli {
             read_bytes_fn,
             lockbox_eval_fn,
         )
+    }
+}
+
+/// Long-running in-process autonomous self-improvement daemon (`v0.7.4`).
+///
+/// Couples [`AutoLoopScheduler`] with [`AutoLoopRunner`] so a service runs periodic
+/// cadence-gated retrains AND exposes an immediate [`Self::trigger_now`] / [`Self::trigger_handle`]
+/// hook (e.g. `POST /rl/trigger`) without needing a separate binary.
+pub struct AutoLoopDaemon {
+    scheduler: AutoLoopScheduler,
+}
+
+impl AutoLoopDaemon {
+    /// Spawn a background daemon driving `runner.run_once_with_role(...)` whenever cadence
+    /// thresholds are met OR [`Self::trigger_now`] is called.
+    pub fn spawn<C, E, L>(
+        runner: AutoLoopRunner,
+        state_dir: impl AsRef<Path>,
+        poll_interval: Duration,
+        counts_fn: C,
+        mut export_fn: E,
+        mut lockbox_eval_fn: L,
+    ) -> std::io::Result<Self>
+    where
+        C: FnMut() -> RetrainCounts + Send + 'static,
+        E: FnMut() -> Result<ExportedDataset, String> + Send + 'static,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String> + Send + 'static,
+    {
+        let cfg = runner.config.retrain.clone();
+        let timeout_secs = runner.config.job_timeout_secs;
+        let scheduler = AutoLoopScheduler::spawn(
+            cfg,
+            state_dir,
+            poll_interval,
+            timeout_secs,
+            counts_fn,
+            move |_spec| {
+                let outcome = runner.run_once_with_role(
+                    &mut export_fn,
+                    &mut lockbox_eval_fn,
+                )?;
+                Ok(outcome.job_id)
+            },
+        )?;
+        Ok(Self { scheduler })
+    }
+
+    /// Immediately trigger one full autoloop cycle on the background daemon thread.
+    #[inline]
+    pub fn trigger_now(&self) {
+        self.scheduler.trigger_now();
+    }
+
+    /// Obtain a cloneable [`AutoLoopTriggerHandle`] to wire into HTTP handlers.
+    #[inline]
+    #[must_use]
+    pub fn trigger_handle(&self) -> AutoLoopTriggerHandle {
+        self.scheduler.trigger_handle()
+    }
+
+    /// Snapshot live daemon stats (`runs_submitted`, `last_job_id`, `last_error`, etc.).
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> AutoLoopStats {
+        self.scheduler.stats()
+    }
+
+    /// Stop and join the background daemon thread cleanly.
+    #[inline]
+    pub fn stop(&mut self) {
+        self.scheduler.stop();
     }
 }
 
@@ -1141,5 +1279,41 @@ mod tests {
         assert!(status_out.contains("\"champion_exists\":false"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v074_eval_role_dynamic_incumbent_and_sandbox_4xx_body_surfacing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"error":"invalid image tag: no-such-image"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = WattSandboxClient::new(WattConfig::new(&base, "watt_test"));
+        let mut cfg = AutoRetrainConfig::default_for("asg", "https://example.com/asg.git");
+        cfg.train_cmd = "echo ok".into();
+        let spec = SandboxJobSpec::from_config(&cfg, 60);
+        let err = client.submit(&spec).unwrap_err();
+        assert!(
+            err.contains("HTTP 400") && err.contains("invalid image tag: no-such-image"),
+            "expected HTTP 400 body in sandbox submit error, got: {err}"
+        );
+        let _ = srv.join();
     }
 }

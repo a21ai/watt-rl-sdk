@@ -222,6 +222,8 @@ pub mod record_flags {
     pub const HAS_EMB_I8: u16 = 1 << 5;
     /// Bit 6: Record carries trailing live policy logits (`len:u16 | logits:[f32; len]`) for replay audits.
     pub const HAS_LOGITS: u16 = 1 << 6;
+    /// Bit 7: Record carries a trailing 8-byte little-endian `decision_seq: u64` for exact delayed-reward joins.
+    pub const HAS_DECISION_SEQ: u16 = 1 << 7;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -642,6 +644,42 @@ pub fn encode_record_slices_with_logits(
     Ok(())
 }
 
+/// Zero-allocation `WT02` encoder tagging `schema_hash` and an embedded trailing
+/// `decision_seq: u64` (`HAS_DECISION_SEQ`) for exact delayed-reward joins without `TapeKey`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn encode_record_slices_with_seq(
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    schema_hash: u64,
+    decision_seq: u64,
+    features: &[f32],
+    actions: &[i32],
+    hidden: &[f32],
+    reward: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    encode_record_slices_full(
+        kind,
+        flags | record_flags::HAS_DECISION_SEQ,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        schema_hash,
+        features,
+        None,
+        actions,
+        hidden,
+        reward,
+        buf,
+    )?;
+    buf.extend_from_slice(&decision_seq.to_le_bytes());
+    Ok(())
+}
+
 /// Zero-copy, zero-allocation borrowed view directly over a RocksDB `CF_TAPE` value slice.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeRecordRef<'a> {
@@ -655,6 +693,7 @@ pub struct TapeRecordRef<'a> {
     emb_scale: f32,
     emb_bytes: &'a [u8],
     logits_bytes: &'a [u8],
+    decision_seq: Option<u64>,
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -759,9 +798,28 @@ impl<'a> TapeRecordRef<'a> {
             if bytes.len() < cursor + lbytes {
                 return Err(TapeError::Truncated);
             }
-            &bytes[cursor..cursor + lbytes]
+            let slice = &bytes[cursor..cursor + lbytes];
+            cursor += lbytes;
+            slice
         } else {
             &bytes[0..0]
+        };
+        let decision_seq = if (flags & record_flags::HAS_DECISION_SEQ) != 0 {
+            if bytes.len() < cursor + 8 {
+                return Err(TapeError::Truncated);
+            }
+            Some(u64::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+                bytes[cursor + 4],
+                bytes[cursor + 5],
+                bytes[cursor + 6],
+                bytes[cursor + 7],
+            ]))
+        } else {
+            None
         };
 
         Ok(Self {
@@ -775,10 +833,18 @@ impl<'a> TapeRecordRef<'a> {
             emb_scale,
             emb_bytes,
             logits_bytes,
+            decision_seq,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
         })
+    }
+
+    /// Embedded decision sequence ID (`Some(seq)` when `HAS_DECISION_SEQ` is set; `0` allocs).
+    #[inline]
+    #[must_use]
+    pub const fn decision_seq(&self) -> Option<u64> {
+        self.decision_seq
     }
 
     /// Number of logged live policy logits carried in this `WT02` record (`0` if absent).
@@ -1466,6 +1532,65 @@ impl DailyWt02Sink {
             writer: None,
             scratch: Vec::with_capacity(1024),
         })
+    }
+
+    /// Open a directory of daily `YYYYMMDD.wt02` shards for a **fresh snapshot re-export**,
+    /// removing any existing `*.wt02` files in `dir` first so repeated snapshot exports never
+    /// duplicate-append records into old daily shards (fixes ASG's duplicate-append bug).
+    pub fn open_fresh(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("wt02") {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        Self::open(dir)
+    }
+
+    /// Log a delayed realized reward correlated back to an earlier decision's `decision_seq`
+    /// directly onto the daily `YYYYMMDD.wt02` shard (`0` allocations on same UTC day).
+    #[inline]
+    pub fn append_correlated_reward(
+        &mut self,
+        ts_ms: i64,
+        tenant_id: u32,
+        stream_id: u16,
+        decision_seq: u64,
+        reward: f32,
+        done: bool,
+    ) -> io::Result<()> {
+        let mut flags = record_flags::HAS_REWARD;
+        if done {
+            flags |= record_flags::DONE;
+        }
+        let seq_words = [
+            decision_seq as u32 as i32,
+            (decision_seq >> 32) as u32 as i32,
+        ];
+        encode_record_slices(
+            RecordKind::Reward,
+            flags,
+            ts_ms,
+            tenant_id,
+            stream_id,
+            &[],
+            &seq_words,
+            &[],
+            reward,
+            &mut self.scratch,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        if ts_ms < self.day_start_ms || ts_ms >= self.day_end_ms || self.writer.is_none() {
+            self.rotate_day(ts_ms)?;
+        }
+        self.writer
+            .as_mut()
+            .expect("writer initialized")
+            .write_raw_record(&self.scratch)
     }
 
     #[cold]

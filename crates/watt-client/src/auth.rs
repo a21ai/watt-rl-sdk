@@ -8,6 +8,26 @@ pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
 /// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
 pub const USER_AGENT: &str = "watt-client/0.7.3 (area21.io)";
 
+/// Format a `ureq::Error`, surfacing the full HTTP 4xx/5xx response body (truncated to 2 KiB)
+/// so callers immediately see server validation messages instead of bare status codes.
+pub(crate) fn format_ureq_error(ctx: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                format!("{ctx}: HTTP {code}")
+            } else if trimmed.len() > 2048 {
+                let end = trimmed.floor_char_boundary(2048);
+                format!("{ctx}: HTTP {code}: {}…", &trimmed[..end])
+            } else {
+                format!("{ctx}: HTTP {code}: {trimmed}")
+            }
+        }
+        ureq::Error::Transport(t) => format!("{ctx}: {t}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WattConfig {
     pub base_url: String,

@@ -8,7 +8,7 @@
 //! instant 1-step rollback — all with **zero external dependencies**.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::embed::push_json_escaped;
 use crate::eval::EvalSummary;
+
+/// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename`
+/// (creating parent directories if needed). Never leaves half-written files on disk.
+pub fn atomic_write_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    let dest = path.as_ref();
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let pid = std::process::id();
+    let tmp = dest.with_file_name(format!(".{name}.{pid}.tmp"));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, dest)
+}
 
 /// Deployment stage target for autonomous promotion safety.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -657,6 +685,22 @@ pub struct AutoLoopStats {
     pub last_error: Option<String>,
 }
 
+/// Cloneable handle allowing HTTP handlers or CLI hooks to immediately trigger a running
+/// [`AutoLoopScheduler`] without spawning a separate binary.
+#[derive(Debug, Clone)]
+pub struct AutoLoopTriggerHandle {
+    trigger_now: Arc<AtomicBool>,
+}
+
+impl AutoLoopTriggerHandle {
+    /// Request an immediate retrain cycle on the background scheduler thread (bypasses
+    /// cadence thresholds, `min_interval_secs`, and failure backoff).
+    #[inline]
+    pub fn trigger_now(&self) {
+        self.trigger_now.store(true, Ordering::Release);
+    }
+}
+
 /// In-process pure-Rust autonomous training scheduler (zero k8s CronJobs, zero T3 Code loops,
 /// zero external dependencies).
 ///
@@ -670,6 +714,7 @@ pub struct AutoLoopStats {
 ///    backoff (`60s ..= 3600s`) on failure so transient GPU congestion never spams the queue.
 pub struct AutoLoopScheduler {
     stop: Arc<AtomicBool>,
+    trigger_now: Arc<AtomicBool>,
     stats: Arc<Mutex<AutoLoopStats>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -698,12 +743,14 @@ impl AutoLoopScheduler {
             .unwrap_or_else(RetrainTrigger::new);
 
         let stop = Arc::new(AtomicBool::new(false));
+        let trigger_now = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(AutoLoopStats {
             runs_submitted: trigger.runs_completed,
             ..AutoLoopStats::default()
         }));
 
         let stop_bg = Arc::clone(&stop);
+        let trigger_bg = Arc::clone(&trigger_now);
         let stats_bg = Arc::clone(&stats);
         let thread_name = format!("watt-autoloop-{}", cfg.vertical_id);
         let handle = thread::Builder::new().name(thread_name).spawn(move || {
@@ -715,17 +762,15 @@ impl AutoLoopScheduler {
                 if let Ok(mut st) = stats_bg.lock() {
                     st.last_check_ms = now_ms;
                 }
-                if now_ms >= next_allowed_ms {
+                let forced = trigger_bg.swap(false, Ordering::AcqRel);
+                if forced || now_ms >= next_allowed_ms {
                     let counts = counts_fn();
-                    if trigger.should_trigger(&cfg, counts, now_ms) {
+                    if forced || trigger.should_trigger(&cfg, counts, now_ms) {
                         let spec = SandboxJobSpec::from_config(&cfg, job_timeout_secs);
                         match submit_fn(&spec) {
                             Ok(job_id) => {
                                 trigger.record_triggered(counts, now_ms);
-                                let tmp = dir.join(format!("{}_trigger.bin.tmp", cfg.vertical_id));
-                                if fs::write(&tmp, trigger.to_bytes()).is_ok() {
-                                    let _ = fs::rename(&tmp, &trigger_path);
-                                }
+                                let _ = atomic_write_bytes(&trigger_path, &trigger.to_bytes());
                                 next_allowed_ms = 0;
                                 if let Ok(mut st) = stats_bg.lock() {
                                     st.runs_submitted = trigger.runs_completed;
@@ -752,10 +797,13 @@ impl AutoLoopScheduler {
                         }
                     }
                 }
-                // Sleep in short slices so `stop()` returns promptly.
+                // Sleep in short slices so `stop()` and `trigger_now()` wake promptly.
                 let mut slept = Duration::ZERO;
-                let step = Duration::from_millis(100).min(poll_interval);
-                while slept < poll_interval && !stop_bg.load(Ordering::Relaxed) {
+                let step = Duration::from_millis(50).min(poll_interval);
+                while slept < poll_interval
+                    && !stop_bg.load(Ordering::Relaxed)
+                    && !trigger_bg.load(Ordering::Acquire)
+                {
                     thread::sleep(step);
                     slept += step;
                 }
@@ -764,9 +812,25 @@ impl AutoLoopScheduler {
 
         Ok(Self {
             stop,
+            trigger_now,
             stats,
             handle: Some(handle),
         })
+    }
+
+    /// Immediately trigger a retrain cycle on the running background scheduler thread.
+    #[inline]
+    pub fn trigger_now(&self) {
+        self.trigger_now.store(true, Ordering::Release);
+    }
+
+    /// Obtain a cloneable [`AutoLoopTriggerHandle`] to wire into HTTP endpoints (e.g. `POST /rl/trigger`).
+    #[inline]
+    #[must_use]
+    pub fn trigger_handle(&self) -> AutoLoopTriggerHandle {
+        AutoLoopTriggerHandle {
+            trigger_now: Arc::clone(&self.trigger_now),
+        }
     }
 
     /// Snapshot live scheduler stats (`runs_submitted`, `last_job_id`, `last_error`, etc.).

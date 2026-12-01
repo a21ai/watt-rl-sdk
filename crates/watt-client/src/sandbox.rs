@@ -72,7 +72,7 @@ impl WattSandboxClient {
             .set("Authorization", &self.auth_header)
             .set("Content-Type", "application/json")
             .send_string(&body)
-            .map_err(|e| format!("sandbox submit failed: {e}"))?;
+            .map_err(|e| crate::auth::format_ureq_error("sandbox submit failed", e))?;
         resp.into_json::<SandboxJobResponse>()
             .map_err(|e| format!("sandbox submit json decode failed: {e}"))
     }
@@ -85,7 +85,7 @@ impl WattSandboxClient {
             .get(&url)
             .set("Authorization", &self.auth_header)
             .call()
-            .map_err(|e| format!("sandbox status failed: {e}"))?;
+            .map_err(|e| crate::auth::format_ureq_error("sandbox status failed", e))?;
         resp.into_json::<SandboxJobResponse>()
             .map_err(|e| format!("sandbox status json decode failed: {e}"))
     }
@@ -139,10 +139,20 @@ impl WattSandboxClient {
                 self.agent
                     .get(&loc)
                     .call()
-                    .map_err(|e| format!("sandbox artifact redirect download failed: {e}"))?
+                    .map_err(|e| {
+                        crate::auth::format_ureq_error(
+                            "sandbox artifact redirect download failed",
+                            e,
+                        )
+                    })?
             }
             Ok(r) => r,
-            Err(e) => return Err(format!("sandbox artifact download failed: {e}")),
+            Err(e) => {
+                return Err(crate::auth::format_ureq_error(
+                    "sandbox artifact download failed",
+                    e,
+                ));
+            }
         };
         let mut bytes = Vec::new();
         final_resp

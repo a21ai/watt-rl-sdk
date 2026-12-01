@@ -8,8 +8,26 @@
 //!   so `ChampionStore`, `/healthz`, and inference services never guess shapes from
 //!   file byte sizes or require external sidecar JSON files.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::guard::FeatureCodec;
 use crate::multihead::POLICY_V6_MAGIC;
 use crate::policy::PolicyError;
+
+/// Parse `CARGO_PKG_VERSION` (`"major.minor.patch"`) at compile time so `WMD1` footers and
+/// telemetry snapshots never carry stale hardcoded version literals.
+#[must_use]
+pub fn sdk_version_tuple() -> (u16, u16, u16) {
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    let maj = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let pat = parts
+        .next()
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (maj, min, pat)
+}
 
 /// 4-byte trailing magic identifying a self-describing `WMD1` policy metadata footer.
 pub const POLICY_FOOTER_MAGIC: [u8; 4] = *b"WMD1";
@@ -37,14 +55,15 @@ pub struct PolicyMetadata {
 
 impl Default for PolicyMetadata {
     fn default() -> Self {
+        let (sdk_major, sdk_minor, sdk_patch) = sdk_version_tuple();
         Self {
             obs_dim: 0,
             hidden_size: 0,
             num_layers: 0,
             num_actions: 0,
-            sdk_major: 0,
-            sdk_minor: 7,
-            sdk_patch: 2,
+            sdk_major,
+            sdk_minor,
+            sdk_patch,
             flags: 0,
             val_score: 0.0,
             git_sha_prefix: 0,
@@ -227,6 +246,35 @@ pub fn stamp_wmd1_footer(
     }
     bytes.extend_from_slice(&meta.to_bytes());
     Ok(meta)
+}
+
+/// Zero-boilerplate `WMD1` footer stamper bound directly to a [`FeatureCodec`] `C`.
+///
+/// Auto-populates `sdk_major/minor/patch` from `env!("CARGO_PKG_VERSION")`, `schema_hash`
+/// from `C::schema_hash()`, `obs_dim` from `C::OBS_DIM`, `val_score`, and `trained_at_ms`
+/// from the current UTC wall clock, then delegates to [`stamp_wmd1_footer`].
+pub fn stamp_wmd1_for_codec<C, I>(
+    bytes: &mut Vec<u8>,
+    val_score: f32,
+) -> Result<PolicyMetadata, PolicyError>
+where
+    C: FeatureCodec<I>,
+{
+    let (sdk_major, sdk_minor, sdk_patch) = sdk_version_tuple();
+    let trained_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let meta = PolicyMetadata {
+        obs_dim: C::OBS_DIM as u32,
+        sdk_major,
+        sdk_minor,
+        sdk_patch,
+        val_score,
+        schema_hash: C::schema_hash(),
+        trained_at_ms,
+        ..PolicyMetadata::default()
+    };
+    stamp_wmd1_footer(bytes, meta)
 }
 
 #[cfg(test)]

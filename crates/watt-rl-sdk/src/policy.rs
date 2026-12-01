@@ -1180,6 +1180,56 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
+/// Zero-allocation MultiDiscrete action-head decoder (e.g. `head_sizes = &[6, 5, 3, 4]`).
+pub struct MultiDiscrete;
+
+impl MultiDiscrete {
+    /// Decode flat concatenated `logits` across `head_sizes` via greedy `argmax` (`0` allocs).
+    #[inline]
+    pub fn decode_greedy(logits: &[f32], head_sizes: &[usize], out: &mut [i32]) {
+        assert_eq!(out.len(), head_sizes.len());
+        let mut offset = 0usize;
+        for (head, &size) in head_sizes.iter().enumerate() {
+            out[head] = argmax(&logits[offset..offset + size]) as i32;
+            offset += size;
+        }
+    }
+
+    /// Decode flat concatenated `logits` across `head_sizes` via action-masked greedy `argmax`
+    /// (`0` allocs).
+    ///
+    /// `mask` shares the flat layout of `logits` (`mask[i] != 0` = allowed action).
+    /// If every action in a head is masked out, safely falls back to unmasked `argmax` for that head.
+    #[inline]
+    pub fn decode_greedy_masked(
+        logits: &[f32],
+        mask: &[u8],
+        head_sizes: &[usize],
+        out: &mut [i32],
+    ) {
+        assert_eq!(out.len(), head_sizes.len());
+        let mut offset = 0usize;
+        for (head, &size) in head_sizes.iter().enumerate() {
+            let l_slice = &logits[offset..offset + size];
+            let m_slice = mask.get(offset..offset + size).unwrap_or(&[]);
+            let mut best_idx = usize::MAX;
+            let mut best_val = f32::NEG_INFINITY;
+            for (idx, (&v, &m)) in l_slice.iter().zip(m_slice.iter()).enumerate() {
+                if m != 0 && v > best_val {
+                    best_val = v;
+                    best_idx = idx;
+                }
+            }
+            out[head] = if best_idx == usize::MAX {
+                argmax(l_slice) as i32
+            } else {
+                best_idx as i32
+            };
+            offset += size;
+        }
+    }
+}
+
 #[inline]
 fn softmax_into(logits: &[f32], probs: &mut [f32], temperature: f32) -> usize {
     let inv_t = 1.0 / temperature;
