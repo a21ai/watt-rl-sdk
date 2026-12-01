@@ -8,6 +8,9 @@
 //!   so `ChampionStore`, `/healthz`, and inference services never guess shapes from
 //!   file byte sizes or require external sidecar JSON files.
 
+use crate::multihead::POLICY_V6_MAGIC;
+use crate::policy::PolicyError;
+
 /// 4-byte trailing magic identifying a self-describing `WMD1` policy metadata footer.
 pub const POLICY_FOOTER_MAGIC: [u8; 4] = *b"WMD1";
 /// Fixed size of the `WMD1` trailing footer in bytes (includes `schema_hash: u64`).
@@ -30,6 +33,26 @@ pub struct PolicyMetadata {
     /// Deterministic `FeatureCodec::schema_hash()` (`0` = unchecked/legacy).
     pub schema_hash: u64,
     pub trained_at_ms: i64,
+}
+
+impl Default for PolicyMetadata {
+    fn default() -> Self {
+        Self {
+            obs_dim: 0,
+            hidden_size: 0,
+            num_layers: 0,
+            num_actions: 0,
+            sdk_major: 0,
+            sdk_minor: 7,
+            sdk_patch: 2,
+            flags: 0,
+            val_score: 0.0,
+            git_sha_prefix: 0,
+            dataset_hash_prefix: 0,
+            schema_hash: 0,
+            trained_at_ms: 0,
+        }
+    }
 }
 
 impl PolicyMetadata {
@@ -100,6 +123,112 @@ impl PolicyMetadata {
     }
 }
 
+/// Idempotent helper that appends (or verifies) the 56-byte `WMD1` footer on raw
+/// PufferLib `.bin` or `.wrl6` weights.
+///
+/// - If `bytes` has no `WMD1` footer, appends `meta` (auto-populating `(obs_dim,
+///   hidden_size, num_layers)` from the `WRL6` header when left `0`) and returns `Ok(stamped)`.
+/// - If `bytes` already has a `WMD1` footer:
+///   - Refuses with [`PolicyError::InvalidShape`] if both carry non-zero `schema_hash`
+///     (or non-zero `obs_dim`/`hidden_size`) that disagree.
+///   - If the existing footer is missing fields that `meta` supplies (e.g. `schema_hash == 0`,
+///     `dataset_hash_prefix == 0`, `git_sha_prefix == 0`, or `val_score == 0.0`), upgrades
+///     the footer in-place; otherwise leaves `bytes` untouched and returns `Ok(existing)`.
+pub fn stamp_wmd1_footer(
+    bytes: &mut Vec<u8>,
+    mut meta: PolicyMetadata,
+) -> Result<PolicyMetadata, PolicyError> {
+    if let Some((payload, existing)) = PolicyMetadata::strip_from(bytes) {
+        if existing.schema_hash != 0
+            && meta.schema_hash != 0
+            && existing.schema_hash != meta.schema_hash
+        {
+            return Err(PolicyError::InvalidShape(format!(
+                "WMD1 schema_hash mismatch: existing=0x{:016x}, expected=0x{:016x}",
+                existing.schema_hash, meta.schema_hash
+            )));
+        }
+        if existing.obs_dim != 0 && meta.obs_dim != 0 && existing.obs_dim != meta.obs_dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "WMD1 obs_dim mismatch: existing={}, expected={}",
+                existing.obs_dim, meta.obs_dim
+            )));
+        }
+        if existing.hidden_size != 0
+            && meta.hidden_size != 0
+            && existing.hidden_size != meta.hidden_size
+        {
+            return Err(PolicyError::InvalidShape(format!(
+                "WMD1 hidden_size mismatch: existing={}, expected={}",
+                existing.hidden_size, meta.hidden_size
+            )));
+        }
+
+        let mut merged = existing;
+        let mut changed = false;
+        if merged.obs_dim == 0 && meta.obs_dim != 0 {
+            merged.obs_dim = meta.obs_dim;
+            changed = true;
+        }
+        if merged.hidden_size == 0 && meta.hidden_size != 0 {
+            merged.hidden_size = meta.hidden_size;
+            changed = true;
+        }
+        if merged.num_layers == 0 && meta.num_layers != 0 {
+            merged.num_layers = meta.num_layers;
+            changed = true;
+        }
+        if merged.num_actions == 0 && meta.num_actions != 0 {
+            merged.num_actions = meta.num_actions;
+            changed = true;
+        }
+        if merged.schema_hash == 0 && meta.schema_hash != 0 {
+            merged.schema_hash = meta.schema_hash;
+            changed = true;
+        }
+        if merged.dataset_hash_prefix == 0 && meta.dataset_hash_prefix != 0 {
+            merged.dataset_hash_prefix = meta.dataset_hash_prefix;
+            changed = true;
+        }
+        if merged.git_sha_prefix == 0 && meta.git_sha_prefix != 0 {
+            merged.git_sha_prefix = meta.git_sha_prefix;
+            changed = true;
+        }
+        if merged.val_score == 0.0 && meta.val_score != 0.0 {
+            merged.val_score = meta.val_score;
+            changed = true;
+        }
+        if merged.trained_at_ms == 0 && meta.trained_at_ms != 0 {
+            merged.trained_at_ms = meta.trained_at_ms;
+            changed = true;
+        }
+        if changed {
+            let payload_len = payload.len();
+            bytes.truncate(payload_len);
+            bytes.extend_from_slice(&merged.to_bytes());
+        }
+        return Ok(merged);
+    }
+
+    // Auto-populate shape fields from WRL6 header when omitted.
+    if bytes.len() >= 28 && bytes[0..4] == POLICY_V6_MAGIC {
+        let obs_dim = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let hidden = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let layers = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u16;
+        if meta.obs_dim == 0 {
+            meta.obs_dim = obs_dim;
+        }
+        if meta.hidden_size == 0 {
+            meta.hidden_size = hidden;
+        }
+        if meta.num_layers == 0 {
+            meta.num_layers = layers;
+        }
+    }
+    bytes.extend_from_slice(&meta.to_bytes());
+    Ok(meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +256,18 @@ mod tests {
         let (payload, decoded) = PolicyMetadata::strip_from(&raw).expect("footer present");
         assert_eq!(payload, &[1u8, 2, 3, 4, 5, 6]);
         assert_eq!(decoded, meta);
+
+        // Idempotent stamp_wmd1_footer: fresh stamp, re-stamp no-op, and mismatch rejection
+        let mut raw2 = vec![9u8, 8, 7, 6];
+        let stamped1 = stamp_wmd1_footer(&mut raw2, meta).expect("first stamp");
+        assert_eq!(stamped1, meta);
+        let len_after_first = raw2.len();
+        let stamped2 = stamp_wmd1_footer(&mut raw2, meta).expect("idempotent re-stamp");
+        assert_eq!(stamped2, meta);
+        assert_eq!(raw2.len(), len_after_first);
+
+        let mut bad = meta;
+        bad.schema_hash ^= 0xffff;
+        assert!(stamp_wmd1_footer(&mut raw2, bad).is_err());
     }
 }

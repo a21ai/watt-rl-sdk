@@ -61,15 +61,22 @@ struct ChatChoice {
 
 #[derive(Clone)]
 pub struct WattLlmClient {
-    cfg: WattConfig,
     agent: ureq::Agent,
+    chat_url: String,
+    auth_header: String,
 }
 
 impl WattLlmClient {
     #[must_use]
     pub fn new(cfg: WattConfig) -> Self {
         let agent = cfg.agent();
-        Self { cfg, agent }
+        let chat_url = format!("{}/v1/chat/completions", cfg.base_url);
+        let auth_header = format!("Bearer {}", cfg.api_key);
+        Self {
+            agent,
+            chat_url,
+            auth_header,
+        }
     }
 
     /// Send a chat completion request to `POST /v1/chat/completions` and return the assistant reply.
@@ -92,7 +99,6 @@ impl WattLlmClient {
         temperature: Option<f32>,
         enable_thinking: Option<bool>,
     ) -> Result<String, String> {
-        let url = format!("{}/v1/chat/completions", self.cfg.base_url);
         let req = ChatRequest {
             model,
             messages,
@@ -103,8 +109,8 @@ impl WattLlmClient {
         };
         let resp = self
             .agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+            .post(&self.chat_url)
+            .set("Authorization", &self.auth_header)
             .set("Content-Type", "application/json")
             .send_json(req)
             .map_err(|e| format!("watt llm chat failed: {e}"))?;

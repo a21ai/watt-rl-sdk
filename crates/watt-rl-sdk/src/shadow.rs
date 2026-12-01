@@ -7,7 +7,9 @@
 //! All hot paths reuse caller buffers and perform **`0` heap allocations**.
 
 use crate::policy::MinGruState;
-use crate::tape::{encode_record_slices, record_flags, RecordKind, TapeError, TapeKey};
+use crate::tape::{
+    encode_record_slices, encode_record_slices_tagged, record_flags, RecordKind, TapeError, TapeKey,
+};
 
 /// Magic header for `CF_RL_STATE` binary checkpoints (`"WRS1"`).
 pub const STATE_CKPT_MAGIC: [u8; 4] = *b"WRS1";
@@ -87,6 +89,7 @@ pub fn decode_state_checkpoint(
 pub struct ShadowLogger {
     tenant_id: u32,
     stream_id: u16,
+    schema_hash: u64,
     next_seq: u64,
     scratch: Vec<u8>,
 }
@@ -99,9 +102,31 @@ impl ShadowLogger {
         Self {
             tenant_id,
             stream_id,
+            schema_hash: 0,
             next_seq: start_seq,
             scratch: Vec::with_capacity(scratch_capacity.max(256)),
         }
+    }
+
+    /// Tag every logged `WT02` decision record with `FeatureCodec::schema_hash()` so mixed-schema
+    /// tapes can never collide during `EpisodeExporter` or `VerifiedEngine` replay.
+    #[inline]
+    #[must_use]
+    pub const fn with_schema_hash(mut self, schema_hash: u64) -> Self {
+        self.schema_hash = schema_hash;
+        self
+    }
+
+    /// Update the `schema_hash` stamped onto subsequent logged records.
+    #[inline]
+    pub fn set_schema_hash(&mut self, schema_hash: u64) {
+        self.schema_hash = schema_hash;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn schema_hash(&self) -> u64 {
+        self.schema_hash
     }
 
     #[inline]
@@ -131,19 +156,36 @@ impl ShadowLogger {
         if shadow {
             flags |= record_flags::SHADOW;
         }
-        encode_record_slices(
-            RecordKind::Decision,
-            flags,
-            ts_ms,
-            self.tenant_id,
-            self.stream_id,
-            obs,
-            actions,
-            hidden,
-            reward,
-            &mut self.scratch,
-        )
-        .map_err(LogError::Encode)?;
+        if self.schema_hash != 0 {
+            encode_record_slices_tagged(
+                RecordKind::Decision,
+                flags,
+                ts_ms,
+                self.tenant_id,
+                self.stream_id,
+                self.schema_hash,
+                obs,
+                actions,
+                hidden,
+                reward,
+                &mut self.scratch,
+            )
+            .map_err(LogError::Encode)?;
+        } else {
+            encode_record_slices(
+                RecordKind::Decision,
+                flags,
+                ts_ms,
+                self.tenant_id,
+                self.stream_id,
+                obs,
+                actions,
+                hidden,
+                reward,
+                &mut self.scratch,
+            )
+            .map_err(LogError::Encode)?;
+        }
         let key = TapeKey::from_ts_ms(ts_ms, self.next_seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         sink(key, &self.scratch).map_err(LogError::Sink)?;

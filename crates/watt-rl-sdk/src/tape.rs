@@ -13,6 +13,7 @@
 //!   heterogeneous business streams into dense `obs: [f32; D]` vectors with `0` allocs.
 
 use std::fmt;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 
 /// Wire version of the universal `CF_TAPE` binary envelope.
 pub const TAPE_ENVELOPE_VERSION: u8 = 1;
@@ -20,6 +21,11 @@ pub const TAPE_ENVELOPE_VERSION: u8 = 1;
 /// Collision-free 4-byte magic prefix (`"WT02"`) for mixed `CF_TAPE` migrations
 /// (e.g. alongside legacy `postcard` records whose enum discriminant can also be `1`).
 pub const TAPE_ENVELOPE_MAGIC: [u8; 4] = *b"WT02";
+
+/// 4-byte file header magic for canonical framed `WT02` daily shards (`"WTS1"`).
+pub const WT02_SHARD_MAGIC: [u8; 4] = *b"WTS1";
+/// Fixed 12-byte header size for a framed `WT02` daily shard (`WTS1 | ver:u16 | flags:u16 | rsv:u32`).
+pub const WT02_SHARD_HEADER_BYTES: usize = 12;
 
 /// Fixed 28-byte header size:
 /// `version(1) | kind(1) | flags(2) | ts_ms(8) | tenant_id(4) | stream_id(2) |
@@ -208,6 +214,10 @@ pub mod record_flags {
     pub const HAS_REWARD: u16 = 1 << 2;
     /// Bit 3: Raw policy action was clamped/overridden by an operational safety floor.
     pub const CLAMPED: u16 = 1 << 3;
+    /// Bit 4: Record carries a trailing 8-byte little-endian `FeatureCodec::schema_hash()`.
+    pub const HAS_SCHEMA_HASH: u16 = 1 << 4;
+    /// Bit 5: Record carries a trailing compact `int8` embedding (`scale:f32 | len:u16 | q:[i8; len]`).
+    pub const HAS_EMB_I8: u16 = 1 << 5;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -286,6 +296,56 @@ impl TapeRecord {
     }
 }
 
+#[inline(always)]
+fn write_f32_le_slice(dst: &mut [u8], src: &[f32]) {
+    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+        *chunk = v.to_le_bytes();
+    }
+}
+
+#[inline(always)]
+fn write_i32_le_slice(dst: &mut [u8], src: &[i32]) {
+    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+        *chunk = v.to_le_bytes();
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_wt02_body(
+    dst: &mut [u8],
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    nf: u16,
+    na: u16,
+    nh: u16,
+    reward: f32,
+    features: &[f32],
+    actions: &[i32],
+    hidden: &[f32],
+) -> usize {
+    dst[0] = TAPE_ENVELOPE_VERSION;
+    dst[1] = kind as u8;
+    dst[2..4].copy_from_slice(&flags.to_le_bytes());
+    dst[4..12].copy_from_slice(&ts_ms.to_le_bytes());
+    dst[12..16].copy_from_slice(&tenant_id.to_le_bytes());
+    dst[16..18].copy_from_slice(&stream_id.to_le_bytes());
+    dst[18..20].copy_from_slice(&nf.to_le_bytes());
+    dst[20..22].copy_from_slice(&na.to_le_bytes());
+    dst[22..24].copy_from_slice(&nh.to_le_bytes());
+    dst[24..28].copy_from_slice(&reward.to_le_bytes());
+    let f_end = TAPE_HEADER_BYTES + features.len() * 4;
+    let a_end = f_end + actions.len() * 4;
+    let h_end = a_end + hidden.len() * 4;
+    write_f32_le_slice(&mut dst[TAPE_HEADER_BYTES..f_end], features);
+    write_i32_le_slice(&mut dst[f_end..a_end], actions);
+    write_f32_le_slice(&mut dst[a_end..h_end], hidden);
+    h_end
+}
+
 /// Encode raw slices directly into `buf` with **zero heap allocations** (once `buf` is warmed).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_record_slices(
@@ -304,29 +364,22 @@ pub fn encode_record_slices(
     let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
     let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
     let total = TAPE_HEADER_BYTES + (features.len() + actions.len() + hidden.len()) * 4;
-    buf.clear();
-    if buf.capacity() < total {
-        buf.reserve(total - buf.capacity());
-    }
-    buf.push(TAPE_ENVELOPE_VERSION);
-    buf.push(kind as u8);
-    buf.extend_from_slice(&flags.to_le_bytes());
-    buf.extend_from_slice(&ts_ms.to_le_bytes());
-    buf.extend_from_slice(&tenant_id.to_le_bytes());
-    buf.extend_from_slice(&stream_id.to_le_bytes());
-    buf.extend_from_slice(&nf.to_le_bytes());
-    buf.extend_from_slice(&na.to_le_bytes());
-    buf.extend_from_slice(&nh.to_le_bytes());
-    buf.extend_from_slice(&reward.to_le_bytes());
-    for &v in features {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &a in actions {
-        buf.extend_from_slice(&a.to_le_bytes());
-    }
-    for &h in hidden {
-        buf.extend_from_slice(&h.to_le_bytes());
-    }
+    buf.resize(total, 0);
+    write_wt02_body(
+        &mut buf[..total],
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        nf,
+        na,
+        nh,
+        reward,
+        features,
+        actions,
+        hidden,
+    );
     Ok(())
 }
 
@@ -352,29 +405,149 @@ pub fn encode_record_slices_magic(
     let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
     let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
     let total = 4 + TAPE_HEADER_BYTES + (features.len() + actions.len() + hidden.len()) * 4;
-    buf.clear();
-    if buf.capacity() < total {
-        buf.reserve(total - buf.capacity());
+    buf.resize(total, 0);
+    buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
+    write_wt02_body(
+        &mut buf[4..total],
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        nf,
+        na,
+        nh,
+        reward,
+        features,
+        actions,
+        hidden,
+    );
+    Ok(())
+}
+
+/// Encode directly into `buf` with the 4-byte [`TAPE_ENVELOPE_MAGIC`] (`"WT02"`) prefix
+/// AND an explicit `(stream_id, schema_hash)` tag (`0` heap allocations once `buf` has capacity).
+///
+/// When `schema_hash != 0`, sets [`record_flags::HAS_SCHEMA_HASH`] and appends the 8-byte
+/// little-endian `schema_hash` so `EpisodeExporter` and `VerifiedEngine` can filter mixed-schema
+/// tapes with zero collisions.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_record_slices_tagged(
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    schema_hash: u64,
+    features: &[f32],
+    actions: &[i32],
+    hidden: &[f32],
+    reward: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let has_schema = schema_hash != 0;
+    let flags = if has_schema {
+        flags | record_flags::HAS_SCHEMA_HASH
+    } else {
+        flags & !record_flags::HAS_SCHEMA_HASH
+    };
+    let total = 4
+        + TAPE_HEADER_BYTES
+        + (features.len() + actions.len() + hidden.len()) * 4
+        + if has_schema { 8 } else { 0 };
+    buf.resize(total, 0);
+    buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
+    let end = 4 + write_wt02_body(
+        &mut buf[4..total],
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        nf,
+        na,
+        nh,
+        reward,
+        features,
+        actions,
+        hidden,
+    );
+    if has_schema {
+        buf[end..end + 8].copy_from_slice(&schema_hash.to_le_bytes());
     }
-    buf.extend_from_slice(&TAPE_ENVELOPE_MAGIC);
-    buf.push(TAPE_ENVELOPE_VERSION);
-    buf.push(kind as u8);
-    buf.extend_from_slice(&flags.to_le_bytes());
-    buf.extend_from_slice(&ts_ms.to_le_bytes());
-    buf.extend_from_slice(&tenant_id.to_le_bytes());
-    buf.extend_from_slice(&stream_id.to_le_bytes());
-    buf.extend_from_slice(&nf.to_le_bytes());
-    buf.extend_from_slice(&na.to_le_bytes());
-    buf.extend_from_slice(&nh.to_le_bytes());
-    buf.extend_from_slice(&reward.to_le_bytes());
-    for &v in features {
-        buf.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+/// Encode a canonical `WT02` record carrying `(stream_id, schema_hash)` + `obs` + optional
+/// compact `int8` embedding `(scale, q)` + `actions` + `hidden` + `reward` (`0` heap allocs
+/// once `buf` has capacity).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_record_slices_full(
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    schema_hash: u64,
+    features: &[f32],
+    emb_i8: Option<(f32, &[i8])>,
+    actions: &[i32],
+    hidden: &[f32],
+    reward: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let emb_len = match emb_i8 {
+        Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
+        None => None,
+    };
+    let has_schema = schema_hash != 0;
+    let mut flags = flags & !(record_flags::HAS_SCHEMA_HASH | record_flags::HAS_EMB_I8);
+    if has_schema {
+        flags |= record_flags::HAS_SCHEMA_HASH;
     }
-    for &a in actions {
-        buf.extend_from_slice(&a.to_le_bytes());
+    if emb_len.is_some() {
+        flags |= record_flags::HAS_EMB_I8;
     }
-    for &h in hidden {
-        buf.extend_from_slice(&h.to_le_bytes());
+    let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
+    let total = 4
+        + TAPE_HEADER_BYTES
+        + (features.len() + actions.len() + hidden.len()) * 4
+        + if has_schema { 8 } else { 0 }
+        + emb_bytes;
+    buf.resize(total, 0);
+    buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
+    let mut pos = 4 + write_wt02_body(
+        &mut buf[4..total],
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        nf,
+        na,
+        nh,
+        reward,
+        features,
+        actions,
+        hidden,
+    );
+    if has_schema {
+        buf[pos..pos + 8].copy_from_slice(&schema_hash.to_le_bytes());
+        pos += 8;
+    }
+    if let (Some((scale, q)), Some(qlen)) = (emb_i8, emb_len) {
+        buf[pos..pos + 4].copy_from_slice(&scale.to_le_bytes());
+        buf[pos + 4..pos + 6].copy_from_slice(&qlen.to_le_bytes());
+        pos += 6;
+        for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q.iter()) {
+            *dst = b as u8;
+        }
     }
     Ok(())
 }
@@ -388,6 +561,9 @@ pub struct TapeRecordRef<'a> {
     pub tenant_id: u32,
     pub stream_id: u16,
     pub reward: f32,
+    schema_hash: u64,
+    emb_scale: f32,
+    emb_bytes: &'a [u8],
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -441,6 +617,46 @@ impl<'a> TapeRecordRef<'a> {
         if bytes.len() < end_hid {
             return Err(TapeError::Truncated);
         }
+        let mut cursor = end_hid;
+        let schema_hash = if (flags & record_flags::HAS_SCHEMA_HASH) != 0 {
+            if bytes.len() < cursor + 8 {
+                return Err(TapeError::Truncated);
+            }
+            let h = u64::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+                bytes[cursor + 4],
+                bytes[cursor + 5],
+                bytes[cursor + 6],
+                bytes[cursor + 7],
+            ]);
+            cursor += 8;
+            h
+        } else {
+            0
+        };
+        let (emb_scale, emb_bytes) = if (flags & record_flags::HAS_EMB_I8) != 0 {
+            if bytes.len() < cursor + 6 {
+                return Err(TapeError::Truncated);
+            }
+            let scale = f32::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+            ]);
+            let elen = u16::from_le_bytes([bytes[cursor + 4], bytes[cursor + 5]]) as usize;
+            cursor += 6;
+            if bytes.len() < cursor + elen {
+                return Err(TapeError::Truncated);
+            }
+            let slice = &bytes[cursor..cursor + elen];
+            (scale, slice)
+        } else {
+            (0.0, &bytes[0..0])
+        };
 
         Ok(Self {
             kind,
@@ -449,10 +665,38 @@ impl<'a> TapeRecordRef<'a> {
             tenant_id,
             stream_id,
             reward,
+            schema_hash,
+            emb_scale,
+            emb_bytes,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
         })
+    }
+
+    /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged/legacy).
+    #[inline]
+    #[must_use]
+    pub const fn schema_hash(&self) -> u64 {
+        self.schema_hash
+    }
+
+    /// Returns `true` if this record carries an explicit `FeatureCodec::schema_hash()` tag.
+    #[inline]
+    #[must_use]
+    pub const fn has_schema_hash(&self) -> bool {
+        (self.flags & record_flags::HAS_SCHEMA_HASH) != 0
+    }
+
+    /// Zero-copy borrowed compact `int8` embedding `(scale, raw_q_bytes)` if present (`0` allocs).
+    #[inline]
+    #[must_use]
+    pub const fn emb_i8_raw(&self) -> Option<(f32, &'a [u8])> {
+        if (self.flags & record_flags::HAS_EMB_I8) != 0 {
+            Some((self.emb_scale, self.emb_bytes))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -821,5 +1065,225 @@ impl<const D: usize, const W: usize> SlidingWindowExtractor<D, W> {
     #[must_use]
     pub const fn last_ts_ms(&self) -> i64 {
         self.last_ts_ms
+    }
+}
+
+/// Canonical length-prefixed framed `WT02` daily shard writer (`0` per-record heap allocs).
+///
+/// Wire format (`WTS1`):
+/// - 12-byte file header: `b"WTS1" | version:u16(1) | flags:u16(0) | reserved:u32(0)`
+/// - Repeated frames: `len:u32 LE | payload:[u8; len]` where `payload` is a canonical `WT02`
+///   record carrying `(stream_id, schema_hash)` + `obs` + optional raw `int8` `emb` + `act`/`rew`/`done`.
+///
+/// Works identically for RocksDB `CF_TAPE` → R2 daily upload → GPU training →
+/// `VerifiedEngine::warmup_from_wt02()` with zero format conversion and zero double-uploads.
+pub struct Wt02ShardWriter<W: Write> {
+    writer: BufWriter<W>,
+    scratch: Vec<u8>,
+    records_written: u64,
+    bytes_written: u64,
+}
+
+impl<W: Write> Wt02ShardWriter<W> {
+    /// Create a new framed `WTS1` shard writer and immediately emit the 12-byte shard header.
+    pub fn new(writer: W) -> io::Result<Self> {
+        let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+        let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&WT02_SHARD_MAGIC);
+        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bw.write_all(&hdr)?;
+        Ok(Self {
+            writer: bw,
+            scratch: Vec::with_capacity(1024),
+            records_written: 0,
+            bytes_written: WT02_SHARD_HEADER_BYTES as u64,
+        })
+    }
+
+    /// Append one pre-encoded `WT02` record slice verbatim (`0` allocations).
+    #[inline]
+    pub fn write_raw_record(&mut self, wt02_bytes: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(wt02_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wt02 frame > u32::MAX"))?;
+        self.writer.write_all(&len.to_le_bytes())?;
+        self.writer.write_all(wt02_bytes)?;
+        self.records_written += 1;
+        self.bytes_written += 4 + wt02_bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Encode and append one canonical `WT02` record (`0` heap allocs once scratch is warmed).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn write_record(
+        &mut self,
+        kind: RecordKind,
+        flags: u16,
+        ts_ms: i64,
+        tenant_id: u32,
+        stream_id: u16,
+        schema_hash: u64,
+        features: &[f32],
+        emb_i8: Option<(f32, &[i8])>,
+        actions: &[i32],
+        hidden: &[f32],
+        reward: f32,
+    ) -> io::Result<()> {
+        encode_record_slices_full(
+            kind,
+            flags,
+            ts_ms,
+            tenant_id,
+            stream_id,
+            schema_hash,
+            features,
+            emb_i8,
+            actions,
+            hidden,
+            reward,
+            &mut self.scratch,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let len = u32::try_from(self.scratch.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wt02 frame > u32::MAX"))?;
+        self.writer.write_all(&len.to_le_bytes())?;
+        self.writer.write_all(&self.scratch)?;
+        self.records_written += 1;
+        self.bytes_written += 4 + self.scratch.len() as u64;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn records_written(&self) -> u64 {
+        self.records_written
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Flush buffered bytes and return the underlying writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.writer.flush()?;
+        self.writer.into_inner().map_err(io::IntoInnerError::into_error)
+    }
+}
+
+/// Zero-copy, zero-allocation slice/mmap reader for canonical `WTS1` framed `WT02` shards.
+#[derive(Debug, Clone)]
+pub struct Wt02ShardReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Wt02ShardReader<'a> {
+    /// Validate the 12-byte `WTS1` header and return a zero-copy reader (`0` allocs).
+    #[inline]
+    pub fn new(bytes: &'a [u8]) -> Result<Self, TapeError> {
+        if bytes.len() < WT02_SHARD_HEADER_BYTES || bytes[0..4] != WT02_SHARD_MAGIC {
+            return Err(TapeError::Truncated);
+        }
+        let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if ver != 1 {
+            return Err(TapeError::UnsupportedVersion(ver as u8));
+        }
+        Ok(Self {
+            data: bytes,
+            pos: WT02_SHARD_HEADER_BYTES,
+        })
+    }
+
+    /// Return the next raw `WT02` record slice without copying (`0` allocs).
+    #[inline]
+    pub fn next_raw(&mut self) -> Option<Result<&'a [u8], TapeError>> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        if self.pos + 4 > self.data.len() {
+            self.pos = self.data.len();
+            return Some(Err(TapeError::Truncated));
+        }
+        let len = u32::from_le_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]) as usize;
+        self.pos += 4;
+        if self.pos + len > self.data.len() {
+            self.pos = self.data.len();
+            return Some(Err(TapeError::Truncated));
+        }
+        let slice = &self.data[self.pos..self.pos + len];
+        self.pos += len;
+        Some(Ok(slice))
+    }
+
+    /// Decode the next framed `WT02` record as a zero-copy [`TapeRecordRef`] (`0` allocs).
+    #[inline]
+    pub fn next_record(&mut self) -> Option<Result<TapeRecordRef<'a>, TapeError>> {
+        self.next_raw().map(|res| res.and_then(TapeRecordRef::decode))
+    }
+}
+
+impl<'a> Iterator for Wt02ShardReader<'a> {
+    type Item = Result<TapeRecordRef<'a>, TapeError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_record()
+    }
+}
+
+/// Streaming reader for canonical `WTS1` shards over any `std::io::Read` (`0` per-record allocs
+/// once internal frame buffer is warmed).
+pub struct Wt02ShardStreamReader<R: Read> {
+    reader: BufReader<R>,
+    frame_buf: Vec<u8>,
+}
+
+impl<R: Read> Wt02ShardStreamReader<R> {
+    pub fn new(reader: R) -> io::Result<Self> {
+        let mut br = BufReader::with_capacity(64 * 1024, reader);
+        let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
+        br.read_exact(&mut hdr)?;
+        if hdr[0..4] != WT02_SHARD_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WTS1 shard magic",
+            ));
+        }
+        let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+        if ver != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported WTS1 shard version {ver}"),
+            ));
+        }
+        Ok(Self {
+            reader: br,
+            frame_buf: Vec::with_capacity(1024),
+        })
+    }
+
+    /// Read the next frame into the internal reusable buffer and return a borrowed [`TapeRecordRef`]
+    /// (`0` heap allocs once buffer capacity is reached).
+    #[inline]
+    pub fn next_record(&mut self) -> io::Result<Option<TapeRecordRef<'_>>> {
+        let mut len_buf = [0u8; 4];
+        match self.reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        self.frame_buf.resize(len, 0);
+        self.reader.read_exact(&mut self.frame_buf)?;
+        let rec = TapeRecordRef::decode(&self.frame_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(Some(rec))
     }
 }

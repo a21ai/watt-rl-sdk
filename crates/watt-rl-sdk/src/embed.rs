@@ -344,26 +344,72 @@ pub fn dot_i8_simd16(a: &[i8], b: &[i8]) -> i32 {
             acc[k] += (x[k] as i32) * (y[k] as i32);
         }
     }
-    let mut sum = acc[0]
-        + acc[1]
-        + acc[2]
-        + acc[3]
-        + acc[4]
-        + acc[5]
-        + acc[6]
-        + acc[7]
-        + acc[8]
-        + acc[9]
-        + acc[10]
-        + acc[11]
-        + acc[12]
-        + acc[13]
-        + acc[14]
-        + acc[15];
+    let mut sum = (((acc[0] + acc[1]) + (acc[2] + acc[3]))
+        + ((acc[4] + acc[5]) + (acc[6] + acc[7])))
+        + (((acc[8] + acc[9]) + (acc[10] + acc[11])) + ((acc[12] + acc[13]) + (acc[14] + acc[15])));
     for (&x, &y) in ar.iter().zip(br.iter()) {
         sum += (x as i32) * (y as i32);
     }
     sum
+}
+
+/// 4-vector simultaneous 16-wide `int8` dot product: loads each 16-byte `query` chunk ONCE
+/// across 4 candidate vectors (`v0..v3`), breaking ILP stalls in `Int8Index` flat-bank scans.
+#[inline(always)]
+#[must_use]
+pub(crate) fn dot4_i8_simd16(
+    q: &[i8],
+    v0: &[i8],
+    v1: &[i8],
+    v2: &[i8],
+    v3: &[i8],
+) -> (i32, i32, i32, i32) {
+    let n = q.len();
+    let (cq, rq) = q.as_chunks::<8>();
+    let (c0, r0) = v0[..n].as_chunks::<8>();
+    let (c1, r1) = v1[..n].as_chunks::<8>();
+    let (c2, r2) = v2[..n].as_chunks::<8>();
+    let (c3, r3) = v3[..n].as_chunks::<8>();
+
+    let mut a0 = [0i32; 8];
+    let mut a1 = [0i32; 8];
+    let mut a2 = [0i32; 8];
+    let mut a3 = [0i32; 8];
+
+    for ((((qv, x0), x1), x2), x3) in cq
+        .iter()
+        .zip(c0.iter())
+        .zip(c1.iter())
+        .zip(c2.iter())
+        .zip(c3.iter())
+    {
+        for k in 0..8 {
+            let qk = qv[k] as i32;
+            a0[k] += qk * (x0[k] as i32);
+            a1[k] += qk * (x1[k] as i32);
+            a2[k] += qk * (x2[k] as i32);
+            a3[k] += qk * (x3[k] as i32);
+        }
+    }
+
+    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
+    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    let mut s2 = ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7]));
+    let mut s3 = ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7]));
+    for ((((&qv, &x0), &x1), &x2), &x3) in rq
+        .iter()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+    {
+        let qk = qv as i32;
+        s0 += qk * (x0 as i32);
+        s1 += qk * (x1 as i32);
+        s2 += qk * (x2 as i32);
+        s3 += qk * (x3 as i32);
+    }
+    (s0, s1, s2, s3)
 }
 
 /// Precompute `1.0 / ||v||_2` for an `int8` vector so repeated cosine queries pay

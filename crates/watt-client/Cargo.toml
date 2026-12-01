@@ -1,6 +1,6 @@
 [package]
 name = "watt-client"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 publish = false
 description = "Thin canonical Watt HTTP client (embeddings, detect, audio, video, sandbox, Cloudflare R2 dataset LRU cache, HotPolicy)"
@@ -13,3 +13,7 @@ serde_json = "1"
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 watt-rl-sdk = { path = "../watt-rl-sdk" }
+
+[dev-dependencies]
+watt-alloc-count = { path = "../alloc-count" }
+watt-store = { path = "../watt-store" }

@@ -29,6 +29,7 @@
 
 pub mod autoloop;
 pub mod embed;
+pub mod engine;
 pub mod env;
 pub mod eval;
 pub mod export;
@@ -60,12 +61,16 @@ pub use embed::{
     EmbedInput, QuantizedVec, QuantizedVecRef, DEFAULT_MATRYOSHKA_DIMS,
     DEFAULT_WATT_EMBED_BASE_URL, WATT_AUDIO_MODEL, WATT_EMBED_MODEL,
 };
+pub use engine::{EpisodeReset, VerifiedEngine, VerifiedPolicy};
 pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
 pub use eval::{latency_decay_ok, summarize_episodes, summarize_episodes_in_place, EvalSummary};
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
-pub use math::{fast_exp_neg_f32, fast_ln_f32, fast_tanh_f32, normalize_obs_f32};
-pub use meta::{PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC};
+pub use math::{
+    fast_exp_neg_f32, fast_ln_f32, fast_ln_pos_4, fast_ln_pos_f32, fast_tanh_f32, fclamp,
+    normalize_obs_f32,
+};
+pub use meta::{stamp_wmd1_footer, PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC};
 pub use multihead::{
     clamped_continuous, ConstraintMask, DecisionHead, HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC,
 };
@@ -79,9 +84,11 @@ pub use shadow::{
 };
 pub use split::{SplitKind, TapeSplit};
 pub use tape::{
-    encode_record_slices, encode_record_slices_magic, record_flags, yyyymmdd_from_ts_ms,
-    RecordKind, SlidingWindowExtractor, TapeError, TapeKey, TapeRecord, TapeRecordRef,
-    TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES,
+    encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
+    encode_record_slices_tagged, record_flags, yyyymmdd_from_ts_ms, RecordKind,
+    SlidingWindowExtractor, TapeError, TapeKey, TapeRecord, TapeRecordRef, Wt02ShardReader,
+    Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION,
+    TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 

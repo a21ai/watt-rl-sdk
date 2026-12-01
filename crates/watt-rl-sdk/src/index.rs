@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::embed::{dot_i8_simd16, QuantizedVec};
+use crate::embed::{dot4_i8_simd16, dot_i8_simd16, QuantizedVec};
 
 /// Owned `(key, value)` pairs returned by [`TapeKvStore::scan_prefix`].
 pub type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -171,58 +171,95 @@ impl Int8Index {
             return 0;
         }
         let mut count = 0usize;
-        let mut min_score = f32::NEG_INFINITY;
+        let mut min_raw = f32::NEG_INFINITY;
 
-        #[inline(always)]
-        fn consider(
+        #[inline(never)]
+        fn insert_top_k(
             id: u64,
-            score: f32,
+            raw_score: f32,
             out: &mut [(u64, f32)],
             count: &mut usize,
-            min_score: &mut f32,
+            min_raw: &mut f32,
         ) {
             let k = out.len();
             if *count < k {
                 let mut pos = *count;
-                while pos > 0 && out[pos - 1].1 < score {
+                while pos > 0 && out[pos - 1].1 < raw_score {
                     out[pos] = out[pos - 1];
                     pos -= 1;
                 }
-                out[pos] = (id, score);
+                out[pos] = (id, raw_score);
                 *count += 1;
                 if *count == k {
-                    *min_score = out[k - 1].1;
+                    *min_raw = out[k - 1].1;
                 }
-            } else if score > *min_score {
+            } else if raw_score > *min_raw {
                 let mut pos = k - 1;
-                while pos > 0 && out[pos - 1].1 < score {
+                while pos > 0 && out[pos - 1].1 < raw_score {
                     out[pos] = out[pos - 1];
                     pos -= 1;
                 }
-                out[pos] = (id, score);
-                *min_score = out[k - 1].1;
+                out[pos] = (id, raw_score);
+                *min_raw = out[k - 1].1;
             }
         }
 
+        let dim = self.dim;
         if self.tombstones == 0 {
-            for ((vec, &inv_n), &id) in self
-                .vecs
-                .chunks_exact(self.dim)
-                .zip(self.inv_norms.iter())
-                .zip(self.ids.iter())
-            {
-                if exclude_id == Some(id) {
-                    continue;
+            let n = self.ids.len();
+            let exclude_slot = exclude_id.and_then(|eid| self.pos.get(&eid).copied());
+            let mut scan_range = |start: usize, end: usize| {
+                let mut i = start;
+                while i + 4 <= end {
+                    let b0 = i * dim;
+                    let (d0, d1, d2, d3) = dot4_i8_simd16(
+                        query,
+                        &self.vecs[b0..b0 + dim],
+                        &self.vecs[b0 + dim..b0 + 2 * dim],
+                        &self.vecs[b0 + 2 * dim..b0 + 3 * dim],
+                        &self.vecs[b0 + 3 * dim..b0 + 4 * dim],
+                    );
+                    let r0 = (d0 as f32) * self.inv_norms[i];
+                    let r1 = (d1 as f32) * self.inv_norms[i + 1];
+                    let r2 = (d2 as f32) * self.inv_norms[i + 2];
+                    let r3 = (d3 as f32) * self.inv_norms[i + 3];
+                    // Fast reject: in the steady state (count == k), >99.9% of 4-packs fail max <= min_raw.
+                    if count < k || r0.max(r1).max(r2.max(r3)) > min_raw {
+                        if count < k || r0 > min_raw {
+                            insert_top_k(self.ids[i], r0, out, &mut count, &mut min_raw);
+                        }
+                        if count < k || r1 > min_raw {
+                            insert_top_k(self.ids[i + 1], r1, out, &mut count, &mut min_raw);
+                        }
+                        if count < k || r2 > min_raw {
+                            insert_top_k(self.ids[i + 2], r2, out, &mut count, &mut min_raw);
+                        }
+                        if count < k || r3 > min_raw {
+                            insert_top_k(self.ids[i + 3], r3, out, &mut count, &mut min_raw);
+                        }
+                    }
+                    i += 4;
                 }
-                let score = (dot_i8_simd16(query, vec) as f32) * (q_inv * inv_n);
-                if count < k || score > min_score {
-                    consider(id, score, out, &mut count, &mut min_score);
+                while i < end {
+                    let vec = &self.vecs[i * dim..(i + 1) * dim];
+                    let r = (dot_i8_simd16(query, vec) as f32) * self.inv_norms[i];
+                    if count < k || r > min_raw {
+                        insert_top_k(self.ids[i], r, out, &mut count, &mut min_raw);
+                    }
+                    i += 1;
                 }
+            };
+            match exclude_slot {
+                Some(ex) if ex < n => {
+                    scan_range(0, ex);
+                    scan_range(ex + 1, n);
+                }
+                _ => scan_range(0, n),
             }
         } else {
             for (((vec, &inv_n), &id), &alive) in self
                 .vecs
-                .chunks_exact(self.dim)
+                .chunks_exact(dim)
                 .zip(self.inv_norms.iter())
                 .zip(self.ids.iter())
                 .zip(self.alive.iter())
@@ -230,11 +267,15 @@ impl Int8Index {
                 if !alive || exclude_id == Some(id) {
                     continue;
                 }
-                let score = (dot_i8_simd16(query, vec) as f32) * (q_inv * inv_n);
-                if count < k || score > min_score {
-                    consider(id, score, out, &mut count, &mut min_score);
+                let r = (dot_i8_simd16(query, vec) as f32) * inv_n;
+                if count < k || r > min_raw {
+                    insert_top_k(id, r, out, &mut count, &mut min_raw);
                 }
             }
+        }
+        // Apply hoisted `q_inv` scale ONCE to the final `count <= k` winners.
+        for slot in out.iter_mut().take(count) {
+            slot.1 *= q_inv;
         }
         count
     }

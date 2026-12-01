@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::RwLock;
 use watt_rl_sdk::TapeKvStore;
 
@@ -58,6 +59,35 @@ impl MemoryKvStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Insert a batch of `(key, value)` pairs under a single write lock.
+    pub fn put_batch(&self, entries: &[(&[u8], &[u8])]) -> Result<(), String> {
+        let mut g = self.map.write().map_err(|_| "lock poisoned".to_string())?;
+        for &(k, v) in entries {
+            g.insert(k.to_vec(), v.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation prefix scan visitor (`0` heap allocs): invokes `visit(key, val)` for up to
+    /// `limit` matching entries (stop early by returning `false`).
+    pub fn scan_prefix_with<F>(&self, prefix: &[u8], limit: usize, mut visit: F) -> Result<usize, String>
+    where
+        F: FnMut(&[u8], &[u8]) -> bool,
+    {
+        let g = self.map.read().map_err(|_| "lock poisoned".to_string())?;
+        let mut count = 0usize;
+        for (k, v) in g.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+            if !k.starts_with(prefix) || count >= limit {
+                break;
+            }
+            count += 1;
+            if !visit(k, v) {
+                break;
+            }
+        }
+        Ok(count)
+    }
 }
 
 impl TapeKvStore for MemoryKvStore {
@@ -86,8 +116,8 @@ impl TapeKvStore for MemoryKvStore {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error> {
         let g = self.map.read().map_err(|_| "lock poisoned".to_string())?;
-        let mut out = Vec::new();
-        for (k, v) in g.range(prefix.to_vec()..) {
+        let mut out = Vec::with_capacity(limit.min(g.len()));
+        for (k, v) in g.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
             if !k.starts_with(prefix) || out.len() >= limit {
                 break;
             }

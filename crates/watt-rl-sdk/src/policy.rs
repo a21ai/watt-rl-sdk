@@ -128,11 +128,11 @@ pub(crate) fn dot_f32_fma8(w: &[f32], x: &[f32]) -> f32 {
     sum
 }
 
-/// 1-weight-row × 4-input-vectors simultaneous 4-wide FMA dot product:
+/// 1-weight-row × 4-input-vectors simultaneous 8-wide FMA dot product:
 /// loads each weight cache line ONCE for 4 parallel environments (4× less RAM bandwidth,
-/// only 4 SIMD accumulators — zero register spills on AArch64 NEON / x86 AVX2).
+/// 8 NEON 128-bit accumulators — zero register spills on AArch64 NEON / x86 AVX2).
 #[inline(always)]
-fn dot_batch4_f32_fma4(
+fn dot_batch4_f32_fma8(
     w: &[f32],
     x0: &[f32],
     x1: &[f32],
@@ -140,16 +140,16 @@ fn dot_batch4_f32_fma4(
     x3: &[f32],
 ) -> (f32, f32, f32, f32) {
     let n = w.len();
-    let (cw, rw) = w.as_chunks::<4>();
-    let (c0, r0) = x0[..n].as_chunks::<4>();
-    let (c1, r1) = x1[..n].as_chunks::<4>();
-    let (c2, r2) = x2[..n].as_chunks::<4>();
-    let (c3, r3) = x3[..n].as_chunks::<4>();
+    let (cw, rw) = w.as_chunks::<8>();
+    let (c0, r0) = x0[..n].as_chunks::<8>();
+    let (c1, r1) = x1[..n].as_chunks::<8>();
+    let (c2, r2) = x2[..n].as_chunks::<8>();
+    let (c3, r3) = x3[..n].as_chunks::<8>();
 
-    let mut s0 = [0.0f32; 4];
-    let mut s1 = [0.0f32; 4];
-    let mut s2 = [0.0f32; 4];
-    let mut s3 = [0.0f32; 4];
+    let mut s0 = [0.0f32; 8];
+    let mut s1 = [0.0f32; 8];
+    let mut s2 = [0.0f32; 8];
+    let mut s3 = [0.0f32; 8];
 
     for ((((wv, a), b), c), d) in cw
         .iter()
@@ -158,7 +158,7 @@ fn dot_batch4_f32_fma4(
         .zip(c2.iter())
         .zip(c3.iter())
     {
-        for k in 0..4 {
+        for k in 0..8 {
             let wk = wv[k];
             s0[k] = wk.mul_add(a[k], s0[k]);
             s1[k] = wk.mul_add(b[k], s1[k]);
@@ -167,10 +167,10 @@ fn dot_batch4_f32_fma4(
         }
     }
 
-    let mut d0 = (s0[0] + s0[1]) + (s0[2] + s0[3]);
-    let mut d1 = (s1[0] + s1[1]) + (s1[2] + s1[3]);
-    let mut d2 = (s2[0] + s2[1]) + (s2[2] + s2[3]);
-    let mut d3 = (s3[0] + s3[1]) + (s3[2] + s3[3]);
+    let mut d0 = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s0[4] + s0[5]) + (s0[6] + s0[7]));
+    let mut d1 = ((s1[0] + s1[1]) + (s1[2] + s1[3])) + ((s1[4] + s1[5]) + (s1[6] + s1[7]));
+    let mut d2 = ((s2[0] + s2[1]) + (s2[2] + s2[3])) + ((s2[4] + s2[5]) + (s2[6] + s2[7]));
+    let mut d3 = ((s3[0] + s3[1]) + (s3[2] + s3[3])) + ((s3[4] + s3[5]) + (s3[6] + s3[7]));
     for ((((&wv, &a), &b), &c), &d) in rw
         .iter()
         .zip(r0.iter())
@@ -242,22 +242,22 @@ pub(crate) fn dot4_f32_fma8(
     (d0, d1, d2, d3)
 }
 
-/// 3-row simultaneous 8-wide FMA dot product (6 NEON 128-bit / 3 AVX2 accumulators,
-/// 24 scalar accumulators <= 32 AArch64 NEON regs — zero register spills!).
+/// 3-row simultaneous 16-wide FMA dot product (12 NEON 128-bit accumulators,
+/// zero register spills on AArch64 NEON; falls back to 8-wide/scalar tail).
 #[inline(always)]
 pub(crate) fn dot3_f32_fma8(r0: &[f32], r1: &[f32], r2: &[f32], x: &[f32]) -> (f32, f32, f32) {
     let n = x.len();
-    let (c0, rem0) = r0[..n].as_chunks::<8>();
-    let (c1, rem1) = r1[..n].as_chunks::<8>();
-    let (c2, rem2) = r2[..n].as_chunks::<8>();
-    let (cx, remx) = x[..n].as_chunks::<8>();
+    let (c0, rem0) = r0[..n].as_chunks::<16>();
+    let (c1, rem1) = r1[..n].as_chunks::<16>();
+    let (c2, rem2) = r2[..n].as_chunks::<16>();
+    let (cx, remx) = x[..n].as_chunks::<16>();
 
-    let mut s0 = [0.0f32; 8];
-    let mut s1 = [0.0f32; 8];
-    let mut s2 = [0.0f32; 8];
+    let mut s0 = [0.0f32; 16];
+    let mut s1 = [0.0f32; 16];
+    let mut s2 = [0.0f32; 16];
 
     for (((a, b), c), xv) in c0.iter().zip(c1.iter()).zip(c2.iter()).zip(cx.iter()) {
-        for k in 0..8 {
+        for k in 0..16 {
             let xk = xv[k];
             s0[k] = a[k].mul_add(xk, s0[k]);
             s1[k] = b[k].mul_add(xk, s1[k]);
@@ -265,9 +265,12 @@ pub(crate) fn dot3_f32_fma8(r0: &[f32], r1: &[f32], r2: &[f32], x: &[f32]) -> (f
         }
     }
 
-    let mut d0 = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s0[4] + s0[5]) + (s0[6] + s0[7]));
-    let mut d1 = ((s1[0] + s1[1]) + (s1[2] + s1[3])) + ((s1[4] + s1[5]) + (s1[6] + s1[7]));
-    let mut d2 = ((s2[0] + s2[1]) + (s2[2] + s2[3])) + ((s2[4] + s2[5]) + (s2[6] + s2[7]));
+    let mut d0 = (((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s0[4] + s0[5]) + (s0[6] + s0[7])))
+        + (((s0[8] + s0[9]) + (s0[10] + s0[11])) + ((s0[12] + s0[13]) + (s0[14] + s0[15])));
+    let mut d1 = (((s1[0] + s1[1]) + (s1[2] + s1[3])) + ((s1[4] + s1[5]) + (s1[6] + s1[7])))
+        + (((s1[8] + s1[9]) + (s1[10] + s1[11])) + ((s1[12] + s1[13]) + (s1[14] + s1[15])));
+    let mut d2 = (((s2[0] + s2[1]) + (s2[2] + s2[3])) + ((s2[4] + s2[5]) + (s2[6] + s2[7])))
+        + (((s2[8] + s2[9]) + (s2[10] + s2[11])) + ((s2[12] + s2[13]) + (s2[14] + s2[15])));
     for (((&a, &b), &c), &xv) in rem0
         .iter()
         .zip(rem1.iter())
@@ -606,6 +609,52 @@ impl MinGruPolicy {
         Ok((policy, meta))
     }
 
+    /// Load a self-describing `.bin` file carrying a trailing `WMD1` footer and **refuse to load**
+    /// unless `meta.schema_hash == expected_schema_hash` (non-zero).
+    pub fn from_bin_bytes_verified(
+        bytes: &[u8],
+        expected_schema_hash: u64,
+    ) -> Result<(Self, crate::meta::PolicyMetadata), PolicyError> {
+        let (policy, meta) = Self::from_bin_with_footer(bytes)?;
+        if expected_schema_hash == 0 || meta.schema_hash != expected_schema_hash {
+            return Err(PolicyError::InvalidShape(format!(
+                "policy schema_hash mismatch: checkpoint=0x{:016x}, runtime=0x{:016x}",
+                meta.schema_hash, expected_schema_hash
+            )));
+        }
+        Ok((policy, meta))
+    }
+
+    /// Replay historical `(stream_id, obs)` steps into `state` so a freshly started or
+    /// hot-reloaded policy NEVER serves from a cold all-zero `MinGruState` (`0` allocs).
+    pub fn warmup_from_tape<'a, I>(
+        &self,
+        state: &mut MinGruState,
+        steps: I,
+        stream_mask: u64,
+        min_warmup_steps: usize,
+    ) -> crate::guard::WarmupReport
+    where
+        I: IntoIterator<Item = (u8, &'a [f32])>,
+    {
+        let mut replayed = 0usize;
+        let mut skipped = 0usize;
+        for (stream_id, obs) in steps {
+            let bit = if stream_id < 64 { 1u64 << stream_id } else { 0 };
+            if (stream_mask & bit) == 0 || obs.len() != self.obs_dim {
+                skipped += 1;
+                continue;
+            }
+            self.forward_backbone(obs, state);
+            replayed += 1;
+        }
+        crate::guard::WarmupReport {
+            steps_replayed: replayed,
+            steps_skipped: skipped,
+            is_warm: replayed >= min_warmup_steps,
+        }
+    }
+
     pub fn from_bin_bytes(
         bytes: &[u8],
         obs_dim: usize,
@@ -632,25 +681,60 @@ impl MinGruPolicy {
 
         let mut off = 0usize;
         let w_enc = read_floats(&mut off, hidden * obs_dim);
-        let dec_all = read_floats(&mut off, (num_actions + 1) * hidden);
-        let w_dec = dec_all[..num_actions * hidden].to_vec();
-        let w_val = dec_all[num_actions * hidden..(num_actions + 1) * hidden].to_vec();
-        let mut w_mingru = Vec::with_capacity(num_layers);
+        off = align16(off);
+        let dec_bytes = &bytes[off..off + num_actions * hidden * 4];
+        let w_dec: Vec<f32> = dec_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let val_off = off + num_actions * hidden * 4;
+        let val_bytes = &bytes[val_off..val_off + hidden * 4];
+        let w_val: Vec<f32> = val_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        off += (num_actions + 1) * hidden * 4;
+
+        // Directly interleave [3*H, H] -> [H, 3, H] from raw bytes with ZERO intermediate Vecs.
+        let layer_f32 = 3 * hidden * hidden;
+        let block_bytes = hidden * hidden * 4;
+        let row_bytes = hidden * 4;
+        let mut w_mingru_interleaved = Vec::with_capacity(num_layers * layer_f32);
         for _ in 0..num_layers {
-            w_mingru.push(read_floats(&mut off, 3 * hidden * hidden));
+            off = align16(off);
+            let layer_slice = &bytes[off..off + layer_f32 * 4];
+            for h in 0..hidden {
+                let r = h * row_bytes;
+                for part in 0..3 {
+                    let s = part * block_bytes + r;
+                    let (chunks, _) = layer_slice[s..s + row_bytes].as_chunks::<4>();
+                    w_mingru_interleaved.extend(chunks.iter().map(|&c| f32::from_le_bytes(c)));
+                }
+            }
+            off += layer_f32 * 4;
         }
 
-        Self::from_parts(
+        if obs_dim == 0 || hidden == 0 || num_actions == 0 {
+            return Err(PolicyError::InvalidShape(format!(
+                "obs_dim={obs_dim}, hidden={hidden}, num_actions={num_actions} must be > 0"
+            )));
+        }
+
+        Ok(Self {
             obs_dim,
             hidden,
             num_layers,
             num_actions,
-            0,
+            frames_seen: 0,
             w_enc,
-            w_mingru,
+            w_mingru_interleaved,
             w_dec,
-            Some(w_val),
-        )
+            w_val: Some(w_val),
+        })
     }
 
     /// Load a raw PufferLib 4.0 `.bin` checkpoint from disk.
@@ -797,10 +881,28 @@ impl MinGruPolicy {
     pub fn forward_step<'a>(&self, obs: &[f32], state: &'a mut MinGruState) -> &'a [f32] {
         self.forward_backbone(obs, state);
         let h_dim = self.hidden;
+        let n_act = self.num_actions;
         let x_slice = &state.x[..h_dim];
-        for (a, slot) in state.logits.iter_mut().enumerate().take(self.num_actions) {
+        let mut a = 0usize;
+        while a + 4 <= n_act {
+            let b0 = a * h_dim;
+            let (d0, d1, d2, d3) = dot4_f32_fma8(
+                &self.w_dec[b0..b0 + h_dim],
+                &self.w_dec[b0 + h_dim..b0 + 2 * h_dim],
+                &self.w_dec[b0 + 2 * h_dim..b0 + 3 * h_dim],
+                &self.w_dec[b0 + 3 * h_dim..b0 + 4 * h_dim],
+                x_slice,
+            );
+            state.logits[a] = d0;
+            state.logits[a + 1] = d1;
+            state.logits[a + 2] = d2;
+            state.logits[a + 3] = d3;
+            a += 4;
+        }
+        while a < n_act {
             let w_row = &self.w_dec[a * h_dim..(a + 1) * h_dim];
-            *slot = dot_f32_fma8(w_row, x_slice);
+            state.logits[a] = dot_f32_fma8(w_row, x_slice);
+            a += 1;
         }
         &state.logits
     }
@@ -866,16 +968,16 @@ impl MinGruPolicy {
             &obs[3][..obs_dim],
         );
 
-        // 1. Encoder: each w_enc row loaded ONCE for all 4 streams
+        // 1. Encoder: each w_enc row loaded ONCE for all 4 streams (8-wide FMA)
         for (row, w_row) in self.w_enc.chunks_exact(obs_dim).enumerate().take(h_dim) {
-            let (d0, d1, d2, d3) = dot_batch4_f32_fma4(w_row, o0, o1, o2, o3);
+            let (d0, d1, d2, d3) = dot_batch4_f32_fma8(w_row, o0, o1, o2, o3);
             s0.x[row] = d0;
             s1.x[row] = d1;
             s2.x[row] = d2;
             s3.x[row] = d3;
         }
 
-        // 2. Stacked MinGRU layers: each weight row loaded ONCE for all 4 streams
+        // 2. Stacked MinGRU layers: each weight row loaded ONCE for all 4 streams (8-wide FMA)
         let row_triple = 3 * h_dim;
         let layer_stride = h_dim * row_triple;
         for layer in 0..self.num_layers {
@@ -892,9 +994,9 @@ impl MinGruPolicy {
                 let wh = &w_triple[..h_dim];
                 let wg = &w_triple[h_dim..2 * h_dim];
                 let wp = &w_triple[2 * h_dim..row_triple];
-                let (h0, h1, h2, h3) = dot_batch4_f32_fma4(wh, x0, x1, x2, x3);
-                let (g0, g1, g2, g3) = dot_batch4_f32_fma4(wg, x0, x1, x2, x3);
-                let (p0, p1, p2, p3) = dot_batch4_f32_fma4(wp, x0, x1, x2, x3);
+                let (h0, h1, h2, h3) = dot_batch4_f32_fma8(wh, x0, x1, x2, x3);
+                let (g0, g1, g2, g3) = dot_batch4_f32_fma8(wg, x0, x1, x2, x3);
+                let (p0, p1, p2, p3) = dot_batch4_f32_fma8(wp, x0, x1, x2, x3);
 
                 #[inline(always)]
                 fn update_unit(
@@ -925,7 +1027,7 @@ impl MinGruPolicy {
             std::mem::swap(&mut s3.x, &mut s3.next_x);
         }
 
-        // 3. Decoder: each w_dec row loaded ONCE for all 4 streams
+        // 3. Decoder: each w_dec row loaded ONCE for all 4 streams (8-wide FMA)
         let mut best_a = [0usize; 4];
         let mut best_v = [f32::NEG_INFINITY; 4];
         for (a, w_row) in self
@@ -934,7 +1036,7 @@ impl MinGruPolicy {
             .enumerate()
             .take(self.num_actions)
         {
-            let (l0, l1, l2, l3) = dot_batch4_f32_fma4(
+            let (l0, l1, l2, l3) = dot_batch4_f32_fma8(
                 w_row,
                 &s0.x[..h_dim],
                 &s1.x[..h_dim],

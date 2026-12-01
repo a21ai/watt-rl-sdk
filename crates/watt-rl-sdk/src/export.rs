@@ -89,6 +89,9 @@ pub struct EpisodeExporter {
     /// Used only when `options.join_delayed_rewards` is enabled.
     rewards_buf: Vec<f32>,
     seq_to_step: HashMap<u64, usize>,
+    filter_stream_id: Option<u16>,
+    filter_schema_hash: Option<u64>,
+    skipped_filtered: u64,
     num_steps: u64,
     num_episodes: u64,
     num_ssl_events: u64,
@@ -139,6 +142,9 @@ impl EpisodeExporter {
             zero_act_bytes: vec![0u8; num_heads * 4],
             rewards_buf: Vec::new(),
             seq_to_step: HashMap::new(),
+            filter_stream_id: None,
+            filter_schema_hash: None,
+            skipped_filtered: 0,
             out_dir: dir,
             obs_dim,
             num_heads,
@@ -152,6 +158,39 @@ impl EpisodeExporter {
         })
     }
 
+    /// Filter exported records to a single `stream_id` (skipping unrelated streams).
+    #[inline]
+    #[must_use]
+    pub const fn with_stream_filter(mut self, stream_id: u16) -> Self {
+        self.filter_stream_id = Some(stream_id);
+        self
+    }
+
+    /// Filter exported records to a single `FeatureCodec::schema_hash()` (preventing
+    /// multi-schema collisions in a shared `CF_TAPE`).
+    #[inline]
+    #[must_use]
+    pub const fn with_schema_filter(mut self, schema_hash: u64) -> Self {
+        self.filter_schema_hash = Some(schema_hash);
+        self
+    }
+
+    /// Filter exported records by both `(stream_id, schema_hash)`.
+    #[inline]
+    #[must_use]
+    pub const fn with_stream_and_schema(mut self, stream_id: u16, schema_hash: u64) -> Self {
+        self.filter_stream_id = Some(stream_id);
+        self.filter_schema_hash = Some(schema_hash);
+        self
+    }
+
+    /// Number of tape records skipped due to `(stream_id, schema_hash)` filters.
+    #[inline]
+    #[must_use]
+    pub const fn skipped_filtered(&self) -> u64 {
+        self.skipped_filtered
+    }
+
     /// Stream one raw `(TapeKey, &[u8])` entry from RocksDB `CF_TAPE`.
     ///
     /// With default options (`EpisodeExporter::create`), performs **`0` heap allocations** per record.
@@ -162,6 +201,18 @@ impl EpisodeExporter {
     #[inline]
     pub fn push_record_bytes(&mut self, key: TapeKey, value: &[u8]) -> Result<bool, ExportError> {
         let rec = TapeRecordRef::decode(value)?;
+        if let Some(expected_stream) = self.filter_stream_id {
+            if rec.stream_id != expected_stream {
+                self.skipped_filtered += 1;
+                return Ok(false);
+            }
+        }
+        if let Some(expected_schema) = self.filter_schema_hash {
+            if rec.kind != RecordKind::Reward && rec.schema_hash() != expected_schema {
+                self.skipped_filtered += 1;
+                return Ok(false);
+            }
+        }
         match rec.kind {
             RecordKind::Reward => {
                 if self.options.join_delayed_rewards {
@@ -292,14 +343,22 @@ impl EpisodeExporter {
                 got: actions.len(),
             });
         }
-        self.scratch.clear();
-        for &v in obs {
-            self.scratch.extend_from_slice(&v.to_le_bytes());
+        let obs_bytes = obs.len() * 4;
+        self.scratch.resize(obs_bytes, 0);
+        for (chunk, &v) in self.scratch.as_chunks_mut::<4>().0.iter_mut().zip(obs.iter()) {
+            *chunk = v.to_le_bytes();
         }
         self.obs_w.write_all(&self.scratch)?;
-        self.scratch.clear();
-        for &a in actions {
-            self.scratch.extend_from_slice(&a.to_le_bytes());
+        let act_bytes = actions.len() * 4;
+        self.scratch.resize(act_bytes, 0);
+        for (chunk, &a) in self
+            .scratch
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(actions.iter())
+        {
+            *chunk = a.to_le_bytes();
         }
         self.act_w.write_all(&self.scratch)?;
         if self.options.join_delayed_rewards {

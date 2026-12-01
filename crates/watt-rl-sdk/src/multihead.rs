@@ -181,14 +181,28 @@ impl DecisionHead {
     #[inline]
     pub fn project(&self, x: &[f32], logits_out: &mut [f32]) {
         let h = x.len();
-        debug_assert!(logits_out.len() >= self.num_actions);
-        for ((row, &b), out) in self
-            .weight
-            .chunks_exact(h)
-            .zip(self.bias.iter())
-            .zip(logits_out.iter_mut().take(self.num_actions))
-        {
-            *out = dot_f32_fma8(row, x) + b;
+        let n = self.num_actions;
+        debug_assert!(logits_out.len() >= n);
+        let mut a = 0usize;
+        while a + 4 <= n {
+            let b0 = a * h;
+            let (d0, d1, d2, d3) = dot4_f32_fma8(
+                &self.weight[b0..b0 + h],
+                &self.weight[b0 + h..b0 + 2 * h],
+                &self.weight[b0 + 2 * h..b0 + 3 * h],
+                &self.weight[b0 + 3 * h..b0 + 4 * h],
+                x,
+            );
+            logits_out[a] = d0 + self.bias[a];
+            logits_out[a + 1] = d1 + self.bias[a + 1];
+            logits_out[a + 2] = d2 + self.bias[a + 2];
+            logits_out[a + 3] = d3 + self.bias[a + 3];
+            a += 4;
+        }
+        while a < n {
+            let row = &self.weight[a * h..(a + 1) * h];
+            logits_out[a] = dot_f32_fma8(row, x) + self.bias[a];
+            a += 1;
         }
     }
 
@@ -197,19 +211,40 @@ impl DecisionHead {
     #[must_use]
     pub fn argmax(&self, x: &[f32]) -> usize {
         let h = x.len();
+        let n = self.num_actions;
         let mut best_a = 0usize;
         let mut best_v = f32::NEG_INFINITY;
-        for (a, (row, &b)) in self
-            .weight
-            .chunks_exact(h)
-            .zip(self.bias.iter())
-            .enumerate()
-        {
-            let v = dot_f32_fma8(row, x) + b;
+        let mut a = 0usize;
+        while a + 4 <= n {
+            let b0 = a * h;
+            let (d0, d1, d2, d3) = dot4_f32_fma8(
+                &self.weight[b0..b0 + h],
+                &self.weight[b0 + h..b0 + 2 * h],
+                &self.weight[b0 + 2 * h..b0 + 3 * h],
+                &self.weight[b0 + 3 * h..b0 + 4 * h],
+                x,
+            );
+            let vals = [
+                d0 + self.bias[a],
+                d1 + self.bias[a + 1],
+                d2 + self.bias[a + 2],
+                d3 + self.bias[a + 3],
+            ];
+            for (k, &v) in vals.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_a = a + k;
+                }
+            }
+            a += 4;
+        }
+        while a < n {
+            let v = dot_f32_fma8(&self.weight[a * h..(a + 1) * h], x) + self.bias[a];
             if v > best_v {
                 best_v = v;
                 best_a = a;
             }
+            a += 1;
         }
         best_a
     }
@@ -300,15 +335,9 @@ impl DecisionHead {
     /// Ideal for multi-label classification and binary AUC heads (e.g. ASG Stefan-Voice / Spam).
     #[inline]
     pub fn sigmoid_probs(&self, x: &[f32], probs_out: &mut [f32]) {
-        let h = x.len();
-        debug_assert!(probs_out.len() >= self.num_actions);
-        for ((row, &b), out) in self
-            .weight
-            .chunks_exact(h)
-            .zip(self.bias.iter())
-            .zip(probs_out.iter_mut().take(self.num_actions))
-        {
-            *out = sigmoid(dot_f32_fma8(row, x) + b);
+        self.project(x, probs_out);
+        for out in probs_out.iter_mut().take(self.num_actions) {
+            *out = sigmoid(*out);
         }
     }
 
@@ -796,21 +825,19 @@ impl MultiHeadPolicy {
             head_meta.push((name, kind, nact));
         }
 
+        if obs_dim == 0 || hidden == 0 || num_layers == 0 || num_heads == 0 {
+            return Err(PolicyError::InvalidShape(
+                "obs_dim, hidden, num_layers, and heads must be non-zero".into(),
+            ));
+        }
+
         let read_f32s = |pos: &mut usize, count: usize| -> Result<Vec<f32>, PolicyError> {
             let need = count * 4;
             if *pos + need > bytes.len() {
                 return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
             }
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let o = *pos + i * 4;
-                out.push(f32::from_le_bytes([
-                    bytes[o],
-                    bytes[o + 1],
-                    bytes[o + 2],
-                    bytes[o + 3],
-                ]));
-            }
+            let (chunks, _) = bytes[*pos..*pos + need].as_chunks::<4>();
+            let out: Vec<f32> = chunks.iter().map(|&c| f32::from_le_bytes(c)).collect();
             *pos += need;
             Ok(out)
         };
@@ -818,13 +845,35 @@ impl MultiHeadPolicy {
         pos = align16(pos);
         let enc_w = read_f32s(&mut pos, hidden * obs_dim)?;
         let enc_b = read_f32s(&mut pos, hidden)?;
-        let mut layers_w = Vec::with_capacity(num_layers);
-        let mut layers_bias = Vec::with_capacity(num_layers);
+
+        // Directly interleave stacked [3*H, H] -> [H, 3, H] from raw bytes (zero intermediate Vecs!).
+        let hh = hidden * hidden;
+        let block_bytes = hh * 4;
+        let row_bytes = hidden * 4;
+        let layer_bytes = 3 * block_bytes;
+        let bias_bytes = 3 * row_bytes;
+        let mut layers_interleaved = Vec::with_capacity(num_layers * 3 * hh);
+        let mut layers_bias = Vec::with_capacity(num_layers * 3 * hidden);
         for _ in 0..num_layers {
             pos = align16(pos);
-            layers_w.push(read_f32s(&mut pos, 3 * hidden * hidden)?);
-            layers_bias.push(read_f32s(&mut pos, 3 * hidden)?);
+            if pos + layer_bytes + bias_bytes > bytes.len() {
+                return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
+            }
+            let layer_slice = &bytes[pos..pos + layer_bytes];
+            for row in 0..hidden {
+                let r = row * row_bytes;
+                for part in 0..3 {
+                    let s = part * block_bytes + r;
+                    let (chunks, _) = layer_slice[s..s + row_bytes].as_chunks::<4>();
+                    layers_interleaved.extend(chunks.iter().map(|&c| f32::from_le_bytes(c)));
+                }
+            }
+            pos += layer_bytes;
+            let (b_chunks, _) = bytes[pos..pos + bias_bytes].as_chunks::<4>();
+            layers_bias.extend(b_chunks.iter().map(|&c| f32::from_le_bytes(c)));
+            pos += bias_bytes;
         }
+
         let mut heads = Vec::with_capacity(num_heads);
         for (name, kind, nact) in head_meta {
             pos = align16(pos);
@@ -835,24 +884,32 @@ impl MultiHeadPolicy {
         let (value_w, value_b) = if has_value {
             pos = align16(pos);
             let vw = read_f32s(&mut pos, hidden)?;
-            let vb = read_f32s(&mut pos, 1)?[0];
+            if pos + 4 > bytes.len() {
+                return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
+            }
+            let vb = f32::from_le_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]);
             (vw, vb)
         } else {
             (Vec::new(), 0.0)
         };
 
-        Self::new(
+        Ok(Self {
             obs_dim,
             hidden,
             num_layers,
             enc_w,
             enc_b,
-            layers_w,
+            layers_interleaved,
             layers_bias,
             heads,
             value_w,
             value_b,
-        )
+        })
     }
 
     /// Load a `PolicyV6` binary file from disk.

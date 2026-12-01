@@ -7,10 +7,10 @@
 //! and atomically hot-swap champions (`.wrl6`, `.bin`, `.json`) with zero downtime and
 //! instant 1-step rollback — all with **zero external dependencies**.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -413,6 +413,51 @@ pub enum PromoteOutcome {
     RejectedDidNotBeatChampion,
 }
 
+#[derive(Debug, Default)]
+struct PollCache {
+    mtime_ns: AtomicU64,
+    size: AtomicU64,
+    generation: AtomicU64,
+}
+
+fn parse_generation_bytes(bytes: &[u8]) -> u64 {
+    const NEEDLE: &[u8] = b"\"generation\":";
+    let Some(pos) = bytes.windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
+        return 0;
+    };
+    let mut i = pos + NEEDLE.len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut val = 0u64;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
+        i += 1;
+    }
+    val
+}
+
+fn read_generation_zero_alloc(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return 0;
+    };
+    parse_generation_bytes(&buf[..n])
+}
+
+fn metadata_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    Some((mtime_ns, meta.len()))
+}
+
 /// Format-agnostic atomic on-disk champion checkpoint manager (`champion.{wrl6,bin,json}` +
 /// `prev_*` 1-step rollback + monotonic generation counter for zero-downtime hot-reload).
 ///
@@ -422,6 +467,9 @@ pub enum PromoteOutcome {
 pub struct ChampionStore {
     dir: PathBuf,
     filename: String,
+    champion_path: PathBuf,
+    meta_path: PathBuf,
+    poll_cache: Arc<PollCache>,
 }
 
 impl ChampionStore {
@@ -437,16 +485,22 @@ impl ChampionStore {
     ) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        let filename = filename.into();
+        let champion_path = dir.join(&filename);
+        let meta_path = dir.join("champion_meta.json");
         Ok(Self {
             dir,
-            filename: filename.into(),
+            filename,
+            champion_path,
+            meta_path,
+            poll_cache: Arc::new(PollCache::default()),
         })
     }
 
     #[inline]
     #[must_use]
     pub fn champion_path(&self) -> PathBuf {
-        self.dir.join(&self.filename)
+        self.champion_path.clone()
     }
 
     #[inline]
@@ -458,31 +512,39 @@ impl ChampionStore {
     #[inline]
     #[must_use]
     pub fn meta_path(&self) -> PathBuf {
-        self.dir.join("champion_meta.json")
+        self.meta_path.clone()
     }
 
     /// Read the current monotonic champion generation (`0` if none promoted yet).
     #[must_use]
     pub fn champion_generation(&self) -> u64 {
-        let Ok(s) = fs::read_to_string(self.meta_path()) else {
+        let Some((mtime_ns, size)) = metadata_stamp(&self.meta_path) else {
             return 0;
         };
-        let Some(pos) = s.find("\"generation\":") else {
-            return 0;
-        };
-        let rest = s[pos + 13..].trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse().unwrap_or(0)
+        if mtime_ns != 0
+            && self.poll_cache.mtime_ns.load(Ordering::Relaxed) == mtime_ns
+            && self.poll_cache.size.load(Ordering::Relaxed) == size
+        {
+            return self.poll_cache.generation.load(Ordering::Relaxed);
+        }
+        let gen = read_generation_zero_alloc(&self.meta_path);
+        self.poll_cache.generation.store(gen, Ordering::Relaxed);
+        self.poll_cache.size.store(size, Ordering::Relaxed);
+        self.poll_cache.mtime_ns.store(mtime_ns, Ordering::Release);
+        gen
     }
 
-    /// Zero-downtime hot-reload poll: returns `Some(champion_path)` when a newer generation has
-    /// been atomically promoted, updating `last_seen_gen` in place.
+    /// Zero-downtime, zero-allocation hot-reload poll: returns `Some(champion_path)` when a
+    /// newer generation has been atomically promoted, updating `last_seen_gen` in place.
+    ///
+    /// When `champion_meta.json` mtime/size is unchanged, completes in a single `stat()` syscall
+    /// with **`0` heap allocations**.
     #[must_use]
     pub fn poll_reload(&self, last_seen_gen: &mut u64) -> Option<PathBuf> {
         let cur = self.champion_generation();
-        if cur > *last_seen_gen && self.champion_path().exists() {
+        if cur > *last_seen_gen && self.champion_path.exists() {
             *last_seen_gen = cur;
-            Some(self.champion_path())
+            Some(self.champion_path.clone())
         } else {
             None
         }

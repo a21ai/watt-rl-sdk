@@ -9,15 +9,11 @@ pub fn fclamp(x: f32, lo: f32, hi: f32) -> f32 {
     x.max(lo).min(hi)
 }
 
-/// Fast division-free degree-5 Remez natural logarithm for positive `f32`
-/// (`< 2e-5` max abs err, exact `ln(1.0) == 0.0`, `0` allocs).
-/// Returns `0.0` for non-positive or non-finite inputs.
+/// Branchless minimax Remez natural logarithm for strictly positive finite `f32` (`x > 0.0`)
+/// (`max_abs_err = 1.48e-5`, exact `ln(1.0) == 0.0`, `0` allocs, no NaN/<=0 branch).
 #[inline(always)]
 #[must_use]
-pub fn fast_ln_f32(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
-        return 0.0;
-    }
+pub fn fast_ln_pos_f32(x: f32) -> f32 {
     // Range-reduce m into [sqrt(0.5), sqrt(2)) so |f| <= 0.4142 (zero division!)
     let bits = x.to_bits();
     let shifted = bits.wrapping_add(0x3F80_0000 - 0x3F35_04F3);
@@ -25,12 +21,40 @@ pub fn fast_ln_f32(x: f32) -> f32 {
     let m = f32::from_bits((shifted & 0x007F_FFFF) + 0x3F35_04F3);
     let f = m - 1.0;
     let f2 = f * f;
-    // Degree-5 Estrin polynomial for ln(1 + f) on [sqrt(0.5)-1, sqrt(2)-1]
-    let p01 = f.mul_add(-0.499_999_85, 1.0);
-    let p23 = f.mul_add(-0.249_986_88, 0.333_331_4);
-    let p45 = f.mul_add(-0.166_195_3, 0.199_919_6);
-    let ln_m = f * (p01 + f2 * (p23 + f2 * p45));
+    // Degree-5 minimax Remez Estrin polynomial for ln(1 + f) on [sqrt(0.5)-1, sqrt(2)-1]:
+    // c2 = -0.49933937, c3 = 0.33586797, c4 = -0.2721477, c5 = 0.17958838
+    let q01 = f.mul_add(0.335_867_97, -0.499_339_37);
+    let q23 = f.mul_add(0.179_588_38, -0.272_147_7);
+    let poly = f2.mul_add(q23, q01);
+    let ln_m = f2.mul_add(poly, f);
     (exp as f32).mul_add(core::f32::consts::LN_2, ln_m)
+}
+
+/// 4-wide SIMD-friendly branchless minimax Remez natural logarithm for 4 strictly positive
+/// finite `f32` values (`max_abs_err = 1.48e-5`, exact `ln(1.0) == 0.0`, `0` allocs).
+///
+/// Auto-vectorizes cleanly to 4-lane NEON `fmla.4s` / SSE-AVX `vfmadd231ps` under
+/// `#![forbid(unsafe_code)]`.
+#[inline(always)]
+#[must_use]
+pub fn fast_ln_pos_4(xs: [f32; 4]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        out[i] = fast_ln_pos_f32(xs[i]);
+    }
+    out
+}
+
+/// Fast division-free degree-5 minimax Remez natural logarithm for `f32`
+/// (`max_abs_err = 1.48e-5`, exact `ln(1.0) == 0.0`, `0` allocs).
+/// Returns `0.0` for non-positive or non-finite inputs.
+#[inline(always)]
+#[must_use]
+pub fn fast_ln_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    fast_ln_pos_f32(x)
 }
 
 /// Fast branchless `exp(-x)` for `x >= 0.0` (clamped to `[0.0, 1.0]`, zero allocations).
@@ -90,9 +114,28 @@ mod tests {
 
     #[test]
     fn fast_math_matches_std_within_tolerance() {
-        for &x in &[0.05f32, 0.25, 1.0, std::f32::consts::E, 10.0, 1000.0] {
-            let err = (fast_ln_f32(x) - x.ln()).abs();
-            assert!(err < 2e-3, "fast_ln({x}) err={err}");
+        assert_eq!(fast_ln_f32(1.0), 0.0);
+        assert_eq!(fast_ln_pos_f32(1.0), 0.0);
+        assert_eq!(fast_ln_f32(0.0), 0.0);
+        assert_eq!(fast_ln_f32(-5.0), 0.0);
+        assert_eq!(fast_ln_f32(f32::NAN), 0.0);
+        assert_eq!(fclamp(5.0, 0.0, 3.0), 3.0);
+        assert_eq!(fclamp(-2.0, 0.0, 3.0), 0.0);
+
+        let mut max_err = 0.0f32;
+        for i in 1..=10_000 {
+            let x = (i as f32) * 0.01;
+            let err = (fast_ln_pos_f32(x) - x.ln()).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(max_err < 1.6e-5, "fast_ln_pos_f32 max_err={max_err}");
+
+        let xs = [0.25f32, 1.0, std::f32::consts::E, 100.0];
+        let ys = fast_ln_pos_4(xs);
+        for i in 0..4 {
+            assert!((ys[i] - xs[i].ln()).abs() < 1.6e-5);
         }
         for &x in &[0.0f32, 0.1, 0.5, 1.0, 3.0, 8.0] {
             let err = (fast_exp_neg_f32(x) - (-x).exp()).abs();

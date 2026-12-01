@@ -11,7 +11,9 @@
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,14 +30,32 @@ pub struct R2Config {
 }
 
 impl R2Config {
-    /// Load from `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY`.
+    /// Load from `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`,
+    /// `WATT_R2_SECRET_ACCESS_KEY`, automatically falling back to `~/.config/watt/r2.env`
+    /// if any env var is unset.
     pub fn from_env() -> Result<Self, String> {
-        let get = |k: &str| {
+        Self::from_env_or_file(None)
+    }
+
+    /// Load from `WATT_R2_*` env vars, falling back to `env_file` (or `~/.config/watt/r2.env`
+    /// when `None`) so services never duplicate `r2.env` parsing boilerplate.
+    pub fn from_env_or_file(env_file: Option<&Path>) -> Result<Self, String> {
+        let env_var = |k: &str| {
             std::env::var(k)
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("missing env var {k}"))
+        };
+        let file_map = load_r2_env_file(env_file);
+        let get = |k: &str| {
+            env_var(k)
+                .or_else(|| {
+                    file_map
+                        .iter()
+                        .find(|(fk, _)| fk == k)
+                        .map(|(_, fv)| fv.clone())
+                })
+                .ok_or_else(|| format!("missing R2 config `{k}` (not in env or r2.env)"))
         };
         Ok(Self {
             endpoint: get("WATT_R2_ENDPOINT")?.trim_end_matches('/').to_string(),
@@ -51,42 +71,283 @@ impl R2Config {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let (date_stamp, amz_date) = format_utc_stamp(now);
+        let (date_buf, full_buf) = format_utc_stamp_stack(now);
+        let date_stamp = std::str::from_utf8(&date_buf).unwrap_or("19700101");
+        let amz_date = std::str::from_utf8(&full_buf).unwrap_or("19700101T000000Z");
         let region = "auto";
         let service = "s3";
         let host = self
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://");
-        let canonical_uri = format!("/{}/{}", self.bucket, object_key.trim_start_matches('/'));
-        let credential = format!(
-            "{}/{}/{}/{}/aws4_request",
-            self.access_key_id, date_stamp, region, service
-        );
-        let canonical_qs = format!(
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={}&X-Amz-Expires={}&X-Amz-SignedHeaders=host",
-            pct_encode(&credential),
-            amz_date,
-            expires_secs.clamp(60, 86_400)
-        );
-        let canonical_req = format!(
-            "{method}\n{canonical_uri}\n{canonical_qs}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
-        );
-        let req_hash = hex::encode(Sha256::digest(canonical_req.as_bytes()));
-        let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-        let sig = sign_v4(
+        let clean_key = object_key.trim_start_matches('/');
+        let expires = expires_secs.clamp(60, 86_400);
+
+        // Build canonical_qs once into a single pre-sized buffer.
+        let mut canonical_qs = String::with_capacity(160 + self.access_key_id.len());
+        canonical_qs.push_str("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=");
+        push_pct_encoded(&mut canonical_qs, &self.access_key_id);
+        canonical_qs.push_str("%2F");
+        canonical_qs.push_str(date_stamp);
+        canonical_qs.push_str("%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=");
+        canonical_qs.push_str(amz_date);
+        canonical_qs.push_str("&X-Amz-Expires=");
+        let _ = write!(&mut canonical_qs, "{expires}");
+        canonical_qs.push_str("&X-Amz-SignedHeaders=host");
+
+        // Hash canonical request directly without allocating an intermediate String.
+        let mut hasher = Sha256::new();
+        hasher.update(method.as_bytes());
+        hasher.update(b"\n/");
+        hasher.update(self.bucket.as_bytes());
+        hasher.update(b"/");
+        hasher.update(clean_key.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(canonical_qs.as_bytes());
+        hasher.update(b"\nhost:");
+        hasher.update(host.as_bytes());
+        hasher.update(b"\n\nhost\nUNSIGNED-PAYLOAD");
+        let req_digest: [u8; 32] = hasher.finalize().into();
+        let req_hex = hex_encode_32(&req_digest);
+
+        // Build string-to-sign on the stack (fixed max size: 22 + 16 + 1 + 29 + 1 + 64 = 133 bytes).
+        let mut sts = [0u8; 160];
+        let mut slen = 0usize;
+        let mut push_sts = |b: &[u8]| {
+            sts[slen..slen + b.len()].copy_from_slice(b);
+            slen += b.len();
+        };
+        push_sts(b"AWS4-HMAC-SHA256\n");
+        push_sts(amz_date.as_bytes());
+        push_sts(b"\n");
+        push_sts(date_stamp.as_bytes());
+        push_sts(b"/auto/s3/aws4_request\n");
+        push_sts(&req_hex);
+
+        let sig_bytes = sign_v4_stack(
             &self.secret_access_key,
-            &date_stamp,
-            region,
-            service,
-            &string_to_sign,
+            date_stamp.as_bytes(),
+            region.as_bytes(),
+            service.as_bytes(),
+            &sts[..slen],
         );
-        format!(
-            "{}{}?{}&X-Amz-Signature={}",
-            self.endpoint, canonical_uri, canonical_qs, sig
-        )
+        let sig_hex = hex_encode_32(&sig_bytes);
+
+        let mut url = String::with_capacity(
+            self.endpoint.len() + 2 + self.bucket.len() + clean_key.len() + 1 + canonical_qs.len() + 81,
+        );
+        url.push_str(&self.endpoint);
+        url.push('/');
+        url.push_str(&self.bucket);
+        url.push('/');
+        url.push_str(clean_key);
+        url.push('?');
+        url.push_str(&canonical_qs);
+        url.push_str("&X-Amz-Signature=");
+        url.push_str(std::str::from_utf8(&sig_hex).unwrap_or(""));
+        url
     }
+
+    /// Upload `bytes` to `object_key` using an S3v4 presigned `PUT` URL.
+    pub fn put_object(
+        &self,
+        agent: &ureq::Agent,
+        object_key: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let url = self.presign_url("PUT", object_key, 900);
+        agent
+            .put(&url)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(bytes)
+            .map_err(|e| format!("R2 PUT {object_key} failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Check whether `object_key` already exists in R2 with the exact `expected_bytes` size
+    /// via an S3v4 presigned `HEAD` URL (used by [`R2Publisher`] for zero-upload dedup).
+    pub fn head_object_matches(
+        &self,
+        agent: &ureq::Agent,
+        object_key: &str,
+        expected_bytes: u64,
+    ) -> bool {
+        let url = self.presign_url("HEAD", object_key, 300);
+        match agent.head(&url).call() {
+            Ok(resp) => resp
+                .header("Content-Length")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|len| len == expected_bytes),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Summary returned by [`R2Publisher::publish_shards`].
+#[derive(Debug, Clone)]
+pub struct R2PublishReport {
+    pub manifest_url: String,
+    pub dataset_hash_prefix: u64,
+    pub shards_uploaded: usize,
+    pub shards_deduped: usize,
+    pub manifest: DatasetManifest,
+}
+
+/// Canonical R2 dataset shard publisher eliminating duplicated `r2.env` + SHA-256 + `HEAD`
+/// dedup + S3v4 `PUT` shard + `PUT manifest.json` boilerplate across all verticals.
+#[derive(Clone)]
+pub struct R2Publisher {
+    r2: R2Config,
+    agent: ureq::Agent,
+}
+
+impl R2Publisher {
+    #[must_use]
+    pub fn new(r2: R2Config) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(crate::auth::USER_AGENT)
+            .build();
+        Self { r2, agent }
+    }
+
+    #[must_use]
+    pub fn with_agent(r2: R2Config, agent: ureq::Agent) -> Self {
+        Self { r2, agent }
+    }
+
+    /// Discover R2 credentials via [`R2Config::from_env`] (env vars or `~/.config/watt/r2.env`).
+    pub fn from_env() -> Result<Self, String> {
+        Ok(Self::new(R2Config::from_env()?))
+    }
+
+    /// Publish `(name, bytes)` shards to R2 in one call:
+    /// 1. Hard-rejects any `*lockbox*` / unsafe shard name and empty `scrub_policy`.
+    /// 2. Computes SHA-256 and `HEAD`-dedups unchanged shards.
+    /// 3. S3v4 `PUT`s new/changed shards + validates `DatasetManifest` (`pii_scrubbed: true`).
+    /// 4. S3v4 `PUT`s `<project>/manifest.json` and returns [`R2PublishReport`].
+    pub fn publish_shards(
+        &self,
+        project: &str,
+        scrub_policy: &str,
+        shards: &[(&str, &[u8])],
+    ) -> Result<R2PublishReport, String> {
+        if project.trim().is_empty() {
+            return Err("R2Publisher: project name must not be empty".into());
+        }
+        if scrub_policy.trim().is_empty() {
+            return Err(format!(
+                "refusing R2Publisher upload for `{project}`: scrub_policy must be non-empty"
+            ));
+        }
+        if shards.is_empty() {
+            return Err(format!(
+                "refusing R2Publisher upload for `{project}`: 0 shards provided"
+            ));
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+
+        let mut manifest = DatasetManifest {
+            project: project.to_string(),
+            version: 1,
+            updated_ms: now_ms,
+            pii_scrubbed: true,
+            scrub_policy: scrub_policy.to_string(),
+            shards: Vec::with_capacity(shards.len()),
+        };
+
+        let mut uploaded = 0usize;
+        let mut deduped = 0usize;
+        for &(name, bytes) in shards {
+            DatasetCache::validate_shard_name(name)?;
+            let digest = hex::encode(Sha256::digest(bytes));
+            let r2_key = format!("{project}/{name}");
+            if self
+                .r2
+                .head_object_matches(&self.agent, &r2_key, bytes.len() as u64)
+            {
+                deduped += 1;
+            } else {
+                self.r2.put_object(&self.agent, &r2_key, bytes)?;
+                uploaded += 1;
+            }
+            manifest.append_shard(
+                DatasetShard {
+                    name: name.to_string(),
+                    sha256: digest,
+                    bytes: bytes.len() as u64,
+                    r2_key,
+                },
+                now_ms,
+            )?;
+        }
+        manifest.validate_for_upload()?;
+
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
+        let manifest_digest = Sha256::digest(&manifest_bytes);
+        let dataset_hash_prefix = u64::from_le_bytes([
+            manifest_digest[0],
+            manifest_digest[1],
+            manifest_digest[2],
+            manifest_digest[3],
+            manifest_digest[4],
+            manifest_digest[5],
+            manifest_digest[6],
+            manifest_digest[7],
+        ]);
+        let manifest_key = format!("{project}/manifest.json");
+        self.r2
+            .put_object(&self.agent, &manifest_key, &manifest_bytes)?;
+
+        Ok(R2PublishReport {
+            manifest_url: format!("r2://{project}/manifest.json"),
+            dataset_hash_prefix,
+            shards_uploaded: uploaded,
+            shards_deduped: deduped,
+            manifest,
+        })
+    }
+}
+
+fn load_r2_env_file(custom_path: Option<&Path>) -> Vec<(String, String)> {
+    let path = match custom_path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else {
+                return Vec::new();
+            };
+            PathBuf::from(home).join(".config").join("watt").join("r2.env")
+        }
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        if !key.is_empty() && !val.is_empty() {
+            out.push((key.to_string(), val.to_string()));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -227,46 +488,86 @@ impl DatasetCache {
         }
     }
 
-    /// Compute SHA-256 hex digest of a local file.
+    /// Compute SHA-256 hex digest of a local file using a streaming 64 KiB stack buffer
+    /// (zero full-file heap allocation).
     pub fn sha256_file(path: &Path) -> Result<String, String> {
-        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Ok(hex::encode(Sha256::digest(&bytes)))
+        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let hex_buf = hex_encode_32(&digest);
+        Ok(std::str::from_utf8(&hex_buf).unwrap_or("").to_string())
     }
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+#[inline]
+fn hmac_sha256_stack(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("hmac accepts any key size");
     mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    mac.finalize().into_bytes().into()
 }
 
-fn sign_v4(secret: &str, date: &str, region: &str, service: &str, sts: &str) -> String {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    hex::encode(hmac_sha256(&k_signing, sts.as_bytes()))
+fn sign_v4_stack(secret: &str, date: &[u8], region: &[u8], service: &[u8], sts: &[u8]) -> [u8; 32] {
+    let sb = secret.as_bytes();
+    let k_date = if sb.len() <= 252 {
+        let mut key_buf = [0u8; 256];
+        key_buf[0..4].copy_from_slice(b"AWS4");
+        key_buf[4..4 + sb.len()].copy_from_slice(sb);
+        hmac_sha256_stack(&key_buf[..4 + sb.len()], date)
+    } else {
+        let mut key_vec = Vec::with_capacity(4 + sb.len());
+        key_vec.extend_from_slice(b"AWS4");
+        key_vec.extend_from_slice(sb);
+        hmac_sha256_stack(&key_vec, date)
+    };
+    let k_region = hmac_sha256_stack(&k_date, region);
+    let k_service = hmac_sha256_stack(&k_region, service);
+    let k_signing = hmac_sha256_stack(&k_service, b"aws4_request");
+    hmac_sha256_stack(&k_signing, sts)
 }
 
-fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
+#[inline]
+fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for i in 0..32 {
+        let b = bytes[i];
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
     out
 }
 
-fn format_utc_stamp(secs: u64) -> (String, String) {
+#[inline]
+fn push_pct_encoded(out: &mut String, s: &str) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+        }
+    }
+}
+
+#[inline]
+fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let hh = (rem / 3600) as u8;
+    let mm = ((rem % 3600) / 60) as u8;
+    let ss = (rem % 60) as u8;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -274,11 +575,37 @@ fn format_utc_stamp(secs: u64) -> (String, String) {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let date = format!("{y:04}{m:02}{d:02}");
-    let full = format!("{date}T{hh:02}{mm:02}{ss:02}Z");
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let y = (if m <= 2 { y + 1 } else { y }) as u32;
+    let date = [
+        b'0' + ((y / 1000) % 10) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'0' + (m / 10),
+        b'0' + (m % 10),
+        b'0' + (d / 10),
+        b'0' + (d % 10),
+    ];
+    let full = [
+        date[0],
+        date[1],
+        date[2],
+        date[3],
+        date[4],
+        date[5],
+        date[6],
+        date[7],
+        b'T',
+        b'0' + (hh / 10),
+        b'0' + (hh % 10),
+        b'0' + (mm / 10),
+        b'0' + (mm % 10),
+        b'0' + (ss / 10),
+        b'0' + (ss % 10),
+        b'Z',
+    ];
     (date, full)
 }
 
@@ -341,5 +668,63 @@ mod tests {
             .expect("daily delta shard accepted");
         assert!(manifest.validate_for_upload().is_ok());
         assert_eq!(manifest.shards.len(), 1);
+    }
+
+    #[test]
+    fn r2_config_parses_env_file_and_publisher_dedups_via_head() {
+        let env_path = std::env::temp_dir().join(format!("watt_r2_env_{}.env", std::process::id()));
+        fs::write(
+            &env_path,
+            "# R2 creds\nexport WATT_R2_ENDPOINT=\"https://acct.r2.cloudflarestorage.com/\"\nWATT_R2_BUCKET='watt-rl-datasets'\nWATT_R2_ACCESS_KEY_ID=AKIA123\nWATT_R2_SECRET_ACCESS_KEY=SEC456\n",
+        )
+        .unwrap();
+        let parsed = load_r2_env_file(Some(&env_path));
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            parsed
+                .iter()
+                .find(|(k, _)| k == "WATT_R2_BUCKET")
+                .map(|(_, v)| v.as_str()),
+            Some("watt-rl-datasets")
+        );
+        let _ = fs::remove_file(&env_path);
+
+        // Verify HEAD dedup skips PUT on matching Content-Length
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("HEAD ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\n",
+                    );
+                } else if first.starts_with("PUT ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let r2 = R2Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "watt-rl-datasets".into(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SEC".into(),
+        };
+        let pubr = R2Publisher::new(r2);
+        let rep = pubr
+            .publish_shards("worth", "no-pii-v1", &[("20261201.wt02", b"hello")])
+            .expect("publish deduped");
+        assert_eq!(rep.shards_deduped, 1);
+        assert_eq!(rep.shards_uploaded, 0);
+        assert_eq!(rep.manifest_url, "r2://worth/manifest.json");
+        let _ = srv.join();
     }
 }

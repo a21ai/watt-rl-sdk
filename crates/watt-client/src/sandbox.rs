@@ -45,25 +45,31 @@ impl SandboxJobResponse {
 }
 
 pub struct WattSandboxClient {
-    cfg: WattConfig,
     agent: ureq::Agent,
+    jobs_url: String,
+    auth_header: String,
 }
 
 impl WattSandboxClient {
     #[must_use]
     pub fn new(cfg: WattConfig) -> Self {
         let agent = cfg.agent();
-        Self { cfg, agent }
+        let jobs_url = format!("{}/v1/sandbox/jobs", cfg.base_url);
+        let auth_header = format!("Bearer {}", cfg.api_key);
+        Self {
+            agent,
+            jobs_url,
+            auth_header,
+        }
     }
 
     /// Submit a `SandboxJobSpec` to `POST /v1/sandbox/jobs`.
     pub fn submit(&self, spec: &SandboxJobSpec) -> Result<SandboxJobResponse, String> {
-        let url = format!("{}/v1/sandbox/jobs", self.cfg.base_url);
         let body = spec.to_json();
         let resp = self
             .agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+            .post(&self.jobs_url)
+            .set("Authorization", &self.auth_header)
             .set("Content-Type", "application/json")
             .send_string(&body)
             .map_err(|e| format!("sandbox submit failed: {e}"))?;
@@ -73,11 +79,11 @@ impl WattSandboxClient {
 
     /// Fetch current status via `GET /v1/sandbox/jobs/{id}`.
     pub fn status(&self, job_id: &str) -> Result<SandboxJobResponse, String> {
-        let url = format!("{}/v1/sandbox/jobs/{job_id}", self.cfg.base_url);
+        let url = format!("{}/{job_id}", self.jobs_url);
         let resp = self
             .agent
             .get(&url)
-            .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+            .set("Authorization", &self.auth_header)
             .call()
             .map_err(|e| format!("sandbox status failed: {e}"))?;
         resp.into_json::<SandboxJobResponse>()
@@ -111,14 +117,11 @@ impl WattSandboxClient {
     /// Download a produced artifact (e.g. `candidate.wrl6`) from `GET /v1/sandbox/jobs/{id}/artifacts/{name}`.
     pub fn download_artifact(&self, job_id: &str, artifact_name: &str) -> Result<Vec<u8>, String> {
         let clean = artifact_name.trim_start_matches('/');
-        let url = format!(
-            "{}/v1/sandbox/jobs/{job_id}/artifacts/{clean}",
-            self.cfg.base_url
-        );
+        let url = format!("{}/{job_id}/artifacts/{clean}", self.jobs_url);
         let resp = self
             .agent
             .get(&url)
-            .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+            .set("Authorization", &self.auth_header)
             .call()
             .map_err(|e| format!("sandbox artifact download failed: {e}"))?;
         let mut bytes = Vec::new();

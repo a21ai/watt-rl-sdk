@@ -1,6 +1,7 @@
 //! Typed `/v1/embeddings` client supporting text, image, multi-frame `video`,
 //! Meta PE-Audio `audio`, and inline `RT-DETRv2` (`detect: true`) with retries.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 use watt_rl_sdk::{Detection, QuantizedVec, WATT_EMBED_MODEL};
@@ -69,13 +70,22 @@ pub struct EmbedItemResult {
 pub struct WattEmbedClient {
     cfg: WattConfig,
     agent: ureq::Agent,
+    embed_url: String,
+    auth_header: String,
 }
 
 impl WattEmbedClient {
     #[must_use]
     pub fn new(cfg: WattConfig) -> Self {
         let agent = cfg.agent();
-        Self { cfg, agent }
+        let embed_url = format!("{}/v1/embeddings", cfg.base_url);
+        let auth_header = format!("Bearer {}", cfg.api_key);
+        Self {
+            cfg,
+            agent,
+            embed_url,
+            auth_header,
+        }
     }
 
     #[inline]
@@ -84,15 +94,18 @@ impl WattEmbedClient {
         &self.cfg.base_url
     }
 
-    /// Convenience auto-chunking text embedder (e.g. `chunk_size = 32`).
+    /// Convenience auto-chunking text embedder (e.g. `chunk_size = 32`) with optional
+    /// task-specific `instruction` prompt for `qwen3-vl-embedding-2b`.
     pub fn embed_texts(
         &self,
         texts: &[&str],
         dimensions: Option<usize>,
         chunk_size: usize,
+        instruction: Option<&str>,
     ) -> Result<Vec<EmbedItemResult>, String> {
         let step = chunk_size.max(1);
         let mut all = Vec::with_capacity(texts.len());
+        let inst_owned = instruction.map(str::to_string);
         for chunk in texts.chunks(step) {
             let items = chunk
                 .iter()
@@ -100,6 +113,7 @@ impl WattEmbedClient {
                 .collect();
             let mut req = EmbedRequest::new(items);
             req.dimensions = dimensions;
+            req.instruction.clone_from(&inst_owned);
             all.extend(self.embed(&req)?);
         }
         Ok(all)
@@ -141,18 +155,18 @@ impl WattEmbedClient {
                 body["detect_threshold"] = json!(th);
             }
         }
-        let url = format!("{}/v1/embeddings", self.cfg.base_url);
         let mut attempt = 0usize;
         loop {
             let resp = self
                 .agent
-                .post(&url)
-                .set("Authorization", &format!("Bearer {}", self.cfg.api_key))
+                .post(&self.embed_url)
+                .set("Authorization", &self.auth_header)
                 .send_json(&body);
             match resp {
                 Ok(ok) => {
-                    let v: Value = ok.into_json().map_err(|e| format!("parse json: {e}"))?;
-                    return parse_response(&v);
+                    let parsed: EmbedApiResponse =
+                        ok.into_json().map_err(|e| format!("parse json: {e}"))?;
+                    return Ok(convert_response(parsed));
                 }
                 Err(ureq::Error::Status(code, r))
                     if matches!(code, 429 | 502 | 503 | 504) && attempt < self.cfg.max_retries =>
@@ -181,55 +195,46 @@ impl WattEmbedClient {
     }
 }
 
-fn parse_response(v: &Value) -> Result<Vec<EmbedItemResult>, String> {
-    let arr = v
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "missing `data` array in /v1/embeddings response".to_string())?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let emb: Vec<f32> = item
-            .get("embedding")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "missing `embedding` array".to_string())?
-            .iter()
-            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
-            .collect();
-        let quantized = QuantizedVec::quantize(&emb);
+#[derive(Deserialize)]
+struct EmbedApiResponse {
+    data: Vec<EmbedApiItem>,
+}
+
+#[derive(Deserialize)]
+struct EmbedApiItem {
+    embedding: Vec<f32>,
+    #[serde(default)]
+    detections: Vec<ApiDetection>,
+}
+
+#[derive(Deserialize)]
+struct ApiDetection {
+    #[serde(default)]
+    class_id: u16,
+    label: String,
+    score: f32,
+    bbox: [f32; 4],
+}
+
+fn convert_response(resp: EmbedApiResponse) -> Vec<EmbedItemResult> {
+    let mut out = Vec::with_capacity(resp.data.len());
+    for item in resp.data {
+        let quantized = QuantizedVec::quantize(&item.embedding);
         let detections = item
-            .get("detections")
-            .and_then(Value::as_array)
-            .map(|ds| {
-                ds.iter()
-                    .filter_map(|d| {
-                        let label = d.get("label")?.as_str()?.to_string();
-                        let score = d.get("score")?.as_f64()? as f32;
-                        let bb = d.get("bbox")?.as_array()?;
-                        if bb.len() != 4 {
-                            return None;
-                        }
-                        let class_id =
-                            d.get("class_id").and_then(Value::as_u64).unwrap_or(0) as u16;
-                        Some(Detection {
-                            class_id,
-                            label,
-                            score,
-                            bbox: [
-                                bb[0].as_f64()? as f32,
-                                bb[1].as_f64()? as f32,
-                                bb[2].as_f64()? as f32,
-                                bb[3].as_f64()? as f32,
-                            ],
-                        })
-                    })
-                    .collect()
+            .detections
+            .into_iter()
+            .map(|d| Detection {
+                class_id: d.class_id,
+                label: d.label,
+                score: d.score,
+                bbox: d.bbox,
             })
-            .unwrap_or_default();
+            .collect();
         out.push(EmbedItemResult {
-            embedding: emb,
+            embedding: item.embedding,
             quantized,
             detections,
         });
     }
-    Ok(out)
+    out
 }

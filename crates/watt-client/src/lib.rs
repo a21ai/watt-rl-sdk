@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod autoloop_runner;
 pub mod dataset;
 pub mod embed;
 pub mod hot;
@@ -19,7 +20,12 @@ pub mod llm;
 pub mod sandbox;
 
 pub use auth::WattConfig;
-pub use dataset::{DatasetCache, DatasetManifest, DatasetShard, R2Config};
+pub use autoloop_runner::{
+    AutoLoopRunConfig, AutoLoopRunOutcome, AutoLoopRunner, ExportedDataset, ExportedShard,
+};
+pub use dataset::{
+    DatasetCache, DatasetManifest, DatasetShard, R2Config, R2PublishReport, R2Publisher,
+};
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
