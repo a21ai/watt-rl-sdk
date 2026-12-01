@@ -238,6 +238,23 @@ impl ObsFingerprintBuilder {
     }
 }
 
+#[cfg(feature = "serde")]
+mod serde_worst_slot {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &u32, s: S) -> Result<S::Ok, S::Error> {
+        if *val == u32::MAX {
+            s.serialize_none()
+        } else {
+            s.serialize_some(val)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        Ok(Option::<u32>::deserialize(d)?.unwrap_or(u32::MAX))
+    }
+}
+
 /// Live feature-drift alarm report emitted by [`ObsMonitor`] (`0` allocations, `Copy`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -253,7 +270,8 @@ pub struct DriftReport {
     pub sigma_drift_slots: u32,
     /// Worst `|live_mean - train_mean| / train_std` across all slots.
     pub max_z_score: f32,
-    /// Index of the worst/first offending slot (`u32::MAX` when clean).
+    /// Index of the worst/first offending slot (`u32::MAX` when clean; serializes as `null` under `serde`).
+    #[cfg_attr(feature = "serde", serde(with = "serde_worst_slot"))]
     pub worst_slot: u32,
     /// Bitmask of tripped slots for indices `< 64`.
     pub tripped_mask: u64,
