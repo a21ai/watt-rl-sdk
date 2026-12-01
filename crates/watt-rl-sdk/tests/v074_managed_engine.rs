@@ -157,6 +157,7 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     let json = snap.to_json();
     assert!(json.contains(&format!("\"sdk_version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
     assert!(json.contains("\"loaded\":true"));
+    assert!(json.contains("\"worst_slot\":null"));
     let prom = snap.to_prometheus("watt_rl");
     assert!(prom.contains("watt_rl_loaded 1"));
     assert!(prom.contains(&format!("sdk_version=\"{}\"", env!("CARGO_PKG_VERSION"))));

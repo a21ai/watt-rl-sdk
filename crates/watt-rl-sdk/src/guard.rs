@@ -76,6 +76,7 @@ pub trait FeatureCodec<Ctx> {
 
 /// Summary returned by `MultiHeadPolicy::warmup_from_tape`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WarmupReport {
     /// Historical steps that matched `stream_mask` and were replayed into `MinGruState`.
     pub steps_replayed: usize,

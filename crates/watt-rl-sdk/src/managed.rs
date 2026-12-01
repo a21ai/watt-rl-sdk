@@ -84,6 +84,11 @@ impl RlTelemetrySnapshot {
         } else {
             0.0
         };
+        let worst_slot_json = if self.last_drift.worst_slot == u32::MAX {
+            "null".to_string()
+        } else {
+            self.last_drift.worst_slot.to_string()
+        };
         let _ = write!(
             &mut s,
             concat!(
@@ -115,7 +120,7 @@ impl RlTelemetrySnapshot {
             self.last_drift.unexpected_active_slots,
             self.last_drift.sigma_drift_slots,
             max_z,
-            self.last_drift.worst_slot,
+            worst_slot_json,
             self.reward_join.decisions_logged,
             self.reward_join.rewards_joined,
             join_rate,

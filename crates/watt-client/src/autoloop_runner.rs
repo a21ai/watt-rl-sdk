@@ -399,14 +399,14 @@ impl AutoLoopRunner {
     fn run_once_with_stderr_default<E, L>(
         &self,
         export_fn: E,
-        mut lockbox_eval_fn: L,
+        lockbox_eval_fn: L,
     ) -> Result<AutoLoopRunOutcome, String>
     where
         E: FnOnce() -> Result<ExportedDataset, String>,
-        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         if self.on_status.is_some() {
-            return self.run_once(export_fn, lockbox_eval_fn);
+            return self.run_once_with_role(export_fn, lockbox_eval_fn);
         }
         validate_train_cmd(&self.config.retrain.train_cmd)?;
         let project = &self.config.retrain.vertical_id;
@@ -439,7 +439,7 @@ impl AutoLoopRunner {
             publish.dataset_hash_prefix,
             now_ms,
             None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
-            |_role, bytes| lockbox_eval_fn(bytes),
+            lockbox_eval_fn,
             Some(&print_stderr_progress),
         )
     }
@@ -450,14 +450,14 @@ impl AutoLoopRunner {
         scrub_policy: &str,
         partitions: &[PartitionRef],
         read_bytes_fn: F,
-        mut lockbox_eval_fn: L,
+        lockbox_eval_fn: L,
     ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
-        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         if self.on_status.is_some() {
-            return self.run_once_incremental(
+            return self.run_once_incremental_with_role(
                 ledger_path,
                 scrub_policy,
                 partitions,
@@ -492,7 +492,7 @@ impl AutoLoopRunner {
             sync.dataset_hash_prefix,
             now_ms,
             None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
-            |_role, bytes| lockbox_eval_fn(bytes),
+            lockbox_eval_fn,
             Some(&print_stderr_progress),
         )?;
         Ok((sync, outcome))
@@ -647,13 +647,30 @@ impl AutoLoopRunner {
         &self,
         args: I,
         export_fn: E,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<String, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         E: FnOnce() -> Result<ExportedDataset, String>,
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_cli_with_role(args, export_fn, |_role, bytes| lockbox_eval_fn(bytes))
+    }
+
+    /// Same as [`Self::run_cli`], passing [`EvalRole::Candidate`] / [`EvalRole::Incumbent`]
+    /// explicitly to `lockbox_eval_fn`.
+    pub fn run_cli_with_role<I, S, E, L>(
+        &self,
+        args: I,
+        export_fn: E,
+        mut lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         let cmd = AutoLoopCommand::parse(args)?;
         let out = match cmd {
@@ -689,7 +706,9 @@ impl AutoLoopRunner {
                 .to_string()
             }
             AutoLoopCommand::EvalCandidate(path) => {
-                self.eval_candidate_readonly(&path, lockbox_eval_fn)?
+                self.eval_candidate_readonly(&path, |bytes| {
+                    lockbox_eval_fn(EvalRole::Candidate, bytes)
+                })?
             }
             AutoLoopCommand::Status => self.status_summary(None),
         };
@@ -706,13 +725,40 @@ impl AutoLoopRunner {
         scrub_policy: &str,
         partitions: &[PartitionRef],
         read_bytes_fn: F,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<String, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         F: FnMut(&str) -> Result<Vec<u8>, String>,
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_cli_incremental_with_role(
+            args,
+            ledger_path,
+            scrub_policy,
+            partitions,
+            read_bytes_fn,
+            |_role, bytes| lockbox_eval_fn(bytes),
+        )
+    }
+
+    /// Same as [`Self::run_cli_incremental`], passing [`EvalRole::Candidate`] / [`EvalRole::Incumbent`]
+    /// explicitly to `lockbox_eval_fn`.
+    pub fn run_cli_incremental_with_role<I, S, F, L>(
+        &self,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        mut lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         let cmd = AutoLoopCommand::parse(args)?;
         let ledger_ref = ledger_path.as_ref();
@@ -746,7 +792,9 @@ impl AutoLoopRunner {
                 .to_string()
             }
             AutoLoopCommand::EvalCandidate(path) => {
-                self.eval_candidate_readonly(&path, lockbox_eval_fn)?
+                self.eval_candidate_readonly(&path, |bytes| {
+                    lockbox_eval_fn(EvalRole::Candidate, bytes)
+                })?
             }
             AutoLoopCommand::Status => self.status_summary(Some(ledger_ref)),
         };
@@ -946,6 +994,22 @@ impl AutoLoopCli {
         runner.run_cli(args, export_fn, lockbox_eval_fn)
     }
 
+    /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli_with_role`].
+    pub fn run_with_role<I, S, E, L>(
+        runner: &AutoLoopRunner,
+        args: I,
+        export_fn: E,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        E: FnOnce() -> Result<ExportedDataset, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        runner.run_cli_with_role(args, export_fn, lockbox_eval_fn)
+    }
+
     /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli_incremental`].
     pub fn run_incremental<I, S, F, L>(
         runner: &AutoLoopRunner,
@@ -963,6 +1027,32 @@ impl AutoLoopCli {
         L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         runner.run_cli_incremental(
+            args,
+            ledger_path,
+            scrub_policy,
+            partitions,
+            read_bytes_fn,
+            lockbox_eval_fn,
+        )
+    }
+
+    /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli_incremental_with_role`].
+    pub fn run_incremental_with_role<I, S, F, L>(
+        runner: &AutoLoopRunner,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[PartitionRef],
+        read_bytes_fn: F,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        runner.run_cli_incremental_with_role(
             args,
             ledger_path,
             scrub_policy,
