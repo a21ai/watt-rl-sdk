@@ -15,8 +15,8 @@ use crate::monitor::{DriftReport, ObsMonitor};
 use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruPolicy, MinGruState, PolicyError};
 use crate::tape::{
-    encode_record_slices_tagged, encode_record_slices_with_logits, RecordKind, TapeError,
-    TapeRecordRef, Wt02ShardReader,
+    encode_record_slices_full, encode_record_slices_tagged, encode_record_slices_with_logits,
+    RecordKind, TapeError, TapeRecordRef, Wt02ShardReader,
 };
 
 /// Episode boundary reset rule enforced automatically by [`VerifiedEngine::step`].
@@ -392,6 +392,61 @@ where
         self.meta = meta;
         self.last_gen = next_gen;
         let rep = self.warmup_from_wt02(wt02_records, min_warmup_steps);
+        Ok(Some(rep))
+    }
+
+    /// Lazy hot-reload poll: checks `store.poll_reload()` FIRST (**`0` disk reads, `0` allocs**
+    /// when unchanged) and **ONLY** invokes `load_warmup()` to read `.wt02` shards from disk when
+    /// a newer champion generation actually promoted!
+    pub fn poll_reload_wt02_with<F, I, B>(
+        &mut self,
+        store: &ChampionStore,
+        load_warmup: F,
+        min_warmup_steps: usize,
+    ) -> Result<Option<WarmupReport>, PolicyError>
+    where
+        F: FnOnce() -> I,
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
+        let mut next_gen = self.last_gen;
+        let Some(path) = store.poll_reload(&mut next_gen) else {
+            return Ok(None);
+        };
+        let bytes = fs::read(path)?;
+        let (fresh, meta) =
+            VerifiedPolicy::from_bytes_verified(&bytes, C::schema_hash(), C::OBS_DIM)?;
+        self.state = fresh.new_state();
+        self.policy = fresh;
+        self.meta = meta;
+        self.last_gen = next_gen;
+
+        self.state.reset();
+        self.steps_in_episode = 0;
+        let expected_stream = u16::from(self.stream_id);
+        let expected_schema = C::schema_hash();
+        let mut replayed = 0usize;
+        let mut skipped = 0usize;
+        for item in load_warmup() {
+            let Ok(rec) = TapeRecordRef::decode(item.as_ref()) else {
+                skipped += 1;
+                continue;
+            };
+            let schema_ok = rec.schema_hash() == 0 || rec.schema_hash() == expected_schema;
+            if rec.stream_id != expected_stream || !schema_ok || rec.num_features() != C::OBS_DIM {
+                skipped += 1;
+                continue;
+            }
+            rec.copy_features_into(&mut self.obs_buf);
+            self.policy.step_trunk(&self.obs_buf, &mut self.state);
+            replayed += 1;
+        }
+        let rep = WarmupReport {
+            steps_replayed: replayed,
+            steps_skipped: skipped,
+            is_warm: replayed >= min_warmup_steps,
+        };
+        self.last_warmup = rep;
         Ok(Some(rep))
     }
 
@@ -854,4 +909,48 @@ where
         action_mismatches,
         ok,
     })
+}
+
+/// Cold-start `WT02` encoder for services logging `(stream_id, C::schema_hash())`-tagged
+/// observations BEFORE generation 1 exists (`0` heap allocs once `wt02_buf` has capacity).
+///
+/// Uses the exact same [`FeatureCodec::encode`] as [`VerifiedEngine::step`] so cold-start
+/// training tapes have zero train-serve feature skew.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn encode_cold_start_wt02<'a, C, Ctx>(
+    codec: &C,
+    ctx: &Ctx,
+    stream_id: u8,
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    actions: &[i32],
+    emb_i8: Option<(f32, &[i8])>,
+    reward: f32,
+    obs_buf: &mut [f32],
+    wt02_buf: &'a mut Vec<u8>,
+) -> Result<&'a [u8], TapeError>
+where
+    C: FeatureCodec<Ctx>,
+{
+    debug_assert!(obs_buf.len() >= C::OBS_DIM);
+    let obs = &mut obs_buf[..C::OBS_DIM];
+    codec.encode(ctx, obs);
+    encode_record_slices_full(
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        u16::from(stream_id),
+        C::schema_hash(),
+        obs,
+        emb_i8,
+        actions,
+        &[],
+        reward,
+        wt02_buf,
+    )?;
+    Ok(wt02_buf.as_slice())
 }

@@ -188,7 +188,7 @@ impl AutoLoopRunner {
     ) -> Result<AutoLoopRunOutcome, String>
     where
         E: FnOnce() -> Result<ExportedDataset, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         self.run_once_audited(
             export_fn,
@@ -208,18 +208,26 @@ impl AutoLoopRunner {
     where
         E: FnOnce() -> Result<ExportedDataset, String>,
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
+        validate_train_cmd(&self.config.retrain.train_cmd)?;
         let project = &self.config.retrain.vertical_id;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
 
-        // Step 1: Run export_fn, enforce PII-scrub + no-lockbox, upload shards + manifest.json via R2Publisher.
+        // Step 1: Run export_fn, enforce PII-scrub + non-empty dataset + no-lockbox, upload via R2Publisher.
         let dataset = export_fn()?;
         if !dataset.pii_scrubbed {
             return Err(format!(
                 "refusing AutoLoopRunner upload for `{project}`: pii_scrubbed must be true"
+            ));
+        }
+        let total_bytes: usize = dataset.shards.iter().map(|s| s.bytes.len()).sum();
+        if dataset.shards.is_empty() || total_bytes <= 12 {
+            return Err(format!(
+                "refusing AutoLoopRunner upload for `{project}`: empty dataset ({} shards, {total_bytes} bytes <= 12)",
+                dataset.shards.len()
             ));
         }
         let shard_refs: Vec<(&str, &[u8])> = dataset
@@ -258,8 +266,15 @@ impl AutoLoopRunner {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
+        validate_train_cmd(&self.config.retrain.train_cmd)?;
+        if partitions.is_empty() {
+            return Err(format!(
+                "refusing AutoLoopRunner incremental run for `{}`: 0 partitions provided",
+                self.config.retrain.vertical_id
+            ));
+        }
         let project = &self.config.retrain.vertical_id;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -267,6 +282,13 @@ impl AutoLoopRunner {
         let inc = IncrementalDataset::open(ledger_path, self.publisher.clone())
             .map_err(|e| format!("open incremental ledger: {e}"))?;
         let sync = inc.sync_partitions(project, scrub_policy, partitions, read_bytes_fn)?;
+        let total_bytes: u64 = sync.manifest.shards.iter().map(|s| s.bytes).sum();
+        if sync.manifest.shards.is_empty() || total_bytes <= 12 {
+            return Err(format!(
+                "refusing AutoLoopRunner incremental run for `{project}`: empty dataset ({} shards, {total_bytes} bytes <= 12)",
+                sync.manifest.shards.len()
+            ));
+        }
         let outcome = self.finish_from_manifest(
             sync.manifest_url.clone(),
             sync.dataset_hash_prefix,
@@ -283,11 +305,11 @@ impl AutoLoopRunner {
         dataset_hash_prefix: u64,
         now_ms: i64,
         replay_audit_fn: Option<A>,
-        lockbox_eval_fn: L,
+        mut lockbox_eval_fn: L,
     ) -> Result<AutoLoopRunOutcome, String>
     where
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         // Step 2: Submit pull-based SandboxJobSpec -> wait_until_done.
         let mut spec =
@@ -368,6 +390,30 @@ impl AutoLoopRunner {
             None
         };
 
+        // Auto-evaluate incumbent champion on disk when `config.incumbent_eval` is None
+        // (eliminates silent rubber-stamp promotions when a champion already exists!).
+        let auto_incumbent = if self.config.incumbent_eval.is_none() {
+            let champ_path = self.store.champion_path();
+            if champ_path.exists() {
+                let inc_bytes = std::fs::read(&champ_path).map_err(|e| {
+                    format!("read incumbent champion {}: {e}", champ_path.display())
+                })?;
+                Some(
+                    lockbox_eval_fn(&inc_bytes)
+                        .map_err(|e| format!("incumbent lockbox eval failed: {e}"))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let incumbent_ref = self
+            .config
+            .incumbent_eval
+            .as_ref()
+            .or(auto_incumbent.as_ref());
+
         // Step 5: Atomically promote into ChampionStore (triggers VerifiedEngine hot-reload + warmup).
         let promote = self
             .store
@@ -375,7 +421,7 @@ impl AutoLoopRunner {
                 &self.config.retrain,
                 &candidate_bytes,
                 &eval,
-                self.config.incumbent_eval.as_ref(),
+                incumbent_ref,
             )
             .map_err(|e| format!("ChampionStore promote failed: {e}"))?;
 
@@ -403,7 +449,7 @@ impl AutoLoopRunner {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         E: FnOnce() -> Result<ExportedDataset, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         let cmd = AutoLoopCommand::parse(args)?;
         let out = match cmd {
@@ -462,7 +508,7 @@ impl AutoLoopRunner {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         F: FnMut(&str) -> Result<Vec<u8>, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         let cmd = AutoLoopCommand::parse(args)?;
         let ledger_ref = ledger_path.as_ref();
@@ -692,7 +738,7 @@ impl AutoLoopCli {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         E: FnOnce() -> Result<ExportedDataset, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         runner.run_cli(args, export_fn, lockbox_eval_fn)
     }
@@ -711,7 +757,7 @@ impl AutoLoopCli {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         F: FnMut(&str) -> Result<Vec<u8>, String>,
-        L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
+        L: FnMut(&[u8]) -> Result<EvalSummary, String>,
     {
         runner.run_cli_incremental(
             args,
@@ -722,6 +768,17 @@ impl AutoLoopCli {
             lockbox_eval_fn,
         )
     }
+}
+
+fn validate_train_cmd(cmd: &str) -> Result<(), String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains("watt_train_v6.py") {
+        return Err(
+            "AutoLoopRunner: AutoRetrainConfig::train_cmd must be explicitly configured (cannot be empty or placeholder `watt_train_v6.py`)"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn format_run_once_summary(
@@ -873,10 +930,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).unwrap();
         let schema_hash = schema_hash_fields(1, 4, &["f0", "f1", "f2", "f3"]);
-        let mut run_cfg = AutoLoopRunConfig::new(
-            AutoRetrainConfig::default_for("quant", "https://github.com/a21ai/quant"),
-            schema_hash,
-        );
+        let mut retrain_cfg =
+            AutoRetrainConfig::default_for("quant", "https://github.com/a21ai/quant");
+        assert!(retrain_cfg.train_cmd.is_empty());
+        // Guard 0: empty train_cmd and placeholder watt_train_v6.py fail fast
+        assert!(validate_train_cmd(&retrain_cfg.train_cmd).is_err());
+        assert!(validate_train_cmd("python3 watt_train_v6.py --out x").is_err());
+        retrain_cfg.train_cmd = "cargo run --release --bin train".into();
+
+        let mut run_cfg = AutoLoopRunConfig::new(retrain_cfg, schema_hash);
         run_cfg.poll_interval = Duration::from_millis(5);
         run_cfg.max_wait = Duration::from_secs(5);
 
@@ -907,7 +969,20 @@ mod tests {
             )
             .is_err());
 
-        // Guard 2: refuses *lockbox* shard
+        // Guard 2: refuses *lockbox* shard and empty (<= 12 byte) datasets before any HTTP call
+        assert!(runner
+            .run_once(
+                || Ok(ExportedDataset {
+                    pii_scrubbed: true,
+                    scrub_policy: "no-pii-v1".into(),
+                    shards: vec![ExportedShard {
+                        name: "20261201.wt02".into(),
+                        bytes: vec![0u8; 12],
+                    }],
+                }),
+                |_| unreachable!(),
+            )
+            .is_err());
         assert!(runner
             .run_once(
                 || Ok(ExportedDataset {
@@ -915,7 +990,7 @@ mod tests {
                     scrub_policy: "no-pii-v1".into(),
                     shards: vec![ExportedShard {
                         name: "sealed_lockbox.wt02".into(),
-                        bytes: vec![1, 2, 3],
+                        bytes: vec![1u8; 32],
                     }],
                 }),
                 |_| unreachable!(),

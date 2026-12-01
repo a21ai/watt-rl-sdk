@@ -100,8 +100,7 @@ impl AutoRetrainConfig {
             watt_base_url: "https://watt.area21.io".into(),
             repo_url: repo_url.into(),
             branch: "main".into(),
-            train_cmd: "python3 watt_train_v6.py --episodes ./episodes --out ./candidate.wrl6"
-                .into(),
+            train_cmd: String::new(),
             min_active_rate: 0.25,
             max_allowed_drawdown: 0.20,
             min_improvement_delta: 0.0,
@@ -287,6 +286,8 @@ pub struct SandboxJobSpec {
     pub vertical_id: String,
     pub repo_url: String,
     pub branch: String,
+    /// Sandbox container image name (defaults to `"rust-rl"` for `watt-mc`'s `/v1/sandbox/jobs`).
+    pub image: String,
     pub command: String,
     pub gpu: bool,
     pub min_vram_gb: u32,
@@ -312,6 +313,7 @@ impl SandboxJobSpec {
             vertical_id: cfg.vertical_id.clone(),
             repo_url: cfg.repo_url.clone(),
             branch: cfg.branch.clone(),
+            image: "rust-rl".into(),
             command: cfg.train_cmd.clone(),
             gpu: true,
             min_vram_gb: 8,
@@ -338,6 +340,8 @@ impl SandboxJobSpec {
         push_json_escaped(&mut out, &self.repo_url);
         out.push_str("\",\"branch\":\"");
         push_json_escaped(&mut out, &self.branch);
+        out.push_str("\",\"image\":\"");
+        push_json_escaped(&mut out, &self.image);
         out.push_str("\",\"command\":\"");
         push_json_escaped(&mut out, &self.command);
         out.push_str("\",\"gpu\":");

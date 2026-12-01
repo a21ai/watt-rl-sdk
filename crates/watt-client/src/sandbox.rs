@@ -115,17 +115,38 @@ impl WattSandboxClient {
     }
 
     /// Download a produced artifact (e.g. `candidate.wrl6`) from `GET /v1/sandbox/jobs/{id}/artifacts/{name}`.
+    ///
+    /// Handles both direct `200 OK` byte streams and `301/302/303/307/308` redirects to presigned
+    /// R2 `GET` URLs (stripping `Authorization: Bearer` on redirect so R2 does not reject dual auth).
     pub fn download_artifact(&self, job_id: &str, artifact_name: &str) -> Result<Vec<u8>, String> {
         let clean = artifact_name.trim_start_matches('/');
         let url = format!("{}/{job_id}/artifacts/{clean}", self.jobs_url);
-        let resp = self
-            .agent
+        let no_redir_agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent(crate::auth::USER_AGENT)
+            .build();
+        let resp = no_redir_agent
             .get(&url)
             .set("Authorization", &self.auth_header)
-            .call()
-            .map_err(|e| format!("sandbox artifact download failed: {e}"))?;
+            .call();
+        let final_resp = match resp {
+            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+                let loc = r
+                    .header("Location")
+                    .ok_or_else(|| "sandbox artifact redirect missing Location header".to_string())?
+                    .to_string();
+                self.agent
+                    .get(&loc)
+                    .call()
+                    .map_err(|e| format!("sandbox artifact redirect download failed: {e}"))?
+            }
+            Ok(r) => r,
+            Err(e) => return Err(format!("sandbox artifact download failed: {e}")),
+        };
         let mut bytes = Vec::new();
-        resp.into_reader()
+        final_resp
+            .into_reader()
             .read_to_end(&mut bytes)
             .map_err(|e| format!("sandbox artifact read failed: {e}"))?;
         Ok(bytes)

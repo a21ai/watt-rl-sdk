@@ -13,7 +13,9 @@
 //!   heterogeneous business streams into dense `obs: [f32; D]` vectors with `0` allocs.
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 /// Wire version of the universal `CF_TAPE` binary envelope.
 pub const TAPE_ENVELOPE_VERSION: u8 = 1;
@@ -1215,17 +1217,34 @@ pub struct Wt02ShardWriter<W: Write> {
 impl<W: Write> Wt02ShardWriter<W> {
     /// Create a new framed `WTS1` shard writer and immediately emit the 12-byte shard header.
     pub fn new(writer: W) -> io::Result<Self> {
+        Self::with_header(writer, true)
+    }
+
+    /// Create a framed `WTS1` shard writer, emitting the 12-byte header only when `write_header`
+    /// is `true` (pass `false` when appending to an existing non-empty daily `.wt02` shard).
+    pub fn with_header(writer: W, write_header: bool) -> io::Result<Self> {
         let mut bw = BufWriter::with_capacity(64 * 1024, writer);
-        let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
-        hdr[0..4].copy_from_slice(&WT02_SHARD_MAGIC);
-        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
-        bw.write_all(&hdr)?;
+        let bytes_written = if write_header {
+            let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
+            hdr[0..4].copy_from_slice(&WT02_SHARD_MAGIC);
+            hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+            bw.write_all(&hdr)?;
+            WT02_SHARD_HEADER_BYTES as u64
+        } else {
+            0
+        };
         Ok(Self {
             writer: bw,
             scratch: Vec::with_capacity(1024),
             records_written: 0,
-            bytes_written: WT02_SHARD_HEADER_BYTES as u64,
+            bytes_written,
         })
+    }
+
+    /// Flush buffered bytes without consuming the writer.
+    #[inline]
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 
     /// Append one pre-encoded `WT02` record slice verbatim (`0` allocations).
@@ -1414,4 +1433,211 @@ impl<R: Read> Wt02ShardStreamReader<R> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(Some(rec))
     }
+}
+
+/// Daily-rotated framed `WTS1` (`YYYYMMDD.wt02`) shard sink (`0` per-record heap allocs
+/// once the active day's file is open).
+///
+/// Eliminates bespoke file framing & rotation across Watt, Worth, Shreddy's, Twetch, and
+/// OW API while preventing unbounded single-file OOMs.
+pub struct DailyWt02Sink {
+    dir: PathBuf,
+    current_day: [u8; 8],
+    writer: Option<Wt02ShardWriter<File>>,
+    scratch: Vec<u8>,
+}
+
+impl DailyWt02Sink {
+    /// Open (or create) a directory of daily `YYYYMMDD.wt02` shards.
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            current_day: [0u8; 8],
+            writer: None,
+            scratch: Vec::with_capacity(1024),
+        })
+    }
+
+    fn ensure_day(&mut self, day: [u8; 8]) -> io::Result<&mut Wt02ShardWriter<File>> {
+        if self.writer.is_none() || self.current_day != day {
+            if let Some(mut prev) = self.writer.take() {
+                let _ = prev.flush();
+            }
+            let day_str = std::str::from_utf8(&day).unwrap_or("19700101");
+            let path = self.dir.join(format!("{day_str}.wt02"));
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            let is_empty = file.metadata().map_or(true, |m| m.len() == 0);
+            self.writer = Some(Wt02ShardWriter::with_header(file, is_empty)?);
+            self.current_day = day;
+        }
+        Ok(self.writer.as_mut().expect("writer initialized"))
+    }
+
+    /// Append one pre-encoded `WT02` record slice into the `YYYYMMDD.wt02` shard for `ts_ms`
+    /// (`0` heap allocations while staying on the same UTC day).
+    #[inline]
+    pub fn append_raw(&mut self, ts_ms: i64, wt02_bytes: &[u8]) -> io::Result<()> {
+        let day = yyyymmdd_from_ts_ms(ts_ms);
+        let w = self.ensure_day(day)?;
+        w.write_raw_record(wt02_bytes)
+    }
+
+    /// Encode and append one canonical `WT02` record into the `YYYYMMDD.wt02` shard for `ts_ms`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn append_record(
+        &mut self,
+        kind: RecordKind,
+        flags: u16,
+        ts_ms: i64,
+        tenant_id: u32,
+        stream_id: u16,
+        schema_hash: u64,
+        features: &[f32],
+        emb_i8: Option<(f32, &[i8])>,
+        actions: &[i32],
+        hidden: &[f32],
+        reward: f32,
+    ) -> io::Result<()> {
+        encode_record_slices_full(
+            kind,
+            flags,
+            ts_ms,
+            tenant_id,
+            stream_id,
+            schema_hash,
+            features,
+            emb_i8,
+            actions,
+            hidden,
+            reward,
+            &mut self.scratch,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let day = yyyymmdd_from_ts_ms(ts_ms);
+        if self.writer.is_none() || self.current_day != day {
+            let _ = self.ensure_day(day)?;
+        }
+        self.writer
+            .as_mut()
+            .expect("writer initialized")
+            .write_raw_record(&self.scratch)
+    }
+
+    /// Flush the currently open daily shard file to OS page cache.
+    #[inline]
+    pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(w) = self.writer.as_mut() {
+            w.flush()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn list_sorted_wt02_shards(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(paths);
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("lockbox") || lower.ends_with(".tmp") {
+            continue;
+        }
+        if lower.ends_with(".wt02") || lower.ends_with(".wt02.zst") {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Read up to the most recent `max_records` raw `WT02` records from daily `YYYYMMDD.wt02`
+/// shards in `dir`, scanning newest-to-oldest so old shards are never loaded into memory,
+/// and returning records in **strict chronological order** (oldest → newest) for
+/// `VerifiedEngine::warmup_from_wt02` / `poll_reload_wt02_with`.
+pub fn read_recent_wt02_records(
+    dir: impl AsRef<Path>,
+    max_records: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    if max_records == 0 {
+        return Ok(Vec::new());
+    }
+    let shards = list_sorted_wt02_shards(dir.as_ref())?;
+    let mut rev_chunks: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut collected = 0usize;
+
+    for path in shards.into_iter().rev() {
+        if path.extension().and_then(|s| s.to_str()) != Some("wt02") {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let Ok(mut reader) = Wt02ShardReader::new(&bytes) else {
+            continue;
+        };
+        let mut day_recs: Vec<Vec<u8>> = Vec::new();
+        while let Some(Ok(raw)) = reader.next_raw() {
+            day_recs.push(raw.to_vec());
+        }
+        if day_recs.is_empty() {
+            continue;
+        }
+        let need = max_records - collected;
+        if day_recs.len() > need {
+            let start = day_recs.len() - need;
+            day_recs.drain(..start);
+        }
+        collected += day_recs.len();
+        rev_chunks.push(day_recs);
+        if collected >= max_records {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(collected);
+    for chunk in rev_chunks.into_iter().rev() {
+        out.extend(chunk);
+    }
+    Ok(out)
+}
+
+/// Structurally split daily `.wt02` / `.wt02.zst` shards in `dir` into
+/// `(train_val_shards, local_lockbox_shards)` by holding out the trailing `lockbox_days`
+/// shards locally so lockbox data can NEVER leak into shared R2 uploads.
+pub fn split_train_val_and_lockbox_shards(
+    dir: impl AsRef<Path>,
+    lockbox_days: usize,
+) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut all = list_sorted_wt02_shards(dir.as_ref())?;
+    if lockbox_days == 0 {
+        return Ok((all, Vec::new()));
+    }
+    let split_at = all.len().saturating_sub(lockbox_days);
+    let lockbox = all.split_off(split_at);
+    Ok((all, lockbox))
+}
+
+/// Convenience helper returning ONLY the train+val shards (structurally excluding the
+/// trailing `lockbox_days` shards from R2 export).
+pub fn export_train_val_only(
+    dir: impl AsRef<Path>,
+    lockbox_days: usize,
+) -> io::Result<Vec<PathBuf>> {
+    let (train_val, _lockbox) = split_train_val_and_lockbox_shards(dir, lockbox_days)?;
+    Ok(train_val)
 }

@@ -63,7 +63,8 @@ pub use embed::{
     DEFAULT_WATT_EMBED_BASE_URL, WATT_AUDIO_MODEL, WATT_EMBED_MODEL,
 };
 pub use engine::{
-    verify_replay_determinism, EpisodeReset, ReplayAuditReport, VerifiedEngine, VerifiedPolicy,
+    encode_cold_start_wt02, verify_replay_determinism, EpisodeReset, ReplayAuditReport,
+    VerifiedEngine, VerifiedPolicy,
 };
 pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
 pub use eval::{latency_decay_ok, summarize_episodes, summarize_episodes_in_place, EvalSummary};
@@ -92,10 +93,12 @@ pub use shadow::{
 pub use split::{SplitKind, TapeSplit};
 pub use tape::{
     encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
-    encode_record_slices_tagged, encode_record_slices_with_logits, record_flags,
-    yyyymmdd_from_ts_ms, RecordKind, SlidingWindowExtractor, TapeError, TapeKey, TapeRecord,
-    TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC,
-    TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
+    encode_record_slices_tagged, encode_record_slices_with_logits, export_train_val_only,
+    read_recent_wt02_records, record_flags, split_train_val_and_lockbox_shards,
+    yyyymmdd_from_ts_ms, DailyWt02Sink, RecordKind, SlidingWindowExtractor, TapeError, TapeKey,
+    TapeRecord, TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter,
+    TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES,
+    WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 

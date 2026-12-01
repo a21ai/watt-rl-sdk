@@ -275,3 +275,146 @@ fn reward_join_monitor_is_zero_alloc_and_detects_stalls() {
     assert!(mon.is_stalled(0.50, 50));
     assert!(!mon.is_stalled(0.50, 1000)); // below min_decisions threshold
 }
+
+#[test]
+fn daily_wt02_sink_lockbox_holdout_lazy_reload_and_cold_start_encode() {
+    use watt_rl_sdk::{
+        encode_cold_start_wt02, read_recent_wt02_records, split_train_val_and_lockbox_shards,
+        AutoRetrainConfig, ChampionStore, DailyWt02Sink, EvalSummary, SandboxJobSpec,
+    };
+    watt_alloc_count::assert_installed();
+
+    // 1. SandboxJobSpec carries default image="rust-rl" and empty train_cmd by default
+    let cfg = AutoRetrainConfig::default_for("ow-api", "https://github.com/a21ai/ow-api");
+    assert!(cfg.train_cmd.is_empty());
+    let spec = SandboxJobSpec::from_config(&cfg, 600);
+    assert_eq!(spec.image, "rust-rl");
+    assert!(spec.to_json().contains("\"image\":\"rust-rl\""));
+
+    // 2. Cold-start WT02 encode (0 allocs, no loaded policy required!) + DailyWt02Sink 3-day rotation
+    let dir = std::env::temp_dir().join(format!("watt_v073_daily_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut sink = DailyWt02Sink::open(&dir).unwrap();
+    let mut obs_buf = [0.0f32; 4];
+    let mut wt_buf = Vec::with_capacity(256);
+    let ctx = RelCtx([0.5, -0.2, 0.3, 0.8]);
+
+    let day0 = 1_796_000_000_000i64; // 3 consecutive days
+    let day_ms = 86_400_000i64;
+    for d in 0..3i64 {
+        for s in 0..4i64 {
+            let ts = day0 + d * day_ms + s * 1000;
+            let raw = encode_cold_start_wt02(
+                &RelCodec,
+                &ctx,
+                0,
+                RecordKind::Decision,
+                0,
+                ts,
+                1,
+                &[1],
+                None,
+                0.25,
+                &mut obs_buf,
+                &mut wt_buf,
+            )
+            .unwrap();
+            sink.append_raw(ts, raw).unwrap();
+        }
+    }
+    // Verify 0 allocs on cold-start encode once wt_buf is warmed
+    let ((), cold_allocs) = watt_alloc_count::count(|| {
+        let _ = encode_cold_start_wt02(
+            &RelCodec,
+            &ctx,
+            0,
+            RecordKind::Decision,
+            0,
+            day0,
+            1,
+            &[1],
+            None,
+            0.25,
+            &mut obs_buf,
+            &mut wt_buf,
+        )
+        .unwrap();
+    });
+    assert_eq!(cold_allocs, 0, "encode_cold_start_wt02 must be 0 allocs");
+    sink.flush().unwrap();
+
+    // 3. Structural lockbox holdout: 3 days with lockbox_days=1 -> 2 train+val, 1 lockbox
+    let (train_val, lockbox) = split_train_val_and_lockbox_shards(&dir, 1).unwrap();
+    assert_eq!(train_val.len(), 2);
+    assert_eq!(lockbox.len(), 1);
+    assert!(train_val.last().unwrap() < lockbox.first().unwrap());
+
+    // 4. read_recent_wt02_records returns trailing 5 records in chronological order
+    let recent = read_recent_wt02_records(&dir, 5).unwrap();
+    assert_eq!(recent.len(), 5);
+
+    // 5. Lazy VerifiedEngine::poll_reload_wt02_with NEVER invokes load_warmup when unchanged!
+    let cdir = std::env::temp_dir().join(format!("watt_v073_lazy_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cdir);
+    let store = ChampionStore::open(&cdir).unwrap();
+    let eval_ok = EvalSummary {
+        num_episodes: 10,
+        num_active: 10,
+        mean_return: 1.0,
+        median_return: 1.0,
+        median_active_return: 1.0,
+        trimmed_mean_top_k: 1.0,
+        win_rate: 1.0,
+        active_rate: 1.0,
+        max_drawdown: 0.0,
+        worst_episode: 1.0,
+        best_episode: 1.0,
+    };
+    let v1 = make_stamped_bin(11);
+    store.promote_if_better(&cfg, &v1, &eval_ok, None).unwrap();
+    let mut engine = VerifiedEngine::load_from_store_and_warmup(
+        &store,
+        RelCodec,
+        vec![],
+        0,
+        EpisodeReset::Continuous,
+        core::iter::empty::<(u8, &[f32])>(),
+        0,
+    )
+    .unwrap();
+
+    // Unchanged poll: load_warmup MUST NOT be called, and 0 allocs!
+    let (res_none, poll_allocs) = watt_alloc_count::count(|| {
+        engine
+            .poll_reload_wt02_with(
+                &store,
+                || -> Vec<Vec<u8>> { panic!("load_warmup must not run when unchanged!") },
+                4,
+            )
+            .unwrap()
+    });
+    assert!(res_none.is_none());
+    assert_eq!(poll_allocs, 0, "unchanged poll_reload_wt02_with must be 0 allocs");
+
+    // Promote v2 -> load_warmup IS called and warms up from daily WT02 dir!
+    let v2 = make_stamped_bin(22);
+    store.promote_if_better(&cfg, &v2, &eval_ok, None).unwrap();
+    let mut loader_calls = 0usize;
+    let rep = engine
+        .poll_reload_wt02_with(
+            &store,
+            || {
+                loader_calls += 1;
+                read_recent_wt02_records(&dir, 5).unwrap()
+            },
+            4,
+        )
+        .unwrap()
+        .expect("reloaded v2");
+    assert_eq!(loader_calls, 1);
+    assert!(rep.is_warm);
+    assert_eq!(rep.steps_replayed, 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cdir);
+}
