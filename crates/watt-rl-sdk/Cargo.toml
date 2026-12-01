@@ -1,6 +1,6 @@
 [package]
 name = "watt-rl-sdk"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 publish = false
 description = "Canonical zero-dependency Watt RL C-ABI v1 SDK, zero-alloc PufferLib 4.0 MinGRU inference engine, deterministic PRNGs, and chronological Train/Val/Lockbox splitters"
