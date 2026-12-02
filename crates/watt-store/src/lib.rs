@@ -362,6 +362,148 @@ macro_rules! define_rocks_tape_store {
     };
 }
 
+/// Define a column-family-scoped [`watt_rl_sdk::TapeKvStore`] wrapper over a shared
+/// `Arc<rocksdb::DB>` (works across `rocksdb 0.22 / 0.23 / 0.24` with zero `librocksdb-sys`
+/// link conflicts).
+///
+/// Eliminates boilerplate `RlStateKv` adapters when using [`PersistedTapeSeq`] or
+/// `TapeKvStore` against named column families like [`CF_RL_STATE`], [`CF_TAPE`], or [`CF_SHADOW`].
+///
+/// ```ignore
+/// watt_store::define_rocks_cf_tape_store!(RocksCfTapeStore, rocksdb);
+/// let rl_state = RocksCfTapeStore::new(Arc::clone(&db), watt_store::CF_RL_STATE);
+/// let seq = watt_store::PersistedTapeSeq::load(&rl_state)?;
+/// let key = seq.next_tape_key(&rl_state, now_ms)?;
+/// ```
+#[macro_export]
+macro_rules! define_rocks_cf_tape_store {
+    ($vis:vis $name:ident, $rocksdb:ident) => {
+        #[derive(Clone)]
+        $vis struct $name {
+            db: ::std::sync::Arc<$rocksdb::DB>,
+            cf_name: ::std::string::String,
+            prefix: ::std::vec::Vec<u8>,
+        }
+
+        impl $name {
+            /// Create a column-family-scoped store with no key prefix (e.g. `CF_RL_STATE`).
+            #[must_use]
+            pub fn new(
+                db: ::std::sync::Arc<$rocksdb::DB>,
+                cf_name: impl ::std::convert::Into<::std::string::String>,
+            ) -> Self {
+                Self {
+                    db,
+                    cf_name: cf_name.into(),
+                    prefix: ::std::vec::Vec::new(),
+                }
+            }
+
+            /// Create a column-family-scoped store with an additional key prefix.
+            #[must_use]
+            pub fn with_prefix(
+                db: ::std::sync::Arc<$rocksdb::DB>,
+                cf_name: impl ::std::convert::Into<::std::string::String>,
+                prefix: impl ::std::convert::Into<::std::vec::Vec<u8>>,
+            ) -> Self {
+                Self {
+                    db,
+                    cf_name: cf_name.into(),
+                    prefix: prefix.into(),
+                }
+            }
+
+            #[inline]
+            #[must_use]
+            pub fn cf_name(&self) -> &str {
+                &self.cf_name
+            }
+
+            fn prefixed(&self, key: &[u8]) -> ::std::vec::Vec<u8> {
+                if self.prefix.is_empty() {
+                    return key.to_vec();
+                }
+                let mut full = ::std::vec::Vec::with_capacity(self.prefix.len() + key.len());
+                full.extend_from_slice(&self.prefix);
+                full.extend_from_slice(key);
+                full
+            }
+
+            /// Increment & persist [`$crate::META_TAPE_SEQ_KEY`] in this column family and return
+            /// a collision-free [`::watt_rl_sdk::TapeKey`] for `ts_ms`.
+            pub fn next_tape_key(
+                &self,
+                ts_ms: i64,
+            ) -> ::std::result::Result<::watt_rl_sdk::TapeKey, ::std::string::String> {
+                let seq = $crate::PersistedTapeSeq::load(self)?;
+                seq.next_tape_key(self, ts_ms)
+            }
+        }
+
+        impl ::watt_rl_sdk::TapeKvStore for $name {
+            type Error = ::std::string::String;
+
+            fn get(
+                &self,
+                key: &[u8],
+            ) -> ::std::result::Result<
+                ::std::option::Option<::std::vec::Vec<u8>>,
+                Self::Error,
+            > {
+                let cf = self.db.cf_handle(&self.cf_name).ok_or_else(|| {
+                    ::std::format!("missing RocksDB column family `{}`", self.cf_name)
+                })?;
+                self.db
+                    .get_cf(&*cf, self.prefixed(key))
+                    .map_err(|e| e.to_string())
+            }
+
+            fn put(&self, key: &[u8], val: &[u8]) -> ::std::result::Result<(), Self::Error> {
+                let cf = self.db.cf_handle(&self.cf_name).ok_or_else(|| {
+                    ::std::format!("missing RocksDB column family `{}`", self.cf_name)
+                })?;
+                self.db
+                    .put_cf(&*cf, self.prefixed(key), val)
+                    .map_err(|e| e.to_string())
+            }
+
+            fn delete(&self, key: &[u8]) -> ::std::result::Result<(), Self::Error> {
+                let cf = self.db.cf_handle(&self.cf_name).ok_or_else(|| {
+                    ::std::format!("missing RocksDB column family `{}`", self.cf_name)
+                })?;
+                self.db
+                    .delete_cf(&*cf, self.prefixed(key))
+                    .map_err(|e| e.to_string())
+            }
+
+            fn scan_prefix(
+                &self,
+                prefix: &[u8],
+                limit: usize,
+            ) -> ::std::result::Result<::watt_rl_sdk::index::KvPairs, Self::Error> {
+                let cf = self.db.cf_handle(&self.cf_name).ok_or_else(|| {
+                    ::std::format!("missing RocksDB column family `{}`", self.cf_name)
+                })?;
+                let full_prefix = self.prefixed(prefix);
+                let mut out = ::std::vec::Vec::new();
+                let mode = if full_prefix.is_empty() {
+                    $rocksdb::IteratorMode::Start
+                } else {
+                    $rocksdb::IteratorMode::From(&full_prefix, $rocksdb::Direction::Forward)
+                };
+                for item in self.db.iterator_cf(&*cf, mode) {
+                    let (k, v) = item.map_err(|e| e.to_string())?;
+                    if !k.starts_with(&full_prefix) || out.len() >= limit {
+                        break;
+                    }
+                    out.push((k[self.prefix.len()..].to_vec(), v.to_vec()));
+                }
+                Ok(out)
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +570,138 @@ mod tests {
         let kv = MemoryKvStore::new();
         assert_eq!(kv.next_tape_key(same_day_ts_ms).unwrap().seq(), 1);
         assert_eq!(kv.next_tape_key(same_day_ts_ms).unwrap().seq(), 2);
+    }
+
+    mod mock_rocksdb {
+        use std::collections::BTreeMap;
+        use std::ops::Bound;
+        use std::sync::RwLock;
+
+        pub enum Direction {
+            Forward,
+        }
+
+        pub enum IteratorMode<'a> {
+            Start,
+            From(&'a [u8], Direction),
+        }
+
+        #[derive(Debug)]
+        pub struct Error(pub String);
+
+        impl std::fmt::Display for Error {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        pub struct CfHandle(pub String);
+        type CfMap = BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>;
+        type IterItem = Result<(Box<[u8]>, Box<[u8]>), Error>;
+
+        #[derive(Default)]
+        pub struct DB {
+            cfs: RwLock<CfMap>,
+        }
+
+        impl DB {
+            pub fn with_cfs(names: &[&str]) -> Self {
+                let mut cfs = BTreeMap::new();
+                for &n in names {
+                    cfs.insert(n.to_string(), BTreeMap::new());
+                }
+                Self {
+                    cfs: RwLock::new(cfs),
+                }
+            }
+
+            pub fn cf_handle(&self, name: &str) -> Option<std::sync::Arc<CfHandle>> {
+                let g = self.cfs.read().unwrap();
+                g.contains_key(name)
+                    .then(|| std::sync::Arc::new(CfHandle(name.to_string())))
+            }
+
+            pub fn get_cf(&self, cf: &CfHandle, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, Error> {
+                let g = self.cfs.read().unwrap();
+                Ok(g.get(&cf.0).and_then(|m| m.get(key.as_ref()).cloned()))
+            }
+
+            pub fn put_cf(
+                &self,
+                cf: &CfHandle,
+                key: impl AsRef<[u8]>,
+                val: impl AsRef<[u8]>,
+            ) -> Result<(), Error> {
+                let mut g = self.cfs.write().unwrap();
+                g.get_mut(&cf.0)
+                    .ok_or_else(|| Error(format!("missing cf {}", cf.0)))?
+                    .insert(key.as_ref().to_vec(), val.as_ref().to_vec());
+                Ok(())
+            }
+
+            pub fn delete_cf(&self, cf: &CfHandle, key: impl AsRef<[u8]>) -> Result<(), Error> {
+                let mut g = self.cfs.write().unwrap();
+                g.get_mut(&cf.0)
+                    .ok_or_else(|| Error(format!("missing cf {}", cf.0)))?
+                    .remove(key.as_ref());
+                Ok(())
+            }
+
+            pub fn iterator_cf(
+                &self,
+                cf: &CfHandle,
+                mode: IteratorMode<'_>,
+            ) -> Vec<IterItem> {
+                let g = self.cfs.read().unwrap();
+                let Some(m) = g.get(&cf.0) else {
+                    return Vec::new();
+                };
+                match mode {
+                    IteratorMode::Start => m
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice())))
+                        .collect(),
+                    IteratorMode::From(start, Direction::Forward) => m
+                        .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
+                        .map(|(k, v)| Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice())))
+                        .collect(),
+                }
+            }
+        }
+    }
+
+    define_rocks_cf_tape_store!(MockRocksCfStore, mock_rocksdb);
+
+    #[test]
+    fn define_rocks_cf_tape_store_macro_works_with_persisted_tape_seq() {
+        let db = std::sync::Arc::new(mock_rocksdb::DB::with_cfs(&[CF_RL_STATE, CF_TAPE]));
+        let rl_state = MockRocksCfStore::new(std::sync::Arc::clone(&db), CF_RL_STATE);
+        let tape_cf = MockRocksCfStore::with_prefix(std::sync::Arc::clone(&db), CF_TAPE, b"v1:");
+        assert_eq!(rl_state.cf_name(), CF_RL_STATE);
+
+        let ts: i64 = 1_760_000_000_000;
+        let seq = PersistedTapeSeq::load(&rl_state).unwrap();
+        let k1 = seq.next_tape_key(&rl_state, ts).unwrap();
+        let k2 = seq.next_tape_key(&rl_state, ts).unwrap();
+        assert_eq!(k1.seq(), 1);
+        assert_eq!(k2.seq(), 2);
+
+        // Reload after restart reads persisted seq from CF_RL_STATE
+        let seq2 = PersistedTapeSeq::load(&rl_state).unwrap();
+        assert_eq!(seq2.current(), 2);
+        assert_eq!(rl_state.next_tape_key(ts).unwrap().seq(), 3);
+
+        // Prefixed CF_TAPE put / scan / delete
+        tape_cf.put(b"a", b"1").unwrap();
+        tape_cf.put(b"b", b"2").unwrap();
+        let rows = tape_cf.scan_prefix(b"", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (b"a".to_vec(), b"1".to_vec()));
+        tape_cf.delete(b"a").unwrap();
+        assert_eq!(tape_cf.get(b"a").unwrap(), None);
+
+        // Missing CF returns clean Err instead of panicking
+        let missing = MockRocksCfStore::new(db, "nonexistent_cf");
+        assert!(missing.get(b"k").unwrap_err().contains("nonexistent_cf"));
     }
 }
