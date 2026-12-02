@@ -616,3 +616,99 @@ fn v081_rlvr_token_trajectory_grpo_advantages_and_lora_meta() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v082_primary_head_len_and_best_of_k_lookahead_with() {
+    use watt_rl_sdk::{best_of_k_lookahead_with, MinGruPolicy, VerifiedPolicy};
+
+    // 1. Flat MultiDiscrete MinGruPolicy (27 logits: 7+4+3+3+4+6):
+    //    Put a sharp winner in head 0 (slot 0 vs slots 1..7) and high competing logits in slots 7..27
+    //    so full-27 softmax dilutes the margin while `with_primary_head_len(7)` stays sharp!
+    let obs_dim = 8usize;
+    let hidden = 8usize;
+    let num_actions = 27usize;
+    let mut w_enc = vec![0.0f32; hidden * obs_dim];
+    for i in 0..hidden {
+        w_enc[i * obs_dim + i] = 1.0;
+    }
+    let w_mingru = vec![vec![0.0f32; 3 * hidden * hidden]];
+    let mut w_dec = vec![0.0f32; num_actions * hidden];
+    w_dec[0] = 4.0; // primary head winner (slot 0)
+    for a in 7..27 {
+        w_dec[a * hidden] = 4.0; // other sub-heads' winners dilute full-27 softmax!
+    }
+    let mg = MinGruPolicy::from_weights(obs_dim, hidden, 1, num_actions, w_enc, w_mingru, w_dec)
+        .unwrap();
+    let vp = VerifiedPolicy::MinGru(mg);
+    let obs = [1.0f32; 8];
+    let mut scratch_logits = [0.0f32; 32];
+
+    let mut st_full = vp.new_state();
+    let cfg_full = LoopedStepConfig::new(1, 4, 0.5);
+    let (rep_full, allocs_full) = watt_alloc_count::count(|| {
+        vp.step_looped(&obs, &mut st_full, cfg_full, &mut scratch_logits)
+    });
+    assert_eq!(allocs_full, 0);
+
+    let mut st_sub = vp.new_state();
+    let cfg_sub = LoopedStepConfig::new(1, 4, 0.5).with_primary_head_len(7);
+    let (rep_sub, allocs_sub) = watt_alloc_count::count(|| {
+        vp.step_looped(&obs, &mut st_sub, cfg_sub, &mut scratch_logits)
+    });
+    assert_eq!(allocs_sub, 0, "step_looped with primary_head_len must be 0-alloc");
+    assert!(
+        rep_sub.initial_margin > rep_full.initial_margin + 0.3,
+        "primary_head_len(7) margin ({}) should be much sharper than diluted 27-logit margin ({})",
+        rep_sub.initial_margin,
+        rep_full.initial_margin
+    );
+    assert_eq!(rep_sub.loops_used, 1, "sharp primary head should early-exit at 1 loop");
+    assert_eq!(rep_full.loops_used, 4, "diluted full-27 margin should run all 4 loops");
+
+    // 2. best_of_k_lookahead_with: combine heads[0] + heads[1] (qa) + candidate prior with 0 allocs!
+    let critic = build_test_multihead(8, 32, 2, 2027);
+    let base_state = critic.new_state();
+    let hidden_before = base_state.hidden.clone();
+    let mut la_scratch = LookaheadScratch::for_policy(&critic);
+    let obs_pool: [[f32; 8]; 6] = [
+        [0.1; 8],
+        [0.5; 8],
+        [-0.3; 8],
+        [0.9; 8],
+        [-0.7; 8],
+        [0.2; 8],
+    ];
+    let priors = [0.1f32, 0.2, 0.05, 0.9, 0.0, 0.3];
+    let cands: Vec<LookaheadCandidate<'_>> = obs_pool
+        .iter()
+        .enumerate()
+        .map(|(i, o)| LookaheadCandidate {
+            candidate_id: i as u32,
+            obs: o,
+        })
+        .collect();
+    let gate = SelfQaGate::new(0.2, -10.0).with_max_risk_prob(0.95);
+
+    let (res, la_allocs) = watt_alloc_count::count(|| {
+        best_of_k_lookahead_with(
+            &critic,
+            &base_state,
+            &cands,
+            Some(&gate),
+            &mut la_scratch,
+            |pol, st, cand| {
+                let mut h0 = [0.0f32; 4];
+                let mut qa_p = [0.0f32; 1];
+                pol.head_logits(0, st, &mut h0);
+                pol.head_sigmoid_probs(1, st, &mut qa_p);
+                let prior = priors[cand.candidate_id as usize];
+                let combined_val = pol.value(st) + 0.5 * prior + 0.1 * h0[0];
+                (combined_val, qa_p[0])
+            },
+        )
+    });
+    assert_eq!(la_allocs, 0, "best_of_k_lookahead_with must be 0-alloc");
+    assert_eq!(base_state.hidden, hidden_before, "prod MinGruState must not be mutated");
+    assert_eq!(res.total_evaluated, 6);
+    assert!(res.best_index.is_some());
+}

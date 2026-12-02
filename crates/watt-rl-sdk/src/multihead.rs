@@ -679,7 +679,11 @@ impl MultiHeadPolicy {
                 return 1.0;
             }
             self.heads[hi].project(&state.x[..self.hidden], &mut scratch[..n]);
-            crate::ttc::softmax_top2_margin(&scratch[..n]).2
+            let eff_n = cfg
+                .primary_head_len
+                .filter(|&k| k > 0 && k <= n)
+                .unwrap_or(n);
+            crate::ttc::softmax_top2_margin(&scratch[..eff_n]).2
         };
 
         self.step_trunk(obs, state);

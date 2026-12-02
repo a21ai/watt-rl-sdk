@@ -139,9 +139,9 @@ pub use transformer::{
     SET_TRANSFORMER_MAGIC, SET_TRANSFORMER_VERSION,
 };
 pub use ttc::{
-    best_of_k_lookahead, softmax_top2_margin, CriticVerdict, LookaheadCandidate, LookaheadResult,
-    LookaheadScore, LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate,
-    MAX_LOOKAHEAD_CANDIDATES,
+    best_of_k_lookahead, best_of_k_lookahead_with, softmax_top2_margin, CriticVerdict,
+    LookaheadCandidate, LookaheadResult, LookaheadScore, LookaheadScratch, LoopedStepConfig,
+    LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 
 /// Export the 4 Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`, `{prefix}_reset`,

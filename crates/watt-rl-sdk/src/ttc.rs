@@ -31,6 +31,12 @@ pub struct LoopedStepConfig {
     pub max_loops: u8,
     /// Early-exit confidence margin (`top1_prob - top2_prob`, default `0.15`).
     pub margin_threshold: f32,
+    /// Optional slice length for the primary discrete head on flat `MultiDiscrete` `MinGru`
+    /// policies (e.g. `Some(7)` on a `7+4+3+3+4+6 = 27` flat logit vector so early-exit margin
+    /// is computed over `&logits[..7]` rather than diluted across all 27 logits).
+    /// `None` (default) uses the full primary head logits.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub primary_head_len: Option<usize>,
 }
 
 impl Default for LoopedStepConfig {
@@ -40,6 +46,7 @@ impl Default for LoopedStepConfig {
             min_loops: 1,
             max_loops: 4,
             margin_threshold: 0.15,
+            primary_head_len: None,
         }
     }
 }
@@ -52,7 +59,17 @@ impl LoopedStepConfig {
             min_loops,
             max_loops,
             margin_threshold,
+            primary_head_len: None,
         }
+    }
+
+    /// Restrict the early-exit softmax margin calculation to `&logits[..len]` (e.g. first sub-head
+    /// of a flat `MultiDiscrete` `MinGruPolicy`). Passing `0` clears the override (`None`).
+    #[inline]
+    #[must_use]
+    pub const fn with_primary_head_len(mut self, len: usize) -> Self {
+        self.primary_head_len = if len > 0 { Some(len) } else { None };
+        self
     }
 }
 
@@ -503,6 +520,123 @@ pub fn best_of_k_lookahead(
             &mut scratch.logits,
             &mut approved_count,
         );
+        idx += 1;
+    }
+
+    // Insertion sort `scores[..k]` descending: approved first, then higher `value`, then higher `approve_prob`.
+    for i in 1..k {
+        let cur = result.scores[i];
+        let mut j = i;
+        while j > 0 && lookahead_ranks_before(&cur, &result.scores[j - 1]) {
+            result.scores[j] = result.scores[j - 1];
+            j -= 1;
+        }
+        result.scores[j] = cur;
+    }
+
+    result.total_evaluated = k as u8;
+    result.approved_count = approved_count;
+    if result.scores[0].approved {
+        result.best_index = Some(result.scores[0].index);
+        result.best_candidate_id = Some(result.scores[0].candidate_id);
+        result.best_score = result.scores[0].value;
+    }
+    result
+}
+
+/// Zero-allocation Best-of-K world-model / critic lookahead (`K <= 16`) with a custom multi-head
+/// scoring hook (`score_fn(critic, stepped_state, candidate) -> (expected_value, approve_prob)`).
+///
+/// Runs candidates in 4-way batches via [`MultiHeadPolicy::step_trunk_batch4`] without ever
+/// mutating `base_state`, letting multi-head world models combine multiple heads (e.g.
+/// `pred_apv_pct` + `pred_approve` + candidate prior) directly inside the `0`-alloc pass.
+#[must_use]
+pub fn best_of_k_lookahead_with<F>(
+    critic: &MultiHeadPolicy,
+    base_state: &MinGruState,
+    candidates: &[LookaheadCandidate<'_>],
+    gate: Option<&SelfQaGate>,
+    scratch: &mut LookaheadScratch,
+    mut score_fn: F,
+) -> LookaheadResult
+where
+    F: FnMut(&MultiHeadPolicy, &MinGruState, &LookaheadCandidate<'_>) -> (f32, f32),
+{
+    let mut result = LookaheadResult::default();
+    let k = candidates.len().min(MAX_LOOKAHEAD_CANDIDATES);
+    if k == 0 {
+        return result;
+    }
+
+    let mut eval_one = |idx: usize,
+                        cand: &LookaheadCandidate<'_>,
+                        st: &MinGruState,
+                        approved_count: &mut u8|
+     -> LookaheadScore {
+        let (raw_val, raw_approve) = score_fn(critic, st, cand);
+        let value = if raw_val.is_finite() {
+            raw_val
+        } else {
+            f32::NEG_INFINITY
+        };
+        let approve_prob = if raw_approve.is_finite() {
+            raw_approve.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let margin = (2.0 * approve_prob - 1.0).abs();
+
+        let verdict = match gate {
+            Some(g) => g.evaluate(value, approve_prob, margin),
+            None => CriticVerdict {
+                approved: true,
+                expected_value: value,
+                risk_prob: (1.0 - approve_prob).clamp(0.0, 1.0),
+                margin,
+            },
+        };
+        if verdict.approved {
+            *approved_count = approved_count.saturating_add(1);
+        }
+
+        LookaheadScore {
+            candidate_id: cand.candidate_id,
+            index: idx as u8,
+            value: verdict.expected_value,
+            approve_prob: (1.0 - verdict.risk_prob).clamp(0.0, 1.0),
+            risk_prob: verdict.risk_prob,
+            margin: verdict.margin,
+            approved: verdict.approved,
+        }
+    };
+
+    let mut approved_count = 0u8;
+    let mut idx = 0usize;
+    while idx + 4 <= k {
+        let [s0, s1, s2, s3] = &mut scratch.states;
+        s0.copy_from(base_state);
+        s1.copy_from(base_state);
+        s2.copy_from(base_state);
+        s3.copy_from(base_state);
+        critic.step_trunk_batch4(
+            [
+                candidates[idx].obs,
+                candidates[idx + 1].obs,
+                candidates[idx + 2].obs,
+                candidates[idx + 3].obs,
+            ],
+            [s0, s1, s2, s3],
+        );
+        for (di, st) in scratch.states.iter().enumerate() {
+            result.scores[idx + di] =
+                eval_one(idx + di, &candidates[idx + di], st, &mut approved_count);
+        }
+        idx += 4;
+    }
+    while idx < k {
+        scratch.states[0].copy_from(base_state);
+        critic.step_trunk(candidates[idx].obs, &mut scratch.states[0]);
+        result.scores[idx] = eval_one(idx, &candidates[idx], &scratch.states[0], &mut approved_count);
         idx += 1;
     }
 

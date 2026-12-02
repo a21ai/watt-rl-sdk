@@ -144,15 +144,22 @@ impl VerifiedPolicy {
             Self::MinGru(p) => {
                 let min_loops = cfg.min_loops.clamp(1, 8);
                 let max_loops = cfg.max_loops.clamp(min_loops, 8);
+                let slice_margin = |logits: &[f32]| -> f32 {
+                    let eff_len = cfg
+                        .primary_head_len
+                        .filter(|&n| n > 0 && n <= logits.len())
+                        .unwrap_or(logits.len());
+                    crate::ttc::softmax_top2_margin(&logits[..eff_len]).2
+                };
                 let _ = p.forward_step(obs, state);
-                let initial_margin = crate::ttc::softmax_top2_margin(state.logits()).2;
+                let initial_margin = slice_margin(state.logits());
                 let mut final_margin = initial_margin;
                 let mut loops_used = 1u8;
                 while loops_used < max_loops
                     && (loops_used < min_loops || final_margin < cfg.margin_threshold)
                 {
                     let _ = p.forward_step(obs, state);
-                    final_margin = crate::ttc::softmax_top2_margin(state.logits()).2;
+                    final_margin = slice_margin(state.logits());
                     loops_used += 1;
                 }
                 crate::ttc::LoopedStepReport {
