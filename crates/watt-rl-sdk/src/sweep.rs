@@ -687,10 +687,14 @@ impl Protein {
                 continue;
             }
 
-            // Fit standardized score GP and log-cost GP (flat contiguous `xs_flat` in L1 cache).
-            let score_gp = GpSurrogate::fit(&xs, &ys, self.config.lengthscale, self.config.noise_var);
-            let cost_gp =
-                GpSurrogate::fit(&xs, &log_costs, self.config.lengthscale, self.config.noise_var);
+            // Fit shared-Cholesky dual Matérn-5/2 GP (score + log-cost share xs, K, and L!).
+            let dual_gp = DualGpSurrogate::fit(
+                &xs,
+                &ys,
+                &log_costs,
+                self.config.lengthscale,
+                self.config.noise_var,
+            );
             let best_y = ys
                 .iter()
                 .copied()
@@ -703,13 +707,12 @@ impl Protein {
             let mut best_pred_lc = 0.0f64;
             let inv_pen_scale = 1.0 / (0.25 * self.config.lengthscale * self.config.lengthscale);
 
-            // Inner 256-candidate acquisition loop: 0 heap allocations!
+            // Inner 256-candidate acquisition loop: 0 heap allocations, single shared kernel pass!
             for _ in 0..n_samples {
                 self.sample_candidate_into(&pareto_xs, &mut cand_buf);
                 self.space.snap_norm_in_place(&mut cand_buf);
 
-                let (mu_y, std_y) = score_gp.predict_into(&cand_buf, &mut gp_scratch);
-                let (mu_lc, _) = cost_gp.predict_into(&cand_buf, &mut gp_scratch);
+                let (mu_y, std_y, mu_lc) = dual_gp.predict_dual_into(&cand_buf, &mut gp_scratch);
                 let pred_cost = mu_lc.exp().max(0.1);
 
                 let ei = expected_improvement(mu_y, std_y, best_y);
@@ -875,21 +878,34 @@ impl GpScratch {
     }
 }
 
-/// Lightweight pure-Rust Matérn-5/2 Gaussian Process surrogate with flat contiguous L1 layout
-/// (`xs_flat: N × D`) and Cholesky `L L^T` solve.
-struct GpSurrogate {
+/// Shared-Cholesky dual Matérn-5/2 Gaussian Process surrogate for `(score, log_cost)`.
+///
+/// Since both targets share the exact same inputs `xs`, `lengthscale`, and `noise_var`,
+/// building `xs_flat`, kernel matrix `K`, Cholesky factor `L`, and per-candidate `k_star`
+/// once eliminates 50% of kernel builds, 50% of `O(N^3)` Cholesky decompositions, and 50%
+/// of inner-loop Matérn-5/2 evaluations + triangular solves.
+struct DualGpSurrogate {
     xs_flat: Vec<f64>,
     n: usize,
     d: usize,
-    l_mat: Vec<f64>, // N×N lower-triangular Cholesky factor
-    alpha: Vec<f64>, // K^{-1} (y_norm)
+    l_mat: Vec<f64>,   // N×N lower-triangular Cholesky factor
+    alpha_y: Vec<f64>, // K^{-1} (y_norm)
+    alpha_c: Vec<f64>, // K^{-1} (c_norm)
     y_mean: f64,
     y_std: f64,
+    c_mean: f64,
+    c_std: f64,
     inv_ls_sq: f64,
 }
 
-impl GpSurrogate {
-    fn fit(xs: &[Vec<f64>], ys: &[f64], lengthscale: f64, noise_var: f64) -> Self {
+impl DualGpSurrogate {
+    fn fit(
+        xs: &[Vec<f64>],
+        ys: &[f64],
+        log_costs: &[f64],
+        lengthscale: f64,
+        noise_var: f64,
+    ) -> Self {
         let n = xs.len();
         let d = xs.first().map_or(0, Vec::len);
         let mut xs_flat = Vec::with_capacity(n * d);
@@ -897,10 +913,20 @@ impl GpSurrogate {
             xs_flat.extend_from_slice(row);
         }
 
-        let y_mean = ys.iter().sum::<f64>() / (n.max(1) as f64);
-        let y_var = ys.iter().map(|&y| (y - y_mean) * (y - y_mean)).sum::<f64>() / (n.max(1) as f64);
+        let inv_n = 1.0 / (n.max(1) as f64);
+        let y_mean = ys.iter().sum::<f64>() * inv_n;
+        let y_var = ys.iter().map(|&y| (y - y_mean) * (y - y_mean)).sum::<f64>() * inv_n;
         let y_std = y_var.sqrt().max(1e-6);
         let y_norm: Vec<f64> = ys.iter().map(|&y| (y - y_mean) / y_std).collect();
+
+        let c_mean = log_costs.iter().sum::<f64>() * inv_n;
+        let c_var = log_costs
+            .iter()
+            .map(|&c| (c - c_mean) * (c - c_mean))
+            .sum::<f64>()
+            * inv_n;
+        let c_std = c_var.sqrt().max(1e-6);
+        let c_norm: Vec<f64> = log_costs.iter().map(|&c| (c - c_mean) / c_std).collect();
 
         let ls = lengthscale.max(1e-3);
         let inv_ls_sq = 1.0 / (ls * ls);
@@ -916,21 +942,26 @@ impl GpSurrogate {
             }
         }
         let l_mat = cholesky_lower(&k_mat, n);
-        let alpha = cholesky_solve(&l_mat, &y_norm, n);
+        let alpha_y = cholesky_solve(&l_mat, &y_norm, n);
+        let alpha_c = cholesky_solve(&l_mat, &c_norm, n);
         Self {
             xs_flat,
             n,
             d,
             l_mat,
-            alpha,
+            alpha_y,
+            alpha_c,
             y_mean,
             y_std,
+            c_mean,
+            c_std,
             inv_ls_sq,
         }
     }
 
+    /// Predict `(mu_y, std_y, mu_log_cost)` in a single kernel pass (`0` heap allocations).
     #[inline]
-    fn predict_into(&self, x: &[f64], scratch: &mut GpScratch) -> (f64, f64) {
+    fn predict_dual_into(&self, x: &[f64], scratch: &mut GpScratch) -> (f64, f64, f64) {
         let n = self.n;
         let d = self.d;
         if scratch.k_star.len() < n {
@@ -938,17 +969,22 @@ impl GpSurrogate {
             scratch.v.resize(n, 0.0);
         }
         let k_star = &mut scratch.k_star[..n];
-        let mut mu_norm = 0.0f64;
-        for (i, (xi, (&a, ks))) in self
+        let mut mu_y_norm = 0.0f64;
+        let mut mu_c_norm = 0.0f64;
+        for (xi, ((&ay, &ac), ks)) in self
             .xs_flat
             .chunks_exact(d)
-            .zip(self.alpha.iter().zip(k_star.iter_mut()))
-            .enumerate()
+            .zip(
+                self.alpha_y
+                    .iter()
+                    .zip(self.alpha_c.iter())
+                    .zip(k_star.iter_mut()),
+            )
         {
-            let _ = i;
             let k_val = matern52_inv_ls_sq(x, xi, self.inv_ls_sq);
             *ks = k_val;
-            mu_norm = k_val.mul_add(a, mu_norm);
+            mu_y_norm = k_val.mul_add(ay, mu_y_norm);
+            mu_c_norm = k_val.mul_add(ac, mu_c_norm);
         }
         let v = &mut scratch.v[..n];
         solve_lower_into(&self.l_mat, k_star, v, n);
@@ -957,7 +993,11 @@ impl GpSurrogate {
             v_sq = val.mul_add(val, v_sq);
         }
         let var_norm = (1.0 - v_sq).max(1e-9);
-        (self.y_mean + mu_norm * self.y_std, var_norm.sqrt() * self.y_std)
+        (
+            self.y_mean + mu_y_norm * self.y_std,
+            var_norm.sqrt() * self.y_std,
+            self.c_mean + mu_c_norm * self.c_std,
+        )
     }
 }
 

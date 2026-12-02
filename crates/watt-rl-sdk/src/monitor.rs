@@ -547,13 +547,80 @@ impl ObsMonitor {
         let first = self.samples == 1;
         let a = self.alpha;
         let inv_a = 1.0 - a;
-        let d = self.train_mean.len().min(obs.len());
+        let obs_dim = self.train_mean.len();
+        let d = obs_dim.min(obs.len());
         let mut top = [(u16::MAX, 0.0f32, 0.0f32); 5];
         let mut top_abs = [-1.0f32; 5];
+
+        // Fused single-pass healthy fast path: full-width obs, warmed up, no prior NaNs.
+        // Computes EMA, drift alarms, and top-5 drivers in ONE loop and skips `self.report()`
+        // completely when no alarm trips.
+        if d == obs_dim
+            && d <= u16::MAX as usize
+            && !first
+            && !self.has_any_nan
+            && self.samples >= self.min_samples
+        {
+            let obs_s = &obs[..d];
+            if obs_s.iter().all(|v| v.is_finite()) {
+                let sigma_th = self.sigma_threshold;
+                let lm = &mut self.live_mean[..d];
+                let lnz = &mut self.live_nonzero_rate[..d];
+                let tm = &self.train_mean[..d];
+                let tinv = &self.train_inv_std[..d];
+                let nmin = &self.train_nz_min[..d];
+                let nmax = &self.train_nz_max[..d];
+
+                let mut max_z = 0.0f32;
+                let mut any_alarm = 0u32;
+                for i in 0..d {
+                    let v = obs_s[i];
+                    let nz = if v.abs() > 1e-12 { 1.0f32 } else { 0.0f32 };
+                    let new_m = a.mul_add(v, inv_a * lm[i]);
+                    let new_nz = a.mul_add(nz, inv_a * lnz[i]);
+                    lm[i] = new_m;
+                    lnz[i] = new_nz;
+
+                    let mean_i = tm[i];
+                    let inv_std_i = tinv[i];
+                    let drift_z = (new_m - mean_i).abs() * inv_std_i;
+                    max_z = max_z.max(drift_z);
+                    let bad =
+                        (drift_z > sigma_th) | (new_nz <= nmin[i]) | (new_nz > nmax[i]);
+                    any_alarm |= u32::from(bad);
+
+                    let z = (v - mean_i) * inv_std_i;
+                    let az = z.abs();
+                    if az > top_abs[4] {
+                        let mut pos = 4usize;
+                        while pos > 0 && az > top_abs[pos - 1] {
+                            top_abs[pos] = top_abs[pos - 1];
+                            top[pos] = top[pos - 1];
+                            pos -= 1;
+                        }
+                        top_abs[pos] = az;
+                        top[pos] = (i as u16, v, z);
+                    }
+                }
+
+                if any_alarm == 0 {
+                    return (
+                        DriftReport {
+                            samples_observed: self.samples,
+                            max_z_score: max_z,
+                            ..DriftReport::default()
+                        },
+                        top,
+                    );
+                }
+                return (self.report(), top);
+            }
+        }
 
         for (i, &v) in obs.iter().enumerate().take(d) {
             if !v.is_finite() {
                 self.live_nan_seen[i] = 1;
+                self.has_any_nan = true;
                 continue;
             }
             let nz = if v.abs() > 1e-12 { 1.0f32 } else { 0.0f32 };

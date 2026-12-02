@@ -970,15 +970,10 @@ impl<'a> TapeRecordRef<'a> {
     /// Copy features into a pre-sized slice (`0` allocations).
     #[inline]
     pub fn copy_features_into(&self, dst: &mut [f32]) -> usize {
-        let n = dst.len().min(self.num_features());
-        for (i, slot) in dst.iter_mut().take(n).enumerate() {
-            let off = i * 4;
-            *slot = f32::from_le_bytes([
-                self.feat_bytes[off],
-                self.feat_bytes[off + 1],
-                self.feat_bytes[off + 2],
-                self.feat_bytes[off + 3],
-            ]);
+        let chunks = self.feat_bytes.as_chunks::<4>().0;
+        let n = dst.len().min(chunks.len());
+        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
+            *slot = f32::from_le_bytes(b);
         }
         n
     }
@@ -986,56 +981,27 @@ impl<'a> TapeRecordRef<'a> {
     /// Copy actions into a pre-sized slice (`0` allocations).
     #[inline]
     pub fn copy_actions_into(&self, dst: &mut [i32]) -> usize {
-        let n = dst.len().min(self.num_actions());
-        for (i, slot) in dst.iter_mut().take(n).enumerate() {
-            let off = i * 4;
-            *slot = i32::from_le_bytes([
-                self.act_bytes[off],
-                self.act_bytes[off + 1],
-                self.act_bytes[off + 2],
-                self.act_bytes[off + 3],
-            ]);
+        let chunks = self.act_bytes.as_chunks::<4>().0;
+        let n = dst.len().min(chunks.len());
+        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
+            *slot = i32::from_le_bytes(b);
         }
         n
     }
 
     fn copy_features(&self, out: &mut Vec<f32>) {
-        let n = self.num_features();
-        for i in 0..n {
-            let off = i * 4;
-            out.push(f32::from_le_bytes([
-                self.feat_bytes[off],
-                self.feat_bytes[off + 1],
-                self.feat_bytes[off + 2],
-                self.feat_bytes[off + 3],
-            ]));
-        }
+        let chunks = self.feat_bytes.as_chunks::<4>().0;
+        out.extend(chunks.iter().map(|&b| f32::from_le_bytes(b)));
     }
 
     fn copy_actions(&self, out: &mut Vec<i32>) {
-        let n = self.num_actions();
-        for i in 0..n {
-            let off = i * 4;
-            out.push(i32::from_le_bytes([
-                self.act_bytes[off],
-                self.act_bytes[off + 1],
-                self.act_bytes[off + 2],
-                self.act_bytes[off + 3],
-            ]));
-        }
+        let chunks = self.act_bytes.as_chunks::<4>().0;
+        out.extend(chunks.iter().map(|&b| i32::from_le_bytes(b)));
     }
 
     fn copy_hidden(&self, out: &mut Vec<f32>) {
-        let n = self.num_hidden();
-        for i in 0..n {
-            let off = i * 4;
-            out.push(f32::from_le_bytes([
-                self.hidden_bytes[off],
-                self.hidden_bytes[off + 1],
-                self.hidden_bytes[off + 2],
-                self.hidden_bytes[off + 3],
-            ]));
-        }
+        let chunks = self.hidden_bytes.as_chunks::<4>().0;
+        out.extend(chunks.iter().map(|&b| f32::from_le_bytes(b)));
     }
 
     /// For a delayed `RecordKind::Reward` record logged via
@@ -1156,19 +1122,51 @@ impl<const D: usize, const W: usize> SlidingWindowExtractor<D, W> {
             }
         }
 
-        for i in 0..D {
-            let v = features.get(i).copied().unwrap_or(0.0);
-            let v = if v.is_finite() { v } else { 0.0 };
-            if evict {
-                self.sums[i] -= self.ring[slot][i];
-            }
-            self.ring[slot][i] = v;
-            self.sums[i] += v;
-            self.ema[i] = if first {
-                v
+        // Steady-state full-width fast path (ring full, not first step, full `features` slice):
+        // hoist all branches out of the `0..D` loop so LLVM auto-vectorizes cleanly.
+        if evict && !first && features.len() >= D {
+            let feat = &features[..D];
+            let ring_slot = &mut self.ring[slot];
+            let sums = &mut self.sums;
+            let ema = &mut self.ema;
+            if feat.iter().all(|v| v.is_finite()) {
+                for i in 0..D {
+                    let v = feat[i];
+                    let old = ring_slot[i];
+                    ring_slot[i] = v;
+                    sums[i] = (sums[i] - old) + v;
+                    ema[i] = a.mul_add(v, inv_a * ema[i]);
+                }
             } else {
-                a.mul_add(v, inv_a * self.ema[i])
-            };
+                for i in 0..D {
+                    let v = feat[i];
+                    let v = if v.is_finite() { v } else { 0.0 };
+                    let old = ring_slot[i];
+                    ring_slot[i] = v;
+                    sums[i] = (sums[i] - old) + v;
+                    ema[i] = a.mul_add(v, inv_a * ema[i]);
+                }
+            }
+        } else {
+            for (i, ((r_slot, sum_slot), ema_slot)) in self.ring[slot]
+                .iter_mut()
+                .zip(self.sums.iter_mut())
+                .zip(self.ema.iter_mut())
+                .enumerate()
+            {
+                let v = features.get(i).copied().unwrap_or(0.0);
+                let v = if v.is_finite() { v } else { 0.0 };
+                if evict {
+                    *sum_slot -= *r_slot;
+                }
+                *r_slot = v;
+                *sum_slot += v;
+                *ema_slot = if first {
+                    v
+                } else {
+                    a.mul_add(v, inv_a * *ema_slot)
+                };
+            }
         }
 
         self.cursor = (slot + 1) % W;

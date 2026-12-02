@@ -366,28 +366,181 @@ pub fn grpo_group_advantages_into(
         return 0;
     }
     let floor = cfg.std_floor.max(1e-12);
+    let gids = &group_ids[..n];
+    let rews = &rewards[..n];
+    let out_s = &mut out[..n];
+
+    // Fast path 1: non-decreasing (contiguous-run) `group_ids` — standard GRPO batch layout
+    // (`0,0,0,0, 1,1,1,1, ...`). Exact O(N) with 0 heap allocations for arbitrary batch sizes.
+    if gids.windows(2).all(|w| w[0] <= w[1]) {
+        let mut start = 0usize;
+        while start < n {
+            let gid = gids[start];
+            let mut end = start + 1;
+            while end < n && gids[end] == gid {
+                end += 1;
+            }
+            let mut sum = 0.0f64;
+            let mut count = 0u32;
+            for &r in &rews[start..end] {
+                if r.is_finite() {
+                    sum += f64::from(r);
+                    count += 1;
+                }
+            }
+            if count < 2 {
+                out_s[start..end].fill(0.0);
+            } else {
+                let inv_c = 1.0 / f64::from(count);
+                let mean = sum * inv_c;
+                let mut var_sum = 0.0f64;
+                for &r in &rews[start..end] {
+                    if r.is_finite() {
+                        let d = f64::from(r) - mean;
+                        var_sum += d * d;
+                    }
+                }
+                let std = (var_sum * inv_c).sqrt() as f32;
+                if !std.is_finite() || std < floor {
+                    out_s[start..end].fill(0.0);
+                } else if cfg.normalize_by_std {
+                    let inv_std = 1.0 / std;
+                    for (dst, &r) in out_s[start..end].iter_mut().zip(&rews[start..end]) {
+                        *dst = if r.is_finite() {
+                            ((f64::from(r) - mean) as f32) * inv_std
+                        } else {
+                            0.0
+                        };
+                    }
+                } else {
+                    for (dst, &r) in out_s[start..end].iter_mut().zip(&rews[start..end]) {
+                        *dst = if r.is_finite() {
+                            (f64::from(r) - mean) as f32
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+            start = end;
+        }
+        return n;
+    }
+
+    // Fast path 2: interleaved/shuffled `group_ids` with <= 192 distinct groups — stack-allocated
+    // 256-slot open-addressed table, O(N) with 0 heap allocations.
+    const TABLE_CAP: usize = 256;
+    const TABLE_MASK: usize = TABLE_CAP - 1;
+    const MAX_GROUPS: usize = 192;
+    let mut keys = [0u64; TABLE_CAP];
+    let mut occupied = [0u8; TABLE_CAP];
+    let mut sums = [0.0f64; TABLE_CAP];
+    let mut counts = [0u32; TABLE_CAP];
+    let mut unique = 0usize;
+    let mut overflowed = false;
+
+    for (&g, &r) in gids.iter().zip(rews.iter()) {
+        if !r.is_finite() {
+            continue;
+        }
+        let mut slot = ((g.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize & TABLE_MASK;
+        loop {
+            if occupied[slot] == 0 {
+                if unique >= MAX_GROUPS {
+                    overflowed = true;
+                    break;
+                }
+                occupied[slot] = 1;
+                keys[slot] = g;
+                sums[slot] = f64::from(r);
+                counts[slot] = 1;
+                unique += 1;
+                break;
+            }
+            if keys[slot] == g {
+                sums[slot] += f64::from(r);
+                counts[slot] += 1;
+                break;
+            }
+            slot = (slot + 1) & TABLE_MASK;
+        }
+        if overflowed {
+            break;
+        }
+    }
+
+    if !overflowed {
+        let mut means = [0.0f64; TABLE_CAP];
+        for s in 0..TABLE_CAP {
+            if counts[s] >= 2 {
+                means[s] = sums[s] / f64::from(counts[s]);
+            }
+        }
+        let mut var_sums = [0.0f64; TABLE_CAP];
+        for (&g, &r) in gids.iter().zip(rews.iter()) {
+            if !r.is_finite() {
+                continue;
+            }
+            let mut slot = ((g.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize & TABLE_MASK;
+            while keys[slot] != g {
+                slot = (slot + 1) & TABLE_MASK;
+            }
+            if counts[slot] >= 2 {
+                let d = f64::from(r) - means[slot];
+                var_sums[slot] += d * d;
+            }
+        }
+        let mut inv_stds = [0.0f32; TABLE_CAP];
+        for s in 0..TABLE_CAP {
+            if counts[s] >= 2 {
+                let std = (var_sums[s] / f64::from(counts[s])).sqrt() as f32;
+                if std.is_finite() && std >= floor {
+                    inv_stds[s] = if cfg.normalize_by_std { 1.0 / std } else { 1.0 };
+                }
+            }
+        }
+        for (dst, (&g, &r)) in out_s.iter_mut().zip(gids.iter().zip(rews.iter())) {
+            if !r.is_finite() {
+                *dst = 0.0;
+                continue;
+            }
+            let mut slot = ((g.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize & TABLE_MASK;
+            while keys[slot] != g {
+                slot = (slot + 1) & TABLE_MASK;
+            }
+            let scale = inv_stds[slot];
+            if scale == 0.0 {
+                *dst = 0.0;
+            } else {
+                *dst = ((f64::from(r) - means[slot]) as f32) * scale;
+            }
+        }
+        return n;
+    }
+
+    // Fallback for >192 distinct interleaved groups (0 heap allocations).
     for i in 0..n {
-        let gid = group_ids[i];
-        let ri = rewards[i];
+        let gid = gids[i];
+        let ri = rews[i];
         if !ri.is_finite() {
-            out[i] = 0.0;
+            out_s[i] = 0.0;
             continue;
         }
         let mut sum = 0.0f64;
         let mut count = 0u32;
-        for (&g, &r) in group_ids[..n].iter().zip(rewards[..n].iter()) {
+        for (&g, &r) in gids.iter().zip(rews.iter()) {
             if g == gid && r.is_finite() {
                 sum += f64::from(r);
                 count += 1;
             }
         }
         if count < 2 {
-            out[i] = 0.0;
+            out_s[i] = 0.0;
             continue;
         }
         let mean = sum / f64::from(count);
         let mut var_sum = 0.0f64;
-        for (&g, &r) in group_ids[..n].iter().zip(rewards[..n].iter()) {
+        for (&g, &r) in gids.iter().zip(rews.iter()) {
             if g == gid && r.is_finite() {
                 let d = f64::from(r) - mean;
                 var_sum += d * d;
@@ -395,11 +548,11 @@ pub fn grpo_group_advantages_into(
         }
         let std = (var_sum / f64::from(count)).sqrt() as f32;
         if !std.is_finite() || std < floor {
-            out[i] = 0.0;
+            out_s[i] = 0.0;
         } else if cfg.normalize_by_std {
-            out[i] = ((f64::from(ri) - mean) as f32) / std;
+            out_s[i] = ((f64::from(ri) - mean) as f32) / std;
         } else {
-            out[i] = (f64::from(ri) - mean) as f32;
+            out_s[i] = (f64::from(ri) - mean) as f32;
         }
     }
     n
@@ -479,18 +632,41 @@ pub fn grpo_token_loss(
     let mut kl_sum = 0.0f64;
     let mut clipped_cnt = 0u32;
 
-    for i in 0..n {
-        let (obj, ratio) =
-            grpo_clipped_surrogate(new_logprobs[i], old_logprobs[i], advantage, eps);
-        obj_sum += f64::from(obj);
-        ratio_sum += f64::from(ratio);
-        if ratio < lo || ratio > hi {
-            clipped_cnt += 1;
+    let new_s = &new_logprobs[..n];
+    let old_s = &old_logprobs[..n];
+
+    if let Some(ref_lps) = ref_logprobs {
+        let m = n.min(ref_lps.len());
+        for ((&nlp, &olp), &rlp) in new_s[..m]
+            .iter()
+            .zip(old_s[..m].iter())
+            .zip(ref_lps[..m].iter())
+        {
+            let ratio = crate::math::fclamp(nlp - olp, -20.0, 20.0).exp();
+            let clipped = crate::math::fclamp(ratio, lo, hi);
+            let obj = (ratio * advantage).min(clipped * advantage);
+            obj_sum += f64::from(obj);
+            ratio_sum += f64::from(ratio);
+            clipped_cnt += u32::from(ratio < lo || ratio > hi);
+            let diff = crate::math::fclamp(rlp - nlp, -20.0, 20.0);
+            kl_sum += f64::from((diff.exp() - diff - 1.0).max(0.0));
         }
-        if let Some(ref_lps) = ref_logprobs {
-            if let Some(&rlp) = ref_lps.get(i) {
-                kl_sum += f64::from(kl_penalty_k3(new_logprobs[i], rlp));
-            }
+        for (&nlp, &olp) in new_s[m..].iter().zip(old_s[m..].iter()) {
+            let ratio = crate::math::fclamp(nlp - olp, -20.0, 20.0).exp();
+            let clipped = crate::math::fclamp(ratio, lo, hi);
+            let obj = (ratio * advantage).min(clipped * advantage);
+            obj_sum += f64::from(obj);
+            ratio_sum += f64::from(ratio);
+            clipped_cnt += u32::from(ratio < lo || ratio > hi);
+        }
+    } else {
+        for (&nlp, &olp) in new_s.iter().zip(old_s.iter()) {
+            let ratio = crate::math::fclamp(nlp - olp, -20.0, 20.0).exp();
+            let clipped = crate::math::fclamp(ratio, lo, hi);
+            let obj = (ratio * advantage).min(clipped * advantage);
+            obj_sum += f64::from(obj);
+            ratio_sum += f64::from(ratio);
+            clipped_cnt += u32::from(ratio < lo || ratio > hi);
         }
     }
     let inv = 1.0 / n as f64;
@@ -658,4 +834,112 @@ fn push_escaped(out: &mut String, s: &str) {
 
 fn fmt_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_group_advantages(group_ids: &[u64], rewards: &[f32], cfg: GrpoConfig) -> Vec<f32> {
+        let n = group_ids.len().min(rewards.len());
+        let mut out = vec![0.0f32; n];
+        let floor = cfg.std_floor.max(1e-12);
+        for i in 0..n {
+            let gid = group_ids[i];
+            let ri = rewards[i];
+            if !ri.is_finite() {
+                continue;
+            }
+            let mut sum = 0.0f64;
+            let mut count = 0u32;
+            for (&g, &r) in group_ids[..n].iter().zip(rewards[..n].iter()) {
+                if g == gid && r.is_finite() {
+                    sum += f64::from(r);
+                    count += 1;
+                }
+            }
+            if count < 2 {
+                continue;
+            }
+            let mean = sum / f64::from(count);
+            let mut var_sum = 0.0f64;
+            for (&g, &r) in group_ids[..n].iter().zip(rewards[..n].iter()) {
+                if g == gid && r.is_finite() {
+                    let d = f64::from(r) - mean;
+                    var_sum += d * d;
+                }
+            }
+            let std = (var_sum / f64::from(count)).sqrt() as f32;
+            if std.is_finite() && std >= floor {
+                out[i] = if cfg.normalize_by_std {
+                    ((f64::from(ri) - mean) as f32) / std
+                } else {
+                    (f64::from(ri) - mean) as f32
+                };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn grpo_group_advantages_all_three_paths_match_reference() {
+        let cfg_norm = GrpoConfig::default();
+        let cfg_unnorm = GrpoConfig {
+            normalize_by_std: false,
+            ..GrpoConfig::default()
+        };
+
+        // 1. Monotonic fast path (with NaN, Inf, singleton, and zero-variance group)
+        let g_mono = vec![1, 1, 1, 1, 2, 3, 3, 4, 4, 4];
+        let r_mono = vec![1.0, 2.0, f32::NAN, 4.0, 9.0, 5.0, 5.0, -1.0, f32::INFINITY, 3.0];
+        for cfg in [cfg_norm, cfg_unnorm] {
+            let got = grpo_group_advantages(&g_mono, &r_mono, cfg);
+            let exp = reference_group_advantages(&g_mono, &r_mono, cfg);
+            for (a, b) in got.iter().zip(exp.iter()) {
+                assert!((a - b).abs() < 1e-6, "mono mismatch: got={a} exp={b}");
+            }
+        }
+
+        // 2. Interleaved <= 192 groups (stack open-addressed table fast path)
+        let g_inter: Vec<u64> = (0..240u64).map(|i| (i * 7) % 40).collect();
+        let r_inter: Vec<f32> = (0..240)
+            .map(|i| if i % 29 == 0 { f32::NAN } else { (i as f32) * 0.13 - 5.0 })
+            .collect();
+        for cfg in [cfg_norm, cfg_unnorm] {
+            let got = grpo_group_advantages(&g_inter, &r_inter, cfg);
+            let exp = reference_group_advantages(&g_inter, &r_inter, cfg);
+            for (a, b) in got.iter().zip(exp.iter()) {
+                assert!((a - b).abs() < 1e-5, "inter mismatch: got={a} exp={b}");
+            }
+        }
+
+        // 3. Interleaved > 192 groups (overflow fallback path)
+        let g_big: Vec<u64> = (0..420u64).map(|i| i % 210).collect();
+        let r_big: Vec<f32> = (0..420).map(|i| ((i * 17) % 100) as f32 * 0.05).collect();
+        let got = grpo_group_advantages(&g_big, &r_big, cfg_norm);
+        let exp = reference_group_advantages(&g_big, &r_big, cfg_norm);
+        for (a, b) in got.iter().zip(exp.iter()) {
+            assert!((a - b).abs() < 1e-5, "overflow mismatch: got={a} exp={b}");
+        }
+    }
+
+    #[test]
+    fn grpo_token_loss_matches_scalar_helpers() {
+        let new_lps = [-1.2f32, -0.5, -2.0, -0.1, -3.4];
+        let old_lps = [-1.0f32, -0.6, -1.5, -0.1, -3.0];
+        let ref_lps = [-1.1f32, -0.4, -1.8];
+        let cfg = GrpoConfig::default();
+
+        // With partial ref_logprobs (shorter than new_lps)
+        let rep = grpo_token_loss(&new_lps, &old_lps, Some(&ref_lps), 0.8, cfg);
+        assert_eq!(rep.tokens, 5);
+        assert!(rep.loss.is_finite());
+        assert!(rep.mean_kl > 0.0);
+
+        // Without ref_logprobs
+        let rep_none = grpo_token_loss(&new_lps, &old_lps, None, 0.8, cfg);
+        assert_eq!(rep_none.mean_kl, 0.0);
+        assert!((rep_none.mean_ratio - rep.mean_ratio).abs() < 1e-6);
+        assert!((rep_none.clip_fraction - rep.clip_fraction).abs() < 1e-6);
+    }
 }

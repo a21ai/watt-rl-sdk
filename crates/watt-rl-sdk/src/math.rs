@@ -71,11 +71,14 @@ pub fn fast_exp_neg_f32(x: f32) -> f32 {
     let z = x * core::f32::consts::LOG2_E;
     let k = z.floor();
     let f = z - k;
-    // 2^(-f) on [0, 1) via degree-3 polynomial
-    let pow2_neg_f = 1.0 + f * (-core::f32::consts::LN_2 + f * (0.240_226_5 + f * (-0.055_504_1)));
+    // 2^(-f) on [0, 1) via degree-3 FMA polynomial
+    let pow2_neg_f = f.mul_add(
+        f.mul_add(f.mul_add(-0.055_504_1, 0.240_226_5), -core::f32::consts::LN_2),
+        1.0,
+    );
     let ki = k as i32;
     let scale_bits = ((127 - ki).max(0) as u32) << 23;
-    (pow2_neg_f * f32::from_bits(scale_bits)).clamp(0.0, 1.0)
+    fclamp(pow2_neg_f * f32::from_bits(scale_bits), 0.0, 1.0)
 }
 
 /// Fast branchless `tanh(x)` clamped to `[-1.0, 1.0]` (`< 2e-3` max err).
@@ -91,20 +94,24 @@ pub fn fast_tanh_f32(x: f32) -> f32 {
     }
 }
 
-/// 4-wide unrolled in-place z-score normalization + clamp (`[-clip, clip]`), zero allocs.
+/// 4-wide SIMD-vectorizable in-place z-score normalization + branchless clamp (`[-clip, clip]`),
+/// zero allocations.
 #[inline]
 pub fn normalize_obs_f32(obs: &mut [f32], mean: &[f32], inv_std: &[f32], clip: f32) {
     let n = obs.len().min(mean.len()).min(inv_std.len());
-    let chunks = n / 4;
-    for c in 0..chunks {
-        let i = c * 4;
-        obs[i] = ((obs[i] - mean[i]) * inv_std[i]).clamp(-clip, clip);
-        obs[i + 1] = ((obs[i + 1] - mean[i + 1]) * inv_std[i + 1]).clamp(-clip, clip);
-        obs[i + 2] = ((obs[i + 2] - mean[i + 2]) * inv_std[i + 2]).clamp(-clip, clip);
-        obs[i + 3] = ((obs[i + 3] - mean[i + 3]) * inv_std[i + 3]).clamp(-clip, clip);
+    let hi = clip.abs();
+    let lo = -hi;
+    let (obs_chunks, obs_rem) = obs[..n].as_chunks_mut::<4>();
+    let (mean_chunks, mean_rem) = mean[..n].as_chunks::<4>();
+    let (std_chunks, std_rem) = inv_std[..n].as_chunks::<4>();
+    for ((oc, mc), sc) in obs_chunks.iter_mut().zip(mean_chunks).zip(std_chunks) {
+        oc[0] = fclamp((oc[0] - mc[0]) * sc[0], lo, hi);
+        oc[1] = fclamp((oc[1] - mc[1]) * sc[1], lo, hi);
+        oc[2] = fclamp((oc[2] - mc[2]) * sc[2], lo, hi);
+        oc[3] = fclamp((oc[3] - mc[3]) * sc[3], lo, hi);
     }
-    for i in (chunks * 4)..n {
-        obs[i] = ((obs[i] - mean[i]) * inv_std[i]).clamp(-clip, clip);
+    for ((o, &m), &s) in obs_rem.iter_mut().zip(mean_rem).zip(std_rem) {
+        *o = fclamp((*o - m) * s, lo, hi);
     }
 }
 
