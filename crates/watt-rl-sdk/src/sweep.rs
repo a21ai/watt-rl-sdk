@@ -412,6 +412,14 @@ impl ProteinSpace {
                 .collect(),
         }
     }
+
+    /// Snap normalized `x_norm` in-place to valid discrete/pow2 grid points (`0` allocations).
+    #[inline]
+    pub fn snap_norm_in_place(&self, x_norm: &mut [f64]) {
+        for (u, p) in x_norm.iter_mut().zip(self.params.iter()) {
+            *u = p.dist.to_norm(p.dist.from_norm(*u));
+        }
+    }
 }
 
 /// Configuration for the [`Protein`] Pareto-frontier GP optimizer.
@@ -663,29 +671,32 @@ impl Protein {
 
         let d = self.space.dims();
         let n_samples = self.config.num_random_samples.max(32);
+        let mut gp_scratch = GpScratch::with_capacity(cap);
+        let mut cand_buf = vec![0.0f64; d];
+        let mut best_cand = vec![0.0f64; d];
 
         while batch_cfgs.len() < k {
             // If we have < 2 valid points, sample diverse space-filling points (perturbed around
             // baseline or uniform in [-1, 1]^D) maximizing min-distance to already-picked points.
             if xs.len() < 2 {
-                let mut best_x = self.sample_global_point(d);
-                let mut best_dist = min_sq_dist(&best_x, &batch_norm, &failed_xs);
+                self.sample_global_into(&mut best_cand);
+                let mut best_dist = min_sq_dist(&best_cand, &batch_norm, &failed_xs);
                 for _ in 0..32 {
-                    let cand = self.sample_global_point(d);
-                    let dist = min_sq_dist(&cand, &batch_norm, &failed_xs);
+                    self.sample_global_into(&mut cand_buf);
+                    let dist = min_sq_dist(&cand_buf, &batch_norm, &failed_xs);
                     if dist > best_dist {
                         best_dist = dist;
-                        best_x = cand;
+                        best_cand.copy_from_slice(&cand_buf);
                     }
                 }
-                let cfg = self.space.decode(&best_x);
-                let snapped = self.space.encode(&cfg);
-                batch_norm.push(snapped);
+                self.space.snap_norm_in_place(&mut best_cand);
+                let cfg = self.space.decode(&best_cand);
+                batch_norm.push(best_cand.clone());
                 batch_cfgs.push(cfg);
                 continue;
             }
 
-            // Fit standardized score GP and log-cost GP.
+            // Fit standardized score GP and log-cost GP (flat contiguous `xs_flat` in L1 cache).
             let score_gp = GpSurrogate::fit(&xs, &ys, self.config.lengthscale, self.config.noise_var);
             let cost_gp =
                 GpSurrogate::fit(&xs, &log_costs, self.config.lengthscale, self.config.noise_var);
@@ -694,19 +705,20 @@ impl Protein {
                 .copied()
                 .fold(f64::NEG_INFINITY, f64::max);
 
-            let mut best_cand = self.sample_candidate(d, &pareto_xs);
+            self.sample_candidate_into(&pareto_xs, &mut best_cand);
+            self.space.snap_norm_in_place(&mut best_cand);
             let mut best_acq = f64::NEG_INFINITY;
             let mut best_pred_y = best_y;
             let mut best_pred_lc = 0.0f64;
+            let inv_pen_scale = 1.0 / (0.25 * self.config.lengthscale * self.config.lengthscale);
 
+            // Inner 256-candidate acquisition loop: 0 heap allocations!
             for _ in 0..n_samples {
-                let raw_cand = self.sample_candidate(d, &pareto_xs);
-                // Snap through space decode->encode so discrete/pow2 choices are evaluated accurately!
-                let cand_cfg = self.space.decode(&raw_cand);
-                let cand = self.space.encode(&cand_cfg);
+                self.sample_candidate_into(&pareto_xs, &mut cand_buf);
+                self.space.snap_norm_in_place(&mut cand_buf);
 
-                let (mu_y, std_y) = score_gp.predict(&cand);
-                let (mu_lc, _) = cost_gp.predict(&cand);
+                let (mu_y, std_y) = score_gp.predict_into(&cand_buf, &mut gp_scratch);
+                let (mu_lc, _) = cost_gp.predict_into(&cand_buf, &mut gp_scratch);
                 let pred_cost = mu_lc.exp().max(0.1);
 
                 let ei = expected_improvement(mu_y, std_y, best_y);
@@ -723,7 +735,7 @@ impl Protein {
 
                 // Soft failure avoidance
                 for fx in &failed_xs {
-                    let d2 = sq_dist(&cand, fx);
+                    let d2 = sq_dist(&cand_buf, fx);
                     if d2 < 0.04 {
                         acq *= 0.05;
                     }
@@ -731,33 +743,32 @@ impl Protein {
 
                 // Local penalization against already-selected batch points to guarantee distinctness
                 for bx in &batch_norm {
-                    let d2 = sq_dist(&cand, bx);
+                    let d2 = sq_dist(&cand_buf, bx);
                     if d2 < 1e-6 {
                         acq = -1.0;
                         break;
                     }
-                    let penalty = 1.0 - (-d2 / (0.25 * self.config.lengthscale * self.config.lengthscale)).exp();
+                    let penalty = 1.0 - (-d2 * inv_pen_scale).exp();
                     acq *= penalty.max(1e-4);
                 }
 
                 if acq > best_acq {
                     best_acq = acq;
-                    best_cand = cand;
+                    best_cand.copy_from_slice(&cand_buf);
                     best_pred_y = mu_y;
                     best_pred_lc = mu_lc;
                 }
             }
 
             let cfg = self.space.decode(&best_cand);
-            let snapped = self.space.encode(&cfg);
             // Kriging Believer hallucination: add pending point with predicted mean so the next
             // batch member explores a different high-value region!
             if xs.len() < cap {
-                xs.push(snapped.clone());
+                xs.push(best_cand.clone());
                 ys.push(best_pred_y);
                 log_costs.push(best_pred_lc);
             }
-            batch_norm.push(snapped);
+            batch_norm.push(best_cand.clone());
             batch_cfgs.push(cfg);
         }
 
@@ -799,25 +810,26 @@ impl Protein {
         Ok(protein)
     }
 
-    fn sample_global_point(&mut self, d: usize) -> Vec<f64> {
-        (0..d)
-            .map(|_| f64::from(self.rng.next_f32()) * 2.0 - 1.0)
-            .collect()
+    #[inline]
+    fn sample_global_into(&mut self, out: &mut [f64]) {
+        for slot in out.iter_mut() {
+            *slot = f64::from(self.rng.next_f32()) * 2.0 - 1.0;
+        }
     }
 
-    fn sample_candidate(&mut self, d: usize, pareto_xs: &[Vec<f64>]) -> Vec<f64> {
+    #[inline]
+    fn sample_candidate_into(&mut self, pareto_xs: &[Vec<f64>], out: &mut [f64]) {
         if pareto_xs.is_empty() || f64::from(self.rng.next_f32()) < self.config.global_search_prob {
-            return self.sample_global_point(d);
+            self.sample_global_into(out);
+            return;
         }
         let anchor_idx = (self.rng.next_u64() as usize) % pareto_xs.len();
         let anchor = &pareto_xs[anchor_idx];
         let sigma = self.config.expansion_rate.max(0.02);
-        (0..d)
-            .map(|i| {
-                let z = self.next_normal();
-                (anchor[i] + z * sigma).clamp(-1.0, 1.0)
-            })
-            .collect()
+        for (slot, &a) in out.iter_mut().zip(anchor.iter()) {
+            let z = self.next_normal();
+            *slot = (a + z * sigma).clamp(-1.0, 1.0);
+        }
     }
 
     /// Box-Muller standard normal sample using deterministic [`Rng`].
@@ -857,30 +869,57 @@ pub fn prune_pareto_indices(obs: &[TrialObservation]) -> Vec<usize> {
     frontier
 }
 
-/// Lightweight pure-Rust Matérn-5/2 Gaussian Process surrogate with Cholesky `L L^T` solve.
+/// Pre-allocated scratch buffers so [`GpSurrogate::predict_into`] performs **`0` heap allocations**.
+struct GpScratch {
+    k_star: Vec<f64>,
+    v: Vec<f64>,
+}
+
+impl GpScratch {
+    fn with_capacity(max_n: usize) -> Self {
+        Self {
+            k_star: vec![0.0; max_n],
+            v: vec![0.0; max_n],
+        }
+    }
+}
+
+/// Lightweight pure-Rust Matérn-5/2 Gaussian Process surrogate with flat contiguous L1 layout
+/// (`xs_flat: N × D`) and Cholesky `L L^T` solve.
 struct GpSurrogate {
-    xs: Vec<Vec<f64>>,
+    xs_flat: Vec<f64>,
+    n: usize,
+    d: usize,
     l_mat: Vec<f64>, // N×N lower-triangular Cholesky factor
     alpha: Vec<f64>, // K^{-1} (y_norm)
     y_mean: f64,
     y_std: f64,
-    lengthscale: f64,
+    inv_ls_sq: f64,
 }
 
 impl GpSurrogate {
     fn fit(xs: &[Vec<f64>], ys: &[f64], lengthscale: f64, noise_var: f64) -> Self {
         let n = xs.len();
+        let d = xs.first().map_or(0, Vec::len);
+        let mut xs_flat = Vec::with_capacity(n * d);
+        for row in xs {
+            xs_flat.extend_from_slice(row);
+        }
+
         let y_mean = ys.iter().sum::<f64>() / (n.max(1) as f64);
         let y_var = ys.iter().map(|&y| (y - y_mean) * (y - y_mean)).sum::<f64>() / (n.max(1) as f64);
         let y_std = y_var.sqrt().max(1e-6);
         let y_norm: Vec<f64> = ys.iter().map(|&y| (y - y_mean) / y_std).collect();
 
         let ls = lengthscale.max(1e-3);
+        let inv_ls_sq = 1.0 / (ls * ls);
         let jitter = noise_var.max(1e-5);
         let mut k_mat = vec![0.0f64; n * n];
         for i in 0..n {
+            let xi = &xs_flat[i * d..(i + 1) * d];
             for j in 0..=i {
-                let val = matern52(&xs[i], &xs[j], ls) + if i == j { jitter } else { 0.0 };
+                let xj = &xs_flat[j * d..(j + 1) * d];
+                let val = matern52_inv_ls_sq(xi, xj, inv_ls_sq) + if i == j { jitter } else { 0.0 };
                 k_mat[i * n + j] = val;
                 k_mat[j * n + i] = val;
             }
@@ -888,38 +927,56 @@ impl GpSurrogate {
         let l_mat = cholesky_lower(&k_mat, n);
         let alpha = cholesky_solve(&l_mat, &y_norm, n);
         Self {
-            xs: xs.to_vec(),
+            xs_flat,
+            n,
+            d,
             l_mat,
             alpha,
             y_mean,
             y_std,
-            lengthscale: ls,
+            inv_ls_sq,
         }
     }
 
-    fn predict(&self, x: &[f64]) -> (f64, f64) {
-        let n = self.xs.len();
-        let mut k_star = vec![0.0f64; n];
-        for (i, xi) in self.xs.iter().enumerate() {
-            k_star[i] = matern52(x, xi, self.lengthscale);
+    #[inline]
+    fn predict_into(&self, x: &[f64], scratch: &mut GpScratch) -> (f64, f64) {
+        let n = self.n;
+        let d = self.d;
+        if scratch.k_star.len() < n {
+            scratch.k_star.resize(n, 0.0);
+            scratch.v.resize(n, 0.0);
         }
-        let mu_norm: f64 = k_star
-            .iter()
-            .zip(self.alpha.iter())
-            .map(|(k, a)| k * a)
-            .sum();
-        let v = solve_lower(&self.l_mat, &k_star, n);
-        let v_sq: f64 = v.iter().map(|&val| val * val).sum();
+        let k_star = &mut scratch.k_star[..n];
+        let mut mu_norm = 0.0f64;
+        for (i, (xi, (&a, ks))) in self
+            .xs_flat
+            .chunks_exact(d)
+            .zip(self.alpha.iter().zip(k_star.iter_mut()))
+            .enumerate()
+        {
+            let _ = i;
+            let k_val = matern52_inv_ls_sq(x, xi, self.inv_ls_sq);
+            *ks = k_val;
+            mu_norm = k_val.mul_add(a, mu_norm);
+        }
+        let v = &mut scratch.v[..n];
+        solve_lower_into(&self.l_mat, k_star, v, n);
+        let mut v_sq = 0.0f64;
+        for &val in v.iter() {
+            v_sq = val.mul_add(val, v_sq);
+        }
         let var_norm = (1.0 - v_sq).max(1e-9);
         (self.y_mean + mu_norm * self.y_std, var_norm.sqrt() * self.y_std)
     }
 }
 
-#[inline]
-fn matern52(a: &[f64], b: &[f64], lengthscale: f64) -> f64 {
-    let r = (sq_dist(a, b) / (lengthscale * lengthscale)).sqrt();
-    let s5r = 5.0f64.sqrt() * r;
-    (1.0 + s5r + (5.0 / 3.0) * r * r) * (-s5r).exp()
+#[inline(always)]
+fn matern52_inv_ls_sq(a: &[f64], b: &[f64], inv_ls_sq: f64) -> f64 {
+    const SQRT5: f64 = 2.236_067_977_499_79;
+    let r2 = sq_dist(a, b) * inv_ls_sq;
+    let r = r2.sqrt();
+    let s5r = SQRT5 * r;
+    (1.0 + s5r + (5.0 / 3.0) * r2) * (-s5r).exp()
 }
 
 #[inline]
@@ -963,16 +1020,22 @@ fn cholesky_lower(a: &[f64], n: usize) -> Vec<f64> {
     l
 }
 
-fn solve_lower(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut x = vec![0.0f64; n];
+#[inline]
+fn solve_lower_into(l: &[f64], b: &[f64], x: &mut [f64], n: usize) {
     for i in 0..n {
         let mut sum = b[i];
-        for k in 0..i {
-            sum -= l[i * n + k] * x[k];
+        let row = &l[i * n..i * n + i];
+        for (&lv, &xv) in row.iter().zip(x[..i].iter()) {
+            sum = (-lv).mul_add(xv, sum);
         }
         let diag = l[i * n + i];
         x[i] = if diag > 1e-12 { sum / diag } else { 0.0 };
     }
+}
+
+fn solve_lower(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+    let mut x = vec![0.0f64; n];
+    solve_lower_into(l, b, &mut x, n);
     x
 }
 

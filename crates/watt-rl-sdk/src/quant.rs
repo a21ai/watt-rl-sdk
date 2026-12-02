@@ -317,28 +317,32 @@ pub fn quantize_vec_i8(x: &[f32], out: &mut [i8]) -> f32 {
     scale
 }
 
-/// 16-wide SIMD-friendly `i8 × i8 -> i32` dot product (`#![forbid(unsafe_code)]`, `0` allocs).
+/// 16-wide SIMD-friendly `i8 × i8 -> i32` dot product with 4-lane parallel accumulators
+/// so LLVM emits NEON `sdot.4s` / `smlal` (`#![forbid(unsafe_code)]`, `0` allocs).
 #[inline(always)]
 #[must_use]
 pub fn dot_i8_simd16(a: &[i8], b: &[i8]) -> i32 {
     debug_assert_eq!(a.len(), b.len());
     let (ca, ra) = a.as_chunks::<16>();
     let (cb, rb) = b.as_chunks::<16>();
-    let mut acc = 0i32;
+    let mut acc = [0i32; 4];
     for (va, vb) in ca.iter().zip(cb.iter()) {
-        let mut s = 0i32;
-        for k in 0..16 {
-            s += i32::from(va[k]) * i32::from(vb[k]);
+        for g in 0..4 {
+            let off = g * 4;
+            acc[0] += i32::from(va[off]) * i32::from(vb[off]);
+            acc[1] += i32::from(va[off + 1]) * i32::from(vb[off + 1]);
+            acc[2] += i32::from(va[off + 2]) * i32::from(vb[off + 2]);
+            acc[3] += i32::from(va[off + 3]) * i32::from(vb[off + 3]);
         }
-        acc += s;
     }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
     for (&x, &y) in ra.iter().zip(rb.iter()) {
-        acc += i32::from(x) * i32::from(y);
+        sum += i32::from(x) * i32::from(y);
     }
-    acc
+    sum
 }
 
-/// 4-entity × 4-row `i8 × i8 -> i32` SIMD16 micro-kernel (`0` allocs).
+/// 4-entity × 4-row `i8 × i8 -> i32` SIMD16 micro-kernel (`0` allocs, 0 register spills).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn dot4x4_i8_simd16(

@@ -390,13 +390,34 @@ impl SetTransformer {
                         let v_head = &scratch.v_heads[head * head_stride..(head + 1) * head_stride];
 
                         let mut max_s = f32::NEG_INFINITY;
-                        for (k_jh, slot) in k_head.chunks_exact(head_dim).zip(attn_probs.iter_mut())
-                        {
+                        let mut j = 0usize;
+                        while j + 4 <= n_entities {
+                            let (s0, s1, s2, s3) = dot4_f32_fma8(
+                                &k_head[j * head_dim..(j + 1) * head_dim],
+                                &k_head[(j + 1) * head_dim..(j + 2) * head_dim],
+                                &k_head[(j + 2) * head_dim..(j + 3) * head_dim],
+                                &k_head[(j + 3) * head_dim..(j + 4) * head_dim],
+                                q_ih,
+                            );
+                            let s0 = s0 * inv_sqrt_dk;
+                            let s1 = s1 * inv_sqrt_dk;
+                            let s2 = s2 * inv_sqrt_dk;
+                            let s3 = s3 * inv_sqrt_dk;
+                            attn_probs[j] = s0;
+                            attn_probs[j + 1] = s1;
+                            attn_probs[j + 2] = s2;
+                            attn_probs[j + 3] = s3;
+                            max_s = max_s.max(s0).max(s1).max(s2).max(s3);
+                            j += 4;
+                        }
+                        while j < n_entities {
+                            let k_jh = &k_head[j * head_dim..(j + 1) * head_dim];
                             let s = dot_f32_fma8(q_ih, k_jh) * inv_sqrt_dk;
-                            *slot = s;
+                            attn_probs[j] = s;
                             if s > max_s {
                                 max_s = s;
                             }
+                            j += 1;
                         }
 
                         let mut sum_e = 0.0f32;
