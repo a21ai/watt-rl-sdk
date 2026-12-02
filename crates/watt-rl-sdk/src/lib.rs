@@ -151,8 +151,12 @@ pub use ttc::{
     LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 
-/// Export the 4 Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`, `{prefix}_reset`,
-/// `{prefix}_step`) for a discrete-action [`Env`] implementation.
+/// Export the 4 legacy PufferLib Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`,
+/// `{prefix}_reset`, `{prefix}_step`) for a discrete-action [`Env`] implementation.
+///
+/// **Note for native `watt-train ppo-cabi`:** Native `watt-train ppo-cabi` uses the slimmer
+/// 2-arg `create(seed, param0)` and 5-arg `step(env, *const i32, *mut f32, *mut f32, *mut u8)`
+/// ABI — use [`export_watt_ppo_cabi!`] for `watt-train ppo-cabi` `cdylib`s!
 ///
 /// Zero external dependencies and zero per-step heap allocations. Multiple invocations with
 /// distinct prefixes can coexist in the same `cdylib` crate without symbol collisions.
@@ -259,6 +263,108 @@ macro_rules! export_watt_cabi {
                         let st = <$env_ty as $crate::Env>::episode_stats(&h.env);
                         (*log_out).accumulate(&st);
                     }
+                    <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+                }
+            }
+        };
+    };
+}
+
+/// Export the 4 native `watt-train ppo-cabi` symbols (`{prefix}_create`, `{prefix}_free`,
+/// `{prefix}_reset`, `{prefix}_step`) for a discrete-action [`Env`] implementation.
+///
+/// Matches `watt-train`'s `crates/train/src/ppo_cabi.rs` ABI bit-for-bit:
+/// ```ignore
+/// extern "C" fn {prefix}_create(seed: u64, param0: i32) -> *mut c_void;
+/// extern "C" fn {prefix}_free(env: *mut c_void);
+/// extern "C" fn {prefix}_reset(env: *mut c_void, obs_out: *mut f32);
+/// extern "C" fn {prefix}_step(env: *mut c_void, actions: *const i32, obs_out: *mut f32, reward_out: *mut f32, done_out: *mut u8);
+/// ```
+///
+/// Zero external dependencies and zero per-step heap allocations. Multiple invocations with
+/// distinct prefixes can coexist in the same `cdylib` crate without symbol collisions.
+///
+/// The `factory_fn` signature is `fn(seed: u64, param0: i32) -> EnvType`.
+///
+/// Note: Because `extern "C"` FFI entry points dereference raw pointers supplied by
+/// `watt-train`, crates invoking this macro should use `#![deny(unsafe_code)]` (not `forbid`)
+/// at the crate root; the macro scopes `#[allow(unsafe_code)]` strictly to the generated C-ABI shims.
+#[macro_export]
+macro_rules! export_watt_ppo_cabi {
+    ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
+        const _: () = {
+            pub struct __WattPpoCabiHandle {
+                env: $env_ty,
+                rng: $crate::Rng,
+                obs_dim: usize,
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_create")]
+            pub extern "C" fn __watt_ppo_cabi_create(
+                seed: u64,
+                param0: i32,
+            ) -> *mut ::core::ffi::c_void {
+                let env: $env_ty = ($factory)(seed, param0);
+                let obs_dim = <$env_ty as $crate::Env>::spec(&env).obs_dim;
+                let rng = $crate::Rng::from_seed(seed);
+                ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattPpoCabiHandle {
+                    env,
+                    rng,
+                    obs_dim,
+                })) as *mut ::core::ffi::c_void
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_free")]
+            pub unsafe extern "C" fn __watt_ppo_cabi_free(handle: *mut ::core::ffi::c_void) {
+                if !handle.is_null() {
+                    drop(::std::boxed::Box::from_raw(
+                        handle as *mut __WattPpoCabiHandle,
+                    ));
+                }
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_reset")]
+            pub unsafe extern "C" fn __watt_ppo_cabi_reset(
+                handle: *mut ::core::ffi::c_void,
+                obs_out: *mut f32,
+            ) {
+                if handle.is_null() || obs_out.is_null() {
+                    return;
+                }
+                let h = &mut *(handle as *mut __WattPpoCabiHandle);
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+            }
+
+            #[allow(unsafe_code)]
+            #[export_name = concat!(stringify!($prefix), "_step")]
+            pub unsafe extern "C" fn __watt_ppo_cabi_step(
+                handle: *mut ::core::ffi::c_void,
+                actions: *const i32,
+                obs_out: *mut f32,
+                reward_out: *mut f32,
+                done_out: *mut u8,
+            ) {
+                if handle.is_null()
+                    || actions.is_null()
+                    || obs_out.is_null()
+                    || reward_out.is_null()
+                    || done_out.is_null()
+                {
+                    return;
+                }
+                let h = &mut *(handle as *mut __WattPpoCabiHandle);
+                let act = *actions;
+                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
+                let (rew, term, trunc) =
+                    <$env_ty as $crate::Env>::step(&mut h.env, act, &mut h.rng, obs);
+                *reward_out = rew;
+                let done = term || trunc;
+                *done_out = u8::from(done);
+                if done {
                     <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
                 }
             }
