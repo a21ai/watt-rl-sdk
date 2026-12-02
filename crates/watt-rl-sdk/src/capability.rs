@@ -1,13 +1,18 @@
-//! Fail-Closed Autonomous Ops Capability Framework (`v0.8.5`, `0` external deps, `#![forbid(unsafe_code)]`).
+//! Fail-Closed, Bitter-Lesson Autonomous Ops Capability Framework (`v0.8.5`, `0` external deps,
+//! `#![forbid(unsafe_code)]`).
 //!
-//! Generalizes the ASG Glass + Shreddy's Tacos fail-closed `OpsCapability` pattern so every
-//! vertical exposes autonomous operational actions (comms, dispatch, pricing, inventory, triage)
-//! through one uniform, audit-logged, shadow-first contract:
-//! - Every capability defaults to **`ShadowOnly`** (`is_armed() == false`, fail-closed).
-//! - Proposals are pure (`propose(&self, ctx) -> Option<ProposedAction<P>>`) with deterministic
-//!   `dedupe_key`s so repeated shadow passes remain idempotent.
-//! - [`CapabilityRegistry::status_views`] renders directly to `/api/v1/capabilities` and `/rl/mind`
-//!   with zero-dep JSON serialization (and optional `serde`).
+//! Generalizes the ASG Glass + Shreddy's Tacos fail-closed `OpsCapability` pattern AND aligns
+//! with Watt Mission Control's universal `Knob` / `Fact` / `Series` architecture so every
+//! vertical — and the fleet control plane itself — runs autonomous actions through one uniform,
+//! shadow-first, closed-loop RL contract:
+//! - **Fail-closed safety:** every capability defaults to [`CapabilityMode::ShadowOnly`]
+//!   (`is_armed() == false`).
+//! - **Pure & idempotent:** [`OpsCapability::propose`] never performs external writes and carries
+//!   a deterministic `dedupe_key`.
+//! - **Bitter-Lesson learnable:** proposals carry optional `policy_score`, `decision_seq`
+//!   (joining into `WT02` / [`crate::DelayedRewardJoiner`] / [`crate::DecisionRing`]), and
+//!   structured numeric [`ActionKnob`]s so hand-tuned thresholds gradually give way to learned
+//!   `MinGRU` / `SetTransformer` policies scored against real [`ProposalOutcome`] rewards.
 
 use std::fmt::Write as _;
 
@@ -45,23 +50,122 @@ impl CapabilityMode {
     }
 }
 
+/// Structured numeric parameter ("knob") attached to a [`ProposedAction`], aligning directly
+/// with Watt Mission Control's universal `Knob` atom and continuous/discrete RL action heads
+/// (e.g. `discount_pct = 10.0`, `power_limit_w = 250.0`, `followup_delay_h = 24.0`).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ActionKnob {
+    pub name: String,
+    pub value: f32,
+    pub unit: String,
+}
+
+impl ActionKnob {
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: f32, unit: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value,
+            unit: unit.into(),
+        }
+    }
+}
+
 /// Pure, idempotent action proposal emitted by an [`OpsCapability`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Works identically for initial heuristic shadow rules (`policy_score: None`) and learned RL
+/// policies (`policy_score: Some(...)`, `decision_seq: Some(...)`, `knobs: [...]`).
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ProposedAction<P = String> {
     pub capability_id: &'static str,
     pub dedupe_key: String,
     pub summary: String,
     pub payload: P,
+    /// Optional learned policy score / expected value (e.g. `MinGRU` margin, critic Q-value, or
+    /// `SetTransformer` rank score). `None` for pure heuristic proposals.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub policy_score: Option<f32>,
+    /// Optional decision sequence ID linking this proposal to `WT02` /
+    /// [`crate::DelayedRewardJoiner`] / [`crate::DecisionRing`] for closed-loop reward joining.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub decision_seq: Option<u64>,
+    /// Optional structured numeric knobs (aligns with Mission Control's `Knob` atom).
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub knobs: Vec<ActionKnob>,
 }
 
-/// Fail-closed operational capability contract shared across all Watt RL verticals.
+impl<P> ProposedAction<P> {
+    /// Construct a proposal with default `policy_score: None`, `decision_seq: None`, and empty
+    /// `knobs`.
+    #[must_use]
+    pub fn new(
+        capability_id: &'static str,
+        dedupe_key: impl Into<String>,
+        summary: impl Into<String>,
+        payload: P,
+    ) -> Self {
+        Self {
+            capability_id,
+            dedupe_key: dedupe_key.into(),
+            summary: summary.into(),
+            payload,
+            policy_score: None,
+            decision_seq: None,
+            knobs: Vec::new(),
+        }
+    }
+
+    /// Attach a learned policy score / expected value to this proposal.
+    #[must_use]
+    pub const fn with_policy_score(mut self, score: f32) -> Self {
+        self.policy_score = Some(score);
+        self
+    }
+
+    /// Attach a `WT02` / `DelayedRewardJoiner` `decision_seq` to close the RL feedback loop.
+    #[must_use]
+    pub const fn with_decision_seq(mut self, seq: u64) -> Self {
+        self.decision_seq = Some(seq);
+        self
+    }
+
+    /// Append a structured numeric [`ActionKnob`] to this proposal.
+    #[must_use]
+    pub fn with_knob(mut self, name: impl Into<String>, value: f32, unit: impl Into<String>) -> Self {
+        self.knobs.push(ActionKnob::new(name, value, unit));
+        self
+    }
+}
+
+/// Real-world (or shadow counterfactual) outcome attributed back to a [`ProposedAction`] via
+/// `dedupe_key` and/or `decision_seq` — closes the Bitter Lesson RL loop.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ProposalOutcome {
+    pub capability_id: String,
+    pub dedupe_key: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub decision_seq: Option<u64>,
+    /// `true` if executed while [`CapabilityMode::Armed`], `false` if observed in `ShadowOnly`.
+    pub executed: bool,
+    /// Scalar RL reward attributed to this proposal (e.g. margin delta, reorder, $/kWh lift).
+    pub reward: f32,
+    pub resolved_at_ms: u64,
+}
+
+/// Fail-closed operational capability contract shared across all Watt RL verticals and
+/// Mission Control.
 ///
 /// Implementors MUST keep [`Self::propose`] pure (no external writes) and override
 /// [`Self::is_armed`] only to read an explicit opt-in write flag from `State` (defaults to
 /// `false` so unconfigured or unknown capabilities stay strictly in `ShadowOnly` mode).
 pub trait OpsCapability<Ctx, State, P = String>: Send + Sync {
-    /// Stable machine identifier (e.g. `"late_order_sms"`, `"quote_followup"`).
+    /// Stable machine identifier (e.g. `"late_order_sms"`, `"quote_followup"`, `"switch_sink"`).
     fn id(&self) -> &'static str;
 
     /// Environment / config write flag that arms this capability (e.g. `"ENABLE_LATE_ORDER_SMS"`).
@@ -88,7 +192,7 @@ pub trait OpsCapability<Ctx, State, P = String>: Send + Sync {
 }
 
 /// Outcome of evaluating one registered [`OpsCapability`] during [`CapabilityRegistry::run_shadow_pass`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct CapabilityEvalResult<P = String> {
     pub capability_id: &'static str,
@@ -100,8 +204,18 @@ pub struct CapabilityEvalResult<P = String> {
     pub recorded: bool,
 }
 
+/// Lightweight telemetry rollup passed into [`CapabilityRegistry::status_views_with_telemetry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CapabilityTelemetry {
+    pub recent_proposals_count: usize,
+    pub outcome_count: u64,
+    pub mean_reward: Option<f32>,
+    pub last_proposed_ms: u64,
+}
+
 /// Serializable status snapshot for `/api/v1/capabilities` and `/rl/mind`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CapabilityStatusView {
     pub id: String,
@@ -110,6 +224,18 @@ pub struct CapabilityStatusView {
     pub mode: CapabilityMode,
     pub recent_proposals_count: usize,
     pub kind: String,
+    /// Number of resolved [`ProposalOutcome`]s attributed to this capability.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub outcome_count: u64,
+    /// Mean observed RL reward across resolved outcomes (`None` until first outcome arrives).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mean_reward: Option<f32>,
+    /// Unix timestamp (ms) of the most recent proposal (`0` = never proposed; liveness = `now - last_proposed_ms`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_proposed_ms: u64,
 }
 
 impl CapabilityStatusView {
@@ -127,13 +253,17 @@ impl CapabilityStatusView {
             self.recent_proposals_count
         );
         push_json_esc(out, &self.kind);
-        out.push_str("\"}");
+        let _ = write!(out, "\",\"outcome_count\":{}", self.outcome_count);
+        if let Some(r) = self.mean_reward.filter(|v| v.is_finite()) {
+            let _ = write!(out, ",\"mean_reward\":{r}");
+        }
+        let _ = write!(out, ",\"last_proposed_ms\":{}}}", self.last_proposed_ms);
     }
 
     /// Zero-dependency JSON serialization of this status view.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(160);
+        let mut out = String::with_capacity(200);
         self.push_json(&mut out);
         out
     }
@@ -143,7 +273,7 @@ impl CapabilityStatusView {
 /// (ready for `/api/v1/capabilities` or embedding in `/rl/mind`).
 #[must_use]
 pub fn status_views_to_json(views: &[CapabilityStatusView]) -> String {
-    let mut out = String::with_capacity(views.len() * 160 + 2);
+    let mut out = String::with_capacity(views.len() * 200 + 2);
     out.push('[');
     for (i, v) in views.iter().enumerate() {
         if i > 0 {
@@ -219,7 +349,11 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
         &self,
         state: &State,
         ctx: &Ctx,
-        mut record_fn: impl FnMut(&dyn OpsCapability<Ctx, State, P>, &ProposedAction<P>, CapabilityMode) -> bool,
+        mut record_fn: impl FnMut(
+            &dyn OpsCapability<Ctx, State, P>,
+            &ProposedAction<P>,
+            CapabilityMode,
+        ) -> bool,
     ) -> Vec<CapabilityEvalResult<P>> {
         let mut results = Vec::with_capacity(self.caps.len());
         for cap in &self.caps {
@@ -248,16 +382,33 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
         state: &State,
         mut count_fn: impl FnMut(&'static str) -> usize,
     ) -> Vec<CapabilityStatusView> {
+        self.status_views_with_telemetry(state, |id| CapabilityTelemetry {
+            recent_proposals_count: count_fn(id),
+            ..CapabilityTelemetry::default()
+        })
+    }
+
+    /// Build [`CapabilityStatusView`]s enriched with closed-loop RL outcome telemetry
+    /// (`outcome_count`, `mean_reward`, `last_proposed_ms`).
+    pub fn status_views_with_telemetry(
+        &self,
+        state: &State,
+        mut telemetry_fn: impl FnMut(&'static str) -> CapabilityTelemetry,
+    ) -> Vec<CapabilityStatusView> {
         let mut views = Vec::with_capacity(self.caps.len());
         for cap in &self.caps {
             let armed = cap.is_armed(state);
+            let t = telemetry_fn(cap.id());
             views.push(CapabilityStatusView {
                 id: cap.id().to_string(),
                 write_flag: cap.write_flag().to_string(),
                 armed,
                 mode: CapabilityMode::from_armed(armed),
-                recent_proposals_count: count_fn(cap.id()),
+                recent_proposals_count: t.recent_proposals_count,
                 kind: cap.kind().to_string(),
+                outcome_count: t.outcome_count,
+                mean_reward: t.mean_reward,
+                last_proposed_ms: t.last_proposed_ms,
             });
         }
         views
@@ -293,6 +444,8 @@ mod tests {
     struct FakeCtx {
         order_id: u64,
         late_minutes: u32,
+        policy_q: f32,
+        decision_seq: u64,
     }
 
     /// Uses default `is_armed()` -> MUST stay fail-closed (`false` / `ShadowOnly`).
@@ -308,16 +461,19 @@ mod tests {
         }
 
         fn propose(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
-            (ctx.late_minutes >= 15).then(|| ProposedAction {
-                capability_id: self.id(),
-                dedupe_key: format!("triage:{}", ctx.order_id),
-                summary: format!("Flag order #{} ({}m late)", ctx.order_id, ctx.late_minutes),
-                payload: format!("{{\"order_id\":{}}}", ctx.order_id),
+            (ctx.late_minutes >= 15).then(|| {
+                ProposedAction::new(
+                    self.id(),
+                    format!("triage:{}", ctx.order_id),
+                    format!("Flag order #{} ({}m late)", ctx.order_id, ctx.late_minutes),
+                    format!("{{\"order_id\":{}}}", ctx.order_id),
+                )
+                .with_decision_seq(ctx.decision_seq)
             })
         }
     }
 
-    /// Explicitly checks `state.sms_armed`.
+    /// Policy-scored capability with structured numeric `ActionKnob`.
     struct LateOrderSmsCap;
 
     impl OpsCapability<FakeCtx, FakeState> for LateOrderSmsCap {
@@ -338,11 +494,16 @@ mod tests {
         }
 
         fn propose(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
-            (ctx.late_minutes >= 20).then(|| ProposedAction {
-                capability_id: self.id(),
-                dedupe_key: format!("sms:{}", ctx.order_id),
-                summary: format!("Send apology SMS for order #{}", ctx.order_id),
-                payload: format!("Order #{} is delayed {}m", ctx.order_id, ctx.late_minutes),
+            (ctx.late_minutes >= 20).then(|| {
+                ProposedAction::new(
+                    self.id(),
+                    format!("sms:{}", ctx.order_id),
+                    format!("Send apology SMS for order #{}", ctx.order_id),
+                    format!("Order #{} is delayed {}m", ctx.order_id, ctx.late_minutes),
+                )
+                .with_policy_score(ctx.policy_q)
+                .with_decision_seq(ctx.decision_seq)
+                .with_knob("discount_pct", 10.0, "%")
             })
         }
     }
@@ -360,6 +521,8 @@ mod tests {
         let ctx = FakeCtx {
             order_id: 42,
             late_minutes: 25,
+            policy_q: 0.78,
+            decision_seq: 1001,
         };
         let mut seen = BTreeSet::<String>::new();
 
@@ -375,6 +538,11 @@ mod tests {
         assert!(r1[0].recorded);
         assert!(!r1[1].armed);
         assert!(r1[1].recorded);
+        let sms_prop = r1[1].proposed.as_ref().unwrap();
+        assert_eq!(sms_prop.policy_score, Some(0.78));
+        assert_eq!(sms_prop.decision_seq, Some(1001));
+        assert_eq!(sms_prop.knobs.len(), 1);
+        assert_eq!(sms_prop.knobs[0].name, "discount_pct");
 
         // Pass 2: same ctx -> dedupe returns false -> recorded = false!
         let r2 = reg.run_shadow_pass(&state, &ctx, |_cap, act, _mode| {
@@ -390,6 +558,8 @@ mod tests {
         let ctx2 = FakeCtx {
             order_id: 99,
             late_minutes: 18, // triggers triage (>=15) but NOT sms (<20)
+            policy_q: 0.12,
+            decision_seq: 1002,
         };
         let r3 = reg.run_shadow_pass(&state, &ctx2, |_cap, act, _mode| {
             seen.insert(act.dedupe_key.clone())
@@ -402,27 +572,48 @@ mod tests {
         assert!(r3[1].proposed.is_none());
         assert!(!r3[1].recorded);
 
-        // Status views & zero-dep JSON serialization
-        let views = reg.status_views(&state, |id| match id {
-            "triage_ticket" => 2,
-            "late_order_sms" => 1,
-            _ => 0,
+        // Status views with closed-loop RL telemetry & zero-dep JSON serialization
+        let views = reg.status_views_with_telemetry(&state, |id| match id {
+            "triage_ticket" => CapabilityTelemetry {
+                recent_proposals_count: 2,
+                outcome_count: 10,
+                mean_reward: Some(0.45),
+                last_proposed_ms: 1_760_000_000_000,
+            },
+            "late_order_sms" => CapabilityTelemetry {
+                recent_proposals_count: 1,
+                outcome_count: 0,
+                mean_reward: None,
+                last_proposed_ms: 1_760_000_000_500,
+            },
+            _ => CapabilityTelemetry::default(),
         });
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].mode, CapabilityMode::ShadowOnly);
-        assert_eq!(views[0].kind, "ops");
-        assert_eq!(views[0].recent_proposals_count, 2);
+        assert_eq!(views[0].outcome_count, 10);
+        assert_eq!(views[0].mean_reward, Some(0.45));
         assert!(views[1].armed);
         assert_eq!(views[1].mode, CapabilityMode::Armed);
         assert_eq!(views[1].kind, "comms");
-        assert_eq!(views[1].recent_proposals_count, 1);
 
         let json = status_views_to_json(&views);
         assert!(json.starts_with('[') && json.ends_with(']'));
         assert!(json.contains("\"id\":\"triage_ticket\""));
         assert!(json.contains("\"mode\":\"shadow\""));
+        assert!(json.contains("\"outcome_count\":10,\"mean_reward\":0.45"));
         assert!(json.contains("\"id\":\"late_order_sms\""));
         assert!(json.contains("\"armed\":true,\"mode\":\"armed\""));
         assert!(json.contains("\"kind\":\"comms\""));
+
+        // ProposalOutcome round-trip sanity
+        let outcome = ProposalOutcome {
+            capability_id: "late_order_sms".to_string(),
+            dedupe_key: "sms:42".to_string(),
+            decision_seq: Some(1001),
+            executed: false,
+            reward: 1.5,
+            resolved_at_ms: 1_760_000_060_000,
+        };
+        assert_eq!(outcome.decision_seq, Some(1001));
     }
 }

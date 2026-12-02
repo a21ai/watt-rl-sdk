@@ -67,8 +67,8 @@ pub use autoloop::{
     ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
-    status_views_to_json, CapabilityEvalResult, CapabilityMode, CapabilityRegistry,
-    CapabilityStatusView, OpsCapability, ProposedAction,
+    status_views_to_json, ActionKnob, CapabilityEvalResult, CapabilityMode, CapabilityRegistry,
+    CapabilityStatusView, CapabilityTelemetry, OpsCapability, ProposalOutcome, ProposedAction,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
