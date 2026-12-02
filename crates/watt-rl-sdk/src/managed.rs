@@ -16,11 +16,16 @@ use std::path::Path;
 use crate::autoloop::ChampionStore;
 use crate::engine::{EpisodeReset, VerifiedEngine, VerifiedPolicy};
 use crate::guard::{FeatureCodec, OutputBound, WarmupReport};
+use crate::introspect::{
+    DecisionRing, DecisionTrace, HeadSummary, LineageLog, LiveMindSnapshot, ModelCard,
+    DEFAULT_DECISION_RING_CAPACITY,
+};
 use crate::monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
     RewardJoinReport,
 };
-use crate::policy::{MinGruState, PolicyError};
+use crate::multihead::HeadKind;
+use crate::policy::{fast_exp_neg_accurate, MinGruState, PolicyError};
 use crate::tape::{
     encode_record_slices_with_seq, read_recent_wt02_records, record_flags, DailyWt02Sink,
     RecordKind, TapeRecordRef,
@@ -236,6 +241,12 @@ where
     obs_buf: Vec<f32>,
     last_obs_in_engine: bool,
     wt02_buf: Vec<u8>,
+    decision_ring: Option<DecisionRing>,
+    model_card: Option<ModelCard>,
+    lineage_log: Option<LineageLog>,
+    prev_hidden_buf: Vec<f32>,
+    logits_scratch: Vec<f32>,
+    head_summaries_scratch: Vec<HeadSummary>,
     next_seq: u64,
     total_steps: u64,
     reloads: u64,
@@ -273,6 +284,12 @@ where
             obs_buf: vec![0.0; C::OBS_DIM],
             last_obs_in_engine: false,
             wt02_buf: Vec::with_capacity(64 + C::OBS_DIM * 4 + 256),
+            decision_ring: None,
+            model_card: None,
+            lineage_log: None,
+            prev_hidden_buf: Vec::new(),
+            logits_scratch: Vec::with_capacity(64),
+            head_summaries_scratch: Vec::with_capacity(16),
             next_seq: 1,
             total_steps: 0,
             reloads: 0,
@@ -306,6 +323,43 @@ where
     #[inline]
     pub fn attach_obs_monitor(&mut self, monitor: ObsMonitor) {
         self.obs_monitor = Some(monitor);
+    }
+
+    /// Enable the zero-allocation Live Mind [`DecisionRing`] with custom `capacity`.
+    #[inline]
+    #[must_use]
+    pub fn with_decision_ring(mut self, capacity: usize) -> Self {
+        self.decision_ring = Some(DecisionRing::new(capacity));
+        self
+    }
+
+    /// Enable the zero-allocation Live Mind [`DecisionRing`] with default capacity (`64`).
+    #[inline]
+    #[must_use]
+    pub fn with_default_decision_ring(self) -> Self {
+        self.with_decision_ring(DEFAULT_DECISION_RING_CAPACITY)
+    }
+
+    /// Attach a self-describing [`ModelCard`] for `/rl/mind` introspection.
+    #[inline]
+    #[must_use]
+    pub fn with_model_card(mut self, card: ModelCard) -> Self {
+        self.model_card = Some(card);
+        self
+    }
+
+    /// Attach an append-only [`LineageLog`] (`lineage.jsonl`) for `/rl/mind` introspection.
+    #[inline]
+    #[must_use]
+    pub fn with_lineage_log(mut self, log: LineageLog) -> Self {
+        self.lineage_log = Some(log);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn decision_ring(&self) -> Option<&DecisionRing> {
+        self.decision_ring.as_ref()
     }
 
     /// Seed `store.champion_path()` atomically from embedded fallback bytes ONLY if no champion
@@ -408,6 +462,12 @@ where
                 self.entity_states.clear();
                 self.last_warmup = warmup;
                 self.reloads += 1;
+                let h_len = eng.policy().hidden() * eng.policy().num_layers();
+                let max_act = max_policy_actions(eng.policy());
+                self.prev_hidden_buf.resize(h_len, 0.0);
+                if self.logits_scratch.len() < max_act {
+                    self.logits_scratch.resize(max_act, 0.0);
+                }
                 self.reload_obs_monitor(wt02_dir, loaded_recs.as_deref().unwrap_or(&[]));
                 return Ok(true);
             }
@@ -433,6 +493,12 @@ where
         self.last_warmup = warmup;
         self.entity_states.clear();
         self.reloads += 1;
+        let h_len = eng.policy().hidden() * eng.policy().num_layers();
+        let max_act = max_policy_actions(eng.policy());
+        self.prev_hidden_buf.resize(h_len, 0.0);
+        if self.logits_scratch.len() < max_act {
+            self.logits_scratch.resize(max_act, 0.0);
+        }
         self.reload_obs_monitor(wt02_dir, &recs);
         self.engine = Some(eng);
         Ok(true)
@@ -504,6 +570,10 @@ where
 
         if let Some(eng) = self.engine.as_mut() {
             self.last_obs_in_engine = true;
+            let track_ring = self.decision_ring.is_some();
+            if track_ring && self.prev_hidden_buf.len() == eng.state().hidden.len() {
+                self.prev_hidden_buf.copy_from_slice(&eng.state().hidden);
+            }
             let _ = eng.step(ctx, ts_ms, Some(entity_id));
             let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
             let drift = if let Some(mon) = self.obs_monitor.as_mut() {
@@ -513,6 +583,27 @@ where
             } else {
                 DriftReport::default()
             };
+            if let Some(ring) = self.decision_ring.as_mut() {
+                let state_delta = l2_diff(&self.prev_hidden_buf, &eng.state().hidden);
+                compute_head_summaries(
+                    eng.policy(),
+                    eng.state(),
+                    &mut self.logits_scratch,
+                    &mut self.head_summaries_scratch,
+                );
+                let top_drivers = self
+                    .obs_monitor
+                    .as_ref()
+                    .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(eng.last_obs()));
+                ring.record_in_place(
+                    ts_ms.max(0) as u64,
+                    seq,
+                    Some(entity_id),
+                    &self.head_summaries_scratch,
+                    top_drivers,
+                    state_delta,
+                );
+            }
             if let Some(sink) = self.sink.as_mut() {
                 if encode_record_slices_with_seq(
                     RecordKind::Decision,
@@ -599,6 +690,10 @@ where
                 .entity_states
                 .entry(entity_id)
                 .or_insert_with(|| policy.new_state());
+            let track_ring = self.decision_ring.is_some();
+            if track_ring && self.prev_hidden_buf.len() == state.hidden.len() {
+                self.prev_hidden_buf.copy_from_slice(&state.hidden);
+            }
             policy.step_trunk(&self.obs_buf, state);
             let written = decode_greedy_actions(policy, state, out_actions);
             let drift = if let Some(mon) = self.obs_monitor.as_mut() {
@@ -608,6 +703,27 @@ where
             } else {
                 DriftReport::default()
             };
+            if let Some(ring) = self.decision_ring.as_mut() {
+                let state_delta = l2_diff(&self.prev_hidden_buf, &state.hidden);
+                compute_head_summaries(
+                    policy,
+                    state,
+                    &mut self.logits_scratch,
+                    &mut self.head_summaries_scratch,
+                );
+                let top_drivers = self
+                    .obs_monitor
+                    .as_ref()
+                    .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(&self.obs_buf));
+                ring.record_in_place(
+                    ts_ms.max(0) as u64,
+                    seq,
+                    Some(entity_id),
+                    &self.head_summaries_scratch,
+                    top_drivers,
+                    state_delta,
+                );
+            }
             if let Some(sink) = self.sink.as_mut() {
                 if encode_record_slices_with_seq(
                     RecordKind::Decision,
@@ -686,8 +802,140 @@ where
                 done,
             )?;
         }
+        if let Some(ring) = self.decision_ring.as_mut() {
+            ring.stamp_outcome(decision_seq, reward);
+        }
         self.reward_join.record_reward_joined();
         Ok(())
+    }
+
+    /// Stateless What-If simulation: clones the live `MinGruState` (NEVER mutates production
+    /// state!), applies `(slot, value)` feature overrides onto `base_obs`, runs one forward step,
+    /// and returns the resulting [`DecisionTrace`].
+    pub fn simulate_what_if(
+        &self,
+        entity_id: Option<u64>,
+        base_obs: &[f32],
+        overrides: &[(usize, f32)],
+    ) -> Result<DecisionTrace, PolicyError> {
+        let eng = self.engine.as_ref().ok_or_else(|| {
+            PolicyError::InvalidShape("ManagedEngine has no loaded policy for simulate_what_if".into())
+        })?;
+        let policy = eng.policy();
+        let obs_dim = policy.obs_dim();
+        if base_obs.len() < obs_dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "simulate_what_if base_obs len {} < obs_dim {obs_dim}",
+                base_obs.len()
+            )));
+        }
+        let mut obs = base_obs[..obs_dim].to_vec();
+        for &(slot, val) in overrides {
+            if slot < obs_dim {
+                obs[slot] = val;
+            }
+        }
+        let mut cloned_state = match entity_id.and_then(|eid| self.entity_states.get(&eid)) {
+            Some(st) => st.clone(),
+            None => eng.state().clone(),
+        };
+        let prev_hidden = cloned_state.hidden.clone();
+        policy.step_trunk(&obs, &mut cloned_state);
+        let state_delta = l2_diff(&prev_hidden, &cloned_state.hidden);
+        let mut logits_buf = vec![0.0f32; max_policy_actions(policy)];
+        let mut head_summaries = Vec::with_capacity(16);
+        compute_head_summaries(policy, &cloned_state, &mut logits_buf, &mut head_summaries);
+        let top_drivers = self
+            .obs_monitor
+            .as_ref()
+            .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(&obs));
+        Ok(DecisionTrace {
+            ts_ms: 0,
+            decision_seq: 0,
+            entity_id,
+            head_summaries,
+            top_drivers,
+            state_delta,
+            outcome: None,
+        })
+    }
+
+    /// Stateless multi-step forward projection: clones the live `MinGruState` once (NEVER mutates
+    /// production state!), rolls it forward across `obs_steps`, and returns all `N` [`DecisionTrace`]s.
+    pub fn project_forward(
+        &self,
+        entity_id: Option<u64>,
+        obs_steps: &[&[f32]],
+    ) -> Result<Vec<DecisionTrace>, PolicyError> {
+        let eng = self.engine.as_ref().ok_or_else(|| {
+            PolicyError::InvalidShape("ManagedEngine has no loaded policy for project_forward".into())
+        })?;
+        let policy = eng.policy();
+        let obs_dim = policy.obs_dim();
+        let mut cloned_state = match entity_id.and_then(|eid| self.entity_states.get(&eid)) {
+            Some(st) => st.clone(),
+            None => eng.state().clone(),
+        };
+        let mut prev_hidden = cloned_state.hidden.clone();
+        let mut logits_buf = vec![0.0f32; max_policy_actions(policy)];
+        let mut out = Vec::with_capacity(obs_steps.len());
+
+        for (step_idx, &obs) in obs_steps.iter().enumerate() {
+            if obs.len() < obs_dim {
+                return Err(PolicyError::InvalidShape(format!(
+                    "project_forward step {step_idx} obs len {} < obs_dim {obs_dim}",
+                    obs.len()
+                )));
+            }
+            prev_hidden.copy_from_slice(&cloned_state.hidden);
+            policy.step_trunk(&obs[..obs_dim], &mut cloned_state);
+            let state_delta = l2_diff(&prev_hidden, &cloned_state.hidden);
+            let mut head_summaries = Vec::with_capacity(16);
+            compute_head_summaries(policy, &cloned_state, &mut logits_buf, &mut head_summaries);
+            let top_drivers = self
+                .obs_monitor
+                .as_ref()
+                .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(&obs[..obs_dim]));
+            out.push(DecisionTrace {
+                ts_ms: 0,
+                decision_seq: step_idx as u64,
+                entity_id,
+                head_summaries,
+                top_drivers,
+                state_delta,
+                outcome: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Build a complete [`LiveMindSnapshot`] bundling telemetry, recent [`DecisionTrace`]s,
+    /// optional [`ModelCard`], and up to `lineage_limit` recent [`crate::LineageEntry`] records.
+    #[must_use]
+    pub fn live_mind_snapshot(&self, lineage_limit: usize) -> LiveMindSnapshot {
+        let lineage = self
+            .lineage_log
+            .as_ref()
+            .and_then(|log| log.read_recent(lineage_limit).ok())
+            .unwrap_or_default();
+        let recent_traces = self
+            .decision_ring
+            .as_ref()
+            .map(DecisionRing::recent)
+            .unwrap_or_default();
+        LiveMindSnapshot {
+            telemetry: self.telemetry_snapshot(),
+            recent_traces,
+            model_card: self.model_card.clone(),
+            lineage,
+        }
+    }
+
+    /// Zero-dependency JSON payload for `/rl/mind` combining telemetry, recent traces,
+    /// model card, and recent champion lineage (last `32` entries).
+    #[must_use]
+    pub fn live_mind_json(&self) -> String {
+        self.live_mind_snapshot(32).to_json()
     }
 
     /// Build a canonical [`RlTelemetrySnapshot`] embedding `env!("CARGO_PKG_VERSION")`.
@@ -743,6 +991,111 @@ fn decode_greedy_actions(
             }
             out_actions[0] = best as i32;
             1
+        }
+    }
+}
+
+#[inline]
+fn max_policy_actions(policy: &VerifiedPolicy) -> usize {
+    match policy {
+        VerifiedPolicy::MultiHead(mh) => mh
+            .heads
+            .iter()
+            .map(|h| h.num_actions)
+            .max()
+            .unwrap_or(1)
+            .max(1),
+        VerifiedPolicy::MinGru(mg) => mg.num_actions.max(1),
+    }
+}
+
+#[inline]
+fn l2_diff(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let d = b[i] - a[i];
+        sum = d.mul_add(d, sum);
+    }
+    sum.sqrt()
+}
+
+#[inline]
+fn summarize_discrete_logits(logits: &[f32]) -> HeadSummary {
+    if logits.is_empty() {
+        return HeadSummary::default();
+    }
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    let mut second_i = usize::MAX;
+    let mut second_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            second_v = best_v;
+            second_i = best_i;
+            best_v = v;
+            best_i = i;
+        } else if v > second_v {
+            second_v = v;
+            second_i = i;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for &v in logits {
+        sum_exp += fast_exp_neg_accurate((best_v - v).max(0.0));
+    }
+    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+    let p1 = inv_sum; // exp(0) / sum_exp
+    let p2 = if second_i != usize::MAX {
+        fast_exp_neg_accurate((best_v - second_v).max(0.0)) * inv_sum
+    } else {
+        0.0
+    };
+    HeadSummary {
+        chosen_action: best_i as i32,
+        continuous_value: 0.0,
+        confidence: p1,
+        margin: (p1 - p2).max(0.0),
+        runner_up: if second_i != usize::MAX {
+            second_i as i32
+        } else {
+            -1
+        },
+    }
+}
+
+#[inline]
+fn compute_head_summaries(
+    policy: &VerifiedPolicy,
+    state: &MinGruState,
+    logits_scratch: &mut [f32],
+    out: &mut Vec<HeadSummary>,
+) {
+    out.clear();
+    match policy {
+        VerifiedPolicy::MultiHead(mh) => {
+            for head in mh.heads.iter().take(16) {
+                let n = head.num_actions.min(logits_scratch.len());
+                if n == 0 {
+                    out.push(HeadSummary::default());
+                    continue;
+                }
+                head.project(&state.x, &mut logits_scratch[..n]);
+                if head.kind == HeadKind::Continuous {
+                    out.push(HeadSummary {
+                        chosen_action: 0,
+                        continuous_value: logits_scratch[0],
+                        confidence: 1.0,
+                        margin: 0.0,
+                        runner_up: -1,
+                    });
+                } else {
+                    out.push(summarize_discrete_logits(&logits_scratch[..n]));
+                }
+            }
+        }
+        VerifiedPolicy::MinGru(_) => {
+            out.push(summarize_discrete_logits(state.logits()));
         }
     }
 }

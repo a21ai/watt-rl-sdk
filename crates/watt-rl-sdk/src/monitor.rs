@@ -536,6 +536,34 @@ impl ObsMonitor {
     pub fn fingerprint(&self) -> &ObsFingerprint {
         &self.fingerprint
     }
+
+    /// Compute the top-5 feature drivers `(slot, value, signed_z_score)` ranked by `|z_score|`
+    /// descending in `O(D)` directly from precomputed `(train_mean, train_inv_std)` (`0` allocs).
+    #[inline]
+    #[must_use]
+    pub fn top_drivers(&self, obs: &[f32]) -> [(u16, f32, f32); 5] {
+        let mut top = [(u16::MAX, 0.0f32, 0.0f32); 5];
+        let mut top_abs = [-1.0f32; 5];
+        let d = self.train_mean.len().min(obs.len()).min(u16::MAX as usize);
+        for (i, &v) in obs.iter().enumerate().take(d) {
+            if !v.is_finite() {
+                continue;
+            }
+            let z = (v - self.train_mean[i]) * self.train_inv_std[i];
+            let az = z.abs();
+            if az > top_abs[4] {
+                let mut pos = 4usize;
+                while pos > 0 && az > top_abs[pos - 1] {
+                    top_abs[pos] = top_abs[pos - 1];
+                    top[pos] = top[pos - 1];
+                    pos -= 1;
+                }
+                top_abs[pos] = az;
+                top[pos] = (i as u16, v, z);
+            }
+        }
+        top
+    }
 }
 
 /// Snapshot of delayed-reward feedback-loop health returned by [`RewardJoinMonitor::report`].

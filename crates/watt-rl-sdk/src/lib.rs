@@ -35,6 +35,7 @@ pub mod eval;
 pub mod export;
 pub mod guard;
 pub mod index;
+pub mod introspect;
 mod json;
 pub mod managed;
 pub mod math;
@@ -74,6 +75,10 @@ pub use eval::{
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
+pub use introspect::{
+    DecisionRing, DecisionTrace, FeatureMeta, HeadMeta, HeadSummary, LineageEntry, LineageLog,
+    LiveMindSnapshot, MetricDirection, MetricSpec, ModelCard, DEFAULT_DECISION_RING_CAPACITY,
+};
 pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{
     fast_exp_neg_f32, fast_ln_f32, fast_ln_pos_4, fast_ln_pos_f32, fast_tanh_f32, fclamp,

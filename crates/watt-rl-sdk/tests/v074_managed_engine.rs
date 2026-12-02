@@ -365,3 +365,146 @@ fn zero_clone_wt02_default_omits_repo_from_sandbox_job_json() {
     assert!(repo_json.contains("\"repo\":\"https://github.com/a21ai/quant.git\""));
     assert!(repo_json.contains("\"branch\":\"main\""));
 }
+
+#[test]
+fn v077_live_mind_ring_zero_alloc_outcome_stamp_lineage_and_stateless_what_if() {
+    use watt_rl_sdk::introspect::{
+        FeatureMeta, HeadMeta, LineageEntry, LineageLog, MetricDirection, MetricSpec, ModelCard,
+    };
+
+    let base = std::env::temp_dir().join(format!("watt_v077_mind_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let store_dir = base.join("champ");
+    let wt02_dir = base.join("wt02");
+
+    let store = ChampionStore::open_with_filename(&store_dir, "champion.wrl6").unwrap();
+    let lineage_log = LineageLog::for_champion_store(&store).unwrap();
+    lineage_log
+        .append(&LineageEntry {
+            generation: 1,
+            ts_ms: 1_764_547_200_000,
+            schema_hash: TestCodec::schema_hash(),
+            verdict: "promoted".into(),
+            val_score: 0.92,
+            lift_vs_gen0_pct: Some(14.5),
+            lift_vs_incumbent_pct: Some(4.2),
+            metrics: vec![MetricSpec {
+                key: "trim3_2x".into(),
+                label: "Trim3 (2x)".into(),
+                value: 0.92,
+                prev_value: Some(0.88),
+                unit: "pct".into(),
+                direction: MetricDirection::HigherIsBetter,
+                is_primary: true,
+                regime: Some("lockbox".into()),
+            }],
+            job_id: Some("job-99".into()),
+            shard_count: Some(12),
+            duration_secs: Some(420),
+        })
+        .unwrap();
+    let recent_lin = lineage_log.read_recent(10).unwrap();
+    assert_eq!(recent_lin.len(), 1);
+    assert_eq!(recent_lin[0].generation, 1);
+    assert_eq!(recent_lin[0].verdict, "promoted");
+    assert_eq!(recent_lin[0].metrics.len(), 1);
+    assert_eq!(recent_lin[0].metrics[0].key, "trim3_2x");
+
+    let card = ModelCard {
+        vertical_id: "quant".into(),
+        title: "Solana Carrier".into(),
+        description: "MinGRU multi-head policy".into(),
+        features: vec![FeatureMeta {
+            slot: 0,
+            name: "ret_1m".into(),
+            label: "1m Return".into(),
+            unit: "bps".into(),
+            min: -500.0,
+            max: 500.0,
+        }],
+        heads: vec![HeadMeta {
+            index: 0,
+            name: "act".into(),
+            is_continuous: false,
+            action_labels: vec!["hold".into(), "long".into(), "short".into()],
+            unit: String::new(),
+        }],
+    };
+
+    let mut v1 = make_test_wrl6(0.25);
+    stamp_wmd1_for_codec::<TestCodec, [f32; 4]>(&mut v1, 0.92).unwrap();
+    let sink = DailyWt02Sink::open(&wt02_dir).unwrap();
+    let mut managed = ManagedEngine::new(store, TestCodec, Vec::new(), 1, EpisodeReset::Continuous)
+        .with_wt02_sink(sink)
+        .with_default_decision_ring()
+        .with_model_card(card)
+        .with_lineage_log(lineage_log)
+        .with_fallback_bytes(&v1)
+        .unwrap();
+
+    // Seed WT02 records so ObsMonitor auto-builds on reload
+    let day_ts = 1_764_547_200_000i64;
+    let mut act = [0i32];
+    let _ = managed.step_or_cold_start(&[1.0, 2.0, 0.5, -0.5], 7, day_ts, &mut act);
+    let _ = managed.step_or_cold_start(&[1.2, 2.1, 0.4, -0.6], 7, day_ts + 1000, &mut act);
+    managed.flush_sink().unwrap();
+
+    assert!(managed.poll_reload_wt02(&wt02_dir, 1).unwrap());
+    assert!(managed.is_loaded());
+
+    // Live step with DecisionRing enabled must allocate 0 bytes!
+    let (step_res, allocs_step) = watt_alloc_count::count(|| {
+        managed.step_or_cold_start(&[5.0, 2.0, 0.5, -0.5], 7, day_ts + 2000, &mut act)
+    });
+    assert_eq!(allocs_step, 0, "step_or_cold_start with DecisionRing must allocate 0");
+
+    // Stamping correlated reward onto DecisionRing must allocate 0 bytes!
+    let (_, allocs_rew) = watt_alloc_count::count(|| {
+        managed
+            .log_correlated_reward(step_res.decision_seq, day_ts + 3000, 2.75, false)
+            .unwrap();
+    });
+    assert_eq!(allocs_rew, 0, "log_correlated_reward with DecisionRing must allocate 0");
+
+    let latest = managed.decision_ring().unwrap().latest().unwrap();
+    assert_eq!(latest.decision_seq, step_res.decision_seq);
+    assert_eq!(latest.outcome, Some(2.75));
+    assert_eq!(latest.head_summaries.len(), 1);
+    assert!(latest.head_summaries[0].confidence > 0.0 && latest.head_summaries[0].confidence <= 1.0);
+    assert!(latest.state_delta > 0.0);
+    // Slot 0 was perturbed to 5.0 (far from ~1.1 mean) so it should be the top driver!
+    assert_eq!(latest.top_drivers[0].0, 0);
+
+    // Stateless simulate_what_if & project_forward MUST NOT mutate live production MinGruState!
+    let hidden_before = managed.engine().unwrap().state().hidden.clone();
+    let wf = managed
+        .simulate_what_if(None, &[1.0, 2.0, 0.5, -0.5], &[(0, 9.5)])
+        .unwrap();
+    assert_eq!(wf.head_summaries.len(), 1);
+    assert!(wf.state_delta > 0.0);
+    assert_eq!(
+        managed.engine().unwrap().state().hidden,
+        hidden_before,
+        "simulate_what_if must NEVER mutate live MinGruState"
+    );
+
+    let proj = managed
+        .project_forward(None, &[&[1.0, 2.0, 0.5, -0.5], &[1.5, 2.0, 0.5, -0.5], &[2.0, 2.0, 0.5, -0.5]])
+        .unwrap();
+    assert_eq!(proj.len(), 3);
+    assert_eq!(
+        managed.engine().unwrap().state().hidden,
+        hidden_before,
+        "project_forward must NEVER mutate live MinGruState"
+    );
+
+    // Live Mind JSON bundles telemetry + recent_traces + model_card + lineage!
+    let mind_json = managed.live_mind_json();
+    assert!(mind_json.contains("\"telemetry\":"));
+    assert!(mind_json.contains("\"recent_traces\":["));
+    assert!(mind_json.contains("\"model_card\":{\"vertical_id\":\"quant\""));
+    assert!(mind_json.contains("\"lineage\":[{\"generation\":1"));
+    assert!(mind_json.contains("\"outcome\":2.750000"));
+
+    let _ = fs::remove_dir_all(&base);
+}
