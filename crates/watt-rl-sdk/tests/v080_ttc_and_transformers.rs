@@ -727,6 +727,12 @@ fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
     assert_eq!(wt02_cfg.hidden, 64);
     assert_eq!(wt02_cfg.layers, 2);
     assert_eq!(wt02_cfg.loops, 1);
+    assert_eq!(wt02_cfg.batch_size, 256);
+    assert!(
+        wt02_cfg.extra_args.is_empty(),
+        "wt02_default() must only emit first-class watt-train flags, got extra_args={:?}",
+        wt02_cfg.extra_args
+    );
 
     let grpo_space = ProteinSpace::lora_grpo_default();
     let mut grpo_cfg = GrpoTrainConfig {

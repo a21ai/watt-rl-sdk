@@ -298,8 +298,12 @@ impl ProteinSpace {
         self
     }
 
-    /// Built-in preset matching [`Wt02TrainConfig`] (`hidden`, `layers`, `loops`, `lr`, `epochs`,
-    /// `weight_decay`, `awr_beta`).
+    /// Built-in preset matching `watt-train train-wt02`'s accepted first-class flags
+    /// (`hidden`, `layers`, `loops`, `lr`, `epochs`, `batch_size`).
+    ///
+    /// Leaves `extra_args` empty so every suggested [`Wt02TrainConfig`] runs out-of-the-box on the
+    /// live `watt-train` fleet without unexpected-flag rejections. Callers targeting custom trainers
+    /// that accept `--weight-decay` / `--awr-beta` can append those via [`Self::with_param`].
     #[must_use]
     pub fn wt02_default() -> Self {
         Self::new(vec![
@@ -319,23 +323,10 @@ impl ProteinSpace {
             ),
             ParamSpec::new("epochs", ParamDist::IntUniform { min: 4, max: 24 }).with_baseline(12.0),
             ParamSpec::new(
-                "weight_decay",
-                ParamDist::LogNormal {
-                    min: 1e-6,
-                    max: 1e-2,
-                    mean: 1e-4,
-                    scale: 0.5,
-                },
-            ),
-            ParamSpec::new(
-                "awr_beta",
-                ParamDist::LogitNormal {
-                    min: 0.1,
-                    max: 0.99,
-                    mean: 0.5,
-                    scale: 0.5,
-                },
-            ),
+                "batch_size",
+                ParamDist::UniformPow2 { min: 64, max: 512 },
+            )
+            .with_baseline(256.0),
         ])
     }
 
