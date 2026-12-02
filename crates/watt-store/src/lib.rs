@@ -14,6 +14,14 @@ use std::ops::Bound;
 use std::sync::{Mutex, RwLock};
 use watt_rl_sdk::{TapeKey, TapeKvStore};
 
+/// Internal re-exports used by [`define_rocks_tape_store!`] and [`define_rocks_cf_tape_store!`]
+/// so caller crates do not need a direct `watt-rl-sdk` dependency.
+#[doc(hidden)]
+pub mod __private {
+    pub use watt_rl_sdk::index::KvPairs;
+    pub use watt_rl_sdk::{TapeKey, TapeKvStore};
+}
+
 /// Standard RocksDB / KV column family names across all Watt RL verticals.
 pub const CF_TAPE: &str = "rl_tape";
 pub const CF_RL_STATE: &str = "rl_state";
@@ -317,17 +325,17 @@ macro_rules! define_rocks_tape_store {
             }
 
             /// Increment & persist [`$crate::META_TAPE_SEQ_KEY`] and return a collision-free
-            /// [`::watt_rl_sdk::TapeKey`] for `ts_ms` (restart-safe on same-day timestamps).
+            /// [`$crate::__private::TapeKey`] for `ts_ms` (restart-safe on same-day timestamps).
             pub fn next_tape_key(
                 &self,
                 ts_ms: i64,
-            ) -> Result<::watt_rl_sdk::TapeKey, $rocksdb::Error> {
+            ) -> Result<$crate::__private::TapeKey, $rocksdb::Error> {
                 let seq = $crate::PersistedTapeSeq::load(self)?;
                 seq.next_tape_key(self, ts_ms)
             }
         }
 
-        impl ::watt_rl_sdk::TapeKvStore for $name {
+        impl $crate::__private::TapeKvStore for $name {
             type Error = $rocksdb::Error;
 
             fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
@@ -346,7 +354,7 @@ macro_rules! define_rocks_tape_store {
                 &self,
                 prefix: &[u8],
                 limit: usize,
-            ) -> Result<::watt_rl_sdk::index::KvPairs, Self::Error> {
+            ) -> Result<$crate::__private::KvPairs, Self::Error> {
                 let full_prefix = self.prefixed(prefix);
                 let mut out = Vec::new();
                 for item in self.db.prefix_iterator(&full_prefix) {
@@ -430,17 +438,17 @@ macro_rules! define_rocks_cf_tape_store {
             }
 
             /// Increment & persist [`$crate::META_TAPE_SEQ_KEY`] in this column family and return
-            /// a collision-free [`::watt_rl_sdk::TapeKey`] for `ts_ms`.
+            /// a collision-free [`$crate::__private::TapeKey`] for `ts_ms`.
             pub fn next_tape_key(
                 &self,
                 ts_ms: i64,
-            ) -> ::std::result::Result<::watt_rl_sdk::TapeKey, ::std::string::String> {
+            ) -> ::std::result::Result<$crate::__private::TapeKey, ::std::string::String> {
                 let seq = $crate::PersistedTapeSeq::load(self)?;
                 seq.next_tape_key(self, ts_ms)
             }
         }
 
-        impl ::watt_rl_sdk::TapeKvStore for $name {
+        impl $crate::__private::TapeKvStore for $name {
             type Error = ::std::string::String;
 
             fn get(
@@ -480,7 +488,7 @@ macro_rules! define_rocks_cf_tape_store {
                 &self,
                 prefix: &[u8],
                 limit: usize,
-            ) -> ::std::result::Result<::watt_rl_sdk::index::KvPairs, Self::Error> {
+            ) -> ::std::result::Result<$crate::__private::KvPairs, Self::Error> {
                 let cf = self.db.cf_handle(&self.cf_name).ok_or_else(|| {
                     ::std::format!("missing RocksDB column family `{}`", self.cf_name)
                 })?;
