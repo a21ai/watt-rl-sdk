@@ -130,6 +130,40 @@ impl VerifiedPolicy {
         }
     }
 
+    /// Adaptive looped depth step (`0` extra params, `0` allocs).
+    #[inline]
+    pub fn step_looped(
+        &self,
+        obs: &[f32],
+        state: &mut MinGruState,
+        cfg: crate::ttc::LoopedStepConfig,
+        logits_scratch: &mut [f32],
+    ) -> crate::ttc::LoopedStepReport {
+        match self {
+            Self::MultiHead(p) => p.step_looped(obs, state, cfg, logits_scratch),
+            Self::MinGru(p) => {
+                let min_loops = cfg.min_loops.clamp(1, 8);
+                let max_loops = cfg.max_loops.clamp(min_loops, 8);
+                let _ = p.forward_step(obs, state);
+                let initial_margin = crate::ttc::softmax_top2_margin(state.logits()).2;
+                let mut final_margin = initial_margin;
+                let mut loops_used = 1u8;
+                while loops_used < max_loops
+                    && (loops_used < min_loops || final_margin < cfg.margin_threshold)
+                {
+                    let _ = p.forward_step(obs, state);
+                    final_margin = crate::ttc::softmax_top2_margin(state.logits()).2;
+                    loops_used += 1;
+                }
+                crate::ttc::LoopedStepReport {
+                    loops_used,
+                    initial_margin,
+                    final_margin,
+                }
+            }
+        }
+    }
+
     pub fn warmup_from_tape<'a, I>(
         &self,
         state: &mut MinGruState,
@@ -518,6 +552,34 @@ where
         self.steps_in_episode += 1;
         self.total_steps += 1;
         did_reset
+    }
+
+    /// Adaptive looped depth step (`0` heap allocations): encodes `ctx`, applies [`EpisodeReset`]
+    /// if due, and runs `1..=cfg.max_loops` internal recurrent refinement ticks until confident.
+    ///
+    /// Returns `(did_reset, LoopedStepReport)`.
+    #[inline]
+    pub fn step_looped(
+        &mut self,
+        ctx: &Ctx,
+        ts_ms: i64,
+        entity_id: Option<u64>,
+        cfg: crate::ttc::LoopedStepConfig,
+    ) -> (bool, crate::ttc::LoopedStepReport) {
+        let did_reset = self.maybe_reset(ts_ms, entity_id);
+        self.codec.encode(ctx, &mut self.obs_buf);
+        if let Some(ref mut mon) = self.obs_monitor {
+            self.last_drift = mon.observe(&self.obs_buf);
+        }
+        let mut stack_logits = [0.0f32; 64];
+        let report =
+            self.policy
+                .step_looped(&self.obs_buf, &mut self.state, cfg, &mut stack_logits);
+        self.last_ts_ms = Some(ts_ms);
+        self.last_entity_id = entity_id;
+        self.steps_in_episode += 1;
+        self.total_steps += 1;
+        (did_reset, report)
     }
 
     /// Variant of [`Self::step`] that writes the encoded observation into a caller-provided

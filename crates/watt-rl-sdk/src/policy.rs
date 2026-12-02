@@ -341,6 +341,20 @@ impl MinGruState {
         self.hidden.fill(0.0);
     }
 
+    /// Copy all recurrent state and scratch slices in-place from `other` (`0` allocations).
+    ///
+    /// Panics if `self` and `other` were allocated with different dimensions.
+    #[inline]
+    pub fn copy_from(&mut self, other: &Self) {
+        self.hidden.copy_from_slice(&other.hidden);
+        self.x.copy_from_slice(&other.x);
+        self.next_x.copy_from_slice(&other.next_x);
+        let n_logits = self.logits.len().min(other.logits.len());
+        self.logits[..n_logits].copy_from_slice(&other.logits[..n_logits]);
+        let n_probs = self.probs.len().min(other.probs.len());
+        self.probs[..n_probs].copy_from_slice(&other.probs[..n_probs]);
+    }
+
     /// Borrow the most recent logits computed by [`MinGruPolicy::forward_step`].
     #[inline]
     #[must_use]

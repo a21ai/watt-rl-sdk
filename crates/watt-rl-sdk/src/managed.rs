@@ -665,6 +665,128 @@ where
         }
     }
 
+    /// Adaptive looped depth variant of [`Self::step_or_cold_start`] (`0` heap allocations).
+    ///
+    /// When a champion is loaded, runs `1..=cfg.max_loops` internal recurrent refinement ticks
+    /// via [`VerifiedEngine::step_looped`] until the primary discrete head's softmax margin
+    /// exceeds `cfg.margin_threshold`, records into `DecisionRing` & `WT02` sink, and returns
+    /// `(ManagedStepResult, Some(LoopedStepReport))`. Falls back to cold-start shadow logging
+    /// (`(ManagedStepResult { cold_start: true, .. }, None)`) before the first champion exists.
+    pub fn step_looped(
+        &mut self,
+        ctx: &I,
+        ts_ms: i64,
+        entity_id: u64,
+        cfg: crate::ttc::LoopedStepConfig,
+        out_actions: &mut [i32],
+    ) -> (ManagedStepResult, Option<crate::ttc::LoopedStepReport>) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_steps += 1;
+
+        if let Some(eng) = self.engine.as_mut() {
+            self.last_obs_in_engine = true;
+            let track_ring = self.decision_ring.is_some();
+            if track_ring && self.prev_hidden_buf.len() == eng.state().hidden.len() {
+                self.prev_hidden_buf.copy_from_slice(&eng.state().hidden);
+            }
+            let (_did_reset, loop_report) = eng.step_looped(ctx, ts_ms, Some(entity_id), cfg);
+            let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
+            let drift = if let Some(mon) = self.obs_monitor.as_mut() {
+                let d = mon.observe(eng.last_obs());
+                self.last_drift = d;
+                d
+            } else {
+                DriftReport::default()
+            };
+            if let Some(ring) = self.decision_ring.as_mut() {
+                let state_delta = l2_diff(&self.prev_hidden_buf, &eng.state().hidden);
+                compute_head_summaries(
+                    eng.policy(),
+                    eng.state(),
+                    &mut self.logits_scratch,
+                    &mut self.head_summaries_scratch,
+                );
+                let top_drivers = self
+                    .obs_monitor
+                    .as_ref()
+                    .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(eng.last_obs()));
+                ring.record_in_place(
+                    ts_ms.max(0) as u64,
+                    seq,
+                    Some(entity_id),
+                    &self.head_summaries_scratch,
+                    top_drivers,
+                    state_delta,
+                );
+            }
+            if let Some(sink) = self.sink.as_mut() {
+                if encode_record_slices_with_seq(
+                    RecordKind::Decision,
+                    0,
+                    ts_ms,
+                    self.tenant_id,
+                    u16::from(self.stream_id),
+                    C::schema_hash(),
+                    seq,
+                    eng.last_obs(),
+                    &out_actions[..written],
+                    &eng.state().hidden,
+                    0.0,
+                    &mut self.wt02_buf,
+                )
+                .is_ok()
+                {
+                    let _ = sink.append_raw(ts_ms, &self.wt02_buf);
+                }
+            }
+            self.reward_join.record_decision();
+            (
+                ManagedStepResult {
+                    decision_seq: seq,
+                    cold_start: false,
+                    actions_written: written,
+                    drift,
+                },
+                Some(loop_report),
+            )
+        } else {
+            self.last_obs_in_engine = false;
+            self.obs_buf.fill(0.0);
+            self.codec.encode(ctx, &mut self.obs_buf);
+            if let Some(sink) = self.sink.as_mut() {
+                if encode_record_slices_with_seq(
+                    RecordKind::Decision,
+                    record_flags::SHADOW,
+                    ts_ms,
+                    self.tenant_id,
+                    u16::from(self.stream_id),
+                    C::schema_hash(),
+                    seq,
+                    &self.obs_buf,
+                    out_actions,
+                    &[],
+                    0.0,
+                    &mut self.wt02_buf,
+                )
+                .is_ok()
+                {
+                    let _ = sink.append_raw(ts_ms, &self.wt02_buf);
+                }
+            }
+            self.reward_join.record_decision();
+            (
+                ManagedStepResult {
+                    decision_seq: seq,
+                    cold_start: true,
+                    actions_written: 0,
+                    drift: DriftReport::default(),
+                },
+                None,
+            )
+        }
+    }
+
     /// Execute one per-entity recurrent step backed by an internal `HashMap<u64, MinGruState>`
     /// (cleared automatically on hot-reload; `0` heap allocs once `entity_id` is present).
     ///

@@ -540,6 +540,59 @@ impl MultiHeadPolicy {
         }
     }
 
+    /// Advance the shared `MinGRU` trunk with adaptive looped depth (`1..=max_loops` internal
+    /// refinement ticks reusing the exact same recurrent weights; `0` extra parameters, `0` allocs).
+    ///
+    /// Runs tick 1, checks the primary discrete head's softmax margin (`top1 - top2`) using
+    /// `logits_scratch`, and continues ticking until either `margin >= cfg.margin_threshold`
+    /// (after at least `cfg.min_loops` ticks) or `cfg.max_loops` is reached.
+    #[inline]
+    pub fn step_looped(
+        &self,
+        obs: &[f32],
+        state: &mut MinGruState,
+        cfg: crate::ttc::LoopedStepConfig,
+        logits_scratch: &mut [f32],
+    ) -> crate::ttc::LoopedStepReport {
+        let min_loops = cfg.min_loops.clamp(1, 8);
+        let max_loops = cfg.max_loops.clamp(min_loops, 8);
+        let primary_discrete = self
+            .heads
+            .iter()
+            .position(|h| h.kind == HeadKind::Discrete && h.num_actions >= 2);
+
+        let compute_margin = |state: &MinGruState, scratch: &mut [f32]| -> f32 {
+            let Some(hi) = primary_discrete else {
+                return 1.0;
+            };
+            let n = self.heads[hi].num_actions;
+            if scratch.len() < n {
+                return 1.0;
+            }
+            self.heads[hi].project(&state.x[..self.hidden], &mut scratch[..n]);
+            crate::ttc::softmax_top2_margin(&scratch[..n]).2
+        };
+
+        self.step_trunk(obs, state);
+        let initial_margin = compute_margin(state, logits_scratch);
+        let mut final_margin = initial_margin;
+        let mut loops_used = 1u8;
+
+        while loops_used < max_loops
+            && (loops_used < min_loops || final_margin < cfg.margin_threshold)
+        {
+            self.step_trunk(obs, state);
+            final_margin = compute_margin(state, logits_scratch);
+            loops_used += 1;
+        }
+
+        crate::ttc::LoopedStepReport {
+            loops_used,
+            initial_margin,
+            final_margin,
+        }
+    }
+
     /// Run the shared trunk ONCE and compute greedy actions for ALL `K` heads (`0` allocations).
     ///
     /// Writes `min(out_actions.len(), self.heads.len())` actions and returns the count written.

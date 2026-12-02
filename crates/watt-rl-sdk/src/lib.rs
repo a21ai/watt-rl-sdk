@@ -48,6 +48,8 @@ pub mod shadow;
 pub mod split;
 pub mod tape;
 pub mod text;
+pub mod transformer;
+pub mod ttc;
 
 pub use guard::{
     guard_continuous_outputs, schema_hash_fields, FeatureCodec, GuardReport, OutputBound,
@@ -115,6 +117,15 @@ pub use tape::{
     WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
+pub use transformer::{
+    SetTransformer, SetTransformerLayer, SetTransformerScratch, MAX_SET_ENTITIES, MAX_SET_LAYERS,
+    SET_TRANSFORMER_MAGIC, SET_TRANSFORMER_VERSION,
+};
+pub use ttc::{
+    best_of_k_lookahead, softmax_top2_margin, CriticVerdict, LookaheadCandidate, LookaheadResult,
+    LookaheadScore, LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate,
+    MAX_LOOKAHEAD_CANDIDATES,
+};
 
 /// Export the 4 Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`, `{prefix}_reset`,
 /// `{prefix}_step`) for a discrete-action [`Env`] implementation.
