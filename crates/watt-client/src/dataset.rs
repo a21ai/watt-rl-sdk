@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -283,6 +283,84 @@ fn put_bytes_with_retry(
     }
 }
 
+/// Stream SHA-256 over a byte range `[offset, offset + len)` of `path` using a 64 KiB
+/// stack buffer (`O(1)` RAM even for multi-GB files).
+fn stream_sha256_range(path: &Path, offset: u64, len: u64) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek {} to {offset}: {e}", path.display()))?;
+    }
+    let mut limited = file.take(len);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = limited
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_total += n as u64;
+    }
+    if read_total != len {
+        return Err(format!(
+            "short read hashing {} (expected {len} bytes at offset {offset}, got {read_total})",
+            path.display()
+        ));
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let hex_buf = hex_encode_32(&digest);
+    Ok(std::str::from_utf8(&hex_buf).unwrap_or("").to_string())
+}
+
+/// Stream a byte range `[offset, offset + len)` from `path` directly to a presigned `PUT` URL
+/// with `O(1)` RAM, explicit `Content-Length`, and exponential-backoff retry on `429`/`5xx`.
+fn put_file_range_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    ctx: &str,
+    content_type: &str,
+    path: &Path,
+    offset: u64,
+    len: u64,
+) -> Result<(), String> {
+    const MAX_ATTEMPTS: usize = 4;
+    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
+    let len_str = len.to_string();
+    let mut attempt = 0usize;
+    loop {
+        let mut file = File::open(path).map_err(|e| format!("{ctx}: open {}: {e}", path.display()))?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("{ctx}: seek {} to {offset}: {e}", path.display()))?;
+        }
+        let reader = file.take(len);
+        match agent
+            .put(url)
+            .set("Content-Type", content_type)
+            .set("Content-Length", &len_str)
+            .send(reader)
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let retryable = match &err {
+                    ureq::Error::Status(code, _) => is_transient_put_status(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(crate::auth::format_ureq_error(ctx, err));
+            }
+        }
+    }
+}
+
 /// Canonical R2 dataset shard publisher supporting BOTH keyless `WATT_API_KEY` uploads
 /// (`POST /v1/datasets/presign`) and direct S3v4 `R2Config` uploads.
 #[derive(Clone)]
@@ -463,6 +541,75 @@ impl R2Publisher {
                     }
                     let (url, key, ct, bytes) = jobs[idx];
                     if let Err(e) = self.put_presigned_url(url, key, ct, bytes) {
+                        failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = first_err.lock() {
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`
+    /// PUTs with `O(1)` RAM per worker using bounded `std::thread::scope` concurrency.
+    fn put_file_batch_concurrent(
+        &self,
+        jobs: &[(&str, &str, &str, &Path, u64, u64)],
+    ) -> Result<(), String> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if jobs.len() == 1 || self.max_concurrency <= 1 {
+            for &(url, key, ct, path, offset, len) in jobs {
+                put_file_range_with_retry(
+                    &self.agent,
+                    url,
+                    &format!("R2 streaming PUT {key}"),
+                    ct,
+                    path,
+                    offset,
+                    len,
+                )?;
+            }
+            return Ok(());
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let workers = self.max_concurrency.min(jobs.len());
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let (url, key, ct, path, offset, len) = jobs[idx];
+                    if let Err(e) = put_file_range_with_retry(
+                        &self.agent,
+                        url,
+                        &format!("R2 streaming PUT {key}"),
+                        ct,
+                        path,
+                        offset,
+                        len,
+                    ) {
                         failed.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = first_err.lock() {
                             if guard.is_none() {
@@ -722,11 +869,44 @@ pub struct IncrementalSyncReport {
 }
 
 /// Generalized zero-waste incremental R2 dataset publisher backed by a local atomic
+/// Streaming on-disk file partition reference for [`IncrementalDataset::sync_file_partitions`]
+/// (`O(1)` RAM hashing and upload; never opened if already sealed in `published.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePartitionRef {
+    /// Logical R2 shard name (e.g. `"blackbull/20261101.qtap.zst"` or `"live/20261201.qtap.zst"`).
+    pub name: String,
+    /// Local path on disk.
+    pub path: PathBuf,
+    /// `true` once immutable/closed (0 disk opens, 0 hashes, 0 presign calls, 0 PUTs once sealed in ledger).
+    pub sealed: bool,
+}
+
+impl FilePartitionRef {
+    #[must_use]
+    pub fn sealed(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            path: path.into(),
+            sealed: true,
+        }
+    }
+
+    #[must_use]
+    pub fn open(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            path: path.into(),
+            sealed: false,
+        }
+    }
+}
+
 /// `published.json` sealed-partition ledger (`partition_key -> { sha256, bytes, sealed }`).
 #[derive(Clone)]
 pub struct IncrementalDataset {
     ledger_path: PathBuf,
     publisher: R2Publisher,
+    max_chunk_bytes: Option<u64>,
 }
 
 impl IncrementalDataset {
@@ -774,7 +954,19 @@ impl IncrementalDataset {
         Ok(Self {
             ledger_path: file_path,
             publisher,
+            max_chunk_bytes: None,
         })
+    }
+
+    /// Enable automatic chunking for files larger than `max_bytes` (e.g. `64 * 1024 * 1024`).
+    ///
+    /// Huge files are split on the fly into `<key>.part0000`, `<key>.part0001`, ... partitions,
+    /// each streamed, hashed, and uploaded independently across the 8-thread pool and resumable
+    /// per-chunk in `published.json`.
+    #[must_use]
+    pub fn with_max_chunk_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_chunk_bytes = if max_bytes > 0 { Some(max_bytes) } else { None };
+        self
     }
 
     #[inline]
@@ -1035,6 +1227,563 @@ impl IncrementalDataset {
             total_shards,
             manifest,
         })
+    }
+
+    /// Streaming `O(1)`-RAM incremental sync for large on-disk file partitions (`500 MB–2 GB+`).
+    ///
+    /// - Already-sealed files (or all their sealed `.partNNNN` chunks) in `published.json` perform
+    ///   **0 disk opens, 0 hashes, 0 presign calls, and 0 PUTs**.
+    /// - New or open files stream SHA-256 directly from `std::fs::File` (64 KiB buffer) and stream
+    ///   presigned `PUT`s across up to 8 worker threads with `300s` timeout and `429`/`5xx` retries.
+    /// - When [`Self::with_max_chunk_bytes`] is set, any file larger than `max_chunk_bytes` is
+    ///   transparently split into `<name>.part0000`, `<name>.part0001`, ... shards (resumable per chunk).
+    pub fn sync_file_partitions(
+        &self,
+        project: &str,
+        scrub_policy: &str,
+        partitions: &[FilePartitionRef],
+    ) -> Result<IncrementalSyncReport, String> {
+        if project.trim().is_empty() {
+            return Err("IncrementalDataset: project name must not be empty".into());
+        }
+        if scrub_policy.trim().is_empty() {
+            return Err(format!(
+                "refusing IncrementalDataset file sync for `{project}`: scrub_policy must be non-empty"
+            ));
+        }
+        if partitions.is_empty() {
+            return Err(format!(
+                "refusing IncrementalDataset file sync for `{project}`: 0 partitions provided"
+            ));
+        }
+        for p in partitions {
+            DatasetCache::validate_shard_name(&p.name)?;
+        }
+
+        let mut ledger = self.load_ledger()?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+
+        let mut skipped_sealed = 0usize;
+        let mut skipped_unchanged_open = 0usize;
+        let mut uploaded = 0usize;
+        let mut deduped_via_head = 0usize;
+        let mut active_shards: Vec<DatasetShard> = Vec::with_capacity(partitions.len());
+        // (shard_name, sha256, path, offset, len, overwrite)
+        let mut pending_uploads: Vec<(String, String, PathBuf, u64, u64, bool)> = Vec::new();
+
+        for p in partitions {
+            // Fast 0-disk-I/O skip for already-sealed whole files.
+            if p.sealed {
+                if let Some(existing) = ledger.get(&p.name) {
+                    if existing.sealed {
+                        skipped_sealed += 1;
+                        active_shards.push(DatasetShard {
+                            name: p.name.clone(),
+                            sha256: existing.sha256.clone(),
+                            bytes: existing.bytes,
+                            r2_key: format!("{project}/{}", p.name),
+                        });
+                        continue;
+                    }
+                }
+                // Also check if all contiguous `.partNNNN` chunks are already sealed in ledger!
+                let mut sealed_parts: Vec<(String, PublishedEntry)> = Vec::new();
+                let mut idx = 0usize;
+                loop {
+                    let pname = format!("{}.part{:04}", p.name, idx);
+                    match ledger.get(&pname) {
+                        Some(entry) if entry.sealed => {
+                            sealed_parts.push((pname, entry.clone()));
+                            idx += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if !sealed_parts.is_empty() {
+                    skipped_sealed += sealed_parts.len();
+                    for (pname, entry) in sealed_parts {
+                        active_shards.push(DatasetShard {
+                            r2_key: format!("{project}/{pname}"),
+                            name: pname,
+                            sha256: entry.sha256,
+                            bytes: entry.bytes,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            let meta = fs::metadata(&p.path)
+                .map_err(|e| format!("stat {}: {e}", p.path.display()))?;
+            let file_len = meta.len();
+
+            if let Some(chunk_sz) = self.max_chunk_bytes.filter(|&c| c > 0 && file_len > c) {
+                let num_parts = file_len.div_ceil(chunk_sz);
+                for part_idx in 0..num_parts {
+                    let offset = part_idx * chunk_sz;
+                    let part_len = (file_len - offset).min(chunk_sz);
+                    let part_name = format!("{}.part{:04}", p.name, part_idx);
+                    let r2_key = format!("{project}/{part_name}");
+
+                    if p.sealed {
+                        if let Some(existing) = ledger.get(&part_name) {
+                            if existing.sealed && existing.bytes == part_len {
+                                skipped_sealed += 1;
+                                active_shards.push(DatasetShard {
+                                    name: part_name,
+                                    sha256: existing.sha256.clone(),
+                                    bytes: existing.bytes,
+                                    r2_key,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+
+                    let sha256 = stream_sha256_range(&p.path, offset, part_len)?;
+                    let unchanged = ledger
+                        .get(&part_name)
+                        .is_some_and(|e| e.sha256 == sha256 && e.bytes == part_len);
+                    if unchanged {
+                        skipped_unchanged_open += 1;
+                    } else {
+                        pending_uploads.push((
+                            part_name.clone(),
+                            sha256.clone(),
+                            p.path.clone(),
+                            offset,
+                            part_len,
+                            !p.sealed,
+                        ));
+                    }
+                    ledger.insert(
+                        part_name.clone(),
+                        PublishedEntry {
+                            sha256: sha256.clone(),
+                            bytes: part_len,
+                            sealed: p.sealed,
+                        },
+                    );
+                    active_shards.push(DatasetShard {
+                        name: part_name,
+                        sha256,
+                        bytes: part_len,
+                        r2_key,
+                    });
+                }
+            } else {
+                let sha256 = stream_sha256_range(&p.path, 0, file_len)?;
+                let unchanged = ledger
+                    .get(&p.name)
+                    .is_some_and(|e| e.sha256 == sha256 && e.bytes == file_len);
+                if unchanged {
+                    skipped_unchanged_open += 1;
+                } else {
+                    pending_uploads.push((
+                        p.name.clone(),
+                        sha256.clone(),
+                        p.path.clone(),
+                        0,
+                        file_len,
+                        !p.sealed,
+                    ));
+                }
+                ledger.insert(
+                    p.name.clone(),
+                    PublishedEntry {
+                        sha256: sha256.clone(),
+                        bytes: file_len,
+                        sealed: p.sealed,
+                    },
+                );
+                active_shards.push(DatasetShard {
+                    name: p.name.clone(),
+                    sha256,
+                    bytes: file_len,
+                    r2_key: format!("{project}/{}", p.name),
+                });
+            }
+        }
+
+        active_shards.sort_by(|a, b| a.name.cmp(&b.name));
+        let manifest = DatasetManifest {
+            project: project.to_string(),
+            version: 1,
+            updated_ms: now_ms,
+            pii_scrubbed: true,
+            scrub_policy: scrub_policy.to_string(),
+            shards: active_shards,
+        };
+        manifest.validate_for_upload()?;
+
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
+        let manifest_digest_raw: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+        let manifest_digest_hex = hex_encode_32(&manifest_digest_raw);
+        let manifest_sha256 = std::str::from_utf8(&manifest_digest_hex).unwrap_or("");
+        let dataset_hash_prefix = u64::from_le_bytes([
+            manifest_digest_raw[0],
+            manifest_digest_raw[1],
+            manifest_digest_raw[2],
+            manifest_digest_raw[3],
+            manifest_digest_raw[4],
+            manifest_digest_raw[5],
+            manifest_digest_raw[6],
+            manifest_digest_raw[7],
+        ]);
+
+        let manifest_url = match &self.publisher.transport {
+            DatasetTransport::Direct(r2) => {
+                let mut put_jobs: Vec<(String, &str, &Path, u64, u64)> = Vec::new();
+                for (name, _sha, path, offset, len, _overwrite) in &pending_uploads {
+                    let r2_key = format!("{project}/{name}");
+                    if r2.head_object_matches(&self.publisher.agent, &r2_key, *len) {
+                        deduped_via_head += 1;
+                    } else {
+                        let url = r2.presign_url("PUT", &r2_key, 900);
+                        put_jobs.push((url, name.as_str(), path.as_path(), *offset, *len));
+                    }
+                }
+                let job_refs: Vec<(&str, &str, &str, &Path, u64, u64)> = put_jobs
+                    .iter()
+                    .map(|(url, name, path, off, len)| {
+                        (
+                            url.as_str(),
+                            *name,
+                            "application/octet-stream",
+                            *path,
+                            *off,
+                            *len,
+                        )
+                    })
+                    .collect();
+                self.publisher.put_file_batch_concurrent(&job_refs)?;
+                uploaded += job_refs.len();
+                let manifest_key = format!("{project}/manifest.json");
+                r2.put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
+                format!("r2://{project}/manifest.json")
+            }
+            DatasetTransport::WattPresign {
+                presign_url,
+                auth_header,
+            } => {
+                let mut req_objs = Vec::with_capacity(pending_uploads.len() + 1);
+                for (name, sha, _path, _off, len, overwrite) in &pending_uploads {
+                    req_objs.push(PresignObjectReq {
+                        key: name,
+                        sha256: sha,
+                        bytes: *len,
+                        content_type: "application/octet-stream",
+                        overwrite: *overwrite,
+                    });
+                }
+                req_objs.push(PresignObjectReq {
+                    key: "manifest.json",
+                    sha256: manifest_sha256,
+                    bytes: manifest_bytes.len() as u64,
+                    content_type: "application/json",
+                    overwrite: true,
+                });
+
+                let resp = self
+                    .publisher
+                    .request_presign(presign_url, auth_header, project, &req_objs)?;
+                let mut manifest_put_url: Option<&str> = None;
+                let mut shard_jobs: Vec<(&str, &str, &str, &Path, u64, u64)> = Vec::new();
+                for obj in &resp.objects {
+                    if obj.key == "manifest.json" {
+                        if obj.status == "upload" {
+                            let url = obj.put_url.as_deref().ok_or_else(|| {
+                                "presign returned status=upload for manifest.json without put_url"
+                                    .to_string()
+                            })?;
+                            manifest_put_url = Some(url);
+                        }
+                        continue;
+                    }
+                    if obj.status == "exists" {
+                        deduped_via_head += 1;
+                    } else if obj.status == "upload" {
+                        let url = obj.put_url.as_deref().ok_or_else(|| {
+                            format!(
+                                "presign returned status=upload for `{}` without put_url",
+                                obj.key
+                            )
+                        })?;
+                        let (_, _, path, offset, len, _) = pending_uploads
+                            .iter()
+                            .find(|(n, _, _, _, _, _)| n == &obj.key)
+                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
+                        shard_jobs.push((
+                            url,
+                            obj.key.as_str(),
+                            "application/octet-stream",
+                            path.as_path(),
+                            *offset,
+                            *len,
+                        ));
+                    } else {
+                        return Err(format!(
+                            "presign returned unexpected status `{}` for `{}`",
+                            obj.status, obj.key
+                        ));
+                    }
+                }
+                self.publisher.put_file_batch_concurrent(&shard_jobs)?;
+                uploaded += shard_jobs.len();
+                if let Some(murl) = manifest_put_url {
+                    self.publisher.put_presigned_url(
+                        murl,
+                        "manifest.json",
+                        "application/json",
+                        &manifest_bytes,
+                    )?;
+                }
+                resp.manifest_url
+                    .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
+            }
+        };
+
+        let ledger_bytes =
+            serde_json::to_vec_pretty(&ledger).map_err(|e| format!("serialize ledger: {e}"))?;
+        let tmp_path = self.ledger_path.with_extension("json.tmp");
+        fs::write(&tmp_path, &ledger_bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &self.ledger_path)
+            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))?;
+
+        let total_shards = manifest.shards.len();
+        Ok(IncrementalSyncReport {
+            manifest_url,
+            dataset_hash_prefix,
+            skipped_sealed,
+            skipped_unchanged_open,
+            uploaded,
+            deduped_via_head,
+            total_shards,
+            manifest,
+        })
+    }
+}
+
+/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards inside `dir`
+/// (recursing into corpus subdirectories) back into `<base>` using `O(1)`-RAM 64 KiB streaming
+/// + atomic rename, removing the `.partNNNN` files once reassembled.
+///
+/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
+pub fn reassemble_chunked_shards(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
+    fn collect_parts(
+        dir: &Path,
+        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
+    ) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                collect_parts(&path, groups)?;
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
+                if !base_name.is_empty()
+                    && part_str.len() == 4
+                    && part_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(idx) = part_str.parse::<usize>() {
+                        let base_path = path.with_file_name(base_name);
+                        groups.entry(base_path).or_default().push((idx, path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
+    collect_parts(dir.as_ref(), &mut groups)?;
+
+    let mut reassembled = Vec::with_capacity(groups.len());
+    let mut buf = [0u8; 64 * 1024];
+    for (base_path, mut parts) in groups {
+        parts.sort_by_key(|(idx, _)| *idx);
+        for (expected, (got, _)) in parts.iter().enumerate() {
+            if expected != *got {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "missing chunk part{:04} for {} (found part{:04})",
+                        expected,
+                        base_path.display(),
+                        got
+                    ),
+                ));
+            }
+        }
+        let tmp_path = base_path.with_file_name(format!(
+            ".{}.reassemble.tmp",
+            base_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shard")
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut out = File::create(&tmp_path)?;
+            for (_, part_path) in &parts {
+                let mut inp = File::open(part_path)?;
+                loop {
+                    let n = inp.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+            }
+            out.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        fs::rename(&tmp_path, &base_path)?;
+        for (_, part_path) in parts {
+            let _ = fs::remove_file(part_path);
+        }
+        reassembled.push(base_path);
+    }
+    Ok(reassembled)
+}
+
+/// First-class multi-corpus dataset composition builder (`v0.7.7`).
+///
+/// Composes multiple named corpora (e.g. historical sealed backfill + rolling live tape +
+/// daily `WT02` shards with trailing lockbox holdout) with automatic `*lockbox*` hard-rejection,
+/// producing a sorted `Vec<FilePartitionRef>` ready for [`IncrementalDataset::sync_file_partitions`].
+#[derive(Debug, Clone, Default)]
+pub struct DatasetCorpus {
+    partitions: Vec<FilePartitionRef>,
+}
+
+impl DatasetCorpus {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            partitions: Vec::new(),
+        }
+    }
+
+    fn prefixed_name(corpus_name: &str, file_name: &str) -> Result<String, String> {
+        let clean = corpus_name.trim().trim_matches('/');
+        let full = if clean.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{clean}/{file_name}")
+        };
+        DatasetCache::validate_shard_name(&full)?;
+        Ok(full)
+    }
+
+    /// Add one explicit file partition (hard-rejecting `*lockbox*` or unsafe names).
+    pub fn add_file(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        sealed: bool,
+    ) -> Result<Self, String> {
+        let name = name.into();
+        DatasetCache::validate_shard_name(&name)?;
+        self.partitions.push(FilePartitionRef {
+            name,
+            path: path.into(),
+            sealed,
+        });
+        Ok(self)
+    }
+
+    fn add_dir_with_seal(
+        mut self,
+        corpus_name: &str,
+        dir: &Path,
+        sealed: bool,
+    ) -> Result<Self, String> {
+        let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') || fname.ends_with(".tmp") {
+                continue;
+            }
+            let full_name = Self::prefixed_name(corpus_name, fname)?;
+            entries.push((full_name, path));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in entries {
+            self.partitions.push(FilePartitionRef { name, path, sealed });
+        }
+        Ok(self)
+    }
+
+    /// Add all regular files in `dir` under `corpus_name/` as **sealed** (immutable backfill)
+    /// partitions, hard-rejecting any `*lockbox*` file or corpus name.
+    pub fn add_sealed_dir(
+        self,
+        corpus_name: impl AsRef<str>,
+        dir: impl AsRef<Path>,
+    ) -> Result<Self, String> {
+        self.add_dir_with_seal(corpus_name.as_ref(), dir.as_ref(), true)
+    }
+
+    /// Add all regular files in `dir` under `corpus_name/` as **open** (rolling/growing)
+    /// partitions, hard-rejecting any `*lockbox*` file or corpus name.
+    pub fn add_open_dir(
+        self,
+        corpus_name: impl AsRef<str>,
+        dir: impl AsRef<Path>,
+    ) -> Result<Self, String> {
+        self.add_dir_with_seal(corpus_name.as_ref(), dir.as_ref(), false)
+    }
+
+    /// Add daily `WT02` shards from `dir` via [`Wt02Partitioner::train_val_partitions`],
+    /// structurally holding out the trailing `lockbox_days` and sealing past UTC days.
+    pub fn add_wt02_dir(
+        mut self,
+        corpus_name: impl AsRef<str>,
+        dir: impl AsRef<Path>,
+        lockbox_days: usize,
+    ) -> Result<Self, String> {
+        let parts = Wt02Partitioner::train_val_partitions(dir.as_ref(), lockbox_days)
+            .map_err(|e| format!("partition wt02 dir {}: {e}", dir.as_ref().display()))?;
+        for (pref, path) in parts {
+            let full_name = Self::prefixed_name(corpus_name.as_ref(), &pref.name)?;
+            self.partitions.push(FilePartitionRef {
+                name: full_name,
+                path,
+                sealed: pref.sealed,
+            });
+        }
+        Ok(self)
+    }
+
+    /// Finalize into a deterministically sorted `Vec<FilePartitionRef>` ready for
+    /// [`IncrementalDataset::sync_file_partitions`].
+    #[must_use]
+    pub fn build(mut self) -> Vec<FilePartitionRef> {
+        self.partitions.sort_by(|a, b| a.name.cmp(&b.name));
+        self.partitions
     }
 }
 
@@ -2039,5 +2788,197 @@ mod tests {
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v077_streaming_file_partitions_auto_chunk_reassemble_and_dataset_corpus() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let root = std::env::temp_dir().join(format!("watt_v077_large_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bb_dir = root.join("blackbull");
+        let live_dir = root.join("live");
+        let wt02_dir = root.join("daily");
+        let dl_dir = root.join("downloaded");
+        let ledger_dir = root.join("ledger");
+        fs::create_dir_all(&bb_dir).unwrap();
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&wt02_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        // 1. DatasetCorpus hard-rejects *lockbox* files
+        let bad_dir = root.join("bad_corpus");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("20261201_lockbox.qtap.zst"), b"secret").unwrap();
+        assert!(DatasetCorpus::new()
+            .add_sealed_dir("bad", &bad_dir)
+            .is_err());
+
+        // 2. Build multi-corpus files: 2500B sealed file (will chunk into 1024+1024+452),
+        //    1 open live file, and 2 daily wt02 files (1 held out as lockbox).
+        let big_payload: Vec<u8> = (0..2500usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let big_path = bb_dir.join("big.qtap.zst");
+        fs::write(&big_path, &big_payload).unwrap();
+        let live_path = live_dir.join("today.qtap.zst");
+        fs::write(&live_path, b"live-v1").unwrap();
+        fs::write(wt02_dir.join("20250101.wt02"), b"old-day-wt02").unwrap();
+        fs::write(wt02_dir.join("20250102.wt02"), b"lockbox-holdout-wt02").unwrap();
+
+        let corpus = DatasetCorpus::new()
+            .add_sealed_dir("blackbull", &bb_dir)
+            .unwrap()
+            .add_open_dir("live", &live_dir)
+            .unwrap()
+            .add_wt02_dir("daily", &wt02_dir, 1)
+            .unwrap()
+            .build();
+        assert_eq!(corpus.len(), 3);
+        assert_eq!(corpus[0].name, "blackbull/big.qtap.zst");
+        assert!(corpus[0].sealed);
+        assert_eq!(corpus[1].name, "daily/20250101.wt02");
+        assert!(corpus[1].sealed);
+        assert_eq!(corpus[2].name, "live/today.qtap.zst");
+        assert!(!corpus[2].sealed);
+
+        // 3. Mock keyless presign + R2 PUT server that saves uploaded bytes into `dl_dir`
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let presign_calls = Arc::new(AtomicUsize::new(0));
+        let put_calls = Arc::new(AtomicUsize::new(0));
+        let ps_srv = Arc::clone(&presign_calls);
+        let put_srv = Arc::clone(&put_calls);
+        let base_srv = base.clone();
+        let dl_srv = dl_dir.clone();
+
+        // Run 1: 1 presign POST + 5 shard PUTs (3 chunks + 1 daily + 1 live) + 1 manifest PUT = 7
+        // Run 2: 1 presign POST (only live + manifest!) + 1 live PUT + 1 manifest PUT = 3
+        // Total = 10 requests.
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(10) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+                let body_bytes = &req_bytes[he..he + content_len.min(req_bytes.len() - he)];
+
+                if first.starts_with("POST /v1/datasets/presign") {
+                    ps_srv.fetch_add(1, Ordering::SeqCst);
+                    let req_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+                    let project = req_json["project"].as_str().unwrap();
+                    let objs = req_json["objects"].as_array().unwrap();
+                    let mut resp_objs = Vec::with_capacity(objs.len());
+                    for o in objs {
+                        let key = o["key"].as_str().unwrap();
+                        resp_objs.push(serde_json::json!({
+                            "key": key,
+                            "status": "upload",
+                            "put_url": format!("{base_srv}/r2-put/{key}")
+                        }));
+                    }
+                    let resp_body = serde_json::json!({
+                        "project": project,
+                        "manifest_url": format!("r2://{project}/manifest.json"),
+                        "objects": resp_objs
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if let Some(rest) = first.strip_prefix("PUT /r2-put/") {
+                    let key = rest.split_whitespace().next().unwrap_or("");
+                    put_srv.fetch_add(1, Ordering::SeqCst);
+                    let dest = dl_srv.join(key);
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(&dest, body_bytes).unwrap();
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let pubr = R2Publisher::from_watt(&base, "watt_test_key").with_max_concurrency(4);
+        let inc = IncrementalDataset::open(&ledger_dir, pubr)
+            .unwrap()
+            .with_max_chunk_bytes(1024);
+
+        // Run 1: uploads 3 chunks of big.qtap.zst + 1 daily + 1 live = 5 shard uploads
+        let r1 = inc
+            .sync_file_partitions("quant", "no-pii-v1", &corpus)
+            .expect("streaming sync run 1");
+        assert_eq!(r1.uploaded, 5);
+        assert_eq!(r1.skipped_sealed, 0);
+        assert_eq!(r1.total_shards, 5);
+
+        // Verify chunked shard reassembly reconstructs big.qtap.zst byte-for-byte!
+        let reassembled = reassemble_chunked_shards(&dl_dir).expect("reassemble");
+        assert_eq!(reassembled.len(), 1);
+        assert_eq!(reassembled[0], dl_dir.join("blackbull").join("big.qtap.zst"));
+        assert_eq!(fs::read(&reassembled[0]).unwrap(), big_payload);
+        assert!(!dl_dir.join("blackbull").join("big.qtap.zst.part0000").exists());
+
+        // Run 2: remove sealed files from disk to prove 0 disk opens / 0 hashes / 0 PUTs for sealed chunks!
+        fs::remove_file(&big_path).unwrap();
+        fs::remove_file(wt02_dir.join("20250101.wt02")).unwrap();
+        fs::write(&live_path, b"live-v2-grown").unwrap();
+
+        let r2 = inc
+            .sync_file_partitions("quant", "no-pii-v1", &corpus)
+            .expect("streaming sync run 2");
+        assert_eq!(r2.skipped_sealed, 4); // 3 chunks + 1 daily sealed skipped with 0 disk I/O!
+        assert_eq!(r2.uploaded, 1); // only live/today.qtap.zst
+        assert_eq!(r2.total_shards, 5);
+        assert_eq!(presign_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 8); // 6 + 2
+
+        // Verify reassemble_chunked_shards rejects missing chunk part0001
+        let broken_dir = root.join("broken_parts");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(broken_dir.join("foo.bin.part0000"), b"aaa").unwrap();
+        fs::write(broken_dir.join("foo.bin.part0002"), b"ccc").unwrap();
+        assert!(reassemble_chunked_shards(&broken_dir).is_err());
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }
