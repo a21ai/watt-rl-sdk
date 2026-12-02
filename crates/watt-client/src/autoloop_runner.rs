@@ -451,7 +451,8 @@ impl AutoLoopRunner {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         let mut inc = IncrementalDataset::open(ledger_path, self.publisher.clone())
-            .map_err(|e| format!("open incremental ledger: {e}"))?;
+            .map_err(|e| format!("open incremental ledger: {e}"))?
+            .with_stderr_progress(progress_cb.is_some());
         if let Some(chunk_bytes) = max_chunk_bytes {
             inc = inc.with_max_chunk_bytes(chunk_bytes);
         }
@@ -918,7 +919,8 @@ impl AutoLoopRunner {
             AutoLoopCommand::PublishOnly => {
                 let project = &self.config.retrain.vertical_id;
                 let mut inc = IncrementalDataset::open(ledger_ref, self.publisher.clone())
-                    .map_err(|e| format!("open incremental ledger: {e}"))?;
+                    .map_err(|e| format!("open incremental ledger: {e}"))?
+                    .with_stderr_progress(true);
                 if let Some(chunk_bytes) = max_chunk_bytes {
                     inc = inc.with_max_chunk_bytes(chunk_bytes);
                 }

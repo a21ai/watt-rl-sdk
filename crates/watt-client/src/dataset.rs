@@ -560,17 +560,23 @@ impl R2Publisher {
     }
 
     /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`
-    /// PUTs with `O(1)` RAM per worker using bounded `std::thread::scope` concurrency.
-    fn put_file_batch_concurrent(
+    /// PUTs with `O(1)` RAM per worker using bounded `std::thread::scope` concurrency, invoking
+    /// `on_complete(job_idx)` as each PUT finishes and returning `(succeeded_indices, first_err)`.
+    fn put_file_batch_concurrent_tracked<F>(
         &self,
         jobs: &[(&str, &str, &str, &Path, u64, u64)],
-    ) -> Result<(), String> {
+        on_complete: F,
+    ) -> (Vec<usize>, Option<String>)
+    where
+        F: Fn(usize) + Sync,
+    {
         if jobs.is_empty() {
-            return Ok(());
+            return (Vec::new(), None);
         }
         if jobs.len() == 1 || self.max_concurrency <= 1 {
-            for &(url, key, ct, path, offset, len) in jobs {
-                put_file_range_with_retry(
+            let mut succeeded = Vec::with_capacity(jobs.len());
+            for (idx, &(url, key, ct, path, offset, len)) in jobs.iter().enumerate() {
+                if let Err(e) = put_file_range_with_retry(
                     &self.agent,
                     url,
                     &format!("R2 streaming PUT {key}"),
@@ -578,9 +584,13 @@ impl R2Publisher {
                     path,
                     offset,
                     len,
-                )?;
+                ) {
+                    return (succeeded, Some(e));
+                }
+                succeeded.push(idx);
+                on_complete(idx);
             }
-            return Ok(());
+            return (succeeded, None);
         }
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -588,6 +598,7 @@ impl R2Publisher {
         let next_idx = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let succeeded: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(jobs.len()));
         let workers = self.max_concurrency.min(jobs.len());
 
         std::thread::scope(|scope| {
@@ -618,14 +629,17 @@ impl R2Publisher {
                         }
                         break;
                     }
+                    if let Ok(mut guard) = succeeded.lock() {
+                        guard.push(idx);
+                    }
+                    on_complete(idx);
                 });
             }
         });
 
-        if let Some(err) = first_err.into_inner().ok().flatten() {
-            return Err(err);
-        }
-        Ok(())
+        let ok_indices = succeeded.into_inner().unwrap_or_default();
+        let err = first_err.into_inner().ok().flatten();
+        (ok_indices, err)
     }
 
     /// Publish `(name, bytes)` shards to R2 in one call:
@@ -901,12 +915,35 @@ impl FilePartitionRef {
     }
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= MIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{} MiB", bytes / MIB)
+        } else {
+            format!("{:.1} MiB", bytes as f64 / MIB as f64)
+        }
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Default number of shard chunks presigned & uploaded per wave in [`IncrementalDataset::sync_file_partitions`].
+/// Keeping waves small (default `8`) guarantees presigned PUT URLs (`X-Amz-Expires=600`) stay fresh
+/// even across multi-gigabyte uploads on slow uplinks, and checkpoints `published.json` after each wave.
+pub const DEFAULT_PRESIGN_WAVE_SIZE: usize = 8;
+
 /// `published.json` sealed-partition ledger (`partition_key -> { sha256, bytes, sealed }`).
 #[derive(Clone)]
 pub struct IncrementalDataset {
     ledger_path: PathBuf,
     publisher: R2Publisher,
     max_chunk_bytes: Option<u64>,
+    presign_wave_size: usize,
+    stderr_progress: bool,
 }
 
 impl IncrementalDataset {
@@ -955,6 +992,8 @@ impl IncrementalDataset {
             ledger_path: file_path,
             publisher,
             max_chunk_bytes: None,
+            presign_wave_size: DEFAULT_PRESIGN_WAVE_SIZE,
+            stderr_progress: false,
         })
     }
 
@@ -966,6 +1005,22 @@ impl IncrementalDataset {
     #[must_use]
     pub fn with_max_chunk_bytes(mut self, max_bytes: u64) -> Self {
         self.max_chunk_bytes = if max_bytes > 0 { Some(max_bytes) } else { None };
+        self
+    }
+
+    /// Override the number of shard chunks presigned & uploaded per wave in
+    /// [`Self::sync_file_partitions`] (default [`DEFAULT_PRESIGN_WAVE_SIZE`] = `8`, clamped `>= 1`).
+    #[must_use]
+    pub fn with_presign_wave_size(mut self, wave_size: usize) -> Self {
+        self.presign_wave_size = wave_size.max(1);
+        self
+    }
+
+    /// Emit concise per-chunk upload progress lines to `stderr`
+    /// (`[watt-client] uploaded chunk k/N (name, 64 MiB)`).
+    #[must_use]
+    pub fn with_stderr_progress(mut self, enabled: bool) -> Self {
+        self.stderr_progress = enabled;
         self
     }
 
@@ -982,6 +1037,17 @@ impl IncrementalDataset {
         };
         serde_json::from_slice(&raw)
             .map_err(|e| format!("parse {}: {e}", self.ledger_path.display()))
+    }
+
+    /// Atomically persist `published.json` via `*.json.tmp` + `rename`.
+    fn save_ledger(&self, ledger: &BTreeMap<String, PublishedEntry>) -> Result<(), String> {
+        let ledger_bytes =
+            serde_json::to_vec_pretty(ledger).map_err(|e| format!("serialize ledger: {e}"))?;
+        let tmp_path = self.ledger_path.with_extension("json.tmp");
+        fs::write(&tmp_path, &ledger_bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &self.ledger_path)
+            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))
     }
 
     /// Incrementally sync `partitions` to R2 with zero wasted disk I/O, CPU, or network:
@@ -1288,7 +1354,11 @@ impl IncrementalDataset {
                         continue;
                     }
                 }
-                // Also check if all contiguous `.partNNNN` chunks are already sealed in ledger!
+                // Also check if all contiguous `.partNNNN` chunks are already sealed in ledger.
+                // Guard against partial-upload checkpoints: if the file still exists on disk,
+                // only fast-skip when every expected chunk is present in `ledger`; otherwise
+                // fall through so the per-chunk loop skips sealed parts (0 reads) and uploads
+                // the remaining chunks!
                 let mut sealed_parts: Vec<(String, PublishedEntry)> = Vec::new();
                 let mut idx = 0usize;
                 loop {
@@ -1302,16 +1372,28 @@ impl IncrementalDataset {
                     }
                 }
                 if !sealed_parts.is_empty() {
-                    skipped_sealed += sealed_parts.len();
-                    for (pname, entry) in sealed_parts {
-                        active_shards.push(DatasetShard {
-                            r2_key: format!("{project}/{pname}"),
-                            name: pname,
-                            sha256: entry.sha256,
-                            bytes: entry.bytes,
-                        });
+                    let complete = match fs::metadata(&p.path) {
+                        Ok(meta) => {
+                            let expected_parts = self
+                                .max_chunk_bytes
+                                .filter(|&c| c > 0 && meta.len() > c)
+                                .map_or(1usize, |c| meta.len().div_ceil(c) as usize);
+                            sealed_parts.len() == expected_parts
+                        }
+                        Err(_) => true,
+                    };
+                    if complete {
+                        skipped_sealed += sealed_parts.len();
+                        for (pname, entry) in sealed_parts {
+                            active_shards.push(DatasetShard {
+                                r2_key: format!("{project}/{pname}"),
+                                name: pname,
+                                sha256: entry.sha256,
+                                bytes: entry.bytes,
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -1348,6 +1430,14 @@ impl IncrementalDataset {
                         .is_some_and(|e| e.sha256 == sha256 && e.bytes == part_len);
                     if unchanged {
                         skipped_unchanged_open += 1;
+                        ledger.insert(
+                            part_name.clone(),
+                            PublishedEntry {
+                                sha256: sha256.clone(),
+                                bytes: part_len,
+                                sealed: p.sealed,
+                            },
+                        );
                     } else {
                         pending_uploads.push((
                             part_name.clone(),
@@ -1358,14 +1448,6 @@ impl IncrementalDataset {
                             !p.sealed,
                         ));
                     }
-                    ledger.insert(
-                        part_name.clone(),
-                        PublishedEntry {
-                            sha256: sha256.clone(),
-                            bytes: part_len,
-                            sealed: p.sealed,
-                        },
-                    );
                     active_shards.push(DatasetShard {
                         name: part_name,
                         sha256,
@@ -1380,6 +1462,14 @@ impl IncrementalDataset {
                     .is_some_and(|e| e.sha256 == sha256 && e.bytes == file_len);
                 if unchanged {
                     skipped_unchanged_open += 1;
+                    ledger.insert(
+                        p.name.clone(),
+                        PublishedEntry {
+                            sha256: sha256.clone(),
+                            bytes: file_len,
+                            sealed: p.sealed,
+                        },
+                    );
                 } else {
                     pending_uploads.push((
                         p.name.clone(),
@@ -1390,14 +1480,6 @@ impl IncrementalDataset {
                         !p.sealed,
                     ));
                 }
-                ledger.insert(
-                    p.name.clone(),
-                    PublishedEntry {
-                        sha256: sha256.clone(),
-                        bytes: file_len,
-                        sealed: p.sealed,
-                    },
-                );
                 active_shards.push(DatasetShard {
                     name: p.name.clone(),
                     sha256,
@@ -1434,105 +1516,241 @@ impl IncrementalDataset {
             manifest_digest_raw[7],
         ]);
 
+        let wave_size = self.presign_wave_size.max(1);
+        let total_pending = pending_uploads.len();
+        let progress_done = std::sync::atomic::AtomicUsize::new(0);
+        let stderr_progress = self.stderr_progress;
+
         let manifest_url = match &self.publisher.transport {
             DatasetTransport::Direct(r2) => {
-                let mut put_jobs: Vec<(String, &str, &Path, u64, u64)> = Vec::new();
-                for (name, _sha, path, offset, len, _overwrite) in &pending_uploads {
-                    let r2_key = format!("{project}/{name}");
-                    if r2.head_object_matches(&self.publisher.agent, &r2_key, *len) {
-                        deduped_via_head += 1;
-                    } else {
-                        let url = r2.presign_url("PUT", &r2_key, 900);
-                        put_jobs.push((url, name.as_str(), path.as_path(), *offset, *len));
+                for wave in pending_uploads.chunks(wave_size) {
+                    let mut put_jobs: Vec<(String, usize)> = Vec::new();
+                    let mut wave_ledger_dirty = false;
+                    for (local_idx, (name, sha, _path, _offset, len, overwrite)) in
+                        wave.iter().enumerate()
+                    {
+                        let r2_key = format!("{project}/{name}");
+                        if r2.head_object_matches(&self.publisher.agent, &r2_key, *len) {
+                            deduped_via_head += 1;
+                            ledger.insert(
+                                name.clone(),
+                                PublishedEntry {
+                                    sha256: sha.clone(),
+                                    bytes: *len,
+                                    sealed: !*overwrite,
+                                },
+                            );
+                            wave_ledger_dirty = true;
+                            let done = progress_done
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if stderr_progress {
+                                eprintln!(
+                                    "[watt-client] deduped chunk {done}/{total_pending} ({name}, {})",
+                                    format_bytes_human(*len)
+                                );
+                            }
+                        } else {
+                            let url = r2.presign_url("PUT", &r2_key, 900);
+                            put_jobs.push((url, local_idx));
+                        }
+                    }
+                    let job_refs: Vec<(&str, &str, &str, &Path, u64, u64)> = put_jobs
+                        .iter()
+                        .map(|(url, local_idx)| {
+                            let (name, _sha, path, off, len, _overwrite) = &wave[*local_idx];
+                            (
+                                url.as_str(),
+                                name.as_str(),
+                                "application/octet-stream",
+                                path.as_path(),
+                                *off,
+                                *len,
+                            )
+                        })
+                        .collect();
+                    let (ok_jobs, wave_err) = self.publisher.put_file_batch_concurrent_tracked(
+                        &job_refs,
+                        |job_idx| {
+                            let done = progress_done
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if stderr_progress {
+                                let (_, key, _, _, _, len) = job_refs[job_idx];
+                                eprintln!(
+                                    "[watt-client] uploaded chunk {done}/{total_pending} ({key}, {})",
+                                    format_bytes_human(len)
+                                );
+                            }
+                        },
+                    );
+                    for job_idx in ok_jobs {
+                        let (_, local_idx) = &put_jobs[job_idx];
+                        let (name, sha, _path, _off, len, overwrite) = &wave[*local_idx];
+                        ledger.insert(
+                            name.clone(),
+                            PublishedEntry {
+                                sha256: sha.clone(),
+                                bytes: *len,
+                                sealed: !*overwrite,
+                            },
+                        );
+                        uploaded += 1;
+                        wave_ledger_dirty = true;
+                    }
+                    if wave_ledger_dirty {
+                        self.save_ledger(&ledger)?;
+                    }
+                    if let Some(err) = wave_err {
+                        return Err(err);
                     }
                 }
-                let job_refs: Vec<(&str, &str, &str, &Path, u64, u64)> = put_jobs
-                    .iter()
-                    .map(|(url, name, path, off, len)| {
-                        (
-                            url.as_str(),
-                            *name,
-                            "application/octet-stream",
-                            *path,
-                            *off,
-                            *len,
-                        )
-                    })
-                    .collect();
-                self.publisher.put_file_batch_concurrent(&job_refs)?;
-                uploaded += job_refs.len();
                 let manifest_key = format!("{project}/manifest.json");
                 r2.put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
+                if stderr_progress {
+                    eprintln!(
+                        "[watt-client] uploaded manifest.json ({} shards)",
+                        manifest.shards.len()
+                    );
+                }
                 format!("r2://{project}/manifest.json")
             }
             DatasetTransport::WattPresign {
                 presign_url,
                 auth_header,
             } => {
-                let mut req_objs = Vec::with_capacity(pending_uploads.len() + 1);
-                for (name, sha, _path, _off, len, overwrite) in &pending_uploads {
-                    req_objs.push(PresignObjectReq {
-                        key: name,
-                        sha256: sha,
-                        bytes: *len,
-                        content_type: "application/octet-stream",
-                        overwrite: *overwrite,
-                    });
+                // 1. Presign & upload shard chunks in small waves so X-Amz-Expires=600 stays fresh
+                //    and `published.json` is atomically checkpointed after every wave.
+                for wave in pending_uploads.chunks(wave_size) {
+                    let mut req_objs = Vec::with_capacity(wave.len());
+                    for (name, sha, _path, _off, len, overwrite) in wave {
+                        req_objs.push(PresignObjectReq {
+                            key: name,
+                            sha256: sha,
+                            bytes: *len,
+                            content_type: "application/octet-stream",
+                            overwrite: *overwrite,
+                        });
+                    }
+                    let resp = self.publisher.request_presign(
+                        presign_url,
+                        auth_header,
+                        project,
+                        &req_objs,
+                    )?;
+                    let mut shard_jobs: Vec<(&str, &str, &str, &Path, u64, u64)> = Vec::new();
+                    let mut job_local_indices: Vec<usize> = Vec::new();
+                    let mut wave_ledger_dirty = false;
+                    for obj in &resp.objects {
+                        let local_idx = wave
+                            .iter()
+                            .position(|(n, _, _, _, _, _)| n == &obj.key)
+                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
+                        let (name, sha, path, offset, len, overwrite) = &wave[local_idx];
+                        if obj.status == "exists" {
+                            deduped_via_head += 1;
+                            ledger.insert(
+                                name.clone(),
+                                PublishedEntry {
+                                    sha256: sha.clone(),
+                                    bytes: *len,
+                                    sealed: !*overwrite,
+                                },
+                            );
+                            wave_ledger_dirty = true;
+                            let done = progress_done
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if stderr_progress {
+                                eprintln!(
+                                    "[watt-client] deduped chunk {done}/{total_pending} ({name}, {})",
+                                    format_bytes_human(*len)
+                                );
+                            }
+                        } else if obj.status == "upload" {
+                            let url = obj.put_url.as_deref().ok_or_else(|| {
+                                format!(
+                                    "presign returned status=upload for `{}` without put_url",
+                                    obj.key
+                                )
+                            })?;
+                            shard_jobs.push((
+                                url,
+                                obj.key.as_str(),
+                                "application/octet-stream",
+                                path.as_path(),
+                                *offset,
+                                *len,
+                            ));
+                            job_local_indices.push(local_idx);
+                        } else {
+                            return Err(format!(
+                                "presign returned unexpected status `{}` for `{}`",
+                                obj.status, obj.key
+                            ));
+                        }
+                    }
+                    let (ok_jobs, wave_err) = self.publisher.put_file_batch_concurrent_tracked(
+                        &shard_jobs,
+                        |job_idx| {
+                            let done = progress_done
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if stderr_progress {
+                                let (_, key, _, _, _, len) = shard_jobs[job_idx];
+                                eprintln!(
+                                    "[watt-client] uploaded chunk {done}/{total_pending} ({key}, {})",
+                                    format_bytes_human(len)
+                                );
+                            }
+                        },
+                    );
+                    for job_idx in ok_jobs {
+                        let local_idx = job_local_indices[job_idx];
+                        let (name, sha, _path, _off, len, overwrite) = &wave[local_idx];
+                        ledger.insert(
+                            name.clone(),
+                            PublishedEntry {
+                                sha256: sha.clone(),
+                                bytes: *len,
+                                sealed: !*overwrite,
+                            },
+                        );
+                        uploaded += 1;
+                        wave_ledger_dirty = true;
+                    }
+                    if wave_ledger_dirty {
+                        self.save_ledger(&ledger)?;
+                    }
+                    if let Some(err) = wave_err {
+                        return Err(err);
+                    }
                 }
-                req_objs.push(PresignObjectReq {
+
+                // 2. Presign & upload `manifest.json` FRESH after all shard waves succeed!
+                let manifest_req = [PresignObjectReq {
                     key: "manifest.json",
                     sha256: manifest_sha256,
                     bytes: manifest_bytes.len() as u64,
                     content_type: "application/json",
                     overwrite: true,
-                });
-
-                let resp = self
-                    .publisher
-                    .request_presign(presign_url, auth_header, project, &req_objs)?;
+                }];
+                let m_resp = self.publisher.request_presign(
+                    presign_url,
+                    auth_header,
+                    project,
+                    &manifest_req,
+                )?;
                 let mut manifest_put_url: Option<&str> = None;
-                let mut shard_jobs: Vec<(&str, &str, &str, &Path, u64, u64)> = Vec::new();
-                for obj in &resp.objects {
-                    if obj.key == "manifest.json" {
-                        if obj.status == "upload" {
-                            let url = obj.put_url.as_deref().ok_or_else(|| {
-                                "presign returned status=upload for manifest.json without put_url"
-                                    .to_string()
-                            })?;
-                            manifest_put_url = Some(url);
-                        }
-                        continue;
-                    }
-                    if obj.status == "exists" {
-                        deduped_via_head += 1;
-                    } else if obj.status == "upload" {
+                for obj in &m_resp.objects {
+                    if obj.key == "manifest.json" && obj.status == "upload" {
                         let url = obj.put_url.as_deref().ok_or_else(|| {
-                            format!(
-                                "presign returned status=upload for `{}` without put_url",
-                                obj.key
-                            )
+                            "presign returned status=upload for manifest.json without put_url"
+                                .to_string()
                         })?;
-                        let (_, _, path, offset, len, _) = pending_uploads
-                            .iter()
-                            .find(|(n, _, _, _, _, _)| n == &obj.key)
-                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        shard_jobs.push((
-                            url,
-                            obj.key.as_str(),
-                            "application/octet-stream",
-                            path.as_path(),
-                            *offset,
-                            *len,
-                        ));
-                    } else {
-                        return Err(format!(
-                            "presign returned unexpected status `{}` for `{}`",
-                            obj.status, obj.key
-                        ));
+                        manifest_put_url = Some(url);
                     }
                 }
-                self.publisher.put_file_batch_concurrent(&shard_jobs)?;
-                uploaded += shard_jobs.len();
                 if let Some(murl) = manifest_put_url {
                     self.publisher.put_presigned_url(
                         murl,
@@ -1540,19 +1758,20 @@ impl IncrementalDataset {
                         "application/json",
                         &manifest_bytes,
                     )?;
+                    if stderr_progress {
+                        eprintln!(
+                            "[watt-client] uploaded manifest.json ({} shards)",
+                            manifest.shards.len()
+                        );
+                    }
                 }
-                resp.manifest_url
+                m_resp
+                    .manifest_url
                     .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
             }
         };
 
-        let ledger_bytes =
-            serde_json::to_vec_pretty(&ledger).map_err(|e| format!("serialize ledger: {e}"))?;
-        let tmp_path = self.ledger_path.with_extension("json.tmp");
-        fs::write(&tmp_path, &ledger_bytes)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &self.ledger_path)
-            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))?;
+        self.save_ledger(&ledger)?;
 
         let total_shards = manifest.shards.len();
         Ok(IncrementalSyncReport {
@@ -2960,11 +3179,11 @@ mod tests {
         let base_srv = base.clone();
         let dl_srv = dl_dir.clone();
 
-        // Run 1: 1 presign POST + 5 shard PUTs (3 chunks + 1 daily + 1 live) + 1 manifest PUT = 7
-        // Run 2: 1 presign POST (only live + manifest!) + 1 live PUT + 1 manifest PUT = 3
-        // Total = 10 requests.
+        // Run 1: 1 shard-wave presign POST + 5 shard PUTs + 1 fresh manifest presign POST + 1 manifest PUT = 8
+        // Run 2: 1 shard-wave presign POST (only live!) + 1 live PUT + 1 fresh manifest presign POST + 1 manifest PUT = 4
+        // Total = 12 requests.
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(10) {
+            for stream in listener.incoming().take(12) {
                 let mut s = stream.unwrap();
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -3084,7 +3303,7 @@ mod tests {
         assert_eq!(r2.skipped_sealed, 4); // 3 chunks + 1 daily sealed skipped with 0 disk I/O!
         assert_eq!(r2.uploaded, 1); // only live/today.qtap.zst
         assert_eq!(r2.total_shards, 5);
-        assert_eq!(presign_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(presign_calls.load(Ordering::SeqCst), 4); // 2 shard waves + 2 fresh manifest presigns
         assert_eq!(put_calls.load(Ordering::SeqCst), 8); // 6 + 2
 
         // Verify reassemble_chunked_shards rejects missing chunk part0001
@@ -3095,6 +3314,179 @@ mod tests {
         assert!(reassemble_chunked_shards(&broken_dir).is_err());
 
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v078_wave_presign_fresh_manifest_and_partial_failure_ledger_checkpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("watt_v078_wave_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ledger_dir = root.join("ledger");
+        fs::create_dir_all(&root).unwrap();
+
+        // 5 sealed chunks via 1024-byte auto-chunking on a 5000-byte file
+        let big_path = root.join("tape.qtap.zst");
+        let big_payload: Vec<u8> = (0u8..=255).cycle().take(5000).collect();
+        fs::write(&big_path, &big_payload).unwrap();
+        let partitions = vec![FilePartitionRef::sealed("tape.qtap.zst", &big_path)];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_part3 = Arc::new(AtomicBool::new(true));
+        let ev_srv = Arc::clone(&events);
+        let fail_srv = Arc::clone(&fail_part3);
+        let base_srv = base.clone();
+
+        // Run 1 (wave_size=2, concurrency=1):
+        //   Wave 1: presign [part0000, part0001] + PUT part0000 + PUT part0001 -> checkpoint! (3 reqs)
+        //   Wave 2: presign [part0002, part0003] + PUT part0002 (ok) + PUT part0003 (400 fail!) -> checkpoint part0002! (3 reqs)
+        // Run 2 (resume after partial failure):
+        //   part0000..=part0002 skipped from published.json!
+        //   Wave 1: presign [part0003, part0004] + PUT part0003 (ok) + PUT part0004 (ok) -> checkpoint! (3 reqs)
+        //   Manifest: presign [manifest.json] + PUT manifest.json (2 reqs)
+        // Total = 11 requests.
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(11) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+                let body_bytes = &req_bytes[he..he + content_len.min(req_bytes.len() - he)];
+
+                if first.starts_with("POST /v1/datasets/presign") {
+                    let req_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+                    let project = req_json["project"].as_str().unwrap();
+                    let objs = req_json["objects"].as_array().unwrap();
+                    let keys: Vec<&str> = objs
+                        .iter()
+                        .map(|o| o["key"].as_str().unwrap())
+                        .collect();
+                    ev_srv
+                        .lock()
+                        .unwrap()
+                        .push(format!("presign:{}", keys.join(",")));
+                    let mut resp_objs = Vec::with_capacity(objs.len());
+                    for key in keys {
+                        resp_objs.push(serde_json::json!({
+                            "key": key,
+                            "status": "upload",
+                            "put_url": format!("{base_srv}/r2-put/{key}")
+                        }));
+                    }
+                    let resp_body = serde_json::json!({
+                        "project": project,
+                        "manifest_url": format!("r2://{project}/manifest.json"),
+                        "objects": resp_objs
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if let Some(rest) = first.strip_prefix("PUT /r2-put/") {
+                    let key = rest.split_whitespace().next().unwrap_or("");
+                    if key.ends_with("part0003") && fail_srv.swap(false, Ordering::SeqCst) {
+                        ev_srv.lock().unwrap().push(format!("put-fail:{key}"));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 7\r\n\r\nexpired",
+                        );
+                    } else {
+                        ev_srv.lock().unwrap().push(format!("put-ok:{key}"));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let pubr = R2Publisher::from_watt(&base, "watt_test_key").with_max_concurrency(1);
+        let inc = IncrementalDataset::open(&ledger_dir, pubr)
+            .unwrap()
+            .with_max_chunk_bytes(1024)
+            .with_presign_wave_size(2)
+            .with_stderr_progress(true);
+
+        // Run 1 fails on part0003, but published.json MUST already checkpoint part0000..=part0002!
+        let err = inc
+            .sync_file_partitions("quant", "no-pii-v1", &partitions)
+            .expect_err("part0003 should fail on run 1");
+        assert!(err.contains("400"), "unexpected error: {err}");
+
+        let ledger_after_partial = inc.load_ledger().unwrap();
+        assert_eq!(ledger_after_partial.len(), 3);
+        assert!(ledger_after_partial.contains_key("tape.qtap.zst.part0000"));
+        assert!(ledger_after_partial.contains_key("tape.qtap.zst.part0001"));
+        assert!(ledger_after_partial.contains_key("tape.qtap.zst.part0002"));
+        assert!(!ledger_after_partial.contains_key("tape.qtap.zst.part0003"));
+        assert!(!ledger_after_partial.contains_key("tape.qtap.zst.part0004"));
+
+        // Run 2 resumes: skips part0000..=part0002, uploads only part0003 & part0004,
+        // then presigns fresh manifest.json AFTER all shard PUTs finish!
+        let r2 = inc
+            .sync_file_partitions("quant", "no-pii-v1", &partitions)
+            .expect("resume run 2 should succeed");
+        assert_eq!(r2.skipped_sealed, 3);
+        assert_eq!(r2.uploaded, 2);
+        assert_eq!(r2.total_shards, 5);
+
+        let _ = srv.join();
+        let evs = events.lock().unwrap().clone();
+        assert_eq!(
+            evs,
+            vec![
+                "presign:tape.qtap.zst.part0000,tape.qtap.zst.part0001",
+                "put-ok:tape.qtap.zst.part0000",
+                "put-ok:tape.qtap.zst.part0001",
+                "presign:tape.qtap.zst.part0002,tape.qtap.zst.part0003",
+                "put-ok:tape.qtap.zst.part0002",
+                "put-fail:tape.qtap.zst.part0003",
+                "presign:tape.qtap.zst.part0003,tape.qtap.zst.part0004",
+                "put-ok:tape.qtap.zst.part0003",
+                "put-ok:tape.qtap.zst.part0004",
+                "presign:manifest.json",
+                "put-ok:manifest.json",
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
