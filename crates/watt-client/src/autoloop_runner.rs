@@ -23,7 +23,8 @@ use watt_rl_sdk::{
 
 use crate::auth::WattConfig;
 use crate::dataset::{
-    IncrementalDataset, IncrementalSyncReport, PartitionRef, R2Config, R2Publisher,
+    FilePartitionRef, IncrementalDataset, IncrementalSyncReport, PartitionRef, R2Config,
+    R2Publisher,
 };
 use crate::sandbox::{SandboxJobStatus, WattSandboxClient};
 
@@ -392,6 +393,83 @@ impl AutoLoopRunner {
             replay_audit_fn,
             lockbox_eval_fn,
             self.on_status.as_deref(),
+        )?;
+        Ok((sync, outcome))
+    }
+
+    /// Streaming `O(1)`-RAM incremental export & training pipeline backed by
+    /// [`IncrementalDataset::sync_file_partitions`] and optional auto-chunking
+    /// (`max_chunk_bytes`, e.g. `Some(64 * 1024 * 1024)`), passing [`EvalRole`] to `lockbox_eval_fn`.
+    pub fn run_once_incremental_files_with_role<A, L>(
+        &self,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[FilePartitionRef],
+        max_chunk_bytes: Option<u64>,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+    ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
+    where
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        self.run_once_incremental_files_inner(
+            ledger_path.as_ref(),
+            scrub_policy,
+            partitions,
+            max_chunk_bytes,
+            replay_audit_fn,
+            lockbox_eval_fn,
+            self.on_status.as_deref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_once_incremental_files_inner<A, L>(
+        &self,
+        ledger_path: &Path,
+        scrub_policy: &str,
+        partitions: &[FilePartitionRef],
+        max_chunk_bytes: Option<u64>,
+        replay_audit_fn: Option<A>,
+        lockbox_eval_fn: L,
+        progress_cb: Option<&(dyn Fn(&SandboxJobStatus) + Send + Sync)>,
+    ) -> Result<(IncrementalSyncReport, AutoLoopRunOutcome), String>
+    where
+        A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        validate_train_cmd(&self.config.retrain.train_cmd)?;
+        if partitions.is_empty() {
+            return Err(format!(
+                "refusing AutoLoopRunner streaming incremental run for `{}`: 0 partitions provided",
+                self.config.retrain.vertical_id
+            ));
+        }
+        let project = &self.config.retrain.vertical_id;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let mut inc = IncrementalDataset::open(ledger_path, self.publisher.clone())
+            .map_err(|e| format!("open incremental ledger: {e}"))?;
+        if let Some(chunk_bytes) = max_chunk_bytes {
+            inc = inc.with_max_chunk_bytes(chunk_bytes);
+        }
+        let sync = inc.sync_file_partitions(project, scrub_policy, partitions)?;
+        let total_bytes: u64 = sync.manifest.shards.iter().map(|s| s.bytes).sum();
+        if sync.manifest.shards.is_empty() || total_bytes <= 12 {
+            return Err(format!(
+                "refusing AutoLoopRunner streaming incremental run for `{project}`: empty dataset ({} shards, {total_bytes} bytes <= 12)",
+                sync.manifest.shards.len()
+            ));
+        }
+        let outcome = self.finish_from_manifest(
+            sync.manifest_url.clone(),
+            sync.dataset_hash_prefix,
+            now_ms,
+            replay_audit_fn,
+            lockbox_eval_fn,
+            progress_cb,
         )?;
         Ok((sync, outcome))
     }
@@ -802,6 +880,72 @@ impl AutoLoopRunner {
         Ok(out)
     }
 
+    /// Streaming `O(1)`-RAM CLI entrypoint backed by [`FilePartitionRef`] / [`crate::DatasetCorpus`]
+    /// and optional auto-chunking (`max_chunk_bytes`, e.g. `Some(64 * 1024 * 1024)`), passing
+    /// [`EvalRole`] to `lockbox_eval_fn` and emitting concise `stderr` progress by default.
+    pub fn run_cli_incremental_files_with_role<I, S, L>(
+        &self,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[FilePartitionRef],
+        max_chunk_bytes: Option<u64>,
+        mut lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        let cmd = AutoLoopCommand::parse(args)?;
+        let ledger_ref = ledger_path.as_ref();
+        let out = match cmd {
+            AutoLoopCommand::Help => AutoLoopCli::usage("autoloop"),
+            AutoLoopCommand::RunOnce => {
+                let progress: Option<&(dyn Fn(&SandboxJobStatus) + Send + Sync)> =
+                    self.on_status.as_deref().or(Some(&print_stderr_progress));
+                let (sync, res) = self.run_once_incremental_files_inner(
+                    ledger_ref,
+                    scrub_policy,
+                    partitions,
+                    max_chunk_bytes,
+                    None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+                    lockbox_eval_fn,
+                    progress,
+                )?;
+                format_run_once_summary(&res, Some(&sync))
+            }
+            AutoLoopCommand::PublishOnly => {
+                let project = &self.config.retrain.vertical_id;
+                let mut inc = IncrementalDataset::open(ledger_ref, self.publisher.clone())
+                    .map_err(|e| format!("open incremental ledger: {e}"))?;
+                if let Some(chunk_bytes) = max_chunk_bytes {
+                    inc = inc.with_max_chunk_bytes(chunk_bytes);
+                }
+                let sync = inc.sync_file_partitions(project, scrub_policy, partitions)?;
+                serde_json::json!({
+                    "cmd": "publish-only",
+                    "project": project,
+                    "manifest_url": sync.manifest_url,
+                    "uploaded": sync.uploaded,
+                    "deduped": sync.deduped_via_head,
+                    "skipped_sealed": sync.skipped_sealed,
+                    "skipped_unchanged_open": sync.skipped_unchanged_open,
+                    "total_shards": sync.total_shards,
+                })
+                .to_string()
+            }
+            AutoLoopCommand::EvalCandidate(path) => {
+                self.eval_candidate_readonly(&path, |bytes| {
+                    lockbox_eval_fn(EvalRole::Candidate, bytes)
+                })?
+            }
+            AutoLoopCommand::Status => self.status_summary(Some(ledger_ref)),
+        };
+        println!("{out}");
+        Ok(out)
+    }
+
     fn eval_candidate_readonly<L>(
         &self,
         path: &Path,
@@ -1058,6 +1202,32 @@ impl AutoLoopCli {
             scrub_policy,
             partitions,
             read_bytes_fn,
+            lockbox_eval_fn,
+        )
+    }
+
+    /// Convenience wrapper delegating to [`AutoLoopRunner::run_cli_incremental_files_with_role`]
+    /// for `O(1)`-RAM streaming file partitions + optional auto-chunking.
+    pub fn run_incremental_files_with_role<I, S, L>(
+        runner: &AutoLoopRunner,
+        args: I,
+        ledger_path: impl AsRef<Path>,
+        scrub_policy: &str,
+        partitions: &[FilePartitionRef],
+        max_chunk_bytes: Option<u64>,
+        lockbox_eval_fn: L,
+    ) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
+    {
+        runner.run_cli_incremental_files_with_role(
+            args,
+            ledger_path,
+            scrub_policy,
+            partitions,
+            max_chunk_bytes,
             lockbox_eval_fn,
         )
     }

@@ -1568,6 +1568,111 @@ impl IncrementalDataset {
     }
 }
 
+/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards from a **read-only**
+/// `src_dir` (recursing into corpus subdirectories) into a **writable** `dst_dir` using
+/// `O(1)`-RAM 64 KiB streaming + atomic rename, without modifying or deleting anything in `src_dir`.
+///
+/// Ideal for GPU sandboxes where `/datasets/<project>` is bind-mounted read-only.
+/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
+pub fn reassemble_chunked_shards_to(
+    src_dir: impl AsRef<Path>,
+    dst_dir: impl AsRef<Path>,
+) -> std::io::Result<Vec<PathBuf>> {
+    fn collect_parts_rel(
+        root: &Path,
+        dir: &Path,
+        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
+    ) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                collect_parts_rel(root, &path, groups)?;
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
+                if !base_name.is_empty()
+                    && part_str.len() == 4
+                    && part_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(idx) = part_str.parse::<usize>() {
+                        let rel_base = path
+                            .with_file_name(base_name)
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_path_buf();
+                        groups.entry(rel_base).or_default().push((idx, path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let src_root = src_dir.as_ref();
+    let dst_root = dst_dir.as_ref();
+    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
+    collect_parts_rel(src_root, src_root, &mut groups)?;
+
+    let mut reassembled = Vec::with_capacity(groups.len());
+    let mut buf = [0u8; 64 * 1024];
+    for (rel_base, mut parts) in groups {
+        parts.sort_by_key(|(idx, _)| *idx);
+        for (expected, (got, _)) in parts.iter().enumerate() {
+            if expected != *got {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "missing chunk part{:04} for {} (found part{:04})",
+                        expected,
+                        rel_base.display(),
+                        got
+                    ),
+                ));
+            }
+        }
+        let dst_path = dst_root.join(&rel_base);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = dst_path.with_file_name(format!(
+            ".{}.reassemble.tmp",
+            dst_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shard")
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut out = File::create(&tmp_path)?;
+            for (_, part_path) in &parts {
+                let mut inp = File::open(part_path)?;
+                loop {
+                    let n = inp.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+            }
+            out.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        fs::rename(&tmp_path, &dst_path)?;
+        reassembled.push(dst_path);
+    }
+    Ok(reassembled)
+}
+
 /// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards inside `dir`
 /// (recursing into corpus subdirectories) back into `<base>` using `O(1)`-RAM 64 KiB streaming
 /// + atomic rename, removing the `.partNNNN` files once reassembled.
@@ -2950,7 +3055,18 @@ mod tests {
         assert_eq!(r1.skipped_sealed, 0);
         assert_eq!(r1.total_shards, 5);
 
-        // Verify chunked shard reassembly reconstructs big.qtap.zst byte-for-byte!
+        // Verify read-only-safe `reassemble_chunked_shards_to(src, dst)` leaves src untouched!
+        let ro_out = root.join("reassembled_out");
+        let ro_files = reassemble_chunked_shards_to(&dl_dir, &ro_out).expect("reassemble_to");
+        assert_eq!(ro_files.len(), 1);
+        assert_eq!(ro_files[0], ro_out.join("blackbull").join("big.qtap.zst"));
+        assert_eq!(fs::read(&ro_files[0]).unwrap(), big_payload);
+        assert!(
+            dl_dir.join("blackbull").join("big.qtap.zst.part0000").exists(),
+            "reassemble_chunked_shards_to must never mutate or delete src_dir"
+        );
+
+        // Verify in-place `reassemble_chunked_shards` reconstructs big.qtap.zst byte-for-byte & cleans up parts!
         let reassembled = reassemble_chunked_shards(&dl_dir).expect("reassemble");
         assert_eq!(reassembled.len(), 1);
         assert_eq!(reassembled[0], dl_dir.join("blackbull").join("big.qtap.zst"));
