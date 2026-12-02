@@ -1,0 +1,553 @@
+//! Fleet-Parallel `/v1/train/jobs` Hyperparameter Sweep Orchestrator (`SweepRunner`, `v0.8.2`).
+//!
+//! Pairs [`Protein`] (Pareto-frontier cost-aware GP optimizer) with [`WattTrainClient`] to fan
+//! out waves of `k` parallel native training jobs across all idle Watt nodes (4090s + Macs),
+//! download each finished candidate artifact, evaluate it on a caller-supplied **sealed local
+//! lockbox**, feed `(config, lockbox_score, wall_secs, is_failure)` back into `Protein::observe`,
+//! checkpoint state to JSONL after every wave, and return the winning candidate + leaderboard.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use watt_rl_sdk::{
+    LineageEntry, LineageLog, MetricSpec, Protein, TrainJobSpec, TrialConfig,
+};
+
+use crate::train::WattTrainClient;
+
+/// Downloaded candidate artifact from one completed fleet training trial.
+#[derive(Debug, Clone)]
+pub struct TrialArtifact {
+    pub trial_id: u64,
+    pub job_id: String,
+    pub node: Option<String>,
+    pub bytes: Vec<u8>,
+    pub wall_secs: f64,
+}
+
+/// Sealed local lockbox evaluation result returned by the caller's `eval_fn`.
+#[derive(Debug, Clone, Default)]
+pub struct TrialEval {
+    /// Higher-is-better sealed lockbox score fed back to [`Protein::observe`].
+    pub score: f64,
+    /// Optional breakdown metrics logged to [`LineageLog`] if attached.
+    pub metrics: Vec<MetricSpec>,
+}
+
+impl TrialEval {
+    #[must_use]
+    pub fn new(score: f64) -> Self {
+        Self {
+            score,
+            metrics: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Vec<MetricSpec>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+}
+
+/// Leaderboard entry for one completed (or failed) sweep trial.
+#[derive(Debug, Clone)]
+pub struct TrialRecord {
+    pub trial_id: u64,
+    pub job_id: Option<String>,
+    pub node: Option<String>,
+    pub config: TrialConfig,
+    pub score: f64,
+    pub wall_secs: f64,
+    pub is_failure: bool,
+    pub error: Option<String>,
+}
+
+/// Final summary returned by [`SweepRunner::run`].
+#[derive(Debug, Clone)]
+pub struct SweepReport {
+    /// Highest-scoring non-failed trial across the sweep.
+    pub best: Option<TrialRecord>,
+    /// Raw candidate checkpoint bytes for [`Self::best`].
+    pub best_artifact: Option<Vec<u8>>,
+    /// All executed trials sorted by `score` descending (failures last).
+    pub trials: Vec<TrialRecord>,
+    /// Indices into `protein.observations()` forming the `(score, wall_secs)` Pareto frontier.
+    pub pareto_indices: Vec<usize>,
+}
+
+/// Fleet-parallel `/v1/train/jobs` sweep orchestrator powered by [`Protein`].
+pub struct SweepRunner {
+    pub train: WattTrainClient,
+    pub protein: Protein,
+    pub parallelism: usize,
+    pub max_trials: usize,
+    pub artifact_name: String,
+    pub poll_interval: Duration,
+    pub max_wait: Duration,
+    pub state_path: Option<PathBuf>,
+    pub lineage_log: Option<LineageLog>,
+    pub schema_hash: u64,
+    pub stderr_progress: bool,
+}
+
+impl SweepRunner {
+    #[must_use]
+    pub fn new(
+        train: WattTrainClient,
+        protein: Protein,
+        parallelism: usize,
+        max_trials: usize,
+    ) -> Self {
+        Self {
+            train,
+            protein,
+            parallelism: parallelism.max(1),
+            max_trials,
+            artifact_name: "candidate.wrl6".to_string(),
+            poll_interval: Duration::from_secs(5),
+            max_wait: Duration::from_secs(3600),
+            state_path: None,
+            lineage_log: None,
+            schema_hash: 0,
+            stderr_progress: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_artifact_name(mut self, name: impl Into<String>) -> Self {
+        self.artifact_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    /// Persist [`Protein`] JSONL state atomically after every wave so sweeps survive restarts.
+    #[must_use]
+    pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_path = Some(path.into());
+        self
+    }
+
+    /// Append every evaluated trial to a [`LineageLog`] (`champions/lineage.jsonl`).
+    #[must_use]
+    pub fn with_lineage_log(mut self, log: LineageLog, schema_hash: u64) -> Self {
+        self.lineage_log = Some(log);
+        self.schema_hash = schema_hash;
+        self
+    }
+
+    /// Emit concise wave/trial progress lines to `stderr`.
+    #[must_use]
+    pub fn with_stderr_progress(mut self, enabled: bool) -> Self {
+        self.stderr_progress = enabled;
+        self
+    }
+
+    /// Run up to `max_trials` fleet-parallel trials in waves of `parallelism`:
+    /// 1. `protein.suggest_batch(k)` proposes `k` distinct configs (Kriging Believer + Pareto EI).
+    /// 2. Submits all `k` jobs to `POST /v1/train/jobs` and polls/downloads them concurrently.
+    /// 3. Evaluates each finished candidate on the sealed local lockbox `eval_fn`.
+    /// 4. Feeds `(cfg, score, wall_secs, is_failure)` back into `protein.observe(...)`.
+    pub fn run<B, E>(&mut self, mut build_spec: B, mut eval_fn: E) -> Result<SweepReport, String>
+    where
+        B: FnMut(&TrialConfig, u64) -> TrainJobSpec,
+        E: FnMut(&TrialArtifact, &TrialConfig) -> Result<TrialEval, String>,
+    {
+        let mut records: Vec<TrialRecord> = Vec::with_capacity(self.max_trials);
+        let mut best_record: Option<TrialRecord> = None;
+        let mut best_artifact: Option<Vec<u8>> = None;
+        let mut trials_done = 0usize;
+        let mut next_trial_num = self.protein.observations().len() as u64 + 1;
+
+        while trials_done < self.max_trials {
+            let k = self.parallelism.min(self.max_trials - trials_done);
+            let wave_cfgs = self.protein.suggest_batch(k);
+            if wave_cfgs.is_empty() {
+                break;
+            }
+
+            // Prepare (trial_id, cfg, spec) for the wave
+            let mut wave_specs: Vec<(u64, TrialConfig, TrainJobSpec)> =
+                Vec::with_capacity(wave_cfgs.len());
+            for cfg in wave_cfgs {
+                let tid = next_trial_num;
+                next_trial_num += 1;
+                let spec = build_spec(&cfg, tid);
+                wave_specs.push((tid, cfg, spec));
+            }
+
+            if self.stderr_progress {
+                eprintln!(
+                    "[sweep] launching wave of {} trials ({}/{})",
+                    wave_specs.len(),
+                    trials_done + wave_specs.len(),
+                    self.max_trials
+                );
+            }
+
+            // Fan out submit -> wait -> download across `k` scoped threads in parallel!
+            let train_ref = &self.train;
+            let poll_interval = self.poll_interval;
+            let max_wait = self.max_wait;
+            let default_artifact = &self.artifact_name;
+
+            #[allow(clippy::type_complexity)]
+            let wave_results: Vec<(
+                u64,
+                TrialConfig,
+                Result<TrialArtifact, (Option<String>, Option<String>, f64, String)>,
+            )> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(wave_specs.len());
+                for (tid, cfg, spec) in wave_specs {
+                    let art_name = spec
+                        .artifact_paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| default_artifact.clone());
+                    let handle = scope.spawn(move || {
+                        let t0 = Instant::now();
+                        let submitted = match train_ref.submit_train_job(&spec) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return (tid, cfg, Err((None, None, t0.elapsed().as_secs_f64(), e)));
+                            }
+                        };
+                        let done = match train_ref.wait_train_job_until_done(
+                            &submitted.id,
+                            poll_interval,
+                            max_wait,
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                return (
+                                    tid,
+                                    cfg,
+                                    Err((Some(submitted.id), None, t0.elapsed().as_secs_f64(), e)),
+                                );
+                            }
+                        };
+                        let wall = t0.elapsed().as_secs_f64().max(0.01);
+                        if !done.is_success() {
+                            return (
+                                tid,
+                                cfg,
+                                Err((
+                                    Some(done.id),
+                                    done.node,
+                                    wall,
+                                    format!(
+                                        "train job failed (status={}, exit_code={:?}, error={:?})",
+                                        done.status, done.exit_code, done.error
+                                    ),
+                                )),
+                            );
+                        }
+                        match train_ref.download_train_artifact(&done.id, &art_name) {
+                            Ok(bytes) if !bytes.is_empty() => (
+                                tid,
+                                cfg,
+                                Ok(TrialArtifact {
+                                    trial_id: tid,
+                                    job_id: done.id,
+                                    node: done.node,
+                                    bytes,
+                                    wall_secs: wall,
+                                }),
+                            ),
+                            Ok(_) => (
+                                tid,
+                                cfg,
+                                Err((
+                                    Some(done.id),
+                                    done.node,
+                                    wall,
+                                    format!("empty artifact `{art_name}`"),
+                                )),
+                            ),
+                            Err(e) => (tid, cfg, Err((Some(done.id), done.node, wall, e))),
+                        }
+                    });
+                    handles.push(handle);
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (0, TrialConfig::default(), Err((None, None, 0.1, "worker panicked".into()))))
+                    })
+                    .collect()
+            });
+
+            // Score each finished artifact on the sealed local lockbox and feed back into Protein!
+            for (tid, cfg, outcome) in wave_results {
+                trials_done += 1;
+                match outcome {
+                    Ok(artifact) => match eval_fn(&artifact, &cfg) {
+                        Ok(eval) => {
+                            self.protein
+                                .observe(&cfg, eval.score, artifact.wall_secs, false);
+                            let is_new_best = best_record
+                                .as_ref()
+                                .is_none_or(|b| eval.score > b.score);
+                            let rec = TrialRecord {
+                                trial_id: tid,
+                                job_id: Some(artifact.job_id.clone()),
+                                node: artifact.node.clone(),
+                                config: cfg,
+                                score: eval.score,
+                                wall_secs: artifact.wall_secs,
+                                is_failure: false,
+                                error: None,
+                            };
+                            if self.stderr_progress {
+                                eprintln!(
+                                    "[sweep] trial #{tid} job={} node={} score={:.4} wall={:.1}s{}",
+                                    artifact.job_id,
+                                    artifact.node.as_deref().unwrap_or("-"),
+                                    eval.score,
+                                    artifact.wall_secs,
+                                    if is_new_best { " [NEW BEST]" } else { "" }
+                                );
+                            }
+                            if let Some(ref log) = self.lineage_log {
+                                let ts_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis() as u64);
+                                let _ = log.append(&LineageEntry {
+                                    generation: tid,
+                                    ts_ms,
+                                    schema_hash: self.schema_hash,
+                                    verdict: if is_new_best {
+                                        "promoted".to_string()
+                                    } else {
+                                        "held".to_string()
+                                    },
+                                    val_score: eval.score as f32,
+                                    lift_vs_gen0_pct: None,
+                                    lift_vs_incumbent_pct: None,
+                                    metrics: eval.metrics,
+                                    job_id: Some(artifact.job_id),
+                                    shard_count: None,
+                                    duration_secs: Some(artifact.wall_secs.round() as u64),
+                                });
+                            }
+                            if is_new_best {
+                                best_record = Some(rec.clone());
+                                best_artifact = Some(artifact.bytes);
+                            }
+                            records.push(rec);
+                        }
+                        Err(e) => {
+                            self.protein.observe(&cfg, 0.0, artifact.wall_secs, true);
+                            records.push(TrialRecord {
+                                trial_id: tid,
+                                job_id: Some(artifact.job_id),
+                                node: artifact.node,
+                                config: cfg,
+                                score: f64::NEG_INFINITY,
+                                wall_secs: artifact.wall_secs,
+                                is_failure: true,
+                                error: Some(format!("lockbox eval failed: {e}")),
+                            });
+                        }
+                    },
+                    Err((job_id, node, wall, err)) => {
+                        self.protein.observe(&cfg, 0.0, wall, true);
+                        if self.stderr_progress {
+                            eprintln!("[sweep] trial #{tid} FAILED ({wall:.1}s): {err}");
+                        }
+                        records.push(TrialRecord {
+                            trial_id: tid,
+                            job_id,
+                            node,
+                            config: cfg,
+                            score: f64::NEG_INFINITY,
+                            wall_secs: wall,
+                            is_failure: true,
+                            error: Some(err),
+                        });
+                    }
+                }
+            }
+
+            // Persist Protein JSONL state after every wave
+            if let Some(ref path) = self.state_path {
+                self.protein
+                    .save_jsonl(path)
+                    .map_err(|e| format!("save sweep state {}: {e}", path.display()))?;
+            }
+        }
+
+        records.sort_by(|a, b| match (a.is_failure, b.is_failure) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            _ => b.score.total_cmp(&a.score),
+        });
+        let pareto_indices = self.protein.pareto_indices();
+        Ok(SweepReport {
+            best: best_record,
+            best_artifact,
+            trials: records,
+            pareto_indices,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use watt_rl_sdk::{ParamDist, ParamSpec, ProteinConfig, ProteinSpace};
+
+    use crate::auth::WattConfig;
+
+    #[test]
+    fn v082_sweep_runner_end_to_end_parallel_train_jobs_and_jsonl_resume() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let sub_srv = Arc::clone(&submitted);
+
+        // 4 trials across 2 waves of parallelism=2: each trial does submit + poll + artifact = 3 reqs (12 total)
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(12) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+
+                if first.starts_with("POST /v1/train/jobs") {
+                    let id_num = sub_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!(
+                        "{{\"id\":\"sw-{id_num}\",\"job_id\":\"sw-{id_num}\",\"run\":{id_num},\"mode\":\"wt02\",\"status\":\"queued\"}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if first.contains("/artifacts/") {
+                    let payload = b"WRL6-SWEEP-CANDIDATE";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                } else if first.starts_with("GET /v1/train/jobs/") {
+                    let jid = first
+                        .strip_prefix("GET /v1/train/jobs/")
+                        .and_then(|r| r.split_whitespace().next())
+                        .unwrap_or("sw-1");
+                    let body = format!(
+                        "{{\"id\":\"{jid}\",\"job_id\":\"{jid}\",\"status\":\"succeeded\",\"node\":\"twonknet-004\",\"exit_code\":0,\"artifacts\":[\"candidate.wrl6\"]}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("watt_v082_sweep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state_path = root.join("protein_state.jsonl");
+
+        let space = ProteinSpace::new(vec![
+            ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 32, max: 128 })
+                .with_baseline(64.0),
+            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0]))
+                .with_baseline(1.0),
+        ]);
+        let protein = Protein::new(space.clone(), ProteinConfig::default());
+        let client = WattTrainClient::new(WattConfig::new(&base, "watt_test"));
+
+        let mut runner = SweepRunner::new(client, protein, 2, 4)
+            .with_poll_interval(Duration::from_millis(5))
+            .with_max_wait(Duration::from_secs(5))
+            .with_state_path(&state_path);
+
+        let report = runner
+            .run(
+                |cfg, tid| {
+                    let mut spec = TrainJobSpec::wt02_default(format!("demo-t{tid}"), 1);
+                    if let Some(ref mut w) = spec.wt02 {
+                        cfg.apply_to_wt02(w);
+                    }
+                    spec
+                },
+                |art, cfg| {
+                    assert_eq!(art.bytes, b"WRL6-SWEEP-CANDIDATE");
+                    let h = cfg.get("hidden").unwrap_or(64.0);
+                    let l = cfg.get("loops").unwrap_or(1.0);
+                    // Synthetic lockbox score peaking at hidden=128, loops=2
+                    let score = 10.0 - ((h - 128.0) / 64.0).powi(2) - (l - 2.0).powi(2);
+                    Ok(TrialEval::new(score))
+                },
+            )
+            .expect("sweep runner succeeds");
+
+        assert_eq!(submitted.load(Ordering::SeqCst), 4);
+        assert_eq!(report.trials.len(), 4);
+        assert!(report.best.is_some());
+        assert_eq!(report.best_artifact.as_deref(), Some(b"WRL6-SWEEP-CANDIDATE".as_slice()));
+        assert!(!report.pareto_indices.is_empty());
+
+        // Verify JSONL resume loads all 4 observations cleanly
+        let resumed = Protein::load_jsonl(space, ProteinConfig::default(), &state_path).unwrap();
+        assert_eq!(resumed.observations().len(), 4);
+
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

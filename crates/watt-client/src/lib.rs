@@ -18,6 +18,7 @@ pub mod embed;
 pub mod hot;
 pub mod llm;
 pub mod sandbox;
+pub mod sweep;
 pub mod train;
 
 pub use auth::WattConfig;
@@ -36,4 +37,5 @@ pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
+pub use sweep::{SweepReport, SweepRunner, TrialArtifact, TrialEval, TrialRecord};
 pub use train::{TrainJobResponse, TrainJobStatus, WattTrainClient};

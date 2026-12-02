@@ -48,6 +48,7 @@ pub mod rlvr;
 pub mod rng;
 pub mod shadow;
 pub mod split;
+pub mod sweep;
 pub mod tape;
 pub mod text;
 pub mod train;
@@ -120,6 +121,10 @@ pub use shadow::{
     STATE_CKPT_MAGIC,
 };
 pub use split::{SplitKind, TapeSplit};
+pub use sweep::{
+    prune_pareto_indices, ParamDist, ParamSpec, Protein, ProteinConfig, ProteinSpace, TrialConfig,
+    TrialObservation,
+};
 pub use tape::{
     encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
     encode_record_slices_tagged, encode_record_slices_with_logits, export_train_val_only,

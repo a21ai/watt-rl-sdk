@@ -712,3 +712,114 @@ fn v082_primary_head_len_and_best_of_k_lookahead_with() {
     assert_eq!(res.total_evaluated, 6);
     assert!(res.best_index.is_some());
 }
+
+#[test]
+fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
+    use watt_rl_sdk::{
+        GrpoTrainConfig, ParamDist, ParamSpec, Protein, ProteinConfig, ProteinSpace, Rng,
+        Wt02TrainConfig,
+    };
+
+    // 1. Verify built-in presets map cleanly onto Wt02TrainConfig & GrpoTrainConfig
+    let wt02_space = ProteinSpace::wt02_default();
+    let mut wt02_cfg = Wt02TrainConfig::default();
+    wt02_space.baseline_config().apply_to_wt02(&mut wt02_cfg);
+    assert_eq!(wt02_cfg.hidden, 64);
+    assert_eq!(wt02_cfg.layers, 2);
+    assert_eq!(wt02_cfg.loops, 1);
+
+    let grpo_space = ProteinSpace::lora_grpo_default();
+    let mut grpo_cfg = GrpoTrainConfig {
+        base_model: "Qwen/Qwen3.5-0.8B".into(),
+        rank: None,
+        alpha: None,
+        epochs: None,
+        lr: None,
+        group_size: None,
+        out: None,
+        extra_args: vec![],
+    };
+    grpo_space.baseline_config().apply_to_grpo(&mut grpo_cfg);
+    assert_eq!(grpo_cfg.rank, Some(16));
+    assert_eq!(grpo_cfg.group_size, Some(8));
+
+    // 2. Multimodal + cost-weighted synthetic benchmark:
+    //    Global peak at x = (0.65, -0.55) with low cost (~10s),
+    //    local distractor at (-0.6, 0.6) with high cost (~80s).
+    let space = ProteinSpace::new(vec![
+        ParamSpec::new("x", ParamDist::Uniform { min: -1.0, max: 1.0 }).with_baseline(0.0),
+        ParamSpec::new("y", ParamDist::Uniform { min: -1.0, max: 1.0 }).with_baseline(0.0),
+        ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 32, max: 256 }).with_baseline(64.0),
+    ]);
+    let eval_synthetic = |cfg: &watt_rl_sdk::TrialConfig| -> (f64, f64) {
+        let x = cfg.get("x").unwrap();
+        let y = cfg.get("y").unwrap();
+        let h = cfg.get("hidden").unwrap();
+        let d_global = (x - 0.65).powi(2) + (y + 0.55).powi(2);
+        let d_local = (x + 0.6).powi(2) + (y - 0.6).powi(2);
+        let h_bonus = if (h - 128.0).abs() < 1.0 { 0.4 } else { 0.0 };
+        let score = 2.0 * (-4.0 * d_global).exp() + 0.9 * (-3.0 * d_local).exp() + h_bonus;
+        let cost = 5.0 + 0.25 * h + 40.0 * (-2.0 * d_local).exp();
+        (score, cost)
+    };
+
+    // Run Protein for 24 trials (Round 1 MUST be baseline!)
+    let mut protein = Protein::new(space.clone(), ProteinConfig::default());
+    let first = protein.suggest();
+    assert_eq!(first, space.baseline_config());
+    let (s0, c0) = eval_synthetic(&first);
+    protein.observe(&first, s0, c0, false);
+
+    for _ in 1..24 {
+        let cand = protein.suggest();
+        let (s, c) = eval_synthetic(&cand);
+        protein.observe(&cand, s, c, false);
+    }
+    let protein_best = protein.best().unwrap().score;
+
+    // Average random search over 10 seeds (24 trials each)
+    let mut rand_best_sum = 0.0f64;
+    for seed in 100u64..110 {
+        let mut rng = Rng::from_seed(seed);
+        let mut best = f64::NEG_INFINITY;
+        for _ in 0..24 {
+            let u = [
+                f64::from(rng.next_f32()) * 2.0 - 1.0,
+                f64::from(rng.next_f32()) * 2.0 - 1.0,
+                f64::from(rng.next_f32()) * 2.0 - 1.0,
+            ];
+            let cfg = space.decode(&u);
+            let (s, _) = eval_synthetic(&cfg);
+            if s > best {
+                best = s;
+            }
+        }
+        rand_best_sum += best;
+    }
+    let rand_avg_best = rand_best_sum / 10.0;
+    assert!(
+        protein_best > rand_avg_best,
+        "Protein ({protein_best:.4}) should beat random search avg ({rand_avg_best:.4})"
+    );
+    assert!(!protein.pareto_frontier().is_empty());
+
+    // 3. Batch-parallel suggest_batch(4) must return 4 distinct candidates!
+    let batch = protein.suggest_batch(4);
+    assert_eq!(batch.len(), 4);
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert_ne!(
+                batch[i], batch[j],
+                "suggest_batch(4) must produce distinct candidates (dup at {i} and {j})"
+            );
+        }
+    }
+
+    // 4. JSONL save & resume roundtrip
+    let path = std::env::temp_dir().join(format!("watt_v082_protein_{}.jsonl", std::process::id()));
+    protein.save_jsonl(&path).unwrap();
+    let resumed = Protein::load_jsonl(space, ProteinConfig::default(), &path).unwrap();
+    assert_eq!(resumed.observations().len(), 24);
+    assert!((resumed.best().unwrap().score - protein_best).abs() < 1e-6);
+    let _ = std::fs::remove_file(&path);
+}
