@@ -9,7 +9,7 @@
 //! - [`QuantizedSetTransformer`]: drop-in `int8`-quantized [`crate::SetTransformer`] (`0` allocs
 //!   with [`QuantizedSetTransformerScratch`], `~4×` smaller weights, `< 1%` relative error vs `f32`).
 
-use crate::policy::{dot_f32_fma8, fast_exp_neg_accurate, sigmoid, PolicyError};
+use crate::policy::{dot4_f32_fma8, dot_f32_fma8, fast_exp_neg_accurate, sigmoid, PolicyError};
 use crate::transformer::{SetTransformer, MAX_SET_ENTITIES};
 
 const RMS_NORM_EPS: f32 = 1e-6;
@@ -611,30 +611,46 @@ impl QuantizedSetTransformer {
         let n_loops = loops.clamp(1, 4);
         let head_stride = n_entities * head_dim;
 
-        // 1. Input projection
+        // 1. Input projection (4-row register-tiled FMA GEMV)
         for i in 0..n_entities {
             let x = &entities[i * self.in_dim..(i + 1) * self.in_dim];
             let h_row = &mut scratch.h[i * d..(i + 1) * d];
-            for (r, (w_row, &b)) in self
-                .in_proj_w
-                .chunks_exact(self.in_dim)
-                .zip(self.in_proj_b.iter())
-                .enumerate()
-            {
-                h_row[r] = dot_f32_fma8(w_row, x) + b;
+            let mut r = 0usize;
+            while r + 4 <= d {
+                let b0 = r * self.in_dim;
+                let (d0, d1, d2, d3) = dot4_f32_fma8(
+                    &self.in_proj_w[b0..b0 + self.in_dim],
+                    &self.in_proj_w[b0 + self.in_dim..b0 + 2 * self.in_dim],
+                    &self.in_proj_w[b0 + 2 * self.in_dim..b0 + 3 * self.in_dim],
+                    &self.in_proj_w[b0 + 3 * self.in_dim..b0 + 4 * self.in_dim],
+                    x,
+                );
+                h_row[r] = d0 + self.in_proj_b[r];
+                h_row[r + 1] = d1 + self.in_proj_b[r + 1];
+                h_row[r + 2] = d2 + self.in_proj_b[r + 2];
+                h_row[r + 3] = d3 + self.in_proj_b[r + 3];
+                r += 4;
+            }
+            while r < d {
+                let w_row = &self.in_proj_w[r * self.in_dim..(r + 1) * self.in_dim];
+                h_row[r] = dot_f32_fma8(w_row, x) + self.in_proj_b[r];
+                r += 1;
             }
         }
 
         // 2. Quantized transformer blocks
         for _ in 0..n_loops {
             for layer in &self.layers {
-                // Pre-attention RMSNorm + dynamic activation quantization
+                // Pre-attention fused RMSNorm + dynamic activation quantization (single max_abs pass)
                 for i in 0..n_entities {
                     let h_row = &scratch.h[i * d..(i + 1) * d];
                     let n_row = &mut scratch.norm_buf[i * d..(i + 1) * d];
-                    rms_norm_q(h_row, &layer.norm1_w, n_row);
-                    scratch.act_scales[i] =
-                        quantize_vec_i8(n_row, &mut scratch.act_q[i * d..(i + 1) * d]);
+                    scratch.act_scales[i] = rms_norm_q_and_quantize(
+                        h_row,
+                        &layer.norm1_w,
+                        n_row,
+                        &mut scratch.act_q[i * d..(i + 1) * d],
+                    );
                 }
                 layer
                     .w_q
@@ -656,7 +672,7 @@ impl QuantizedSetTransformer {
                     &mut scratch.v_heads,
                 );
 
-                // Multi-head self-attention (contiguous head-major K/V)
+                // Multi-head self-attention (4-key unrolled Q·K + 4-way V accumulation)
                 let attn_probs = &mut scratch.attn_probs[..n_entities];
                 for i in 0..n_entities {
                     let out_i = &mut scratch.attn_out[i * d..(i + 1) * d];
@@ -669,14 +685,37 @@ impl QuantizedSetTransformer {
                         let v_head = &scratch.v_heads[head * head_stride..(head + 1) * head_stride];
 
                         let mut max_s = f32::NEG_INFINITY;
-                        for (k_jh, slot) in k_head.chunks_exact(head_dim).zip(attn_probs.iter_mut())
-                        {
+                        let mut j = 0usize;
+                        while j + 4 <= n_entities {
+                            let b0 = j * head_dim;
+                            let (d0, d1, d2, d3) = dot4_f32_fma8(
+                                &k_head[b0..b0 + head_dim],
+                                &k_head[b0 + head_dim..b0 + 2 * head_dim],
+                                &k_head[b0 + 2 * head_dim..b0 + 3 * head_dim],
+                                &k_head[b0 + 3 * head_dim..b0 + 4 * head_dim],
+                                q_ih,
+                            );
+                            let s0 = d0 * inv_sqrt_dk;
+                            let s1 = d1 * inv_sqrt_dk;
+                            let s2 = d2 * inv_sqrt_dk;
+                            let s3 = d3 * inv_sqrt_dk;
+                            attn_probs[j] = s0;
+                            attn_probs[j + 1] = s1;
+                            attn_probs[j + 2] = s2;
+                            attn_probs[j + 3] = s3;
+                            max_s = max_s.max(s0.max(s1).max(s2.max(s3)));
+                            j += 4;
+                        }
+                        while j < n_entities {
+                            let k_jh = &k_head[j * head_dim..(j + 1) * head_dim];
                             let s = dot_f32_fma8(q_ih, k_jh) * inv_sqrt_dk;
-                            *slot = s;
+                            attn_probs[j] = s;
                             if s > max_s {
                                 max_s = s;
                             }
+                            j += 1;
                         }
+
                         let mut sum_e = 0.0f32;
                         for slot in attn_probs.iter_mut() {
                             let e = fast_exp_neg_accurate((max_s - *slot).max(0.0));
@@ -689,11 +728,35 @@ impl QuantizedSetTransformer {
                             1.0 / n_entities as f32
                         };
                         let out_ih = &mut out_i[h_off..h_off + head_dim];
-                        for (v_jh, &e) in v_head.chunks_exact(head_dim).zip(attn_probs.iter()) {
-                            let w = e * inv_sum;
+                        let mut j = 0usize;
+                        while j + 4 <= n_entities {
+                            let w0 = attn_probs[j] * inv_sum;
+                            let w1 = attn_probs[j + 1] * inv_sum;
+                            let w2 = attn_probs[j + 2] * inv_sum;
+                            let w3 = attn_probs[j + 3] * inv_sum;
+                            let b0 = j * head_dim;
+                            let v0 = &v_head[b0..b0 + head_dim];
+                            let v1 = &v_head[b0 + head_dim..b0 + 2 * head_dim];
+                            let v2 = &v_head[b0 + 2 * head_dim..b0 + 3 * head_dim];
+                            let v3 = &v_head[b0 + 3 * head_dim..b0 + 4 * head_dim];
+                            for ((((o, &x0), &x1), &x2), &x3) in out_ih
+                                .iter_mut()
+                                .zip(v0.iter())
+                                .zip(v1.iter())
+                                .zip(v2.iter())
+                                .zip(v3.iter())
+                            {
+                                *o = w0.mul_add(x0, w1.mul_add(x1, w2.mul_add(x2, w3.mul_add(x3, *o))));
+                            }
+                            j += 4;
+                        }
+                        while j < n_entities {
+                            let w = attn_probs[j] * inv_sum;
+                            let v_jh = &v_head[j * head_dim..(j + 1) * head_dim];
                             for (o, &vv) in out_ih.iter_mut().zip(v_jh.iter()) {
                                 *o = w.mul_add(vv, *o);
                             }
+                            j += 1;
                         }
                     }
                     scratch.act_scales[i] =
@@ -706,13 +769,16 @@ impl QuantizedSetTransformer {
                     &mut scratch.h,
                 );
 
-                // Pre-FFN RMSNorm + quantized SwiGLU + residual
+                // Pre-FFN fused RMSNorm + quantized SwiGLU + residual
                 for i in 0..n_entities {
                     let h_row = &scratch.h[i * d..(i + 1) * d];
                     let n_row = &mut scratch.norm_buf[i * d..(i + 1) * d];
-                    rms_norm_q(h_row, &layer.norm2_w, n_row);
-                    scratch.act_scales[i] =
-                        quantize_vec_i8(n_row, &mut scratch.act_q[i * d..(i + 1) * d]);
+                    scratch.act_scales[i] = rms_norm_q_and_quantize(
+                        h_row,
+                        &layer.norm2_w,
+                        n_row,
+                        &mut scratch.act_q[i * d..(i + 1) * d],
+                    );
                 }
                 layer.w_gate.gemm_nt_q8(
                     &scratch.act_q,
@@ -729,11 +795,20 @@ impl QuantizedSetTransformer {
                 for i in 0..n_entities {
                     let g_row = &mut scratch.ff_gate[i * f..(i + 1) * f];
                     let u_row = &scratch.ff_up[i * f..(i + 1) * f];
+                    let mut max_abs = 0.0f32;
                     for (g, &u) in g_row.iter_mut().zip(u_row.iter()) {
-                        *g = (*g * sigmoid(*g)) * u;
+                        let val = (*g * sigmoid(*g)) * u;
+                        *g = val;
+                        let a = val.abs();
+                        if a > max_abs {
+                            max_abs = a;
+                        }
                     }
-                    scratch.ff_scales[i] =
-                        quantize_vec_i8(g_row, &mut scratch.ff_q[i * f..(i + 1) * f]);
+                    scratch.ff_scales[i] = quantize_vec_i8_with_max(
+                        g_row,
+                        max_abs,
+                        &mut scratch.ff_q[i * f..(i + 1) * f],
+                    );
                 }
                 layer.w_down.gemm_nt_q8_add(
                     &scratch.ff_q,
@@ -770,4 +845,34 @@ fn rms_norm_q(x: &[f32], w: &[f32], out: &mut [f32]) {
     for ((o, &xv), &wv) in out.iter_mut().zip(x.iter()).zip(w.iter()) {
         *o = xv * inv * wv;
     }
+}
+
+#[inline(always)]
+fn quantize_vec_i8_with_max(x: &[f32], max_abs: f32, out: &mut [i8]) -> f32 {
+    if max_abs <= 1e-12 || !max_abs.is_finite() {
+        out.fill(0);
+        return 0.0;
+    }
+    let scale = max_abs / 127.0;
+    let inv = 127.0 / max_abs;
+    for (dst, &v) in out.iter_mut().zip(x.iter()) {
+        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+#[inline(always)]
+fn rms_norm_q_and_quantize(x: &[f32], w: &[f32], norm_out: &mut [f32], q_out: &mut [i8]) -> f32 {
+    let ss = dot_f32_fma8(x, x);
+    let inv = 1.0 / (ss / x.len() as f32 + RMS_NORM_EPS).sqrt();
+    let mut max_abs = 0.0f32;
+    for ((o, &xv), &wv) in norm_out.iter_mut().zip(x.iter()).zip(w.iter()) {
+        let v = xv * inv * wv;
+        *o = v;
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    quantize_vec_i8_with_max(norm_out, max_abs, q_out)
 }

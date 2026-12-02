@@ -245,7 +245,7 @@ impl<'a> QuantizedVecRef<'a> {
         }
     }
 
-    /// Zero-allocation cosine similarity directly between two RocksDB byte blobs.
+    /// Zero-allocation 8-wide SIMD-friendly cosine similarity directly between two RocksDB byte blobs.
     #[inline]
     #[must_use]
     pub fn cosine(&self, other: &Self) -> f32 {
@@ -253,19 +253,33 @@ impl<'a> QuantizedVecRef<'a> {
         if n == 0 {
             return 0.0;
         }
-        let mut dot: i64 = 0;
-        let mut na: i64 = 0;
-        let mut nb: i64 = 0;
-        for (&a, &b) in self.raw_q[..n].iter().zip(&other.raw_q[..n]) {
+        let (ac, ar) = self.raw_q[..n].as_chunks::<8>();
+        let (bc, br) = other.raw_q[..n].as_chunks::<8>();
+        let mut dot = [0i32; 8];
+        let mut na = [0i32; 8];
+        let mut nb = [0i32; 8];
+        for (x, y) in ac.iter().zip(bc.iter()) {
+            for k in 0..8 {
+                let xi = (x[k] as i8) as i32;
+                let yi = (y[k] as i8) as i32;
+                dot[k] += xi * yi;
+                na[k] += xi * xi;
+                nb[k] += yi * yi;
+            }
+        }
+        let mut d: i64 = dot.iter().map(|&v| v as i64).sum();
+        let mut sa: i64 = na.iter().map(|&v| v as i64).sum();
+        let mut sb: i64 = nb.iter().map(|&v| v as i64).sum();
+        for (&a, &b) in ar.iter().zip(br.iter()) {
             let ai = (a as i8) as i64;
             let bi = (b as i8) as i64;
-            dot += ai * bi;
-            na += ai * ai;
-            nb += bi * bi;
+            d += ai * bi;
+            sa += ai * ai;
+            sb += bi * bi;
         }
-        let denom = ((na as f64) * (nb as f64)).sqrt();
+        let denom = ((sa as f64) * (sb as f64)).sqrt();
         if denom > 1e-9 {
-            (dot as f64 / denom) as f32
+            (d as f64 / denom) as f32
         } else {
             0.0
         }
@@ -353,8 +367,9 @@ pub fn dot_i8_simd16(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
-/// 4-vector simultaneous 16-wide `int8` dot product: loads each 16-byte `query` chunk ONCE
-/// across 4 candidate vectors (`v0..v3`), breaking ILP stalls in `Int8Index` flat-bank scans.
+/// 4-vector simultaneous 8-wide SIMD `int8` dot product: loads each `query` chunk ONCE across
+/// 4 candidate vectors (`v0..v3`) with contiguous unit-stride lanes so LLVM emits NEON
+/// `smull`/`smlal` with zero deinterleaving overhead.
 #[inline(always)]
 #[must_use]
 pub(crate) fn dot4_i8_simd16(
@@ -384,11 +399,11 @@ pub(crate) fn dot4_i8_simd16(
         .zip(c3.iter())
     {
         for k in 0..8 {
-            let qk = qv[k] as i32;
-            a0[k] += qk * (x0[k] as i32);
-            a1[k] += qk * (x1[k] as i32);
-            a2[k] += qk * (x2[k] as i32);
-            a3[k] += qk * (x3[k] as i32);
+            let qk = i32::from(qv[k]);
+            a0[k] += qk * i32::from(x0[k]);
+            a1[k] += qk * i32::from(x1[k]);
+            a2[k] += qk * i32::from(x2[k]);
+            a3[k] += qk * i32::from(x3[k]);
         }
     }
 
@@ -403,11 +418,69 @@ pub(crate) fn dot4_i8_simd16(
         .zip(r2.iter())
         .zip(r3.iter())
     {
-        let qk = qv as i32;
-        s0 += qk * (x0 as i32);
-        s1 += qk * (x1 as i32);
-        s2 += qk * (x2 as i32);
-        s3 += qk * (x3 as i32);
+        let qk = i32::from(qv);
+        s0 += qk * i32::from(x0);
+        s1 += qk * i32::from(x1);
+        s2 += qk * i32::from(x2);
+        s3 += qk * i32::from(x3);
+    }
+    (s0, s1, s2, s3)
+}
+
+/// 4-vector simultaneous 8-wide SIMD `int8` dot product directly over raw RocksDB `&[u8]` blobs.
+#[inline(always)]
+#[must_use]
+fn dot4_u8_as_i8_simd16(
+    q: &[u8],
+    v0: &[u8],
+    v1: &[u8],
+    v2: &[u8],
+    v3: &[u8],
+) -> (i32, i32, i32, i32) {
+    let n = q.len();
+    let (cq, rq) = q.as_chunks::<8>();
+    let (c0, r0) = v0[..n].as_chunks::<8>();
+    let (c1, r1) = v1[..n].as_chunks::<8>();
+    let (c2, r2) = v2[..n].as_chunks::<8>();
+    let (c3, r3) = v3[..n].as_chunks::<8>();
+
+    let mut a0 = [0i32; 8];
+    let mut a1 = [0i32; 8];
+    let mut a2 = [0i32; 8];
+    let mut a3 = [0i32; 8];
+
+    for ((((qv, x0), x1), x2), x3) in cq
+        .iter()
+        .zip(c0.iter())
+        .zip(c1.iter())
+        .zip(c2.iter())
+        .zip(c3.iter())
+    {
+        for k in 0..8 {
+            let qk = i32::from(qv[k] as i8);
+            a0[k] += qk * i32::from(x0[k] as i8);
+            a1[k] += qk * i32::from(x1[k] as i8);
+            a2[k] += qk * i32::from(x2[k] as i8);
+            a3[k] += qk * i32::from(x3[k] as i8);
+        }
+    }
+
+    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
+    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    let mut s2 = ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7]));
+    let mut s3 = ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7]));
+    for ((((&qv, &x0), &x1), &x2), &x3) in rq
+        .iter()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+    {
+        let qk = i32::from(qv as i8);
+        s0 += qk * i32::from(x0 as i8);
+        s1 += qk * i32::from(x1 as i8);
+        s2 += qk * i32::from(x2 as i8);
+        s3 += qk * i32::from(x3 as i8);
     }
     (s0, s1, s2, s3)
 }
@@ -432,8 +505,8 @@ pub fn cosine_i8_pre(a: &[i8], inv_a: f32, b: &[i8], inv_b: f32) -> f32 {
     (dot_i8_simd16(a, b) as f32) * (inv_a * inv_b)
 }
 
-/// Zero-allocation flat-bank top-`k` cosine scan over a contiguous `[N * dim]` `i8` slab
-/// with precomputed `inv_norms[N]` (ideal for Twetch, Worth, and OW API's 4K–175K catalogs).
+/// Zero-allocation 4-way batched flat-bank top-`k` cosine scan over a contiguous `[N * dim]`
+/// `i8` slab with precomputed `inv_norms[N]` (ideal for Twetch, Worth, and OW API's 4K–175K catalogs).
 ///
 /// Writes descending `(index, score)` pairs into `out` and returns the count written (`<= out.len()`).
 pub fn top_k_cosine_i8_pre_flat(
@@ -451,38 +524,89 @@ pub fn top_k_cosine_i8_pre_flat(
     }
     let n = inv_norms.len().min(q_flat.len() / dim);
     let mut count = 0usize;
-    let mut min_score = f32::NEG_INFINITY;
+    let mut min_raw = f32::NEG_INFINITY;
 
-    for (idx, (vec, &inv_n)) in q_flat
-        .chunks_exact(dim)
-        .take(n)
-        .zip(inv_norms.iter())
-        .enumerate()
-    {
-        if exclude_idx == Some(idx) {
-            continue;
-        }
-        let score = (dot_i8_simd16(query, vec) as f32) * (inv_q * inv_n);
-        if count < k {
-            let mut pos = count;
-            while pos > 0 && out[pos - 1].1 < score {
+    #[inline(never)]
+    fn insert_top_k(
+        idx: usize,
+        raw_score: f32,
+        out: &mut [(usize, f32)],
+        count: &mut usize,
+        min_raw: &mut f32,
+    ) {
+        let k = out.len();
+        if *count < k {
+            let mut pos = *count;
+            while pos > 0 && out[pos - 1].1 < raw_score {
                 out[pos] = out[pos - 1];
                 pos -= 1;
             }
-            out[pos] = (idx, score);
-            count += 1;
-            if count == k {
-                min_score = out[k - 1].1;
+            out[pos] = (idx, raw_score);
+            *count += 1;
+            if *count == k {
+                *min_raw = out[k - 1].1;
             }
-        } else if score > min_score {
+        } else if raw_score > *min_raw {
             let mut pos = k - 1;
-            while pos > 0 && out[pos - 1].1 < score {
+            while pos > 0 && out[pos - 1].1 < raw_score {
                 out[pos] = out[pos - 1];
                 pos -= 1;
             }
-            out[pos] = (idx, score);
-            min_score = out[k - 1].1;
+            out[pos] = (idx, raw_score);
+            *min_raw = out[k - 1].1;
         }
+    }
+
+    let mut scan_range = |start: usize, end: usize| {
+        let mut i = start;
+        while i + 4 <= end {
+            let b0 = i * dim;
+            let (d0, d1, d2, d3) = dot4_i8_simd16(
+                query,
+                &q_flat[b0..b0 + dim],
+                &q_flat[b0 + dim..b0 + 2 * dim],
+                &q_flat[b0 + 2 * dim..b0 + 3 * dim],
+                &q_flat[b0 + 3 * dim..b0 + 4 * dim],
+            );
+            let r0 = (d0 as f32) * inv_norms[i];
+            let r1 = (d1 as f32) * inv_norms[i + 1];
+            let r2 = (d2 as f32) * inv_norms[i + 2];
+            let r3 = (d3 as f32) * inv_norms[i + 3];
+            if count < k || r0.max(r1).max(r2.max(r3)) > min_raw {
+                if count < k || r0 > min_raw {
+                    insert_top_k(i, r0, out, &mut count, &mut min_raw);
+                }
+                if count < k || r1 > min_raw {
+                    insert_top_k(i + 1, r1, out, &mut count, &mut min_raw);
+                }
+                if count < k || r2 > min_raw {
+                    insert_top_k(i + 2, r2, out, &mut count, &mut min_raw);
+                }
+                if count < k || r3 > min_raw {
+                    insert_top_k(i + 3, r3, out, &mut count, &mut min_raw);
+                }
+            }
+            i += 4;
+        }
+        while i < end {
+            let vec = &q_flat[i * dim..(i + 1) * dim];
+            let r = (dot_i8_simd16(query, vec) as f32) * inv_norms[i];
+            if count < k || r > min_raw {
+                insert_top_k(i, r, out, &mut count, &mut min_raw);
+            }
+            i += 1;
+        }
+    };
+
+    match exclude_idx {
+        Some(ex) if ex < n => {
+            scan_range(0, ex);
+            scan_range(ex + 1, n);
+        }
+        _ => scan_range(0, n),
+    }
+    for slot in out.iter_mut().take(count) {
+        slot.1 *= inv_q;
     }
     count
 }
@@ -551,9 +675,9 @@ pub fn cosine_i8_unit(scale_a: f32, a: &[u8], scale_b: f32, b: &[u8]) -> f32 {
     (dot as f32) * scale_a * scale_b
 }
 
-/// Zero-allocation bank scan returning `(max_cosine, mean_cosine)` of `query` against `bank`
-/// (`< 2 µs` across 256 64-dim vectors in L2 cache; ideal for narrative novelty, copycat
-/// detection, and semantic nearest-neighbor features in `MinGRU` obs).
+/// Zero-allocation 4-way batched bank scan returning `(max_cosine, mean_cosine)` of `query`
+/// against `bank` (`query` loaded once per 4 bank entries, `query.scale` hoisted out of loop;
+/// ideal for narrative novelty, copycat detection, and semantic nearest-neighbor features).
 #[inline]
 #[must_use]
 pub fn max_and_mean_cosine_i8(
@@ -563,16 +687,52 @@ pub fn max_and_mean_cosine_i8(
     if bank.is_empty() {
         return (0.0, 0.0);
     }
-    let mut max_c = f32::NEG_INFINITY;
-    let mut sum_c = 0.0f32;
-    for &item in bank {
-        let c = cosine_i8_unit(query.scale, query.raw_q, item.scale, item.raw_q);
-        if c > max_c {
-            max_c = c;
+    let q_len = query.raw_q.len();
+    let mut max_raw = f32::NEG_INFINITY;
+    let mut sum_raw = 0.0f32;
+    let mut i = 0usize;
+    let n = bank.len();
+    while i + 4 <= n {
+        let b0 = bank[i];
+        let b1 = bank[i + 1];
+        let b2 = bank[i + 2];
+        let b3 = bank[i + 3];
+        if b0.raw_q.len() == q_len
+            && b1.raw_q.len() == q_len
+            && b2.raw_q.len() == q_len
+            && b3.raw_q.len() == q_len
+            && q_len > 0
+        {
+            let (d0, d1, d2, d3) =
+                dot4_u8_as_i8_simd16(query.raw_q, b0.raw_q, b1.raw_q, b2.raw_q, b3.raw_q);
+            let r0 = (d0 as f32) * b0.scale;
+            let r1 = (d1 as f32) * b1.scale;
+            let r2 = (d2 as f32) * b2.scale;
+            let r3 = (d3 as f32) * b3.scale;
+            max_raw = max_raw.max(r0.max(r1).max(r2.max(r3)));
+            sum_raw += (r0 + r1) + (r2 + r3);
+        } else {
+            for item in [b0, b1, b2, b3] {
+                let c = cosine_i8_unit(1.0, query.raw_q, item.scale, item.raw_q);
+                if c > max_raw {
+                    max_raw = c;
+                }
+                sum_raw += c;
+            }
         }
-        sum_c += c;
+        i += 4;
     }
-    (max_c, sum_c / (bank.len() as f32))
+    while i < n {
+        let item = bank[i];
+        let c = cosine_i8_unit(1.0, query.raw_q, item.scale, item.raw_q);
+        if c > max_raw {
+            max_raw = c;
+        }
+        sum_raw += c;
+        i += 1;
+    }
+    let qs = query.scale;
+    (max_raw * qs, (sum_raw * qs) / (n as f32))
 }
 
 /// Zero-allocation top-`K` nearest-neighbor scan over `QuantizedVecRef` slices.
