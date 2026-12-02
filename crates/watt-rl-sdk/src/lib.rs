@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod autoloop;
+pub mod capability;
 pub mod champion_registry;
 pub mod embed;
 pub mod engine;
@@ -64,6 +65,10 @@ pub use guard::{
 pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
     ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
+};
+pub use capability::{
+    status_views_to_json, CapabilityEvalResult, CapabilityMode, CapabilityRegistry,
+    CapabilityStatusView, OpsCapability, ProposedAction,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
