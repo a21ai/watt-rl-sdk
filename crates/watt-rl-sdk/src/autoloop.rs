@@ -652,18 +652,30 @@ impl ChampionStore {
         Ok(PromoteOutcome::Promoted { generation: gen })
     }
 
-    /// Write weights (`tmp -> rename`) strictly BEFORE updating `champion_meta.json` so file-watch
-    /// readers never observe a half-written checkpoint.
-    fn atomic_write_champion(&self, bytes: &[u8], score: Option<f32>) -> io::Result<u64> {
+    /// Atomically install an already-verified champion checkpoint (e.g. downloaded from the
+    /// R2 Champion Registry by `R2ChampionWatcher` after `sha256` and `WMD1` `schema_hash`
+    /// verification), backing up the previous champion to `prev_*` and bumping the monotonic
+    /// generation counter so [`Self::poll_reload`] / `HotPolicy` / `ManagedEngine` hot-reload
+    /// immediately with zero downtime.
+    ///
+    /// When `remote_generation` is `Some(g)`, the stored generation is `max(local + 1, g)` so
+    /// the local counter stays strictly monotonic while reflecting the remote generation.
+    pub fn install_verified_champion(
+        &self,
+        bytes: &[u8],
+        score: Option<f32>,
+        remote_generation: Option<u64>,
+    ) -> io::Result<u64> {
         let champ = self.champion_path();
         if champ.exists() {
             let _ = fs::copy(&champ, self.prev_champion_path());
         }
-        let tmp = self.dir.join(format!("{}.tmp", self.filename));
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &champ)?;
+        atomic_write_bytes(&champ, bytes)?;
 
-        let next_gen = self.champion_generation().saturating_add(1);
+        let next_gen = self
+            .champion_generation()
+            .saturating_add(1)
+            .max(remote_generation.unwrap_or(0));
         let meta = format!(
             "{{\"generation\":{},\"filename\":\"{}\",\"bytes\":{},\"score\":{:.6}}}\n",
             next_gen,
@@ -671,10 +683,14 @@ impl ChampionStore {
             bytes.len(),
             score.unwrap_or(0.0),
         );
-        let meta_tmp = self.dir.join("champion_meta.json.tmp");
-        fs::write(&meta_tmp, meta)?;
-        fs::rename(&meta_tmp, self.meta_path())?;
+        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
         Ok(next_gen)
+    }
+
+    /// Write weights (`tmp -> rename`) strictly BEFORE updating `champion_meta.json` so file-watch
+    /// readers never observe a half-written checkpoint.
+    fn atomic_write_champion(&self, bytes: &[u8], score: Option<f32>) -> io::Result<u64> {
+        self.install_verified_champion(bytes, score, None)
     }
 
     /// Instantly roll back champion to `prev_*` (`Ok(false)` if no backup exists).

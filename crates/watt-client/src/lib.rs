@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod autoloop_runner;
+pub mod champion_sync;
 pub mod dataset;
 pub mod embed;
 pub mod hot;
@@ -25,6 +26,10 @@ pub use auth::WattConfig;
 pub use autoloop_runner::{
     AutoLoopCli, AutoLoopCommand, AutoLoopDaemon, AutoLoopRunConfig, AutoLoopRunOutcome,
     AutoLoopRunner, EvalRole, ExportedDataset, ExportedShard,
+};
+pub use champion_sync::{
+    ChampionPublishReport, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatchStats,
+    R2ChampionPublisher, R2ChampionWatcher, DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
 };
 pub use dataset::{
     reassemble_chunked_shards, reassemble_chunked_shards_to, DatasetCache, DatasetCorpus,
