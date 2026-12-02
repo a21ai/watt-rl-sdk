@@ -76,6 +76,9 @@ pub struct Wt02TrainConfig {
     pub loops: u8,
     /// Train continuous regression head instead of discrete cross-entropy head.
     pub continuous_head: bool,
+    /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub init_from: Option<String>,
     pub out: String,
     pub eval_out: Option<String>,
     pub extra_args: Vec<String>,
@@ -93,6 +96,7 @@ impl Default for Wt02TrainConfig {
             batch_size: 256,
             loops: 1,
             continuous_head: false,
+            init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
             extra_args: Vec::new(),
@@ -101,14 +105,32 @@ impl Default for Wt02TrainConfig {
 }
 
 /// Typed config for `mode: "ppo-cabi"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PpoCabiTrainConfig {
     pub lib: String,
     pub prefix: String,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub rounds: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub steps_per_round: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loops: Option<u8>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub hidden: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub layers: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lr: Option<f32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub num_envs: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub horizon: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub out: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub eval_out: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub extra_args: Vec<String>,
 }
 
@@ -186,6 +208,12 @@ impl TrainJobSpec {
             .out
             .clone()
             .unwrap_or_else(|| "candidate.wrl6".to_string());
+        let mut artifact_paths = vec![out];
+        if let Some(ref eval_out) = cfg.eval_out {
+            if !artifact_paths.contains(eval_out) {
+                artifact_paths.push(eval_out.clone());
+            }
+        }
         Self {
             name: name.into(),
             mode: TrainMode::PpoCabi,
@@ -194,7 +222,7 @@ impl TrainJobSpec {
             ppo_cabi: Some(cfg),
             lora_sft: None,
             grpo: None,
-            artifact_paths: vec![out],
+            artifact_paths,
             gpu: TrainGpuPreference::default(),
             timeout_secs: 1800,
         }
@@ -335,6 +363,10 @@ impl TrainJobSpec {
                     wt02.continuous_head = true;
                     idx += 1;
                 }
+                ("--init-from", Some(v)) => {
+                    wt02.init_from = Some(v.to_string());
+                    idx += 2;
+                }
                 ("--out", Some(v)) => {
                     wt02.out = v.to_string();
                     idx += 2;
@@ -388,7 +420,7 @@ impl TrainJobSpec {
                 push_opt_str(&mut out, w.datasets_dir.as_deref());
                 let _ = write!(
                     out,
-                    ",\"stream\":{},\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":{},\"out\":\"",
+                    ",\"stream\":{},\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":{},\"init_from\":",
                     w.stream,
                     w.hidden,
                     w.layers,
@@ -398,6 +430,8 @@ impl TrainJobSpec {
                     w.loops.clamp(1, 4),
                     w.continuous_head
                 );
+                push_opt_str(&mut out, w.init_from.as_deref());
+                out.push_str(",\"out\":\"");
                 push_json_esc(&mut out, &w.out);
                 out.push_str("\",\"eval_out\":");
                 push_opt_str(&mut out, w.eval_out.as_deref());
@@ -419,8 +453,27 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, p.rounds);
                 out.push_str(",\"steps_per_round\":");
                 push_opt_u32(&mut out, p.steps_per_round);
+                out.push_str(",\"loops\":");
+                match p.loops {
+                    Some(v) => {
+                        let _ = write!(out, "{}", v.clamp(1, 4));
+                    }
+                    None => out.push_str("null"),
+                }
+                out.push_str(",\"hidden\":");
+                push_opt_u32(&mut out, p.hidden);
+                out.push_str(",\"layers\":");
+                push_opt_u32(&mut out, p.layers);
+                out.push_str(",\"lr\":");
+                push_opt_f32(&mut out, p.lr);
+                out.push_str(",\"num_envs\":");
+                push_opt_u32(&mut out, p.num_envs);
+                out.push_str(",\"horizon\":");
+                push_opt_u32(&mut out, p.horizon);
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, p.out.as_deref());
+                out.push_str(",\"eval_out\":");
+                push_opt_str(&mut out, p.eval_out.as_deref());
                 out.push_str(",\"extra_args\":");
                 push_str_array(&mut out, &p.extra_args);
                 out.push('}');
