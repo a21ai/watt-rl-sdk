@@ -13,12 +13,12 @@
 //! 5. Atomically promote into `ChampionStore` so `VerifiedEngine` hot-reloads + auto-warms.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use watt_rl_sdk::{
     sdk_version_tuple, stamp_wmd1_footer, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle,
-    AutoRetrainConfig, ChampionStore, EvalSummary, PolicyMetadata, PromoteOutcome,
-    ReplayAuditReport, RetrainCounts, SandboxJobSpec,
+    AutoRetrainConfig, ChampionStore, EvalSummary, LineageEntry, LineageLog, MetricDirection,
+    MetricSpec, PolicyMetadata, PromoteOutcome, ReplayAuditReport, RetrainCounts, SandboxJobSpec,
 };
 
 use crate::auth::WattConfig;
@@ -310,11 +310,13 @@ impl AutoLoopRunner {
                 .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
         let dataset_hash_prefix = publish.dataset_hash_prefix;
         let manifest_url = publish.manifest_url;
+        let shard_count = u32::try_from(dataset.shards.len()).ok();
 
         // Step 2..5: Submit -> wait -> pull -> stamp/eval/audit -> promote.
         self.finish_from_manifest(
             manifest_url,
             dataset_hash_prefix,
+            shard_count,
             now_ms,
             replay_audit_fn,
             lockbox_eval_fn,
@@ -389,6 +391,7 @@ impl AutoLoopRunner {
         let outcome = self.finish_from_manifest(
             sync.manifest_url.clone(),
             sync.dataset_hash_prefix,
+            u32::try_from(sync.total_shards).ok(),
             now_ms,
             replay_audit_fn,
             lockbox_eval_fn,
@@ -467,6 +470,7 @@ impl AutoLoopRunner {
         let outcome = self.finish_from_manifest(
             sync.manifest_url.clone(),
             sync.dataset_hash_prefix,
+            u32::try_from(sync.total_shards).ok(),
             now_ms,
             replay_audit_fn,
             lockbox_eval_fn,
@@ -516,6 +520,7 @@ impl AutoLoopRunner {
         self.finish_from_manifest(
             publish.manifest_url,
             publish.dataset_hash_prefix,
+            u32::try_from(dataset.shards.len()).ok(),
             now_ms,
             None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
             lockbox_eval_fn,
@@ -569,6 +574,7 @@ impl AutoLoopRunner {
         let outcome = self.finish_from_manifest(
             sync.manifest_url.clone(),
             sync.dataset_hash_prefix,
+            u32::try_from(sync.total_shards).ok(),
             now_ms,
             None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
             lockbox_eval_fn,
@@ -577,10 +583,101 @@ impl AutoLoopRunner {
         Ok((sync, outcome))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_lineage_outcome(
+        &self,
+        verdict: &str,
+        schema_hash: u64,
+        val_score: f32,
+        eval: Option<&EvalSummary>,
+        incumbent: Option<&EvalSummary>,
+        job_id: &str,
+        shard_count: Option<u32>,
+        duration_secs: u64,
+    ) {
+        let Ok(log) = LineageLog::for_champion_store(&self.store) else {
+            return;
+        };
+        let existing = log.read_recent(1024).unwrap_or_default();
+        let generation = existing.last().map_or(1, |e| e.generation.saturating_add(1));
+        let lift_vs_gen0_pct = existing.first().and_then(|gen0| {
+            if val_score.is_finite()
+                && gen0.val_score.is_finite()
+                && gen0.val_score.abs() > 1e-6
+            {
+                Some(((val_score - gen0.val_score) / gen0.val_score.abs()) * 100.0)
+            } else {
+                None
+            }
+        });
+        let lift_vs_incumbent_pct = incumbent.and_then(|inc| {
+            if val_score.is_finite()
+                && inc.trimmed_mean_top_k.is_finite()
+                && inc.trimmed_mean_top_k.abs() > 1e-6
+            {
+                Some(((val_score - inc.trimmed_mean_top_k) / inc.trimmed_mean_top_k.abs()) * 100.0)
+            } else {
+                None
+            }
+        });
+        let mut metrics = Vec::new();
+        if let Some(ev) = eval {
+            metrics.push(MetricSpec {
+                key: "trimmed_mean_top_k".to_string(),
+                label: "Lockbox Top-K".to_string(),
+                value: ev.trimmed_mean_top_k,
+                prev_value: incumbent.map(|i| i.trimmed_mean_top_k),
+                unit: String::new(),
+                direction: MetricDirection::HigherIsBetter,
+                is_primary: true,
+                regime: None,
+            });
+            metrics.push(MetricSpec {
+                key: "mean_return".to_string(),
+                label: "Mean Return".to_string(),
+                value: ev.mean_return,
+                prev_value: incumbent.map(|i| i.mean_return),
+                unit: String::new(),
+                direction: MetricDirection::HigherIsBetter,
+                is_primary: false,
+                regime: None,
+            });
+            metrics.push(MetricSpec {
+                key: "median_return".to_string(),
+                label: "Median Return".to_string(),
+                value: ev.median_return,
+                prev_value: incumbent.map(|i| i.median_return),
+                unit: String::new(),
+                direction: MetricDirection::HigherIsBetter,
+                is_primary: false,
+                regime: None,
+            });
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let entry = LineageEntry {
+            generation,
+            ts_ms,
+            schema_hash,
+            verdict: verdict.to_string(),
+            val_score: if val_score.is_finite() { val_score } else { 0.0 },
+            lift_vs_gen0_pct,
+            lift_vs_incumbent_pct,
+            metrics,
+            job_id: Some(job_id.to_string()),
+            shard_count,
+            duration_secs: Some(duration_secs),
+        };
+        let _ = log.append(&entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_from_manifest<A, L>(
         &self,
         manifest_url: String,
         dataset_hash_prefix: u64,
+        shard_count: Option<u32>,
         now_ms: i64,
         replay_audit_fn: Option<A>,
         mut lockbox_eval_fn: L,
@@ -590,6 +687,7 @@ impl AutoLoopRunner {
         A: FnOnce(&[u8]) -> Result<ReplayAuditReport, String>,
         L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
+        let started_at = Instant::now();
         // Step 2: Submit pull-based SandboxJobSpec -> wait_until_done.
         let mut spec =
             SandboxJobSpec::from_config(&self.config.retrain, self.config.job_timeout_secs);
@@ -618,6 +716,16 @@ impl AutoLoopRunner {
             },
         )?;
         if !done.is_success() {
+            self.record_lineage_outcome(
+                "failed",
+                self.config.schema_hash,
+                0.0,
+                None,
+                None,
+                &done.id,
+                shard_count,
+                started_at.elapsed().as_secs(),
+            );
             return Err(format!(
                 "sandbox job {} finished unsuccessfully (status={}, exit_code={:?}, error={:?})",
                 done.id, done.status, done.exit_code, done.error
@@ -629,6 +737,16 @@ impl AutoLoopRunner {
             .sandbox
             .download_artifact(&done.id, &self.config.artifact_name)?;
         if candidate_bytes.is_empty() {
+            self.record_lineage_outcome(
+                "failed",
+                self.config.schema_hash,
+                0.0,
+                None,
+                None,
+                &done.id,
+                shard_count,
+                started_at.elapsed().as_secs(),
+            );
             return Err(format!(
                 "sandbox job {} returned empty artifact `{}`",
                 done.id, self.config.artifact_name
@@ -668,6 +786,16 @@ impl AutoLoopRunner {
         let replay_audit = if let Some(audit_fn) = replay_audit_fn {
             let report = audit_fn(&candidate_bytes)?;
             if !report.ok {
+                self.record_lineage_outcome(
+                    "failed",
+                    stamped_meta.schema_hash,
+                    eval.trimmed_mean_top_k,
+                    Some(&eval),
+                    None,
+                    &done.id,
+                    shard_count,
+                    started_at.elapsed().as_secs(),
+                );
                 return Err(format!(
                     "pre-flight replay determinism audit failed: checked={}, action_mismatches={}, max_logit_diff={:.2e}",
                     report.checked, report.action_mismatches, report.max_logit_diff
@@ -707,6 +835,21 @@ impl AutoLoopRunner {
                 incumbent_ref,
             )
             .map_err(|e| format!("ChampionStore promote failed: {e}"))?;
+
+        let verdict = match &promote {
+            PromoteOutcome::Promoted { .. } => "promoted",
+            _ => "held",
+        };
+        self.record_lineage_outcome(
+            verdict,
+            stamped_meta.schema_hash,
+            eval.trimmed_mean_top_k,
+            Some(&eval),
+            incumbent_ref,
+            &done.id,
+            shard_count,
+            started_at.elapsed().as_secs(),
+        );
 
         Ok(AutoLoopRunOutcome {
             job_id: done.id,
@@ -1602,6 +1745,21 @@ mod tests {
                 .expect("promoted checkpoint passes VerifiedPolicy::from_bytes_verified");
         assert_eq!(verified_meta.schema_hash, schema_hash);
         assert!((verified_meta.val_score - 1.1).abs() < 1e-6);
+
+        // v0.7.9: AutoLoopRunner automatically appends LineageEntry to champions/lineage.jsonl!
+        let lineage = LineageLog::for_champion_store(&store)
+            .expect("open lineage log")
+            .read_recent(16)
+            .expect("read lineage entries");
+        assert_eq!(lineage.len(), 1);
+        assert_eq!(lineage[0].generation, 1);
+        assert_eq!(lineage[0].verdict, "promoted");
+        assert_eq!(lineage[0].schema_hash, schema_hash);
+        assert!((lineage[0].val_score - 1.1).abs() < 1e-6);
+        assert_eq!(lineage[0].job_id.as_deref(), Some("job-42"));
+        assert_eq!(lineage[0].shard_count, Some(1));
+        assert!(lineage[0].duration_secs.is_some());
+        assert_eq!(lineage[0].metrics.len(), 3);
 
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
