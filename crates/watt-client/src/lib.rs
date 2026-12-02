@@ -18,6 +18,7 @@ pub mod embed;
 pub mod hot;
 pub mod llm;
 pub mod sandbox;
+pub mod train;
 
 pub use auth::WattConfig;
 pub use autoloop_runner::{
@@ -35,3 +36,4 @@ pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
+pub use train::{TrainJobResponse, TrainJobStatus, WattTrainClient};

@@ -19,6 +19,7 @@ use watt_rl_sdk::{
     sdk_version_tuple, stamp_wmd1_footer, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle,
     AutoRetrainConfig, ChampionStore, EvalSummary, LineageEntry, LineageLog, MetricDirection,
     MetricSpec, PolicyMetadata, PromoteOutcome, ReplayAuditReport, RetrainCounts, SandboxJobSpec,
+    TrainJobSpec,
 };
 
 use crate::auth::WattConfig;
@@ -27,6 +28,7 @@ use crate::dataset::{
     R2Publisher,
 };
 use crate::sandbox::{SandboxJobStatus, WattSandboxClient};
+use crate::train::WattTrainClient;
 
 /// Role passed to `lockbox_eval_fn` so evaluators explicitly distinguish candidate vs incumbent
 /// evaluations without fragile `RefCell` call-order assumptions.
@@ -76,6 +78,10 @@ pub struct AutoLoopRunConfig {
     pub max_wait: Duration,
     /// Optional incumbent lockbox evaluation to beat.
     pub incumbent_eval: Option<EvalSummary>,
+    /// Optional explicit first-class [`TrainJobSpec`] for `POST /v1/train/jobs`.
+    /// When `None`, zero-clone `wt02_default` configs (`repo_url.is_empty()`) are automatically
+    /// translated to [`TrainJobSpec::from_retrain_config`] and submitted to `/v1/train/jobs`.
+    pub train_spec: Option<TrainJobSpec>,
 }
 
 impl AutoLoopRunConfig {
@@ -96,7 +102,15 @@ impl AutoLoopRunConfig {
             poll_interval: Duration::from_secs(10),
             max_wait: Duration::from_secs(3900),
             incumbent_eval: None,
+            train_spec: None,
         }
+    }
+
+    /// Attach an explicit first-class [`TrainJobSpec`] (`POST /v1/train/jobs`).
+    #[must_use]
+    pub fn with_train_spec(mut self, spec: TrainJobSpec) -> Self {
+        self.train_spec = Some(spec);
+        self
     }
 }
 
@@ -126,6 +140,7 @@ pub struct AutoLoopRunner {
     pub r2: Option<R2Config>,
     pub publisher: R2Publisher,
     pub sandbox: WattSandboxClient,
+    pub train: WattTrainClient,
     pub store: ChampionStore,
     /// Optional progress callback fired on job submission and whenever `(status, node)` changes.
     pub on_status: Option<StatusCallback>,
@@ -142,12 +157,14 @@ impl AutoLoopRunner {
     ) -> Self {
         let agent = watt_cfg.agent();
         let publisher = R2Publisher::with_agent(r2.clone(), agent);
+        let train = WattTrainClient::new(watt_cfg.clone());
         let sandbox = WattSandboxClient::new(watt_cfg);
         Self {
             config,
             r2: Some(r2),
             publisher,
             sandbox,
+            train,
             store,
             on_status: None,
         }
@@ -162,12 +179,14 @@ impl AutoLoopRunner {
         store: ChampionStore,
     ) -> Self {
         let publisher = R2Publisher::from_watt_config(&watt_cfg);
+        let train = WattTrainClient::new(watt_cfg.clone());
         let sandbox = WattSandboxClient::new(watt_cfg);
         Self {
             config,
             r2: None,
             publisher,
             sandbox,
+            train,
             store,
             on_status: None,
         }
@@ -182,12 +201,14 @@ impl AutoLoopRunner {
         store: ChampionStore,
     ) -> Self {
         let publisher = R2Publisher::auto(&watt_cfg.base_url, &watt_cfg.api_key);
+        let train = WattTrainClient::new(watt_cfg.clone());
         let sandbox = WattSandboxClient::new(watt_cfg);
         Self {
             config,
             r2: None,
             publisher,
             sandbox,
+            train,
             store,
             on_status: None,
         }
@@ -688,54 +709,114 @@ impl AutoLoopRunner {
         L: FnMut(EvalRole, &[u8]) -> Result<EvalSummary, String>,
     {
         let started_at = Instant::now();
-        // Step 2: Submit pull-based SandboxJobSpec -> wait_until_done.
-        let mut spec =
-            SandboxJobSpec::from_config(&self.config.retrain, self.config.job_timeout_secs);
-        spec.dataset_manifest_url = Some(manifest_url.clone());
-        spec.champion_callback_url = None;
-        if !spec
-            .artifact_paths
-            .iter()
-            .any(|p| p == &self.config.artifact_name)
-        {
-            spec.artifact_paths.push(self.config.artifact_name.clone());
-        }
+        // Step 2 & 3: Prefer first-class `/v1/train/jobs` for native training (`train_spec` or
+        // zero-clone `wt02_default` where `repo_url` is empty); keep legacy `/v1/sandbox/jobs`
+        // fallback only for explicit custom git-clone sandbox jobs.
+        let use_train_api =
+            self.config.train_spec.is_some() || self.config.retrain.repo_url.trim().is_empty();
 
-        let submitted = self.sandbox.submit(&spec)?;
-        if let Some(cb) = progress_cb {
-            cb(&submitted);
-        }
-        let done = self.sandbox.wait_until_done_with_progress(
-            &submitted.id,
-            self.config.poll_interval,
-            self.config.max_wait,
-            |st| {
-                if let Some(cb) = progress_cb {
-                    cb(st);
-                }
-            },
-        )?;
-        if !done.is_success() {
-            self.record_lineage_outcome(
-                "failed",
-                self.config.schema_hash,
-                0.0,
-                None,
-                None,
-                &done.id,
-                shard_count,
-                started_at.elapsed().as_secs(),
-            );
-            return Err(format!(
-                "sandbox job {} finished unsuccessfully (status={}, exit_code={:?}, error={:?})",
-                done.id, done.status, done.exit_code, done.error
-            ));
-        }
+        let (job_id, mut candidate_bytes) = if use_train_api {
+            let mut spec = match &self.config.train_spec {
+                Some(explicit) => explicit.clone(),
+                None => TrainJobSpec::from_retrain_config(
+                    &self.config.retrain,
+                    manifest_url.clone(),
+                    &self.config.artifact_name,
+                    self.config.job_timeout_secs,
+                ),
+            };
+            spec.dataset_manifest_url = Some(manifest_url.clone());
+            if !spec
+                .artifact_paths
+                .iter()
+                .any(|p| p == &self.config.artifact_name)
+            {
+                spec.artifact_paths.push(self.config.artifact_name.clone());
+            }
 
-        // Step 3: Pull candidate artifact directly (zero inbound callbacks).
-        let mut candidate_bytes = self
-            .sandbox
-            .download_artifact(&done.id, &self.config.artifact_name)?;
+            let submitted = self.train.submit_train_job(&spec)?;
+            if let Some(cb) = progress_cb {
+                cb(&submitted.as_progress_status());
+            }
+            let done = self.train.wait_train_job_until_done_with_progress(
+                &submitted.id,
+                self.config.poll_interval,
+                self.config.max_wait,
+                |st| {
+                    if let Some(cb) = progress_cb {
+                        cb(&st.as_progress_status());
+                    }
+                },
+            )?;
+            if !done.is_success() {
+                self.record_lineage_outcome(
+                    "failed",
+                    self.config.schema_hash,
+                    0.0,
+                    None,
+                    None,
+                    &done.id,
+                    shard_count,
+                    started_at.elapsed().as_secs(),
+                );
+                return Err(format!(
+                    "train job {} finished unsuccessfully (status={}, exit_code={:?}, error={:?})",
+                    done.id, done.status, done.exit_code, done.error
+                ));
+            }
+            let bytes = self
+                .train
+                .download_train_artifact(&done.id, &self.config.artifact_name)?;
+            (done.id, bytes)
+        } else {
+            let mut spec =
+                SandboxJobSpec::from_config(&self.config.retrain, self.config.job_timeout_secs);
+            spec.dataset_manifest_url = Some(manifest_url.clone());
+            spec.champion_callback_url = None;
+            if !spec
+                .artifact_paths
+                .iter()
+                .any(|p| p == &self.config.artifact_name)
+            {
+                spec.artifact_paths.push(self.config.artifact_name.clone());
+            }
+
+            let submitted = self.sandbox.submit(&spec)?;
+            if let Some(cb) = progress_cb {
+                cb(&submitted);
+            }
+            let done = self.sandbox.wait_until_done_with_progress(
+                &submitted.id,
+                self.config.poll_interval,
+                self.config.max_wait,
+                |st| {
+                    if let Some(cb) = progress_cb {
+                        cb(st);
+                    }
+                },
+            )?;
+            if !done.is_success() {
+                self.record_lineage_outcome(
+                    "failed",
+                    self.config.schema_hash,
+                    0.0,
+                    None,
+                    None,
+                    &done.id,
+                    shard_count,
+                    started_at.elapsed().as_secs(),
+                );
+                return Err(format!(
+                    "sandbox job {} finished unsuccessfully (status={}, exit_code={:?}, error={:?})",
+                    done.id, done.status, done.exit_code, done.error
+                ));
+            }
+            let bytes = self
+                .sandbox
+                .download_artifact(&done.id, &self.config.artifact_name)?;
+            (done.id, bytes)
+        };
+
         if candidate_bytes.is_empty() {
             self.record_lineage_outcome(
                 "failed",
@@ -743,13 +824,13 @@ impl AutoLoopRunner {
                 0.0,
                 None,
                 None,
-                &done.id,
+                &job_id,
                 shard_count,
                 started_at.elapsed().as_secs(),
             );
             return Err(format!(
-                "sandbox job {} returned empty artifact `{}`",
-                done.id, self.config.artifact_name
+                "train/sandbox job {job_id} returned empty artifact `{}`",
+                self.config.artifact_name
             ));
         }
 
@@ -792,7 +873,7 @@ impl AutoLoopRunner {
                     eval.trimmed_mean_top_k,
                     Some(&eval),
                     None,
-                    &done.id,
+                    &job_id,
                     shard_count,
                     started_at.elapsed().as_secs(),
                 );
@@ -846,13 +927,13 @@ impl AutoLoopRunner {
             eval.trimmed_mean_top_k,
             Some(&eval),
             incumbent_ref,
-            &done.id,
+            &job_id,
             shard_count,
             started_at.elapsed().as_secs(),
         );
 
         Ok(AutoLoopRunOutcome {
-            job_id: done.id,
+            job_id,
             manifest_url,
             dataset_hash_prefix,
             candidate_bytes: candidate_bytes.len(),
@@ -1968,5 +2049,197 @@ mod tests {
             ]
         );
         let _ = srv.join();
+    }
+
+    #[test]
+    fn v081_autoloop_runner_uses_first_class_train_jobs_api() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let pol = MultiHeadPolicy::new(
+            4,
+            8,
+            1,
+            vec![0.1; 8 * 4],
+            vec![0.0; 8],
+            vec![vec![0.05; 3 * 8 * 8]],
+            vec![vec![0.0; 3 * 8]],
+            vec![DecisionHead::new("act", 2, 8, vec![0.1; 16], vec![0.0; 2]).unwrap()],
+            vec![0.0; 8],
+            0.0,
+        )
+        .unwrap();
+        let cand_raw = pol.to_bytes();
+        let cand_srv = cand_raw.clone();
+        let base_srv = base.clone();
+
+        // Sequence:
+        //   1: POST /v1/datasets/presign (shard)
+        //   2: PUT  /r2-put/20261201.wt02
+        //   3: POST /v1/datasets/presign (manifest.json)
+        //   4: PUT  /r2-put/manifest.json
+        //   5: POST /v1/train/jobs -> 202 Accepted (verifies mode="wt02", wt02.stream=2, wt02.loops=1)
+        //   6: GET  /v1/train/jobs/tr-99 -> 503 transient (must retry!)
+        //   7: GET  /v1/train/jobs/tr-99 -> 200 succeeded
+        //   8: GET  /v1/train/jobs/tr-99/artifacts/candidate.wrl6 -> 200 bytes
+        let srv = std::thread::spawn(move || {
+            let mut poll_n = 0usize;
+            for stream in listener.incoming().take(8) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+                let body = &req_bytes[he..he + content_len.min(req_bytes.len() - he)];
+
+                if first.starts_with("POST /v1/datasets/presign") {
+                    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    let project = v["project"].as_str().unwrap();
+                    let objs: Vec<serde_json::Value> = v["objects"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|o| {
+                            let key = o["key"].as_str().unwrap();
+                            serde_json::json!({
+                                "key": key,
+                                "status": "upload",
+                                "put_url": format!("{base_srv}/r2-put/{key}")
+                            })
+                        })
+                        .collect();
+                    let rb = serde_json::json!({
+                        "project": project,
+                        "manifest_url": format!("r2://{project}/manifest.json"),
+                        "objects": objs
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        rb.len(),
+                        rb
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if first.starts_with("PUT /r2-put/") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                } else if first.starts_with("POST /v1/train/jobs") {
+                    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(v["name"], "twetch");
+                    assert_eq!(v["mode"], "wt02");
+                    assert_eq!(v["dataset_manifest_url"], "r2://twetch/manifest.json");
+                    assert_eq!(v["wt02"]["stream"], 2);
+                    assert_eq!(v["wt02"]["loops"], 1);
+                    let rb = r#"{"id":"tr-99","job_id":"tr-99","run":99,"mode":"wt02","status":"queued"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        rb.len(),
+                        rb
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if first.starts_with("GET /v1/train/jobs/tr-99/artifacts/") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                        cand_srv.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&cand_srv);
+                } else if first.starts_with("GET /v1/train/jobs/tr-99") {
+                    poll_n += 1;
+                    if poll_n == 1 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 3\r\n\r\n503",
+                        );
+                    } else {
+                        let rb = r#"{"id":"tr-99","job_id":"tr-99","run":99,"status":"succeeded","node":"twonknet-004","exit_code":0,"artifacts":["candidate.wrl6"]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            rb.len(),
+                            rb
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("watt_v081_train_api_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChampionStore::open(root.join("champions")).unwrap();
+        let retrain = AutoRetrainConfig::wt02_default("twetch", 2);
+        let mut cfg = AutoLoopRunConfig::new(retrain, 0x1234_5678);
+        cfg.poll_interval = Duration::from_millis(5);
+        cfg.max_wait = Duration::from_secs(5);
+
+        let runner = AutoLoopRunner::new_keyless(cfg, WattConfig::new(&base, "watt_key"), store);
+        let shard_file = root.join("20261201.wt02");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&shard_file, b"wt02-training-payload-bytes").unwrap();
+        let parts = vec![FilePartitionRef::sealed("20261201.wt02", &shard_file)];
+
+        let (_sync, outcome) = runner
+            .run_once_incremental_files_with_role(
+                root.join("ledger"),
+                "no-pii-v1",
+                &parts,
+                None,
+                None::<fn(&[u8]) -> Result<ReplayAuditReport, String>>,
+                |_role, _bytes| {
+                    Ok(EvalSummary {
+                        num_episodes: 10,
+                        num_active: 10,
+                        mean_return: 1.4,
+                        median_return: 1.3,
+                        median_active_return: 1.3,
+                        trimmed_mean_top_k: 1.25,
+                        win_rate: 0.8,
+                        active_rate: 1.0,
+                        max_drawdown: 0.02,
+                        worst_episode: 0.5,
+                        best_episode: 2.0,
+                    })
+                },
+            )
+            .expect("first-class /v1/train/jobs run succeeds");
+        assert_eq!(outcome.job_id, "tr-99");
+        assert_eq!(outcome.promote, PromoteOutcome::Promoted { generation: 1 });
+
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

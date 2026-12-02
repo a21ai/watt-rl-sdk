@@ -469,3 +469,150 @@ fn v081_quantized_set_transformer_batch4_parity_and_fused_monitor() {
         cos
     );
 }
+
+#[test]
+fn v081_rlvr_token_trajectory_grpo_advantages_and_lora_meta() {
+    use watt_rl_sdk::{
+        grpo_clipped_surrogate, grpo_group_advantages_into, grpo_token_loss, kl_penalty_k3,
+        token_traj_flags, GrpoConfig, LineageEntry, LineageLog, LlmModelCard, LoraAdapterMeta,
+        ModelCard, TokenTrajShardReader, TokenTrajShardWriter, TokenTrajectory,
+    };
+
+    // 1. TokenTrajectory WTR1 binary roundtrip + WTSR streaming shard roundtrip
+    let t1 = TokenTrajectory {
+        ts_ms: 1_700_000_000_001,
+        group_id: 42,
+        schema_hash: 0xfeed_face_cafe_babe,
+        reward: 1.0,
+        flags: token_traj_flags::VERIFIED_PASS,
+        prompt_tokens: vec![151644, 8948, 198, 2610, 525],
+        completion_tokens: vec![200, 300, 400, 500],
+        old_logprobs: vec![-0.4, -0.8, -0.2, -0.1],
+        tags: vec![
+            ("task_id".into(), "rust_evolve_001".into()),
+            ("verifier".into(), "cargo_test".into()),
+        ],
+    };
+    let t2 = TokenTrajectory {
+        ts_ms: 1_700_000_000_002,
+        group_id: 42,
+        schema_hash: 0xfeed_face_cafe_babe,
+        reward: 0.0,
+        flags: token_traj_flags::TRUNCATED,
+        prompt_tokens: vec![151644, 8948, 198],
+        completion_tokens: vec![201, 301],
+        old_logprobs: vec![],
+        tags: vec![],
+    };
+
+    let raw1 = t1.to_bytes().expect("encode WTR1");
+    assert_eq!(&raw1[0..4], b"WTR1");
+    assert_eq!(TokenTrajectory::decode(&raw1).expect("decode WTR1"), t1);
+
+    let mut shard_bytes = Vec::new();
+    {
+        let mut w = TokenTrajShardWriter::new(&mut shard_bytes).unwrap();
+        w.append(&t1).unwrap();
+        w.append(&t2).unwrap();
+        assert_eq!(w.records_written(), 2);
+        w.flush().unwrap();
+    }
+    assert_eq!(&shard_bytes[0..4], b"WTSR");
+    let mut r = TokenTrajShardReader::new(shard_bytes.as_slice()).unwrap();
+    assert_eq!(r.next_record().unwrap().as_ref(), Some(&t1));
+    assert_eq!(r.next_record().unwrap().as_ref(), Some(&t2));
+    assert_eq!(r.next_record().unwrap(), None);
+
+    // 2. Zero-alloc GRPO group advantage normalization + zero-variance handling
+    // Group 10: [0.0, 1.0, 0.0, 1.0] -> mean=0.5, std=0.5 -> [-1, +1, -1, +1]
+    // Group 20: [1.0, 1.0, 1.0]      -> zero variance -> [0, 0, 0]
+    let gids = [10u64, 20, 10, 20, 10, 20, 10];
+    let rews = [0.0f32, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+    let mut advs = [0.0f32; 7];
+    let cfg = GrpoConfig::default();
+    let (written, allocs) =
+        watt_alloc_count::count(|| grpo_group_advantages_into(&gids, &rews, cfg, &mut advs));
+    assert_eq!(allocs, 0, "grpo_group_advantages_into must be 0-alloc");
+    assert_eq!(written, 7);
+    assert!((advs[0] - (-1.0)).abs() < 1e-5);
+    assert!((advs[2] - 1.0).abs() < 1e-5);
+    assert!((advs[4] - (-1.0)).abs() < 1e-5);
+    assert!((advs[6] - 1.0).abs() < 1e-5);
+    assert_eq!(advs[1], 0.0);
+    assert_eq!(advs[3], 0.0);
+    assert_eq!(advs[5], 0.0);
+
+    // Clipped surrogate, k3 KL, and 0-alloc token loss
+    let (obj, ratio) = grpo_clipped_surrogate(-0.5, -0.5, 1.0, 0.2);
+    assert!((ratio - 1.0).abs() < 1e-6);
+    assert!((obj - 1.0).abs() < 1e-6);
+    assert!(kl_penalty_k3(-0.5, -0.5).abs() < 1e-6);
+    assert!(kl_penalty_k3(-0.5, -1.0) > 0.0);
+
+    let new_lps = [-0.35f32, -0.85, -0.15, -0.10];
+    let old_lps = [-0.40f32, -0.80, -0.20, -0.10];
+    let ref_lps = [-0.50f32, -0.75, -0.25, -0.15];
+    let (loss_rep, loss_allocs) = watt_alloc_count::count(|| {
+        grpo_token_loss(&new_lps, &old_lps, Some(&ref_lps), 1.0, cfg)
+    });
+    assert_eq!(loss_allocs, 0, "grpo_token_loss must be 0-alloc");
+    assert_eq!(loss_rep.tokens, 4);
+    assert!(loss_rep.loss.is_finite());
+    assert!(loss_rep.mean_kl >= 0.0);
+
+    // 3. LoraAdapterMeta + ChampionStore sidecar + LineageLog + LlmModelCard
+    let root = std::env::temp_dir().join(format!("watt_v081_lora_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = ChampionStore::open(root.join("champions")).unwrap();
+    let lora = LoraAdapterMeta {
+        base_model_id: "Qwen/Qwen3.5-0.8B".into(),
+        base_model_hash: "sha256:abcdef0123456789".into(),
+        rank: 16,
+        alpha: 32.0,
+        dropout: 0.0,
+        target_modules: vec!["q_proj".into(), "k_proj".into(), "v_proj".into(), "o_proj".into()],
+        adapter_format: "safetensors".into(),
+        max_seq_len: 4096,
+        tokenizer_hash: 0x1122_3344_5566_7788,
+    };
+    let sidecar = lora.write_for_champion_store(&store).unwrap();
+    let sidecar_json = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(sidecar_json.contains("\"base_model_id\":\"Qwen/Qwen3.5-0.8B\""));
+    assert!(sidecar_json.contains("\"rank\":16"));
+
+    let lineage = LineageLog::for_champion_store(&store).unwrap();
+    lineage
+        .append(&LineageEntry {
+            generation: 1,
+            ts_ms: 1_700_000_000_000,
+            schema_hash: 0xfeed_face_cafe_babe,
+            verdict: "promoted".into(),
+            val_score: 0.72,
+            lift_vs_gen0_pct: None,
+            lift_vs_incumbent_pct: Some(12.5),
+            metrics: lora.to_lineage_metrics(),
+            job_id: Some("job-grpo-1".into()),
+            shard_count: Some(4),
+            duration_secs: Some(180),
+        })
+        .unwrap();
+    let recent = lineage.read_recent(8).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].metrics.len(), 2);
+
+    let llm_card = LlmModelCard {
+        card: ModelCard {
+            vertical_id: "rust-evolve".into(),
+            title: "Rust Evolve Qwen3.5-0.8B LoRA".into(),
+            description: "GRPO RLVR code-evolution policy".into(),
+            features: vec![],
+            heads: vec![],
+        },
+        lora,
+    };
+    let llm_json = llm_card.to_json();
+    assert!(llm_json.contains("\"base_model_id\":\"Qwen/Qwen3.5-0.8B\""));
+    assert!(llm_json.contains("\"vertical_id\":\"rust-evolve\""));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

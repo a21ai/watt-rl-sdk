@@ -44,11 +44,13 @@ pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod quant;
+pub mod rlvr;
 pub mod rng;
 pub mod shadow;
 pub mod split;
 pub mod tape;
 pub mod text;
+pub mod train;
 pub mod transformer;
 pub mod ttc;
 
@@ -106,6 +108,12 @@ pub use quant::{
     dot_i8_simd16, quantize_vec_i8, Q8Matrix, QuantizedSetLayer, QuantizedSetTransformer,
     QuantizedSetTransformerScratch,
 };
+pub use rlvr::{
+    grpo_clipped_surrogate, grpo_group_advantages, grpo_group_advantages_into, grpo_token_loss,
+    kl_penalty_k3, token_traj_flags, GrpoConfig, GrpoLossReport, LlmModelCard, LoraAdapterMeta,
+    TokenTrajShardReader, TokenTrajShardWriter, TokenTrajectory, TOKEN_TRAJ_MAGIC,
+    TOKEN_TRAJ_SHARD_MAGIC, TOKEN_TRAJ_VERSION,
+};
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
 pub use shadow::{
     decode_state_checkpoint, encode_state_checkpoint, CheckpointMeta, LogError, ShadowLogger,
@@ -122,6 +130,10 @@ pub use tape::{
     WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
+pub use train::{
+    GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec,
+    TrainMode, Wt02TrainConfig,
+};
 pub use transformer::{
     SetTransformer, SetTransformerLayer, SetTransformerScratch, MAX_SET_ENTITIES, MAX_SET_LAYERS,
     SET_TRANSFORMER_MAGIC, SET_TRANSFORMER_VERSION,
