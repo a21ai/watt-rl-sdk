@@ -731,13 +731,7 @@ fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
     let grpo_space = ProteinSpace::lora_grpo_default();
     let mut grpo_cfg = GrpoTrainConfig {
         base_model: "Qwen/Qwen3.5-0.8B".into(),
-        rank: None,
-        alpha: None,
-        epochs: None,
-        lr: None,
-        group_size: None,
-        out: None,
-        extra_args: vec![],
+        ..GrpoTrainConfig::default()
     };
     grpo_space.baseline_config().apply_to_grpo(&mut grpo_cfg);
     assert_eq!(grpo_cfg.rank, Some(16));
@@ -822,4 +816,66 @@ fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
     assert_eq!(resumed.observations().len(), 24);
     assert!((resumed.best().unwrap().score - protein_best).abs() < 1e-6);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
+    use watt_rl_sdk::{GrpoTrainConfig, LoraSftTrainConfig, TrainJobSpec};
+
+    // None -> omitted from JSON
+    let sft_none = TrainJobSpec::lora_sft(
+        "rust-evolve-sft",
+        "r2://rust-evolve/sft/manifest.json",
+        LoraSftTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".into(),
+            rank: Some(16),
+            ..LoraSftTrainConfig::default()
+        },
+    );
+    let sft_none_json = sft_none.to_json();
+    assert!(!sft_none_json.contains("init_adapter_url"));
+
+    // Some(...) -> serialized in JSON for SFT warm-start
+    let sft_some = TrainJobSpec::lora_sft(
+        "rust-evolve-sft-gen2",
+        "r2://rust-evolve/sft/manifest.json",
+        LoraSftTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".into(),
+            rank: Some(16),
+            init_adapter_url: Some("r2://rust-evolve/adapters/sft-gen1.safetensors".into()),
+            ..LoraSftTrainConfig::default()
+        },
+    );
+    let sft_some_json = sft_some.to_json();
+    assert!(sft_some_json.contains(
+        "\"init_adapter_url\":\"r2://rust-evolve/adapters/sft-gen1.safetensors\""
+    ));
+
+    // GRPO None -> omitted; Some(...) -> serialized for SFT -> GRPO or Gen-N -> Gen-N+1 chaining
+    let grpo_none = TrainJobSpec::grpo(
+        "rust-evolve-grpo",
+        "r2://rust-evolve/grpo/manifest.json",
+        GrpoTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".into(),
+            group_size: Some(8),
+            ..GrpoTrainConfig::default()
+        },
+    );
+    assert!(!grpo_none.to_json().contains("init_adapter_url"));
+
+    let grpo_some = TrainJobSpec::grpo(
+        "rust-evolve-grpo-gen2",
+        "r2://rust-evolve/grpo/manifest.json",
+        GrpoTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".into(),
+            rank: Some(16),
+            group_size: Some(8),
+            init_adapter_url: Some("https://cdn.area21.io/adapters/gen1.safetensors".into()),
+            ..GrpoTrainConfig::default()
+        },
+    );
+    let grpo_some_json = grpo_some.to_json();
+    assert!(grpo_some_json.contains(
+        "\"init_adapter_url\":\"https://cdn.area21.io/adapters/gen1.safetensors\""
+    ));
 }

@@ -135,7 +135,7 @@ pub struct PpoCabiTrainConfig {
 }
 
 /// Typed config for `mode: "lora-sft"`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LoraSftTrainConfig {
     pub base_model: String,
@@ -144,11 +144,17 @@ pub struct LoraSftTrainConfig {
     pub epochs: Option<u32>,
     pub lr: Option<f32>,
     pub out: Option<String>,
+    /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for warm-start chaining.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
 }
 
 /// Typed config for `mode: "grpo"`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GrpoTrainConfig {
     pub base_model: String,
@@ -158,6 +164,13 @@ pub struct GrpoTrainConfig {
     pub lr: Option<f32>,
     pub group_size: Option<u32>,
     pub out: Option<String>,
+    /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for SFT -> GRPO or
+    /// Gen-N -> Gen-N+1 continuous GRPO chaining.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
 }
 
@@ -501,6 +514,11 @@ impl TrainJobSpec {
                 push_opt_f32(&mut out, l.lr);
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, l.out.as_deref());
+                if let Some(ref init_url) = l.init_adapter_url {
+                    out.push_str(",\"init_adapter_url\":\"");
+                    push_json_esc(&mut out, init_url);
+                    out.push('"');
+                }
                 out.push_str(",\"extra_args\":");
                 push_str_array(&mut out, &l.extra_args);
                 out.push('}');
@@ -530,6 +548,11 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, g.group_size);
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, g.out.as_deref());
+                if let Some(ref init_url) = g.init_adapter_url {
+                    out.push_str(",\"init_adapter_url\":\"");
+                    push_json_esc(&mut out, init_url);
+                    out.push('"');
+                }
                 out.push_str(",\"extra_args\":");
                 push_str_array(&mut out, &g.extra_args);
                 out.push('}');
