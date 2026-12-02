@@ -115,32 +115,22 @@ impl QuantizedVec {
                 q: Vec::new(),
             };
         }
-        let mut norm_sq = 0.0f32;
-        for &v in &raw[..n] {
-            if v.is_finite() {
-                norm_sq = v.mul_add(v, norm_sq);
-            }
-        }
-        let inv_norm = if norm_sq > 1e-12 {
-            1.0 / norm_sq.sqrt()
-        } else {
-            1.0
-        };
-        let mut max_abs = 0.0f32;
-        for &v in &raw[..n] {
-            if v.is_finite() {
-                let a = (v * inv_norm).abs();
-                if a > max_abs {
-                    max_abs = a;
-                }
-            }
-        }
-        let scale = if max_abs > 1e-9 { max_abs / 127.0 } else { 1.0 };
-        let inv_s = inv_norm / scale;
+        let src = &raw[..n];
+        let (scale, inv_s, all_finite) = matryoshka_norm_and_scale(src);
         let mut q = Vec::with_capacity(n);
-        for &v in &raw[..n] {
-            let val = if v.is_finite() { v * inv_s } else { 0.0 };
-            q.push(val.round().clamp(-127.0, 127.0) as i8);
+        if all_finite {
+            q.extend(
+                src.iter()
+                    .map(|&v| crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8),
+            );
+        } else {
+            q.extend(src.iter().map(|&v| {
+                if v.is_finite() {
+                    crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8
+                } else {
+                    0i8
+                }
+            }));
         }
         Self { scale, q }
     }
@@ -175,9 +165,7 @@ impl QuantizedVec {
             buf.reserve(total - buf.capacity());
         }
         buf.extend_from_slice(&self.scale.to_le_bytes());
-        for &b in &self.q {
-            buf.push(b as u8);
-        }
+        buf.extend(self.q.iter().map(|&b| b as u8));
     }
 
     /// Decode from compact `4 + D` bytes.
@@ -294,41 +282,85 @@ impl<'a> QuantizedVecRef<'a> {
     }
 }
 
-/// Zero-allocation Matryoshka slice + L2-normalize + symmetric `int8` quantization into stack array.
-///
-/// Returns `scale` so `scale * out_q[i] ≈ normalized_prefix[i]`.
-#[inline]
-pub fn quantize_matryoshka_into<const D: usize>(raw: &[f32], out_q: &mut [i8; D]) -> f32 {
-    out_q.fill(0);
-    let n = raw.len().min(D);
-    if n == 0 {
-        return 1.0;
-    }
-    let mut norm_sq = 0.0f32;
-    for &v in &raw[..n] {
-        if v.is_finite() {
-            norm_sq = v.mul_add(v, norm_sq);
+/// Single-pass 4-wide SIMD norm + max-abs calculation for Matryoshka L2+int8 quantization.
+/// Exploits `max(|v * inv_norm|) == max(|v|) * inv_norm` to avoid a second pass over `src`.
+#[inline(always)]
+fn matryoshka_norm_and_scale(src: &[f32]) -> (f32, f32, bool) {
+    let all_finite = src.iter().all(|v| v.is_finite());
+    let (norm_sq, raw_max_abs) = if all_finite {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut m0 = 0.0f32;
+        let mut m1 = 0.0f32;
+        let mut m2 = 0.0f32;
+        let mut m3 = 0.0f32;
+        let (chunks, rem) = src.as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            s0 = a.mul_add(a, s0);
+            s1 = b.mul_add(b, s1);
+            s2 = c.mul_add(c, s2);
+            s3 = d.mul_add(d, s3);
+            m0 = m0.max(a.abs());
+            m1 = m1.max(b.abs());
+            m2 = m2.max(c.abs());
+            m3 = m3.max(d.abs());
         }
-    }
+        let mut ns = (s0 + s1) + (s2 + s3);
+        let mut ma = m0.max(m1).max(m2.max(m3));
+        for &v in rem {
+            ns = v.mul_add(v, ns);
+            ma = ma.max(v.abs());
+        }
+        (ns, ma)
+    } else {
+        let mut ns = 0.0f32;
+        let mut ma = 0.0f32;
+        for &v in src {
+            if v.is_finite() {
+                ns = v.mul_add(v, ns);
+                ma = ma.max(v.abs());
+            }
+        }
+        (ns, ma)
+    };
     let inv_norm = if norm_sq > 1e-12 {
         1.0 / norm_sq.sqrt()
     } else {
         1.0
     };
-    let mut max_abs = 0.0f32;
-    for &v in &raw[..n] {
-        if v.is_finite() {
-            let a = (v * inv_norm).abs();
-            if a > max_abs {
-                max_abs = a;
-            }
-        }
-    }
+    let max_abs = raw_max_abs * inv_norm;
     let scale = if max_abs > 1e-9 { max_abs / 127.0 } else { 1.0 };
-    let inv_s = inv_norm / scale;
-    for (dst, &v) in out_q[..n].iter_mut().zip(&raw[..n]) {
-        let val = if v.is_finite() { v * inv_s } else { 0.0 };
-        *dst = val.round().clamp(-127.0, 127.0) as i8;
+    (scale, inv_norm / scale, all_finite)
+}
+
+/// Zero-allocation Matryoshka slice + L2-normalize + symmetric `int8` quantization into stack array.
+///
+/// Returns `scale` so `scale * out_q[i] ≈ normalized_prefix[i]`.
+#[inline]
+pub fn quantize_matryoshka_into<const D: usize>(raw: &[f32], out_q: &mut [i8; D]) -> f32 {
+    let n = raw.len().min(D);
+    if n < D {
+        out_q[n..].fill(0);
+    }
+    if n == 0 {
+        return 1.0;
+    }
+    let src = &raw[..n];
+    let (scale, inv_s, all_finite) = matryoshka_norm_and_scale(src);
+    if all_finite {
+        for (dst, &v) in out_q[..n].iter_mut().zip(src) {
+            *dst = crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8;
+        }
+    } else {
+        for (dst, &v) in out_q[..n].iter_mut().zip(src) {
+            *dst = if v.is_finite() {
+                crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8
+            } else {
+                0i8
+            };
+        }
     }
     scale
 }

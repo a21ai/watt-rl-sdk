@@ -316,20 +316,25 @@ impl CentroidBank {
         if vec.q.len() != self.dim {
             return;
         }
-        let alpha = self.alpha;
-        let entry = self
-            .centroids
-            .entry(entity_id)
-            .or_insert_with(|| vec![0.0; self.dim]);
-        let is_new = entry.iter().all(|&v| v == 0.0);
-        for (dst, &q) in entry.iter_mut().zip(&vec.q) {
-            let x = (q as f32) * vec.scale;
-            *dst = if is_new {
-                x
+        let scale = vec.scale;
+        if let Some(entry) = self.centroids.get_mut(&entity_id) {
+            let is_new = entry.first().copied() == Some(0.0) && entry.iter().all(|&v| v == 0.0);
+            if is_new {
+                for (dst, &q) in entry.iter_mut().zip(&vec.q) {
+                    *dst = (q as f32) * scale;
+                }
             } else {
-                *dst * (1.0 - alpha) + x * alpha
-            };
+                let alpha = self.alpha;
+                let inv_alpha = 1.0 - alpha;
+                let scale_alpha = scale * alpha;
+                for (dst, &q) in entry.iter_mut().zip(&vec.q) {
+                    *dst = (q as f32).mul_add(scale_alpha, *dst * inv_alpha);
+                }
+            }
+            return;
         }
+        let init: Vec<f32> = vec.q.iter().map(|&q| (q as f32) * scale).collect();
+        self.centroids.insert(entity_id, init);
     }
 
     /// Quantized snapshot of `entity_id`'s current centroid, if present.

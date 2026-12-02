@@ -7,8 +7,10 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use watt_rl_sdk::embed::{
-    cosine_i8, dot_i8_simd16, max_and_mean_cosine_i8, QuantizedVec, QuantizedVecRef,
+    cosine_i8, dot_i8_simd16, max_and_mean_cosine_i8, quantize_matryoshka_into, QuantizedVec,
+    QuantizedVecRef,
 };
+use watt_rl_sdk::eval::{summarize_episodes_in_place, Wt02LockboxEvaluator};
 use watt_rl_sdk::guard::{guard_continuous_outputs, OutputBound, STREAM_DECISION};
 use watt_rl_sdk::index::{CentroidBank, Int8Index};
 use watt_rl_sdk::math::{fast_exp_neg_f32, fast_ln_f32, fast_tanh_f32, normalize_obs_f32};
@@ -18,8 +20,12 @@ use watt_rl_sdk::policy::MinGruPolicy;
 use watt_rl_sdk::rlvr::{grpo_group_advantages_into, grpo_token_loss, GrpoConfig};
 use watt_rl_sdk::rng::Rng;
 use watt_rl_sdk::sweep::{Protein, ProteinConfig, ProteinSpace};
-use watt_rl_sdk::tape::{RecordKind, SlidingWindowExtractor, TapeRecordRef};
+use watt_rl_sdk::tape::{
+    encode_record_slices_full, record_flags, RecordKind, SlidingWindowExtractor, TapeKey,
+    TapeRecordRef,
+};
 use watt_rl_sdk::text::hash_bag_into;
+use watt_rl_sdk::transformer::SetTransformer;
 
 fn bench<F: FnMut()>(name: &str, iters: usize, mut f: F) {
     if let Some(filter) = std::env::args().nth(1) {
@@ -370,5 +376,107 @@ fn main() {
     bench("[v086] normalize_obs_f32 (128-dim)", 1_000_000, || {
         normalize_obs_f32(&mut buf128, black_box(&means), black_box(&inv_stds), 5.0);
         black_box(&buf128);
+    });
+
+    // --- Round 2 [r2] benchmarks ---
+    bench("[r2] CentroidBank::update_i8 (128-dim)", 1_000_000, || {
+        cbank.update_i8(42, black_box(&query));
+    });
+
+    let mut q_stack = [0i8; 128];
+    bench("[r2] quantize_matryoshka_into (128-dim)", 1_000_000, || {
+        black_box(quantize_matryoshka_into(black_box(&raw128), &mut q_stack));
+        black_box(&q_stack);
+    });
+
+    let ep_returns_src: Vec<f32> = (0..1024)
+        .map(|i| if i % 5 == 0 { 0.0 } else { rng.next_f32() * 4.0 - 1.5 })
+        .collect();
+    let mut ep_buf = ep_returns_src.clone();
+    bench("[r2] summarize_episodes_in_place (1024 eps)", 20_000, || {
+        ep_buf.copy_from_slice(&ep_returns_src);
+        black_box(summarize_episodes_in_place(black_box(&mut ep_buf), 5));
+    });
+
+    let mut eval_blobs: Vec<(TapeKey, Vec<u8>)> = Vec::with_capacity(512);
+    for seq in 0..256u64 {
+        let mut b = Vec::new();
+        encode_record_slices_full(
+            RecordKind::Decision,
+            0,
+            1_700_000_000 + (seq as i64) * 1000,
+            1,
+            0,
+            0,
+            &obs64,
+            None,
+            &[1i32],
+            &[],
+            0.0,
+            &mut b,
+        )
+        .unwrap();
+        eval_blobs.push((TapeKey::new(*b"20261202", seq), b));
+        let mut rb = Vec::new();
+        let seq_words = [(seq & 0xFFFF_FFFF) as i32, (seq >> 32) as i32];
+        encode_record_slices_full(
+            RecordKind::Reward,
+            record_flags::HAS_REWARD,
+            1_700_000_500 + (seq as i64) * 1000,
+            1,
+            0,
+            0,
+            &[],
+            None,
+            &seq_words,
+            &[],
+            ((seq % 7) as f32) - 2.0,
+            &mut rb,
+        )
+        .unwrap();
+        eval_blobs.push((TapeKey::new(*b"20261202", 10_000 + seq), rb));
+    }
+    let eval_entries: Vec<(TapeKey, &[u8])> = eval_blobs
+        .iter()
+        .map(|(k, b)| (*k, b.as_slice()))
+        .collect();
+    bench("[r2] Wt02LockboxEvaluator (512 recs)", 5_000, || {
+        black_box(Wt02LockboxEvaluator::evaluate_keyed_correlated(
+            black_box(&eval_entries),
+            3,
+            |_rec, rew| rew,
+        ));
+    });
+
+    bench("[r2] guard_continuous_outputs (16 clean)", 2_000_000, || {
+        black_box(guard_continuous_outputs(
+            black_box(&mut g_out),
+            black_box(&g_bounds),
+        ));
+    });
+
+    let head32 = DecisionHead::with_kind(
+        "disc32",
+        HeadKind::Discrete,
+        32,
+        128,
+        (0..32 * 128).map(|_| rng.next_f32() - 0.5).collect(),
+        vec![0.0; 32],
+    )
+    .unwrap();
+    let mask32 = [1u8; 32];
+    let x128: Vec<f32> = (0..128).map(|_| rng.next_f32() - 0.5).collect();
+    bench("[r2] DecisionHead::argmax_masked (32x128)", 500_000, || {
+        black_box(head32.argmax_masked(black_box(&x128), black_box(&mask32)));
+    });
+
+    let st = SetTransformer::new_deterministic(32, 64, 4, 128, 2, 4, 42).unwrap();
+    let mut st_scratch = st.new_scratch(32);
+    let st_entities: Vec<f32> = (0..32 * 32).map(|_| rng.next_f32() - 0.5).collect();
+    let mut st_scores = vec![0.0f32; 32 * 4];
+    bench("[r2] SetTransformer::forward_into (32x32->64x2)", 1_000, || {
+        st.forward_into(black_box(&st_entities), 32, &mut st_scratch, &mut st_scores)
+            .unwrap();
+        black_box(&st_scores);
     });
 }

@@ -256,23 +256,61 @@ impl DecisionHead {
     #[must_use]
     pub fn argmax_masked(&self, x: &[f32], mask: &[u8]) -> usize {
         let h = x.len();
+        let n = self.num_actions.min(mask.len());
         let mut best_a = usize::MAX;
         let mut best_v = f32::NEG_INFINITY;
-        for (a, ((row, &b), &valid)) in self
-            .weight
-            .chunks_exact(h)
-            .zip(self.bias.iter())
-            .zip(mask.iter())
-            .enumerate()
-        {
-            if valid == 0 {
-                continue;
+        let mut a = 0usize;
+        while a + 4 <= n {
+            let m0 = mask[a];
+            let m1 = mask[a + 1];
+            let m2 = mask[a + 2];
+            let m3 = mask[a + 3];
+            if m0 != 0 && m1 != 0 && m2 != 0 && m3 != 0 {
+                // Fast 4-row fused path: load `x` ONCE across 4 valid weight rows.
+                let b0 = a * h;
+                let (d0, d1, d2, d3) = dot4_f32_fma8(
+                    &self.weight[b0..b0 + h],
+                    &self.weight[b0 + h..b0 + 2 * h],
+                    &self.weight[b0 + 2 * h..b0 + 3 * h],
+                    &self.weight[b0 + 3 * h..b0 + 4 * h],
+                    x,
+                );
+                let vals = [
+                    d0 + self.bias[a],
+                    d1 + self.bias[a + 1],
+                    d2 + self.bias[a + 2],
+                    d3 + self.bias[a + 3],
+                ];
+                for (k, &v) in vals.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_a = a + k;
+                    }
+                }
+            } else if (m0 | m1 | m2 | m3) != 0 {
+                for k in 0..4 {
+                    if mask[a + k] != 0 {
+                        let idx = a + k;
+                        let v = dot_f32_fma8(&self.weight[idx * h..(idx + 1) * h], x)
+                            + self.bias[idx];
+                        if v > best_v {
+                            best_v = v;
+                            best_a = idx;
+                        }
+                    }
+                }
             }
-            let v = dot_f32_fma8(row, x) + b;
-            if v > best_v {
-                best_v = v;
-                best_a = a;
+            a += 4;
+        }
+        while a < n {
+            if mask[a] != 0 {
+                let v = dot_f32_fma8(&self.weight[a * h..(a + 1) * h], x) + self.bias[a];
+                if v > best_v {
+                    best_v = v;
+                    best_a = a;
+                }
             }
+            a += 1;
         }
         if best_a == usize::MAX {
             self.argmax(x)
@@ -301,15 +339,23 @@ impl DecisionHead {
         self.project(x, out);
 
         let mut max_v = f32::NEG_INFINITY;
-        for (a, v) in out.iter_mut().enumerate() {
-            let allowed = mask.is_none_or(|m| m.get(a).copied().unwrap_or(0) != 0);
-            if allowed {
+        if let Some(m) = mask {
+            for (a, v) in out.iter_mut().enumerate() {
+                if m.get(a).copied().unwrap_or(0) != 0 {
+                    *v *= inv_t;
+                    if *v > max_v {
+                        max_v = *v;
+                    }
+                } else {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+        } else {
+            for v in out.iter_mut() {
                 *v *= inv_t;
                 if *v > max_v {
                     max_v = *v;
                 }
-            } else {
-                *v = f32::NEG_INFINITY;
             }
         }
         let mut sum = 0.0f32;

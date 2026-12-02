@@ -126,8 +126,19 @@ impl GuardReport {
 /// collapse (`0` allocations).
 #[inline]
 pub fn guard_continuous_outputs(out: &mut [f32], bounds: &[OutputBound]) -> GuardReport {
+    // Fast branchless healthy check: 99.99% of live steps have finite, in-bounds outputs.
+    // Avoids 3 dependent branches and all stores on the clean path.
+    let n = out.len().min(bounds.len());
+    let mut all_ok = true;
+    for (&v, b) in out[..n].iter().zip(&bounds[..n]) {
+        all_ok &= v.is_finite() & (v >= b.min) & (v <= b.max);
+    }
+    if all_ok {
+        return GuardReport::default();
+    }
+
     let mut report = GuardReport::default();
-    for (i, (val, b)) in out.iter_mut().zip(bounds.iter()).enumerate() {
+    for (i, (val, b)) in out[..n].iter_mut().zip(&bounds[..n]).enumerate() {
         let v = *val;
         if !v.is_finite() {
             *val = b.fallback.clamp(b.min, b.max);

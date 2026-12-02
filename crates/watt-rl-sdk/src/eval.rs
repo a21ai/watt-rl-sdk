@@ -107,32 +107,30 @@ pub fn summarize_episodes_in_place(returns: &mut [f32], trim_top_k: usize) -> Ev
     };
 
     // 3. Trimmed mean excluding top `k` best episodes (catches 1-3 outlier reward hacking).
+    //    When `trim_top_k <= n / 2`, subtract the `n - keep` trimmed tail from `sum` in O(k)
+    //    instead of re-summing `keep` elements in O(N).
     let keep = n.saturating_sub(trim_top_k).max(1);
-    let trimmed_sum: f64 = returns[..keep].iter().map(|&v| f64::from(v)).sum();
+    let trimmed_sum: f64 = if n - keep <= keep {
+        let tail_sum: f64 = returns[keep..].iter().map(|&v| f64::from(v)).sum();
+        sum - tail_sum
+    } else {
+        returns[..keep].iter().map(|&v| f64::from(v)).sum()
+    };
     let trimmed_mean_top_k = (trimmed_sum / (keep as f64)) as f32;
 
-    // 4. Median across active episodes (`|r| > 1e-9`) without allocating.
+    // 4. Median across active episodes (`|r| > 1e-9`) in O(log N) via binary search on the
+    //    already-sorted slice (inactive elements `[-1e-9, 1e-9]` form one contiguous band).
     let median_active_return = if active == 0 {
         0.0
     } else {
+        let z_lo = returns.partition_point(|&r| r < -1e-9);
+        let z_hi = z_lo + returns[z_lo..].partition_point(|&r| r <= 1e-9);
+        let z_len = z_hi - z_lo;
         let mid_lo = (active - 1) / 2;
         let mid_hi = active / 2;
-        let mut seen = 0usize;
-        let mut lo_v = 0.0f32;
-        let mut hi_v = 0.0f32;
-        for &r in returns.iter() {
-            if r.abs() > 1e-9 {
-                if seen == mid_lo {
-                    lo_v = r;
-                }
-                if seen == mid_hi {
-                    hi_v = r;
-                    break;
-                }
-                seen += 1;
-            }
-        }
-        0.5 * (lo_v + hi_v)
+        let idx_lo = if mid_lo < z_lo { mid_lo } else { mid_lo + z_len };
+        let idx_hi = if mid_hi < z_lo { mid_hi } else { mid_hi + z_len };
+        0.5 * (returns[idx_lo] + returns[idx_hi])
     };
 
     EvalSummary {
@@ -205,40 +203,42 @@ impl Wt02LockboxEvaluator {
         use crate::tape::{RecordKind, TapeRecordRef};
         use std::collections::HashMap;
 
-        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::new();
+        // Single-pass decode: collect rewards and decision views in ONE pass (50% fewer decodes).
+        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::with_capacity(records.len() / 2);
+        let mut decisions: Vec<(Option<u64>, TapeRecordRef<'a>)> =
+            Vec::with_capacity(records.len() / 2);
         let mut rewards_seen = 0usize;
         for raw in records {
             let Ok(rec) = TapeRecordRef::decode(raw) else {
                 continue;
             };
-            if rec.kind == RecordKind::Reward {
-                rewards_seen += 1;
-                if let Some(seq) = rec.correlated_decision_seq() {
-                    *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+            match rec.kind {
+                RecordKind::Reward => {
+                    rewards_seen += 1;
+                    if let Some(seq) = rec.correlated_decision_seq() {
+                        *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+                    }
                 }
+                RecordKind::Decision => {
+                    decisions.push((rec.decision_seq(), rec));
+                }
+                _ => {}
             }
         }
 
-        let mut decisions_seen = 0usize;
+        let decisions_seen = decisions.len();
         let mut unmatched_decisions = 0usize;
-        let mut returns: Vec<f32> = Vec::new();
-        for raw in records {
-            let Ok(rec) = TapeRecordRef::decode(raw) else {
-                continue;
-            };
-            if rec.kind != RecordKind::Decision {
-                continue;
-            }
-            decisions_seen += 1;
-            let Some(seq) = rec.decision_seq() else {
+        let mut returns: Vec<f32> = Vec::with_capacity(decisions_seen);
+        for (seq_opt, rec) in &decisions {
+            let Some(seq) = seq_opt else {
                 unmatched_decisions += 1;
                 continue;
             };
-            let Some(&joined_reward) = rewards_by_seq.get(&seq) else {
+            let Some(&joined_reward) = rewards_by_seq.get(seq) else {
                 unmatched_decisions += 1;
                 continue;
             };
-            returns.push(score_fn(&rec, joined_reward));
+            returns.push(score_fn(rec, joined_reward));
         }
 
         let matched_decisions = returns.len();
@@ -266,37 +266,38 @@ impl Wt02LockboxEvaluator {
         use crate::tape::{RecordKind, TapeRecordRef};
         use std::collections::HashMap;
 
-        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::new();
+        // Single-pass decode: collect rewards and decision views in ONE pass (50% fewer decodes).
+        let mut rewards_by_seq: HashMap<u64, f32> = HashMap::with_capacity(entries.len() / 2);
+        let mut decisions: Vec<(u64, TapeRecordRef<'a>)> = Vec::with_capacity(entries.len() / 2);
         let mut rewards_seen = 0usize;
-        for &(_key, raw) in entries {
-            let Ok(rec) = TapeRecordRef::decode(raw) else {
-                continue;
-            };
-            if rec.kind == RecordKind::Reward {
-                rewards_seen += 1;
-                if let Some(seq) = rec.correlated_decision_seq() {
-                    *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
-                }
-            }
-        }
-
-        let mut decisions_seen = 0usize;
-        let mut unmatched_decisions = 0usize;
-        let mut returns: Vec<f32> = Vec::new();
         for &(key, raw) in entries {
             let Ok(rec) = TapeRecordRef::decode(raw) else {
                 continue;
             };
-            if rec.kind != RecordKind::Decision {
-                continue;
+            match rec.kind {
+                RecordKind::Reward => {
+                    rewards_seen += 1;
+                    if let Some(seq) = rec.correlated_decision_seq() {
+                        *rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+                    }
+                }
+                RecordKind::Decision => {
+                    let seq = rec.decision_seq().unwrap_or_else(|| key.seq());
+                    decisions.push((seq, rec));
+                }
+                _ => {}
             }
-            decisions_seen += 1;
-            let seq = rec.decision_seq().unwrap_or_else(|| key.seq());
-            let Some(&joined_reward) = rewards_by_seq.get(&seq) else {
+        }
+
+        let decisions_seen = decisions.len();
+        let mut unmatched_decisions = 0usize;
+        let mut returns: Vec<f32> = Vec::with_capacity(decisions_seen);
+        for (seq, rec) in &decisions {
+            let Some(&joined_reward) = rewards_by_seq.get(seq) else {
                 unmatched_decisions += 1;
                 continue;
             };
-            returns.push(score_fn(&rec, joined_reward));
+            returns.push(score_fn(rec, joined_reward));
         }
 
         let matched_decisions = returns.len();
