@@ -7,6 +7,7 @@
 //! zero pod restarts.
 
 use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -358,6 +359,8 @@ pub struct ChampionWatchStats {
     pub last_error: Option<String>,
 }
 
+type OnErrorHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Keyless (`WATT_API_KEY`) or direct-R2 watcher that polls `r2://<project>/champion/manifest.json`,
 /// verifies `sha256` and `WMD1` `schema_hash`, and atomically installs new champions into
 /// [`ChampionStore`] so live runtimes hot-reload with zero downtime.
@@ -371,6 +374,7 @@ pub struct R2ChampionWatcher {
     agent: ureq::Agent,
     poll_interval: Duration,
     expected_schema_hash: Option<u64>,
+    on_error: Option<OnErrorHook>,
     state: Arc<Mutex<ChampionWatchStats>>,
 }
 
@@ -435,6 +439,7 @@ impl R2ChampionWatcher {
             agent,
             poll_interval: Duration::from_secs(DEFAULT_CHAMPION_POLL_INTERVAL_SECS),
             expected_schema_hash: None,
+            on_error: None,
             state: Arc::new(Mutex::new(ChampionWatchStats {
                 local_generation,
                 local_sha256,
@@ -465,6 +470,17 @@ impl R2ChampionWatcher {
         self
     }
 
+    /// Route background `poll_once` errors into a structured logger (e.g. `tracing::warn!`)
+    /// instead of raw `eprintln!`.
+    #[must_use]
+    pub fn with_on_error<F>(mut self, on_error: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.on_error = Some(Arc::new(on_error));
+        self
+    }
+
     /// Read current watcher telemetry snapshot.
     #[must_use]
     pub fn stats(&self) -> ChampionWatchStats {
@@ -485,6 +501,10 @@ impl R2ChampionWatcher {
     /// - On any network error, corrupt hash, or schema mismatch, returns `Err` and **never**
     ///   modifies the live incumbent on disk.
     pub fn poll_once(&self) -> Result<ChampionSyncOutcome, String> {
+        self.poll_once_tracked().map(|(outcome, _)| outcome)
+    }
+
+    fn poll_once_tracked(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
         let res = self.poll_once_inner();
         if let Ok(mut st) = self.state.lock() {
             match &res {
@@ -501,9 +521,9 @@ impl R2ChampionWatcher {
         res
     }
 
-    fn poll_once_inner(&self) -> Result<ChampionSyncOutcome, String> {
+    fn poll_once_inner(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
         let Some(manifest_bytes) = self.fetch_object_opt(CHAMPION_MANIFEST_KEY)? else {
-            return Ok(ChampionSyncOutcome::NoRemoteManifest);
+            return Ok((ChampionSyncOutcome::NoRemoteManifest, None));
         };
         let manifest_str = std::str::from_utf8(&manifest_bytes)
             .map_err(|e| format!("remote champion manifest is not UTF-8: {e}"))?;
@@ -520,10 +540,13 @@ impl R2ChampionWatcher {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case(&manifest.sha256));
         if manifest.generation <= local_gen && same_hash {
-            return Ok(ChampionSyncOutcome::UpToDate {
-                generation: local_gen,
-                sha256: manifest.sha256,
-            });
+            return Ok((
+                ChampionSyncOutcome::UpToDate {
+                    generation: local_gen,
+                    sha256: manifest.sha256,
+                },
+                None,
+            ));
         }
 
         // Pre-check schema_hash against runtime expectation before downloading weights.
@@ -572,17 +595,20 @@ impl R2ChampionWatcher {
             st.reloads = st.reloads.saturating_add(1);
         }
 
-        Ok(ChampionSyncOutcome::Updated {
-            local_generation,
-            manifest: Box::new(manifest),
-        })
+        Ok((
+            ChampionSyncOutcome::Updated {
+                local_generation,
+                manifest: Box::new(manifest),
+            },
+            Some(wrl6_bytes),
+        ))
     }
 
     /// Spawn a lightweight background thread polling at `poll_interval` (default `60s`).
     ///
     /// Performs one immediate check on startup, then polls periodically until the returned
-    /// [`ChampionWatchHandle`] is stopped or dropped. Transient network/R2 errors are logged
-    /// and never disturb the live incumbent.
+    /// [`ChampionWatchHandle`] is stopped or dropped. Transient network/R2 errors are routed to
+    /// [`Self::with_on_error`] (or `eprintln!` if unset) and never disturb the live incumbent.
     #[must_use]
     pub fn spawn(self) -> ChampionWatchHandle {
         self.spawn_with_callback(|_| {})
@@ -594,23 +620,41 @@ impl R2ChampionWatcher {
     where
         F: Fn(&ChampionManifest) + Send + 'static,
     {
+        self.spawn_with_bytes_callback(move |manifest, _, _| on_update(manifest))
+    }
+
+    /// Same as [`Self::spawn`], invoking `on_update(&manifest, &champion_path, &bytes)` with the
+    /// already-verified in-memory checkpoint bytes so callers never have to re-read `champion_path()`
+    /// from disk.
+    #[must_use]
+    pub fn spawn_with_bytes_callback<F>(self, on_update: F) -> ChampionWatchHandle
+    where
+        F: Fn(&ChampionManifest, &Path, &[u8]) + Send + 'static,
+    {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let stats = Arc::clone(&self.state);
         let interval = self.poll_interval;
         let project = self.project.clone();
+        let champion_path = self.store.champion_path();
 
         let join = thread::Builder::new()
             .name(format!("watt-champion-watch-{project}"))
             .spawn(move || {
                 loop {
-                    match self.poll_once() {
-                        Ok(ChampionSyncOutcome::Updated { manifest, .. }) => {
-                            on_update(&manifest);
+                    match self.poll_once_tracked() {
+                        Ok((ChampionSyncOutcome::Updated { manifest, .. }, Some(bytes))) => {
+                            on_update(&manifest, &champion_path, &bytes);
                         }
-                        Ok(ChampionSyncOutcome::NoRemoteManifest | ChampionSyncOutcome::UpToDate { .. }) => {}
+                        Ok(_) => {}
                         Err(e) => {
-                            eprintln!("watt-client: champion watcher ({project}) poll error: {e}");
+                            if let Some(ref hook) = self.on_error {
+                                hook(&e);
+                            } else {
+                                eprintln!(
+                                    "watt-client: champion watcher ({project}) poll error: {e}"
+                                );
+                            }
                         }
                     }
                     let deadline = Instant::now() + interval;
@@ -1291,5 +1335,87 @@ mod tests {
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_lora);
+    }
+
+    #[test]
+    fn v085_spawn_with_bytes_callback_and_structured_on_error_hook() {
+        let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let corrupt_key = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base_url, srv) =
+            spawn_mock_r2_server(Arc::clone(&r2_db), Arc::clone(&corrupt_key), Arc::clone(&stop));
+
+        let dir = std::env::temp_dir().join(format!("watt_v085_bytes_cb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChampionStore::open(&dir).expect("open ChampionStore");
+        let cfg = WattConfig::new(&base_url, "test-watt-api-key");
+        let schema_v1: u64 = 0x1122_3344_5566_7788;
+
+        let publisher = R2ChampionPublisher::from_watt_config(&cfg);
+        let wrl6_gen1 = make_stamped_wrl6(4, 8, schema_v1, 3.25);
+        let m1 = ChampionManifest {
+            generation: 1,
+            schema_hash: schema_v1,
+            lockbox_score: 0.88,
+            source: "autopilot".to_string(),
+            ..ChampionManifest::default()
+        };
+        publisher.publish("asg", &wrl6_gen1, &m1).unwrap();
+
+        let received = Arc::new(Mutex::new(Option::<(u64, std::path::PathBuf, Vec<u8>)>::None));
+        let received_cb = Arc::clone(&received);
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let errors_cb = Arc::clone(&errors);
+
+        let handle = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
+            .with_poll_interval(Duration::from_millis(60))
+            .with_expected_schema_hash(schema_v1)
+            .with_on_error(move |err| {
+                errors_cb.lock().unwrap().push(err.to_string());
+            })
+            .spawn_with_bytes_callback(move |manifest, path, bytes| {
+                *received_cb.lock().unwrap() =
+                    Some((manifest.generation, path.to_path_buf(), bytes.to_vec()));
+            });
+
+        // Wait up to 2s for initial poll to deliver in-memory bytes to callback
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let (gen, path, bytes) = received
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("spawn_with_bytes_callback must fire on gen-1");
+        assert_eq!(gen, 1);
+        assert_eq!(path, store.champion_path());
+        assert_eq!(bytes, wrl6_gen1);
+
+        // Publish gen-2 with wrong schema_hash -> triggers structured on_error hook (no panic/eprintln)
+        let bad_wrl6 = make_stamped_wrl6(4, 8, 0xAAAA_BBBB_CCCC_DDDD, 9.0);
+        let m2 = ChampionManifest {
+            generation: 2,
+            schema_hash: 0xAAAA_BBBB_CCCC_DDDD,
+            lockbox_score: 0.99,
+            source: "autopilot".to_string(),
+            ..ChampionManifest::default()
+        };
+        publisher.publish("asg", &bad_wrl6, &m2).unwrap();
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && errors.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let errs = errors.lock().unwrap().clone();
+        assert!(
+            errs.iter().any(|e| e.contains("schema_hash")),
+            "expected structured on_error hook to capture schema_hash error, got {errs:?}"
+        );
+
+        handle.stop();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
