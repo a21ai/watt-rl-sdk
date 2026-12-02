@@ -33,6 +33,8 @@ pub fn sdk_version_tuple() -> (u16, u16, u16) {
 pub const POLICY_FOOTER_MAGIC: [u8; 4] = *b"WMD1";
 /// Fixed size of the `WMD1` trailing footer in bytes (includes `schema_hash: u64`).
 pub const POLICY_FOOTER_BYTES: usize = 56;
+/// Bitmask in [`PolicyMetadata::flags`] encoding the trained recurrent loop depth (`0` = default 1, `1..=8`).
+pub const POLICY_FLAG_LOOPS_MASK: u16 = 0x000F;
 
 /// Self-describing metadata stored in a trailing `WMD1` footer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +141,36 @@ impl PolicyMetadata {
             buf.truncate(len);
         }
         buf.extend_from_slice(&self.to_bytes());
+    }
+
+    /// Trained recurrent loop depth encoded in `flags` (`1..=8`, returning `1` when unset/legacy).
+    #[inline]
+    #[must_use]
+    pub const fn loops(&self) -> u8 {
+        let raw = (self.flags & POLICY_FLAG_LOOPS_MASK) as u8;
+        if raw == 0 {
+            1
+        } else if raw > 8 {
+            8
+        } else {
+            raw
+        }
+    }
+
+    /// Stamp the trained recurrent loop depth (`1..=8`) into `flags` so `ManagedEngine` honors
+    /// `loops > 1` automatically on hot-reload with zero train↔infer skew.
+    #[inline]
+    #[must_use]
+    pub const fn with_loops(mut self, loops: u8) -> Self {
+        let clamped = if loops < 1 {
+            1
+        } else if loops > 8 {
+            8
+        } else {
+            loops
+        };
+        self.flags = (self.flags & !POLICY_FLAG_LOOPS_MASK) | (clamped as u16);
+        self
     }
 }
 

@@ -63,6 +63,26 @@ impl LoopedStepConfig {
         }
     }
 
+    /// Fixed-depth looped configuration running exactly `loops` (`1..=8`) recurrent ticks per step
+    /// with no early exit (matches `watt-train --loops <N>` bit-for-bit).
+    #[inline]
+    #[must_use]
+    pub const fn fixed(loops: u8) -> Self {
+        let n = if loops < 1 {
+            1
+        } else if loops > 8 {
+            8
+        } else {
+            loops
+        };
+        Self {
+            min_loops: n,
+            max_loops: n,
+            margin_threshold: 2.0,
+            primary_head_len: None,
+        }
+    }
+
     /// Restrict the early-exit softmax margin calculation to `&logits[..len]` (e.g. first sub-head
     /// of a flat `MultiDiscrete` `MinGruPolicy`). Passing `0` clears the override (`None`).
     #[inline]

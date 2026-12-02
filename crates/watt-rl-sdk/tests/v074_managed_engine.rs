@@ -508,3 +508,152 @@ fn v077_live_mind_ring_zero_alloc_outcome_stamp_lineage_and_stateless_what_if() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v086_multistream_filtered_warmup_and_step_keyed_loops_zero_alloc() {
+    use watt_rl_sdk::{read_recent_wt02_records_filtered, Wt02ShardWriter};
+
+    let base = std::env::temp_dir().join(format!("watt_v086_managed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let store_dir = base.join("champ");
+    let wt02_dir = base.join("wt02");
+    fs::create_dir_all(&wt02_dir).unwrap();
+
+    // 1. Write 20 matching records (stream=1, obs_dim=4) into `20261202.wt02`
+    //    AND 80 unrelated records (stream=2, obs_dim=8) into `fleet_20261202.wt02`
+    //    which sorts lexicographically AFTER `20261202.wt02`!
+    let mut rec_buf = Vec::new();
+    {
+        let mut w1 =
+            Wt02ShardWriter::new(fs::File::create(wt02_dir.join("20261202.wt02")).unwrap())
+                .unwrap();
+        for i in 0..20u64 {
+            let obs = [1.0 + i as f32 * 0.05, 0.5, -0.25, 0.75];
+            encode_record_slices_with_seq(
+                RecordKind::Decision,
+                0,
+                1_760_000_000_000 + (i as i64) * 1000,
+                1,
+                1,
+                TestCodec::schema_hash(),
+                i + 1,
+                &obs,
+                &[0],
+                &[],
+                0.0,
+                &mut rec_buf,
+            )
+            .unwrap();
+            w1.write_raw_record(&rec_buf).unwrap();
+        }
+        w1.flush().unwrap();
+
+        let mut w2 =
+            Wt02ShardWriter::new(fs::File::create(wt02_dir.join("fleet_20261202.wt02")).unwrap())
+                .unwrap();
+        for i in 0..80u64 {
+            let obs8 = [9.0f32; 8];
+            encode_record_slices_with_seq(
+                RecordKind::Decision,
+                0,
+                1_760_000_100_000 + (i as i64) * 1000,
+                1,
+                2,
+                0xDEAD_BEEF,
+                i + 1,
+                &obs8,
+                &[1],
+                &[],
+                0.0,
+                &mut rec_buf,
+            )
+            .unwrap();
+            w2.write_raw_record(&rec_buf).unwrap();
+        }
+        w2.flush().unwrap();
+    }
+
+    // Filtered reader must skip all 80 stream=2 records and return all 20 stream=1 records.
+    let filtered = read_recent_wt02_records_filtered(&wt02_dir, 64, Some(1), Some(4)).unwrap();
+    assert_eq!(filtered.len(), 20);
+
+    // 2. Stamp a WRL6 checkpoint with `loops = 3` in WMD1 flags.
+    let raw_wrl6 = make_test_wrl6(0.42);
+    let mut stamped = raw_wrl6.clone();
+    let meta = PolicyMetadata {
+        obs_dim: 4,
+        hidden_size: 8,
+        num_layers: 1,
+        num_actions: 3,
+        schema_hash: TestCodec::schema_hash(),
+        ..PolicyMetadata::default()
+    }
+    .with_loops(3);
+    meta.append_to(&mut stamped);
+    assert_eq!(meta.loops(), 3);
+
+    let store = ChampionStore::open_with_filename(&store_dir, "champion.wrl6").unwrap();
+    store
+        .install_verified_champion(&stamped, Some(0.9), Some(1))
+        .unwrap();
+
+    let mut managed = ManagedEngine::new(
+        store,
+        TestCodec,
+        Vec::new(),
+        1,
+        EpisodeReset::Continuous,
+    );
+    assert!(managed.poll_reload_wt02(&wt02_dir, 16).unwrap());
+
+    // Warmup must have replayed all 20 stream=1 records and calibrated ObsMonitor!
+    let snap = managed.telemetry_snapshot();
+    assert_eq!(snap.last_warmup.steps_replayed, 20);
+    assert!(snap.last_warmup.is_warm);
+
+    // 3. Verify `step_keyed` honors WMD1 `loops = 3` bit-for-bit (and differs from 1-loop).
+    let obs = [1.2, 0.4, -0.3, 0.8];
+    let mut act_keyed = [0i32; 1];
+    let res1 = managed.step_keyed(77, &obs, 1_760_000_200_000, &mut act_keyed);
+    assert!(!res1.cold_start);
+    assert!(res1.drift.samples_observed >= 1);
+
+    let ref_policy = MultiHeadPolicy::from_bytes(&stamped).unwrap();
+    let mut ref_state_3 = ref_policy.new_state();
+    for _ in 0..3 {
+        ref_policy.step_trunk(&obs, &mut ref_state_3);
+    }
+    let mut ref_state_1 = ref_policy.new_state();
+    ref_policy.step_trunk(&obs, &mut ref_state_1);
+
+    let mut diff_1_vs_3 = 0.0f32;
+    for (a, b) in ref_state_1.hidden.iter().zip(ref_state_3.hidden.iter()) {
+        diff_1_vs_3 += (a - b).abs();
+    }
+    assert!(diff_1_vs_3 > 1e-4, "3-loop must diverge from 1-loop");
+
+    // Second call on entity_id=77: verify bit-exact 3-loop parity AND strictly 0 heap allocations!
+    let obs2 = [1.3, 0.5, -0.2, 0.9];
+    for _ in 0..3 {
+        ref_policy.step_trunk(&obs2, &mut ref_state_3);
+    }
+    let (_res2, allocs_looped) = watt_alloc_count::count(|| {
+        managed.step_keyed(77, &obs2, 1_760_000_201_000, &mut act_keyed)
+    });
+    assert_eq!(
+        allocs_looped, 0,
+        "ManagedEngine::step_keyed with loops=3 must be strictly 0-alloc once entity is present"
+    );
+
+    let mut ref_logits = [0.0f32; 3];
+    ref_policy.head_logits(0, &ref_state_3, &mut ref_logits);
+    let ref_act = ref_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as i32;
+    assert_eq!(act_keyed[0], ref_act);
+
+    let _ = fs::remove_dir_all(&base);
+}

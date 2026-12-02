@@ -103,7 +103,7 @@ pub use math::{
 };
 pub use meta::{
     sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
-    PolicyMetadata, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
+    PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
@@ -139,7 +139,8 @@ pub use sweep::{
 pub use tape::{
     encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
     encode_record_slices_tagged, encode_record_slices_with_logits, export_train_val_only,
-    read_recent_wt02_records, record_flags, split_train_val_and_lockbox_shards,
+    read_recent_wt02_records, read_recent_wt02_records_filtered, record_flags,
+    split_train_val_and_lockbox_shards,
     yyyymmdd_from_ts_ms, DailyWt02Sink, RecordKind, SlidingWindowExtractor, TapeError, TapeKey,
     TapeRecord, TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter,
     TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES,

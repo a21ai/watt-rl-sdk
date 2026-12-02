@@ -27,9 +27,10 @@ use crate::monitor::{
 use crate::multihead::HeadKind;
 use crate::policy::{fast_exp_neg_accurate, MinGruState, PolicyError};
 use crate::tape::{
-    encode_record_slices_with_seq, read_recent_wt02_records, record_flags, DailyWt02Sink,
+    encode_record_slices_with_seq, read_recent_wt02_records_filtered, record_flags, DailyWt02Sink,
     RecordKind, TapeRecordRef,
 };
+use crate::ttc::LoopedStepConfig;
 
 /// Canonical RL serving telemetry snapshot embedding `env!("CARGO_PKG_VERSION")`,
 /// replacing per-repo `/rl` JSON structs and hardcoded version strings.
@@ -252,6 +253,7 @@ where
     reloads: u64,
     last_drift: DriftReport,
     last_warmup: WarmupReport,
+    looped_cfg: Option<LoopedStepConfig>,
     _ctx: PhantomData<fn(&I)>,
 }
 
@@ -295,8 +297,61 @@ where
             reloads: 0,
             last_drift: DriftReport::default(),
             last_warmup: WarmupReport::default(),
+            looped_cfg: None,
             _ctx: PhantomData,
         }
+    }
+
+    /// Configure a fixed recurrent loop depth (`1..=8`) honored by [`Self::step_keyed`] and
+    /// [`Self::step_or_cold_start`] (matches `watt-train --loops <N>` with `0` heap allocations).
+    ///
+    /// When unset (`None`), `ManagedEngine` automatically honors any `loops > 1` stamped in the
+    /// loaded checkpoint's `WMD1` footer (`PolicyMetadata::with_loops`).
+    #[inline]
+    #[must_use]
+    pub const fn with_loops(mut self, loops: u8) -> Self {
+        self.looped_cfg = if loops <= 1 {
+            None
+        } else {
+            Some(LoopedStepConfig::fixed(loops))
+        };
+        self
+    }
+
+    /// Configure adaptive or fixed [`LoopedStepConfig`] honored by [`Self::step_keyed`] and
+    /// [`Self::step_or_cold_start`] (`0` heap allocations).
+    #[inline]
+    #[must_use]
+    pub const fn with_looped_config(mut self, cfg: LoopedStepConfig) -> Self {
+        self.looped_cfg = Some(cfg);
+        self
+    }
+
+    /// Update fixed recurrent loop depth (`1..=8`) at runtime.
+    #[inline]
+    pub fn set_loops(&mut self, loops: u8) {
+        self.looped_cfg = if loops <= 1 {
+            None
+        } else {
+            Some(LoopedStepConfig::fixed(loops))
+        };
+    }
+
+    /// Update [`LoopedStepConfig`] at runtime (`None` reverts to checkpoint `WMD1` `loops`).
+    #[inline]
+    pub fn set_looped_config(&mut self, cfg: Option<LoopedStepConfig>) {
+        self.looped_cfg = cfg;
+    }
+
+    #[inline]
+    fn resolve_looped_cfg(
+        configured: Option<LoopedStepConfig>,
+        meta_loops: u8,
+    ) -> Option<LoopedStepConfig> {
+        if let Some(cfg) = configured {
+            return (cfg.max_loops > 1).then_some(cfg);
+        }
+        (meta_loops > 1).then(|| LoopedStepConfig::fixed(meta_loops))
     }
 
     #[inline]
@@ -446,13 +501,21 @@ where
     ) -> Result<bool, PolicyError> {
         let wt02_dir = wt02_dir.as_ref();
         let max_records = min_warmup_steps.max(64);
+        let stream_filter = Some(u16::from(self.stream_id));
+        let obs_dim_filter = Some(C::OBS_DIM);
 
         if let Some(eng) = self.engine.as_mut() {
             let mut loaded_recs: Option<Vec<Vec<u8>>> = None;
             let reloaded = eng.poll_reload_wt02_with(
                 &self.store,
                 || {
-                    let recs = read_recent_wt02_records(wt02_dir, max_records).unwrap_or_default();
+                    let recs = read_recent_wt02_records_filtered(
+                        wt02_dir,
+                        max_records,
+                        stream_filter,
+                        obs_dim_filter,
+                    )
+                    .unwrap_or_default();
                     loaded_recs = Some(recs.clone());
                     recs
                 },
@@ -479,7 +542,13 @@ where
         if !champ_path.exists() {
             return Ok(false);
         }
-        let recs = read_recent_wt02_records(wt02_dir, max_records).unwrap_or_default();
+        let recs = read_recent_wt02_records_filtered(
+            wt02_dir,
+            max_records,
+            stream_filter,
+            obs_dim_filter,
+        )
+        .unwrap_or_default();
         let mut eng = VerifiedEngine::load_from_store_and_warmup(
             &self.store,
             self.codec.clone(),
@@ -574,7 +643,11 @@ where
             if track_ring && self.prev_hidden_buf.len() == eng.state().hidden.len() {
                 self.prev_hidden_buf.copy_from_slice(&eng.state().hidden);
             }
-            let _ = eng.step(ctx, ts_ms, Some(entity_id));
+            if let Some(lcfg) = Self::resolve_looped_cfg(self.looped_cfg, eng.meta().loops()) {
+                let _ = eng.step_looped(ctx, ts_ms, Some(entity_id), lcfg);
+            } else {
+                let _ = eng.step(ctx, ts_ms, Some(entity_id));
+            }
             let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
             let (drift, top_drivers) = if let Some(mon) = self.obs_monitor.as_mut() {
                 if track_ring {
@@ -820,7 +893,11 @@ where
             if track_ring && self.prev_hidden_buf.len() == state.hidden.len() {
                 self.prev_hidden_buf.copy_from_slice(&state.hidden);
             }
-            policy.step_trunk(&self.obs_buf, state);
+            if let Some(lcfg) = Self::resolve_looped_cfg(self.looped_cfg, eng.meta().loops()) {
+                let _ = policy.step_looped(&self.obs_buf, state, lcfg, &mut self.logits_scratch);
+            } else {
+                policy.step_trunk(&self.obs_buf, state);
+            }
             let written = decode_greedy_actions(policy, state, out_actions);
             let drift = if let Some(mon) = self.obs_monitor.as_mut() {
                 let d = mon.observe(&self.obs_buf);

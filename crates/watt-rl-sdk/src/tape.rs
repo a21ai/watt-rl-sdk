@@ -1725,13 +1725,28 @@ fn list_sorted_wt02_shards(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Read up to the most recent `max_records` raw `WT02` records from daily `YYYYMMDD.wt02`
-/// shards in `dir`, scanning newest-to-oldest so old shards are never loaded into memory,
-/// and returning records in **strict chronological order** (oldest → newest) for
+/// Read up to the most recent `max_records` raw `WT02` records from daily `.wt02` shards in
+/// `dir`, scanning newest-to-oldest so old shards are never loaded into memory, and returning
+/// records in **strict chronological order** (oldest → newest) for
 /// `VerifiedEngine::warmup_from_wt02` / `poll_reload_wt02_with`.
 pub fn read_recent_wt02_records(
     dir: impl AsRef<Path>,
     max_records: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    read_recent_wt02_records_filtered(dir, max_records, None, None)
+}
+
+/// Stream- and observation-dimension-filtered variant of [`read_recent_wt02_records`].
+///
+/// In multi-stream `wt02` directories (where e.g. `fleet_YYYYMMDD.wt02` sorts after
+/// `YYYYMMDD.wt02`), filtering by `stream_filter` and/or `expected_obs_dim` ensures recent
+/// records from another stream never crowd out the target stream's warmup & `ObsMonitor`
+/// calibration window.
+pub fn read_recent_wt02_records_filtered(
+    dir: impl AsRef<Path>,
+    max_records: usize,
+    stream_filter: Option<u16>,
+    expected_obs_dim: Option<usize>,
 ) -> io::Result<Vec<Vec<u8>>> {
     if max_records == 0 {
         return Ok(Vec::new());
@@ -1739,6 +1754,7 @@ pub fn read_recent_wt02_records(
     let shards = list_sorted_wt02_shards(dir.as_ref())?;
     let mut rev_chunks: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut collected = 0usize;
+    let needs_filter = stream_filter.is_some() || expected_obs_dim.is_some();
 
     for path in shards.into_iter().rev() {
         if path.extension().and_then(|s| s.to_str()) != Some("wt02") {
@@ -1750,6 +1766,21 @@ pub fn read_recent_wt02_records(
         };
         let mut day_recs: Vec<Vec<u8>> = Vec::new();
         while let Some(Ok(raw)) = reader.next_raw() {
+            if needs_filter {
+                let Ok(rec) = TapeRecordRef::decode(raw) else {
+                    continue;
+                };
+                if let Some(sid) = stream_filter {
+                    if rec.stream_id != sid {
+                        continue;
+                    }
+                }
+                if let Some(dim) = expected_obs_dim {
+                    if rec.feat_bytes.len() / 4 != dim {
+                        continue;
+                    }
+                }
+            }
             day_recs.push(raw.to_vec());
         }
         if day_recs.is_empty() {
