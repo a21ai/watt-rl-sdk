@@ -15,8 +15,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::policy::{
-    align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruPolicy, MinGruState,
-    PolicyError,
+    align16, dot3_f32_fma8, dot4_f32_fma8, dot_batch4_f32_fma8, dot_f32_fma8, lerp, sigmoid,
+    MinGruPolicy, MinGruState, PolicyError,
 };
 
 /// Operational safety-floor clamp for continuous policy outputs (`0` allocations).
@@ -537,6 +537,115 @@ impl MultiHeadPolicy {
                 *nx_slot = proj_sig.mul_add(mingru_out, (1.0 - proj_sig) * x_val);
             }
             std::mem::swap(&mut state.x, &mut state.next_x);
+        }
+    }
+
+    /// Advance 4 independent [`MinGruState`]s simultaneously in a single pass over the shared
+    /// weights (`4×` less weight memory bandwidth, `0` heap allocations, bit-for-bit identical
+    /// to calling [`Self::step_trunk`] 4 times).
+    #[inline]
+    pub fn step_trunk_batch4(&self, obs: [&[f32]; 4], states: [&mut MinGruState; 4]) {
+        let h_dim = self.hidden;
+        let o_dim = self.obs_dim;
+        let [o0, o1, o2, o3] = obs;
+        let [s0, s1, s2, s3] = states;
+        assert!(
+            o0.len() >= o_dim && o1.len() >= o_dim && o2.len() >= o_dim && o3.len() >= o_dim,
+            "obs len < obs_dim {o_dim}"
+        );
+        let o0 = &o0[..o_dim];
+        let o1 = &o1[..o_dim];
+        let o2 = &o2[..o_dim];
+        let o3 = &o3[..o_dim];
+
+        // 1. Batched linear encoder: each enc_w row read ONCE for all 4 candidates.
+        for (row, (w_row, &b)) in self
+            .enc_w
+            .chunks_exact(o_dim)
+            .zip(self.enc_b.iter())
+            .enumerate()
+        {
+            let (d0, d1, d2, d3) = dot_batch4_f32_fma8(w_row, o0, o1, o2, o3);
+            s0.x[row] = d0 + b;
+            s1.x[row] = d1 + b;
+            s2.x[row] = d2 + b;
+            s3.x[row] = d3 + b;
+        }
+
+        // 2. Batched MinGRU layers: each interleaved weight triple read ONCE for all 4 candidates.
+        let row_triple = 3 * h_dim;
+        let layer_w_stride = h_dim * row_triple;
+        for l in 0..self.num_layers {
+            let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
+            let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
+            let st_base = l * h_dim;
+            let b_h = &bias[..h_dim];
+            let b_g = &bias[h_dim..2 * h_dim];
+            let b_p = &bias[2 * h_dim..row_triple];
+
+            let x0 = &s0.x[..h_dim];
+            let x1 = &s1.x[..h_dim];
+            let x2 = &s2.x[..h_dim];
+            let x3 = &s3.x[..h_dim];
+
+            for (row, w_triple) in inter.chunks_exact(row_triple).enumerate() {
+                let wh = &w_triple[..h_dim];
+                let wg = &w_triple[h_dim..2 * h_dim];
+                let wp = &w_triple[2 * h_dim..row_triple];
+                let (dh0, dh1, dh2, dh3) = dot_batch4_f32_fma8(wh, x0, x1, x2, x3);
+                let (dg0, dg1, dg2, dg3) = dot_batch4_f32_fma8(wg, x0, x1, x2, x3);
+                let (dp0, dp1, dp2, dp3) = dot_batch4_f32_fma8(wp, x0, x1, x2, x3);
+
+                let bh = b_h[row];
+                let bg = b_g[row];
+                let bp = b_p[row];
+                let st_idx = st_base + row;
+
+                #[inline(always)]
+                #[allow(clippy::too_many_arguments)]
+                fn mingru_cell(
+                    dh: f32,
+                    dg: f32,
+                    dp: f32,
+                    bh: f32,
+                    bg: f32,
+                    bp: f32,
+                    prev_h: f32,
+                    x_val: f32,
+                ) -> (f32, f32) {
+                    let hidden = dh + bh;
+                    let gate_sig = sigmoid(dg + bg);
+                    let hidden_tilde = if hidden >= 0.0 {
+                        hidden + 0.5
+                    } else {
+                        sigmoid(hidden)
+                    };
+                    let mingru_out = lerp(prev_h, hidden_tilde, gate_sig);
+                    let proj_sig = sigmoid(dp + bp);
+                    let next_x = proj_sig.mul_add(mingru_out, (1.0 - proj_sig) * x_val);
+                    (mingru_out, next_x)
+                }
+
+                let (m0, n0) = mingru_cell(dh0, dg0, dp0, bh, bg, bp, s0.hidden[st_idx], x0[row]);
+                s0.hidden[st_idx] = m0;
+                s0.next_x[row] = n0;
+
+                let (m1, n1) = mingru_cell(dh1, dg1, dp1, bh, bg, bp, s1.hidden[st_idx], x1[row]);
+                s1.hidden[st_idx] = m1;
+                s1.next_x[row] = n1;
+
+                let (m2, n2) = mingru_cell(dh2, dg2, dp2, bh, bg, bp, s2.hidden[st_idx], x2[row]);
+                s2.hidden[st_idx] = m2;
+                s2.next_x[row] = n2;
+
+                let (m3, n3) = mingru_cell(dh3, dg3, dp3, bh, bg, bp, s3.hidden[st_idx], x3[row]);
+                s3.hidden[st_idx] = m3;
+                s3.next_x[row] = n3;
+            }
+            std::mem::swap(&mut s0.x, &mut s0.next_x);
+            std::mem::swap(&mut s1.x, &mut s1.next_x);
+            std::mem::swap(&mut s2.x, &mut s2.next_x);
+            std::mem::swap(&mut s3.x, &mut s3.next_x);
         }
     }
 

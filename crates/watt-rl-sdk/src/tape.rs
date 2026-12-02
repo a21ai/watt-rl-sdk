@@ -1499,6 +1499,21 @@ impl<R: Read> Wt02ShardStreamReader<R> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(Some(rec))
     }
+
+    /// Stream every remaining record in this `WTS1` shard to `f` with **`0` per-record heap
+    /// allocations** (reusing the internal frame buffer), returning the count of records visited.
+    #[inline]
+    pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<usize>
+    where
+        F: FnMut(TapeRecordRef<'_>),
+    {
+        let mut count = 0usize;
+        while let Some(rec) = self.next_record()? {
+            f(rec);
+            count += 1;
+        }
+        Ok(count)
+    }
 }
 
 /// Daily-rotated framed `WTS1` (`YYYYMMDD.wt02`) shard sink (`0` per-record heap allocs

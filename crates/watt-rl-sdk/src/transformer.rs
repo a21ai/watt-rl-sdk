@@ -71,20 +71,18 @@ pub struct SetTransformerScratch {
     h: Vec<f32>,
     /// Normalized entity representations `[max_entities * d_model]`.
     norm_buf: Vec<f32>,
-    /// Projected queries `[max_entities * d_model]`.
+    /// Projected queries `[max_entities * d_model]` (row-major by entity).
     q: Vec<f32>,
-    /// Projected keys `[max_entities * d_model]`.
-    k: Vec<f32>,
-    /// Projected values `[max_entities * d_model]`.
-    v: Vec<f32>,
+    /// Projected keys packed head-major `[n_heads * max_entities * head_dim]` for contiguous L1 attention.
+    k_heads: Vec<f32>,
+    /// Projected values packed head-major `[n_heads * max_entities * head_dim]` for contiguous L1 attention.
+    v_heads: Vec<f32>,
     /// Single-row attention weights `[max_entities]`.
     attn_probs: Vec<f32>,
     /// Attention output before `w_o` `[max_entities * d_model]`.
     attn_out: Vec<f32>,
-    /// SwiGLU gate buffer `[max_entities * d_ff]`.
-    ff_gate: Vec<f32>,
-    /// SwiGLU up buffer `[max_entities * d_ff]`.
-    ff_up: Vec<f32>,
+    /// Fused SwiGLU hidden activations `silu(gate) * up` `[max_entities * d_ff]`.
+    ff_act: Vec<f32>,
 }
 
 impl SetTransformerScratch {
@@ -101,12 +99,11 @@ impl SetTransformerScratch {
             h: vec![0.0; k * d],
             norm_buf: vec![0.0; k * d],
             q: vec![0.0; k * d],
-            k: vec![0.0; k * d],
-            v: vec![0.0; k * d],
+            k_heads: vec![0.0; k * d],
+            v_heads: vec![0.0; k * d],
             attn_probs: vec![0.0; k],
             attn_out: vec![0.0; k * d],
-            ff_gate: vec![0.0; k * f],
-            ff_up: vec![0.0; k * f],
+            ff_act: vec![0.0; k * f],
         }
     }
 
@@ -276,6 +273,13 @@ impl SetTransformer {
         SetTransformerScratch::for_model(self, max_entities)
     }
 
+    /// Quantize all transformer layers to per-row symmetric `int8` (`~4×` smaller weights,
+    /// `0` heap allocs on inference).
+    #[must_use]
+    pub fn quantize_q8(&self) -> crate::quant::QuantizedSetTransformer {
+        crate::quant::QuantizedSetTransformer::from_f32(self)
+    }
+
     /// Run a single pass (`loops = 1`) over `n_entities` row-major `[n_entities, in_dim]` entity
     /// vectors, writing `[n_entities * out_dim]` scores into `scores_out` with **`0` heap allocs**.
     #[inline]
@@ -344,30 +348,50 @@ impl SetTransformer {
 
         // 2. Looped Universal Transformer blocks (1..=4 iterations over the shared layer stack)
         let f = self.d_ff;
+        let n_heads = self.n_heads;
         for _ in 0..n_loops {
             for layer in &self.layers {
-                // 2a. Pre-attention RMSNorm + batched Q, K, V projections (each weight matrix read ONCE)
+                // 2a. Pre-attention RMSNorm + fused Q/K/V projection with head-major K/V packing
+                //     so attention streams linearly through L1 cache with zero stride jumps.
                 for i in 0..n_entities {
                     let h_row = &scratch.h[i * d..(i + 1) * d];
                     let n_row = &mut scratch.norm_buf[i * d..(i + 1) * d];
                     rms_norm(h_row, &layer.norm1_w, n_row);
                 }
                 gemm_nt(&layer.w_q, &scratch.norm_buf, n_entities, d, d, &mut scratch.q);
-                gemm_nt(&layer.w_k, &scratch.norm_buf, n_entities, d, d, &mut scratch.k);
-                gemm_nt(&layer.w_v, &scratch.norm_buf, n_entities, d, d, &mut scratch.v);
+                gemm_nt_head_major(
+                    &layer.w_k,
+                    &scratch.norm_buf,
+                    n_entities,
+                    n_heads,
+                    head_dim,
+                    &mut scratch.k_heads,
+                );
+                gemm_nt_head_major(
+                    &layer.w_v,
+                    &scratch.norm_buf,
+                    n_entities,
+                    n_heads,
+                    head_dim,
+                    &mut scratch.v_heads,
+                );
 
-                // 2b. Multi-head self-attention across all `n_entities`
+                // 2b. Multi-head self-attention across all `n_entities` (contiguous head-major K/V)
                 let attn_probs = &mut scratch.attn_probs[..n_entities];
+                let head_stride = n_entities * head_dim;
                 for i in 0..n_entities {
                     let out_i = &mut scratch.attn_out[i * d..(i + 1) * d];
                     out_i.fill(0.0);
-                    for head in 0..self.n_heads {
+                    let q_i = &scratch.q[i * d..(i + 1) * d];
+                    for head in 0..n_heads {
                         let h_off = head * head_dim;
-                        let q_ih = &scratch.q[i * d + h_off..i * d + h_off + head_dim];
+                        let q_ih = &q_i[h_off..h_off + head_dim];
+                        let k_head = &scratch.k_heads[head * head_stride..(head + 1) * head_stride];
+                        let v_head = &scratch.v_heads[head * head_stride..(head + 1) * head_stride];
 
                         let mut max_s = f32::NEG_INFINITY;
-                        for (j, slot) in attn_probs.iter_mut().enumerate() {
-                            let k_jh = &scratch.k[j * d + h_off..j * d + h_off + head_dim];
+                        for (k_jh, slot) in k_head.chunks_exact(head_dim).zip(attn_probs.iter_mut())
+                        {
                             let s = dot_f32_fma8(q_ih, k_jh) * inv_sqrt_dk;
                             *slot = s;
                             if s > max_s {
@@ -388,9 +412,8 @@ impl SetTransformer {
                         };
 
                         let out_ih = &mut out_i[h_off..h_off + head_dim];
-                        for (j, &e) in attn_probs.iter().enumerate() {
+                        for (v_jh, &e) in v_head.chunks_exact(head_dim).zip(attn_probs.iter()) {
                             let w = e * inv_sum;
-                            let v_jh = &scratch.v[j * d + h_off..j * d + h_off + head_dim];
                             for (o, &vv) in out_ih.iter_mut().zip(v_jh.iter()) {
                                 *o = w.mul_add(vv, *o);
                             }
@@ -401,24 +424,23 @@ impl SetTransformer {
                 // 2c. Batched output projection + residual: h += attn_out @ w_o^T
                 gemm_nt_add(&layer.w_o, &scratch.attn_out, n_entities, d, d, &mut scratch.h);
 
-                // 2d. Pre-FFN RMSNorm + batched SwiGLU FFN + residual:
+                // 2d. Pre-FFN RMSNorm + fused SwiGLU (gate + up in one pass over norm_buf) + residual:
                 //     h += (silu(n @ w_gate^T) * (n @ w_up^T)) @ w_down^T
                 for i in 0..n_entities {
                     let h_row = &scratch.h[i * d..(i + 1) * d];
                     let n_row = &mut scratch.norm_buf[i * d..(i + 1) * d];
                     rms_norm(h_row, &layer.norm2_w, n_row);
                 }
-                gemm_nt(&layer.w_gate, &scratch.norm_buf, n_entities, f, d, &mut scratch.ff_gate);
-                gemm_nt(&layer.w_up, &scratch.norm_buf, n_entities, f, d, &mut scratch.ff_up);
-                let n_ff = n_entities * f;
-                for (g, &u) in scratch.ff_gate[..n_ff]
-                    .iter_mut()
-                    .zip(scratch.ff_up[..n_ff].iter())
-                {
-                    let silu = *g * sigmoid(*g);
-                    *g = silu * u;
-                }
-                gemm_nt_add(&layer.w_down, &scratch.ff_gate, n_entities, d, f, &mut scratch.h);
+                gemm_swiglu_fused(
+                    &layer.w_gate,
+                    &layer.w_up,
+                    &scratch.norm_buf,
+                    n_entities,
+                    f,
+                    d,
+                    &mut scratch.ff_act,
+                );
+                gemm_nt_add(&layer.w_down, &scratch.ff_act, n_entities, d, f, &mut scratch.h);
             }
         }
 
@@ -610,15 +632,16 @@ fn dot4x4_f32_fma4(
     let mut a2 = [[0.0f32; 4]; 4];
     let mut a3 = [[0.0f32; 4]; 4];
 
-    for idx in 0..cw0.len() {
-        let vw0 = cw0[idx];
-        let vw1 = cw1[idx];
-        let vw2 = cw2[idx];
-        let vw3 = cw3[idx];
-        let vx0 = cx0[idx];
-        let vx1 = cx1[idx];
-        let vx2 = cx2[idx];
-        let vx3 = cx3[idx];
+    for (((((((vw0, vw1), vw2), vw3), vx0), vx1), vx2), vx3) in cw0
+        .iter()
+        .zip(cw1.iter())
+        .zip(cw2.iter())
+        .zip(cw3.iter())
+        .zip(cx0.iter())
+        .zip(cx1.iter())
+        .zip(cx2.iter())
+        .zip(cx3.iter())
+    {
         for k in 0..4 {
             let x0k = vx0[k];
             let x1k = vx1[k];
@@ -792,6 +815,187 @@ fn gemm_nt_add(w: &[f32], x: &[f32], n_entities: usize, rows: usize, cols: usize
         }
         while r < rows {
             oi[r] += dot_f32_fma8(&w[r * cols..(r + 1) * cols], xi);
+            r += 1;
+        }
+        i += 1;
+    }
+}
+
+/// 4×4 register-tiled GEMM that writes directly into head-major `[n_heads, n_entities, head_dim]`
+/// layout so attention streams linearly through L1 cache (`0` allocs).
+#[inline(always)]
+fn gemm_nt_head_major(
+    w: &[f32],
+    x: &[f32],
+    n_entities: usize,
+    n_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    let cols = n_heads * head_dim;
+    let head_stride = n_entities * head_dim;
+    let mut i = 0usize;
+    while i + 4 <= n_entities {
+        let x0 = &x[i * cols..(i + 1) * cols];
+        let x1 = &x[(i + 1) * cols..(i + 2) * cols];
+        let x2 = &x[(i + 2) * cols..(i + 3) * cols];
+        let x3 = &x[(i + 3) * cols..(i + 4) * cols];
+        for head in 0..n_heads {
+            let r_base = head * head_dim;
+            let o_head = head * head_stride;
+            let mut hd = 0usize;
+            while hd + 4 <= head_dim {
+                let b0 = (r_base + hd) * cols;
+                let res = dot4x4_f32_fma4(
+                    &w[b0..b0 + cols],
+                    &w[b0 + cols..b0 + 2 * cols],
+                    &w[b0 + 2 * cols..b0 + 3 * cols],
+                    &w[b0 + 3 * cols..b0 + 4 * cols],
+                    x0,
+                    x1,
+                    x2,
+                    x3,
+                );
+                for (di, row_vals) in res.iter().enumerate() {
+                    let oi = o_head + (i + di) * head_dim + hd;
+                    out[oi..oi + 4].copy_from_slice(row_vals);
+                }
+                hd += 4;
+            }
+            while hd < head_dim {
+                let wr = &w[(r_base + hd) * cols..(r_base + hd + 1) * cols];
+                out[o_head + i * head_dim + hd] = dot_f32_fma8(wr, x0);
+                out[o_head + (i + 1) * head_dim + hd] = dot_f32_fma8(wr, x1);
+                out[o_head + (i + 2) * head_dim + hd] = dot_f32_fma8(wr, x2);
+                out[o_head + (i + 3) * head_dim + hd] = dot_f32_fma8(wr, x3);
+                hd += 1;
+            }
+        }
+        i += 4;
+    }
+    while i < n_entities {
+        let xi = &x[i * cols..(i + 1) * cols];
+        for head in 0..n_heads {
+            let r_base = head * head_dim;
+            let oi = &mut out[head * head_stride + i * head_dim
+                ..head * head_stride + (i + 1) * head_dim];
+            let mut hd = 0usize;
+            while hd + 4 <= head_dim {
+                let b0 = (r_base + hd) * cols;
+                let (d0, d1, d2, d3) = dot4_f32_fma8(
+                    &w[b0..b0 + cols],
+                    &w[b0 + cols..b0 + 2 * cols],
+                    &w[b0 + 2 * cols..b0 + 3 * cols],
+                    &w[b0 + 3 * cols..b0 + 4 * cols],
+                    xi,
+                );
+                oi[hd] = d0;
+                oi[hd + 1] = d1;
+                oi[hd + 2] = d2;
+                oi[hd + 3] = d3;
+                hd += 4;
+            }
+            while hd < head_dim {
+                oi[hd] = dot_f32_fma8(&w[(r_base + hd) * cols..(r_base + hd + 1) * cols], xi);
+                hd += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Fused SwiGLU `out[i, r] = silu(dot(w_gate[r], x[i])) * dot(w_up[r], x[i])` reading each
+/// 4-entity tile of `x` once for both `w_gate` and `w_up` (`0` allocs).
+#[inline(always)]
+fn gemm_swiglu_fused(
+    w_gate: &[f32],
+    w_up: &[f32],
+    x: &[f32],
+    n_entities: usize,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    let mut i = 0usize;
+    while i + 4 <= n_entities {
+        let x0 = &x[i * cols..(i + 1) * cols];
+        let x1 = &x[(i + 1) * cols..(i + 2) * cols];
+        let x2 = &x[(i + 2) * cols..(i + 3) * cols];
+        let x3 = &x[(i + 3) * cols..(i + 4) * cols];
+        let mut r = 0usize;
+        while r + 4 <= rows {
+            let b0 = r * cols;
+            let g_res = dot4x4_f32_fma4(
+                &w_gate[b0..b0 + cols],
+                &w_gate[b0 + cols..b0 + 2 * cols],
+                &w_gate[b0 + 2 * cols..b0 + 3 * cols],
+                &w_gate[b0 + 3 * cols..b0 + 4 * cols],
+                x0,
+                x1,
+                x2,
+                x3,
+            );
+            let u_res = dot4x4_f32_fma4(
+                &w_up[b0..b0 + cols],
+                &w_up[b0 + cols..b0 + 2 * cols],
+                &w_up[b0 + 2 * cols..b0 + 3 * cols],
+                &w_up[b0 + 3 * cols..b0 + 4 * cols],
+                x0,
+                x1,
+                x2,
+                x3,
+            );
+            for di in 0..4 {
+                let oi = (i + di) * rows + r;
+                for k in 0..4 {
+                    let g = g_res[di][k];
+                    out[oi + k] = (g * sigmoid(g)) * u_res[di][k];
+                }
+            }
+            r += 4;
+        }
+        while r < rows {
+            let wg = &w_gate[r * cols..(r + 1) * cols];
+            let wu = &w_up[r * cols..(r + 1) * cols];
+            for (di, &xi) in [x0, x1, x2, x3].iter().enumerate() {
+                let g = dot_f32_fma8(wg, xi);
+                let u = dot_f32_fma8(wu, xi);
+                out[(i + di) * rows + r] = (g * sigmoid(g)) * u;
+            }
+            r += 1;
+        }
+        i += 4;
+    }
+    while i < n_entities {
+        let xi = &x[i * cols..(i + 1) * cols];
+        let oi = &mut out[i * rows..(i + 1) * rows];
+        let mut r = 0usize;
+        while r + 4 <= rows {
+            let b0 = r * cols;
+            let (g0, g1, g2, g3) = dot4_f32_fma8(
+                &w_gate[b0..b0 + cols],
+                &w_gate[b0 + cols..b0 + 2 * cols],
+                &w_gate[b0 + 2 * cols..b0 + 3 * cols],
+                &w_gate[b0 + 3 * cols..b0 + 4 * cols],
+                xi,
+            );
+            let (u0, u1, u2, u3) = dot4_f32_fma8(
+                &w_up[b0..b0 + cols],
+                &w_up[b0 + cols..b0 + 2 * cols],
+                &w_up[b0 + 2 * cols..b0 + 3 * cols],
+                &w_up[b0 + 3 * cols..b0 + 4 * cols],
+                xi,
+            );
+            oi[r] = (g0 * sigmoid(g0)) * u0;
+            oi[r + 1] = (g1 * sigmoid(g1)) * u1;
+            oi[r + 2] = (g2 * sigmoid(g2)) * u2;
+            oi[r + 3] = (g3 * sigmoid(g3)) * u3;
+            r += 4;
+        }
+        while r < rows {
+            let g = dot_f32_fma8(&w_gate[r * cols..(r + 1) * cols], xi);
+            let u = dot_f32_fma8(&w_up[r * cols..(r + 1) * cols], xi);
+            oi[r] = (g * sigmoid(g)) * u;
             r += 1;
         }
         i += 1;

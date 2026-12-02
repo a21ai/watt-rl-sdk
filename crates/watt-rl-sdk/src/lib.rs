@@ -43,6 +43,7 @@ pub mod meta;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
+pub mod quant;
 pub mod rng;
 pub mod shadow;
 pub mod split;
@@ -100,6 +101,10 @@ pub use multihead::{
 pub use policy::{
     expected_bin_bytes, expected_bin_f32_count, MinGruPolicy, MinGruState, MultiDiscrete,
     PolicyError,
+};
+pub use quant::{
+    dot_i8_simd16, quantize_vec_i8, Q8Matrix, QuantizedSetLayer, QuantizedSetTransformer,
+    QuantizedSetTransformerScratch,
 };
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
 pub use shadow::{

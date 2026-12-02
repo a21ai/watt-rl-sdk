@@ -130,7 +130,7 @@ pub(crate) fn dot_f32_fma8(w: &[f32], x: &[f32]) -> f32 {
 /// loads each weight cache line ONCE for 4 parallel environments (4× less RAM bandwidth,
 /// 8 NEON 128-bit accumulators — zero register spills on AArch64 NEON / x86 AVX2).
 #[inline(always)]
-fn dot_batch4_f32_fma8(
+pub(crate) fn dot_batch4_f32_fma8(
     w: &[f32],
     x0: &[f32],
     x1: &[f32],

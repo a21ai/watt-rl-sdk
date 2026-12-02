@@ -313,10 +313,11 @@ impl LookaheadResult {
 }
 
 /// Reusable scratch buffers for [`best_of_k_lookahead`] so production [`MinGruState`] is never
-/// mutated and lookahead performs **`0` heap allocations**.
+/// mutated and lookahead performs **`0` heap allocations** (processing 4 candidates per pass via
+/// [`MultiHeadPolicy::step_trunk_batch4`]).
 #[derive(Debug, Clone)]
 pub struct LookaheadScratch {
-    state: MinGruState,
+    states: [MinGruState; 4],
     logits: Vec<f32>,
 }
 
@@ -332,7 +333,12 @@ impl LookaheadScratch {
             .unwrap_or(1)
             .max(1);
         Self {
-            state: critic.new_state(),
+            states: [
+                critic.new_state(),
+                critic.new_state(),
+                critic.new_state(),
+                critic.new_state(),
+            ],
             logits: vec![0.0; max_act],
         }
     }
@@ -403,25 +409,26 @@ pub fn best_of_k_lookahead(
         return result;
     }
 
-    let mut approved_count = 0u8;
-    for (idx, cand) in candidates.iter().take(k).enumerate() {
-        scratch.state.copy_from(base_state);
-        critic.step_trunk(cand.obs, &mut scratch.state);
-
+    let score_state = |idx: usize,
+                           cand_id: u32,
+                           st: &MinGruState,
+                           logits_buf: &mut [f32],
+                           approved_count: &mut u8|
+     -> LookaheadScore {
         let (approve_prob, margin) = if let Some(h0) = critic.heads.first() {
-            let n = h0.num_actions.min(scratch.logits.len());
-            let buf = &mut scratch.logits[..n];
-            critic.head_logits(0, &scratch.state, buf);
+            let n = h0.num_actions.min(logits_buf.len());
+            let buf = &mut logits_buf[..n];
+            critic.head_logits(0, st, buf);
             extract_approve_and_margin(h0.kind, buf)
         } else {
             (1.0, 1.0)
         };
 
         let raw_val = if !critic.value_w.is_empty() {
-            critic.value(&scratch.state)
+            critic.value(st)
         } else if let Some(h0) = critic.heads.first() {
-            if h0.kind == HeadKind::Continuous && !scratch.logits.is_empty() {
-                scratch.logits[0]
+            if h0.kind == HeadKind::Continuous && !logits_buf.is_empty() {
+                logits_buf[0]
             } else {
                 approve_prob
             }
@@ -444,18 +451,59 @@ pub fn best_of_k_lookahead(
             },
         };
         if verdict.approved {
-            approved_count = approved_count.saturating_add(1);
+            *approved_count = approved_count.saturating_add(1);
         }
 
-        result.scores[idx] = LookaheadScore {
-            candidate_id: cand.candidate_id,
+        LookaheadScore {
+            candidate_id: cand_id,
             index: idx as u8,
             value: verdict.expected_value,
             approve_prob: (1.0 - verdict.risk_prob).clamp(0.0, 1.0),
             risk_prob: verdict.risk_prob,
             margin: verdict.margin,
             approved: verdict.approved,
-        };
+        }
+    };
+
+    let mut approved_count = 0u8;
+    let mut idx = 0usize;
+    while idx + 4 <= k {
+        let [s0, s1, s2, s3] = &mut scratch.states;
+        s0.copy_from(base_state);
+        s1.copy_from(base_state);
+        s2.copy_from(base_state);
+        s3.copy_from(base_state);
+        critic.step_trunk_batch4(
+            [
+                candidates[idx].obs,
+                candidates[idx + 1].obs,
+                candidates[idx + 2].obs,
+                candidates[idx + 3].obs,
+            ],
+            [s0, s1, s2, s3],
+        );
+        for (di, st) in scratch.states.iter().enumerate() {
+            result.scores[idx + di] = score_state(
+                idx + di,
+                candidates[idx + di].candidate_id,
+                st,
+                &mut scratch.logits,
+                &mut approved_count,
+            );
+        }
+        idx += 4;
+    }
+    while idx < k {
+        scratch.states[0].copy_from(base_state);
+        critic.step_trunk(candidates[idx].obs, &mut scratch.states[0]);
+        result.scores[idx] = score_state(
+            idx,
+            candidates[idx].candidate_id,
+            &scratch.states[0],
+            &mut scratch.logits,
+            &mut approved_count,
+        );
+        idx += 1;
     }
 
     // Insertion sort `scores[..k]` descending: approved first, then higher `value`, then higher `approve_prob`.

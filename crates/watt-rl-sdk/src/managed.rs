@@ -576,12 +576,18 @@ where
             }
             let _ = eng.step(ctx, ts_ms, Some(entity_id));
             let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
-            let drift = if let Some(mon) = self.obs_monitor.as_mut() {
-                let d = mon.observe(eng.last_obs());
-                self.last_drift = d;
-                d
+            let (drift, top_drivers) = if let Some(mon) = self.obs_monitor.as_mut() {
+                if track_ring {
+                    let (d, drv) = mon.observe_with_drivers(eng.last_obs());
+                    self.last_drift = d;
+                    (d, drv)
+                } else {
+                    let d = mon.observe(eng.last_obs());
+                    self.last_drift = d;
+                    (d, [(u16::MAX, 0.0, 0.0); 5])
+                }
             } else {
-                DriftReport::default()
+                (DriftReport::default(), [(u16::MAX, 0.0, 0.0); 5])
             };
             if let Some(ring) = self.decision_ring.as_mut() {
                 let state_delta = l2_diff(&self.prev_hidden_buf, &eng.state().hidden);
@@ -591,10 +597,6 @@ where
                     &mut self.logits_scratch,
                     &mut self.head_summaries_scratch,
                 );
-                let top_drivers = self
-                    .obs_monitor
-                    .as_ref()
-                    .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(eng.last_obs()));
                 ring.record_in_place(
                     ts_ms.max(0) as u64,
                     seq,
@@ -692,12 +694,18 @@ where
             }
             let (_did_reset, loop_report) = eng.step_looped(ctx, ts_ms, Some(entity_id), cfg);
             let written = decode_greedy_actions(eng.policy(), eng.state(), out_actions);
-            let drift = if let Some(mon) = self.obs_monitor.as_mut() {
-                let d = mon.observe(eng.last_obs());
-                self.last_drift = d;
-                d
+            let (drift, top_drivers) = if let Some(mon) = self.obs_monitor.as_mut() {
+                if track_ring {
+                    let (d, drv) = mon.observe_with_drivers(eng.last_obs());
+                    self.last_drift = d;
+                    (d, drv)
+                } else {
+                    let d = mon.observe(eng.last_obs());
+                    self.last_drift = d;
+                    (d, [(u16::MAX, 0.0, 0.0); 5])
+                }
             } else {
-                DriftReport::default()
+                (DriftReport::default(), [(u16::MAX, 0.0, 0.0); 5])
             };
             if let Some(ring) = self.decision_ring.as_mut() {
                 let state_delta = l2_diff(&self.prev_hidden_buf, &eng.state().hidden);
@@ -707,10 +715,6 @@ where
                     &mut self.logits_scratch,
                     &mut self.head_summaries_scratch,
                 );
-                let top_drivers = self
-                    .obs_monitor
-                    .as_ref()
-                    .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(eng.last_obs()));
                 ring.record_in_place(
                     ts_ms.max(0) as u64,
                     seq,

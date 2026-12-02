@@ -537,6 +537,51 @@ impl ObsMonitor {
         &self.fingerprint
     }
 
+    /// Fused single-pass `observe` + `top_drivers` (`0` allocations): updates live EMA stats,
+    /// computes the top-5 `(slot, value, signed_z_score)` drivers in the same loop over `obs`,
+    /// and returns `(DriftReport, top_drivers)`.
+    #[inline]
+    #[must_use]
+    pub fn observe_with_drivers(&mut self, obs: &[f32]) -> (DriftReport, [(u16, f32, f32); 5]) {
+        self.samples = self.samples.saturating_add(1);
+        let first = self.samples == 1;
+        let a = self.alpha;
+        let inv_a = 1.0 - a;
+        let d = self.train_mean.len().min(obs.len());
+        let mut top = [(u16::MAX, 0.0f32, 0.0f32); 5];
+        let mut top_abs = [-1.0f32; 5];
+
+        for (i, &v) in obs.iter().enumerate().take(d) {
+            if !v.is_finite() {
+                self.live_nan_seen[i] = 1;
+                continue;
+            }
+            let nz = if v.abs() > 1e-12 { 1.0f32 } else { 0.0f32 };
+            if first {
+                self.live_mean[i] = v;
+                self.live_nonzero_rate[i] = nz;
+            } else {
+                self.live_mean[i] = a.mul_add(v, inv_a * self.live_mean[i]);
+                self.live_nonzero_rate[i] = a.mul_add(nz, inv_a * self.live_nonzero_rate[i]);
+            }
+            if i < u16::MAX as usize {
+                let z = (v - self.train_mean[i]) * self.train_inv_std[i];
+                let az = z.abs();
+                if az > top_abs[4] {
+                    let mut pos = 4usize;
+                    while pos > 0 && az > top_abs[pos - 1] {
+                        top_abs[pos] = top_abs[pos - 1];
+                        top[pos] = top[pos - 1];
+                        pos -= 1;
+                    }
+                    top_abs[pos] = az;
+                    top[pos] = (i as u16, v, z);
+                }
+            }
+        }
+        (self.report(), top)
+    }
+
     /// Compute the top-5 feature drivers `(slot, value, signed_z_score)` ranked by `|z_score|`
     /// descending in `O(D)` directly from precomputed `(train_mean, train_inv_std)` (`0` allocs).
     #[inline]

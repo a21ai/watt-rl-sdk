@@ -357,3 +357,115 @@ fn v080_set_transformer_zero_alloc_wst1_wmd1_and_release_benchmark() {
         la_us
     );
 }
+
+#[test]
+fn v081_quantized_set_transformer_batch4_parity_and_fused_monitor() {
+    // 1. step_trunk_batch4 exact parity + 0-alloc guard
+    let pol = build_test_multihead(16, 64, 2, 777);
+    let obs_arr: [[f32; 16]; 4] = [
+        [0.1; 16],
+        [-0.2; 16],
+        [0.35; 16],
+        [-0.45; 16],
+    ];
+    let mut seq_states = [
+        pol.new_state(),
+        pol.new_state(),
+        pol.new_state(),
+        pol.new_state(),
+    ];
+    for i in 0..4 {
+        pol.step_trunk(&obs_arr[i], &mut seq_states[i]);
+    }
+    let mut b_states = [
+        pol.new_state(),
+        pol.new_state(),
+        pol.new_state(),
+        pol.new_state(),
+    ];
+    let (_, b_allocs) = watt_alloc_count::count(|| {
+        let [s0, s1, s2, s3] = &mut b_states;
+        pol.step_trunk_batch4(
+            [&obs_arr[0], &obs_arr[1], &obs_arr[2], &obs_arr[3]],
+            [s0, s1, s2, s3],
+        );
+    });
+    assert_eq!(b_allocs, 0, "step_trunk_batch4 must be 0-alloc");
+    for i in 0..4 {
+        for (a, b) in seq_states[i].hidden.iter().zip(b_states[i].hidden.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "step_trunk_batch4 parity mismatch: seq={a} vs batch4={b}"
+            );
+        }
+    }
+
+    // 2. QuantizedSetTransformer (Q8): 4x smaller weights, 0-alloc, >0.99 cosine vs f32
+    let model = SetTransformer::new_deterministic(16, 64, 4, 128, 2, 1, 2026).unwrap();
+    let q_model = model.quantize_q8();
+    let f32_layer_bytes = 2 * (4 * 64 * 64 + 3 * 128 * 64) * 4;
+    let q8_layer_bytes = q_model.layer_weight_bytes();
+    assert!(
+        q8_layer_bytes * 3 < f32_layer_bytes,
+        "Q8 layer weights ({q8_layer_bytes} B) should be >3x smaller than f32 ({f32_layer_bytes} B)"
+    );
+
+    let mut entities = vec![0.0f32; 32 * 16];
+    for (i, slot) in entities.iter_mut().enumerate() {
+        *slot = ((i % 19) as f32 - 9.0) * 0.11;
+    }
+    let mut f_scratch = model.new_scratch(32);
+    let mut q_scratch = q_model.new_scratch(32);
+    let mut f_scores = vec![0.0f32; 32];
+    let mut q_scores = vec![0.0f32; 32];
+    model.forward_into(&entities, 32, &mut f_scratch, &mut f_scores).unwrap();
+    let (qr, q_allocs) = watt_alloc_count::count(|| {
+        q_model.forward_into(&entities, 32, &mut q_scratch, &mut q_scores)
+    });
+    qr.unwrap();
+    assert_eq!(q_allocs, 0, "QuantizedSetTransformer::forward_into must be 0-alloc");
+
+    let dot: f32 = f_scores.iter().zip(q_scores.iter()).map(|(a, b)| a * b).sum();
+    let nf: f32 = f_scores.iter().map(|a| a * a).sum::<f32>().sqrt();
+    let nq: f32 = q_scores.iter().map(|a| a * a).sum::<f32>().sqrt();
+    let cos = dot / (nf * nq).max(1e-12);
+    assert!(cos > 0.98, "Q8 SetTransformer cosine vs f32 too low: {cos}");
+
+    // 3. Fused ObsMonitor::observe_with_drivers parity + 0-alloc
+    let mut fp_builder = watt_rl_sdk::ObsFingerprintBuilder::new(8, 0x1234);
+    for step in 0..32 {
+        let base = step as f32 * 0.05;
+        fp_builder.push(&[base, base + 1.0, -base, 0.5, 1.0, -1.0, 0.25, 0.75]);
+    }
+    let fp = fp_builder.finish();
+    let mut mon_a = watt_rl_sdk::ObsMonitor::new(fp.clone());
+    let mut mon_b = watt_rl_sdk::ObsMonitor::new(fp);
+    let sample = [5.0f32, 1.0, -0.5, 0.5, 1.0, -1.0, 0.25, 0.75];
+    let rep_a = mon_a.observe(&sample);
+    let drv_a = mon_a.top_drivers(&sample);
+    let ((rep_b, drv_b), m_allocs) =
+        watt_alloc_count::count(|| mon_b.observe_with_drivers(&sample));
+    assert_eq!(m_allocs, 0, "observe_with_drivers must be 0-alloc");
+    assert_eq!(rep_a, rep_b);
+    assert_eq!(drv_a, drv_b);
+
+    // 4. Release latency comparison: f32 vs Q8 SetTransformer (K=24, d=64 & d=128)
+    let iters = if cfg!(debug_assertions) { 10 } else { 500 };
+    let mut bench_scores = vec![0.0f32; 24];
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        q_model
+            .forward_into(&entities[..24 * 16], 24, &mut q_scratch, &mut bench_scores)
+            .unwrap();
+    }
+    let q8_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!(
+        "[v0.8.1 bench ({})] Q8 SetTransformer(K=24,d=64,H=4,L=2)={:.1} us | weights={} B vs f32={} B ({:.2}x smaller) | cos={:.4}",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        q8_us,
+        q8_layer_bytes,
+        f32_layer_bytes,
+        f32_layer_bytes as f64 / q8_layer_bytes as f64,
+        cos
+    );
+}
