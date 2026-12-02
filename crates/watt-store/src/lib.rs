@@ -11,13 +11,99 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::RwLock;
-use watt_rl_sdk::TapeKvStore;
+use std::sync::{Mutex, RwLock};
+use watt_rl_sdk::{TapeKey, TapeKvStore};
 
 /// Standard RocksDB / KV column family names across all Watt RL verticals.
 pub const CF_TAPE: &str = "rl_tape";
 pub const CF_RL_STATE: &str = "rl_state";
 pub const CF_SHADOW: &str = "rl_shadow";
+
+/// Canonical key in [`CF_RL_STATE`] persisting the monotonic 8-byte LE `u64` tape sequence counter.
+pub const META_TAPE_SEQ_KEY: &[u8] = b"meta:tape_seq";
+
+/// Restart-safe monotonic tape sequence counter persisted in [`CF_RL_STATE`] (`meta:tape_seq`).
+///
+/// Because [`TapeKey::from_ts_ms`] truncates `ts_ms` to `YYYYMMDD`, restarting a process with
+/// `seq = 1` silently overwrites same-day [`CF_TAPE`] records. `PersistedTapeSeq` loads the
+/// last persisted sequence from `CF_RL_STATE` on startup and persists every increment so
+/// same-day restarts never collide.
+#[derive(Debug)]
+pub struct PersistedTapeSeq {
+    key: Vec<u8>,
+    seq: Mutex<u64>,
+}
+
+impl PersistedTapeSeq {
+    /// Load (or initialize to `0`) the monotonic sequence counter at [`META_TAPE_SEQ_KEY`]
+    /// from `state_store` (typically [`CF_RL_STATE`]).
+    pub fn load<S: TapeKvStore>(state_store: &S) -> Result<Self, S::Error> {
+        Self::load_with_key(state_store, META_TAPE_SEQ_KEY)
+    }
+
+    /// Load (or initialize to `0`) a monotonic sequence counter at a custom `key` in `state_store`.
+    pub fn load_with_key<S: TapeKvStore>(
+        state_store: &S,
+        key: impl Into<Vec<u8>>,
+    ) -> Result<Self, S::Error> {
+        let key = key.into();
+        let initial = match state_store.get(&key)? {
+            Some(bytes) if bytes.len() >= 8 => u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            _ => 0,
+        };
+        Ok(Self {
+            key,
+            seq: Mutex::new(initial),
+        })
+    }
+
+    /// Return the most recently allocated sequence number (`0` if none allocated yet).
+    #[must_use]
+    pub fn current(&self) -> u64 {
+        self.seq.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// Increment the sequence counter, persist it to `state_store`, and return the new `seq >= 1`.
+    pub fn next_seq<S: TapeKvStore>(&self, state_store: &S) -> Result<u64, S::Error> {
+        let mut guard = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let next = guard.saturating_add(1);
+        state_store.put(&self.key, &next.to_le_bytes())?;
+        *guard = next;
+        Ok(next)
+    }
+
+    /// Reserve a contiguous block of `count` sequence numbers `[start, start + count)` with a
+    /// single write to `state_store`, returning `start` (`>= 1`). Returns `current() + 1`
+    /// without writing when `count == 0`.
+    pub fn reserve_batch<S: TapeKvStore>(
+        &self,
+        state_store: &S,
+        count: u64,
+    ) -> Result<u64, S::Error> {
+        let mut guard = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.saturating_add(1);
+        if count == 0 {
+            return Ok(start);
+        }
+        let end = guard.saturating_add(count);
+        state_store.put(&self.key, &end.to_le_bytes())?;
+        *guard = end;
+        Ok(start)
+    }
+
+    /// Convenience helper: allocate & persist the next sequence number and build a collision-free
+    /// [`TapeKey`] for `ts_ms`.
+    pub fn next_tape_key<S: TapeKvStore>(
+        &self,
+        state_store: &S,
+        ts_ms: i64,
+    ) -> Result<TapeKey, S::Error> {
+        let seq = self.next_seq(state_store)?;
+        Ok(TapeKey::from_ts_ms(ts_ms, seq))
+    }
+}
 
 /// Canonical RocksDB tuning profile (matches Twetch, ASG, Shreddy's, Worth, Quant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +173,21 @@ impl MemoryKvStore {
             }
         }
         Ok(count)
+    }
+
+    /// Atomically increment & persist [`META_TAPE_SEQ_KEY`] and return a collision-free
+    /// [`TapeKey`] for `ts_ms` (restart-safe on same-day timestamps).
+    pub fn next_tape_key(&self, ts_ms: i64) -> Result<TapeKey, String> {
+        let mut g = self.map.write().map_err(|_| "lock poisoned".to_string())?;
+        let cur = g
+            .get(META_TAPE_SEQ_KEY)
+            .filter(|b| b.len() >= 8)
+            .map_or(0u64, |b| {
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            });
+        let next = cur.saturating_add(1);
+        g.insert(META_TAPE_SEQ_KEY.to_vec(), next.to_le_bytes().to_vec());
+        Ok(TapeKey::from_ts_ms(ts_ms, next))
     }
 }
 
@@ -214,6 +315,16 @@ macro_rules! define_rocks_tape_store {
                 full.extend_from_slice(key);
                 full
             }
+
+            /// Increment & persist [`$crate::META_TAPE_SEQ_KEY`] and return a collision-free
+            /// [`::watt_rl_sdk::TapeKey`] for `ts_ms` (restart-safe on same-day timestamps).
+            pub fn next_tape_key(
+                &self,
+                ts_ms: i64,
+            ) -> Result<::watt_rl_sdk::TapeKey, $rocksdb::Error> {
+                let seq = $crate::PersistedTapeSeq::load(self)?;
+                seq.next_tape_key(self, ts_ms)
+            }
         }
 
         impl ::watt_rl_sdk::TapeKvStore for $name {
@@ -266,5 +377,56 @@ mod tests {
         assert_eq!(rows.len(), 2);
         kv.delete(b"tape:001").unwrap();
         assert_eq!(kv.get(b"tape:001").unwrap(), None);
+    }
+
+    #[test]
+    fn persisted_tape_seq_survives_restart_without_same_day_overwrite() {
+        let rl_state = MemoryKvStore::new();
+        let tape_cf = MemoryKvStore::new();
+        let same_day_ts_ms: i64 = 1_760_000_000_000;
+
+        // Run 1: write 3 records on the same day.
+        {
+            let seq = PersistedTapeSeq::load(&rl_state).unwrap();
+            assert_eq!(seq.current(), 0);
+            for i in 1..=3u64 {
+                let key = seq.next_tape_key(&rl_state, same_day_ts_ms).unwrap();
+                assert_eq!(key.seq(), i);
+                tape_cf
+                    .put(key.as_bytes(), format!("run1-rec-{i}").as_bytes())
+                    .unwrap();
+            }
+            assert_eq!(seq.current(), 3);
+        }
+
+        // Simulated process restart: reload PersistedTapeSeq from persisted CF_RL_STATE.
+        {
+            let seq = PersistedTapeSeq::load(&rl_state).unwrap();
+            assert_eq!(seq.current(), 3);
+            let k4 = seq.next_tape_key(&rl_state, same_day_ts_ms).unwrap();
+            assert_eq!(k4.seq(), 4);
+            tape_cf.put(k4.as_bytes(), b"run2-rec-4").unwrap();
+
+            // Batch reservation also persists across restarts.
+            let batch_start = seq.reserve_batch(&rl_state, 5).unwrap();
+            assert_eq!(batch_start, 5);
+            assert_eq!(seq.current(), 9);
+        }
+
+        // Second restart confirms batch reservation persisted.
+        let seq_after = PersistedTapeSeq::load(&rl_state).unwrap();
+        assert_eq!(seq_after.current(), 9);
+        assert_eq!(seq_after.next_seq(&rl_state).unwrap(), 10);
+
+        // All 4 same-day records in CF_TAPE must remain intact with zero overwrites!
+        let all = tape_cf.scan_prefix(b"", 100).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].1, b"run1-rec-1");
+        assert_eq!(all[3].1, b"run2-rec-4");
+
+        // Convenience method directly on MemoryKvStore also persists monotonically.
+        let kv = MemoryKvStore::new();
+        assert_eq!(kv.next_tape_key(same_day_ts_ms).unwrap().seq(), 1);
+        assert_eq!(kv.next_tape_key(same_day_ts_ms).unwrap().seq(), 2);
     }
 }
