@@ -143,6 +143,12 @@ pub struct LoraSftTrainConfig {
     pub alpha: Option<f32>,
     pub epochs: Option<u32>,
     pub lr: Option<f32>,
+    /// Optional cap on optimizer steps (cleanly stops at `N` steps, writes artifacts, exits 0).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub max_steps: Option<u32>,
     pub out: Option<String>,
     /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for warm-start chaining.
     #[cfg_attr(
@@ -163,6 +169,12 @@ pub struct GrpoTrainConfig {
     pub epochs: Option<u32>,
     pub lr: Option<f32>,
     pub group_size: Option<u32>,
+    /// Optional cap on optimizer steps (cleanly stops at `N` steps, writes artifacts, exits 0).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub max_steps: Option<u32>,
     pub out: Option<String>,
     /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for SFT -> GRPO or
     /// Gen-N -> Gen-N+1 continuous GRPO chaining.
@@ -512,6 +524,9 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, l.epochs);
                 out.push_str(",\"lr\":");
                 push_opt_f32(&mut out, l.lr);
+                if let Some(steps) = l.max_steps {
+                    let _ = write!(out, ",\"max_steps\":{steps}");
+                }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, l.out.as_deref());
                 if let Some(ref init_url) = l.init_adapter_url {
@@ -546,6 +561,9 @@ impl TrainJobSpec {
                 push_opt_f32(&mut out, g.lr);
                 out.push_str(",\"group_size\":");
                 push_opt_u32(&mut out, g.group_size);
+                if let Some(steps) = g.max_steps {
+                    let _ = write!(out, ",\"max_steps\":{steps}");
+                }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, g.out.as_deref());
                 if let Some(ref init_url) = g.init_adapter_url {

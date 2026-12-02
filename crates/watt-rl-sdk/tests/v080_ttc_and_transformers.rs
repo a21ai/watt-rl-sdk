@@ -840,19 +840,22 @@ fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
     );
     let sft_none_json = sft_none.to_json();
     assert!(!sft_none_json.contains("init_adapter_url"));
+    assert!(!sft_none_json.contains("max_steps"));
 
-    // Some(...) -> serialized in JSON for SFT warm-start
+    // Some(...) -> serialized in JSON for SFT warm-start + max_steps cap
     let sft_some = TrainJobSpec::lora_sft(
         "rust-evolve-sft-gen2",
         "r2://rust-evolve/sft/manifest.json",
         LoraSftTrainConfig {
             base_model: "Qwen/Qwen3.5-0.8B".into(),
             rank: Some(16),
+            max_steps: Some(250),
             init_adapter_url: Some("r2://rust-evolve/adapters/sft-gen1.safetensors".into()),
             ..LoraSftTrainConfig::default()
         },
     );
     let sft_some_json = sft_some.to_json();
+    assert!(sft_some_json.contains("\"max_steps\":250"));
     assert!(sft_some_json.contains(
         "\"init_adapter_url\":\"r2://rust-evolve/adapters/sft-gen1.safetensors\""
     ));
@@ -867,7 +870,9 @@ fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
             ..GrpoTrainConfig::default()
         },
     );
-    assert!(!grpo_none.to_json().contains("init_adapter_url"));
+    let grpo_none_json = grpo_none.to_json();
+    assert!(!grpo_none_json.contains("init_adapter_url"));
+    assert!(!grpo_none_json.contains("max_steps"));
 
     let grpo_some = TrainJobSpec::grpo(
         "rust-evolve-grpo-gen2",
@@ -876,11 +881,13 @@ fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
             base_model: "Qwen/Qwen3.5-0.8B".into(),
             rank: Some(16),
             group_size: Some(8),
+            max_steps: Some(100),
             init_adapter_url: Some("https://cdn.area21.io/adapters/gen1.safetensors".into()),
             ..GrpoTrainConfig::default()
         },
     );
     let grpo_some_json = grpo_some.to_json();
+    assert!(grpo_some_json.contains("\"max_steps\":100"));
     assert!(grpo_some_json.contains(
         "\"init_adapter_url\":\"https://cdn.area21.io/adapters/gen1.safetensors\""
     ));
