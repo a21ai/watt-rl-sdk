@@ -18,6 +18,13 @@ pub const CHAMPION_MANIFEST_KEY: &str = "champion/manifest.json";
 /// `champion/gen-<generation>-<sha8>.wrl6`.
 #[must_use]
 pub fn champion_artifact_key(generation: u64, sha256: &str) -> String {
+    champion_artifact_key_with_ext(generation, sha256, "wrl6")
+}
+
+/// Build a content-addressed R2 object key with a custom extension (e.g. `"wrl6"`,
+/// `"safetensors"`, `"bin"`): `champion/gen-<generation>-<sha8>.<ext>`.
+#[must_use]
+pub fn champion_artifact_key_with_ext(generation: u64, sha256: &str, ext: &str) -> String {
     let sha8: String = sha256
         .chars()
         .filter(char::is_ascii_hexdigit)
@@ -25,7 +32,18 @@ pub fn champion_artifact_key(generation: u64, sha256: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let suffix = if sha8.is_empty() { "00000000" } else { &sha8 };
-    format!("champion/gen-{generation}-{suffix}.wrl6")
+    let clean_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let ext_final = if clean_ext.is_empty() {
+        "wrl6"
+    } else {
+        &clean_ext
+    };
+    format!("champion/gen-{generation}-{suffix}.{ext_final}")
 }
 
 /// Canonical manifest published at `r2://<project>/champion/manifest.json`.

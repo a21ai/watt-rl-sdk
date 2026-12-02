@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use watt_rl_sdk::{
-    champion_artifact_key, ChampionManifest, ChampionStore, PolicyMetadata, CHAMPION_MANIFEST_KEY,
+    champion_artifact_key_with_ext, ChampionManifest, ChampionStore, PolicyMetadata,
+    CHAMPION_MANIFEST_KEY,
 };
 
 use crate::auth::{format_ureq_error, WattConfig};
@@ -154,15 +155,33 @@ impl R2ChampionPublisher {
         wrl6_bytes: &[u8],
         manifest: &ChampionManifest,
     ) -> Result<ChampionPublishReport, String> {
+        self.publish_artifact(project, wrl6_bytes, "wrl6", manifest)
+    }
+
+    /// Upload any champion artifact (`WRL6+WMD1`, PEFT `adapter.safetensors`, `.bin`, etc.) to
+    /// `champion/gen-<N>-<sha8>.<ext>` and atomically update `champion/manifest.json` under
+    /// `r2://<project>/`.
+    ///
+    /// - When `manifest.schema_hash != 0`: enforces strict `WMD1` footer verification before upload.
+    /// - When `manifest.schema_hash == 0`: auto-populates `schema_hash` if a `WMD1` footer is
+    ///   present, or skips `WMD1` cleanly for non-WRL6 artifacts like PEFT `adapter.safetensors`
+    ///   while still enforcing strict `sha256`, `size_bytes`, and monotonic `generation`.
+    pub fn publish_artifact(
+        &self,
+        project: &str,
+        bytes: &[u8],
+        ext: &str,
+        manifest: &ChampionManifest,
+    ) -> Result<ChampionPublishReport, String> {
         let project = project.trim().trim_matches('/');
         if project.is_empty() || project.contains("..") {
             return Err(format!("invalid project name `{project}`"));
         }
-        if wrl6_bytes.is_empty() {
+        if bytes.is_empty() {
             return Err("refusing to publish empty champion checkpoint".to_string());
         }
 
-        let computed_sha = sha256_hex(wrl6_bytes);
+        let computed_sha = sha256_hex(bytes);
         let mut final_manifest = manifest.clone();
 
         if final_manifest.sha256.is_empty() {
@@ -176,7 +195,7 @@ impl R2ChampionPublisher {
             final_manifest.sha256 = computed_sha.clone();
         }
 
-        let actual_len = wrl6_bytes.len() as u64;
+        let actual_len = bytes.len() as u64;
         if final_manifest.size_bytes == 0 {
             final_manifest.size_bytes = actual_len;
         } else if final_manifest.size_bytes != actual_len {
@@ -187,30 +206,30 @@ impl R2ChampionPublisher {
         }
 
         if final_manifest.schema_hash == 0 {
-            if let Some((_, meta)) = PolicyMetadata::strip_from(wrl6_bytes) {
+            if let Some((_, meta)) = PolicyMetadata::strip_from(bytes) {
                 final_manifest.schema_hash = meta.schema_hash;
             }
         } else {
-            final_manifest.verify_wmd1_schema(wrl6_bytes, None)?;
+            final_manifest.verify_wmd1_schema(bytes, None)?;
         }
 
         if final_manifest.artifact_key.is_empty() {
             final_manifest.artifact_key =
-                champion_artifact_key(final_manifest.generation, &final_manifest.sha256);
+                champion_artifact_key_with_ext(final_manifest.generation, &final_manifest.sha256, ext);
         }
         if final_manifest.published_at_ms == 0 {
             final_manifest.published_at_ms = now_ms();
         }
         final_manifest.validate()?;
 
-        // 1. Upload content-addressed `.wrl6` checkpoint first (`overwrite: false`).
+        // 1. Upload content-addressed checkpoint first (`overwrite: false`).
         let artifact_deduped = self.upload_object(
             project,
             &final_manifest.artifact_key,
             &final_manifest.sha256,
             "application/octet-stream",
             false,
-            wrl6_bytes,
+            bytes,
         )?;
 
         // 2. Only after the `.wrl6` is durably in R2, overwrite `champion/manifest.json`.
@@ -1208,8 +1227,69 @@ mod tests {
         );
         assert_eq!(store.champion_generation(), 2);
 
+        // 7. Non-WRL6 artifact (PEFT `adapter.safetensors`, `schema_hash == 0`):
+        //    skips WMD1 check while still enforcing strict sha256 + monotonic generation!
+        let dir_lora =
+            std::env::temp_dir().join(format!("watt_v084_lora_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_lora);
+        let lora_store = ChampionStore::open_with_filename(&dir_lora, "adapter.safetensors")
+            .expect("open lora ChampionStore");
+        let lora_watcher =
+            R2ChampionWatcher::from_watt_config(&cfg, "rust-evolve", lora_store.clone());
+
+        let fake_safetensors = b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}rawweights";
+        let lora_m1 = ChampionManifest {
+            generation: 1,
+            schema_hash: 0,
+            lockbox_score: 0.91,
+            source: "grpo".to_string(),
+            notes: Some("Qwen3.5-0.8B LoRA gen-1".to_string()),
+            ..ChampionManifest::default()
+        };
+        let lora_pub = publisher
+            .publish_artifact("rust-evolve", fake_safetensors, "safetensors", &lora_m1)
+            .expect("publish safetensors");
+        assert!(lora_pub.manifest.artifact_key.ends_with(".safetensors"));
+        assert_eq!(lora_pub.manifest.schema_hash, 0);
+
+        let mut lora_gen = 0u64;
+        assert!(matches!(
+            lora_watcher.poll_once().unwrap(),
+            ChampionSyncOutcome::Updated {
+                local_generation: 1,
+                ..
+            }
+        ));
+        let lora_path = lora_store
+            .poll_reload(&mut lora_gen)
+            .expect("safetensors hot-reload");
+        assert_eq!(lora_gen, 1);
+        assert_eq!(std::fs::read(&lora_path).unwrap(), fake_safetensors);
+
+        // Corrupt gen-2 safetensors must still be rejected by sha256!
+        let fake_safetensors_v2 = b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}gen2weight";
+        let lora_m2 = ChampionManifest {
+            generation: 2,
+            schema_hash: 0,
+            lockbox_score: 0.94,
+            source: "grpo".to_string(),
+            ..ChampionManifest::default()
+        };
+        let lora_pub2 = publisher
+            .publish_artifact("rust-evolve", fake_safetensors_v2, "safetensors", &lora_m2)
+            .unwrap();
+        *corrupt_key.lock().unwrap() =
+            Some(format!("rust-evolve/{}", lora_pub2.manifest.artifact_key));
+        assert!(lora_watcher
+            .poll_once()
+            .expect_err("corrupt safetensors must be rejected")
+            .contains("sha256 mismatch"));
+        assert_eq!(lora_store.champion_generation(), 1);
+        assert_eq!(std::fs::read(lora_store.champion_path()).unwrap(), fake_safetensors);
+
         stop.store(true, Ordering::Release);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_lora);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "watt-client"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2021"
 publish = false
 description = "Thin canonical Watt HTTP client (embeddings, detect, audio, video, sandbox, Cloudflare R2 dataset LRU cache, HotPolicy)"

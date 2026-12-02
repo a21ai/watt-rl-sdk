@@ -65,7 +65,9 @@ pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
     ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
-pub use champion_registry::{champion_artifact_key, ChampionManifest, CHAMPION_MANIFEST_KEY};
+pub use champion_registry::{
+    champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
+};
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
     parse_embed_response_quantized, quantize_matryoshka_into, top_k_cosine_i8, Detection,
