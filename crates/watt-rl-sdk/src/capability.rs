@@ -72,6 +72,367 @@ impl ActionKnob {
     }
 }
 
+/// Universal self-describing metric / fact atom (`Series` / `Fact`), aligning Watt Mission
+/// Control's fleet telemetry with vertical `/rl/mind` snapshots.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MetricPoint {
+    pub name: String,
+    pub value: f32,
+    pub unit: String,
+    pub ts_ms: u64,
+}
+
+impl MetricPoint {
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: f32, unit: impl Into<String>, ts_ms: u64) -> Self {
+        Self {
+            name: name.into(),
+            value,
+            unit: unit.into(),
+            ts_ms,
+        }
+    }
+}
+
+/// Self-describing numeric parameter specification (`[min, max]` + `default` + `unit`) for
+/// automatic normalized `[-1, 1]` observation encoding and continuous action clamping.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct KnobSpec {
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub unit: String,
+}
+
+impl KnobSpec {
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        min: f32,
+        max: f32,
+        default: f32,
+        unit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            min,
+            max,
+            default,
+            unit: unit.into(),
+        }
+    }
+
+    /// Normalize `value` from `[min, max]` into `[-1.0, 1.0]` (`0.0` on non-finite or degenerate bounds).
+    #[inline]
+    #[must_use]
+    pub fn normalize(&self, value: f32) -> f32 {
+        let span = self.max - self.min;
+        if !value.is_finite() || !span.is_finite() || span <= 1e-12 {
+            return 0.0;
+        }
+        let u = ((value - self.min) / span).clamp(0.0, 1.0);
+        u.mul_add(2.0, -1.0)
+    }
+
+    /// Map a normalized policy output in `[-1.0, 1.0]` back into `[min, max]`.
+    #[inline]
+    #[must_use]
+    pub fn denormalize(&self, norm: f32) -> f32 {
+        let span = self.max - self.min;
+        if !norm.is_finite() || !span.is_finite() || span <= 1e-12 {
+            return self.default;
+        }
+        let u = (norm.clamp(-1.0, 1.0) + 1.0) * 0.5;
+        u.mul_add(span, self.min).clamp(self.min, self.max)
+    }
+}
+
+/// Universal self-describing observation snapshot (`entity_id`, `ts_ms`, `facts`, `knobs`)
+/// shared between Watt Mission Control (`Node`/`Workload`/`Sink`) and business verticals
+/// (ASG Glass, Shreddy's Tacos, etc.).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ObservationFrame {
+    pub entity_id: String,
+    pub ts_ms: u64,
+    pub facts: Vec<MetricPoint>,
+    pub knobs: Vec<ActionKnob>,
+}
+
+impl ObservationFrame {
+    #[must_use]
+    pub fn new(entity_id: impl Into<String>, ts_ms: u64) -> Self {
+        Self {
+            entity_id: entity_id.into(),
+            ts_ms,
+            facts: Vec::new(),
+            knobs: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_fact(
+        mut self,
+        name: impl Into<String>,
+        value: f32,
+        unit: impl Into<String>,
+    ) -> Self {
+        let ts = self.ts_ms;
+        self.facts.push(MetricPoint::new(name, value, unit, ts));
+        self
+    }
+
+    #[must_use]
+    pub fn with_knob(
+        mut self,
+        name: impl Into<String>,
+        value: f32,
+        unit: impl Into<String>,
+    ) -> Self {
+        self.knobs.push(ActionKnob::new(name, value, unit));
+        self
+    }
+
+    /// Encode this frame into a normalized `[-1.0, 1.0]` observation slice in `specs` order with
+    /// **`0` heap allocations**. Missing fields fall back to `spec.default`. Returns the number
+    /// of slots written (`specs.len().min(out.len())`).
+    #[inline]
+    pub fn encode_into(&self, specs: &[KnobSpec], out: &mut [f32]) -> usize {
+        let n = specs.len().min(out.len());
+        for (slot, spec) in out[..n].iter_mut().zip(&specs[..n]) {
+            let raw = self
+                .facts
+                .iter()
+                .find(|f| f.name == spec.name)
+                .map(|f| f.value)
+                .or_else(|| {
+                    self.knobs
+                        .iter()
+                        .find(|k| k.name == spec.name)
+                        .map(|k| k.value)
+                })
+                .unwrap_or(spec.default);
+            *slot = spec.normalize(raw);
+        }
+        n
+    }
+
+    /// Zero-dependency JSON serialization.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"entity_id\":\"");
+        push_json_esc(&mut out, &self.entity_id);
+        let _ = write!(out, "\",\"ts_ms\":{},\"facts\":[", self.ts_ms);
+        for (i, f) in self.facts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":\"");
+            push_json_esc(&mut out, &f.name);
+            let val = if f.value.is_finite() { f.value } else { 0.0 };
+            let _ = write!(out, "\",\"value\":{val},\"unit\":\"");
+            push_json_esc(&mut out, &f.unit);
+            let _ = write!(out, "\",\"ts_ms\":{}}}", f.ts_ms);
+        }
+        out.push_str("],\"knobs\":[");
+        for (i, k) in self.knobs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":\"");
+            push_json_esc(&mut out, &k.name);
+            let val = if k.value.is_finite() { k.value } else { 0.0 };
+            let _ = write!(out, "\",\"value\":{val},\"unit\":\"");
+            push_json_esc(&mut out, &k.unit);
+            out.push_str("\"}");
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Statistical thresholds for data-driven auto-arm readiness (advisory only — never auto-flips
+/// [`OpsCapability::is_armed`], preserving fail-closed safety).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ArmReadinessConfig {
+    /// Minimum resolved outcomes required before recommending arming (default `30`).
+    pub min_outcomes: u64,
+    /// Minimum mean reward required (default `0.0`).
+    pub min_mean_reward: f32,
+    /// Minimum lower-confidence-bound (`mean - z * stderr`) required (default `0.0`).
+    pub min_lcb_reward: f32,
+    /// Conservative z-multiplier for LCB (default `1.96`).
+    pub z_score: f32,
+}
+
+impl Default for ArmReadinessConfig {
+    fn default() -> Self {
+        Self {
+            min_outcomes: 30,
+            min_mean_reward: 0.0,
+            min_lcb_reward: 0.0,
+            z_score: 1.96,
+        }
+    }
+}
+
+/// Statistical readiness verdict computed by [`CapabilityOutcomeTracker::evaluate_readiness`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ArmReadiness {
+    pub ready: bool,
+    pub outcome_count: u64,
+    pub mean_reward: Option<f32>,
+    pub std_reward: Option<f32>,
+    pub reward_lcb: Option<f32>,
+    pub reason: &'static str,
+}
+
+/// Zero-allocation online Welford reward tracker for a single [`OpsCapability`].
+///
+/// Tracks `(count, mean, M2)` in `f64` so dashboards and `/api/v1/capabilities` can surface
+/// data-driven [`ArmReadiness`] (`mean - z * stderr`) instead of guessing when to flip `ENABLE_*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CapabilityOutcomeTracker {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl CapabilityOutcomeTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    /// Record one resolved outcome reward (`0` allocations; ignores non-finite values).
+    #[inline]
+    pub fn record(&mut self, reward: f32) {
+        if !reward.is_finite() {
+            return;
+        }
+        let x = f64::from(reward);
+        self.count = self.count.saturating_add(1);
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn count(&self) -> u64 {
+        self.count
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mean(&self) -> Option<f32> {
+        (self.count > 0).then_some(self.mean as f32)
+    }
+
+    /// Sample standard deviation (`None` when `count < 2`).
+    #[inline]
+    #[must_use]
+    pub fn std_dev(&self) -> Option<f32> {
+        if self.count < 2 {
+            return None;
+        }
+        let var = (self.m2 / ((self.count - 1) as f64)).max(0.0);
+        Some(var.sqrt() as f32)
+    }
+
+    /// Conservative lower confidence bound: `mean - z * std_dev / sqrt(count)`.
+    #[inline]
+    #[must_use]
+    pub fn lcb(&self, z_score: f32) -> Option<f32> {
+        let m = self.mean()?;
+        if self.count < 2 {
+            return None;
+        }
+        let sd = self.std_dev()?;
+        let stderr = sd / (self.count as f32).sqrt();
+        Some(m - z_score.max(0.0) * stderr)
+    }
+
+    /// Evaluate whether accumulated shadow/live outcomes statistically support arming.
+    #[must_use]
+    pub fn evaluate_readiness(&self, cfg: &ArmReadinessConfig) -> ArmReadiness {
+        let mean_reward = self.mean();
+        let std_reward = self.std_dev();
+        let reward_lcb = self.lcb(cfg.z_score);
+        if self.count < cfg.min_outcomes.max(2) {
+            return ArmReadiness {
+                ready: false,
+                outcome_count: self.count,
+                mean_reward,
+                std_reward,
+                reward_lcb,
+                reason: "insufficient_outcomes",
+            };
+        }
+        let m = mean_reward.unwrap_or(f32::NEG_INFINITY);
+        if m < cfg.min_mean_reward {
+            return ArmReadiness {
+                ready: false,
+                outcome_count: self.count,
+                mean_reward,
+                std_reward,
+                reward_lcb,
+                reason: "mean_below_threshold",
+            };
+        }
+        let lcb = reward_lcb.unwrap_or(f32::NEG_INFINITY);
+        if lcb < cfg.min_lcb_reward {
+            return ArmReadiness {
+                ready: false,
+                outcome_count: self.count,
+                mean_reward,
+                std_reward,
+                reward_lcb,
+                reason: "lcb_below_threshold",
+            };
+        }
+        ArmReadiness {
+            ready: true,
+            outcome_count: self.count,
+            mean_reward,
+            std_reward,
+            reward_lcb,
+            reason: "ready",
+        }
+    }
+
+    /// Convert directly into a [`CapabilityTelemetry`] rollup for [`CapabilityRegistry::status_views_with_telemetry`].
+    #[must_use]
+    pub fn to_telemetry(
+        &self,
+        recent_proposals_count: usize,
+        last_proposed_ms: u64,
+        cfg: &ArmReadinessConfig,
+    ) -> CapabilityTelemetry {
+        let r = self.evaluate_readiness(cfg);
+        CapabilityTelemetry {
+            recent_proposals_count,
+            outcome_count: r.outcome_count,
+            mean_reward: r.mean_reward,
+            reward_lcb: r.reward_lcb,
+            arm_ready: r.ready,
+            last_proposed_ms,
+        }
+    }
+}
+
 /// Pure, idempotent action proposal emitted by an [`OpsCapability`].
 ///
 /// Works identically for initial heuristic shadow rules (`policy_score: None`) and learned RL
@@ -211,6 +572,8 @@ pub struct CapabilityTelemetry {
     pub recent_proposals_count: usize,
     pub outcome_count: u64,
     pub mean_reward: Option<f32>,
+    pub reward_lcb: Option<f32>,
+    pub arm_ready: bool,
     pub last_proposed_ms: u64,
 }
 
@@ -233,6 +596,15 @@ pub struct CapabilityStatusView {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub mean_reward: Option<f32>,
+    /// Conservative lower confidence bound on reward (`mean - z * stderr`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub reward_lcb: Option<f32>,
+    /// Advisory data-driven readiness signal (`true` when outcome count, mean, and LCB clear gate).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub arm_ready: bool,
     /// Unix timestamp (ms) of the most recent proposal (`0` = never proposed; liveness = `now - last_proposed_ms`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub last_proposed_ms: u64,
@@ -257,7 +629,14 @@ impl CapabilityStatusView {
         if let Some(r) = self.mean_reward.filter(|v| v.is_finite()) {
             let _ = write!(out, ",\"mean_reward\":{r}");
         }
-        let _ = write!(out, ",\"last_proposed_ms\":{}}}", self.last_proposed_ms);
+        if let Some(lcb) = self.reward_lcb.filter(|v| v.is_finite()) {
+            let _ = write!(out, ",\"reward_lcb\":{lcb}");
+        }
+        let _ = write!(
+            out,
+            ",\"arm_ready\":{},\"last_proposed_ms\":{}}}",
+            self.arm_ready, self.last_proposed_ms
+        );
     }
 
     /// Zero-dependency JSON serialization of this status view.
@@ -349,13 +728,34 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
         &self,
         state: &State,
         ctx: &Ctx,
-        mut record_fn: impl FnMut(
+        record_fn: impl FnMut(
             &dyn OpsCapability<Ctx, State, P>,
             &ProposedAction<P>,
             CapabilityMode,
         ) -> bool,
     ) -> Vec<CapabilityEvalResult<P>> {
         let mut results = Vec::with_capacity(self.caps.len());
+        self.run_shadow_pass_into(state, ctx, record_fn, &mut results);
+        results
+    }
+
+    /// Zero-allocation (once `out` has capacity `>= self.len()`) variant of [`Self::run_shadow_pass`],
+    /// reusing the caller's `out` buffer across tick loops.
+    pub fn run_shadow_pass_into(
+        &self,
+        state: &State,
+        ctx: &Ctx,
+        mut record_fn: impl FnMut(
+            &dyn OpsCapability<Ctx, State, P>,
+            &ProposedAction<P>,
+            CapabilityMode,
+        ) -> bool,
+        out: &mut Vec<CapabilityEvalResult<P>>,
+    ) {
+        out.clear();
+        if out.capacity() < self.caps.len() {
+            out.reserve(self.caps.len() - out.capacity());
+        }
         for cap in &self.caps {
             let armed = cap.is_armed(state);
             let mode = CapabilityMode::from_armed(armed);
@@ -364,7 +764,7 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
                 Some(action) => record_fn(cap.as_ref(), action, mode),
                 None => false,
             };
-            results.push(CapabilityEvalResult {
+            out.push(CapabilityEvalResult {
                 capability_id: cap.id(),
                 write_flag: cap.write_flag(),
                 mode,
@@ -373,7 +773,6 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
                 recorded,
             });
         }
-        results
     }
 
     /// Build [`CapabilityStatusView`]s for `/api/v1/capabilities` and `/rl/mind`.
@@ -408,6 +807,8 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
                 kind: cap.kind().to_string(),
                 outcome_count: t.outcome_count,
                 mean_reward: t.mean_reward,
+                reward_lcb: t.reward_lcb,
+                arm_ready: t.arm_ready,
                 last_proposed_ms: t.last_proposed_ms,
             });
         }
@@ -578,12 +979,16 @@ mod tests {
                 recent_proposals_count: 2,
                 outcome_count: 10,
                 mean_reward: Some(0.45),
+                reward_lcb: Some(0.22),
+                arm_ready: false,
                 last_proposed_ms: 1_760_000_000_000,
             },
             "late_order_sms" => CapabilityTelemetry {
                 recent_proposals_count: 1,
                 outcome_count: 0,
                 mean_reward: None,
+                reward_lcb: None,
+                arm_ready: false,
                 last_proposed_ms: 1_760_000_000_500,
             },
             _ => CapabilityTelemetry::default(),
@@ -615,5 +1020,69 @@ mod tests {
             resolved_at_ms: 1_760_000_060_000,
         };
         assert_eq!(outcome.decision_seq, Some(1001));
+    }
+
+    #[test]
+    fn observation_frame_knob_spec_and_auto_arm_readiness_lcb() {
+        // 1. Universal ObservationFrame + KnobSpec normalization / denormalization
+        let specs = [
+            KnobSpec::new("late_minutes", 0.0, 60.0, 0.0, "min"),
+            KnobSpec::new("power_limit_w", 100.0, 400.0, 250.0, "W"),
+            KnobSpec::new("missing_metric", 0.0, 10.0, 5.0, "x"),
+        ];
+        let frame = ObservationFrame::new("node-aspen-006", 1_760_000_000_000)
+            .with_fact("late_minutes", 30.0, "min")
+            .with_knob("power_limit_w", 400.0, "W");
+
+        let mut obs = [0.0f32; 3];
+        let written = frame.encode_into(&specs, &mut obs);
+        assert_eq!(written, 3);
+        assert!(obs[0].abs() < 1e-6); // 30 in [0, 60] -> 0.0
+        assert!((obs[1] - 1.0).abs() < 1e-6); // 400 in [100, 400] -> +1.0
+        assert!(obs[2].abs() < 1e-6); // default 5 in [0, 10] -> 0.0
+        assert!((specs[1].denormalize(obs[1]) - 400.0).abs() < 1e-5);
+        assert!((specs[1].denormalize(-1.0) - 100.0).abs() < 1e-5);
+
+        let fjson = frame.to_json();
+        assert!(fjson.contains("\"entity_id\":\"node-aspen-006\""));
+        assert!(fjson.contains("\"name\":\"power_limit_w\",\"value\":400"));
+
+        // 2. Data-driven Auto-Arm Readiness (Welford online mean/std + LCB)
+        let cfg = ArmReadinessConfig {
+            min_outcomes: 10,
+            min_mean_reward: 0.1,
+            min_lcb_reward: 0.05,
+            z_score: 1.96,
+        };
+        let mut tracker = CapabilityOutcomeTracker::new();
+        for _ in 0..5 {
+            tracker.record(0.5);
+        }
+        let r_early = tracker.evaluate_readiness(&cfg);
+        assert!(!r_early.ready);
+        assert_eq!(r_early.reason, "insufficient_outcomes");
+
+        // Noisy outcomes around +0.12 with high variance -> mean ok, LCB < 0.05 -> NOT ready
+        let mut noisy = CapabilityOutcomeTracker::new();
+        for i in 0..12 {
+            noisy.record(if i % 2 == 0 { 1.12 } else { -0.88 });
+        }
+        let r_noisy = noisy.evaluate_readiness(&cfg);
+        assert!(!r_noisy.ready);
+        assert_eq!(r_noisy.reason, "lcb_below_threshold");
+        assert!(r_noisy.reward_lcb.unwrap() < 0.05);
+
+        // Consistent positive rewards -> READY!
+        for _ in 0..5 {
+            tracker.record(0.55);
+        }
+        let r_ready = tracker.evaluate_readiness(&cfg);
+        assert!(r_ready.ready);
+        assert_eq!(r_ready.reason, "ready");
+        assert!(r_ready.reward_lcb.unwrap() > 0.45);
+
+        let tel = tracker.to_telemetry(10, 1_760_000_000_000, &cfg);
+        assert!(tel.arm_ready);
+        assert_eq!(tel.outcome_count, 10);
     }
 }

@@ -735,7 +735,9 @@ pub fn max_and_mean_cosine_i8(
     (max_raw * qs, (sum_raw * qs) / (n as f32))
 }
 
-/// Zero-allocation top-`K` nearest-neighbor scan over `QuantizedVecRef` slices.
+/// Zero-allocation 4-way batched top-`K` nearest-neighbor scan over `QuantizedVecRef` slices
+/// (`query` loaded once per 4 bank entries, `query.scale` hoisted out of loop, fast-reject on
+/// `max(r0..r3) <= min_raw`).
 ///
 /// Writes up to `out.len()` `(bank_index, cosine_similarity)` pairs sorted descending
 /// into `out` with **`0` heap allocations** and returns the number written.
@@ -749,25 +751,99 @@ pub fn top_k_cosine_i8(
     if k == 0 || bank.is_empty() {
         return 0;
     }
+
+    #[inline(never)]
+    fn insert_top_k(
+        idx: usize,
+        raw_score: f32,
+        out: &mut [(usize, f32)],
+        filled: &mut usize,
+        min_raw: &mut f32,
+    ) {
+        let k = out.len();
+        if *filled < k {
+            let mut pos = *filled;
+            while pos > 0 && out[pos - 1].1 < raw_score {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (idx, raw_score);
+            *filled += 1;
+            if *filled == k {
+                *min_raw = out[k - 1].1;
+            }
+        } else if raw_score > *min_raw {
+            let mut pos = k - 1;
+            while pos > 0 && out[pos - 1].1 < raw_score {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (idx, raw_score);
+            *min_raw = out[k - 1].1;
+        }
+    }
+
+    let q_len = query.raw_q.len();
+    let qs = query.scale;
+    // If query.scale is negative, keep sign-safe unhoisted path.
+    let hoist_scale = qs >= 0.0;
     let mut filled = 0usize;
-    for (idx, &item) in bank.iter().enumerate() {
-        let score = cosine_i8_unit(query.scale, query.raw_q, item.scale, item.raw_q);
-        if filled < k {
-            out[filled] = (idx, score);
-            filled += 1;
-            // Bubble into descending position
-            let mut j = filled - 1;
-            while j > 0 && out[j].1 > out[j - 1].1 {
-                out.swap(j, j - 1);
-                j -= 1;
+    let mut min_raw = f32::NEG_INFINITY;
+    let mut i = 0usize;
+    let n = bank.len();
+    while hoist_scale && i + 4 <= n {
+        let b0 = bank[i];
+        let b1 = bank[i + 1];
+        let b2 = bank[i + 2];
+        let b3 = bank[i + 3];
+        if b0.raw_q.len() == q_len
+            && b1.raw_q.len() == q_len
+            && b2.raw_q.len() == q_len
+            && b3.raw_q.len() == q_len
+            && q_len > 0
+        {
+            let (d0, d1, d2, d3) =
+                dot4_u8_as_i8_simd16(query.raw_q, b0.raw_q, b1.raw_q, b2.raw_q, b3.raw_q);
+            let r0 = (d0 as f32) * b0.scale;
+            let r1 = (d1 as f32) * b1.scale;
+            let r2 = (d2 as f32) * b2.scale;
+            let r3 = (d3 as f32) * b3.scale;
+            if filled < k || r0.max(r1).max(r2.max(r3)) > min_raw {
+                if filled < k || r0 > min_raw {
+                    insert_top_k(i, r0, out, &mut filled, &mut min_raw);
+                }
+                if filled < k || r1 > min_raw {
+                    insert_top_k(i + 1, r1, out, &mut filled, &mut min_raw);
+                }
+                if filled < k || r2 > min_raw {
+                    insert_top_k(i + 2, r2, out, &mut filled, &mut min_raw);
+                }
+                if filled < k || r3 > min_raw {
+                    insert_top_k(i + 3, r3, out, &mut filled, &mut min_raw);
+                }
             }
-        } else if score > out[k - 1].1 {
-            out[k - 1] = (idx, score);
-            let mut j = k - 1;
-            while j > 0 && out[j].1 > out[j - 1].1 {
-                out.swap(j, j - 1);
-                j -= 1;
+        } else {
+            for (off, item) in [b0, b1, b2, b3].into_iter().enumerate() {
+                let r = cosine_i8_unit(1.0, query.raw_q, item.scale, item.raw_q);
+                if filled < k || r > min_raw {
+                    insert_top_k(i + off, r, out, &mut filled, &mut min_raw);
+                }
             }
+        }
+        i += 4;
+    }
+    while i < n {
+        let item = bank[i];
+        let s = if hoist_scale { 1.0 } else { qs };
+        let r = cosine_i8_unit(s, query.raw_q, item.scale, item.raw_q);
+        if filled < k || r > min_raw {
+            insert_top_k(i, r, out, &mut filled, &mut min_raw);
+        }
+        i += 1;
+    }
+    if hoist_scale {
+        for slot in out.iter_mut().take(filled) {
+            slot.1 *= qs;
         }
     }
     filled
