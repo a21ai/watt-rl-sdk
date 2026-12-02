@@ -67,10 +67,10 @@ pub use autoloop::{
     ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
-    status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
-    CapabilityMode, CapabilityOutcomeTracker, CapabilityRegistry, CapabilityStatusView,
-    CapabilityTelemetry, KnobSpec, MetricPoint, ObservationFrame, OpsCapability, ProposalOutcome,
-    ProposedAction,
+    status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, BorrowedCapabilityRegistry,
+    BorrowedOpsCapability, CapabilityEvalResult, CapabilityMode, CapabilityOutcomeTracker,
+    CapabilityRegistry, CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec,
+    MetricPoint, ObservationFrame, OpsCapability, ProposalOutcome, ProposedAction,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
