@@ -74,8 +74,46 @@ pub struct Wt02TrainConfig {
     pub batch_size: u32,
     /// Looped recurrent depth (`1..=4`, default `1`).
     pub loops: u8,
-    /// Train continuous regression head instead of discrete cross-entropy head.
+    /// Train continuous regression head instead of discrete cross-entropy head (single-head bool).
     pub continuous_head: bool,
+    /// Optional multi-head CSV override for `continuous_head` (e.g. `"0,0,1,0"` or `"head_a,head_b"`).
+    /// When `Some`, [`TrainJobSpec::to_json`] serializes `"continuous_head":"<csv>"` instead of the
+    /// boolean flag (matching `watt-mc`'s `POST /v1/train/jobs` multi-head contract).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub continuous_heads: Option<String>,
+    /// Optional explicit observation width (`obs_dim`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub obs_dim: Option<u32>,
+    /// Optional per-head action dimensions CSV (e.g. `"2,2,2,2"` for joint multi-head `train-wt02`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub act_dim: Option<String>,
+    /// Optional per-head names CSV (e.g. `"intro,missed_call,alert,spam"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub head_names: Option<String>,
+    /// Optional per-head loss weights CSV (e.g. `"1.0,1.2,1.5,1.0"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub head_weights: Option<String>,
+    /// Optional hex feature schema hash (e.g. `"0x..."`) embedded into the trained `WMD1` footer.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub schema_hash: Option<String>,
     /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
@@ -96,11 +134,83 @@ impl Default for Wt02TrainConfig {
             batch_size: 256,
             loops: 1,
             continuous_head: false,
+            continuous_heads: None,
+            obs_dim: None,
+            act_dim: None,
+            head_names: None,
+            head_weights: None,
+            schema_hash: None,
             init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
             extra_args: Vec::new(),
         }
+    }
+}
+
+impl Wt02TrainConfig {
+    /// Set explicit observation dimension (`obs_dim`).
+    #[inline]
+    #[must_use]
+    pub const fn with_obs_dim(mut self, obs_dim: u32) -> Self {
+        self.obs_dim = Some(obs_dim);
+        self
+    }
+
+    /// Set multi-head action dimensions CSV (e.g. `"2,2,2,2"`).
+    #[inline]
+    #[must_use]
+    pub fn with_act_dim(mut self, act_dim: impl Into<String>) -> Self {
+        self.act_dim = Some(act_dim.into());
+        self
+    }
+
+    /// Set multi-head names CSV (e.g. `"intro,missed_call,alert,spam"`).
+    #[inline]
+    #[must_use]
+    pub fn with_head_names(mut self, head_names: impl Into<String>) -> Self {
+        self.head_names = Some(head_names.into());
+        self
+    }
+
+    /// Set multi-head loss weights CSV (e.g. `"1.0,1.2,1.5,1.0"`).
+    #[inline]
+    #[must_use]
+    pub fn with_head_weights(mut self, head_weights: impl Into<String>) -> Self {
+        self.head_weights = Some(head_weights.into());
+        self
+    }
+
+    /// Set single-head boolean `continuous_head` flag.
+    #[inline]
+    #[must_use]
+    pub const fn with_continuous_head(mut self, continuous: bool) -> Self {
+        self.continuous_head = continuous;
+        self
+    }
+
+    /// Set multi-head `continuous_head` CSV specification (e.g. `"0,0,1,0"` or `"price,margin"`).
+    #[inline]
+    #[must_use]
+    pub fn with_continuous_heads(mut self, csv: impl Into<String>) -> Self {
+        self.continuous_heads = Some(csv.into());
+        self
+    }
+
+    /// Set explicit hex schema hash string (e.g. `"0x..."`).
+    #[inline]
+    #[must_use]
+    pub fn with_schema_hash(mut self, schema_hash: impl Into<String>) -> Self {
+        self.schema_hash = Some(schema_hash.into());
+        self
+    }
+
+    /// Set `schema_hash` directly from a `u64` (formatted as `"0x{:016x}"`).
+    #[inline]
+    #[must_use]
+    pub fn with_schema_hash_u64(mut self, hash: u64) -> Self {
+        self.schema_hash = Some(format!("0x{hash:016x}"));
+        self
     }
 }
 
@@ -384,6 +494,32 @@ impl TrainJobSpec {
                     }
                     idx += 2;
                 }
+                ("--obs-dim", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.obs_dim = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--act-dim", Some(v)) => {
+                    wt02.act_dim = Some(v.to_string());
+                    idx += 2;
+                }
+                ("--head-names", Some(v)) => {
+                    wt02.head_names = Some(v.to_string());
+                    idx += 2;
+                }
+                ("--head-weights", Some(v)) => {
+                    wt02.head_weights = Some(v.to_string());
+                    idx += 2;
+                }
+                ("--schema-hash", Some(v)) => {
+                    wt02.schema_hash = Some(v.to_string());
+                    idx += 2;
+                }
+                ("--continuous-head", Some(v)) if !v.starts_with('-') => {
+                    wt02.continuous_heads = Some(v.to_string());
+                    idx += 2;
+                }
                 ("--continuous-head", _) => {
                     wt02.continuous_head = true;
                     idx += 1;
@@ -445,7 +581,7 @@ impl TrainJobSpec {
                 push_opt_str(&mut out, w.datasets_dir.as_deref());
                 let _ = write!(
                     out,
-                    ",\"stream\":{},\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":{},\"init_from\":",
+                    ",\"stream\":{},\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":",
                     w.stream,
                     w.hidden,
                     w.layers,
@@ -453,8 +589,41 @@ impl TrainJobSpec {
                     if w.lr.is_finite() { w.lr } else { 3e-4 },
                     w.batch_size,
                     w.loops.clamp(1, 4),
-                    w.continuous_head
                 );
+                match &w.continuous_heads {
+                    Some(csv) => {
+                        out.push('"');
+                        push_json_esc(&mut out, csv);
+                        out.push('"');
+                    }
+                    None => {
+                        let _ = write!(out, "{}", w.continuous_head);
+                    }
+                }
+                if let Some(obs_dim) = w.obs_dim {
+                    let _ = write!(out, ",\"obs_dim\":{obs_dim}");
+                }
+                if let Some(ref act_dim) = w.act_dim {
+                    out.push_str(",\"act_dim\":\"");
+                    push_json_esc(&mut out, act_dim);
+                    out.push('"');
+                }
+                if let Some(ref head_names) = w.head_names {
+                    out.push_str(",\"head_names\":\"");
+                    push_json_esc(&mut out, head_names);
+                    out.push('"');
+                }
+                if let Some(ref head_weights) = w.head_weights {
+                    out.push_str(",\"head_weights\":\"");
+                    push_json_esc(&mut out, head_weights);
+                    out.push('"');
+                }
+                if let Some(ref schema_hash) = w.schema_hash {
+                    out.push_str(",\"schema_hash\":\"");
+                    push_json_esc(&mut out, schema_hash);
+                    out.push('"');
+                }
+                out.push_str(",\"init_from\":");
                 push_opt_str(&mut out, w.init_from.as_deref());
                 out.push_str(",\"out\":\"");
                 push_json_esc(&mut out, &w.out);
@@ -646,4 +815,58 @@ fn push_str_array(out: &mut String, items: &[String]) {
         out.push('"');
     }
     out.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wt02_multihead_fields_serialize_and_stay_backward_compatible() {
+        // Default single-head bool serialization stays backward-compatible (omits unset optional fields).
+        let base = TrainJobSpec::wt02_default("asg-glass", 0);
+        let base_json = base.to_json();
+        assert!(base_json.contains("\"continuous_head\":false"));
+        assert!(!base_json.contains("\"obs_dim\""));
+        assert!(!base_json.contains("\"act_dim\""));
+        assert!(!base_json.contains("\"head_names\""));
+        assert!(!base_json.contains("\"head_weights\""));
+        assert!(!base_json.contains("\"schema_hash\""));
+
+        // Multi-head joint train-wt02 fields via builders.
+        let mut mh = TrainJobSpec::wt02_default("asg-glass", 0);
+        mh.wt02 = Some(
+            Wt02TrainConfig::default()
+                .with_obs_dim(152)
+                .with_act_dim("2,2,2,2")
+                .with_head_names("intro,missed_call,alert,spam")
+                .with_head_weights("1.0,1.2,1.5,1.0")
+                .with_continuous_heads("0,0,1,0")
+                .with_schema_hash_u64(0xdead_beef_cafe_1234),
+        );
+        let mh_json = mh.to_json();
+        assert!(mh_json.contains("\"obs_dim\":152"));
+        assert!(mh_json.contains("\"act_dim\":\"2,2,2,2\""));
+        assert!(mh_json.contains("\"head_names\":\"intro,missed_call,alert,spam\""));
+        assert!(mh_json.contains("\"head_weights\":\"1.0,1.2,1.5,1.0\""));
+        assert!(mh_json.contains("\"continuous_head\":\"0,0,1,0\""));
+        assert!(mh_json.contains("\"schema_hash\":\"0xdeadbeefcafe1234\""));
+
+        // CLI flag translation via from_retrain_config.
+        let mut retrain = AutoRetrainConfig::wt02_default("asg-glass", 0);
+        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234".to_string();
+        let spec = TrainJobSpec::from_retrain_config(
+            &retrain,
+            "r2://asg-glass/manifest.json".to_string(),
+            "candidate.wrl6",
+            1800,
+        );
+        let w = spec.wt02.as_ref().expect("wt02");
+        assert_eq!(w.obs_dim, Some(152));
+        assert_eq!(w.act_dim.as_deref(), Some("2,2,2,2"));
+        assert_eq!(w.head_names.as_deref(), Some("intro,missed_call,alert,spam"));
+        assert_eq!(w.head_weights.as_deref(), Some("1.0,1.2,1.5,1.0"));
+        assert_eq!(w.continuous_heads.as_deref(), Some("0,0,1,0"));
+        assert_eq!(w.schema_hash.as_deref(), Some("0x1234"));
+    }
 }
