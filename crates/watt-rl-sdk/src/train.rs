@@ -236,12 +236,42 @@ pub struct PpoCabiTrainConfig {
     pub num_envs: Option<u32>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub horizon: Option<u32>,
+    /// Optional KL divergence penalty coefficient against the warm-start policy (`init_from`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub kl_coef: Option<f32>,
+    /// Optional incumbent `<champion.wrl6>` path/URL for Stage-2 PPO warm-start & KL anchoring.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub init_from: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub out: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub eval_out: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub extra_args: Vec<String>,
+}
+
+impl PpoCabiTrainConfig {
+    /// Set KL divergence penalty coefficient (`kl_coef`) for anchored Stage-2 PPO.
+    #[inline]
+    #[must_use]
+    pub const fn with_kl_coef(mut self, kl_coef: f32) -> Self {
+        self.kl_coef = Some(kl_coef);
+        self
+    }
+
+    /// Set warm-start checkpoint path/URL (`init_from`) for Stage-2 PPO.
+    #[inline]
+    #[must_use]
+    pub fn with_init_from(mut self, init_from: impl Into<String>) -> Self {
+        self.init_from = Some(init_from.into());
+        self
+    }
 }
 
 /// Typed config for `mode: "lora-sft"`.
@@ -664,6 +694,16 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, p.num_envs);
                 out.push_str(",\"horizon\":");
                 push_opt_u32(&mut out, p.horizon);
+                if let Some(kl) = p.kl_coef {
+                    if kl.is_finite() {
+                        let _ = write!(out, ",\"kl_coef\":{kl}");
+                    }
+                }
+                if let Some(ref init_from) = p.init_from {
+                    out.push_str(",\"init_from\":\"");
+                    push_json_esc(&mut out, init_from);
+                    out.push('"');
+                }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, p.out.as_deref());
                 out.push_str(",\"eval_out\":");
@@ -868,5 +908,24 @@ mod tests {
         assert_eq!(w.head_weights.as_deref(), Some("1.0,1.2,1.5,1.0"));
         assert_eq!(w.continuous_heads.as_deref(), Some("0,0,1,0"));
         assert_eq!(w.schema_hash.as_deref(), Some("0x1234"));
+    }
+
+    #[test]
+    fn ppo_cabi_kl_coef_and_init_from_serialize_cleanly() {
+        let base_cfg = PpoCabiTrainConfig {
+            lib: "libasg_sim.so".to_string(),
+            prefix: "asg_sim".to_string(),
+            ..PpoCabiTrainConfig::default()
+        };
+        let base_json = TrainJobSpec::ppo_cabi("asg-ppo", base_cfg.clone()).to_json();
+        assert!(!base_json.contains("\"kl_coef\""));
+        assert!(!base_json.contains("\"init_from\""));
+
+        let anchored_cfg = base_cfg
+            .with_kl_coef(0.05)
+            .with_init_from("r2://asg-glass/champions/latest.wrl6");
+        let anchored_json = TrainJobSpec::ppo_cabi("asg-ppo", anchored_cfg).to_json();
+        assert!(anchored_json.contains("\"kl_coef\":0.05"));
+        assert!(anchored_json.contains("\"init_from\":\"r2://asg-glass/champions/latest.wrl6\""));
     }
 }
