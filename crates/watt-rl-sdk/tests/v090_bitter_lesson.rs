@@ -1,0 +1,157 @@
+//! Strict `0`-allocation verification for all `v0.9.0` Bitter-Lesson hot paths.
+
+use std::alloc::System;
+
+use watt_alloc_count::{count as count_allocs, Counting};
+use watt_rl_sdk::{
+    confusion_at_threshold, doubly_robust_estimate, expected_calibration_error, fit_temperature,
+    ips_estimate, snips_estimate, softmax_sample_with_propensity, CapabilityMode,
+    CapabilityRegistry, ComputeBudget, CtxFamily, DecisionHead, HeadKind, LcbGate, MultiHeadPolicy,
+    ObservationFrame, OpsCapability, ProposedAction, RecordKind, Rng, RuntimePolicy,
+    SetTransformer, TapeRecordBuilder, TapeRecordRef,
+};
+
+#[global_allocator]
+static ALLOC: Counting<System> = Counting(System);
+
+#[test]
+fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
+    // 1. RuntimePolicy (WRL6 + WST1 Q8) step_vector & select_best_candidate
+    let mh = MultiHeadPolicy {
+        obs_dim: 8,
+        hidden: 16,
+        num_layers: 1,
+        enc_w: vec![0.05; 16 * 8],
+        enc_b: vec![0.0; 16],
+        layers_interleaved: vec![0.02; 3 * 16 * 16],
+        layers_bias: vec![0.0; 3 * 16],
+        heads: vec![DecisionHead::with_kind(
+            "act",
+            HeadKind::Discrete,
+            4,
+            16,
+            vec![0.1; 4 * 16],
+            vec![0.0; 4],
+        )
+        .unwrap()],
+        value_w: vec![0.05; 16],
+        value_b: 0.1,
+    };
+    let pol_wrl6 = RuntimePolicy::MultiHead(mh);
+    let mut st_wrl6 = pol_wrl6.new_state(4);
+    let st_model = SetTransformer::new_deterministic(8, 16, 2, 32, 1, 4, 7).unwrap();
+    let pol_q8 = RuntimePolicy::QuantizedSetTransformer(st_model.quantize_q8());
+    let mut st_q8 = pol_q8.new_state(4);
+
+    let obs = [0.5f32; 8];
+    let cands = [0.25f32; 4 * 8];
+    let mut logits = [0.0f32; 4];
+
+    let (_, allocs_runtime) = count_allocs(|| {
+        pol_wrl6
+            .step_vector(&obs, &mut st_wrl6, ComputeBudget::looped(2), &mut logits)
+            .unwrap();
+        pol_q8
+            .step_vector(&obs, &mut st_q8, ComputeBudget::looped(2), &mut logits)
+            .unwrap();
+        let best = pol_q8
+            .select_best_candidate(
+                &cands,
+                4,
+                &mut st_q8,
+                ComputeBudget::looped(2).with_best_of_k(4),
+            )
+            .unwrap();
+        assert!(best.is_some());
+    });
+    assert_eq!(allocs_runtime, 0, "RuntimePolicy hot paths must be 0-alloc");
+
+    // 2. ObservationFrame::encode_entity_tokens_into + TapeRecordBuilder cont_targets roundtrip
+    let frame = ObservationFrame::new("node-1", 1_760_000_010_000)
+        .with_fact("late_min", 15.0, "min")
+        .with_fact("margin_usd", 320.0, "usd")
+        .with_knob("discount_pct", 10.0, "%");
+    let mut tokens = [0.0f32; 4 * 8];
+    let mut tape_buf = Vec::with_capacity(256);
+    let mut cont_dst = [0.0f32; 3];
+    let (_, allocs_tape) = count_allocs(|| {
+        let n_tok = frame.encode_entity_tokens_into(4, 8, &mut tokens);
+        assert_eq!(n_tok, 3);
+        TapeRecordBuilder::new(RecordKind::Decision, 1_760_000_010_000)
+            .stream(1)
+            .schema_hash(0xABCD)
+            .features(&obs)
+            .actions(&[1, 0])
+            .decision_seq(42)
+            .cont_targets(&[100.0, 200.0, 300.0])
+            .reward(1.25)
+            .encode_into(&mut tape_buf)
+            .unwrap();
+        let view = TapeRecordRef::decode(&tape_buf).unwrap();
+        assert_eq!(view.copy_cont_targets_into(&mut cont_dst), 3);
+    });
+    assert_eq!(
+        allocs_tape, 0,
+        "ObservationFrame tokens + TapeRecordBuilder cont_targets must be 0-alloc"
+    );
+
+    // 3. Metrics + OPE + Calibration + Propensity sampling
+    let rews = [1.0f32, 2.0, 1.5, 2.5, 1.0, 2.0, 1.5, 2.5, 1.8, 2.2];
+    let inc = [0.9f32; 10];
+    let pi = [0.5f32; 10];
+    let mu = [0.5f32; 10];
+    let probs = [0.8f32, 0.2, 0.9, 0.1, 0.7, 0.3, 0.85, 0.15, 0.6, 0.4];
+    let labels = [true, false, true, false, true, false, true, false, true, false];
+    let gate = LcbGate::new(5, 1.96, 0.05);
+    let mut rng = Rng::from_seed(123);
+
+    let (_, allocs_metrics) = count_allocs(|| {
+        let v = gate.evaluate_paired(&rews, &inc);
+        assert!(v.passed);
+        let _ = ips_estimate(&rews, &pi, &mu, 10.0, 1.96);
+        let _ = snips_estimate(&rews, &pi, &mu, 10.0, 1.96);
+        let _ = doubly_robust_estimate(&rews, &pi, &mu, &inc, &inc, 10.0, 1.96);
+        let _ = confusion_at_threshold(&probs, &labels, 0.5);
+        let _ = expected_calibration_error(&probs, &labels, 8);
+        let _ = fit_temperature(&[2.0, -2.0, 3.0, -3.0], &[true, false, true, false]);
+        let (act, prop) = softmax_sample_with_propensity(&[0.5, 1.2, -0.3, 0.8], 1.0, &mut rng);
+        assert!(act < 4 && prop > 0.0 && prop <= 1.0);
+    });
+    assert_eq!(
+        allocs_metrics, 0,
+        "LcbGate / OPE / calibration / propensity sampling must be 0-alloc"
+    );
+
+    // 4. Unified GAT CapabilityRegistry zero-copy borrowed pass
+    struct BorrowedTape<'a> {
+        vals: &'a [f32],
+    }
+    struct BorrowedFamily;
+    impl CtxFamily for BorrowedFamily {
+        type Ctx<'a> = BorrowedTape<'a>;
+    }
+    struct NoOpCap;
+    impl OpsCapability<BorrowedFamily, ()> for NoOpCap {
+        fn id(&self) -> &'static str {
+            "noop"
+        }
+        fn write_flag(&self) -> &'static str {
+            "ENABLE_NOOP"
+        }
+        fn propose<'a>(&self, ctx: &BorrowedTape<'a>) -> Option<ProposedAction<String>> {
+            let _ = ctx.vals.len();
+            None
+        }
+    }
+    let reg: CapabilityRegistry<BorrowedFamily, ()> =
+        CapabilityRegistry::new().with_capability(NoOpCap);
+    let mut eval_out = Vec::with_capacity(2);
+    let (_, allocs_cap) = count_allocs(|| {
+        let ctx = BorrowedTape { vals: &obs };
+        reg.run_shadow_pass_into(&(), &ctx, |_c, _a, m| m == CapabilityMode::Armed, &mut eval_out);
+    });
+    assert_eq!(
+        allocs_cap, 0,
+        "GAT CapabilityRegistry::run_shadow_pass_into must be 0-alloc"
+    );
+}

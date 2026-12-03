@@ -192,6 +192,41 @@ pub fn softmax_sample_with_propensity(
         let idx = (rng.next_u64() as usize) % logits.len();
         return (idx, 1.0 / logits.len() as f32);
     }
+    // Stack-buffered single-pass exp fast path for <= 64 actions (avoids computing exp twice!).
+    if logits.len() <= 64 {
+        let mut exps = [0.0f32; 64];
+        let mut sum = 0.0f32;
+        for (dst, &v) in exps[..logits.len()].iter_mut().zip(logits.iter()) {
+            let e = if v.is_finite() {
+                fast_exp_neg_accurate((max_v - v * inv_t).max(0.0))
+            } else {
+                0.0
+            };
+            *dst = e;
+            sum += e;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            let idx = (rng.next_u64() as usize) % logits.len();
+            return (idx, 1.0 / logits.len() as f32);
+        }
+        let inv_sum = 1.0 / sum;
+        let target = rng.next_f32() * sum;
+        let mut acc = 0.0f32;
+        let mut last_idx = logits.len() - 1;
+        let mut last_e = 0.0f32;
+        for (i, &e) in exps[..logits.len()].iter().enumerate() {
+            if e > 0.0 {
+                last_idx = i;
+                last_e = e;
+            }
+            acc += e;
+            if acc >= target {
+                return (i, (e * inv_sum).clamp(1e-7, 1.0));
+            }
+        }
+        return (last_idx, (last_e * inv_sum).clamp(1e-7, 1.0));
+    }
+
     let mut sum = 0.0f32;
     for &v in logits {
         if v.is_finite() {

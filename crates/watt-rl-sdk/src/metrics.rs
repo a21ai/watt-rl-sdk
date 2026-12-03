@@ -113,30 +113,24 @@ pub fn roc_auc(scores: &[f32], labels: &[bool]) -> f32 {
     if n == 0 {
         return 0.5;
     }
-    let mut pairs: Vec<(f32, bool)> = scores[..n]
-        .iter()
-        .copied()
-        .zip(labels[..n].iter().copied())
-        .filter(|(s, _)| s.is_finite())
-        .collect();
-    if pairs.is_empty() {
-        return 0.5;
-    }
-    // Sort ascending by score.
-    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
+    let mut pairs: Vec<(f32, bool)> = Vec::with_capacity(n);
     let mut total_pos = 0u64;
     let mut total_neg = 0u64;
-    for &(_, y) in &pairs {
-        if y {
-            total_pos += 1;
-        } else {
-            total_neg += 1;
+    for (&s, &y) in scores[..n].iter().zip(&labels[..n]) {
+        if s.is_finite() {
+            pairs.push((s, y));
+            if y {
+                total_pos += 1;
+            } else {
+                total_neg += 1;
+            }
         }
     }
     if total_pos == 0 || total_neg == 0 {
         return 0.5;
     }
+    // Sort ascending by score.
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     // Mann-Whitney U with exact mid-rank handling for tied scores.
     let mut rank_sum_pos = 0.0f64;
@@ -182,19 +176,22 @@ pub fn best_f_beta(scores: &[f32], labels: &[bool], beta: f32) -> BestFBeta {
     if n == 0 || !beta.is_finite() || beta <= 0.0 {
         return BestFBeta::default();
     }
-    let mut pairs: Vec<(f32, bool)> = scores[..n]
-        .iter()
-        .copied()
-        .zip(labels[..n].iter().copied())
-        .filter(|(s, _)| s.is_finite())
-        .collect();
+    let mut pairs: Vec<(f32, bool)> = Vec::with_capacity(n);
+    let mut total_pos = 0u64;
+    for (&s, &y) in scores[..n].iter().zip(&labels[..n]) {
+        if s.is_finite() {
+            pairs.push((s, y));
+            if y {
+                total_pos += 1;
+            }
+        }
+    }
     if pairs.is_empty() {
         return BestFBeta::default();
     }
     // Sort descending so sweeping left-to-right adds one tie-group at a time to predicted positives.
     pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
-    let total_pos: u64 = pairs.iter().filter(|&&(_, y)| y).count() as u64;
     let total_neg: u64 = (pairs.len() as u64) - total_pos;
     if total_pos == 0 {
         return BestFBeta {
@@ -252,7 +249,12 @@ pub fn best_f_beta(scores: &[f32], labels: &[bool], beta: f32) -> BestFBeta {
 /// (mirrors `EvalSummary::trimmed_mean_top_k` as a standalone zero-dep primitive).
 #[must_use]
 pub fn trimmed_mean(values: &[f32], trim_top_k: usize) -> f32 {
-    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    let mut finite: Vec<f32> = Vec::with_capacity(values.len());
+    for &v in values {
+        if v.is_finite() {
+            finite.push(v);
+        }
+    }
     if finite.is_empty() {
         return 0.0;
     }
@@ -489,6 +491,10 @@ pub fn snips_estimate(
     let mut w_sum = 0.0f64;
     let mut w_sq_sum = 0.0f64;
     let mut wr_sum = 0.0f64;
+    let mut w2r_sum = 0.0f64;
+    let mut w2r2_sum = 0.0f64;
+    // Single-pass SNIPS + delta-method variance:
+    // sum(w^2 * (r - est)^2) == sum(w^2 * r^2) - 2*est*sum(w^2 * r) + est^2*sum(w^2).
     for ((&r, &pi), &mu) in rewards[..n]
         .iter()
         .zip(&target_probs[..n])
@@ -498,30 +504,22 @@ pub fn snips_estimate(
             continue;
         }
         let w = f64::from((pi / mu).clamp(0.0, w_cap));
+        let rf = f64::from(r);
+        let w2 = w * w;
+        let w2r = w2 * rf;
         count += 1;
         w_sum += w;
-        w_sq_sum += w * w;
-        wr_sum += w * f64::from(r);
+        w_sq_sum += w2;
+        wr_sum = w.mul_add(rf, wr_sum);
+        w2r_sum += w2r;
+        w2r2_sum = w2r.mul_add(rf, w2r2_sum);
     }
     if count == 0 || w_sum <= 1e-12 {
         return OpeEstimate::default();
     }
     let est = wr_sum / w_sum;
-    // Delta-method variance: sum(w_i^2 * (r_i - est)^2) / (sum w_i)^2
-    let mut var_num = 0.0f64;
-    for ((&r, &pi), &mu) in rewards[..n]
-        .iter()
-        .zip(&target_probs[..n])
-        .zip(&behavior_probs[..n])
-    {
-        if !(r.is_finite() && pi.is_finite() && mu.is_finite() && mu > 1e-9 && pi >= 0.0) {
-            continue;
-        }
-        let w = f64::from((pi / mu).clamp(0.0, w_cap));
-        let diff = f64::from(r) - est;
-        var_num += (w * diff) * (w * diff);
-    }
-    let se = (var_num / (w_sum * w_sum)).max(0.0).sqrt();
+    let var_num = (w2r2_sum - 2.0 * est * w2r_sum + est * est * w_sq_sum).max(0.0);
+    let se = (var_num / (w_sum * w_sum)).sqrt();
     let ess = if w_sq_sum > 1e-12 {
         (w_sum * w_sum / w_sq_sum) as f32
     } else {
