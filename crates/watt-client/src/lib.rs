@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod autoloop_runner;
+pub mod cabi_sign;
 pub mod champion_sync;
 pub mod dataset;
 pub mod embed;
@@ -26,6 +27,9 @@ pub use auth::WattConfig;
 pub use autoloop_runner::{
     AutoLoopCli, AutoLoopCommand, AutoLoopDaemon, AutoLoopRunConfig, AutoLoopRunOutcome,
     AutoLoopRunner, EvalRole, ExportedDataset, ExportedShard,
+};
+pub use cabi_sign::{
+    load_or_generate_signing_key, sign_cabi_library, verify_cabi_library, SignedCabiLib,
 };
 pub use champion_sync::{
     ChampionPublishReport, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatchStats,

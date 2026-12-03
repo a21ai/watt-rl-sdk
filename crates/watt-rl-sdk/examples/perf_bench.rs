@@ -246,6 +246,7 @@ fn main() {
         features: obs152.clone(),
         actions: vec![1i32, 0, 2, 1],
         hidden: vec![0.0f32; 128],
+        cont_targets: Vec::new(),
         reward: 0.5,
     };
     bench(

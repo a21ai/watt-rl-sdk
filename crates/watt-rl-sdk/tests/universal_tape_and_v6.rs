@@ -77,8 +77,33 @@ fn tape_key_ordering_and_zero_alloc_codec_roundtrip() {
         features: vec![1.0, -2.5, 0.25, 4.0],
         actions: vec![2, 0, 3, 1],
         hidden: vec![0.1, 0.2, 0.3, 0.4],
+        cont_targets: Vec::new(),
         reward: 1.75,
     };
+
+    // Also verify native f32 continuous targets (HAS_CONT_TARGETS) round-trip + 0-alloc decode!
+    let mut cont_buf = Vec::with_capacity(256);
+    watt_rl_sdk::TapeRecordBuilder::new(RecordKind::Decision, ts)
+        .stream(2)
+        .schema_hash(0xCAFE_BABE)
+        .features(&[1.0, 2.0])
+        .actions(&[0])
+        .decision_seq(777)
+        .cont_targets(&[1425.5, 0.185, 312.0])
+        .reward(2.5)
+        .encode_into(&mut cont_buf)
+        .unwrap();
+    let cont_view = TapeRecordRef::decode(&cont_buf).unwrap();
+    assert_eq!(cont_view.decision_seq(), Some(777));
+    assert_eq!(cont_view.num_cont_targets(), 3);
+    assert_eq!(cont_view.cont_target(0), Some(1425.5));
+    assert_eq!(cont_view.cont_target(1), Some(0.185));
+    assert_eq!(cont_view.cont_target(2), Some(312.0));
+    let mut dst_cont = [0.0f32; 3];
+    assert_eq!(cont_view.copy_cont_targets_into(&mut dst_cont), 3);
+    assert_eq!(dst_cont, [1425.5, 0.185, 312.0]);
+    let owned_cont = TapeRecord::decode(&cont_buf).unwrap();
+    assert_eq!(owned_cont.cont_targets, vec![1425.5, 0.185, 312.0]);
 
     let mut buf = Vec::with_capacity(256);
     rec.encode_into(&mut buf).unwrap();

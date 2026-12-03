@@ -42,6 +42,7 @@ mod json;
 pub mod managed;
 pub mod math;
 pub mod meta;
+pub mod metrics;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
@@ -105,6 +106,10 @@ pub use math::{
 pub use meta::{
     sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
     PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
+};
+pub use metrics::{
+    best_f_beta, confusion_at_threshold, roc_auc, trimmed_mean, BestFBeta, ConfusionMatrix,
+    LcbGate, LcbGateVerdict,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,

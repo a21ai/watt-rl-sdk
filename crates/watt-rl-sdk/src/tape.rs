@@ -224,6 +224,9 @@ pub mod record_flags {
     pub const HAS_LOGITS: u16 = 1 << 6;
     /// Bit 7: Record carries a trailing 8-byte little-endian `decision_seq: u64` for exact delayed-reward joins.
     pub const HAS_DECISION_SEQ: u16 = 1 << 7;
+    /// Bit 8: Record carries trailing native `f32` continuous targets (`len:u16 | targets:[f32; len]`)
+    /// for multi-head `HeadKind::Continuous` GPU MSE training in `watt-train` (`v0.9.0`).
+    pub const HAS_CONT_TARGETS: u16 = 1 << 8;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -259,24 +262,39 @@ pub struct TapeRecord {
     pub features: Vec<f32>,
     pub actions: Vec<i32>,
     pub hidden: Vec<f32>,
+    /// Optional native `f32` continuous regression targets (`HAS_CONT_TARGETS`, `v0.9.0`).
+    pub cont_targets: Vec<f32>,
     pub reward: f32,
 }
 
 impl TapeRecord {
     /// Encode directly into a caller-owned `Vec<u8>` (`0` heap allocations once `buf` has capacity).
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), TapeError> {
-        encode_record_slices(
-            self.kind,
-            self.flags,
-            self.ts_ms,
-            self.tenant_id,
-            self.stream_id,
-            &self.features,
-            &self.actions,
-            &self.hidden,
-            self.reward,
-            buf,
-        )
+        if self.cont_targets.is_empty() {
+            encode_record_slices(
+                self.kind,
+                self.flags,
+                self.ts_ms,
+                self.tenant_id,
+                self.stream_id,
+                &self.features,
+                &self.actions,
+                &self.hidden,
+                self.reward,
+                buf,
+            )
+        } else {
+            TapeRecordBuilder::new(self.kind, self.ts_ms)
+                .flags(self.flags)
+                .tenant(self.tenant_id)
+                .stream(self.stream_id)
+                .features(&self.features)
+                .actions(&self.actions)
+                .hidden(&self.hidden)
+                .cont_targets(&self.cont_targets)
+                .reward(self.reward)
+                .encode_into(buf)
+        }
     }
 
     /// Decode an owned [`TapeRecord`] from bytes.
@@ -288,6 +306,8 @@ impl TapeRecord {
         view.copy_actions(&mut actions);
         let mut hidden = Vec::with_capacity(view.num_hidden());
         view.copy_hidden(&mut hidden);
+        let mut cont_targets = vec![0.0f32; view.num_cont_targets()];
+        view.copy_cont_targets_into(&mut cont_targets);
         Ok(Self {
             kind: view.kind,
             flags: view.flags,
@@ -297,6 +317,7 @@ impl TapeRecord {
             features,
             actions,
             hidden,
+            cont_targets,
             reward: view.reward,
         })
     }
@@ -696,6 +717,7 @@ pub struct TapeRecordBuilder<'a> {
     pub hidden: &'a [f32],
     pub logits: &'a [f32],
     pub decision_seq: Option<u64>,
+    pub cont_targets: &'a [f32],
     pub reward: f32,
 }
 
@@ -716,6 +738,7 @@ impl<'a> TapeRecordBuilder<'a> {
             hidden: &[],
             logits: &[],
             decision_seq: None,
+            cont_targets: &[],
             reward: 0.0,
         }
     }
@@ -790,6 +813,14 @@ impl<'a> TapeRecordBuilder<'a> {
         self
     }
 
+    /// Attach native `f32` continuous regression targets (`HAS_CONT_TARGETS`).
+    #[inline]
+    #[must_use]
+    pub const fn cont_targets(mut self, targets: &'a [f32]) -> Self {
+        self.cont_targets = targets;
+        self
+    }
+
     #[inline]
     #[must_use]
     pub const fn reward(mut self, reward: f32) -> Self {
@@ -804,6 +835,7 @@ impl<'a> TapeRecordBuilder<'a> {
         let na = u16::try_from(self.actions.len()).map_err(|_| TapeError::LengthOverflow)?;
         let nh = u16::try_from(self.hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
         let nl = u16::try_from(self.logits.len()).map_err(|_| TapeError::LengthOverflow)?;
+        let nc = u16::try_from(self.cont_targets.len()).map_err(|_| TapeError::LengthOverflow)?;
         let emb_len = match self.emb_i8 {
             Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
             None => None,
@@ -811,11 +843,13 @@ impl<'a> TapeRecordBuilder<'a> {
         let has_schema = self.schema_hash != 0;
         let has_logits = !self.logits.is_empty();
         let has_seq = self.decision_seq.is_some();
+        let has_cont = !self.cont_targets.is_empty();
         let mut flags = self.flags
             & !(record_flags::HAS_SCHEMA_HASH
                 | record_flags::HAS_EMB_I8
                 | record_flags::HAS_LOGITS
-                | record_flags::HAS_DECISION_SEQ);
+                | record_flags::HAS_DECISION_SEQ
+                | record_flags::HAS_CONT_TARGETS);
         if has_schema {
             flags |= record_flags::HAS_SCHEMA_HASH;
         }
@@ -828,15 +862,24 @@ impl<'a> TapeRecordBuilder<'a> {
         if has_seq {
             flags |= record_flags::HAS_DECISION_SEQ;
         }
+        if has_cont {
+            flags |= record_flags::HAS_CONT_TARGETS;
+        }
         let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
         let logits_bytes = if has_logits { 2 + self.logits.len() * 4 } else { 0 };
+        let cont_bytes = if has_cont {
+            2 + self.cont_targets.len() * 4
+        } else {
+            0
+        };
         let total = 4
             + TAPE_HEADER_BYTES
             + (self.features.len() + self.actions.len() + self.hidden.len()) * 4
             + if has_schema { 8 } else { 0 }
             + emb_bytes
             + logits_bytes
-            + if has_seq { 8 } else { 0 };
+            + if has_seq { 8 } else { 0 }
+            + cont_bytes;
         buf.resize(total, 0);
         buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
         let mut pos = 4 + write_wt02_body(
@@ -875,6 +918,15 @@ impl<'a> TapeRecordBuilder<'a> {
         }
         if let Some(seq) = self.decision_seq {
             buf[pos..pos + 8].copy_from_slice(&seq.to_le_bytes());
+            pos += 8;
+        }
+        if has_cont {
+            buf[pos..pos + 2].copy_from_slice(&nc.to_le_bytes());
+            pos += 2;
+            write_f32_le_slice(
+                &mut buf[pos..pos + self.cont_targets.len() * 4],
+                self.cont_targets,
+            );
         }
         Ok(())
     }
@@ -894,6 +946,7 @@ pub struct TapeRecordRef<'a> {
     emb_bytes: &'a [u8],
     logits_bytes: &'a [u8],
     decision_seq: Option<u64>,
+    cont_targets_bytes: &'a [u8],
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -1008,7 +1061,7 @@ impl<'a> TapeRecordRef<'a> {
             if bytes.len() < cursor + 8 {
                 return Err(TapeError::Truncated);
             }
-            Some(u64::from_le_bytes([
+            let seq = u64::from_le_bytes([
                 bytes[cursor],
                 bytes[cursor + 1],
                 bytes[cursor + 2],
@@ -1017,9 +1070,25 @@ impl<'a> TapeRecordRef<'a> {
                 bytes[cursor + 5],
                 bytes[cursor + 6],
                 bytes[cursor + 7],
-            ]))
+            ]);
+            cursor += 8;
+            Some(seq)
         } else {
             None
+        };
+        let cont_targets_bytes = if (flags & record_flags::HAS_CONT_TARGETS) != 0 {
+            if bytes.len() < cursor + 2 {
+                return Err(TapeError::Truncated);
+            }
+            let ncont = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+            cursor += 2;
+            let cbytes = ncont * 4;
+            if bytes.len() < cursor + cbytes {
+                return Err(TapeError::Truncated);
+            }
+            &bytes[cursor..cursor + cbytes]
+        } else {
+            &bytes[0..0]
         };
 
         Ok(Self {
@@ -1034,6 +1103,7 @@ impl<'a> TapeRecordRef<'a> {
             emb_bytes,
             logits_bytes,
             decision_seq,
+            cont_targets_bytes,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
@@ -1045,6 +1115,33 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn decision_seq(&self) -> Option<u64> {
         self.decision_seq
+    }
+
+    /// Number of native `f32` continuous regression targets carried in this `WT02` record (`0` if absent).
+    #[inline]
+    #[must_use]
+    pub const fn num_cont_targets(&self) -> usize {
+        self.cont_targets_bytes.len() / 4
+    }
+
+    /// Read continuous target `idx` with `0` allocations.
+    #[inline]
+    #[must_use]
+    pub fn cont_target(&self, idx: usize) -> Option<f32> {
+        let off = idx.checked_mul(4)?;
+        let b = self.cont_targets_bytes.get(off..off + 4)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Copy native `f32` continuous targets into `dst` (`0` allocations).
+    #[inline]
+    pub fn copy_cont_targets_into(&self, dst: &mut [f32]) -> usize {
+        let chunks = self.cont_targets_bytes.as_chunks::<4>().0;
+        let n = dst.len().min(chunks.len());
+        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
+            *slot = f32::from_le_bytes(b);
+        }
+        n
     }
 
     /// Number of logged live policy logits carried in this `WT02` record (`0` if absent).

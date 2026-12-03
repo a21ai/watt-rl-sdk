@@ -305,9 +305,9 @@ impl ObservationFrame {
         let write_token = |dst: &mut [f32], id_hash: u64, value: f32, is_knob: f32, age_s: f32| {
             dst.fill(0.0);
             // 4-dim deterministic signature in [-1, 1] from 64-bit FNV-1a name hash.
-            for k in 0..4 {
+            for (k, slot) in dst.iter_mut().enumerate().take(4) {
                 let u16_part = ((id_hash >> (k * 16)) & 0xFFFF) as f32;
-                dst[k] = (u16_part / 32767.5) - 1.0;
+                *slot = (u16_part / 32767.5) - 1.0;
             }
             let v = if value.is_finite() { value } else { 0.0 };
             dst[4] = if v > 0.0 {
