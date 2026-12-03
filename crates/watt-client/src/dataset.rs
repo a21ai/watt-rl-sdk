@@ -16,9 +16,23 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a collision-free sibling temp path (unique across concurrent processes AND threads).
+fn unique_tmp_path(dst: &Path, tag: &str) -> PathBuf {
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shard");
+    let pid = std::process::id();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
+}
 
 /// Cloudflare R2 (S3v4-compatible) bucket configuration.
 #[derive(Debug, Clone)]
@@ -1039,13 +1053,15 @@ impl IncrementalDataset {
             .map_err(|e| format!("parse {}: {e}", self.ledger_path.display()))
     }
 
-    /// Atomically persist `published.json` via `*.json.tmp` + `rename`.
+    /// Atomically persist `published.json` via unique temp file + `rename`.
     fn save_ledger(&self, ledger: &BTreeMap<String, PublishedEntry>) -> Result<(), String> {
         let ledger_bytes =
             serde_json::to_vec_pretty(ledger).map_err(|e| format!("serialize ledger: {e}"))?;
-        let tmp_path = self.ledger_path.with_extension("json.tmp");
-        fs::write(&tmp_path, &ledger_bytes)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        let tmp_path = unique_tmp_path(&self.ledger_path, "ledger");
+        if let Err(e) = fs::write(&tmp_path, &ledger_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write {}: {e}", tmp_path.display()));
+        }
         fs::rename(&tmp_path, &self.ledger_path)
             .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))
     }
@@ -1273,14 +1289,8 @@ impl IncrementalDataset {
             }
         };
 
-        // Atomically persist updated `published.json` ledger (tmp -> rename)
-        let ledger_bytes =
-            serde_json::to_vec_pretty(&ledger).map_err(|e| format!("serialize ledger: {e}"))?;
-        let tmp_path = self.ledger_path.with_extension("json.tmp");
-        fs::write(&tmp_path, &ledger_bytes)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &self.ledger_path)
-            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))?;
+        // Atomically persist updated `published.json` ledger (unique tmp -> rename)
+        self.save_ledger(&ledger)?;
 
         let total_shards = manifest.shards.len();
         Ok(IncrementalSyncReport {
@@ -1860,13 +1870,7 @@ pub fn reassemble_chunked_shards_to(
         if let Some(parent) = dst_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = dst_path.with_file_name(format!(
-            ".{}.reassemble.tmp",
-            dst_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("shard")
-        ));
+        let tmp_path = unique_tmp_path(&dst_path, "reassemble");
         let write_res = (|| -> std::io::Result<()> {
             let mut out = File::create(&tmp_path)?;
             for (_, part_path) in &parts {
@@ -1950,13 +1954,7 @@ pub fn reassemble_chunked_shards(dir: impl AsRef<Path>) -> std::io::Result<Vec<P
                 ));
             }
         }
-        let tmp_path = base_path.with_file_name(format!(
-            ".{}.reassemble.tmp",
-            base_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("shard")
-        ));
+        let tmp_path = unique_tmp_path(&base_path, "reassemble");
         let write_res = (|| -> std::io::Result<()> {
             let mut out = File::create(&tmp_path)?;
             for (_, part_path) in &parts {
@@ -2298,9 +2296,20 @@ impl DatasetCache {
         let blobs = self.root.join("blobs");
         fs::create_dir_all(&blobs).map_err(|e| format!("mkdir blobs: {e}"))?;
         let dst = blobs.join(expected_sha256);
-        let tmp = blobs.join(format!("{expected_sha256}.part"));
-        fs::write(&tmp, bytes).map_err(|e| format!("write shard: {e}"))?;
-        fs::rename(&tmp, &dst).map_err(|e| format!("rename shard: {e}"))?;
+        // Collision-free temp path across concurrent processes and threads so parallel GPU jobs
+        // sharing one R2 shard cache never race on the same `.part` file.
+        let tmp = unique_tmp_path(&dst, "part");
+        if let Err(e) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write shard: {e}"));
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            // Content-addressed: if another writer beat us to the exact same sha256 blob, succeed!
+            if !dst.exists() {
+                return Err(format!("rename shard: {e}"));
+            }
+        }
         self.evict_lru();
         Ok(dst)
     }
@@ -2315,6 +2324,12 @@ impl DatasetCache {
         let mut total = 0u64;
         for entry in rd.flatten() {
             let p = entry.path();
+            // Never evict in-flight temp/part downloads from concurrent workers.
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                if fname.starts_with('.') || fname.ends_with(".tmp") || fname.ends_with(".part") {
+                    continue;
+                }
+            }
             if let Ok(meta) = entry.metadata() {
                 if meta.is_file() {
                     let sz = meta.len();
@@ -3487,6 +3502,35 @@ mod tests {
                 "put-ok:manifest.json",
             ]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_cache_put_verified_is_safe_under_concurrent_writers() {
+        let root = std::env::temp_dir().join(format!(
+            "watt_cache_race_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let payload = vec![0xABu8; 32 * 1024];
+        let sha = hex::encode(Sha256::digest(&payload));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let root = root.clone();
+            let payload = payload.clone();
+            let sha = sha.clone();
+            handles.push(std::thread::spawn(move || {
+                let cache = DatasetCache::new(&root, 64 * 1024 * 1024);
+                for _ in 0..16 {
+                    let p = cache.put_verified(&sha, &payload).expect("concurrent put_verified");
+                    assert!(p.exists());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

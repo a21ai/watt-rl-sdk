@@ -31,8 +31,10 @@ pub fn atomic_write_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("artifact");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    let tmp = dest.with_file_name(format!(".{name}.{pid}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
     let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -720,17 +722,14 @@ impl ChampionStore {
         if !prev.exists() {
             return Ok(false);
         }
-        let tmp = self.dir.join(format!("{}.rollback", self.filename));
-        fs::copy(&prev, &tmp)?;
-        fs::rename(&tmp, self.champion_path())?;
+        let prev_bytes = fs::read(&prev)?;
+        atomic_write_bytes(self.champion_path(), &prev_bytes)?;
         let next_gen = self.champion_generation().saturating_add(1);
         let meta = format!(
             "{{\"generation\":{},\"filename\":\"{}\",\"rollback\":true}}\n",
             next_gen, self.filename,
         );
-        let meta_tmp = self.dir.join("champion_meta.json.tmp");
-        fs::write(&meta_tmp, meta)?;
-        fs::rename(&meta_tmp, self.meta_path())?;
+        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
         Ok(true)
     }
 }
