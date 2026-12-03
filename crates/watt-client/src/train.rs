@@ -258,4 +258,17 @@ impl WattTrainClient {
             .map_err(|e| format!("train artifact read failed: {e}"))?;
         Ok(bytes)
     }
+
+    /// Submit a batch of [`TrainJobSpec`]s in bounded parallel waves of `parallelism`, poll each
+    /// until completion, and download its primary artifact (`v0.9.2`).
+    #[must_use]
+    pub fn submit_and_wait_batch(
+        &self,
+        specs: &[TrainJobSpec],
+        parallelism: usize,
+        poll_interval: Duration,
+        max_wait: Duration,
+    ) -> Vec<crate::sweep::BatchJobOutcome> {
+        crate::sweep::submit_and_wait_batch(self, specs, parallelism, poll_interval, max_wait)
+    }
 }

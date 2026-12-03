@@ -137,6 +137,18 @@ pub struct Wt02TrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub huber_delta: Option<f32>,
+    /// Optional sequence backbone architecture (`--arch`, e.g. `"mingru"`, `"deltanet"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub arch: Option<String>,
+    /// Optional DeltaNet attention head count (`--deltanet-heads`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub deltanet_heads: Option<u32>,
     /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
@@ -165,6 +177,8 @@ impl Default for Wt02TrainConfig {
             weight_decay: None,
             anneal_lr: false,
             huber_delta: None,
+            arch: None,
+            deltanet_heads: None,
             init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
@@ -263,6 +277,22 @@ impl Wt02TrainConfig {
     #[must_use]
     pub const fn with_huber_delta(mut self, huber_delta: f32) -> Self {
         self.huber_delta = Some(huber_delta);
+        self
+    }
+
+    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
+    #[inline]
+    #[must_use]
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = Some(arch.into());
+        self
+    }
+
+    /// Set DeltaNet attention head count (`deltanet_heads`).
+    #[inline]
+    #[must_use]
+    pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
+        self.deltanet_heads = Some(heads);
         self
     }
 }
@@ -837,6 +867,16 @@ impl TrainJobSpec {
                     }
                     idx += 2;
                 }
+                ("--arch", Some(v)) => {
+                    wt02.arch = Some(v.to_string());
+                    idx += 2;
+                }
+                ("--deltanet-heads", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.deltanet_heads = Some(n);
+                    }
+                    idx += 2;
+                }
                 ("--continuous-head", Some(v)) if !v.starts_with('-') => {
                     wt02.continuous_head = ContinuousHeadSpec::Csv(v.to_string());
                     idx += 2;
@@ -955,6 +995,14 @@ impl TrainJobSpec {
                     if hd.is_finite() {
                         let _ = write!(out, ",\"huber_delta\":{hd}");
                     }
+                }
+                if let Some(ref arch) = w.arch {
+                    out.push_str(",\"arch\":\"");
+                    push_json_esc(&mut out, arch);
+                    out.push('"');
+                }
+                if let Some(heads) = w.deltanet_heads {
+                    let _ = write!(out, ",\"deltanet_heads\":{heads}");
                 }
                 out.push_str(",\"init_from\":");
                 push_opt_str(&mut out, w.init_from.as_deref());
@@ -1237,6 +1285,8 @@ mod tests {
         assert!(!base_json.contains("\"weight_decay\""));
         assert!(!base_json.contains("\"anneal_lr\""));
         assert!(!base_json.contains("\"huber_delta\""));
+        assert!(!base_json.contains("\"arch\""));
+        assert!(!base_json.contains("\"deltanet_heads\""));
 
         // Multi-head joint train-wt02 fields via builders.
         let mut mh = TrainJobSpec::wt02_default("asg-glass", 0);
@@ -1250,7 +1300,9 @@ mod tests {
                 .with_schema_hash_u64(0xdead_beef_cafe_1234)
                 .with_weight_decay(0.01)
                 .with_anneal_lr(true)
-                .with_huber_delta(1.5),
+                .with_huber_delta(1.5)
+                .with_arch("deltanet")
+                .with_deltanet_heads(4),
         );
         let mh_json = mh.to_json();
         assert!(mh_json.contains("\"obs_dim\":152"));
@@ -1262,10 +1314,12 @@ mod tests {
         assert!(mh_json.contains("\"weight_decay\":0.01"));
         assert!(mh_json.contains("\"anneal_lr\":true"));
         assert!(mh_json.contains("\"huber_delta\":1.5"));
+        assert!(mh_json.contains("\"arch\":\"deltanet\""));
+        assert!(mh_json.contains("\"deltanet_heads\":4"));
 
         // CLI flag translation via from_retrain_config.
         let mut retrain = AutoRetrainConfig::wt02_default("asg-glass", 0);
-        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5".to_string();
+        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5 --arch deltanet --deltanet-heads 8".to_string();
         let spec = TrainJobSpec::from_retrain_config(
             &retrain,
             "r2://asg-glass/manifest.json".to_string(),
@@ -1282,6 +1336,8 @@ mod tests {
         assert_eq!(w.weight_decay, Some(0.02));
         assert!(w.anneal_lr);
         assert_eq!(w.huber_delta, Some(0.5));
+        assert_eq!(w.arch.as_deref(), Some("deltanet"));
+        assert_eq!(w.deltanet_heads, Some(8));
     }
 
     #[test]

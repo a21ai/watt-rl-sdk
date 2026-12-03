@@ -404,6 +404,327 @@ impl SweepRunner {
     }
 }
 
+/// Result of one training job in a parallel [`SweepBatch`] / [`submit_and_wait_batch`] run.
+#[derive(Debug, Clone)]
+pub struct BatchJobOutcome {
+    /// Original 0-based index into the caller's `specs` slice.
+    pub index: usize,
+    /// `spec.name` of the submitted job.
+    pub name: String,
+    pub job_id: Option<String>,
+    pub node: Option<String>,
+    pub wall_secs: f64,
+    /// Primary downloaded artifact filename (when succeeded).
+    pub artifact_name: Option<String>,
+    /// Raw bytes of the primary downloaded artifact (when succeeded).
+    pub artifact_bytes: Option<Vec<u8>>,
+    /// Path where the downloaded artifact was written (when `SweepBatch::output_dir` is set).
+    pub artifact_path: Option<PathBuf>,
+    /// Error description if submission, training, or artifact download failed.
+    pub error: Option<String>,
+}
+
+impl BatchJobOutcome {
+    /// Returns `true` when the job completed cleanly and its primary artifact was downloaded.
+    #[inline]
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none() && self.artifact_bytes.is_some()
+    }
+}
+
+/// Reusable fleet-parallel `/v1/train/jobs` batch runner (`v0.9.2`).
+///
+/// Submits an explicit list of [`TrainJobSpec`]s (grid search, architecture ablations,
+/// multi-seed runs) in bounded parallel waves, polls each job until terminal state, downloads
+/// its primary artifact, and optionally persists artifacts atomically into `output_dir`.
+pub struct SweepBatch {
+    pub train: WattTrainClient,
+    pub parallelism: usize,
+    pub default_artifact: String,
+    pub poll_interval: Duration,
+    pub max_wait: Duration,
+    pub output_dir: Option<PathBuf>,
+    pub stderr_progress: bool,
+}
+
+impl SweepBatch {
+    #[must_use]
+    pub fn new(train: WattTrainClient, parallelism: usize) -> Self {
+        Self {
+            train,
+            parallelism: parallelism.max(1),
+            default_artifact: "candidate.wrl6".to_string(),
+            poll_interval: Duration::from_secs(5),
+            max_wait: Duration::from_secs(3600),
+            output_dir: None,
+            stderr_progress: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_default_artifact(mut self, name: impl Into<String>) -> Self {
+        self.default_artifact = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    /// Persist each succeeded job's primary artifact atomically into `dir` as
+    /// `{index:03}_{sanitized_name}_{artifact_name}`.
+    #[must_use]
+    pub fn with_output_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.output_dir = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_stderr_progress(mut self, enabled: bool) -> Self {
+        self.stderr_progress = enabled;
+        self
+    }
+
+    /// Execute all `specs` in parallel waves of `self.parallelism`, returning one
+    /// [`BatchJobOutcome`] per input spec in the original input order (`0..specs.len()`).
+    #[must_use]
+    pub fn run(&self, specs: &[TrainJobSpec]) -> Vec<BatchJobOutcome> {
+        run_batch_inner(
+            &self.train,
+            specs,
+            self.parallelism,
+            &self.default_artifact,
+            self.poll_interval,
+            self.max_wait,
+            self.output_dir.as_deref(),
+            self.stderr_progress,
+        )
+    }
+}
+
+/// Convenience helper: submit `specs` to `POST /v1/train/jobs` in parallel waves of `parallelism`,
+/// poll each until completion, and download its primary artifact (`v0.9.2`).
+#[must_use]
+pub fn submit_and_wait_batch(
+    train: &WattTrainClient,
+    specs: &[TrainJobSpec],
+    parallelism: usize,
+    poll_interval: Duration,
+    max_wait: Duration,
+) -> Vec<BatchJobOutcome> {
+    run_batch_inner(
+        train,
+        specs,
+        parallelism,
+        "candidate.wrl6",
+        poll_interval,
+        max_wait,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_inner(
+    train: &WattTrainClient,
+    specs: &[TrainJobSpec],
+    parallelism: usize,
+    default_artifact: &str,
+    poll_interval: Duration,
+    max_wait: Duration,
+    output_dir: Option<&std::path::Path>,
+    stderr_progress: bool,
+) -> Vec<BatchJobOutcome> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    if let Some(dir) = output_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let width = parallelism.max(1);
+    let mut outcomes = Vec::with_capacity(specs.len());
+
+    for (wave_idx, chunk) in specs.chunks(width).enumerate() {
+        let base_idx = wave_idx * width;
+        if stderr_progress {
+            eprintln!(
+                "[sweep-batch] wave {} launching {} jobs ({}/{})",
+                wave_idx + 1,
+                chunk.len(),
+                base_idx + chunk.len(),
+                specs.len()
+            );
+        }
+
+        let wave_outcomes: Vec<BatchJobOutcome> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (offset, spec) in chunk.iter().enumerate() {
+                let idx = base_idx + offset;
+                let art_name = spec
+                    .artifact_paths
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| default_artifact.to_string());
+                let handle = scope.spawn(move || {
+                    let t0 = Instant::now();
+                    let submitted = match train.submit_train_job(spec) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return BatchJobOutcome {
+                                index: idx,
+                                name: spec.name.clone(),
+                                job_id: None,
+                                node: None,
+                                wall_secs: t0.elapsed().as_secs_f64(),
+                                artifact_name: None,
+                                artifact_bytes: None,
+                                artifact_path: None,
+                                error: Some(e),
+                            };
+                        }
+                    };
+                    let done = match train.wait_train_job_until_done(
+                        &submitted.id,
+                        poll_interval,
+                        max_wait,
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return BatchJobOutcome {
+                                index: idx,
+                                name: spec.name.clone(),
+                                job_id: Some(submitted.id),
+                                node: None,
+                                wall_secs: t0.elapsed().as_secs_f64(),
+                                artifact_name: None,
+                                artifact_bytes: None,
+                                artifact_path: None,
+                                error: Some(e),
+                            };
+                        }
+                    };
+                    let wall = t0.elapsed().as_secs_f64().max(0.01);
+                    if !done.is_success() {
+                        return BatchJobOutcome {
+                            index: idx,
+                            name: spec.name.clone(),
+                            job_id: Some(done.id),
+                            node: done.node,
+                            wall_secs: wall,
+                            artifact_name: None,
+                            artifact_bytes: None,
+                            artifact_path: None,
+                            error: Some(format!(
+                                "train job failed (status={}, exit_code={:?}, error={:?})",
+                                done.status, done.exit_code, done.error
+                            )),
+                        };
+                    }
+                    let bytes = match train.download_train_artifact(&done.id, &art_name) {
+                        Ok(b) if !b.is_empty() => b,
+                        Ok(_) => {
+                            return BatchJobOutcome {
+                                index: idx,
+                                name: spec.name.clone(),
+                                job_id: Some(done.id),
+                                node: done.node,
+                                wall_secs: wall,
+                                artifact_name: Some(art_name),
+                                artifact_bytes: None,
+                                artifact_path: None,
+                                error: Some("downloaded artifact was empty".to_string()),
+                            };
+                        }
+                        Err(e) => {
+                            return BatchJobOutcome {
+                                index: idx,
+                                name: spec.name.clone(),
+                                job_id: Some(done.id),
+                                node: done.node,
+                                wall_secs: wall,
+                                artifact_name: Some(art_name),
+                                artifact_bytes: None,
+                                artifact_path: None,
+                                error: Some(e),
+                            };
+                        }
+                    };
+
+                    let mut saved_path = None;
+                    if let Some(dir) = output_dir {
+                        let safe_name: String = spec
+                            .name
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let safe_art = std::path::Path::new(&art_name)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("artifact.bin");
+                        let dst = dir.join(format!("{idx:03}_{safe_name}_{safe_art}"));
+                        let tmp = dir.join(format!(
+                            ".{idx:03}_{safe_name}_{safe_art}.tmp.{}",
+                            std::process::id()
+                        ));
+                        if std::fs::write(&tmp, &bytes).is_ok()
+                            && std::fs::rename(&tmp, &dst).is_ok()
+                        {
+                            saved_path = Some(dst);
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+
+                    if stderr_progress {
+                        eprintln!(
+                            "[sweep-batch] job #{idx} ({}) ok on {:?} in {:.1}s ({} bytes)",
+                            spec.name,
+                            done.node.as_deref().unwrap_or("?"),
+                            wall,
+                            bytes.len()
+                        );
+                    }
+
+                    BatchJobOutcome {
+                        index: idx,
+                        name: spec.name.clone(),
+                        job_id: Some(done.id),
+                        node: done.node,
+                        wall_secs: wall,
+                        artifact_name: Some(art_name),
+                        artifact_bytes: Some(bytes),
+                        artifact_path: saved_path,
+                        error: None,
+                    }
+                });
+                handles.push(handle);
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("sweep batch worker panicked"))
+                .collect()
+        });
+        outcomes.extend(wave_outcomes);
+    }
+
+    outcomes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +870,131 @@ mod tests {
 
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v092_sweep_batch_and_submit_and_wait_batch_parallel_download_and_partial_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let sub_srv = Arc::clone(&submitted);
+
+        // 3 specs (parallelism=2):
+        // - job 1 succeeds (submit + poll + artifact = 3 reqs)
+        // - job 2 fails (submit + poll = 2 reqs)
+        // - job 3 succeeds (submit + poll + artifact = 3 reqs)
+        // Total = 8 HTTP requests.
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let mut s = stream.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(req_bytes.len());
+                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
+                let first = hdr_str.lines().next().unwrap_or("");
+
+                if first.starts_with("POST /v1/train/jobs") {
+                    let id_num = sub_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!(
+                        "{{\"id\":\"batch-{id_num}\",\"job_id\":\"batch-{id_num}\",\"run\":{id_num},\"mode\":\"wt02\",\"status\":\"queued\"}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if first.contains("/artifacts/") {
+                    let payload = b"WRL6-BATCH-ARTIFACT";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                } else if first.starts_with("GET /v1/train/jobs/") {
+                    let jid = first
+                        .strip_prefix("GET /v1/train/jobs/")
+                        .and_then(|r| r.split_whitespace().next())
+                        .unwrap_or("batch-1");
+                    let body = if jid == "batch-2" {
+                        format!(
+                            "{{\"id\":\"{jid}\",\"job_id\":\"{jid}\",\"status\":\"failed\",\"node\":\"twonknet-002\",\"exit_code\":1,\"error\":\"oom\"}}"
+                        )
+                    } else {
+                        format!(
+                            "{{\"id\":\"{jid}\",\"job_id\":\"{jid}\",\"status\":\"succeeded\",\"node\":\"twonknet-004\",\"exit_code\":0,\"artifacts\":[\"candidate.wrl6\"]}}"
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let out_dir =
+            std::env::temp_dir().join(format!("watt_v092_batch_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let specs = vec![
+            TrainJobSpec::wt02_default("asg-mingru", 0),
+            TrainJobSpec::wt02_default("asg-oom", 0),
+            TrainJobSpec::wt02_default("asg-deltanet", 0),
+        ];
+        let client = WattTrainClient::new(WattConfig::new(&base, "watt_test"));
+        let batch = SweepBatch::new(client, 2)
+            .with_poll_interval(Duration::from_millis(5))
+            .with_max_wait(Duration::from_secs(5))
+            .with_output_dir(&out_dir);
+        let outcomes = batch.run(&specs);
+
+        assert_eq!(submitted.load(Ordering::SeqCst), 3);
+        assert_eq!(outcomes.len(), 3);
+        let ok_count = outcomes.iter().filter(|o| o.is_ok()).count();
+        let err_count = outcomes.iter().filter(|o| !o.is_ok()).count();
+        assert_eq!(ok_count, 2);
+        assert_eq!(err_count, 1);
+        for o in outcomes.iter().filter(|o| o.is_ok()) {
+            assert_eq!(o.artifact_bytes.as_deref(), Some(b"WRL6-BATCH-ARTIFACT".as_slice()));
+            let p = o.artifact_path.as_ref().expect("saved artifact path");
+            assert!(p.exists());
+            assert_eq!(std::fs::read(p).unwrap(), b"WRL6-BATCH-ARTIFACT");
+        }
+
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

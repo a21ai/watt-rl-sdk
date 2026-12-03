@@ -19,6 +19,7 @@ pub mod dataset;
 pub mod embed;
 pub mod hot;
 pub mod llm;
+pub mod pack;
 pub mod sandbox;
 pub mod sweep;
 pub mod train;
@@ -45,6 +46,13 @@ pub use dataset::{
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
+pub use pack::{
+    pack_wt02_zst_shards, pack_wt02_zst_shards_with_level, PackedWt02Shard, Wt02PackReport,
+    DEFAULT_WT02_ZSTD_LEVEL,
+};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
-pub use sweep::{SweepReport, SweepRunner, TrialArtifact, TrialEval, TrialRecord};
+pub use sweep::{
+    submit_and_wait_batch, BatchJobOutcome, SweepBatch, SweepReport, SweepRunner, TrialArtifact,
+    TrialEval, TrialRecord,
+};
 pub use train::{TrainJobResponse, TrainJobStatus, WattTrainClient};

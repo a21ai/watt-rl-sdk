@@ -15,6 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 watt-rl-sdk = { path = "../watt-rl-sdk" }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 watt-alloc-count = { path = "../alloc-count" }
