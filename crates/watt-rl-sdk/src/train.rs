@@ -60,6 +60,20 @@ impl Default for TrainGpuPreference {
     }
 }
 
+/// Continuous-head mode for `Wt02TrainConfig` (`v0.9.0`: unifies boolean single-head and CSV
+/// multi-head specifications into one clean typed enum).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ContinuousHeadSpec {
+    /// All discrete cross-entropy heads (`"continuous_head": false`).
+    #[default]
+    None,
+    /// Single continuous regression head (`"continuous_head": true`).
+    All,
+    /// Per-head CSV specification (e.g. `"0,0,1,0"` or `"price,margin"`).
+    Csv(String),
+}
+
 /// Typed config for `mode: "wt02"` (`watt-train train-wt02`).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -74,16 +88,10 @@ pub struct Wt02TrainConfig {
     pub batch_size: u32,
     /// Looped recurrent depth (`1..=4`, default `1`).
     pub loops: u8,
-    /// Train continuous regression head instead of discrete cross-entropy head (single-head bool).
-    pub continuous_head: bool,
-    /// Optional multi-head CSV override for `continuous_head` (e.g. `"0,0,1,0"` or `"head_a,head_b"`).
-    /// When `Some`, [`TrainJobSpec::to_json`] serializes `"continuous_head":"<csv>"` instead of the
-    /// boolean flag (matching `watt-mc`'s `POST /v1/train/jobs` multi-head contract).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub continuous_heads: Option<String>,
+    /// Continuous regression head specification (`None` = discrete, `All` = continuous,
+    /// `Csv("0,0,1,0")` = per-head multi-head mix).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub continuous_head: ContinuousHeadSpec,
     /// Optional explicit observation width (`obs_dim`).
     #[cfg_attr(
         feature = "serde",
@@ -133,8 +141,7 @@ impl Default for Wt02TrainConfig {
             lr: 3e-4,
             batch_size: 256,
             loops: 1,
-            continuous_head: false,
-            continuous_heads: None,
+            continuous_head: ContinuousHeadSpec::None,
             obs_dim: None,
             act_dim: None,
             head_names: None,
@@ -181,11 +188,15 @@ impl Wt02TrainConfig {
         self
     }
 
-    /// Set single-head boolean `continuous_head` flag.
+    /// Set single-head boolean `continuous_head` mode.
     #[inline]
     #[must_use]
-    pub const fn with_continuous_head(mut self, continuous: bool) -> Self {
-        self.continuous_head = continuous;
+    pub fn with_continuous_head(mut self, continuous: bool) -> Self {
+        self.continuous_head = if continuous {
+            ContinuousHeadSpec::All
+        } else {
+            ContinuousHeadSpec::None
+        };
         self
     }
 
@@ -193,7 +204,7 @@ impl Wt02TrainConfig {
     #[inline]
     #[must_use]
     pub fn with_continuous_heads(mut self, csv: impl Into<String>) -> Self {
-        self.continuous_heads = Some(csv.into());
+        self.continuous_head = ContinuousHeadSpec::Csv(csv.into());
         self
     }
 
@@ -248,6 +259,30 @@ pub struct PpoCabiTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub init_from: Option<String>,
+    /// Linearly anneal learning rate over PPO updates.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub anneal_lr: bool,
+    /// Linearly anneal entropy bonus coefficient over PPO updates.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub anneal_ent_coef: bool,
+    /// Optional number of critic-only warmup updates before policy updates begin.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub critic_warmup_updates: Option<u32>,
+    /// Optional Ed25519 hex signature of the C-ABI library (`lib`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub lib_sig: Option<String>,
+    /// Optional Ed25519 hex public key corresponding to `lib_sig`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub lib_pubkey: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub out: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -272,6 +307,43 @@ impl PpoCabiTrainConfig {
         self.init_from = Some(init_from.into());
         self
     }
+
+    /// Enable or disable learning-rate annealing (`anneal_lr`).
+    #[inline]
+    #[must_use]
+    pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
+        self.anneal_lr = anneal_lr;
+        self
+    }
+
+    /// Enable or disable entropy-coefficient annealing (`anneal_ent_coef`).
+    #[inline]
+    #[must_use]
+    pub const fn with_anneal_ent_coef(mut self, anneal_ent_coef: bool) -> Self {
+        self.anneal_ent_coef = anneal_ent_coef;
+        self
+    }
+
+    /// Set critic-only warmup updates (`critic_warmup_updates`) before actor updates start.
+    #[inline]
+    #[must_use]
+    pub const fn with_critic_warmup_updates(mut self, updates: u32) -> Self {
+        self.critic_warmup_updates = Some(updates);
+        self
+    }
+
+    /// Attach Ed25519 cartridge signature (`lib_pubkey`, `lib_sig`).
+    #[inline]
+    #[must_use]
+    pub fn with_lib_signature(
+        mut self,
+        pubkey_hex: impl Into<String>,
+        sig_hex: impl Into<String>,
+    ) -> Self {
+        self.lib_pubkey = Some(pubkey_hex.into());
+        self.lib_sig = Some(sig_hex.into());
+        self
+    }
 }
 
 /// Typed config for `mode: "lora-sft"`.
@@ -289,6 +361,24 @@ pub struct LoraSftTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub max_steps: Option<u32>,
+    /// Optional gradient accumulation steps.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub grad_accum: Option<u32>,
+    /// Optional deterministic dataset shuffle seed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shuffle_seed: Option<u64>,
+    /// Optional number of leading samples to skip (resume/streaming cursor).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub skip_samples: Option<u64>,
     pub out: Option<String>,
     /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for warm-start chaining.
     #[cfg_attr(
@@ -297,6 +387,29 @@ pub struct LoraSftTrainConfig {
     )]
     pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
+}
+
+impl LoraSftTrainConfig {
+    #[inline]
+    #[must_use]
+    pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
+        self.grad_accum = Some(grad_accum);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shuffle_seed(mut self, seed: u64) -> Self {
+        self.shuffle_seed = Some(seed);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_skip_samples(mut self, skip: u64) -> Self {
+        self.skip_samples = Some(skip);
+        self
+    }
 }
 
 /// Typed config for `mode: "grpo"`.
@@ -315,6 +428,24 @@ pub struct GrpoTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub max_steps: Option<u32>,
+    /// Optional gradient accumulation steps.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub grad_accum: Option<u32>,
+    /// Optional deterministic dataset shuffle seed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shuffle_seed: Option<u64>,
+    /// Optional number of leading samples to skip (resume/streaming cursor).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub skip_samples: Option<u64>,
     pub out: Option<String>,
     /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for SFT -> GRPO or
     /// Gen-N -> Gen-N+1 continuous GRPO chaining.
@@ -324,6 +455,29 @@ pub struct GrpoTrainConfig {
     )]
     pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
+}
+
+impl GrpoTrainConfig {
+    #[inline]
+    #[must_use]
+    pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
+        self.grad_accum = Some(grad_accum);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shuffle_seed(mut self, seed: u64) -> Self {
+        self.shuffle_seed = Some(seed);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_skip_samples(mut self, skip: u64) -> Self {
+        self.skip_samples = Some(skip);
+        self
+    }
 }
 
 /// First-class `POST /v1/train/jobs` request payload (zero external deps, `#![forbid(unsafe_code)]`).
@@ -547,11 +701,11 @@ impl TrainJobSpec {
                     idx += 2;
                 }
                 ("--continuous-head", Some(v)) if !v.starts_with('-') => {
-                    wt02.continuous_heads = Some(v.to_string());
+                    wt02.continuous_head = ContinuousHeadSpec::Csv(v.to_string());
                     idx += 2;
                 }
                 ("--continuous-head", _) => {
-                    wt02.continuous_head = true;
+                    wt02.continuous_head = ContinuousHeadSpec::All;
                     idx += 1;
                 }
                 ("--init-from", Some(v)) => {
@@ -620,14 +774,13 @@ impl TrainJobSpec {
                     w.batch_size,
                     w.loops.clamp(1, 4),
                 );
-                match &w.continuous_heads {
-                    Some(csv) => {
+                match &w.continuous_head {
+                    ContinuousHeadSpec::None => out.push_str("false"),
+                    ContinuousHeadSpec::All => out.push_str("true"),
+                    ContinuousHeadSpec::Csv(csv) => {
                         out.push('"');
                         push_json_esc(&mut out, csv);
                         out.push('"');
-                    }
-                    None => {
-                        let _ = write!(out, "{}", w.continuous_head);
                     }
                 }
                 if let Some(obs_dim) = w.obs_dim {
@@ -704,6 +857,25 @@ impl TrainJobSpec {
                     push_json_esc(&mut out, init_from);
                     out.push('"');
                 }
+                if p.anneal_lr {
+                    out.push_str(",\"anneal_lr\":true");
+                }
+                if p.anneal_ent_coef {
+                    out.push_str(",\"anneal_ent_coef\":true");
+                }
+                if let Some(cw) = p.critic_warmup_updates {
+                    let _ = write!(out, ",\"critic_warmup_updates\":{cw}");
+                }
+                if let Some(ref sig) = p.lib_sig {
+                    out.push_str(",\"lib_sig\":\"");
+                    push_json_esc(&mut out, sig);
+                    out.push('"');
+                }
+                if let Some(ref pk) = p.lib_pubkey {
+                    out.push_str(",\"lib_pubkey\":\"");
+                    push_json_esc(&mut out, pk);
+                    out.push('"');
+                }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, p.out.as_deref());
                 out.push_str(",\"eval_out\":");
@@ -735,6 +907,15 @@ impl TrainJobSpec {
                 push_opt_f32(&mut out, l.lr);
                 if let Some(steps) = l.max_steps {
                     let _ = write!(out, ",\"max_steps\":{steps}");
+                }
+                if let Some(ga) = l.grad_accum {
+                    let _ = write!(out, ",\"grad_accum\":{ga}");
+                }
+                if let Some(seed) = l.shuffle_seed {
+                    let _ = write!(out, ",\"shuffle_seed\":{seed}");
+                }
+                if let Some(skip) = l.skip_samples {
+                    let _ = write!(out, ",\"skip_samples\":{skip}");
                 }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, l.out.as_deref());
@@ -772,6 +953,15 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, g.group_size);
                 if let Some(steps) = g.max_steps {
                     let _ = write!(out, ",\"max_steps\":{steps}");
+                }
+                if let Some(ga) = g.grad_accum {
+                    let _ = write!(out, ",\"grad_accum\":{ga}");
+                }
+                if let Some(seed) = g.shuffle_seed {
+                    let _ = write!(out, ",\"shuffle_seed\":{seed}");
+                }
+                if let Some(skip) = g.skip_samples {
+                    let _ = write!(out, ",\"skip_samples\":{skip}");
                 }
                 out.push_str(",\"out\":");
                 push_opt_str(&mut out, g.out.as_deref());
@@ -906,12 +1096,12 @@ mod tests {
         assert_eq!(w.act_dim.as_deref(), Some("2,2,2,2"));
         assert_eq!(w.head_names.as_deref(), Some("intro,missed_call,alert,spam"));
         assert_eq!(w.head_weights.as_deref(), Some("1.0,1.2,1.5,1.0"));
-        assert_eq!(w.continuous_heads.as_deref(), Some("0,0,1,0"));
+        assert_eq!(w.continuous_head, ContinuousHeadSpec::Csv("0,0,1,0".to_string()));
         assert_eq!(w.schema_hash.as_deref(), Some("0x1234"));
     }
 
     #[test]
-    fn ppo_cabi_kl_coef_and_init_from_serialize_cleanly() {
+    fn ppo_cabi_and_llm_typed_flags_serialize_cleanly() {
         let base_cfg = PpoCabiTrainConfig {
             lib: "libasg_sim.so".to_string(),
             prefix: "asg_sim".to_string(),
@@ -920,12 +1110,47 @@ mod tests {
         let base_json = TrainJobSpec::ppo_cabi("asg-ppo", base_cfg.clone()).to_json();
         assert!(!base_json.contains("\"kl_coef\""));
         assert!(!base_json.contains("\"init_from\""));
+        assert!(!base_json.contains("\"anneal_lr\""));
+        assert!(!base_json.contains("\"lib_sig\""));
 
         let anchored_cfg = base_cfg
             .with_kl_coef(0.05)
-            .with_init_from("r2://asg-glass/champions/latest.wrl6");
+            .with_init_from("r2://asg-glass/champions/latest.wrl6")
+            .with_anneal_lr(true)
+            .with_anneal_ent_coef(true)
+            .with_critic_warmup_updates(8)
+            .with_lib_signature("aabbcc", "ddeeff");
         let anchored_json = TrainJobSpec::ppo_cabi("asg-ppo", anchored_cfg).to_json();
         assert!(anchored_json.contains("\"kl_coef\":0.05"));
         assert!(anchored_json.contains("\"init_from\":\"r2://asg-glass/champions/latest.wrl6\""));
+        assert!(anchored_json.contains("\"anneal_lr\":true"));
+        assert!(anchored_json.contains("\"anneal_ent_coef\":true"));
+        assert!(anchored_json.contains("\"critic_warmup_updates\":8"));
+        assert!(anchored_json.contains("\"lib_sig\":\"ddeeff\""));
+        assert!(anchored_json.contains("\"lib_pubkey\":\"aabbcc\""));
+
+        let lora = LoraSftTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".to_string(),
+            ..LoraSftTrainConfig::default()
+        }
+        .with_grad_accum(4)
+        .with_shuffle_seed(42)
+        .with_skip_samples(1000);
+        let lora_json = TrainJobSpec::lora_sft("rust-evolve", "r2://re/manifest.json", lora).to_json();
+        assert!(lora_json.contains("\"grad_accum\":4"));
+        assert!(lora_json.contains("\"shuffle_seed\":42"));
+        assert!(lora_json.contains("\"skip_samples\":1000"));
+
+        let grpo = GrpoTrainConfig {
+            base_model: "Qwen/Qwen3.5-0.8B".to_string(),
+            ..GrpoTrainConfig::default()
+        }
+        .with_grad_accum(8)
+        .with_shuffle_seed(77)
+        .with_skip_samples(250);
+        let grpo_json = TrainJobSpec::grpo("rust-evolve-grpo", "r2://re/manifest.json", grpo).to_json();
+        assert!(grpo_json.contains("\"grad_accum\":8"));
+        assert!(grpo_json.contains("\"shuffle_seed\":77"));
+        assert!(grpo_json.contains("\"skip_samples\":250"));
     }
 }

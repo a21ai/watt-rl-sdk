@@ -680,6 +680,206 @@ pub fn encode_record_slices_with_seq(
     Ok(())
 }
 
+/// Zero-allocation canonical `WT02` record builder (`v0.9.0`), unifying all optional trailing
+/// fields (`schema_hash`, `emb_i8`, `logits`, `decision_seq`) behind one stack-allocated struct.
+#[derive(Debug, Clone, Copy)]
+pub struct TapeRecordBuilder<'a> {
+    pub kind: RecordKind,
+    pub flags: u16,
+    pub ts_ms: i64,
+    pub tenant_id: u32,
+    pub stream_id: u16,
+    pub schema_hash: u64,
+    pub features: &'a [f32],
+    pub emb_i8: Option<(f32, &'a [i8])>,
+    pub actions: &'a [i32],
+    pub hidden: &'a [f32],
+    pub logits: &'a [f32],
+    pub decision_seq: Option<u64>,
+    pub reward: f32,
+}
+
+impl<'a> TapeRecordBuilder<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(kind: RecordKind, ts_ms: i64) -> Self {
+        Self {
+            kind,
+            flags: 0,
+            ts_ms,
+            tenant_id: 0,
+            stream_id: 0,
+            schema_hash: 0,
+            features: &[],
+            emb_i8: None,
+            actions: &[],
+            hidden: &[],
+            logits: &[],
+            decision_seq: None,
+            reward: 0.0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn flags(mut self, flags: u16) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tenant(mut self, tenant_id: u32) -> Self {
+        self.tenant_id = tenant_id;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stream(mut self, stream_id: u16) -> Self {
+        self.stream_id = stream_id;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn schema_hash(mut self, schema_hash: u64) -> Self {
+        self.schema_hash = schema_hash;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn features(mut self, features: &'a [f32]) -> Self {
+        self.features = features;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn emb_i8(mut self, scale: f32, q: &'a [i8]) -> Self {
+        self.emb_i8 = Some((scale, q));
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn actions(mut self, actions: &'a [i32]) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn hidden(mut self, hidden: &'a [f32]) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn logits(mut self, logits: &'a [f32]) -> Self {
+        self.logits = logits;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn decision_seq(mut self, seq: u64) -> Self {
+        self.decision_seq = Some(seq);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn reward(mut self, reward: f32) -> Self {
+        self.reward = reward;
+        self
+    }
+
+    /// Encode directly into `buf` with `0` heap allocations once `buf` has capacity.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), TapeError> {
+        let nf = u16::try_from(self.features.len()).map_err(|_| TapeError::LengthOverflow)?;
+        let na = u16::try_from(self.actions.len()).map_err(|_| TapeError::LengthOverflow)?;
+        let nh = u16::try_from(self.hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
+        let nl = u16::try_from(self.logits.len()).map_err(|_| TapeError::LengthOverflow)?;
+        let emb_len = match self.emb_i8 {
+            Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
+            None => None,
+        };
+        let has_schema = self.schema_hash != 0;
+        let has_logits = !self.logits.is_empty();
+        let has_seq = self.decision_seq.is_some();
+        let mut flags = self.flags
+            & !(record_flags::HAS_SCHEMA_HASH
+                | record_flags::HAS_EMB_I8
+                | record_flags::HAS_LOGITS
+                | record_flags::HAS_DECISION_SEQ);
+        if has_schema {
+            flags |= record_flags::HAS_SCHEMA_HASH;
+        }
+        if emb_len.is_some() {
+            flags |= record_flags::HAS_EMB_I8;
+        }
+        if has_logits {
+            flags |= record_flags::HAS_LOGITS;
+        }
+        if has_seq {
+            flags |= record_flags::HAS_DECISION_SEQ;
+        }
+        let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
+        let logits_bytes = if has_logits { 2 + self.logits.len() * 4 } else { 0 };
+        let total = 4
+            + TAPE_HEADER_BYTES
+            + (self.features.len() + self.actions.len() + self.hidden.len()) * 4
+            + if has_schema { 8 } else { 0 }
+            + emb_bytes
+            + logits_bytes
+            + if has_seq { 8 } else { 0 };
+        buf.resize(total, 0);
+        buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
+        let mut pos = 4 + write_wt02_body(
+            &mut buf[4..total],
+            self.kind,
+            flags,
+            self.ts_ms,
+            self.tenant_id,
+            self.stream_id,
+            nf,
+            na,
+            nh,
+            self.reward,
+            self.features,
+            self.actions,
+            self.hidden,
+        );
+        if has_schema {
+            buf[pos..pos + 8].copy_from_slice(&self.schema_hash.to_le_bytes());
+            pos += 8;
+        }
+        if let (Some((scale, q)), Some(qlen)) = (self.emb_i8, emb_len) {
+            buf[pos..pos + 4].copy_from_slice(&scale.to_le_bytes());
+            buf[pos + 4..pos + 6].copy_from_slice(&qlen.to_le_bytes());
+            pos += 6;
+            for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q.iter()) {
+                *dst = b as u8;
+            }
+            pos += q.len();
+        }
+        if has_logits {
+            buf[pos..pos + 2].copy_from_slice(&nl.to_le_bytes());
+            pos += 2;
+            write_f32_le_slice(&mut buf[pos..pos + self.logits.len() * 4], self.logits);
+            pos += self.logits.len() * 4;
+        }
+        if let Some(seq) = self.decision_seq {
+            buf[pos..pos + 8].copy_from_slice(&seq.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
 /// Zero-copy, zero-allocation borrowed view directly over a RocksDB `CF_TAPE` value slice.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeRecordRef<'a> {

@@ -67,10 +67,10 @@ pub use autoloop::{
     ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
-    status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, BorrowedCapabilityRegistry,
-    BorrowedOpsCapability, CapabilityEvalResult, CapabilityMode, CapabilityOutcomeTracker,
-    CapabilityRegistry, CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec,
-    MetricPoint, ObservationFrame, OpsCapability, ProposalOutcome, ProposedAction,
+    status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
+    CapabilityMode, CapabilityOutcomeTracker, CapabilityRegistry, CapabilityStatusView,
+    CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint, ObservationFrame, OpsCapability,
+    OwnedCtx, ProposalOutcome, ProposedAction,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
@@ -142,14 +142,15 @@ pub use tape::{
     read_recent_wt02_records, read_recent_wt02_records_filtered, record_flags,
     split_train_val_and_lockbox_shards,
     yyyymmdd_from_ts_ms, DailyWt02Sink, RecordKind, SlidingWindowExtractor, TapeError, TapeKey,
-    TapeRecord, TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter,
+    TapeRecord, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader,
+    Wt02ShardWriter,
     TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES,
     WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 pub use train::{
-    GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec,
-    TrainMode, Wt02TrainConfig,
+    ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
+    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig,
 };
 pub use transformer::{
     SetTransformer, SetTransformerLayer, SetTransformerScratch, MAX_SET_ENTITIES, MAX_SET_LAYERS,

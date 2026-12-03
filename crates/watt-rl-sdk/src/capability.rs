@@ -519,13 +519,41 @@ pub struct ProposalOutcome {
     pub resolved_at_ms: u64,
 }
 
+/// Lifetime-parameterized context family (GAT) enabling zero-copy borrowed contexts (such as
+/// `TapeContext<'a>`) inside a `'static`, `Send + Sync` [`CapabilityRegistry`].
+///
+/// For owned `'static` contexts, use [`OwnedCtx<T>`] with zero boilerplate:
+/// `CapabilityRegistry<OwnedCtx<MyCtx>, MyState>`.
+///
+/// ```ignore
+/// struct TapeContext<'a> {
+///     records: &'a [f32],
+///     now_ms: i64,
+/// }
+///
+/// struct TapeCtxFamily;
+/// impl watt_rl_sdk::CtxFamily for TapeCtxFamily {
+///     type Ctx<'a> = TapeContext<'a>;
+/// }
+/// ```
+pub trait CtxFamily: 'static {
+    type Ctx<'a>;
+}
+
+/// Zero-boilerplate [`CtxFamily`] adapter for owned `'static` context types.
+pub struct OwnedCtx<T: 'static>(core::marker::PhantomData<fn() -> T>);
+
+impl<T: 'static> CtxFamily for OwnedCtx<T> {
+    type Ctx<'a> = T;
+}
+
 /// Fail-closed operational capability contract shared across all Watt RL verticals and
-/// Mission Control.
+/// Mission Control (`v0.9.0`: unified onto GAT [`CtxFamily`] for zero-copy borrowed contexts).
 ///
 /// Implementors MUST keep [`Self::propose`] pure (no external writes) and override
 /// [`Self::is_armed`] only to read an explicit opt-in write flag from `State` (defaults to
 /// `false` so unconfigured or unknown capabilities stay strictly in `ShadowOnly` mode).
-pub trait OpsCapability<Ctx, State, P = String>: Send + Sync {
+pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
     /// Stable machine identifier (e.g. `"late_order_sms"`, `"quote_followup"`, `"switch_sink"`).
     fn id(&self) -> &'static str;
 
@@ -548,8 +576,9 @@ pub trait OpsCapability<Ctx, State, P = String>: Send + Sync {
         format!("capability:{}", self.id())
     }
 
-    /// Purely evaluate `ctx` and optionally emit a deduplicatable [`ProposedAction`].
-    fn propose(&self, ctx: &Ctx) -> Option<ProposedAction<P>>;
+    /// Purely evaluate a borrowed `ctx` (`&F::Ctx<'a>`) and optionally emit a deduplicatable
+    /// [`ProposedAction`] with zero context cloning.
+    fn propose<'a>(&self, ctx: &F::Ctx<'a>) -> Option<ProposedAction<P>>;
 }
 
 /// Outcome of evaluating one registered [`OpsCapability`] during [`CapabilityRegistry::run_shadow_pass`].
@@ -664,18 +693,20 @@ pub fn status_views_to_json(views: &[CapabilityStatusView]) -> String {
     out
 }
 
-/// Ordered registry of fail-closed [`OpsCapability`] implementations.
-pub struct CapabilityRegistry<Ctx, State, P = String> {
-    caps: Vec<Box<dyn OpsCapability<Ctx, State, P>>>,
+/// `'static`, `Send + Sync` ordered registry of fail-closed [`OpsCapability`] implementations
+/// parameterized by a [`CtxFamily`] (use [`OwnedCtx<T>`] for owned contexts or a custom
+/// [`CtxFamily`] for zero-copy borrowed tape contexts).
+pub struct CapabilityRegistry<F: CtxFamily, State, P = String> {
+    caps: Vec<Box<dyn OpsCapability<F, State, P>>>,
 }
 
-impl<Ctx, State, P> Default for CapabilityRegistry<Ctx, State, P> {
+impl<F: CtxFamily, State, P> Default for CapabilityRegistry<F, State, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
+impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
     #[must_use]
     pub fn new() -> Self {
         Self { caps: Vec::new() }
@@ -684,7 +715,7 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
     /// Register one capability into the registry.
     pub fn register<C>(&mut self, cap: C)
     where
-        C: OpsCapability<Ctx, State, P> + 'static,
+        C: OpsCapability<F, State, P> + 'static,
     {
         self.caps.push(Box::new(cap));
     }
@@ -693,7 +724,7 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
     #[must_use]
     pub fn with_capability<C>(mut self, cap: C) -> Self
     where
-        C: OpsCapability<Ctx, State, P> + 'static,
+        C: OpsCapability<F, State, P> + 'static,
     {
         self.register(cap);
         self
@@ -702,7 +733,7 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
     /// Borrow all registered capabilities in registration order.
     #[inline]
     #[must_use]
-    pub fn capabilities(&self) -> &[Box<dyn OpsCapability<Ctx, State, P>>] {
+    pub fn capabilities(&self) -> &[Box<dyn OpsCapability<F, State, P>>] {
         &self.caps
     }
 
@@ -718,18 +749,18 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
         self.caps.is_empty()
     }
 
-    /// Evaluate every registered capability against `ctx` and `state`, passing any emitted
+    /// Evaluate every registered capability against `&F::Ctx<'a>` and `state`, passing any emitted
     /// [`ProposedAction`] to `record_fn` (which returns `true` if newly recorded, or `false` if
     /// deduplicated/skipped).
     ///
     /// Guarantees pure proposal evaluation, fail-closed [`CapabilityMode::ShadowOnly`] default,
     /// and deterministic registration-order results.
-    pub fn run_shadow_pass(
+    pub fn run_shadow_pass<'a>(
         &self,
         state: &State,
-        ctx: &Ctx,
+        ctx: &F::Ctx<'a>,
         record_fn: impl FnMut(
-            &dyn OpsCapability<Ctx, State, P>,
+            &dyn OpsCapability<F, State, P>,
             &ProposedAction<P>,
             CapabilityMode,
         ) -> bool,
@@ -741,12 +772,12 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
 
     /// Zero-allocation (once `out` has capacity `>= self.len()`) variant of [`Self::run_shadow_pass`],
     /// reusing the caller's `out` buffer across tick loops.
-    pub fn run_shadow_pass_into(
+    pub fn run_shadow_pass_into<'a>(
         &self,
         state: &State,
-        ctx: &Ctx,
+        ctx: &F::Ctx<'a>,
         mut record_fn: impl FnMut(
-            &dyn OpsCapability<Ctx, State, P>,
+            &dyn OpsCapability<F, State, P>,
             &ProposedAction<P>,
             CapabilityMode,
         ) -> bool,
@@ -816,198 +847,6 @@ impl<Ctx, State, P> CapabilityRegistry<Ctx, State, P> {
     }
 }
 
-/// Lifetime-parameterized context family (GAT) enabling zero-copy borrowed contexts (such as
-/// `TapeContext<'a>`) inside a `'static`, `Send + Sync` [`BorrowedCapabilityRegistry`].
-///
-/// ```ignore
-/// struct TapeContext<'a> {
-///     records: &'a [f32],
-///     now_ms: i64,
-/// }
-///
-/// struct TapeCtxFamily;
-/// impl watt_rl_sdk::CtxFamily for TapeCtxFamily {
-///     type Ctx<'a> = TapeContext<'a>;
-/// }
-/// ```
-pub trait CtxFamily: 'static {
-    type Ctx<'a>;
-}
-
-/// Zero-copy borrowed-context counterpart to [`OpsCapability`].
-///
-/// Identical fail-closed semantics (`is_armed() == false` by default), but [`Self::propose`]
-/// accepts a short-lived `&F::Ctx<'a>` on every call while the capability and its
-/// [`BorrowedCapabilityRegistry`] remain `'static` and storable in `Arc<AppState>` with zero
-/// context cloning on hot tape passes.
-pub trait BorrowedOpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
-    /// Stable machine identifier (e.g. `"quote_followup"`, `"late_order_sms"`).
-    fn id(&self) -> &'static str;
-
-    /// Environment / config write flag that arms this capability.
-    fn write_flag(&self) -> &'static str;
-
-    /// Category label surfaced in `/api/v1/capabilities` & `/rl/mind` (default `"ops"`).
-    fn kind(&self) -> &'static str {
-        "ops"
-    }
-
-    /// Returns `true` ONLY when the runtime state explicitly enables this capability's write flag.
-    /// **Fail-closed default: `false`.**
-    fn is_armed(&self, _state: &State) -> bool {
-        false
-    }
-
-    /// Canonical kill-switch / gate name (`"capability:<id>"`).
-    fn gate_name(&self) -> String {
-        format!("capability:{}", self.id())
-    }
-
-    /// Purely evaluate a borrowed `ctx` (`&F::Ctx<'a>`) without owning or cloning tape slices.
-    fn propose<'a>(&self, ctx: &F::Ctx<'a>) -> Option<ProposedAction<P>>;
-}
-
-/// `'static`, `Send + Sync` ordered registry for zero-copy [`BorrowedOpsCapability`]
-/// implementations parameterized by a [`CtxFamily`].
-pub struct BorrowedCapabilityRegistry<F: CtxFamily, State, P = String> {
-    caps: Vec<Box<dyn BorrowedOpsCapability<F, State, P>>>,
-}
-
-impl<F: CtxFamily, State, P> Default for BorrowedCapabilityRegistry<F, State, P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<F: CtxFamily, State, P> BorrowedCapabilityRegistry<F, State, P> {
-    #[must_use]
-    pub fn new() -> Self {
-        Self { caps: Vec::new() }
-    }
-
-    pub fn register<C>(&mut self, cap: C)
-    where
-        C: BorrowedOpsCapability<F, State, P> + 'static,
-    {
-        self.caps.push(Box::new(cap));
-    }
-
-    #[must_use]
-    pub fn with_capability<C>(mut self, cap: C) -> Self
-    where
-        C: BorrowedOpsCapability<F, State, P> + 'static,
-    {
-        self.register(cap);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn capabilities(&self) -> &[Box<dyn BorrowedOpsCapability<F, State, P>>] {
-        &self.caps
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.caps.len()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.caps.is_empty()
-    }
-
-    /// Evaluate every registered capability against a short-lived borrowed `&F::Ctx<'a>`.
-    pub fn run_shadow_pass<'a>(
-        &self,
-        state: &State,
-        ctx: &F::Ctx<'a>,
-        record_fn: impl FnMut(
-            &dyn BorrowedOpsCapability<F, State, P>,
-            &ProposedAction<P>,
-            CapabilityMode,
-        ) -> bool,
-    ) -> Vec<CapabilityEvalResult<P>> {
-        let mut results = Vec::with_capacity(self.caps.len());
-        self.run_shadow_pass_into(state, ctx, record_fn, &mut results);
-        results
-    }
-
-    /// Zero-allocation (once `out` has capacity `>= self.len()`) borrowed-context shadow pass.
-    pub fn run_shadow_pass_into<'a>(
-        &self,
-        state: &State,
-        ctx: &F::Ctx<'a>,
-        mut record_fn: impl FnMut(
-            &dyn BorrowedOpsCapability<F, State, P>,
-            &ProposedAction<P>,
-            CapabilityMode,
-        ) -> bool,
-        out: &mut Vec<CapabilityEvalResult<P>>,
-    ) {
-        out.clear();
-        if out.capacity() < self.caps.len() {
-            out.reserve(self.caps.len() - out.capacity());
-        }
-        for cap in &self.caps {
-            let armed = cap.is_armed(state);
-            let mode = CapabilityMode::from_armed(armed);
-            let proposed = cap.propose(ctx);
-            let recorded = match &proposed {
-                Some(action) => record_fn(cap.as_ref(), action, mode),
-                None => false,
-            };
-            out.push(CapabilityEvalResult {
-                capability_id: cap.id(),
-                write_flag: cap.write_flag(),
-                mode,
-                armed,
-                proposed,
-                recorded,
-            });
-        }
-    }
-
-    pub fn status_views(
-        &self,
-        state: &State,
-        mut count_fn: impl FnMut(&'static str) -> usize,
-    ) -> Vec<CapabilityStatusView> {
-        self.status_views_with_telemetry(state, |id| CapabilityTelemetry {
-            recent_proposals_count: count_fn(id),
-            ..CapabilityTelemetry::default()
-        })
-    }
-
-    pub fn status_views_with_telemetry(
-        &self,
-        state: &State,
-        mut telemetry_fn: impl FnMut(&'static str) -> CapabilityTelemetry,
-    ) -> Vec<CapabilityStatusView> {
-        let mut views = Vec::with_capacity(self.caps.len());
-        for cap in &self.caps {
-            let armed = cap.is_armed(state);
-            let t = telemetry_fn(cap.id());
-            views.push(CapabilityStatusView {
-                id: cap.id().to_string(),
-                write_flag: cap.write_flag().to_string(),
-                armed,
-                mode: CapabilityMode::from_armed(armed),
-                recent_proposals_count: t.recent_proposals_count,
-                kind: cap.kind().to_string(),
-                outcome_count: t.outcome_count,
-                mean_reward: t.mean_reward,
-                reward_lcb: t.reward_lcb,
-                arm_ready: t.arm_ready,
-                last_proposed_ms: t.last_proposed_ms,
-            });
-        }
-        views
-    }
-}
-
 fn push_json_esc(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -1044,7 +883,7 @@ mod tests {
     /// Uses default `is_armed()` -> MUST stay fail-closed (`false` / `ShadowOnly`).
     struct FailClosedDefaultCap;
 
-    impl OpsCapability<FakeCtx, FakeState> for FailClosedDefaultCap {
+    impl OpsCapability<OwnedCtx<FakeCtx>, FakeState> for FailClosedDefaultCap {
         fn id(&self) -> &'static str {
             "triage_ticket"
         }
@@ -1053,7 +892,7 @@ mod tests {
             "ENABLE_TRIAGE_TICKET"
         }
 
-        fn propose(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
+        fn propose<'a>(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
             (ctx.late_minutes >= 15).then(|| {
                 ProposedAction::new(
                     self.id(),
@@ -1069,7 +908,7 @@ mod tests {
     /// Policy-scored capability with structured numeric `ActionKnob`.
     struct LateOrderSmsCap;
 
-    impl OpsCapability<FakeCtx, FakeState> for LateOrderSmsCap {
+    impl OpsCapability<OwnedCtx<FakeCtx>, FakeState> for LateOrderSmsCap {
         fn id(&self) -> &'static str {
             "late_order_sms"
         }
@@ -1086,7 +925,7 @@ mod tests {
             state.sms_armed
         }
 
-        fn propose(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
+        fn propose<'a>(&self, ctx: &FakeCtx) -> Option<ProposedAction<String>> {
             (ctx.late_minutes >= 20).then(|| {
                 ProposedAction::new(
                     self.id(),
@@ -1103,7 +942,7 @@ mod tests {
 
     #[test]
     fn fail_closed_default_dedupe_armed_flip_and_status_views_json() {
-        let mut reg: CapabilityRegistry<FakeCtx, FakeState> = CapabilityRegistry::new();
+        let mut reg: CapabilityRegistry<OwnedCtx<FakeCtx>, FakeState> = CapabilityRegistry::new();
         assert!(reg.is_empty());
         reg.register(FailClosedDefaultCap);
         reg.register(LateOrderSmsCap);
@@ -1289,7 +1128,7 @@ mod tests {
             type Ctx<'a> = TapeContext<'a>;
         }
         struct BorrowedAlertCap;
-        impl BorrowedOpsCapability<TapeCtxFamily, FakeState> for BorrowedAlertCap {
+        impl OpsCapability<TapeCtxFamily, FakeState> for BorrowedAlertCap {
             fn id(&self) -> &'static str {
                 "borrowed_spike_alert"
             }
@@ -1315,8 +1154,8 @@ mod tests {
 
         // Registry is `'static` (can live in Arc<AppState>), while TapeContext borrows stack locals!
         fn assert_static<T: 'static + Send + Sync>(_: &T) {}
-        let reg: BorrowedCapabilityRegistry<TapeCtxFamily, FakeState> =
-            BorrowedCapabilityRegistry::new().with_capability(BorrowedAlertCap);
+        let reg: CapabilityRegistry<TapeCtxFamily, FakeState> =
+            CapabilityRegistry::new().with_capability(BorrowedAlertCap);
         assert_static(&reg);
 
         let state = FakeState { sms_armed: false };
