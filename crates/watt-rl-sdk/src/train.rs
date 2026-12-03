@@ -268,6 +268,12 @@ pub struct PpoCabiTrainConfig {
     /// Use DreamerV3 41-bin Symlog TwoHot distributional critic (`--symlog-critic`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub symlog_critic: bool,
+    /// Optional hybrid discrete + continuous Gaussian action head spec (`--act-spec`, e.g. `"d:4,c:1,c:1"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub act_spec: Option<String>,
     /// Optional number of critic-only warmup updates before policy updates begin.
     #[cfg_attr(
         feature = "serde",
@@ -332,6 +338,14 @@ impl PpoCabiTrainConfig {
     #[must_use]
     pub const fn with_symlog_critic(mut self, symlog_critic: bool) -> Self {
         self.symlog_critic = symlog_critic;
+        self
+    }
+
+    /// Set hybrid discrete + continuous Gaussian action head spec (`act_spec`, e.g. `"d:4,c:1,c:1"`).
+    #[inline]
+    #[must_use]
+    pub fn with_act_spec(mut self, act_spec: impl Into<String>) -> Self {
+        self.act_spec = Some(act_spec.into());
         self
     }
 
@@ -877,6 +891,11 @@ impl TrainJobSpec {
                 if p.symlog_critic {
                     out.push_str(",\"symlog_critic\":true");
                 }
+                if let Some(ref spec) = p.act_spec {
+                    out.push_str(",\"act_spec\":\"");
+                    push_json_esc(&mut out, spec);
+                    out.push('"');
+                }
                 if let Some(cw) = p.critic_warmup_updates {
                     let _ = write!(out, ",\"critic_warmup_updates\":{cw}");
                 }
@@ -1133,6 +1152,7 @@ mod tests {
             .with_anneal_lr(true)
             .with_anneal_ent_coef(true)
             .with_symlog_critic(true)
+            .with_act_spec("d:4,c:1,c:1")
             .with_critic_warmup_updates(8)
             .with_lib_signature("aabbcc", "ddeeff");
         let anchored_json = TrainJobSpec::ppo_cabi("asg-ppo", anchored_cfg).to_json();
@@ -1141,6 +1161,7 @@ mod tests {
         assert!(anchored_json.contains("\"anneal_lr\":true"));
         assert!(anchored_json.contains("\"anneal_ent_coef\":true"));
         assert!(anchored_json.contains("\"symlog_critic\":true"));
+        assert!(anchored_json.contains("\"act_spec\":\"d:4,c:1,c:1\""));
         assert!(anchored_json.contains("\"critic_warmup_updates\":8"));
         assert!(anchored_json.contains("\"lib_sig\":\"ddeeff\""));
         assert!(anchored_json.contains("\"lib_pubkey\":\"aabbcc\""));
