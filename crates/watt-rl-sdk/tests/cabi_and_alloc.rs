@@ -9,9 +9,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use watt_rl_sdk::{
-    expected_bin_f32_count, export_watt_cabi, export_watt_cabi_multi, export_watt_ppo_cabi, Env,
-    EnvSpec, EpisodeStats, MinGruPolicy, MinGruState, MultiActionEnv, Rng, SplitKind, TapeSplit,
-    VecEnv, WattLog,
+    expected_bin_f32_count, export_watt_cabi, export_watt_cabi_multi, export_watt_ppo_cabi,
+    export_watt_ppo_cabi_multi, Env, EnvSpec, EpisodeStats, MinGruPolicy, MinGruState,
+    MultiActionEnv, Rng, SplitKind, TapeSplit, VecEnv, WattLog,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,6 +187,12 @@ fn make_ppo_counter_env(seed: u64, param0: i32) -> CounterEnv {
 
 export_watt_ppo_cabi!(sdk_ppo_env, CounterEnv, make_ppo_counter_env);
 
+fn make_ppo_multi_env(seed: u64, param0: i32) -> MultiHeadEnv {
+    make_multi_env(seed, 0, 1, param0)
+}
+
+export_watt_ppo_cabi_multi!(sdk_ppo_multi_env, MultiHeadEnv, make_ppo_multi_env);
+
 extern "C" {
     fn sdk_test_env_create(seed: u64, env_id: i32, num_envs: i32, param0: i32) -> *mut c_void;
     fn sdk_test_env_free(handle: *mut c_void);
@@ -223,6 +229,74 @@ extern "C" {
         reward_out: *mut f32,
         done_out: *mut u8,
     );
+
+    // MultiDiscrete `watt-train ppo-cabi --act-sizes 2,2,2,2` ABI:
+    fn sdk_ppo_multi_env_create(seed: u64, param0: i32) -> *mut c_void;
+    fn sdk_ppo_multi_env_free(env: *mut c_void);
+    fn sdk_ppo_multi_env_reset(env: *mut c_void, obs_out: *mut f32);
+    fn sdk_ppo_multi_env_step(
+        env: *mut c_void,
+        actions: *const i32,
+        obs_out: *mut f32,
+        reward_out: *mut f32,
+        done_out: *mut u8,
+    );
+}
+
+#[test]
+fn ppo_cabi_multi_export_matches_watt_train_abi_and_is_zero_alloc() {
+    type CreateFn = unsafe extern "C" fn(u64, i32) -> *mut c_void;
+    type FreeFn = unsafe extern "C" fn(*mut c_void);
+    type ResetFn = unsafe extern "C" fn(*mut c_void, *mut f32);
+    type StepFn = unsafe extern "C" fn(*mut c_void, *const i32, *mut f32, *mut f32, *mut u8);
+
+    let create: CreateFn = sdk_ppo_multi_env_create;
+    let free: FreeFn = sdk_ppo_multi_env_free;
+    let reset: ResetFn = sdk_ppo_multi_env_reset;
+    let step: StepFn = sdk_ppo_multi_env_step;
+
+    unsafe {
+        let env = create(99, SplitKind::Train.as_param0());
+        assert!(!env.is_null());
+
+        let mut obs = [0.0f32; 6];
+        let mut reward = 0.0f32;
+        let mut done = 0u8;
+        let actions = [1i32, 0, 1, 1]; // sum = 3.0
+
+        let ((), allocs) = count_allocs(|| {
+            reset(env, obs.as_mut_ptr());
+            assert_eq!(obs, [0.25; 6]);
+
+            // MultiHeadEnv terminates on step 3 and auto-resets.
+            for s in 1..=3 {
+                step(
+                    env,
+                    actions.as_ptr(),
+                    obs.as_mut_ptr(),
+                    &mut reward as *mut f32,
+                    &mut done as *mut u8,
+                );
+                assert!((reward - 0.3).abs() < 1e-6);
+                if s < 3 {
+                    assert_eq!(done, 0);
+                    assert_eq!(obs[0], 1.0);
+                    assert_eq!(obs[1], 0.0);
+                    assert_eq!(obs[2], 1.0);
+                    assert_eq!(obs[3], 1.0);
+                } else {
+                    assert_eq!(done, 1);
+                    // Auto-reset fills obs back to 0.25.
+                    assert_eq!(obs, [0.25; 6]);
+                }
+            }
+        });
+        assert_eq!(
+            allocs, 0,
+            "export_watt_ppo_cabi_multi! hot path must perform 0 heap allocs"
+        );
+        free(env);
+    }
 }
 
 #[test]
