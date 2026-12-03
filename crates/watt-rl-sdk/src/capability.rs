@@ -93,6 +93,13 @@ impl MetricPoint {
             ts_ms,
         }
     }
+
+    /// Stable 64-bit FNV-1a metric identifier for schema-evolvable token encoding (`0` allocs).
+    #[inline]
+    #[must_use]
+    pub fn metric_id(&self) -> u64 {
+        crate::text::fnv1a_64(self.name.as_bytes())
+    }
 }
 
 /// Self-describing numeric parameter specification (`[min, max]` + `default` + `unit`) for
@@ -147,6 +154,54 @@ impl KnobSpec {
         }
         let u = (norm.clamp(-1.0, 1.0) + 1.0) * 0.5;
         u.mul_add(span, self.min).clamp(self.min, self.max)
+    }
+
+    /// Derive a [`crate::guard::OutputBound`] directly from this [`KnobSpec`] (single source of
+    /// truth for `guard_continuous_outputs`).
+    #[inline]
+    #[must_use]
+    pub const fn to_output_bound(&self) -> crate::guard::OutputBound {
+        crate::guard::OutputBound::new(self.min, self.max, self.default)
+    }
+
+    /// Clamp an [`ActionKnob`] in-place against `[self.min, self.max]`, substituting `self.default`
+    /// on non-finite values. Returns `true` if the value was modified.
+    #[inline]
+    pub fn clamp_knob(&self, knob: &mut ActionKnob) -> bool {
+        let before = knob.value;
+        let clamped = if before.is_finite() {
+            before.clamp(self.min, self.max)
+        } else {
+            self.default.clamp(self.min, self.max)
+        };
+        knob.value = clamped;
+        !before.is_finite() || (clamped - before).abs() > 0.0
+    }
+
+    /// Derive multi-head `Wt02TrainConfig` head metadata (`head_names`, `act_dim`,
+    /// `continuous_head`) directly from a slice of [`KnobSpec`]s (single source of truth).
+    #[must_use]
+    pub fn apply_to_wt02_config(
+        specs: &[Self],
+        mut cfg: crate::train::Wt02TrainConfig,
+    ) -> crate::train::Wt02TrainConfig {
+        if specs.is_empty() {
+            return cfg;
+        }
+        let names = specs
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ones = vec!["1"; specs.len()].join(",");
+        cfg.head_names = Some(names);
+        cfg.act_dim = Some(ones.clone());
+        cfg.continuous_head = if specs.len() == 1 {
+            crate::train::ContinuousHeadSpec::All
+        } else {
+            crate::train::ContinuousHeadSpec::Csv(ones)
+        };
+        cfg
     }
 }
 
@@ -218,6 +273,78 @@ impl ObservationFrame {
             *slot = spec.normalize(raw);
         }
         n
+    }
+
+    /// Schema-evolvable entity-set encoding (`v0.9.0`, `0` heap allocations) for
+    /// [`crate::SetTransformer`] / [`crate::RuntimePolicy::score_entities`].
+    ///
+    /// Encodes each `(fact | knob)` in this frame as a self-describing token row of width
+    /// `token_dim` (`>= 8`) into `out[..n_tokens * token_dim]`:
+    /// - `[0..4]`: deterministic 4-dim normalized hash signature derived from `fnv1a_64(name)`
+    /// - `[4]`: `sign(value)` (`-1.0`, `0.0`, `+1.0`)
+    /// - `[5]`: `ln(1 + |value|)` (scale-invariant magnitude)
+    /// - `[6]`: `is_knob` (`0.0` for fact, `1.0` for knob)
+    /// - `[7]`: `age_norm = ln(1 + (frame.ts_ms - point.ts_ms) / 1000)` (`0.0` for knobs)
+    /// - `[8..token_dim]`: zero-padded
+    ///
+    /// Adding or removing metrics never invalidates existing checkpoints or historical tapes.
+    /// Returns the number of tokens written (`<= max_tokens`).
+    #[inline]
+    pub fn encode_entity_tokens_into(
+        &self,
+        max_tokens: usize,
+        token_dim: usize,
+        out: &mut [f32],
+    ) -> usize {
+        if max_tokens == 0 || token_dim < 8 {
+            return 0;
+        }
+        let cap = max_tokens.min(out.len() / token_dim);
+        let mut written = 0usize;
+
+        let write_token = |dst: &mut [f32], id_hash: u64, value: f32, is_knob: f32, age_s: f32| {
+            dst.fill(0.0);
+            // 4-dim deterministic signature in [-1, 1] from 64-bit FNV-1a name hash.
+            for k in 0..4 {
+                let u16_part = ((id_hash >> (k * 16)) & 0xFFFF) as f32;
+                dst[k] = (u16_part / 32767.5) - 1.0;
+            }
+            let v = if value.is_finite() { value } else { 0.0 };
+            dst[4] = if v > 0.0 {
+                1.0
+            } else if v < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            dst[5] = crate::math::fast_ln_pos_f32(1.0 + v.abs());
+            dst[6] = is_knob;
+            dst[7] = if age_s > 0.0 && age_s.is_finite() {
+                crate::math::fast_ln_pos_f32(1.0 + age_s)
+            } else {
+                0.0
+            };
+        };
+
+        for f in &self.facts {
+            if written >= cap {
+                break;
+            }
+            let age_s = self.ts_ms.saturating_sub(f.ts_ms) as f32 * 1e-3;
+            let row = &mut out[written * token_dim..(written + 1) * token_dim];
+            write_token(row, f.metric_id(), f.value, 0.0, age_s);
+            written += 1;
+        }
+        for k in &self.knobs {
+            if written >= cap {
+                break;
+            }
+            let id_hash = crate::text::fnv1a_64(k.name.as_bytes());
+            let row = &mut out[written * token_dim..(written + 1) * token_dim];
+            write_token(row, id_hash, k.value, 1.0, 0.0);
+            written += 1;
+        }
+        written
     }
 
     /// Zero-dependency JSON serialization.
@@ -430,6 +557,86 @@ impl CapabilityOutcomeTracker {
             arm_ready: r.ready,
             last_proposed_ms,
         }
+    }
+}
+
+/// Multi-capability closed-loop outcome & proposal ledger (`v0.9.0`), wiring
+/// [`CapabilityRegistry`] + [`ProposalOutcome`] + [`CapabilityOutcomeTracker`] +
+/// [`ArmReadinessConfig`] into one zero-boilerplate component.
+#[derive(Debug, Clone, Default)]
+pub struct CapabilityOutcomeLedger {
+    trackers: std::collections::BTreeMap<String, CapabilityOutcomeTracker>,
+    proposals_count: std::collections::BTreeMap<String, usize>,
+    last_proposed_ms: std::collections::BTreeMap<String, u64>,
+}
+
+impl CapabilityOutcomeLedger {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that `capability_id` emitted a proposal at `ts_ms`.
+    pub fn record_proposal(&mut self, capability_id: &str, ts_ms: u64) {
+        *self
+            .proposals_count
+            .entry(capability_id.to_string())
+            .or_insert(0) += 1;
+        let entry = self
+            .last_proposed_ms
+            .entry(capability_id.to_string())
+            .or_insert(0);
+        if ts_ms > *entry {
+            *entry = ts_ms;
+        }
+    }
+
+    /// Record a resolved [`ProposalOutcome`] into the corresponding capability's Welford tracker.
+    pub fn record_outcome(&mut self, outcome: &ProposalOutcome) {
+        self.trackers
+            .entry(outcome.capability_id.clone())
+            .or_default()
+            .record(outcome.reward);
+    }
+
+    /// Inspect a capability's underlying [`CapabilityOutcomeTracker`].
+    #[must_use]
+    pub fn tracker(&self, capability_id: &str) -> Option<&CapabilityOutcomeTracker> {
+        self.trackers.get(capability_id)
+    }
+
+    /// Build [`CapabilityTelemetry`] for one capability ID.
+    #[must_use]
+    pub fn telemetry_for(
+        &self,
+        capability_id: &str,
+        cfg: &ArmReadinessConfig,
+    ) -> CapabilityTelemetry {
+        let count = self.proposals_count.get(capability_id).copied().unwrap_or(0);
+        let last_ms = self
+            .last_proposed_ms
+            .get(capability_id)
+            .copied()
+            .unwrap_or(0);
+        match self.trackers.get(capability_id) {
+            Some(t) => t.to_telemetry(count, last_ms, cfg),
+            None => CapabilityTelemetry {
+                recent_proposals_count: count,
+                last_proposed_ms: last_ms,
+                ..CapabilityTelemetry::default()
+            },
+        }
+    }
+
+    /// Build enriched [`CapabilityStatusView`]s for an entire [`CapabilityRegistry`] in one call.
+    #[must_use]
+    pub fn status_views<F: CtxFamily, State, P>(
+        &self,
+        registry: &CapabilityRegistry<F, State, P>,
+        state: &State,
+        cfg: &ArmReadinessConfig,
+    ) -> Vec<CapabilityStatusView> {
+        registry.status_views_with_telemetry(state, |id| self.telemetry_for(id, cfg))
     }
 }
 
@@ -1176,5 +1383,85 @@ mod tests {
         assert!(out[0].recorded);
         assert_eq!(out[0].proposed.as_ref().unwrap().dedupe_key, "spike:quote-42");
         assert_eq!(reg.status_views(&state, |_| 1).len(), 1);
+    }
+
+    #[test]
+    fn knob_spec_ssot_and_schema_evolvable_entity_tokens_with_ledger() {
+        let specs = [
+            KnobSpec::new("discount_pct", 0.0, 25.0, 5.0, "%"),
+            KnobSpec::new("followup_h", 1.0, 72.0, 24.0, "h"),
+        ];
+        // 1. KnobSpec -> OutputBound + clamp_knob + Wt02TrainConfig SSoT
+        let bound = specs[0].to_output_bound();
+        assert_eq!(bound.min, 0.0);
+        assert_eq!(bound.max, 25.0);
+        assert_eq!(bound.fallback, 5.0);
+
+        let mut knob = ActionKnob::new("discount_pct", 99.0, "%");
+        assert!(specs[0].clamp_knob(&mut knob));
+        assert_eq!(knob.value, 25.0);
+
+        let wt02 = KnobSpec::apply_to_wt02_config(&specs, crate::train::Wt02TrainConfig::default());
+        assert_eq!(wt02.head_names.as_deref(), Some("discount_pct,followup_h"));
+        assert_eq!(wt02.act_dim.as_deref(), Some("1,1"));
+        assert_eq!(
+            wt02.continuous_head,
+            crate::train::ContinuousHeadSpec::Csv("1,1".to_string())
+        );
+
+        // 2. Schema-evolvable ObservationFrame -> entity tokens -> RuntimePolicy::score_entities
+        let frame = ObservationFrame::new("job-99", 1_760_000_010_000)
+            .with_fact("late_minutes", 30.0, "min")
+            .with_fact("margin_usd", 450.0, "usd")
+            .with_knob("discount_pct", 10.0, "%");
+        let mut tokens = [0.0f32; 4 * 8];
+        let n_tok = frame.encode_entity_tokens_into(4, 8, &mut tokens);
+        assert_eq!(n_tok, 3);
+        assert_eq!(tokens[6], 0.0); // fact
+        assert_eq!(tokens[2 * 8 + 6], 1.0); // knob
+
+        let st = crate::SetTransformer::new_deterministic(8, 16, 2, 32, 1, 2, 11).unwrap();
+        let pol = crate::RuntimePolicy::QuantizedSetTransformer(st.quantize_q8());
+        let mut state = pol.new_state(4);
+        let mut scores = [0.0f32; 3 * 2];
+        pol.score_entities(
+            &tokens[..n_tok * 8],
+            n_tok,
+            &mut state,
+            crate::ComputeBudget::looped(2),
+            &mut scores,
+        )
+        .unwrap();
+        assert!(scores.iter().all(|v| v.is_finite()));
+
+        // 3. CapabilityOutcomeLedger unified rollup
+        let mut ledger = CapabilityOutcomeLedger::new();
+        ledger.record_proposal("triage_ticket", 1_760_000_000_000);
+        for _ in 0..10 {
+            ledger.record_outcome(&ProposalOutcome {
+                capability_id: "triage_ticket".to_string(),
+                dedupe_key: "k".to_string(),
+                decision_seq: None,
+                executed: false,
+                reward: 0.6,
+                resolved_at_ms: 1_760_000_005_000,
+            });
+        }
+        let reg: CapabilityRegistry<OwnedCtx<FakeCtx>, FakeState> =
+            CapabilityRegistry::new().with_capability(FailClosedDefaultCap);
+        let views = ledger.status_views(
+            &reg,
+            &FakeState::default(),
+            &ArmReadinessConfig {
+                min_outcomes: 5,
+                min_mean_reward: 0.1,
+                min_lcb_reward: 0.1,
+                z_score: 1.96,
+            },
+        );
+        assert_eq!(views.len(), 1);
+        assert!(views[0].arm_ready);
+        assert_eq!(views[0].recent_proposals_count, 1);
+        assert_eq!(views[0].outcome_count, 10);
     }
 }

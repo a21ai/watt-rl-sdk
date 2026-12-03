@@ -403,7 +403,7 @@ mod tests {
             num_actions: 4,
             ..PolicyMetadata::default()
         };
-        stamp_wmd1_footer(&mut wrl6_bytes, meta);
+        stamp_wmd1_footer(&mut wrl6_bytes, meta).unwrap();
 
         let (pol1, m1) = RuntimePolicy::from_bytes_verified(&wrl6_bytes, 0x1234, 8, true).unwrap();
         assert_eq!(pol1.arch_name(), "wrl6_multihead");
@@ -418,7 +418,7 @@ mod tests {
         // 2. WST1 Q8 SetTransformer champion (same caller code, zero rewrite!)
         let st = SetTransformer::new_deterministic(8, 16, 2, 32, 1, 4, 7).unwrap();
         let mut wst1_bytes = st.to_bytes();
-        stamp_wmd1_footer(&mut wst1_bytes, meta);
+        stamp_wmd1_footer(&mut wst1_bytes, meta).unwrap();
 
         let (pol2, _m2) = RuntimePolicy::from_bytes_verified(&wst1_bytes, 0x1234, 8, true).unwrap();
         assert_eq!(pol2.arch_name(), "wst1_q8");

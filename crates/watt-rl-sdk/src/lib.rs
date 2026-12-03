@@ -69,9 +69,9 @@ pub use autoloop::{
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
-    CapabilityMode, CapabilityOutcomeTracker, CapabilityRegistry, CapabilityStatusView,
-    CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint, ObservationFrame, OpsCapability,
-    OwnedCtx, ProposalOutcome, ProposedAction,
+    CapabilityMode, CapabilityOutcomeLedger, CapabilityOutcomeTracker, CapabilityRegistry,
+    CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint, ObservationFrame,
+    OpsCapability, OwnedCtx, ProposalOutcome, ProposedAction,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
