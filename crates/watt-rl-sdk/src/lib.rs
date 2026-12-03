@@ -48,6 +48,7 @@ pub mod policy;
 pub mod quant;
 pub mod rlvr;
 pub mod rng;
+pub mod runtime;
 pub mod shadow;
 pub mod split;
 pub mod sweep;
@@ -127,6 +128,7 @@ pub use rlvr::{
     TOKEN_TRAJ_SHARD_MAGIC, TOKEN_TRAJ_VERSION,
 };
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
+pub use runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 pub use shadow::{
     decode_state_checkpoint, encode_state_checkpoint, CheckpointMeta, LogError, ShadowLogger,
     STATE_CKPT_MAGIC,
