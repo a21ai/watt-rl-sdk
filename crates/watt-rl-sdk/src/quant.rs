@@ -558,6 +558,13 @@ impl QuantizedSetTransformer {
             .sum()
     }
 
+    /// Number of quantized transformer layers in this model.
+    #[inline]
+    #[must_use]
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
     #[must_use]
     pub fn new_scratch(&self, max_entities: usize) -> QuantizedSetTransformerScratch {
         QuantizedSetTransformerScratch::for_model(self, max_entities)

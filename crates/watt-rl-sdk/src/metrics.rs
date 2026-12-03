@@ -400,6 +400,25 @@ impl LcbGate {
     }
 }
 
+impl From<&crate::capability::ArmReadinessConfig> for LcbGate {
+    #[inline]
+    fn from(cfg: &crate::capability::ArmReadinessConfig) -> Self {
+        Self {
+            min_samples: cfg.min_outcomes,
+            z_score: cfg.z_score,
+            min_mean: cfg.min_mean_reward,
+            min_lcb: cfg.min_lcb_reward,
+        }
+    }
+}
+
+impl From<crate::capability::ArmReadinessConfig> for LcbGate {
+    #[inline]
+    fn from(cfg: crate::capability::ArmReadinessConfig) -> Self {
+        Self::from(&cfg)
+    }
+}
+
 /// Off-Policy Evaluation (OPE) estimate with clipped importance weights, Kish effective sample
 /// size, standard error, and conservative lower confidence bound (`0` allocations).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -766,5 +785,20 @@ mod tests {
         // Overconfident logits -> fitted T > 1.0
         let t_fit = fit_temperature(&[6.0, 6.0, 6.0, -6.0, -6.0, -6.0, 6.0, -6.0], &[true, true, false, false, false, true, true, false]);
         assert!(t_fit > 1.5, "expected T > 1.5 for overconfident logits, got {t_fit}");
+
+        // 7. From<&ArmReadinessConfig> / From<ArmReadinessConfig> for LcbGate
+        let arm_cfg = crate::capability::ArmReadinessConfig {
+            min_outcomes: 32,
+            min_mean_reward: 0.15,
+            min_lcb_reward: 0.04,
+            z_score: 1.645,
+        };
+        let gate_ref = LcbGate::from(&arm_cfg);
+        assert_eq!(gate_ref.min_samples, 32);
+        assert!((gate_ref.min_mean - 0.15).abs() < 1e-6);
+        assert!((gate_ref.min_lcb - 0.04).abs() < 1e-6);
+        assert!((gate_ref.z_score - 1.645).abs() < 1e-6);
+        let gate_owned = LcbGate::from(arm_cfg);
+        assert_eq!(gate_owned, gate_ref);
     }
 }

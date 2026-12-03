@@ -25,15 +25,26 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         enc_b: vec![0.0; 16],
         layers_interleaved: vec![0.02; 3 * 16 * 16],
         layers_bias: vec![0.0; 3 * 16],
-        heads: vec![DecisionHead::with_kind(
-            "act",
-            HeadKind::Discrete,
-            4,
-            16,
-            vec![0.1; 4 * 16],
-            vec![0.0; 4],
-        )
-        .unwrap()],
+        heads: vec![
+            DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                4,
+                16,
+                vec![0.1; 4 * 16],
+                vec![0.0; 4],
+            )
+            .unwrap(),
+            DecisionHead::with_kind(
+                "aux",
+                HeadKind::Continuous,
+                2,
+                16,
+                vec![0.2; 2 * 16],
+                vec![0.5, -0.5],
+            )
+            .unwrap(),
+        ],
         value_w: vec![0.05; 16],
         value_b: 0.1,
     };
@@ -46,10 +57,17 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let obs = [0.5f32; 8];
     let cands = [0.25f32; 4 * 8];
     let mut logits = [0.0f32; 4];
+    let mut aux_out = [0.0f32; 2];
 
     let (_, allocs_runtime) = count_allocs(|| {
         pol_wrl6
             .step_vector(&obs, &mut st_wrl6, ComputeBudget::looped(2), &mut logits)
+            .unwrap();
+        pol_wrl6
+            .head_logits(1, &st_wrl6, &mut aux_out)
+            .unwrap();
+        pol_wrl6
+            .step_head(1, &obs, &mut st_wrl6, ComputeBudget::looped(2), &mut aux_out)
             .unwrap();
         pol_q8
             .step_vector(&obs, &mut st_q8, ComputeBudget::looped(2), &mut logits)

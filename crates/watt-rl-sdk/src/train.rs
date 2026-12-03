@@ -122,6 +122,21 @@ pub struct Wt02TrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub schema_hash: Option<String>,
+    /// Optional AdamW weight decay coefficient (`--weight-decay`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub weight_decay: Option<f32>,
+    /// Linearly / cosine anneal learning rate over training epochs (`--anneal-lr`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub anneal_lr: bool,
+    /// Optional Huber loss delta for continuous regression heads (`--huber-delta`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub huber_delta: Option<f32>,
     /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
@@ -147,6 +162,9 @@ impl Default for Wt02TrainConfig {
             head_names: None,
             head_weights: None,
             schema_hash: None,
+            weight_decay: None,
+            anneal_lr: false,
+            huber_delta: None,
             init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
@@ -223,6 +241,30 @@ impl Wt02TrainConfig {
         self.schema_hash = Some(format!("0x{hash:016x}"));
         self
     }
+
+    /// Set AdamW weight decay coefficient (`weight_decay`).
+    #[inline]
+    #[must_use]
+    pub const fn with_weight_decay(mut self, weight_decay: f32) -> Self {
+        self.weight_decay = Some(weight_decay);
+        self
+    }
+
+    /// Enable or disable learning-rate annealing (`anneal_lr`).
+    #[inline]
+    #[must_use]
+    pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
+        self.anneal_lr = anneal_lr;
+        self
+    }
+
+    /// Set Huber loss delta for continuous regression heads (`huber_delta`).
+    #[inline]
+    #[must_use]
+    pub const fn with_huber_delta(mut self, huber_delta: f32) -> Self {
+        self.huber_delta = Some(huber_delta);
+        self
+    }
 }
 
 /// Typed config for `mode: "ppo-cabi"`.
@@ -274,6 +316,18 @@ pub struct PpoCabiTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub act_spec: Option<String>,
+    /// Optional sequence backbone architecture (`--arch`, e.g. `"mingru"`, `"deltanet"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub arch: Option<String>,
+    /// Optional DeltaNet attention head count (`--deltanet-heads`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub deltanet_heads: Option<u32>,
     /// Optional number of critic-only warmup updates before policy updates begin.
     #[cfg_attr(
         feature = "serde",
@@ -349,6 +403,22 @@ impl PpoCabiTrainConfig {
         self
     }
 
+    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
+    #[inline]
+    #[must_use]
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = Some(arch.into());
+        self
+    }
+
+    /// Set DeltaNet attention head count (`deltanet_heads`).
+    #[inline]
+    #[must_use]
+    pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
+        self.deltanet_heads = Some(heads);
+        self
+    }
+
     /// Set critic-only warmup updates (`critic_warmup_updates`) before actor updates start.
     #[inline]
     #[must_use]
@@ -386,6 +456,12 @@ pub struct LoraSftTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub max_steps: Option<u32>,
+    /// Optional maximum token sequence length (`--max-seq-len`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub max_seq_len: Option<u32>,
     /// Optional gradient accumulation steps.
     #[cfg_attr(
         feature = "serde",
@@ -415,6 +491,13 @@ pub struct LoraSftTrainConfig {
 }
 
 impl LoraSftTrainConfig {
+    #[inline]
+    #[must_use]
+    pub const fn with_max_seq_len(mut self, max_seq_len: u32) -> Self {
+        self.max_seq_len = Some(max_seq_len);
+        self
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
@@ -453,6 +536,12 @@ pub struct GrpoTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub max_steps: Option<u32>,
+    /// Optional maximum token sequence length (`--max-seq-len`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub max_seq_len: Option<u32>,
     /// Optional gradient accumulation steps.
     #[cfg_attr(
         feature = "serde",
@@ -483,6 +572,13 @@ pub struct GrpoTrainConfig {
 }
 
 impl GrpoTrainConfig {
+    #[inline]
+    #[must_use]
+    pub const fn with_max_seq_len(mut self, max_seq_len: u32) -> Self {
+        self.max_seq_len = Some(max_seq_len);
+        self
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
@@ -725,6 +821,22 @@ impl TrainJobSpec {
                     wt02.schema_hash = Some(v.to_string());
                     idx += 2;
                 }
+                ("--weight-decay", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.weight_decay = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--anneal-lr", _) => {
+                    wt02.anneal_lr = true;
+                    idx += 1;
+                }
+                ("--huber-delta", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.huber_delta = Some(n);
+                    }
+                    idx += 2;
+                }
                 ("--continuous-head", Some(v)) if !v.starts_with('-') => {
                     wt02.continuous_head = ContinuousHeadSpec::Csv(v.to_string());
                     idx += 2;
@@ -831,6 +943,19 @@ impl TrainJobSpec {
                     push_json_esc(&mut out, schema_hash);
                     out.push('"');
                 }
+                if let Some(wd) = w.weight_decay {
+                    if wd.is_finite() {
+                        let _ = write!(out, ",\"weight_decay\":{wd}");
+                    }
+                }
+                if w.anneal_lr {
+                    out.push_str(",\"anneal_lr\":true");
+                }
+                if let Some(hd) = w.huber_delta {
+                    if hd.is_finite() {
+                        let _ = write!(out, ",\"huber_delta\":{hd}");
+                    }
+                }
                 out.push_str(",\"init_from\":");
                 push_opt_str(&mut out, w.init_from.as_deref());
                 out.push_str(",\"out\":\"");
@@ -896,6 +1021,14 @@ impl TrainJobSpec {
                     push_json_esc(&mut out, spec);
                     out.push('"');
                 }
+                if let Some(ref arch) = p.arch {
+                    out.push_str(",\"arch\":\"");
+                    push_json_esc(&mut out, arch);
+                    out.push('"');
+                }
+                if let Some(heads) = p.deltanet_heads {
+                    let _ = write!(out, ",\"deltanet_heads\":{heads}");
+                }
                 if let Some(cw) = p.critic_warmup_updates {
                     let _ = write!(out, ",\"critic_warmup_updates\":{cw}");
                 }
@@ -940,6 +1073,9 @@ impl TrainJobSpec {
                 push_opt_f32(&mut out, l.lr);
                 if let Some(steps) = l.max_steps {
                     let _ = write!(out, ",\"max_steps\":{steps}");
+                }
+                if let Some(seq) = l.max_seq_len {
+                    let _ = write!(out, ",\"max_seq_len\":{seq}");
                 }
                 if let Some(ga) = l.grad_accum {
                     let _ = write!(out, ",\"grad_accum\":{ga}");
@@ -986,6 +1122,9 @@ impl TrainJobSpec {
                 push_opt_u32(&mut out, g.group_size);
                 if let Some(steps) = g.max_steps {
                     let _ = write!(out, ",\"max_steps\":{steps}");
+                }
+                if let Some(seq) = g.max_seq_len {
+                    let _ = write!(out, ",\"max_seq_len\":{seq}");
                 }
                 if let Some(ga) = g.grad_accum {
                     let _ = write!(out, ",\"grad_accum\":{ga}");
@@ -1095,6 +1234,9 @@ mod tests {
         assert!(!base_json.contains("\"head_names\""));
         assert!(!base_json.contains("\"head_weights\""));
         assert!(!base_json.contains("\"schema_hash\""));
+        assert!(!base_json.contains("\"weight_decay\""));
+        assert!(!base_json.contains("\"anneal_lr\""));
+        assert!(!base_json.contains("\"huber_delta\""));
 
         // Multi-head joint train-wt02 fields via builders.
         let mut mh = TrainJobSpec::wt02_default("asg-glass", 0);
@@ -1105,7 +1247,10 @@ mod tests {
                 .with_head_names("intro,missed_call,alert,spam")
                 .with_head_weights("1.0,1.2,1.5,1.0")
                 .with_continuous_heads("0,0,1,0")
-                .with_schema_hash_u64(0xdead_beef_cafe_1234),
+                .with_schema_hash_u64(0xdead_beef_cafe_1234)
+                .with_weight_decay(0.01)
+                .with_anneal_lr(true)
+                .with_huber_delta(1.5),
         );
         let mh_json = mh.to_json();
         assert!(mh_json.contains("\"obs_dim\":152"));
@@ -1114,10 +1259,13 @@ mod tests {
         assert!(mh_json.contains("\"head_weights\":\"1.0,1.2,1.5,1.0\""));
         assert!(mh_json.contains("\"continuous_head\":\"0,0,1,0\""));
         assert!(mh_json.contains("\"schema_hash\":\"0xdeadbeefcafe1234\""));
+        assert!(mh_json.contains("\"weight_decay\":0.01"));
+        assert!(mh_json.contains("\"anneal_lr\":true"));
+        assert!(mh_json.contains("\"huber_delta\":1.5"));
 
         // CLI flag translation via from_retrain_config.
         let mut retrain = AutoRetrainConfig::wt02_default("asg-glass", 0);
-        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234".to_string();
+        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5".to_string();
         let spec = TrainJobSpec::from_retrain_config(
             &retrain,
             "r2://asg-glass/manifest.json".to_string(),
@@ -1131,6 +1279,9 @@ mod tests {
         assert_eq!(w.head_weights.as_deref(), Some("1.0,1.2,1.5,1.0"));
         assert_eq!(w.continuous_head, ContinuousHeadSpec::Csv("0,0,1,0".to_string()));
         assert_eq!(w.schema_hash.as_deref(), Some("0x1234"));
+        assert_eq!(w.weight_decay, Some(0.02));
+        assert!(w.anneal_lr);
+        assert_eq!(w.huber_delta, Some(0.5));
     }
 
     #[test]
@@ -1144,6 +1295,8 @@ mod tests {
         assert!(!base_json.contains("\"kl_coef\""));
         assert!(!base_json.contains("\"init_from\""));
         assert!(!base_json.contains("\"anneal_lr\""));
+        assert!(!base_json.contains("\"arch\""));
+        assert!(!base_json.contains("\"deltanet_heads\""));
         assert!(!base_json.contains("\"lib_sig\""));
 
         let anchored_cfg = base_cfg
@@ -1153,6 +1306,8 @@ mod tests {
             .with_anneal_ent_coef(true)
             .with_symlog_critic(true)
             .with_act_spec("d:4,c:1,c:1")
+            .with_arch("deltanet")
+            .with_deltanet_heads(4)
             .with_critic_warmup_updates(8)
             .with_lib_signature("aabbcc", "ddeeff");
         let anchored_json = TrainJobSpec::ppo_cabi("asg-ppo", anchored_cfg).to_json();
@@ -1162,6 +1317,8 @@ mod tests {
         assert!(anchored_json.contains("\"anneal_ent_coef\":true"));
         assert!(anchored_json.contains("\"symlog_critic\":true"));
         assert!(anchored_json.contains("\"act_spec\":\"d:4,c:1,c:1\""));
+        assert!(anchored_json.contains("\"arch\":\"deltanet\""));
+        assert!(anchored_json.contains("\"deltanet_heads\":4"));
         assert!(anchored_json.contains("\"critic_warmup_updates\":8"));
         assert!(anchored_json.contains("\"lib_sig\":\"ddeeff\""));
         assert!(anchored_json.contains("\"lib_pubkey\":\"aabbcc\""));
@@ -1170,10 +1327,12 @@ mod tests {
             base_model: "Qwen/Qwen3.5-0.8B".to_string(),
             ..LoraSftTrainConfig::default()
         }
+        .with_max_seq_len(4096)
         .with_grad_accum(4)
         .with_shuffle_seed(42)
         .with_skip_samples(1000);
         let lora_json = TrainJobSpec::lora_sft("rust-evolve", "r2://re/manifest.json", lora).to_json();
+        assert!(lora_json.contains("\"max_seq_len\":4096"));
         assert!(lora_json.contains("\"grad_accum\":4"));
         assert!(lora_json.contains("\"shuffle_seed\":42"));
         assert!(lora_json.contains("\"skip_samples\":1000"));
@@ -1182,10 +1341,12 @@ mod tests {
             base_model: "Qwen/Qwen3.5-0.8B".to_string(),
             ..GrpoTrainConfig::default()
         }
+        .with_max_seq_len(2048)
         .with_grad_accum(8)
         .with_shuffle_seed(77)
         .with_skip_samples(250);
         let grpo_json = TrainJobSpec::grpo("rust-evolve-grpo", "r2://re/manifest.json", grpo).to_json();
+        assert!(grpo_json.contains("\"max_seq_len\":2048"));
         assert!(grpo_json.contains("\"grad_accum\":8"));
         assert!(grpo_json.contains("\"shuffle_seed\":77"));
         assert!(grpo_json.contains("\"skip_samples\":250"));

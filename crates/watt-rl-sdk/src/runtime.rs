@@ -6,7 +6,7 @@
 //! (`WST1`) becomes a zero-downtime champion swap with **0 heap allocations** on inference.
 
 use crate::meta::PolicyMetadata;
-use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::multihead::{HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruPolicy, MinGruState, PolicyError};
 use crate::quant::{QuantizedSetTransformer, QuantizedSetTransformerScratch};
 use crate::transformer::{SetTransformer, SetTransformerScratch, SET_TRANSFORMER_MAGIC};
@@ -214,10 +214,69 @@ impl RuntimePolicy {
         }
     }
 
+    /// Number of output heads exposed by this policy (`heads.len()` for `MultiHead`, `1` otherwise).
+    #[inline]
+    #[must_use]
+    pub fn num_heads(&self) -> usize {
+        match self {
+            Self::MultiHead(p) => p.heads.len(),
+            Self::MinGru(_) | Self::SetTransformer(_) | Self::QuantizedSetTransformer(_) => 1,
+        }
+    }
+
+    /// Output width for a specific head (`head_idx == 0` matches [`Self::output_dim`]).
+    #[inline]
+    #[must_use]
+    pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
+        match self {
+            Self::MultiHead(p) => p.heads.get(head_idx).map(|h| h.num_actions),
+            Self::MinGru(p) => (head_idx == 0).then_some(p.num_actions),
+            Self::SetTransformer(p) => (head_idx == 0).then_some(p.out_dim),
+            Self::QuantizedSetTransformer(p) => (head_idx == 0).then_some(p.out_dim),
+        }
+    }
+
+    /// Project logits/outputs for `head_idx` from the current recurrent `state` without advancing
+    /// the trunk (`0` heap allocations).
+    ///
+    /// Useful after a single [`Self::step_vector`] call when a multi-head evaluator needs to read
+    /// `head_idx > 0` without re-stepping the shared trunk or matching `RuntimePolicy::MultiHead`.
+    pub fn head_logits(
+        &self,
+        head_idx: usize,
+        state: &RuntimeState,
+        logits_out: &mut [f32],
+    ) -> Result<usize, PolicyError> {
+        match (self, state) {
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
+                let Some(head) = p.heads.get(head_idx) else {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "head_idx {head_idx} out of range (num_heads={})",
+                        p.heads.len()
+                    )));
+                };
+                let dim = head.num_actions;
+                if logits_out.len() < dim {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "logits_out len {} < head {head_idx} dim {dim}",
+                        logits_out.len()
+                    )));
+                }
+                p.head_logits(head_idx, st, &mut logits_out[..dim]);
+                Ok(dim)
+            }
+            _ => Err(PolicyError::InvalidShape(format!(
+                "head_logits requires MultiHead + Recurrent state (got {})",
+                self.arch_name()
+            ))),
+        }
+    }
+
     /// Architecture-agnostic single-vector step (`0` heap allocations).
     ///
-    /// Writes primary head logits/outputs into `logits_out[..output_dim()]` and returns
-    /// `(value_estimate, LoopedStepReport)` honoring `budget.loops`.
+    /// Writes primary head (`head_idx = 0`) logits/outputs into `logits_out[..output_dim()]` and
+    /// returns `(value_estimate, LoopedStepReport)` honoring `budget.loops`. Works for discrete,
+    /// binary-sigmoid, and pure-continuous head-0 policies alike.
     pub fn step_vector(
         &self,
         obs: &[f32],
@@ -235,6 +294,13 @@ impl RuntimePolicy {
         match (self, state) {
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
                 let rep = p.step_looped(obs, st, budget.loops, &mut logits_out[..out_dim]);
+                // `step_looped` only projects the first discrete head with `num_actions >= 2`;
+                // for pure-continuous, binary-sigmoid, or 1-action head-0 policies, project head 0 explicitly.
+                if let Some(h0) = p.heads.first() {
+                    if h0.kind != HeadKind::Discrete || h0.num_actions < 2 {
+                        p.head_logits(0, st, &mut logits_out[..out_dim]);
+                    }
+                }
                 Ok((p.value(st), rep))
             }
             (Self::MinGru(p), RuntimeState::Recurrent(st)) => {
@@ -302,6 +368,64 @@ impl RuntimePolicy {
         }
     }
 
+    /// Architecture-agnostic single-vector step targeting a specific head `head_idx` (`0` heap
+    /// allocations).
+    ///
+    /// - For `head_idx == 0`, behaves identically to [`Self::step_vector`] across all architectures.
+    /// - For `head_idx > 0` on `MultiHead`, advances the shared trunk honoring `budget.loops` and
+    ///   projects head `head_idx` into `logits_out[..head_dim]`.
+    pub fn step_head(
+        &self,
+        head_idx: usize,
+        obs: &[f32],
+        state: &mut RuntimeState,
+        budget: ComputeBudget,
+        logits_out: &mut [f32],
+    ) -> Result<(f32, LoopedStepReport), PolicyError> {
+        if head_idx == 0 {
+            return self.step_vector(obs, state, budget, logits_out);
+        }
+        match (self, state) {
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
+                let Some(head) = p.heads.get(head_idx) else {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "head_idx {head_idx} out of range (num_heads={})",
+                        p.heads.len()
+                    )));
+                };
+                let head_dim = head.num_actions;
+                if logits_out.len() < head_dim {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "logits_out len {} < head {head_idx} dim {head_dim}",
+                        logits_out.len()
+                    )));
+                }
+                let primary_dim = p
+                    .heads
+                    .iter()
+                    .find(|h| h.kind == HeadKind::Discrete && h.num_actions >= 2)
+                    .map_or(0, |h| h.num_actions);
+                let mut stack_scratch = [0.0f32; 64];
+                let rep = if primary_dim > 0 && primary_dim <= stack_scratch.len() {
+                    p.step_looped(obs, st, budget.loops, &mut stack_scratch[..primary_dim])
+                } else if primary_dim > 0 && logits_out.len() >= primary_dim {
+                    p.step_looped(obs, st, budget.loops, &mut logits_out[..primary_dim])
+                } else {
+                    p.step_looped(obs, st, budget.loops, &mut [])
+                };
+                p.head_logits(head_idx, st, &mut logits_out[..head_dim]);
+                Ok((p.value(st), rep))
+            }
+            (Self::MultiHead(_), _) => Err(PolicyError::InvalidShape(
+                "RuntimeState variant does not match RuntimePolicy architecture".into(),
+            )),
+            _ => Err(PolicyError::InvalidShape(format!(
+                "head_idx {head_idx} out of range for {} (1 head)",
+                self.arch_name()
+            ))),
+        }
+    }
+
     /// Architecture-agnostic variable-length entity-set scoring (`0` heap allocations).
     ///
     /// - For `SetTransformer` / `QuantizedSetTransformer`: runs full multi-head self-attention
@@ -343,11 +467,18 @@ impl RuntimePolicy {
                 p.forward_looped_into(entities, n_entities, budget.loops.max_loops, sc, scores_out)
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
+                let needs_head0_proj = p
+                    .heads
+                    .first()
+                    .is_some_and(|h0| h0.kind != HeadKind::Discrete || h0.num_actions < 2);
                 for i in 0..n_entities {
                     st.reset();
                     let row = &entities[i * in_dim..(i + 1) * in_dim];
                     let out = &mut scores_out[i * out_dim..(i + 1) * out_dim];
                     let _ = p.step_looped(row, st, budget.loops, out);
+                    if needs_head0_proj {
+                        p.head_logits(0, st, out);
+                    }
                 }
                 Ok(())
             }
@@ -478,5 +609,124 @@ mod tests {
         pol2.score_entities(&[0.25; 3 * 8], 3, &mut st2, ComputeBudget::looped(2), &mut scores)
             .unwrap();
         assert!(scores.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn runtime_policy_pure_continuous_head0_populates_outputs() {
+        let mh = MultiHeadPolicy {
+            obs_dim: 4,
+            hidden: 8,
+            num_layers: 1,
+            enc_w: vec![0.25; 8 * 4],
+            enc_b: vec![0.1; 8],
+            layers_interleaved: vec![0.05; 3 * 8 * 8],
+            layers_bias: vec![0.0; 3 * 8],
+            heads: vec![DecisionHead::with_kind(
+                "cont_price",
+                HeadKind::Continuous,
+                3,
+                8,
+                vec![0.3; 3 * 8],
+                vec![0.5, -0.25, 1.25],
+            )
+            .unwrap()],
+            value_w: vec![0.1; 8],
+            value_b: 0.2,
+        };
+        // Reference direct MultiHeadPolicy projection
+        let mut ref_st = mh.new_state();
+        let obs = [0.5f32, -0.25, 0.75, 1.0];
+        mh.step_trunk(&obs, &mut ref_st);
+        let mut ref_out = [0.0f32; 3];
+        assert!(mh.head_logits(0, &ref_st, &mut ref_out));
+        assert!(ref_out.iter().any(|&v| v.abs() > 1e-4));
+
+        let pol = RuntimePolicy::MultiHead(mh);
+        let mut st = pol.new_state(1);
+        let mut out = [0.0f32; 3];
+        let (_v, rep) = pol
+            .step_vector(&obs, &mut st, ComputeBudget::fast(), &mut out)
+            .unwrap();
+        assert_eq!(rep.loops_used, 1);
+        for (got, want) in out.iter().zip(ref_out.iter()) {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "pure-continuous step_vector mismatch: got {got}, want {want}"
+            );
+        }
+
+        // Also verify score_entities populates non-zero outputs for pure-continuous MultiHead
+        let mut scores = [0.0f32; 6];
+        let entities = [0.5f32, -0.25, 0.75, 1.0, 0.5, -0.25, 0.75, 1.0];
+        pol.score_entities(&entities, 2, &mut st, ComputeBudget::fast(), &mut scores)
+            .unwrap();
+        for (got, want) in scores[..3].iter().zip(ref_out.iter()) {
+            assert!((got - want).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn runtime_policy_step_head_and_head_logits_work_for_secondary_heads() {
+        let mh = MultiHeadPolicy {
+            obs_dim: 4,
+            hidden: 8,
+            num_layers: 1,
+            enc_w: vec![0.15; 8 * 4],
+            enc_b: vec![0.05; 8],
+            layers_interleaved: vec![0.04; 3 * 8 * 8],
+            layers_bias: vec![0.0; 3 * 8],
+            heads: vec![
+                DecisionHead::with_kind("act0", HeadKind::Discrete, 2, 8, vec![0.1; 2 * 8], vec![0.1, -0.1])
+                    .unwrap(),
+                DecisionHead::with_kind(
+                    "act1",
+                    HeadKind::Discrete,
+                    3,
+                    8,
+                    vec![0.2; 3 * 8],
+                    vec![0.25, -0.5, 0.75],
+                )
+                .unwrap(),
+                DecisionHead::with_kind("reg2", HeadKind::Continuous, 1, 8, vec![0.4; 8], vec![2.0])
+                    .unwrap(),
+            ],
+            value_w: vec![0.05; 8],
+            value_b: 0.3,
+        };
+        let mut ref_st = mh.new_state();
+        let obs = [0.4f32, 0.2, -0.1, 0.8];
+        mh.step_trunk(&obs, &mut ref_st);
+        let mut ref_h1 = [0.0f32; 3];
+        let mut ref_h2 = [0.0f32; 1];
+        mh.head_logits(1, &ref_st, &mut ref_h1);
+        mh.head_logits(2, &ref_st, &mut ref_h2);
+
+        let pol = RuntimePolicy::MultiHead(mh);
+        assert_eq!(pol.num_heads(), 3);
+        assert_eq!(pol.head_output_dim(0), Some(2));
+        assert_eq!(pol.head_output_dim(1), Some(3));
+        assert_eq!(pol.head_output_dim(2), Some(1));
+        assert_eq!(pol.head_output_dim(3), None);
+
+        // 1. step_head(1, ...) steps trunk and projects head 1 directly
+        let mut st = pol.new_state(1);
+        let mut h1_out = [0.0f32; 3];
+        let (_v, rep) = pol
+            .step_head(1, &obs, &mut st, ComputeBudget::fast(), &mut h1_out)
+            .unwrap();
+        assert_eq!(rep.loops_used, 1);
+        for (got, want) in h1_out.iter().zip(ref_h1.iter()) {
+            assert!((got - want).abs() < 1e-6);
+        }
+
+        // 2. head_logits(2, &st, ...) reads head 2 without re-stepping the trunk
+        let mut h2_out = [0.0f32; 1];
+        let written = pol.head_logits(2, &st, &mut h2_out).unwrap();
+        assert_eq!(written, 1);
+        assert!((h2_out[0] - ref_h2[0]).abs() < 1e-6);
+
+        // 3. Out-of-range head returns Err
+        assert!(pol.step_head(3, &obs, &mut st, ComputeBudget::fast(), &mut h1_out).is_err());
+        assert!(pol.head_logits(3, &st, &mut h1_out).is_err());
     }
 }
