@@ -108,8 +108,9 @@ pub use meta::{
     PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
 };
 pub use metrics::{
-    best_f_beta, confusion_at_threshold, roc_auc, trimmed_mean, BestFBeta, ConfusionMatrix,
-    LcbGate, LcbGateVerdict,
+    best_f_beta, confusion_at_threshold, doubly_robust_estimate, expected_calibration_error,
+    fit_temperature, ips_estimate, roc_auc, snips_estimate, trimmed_mean, BestFBeta,
+    ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
@@ -164,8 +165,9 @@ pub use transformer::{
     SET_TRANSFORMER_MAGIC, SET_TRANSFORMER_VERSION,
 };
 pub use ttc::{
-    best_of_k_lookahead, best_of_k_lookahead_with, softmax_top2_margin, CriticVerdict,
-    LookaheadCandidate, LookaheadResult, LookaheadScore, LookaheadScratch, LoopedStepConfig,
+    best_of_k_lookahead, best_of_k_lookahead_with, softmax_sample_with_propensity,
+    softmax_top2_margin, CriticVerdict, LookaheadCandidate, LookaheadResult, LookaheadScore,
+    LookaheadScratch, LoopedStepConfig,
     LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 

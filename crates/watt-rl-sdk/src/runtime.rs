@@ -368,6 +368,52 @@ impl RuntimePolicy {
             )),
         }
     }
+
+    /// Zero-allocation Best-of-K candidate search (`budget.best_of_k` capped to `1..=16`) over
+    /// `n_candidates` row-major `[n_candidates * input_dim]` feature vectors.
+    ///
+    /// Returns `Ok(Some((best_idx, best_score)))` for the highest-scoring candidate (first output
+    /// slot), or `Ok(None)` if `n_candidates == 0`.
+    pub fn select_best_candidate(
+        &self,
+        candidates: &[f32],
+        n_candidates: usize,
+        state: &mut RuntimeState,
+        budget: ComputeBudget,
+    ) -> Result<Option<(usize, f32)>, PolicyError> {
+        let k = n_candidates.min(usize::from(budget.best_of_k.clamp(1, 16)));
+        if k == 0 {
+            return Ok(None);
+        }
+        let out_dim = self.output_dim();
+        if out_dim == 0 || out_dim > 16 {
+            return Err(PolicyError::InvalidShape(format!(
+                "select_best_candidate requires output_dim in 1..=16, got {out_dim}"
+            )));
+        }
+        let mut scores_buf = [0.0f32; 16 * 16];
+        self.score_entities(
+            candidates,
+            k,
+            state,
+            budget,
+            &mut scores_buf[..k * out_dim],
+        )?;
+        let mut best_idx = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for i in 0..k {
+            let s = scores_buf[i * out_dim];
+            if s.is_finite() && s > best_score {
+                best_score = s;
+                best_idx = i;
+            }
+        }
+        if best_score.is_finite() {
+            Ok(Some((best_idx, best_score)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]

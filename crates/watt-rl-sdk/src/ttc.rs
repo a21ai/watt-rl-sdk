@@ -156,6 +156,75 @@ pub fn softmax_top2_margin(logits: &[f32]) -> (usize, f32, f32) {
     (top1_idx, p1, (p1 - p2).max(0.0))
 }
 
+/// Sample one discrete action from `softmax(logits / temperature)` and return
+/// `(action_idx, exact_propensity_prob)` with **`0` heap allocations**.
+///
+/// Enables exact-propensity exploratory serving so historical `WT02` tapes support unbiased
+/// [`crate::metrics::ips_estimate`] / [`crate::metrics::doubly_robust_estimate`] off-policy eval.
+#[inline]
+#[must_use]
+pub fn softmax_sample_with_propensity(
+    logits: &[f32],
+    temperature: f32,
+    rng: &mut crate::rng::Rng,
+) -> (usize, f32) {
+    if logits.is_empty() {
+        return (0, 1.0);
+    }
+    if logits.len() == 1 {
+        return (0, 1.0);
+    }
+    let inv_t = if temperature.is_finite() && temperature > 1e-6 {
+        1.0 / temperature
+    } else {
+        1.0
+    };
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() {
+            let s = v * inv_t;
+            if s > max_v {
+                max_v = s;
+            }
+        }
+    }
+    if !max_v.is_finite() {
+        let idx = (rng.next_u64() as usize) % logits.len();
+        return (idx, 1.0 / logits.len() as f32);
+    }
+    let mut sum = 0.0f32;
+    for &v in logits {
+        if v.is_finite() {
+            sum += fast_exp_neg_accurate((max_v - v * inv_t).max(0.0));
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        let idx = (rng.next_u64() as usize) % logits.len();
+        return (idx, 1.0 / logits.len() as f32);
+    }
+    let inv_sum = 1.0 / sum;
+    let target = rng.next_f32() * sum;
+    let mut acc = 0.0f32;
+    let mut last_idx = logits.len() - 1;
+    let mut last_e = 0.0f32;
+    for (i, &v) in logits.iter().enumerate() {
+        let e = if v.is_finite() {
+            fast_exp_neg_accurate((max_v - v * inv_t).max(0.0))
+        } else {
+            0.0
+        };
+        if e > 0.0 {
+            last_idx = i;
+            last_e = e;
+        }
+        acc += e;
+        if acc >= target {
+            return (i, (e * inv_sum).clamp(1e-7, 1.0));
+        }
+    }
+    (last_idx, (last_e * inv_sum).clamp(1e-7, 1.0))
+}
+
 /// Output of a Self-QA / adversarial hard-negative critic evaluation (`0` allocs).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

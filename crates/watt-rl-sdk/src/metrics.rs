@@ -398,6 +398,315 @@ impl LcbGate {
     }
 }
 
+/// Off-Policy Evaluation (OPE) estimate with clipped importance weights, Kish effective sample
+/// size, standard error, and conservative lower confidence bound (`0` allocations).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct OpeEstimate {
+    pub estimate: f32,
+    pub std_err: f32,
+    pub lcb: f32,
+    /// Kish effective sample size `(sum w)^2 / sum(w^2)`.
+    pub eff_sample_size: f32,
+    pub n: usize,
+}
+
+/// Clipped Inverse Propensity Scoring (IPS) off-policy value estimator (`0` allocations).
+#[must_use]
+pub fn ips_estimate(
+    rewards: &[f32],
+    target_probs: &[f32],
+    behavior_probs: &[f32],
+    max_weight: f32,
+    z_score: f32,
+) -> OpeEstimate {
+    let n = rewards.len().min(target_probs.len()).min(behavior_probs.len());
+    if n == 0 {
+        return OpeEstimate::default();
+    }
+    let w_cap = max_weight.max(1.0);
+    let mut count = 0usize;
+    let mut mean = 0.0f64;
+    let mut m2 = 0.0f64;
+    let mut w_sum = 0.0f64;
+    let mut w_sq_sum = 0.0f64;
+
+    for ((&r, &pi), &mu) in rewards[..n]
+        .iter()
+        .zip(&target_probs[..n])
+        .zip(&behavior_probs[..n])
+    {
+        if !(r.is_finite() && pi.is_finite() && mu.is_finite() && mu > 1e-9 && pi >= 0.0) {
+            continue;
+        }
+        let w = f64::from((pi / mu).clamp(0.0, w_cap));
+        let x = w * f64::from(r);
+        count += 1;
+        let d = x - mean;
+        mean += d / (count as f64);
+        m2 += d * (x - mean);
+        w_sum += w;
+        w_sq_sum += w * w;
+    }
+    if count == 0 {
+        return OpeEstimate::default();
+    }
+    let se = if count > 1 {
+        ((m2 / ((count - 1) as f64)).max(0.0) / (count as f64)).sqrt()
+    } else {
+        0.0
+    };
+    let ess = if w_sq_sum > 1e-12 {
+        (w_sum * w_sum / w_sq_sum) as f32
+    } else {
+        0.0
+    };
+    let lcb = (mean - f64::from(z_score.max(0.0)) * se) as f32;
+    OpeEstimate {
+        estimate: mean as f32,
+        std_err: se as f32,
+        lcb,
+        eff_sample_size: ess,
+        n: count,
+    }
+}
+
+/// Self-Normalized IPS (SNIPS) off-policy value estimator (`0` allocations; lower variance than IPS).
+#[must_use]
+pub fn snips_estimate(
+    rewards: &[f32],
+    target_probs: &[f32],
+    behavior_probs: &[f32],
+    max_weight: f32,
+    z_score: f32,
+) -> OpeEstimate {
+    let n = rewards.len().min(target_probs.len()).min(behavior_probs.len());
+    if n == 0 {
+        return OpeEstimate::default();
+    }
+    let w_cap = max_weight.max(1.0);
+    let mut count = 0usize;
+    let mut w_sum = 0.0f64;
+    let mut w_sq_sum = 0.0f64;
+    let mut wr_sum = 0.0f64;
+    for ((&r, &pi), &mu) in rewards[..n]
+        .iter()
+        .zip(&target_probs[..n])
+        .zip(&behavior_probs[..n])
+    {
+        if !(r.is_finite() && pi.is_finite() && mu.is_finite() && mu > 1e-9 && pi >= 0.0) {
+            continue;
+        }
+        let w = f64::from((pi / mu).clamp(0.0, w_cap));
+        count += 1;
+        w_sum += w;
+        w_sq_sum += w * w;
+        wr_sum += w * f64::from(r);
+    }
+    if count == 0 || w_sum <= 1e-12 {
+        return OpeEstimate::default();
+    }
+    let est = wr_sum / w_sum;
+    // Delta-method variance: sum(w_i^2 * (r_i - est)^2) / (sum w_i)^2
+    let mut var_num = 0.0f64;
+    for ((&r, &pi), &mu) in rewards[..n]
+        .iter()
+        .zip(&target_probs[..n])
+        .zip(&behavior_probs[..n])
+    {
+        if !(r.is_finite() && pi.is_finite() && mu.is_finite() && mu > 1e-9 && pi >= 0.0) {
+            continue;
+        }
+        let w = f64::from((pi / mu).clamp(0.0, w_cap));
+        let diff = f64::from(r) - est;
+        var_num += (w * diff) * (w * diff);
+    }
+    let se = (var_num / (w_sum * w_sum)).max(0.0).sqrt();
+    let ess = if w_sq_sum > 1e-12 {
+        (w_sum * w_sum / w_sq_sum) as f32
+    } else {
+        0.0
+    };
+    OpeEstimate {
+        estimate: est as f32,
+        std_err: se as f32,
+        lcb: (est - f64::from(z_score.max(0.0)) * se) as f32,
+        eff_sample_size: ess,
+        n: count,
+    }
+}
+
+/// Doubly-Robust (DR) off-policy value estimator (`0` allocations):
+/// `v_target[i] + w_i * (reward[i] - q_taken[i])`. Unbiased if EITHER the behavior propensities
+/// OR the critic model `(q_taken, v_target)` is accurate.
+#[must_use]
+pub fn doubly_robust_estimate(
+    rewards: &[f32],
+    target_probs: &[f32],
+    behavior_probs: &[f32],
+    q_taken: &[f32],
+    v_target: &[f32],
+    max_weight: f32,
+    z_score: f32,
+) -> OpeEstimate {
+    let n = rewards
+        .len()
+        .min(target_probs.len())
+        .min(behavior_probs.len())
+        .min(q_taken.len())
+        .min(v_target.len());
+    if n == 0 {
+        return OpeEstimate::default();
+    }
+    let w_cap = max_weight.max(1.0);
+    let mut count = 0usize;
+    let mut mean = 0.0f64;
+    let mut m2 = 0.0f64;
+    let mut w_sum = 0.0f64;
+    let mut w_sq_sum = 0.0f64;
+
+    for i in 0..n {
+        let (r, pi, mu, q, v) = (
+            rewards[i],
+            target_probs[i],
+            behavior_probs[i],
+            q_taken[i],
+            v_target[i],
+        );
+        if !(r.is_finite()
+            && pi.is_finite()
+            && mu.is_finite()
+            && q.is_finite()
+            && v.is_finite()
+            && mu > 1e-9
+            && pi >= 0.0)
+        {
+            continue;
+        }
+        let w = f64::from((pi / mu).clamp(0.0, w_cap));
+        let x = f64::from(v) + w * (f64::from(r) - f64::from(q));
+        count += 1;
+        let d = x - mean;
+        mean += d / (count as f64);
+        m2 += d * (x - mean);
+        w_sum += w;
+        w_sq_sum += w * w;
+    }
+    if count == 0 {
+        return OpeEstimate::default();
+    }
+    let se = if count > 1 {
+        ((m2 / ((count - 1) as f64)).max(0.0) / (count as f64)).sqrt()
+    } else {
+        0.0
+    };
+    let ess = if w_sq_sum > 1e-12 {
+        (w_sum * w_sum / w_sq_sum) as f32
+    } else {
+        0.0
+    };
+    OpeEstimate {
+        estimate: mean as f32,
+        std_err: se as f32,
+        lcb: (mean - f64::from(z_score.max(0.0)) * se) as f32,
+        eff_sample_size: ess,
+        n: count,
+    }
+}
+
+/// Expected Calibration Error (ECE) over `num_bins` (`1..=16`, `0` heap allocations).
+#[must_use]
+pub fn expected_calibration_error(probs: &[f32], labels: &[bool], num_bins: usize) -> f32 {
+    let n = probs.len().min(labels.len());
+    let bins = num_bins.clamp(1, 16);
+    if n == 0 {
+        return 0.0;
+    }
+    let mut counts = [0u64; 16];
+    let mut prob_sums = [0.0f64; 16];
+    let mut acc_sums = [0.0f64; 16];
+    let mut total = 0u64;
+
+    for (&p, &y) in probs[..n].iter().zip(&labels[..n]) {
+        if !p.is_finite() {
+            continue;
+        }
+        let pc = p.clamp(0.0, 1.0);
+        let idx = ((pc * bins as f32) as usize).min(bins - 1);
+        counts[idx] += 1;
+        prob_sums[idx] += f64::from(pc);
+        if y {
+            acc_sums[idx] += 1.0;
+        }
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let mut ece = 0.0f64;
+    for b in 0..bins {
+        if counts[b] > 0 {
+            ece += (acc_sums[b] - prob_sums[b]).abs();
+        }
+    }
+    (ece / (total as f64)) as f32
+}
+
+/// Fit scalar temperature `T` in `[0.05, 10.0]` minimizing binary cross-entropy NLL of
+/// `sigmoid(logit / T)` via deterministic golden-section search (`0` heap allocations).
+#[must_use]
+pub fn fit_temperature(logits: &[f32], labels: &[bool]) -> f32 {
+    let n = logits.len().min(labels.len());
+    if n == 0 {
+        return 1.0;
+    }
+    let nll = |temp: f64| -> f64 {
+        let inv_t = 1.0 / temp;
+        let mut loss = 0.0f64;
+        let mut cnt = 0usize;
+        for (&z, &y) in logits[..n].iter().zip(&labels[..n]) {
+            if !z.is_finite() {
+                continue;
+            }
+            let x = f64::from(z) * inv_t;
+            // Stable softplus: ln(1 + exp(x)) - y * x
+            let sp = if x > 0.0 {
+                x + (-x).exp().ln_1p()
+            } else {
+                x.exp().ln_1p()
+            };
+            loss += if y { sp - x } else { sp };
+            cnt += 1;
+        }
+        if cnt == 0 { 0.0 } else { loss / (cnt as f64) }
+    };
+
+    // Golden-section search in log-temperature space for scale-invariant precision.
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+    let mut lo = 0.05f64.ln();
+    let mut hi = 10.0f64.ln();
+    let mut c = hi - phi * (hi - lo);
+    let mut d = lo + phi * (hi - lo);
+    let mut fc = nll(c.exp());
+    let mut fd = nll(d.exp());
+    for _ in 0..32 {
+        if fc < fd {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - phi * (hi - lo);
+            fc = nll(c.exp());
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + phi * (hi - lo);
+            fd = nll(d.exp());
+        }
+    }
+    ((0.5 * (lo + hi)).exp() as f32).clamp(0.05, 10.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +749,24 @@ mod tests {
         let v_noisy = gate.evaluate_paired(&noisy_cand, &noisy_inc);
         assert!(!v_noisy.passed);
         assert_eq!(v_noisy.reason, "lcb_below_threshold");
+
+        // 5. Off-policy evaluation (IPS / SNIPS / DR)
+        let rews = [1.0f32, 2.0, 1.5, 2.5, 1.0, 2.0, 1.5, 2.5];
+        let pi = [0.5f32; 8];
+        let mu = [0.5f32; 8];
+        let ips = ips_estimate(&rews, &pi, &mu, 10.0, 1.96);
+        let snips = snips_estimate(&rews, &pi, &mu, 10.0, 1.96);
+        let dr = doubly_robust_estimate(&rews, &pi, &mu, &[1.75; 8], &[1.75; 8], 10.0, 1.96);
+        assert!((ips.estimate - 1.75).abs() < 1e-5);
+        assert!((snips.estimate - 1.75).abs() < 1e-5);
+        assert!((dr.estimate - 1.75).abs() < 1e-5);
+        assert!((ips.eff_sample_size - 8.0).abs() < 1e-4);
+
+        // 6. Calibration (ECE + temperature scaling)
+        let ece = expected_calibration_error(&[0.9, 0.9, 0.1, 0.1], &[true, true, false, false], 5);
+        assert!(ece < 0.15);
+        // Overconfident logits -> fitted T > 1.0
+        let t_fit = fit_temperature(&[6.0, 6.0, 6.0, -6.0, -6.0, -6.0, 6.0, -6.0], &[true, true, false, false, false, true, true, false]);
+        assert!(t_fit > 1.5, "expected T > 1.5 for overconfident logits, got {t_fit}");
     }
 }

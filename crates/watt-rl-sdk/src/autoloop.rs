@@ -652,6 +652,27 @@ impl ChampionStore {
         Ok(PromoteOutcome::Promoted { generation: gen })
     }
 
+    /// Atomically promote `candidate_bytes` using the unified Bitter-Lesson [`crate::metrics::LcbGate`]
+    /// over paired `(candidate_returns, incumbent_returns)` (`0` hand-tuned delta heuristics).
+    pub fn promote_with_lcb_gate(
+        &self,
+        cfg: &AutoRetrainConfig,
+        candidate_bytes: &[u8],
+        candidate_returns: &[f32],
+        incumbent_returns: &[f32],
+        gate: &crate::metrics::LcbGate,
+    ) -> io::Result<(PromoteOutcome, crate::metrics::LcbGateVerdict)> {
+        let verdict = gate.evaluate_paired(candidate_returns, incumbent_returns);
+        if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
+            return Ok((PromoteOutcome::RejectedLiveGuard, verdict));
+        }
+        if !verdict.passed {
+            return Ok((PromoteOutcome::RejectedDidNotBeatChampion, verdict));
+        }
+        let gen = self.atomic_write_champion(candidate_bytes, Some(verdict.mean))?;
+        Ok((PromoteOutcome::Promoted { generation: gen }, verdict))
+    }
+
     /// Atomically install an already-verified champion checkpoint (e.g. downloaded from the
     /// R2 Champion Registry by `R2ChampionWatcher` after `sha256` and `WMD1` `schema_hash`
     /// verification), backing up the previous champion to `prev_*` and bumping the monotonic

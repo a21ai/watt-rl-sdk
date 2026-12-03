@@ -276,6 +276,29 @@ impl TrialConfig {
             cfg.extra_args.push(format!("{v:.5}"));
         }
     }
+
+    /// Apply swept parameters (`hidden`, `layers`, `loops`, `lr`, `kl_coef`,
+    /// `critic_warmup_updates`) directly onto a [`crate::train::PpoCabiTrainConfig`].
+    pub fn apply_to_ppo_cabi(&self, cfg: &mut crate::train::PpoCabiTrainConfig) {
+        if let Some(v) = self.get("hidden") {
+            cfg.hidden = Some(v.round().max(16.0) as u32);
+        }
+        if let Some(v) = self.get("layers") {
+            cfg.layers = Some(v.round().clamp(1.0, 6.0) as u32);
+        }
+        if let Some(v) = self.get("loops") {
+            cfg.loops = Some(v.round().clamp(1.0, 4.0) as u8);
+        }
+        if let Some(v) = self.get("lr") {
+            cfg.lr = Some(v as f32);
+        }
+        if let Some(v) = self.get("kl_coef") {
+            cfg.kl_coef = Some(v as f32);
+        }
+        if let Some(v) = self.get("critic_warmup_updates") {
+            cfg.critic_warmup_updates = Some(v.round().max(0.0) as u32);
+        }
+    }
 }
 
 /// Ordered hyperparameter search space for [`Protein`].
@@ -358,6 +381,41 @@ impl ProteinSpace {
                     scale: 0.5,
                 },
             ),
+        ])
+    }
+
+    /// Built-in preset for Stage-2 native `ppo-cabi` sweeps (`Quant`, `Clip RL`, `ASG Glass`).
+    #[must_use]
+    pub fn ppo_cabi_default() -> Self {
+        Self::new(vec![
+            ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 64, max: 384 })
+                .with_baseline(128.0),
+            ParamSpec::new("layers", ParamDist::IntUniform { min: 1, max: 3 }).with_baseline(2.0),
+            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0]))
+                .with_baseline(1.0),
+            ParamSpec::new(
+                "lr",
+                ParamDist::LogNormal {
+                    min: 3e-5,
+                    max: 1e-3,
+                    mean: 2e-4,
+                    scale: 0.5,
+                },
+            ),
+            ParamSpec::new(
+                "kl_coef",
+                ParamDist::LogNormal {
+                    min: 0.005,
+                    max: 0.25,
+                    mean: 0.04,
+                    scale: 0.6,
+                },
+            ),
+            ParamSpec::new(
+                "critic_warmup_updates",
+                ParamDist::IntUniform { min: 0, max: 16 },
+            )
+            .with_baseline(4.0),
         ])
     }
 
