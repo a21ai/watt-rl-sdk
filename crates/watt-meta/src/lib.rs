@@ -1,13 +1,13 @@
 //! The meta-optimizer as a Watt-RL project over the Watt ledger (`watt::ledger`).
 
-use watt::ledger::{Kind, NextConfig, Run};
+use watt::ledger::{Kind, Run};
 use watt::{ms, occurs, value, Project};
 
-/// Per run (its window ends at the model's next run): promoted?, Elo gained, and which config
-/// change to try next.
+/// Per run (its window ends at the model's next run): promoted?, Elo gained. The
+/// which-config-next act waits until the ledger logs the planner's candidate set and
+/// propensities (off-policy value is undefined for a deterministic planner's single choice).
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
-    use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
     Project::new("watt-meta", "Meta")
         .events(runs)
         .outcome(
@@ -22,13 +22,6 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
                 .sum()
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted),
-        )
-        .act(
-            "next_config",
-            Kind::RunStarted,
-            "next",
-            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
         )
         .latency(ms(50))
 }

@@ -6,9 +6,9 @@ fn builds_and_every_head_labels() {
     let ev = runs(&synthetic());
     let dir = std::env::temp_dir().join(format!("watt_meta_{}", std::process::id()));
     let (spec, tape) = watt_meta::project(&ev).build_local(&dir).unwrap();
-    assert_eq!(spec.head_names(), ["promoted", "elo_gain", "next_config"]);
+    assert_eq!(spec.head_names(), ["promoted", "elo_gain"]);
     // Pinned: grammar additions (`value(f).on(K)`) must not move existing specs.
-    assert_eq!(spec.version_id(), "cbb79dbf92297ce9");
+    assert_eq!(spec.version_id(), "b052b2f40c42c4e7");
     let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
     assert!(
         counts.iter().all(|n| *n > 0),
