@@ -10,30 +10,56 @@
 //! value(amount).sum().until(Close)                     window ends at the next Close
 //! occurs(Reply).between(1h,1d)                         window [t+1h, t+1d]
 //! ... .at(Inbound)                                     label only Inbound events
-//! occurs(JobBooked).within(7d).unless(Declined)        0 if a Declined is in the window
+//! occurs(JobBooked).within(7d).unless(Declined)        0 if a Declined is anywhere in the window
+//! occurs(Msg).where_(channel, Sms)                     the builder's filter calls also parse:
+//! occurs(Msg).where_(vip, true).where_gt(amount, 4)    `where_(f, v)`, `where_gt`, `where_lt`
+//! value(amount).on(Purchase).sum().over(1d)            sum only Purchase events' amount
+//! value(amount).where(channel==Sms).sum().over(1d)     ... or only events matching the filter
 //! ```
+//!
+//! Names may be quoted or Rust paths (`"amount"`, `Kind::Inbound`); `.over(d)` is `.within(d)`;
+//! durations are `24h` or `hours(24)`; `.quantiles(..)` (a head option) is ignored.
+//! `value(f).on(K)` takes `K` or `K.where(..)`, and `value(f)` the same filter calls as
+//! `occurs(..)`; without them `value(f)` aggregates `f` over every event in the window.
+//! [`Query`]'s `Display` is the canonical form (`occurs(Msg.where(channel==Sms))...`).
 //!
 //! "Future" is a later **stream position** of the same entity: event `j > i`, never
 //! `j == i`, even at the same millisecond. A label whose window is not fully inside the tape
 //! is masked unless it is already decided (a bool that has occurred).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-/// Durations accept `ms`, `s`, `m`, `h`, `d`.
+/// Durations: `24h` (units `ms`, `s`, `m`, `h`, `d`) or the Rust builder's `hours(24)`
+/// (`ms`, `secs`, `minutes`, `hours`, `days`).
 fn parse_dur(s: &str) -> Result<i64, String> {
     let s = s.trim();
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (n, unit) = s.split_at(split);
-    let n: i64 = n.parse().map_err(|_| format!("bad duration `{s}`"))?;
+    let (n, unit) = match s.strip_suffix(')').and_then(|x| x.split_once('(')) {
+        Some((unit, n)) => (n, unit),
+        None => s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len())),
+    };
     let mul = match unit {
         "ms" => 1,
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => return Err(format!("bad duration unit in `{s}` (ms, s, m, h, d)")),
+        "s" | "secs" => 1_000,
+        "m" | "minutes" => 60_000,
+        "h" | "hours" => 3_600_000,
+        "d" | "days" => 86_400_000,
+        _ => 0,
     };
-    Ok(n * mul)
+    match n.parse::<i64>() {
+        Ok(n) if mul > 0 => Ok(n * mul),
+        _ => Err(format!(
+            "bad duration `{s}`: write e.g. 24h or hours(24) (units ms, s, m, h, d)"
+        )),
+    }
+}
+
+/// A duration in the grammar's spelling (`20d`, `90m`).
+struct Dur(i64);
+
+impl fmt::Display for Dur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_dur(self.0, f)
+    }
 }
 
 fn fmt_dur(ms: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -98,8 +124,14 @@ pub enum Window {
 pub enum Measure {
     /// Did a matching event occur (bool), or how many (`count`, number).
     Occurs { pattern: Pattern, count: bool },
-    /// Aggregate of a numeric field over matching window events.
-    Value { field: String, agg: Agg },
+    /// Aggregate of a numeric field over the window events of kind `on` (any kind when `None`)
+    /// that match `preds`.
+    Value {
+        field: String,
+        agg: Agg,
+        on: Option<String>,
+        preds: Vec<Pred>,
+    },
 }
 
 /// A parsed outcome query.
@@ -129,6 +161,16 @@ impl Query {
         }
     }
 
+    /// The window's length from the event (`None` for `.until(..)`).
+    #[must_use]
+    pub const fn window_ms(&self) -> Option<i64> {
+        match self.window {
+            Window::Within(d) => Some(d),
+            Window::Between(o, d) => Some(o.saturating_add(d)),
+            Window::Until(_) => None,
+        }
+    }
+
     /// Parse the text form (see the module docs).
     ///
     /// # Errors
@@ -145,6 +187,8 @@ impl Query {
             "value" => Measure::Value {
                 field: ident(&arg)?,
                 agg: Agg::Sum,
+                on: None,
+                preds: Vec::new(),
             },
             other => {
                 return Err(format!(
@@ -166,6 +210,27 @@ impl Query {
                     unless = Some(Pattern::parse(&arg)?);
                 }
                 ("count", Measure::Occurs { count, .. }) => *count = true,
+                ("on", Measure::Value { on, preds, .. }) => {
+                    let p = Pattern::parse(&arg)?;
+                    *on = Some(p.kind);
+                    preds.extend(p.preds);
+                }
+                (
+                    op @ ("where" | "where_" | "where_gt" | "where_lt"),
+                    Measure::Occurs {
+                        pattern: Pattern { preds: ps, .. },
+                        ..
+                    }
+                    | Measure::Value { preds: ps, .. },
+                ) => {
+                    if op == "where" {
+                        ps.extend(preds(&arg)?);
+                    } else {
+                        ps.push(filter(op, &arg)?);
+                    }
+                }
+                // A head option, not part of the labels (callers may note it).
+                ("quantiles", _) => {}
                 (a @ ("sum" | "mean" | "max" | "min" | "last"), Measure::Value { agg, .. }) => {
                     *agg = match a {
                         "sum" => Agg::Sum,
@@ -189,8 +254,50 @@ impl Query {
     }
 }
 
+/// A name as written in Rust: quotes and a `Type::` path are dropped.
+fn unquote(s: &str) -> &str {
+    let s = s.trim().trim_matches(|c| c == '"' || c == '\'');
+    s.rsplit("::").next().unwrap_or(s)
+}
+
+/// Why a head's labels cannot train it, if they cannot: no labels, or a bool head (one with
+/// `positives`) whose labels are all one class. `q` (an outcome's query) adds the likely cause:
+/// a window longer than the tape span (`span_ms`), or an `.unless(..)` veto.
+#[must_use]
+pub fn label_warning(
+    q: Option<&Query>,
+    labelled: usize,
+    positives: Option<usize>,
+    span_ms: i64,
+) -> Option<String> {
+    let mut w = match positives {
+        _ if labelled == 0 => "0 labels".to_string(),
+        Some(0) => format!("constant label: 0 positives in {labelled}"),
+        Some(p) if p == labelled => format!("constant label: all {labelled} positive"),
+        _ => return None,
+    };
+    if let Some(q) = q {
+        if let Some(d) = q.window_ms().filter(|d| *d > span_ms) {
+            let _ = write!(
+                w,
+                "; window {} > tape span {:.1}d: every label is masked or incomplete",
+                Dur(d),
+                span_ms as f64 / 86_400_000.0
+            );
+        }
+        if let (Some(0), Some(u)) = (positives, &q.unless) {
+            let _ = write!(
+                w,
+                "; `.unless({u})` vetoes on a {u} anywhere in the window, in any order: \
+                 for \"unless {u} happens first\" use `.until({u})`"
+            );
+        }
+    }
+    Some(w)
+}
+
 fn ident(s: &str) -> Result<String, String> {
-    let s = s.trim();
+    let s = unquote(s);
     if s.is_empty()
         || !s
             .chars()
@@ -241,37 +348,67 @@ fn split_calls(src: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// The builder's filter calls: `where_(field, value)`, `where_gt(field, n)`, `where_lt(field, n)`.
+fn filter(op: &str, arg: &str) -> Result<Pred, String> {
+    let (f, v) = arg
+        .split_once(',')
+        .ok_or_else(|| format!("{op}(field, value), e.g. {op}(channel, Sms)"))?;
+    let (cmp, value) = match op {
+        "where_" => (Cmp::Eq, ident(v)?),
+        _ => {
+            let n: f64 = v
+                .parse()
+                .map_err(|_| format!("{op}({f}, {v}): the value must be a number"))?;
+            (
+                if op == "where_gt" { Cmp::Gt } else { Cmp::Lt },
+                n.to_string(),
+            )
+        }
+    };
+    Ok(Pred {
+        field: ident(f)?,
+        cmp,
+        value,
+    })
+}
+
+/// `field==v,field2>3` (the inside of `.where(..)`).
+fn preds(inner: &str) -> Result<Vec<Pred>, String> {
+    inner
+        .split(',')
+        .map(|p| {
+            let (op, cmp) = [
+                ("==", Cmp::Eq),
+                ("!=", Cmp::Ne),
+                (">", Cmp::Gt),
+                ("<", Cmp::Lt),
+            ]
+            .into_iter()
+            .find(|(op, _)| p.contains(op))
+            .ok_or_else(|| format!("predicate `{p}` needs ==, !=, > or <"))?;
+            let (f, v) = p.split_once(op).ok_or("predicate")?;
+            Ok(Pred {
+                field: ident(f)?,
+                cmp,
+                value: unquote(v).to_string(),
+            })
+        })
+        .collect()
+}
+
 impl Pattern {
     /// `Kind` or `Kind.where(field==v,field2>3)`.
     ///
     /// # Errors
     /// A malformed pattern.
     pub fn parse(s: &str) -> Result<Self, String> {
-        let (kind, rest) = match s.find(".where(") {
-            Some(p) => (&s[..p], Some(&s[p + 7..])),
-            None => (s, None),
+        let (kind, preds) = match s.find(".where(") {
+            Some(p) => (
+                &s[..p],
+                preds(s[p + 7..].strip_suffix(')').ok_or("where(..) must close")?)?,
+            ),
+            None => (s, Vec::new()),
         };
-        let mut preds = Vec::new();
-        if let Some(r) = rest {
-            let inner = r.strip_suffix(')').ok_or("where(..) must close")?;
-            for p in inner.split(',') {
-                let (op, cmp) = [
-                    ("==", Cmp::Eq),
-                    ("!=", Cmp::Ne),
-                    (">", Cmp::Gt),
-                    ("<", Cmp::Lt),
-                ]
-                .into_iter()
-                .find(|(op, _)| p.contains(op))
-                .ok_or_else(|| format!("predicate `{p}` needs ==, !=, > or <"))?;
-                let (f, v) = p.split_once(op).ok_or("predicate")?;
-                preds.push(Pred {
-                    field: ident(f)?,
-                    cmp,
-                    value: v.trim().to_string(),
-                });
-            }
-        }
         Ok(Self {
             kind: ident(kind)?,
             preds,
@@ -279,26 +416,38 @@ impl Pattern {
     }
 }
 
+impl fmt::Display for Pred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let op = match self.cmp {
+            Cmp::Eq => "==",
+            Cmp::Ne => "!=",
+            Cmp::Gt => ">",
+            Cmp::Lt => "<",
+        };
+        write!(f, "{}{op}{}", self.field, self.value)
+    }
+}
+
+/// `.where(a==b,c>1)`, or nothing without predicates.
+struct Where<'a>(&'a [Pred]);
+
+impl fmt::Display for Where<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, p) in self.0.iter().enumerate() {
+            f.write_str(if i == 0 { ".where(" } else { "," })?;
+            write!(f, "{p}")?;
+        }
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            f.write_str(")")
+        }
+    }
+}
+
 impl fmt::Display for Pattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.kind)?;
-        if !self.preds.is_empty() {
-            f.write_str(".where(")?;
-            for (i, p) in self.preds.iter().enumerate() {
-                if i > 0 {
-                    f.write_str(",")?;
-                }
-                let op = match p.cmp {
-                    Cmp::Eq => "==",
-                    Cmp::Ne => "!=",
-                    Cmp::Gt => ">",
-                    Cmp::Lt => "<",
-                };
-                write!(f, "{}{op}{}", p.field, p.value)?;
-            }
-            f.write_str(")")?;
-        }
-        Ok(())
+        write!(f, "{}{}", self.kind, Where(&self.preds))
     }
 }
 
@@ -306,17 +455,25 @@ impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.measure {
             Measure::Occurs { pattern, .. } => write!(f, "occurs({pattern})")?,
-            Measure::Value { field, agg } => write!(
-                f,
-                "value({field}).{}()",
-                match agg {
+            Measure::Value {
+                field,
+                agg,
+                on,
+                preds,
+            } => {
+                write!(f, "value({field})")?;
+                if let Some(k) = on {
+                    write!(f, ".on({k})")?;
+                }
+                let agg = match agg {
                     Agg::Sum => "sum",
                     Agg::Mean => "mean",
                     Agg::Max => "max",
                     Agg::Min => "min",
                     Agg::Last => "last",
-                }
-            )?,
+                };
+                write!(f, "{}.{agg}()", Where(preds))?;
+            }
         }
         match &self.window {
             Window::Within(d) => {
@@ -379,26 +536,30 @@ impl Pattern {
     /// Does `e` match?
     #[must_use]
     pub fn matches<E: EventAccess>(&self, e: &E) -> bool {
-        e.kind() == self.kind
-            && self.preds.iter().all(|p| {
-                if let Some(c) = e.category(&p.field) {
-                    match p.cmp {
-                        Cmp::Eq => c == p.value,
-                        Cmp::Ne => c != p.value,
-                        _ => false,
-                    }
-                } else if let (Some(x), Some(v)) = (e.number(&p.field), pred_number(&p.value)) {
-                    match p.cmp {
-                        Cmp::Eq => (x - v).abs() < 1e-9,
-                        Cmp::Ne => (x - v).abs() >= 1e-9,
-                        Cmp::Gt => x > v,
-                        Cmp::Lt => x < v,
-                    }
-                } else {
-                    false
-                }
-            })
+        e.kind() == self.kind && preds_match(&self.preds, e)
     }
+}
+
+/// Does `e` satisfy every predicate?
+fn preds_match<E: EventAccess>(preds: &[Pred], e: &E) -> bool {
+    preds.iter().all(|p| {
+        if let Some(c) = e.category(&p.field) {
+            match p.cmp {
+                Cmp::Eq => c == p.value,
+                Cmp::Ne => c != p.value,
+                _ => false,
+            }
+        } else if let (Some(x), Some(v)) = (e.number(&p.field), pred_number(&p.value)) {
+            match p.cmp {
+                Cmp::Eq => (x - v).abs() < 1e-9,
+                Cmp::Ne => (x - v).abs() >= 1e-9,
+                Cmp::Gt => x > v,
+                Cmp::Lt => x < v,
+            }
+        } else {
+            false
+        }
+    })
 }
 
 impl Query {
@@ -479,13 +640,20 @@ impl Query {
                 let n = window.filter(|x| pattern.matches(*x)).count();
                 complete.then_some(n as f32)
             }
-            Measure::Value { field, agg } => {
+            Measure::Value {
+                field,
+                agg,
+                on,
+                preds,
+            } => {
                 if !complete {
                     return None;
                 }
                 let (mut n, mut acc, mut last) = (0usize, 0.0f64, None);
                 let (mut mx, mut mn) = (f64::NEG_INFINITY, f64::INFINITY);
-                for v in window.filter_map(|x| x.number(field)) {
+                let mine =
+                    |x: &&E| on.as_ref().is_none_or(|k| x.kind() == k) && preds_match(preds, *x);
+                for v in window.filter(mine).filter_map(|x| x.number(field)) {
                     n += 1;
                     acc += v;
                     mx = mx.max(v);
@@ -668,5 +836,101 @@ mod tests {
         );
         // Value outcomes need the full window.
         assert_eq!(labels("value(amount).sum().within(7d)", &ev, end)[0], None);
+    }
+
+    #[test]
+    fn pasted_builder_calls_parse_or_say_what_to_write() {
+        let canon = "occurs(Esc.where(topic==Tech,vip==true,csat>4)).within(1d).at(Open)";
+        for pasted in [
+            "occurs(Esc).where_(topic, Tech).where_(vip, true).where_gt(csat, 4).within(1d).at(Open)",
+            "occurs(Kind::Esc).where_(\"topic\", Topic::Tech).within(1d).where(vip==true,csat>4).at(Kind::Open)",
+            canon,
+        ] {
+            assert_eq!(Query::parse(pasted).unwrap().to_string(), canon, "{pasted}");
+        }
+        assert_eq!(
+            Query::parse("value(\"csat\").sum().over(24h)")
+                .unwrap()
+                .to_string(),
+            "value(csat).sum().within(1d)"
+        );
+        // Builder durations and `.quantiles(..)` (ignored) paste as written.
+        let canon = |q: &str| Query::parse(q).unwrap().to_string();
+        assert_eq!(
+            canon("value(a).sum().over(days(2)).at(K::X).quantiles(&[0.1,0.5,0.9])"),
+            "value(a).sum().within(2d).at(X)"
+        );
+        assert_eq!(
+            canon("occurs(X).between(minutes(90),secs(30)).within(ms(500)).within(hours(24))"),
+            "occurs(X).within(1d)"
+        );
+        let err = |q: &str| Query::parse(q).unwrap_err();
+        assert!(err("occurs(X).within(weeks(2))").contains("write e.g. 24h or hours(24)"));
+        assert!(err("occurs(X).where_gt(a, many).within(1d)").contains("must be a number"));
+        assert!(err("occurs(X).on(Y).within(1d)").contains("does not apply"));
+    }
+
+    #[test]
+    fn value_filters_by_kind_and_field_and_keeps_the_unfiltered_form() {
+        let mut ev = vec![e("Open", 0)];
+        for (i, (kind, ch, amt)) in [
+            ("Msg", "Sms", 5.0),
+            ("Buy", "Sms", 7.0),
+            ("Buy", "Email", 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ev.push(E {
+                kind,
+                ts: (i as i64 + 1) * H,
+                channel: Some(ch),
+                amount: Some(amt),
+            });
+        }
+        let end = 3 * D;
+        for (q, want, canon) in [
+            ("value(amount).sum().over(1d)", 13.0, "value(amount).sum().within(1d)"),
+            ("value(amount).on(Buy).sum().over(1d)", 8.0, "value(amount).on(Buy).sum().within(1d)"),
+            (
+                "value(\"amount\").sum().on(Kind::Buy).where_(\"channel\", Channel::Sms).over(days(1))",
+                7.0,
+                "value(amount).on(Buy).where(channel==Sms).sum().within(1d)",
+            ),
+            ("value(amount).on(Buy.where(amount<2)).sum().over(1d)", 1.0, "value(amount).on(Buy).where(amount<2).sum().within(1d)"),
+            ("value(amount).where(channel==Sms).max().over(1d)", 7.0, "value(amount).where(channel==Sms).max().within(1d)"),
+            ("value(amount).on(Nope).mean().over(1d)", f32::NAN, "value(amount).on(Nope).mean().within(1d)"),
+        ] {
+            let got = labels(q, &ev, end)[0];
+            assert!(got == Some(want) || (want.is_nan() && got.is_none()), "{q}: {got:?}");
+            let parsed = Query::parse(q).unwrap();
+            assert_eq!(parsed.to_string(), canon);
+            assert_eq!(Query::parse(canon).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn label_warnings_name_the_likely_cause() {
+        let q = Query::parse("occurs(Esc).within(30d).unless(Resolved)").unwrap();
+        assert_eq!(label_warning(Some(&q), 10, Some(4), 14 * D), None);
+        assert_eq!(
+            label_warning(None, 10, None, 14 * D),
+            None,
+            "numbers are never constant here"
+        );
+        let w = label_warning(Some(&q), 10, Some(0), 14 * D).unwrap();
+        assert!(w.starts_with("constant label: 0 positives in 10"), "{w}");
+        assert!(
+            w.contains("window 30d > tape span 14.0d") && w.contains("use `.until(Resolved)`"),
+            "{w}"
+        );
+        assert_eq!(
+            label_warning(None, 5, Some(5), D).as_deref(),
+            Some("constant label: all 5 positive")
+        );
+        let q = Query::parse("value(a).sum().over(20d)").unwrap();
+        assert!(label_warning(Some(&q), 0, None, 14 * D)
+            .unwrap()
+            .contains("window 20d > tape span"));
     }
 }
