@@ -112,7 +112,7 @@ pub use introspect::{
 pub use lineage::{
     append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
     append_fleet_experiment_scoped_to, append_fleet_experiment_to, compute_intelligence_elo,
-    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, parse_record_line,
+    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, incumbent, parse_record_line,
     read_fleet_incumbent, read_fleet_incumbent_from, strictly_beats, CounterScope,
     ExperimentRecord, ExperimentVerdict, FleetCorrection,
 };

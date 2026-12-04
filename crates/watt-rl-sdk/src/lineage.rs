@@ -301,7 +301,8 @@ pub fn fleet_lineage_path(project: &str) -> PathBuf {
 /// `AREA21_LINEAGE_DIR`, creating the directory if missing).
 ///
 /// Automatically resolves:
-/// - `experiment_seq`: increments monotonically per `(project, model)` across ALL verdicts when `0`.
+/// - `experiment_seq`: increments monotonically per `(project, model, capability)` across ALL
+///   verdicts when `0` (per `(project, model)` before `v0.9.6`; see [`CounterScope`]).
 /// - `generation`: increments **ONLY** when `verdict == ExperimentVerdict::Promoted` (held/rejected
 ///   runs keep the current incumbent generation) when `0`.
 /// - `intelligence_elo`: auto-computed via [`compute_intelligence_elo`] when `0.0` or non-finite.
@@ -316,18 +317,26 @@ pub fn append_fleet_experiment_to(
     dir: &Path,
     record: &ExperimentRecord,
 ) -> io::Result<ExperimentRecord> {
-    append_fleet_experiment_scoped_to(dir, record, CounterScope::Model)
+    append_fleet_experiment_scoped_to(dir, record, CounterScope::Capability)
 }
 
 /// Which ledger records share one `generation` / `experiment_seq` counter (`v0.9.6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CounterScope {
     /// One counter per `(project, model)` (the `v0.9.3`–`v0.9.5` behavior).
-    #[default]
     Model,
-    /// One counter per `(project, model, capability)`, so heads of a unified multi-head model
-    /// (e.g. `nft_true_value` vs `feed_ranker`) never interleave generations.
+    /// One counter per `(project, model, capability)` (default since `v0.9.6`), so heads of a
+    /// unified multi-head model (e.g. `nft_true_value` vs `feed_ranker`) never interleave
+    /// generations. Identical to `Model` for single-capability models.
+    #[default]
     Capability,
+}
+
+/// Current incumbent for `(project, model, capability)` from `~/.area21/lineage` (alias of
+/// [`read_fleet_incumbent`], `v0.9.6`).
+#[must_use]
+pub fn incumbent(project: &str, model: &str, capability: &str) -> Option<ExperimentRecord> {
+    read_fleet_incumbent(project, model, capability)
 }
 
 /// Same as [`append_fleet_experiment_to`] with an explicit [`CounterScope`] (`v0.9.6`).

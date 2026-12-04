@@ -1548,6 +1548,8 @@ fn format_run_once_summary(
         PromoteOutcome::RejectedLiveGuard => "rejected:live_guard".into(),
         PromoteOutcome::RejectedLockboxGate => "rejected:lockbox_gate".into(),
         PromoteOutcome::RejectedDidNotBeatChampion => "rejected:did_not_beat_champion".into(),
+        PromoteOutcome::Held => "held:lcb_inconclusive".into(),
+        PromoteOutcome::Unseeded => "held:unseeded".into(),
     };
     serde_json::json!({
         "cmd": "run-once",

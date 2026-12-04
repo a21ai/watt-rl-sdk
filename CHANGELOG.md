@@ -36,9 +36,7 @@ behavior fixes are marked **behavior change**; API breaks (allowed for this WIP)
      (append-only demotion of false `promoted` rows), `parse_record_line`,
      `fleet_counters_in`, and `append_fleet_experiment_scoped_to(.., CounterScope::Capability)`
      for per-capability generation/seq counters.
-   - Not done: a `PromoteOutcome::Held` variant. Adding a variant breaks exhaustive `match`es
-     in every vertical; the new APIs report `held` through `PromoteDecision::verdict` instead.
-     Revisit with the planned breaking release.
+   - `PromoteOutcome::Held` and `PromoteOutcome::Unseeded` were added in items 15–19 below.
 
    *Migration:* add `.with_promote_predicate(...)` to sweeps that should promote; replace
    `promote_if_better_with_lineage` with `promote_if_lcb_and_strictly_better` (or
@@ -182,3 +180,40 @@ behavior fixes are marked **behavior change**; API breaks (allowed for this WIP)
 
     *Migration:* replace hand-written process/endpoint probes with `ProcessCheck` /
     `EndpointCheck`; use `GitProbe::HeadOnly` or a cache TTL on large repos.
+
+### Twetch ledger audit (high priority)
+
+Root bug: every Twetch path marked `promoted` whenever an `LcbGate` against a static baseline
+passed, so regressions were promoted (operator gens 4/5/7/8; NFT MAE 0.385→0.445, 0.352→0.449).
+
+15. **Generation numbering**: every promotion path writes `max(store, ledger) + 1` (item 1).
+    New `ChampionStore::seed_from_ledger(dir, project, model, capability)` raises a fresh
+    store's generation to the ledger's latest promoted generation without touching weights.
+16. **Per-capability counters are now the default**: `append_fleet_experiment[_to]` and every
+    promote path count `generation` / `experiment_seq` per `(project, model, capability)`
+    (`CounterScope::Capability`, the new default; `CounterScope::Model` is opt-in). Identical
+    for single-capability models. **Behavior change** for multi-head ledgers: new rows of an
+    interleaved model continue from that capability's own maximum.
+17. **Ledger incumbent + strict beat**: `watt_rl_sdk::incumbent(project, model, capability)` /
+    `read_fleet_incumbent[_from]` return the latest valid promotion (corrections applied).
+    `ChampionStore::promote_over_ledger_incumbent(cfg, req, gate, experiment, dir)` promotes only
+    on a strict scalar beat in the metric's direction (ties and `NaN` lose) over
+    `req.incumbent_score` (the incumbent re-scored today, preferred) or else the ledger
+    incumbent's score. With a gate, the paired LCB must also pass. A candidate that beats only a
+    static baseline is rejected (regression test included).
+18. **`PromoteOutcome::Held`** (strict scalar beat, inconclusive paired LCB) and
+    **`PromoteOutcome::Unseeded`** (ledger has a promoted incumbent, the store has no champion,
+    and no incumbent score was given: never promote blind). Both are written to the ledger as
+    `held`. `RejectedLiveGuard` again means only the live guard. **Breaking** for exhaustive
+    `match`es on `PromoteOutcome`.
+19. **Append-only corrections**: `append_fleet_correction[_to]` + `FleetCorrection { ..,
+    corrects_experiment_seq, corrected_verdict, reason }` (item 1). Correction lines carry
+    `"kind":"correction"` and no `verdict`/`experiment_seq` key, so counters, older SDKs, and
+    Grafana never count them as experiments.
+
+*Migration (every project, lineage audit):* for each false `promoted` row, call
+`append_fleet_correction(&FleetCorrection::new(project, model, capability, seq,
+ExperimentVerdict::Rejected, "regression vs incumbent: <metric> a -> b"))`. Then switch promote
+calls to `promote_over_ledger_incumbent` (pass the incumbent re-scored on today's lockbox when
+you have it), call `seed_from_ledger` on fresh stores, and add `Held` / `Unseeded` arms to any
+`match` on `PromoteOutcome`.

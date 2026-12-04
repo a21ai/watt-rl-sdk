@@ -201,7 +201,7 @@ fn promote_if_strictly_better_uses_rescored_incumbent_and_ledger_generation() {
     let cand = wrl7_bytes(8, 16, 1, 1.0);
     assert_eq!(detect_arch_label(&cand), "wrl7_multihead");
 
-    // Ledger is already at gen 8 (store unseeded): first promotion must be gen 9, not gen 1.
+    // Ledger is already at gen 8 (store unseeded). Promoting blind is refused (Unseeded)...
     for _ in 0..8 {
         append_fleet_experiment_to(
             &lineage,
@@ -210,12 +210,35 @@ fn promote_if_strictly_better_uses_rescored_incumbent_and_ledger_generation() {
         .unwrap();
     }
     let exp = rec("asg", "alerts", ExperimentVerdict::Held, 0.0);
-    let d = store
+    let blind = store
         .promote_if_strictly_better(
             &cfg,
             &RescoredPromote::new(&cand, 0.40, None, MetricDirection::LowerIsBetter),
             &exp,
             Some(&lineage),
+        )
+        .unwrap();
+    assert_eq!(blind.outcome, PromoteOutcome::Unseeded);
+    assert_eq!(blind.verdict, ExperimentVerdict::Held);
+    assert_eq!(store.champion_generation(), 0);
+
+    // ...seeding brings the store to the ledger generation without weights...
+    assert_eq!(
+        store
+            .seed_from_ledger(&lineage, "asg", "unified", "alerts")
+            .unwrap(),
+        8
+    );
+    assert_eq!(store.champion_generation(), 8);
+
+    // ...and the ledger incumbent's score (0.5) is the bar: 0.40 strictly beats it -> gen 9.
+    let d = store
+        .promote_over_ledger_incumbent(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.40, None, MetricDirection::LowerIsBetter),
+            None,
+            &exp,
+            &lineage,
         )
         .unwrap();
     assert_eq!(d.outcome, PromoteOutcome::Promoted { generation: 9 });
@@ -262,7 +285,8 @@ fn promote_if_strictly_better_uses_rescored_incumbent_and_ledger_generation() {
         )
         .unwrap();
     assert!(!lcb.lcb.unwrap().passed);
-    assert_eq!(lcb.verdict, ExperimentVerdict::Rejected);
+    assert_eq!(lcb.outcome, PromoteOutcome::Held);
+    assert_eq!(lcb.verdict, ExperimentVerdict::Held);
 
     // Live guard -> held.
     let mut live = cfg.clone();
@@ -290,6 +314,47 @@ fn promote_if_strictly_better_uses_rescored_incumbent_and_ledger_generation() {
     assert_eq!(win.outcome, PromoteOutcome::Promoted { generation: 10 });
     let inc = read_fleet_incumbent_from(&lineage, "asg", "unified", "alerts").unwrap();
     assert_eq!(inc.generation, 10);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn twetch_regression_is_rejected_even_when_lcb_vs_static_baseline_passes() {
+    let dir = tmp_dir("twetch");
+    let lineage = dir.join("lineage");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("twetch", "repo");
+    let cand = wrl7_bytes(8, 16, 1, 1.0);
+    // Incumbent NFT model: MAE 0.385 promoted.
+    append_fleet_experiment_to(
+        &lineage,
+        &rec(
+            "twetch",
+            "nft_true_value",
+            ExperimentVerdict::Promoted,
+            0.385,
+        ),
+    )
+    .unwrap();
+    // Candidate MAE 0.445 beats a static baseline by a wide paired margin...
+    let cand_r = vec![1.0f32; 64];
+    let baseline_r = vec![0.0f32; 64];
+    let exp = rec("twetch", "nft_true_value", ExperimentVerdict::Held, 0.0);
+    let d = store
+        .promote_over_ledger_incumbent(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.445, None, MetricDirection::LowerIsBetter)
+                .with_paired_returns(&cand_r, &baseline_r),
+            Some(&watt_rl_sdk::LcbGate::default()),
+            &exp,
+            &lineage,
+        )
+        .unwrap();
+    assert!(d.lcb.unwrap().passed);
+    // ...but it is worse than the ledger incumbent, so it is rejected, not promoted.
+    assert_eq!(d.outcome, PromoteOutcome::RejectedDidNotBeatChampion);
+    assert_eq!(d.verdict, ExperimentVerdict::Rejected);
+    assert_eq!(d.record.generation, 1);
+    assert!(!store.champion_path().exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

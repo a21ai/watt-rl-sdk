@@ -469,6 +469,13 @@ pub enum PromoteOutcome {
     RejectedLockboxGate,
     /// Candidate passed the gate but did not beat the incumbent by `min_improvement_delta`.
     RejectedDidNotBeatChampion,
+    /// Candidate strictly beat the incumbent's scalar score but the paired evidence
+    /// (`LcbGate`) was inconclusive: kept as a contender, not promoted (`v0.9.6`).
+    Held,
+    /// The ledger has a promoted incumbent this store has never seen and no incumbent score was
+    /// given, so the candidate cannot be compared. Seed the store
+    /// ([`ChampionStore::seed_from_ledger`]) or pass the incumbent's score (`v0.9.6`).
+    Unseeded,
 }
 
 /// Inputs for [`ChampionStore::promote_if_strictly_better`] /
@@ -488,7 +495,7 @@ pub struct RescoredPromote<'a> {
     pub candidate_returns: &'a [f32],
     /// Paired per-sample incumbent returns on the same samples (used only by the LCB variant).
     pub incumbent_returns: &'a [f32],
-    /// Ledger counter scope (default per `(project, model)`).
+    /// Ledger counter scope (default per `(project, model, capability)`).
     pub counter_scope: crate::lineage::CounterScope,
 }
 
@@ -507,7 +514,7 @@ impl<'a> RescoredPromote<'a> {
             direction,
             candidate_returns: &[],
             incumbent_returns: &[],
-            counter_scope: crate::lineage::CounterScope::Model,
+            counter_scope: crate::lineage::CounterScope::Capability,
         }
     }
 
@@ -809,7 +816,7 @@ impl ChampionStore {
             lineage_dir,
             &experiment.project,
             &experiment.model,
-            None,
+            Some(&experiment.capability),
         )
         .1;
         let incumbent_gen = self.champion_generation().max(ledger_gen);
@@ -886,6 +893,66 @@ impl ChampionStore {
         self.promote_rescored(cfg, req, Some(gate), experiment, lineage_dir)
     }
 
+    /// Promote only on a **strict scalar beat over the ledger incumbent** for
+    /// `(experiment.project, experiment.model, experiment.capability)` (`v0.9.6`).
+    ///
+    /// The incumbent score is `req.incumbent_score` when given (the incumbent re-scored on the
+    /// current lockbox, preferred) and otherwise the latest valid `promoted` ledger record's
+    /// `score` (corrections applied). Ties and `NaN` lose. With `gate`, the paired LCB must
+    /// also pass, otherwise the outcome is [`PromoteOutcome::Held`]. A missing local champion
+    /// is fine here: the ledger score stands in for it.
+    pub fn promote_over_ledger_incumbent(
+        &self,
+        cfg: &AutoRetrainConfig,
+        req: &RescoredPromote<'_>,
+        gate: Option<&crate::metrics::LcbGate>,
+        experiment: &crate::lineage::ExperimentRecord,
+        lineage_dir: &Path,
+    ) -> io::Result<PromoteDecision> {
+        let ledger = crate::lineage::read_fleet_incumbent_from(
+            lineage_dir,
+            &experiment.project,
+            &experiment.model,
+            &experiment.capability,
+        );
+        let effective = req.incumbent_score.or(ledger.as_ref().map(|r| r.score));
+        if effective.is_none() && self.champion_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a champion exists on disk but the ledger has no incumbent: pass \
+                 RescoredPromote::incumbent_score",
+            ));
+        }
+        let mut r = *req;
+        r.incumbent_score = effective;
+        self.promote_rescored(cfg, &r, gate, experiment, Some(lineage_dir))
+    }
+
+    /// Bring this store's generation up to the ledger's latest promoted generation for
+    /// `(project, model, capability)` without touching weights (`v0.9.6`). Returns the stored
+    /// generation. Use on a fresh pod or volume so its counter never trails the ledger.
+    pub fn seed_from_ledger(
+        &self,
+        lineage_dir: &Path,
+        project: &str,
+        model: &str,
+        capability: &str,
+    ) -> io::Result<u64> {
+        let ledger_gen =
+            crate::lineage::fleet_counters_in(lineage_dir, project, model, Some(capability)).1;
+        let cur = self.champion_generation();
+        if ledger_gen <= cur {
+            return Ok(cur);
+        }
+        let bytes = fs::metadata(&self.champion_path).map_or(0, |m| m.len());
+        let meta = format!(
+            "{{\"generation\":{ledger_gen},\"filename\":\"{}\",\"bytes\":{bytes},\"score\":0.000000,\"seeded_from_ledger\":true}}\n",
+            self.filename
+        );
+        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
+        Ok(ledger_gen)
+    }
+
     fn promote_rescored(
         &self,
         cfg: &AutoRetrainConfig,
@@ -906,6 +973,18 @@ impl ChampionStore {
         let lcb = gate.map(|g| g.evaluate_paired(req.candidate_returns, req.incumbent_returns));
         let beats = strictly_beats(req.candidate_score, req.incumbent_score, req.direction);
         let gate_ok = lcb.is_none_or(|v| v.passed);
+        // Store has no champion and no incumbent score was given, but the ledger already has a
+        // promoted incumbent: never promote blind over it.
+        let unseeded = req.incumbent_score.is_none()
+            && lineage_dir.is_some_and(|dir| {
+                crate::lineage::read_fleet_incumbent_from(
+                    dir,
+                    &experiment.project,
+                    &experiment.model,
+                    &experiment.capability,
+                )
+                .is_some()
+            });
 
         let store_gen = self.champion_generation();
         let ledger_gen = lineage_dir.map_or(0, |dir| {
@@ -917,11 +996,15 @@ impl ChampionStore {
         });
         let incumbent_gen = store_gen.max(ledger_gen);
 
-        let (outcome, verdict) = if !(beats && gate_ok) {
+        let (outcome, verdict) = if unseeded {
+            (PromoteOutcome::Unseeded, ExperimentVerdict::Held)
+        } else if !beats {
             (
                 PromoteOutcome::RejectedDidNotBeatChampion,
                 ExperimentVerdict::Rejected,
             )
+        } else if !gate_ok {
+            (PromoteOutcome::Held, ExperimentVerdict::Held)
         } else if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             (PromoteOutcome::RejectedLiveGuard, ExperimentVerdict::Held)
         } else {
