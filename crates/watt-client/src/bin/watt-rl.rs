@@ -11,14 +11,14 @@
 //! watt-rl sim       --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S]
 //!                   [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
 //! watt-rl bench     --spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]
-//! watt-rl audit     --eval <eval.json> [--top K] [--outcome NAME]   (disagreements from R2)
+//! watt-rl audit     --job <id> | --eval <eval.json> [--top K] [--outcome NAME]
 //! watt-rl runs      <project> [--model M]
 //! watt-rl compare   <project> <run_a> <run_b> [--model M]
 //! watt-rl status    <project>
 //! watt-rl try       <project> --outcome 'name=<query>' [--reward 'act=<query>']
 //! watt-rl train     <project> --model M [--jobs N]   (until Watt auto-trains on sync)
 //! watt-rl backtest  <project> <outcome>
-//! watt-rl rollback  <project> <generation>           (not supported by the control plane)
+//! watt-rl rollback  <project> <generation> --model M --reason TEXT   (operator key)
 //! ```
 //! Every command prints a human-readable summary, or JSON with `--json` (errors too:
 //! `{"error":"..."}` on stdout, non-zero exit).
@@ -32,9 +32,11 @@ use watt_client::WattConfig;
 use watt_rl_sdk::schema::json::{self, Value};
 use watt_rl_sdk::schema::outcome::{EventAccess, Query, ValueType};
 use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent, TapeEvent};
-use watt_rl_sdk::schema::spec::{FieldType, JobEval, ProjectSpec};
+use watt_rl_sdk::schema::spec::{
+    top_disagreements, FieldType, JobDisagreements, JobEval, ProjectSpec,
+};
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
-use watt_rl_sdk::wire::{parse_ledger_rows, Verdict};
+use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
 
 const USAGE: &str = "usage: watt-rl data|timeline|outcome try|relabel|export|sim|bench|audit|runs|compare|status|try|train|backtest|rollback ... [--json] (see the module docs)";
 
@@ -404,19 +406,19 @@ fn compare(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// Rollback is an operator decision Mission Control does not expose: there is no rollback
-/// endpoint and no rollback wire type in `watt-train-schema::control`, and a champion only
-/// changes through `spec::decide` on a lockbox eval. Fails with that reason.
+/// Point the model's champion back to an earlier generation (`POST /v1/projects/{p}/rollback`,
+/// [`RollbackRequest`]). Mission Control accepts it from an operator key only and ledgers a
+/// `rollback` row with the reason.
 fn rollback(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let generation: u64 = pos(args, 1)?
         .parse()
         .map_err(|_| "generation must be a number")?;
-    Err(format!(
-        "rollback {p} to generation {generation}: not supported by the control plane \
-         (Mission Control has no champion-rollback endpoint and watt-train-schema defines no \
-         rollback wire type; a champion changes only through spec::decide on a lockbox eval)"
-    ))
+    let model = opt(args, "--model").ok_or("--model is required")?;
+    let reason = opt(args, "--reason").ok_or("--reason is required (it is ledgered)")?;
+    let req = RollbackRequest::new(&model, generation, &reason);
+    req.validate().map_err(|e| e.to_string())?;
+    post(&format!("/v1/projects/{p}/rollback"), &req.to_json())
 }
 
 /// Submit the planner's best jobs for the model's latest dataset (`/plan`, or planned locally
@@ -481,65 +483,56 @@ fn try_spec(args: &[String]) -> Result<String, String> {
 
 // ------------------------------------------------------------------------------- audit
 
-/// Top confident-disagreement rows of a job's lockbox eval: the `disagreements` artifact of
-/// its `eval.json` ([`JobEval`]), fetched from R2 (`WATT_R2_*`) and verified. The artifact is a
-/// JSON array (or JSON Lines) of row objects; rows are ordered by `confidence` (descending,
-/// rows without one last) and `--outcome` keeps rows whose `outcome` (or `head`) matches.
+/// A job's top lockbox disagreements ([`JobDisagreements`]): from Mission Control
+/// (`--job <id>`: `GET /v1/train/jobs/{id}/disagreements`) or from the verified R2 artifact a
+/// local `eval.json` points at (`--eval <file>`, `WATT_R2_*`). Rows are worst first by
+/// `|score - label| * confidence`; `--outcome` keeps one head, `--top K` rows per head.
 fn audit(args: &[String]) -> Result<String, String> {
-    let path = opt(args, "--eval").ok_or(
-        "--eval <eval.json> is required (Mission Control serves no job eval.json endpoint)",
-    )?;
     let top: usize = opt_num(args, "--top", 20)?;
     let outcome = opt(args, "--outcome");
-    let eval =
-        JobEval::from_json(&std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)
-            .map_err(|e| format!("{path}: {e}"))?;
-    let art = eval.disagreements.as_ref().ok_or_else(|| {
-        format!(
-            "job {}: eval.json has no disagreements artifact",
-            eval.job_id
+    let body = if let Some(job) = opt(args, "--job") {
+        get(&format!("/v1/train/jobs/{job}/disagreements"))?
+    } else {
+        let path = opt(args, "--eval").ok_or("--job <id> or --eval <eval.json> is required")?;
+        let eval = JobEval::from_json(
+            &std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?,
         )
-    })?;
-    let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
-    let bytes = store.get_bytes(art)?;
-    let body = String::from_utf8(bytes).map_err(|_| "disagreements artifact is not UTF-8")?;
-    let mut rows = match json::parse(&body) {
-        Ok(Value::Arr(items)) => items,
-        Ok(other) => vec![other],
-        Err(_) => body
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| json::parse(l).map_err(|e| format!("disagreements: {e}")))
-            .collect::<Result<_, _>>()?,
+        .map_err(|e| format!("{path}: {e}"))?;
+        let art = eval.disagreements.as_ref().ok_or_else(|| {
+            format!(
+                "job {}: eval.json has no disagreements artifact",
+                eval.job_id
+            )
+        })?;
+        let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
+        String::from_utf8(store.get_bytes(art)?)
+            .map_err(|_| "disagreements artifact is not UTF-8")?
     };
-    let total = rows.len();
-    if let Some(o) = &outcome {
-        rows.retain(|r| {
-            let named = |k| match field(r, k) {
-                Some(Value::Str(s)) => Some(s == o),
-                _ => None,
-            };
-            named("outcome").or_else(|| named("head")).unwrap_or(true)
-        });
-    }
-    let confidence = |r: &Value| match field(r, "confidence") {
-        Some(Value::Num(n)) => n.parse::<f64>().unwrap_or(f64::NEG_INFINITY),
-        _ => f64::NEG_INFINITY,
-    };
-    rows.sort_by(|a, b| confidence(b).total_cmp(&confidence(a)));
-    rows.truncate(top);
-    let mut out = format!(
-        "{{\"job_id\":{},\"run_id\":{},\"lockbox\":{},\"total\":{total},\"shown\":{},\"rows\":[",
-        js(&eval.job_id),
-        js(&eval.run_id),
-        js(&eval.lockbox_version_id),
-        rows.len()
-    );
-    for (i, r) in rows.iter().enumerate() {
-        if i > 0 {
+    let doc = JobDisagreements::from_json(&body).map_err(|e| format!("disagreements: {e}"))?;
+    let mut out = format!("{{\"job_id\":{},\"heads\":[", js(&doc.job_id));
+    let mut first = true;
+    for h in doc.heads {
+        if outcome.as_ref().is_some_and(|o| *o != h.head) {
+            continue;
+        }
+        let total = h.rows.len();
+        let h = top_disagreements(&h.head, h.rows, top);
+        if !first {
             out.push(',');
         }
-        json::push_value(&mut out, r);
+        first = false;
+        let _ = write!(
+            out,
+            "{{\"head\":{},\"total\":{total},\"rows\":[",
+            js(&h.head)
+        );
+        for (i, r) in h.rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&r.to_json());
+        }
+        out.push_str("]}");
     }
     out.push_str("]}");
     Ok(out)

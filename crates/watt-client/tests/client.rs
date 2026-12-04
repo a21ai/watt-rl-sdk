@@ -601,7 +601,9 @@ mod cli {
     #[test]
     fn audit_fetches_top_disagreements_from_r2() {
         use watt_client::{ContentStore, R2Config};
-        use watt_rl_sdk::schema::spec::{JobEval, OutcomeEval};
+        use watt_rl_sdk::schema::spec::{
+            DisagreementRow, EvalDisagreements, JobDisagreements, JobEval, OutcomeEval,
+        };
         use watt_rl_sdk::wire::ArtifactKind;
         let objects: Objects = Arc::default();
         let mock = r2_mock(Arc::clone(&objects));
@@ -612,12 +614,34 @@ mod cli {
             access_key_id: "AK".into(),
             secret_access_key: "SK".into(),
         };
-        let rows = "{\"outcome\":\"alert\",\"tenant\":1,\"label\":0,\"pred\":0.91,\"confidence\":0.91}\n\
-                    {\"outcome\":\"alert\",\"tenant\":2,\"label\":1,\"pred\":0.02,\"confidence\":0.98}\n\
-                    {\"outcome\":\"churn\",\"tenant\":3,\"label\":1,\"pred\":0.01,\"confidence\":0.99}\n\
-                    {\"outcome\":\"alert\",\"tenant\":4,\"label\":1,\"pred\":0.30}\n";
+        let row = |entity: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
+            event_ref: format!("shard-0#{entity}"),
+            entity,
+            ts_ms: 1_000,
+            label,
+            score,
+            confidence,
+        };
+        let doc = JobDisagreements {
+            schema: 1,
+            job_id: "job-7".into(),
+            heads: vec![
+                EvalDisagreements {
+                    head: "alert".into(),
+                    rows: vec![
+                        row(1, 0.0, 0.91, 0.91),
+                        row(2, 1.0, 0.02, 0.98),
+                        row(4, 1.0, 0.30, 0.40),
+                    ],
+                },
+                EvalDisagreements {
+                    head: "churn".into(),
+                    rows: vec![row(3, 1.0, 0.01, 0.99)],
+                },
+            ],
+        };
         let art = ContentStore::new(r2)
-            .put_bytes(rows.as_bytes(), ArtifactKind::EvalOutput)
+            .put_bytes(doc.to_json().as_bytes(), ArtifactKind::EvalOutput)
             .unwrap();
         let eval = JobEval {
             schema: 1,
@@ -671,19 +695,37 @@ mod cli {
         assert!(ok, "{err}");
         let v = parse(&out).unwrap();
         assert_eq!(get(&v, "job_id"), &Value::Str("job-7".into()));
-        assert_eq!(n(get(&v, "total")), 4.0);
-        let top = arr(get(&v, "rows"));
+        let heads = arr(get(&v, "heads"));
+        assert_eq!(heads.len(), 1, "--outcome keeps one head");
+        assert_eq!(n(get(&heads[0], "total")), 3.0);
+        let top = arr(get(&heads[0], "rows"));
         assert_eq!(top.len(), 2);
-        assert_eq!(
-            n(get(&top[0], "tenant")),
-            2.0,
-            "most confident alert row first"
-        );
-        assert_eq!(n(get(&top[1], "tenant")), 1.0);
-        // Text form is a table of the rows.
+        // |score - label| * confidence: 0.98*0.98 > 0.91*0.91 > 0.7*0.4.
+        assert_eq!(n(get(&top[0], "entity")), 2.0, "worst disagreement first");
+        assert_eq!(n(get(&top[1], "entity")), 1.0);
+        // Text form shows both heads.
         let (ok, text, _) = cli(&["audit", "--eval", &ep], &env);
         assert!(ok);
         assert!(text.contains("confidence") && text.contains("churn"));
+        // From Mission Control by job id.
+        let served = doc.to_json();
+        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path == "/v1/train/jobs/job-7/disagreements" {
+                json(200, &served)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let mc_env = [("WATT_BASE_URL", mc.base.as_str()), ("WATT_API_KEY", "tok")];
+        let (ok, out, err) = cli(
+            &["audit", "--job", "job-7", "--top", "1", "--json"],
+            &mc_env,
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        let heads = arr(get(&v, "heads"));
+        assert_eq!(heads.len(), 2);
+        assert_eq!(arr(get(&heads[1], "rows")).len(), 1);
         // A tampered artifact fails verification.
         let key = eval.disagreements.as_ref().unwrap().key.clone();
         objects.lock().unwrap().insert(key, b"tampered".to_vec());
@@ -751,12 +793,45 @@ mod cli {
     }
 
     #[test]
-    fn rollback_is_a_clear_unsupported_error() {
-        let (ok, out, err) = cli(&["rollback", "toy", "3", "--json"], &[]);
-        assert!(!ok);
-        assert!(err.contains("not supported by the control plane"), "{err}");
-        let v = parse(&out).unwrap();
-        assert!(matches!(get(&v, "error"), Value::Str(e) if e.contains("generation 3")));
+    fn rollback_posts_a_validated_request() {
+        use watt_rl_sdk::wire::RollbackRequest;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| {
+            if m == "POST" && path == "/v1/projects/toy/rollback" {
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(body).into_owned());
+                json(200, "{\"ok\":true}")
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, _, err) = cli(
+            &[
+                "rollback",
+                "toy",
+                "3",
+                "--model",
+                "Gen",
+                "--reason",
+                "gen 5 regressed",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(
+            RollbackRequest::from_json(&sent[0]).unwrap(),
+            RollbackRequest::new("Gen", 3, "gen 5 regressed")
+        );
+        let (ok, _, err) = cli(&["rollback", "toy", "3", "--model", "Gen"], &env);
+        assert!(!ok && err.contains("--reason"), "{err}");
         let (ok, _, err) = cli(&["rollback", "toy", "x"], &[]);
         assert!(!ok && err.contains("generation must be a number"));
     }

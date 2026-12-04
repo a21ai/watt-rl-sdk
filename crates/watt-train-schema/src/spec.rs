@@ -515,6 +515,67 @@ pub struct Decision {
     pub reasons: Vec<String>,
 }
 
+wire_object! {
+    /// One lockbox row the candidate gets confidently wrong.
+    pub struct DisagreementRow ("eval.disagreement") {
+        /// The tape record: `<shard key>#<record index>`.
+        event_ref: String,
+        entity: u64,
+        ts_ms: i64,
+        label: f64,
+        /// The candidate's prediction (probability, value or choice score) for the label.
+        score: f64,
+        confidence: f64,
+    }
+}
+
+wire_object! {
+    /// One head's top disagreements, worst first ([`top_disagreements`]).
+    pub struct EvalDisagreements ("eval.disagreements") {
+        head: String,
+        rows: Vec<DisagreementRow>,
+    }
+}
+
+wire_object! {
+    /// The R2 artifact next to `eval.json` that [`JobEval::disagreements`] points at.
+    pub struct JobDisagreements ("eval.job_disagreements") {
+        schema: u32,
+        job_id: String,
+        heads: Vec<EvalDisagreements>,
+    }
+}
+
+/// Most rows [`top_disagreements`] keeps per head.
+pub const MAX_DISAGREEMENTS: usize = 200;
+
+/// `|score - label| * confidence`, the disagreement rank (non-finite ranks last).
+#[must_use]
+pub fn disagreement(r: &DisagreementRow) -> f64 {
+    let d = (r.score - r.label).abs() * r.confidence;
+    if d.is_finite() {
+        d
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// The top `n` (at most [`MAX_DISAGREEMENTS`]) rows of `head` by [`disagreement`], worst first;
+/// ties keep lockbox order. What `watt-train eval` writes and `watt-rl audit` reads.
+#[must_use]
+pub fn top_disagreements(
+    head: &str,
+    mut rows: Vec<DisagreementRow>,
+    n: usize,
+) -> EvalDisagreements {
+    rows.sort_by(|a, b| disagreement(b).total_cmp(&disagreement(a)));
+    rows.truncate(n.min(MAX_DISAGREEMENTS));
+    EvalDisagreements {
+        head: head.to_string(),
+        rows,
+    }
+}
+
 /// Fewest labelled lockbox rows an outcome needs before [`decide`] judges it.
 pub const MIN_JUDGED_ROWS: u64 = 20;
 
@@ -876,6 +937,40 @@ pub(crate) mod tests {
         );
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
+
+        let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
+            event_ref: format!("shard-0#{i}"),
+            entity: i,
+            ts_ms: 1_000,
+            label,
+            score,
+            confidence,
+        };
+        let top = top_disagreements(
+            "alert",
+            vec![
+                row(0, 1.0, 0.9, 0.9),
+                row(1, 1.0, 0.1, 0.9),
+                row(2, 0.0, 0.8, 0.5),
+                row(3, 0.0, f64::NAN, 1.0),
+            ],
+            2,
+        );
+        assert_eq!(
+            top.rows.iter().map(|r| r.entity).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let job = JobDisagreements {
+            schema: 1,
+            job_id: "j".into(),
+            heads: vec![top],
+        };
+        assert_eq!(JobDisagreements::from_json(&job.to_json()).unwrap(), job);
+        let many = (0..500).map(|i| row(i, 1.0, 0.0, 1.0)).collect();
+        assert_eq!(
+            top_disagreements("alert", many, 10_000).rows.len(),
+            MAX_DISAGREEMENTS
+        );
 
         // Bootstrap: no incumbent → the best primary-head score is Gen 1 (watt-meta's sweep).
         let job = |id: &str, auc: f64, nmae: f64| {
