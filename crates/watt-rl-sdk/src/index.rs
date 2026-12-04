@@ -1,7 +1,7 @@
 //! Zero-dependency dynamic packed `int8` vector index, online centroid bank,
 //! delayed-reward attribution joiner, and pluggable KV storage trait.
 //!
-//! Shared across Twetch, Ordinals Wallet, ASG Glass, Shreddy's Tacos, and Quant
+//! Shared across every project
 //! so services don't duplicate packed `int8` scans, taste-vector EMAs, or
 //! decision->outcome joins.
 
@@ -155,7 +155,7 @@ impl Int8Index {
     }
 
     /// Zero-allocation top-`k` cosine scan with an optional `exclude_id` (e.g. skip self-match
-    /// when finding nearest neighbors in Worth / Twetch / OW catalogs).
+    /// when finding nearest neighbors in item catalogs).
     pub fn top_k_into_excluding(
         &self,
         query: &[i8],

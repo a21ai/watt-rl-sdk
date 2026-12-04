@@ -8,4 +8,5 @@ members = [
     "crates/watt-train-schema",
     "crates/watt-derive",
     "crates/watt",
+    "crates/watt-meta",
 ]

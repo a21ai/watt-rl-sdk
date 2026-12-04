@@ -1,4 +1,4 @@
-//! Logged-propensity exploration and off-policy evaluation from the tape (`v0.9.6`, Clip RL).
+//! Logged-propensity exploration and off-policy evaluation from the tape (`v0.9.6`).
 //!
 //! Exploration only produces usable data when every explored decision's **propensity** (the
 //! probability the serving policy gave the action it took) is known exactly. A hash-based

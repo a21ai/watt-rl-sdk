@@ -1,6 +1,6 @@
 //! Canonical, zero-dependency, zero-allocation, SIMD-friendly PufferLib 4.0 `MinGRU` inference engine.
 //!
-//! Hot-path optimizations (100% `#![forbid(unsafe_code)]`, ported from `quant-core::mingru` and
+//! Hot-path optimizations (100% `#![forbid(unsafe_code)]`, ported from a trading project's `mingru` and
 //! shared across all Watt RL verticals):
 //! - **8-wide unrolled FMA dot products** (`dot_f32_fma8`) breaking serial FP dependency chains
 //!   so LLVM emits full-width NEON `fmla.4s` / AVX2 `vfmadd231ps` instructions.
@@ -919,7 +919,7 @@ impl MinGruPolicy {
         &state.logits
     }
 
-    /// Zero-alloc fused single-tick forward pass matching `quant-core::MinGruPolicy::forward_step`:
+    /// Zero-alloc fused single-tick forward pass matching the original `MinGruPolicy::forward_step`:
     /// writes `num_actions` policy logits into `logits_out` and returns `(greedy_action, value)`
     /// (`value` is `0.0` when loaded from a v5 JSON without a critic head).
     #[inline]

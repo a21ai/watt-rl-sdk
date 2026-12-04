@@ -1,7 +1,7 @@
 //! `Project`: the whole project-side training integration.
 //!
 //! ```ignore
-//! Project::new("asg-glass", "Squeegee")
+//! Project::new("acme-glass", "Glassy")
 //!     .events(tape.rows())                                   // iterator of &TapeRow
 //!     .outcome("measure_alert", occurs(Kind::JobBooked).within(days(7)).at(Kind::Inbound))
 //!     .latency(ms(5))

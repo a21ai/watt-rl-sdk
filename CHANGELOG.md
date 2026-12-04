@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Invariant CI** (`scripts/invariants.sh`): #11 no project names in SDK source (doc
+  examples now use generic names), per-project ML-LOC budget (`scripts/ml_loc.sh`, ratchet
+  in `scripts/ml_loc_baseline.txt`), #2 no hand knobs on `Project` and #3 no `label` hooks on
+  `OpsCapability` (`crates/watt/tests/invariants.rs`), and the release zero-alloc/p99 gate.
+- **`watt-meta`**: the meta-optimizer as a Watt-RL project (ledger runs as events,
+  `promoted_7d` / `elo_7d` outcomes, `next_config` act); `--local <ledger.json>` builds offline.
+- `Category::from_index` (derived) and `Category::from_name`; `planner::ledger_runs` /
+  `LedgerRun` / `ConfigFeatures::unknown`; `WattControlClient::fetch_projects` /
+  `fetch_all_ledgers` (`GET /v1/projects`).
 - **MinGRU safetensors with event tokens** (`arch="mingru"`, Watt Training's layout):
   `MultiHeadPolicy::{to,from}_safetensors_bytes`, `step_event` (`loops` ticks of encoder +
   `event.*` + layers), fields `event` / `loops`; `RuntimePolicy` detects it. Shared

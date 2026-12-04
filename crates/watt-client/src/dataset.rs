@@ -2291,7 +2291,7 @@ pub struct DatasetManifest {
     pub version: u32,
     pub updated_ms: i64,
     /// Must be explicitly `true` before uploading to shared R2 buckets so prod
-    /// verticals (`shreddys`, `asg`, `worth`) cannot accidentally upload raw PII.
+    /// projects cannot accidentally upload raw PII.
     #[serde(default)]
     pub pii_scrubbed: bool,
     /// Human-readable audit tag describing the scrubber applied (e.g. `"no-pii-v1"`).

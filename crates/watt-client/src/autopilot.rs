@@ -262,7 +262,7 @@ impl DomainCheckResult {
 /// These checks extend fleet hygiene; they are **not** a replacement for the project's Step-1
 /// production monitor.
 pub trait AutopilotCheck {
-    /// Stable check name (e.g. `"quant.recorder_launchd"`).
+    /// Stable check name (e.g. `"recorder.launchd"`).
     fn name(&self) -> &str;
     /// Run the check.
     fn check(&self, snapshot: &AutopilotSnapshot) -> DomainCheckResult;

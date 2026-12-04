@@ -1,7 +1,7 @@
 //! Zero-dependency, `#![forbid(unsafe_code)]` Lockbox Evaluation Metrics & Statistical
 //! Lower-Confidence-Bound Promotion Gate (`watt_rl_sdk::metrics`, `v0.9.0`).
 //!
-//! Shared across ASG Glass, Shreddy's Tacos, Clip RL, Quant, and Mission Control so every
+//! Shared across every project and Mission Control so every
 //! vertical computes identical, bug-free lockbox classification, regression, and promotion
 //! statistics:
 //! - [`roc_auc`]: exact tie-aware Mann-Whitney / trapezoidal ROC-AUC (`O(N log N)`).

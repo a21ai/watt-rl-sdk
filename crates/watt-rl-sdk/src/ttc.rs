@@ -276,7 +276,7 @@ pub struct CriticVerdict {
 
 /// Reusable Self-QA & adversarial hard-negative critic gate (`0` allocs).
 ///
-/// Shared across verticals (`Clip RL`, `ASG Glass`, `Worth`, `Quant`) so none of them duplicate
+/// Shared across projects so none of them duplicate
 /// approval probability, expected-value, risk-ceiling, or margin gating logic.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

@@ -69,7 +69,7 @@ pub fn est_step_us(hidden: usize, layers: usize, attn_window: usize, cpu: CpuPro
 /// latency budget.
 ///
 /// - Parameter target `P = PARAMS_PER_RECORD · n_records` (`12·layers·H²` units). Calibrated
-///   on ASG (90k records, 4 heads, de-duplicated val AUC): AUC peaks at `H ≈ 192–256`, L4, and
+///   on the pilot project (90k records, 4 heads, de-duplicated val AUC): AUC peaks at `H ≈ 192–256`, L4, and
 ///   the old `n/20` rule's `H = 64` floor cost ~2–3.5 AUC points. Re-check on more projects.
 /// - `layers` = 4 below 1e6 records, 6 below 1e8, else 8.
 /// - `H = round32(sqrt(P / (12·layers)))`, clamped to `64..=512`.
@@ -119,9 +119,9 @@ pub fn derive_backbone(
     }
 }
 
-/// Learning rate at the calibration point (ASG Gen 7 and the H sweep: `1.8e-3` up to H256).
+/// Learning rate at the calibration point (pilot Gen 7 and the H sweep: `1.8e-3` up to H256).
 pub const BASE_LR: f64 = 1.8e-3;
-/// Largest derived learning rate (H224 diverged at 5e-3 in the ASG sweep).
+/// Largest derived learning rate (H224 diverged at 5e-3 in the pilot sweep).
 pub const MAX_LR: f64 = 2.5e-3;
 /// Epochs at the calibration point (90k records).
 pub const BASE_EPOCHS: f64 = 14.0;
@@ -138,7 +138,7 @@ pub struct RecipeSpec {
 
 /// Derive the full recipe ([`derive_backbone`] plus optimizer settings).
 ///
-/// - `lr = BASE_LR` for H ≤ 256 (measured flat: every stable cell of the ASG lr × H sweep is
+/// - `lr = BASE_LR` for H ≤ 256 (measured flat: every stable cell of the pilot lr × H sweep is
 ///   within ±0.003 mean AUC), `× sqrt(256/H)` above; never above [`MAX_LR`].
 /// - `epochs = clamp(round(BASE_EPOCHS · sqrt(BASE_RECORDS / n)), 2, 40)`: fewer passes over
 ///   more data.

@@ -1,6 +1,6 @@
 //! Universal zero-dependency, zero-allocation Event Tape (`CF_TAPE`) primitives.
 //!
-//! Designed so Business #1–#100 (Shreddy's Tacos, ASG Glass, Quant, Clip-RL, …) share
+//! Designed so Business #1–#100 share
 //! one canonical RocksDB key layout, one compact binary envelope, and one zero-alloc
 //! sliding-window feature extractor:
 //!
@@ -79,7 +79,7 @@ impl TapeKey {
     /// Construct a local business-day [`TapeKey`] with timezone offset & rollover hour
     /// (`const fn`, `0` allocs, zero dependencies).
     ///
-    /// Example: Shreddy's Tacos in `America/Denver` (`UTC-7`, 2am close) passes
+    /// Example: a restaurant in `America/Denver` (`UTC-7`, 2am close) passes
     /// `tz_offset_secs = -7 * 3600`, `day_cutoff_hour = 2`, so 1:30am local still
     /// groups under the previous evening's business day.
     #[inline]
@@ -1821,7 +1821,7 @@ impl<R: Read> Wt02ShardStreamReader<R> {
 /// Daily-rotated framed `WTS1` (`YYYYMMDD.wt02`) shard sink (`0` per-record heap allocs
 /// once the active day's file is open).
 ///
-/// Eliminates bespoke file framing & rotation across Watt, Worth, Shreddy's, Twetch, and
+/// Eliminates bespoke file framing & rotation across Watt and every project, including
 /// OW API while preventing unbounded single-file OOMs.
 pub struct DailyWt02Sink {
     dir: PathBuf,
@@ -1853,7 +1853,7 @@ impl DailyWt02Sink {
 
     /// Open a directory of daily `YYYYMMDD.wt02` shards for a **fresh snapshot re-export**,
     /// removing any existing `*.wt02` files in `dir` first so repeated snapshot exports never
-    /// duplicate-append records into old daily shards (fixes ASG's duplicate-append bug).
+    /// duplicate-append records into old daily shards (fixes a duplicate-append bug).
     pub fn open_fresh(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;

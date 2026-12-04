@@ -344,11 +344,19 @@ fn category(input: TokenStream) -> Result<TokenStream, String> {
         .enumerate()
         .map(|(k, v)| format!("Self::{v} => {k}u16,"))
         .collect();
+    let back: String = variants
+        .iter()
+        .enumerate()
+        .map(|(k, v)| format!("{k}u16 => ::core::option::Option::Some(Self::{v}),"))
+        .collect();
     let n = variants.len();
     let code = format!(
         "impl {P}::Category for {name} {{
             const VARIANTS: &'static [&'static str] = &[{names}];
             fn index(self) -> u16 {{ match self {{ {arms} }} }}
+            fn from_index(i: u16) -> ::core::option::Option<Self> {{
+                match i {{ {back} _ => ::core::option::Option::None }}
+            }}
         }}
         impl {P}::EventField for {name} {{
             const TYPE: {P}::FieldType = {P}::FieldType::Category;
