@@ -24,6 +24,7 @@ use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::tape::{record_flags, RecordKind, TapeRecordBuilder, Wt02ShardWriter};
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, LockboxManifest, WIRE_SCHEMA_VERSION};
 
+use crate::auth::now_ms;
 use crate::control_client::WattControlClient;
 use crate::dataset::{FilePartitionRef, IncrementalDataset};
 use crate::r2_store::ContentStore;
@@ -343,12 +344,6 @@ impl BuiltTape {
         }
         Ok(ev)
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The fewest newest days whose records reach `fraction` of `days`' total (at least one day

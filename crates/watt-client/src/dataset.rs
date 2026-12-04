@@ -717,9 +717,7 @@ impl R2Publisher {
                 "refusing R2Publisher upload for `{project}`: 0 shards provided"
             ));
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now_ms = crate::auth::now_ms();
 
         let mut manifest = DatasetManifest {
             project: project.to_string(),
@@ -1104,9 +1102,7 @@ impl IncrementalDataset {
         }
 
         let mut ledger = self.load_ledger()?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now_ms = crate::auth::now_ms();
 
         let mut skipped_sealed = 0usize;
         let mut skipped_unchanged_open = 0usize;
@@ -1700,7 +1696,7 @@ impl DatasetCache {
 
     /// Insert verified bytes into the LRU cache, evicting oldest blobs if over `max_bytes`.
     pub fn put_verified(&self, expected_sha256: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let got = hex::encode(Sha256::digest(bytes));
+        let got = crate::auth::sha256_hex(bytes);
         if !got.eq_ignore_ascii_case(expected_sha256) {
             return Err(format!(
                 "sha256 mismatch: expected {expected_sha256}, got {got}"

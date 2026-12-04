@@ -8,9 +8,8 @@
 //! Contract mirrors Watt Mission Control's `POST https://watt.area21.io/v1/embeddings`
 //! (`qwen3-vl-embedding-2b`, multimodal text + image URLs in one 2048-dim Matryoshka space).
 
-use std::fmt;
-
 use crate::policy::PolicyError;
+use watt_train_schema::json::push_esc;
 
 /// Inline object detection returned by Watt `POST /v1/embeddings` when `"detect": true`
 /// (`RT-DETRv2-R50vd`, Apache-2.0, normalized `[x1, y1, x2, y2]` in `0.0..=1.0`).
@@ -282,12 +281,12 @@ pub fn build_embed_request_json(
 ) -> String {
     let mut out = String::with_capacity(128 + items.len() * 64);
     out.push_str("{\"model\":\"");
-    push_json_escaped(&mut out, model);
+    push_esc(&mut out, model);
     out.push_str("\",\"dimensions\":");
     out.push_str(&dimensions.to_string());
     if let Some(inst) = instruction {
         out.push_str(",\"instruction\":\"");
-        push_json_escaped(&mut out, inst);
+        push_esc(&mut out, inst);
         out.push('"');
     }
     out.push_str(",\"input\":[");
@@ -298,7 +297,7 @@ pub fn build_embed_request_json(
         match (it.text, it.image_url, it.image_base64) {
             (Some(t), None, None) => {
                 out.push('"');
-                push_json_escaped(&mut out, t);
+                push_esc(&mut out, t);
                 out.push('"');
             }
             (t, img_url, img_b64) => {
@@ -306,7 +305,7 @@ pub fn build_embed_request_json(
                 let mut need_comma = false;
                 if let Some(t) = t {
                     out.push_str("\"text\":\"");
-                    push_json_escaped(&mut out, t);
+                    push_esc(&mut out, t);
                     out.push('"');
                     need_comma = true;
                 }
@@ -315,7 +314,7 @@ pub fn build_embed_request_json(
                         out.push(',');
                     }
                     out.push_str("\"image\":\"");
-                    push_json_escaped(&mut out, u);
+                    push_esc(&mut out, u);
                     out.push('"');
                     need_comma = true;
                 }
@@ -327,7 +326,7 @@ pub fn build_embed_request_json(
                     if !b64.starts_with("data:") {
                         out.push_str("data:image/jpeg;base64,");
                     }
-                    push_json_escaped(&mut out, b64);
+                    push_esc(&mut out, b64);
                     out.push('"');
                 }
                 out.push('}');
@@ -397,20 +396,4 @@ fn parse_embeddings_response_json(text: &str) -> Result<Vec<Vec<f32>>, PolicyErr
     }
     items.sort_by_key(|(idx, _)| *idx);
     Ok(items.into_iter().map(|(_, v)| v).collect())
-}
-
-pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
 }

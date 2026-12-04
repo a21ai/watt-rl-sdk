@@ -14,10 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 
-use crate::auth::{atomic_write_bytes, format_ureq_error, WattConfig};
+use crate::auth::{atomic_write_bytes, format_ureq_error, sha256_hex, WattConfig};
 use crate::dataset::{DatasetTransport, R2Config};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
@@ -744,11 +743,6 @@ fn presign_get_endpoint(presign_url: &str) -> String {
     } else {
         format!("{trimmed}-get")
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex::encode(digest)
 }
 
 fn is_transient_status(code: u16) -> bool {

@@ -38,9 +38,7 @@ pub fn watch_champion(
             return;
         }
         if let Some(c) = &control {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let now = crate::auth::now_ms();
             let mut ev = ChampionInstalled::new(
                 &project,
                 &model,
