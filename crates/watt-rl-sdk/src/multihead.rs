@@ -11,9 +11,6 @@
 //! `sigmoid`, `lerp`) as the original `MinGRU` policy, running the shared trunk **ONCE** per
 //! tick and projecting all `K` heads with `0` heap allocations.
 
-use std::fs;
-use std::path::Path;
-
 use crate::policy::{
     align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
 };
@@ -433,13 +430,6 @@ impl MultiHeadPolicy {
         MinGruState::with_dims(self.num_layers, self.hidden, max_act)
     }
 
-    /// Look up a head index by name (e.g. `"staffing"`, `"dispatch"`).
-    #[inline]
-    #[must_use]
-    pub fn head_index(&self, name: &str) -> Option<usize> {
-        self.heads.iter().position(|h| h.name == name)
-    }
-
     /// Advance the shared `MinGRU` trunk by ONE step (`0` heap allocations).
     ///
     /// Matches PufferLib 4.0 `MinGruPolicy::forward_backbone` bit-for-bit when biases are zero:
@@ -623,24 +613,6 @@ impl MultiHeadPolicy {
         }
     }
 
-    /// Run the shared trunk ONCE and compute greedy actions for ALL `K` heads (`0` allocations).
-    ///
-    /// Writes `min(out_actions.len(), self.heads.len())` actions and returns the count written.
-    #[inline]
-    pub fn forward_all(
-        &self,
-        obs: &[f32],
-        state: &mut MinGruState,
-        out_actions: &mut [i32],
-    ) -> usize {
-        self.step_trunk(obs, state);
-        let k = out_actions.len().min(self.heads.len());
-        for (head, slot) in self.heads.iter().take(k).zip(out_actions.iter_mut()) {
-            *slot = head.argmax(&state.x) as i32;
-        }
-        k
-    }
-
     /// Project logits for a specific head `head_idx` after [`Self::step_trunk`] (`0` allocations).
     #[inline]
     pub fn head_logits(
@@ -653,62 +625,6 @@ impl MultiHeadPolicy {
             return false;
         };
         head.project(&state.x[..self.hidden], logits_out);
-        true
-    }
-
-    /// Action-masked greedy argmax for `head_idx` after [`Self::step_trunk`] (`0` allocations).
-    #[inline]
-    #[must_use]
-    pub fn head_argmax_masked(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        mask: &[u8],
-    ) -> Option<usize> {
-        self.heads
-            .get(head_idx)
-            .map(|h| h.argmax_masked(&state.x[..self.hidden], mask))
-    }
-
-    /// Temperature-scaled (optionally masked) softmax probabilities for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_softmax_probs(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        temperature: f32,
-        mask: Option<&[u8]>,
-        probs_out: &mut [f32],
-    ) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.softmax_probs(&state.x[..self.hidden], temperature, mask, probs_out);
-        true
-    }
-
-    /// Calibrated elementwise sigmoid probabilities for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_sigmoid_probs(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        probs_out: &mut [f32],
-    ) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.sigmoid_probs(&state.x[..self.hidden], probs_out);
-        true
-    }
-
-    /// Continuous regression outputs for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_continuous(&self, head_idx: usize, state: &MinGruState, out: &mut [f32]) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.predict_continuous(&state.x[..self.hidden], out);
         true
     }
 
@@ -1094,12 +1010,6 @@ impl MultiHeadPolicy {
             event: None,
             loops: 1,
         })
-    }
-
-    /// Load a `PolicyV6` binary file from disk.
-    pub fn load_bin(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(&bytes)
     }
 }
 

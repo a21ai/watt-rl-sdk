@@ -111,13 +111,6 @@ impl WattEmbedClient {
         self
     }
 
-    /// Enable or disable automatic `400`/`422` batch bisection in `embed_texts` (default `true`).
-    #[must_use]
-    pub const fn with_bisect_on_bad_request(mut self, enabled: bool) -> Self {
-        self.bisect_bad_request = enabled;
-        self
-    }
-
     /// Returns `true` if the circuit breaker is currently open (failing fast).
     #[must_use]
     pub fn is_circuit_open(&self) -> bool {

@@ -11,16 +11,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use watt_rl_sdk::{
-    champion_artifact_key_with_ext, ChampionManifest, PolicyMetadata, CHAMPION_MANIFEST_KEY,
-};
+use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 
 use crate::auth::{atomic_write_bytes, format_ureq_error, WattConfig};
-use crate::dataset::{DatasetTransport, R2Config, R2_DEFAULT_PUT_TIMEOUT_SECS};
+use crate::dataset::{DatasetTransport, R2Config};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
@@ -146,34 +144,6 @@ fn load_local_manifest(path: &Path, local_sha256: Option<&str>) -> Option<Champi
 }
 
 #[derive(Debug, Serialize)]
-struct PresignPutObjectReq<'a> {
-    key: &'a str,
-    sha256: &'a str,
-    bytes: u64,
-    content_type: &'a str,
-    overwrite: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct PresignPutBatchReq<'a> {
-    project: &'a str,
-    objects: &'a [PresignPutObjectReq<'a>],
-}
-
-#[derive(Debug, Deserialize)]
-struct PresignPutObjectResp {
-    key: String,
-    status: String,
-    #[serde(default)]
-    put_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PresignPutBatchResp {
-    objects: Vec<PresignPutObjectResp>,
-}
-
-#[derive(Debug, Serialize)]
 struct PresignGetBatchReq<'a> {
     project: &'a str,
     keys: &'a [&'a str],
@@ -201,261 +171,6 @@ struct PresignGetBatchResp {
     get_url: Option<String>,
     #[serde(default)]
     url: Option<String>,
-}
-
-/// Summary returned by [`R2ChampionPublisher::publish`].
-#[derive(Debug, Clone)]
-pub struct ChampionPublishReport {
-    pub project: String,
-    pub manifest_url: String,
-    pub artifact_url: String,
-    pub manifest: ChampionManifest,
-    pub artifact_deduped: bool,
-}
-
-/// Keyless (`WATT_API_KEY`) or direct-R2 publisher for `r2://<project>/champion/`.
-///
-/// Always uploads the content-addressed `champion/gen-<N>-<sha8>.wrl6` blob **before**
-/// overwriting `champion/manifest.json` so watchers never observe a dangling manifest.
-#[derive(Clone)]
-pub struct R2ChampionPublisher {
-    transport: DatasetTransport,
-    agent: ureq::Agent,
-}
-
-impl R2ChampionPublisher {
-    /// Construct a **keyless** publisher using `watt-mc`'s `POST {base_url}/v1/datasets/presign`
-    /// authenticated with `WATT_API_KEY` (zero R2 credentials needed).
-    #[must_use]
-    pub fn from_watt_config(cfg: &WattConfig) -> Self {
-        let base = cfg.base_url.trim_end_matches('/');
-        let transport = DatasetTransport::WattPresign {
-            presign_url: format!("{base}/v1/datasets/presign"),
-            auth_header: format!("Bearer {}", cfg.api_key),
-        };
-        let mut put_cfg = cfg.clone();
-        if put_cfg.timeout.as_secs() < R2_DEFAULT_PUT_TIMEOUT_SECS {
-            put_cfg.timeout = Duration::from_secs(R2_DEFAULT_PUT_TIMEOUT_SECS);
-        }
-        Self {
-            transport,
-            agent: put_cfg.agent(),
-        }
-    }
-
-    /// Construct a direct S3v4 publisher using local [`R2Config`] credentials.
-    #[must_use]
-    pub fn from_r2_config(r2: R2Config) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(R2_DEFAULT_PUT_TIMEOUT_SECS))
-            .user_agent(crate::auth::USER_AGENT)
-            .build();
-        Self {
-            transport: DatasetTransport::Direct(r2),
-            agent,
-        }
-    }
-
-    /// Auto-select keyless `WATT_API_KEY` transport (preferred), falling back to direct
-    /// `WATT_R2_*` credentials if `WATT_API_KEY` is unavailable.
-    pub fn from_env(service_name: Option<&str>) -> Result<Self, String> {
-        if let Ok(cfg) = WattConfig::from_env(service_name) {
-            return Ok(Self::from_watt_config(&cfg));
-        }
-        let r2 = R2Config::from_env()?;
-        Ok(Self::from_r2_config(r2))
-    }
-
-    /// Upload `wrl6_bytes` to `champion/gen-<N>-<sha8>.wrl6` and atomically update
-    /// `champion/manifest.json` under `r2://<project>/`.
-    ///
-    /// Automatically computes `sha256`, `size_bytes`, `artifact_key`, and `published_at_ms`
-    /// when left blank/zero in `manifest`, and validates `sha256` + `WMD1` `schema_hash`
-    /// consistency before uploading.
-    pub fn publish(
-        &self,
-        project: &str,
-        wrl6_bytes: &[u8],
-        manifest: &ChampionManifest,
-    ) -> Result<ChampionPublishReport, String> {
-        self.publish_artifact(project, wrl6_bytes, "wrl6", manifest)
-    }
-
-    /// Upload any champion artifact (`WRL6+WMD1`, PEFT `adapter.safetensors`, `.bin`, etc.) to
-    /// `champion/gen-<N>-<sha8>.<ext>` and atomically update `champion/manifest.json` under
-    /// `r2://<project>/`.
-    ///
-    /// - When `manifest.schema_hash != 0`: enforces strict `WMD1` footer verification before upload.
-    /// - When `manifest.schema_hash == 0`: auto-populates `schema_hash` if a `WMD1` footer is
-    ///   present, or skips `WMD1` cleanly for non-WRL6 artifacts like PEFT `adapter.safetensors`
-    ///   while still enforcing strict `sha256`, `size_bytes`, and monotonic `generation`.
-    pub fn publish_artifact(
-        &self,
-        project: &str,
-        bytes: &[u8],
-        ext: &str,
-        manifest: &ChampionManifest,
-    ) -> Result<ChampionPublishReport, String> {
-        let project = project.trim().trim_matches('/');
-        if project.is_empty() || project.contains("..") {
-            return Err(format!("invalid project name `{project}`"));
-        }
-        if bytes.is_empty() {
-            return Err("refusing to publish empty champion checkpoint".to_string());
-        }
-
-        let computed_sha = sha256_hex(bytes);
-        let mut final_manifest = manifest.clone();
-
-        if final_manifest.sha256.is_empty() {
-            final_manifest.sha256 = computed_sha.clone();
-        } else if !final_manifest.sha256.eq_ignore_ascii_case(&computed_sha) {
-            return Err(format!(
-                "manifest sha256 mismatch before publish: manifest={}, actual={computed_sha}",
-                final_manifest.sha256
-            ));
-        } else {
-            final_manifest.sha256 = computed_sha.clone();
-        }
-
-        let actual_len = bytes.len() as u64;
-        if final_manifest.size_bytes == 0 {
-            final_manifest.size_bytes = actual_len;
-        } else if final_manifest.size_bytes != actual_len {
-            return Err(format!(
-                "manifest size_bytes mismatch before publish: manifest={}, actual={actual_len}",
-                final_manifest.size_bytes
-            ));
-        }
-
-        if final_manifest.schema_hash == 0 {
-            if let Some((_, meta)) = PolicyMetadata::strip_from(bytes) {
-                final_manifest.schema_hash = meta.schema_hash;
-            }
-        } else {
-            final_manifest.verify_wmd1_schema(bytes, None)?;
-        }
-
-        if final_manifest.artifact_key.is_empty() {
-            final_manifest.artifact_key = champion_artifact_key_with_ext(
-                final_manifest.generation,
-                &final_manifest.sha256,
-                ext,
-            );
-        }
-        if final_manifest.published_at_ms == 0 {
-            final_manifest.published_at_ms = now_ms();
-        }
-        final_manifest.validate()?;
-
-        // 1. Upload content-addressed checkpoint first (`overwrite: false`).
-        let artifact_deduped = self.upload_object(
-            project,
-            &final_manifest.artifact_key,
-            &final_manifest.sha256,
-            "application/octet-stream",
-            false,
-            bytes,
-        )?;
-
-        // 2. Only after the `.wrl6` is durably in R2, overwrite `champion/manifest.json`.
-        let manifest_json = final_manifest.to_json();
-        let manifest_bytes = manifest_json.as_bytes();
-        let manifest_sha = sha256_hex(manifest_bytes);
-        let _ = self.upload_object(
-            project,
-            CHAMPION_MANIFEST_KEY,
-            &manifest_sha,
-            "application/json",
-            true,
-            manifest_bytes,
-        )?;
-
-        Ok(ChampionPublishReport {
-            project: project.to_string(),
-            manifest_url: format!("r2://{project}/{CHAMPION_MANIFEST_KEY}"),
-            artifact_url: format!("r2://{project}/{}", final_manifest.artifact_key),
-            manifest: final_manifest,
-            artifact_deduped,
-        })
-    }
-
-    fn upload_object(
-        &self,
-        project: &str,
-        key: &str,
-        sha256: &str,
-        content_type: &str,
-        overwrite: bool,
-        bytes: &[u8],
-    ) -> Result<bool, String> {
-        match &self.transport {
-            DatasetTransport::Direct(r2) => {
-                let r2_key = format!("{project}/{key}");
-                if !overwrite && r2.head_object_matches(&self.agent, &r2_key, bytes.len() as u64) {
-                    return Ok(true);
-                }
-                let url = r2.presign_url("PUT", &r2_key, 900);
-                put_bytes_with_retry(
-                    &self.agent,
-                    &url,
-                    &format!("R2 PUT {r2_key}"),
-                    content_type,
-                    bytes,
-                )?;
-                Ok(false)
-            }
-            DatasetTransport::WattPresign {
-                presign_url,
-                auth_header,
-            } => {
-                let req = PresignPutBatchReq {
-                    project,
-                    objects: &[PresignPutObjectReq {
-                        key,
-                        sha256,
-                        bytes: bytes.len() as u64,
-                        content_type,
-                        overwrite,
-                    }],
-                };
-                let body = serde_json::to_string(&req)
-                    .map_err(|e| format!("champion presign encode failed: {e}"))?;
-                let resp = self
-                    .agent
-                    .post(presign_url)
-                    .set("Authorization", auth_header)
-                    .set("Content-Type", "application/json")
-                    .send_string(&body)
-                    .map_err(|e| format_ureq_error("champion presign request failed", e))?;
-                let parsed: PresignPutBatchResp = resp
-                    .into_json()
-                    .map_err(|e| format!("champion presign json decode failed: {e}"))?;
-                let obj = parsed
-                    .objects
-                    .into_iter()
-                    .find(|o| o.key == key)
-                    .ok_or_else(|| format!("presign response missing key `{key}`"))?;
-                if obj.status == "exists" && !overwrite {
-                    return Ok(true);
-                }
-                let put_url = obj.put_url.ok_or_else(|| {
-                    format!(
-                        "presign returned status `{}` for `{key}` without put_url",
-                        obj.status
-                    )
-                })?;
-                put_bytes_with_retry(
-                    &self.agent,
-                    &put_url,
-                    &format!("R2 presigned PUT {key}"),
-                    content_type,
-                    bytes,
-                )?;
-                Ok(false)
-            }
-        }
-    }
 }
 
 /// Result of one [`R2ChampionWatcher::poll_once`] check.
@@ -1036,47 +751,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn is_transient_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
-}
-
-fn put_bytes_with_retry(
-    agent: &ureq::Agent,
-    url: &str,
-    ctx: &str,
-    content_type: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    const MAX_ATTEMPTS: usize = 4;
-    const BACKOFF_MS: [u64; 3] = [150, 450, 1200];
-    let mut attempt = 0usize;
-    loop {
-        match agent
-            .put(url)
-            .set("Content-Type", content_type)
-            .send_bytes(bytes)
-        {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                let retryable = match &err {
-                    ureq::Error::Status(code, _) => is_transient_status(*code),
-                    ureq::Error::Transport(_) => true,
-                };
-                if retryable && attempt + 1 < MAX_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(format_ureq_error(ctx, err));
-            }
-        }
-    }
 }
 
 fn get_bytes_with_retry(
@@ -1135,7 +811,49 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::net::TcpListener;
-    use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
+    use watt_rl_sdk::{
+        champion_artifact_key_with_ext, DecisionHead, HeadKind, MultiHeadPolicy, PolicyMetadata,
+    };
+
+    /// Stand-in for Mission Control's champion install: the artifact first, then the manifest.
+    struct Publisher(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+    struct Published {
+        manifest: ChampionManifest,
+    }
+
+    impl Publisher {
+        fn publish(
+            &self,
+            project: &str,
+            b: &[u8],
+            m: &ChampionManifest,
+        ) -> Result<Published, String> {
+            self.publish_artifact(project, b, "wrl6", m)
+        }
+
+        fn publish_artifact(
+            &self,
+            project: &str,
+            bytes: &[u8],
+            ext: &str,
+            m: &ChampionManifest,
+        ) -> Result<Published, String> {
+            let mut m = m.clone();
+            m.sha256 = sha256_hex(bytes);
+            m.size_bytes = bytes.len() as u64;
+            m.artifact_key = champion_artifact_key_with_ext(m.generation, &m.sha256, ext);
+            m.published_at_ms = 1;
+            m.validate()?;
+            let mut db = self.0.lock().unwrap();
+            db.insert(format!("{project}/{}", m.artifact_key), bytes.to_vec());
+            db.insert(
+                format!("{project}/{CHAMPION_MANIFEST_KEY}"),
+                m.to_json().into_bytes(),
+            );
+            Ok(Published { manifest: m })
+        }
+    }
 
     /// Build a real WRL6 checkpoint stamped with a `WMD1` footer carrying `schema_hash`.
     fn make_stamped_wrl6(
@@ -1180,9 +898,7 @@ mod tests {
     }
 
     /// Minimal in-memory mock `watt-mc` + R2 server supporting:
-    /// - `POST /v1/datasets/presign` (PUT presign)
     /// - `POST /v1/datasets/presign-get` (GET presign)
-    /// - `PUT /r2/<project>/<key>`
     /// - `GET /r2/<project>/<key>`
     fn spawn_mock_r2_server(
         store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
@@ -1247,37 +963,7 @@ mod tests {
                 let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("");
 
-                if method == "POST" && path == "/v1/datasets/presign" {
-                    let req: serde_json::Value = serde_json::from_slice(body).unwrap();
-                    let project = req["project"].as_str().unwrap();
-                    let objs = req["objects"].as_array().unwrap();
-                    let mut resp_objs = Vec::new();
-                    let db = store.lock().unwrap();
-                    for o in objs {
-                        let key = o["key"].as_str().unwrap();
-                        let overwrite = o["overwrite"].as_bool().unwrap_or(false);
-                        let full = format!("{project}/{key}");
-                        if !overwrite && db.contains_key(&full) {
-                            resp_objs.push(serde_json::json!({
-                                "key": key,
-                                "status": "exists"
-                            }));
-                        } else {
-                            resp_objs.push(serde_json::json!({
-                                "key": key,
-                                "status": "upload",
-                                "put_url": format!("{base_srv}/r2/{full}")
-                            }));
-                        }
-                    }
-                    let resp_body = serde_json::json!({ "objects": resp_objs }).to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                } else if method == "POST" && path == "/v1/datasets/presign-get" {
+                if method == "POST" && path == "/v1/datasets/presign-get" {
                     let req: serde_json::Value = serde_json::from_slice(body).unwrap();
                     let project = req["project"].as_str().unwrap();
                     let keys = req["keys"].as_array().unwrap();
@@ -1296,15 +982,6 @@ mod tests {
                         resp_body
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                } else if method == "PUT" && path.starts_with("/r2/") {
-                    let full = &path[4..];
-                    store
-                        .lock()
-                        .unwrap()
-                        .insert(full.to_string(), body.to_vec());
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
                 } else if method == "GET" && path.starts_with("/r2/") {
                     let full = &path[4..];
                     let maybe_bytes = store.lock().unwrap().get(full).cloned();
@@ -1358,7 +1035,7 @@ mod tests {
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
 
         let schema_v1: u64 = 0xCAFE_BABE_1234_5678;
-        let publisher = R2ChampionPublisher::from_watt_config(&cfg);
+        let publisher = Publisher(Arc::clone(&r2_db));
         let watcher = R2ChampionWatcher::from_watt_config(&cfg, "shreddys", store.clone())
             .with_expected_schema_hash(schema_v1);
 
@@ -1379,8 +1056,6 @@ mod tests {
             ..ChampionManifest::default()
         };
         let pub1 = publisher.publish("shreddys", &wrl6_gen1, &m1).unwrap();
-        assert!(!pub1.artifact_deduped);
-        assert_eq!(pub1.manifest_url, "r2://shreddys/champion/manifest.json");
         assert!(pub1.manifest.artifact_key.starts_with("champion/gen-1-"));
 
         // 2. Watcher polls -> downloads, verifies sha256 + WMD1 schema_hash, atomically installs
@@ -1563,7 +1238,7 @@ mod tests {
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
         let schema_v1: u64 = 0x1122_3344_5566_7788;
 
-        let publisher = R2ChampionPublisher::from_watt_config(&cfg);
+        let publisher = Publisher(Arc::clone(&r2_db));
         let wrl6_gen1 = make_stamped_wrl6(4, 8, schema_v1, 3.25);
         let m1 = ChampionManifest {
             generation: 1,
@@ -1650,7 +1325,7 @@ mod tests {
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
         let schema: u64 = 0x0102_0304_0506_0708;
 
-        let publisher = R2ChampionPublisher::from_watt_config(&cfg);
+        let publisher = Publisher(Arc::clone(&r2_db));
         let wrl6 = make_stamped_wrl6(4, 8, schema, 1.5);
         let m1 = ChampionManifest {
             generation: 7,

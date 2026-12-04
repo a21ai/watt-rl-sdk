@@ -75,16 +75,6 @@ impl<'a> EmbedInput<'a> {
             image_base64: None,
         }
     }
-
-    #[inline]
-    #[must_use]
-    pub const fn multimodal_base64(text: &'a str, image_base64: &'a str) -> Self {
-        Self {
-            text: Some(text),
-            image_url: None,
-            image_base64: Some(image_base64),
-        }
-    }
 }
 
 /// Owned tiny symmetric `int8` quantized Matryoshka vector (`scale * q[i] ≈ v[i]`).
@@ -127,13 +117,6 @@ impl QuantizedVec {
             }));
         }
         Self { scale, q }
-    }
-
-    /// Alias for [`Self::quantize_matryoshka`] (slice `raw[..target_dim]`, L2-normalize, quantize `i8`).
-    #[inline]
-    #[must_use]
-    pub fn from_f32_matryoshka(raw: &[f32], target_dim: usize) -> Self {
-        Self::quantize_matryoshka(raw, target_dim)
     }
 
     /// Quantize an already-normalized vector `v` without truncation.

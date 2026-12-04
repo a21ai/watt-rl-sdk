@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -110,30 +110,6 @@ impl R2Config {
             Err(e) => return Err(format!("R2 list {prefix}: {e}")),
         };
         parse_list_objects_v2(&body)
-    }
-
-    /// Every `(key, size)` under `prefix`, following continuation tokens (at most `max_pages`
-    /// pages of up to 1000 keys).
-    ///
-    /// # Errors
-    /// See [`Self::list_objects`]; also when more than `max_pages` pages exist.
-    pub fn list_all_objects(
-        &self,
-        agent: &ureq::Agent,
-        prefix: &str,
-        max_pages: usize,
-    ) -> Result<Vec<(String, u64)>, String> {
-        let mut out = Vec::new();
-        let mut token: Option<String> = None;
-        for _ in 0..max_pages {
-            let (page, next) = self.list_objects(agent, prefix, token.as_deref())?;
-            out.extend(page);
-            match next {
-                Some(t) => token = Some(t),
-                None => return Ok(out),
-            }
-        }
-        Err(format!("R2 list {prefix}: more than {max_pages} pages"))
     }
 
     /// S3v4 query presigning shared by objects (`object_key: Some`) and bucket-level requests
@@ -1617,192 +1593,6 @@ impl IncrementalDataset {
     }
 }
 
-/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards from a **read-only**
-/// `src_dir` (recursing into corpus subdirectories) into a **writable** `dst_dir` using
-/// `O(1)`-RAM 64 KiB streaming + atomic rename, without modifying or deleting anything in `src_dir`.
-///
-/// Ideal for GPU sandboxes where `/datasets/<project>` is bind-mounted read-only.
-/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
-pub fn reassemble_chunked_shards_to(
-    src_dir: impl AsRef<Path>,
-    dst_dir: impl AsRef<Path>,
-) -> std::io::Result<Vec<PathBuf>> {
-    fn collect_parts_rel(
-        root: &Path,
-        dir: &Path,
-        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
-    ) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_parts_rel(root, &path, groups)?;
-                continue;
-            }
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
-                if !base_name.is_empty()
-                    && part_str.len() == 4
-                    && part_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    if let Ok(idx) = part_str.parse::<usize>() {
-                        let rel_base = path
-                            .with_file_name(base_name)
-                            .strip_prefix(root)
-                            .unwrap_or(&path)
-                            .to_path_buf();
-                        groups.entry(rel_base).or_default().push((idx, path));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let src_root = src_dir.as_ref();
-    let dst_root = dst_dir.as_ref();
-    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
-    collect_parts_rel(src_root, src_root, &mut groups)?;
-
-    let mut reassembled = Vec::with_capacity(groups.len());
-    let mut buf = [0u8; 64 * 1024];
-    for (rel_base, mut parts) in groups {
-        parts.sort_by_key(|(idx, _)| *idx);
-        for (expected, (got, _)) in parts.iter().enumerate() {
-            if expected != *got {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "missing chunk part{:04} for {} (found part{:04})",
-                        expected,
-                        rel_base.display(),
-                        got
-                    ),
-                ));
-            }
-        }
-        let dst_path = dst_root.join(&rel_base);
-        if let Some(parent) = dst_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = unique_tmp_path(&dst_path, "reassemble");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp_path)?;
-            for (_, part_path) in &parts {
-                let mut inp = File::open(part_path)?;
-                loop {
-                    let n = inp.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                }
-            }
-            out.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        fs::rename(&tmp_path, &dst_path)?;
-        reassembled.push(dst_path);
-    }
-    Ok(reassembled)
-}
-
-/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards inside `dir`
-/// (recursing into corpus subdirectories) back into `<base>` using `O(1)`-RAM 64 KiB streaming
-/// + atomic rename, removing the `.partNNNN` files once reassembled.
-///
-/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
-pub fn reassemble_chunked_shards(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
-    fn collect_parts(
-        dir: &Path,
-        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
-    ) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_parts(&path, groups)?;
-                continue;
-            }
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
-                if !base_name.is_empty()
-                    && part_str.len() == 4
-                    && part_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    if let Ok(idx) = part_str.parse::<usize>() {
-                        let base_path = path.with_file_name(base_name);
-                        groups.entry(base_path).or_default().push((idx, path));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
-    collect_parts(dir.as_ref(), &mut groups)?;
-
-    let mut reassembled = Vec::with_capacity(groups.len());
-    let mut buf = [0u8; 64 * 1024];
-    for (base_path, mut parts) in groups {
-        parts.sort_by_key(|(idx, _)| *idx);
-        for (expected, (got, _)) in parts.iter().enumerate() {
-            if expected != *got {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "missing chunk part{:04} for {} (found part{:04})",
-                        expected,
-                        base_path.display(),
-                        got
-                    ),
-                ));
-            }
-        }
-        let tmp_path = unique_tmp_path(&base_path, "reassemble");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp_path)?;
-            for (_, part_path) in &parts {
-                let mut inp = File::open(part_path)?;
-                loop {
-                    let n = inp.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                }
-            }
-            out.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        fs::rename(&tmp_path, &base_path)?;
-        for (_, part_path) in parts {
-            let _ = fs::remove_file(part_path);
-        }
-        reassembled.push(base_path);
-    }
-    Ok(reassembled)
-}
-
 fn load_r2_env_file(custom_path: Option<&Path>) -> Vec<(String, String)> {
     let path = match custom_path {
         Some(p) => p.to_path_buf(),
@@ -2003,26 +1793,6 @@ impl DatasetCache {
                 total = total.saturating_sub(sz);
             }
         }
-    }
-
-    /// Compute SHA-256 hex digest of a local file using a streaming 64 KiB stack buffer
-    /// (zero full-file heap allocation).
-    pub fn sha256_file(path: &Path) -> Result<String, String> {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest: [u8; 32] = hasher.finalize().into();
-        let hex_buf = hex_encode_32(&digest);
-        Ok(std::str::from_utf8(&hex_buf).unwrap_or("").to_string())
     }
 }
 
@@ -2721,7 +2491,8 @@ mod tests {
     }
 
     #[test]
-    fn v077_streaming_file_partitions_auto_chunk_reassemble_and_dataset_corpus() {
+    fn v077_streaming_file_partitions_auto_chunk_and_dataset_corpus() {
+        use std::io::Write;
         use std::net::TcpListener;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -2862,33 +2633,6 @@ mod tests {
         assert_eq!(r1.skipped_sealed, 0);
         assert_eq!(r1.total_shards, 5);
 
-        // Verify read-only-safe `reassemble_chunked_shards_to(src, dst)` leaves src untouched!
-        let ro_out = root.join("reassembled_out");
-        let ro_files = reassemble_chunked_shards_to(&dl_dir, &ro_out).expect("reassemble_to");
-        assert_eq!(ro_files.len(), 1);
-        assert_eq!(ro_files[0], ro_out.join("blackbull").join("big.qtap.zst"));
-        assert_eq!(fs::read(&ro_files[0]).unwrap(), big_payload);
-        assert!(
-            dl_dir
-                .join("blackbull")
-                .join("big.qtap.zst.part0000")
-                .exists(),
-            "reassemble_chunked_shards_to must never mutate or delete src_dir"
-        );
-
-        // Verify in-place `reassemble_chunked_shards` reconstructs big.qtap.zst byte-for-byte & cleans up parts!
-        let reassembled = reassemble_chunked_shards(&dl_dir).expect("reassemble");
-        assert_eq!(reassembled.len(), 1);
-        assert_eq!(
-            reassembled[0],
-            dl_dir.join("blackbull").join("big.qtap.zst")
-        );
-        assert_eq!(fs::read(&reassembled[0]).unwrap(), big_payload);
-        assert!(!dl_dir
-            .join("blackbull")
-            .join("big.qtap.zst.part0000")
-            .exists());
-
         // Run 2: remove sealed files from disk to prove 0 disk opens / 0 hashes / 0 PUTs for sealed chunks!
         fs::remove_file(&big_path).unwrap();
         fs::remove_file(wt02_dir.join("20250101.wt02")).unwrap();
@@ -2902,13 +2646,6 @@ mod tests {
         assert_eq!(r2.total_shards, 5);
         assert_eq!(presign_calls.load(Ordering::SeqCst), 4); // 2 shard waves + 2 fresh manifest presigns
         assert_eq!(put_calls.load(Ordering::SeqCst), 8); // 6 + 2
-
-        // Verify reassemble_chunked_shards rejects missing chunk part0001
-        let broken_dir = root.join("broken_parts");
-        fs::create_dir_all(&broken_dir).unwrap();
-        fs::write(broken_dir.join("foo.bin.part0000"), b"aaa").unwrap();
-        fs::write(broken_dir.join("foo.bin.part0002"), b"ccc").unwrap();
-        assert!(reassemble_chunked_shards(&broken_dir).is_err());
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);

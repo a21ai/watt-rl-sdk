@@ -69,15 +69,6 @@ impl LoopedStepConfig {
             primary_head_len: None,
         }
     }
-
-    /// Restrict the early-exit softmax margin calculation to `&logits[..len]` (e.g. first sub-head
-    /// of a flat `MultiDiscrete` `MinGruPolicy`). Passing `0` clears the override (`None`).
-    #[inline]
-    #[must_use]
-    pub const fn with_primary_head_len(mut self, len: usize) -> Self {
-        self.primary_head_len = if len > 0 { Some(len) } else { None };
-        self
-    }
 }
 
 /// Telemetry report returned by `step_looped` (`0` allocations).

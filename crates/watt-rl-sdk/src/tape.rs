@@ -498,19 +498,9 @@ pub struct TapeRecordRef<'a> {
     group_id: Option<u64>,
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
-    hidden_bytes: &'a [u8],
 }
 
 impl<'a> TapeRecordRef<'a> {
-    /// Returns `true` if `bytes` begins with the 4-byte collision-free [`TAPE_ENVELOPE_MAGIC`]
-    /// (`"WT02"`). Use when scanning mixed `CF_TAPE` column families containing legacy records.
-    #[inline]
-    #[must_use]
-    pub fn matches_magic(bytes: &[u8]) -> bool {
-        bytes.len() >= TAPE_ENVELOPE_MAGIC.len() + TAPE_HEADER_BYTES
-            && bytes[..4] == TAPE_ENVELOPE_MAGIC
-    }
-
     /// Validate and decode a zero-copy borrowed view (`0` heap allocations).
     ///
     /// Accepts both legacy v1 envelopes and 4-byte `WT02` magic-prefixed envelopes seamlessly.
@@ -667,7 +657,6 @@ impl<'a> TapeRecordRef<'a> {
             group_id,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
-            hidden_bytes: &bytes[end_act..end_hid],
         })
     }
 
@@ -700,26 +689,6 @@ impl<'a> TapeRecordRef<'a> {
         self.cont_targets_bytes.len() / 4
     }
 
-    /// Read continuous target `idx` with `0` allocations.
-    #[inline]
-    #[must_use]
-    pub fn cont_target(&self, idx: usize) -> Option<f32> {
-        let off = idx.checked_mul(4)?;
-        let b = self.cont_targets_bytes.get(off..off + 4)?;
-        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    /// Copy native `f32` continuous targets into `dst` (`0` allocations).
-    #[inline]
-    pub fn copy_cont_targets_into(&self, dst: &mut [f32]) -> usize {
-        let chunks = self.cont_targets_bytes.as_chunks::<4>().0;
-        let n = dst.len().min(chunks.len());
-        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
-            *slot = f32::from_le_bytes(b);
-        }
-        n
-    }
-
     /// Number of logged live policy logits carried in this `WT02` record (`0` if absent).
     #[inline]
     #[must_use]
@@ -727,34 +696,11 @@ impl<'a> TapeRecordRef<'a> {
         self.logits_bytes.len() / 4
     }
 
-    /// Copy logged live policy logits into `dst` (`0` allocations).
-    #[inline]
-    pub fn copy_logits_into(&self, dst: &mut [f32]) -> usize {
-        let n = dst.len().min(self.num_logits());
-        for (i, slot) in dst.iter_mut().take(n).enumerate() {
-            let off = i * 4;
-            *slot = f32::from_le_bytes([
-                self.logits_bytes[off],
-                self.logits_bytes[off + 1],
-                self.logits_bytes[off + 2],
-                self.logits_bytes[off + 3],
-            ]);
-        }
-        n
-    }
-
     /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged/legacy).
     #[inline]
     #[must_use]
     pub const fn schema_hash(&self) -> u64 {
         self.schema_hash
-    }
-
-    /// Returns `true` if this record carries an explicit `FeatureCodec::schema_hash()` tag.
-    #[inline]
-    #[must_use]
-    pub const fn has_schema_hash(&self) -> bool {
-        (self.flags & record_flags::HAS_SCHEMA_HASH) != 0
     }
 
     /// Zero-copy borrowed compact `int8` embedding `(scale, raw_q_bytes)` if present (`0` allocs).
@@ -770,20 +716,8 @@ impl<'a> TapeRecordRef<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn num_features(&self) -> usize {
-        self.feat_bytes.len() / 4
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn num_actions(&self) -> usize {
         self.act_bytes.len() / 4
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn num_hidden(&self) -> usize {
-        self.hidden_bytes.len() / 4
     }
 
     #[inline]
@@ -802,24 +736,6 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn is_clamped(&self) -> bool {
         (self.flags & record_flags::CLAMPED) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn features_raw_le(&self) -> &'a [u8] {
-        self.feat_bytes
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn actions_raw_le(&self) -> &'a [u8] {
-        self.act_bytes
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn hidden_raw_le(&self) -> &'a [u8] {
-        self.hidden_bytes
     }
 
     /// Read feature `idx` with `0` allocations.
@@ -850,38 +766,6 @@ impl<'a> TapeRecordRef<'a> {
         }
         n
     }
-
-    /// Copy actions into a pre-sized slice (`0` allocations).
-    #[inline]
-    pub fn copy_actions_into(&self, dst: &mut [i32]) -> usize {
-        let chunks = self.act_bytes.as_chunks::<4>().0;
-        let n = dst.len().min(chunks.len());
-        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
-            *slot = i32::from_le_bytes(b);
-        }
-        n
-    }
-
-    /// For a delayed `RecordKind::Reward` record logged via
-    /// a correlated reward record, returns the target
-    /// decision's `TapeKey::seq()` (`0` allocations, zero-copy).
-    #[inline]
-    #[must_use]
-    pub fn correlated_decision_seq(&self) -> Option<u64> {
-        if self.kind != RecordKind::Reward || self.act_bytes.len() < 8 {
-            return None;
-        }
-        Some(u64::from_le_bytes([
-            self.act_bytes[0],
-            self.act_bytes[1],
-            self.act_bytes[2],
-            self.act_bytes[3],
-            self.act_bytes[4],
-            self.act_bytes[5],
-            self.act_bytes[6],
-            self.act_bytes[7],
-        ]))
-    }
 }
 
 /// Canonical length-prefixed framed `WT02` daily shard writer (`0` per-record heap allocs).
@@ -895,7 +779,6 @@ impl<'a> TapeRecordRef<'a> {
 /// training with zero format conversion and zero double-uploads.
 pub struct Wt02ShardWriter<W: Write> {
     writer: BufWriter<W>,
-    scratch: Vec<u8>,
     records_written: u64,
     bytes_written: u64,
 }
@@ -921,7 +804,6 @@ impl<W: Write> Wt02ShardWriter<W> {
         };
         Ok(Self {
             writer: bw,
-            scratch: Vec::with_capacity(1024),
             records_written: 0,
             bytes_written,
         })
@@ -942,47 +824,6 @@ impl<W: Write> Wt02ShardWriter<W> {
         self.writer.write_all(wt02_bytes)?;
         self.records_written += 1;
         self.bytes_written += 4 + wt02_bytes.len() as u64;
-        Ok(())
-    }
-
-    /// Encode and append one canonical `WT02` record (`0` heap allocs once scratch is warmed).
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn write_record(
-        &mut self,
-        kind: RecordKind,
-        flags: u16,
-        ts_ms: i64,
-        tenant_id: u32,
-        stream_id: u16,
-        schema_hash: u64,
-        features: &[f32],
-        emb_i8: Option<(f32, &[i8])>,
-        actions: &[i32],
-        hidden: &[f32],
-        reward: f32,
-    ) -> io::Result<()> {
-        encode_record_slices_full(
-            kind,
-            flags,
-            ts_ms,
-            tenant_id,
-            stream_id,
-            schema_hash,
-            features,
-            emb_i8,
-            actions,
-            hidden,
-            reward,
-            &mut self.scratch,
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let len = u32::try_from(self.scratch.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wt02 frame > u32::MAX"))?;
-        self.writer.write_all(&len.to_le_bytes())?;
-        self.writer.write_all(&self.scratch)?;
-        self.records_written += 1;
-        self.bytes_written += 4 + self.scratch.len() as u64;
         Ok(())
     }
 
