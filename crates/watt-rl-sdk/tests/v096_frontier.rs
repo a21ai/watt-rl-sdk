@@ -346,3 +346,47 @@ fn guide_structures_warmup_surprise_gate_vq_ensemble_and_planning() {
     assert!((rets[best] - ret).abs() < 1e-5);
     assert!(plan_rollouts(&mut diverse, &start, &[], &mut rng).is_none());
 }
+
+#[test]
+fn cartridge_needs_only_step_ext_and_no_create_with_a_ctor() {
+    use watt_rl_sdk::{CartridgeEnv, CartridgeEnvAdapter, CartridgeStep, Env, Rng};
+    struct Counter(u32);
+    impl CartridgeEnv for Counter {
+        fn obs_dim(&self) -> usize {
+            1
+        }
+        fn num_actions(&self) -> usize {
+            2
+        }
+        fn reset(&mut self, _rng: &mut Rng, obs: &mut [f32]) {
+            self.0 = 0;
+            obs[0] = 0.0;
+        }
+        fn step_ext(&mut self, action: i32, _rng: &mut Rng, obs: &mut [f32]) -> CartridgeStep {
+            self.0 += 1;
+            obs[0] = self.0 as f32;
+            CartridgeStep {
+                reward: action as f32,
+                terminated: false,
+                truncated: self.0 >= 2,
+            }
+        }
+    }
+    let mut env = Counter(0);
+    let mut rng = Rng::from_seed(1);
+    let mut obs = [0.0f32; 1];
+    env.reset(&mut rng, &mut obs);
+    assert_eq!(
+        env.step(1, &mut rng, &mut obs),
+        (1.0, false),
+        "default step from step_ext"
+    );
+    assert_eq!(
+        env.step(0, &mut rng, &mut obs),
+        (0.0, true),
+        "truncation ends the episode"
+    );
+    let mut adapted = CartridgeEnvAdapter(Counter(0));
+    adapted.reset(&mut rng, &mut obs);
+    assert_eq!(adapted.step(1, &mut rng, &mut obs), (1.0, false, false));
+}

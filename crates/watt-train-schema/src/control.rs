@@ -554,6 +554,8 @@ wire_object! {
         source: Option<String>,
         // correction
         corrects_experiment_seq: Option<u64>,
+        /// Narrow a correction to the row with this `run_id` (seq may repeat).
+        corrects_run_id: Option<String>,
         corrected_verdict: Option<Verdict>,
         reason: Option<String>,
     }
@@ -810,6 +812,7 @@ impl LedgerRow {
             applies_before_seq: None,
             source: None,
             corrects_experiment_seq: None,
+            corrects_run_id: None,
             corrected_verdict: None,
             reason: None,
         }
@@ -1303,14 +1306,16 @@ fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
     )
 }
 
-/// Promoted experiment rows not demoted by a later correction (per capability + seq).
-fn demoted_keys(rows: &[&LedgerRow]) -> Vec<(String, u64)> {
-    let mut demoted: Vec<(String, u64)> = Vec::new();
+type DemotedKey = (String, u64, Option<String>);
+
+/// Corrections in force: `(capability, seq, optional run_id)`.
+fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
+    let mut demoted: Vec<DemotedKey> = Vec::new();
     for r in rows.iter().filter(|r| r.kind == LedgerKind::Correction) {
         let Some(seq) = r.corrects_experiment_seq else {
             continue;
         };
-        let key = (r.capability.clone(), seq);
+        let key = (r.capability.clone(), seq, r.corrects_run_id.clone());
         if r.corrected_verdict == Some(Verdict::Promoted) {
             demoted.retain(|d| *d != key);
         } else {
@@ -1320,13 +1325,17 @@ fn demoted_keys(rows: &[&LedgerRow]) -> Vec<(String, u64)> {
     demoted
 }
 
-fn is_live_promotion(r: &LedgerRow, demoted: &[(String, u64)]) -> bool {
+fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
     r.kind == LedgerKind::Experiment
         && r.verdict == Some(Verdict::Promoted)
         && r.score.is_some()
-        && !demoted
-            .iter()
-            .any(|(c, s)| *c == r.capability && Some(*s) == r.experiment_seq)
+        && !demoted.iter().any(|(c, s, run)| {
+            *c == r.capability
+                && Some(*s) == r.experiment_seq
+                && run
+                    .as_deref()
+                    .is_none_or(|x| r.run_id.as_deref() == Some(x))
+        })
 }
 
 /// Replay ledger rows (append order) into the chain-linked Elo history of `(project, model)`.

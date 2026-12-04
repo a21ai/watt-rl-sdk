@@ -55,7 +55,15 @@ fn strictly_beats_ties_and_nan_lose() {
     assert!(strictly_beats(0.3, Some(0.4), Lo));
     assert!(!strictly_beats(0.445, Some(0.385), Lo));
     assert!(!strictly_beats(f64::NAN, Some(0.1), Hi));
-    assert!(strictly_beats(0.1, Some(f64::NAN), Hi));
+    assert!(
+        !strictly_beats(0.1, Some(f64::NAN), Hi),
+        "NaN incumbent fails closed (v0.10.0)"
+    );
+    assert_eq!(
+        "held".parse::<ExperimentVerdict>().unwrap(),
+        ExperimentVerdict::Held
+    );
+    assert!("won".parse::<ExperimentVerdict>().is_err());
     assert!(strictly_beats(0.1, None, Hi));
     assert!(!strictly_beats(f64::INFINITY, None, Hi));
 }
@@ -1026,4 +1034,36 @@ fn clip_feedback_strict_gate_scores_accessor_and_notes() {
     );
     assert_eq!(back.job_id.as_deref(), Some("1796358492940007"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrections_can_target_one_run_when_experiment_seq_repeats() {
+    use watt_rl_sdk::{read_fleet_incumbent_from, wire};
+    let dir = tmp_dir("seq_collision");
+    // Quant's ledger: seq 1 appears twice for the same capability (the counter restarted).
+    for (run, score) in [("gen1", 0.70), ("suite-1", 0.90)] {
+        let mut r = rec("quant", "pnl", ExperimentVerdict::Promoted, score);
+        r.run_id = run.into();
+        r.generation = 1;
+        r.experiment_seq = 1;
+        append_fleet_experiment_to(&dir, &r).unwrap();
+    }
+    let fix = FleetCorrection::new(
+        "quant",
+        "unified",
+        "pnl",
+        1,
+        ExperimentVerdict::Rejected,
+        "suite row was never a promotion",
+    )
+    .with_run_id("suite-1");
+    assert!(fix.targets(1, "suite-1") && !fix.targets(1, "gen1"));
+    append_fleet_correction_to(&dir, &fix).unwrap();
+    let inc = read_fleet_incumbent_from(&dir, "quant", "unified", "pnl").unwrap();
+    assert_eq!(inc.run_id, "gen1", "only the targeted run is demoted");
+
+    // The same rule holds on the wire (Watt's replay).
+    let rows = watt_rl_sdk::read_ledger_rows_from(&dir, "quant");
+    let live = wire::incumbents("quant", "unified", &rows);
+    assert_eq!(live[0].run_id.as_deref(), Some("gen1"));
 }

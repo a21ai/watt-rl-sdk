@@ -93,6 +93,11 @@ pub struct AutoRetrainConfig {
     pub min_new_delayed_rewards: u64,
     /// Minimum wall-clock interval (seconds) between retrains (e.g. `4 * 3600` = 4h).
     pub min_interval_secs: u64,
+    /// Turns the scheduler on: retrain at most every `schedule_secs` (`v0.10.0`). **`None` or
+    /// `Some(0)` (the default) disables it**: [`AutoLoopScheduler::spawn`] then starts no
+    /// thread. Retraining is meant to be scheduled from the Watt control plane; this
+    /// primitive stays for projects that opt in and gets no new features.
+    pub schedule_secs: Option<u64>,
     /// Optional quiet-hours window `(start_hour_utc, end_hour_utc)` in `0..24` when retrains
     /// are permitted (e.g. `Some((9, 13))` = 2am–6am Mountain). `None` allows any hour.
     pub quiet_hours_utc: Option<(u8, u8)>,
@@ -112,6 +117,19 @@ pub struct AutoRetrainConfig {
 }
 
 impl AutoRetrainConfig {
+    /// `true` when the in-process scheduler is enabled (`schedule_secs > 0`).
+    #[must_use]
+    pub fn schedule_enabled(&self) -> bool {
+        self.schedule_secs.is_some_and(|s| s > 0)
+    }
+
+    /// Enable the in-process scheduler with this period (`0` disables).
+    #[must_use]
+    pub const fn with_schedule_secs(mut self, secs: u64) -> Self {
+        self.schedule_secs = Some(secs);
+        self
+    }
+
     /// Sensible default for Business #2–#100 using the universal `watt_train_v6.py` trainer.
     #[must_use]
     pub fn default_for(vertical_id: impl Into<String>, repo_url: impl Into<String>) -> Self {
@@ -126,6 +144,7 @@ impl AutoRetrainConfig {
             min_new_episodes: 0,
             min_new_delayed_rewards: 0,
             min_interval_secs: 4 * 3600,
+            schedule_secs: None,
             quiet_hours_utc: None,
             watt_base_url: "https://watt.area21.io".into(),
             repo_url: repo_url.into(),
@@ -271,7 +290,16 @@ impl RetrainTrigger {
             return None;
         }
         let elapsed_ms = now_ms.saturating_sub(self.last_train_ts_ms);
-        if elapsed_ms < (cfg.min_interval_secs as i64).saturating_mul(1_000) {
+        let schedule = match cfg.schedule_secs {
+            Some(v) => v,
+            None => 0,
+        };
+        let interval = if schedule > cfg.min_interval_secs {
+            schedule
+        } else {
+            cfg.min_interval_secs
+        };
+        if elapsed_ms < (interval as i64).saturating_mul(1_000) {
             return Some("min_interval_not_elapsed");
         }
         None
@@ -1535,8 +1563,15 @@ pub struct AutoLoopScheduler {
 }
 
 impl AutoLoopScheduler {
+    /// `true` when a background loop is running (`cfg.schedule_secs > 0` at spawn).
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        self.handle.is_some()
+    }
+
     /// Spawn a background autonomous retrain loop for `cfg`, persisting trigger state under
-    /// `state_dir/{vertical_id}_trigger.bin`.
+    /// `state_dir/{vertical_id}_trigger.bin`. **Disabled unless `cfg.schedule_secs > 0`**: then
+    /// it returns a scheduler with no thread ([`Self::is_running`] is `false`).
     pub fn spawn<C, S>(
         cfg: AutoRetrainConfig,
         state_dir: impl AsRef<Path>,
@@ -1563,6 +1598,18 @@ impl AutoLoopScheduler {
             runs_submitted: trigger.runs_completed,
             ..AutoLoopStats::default()
         }));
+        if !cfg.schedule_enabled() {
+            // Off by default (v0.10.0): no thread, nothing submitted.
+            if let Ok(mut st) = stats.lock() {
+                st.last_error = Some("scheduler disabled (schedule_secs unset or 0)".into());
+            }
+            return Ok(Self {
+                stop,
+                trigger_now,
+                stats,
+                handle: None,
+            });
+        }
 
         let stop_bg = Arc::clone(&stop);
         let trigger_bg = Arc::clone(&trigger_now);

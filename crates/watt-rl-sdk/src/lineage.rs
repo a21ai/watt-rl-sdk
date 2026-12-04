@@ -35,6 +35,21 @@ pub enum ExperimentVerdict {
     Evaluated,
 }
 
+impl std::str::FromStr for ExperimentVerdict {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "promoted" => Ok(Self::Promoted),
+            "held" => Ok(Self::Held),
+            "rejected" => Ok(Self::Rejected),
+            "baseline" => Ok(Self::Baseline),
+            "evaluated" => Ok(Self::Evaluated),
+            other => Err(format!("unknown verdict `{other}`")),
+        }
+    }
+}
+
 impl ExperimentVerdict {
     #[inline]
     #[must_use]
@@ -504,8 +519,9 @@ pub(crate) const AUX_KIND_NEEDLE: &str = "\"kind\":\"";
 /// Strict scalar beat in the metric's direction (`v0.9.6`).
 ///
 /// - Ties lose (`candidate == incumbent` is **not** a beat).
-/// - A non-finite candidate always loses; a non-finite incumbent is beaten by any finite
-///   candidate.
+/// - A non-finite candidate always loses, and so does any candidate against a non-finite
+///   incumbent (`v0.10.0`, fail closed: a NaN incumbent score is a broken measurement, not
+///   "no incumbent").
 /// - `incumbent == None` (no incumbent exists yet) is beaten by any finite candidate.
 #[inline]
 #[must_use]
@@ -517,7 +533,7 @@ pub fn strictly_beats(candidate: f64, incumbent: Option<f64>, direction: MetricD
         return true;
     };
     if !inc.is_finite() {
-        return true;
+        return false;
     }
     match direction {
         MetricDirection::HigherIsBetter => candidate > inc,
@@ -543,9 +559,27 @@ pub struct FleetCorrection {
     pub corrected_verdict: ExperimentVerdict,
     /// Human-readable reason (e.g. `"regression: MAE 0.385 -> 0.445 vs incumbent"`).
     pub reason: String,
+    /// Narrow the correction to the row with this `run_id` (`v0.10.0`). Ledgers where
+    /// `experiment_seq` restarted have several rows with one seq; without a run id a correction
+    /// applies to all of them.
+    pub corrects_run_id: Option<String>,
 }
 
 impl FleetCorrection {
+    /// Target only the row with this `run_id` (see [`Self::corrects_run_id`]).
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.corrects_run_id = Some(run_id.into());
+        self
+    }
+
+    /// `true` when this correction applies to the row `(experiment_seq, run_id)`.
+    #[must_use]
+    pub fn targets(&self, experiment_seq: u64, run_id: &str) -> bool {
+        self.corrects_experiment_seq == experiment_seq
+            && self.corrects_run_id.as_deref().is_none_or(|r| r == run_id)
+    }
+
     #[must_use]
     pub fn new(
         project: impl Into<String>,
@@ -563,6 +597,7 @@ impl FleetCorrection {
             corrects_experiment_seq,
             corrected_verdict,
             reason: reason.into(),
+            corrects_run_id: None,
         }
     }
 
@@ -588,7 +623,13 @@ impl FleetCorrection {
             self.corrected_verdict.as_str()
         );
         push_json_esc(&mut out, &self.reason);
-        out.push_str("\"}");
+        out.push('"');
+        if let Some(run) = &self.corrects_run_id {
+            out.push_str(",\"corrects_run_id\":\"");
+            push_json_esc(&mut out, run);
+            out.push('"');
+        }
+        out.push('}');
         out
     }
 }
@@ -646,7 +687,7 @@ pub fn read_fleet_incumbent_from(
 ) -> Option<ExperimentRecord> {
     let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
     let contents = fs::read_to_string(path).ok()?;
-    let mut demoted: Vec<u64> = Vec::new();
+    let mut demoted: Vec<(u64, Option<String>)> = Vec::new();
     let mut promoted: Vec<ExperimentRecord> = Vec::new();
     for line in contents.lines() {
         if extract_str_field(line, "\"project\":").as_deref() != Some(project)
@@ -657,11 +698,12 @@ pub fn read_fleet_incumbent_from(
         }
         if line.contains(CORRECTION_KIND_NEEDLE) {
             if let Some(seq) = extract_u64_field(line, "\"corrects_experiment_seq\":") {
+                let key = (seq, extract_str_field(line, "\"corrects_run_id\":"));
                 if extract_str_field(line, "\"corrected_verdict\":").as_deref() == Some("promoted")
                 {
-                    demoted.retain(|&s| s != seq);
+                    demoted.retain(|d| *d != key);
                 } else {
-                    demoted.push(seq);
+                    demoted.push(key);
                 }
             }
             continue;
@@ -677,7 +719,11 @@ pub fn read_fleet_incumbent_from(
     }
     promoted
         .into_iter()
-        .filter(|r| !demoted.contains(&r.experiment_seq))
+        .filter(|r| {
+            !demoted.iter().any(|(seq, run)| {
+                *seq == r.experiment_seq && run.as_deref().is_none_or(|x| x == r.run_id)
+            })
+        })
         .max_by(|a, b| {
             a.generation
                 .cmp(&b.generation)
@@ -1070,6 +1116,7 @@ impl FleetCorrection {
         r.corrects_experiment_seq = Some(self.corrects_experiment_seq);
         r.corrected_verdict = Some(self.corrected_verdict.into());
         r.reason = Some(self.reason.clone());
+        r.corrects_run_id.clone_from(&self.corrects_run_id);
         r
     }
 
@@ -1095,6 +1142,7 @@ impl FleetCorrection {
             corrects_experiment_seq: extract_u64_field(line, "\"corrects_experiment_seq\":")?,
             corrected_verdict: verdict,
             reason: extract_str_field(line, "\"reason\":").unwrap_or_default(),
+            corrects_run_id: extract_str_field(line, "\"corrects_run_id\":"),
         })
     }
 }

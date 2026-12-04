@@ -240,7 +240,17 @@ impl<E: Env> VecEnv<E> {
 /// macro call — zero `unsafe extern "C"` boilerplate required!
 pub trait CartridgeEnv: Sized + Send + 'static {
     /// Construct a new cartridge environment instance for `(seed, param0)`.
-    fn create(seed: u64, param0: i32) -> Self;
+    ///
+    /// Optional when every export uses the constructor form
+    /// `export_cabi_env!(prefix, MyWorld, my_ctor)` (`v0.10.0`); the plain form calls this and
+    /// panics with a clear message if it was not implemented.
+    fn create(_seed: u64, _param0: i32) -> Self {
+        panic!(
+            "CartridgeEnv::create is not implemented for {}: implement it or export with a \
+             constructor (`export_cabi_env!(prefix, Type, ctor)`)",
+            std::any::type_name::<Self>()
+        )
+    }
 
     /// Observation vector width (`obs_out.len()`).
     fn obs_dim(&self) -> usize;
@@ -252,8 +262,13 @@ pub trait CartridgeEnv: Sized + Send + 'static {
     fn reset(&mut self, rng: &mut Rng, obs_out: &mut [f32]);
 
     /// Advance one step with `action`, write next observation into `obs_out`, and return
-    /// `(reward, done)` (`0` allocs).
-    fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+    /// `(reward, done)` (`0` allocs). Defaults to [`Self::step_ext`] with
+    /// `done = terminated || truncated` (`v0.10.0`). **Implement at least one of `step` and
+    /// `step_ext`**; each defaults to the other.
+    fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool) {
+        let s = self.step_ext(action, rng, obs_out);
+        (s.reward, s.terminated || s.truncated)
+    }
 
     /// Like [`Self::step`] but distinguishes termination from truncation (time limit, data
     /// end, `v0.9.6`). Defaults to `step` with `truncated = false`. Both end the episode in the
@@ -307,8 +322,15 @@ impl<T: CartridgeEnv> Env for CartridgeEnvAdapter<T> {
 /// `export_cabi_env!(multi my_prefix, MyWorld);`). `watt-train` passes one `i32` per action head
 /// (`--act-sizes 6,5,3`), borrowed zero-copy as `&[i32]`.
 pub trait CartridgeMultiEnv: Sized + Send + 'static {
-    /// Construct a new cartridge environment instance for `(seed, param0)`.
-    fn create(seed: u64, param0: i32) -> Self;
+    /// Construct a new cartridge environment instance for `(seed, param0)`. Optional with the
+    /// constructor export form (see [`CartridgeEnv::create`]).
+    fn create(_seed: u64, _param0: i32) -> Self {
+        panic!(
+            "CartridgeMultiEnv::create is not implemented for {}: implement it or export with \
+             a constructor (`export_cabi_env!(multi prefix, Type, ctor)`)",
+            std::any::type_name::<Self>()
+        )
+    }
 
     /// Observation vector width (`obs_out.len()`).
     fn obs_dim(&self) -> usize;
@@ -320,8 +342,12 @@ pub trait CartridgeMultiEnv: Sized + Send + 'static {
     fn reset(&mut self, rng: &mut Rng, obs_out: &mut [f32]);
 
     /// Advance one step with one action per head, write the next observation into `obs_out`,
-    /// and return `(reward, done)` (`0` allocs).
-    fn step(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+    /// and return `(reward, done)` (`0` allocs). Defaults to [`Self::step_ext`]; implement at
+    /// least one of the two (`v0.10.0`).
+    fn step(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool) {
+        let s = self.step_ext(actions, rng, obs_out);
+        (s.reward, s.terminated || s.truncated)
+    }
 
     /// Like [`Self::step`] but distinguishes termination from truncation (`v0.9.6`).
     fn step_ext(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> CartridgeStep {

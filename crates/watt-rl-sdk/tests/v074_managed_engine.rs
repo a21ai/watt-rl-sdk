@@ -365,6 +365,21 @@ fn autoloop_scheduler_trigger_now_fires_immediately() {
     cfg.min_new_steps = 1_000_000;
     cfg.min_interval_secs = 86_400;
 
+    // Disabled by default: no thread, nothing submitted, even when triggered.
+    let off = AutoLoopScheduler::spawn(
+        cfg.clone(),
+        &dir,
+        Duration::from_millis(10),
+        60,
+        RetrainCounts::default,
+        |_spec: &watt_rl_sdk::autoloop::SandboxJobSpec| -> Result<String, String> {
+            Ok("never".into())
+        },
+    )
+    .unwrap();
+    assert!(!off.is_running());
+    cfg.schedule_secs = Some(86_400);
+
     let submitted = Arc::new(AtomicUsize::new(0));
     let sub_bg = Arc::clone(&submitted);
     let mut sched = AutoLoopScheduler::spawn(

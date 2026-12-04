@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use watt_rl_sdk::fleet_lineage_path;
 
 use crate::train::{TrainJobStatus, WattTrainClient};
@@ -266,6 +266,17 @@ pub trait AutopilotCheck {
     fn name(&self) -> &str;
     /// Run the check.
     fn check(&self, snapshot: &AutopilotSnapshot) -> DomainCheckResult;
+
+    /// Run the check seeing the results of the checks that ran before it in the same
+    /// [`AutopilotSnapshot::collect_with_checks`] call (`v0.10.0`), e.g. a "live but
+    /// disarmed" check reading an earlier process check's PIDs. Defaults to [`Self::check`].
+    fn check_with_prior(
+        &self,
+        snapshot: &AutopilotSnapshot,
+        _prior: &[DomainCheckResult],
+    ) -> DomainCheckResult {
+        self.check(snapshot)
+    }
 }
 
 impl<F> AutopilotCheck for (&str, F)
@@ -333,15 +344,16 @@ impl AutopilotSnapshot {
         F: FnOnce() -> serde_json::Value,
     {
         let snapshot = Self::collect(cfg, train_client, domain_health_fn);
-        let results: Vec<DomainCheckResult> = checks
-            .iter()
-            .map(|c| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.check(&snapshot)))
-                    .unwrap_or_else(|_| {
-                        DomainCheckResult::new(c.name(), CheckStatus::Fail, "check panicked")
-                    })
-            })
-            .collect();
+        let mut results: Vec<DomainCheckResult> = Vec::with_capacity(checks.len());
+        for c in checks {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.check_with_prior(&snapshot, &results)
+            }))
+            .unwrap_or_else(|_| {
+                DomainCheckResult::new(c.name(), CheckStatus::Fail, "check panicked")
+            });
+            results.push(r);
+        }
         let overall = results
             .iter()
             .map(|r| r.status)
@@ -408,12 +420,85 @@ fn git_head(repo_dir: &Path) -> Option<String> {
 
 /// Result of a process probe (`v0.9.6`). `ProbeFailed` means the probe itself could not run
 /// (e.g. `pgrep` missing or erroring), which is different from the process being down.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ProcessState {
     Running { pids: Vec<u32> },
     NotRunning,
     ProbeFailed { error: String },
+}
+
+impl ProcessState {
+    /// The process state a [`ProcessCheck`] recorded in its result data (`v0.10.0`).
+    #[must_use]
+    pub fn from_check(result: &DomainCheckResult) -> Option<Self> {
+        serde_json::from_value(result.data.get("state_detail")?.clone()).ok()
+    }
+}
+
+/// Details of one running process (`ps`, `v0.10.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub cpu_pct: f32,
+    pub rss_kb: u64,
+    pub cmdline: String,
+}
+
+/// Parse `ps` elapsed time `[[dd-]hh:]mm:ss`.
+fn parse_etime(s: &str) -> Option<u64> {
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [m, sec] => (0, *m, *sec),
+        [h, m, sec] => (*h, *m, *sec),
+        _ => return None,
+    };
+    Some(days * 86_400 + h * 3600 + m * 60 + sec)
+}
+
+/// Uptime, CPU, RSS and command line for `pids` in one `ps` call (portable `etime` format).
+#[must_use]
+pub fn process_details(pids: &[u32]) -> Vec<ProcessInfo> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(o) = Command::new("ps")
+        .args(["-o", "pid=,etime=,%cpu=,rss=,command=", "-p", &list])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let uptime_secs = parse_etime(it.next()?)?;
+            let cpu_pct = it.next()?.parse().ok()?;
+            let rss_kb = it.next()?.parse().ok()?;
+            let cmdline = it.collect::<Vec<_>>().join(" ");
+            Some(ProcessInfo {
+                pid,
+                uptime_secs,
+                cpu_pct,
+                rss_kb,
+                cmdline,
+            })
+        })
+        .collect()
 }
 
 /// Probe whether a process whose full command line contains `pattern` is running
@@ -493,8 +578,22 @@ impl AutopilotCheck for ProcessCheck {
                 (CheckStatus::Warn, format!("probe failed: {error}"))
             }
         };
-        DomainCheckResult::new(&self.name, status, detail)
-            .with_data(serde_json::to_value(&state).unwrap_or_default())
+        let processes = match &state {
+            ProcessState::Running { pids } => process_details(pids),
+            _ => Vec::new(),
+        };
+        let mut data = serde_json::to_value(&state).unwrap_or_default();
+        if let serde_json::Value::Object(map) = &mut data {
+            map.insert(
+                "state_detail".into(),
+                serde_json::to_value(&state).unwrap_or_default(),
+            );
+            map.insert(
+                "processes".into(),
+                serde_json::to_value(&processes).unwrap_or_default(),
+            );
+        }
+        DomainCheckResult::new(&self.name, status, detail).with_data(data)
     }
 }
 
@@ -677,6 +776,17 @@ fn inspect_lineage(path: &Path, now_ms: i64) -> (Option<u64>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps_etime_parses_all_forms() {
+        assert_eq!(parse_etime("05:07"), Some(307));
+        assert_eq!(parse_etime("01:05:07"), Some(3907));
+        assert_eq!(parse_etime("2-01:05:07"), Some(2 * 86_400 + 3907));
+        assert_eq!(parse_etime("x"), None);
+        let me = process_details(&[std::process::id()]);
+        assert_eq!(me.len(), 1);
+        assert!(me[0].rss_kb > 0 && !me[0].cmdline.is_empty());
+    }
     use watt_rl_sdk::{
         append_fleet_experiment_to, ExperimentRecord, ExperimentVerdict, MetricDirection,
     };

@@ -847,6 +847,8 @@ fn v06_autoloop_scheduler_and_simd_256_bank_scan_perf() {
         watt_rl_sdk::AutoRetrainConfig::default_for("test-vert", "https://github.com/a21ai/watt");
     cfg.min_new_steps = 5;
     cfg.min_interval_secs = 3600;
+    assert!(!cfg.schedule_enabled(), "off by default (v0.10.0)");
+    cfg.schedule_secs = Some(3600);
     let submitted = Arc::new(AtomicU64::new(0));
     let sub_bg = Arc::clone(&submitted);
     let mut sched = watt_rl_sdk::AutoLoopScheduler::spawn(

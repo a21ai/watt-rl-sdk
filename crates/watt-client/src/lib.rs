@@ -33,9 +33,9 @@ pub use autoloop_runner::{
     AutoLoopRunner, EvalRole, ExportedDataset, ExportedShard,
 };
 pub use autopilot::{
-    probe_process, ActiveJobSummary, AutopilotCheck, AutopilotCheckConfig, AutopilotReport,
-    AutopilotSnapshot, CheckStatus, DomainCheckResult, EndpointCheck, GitProbe,
-    LedgerCompletenessCheck, ProcessCheck, ProcessState,
+    probe_process, process_details, ActiveJobSummary, AutopilotCheck, AutopilotCheckConfig,
+    AutopilotReport, AutopilotSnapshot, CheckStatus, DomainCheckResult, EndpointCheck, GitProbe,
+    LedgerCompletenessCheck, ProcessCheck, ProcessInfo, ProcessState,
 };
 pub use cabi_sign::{
     load_or_generate_signing_key, sign_cabi_library, verify_cabi_library, SignedCabiLib,
