@@ -350,6 +350,8 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         };
         if c.moe_experts.is_none() {
             c.moe_top_k = None;
+        } else if c.moe_top_k.is_none() {
+            c.moe_top_k = Some(2);
         }
         if c.attn_every.is_none() {
             c.attn_window = None;
@@ -437,6 +439,24 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
             }));
         }
     }
+    // Optional blocks on/off: the recipe's choices are prior centers, not rules.
+    let mut t = base.clone();
+    if base.moe_experts.is_some() {
+        t.moe_experts = None;
+    } else {
+        t.moe_experts = Some(4);
+    }
+    push(t);
+    let mut t = base.clone();
+    t.attn_every = if base.attn_every.is_some() {
+        None
+    } else {
+        base.layers
+    };
+    push(t);
+    let mut t = base.clone();
+    t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
+    push(t);
     if let Some(n) = base.n_records {
         let r = crate::recipe::derive_recipe(
             n,
@@ -484,6 +504,17 @@ pub fn plan(
     history: &[ExperimentOutcome],
     dataset: Option<&DatasetEvent>,
 ) -> Vec<PlannedJob> {
+    plan_with_law(base, history, dataset, None)
+}
+
+/// [`plan`] plus the size a fitted [`ScalingLaw`] predicts is best (a refit prior center).
+#[must_use]
+pub fn plan_with_law(
+    base: &TrainJobSpec,
+    history: &[ExperimentOutcome],
+    dataset: Option<&DatasetEvent>,
+    law: Option<&ScalingLaw>,
+) -> Vec<PlannedJob> {
     let mut base = base.clone();
     if let Some(d) = dataset {
         base.dataset_manifest_url = Some(d.manifest_url.clone());
@@ -493,7 +524,16 @@ pub fn plan(
     }
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
-    let candidates = plan_grid(&feats, latency);
+    let mut candidates = plan_grid(&feats, latency);
+    if let (Some(law), Some(n), Some(l)) = (law, feats.n_records, feats.layers) {
+        if let Some(h) = law.best_hidden(n, l, latency) {
+            let mut c = feats.clone();
+            c.hidden = Some(h);
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+    }
     rank_candidates(history, &candidates)
         .into_iter()
         .filter_map(|score| {
@@ -608,4 +648,164 @@ pub fn parse_plan(text: &str) -> Result<Vec<PlannedJob>, crate::SchemaError> {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scaling law: refit the recipe's prior centers from the ledger
+// ---------------------------------------------------------------------------------------------
+
+/// One scored run for the scaling-law fit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalingPoint {
+    /// Backbone parameters (`12 · layers · hidden²`, the recipe's units).
+    pub params: f64,
+    pub n_records: f64,
+    pub gpu_minutes: f64,
+    /// Chain-linked Elo of the run (`control::elo_timeline`).
+    pub elo: f64,
+}
+
+/// `Elo ≈ a + b·ln P + c·(ln P)² + d·ln D + e·ln C`, least squares over the ledger (per
+/// project, or pooled across projects). `c < 0` gives an interior optimum in model size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalingLaw {
+    pub coef: [f64; 5],
+    pub points: usize,
+}
+
+/// Recipe units of a config's size (`None` without hidden and layers).
+#[must_use]
+pub fn params_of(f: &ConfigFeatures) -> Option<f64> {
+    let (h, l) = (f64::from(f.hidden?), f64::from(f.layers?));
+    Some(12.0 * l * h * h)
+}
+
+/// Fit [`ScalingLaw`] (needs at least 8 points with positive sizes; `None` otherwise or when
+/// the system is singular).
+#[must_use]
+pub fn fit_scaling_law(points: &[ScalingPoint]) -> Option<ScalingLaw> {
+    let rows: Vec<([f64; 5], f64)> = points
+        .iter()
+        .filter(|p| p.params > 0.0 && p.n_records > 0.0 && p.gpu_minutes > 0.0 && p.elo.is_finite())
+        .map(|p| {
+            let lp = p.params.ln();
+            (
+                [1.0, lp, lp * lp, p.n_records.ln(), p.gpu_minutes.ln()],
+                p.elo,
+            )
+        })
+        .collect();
+    if rows.len() < 8 {
+        return None;
+    }
+    // Normal equations (5×5) with a small ridge for stability.
+    let mut a = [[0.0f64; 6]; 5];
+    for (x, y) in &rows {
+        for i in 0..5 {
+            for j in 0..5 {
+                a[i][j] += x[i] * x[j];
+            }
+            a[i][5] += x[i] * y;
+        }
+    }
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] += 1e-6;
+    }
+    for col in 0..5 {
+        let piv = (col..5).max_by(|&r, &q| a[r][col].abs().total_cmp(&a[q][col].abs()))?;
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        let pivot = a[col];
+        for (r, row) in a.iter_mut().enumerate() {
+            if r != col {
+                let f = row[col] / pivot[col];
+                for (x, p) in row.iter_mut().zip(pivot).skip(col) {
+                    *x -= f * p;
+                }
+            }
+        }
+    }
+    let mut coef = [0.0f64; 5];
+    for (i, c) in coef.iter_mut().enumerate() {
+        *c = a[i][5] / a[i][i];
+    }
+    coef.iter().all(|c| c.is_finite()).then_some(ScalingLaw {
+        coef,
+        points: rows.len(),
+    })
+}
+
+impl ScalingLaw {
+    /// Predicted Elo.
+    #[must_use]
+    pub fn predict(&self, p: &ScalingPoint) -> f64 {
+        let lp = p.params.ln();
+        let c = self.coef;
+        c[0] + c[1] * lp + c[2] * lp * lp + c[3] * p.n_records.ln() + c[4] * p.gpu_minutes.ln()
+    }
+
+    /// The hidden width (multiple of 32) at the fitted size optimum for `layers`, capped by
+    /// the latency budget; `None` without an interior optimum (`c ≥ 0`).
+    #[must_use]
+    pub fn best_hidden(
+        &self,
+        _n_records: u64,
+        layers: u32,
+        latency_budget_us: Option<u32>,
+    ) -> Option<u32> {
+        if self.coef[2] >= 0.0 {
+            return None;
+        }
+        let p_star = (-self.coef[1] / (2.0 * self.coef[2])).exp();
+        let mut h = (p_star / (12.0 * f64::from(layers.max(1)))).sqrt();
+        h = ((h / 32.0).round() * 32.0).clamp(
+            crate::recipe::MIN_HIDDEN as f64,
+            crate::recipe::MAX_HIDDEN as f64,
+        );
+        let mut h = h as u32;
+        if let Some(b) = latency_budget_us {
+            while h > crate::recipe::MIN_HIDDEN as u32
+                && crate::recipe::est_step_us(
+                    h as usize,
+                    layers as usize,
+                    64,
+                    crate::recipe::CpuProfile::default(),
+                ) > f64::from(b)
+            {
+                h -= 32;
+            }
+        }
+        Some(h)
+    }
+}
+
+/// The latency-bound student of a teacher job (distillation): the derived recipe under the
+/// budget, trained from the teacher's checkpoint (`distill_from`). Only students are
+/// promotion candidates when a budget exists.
+#[must_use]
+pub fn student_of(
+    teacher: &TrainJobSpec,
+    teacher_checkpoint: &str,
+    n_records: u64,
+    latency_budget_us: u32,
+) -> TrainJobSpec {
+    let r = crate::recipe::derive_recipe(
+        n_records,
+        Some(f64::from(latency_budget_us)),
+        crate::recipe::CpuProfile::default(),
+    );
+    let mut s = teacher.clone();
+    s.name = format!("{}-student", teacher.name);
+    if let Some(c) = s.wt02.as_mut() {
+        c.hidden = u32::try_from(r.backbone.hidden).ok();
+        c.layers = u32::try_from(r.backbone.layers).ok();
+        c.deltanet_heads = (c.arch.as_deref() == Some("deltanet"))
+            .then(|| u32::try_from(r.backbone.n_heads).ok())
+            .flatten();
+        c.latency_budget_us = Some(latency_budget_us);
+        c.distill_from = Some(teacher_checkpoint.to_string());
+    }
+    s
 }

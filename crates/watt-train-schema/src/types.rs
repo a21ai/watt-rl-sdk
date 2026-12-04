@@ -281,6 +281,14 @@ pub struct Wt02TrainConfig {
     /// builder; `None` = `watt-train`'s newest-fraction rule).
     #[cfg_attr(feature = "serde", serde(default))]
     pub val_from_ms: Option<i64>,
+    /// The project spec (`r2://.../spec-<version>.json`): labels come from its outcomes
+    /// (`outcome::evaluate`), heads and losses from their value types. Staged to a local file
+    /// by the job runner.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub spec: Option<String>,
+    /// Teacher checkpoint (`r2://...`) to distill this (latency-bound) student from.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub distill_from: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -340,6 +348,8 @@ impl Default for Wt02TrainConfig {
             vod_head: false,
             latency_budget_us: None,
             val_from_ms: None,
+            spec: None,
+            distill_from: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),

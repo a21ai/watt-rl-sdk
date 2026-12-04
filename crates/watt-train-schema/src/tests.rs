@@ -1053,6 +1053,75 @@ mod plan {
     }
 
     #[test]
+    fn plan_toggles_optional_blocks_and_fits_a_scaling_law() {
+        let d = dataset();
+        let base = base_job(&d, None);
+        let planned = plan(&base, &[], Some(&d));
+        let f0 = features_from_job(&base, Some(d.n_records));
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.features.moe_experts.is_some() != f0.moe_experts.is_some()),
+            "MoE on/off"
+        );
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.features.attn_every.is_some() != f0.attn_every.is_some()),
+            "SWA on/off"
+        );
+        assert!(
+            planned.iter().any(|p| p.features.loops != f0.loops),
+            "loops on/off"
+        );
+        assert!(
+            planned.iter().any(|p| p.features.hidden > f0.hidden),
+            "a larger candidate"
+        );
+        for p in &planned {
+            p.job.validate().unwrap();
+        }
+        // Synthetic ledger with an optimum at P* = e^14 (≈1.2M params).
+        let pts: Vec<ScalingPoint> = (0..12)
+            .map(|i| {
+                let lp = 11.0 + f64::from(i) * 0.5;
+                let lp_star = 14.0;
+                ScalingPoint {
+                    params: lp.exp(),
+                    n_records: 90_000.0 + f64::from(i) * 1000.0,
+                    gpu_minutes: 10.0 + f64::from(i),
+                    elo: 1000.0 - 5.0 * (lp - lp_star).powi(2),
+                }
+            })
+            .collect();
+        let law = fit_scaling_law(&pts).unwrap();
+        assert!(law.coef[2] < 0.0);
+        let h = law.best_hidden(90_000, 4, None).unwrap();
+        let expect = ((14.0f64.exp() / 48.0).sqrt() / 32.0).round() as u32 * 32;
+        assert_eq!(h, expect);
+        assert!(fit_scaling_law(&pts[..5]).is_none(), "too few points");
+        let with_law = plan_with_law(&base, &[], Some(&d), Some(&law));
+        assert!(with_law.iter().any(|p| p.features.hidden == Some(h)));
+        // Distillation: the student is latency-bound and points at the teacher.
+        let s = student_of(
+            &base,
+            "r2://asg-glass/teacher.safetensors",
+            d.n_records,
+            100,
+        );
+        let c = s.wt02.as_ref().unwrap();
+        assert_eq!(
+            c.distill_from.as_deref(),
+            Some("r2://asg-glass/teacher.safetensors")
+        );
+        assert!(c.hidden.unwrap() < base.wt02.as_ref().unwrap().hidden.unwrap());
+        assert!(
+            s.validate().unwrap_err().message.contains("distill_from"),
+            "NotYet until watt-train lands it"
+        );
+    }
+
+    #[test]
     fn plan_ranks_valid_jobs_and_roundtrips() {
         let d = dataset();
         let base = base_job(&d, None);

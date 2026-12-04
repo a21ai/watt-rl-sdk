@@ -21,6 +21,7 @@ pub mod dataset;
 pub mod embed;
 pub mod hot;
 pub mod llm;
+pub mod mind_sync;
 pub mod pack;
 pub mod project;
 pub mod promote;
