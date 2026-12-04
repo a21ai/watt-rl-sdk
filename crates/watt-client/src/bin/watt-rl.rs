@@ -6,45 +6,61 @@
 //! watt-rl data      --tape <dir> --spec <spec.json>
 //! watt-rl timeline  --tape <dir> --spec <spec.json> <entity>
 //! watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
+//! watt-rl relabel   --tape <dir> --spec <spec.json>          (label counts per head, no training)
+//! watt-rl export    --tape <dir> --spec <spec.json> --sample N
+//! watt-rl sim       --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S]
+//!                   [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
+//! watt-rl bench     --spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]
+//! watt-rl audit     --eval <eval.json> [--top K] [--outcome NAME]   (disagreements from R2)
 //! watt-rl runs      <project> [--model M]
 //! watt-rl compare   <project> <run_a> <run_b> [--model M]
 //! watt-rl status    <project>
 //! watt-rl try       <project> --outcome 'name=<query>' [--reward 'act=<query>']
 //! watt-rl train     <project> --model M [--jobs N]   (until Watt auto-trains on sync)
 //! watt-rl backtest  <project> <outcome>
-//! watt-rl sim       <project> [--episodes N]
-//! watt-rl audit     <project> <outcome>
-//! watt-rl relabel   <project> <event_ref> <value> --reason '...'
-//! watt-rl rollback  <project> <generation>
-//! watt-rl export    <project> --sample N
+//! watt-rl rollback  <project> <generation>           (not supported by the control plane)
 //! ```
-//! Every command prints JSON with `--json`.
+//! Every command prints a human-readable summary, or JSON with `--json` (errors too:
+//! `{"error":"..."}` on stdout, non-zero exit).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use watt_client::WattConfig;
-use watt_rl_sdk::schema::outcome::{EventAccess, Query};
-use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent};
-use watt_rl_sdk::schema::spec::ProjectSpec;
+use watt_rl_sdk::schema::json::{self, Value};
+use watt_rl_sdk::schema::outcome::{EventAccess, Query, ValueType};
+use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent, TapeEvent};
+use watt_rl_sdk::schema::spec::{FieldType, JobEval, ProjectSpec};
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
+use watt_rl_sdk::wire::{parse_ledger_rows, Verdict};
 
-const USAGE: &str = "usage: watt-rl data|timeline|outcome try|runs|compare|status|try|train|backtest|sim|audit|relabel|rollback|export ... (see the module docs)";
+const USAGE: &str = "usage: watt-rl data|timeline|outcome try|relabel|export|sim|bench|audit|runs|compare|status|try|train|backtest|rollback ... [--json] (see the module docs)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let as_json = args.iter().any(|a| a == "--json");
     match run(&args) {
-        Ok(out) => {
+        Ok(out) if as_json => {
             println!("{out}");
             ExitCode::SUCCESS
         }
+        Ok(out) => {
+            print!("{}", render(args.first().map_or("", String::as_str), &out));
+            ExitCode::SUCCESS
+        }
         Err(e) => {
+            if as_json {
+                println!("{{\"error\":{}}}", js(&e));
+            }
             eprintln!("watt-rl: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
+/// Every command returns its result as JSON; [`render`] turns it into text without `--json`.
 fn run(args: &[String]) -> Result<String, String> {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
@@ -53,6 +69,11 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("outcome") if rest.first().map(String::as_str) == Some("try") => {
             outcome_try(&rest[1..])
         }
+        Some("relabel") => relabel(rest),
+        Some("export") => export(rest),
+        Some("sim") => sim(rest),
+        Some("bench") => bench(rest),
+        Some("audit") => audit(rest),
         Some("runs") => runs(rest),
         Some("compare") => compare(rest),
         Some("status") => get(&format!("/v1/projects/{}", pos(rest, 0)?)),
@@ -62,44 +83,7 @@ fn run(args: &[String]) -> Result<String, String> {
             &format!("/v1/projects/{}/backtest", pos(rest, 0)?),
             &format!("{{\"outcome\":{}}}", js(pos(rest, 1)?)),
         ),
-        Some("sim") => post(
-            &format!("/v1/projects/{}/sim", pos(rest, 0)?),
-            &format!(
-                "{{\"episodes\":{}}}",
-                opt(rest, "--episodes").unwrap_or_else(|| "100".into())
-            ),
-        ),
-        Some("audit") => get(&format!(
-            "/v1/projects/{}/audit?outcome={}",
-            pos(rest, 0)?,
-            pos(rest, 1)?
-        )),
-        Some("relabel") => post(
-            "/v1/rl/corrections",
-            &format!(
-                "{{\"project\":{},\"target\":{},\"value\":{},\"reason\":{}}}",
-                js(pos(rest, 0)?),
-                js(pos(rest, 1)?),
-                pos(rest, 2)?
-                    .parse::<f64>()
-                    .map_err(|_| "value must be a number")?,
-                js(&opt(rest, "--reason").ok_or("--reason is required")?)
-            ),
-        ),
-        Some("rollback") => post(
-            &format!("/v1/projects/{}/rollback", pos(rest, 0)?),
-            &format!(
-                "{{\"generation\":{}}}",
-                pos(rest, 1)?
-                    .parse::<u64>()
-                    .map_err(|_| "generation must be a number")?
-            ),
-        ),
-        Some("export") => get(&format!(
-            "/v1/projects/{}/export?sample={}",
-            pos(rest, 0)?,
-            opt(rest, "--sample").unwrap_or_else(|| "1000".into())
-        )),
+        Some("rollback") => rollback(rest),
         _ => Err(USAGE.to_string()),
     }
 }
@@ -108,6 +92,13 @@ fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn opt_num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T, String> {
+    opt(args, name).map_or(Ok(default), |v| {
+        v.parse()
+            .map_err(|_| format!("{name} needs a number, got `{v}`"))
+    })
 }
 
 fn positional(args: &[String]) -> Vec<&str> {
@@ -134,8 +125,154 @@ fn pos(args: &[String], i: usize) -> Result<&str, String> {
 
 fn js(s: &str) -> String {
     let mut out = String::new();
-    watt_rl_sdk::schema::json::push_str(&mut out, s);
+    json::push_str(&mut out, s);
     out
+}
+
+/// A JSON number, `null` when not finite.
+fn num(v: f64) -> String {
+    if v.is_finite() {
+        v.to_string()
+    } else {
+        "null".into()
+    }
+}
+
+// ------------------------------------------------------------------------------- text output
+
+/// Text form of a command's JSON result: `runs` as a ledger table, everything else through the
+/// generic renderer (objects as `key: value`, arrays of objects as tables).
+fn render(cmd: &str, out: &str) -> String {
+    let Ok(v) = json::parse(out) else {
+        return format!("{out}\n");
+    };
+    let mut s = String::new();
+    if cmd == "runs" {
+        if let Ok(rows) = parse_ledger_rows(out) {
+            runs_table(&rows, &mut s);
+            return s;
+        }
+    }
+    text(&v, 0, &mut s);
+    s
+}
+
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => Some("-".into()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Num(n) => Some(n.clone()),
+        Value::Str(s) => Some(s.clone()),
+        Value::Arr(_) | Value::Obj(_) => None,
+    }
+}
+
+fn compact(v: &Value) -> String {
+    scalar(v).unwrap_or_else(|| {
+        let mut s = String::new();
+        json::push_value(&mut s, v);
+        s
+    })
+}
+
+fn is_table(v: &Value) -> bool {
+    matches!(v, Value::Arr(items) if !items.is_empty() && items.iter().all(|i| matches!(i, Value::Obj(_))))
+}
+
+fn text(v: &Value, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Obj(fields) => {
+            for (k, x) in fields {
+                match (scalar(x), x) {
+                    (Some(s), _) => {
+                        let _ = writeln!(out, "{pad}{k}: {s}");
+                    }
+                    (None, Value::Arr(a)) if a.is_empty() => {
+                        let _ = writeln!(out, "{pad}{k}: []");
+                    }
+                    (None, Value::Arr(a)) if a.iter().all(|i| scalar(i).is_some()) => {
+                        let items: Vec<String> = a.iter().map(compact).collect();
+                        let _ = writeln!(out, "{pad}{k}: {}", items.join(", "));
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{pad}{k}:");
+                        text(x, indent + 2, out);
+                    }
+                }
+            }
+        }
+        Value::Arr(items) if is_table(v) => table(items, indent, out),
+        Value::Arr(items) => {
+            for x in items {
+                if let Some(s) = scalar(x) {
+                    let _ = writeln!(out, "{pad}- {s}");
+                } else {
+                    let _ = writeln!(out, "{pad}-");
+                    text(x, indent + 2, out);
+                }
+            }
+        }
+        other => {
+            let _ = writeln!(out, "{pad}{}", compact(other));
+        }
+    }
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Obj(f) => f.iter().find(|(k, _)| k == key).map(|(_, x)| x),
+        _ => None,
+    }
+}
+
+/// Columns are every key in first-seen order; nested values are shown as compact JSON.
+fn table(rows: &[Value], indent: usize, out: &mut String) {
+    let mut cols: Vec<&str> = Vec::new();
+    for r in rows {
+        if let Value::Obj(f) = r {
+            for (k, _) in f {
+                if !cols.contains(&k.as_str()) {
+                    cols.push(k);
+                }
+            }
+        }
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            cols.iter()
+                .map(|c| field(r, c).map_or_else(String::new, compact))
+                .collect()
+        })
+        .collect();
+    let header: Vec<String> = cols.iter().map(|c| (*c).to_string()).collect();
+    grid(&header, &cells, indent, out);
+}
+
+fn grid(header: &[String], cells: &[Vec<String>], indent: usize, out: &mut String) {
+    let width = |s: &str| s.chars().count();
+    let widths: Vec<usize> = (0..header.len())
+        .map(|i| {
+            cells
+                .iter()
+                .map(|r| width(&r[i]))
+                .chain([width(&header[i])])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let pad = " ".repeat(indent);
+    for row in std::iter::once(header).chain(cells.iter().map(Vec::as_slice)) {
+        let mut line = pad.clone();
+        for (i, c) in row.iter().enumerate() {
+            line.push_str(c);
+            if i + 1 < row.len() {
+                line.push_str(&" ".repeat(widths[i] - width(c) + 2));
+            }
+        }
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
 }
 
 // ------------------------------------------------------------------------------- Watt APIs
@@ -173,17 +310,72 @@ fn model_q(args: &[String]) -> String {
     opt(args, "--model").map_or_else(String::new, |m| format!("?model={m}"))
 }
 
+/// The ledger rows of a project (wire JSON). The text form shows why failed jobs failed.
 fn runs(args: &[String]) -> Result<String, String> {
-    get(&format!(
+    let rows = parse_ledger_rows(&get(&format!(
         "/v1/projects/{}/experiments{}",
         pos(args, 0)?,
         model_q(args)
-    ))
+    ))?)
+    .map_err(|e| e.to_string())?;
+    let mut out = String::from("[");
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&r.to_json());
+    }
+    out.push(']');
+    Ok(out)
+}
+
+fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
+    let header: Vec<String> = [
+        "seq",
+        "run_id",
+        "job_id",
+        "capability",
+        "verdict",
+        "score",
+        "reason",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let opt_s = |v: Option<&str>| v.unwrap_or("-").to_string();
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            // Failed (and cancelled) jobs have no score: their reason/notes say why.
+            let why = if r.verdict == Some(Verdict::Failed) {
+                r.reason
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(r.notes.as_deref())
+                    .unwrap_or("(no reason recorded)")
+                    .to_string()
+            } else {
+                String::new()
+            };
+            vec![
+                r.experiment_seq.map_or("-".into(), |s| s.to_string()),
+                opt_s(r.run_id.as_deref()),
+                opt_s(r.job_id.as_deref()),
+                r.capability.clone(),
+                r.verdict
+                    .map_or(r.kind.as_str(), Verdict::as_str)
+                    .to_string(),
+                r.score.map_or("-".into(), |s| format!("{s:.4}")),
+                why,
+            ]
+        })
+        .collect();
+    grid(&header, &cells, 0, out);
 }
 
 fn compare(args: &[String]) -> Result<String, String> {
     let (p, a, b) = (pos(args, 0)?, pos(args, 1)?, pos(args, 2)?);
-    let rows = watt_rl_sdk::schema::control::parse_ledger_rows(&get(&format!(
+    let rows = parse_ledger_rows(&get(&format!(
         "/v1/projects/{p}/experiments{}",
         model_q(args)
     ))?)
@@ -212,13 +404,28 @@ fn compare(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
+/// Rollback is an operator decision Mission Control does not expose: there is no rollback
+/// endpoint and no rollback wire type in `watt-train-schema::control`, and a champion only
+/// changes through `spec::decide` on a lockbox eval. Fails with that reason.
+fn rollback(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let generation: u64 = pos(args, 1)?
+        .parse()
+        .map_err(|_| "generation must be a number")?;
+    Err(format!(
+        "rollback {p} to generation {generation}: not supported by the control plane \
+         (Mission Control has no champion-rollback endpoint and watt-train-schema defines no \
+         rollback wire type; a champion changes only through spec::decide on a lockbox eval)"
+    ))
+}
+
 /// Submit the planner's best jobs for the model's latest dataset (`/plan`, or planned locally
 /// from the latest `DatasetEvent` when Watt has no plan yet). Prints the job ids.
 fn train(args: &[String]) -> Result<String, String> {
     use watt_rl_sdk::planner;
     let p = pos(args, 0)?;
     let model = opt(args, "--model").ok_or("--model is required")?;
-    let jobs: usize = opt(args, "--jobs").map_or(Ok(1), |n| n.parse().map_err(|_| "--jobs N"))?;
+    let jobs: usize = opt_num(args, "--jobs", 1)?;
     let cfg = WattConfig::from_env(Some("watt-rl"))?;
     let control = watt_client::WattControlClient::new(&cfg);
     let mut planned = control.fetch_plan(p, &model)?;
@@ -272,25 +479,107 @@ fn try_spec(args: &[String]) -> Result<String, String> {
     )
 }
 
+// ------------------------------------------------------------------------------- audit
+
+/// Top confident-disagreement rows of a job's lockbox eval: the `disagreements` artifact of
+/// its `eval.json` ([`JobEval`]), fetched from R2 (`WATT_R2_*`) and verified. The artifact is a
+/// JSON array (or JSON Lines) of row objects; rows are ordered by `confidence` (descending,
+/// rows without one last) and `--outcome` keeps rows whose `outcome` (or `head`) matches.
+fn audit(args: &[String]) -> Result<String, String> {
+    let path = opt(args, "--eval").ok_or(
+        "--eval <eval.json> is required (Mission Control serves no job eval.json endpoint)",
+    )?;
+    let top: usize = opt_num(args, "--top", 20)?;
+    let outcome = opt(args, "--outcome");
+    let eval =
+        JobEval::from_json(&std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)
+            .map_err(|e| format!("{path}: {e}"))?;
+    let art = eval.disagreements.as_ref().ok_or_else(|| {
+        format!(
+            "job {}: eval.json has no disagreements artifact",
+            eval.job_id
+        )
+    })?;
+    let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
+    let bytes = store.get_bytes(art)?;
+    let body = String::from_utf8(bytes).map_err(|_| "disagreements artifact is not UTF-8")?;
+    let mut rows = match json::parse(&body) {
+        Ok(Value::Arr(items)) => items,
+        Ok(other) => vec![other],
+        Err(_) => body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| json::parse(l).map_err(|e| format!("disagreements: {e}")))
+            .collect::<Result<_, _>>()?,
+    };
+    let total = rows.len();
+    if let Some(o) = &outcome {
+        rows.retain(|r| {
+            let named = |k| match field(r, k) {
+                Some(Value::Str(s)) => Some(s == o),
+                _ => None,
+            };
+            named("outcome").or_else(|| named("head")).unwrap_or(true)
+        });
+    }
+    let confidence = |r: &Value| match field(r, "confidence") {
+        Some(Value::Num(n)) => n.parse::<f64>().unwrap_or(f64::NEG_INFINITY),
+        _ => f64::NEG_INFINITY,
+    };
+    rows.sort_by(|a, b| confidence(b).total_cmp(&confidence(a)));
+    rows.truncate(top);
+    let mut out = format!(
+        "{{\"job_id\":{},\"run_id\":{},\"lockbox\":{},\"total\":{total},\"shown\":{},\"rows\":[",
+        js(&eval.job_id),
+        js(&eval.run_id),
+        js(&eval.lockbox_version_id),
+        rows.len()
+    );
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json::push_value(&mut out, r);
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
 // ------------------------------------------------------------------------------- local tape
+
+fn load_spec(args: &[String]) -> Result<ProjectSpec, String> {
+    let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
+    let spec = ProjectSpec::from_json(
+        &std::fs::read_to_string(&spec_path).map_err(|e| format!("{spec_path}: {e}"))?,
+    )
+    .map_err(|e| e.to_string())?;
+    spec.validate().map_err(|e| e.to_string())?;
+    Ok(spec)
+}
+
+/// One tape record, decoded.
+struct Rec {
+    tenant: u32,
+    group: Option<u64>,
+    global: bool,
+    kind: u16,
+    ts: i64,
+    features: Vec<f32>,
+}
 
 struct Tape {
     spec: CompiledSpec,
-    /// Records per tenant in stream order: `(kind, ts, features)`.
-    entities: BTreeMap<u32, Vec<(u16, i64, Vec<f32>)>>,
+    /// Every record in tape order.
+    recs: Vec<Rec>,
+    /// Record indices per tenant, in stream order.
+    entities: BTreeMap<u32, Vec<usize>>,
     end_ms: i64,
     dupes: usize,
     days: Vec<i64>,
 }
 
 fn load(args: &[String]) -> Result<Tape, String> {
-    let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
-    let spec = ProjectSpec::from_json(
-        &std::fs::read_to_string(&spec_path).map_err(|e| format!("{spec_path}: {e}"))?,
-    )
-    .map_err(|e| e.to_string())?
-    .compile()
-    .map_err(|e| e.to_string())?;
+    let spec = load_spec(args)?.compile().map_err(|e| e.to_string())?;
     let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{dir}: {e}"))?
@@ -299,29 +588,38 @@ fn load(args: &[String]) -> Result<Tape, String> {
         .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
         .collect();
     files.sort();
-    let mut entities: BTreeMap<u32, Vec<(u16, i64, Vec<f32>)>> = BTreeMap::new();
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut entities: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let (mut end_ms, mut dupes) = (i64::MIN, 0usize);
     let mut days = Vec::new();
-    let mut obs = vec![0.0f32; spec.spec.events.obs_dim as usize];
+    let obs_dim = spec.spec.events.obs_dim as usize;
     for f in &files {
         let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let mut r = Wt02ShardReader::new(&bytes).map_err(|e| e.to_string())?;
         while let Some(raw) = r.next_raw() {
             let rec = TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-            let n = rec.copy_features_into(&mut obs);
-            obs[n..].fill(0.0);
+            let mut features = vec![0.0f32; obs_dim];
+            rec.copy_features_into(&mut features);
             let evs = entities.entry(rec.tenant_id).or_default();
-            if evs
-                .last()
-                .is_some_and(|l| l.0 == rec.stream_id && l.1 == rec.ts_ms && l.2 == obs)
-            {
+            if evs.last().is_some_and(|&l| {
+                let p = &recs[l];
+                p.kind == rec.stream_id && p.ts == rec.ts_ms && p.features == features
+            }) {
                 dupes += 1;
             }
-            evs.push((rec.stream_id, rec.ts_ms, obs.clone()));
+            evs.push(recs.len());
+            recs.push(Rec {
+                tenant: rec.tenant_id,
+                group: rec.group_id(),
+                global: rec.is_global(),
+                kind: rec.stream_id,
+                ts: rec.ts_ms,
+                features,
+            });
             end_ms = end_ms.max(rec.ts_ms);
             let d = rec.ts_ms.div_euclid(86_400_000);
-            if days.last() != Some(&d) && !days.contains(&d) {
+            if !days.contains(&d) {
                 days.push(d);
             }
         }
@@ -329,6 +627,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
     days.sort_unstable();
     Ok(Tape {
         spec,
+        recs,
         entities,
         end_ms,
         dupes,
@@ -336,28 +635,26 @@ fn load(args: &[String]) -> Result<Tape, String> {
     })
 }
 
-fn slots<'a>(t: &'a Tape, evs: &'a [(u16, i64, Vec<f32>)]) -> Vec<SlotEvent<'a>> {
-    evs.iter()
-        .map(|(k, ts, f)| SlotEvent {
-            schema: &t.spec.spec.events,
-            kind: *k,
-            ts_ms: *ts,
-            features: f,
-        })
-        .collect()
+fn slot<'a>(t: &'a Tape, r: &'a Rec) -> SlotEvent<'a> {
+    SlotEvent {
+        schema: &t.spec.spec.events,
+        kind: r.kind,
+        ts_ms: r.ts,
+        features: &r.features,
+    }
+}
+
+fn slots<'a>(t: &'a Tape, idx: &[usize]) -> Vec<SlotEvent<'a>> {
+    idx.iter().map(|&i| slot(t, &t.recs[i])).collect()
 }
 
 fn data(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
     let kinds = &t.spec.spec.events.kinds;
     let mut per_kind = vec![0usize; kinds.len()];
-    let mut total = 0usize;
-    for evs in t.entities.values() {
-        for e in evs {
-            total += 1;
-            if let Some(c) = per_kind.get_mut(usize::from(e.0)) {
-                *c += 1;
-            }
+    for r in &t.recs {
+        if let Some(c) = per_kind.get_mut(usize::from(r.kind)) {
+            *c += 1;
         }
     }
     let gaps = t.days.windows(2).filter(|w| w[1] - w[0] > 1).count();
@@ -367,7 +664,8 @@ fn data(args: &[String]) -> Result<String, String> {
         .map(|(k, c)| format!("{}:{c}", js(k)))
         .collect();
     Ok(format!(
-        "{{\"events\":{total},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{{{}}},\"schema_hash\":{}}}",
+        "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{{{}}},\"schema_hash\":{}}}",
+        t.recs.len(),
         t.entities.len(),
         t.days.len(),
         t.dupes,
@@ -455,7 +753,484 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
         js(&q.to_string()),
         q.value_type(),
         defined as f64 / total.max(1) as f64,
-        if mean.is_finite() { mean.to_string() } else { "null".into() },
+        num(mean),
         samples.join(",")
     ))
+}
+
+/// Labels of every head rebuilt from the tape under the current spec (the same
+/// `CompiledSpec::tape_labels` `watt-train` runs, scopes included), with no retraining:
+/// labelled rows per head, coverage, and per value type the positives / mean / per-choice counts.
+fn relabel(args: &[String]) -> Result<String, String> {
+    let t = load(args)?;
+    let tape: Vec<TapeEvent<'_>> = t
+        .recs
+        .iter()
+        .map(|r| TapeEvent {
+            tenant: r.tenant,
+            group: r.group,
+            global: r.global,
+            event: slot(&t, r),
+        })
+        .collect();
+    let labels = t.spec.tape_labels(&tape, t.end_ms);
+    let spec = &t.spec.spec;
+    let types = t.spec.outcome_types();
+    let n = tape.len();
+    let mut heads = Vec::new();
+    for (i, (name, l)) in spec.head_names().iter().zip(&labels).enumerate() {
+        let mut h = format!("{{\"head\":{}", js(name));
+        let labelled = match l {
+            HeadLabels::Outcome(v) => {
+                let vals: Vec<f32> = v.iter().flatten().copied().collect();
+                if types.get(i) == Some(&ValueType::Bool) {
+                    let pos = vals.iter().filter(|x| **x > 0.5).count();
+                    h.push_str(&format!(",\"type\":\"bool\",\"positives\":{pos}"));
+                } else {
+                    let mean =
+                        vals.iter().map(|x| f64::from(*x)).sum::<f64>() / vals.len().max(1) as f64;
+                    h.push_str(&format!(
+                        ",\"type\":\"number\",\"mean\":{}",
+                        num(if vals.is_empty() { f64::NAN } else { mean })
+                    ));
+                }
+                vals.len()
+            }
+            HeadLabels::Rank(v) => {
+                h.push_str(",\"type\":\"rank\"");
+                v.iter().flatten().count()
+            }
+            HeadLabels::Act(v) => {
+                let act = &spec.acts[i - spec.outcomes.len()];
+                let mut counts = vec![0usize; act.choices.len()];
+                let mut reward = 0.0f64;
+                for a in v.iter().flatten() {
+                    if let Some(c) = counts.get_mut(usize::from(a.choice)) {
+                        *c += 1;
+                    }
+                    reward += f64::from(a.reward);
+                }
+                let k = v.iter().flatten().count();
+                let per: Vec<String> = act
+                    .choices
+                    .iter()
+                    .zip(&counts)
+                    .map(|(c, n)| format!("{}:{n}", js(c)))
+                    .collect();
+                h.push_str(&format!(
+                    ",\"type\":\"act\",\"mean_reward\":{},\"choices\":{{{}}}",
+                    num(if k == 0 { f64::NAN } else { reward / k as f64 }),
+                    per.join(",")
+                ));
+                k
+            }
+            HeadLabels::FactoredAct(v) => {
+                let k = v.iter().flatten().count();
+                let reward: f64 = v.iter().flatten().map(|a| f64::from(a.reward)).sum();
+                h.push_str(&format!(
+                    ",\"type\":\"factored_act\",\"mean_reward\":{}",
+                    num(if k == 0 { f64::NAN } else { reward / k as f64 })
+                ));
+                k
+            }
+        };
+        h.push_str(&format!(
+            ",\"labelled\":{labelled},\"coverage\":{}}}",
+            num(labelled as f64 / n.max(1) as f64)
+        ));
+        heads.push(h);
+    }
+    Ok(format!(
+        "{{\"spec_version\":{},\"events\":{n},\"tape_end_ms\":{},\"heads\":[{}]}}",
+        js(&spec.version_id()),
+        t.end_ms,
+        heads.join(",")
+    ))
+}
+
+/// `--sample N` records spread evenly over the tape, with every field decoded by the spec
+/// (numbers un-`symlog`ged, categories as variant names) and the raw slot.
+fn export(args: &[String]) -> Result<String, String> {
+    let t = load(args)?;
+    let n: usize = opt_num(args, "--sample", 10)?;
+    let total = t.recs.len();
+    let k = n.min(total);
+    let mut out = String::from("[");
+    for j in 0..k {
+        let r = &t.recs[j * total / k];
+        let e = slot(&t, r);
+        if j > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"tenant\":{},\"ts_ms\":{},\"kind\":{},\"global\":{}",
+            r.tenant,
+            r.ts,
+            js(e.kind()),
+            r.global
+        ));
+        if let Some(g) = r.group {
+            out.push_str(&format!(",\"group\":{g}"));
+        }
+        out.push_str(",\"fields\":{");
+        let mut first = true;
+        for f in &t.spec.spec.events.fields {
+            let v = match f.ty {
+                FieldType::Number => e.number(&f.name).map_or("null".into(), num),
+                FieldType::Category => e.category(&f.name).map_or("null".into(), js),
+                FieldType::Text => continue,
+            };
+            json::push_key(&mut out, &f.name, &mut first);
+            out.push_str(&v);
+        }
+        out.push_str("},\"features\":[");
+        let feats: Vec<String> = r.features.iter().map(|x| num(f64::from(*x))).collect();
+        out.push_str(&feats.join(","));
+        out.push_str("]}");
+    }
+    out.push(']');
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------- bench
+
+/// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`: the slot is copied
+/// as recorded.
+struct SlotRow<'a> {
+    entity: u64,
+    ts: i64,
+    kind: u16,
+    features: &'a [f32],
+}
+
+impl watt_rl_sdk::event::Event for SlotRow<'_> {
+    const FIELDS: &'static [watt_rl_sdk::event::FieldDesc] = &[];
+    const KINDS: &'static [&'static str] = &[];
+    // The Mind clamps to the spec's slot width.
+    const OBS_DIM: usize = usize::MAX;
+    fn entity(&self) -> u64 {
+        self.entity
+    }
+    fn ts_ms(&self) -> i64 {
+        self.ts
+    }
+    fn kind(&self) -> u16 {
+        self.kind
+    }
+    fn encode(&self, slot: &mut [f32]) {
+        let n = self.features.len().min(slot.len());
+        slot[..n].copy_from_slice(&self.features[..n]);
+        slot[n..].fill(0.0);
+    }
+    fn text(&self) -> Option<(f32, &[i8])> {
+        None
+    }
+}
+
+/// `Mind` latency on the local champion: `observe` + reading every outcome head, per event,
+/// over `--events N` events (the tape's, cycled, or synthetic zero slots over 64 entities).
+/// p50/p99 against the spec's `latency_us` budget.
+fn bench(args: &[String]) -> Result<String, String> {
+    let path = opt(args, "--champion").ok_or("--champion <file|dir> is required")?;
+    let file = if std::path::Path::new(&path).is_dir() {
+        watt_client::ChampionStore::open(&path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .champion_path()
+    } else {
+        path.into()
+    };
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let n: usize = opt_num(args, "--events", 10_000)?;
+    let (spec, recs) = if opt(args, "--tape").is_some() {
+        let t = load(args)?;
+        (t.spec.spec, t.recs)
+    } else {
+        let spec = load_spec(args)?;
+        let kinds = spec.events.kinds.len().max(1);
+        let dim = spec.events.obs_dim as usize;
+        let recs = (0..64usize)
+            .map(|i| Rec {
+                tenant: u32::try_from(i).unwrap_or(0),
+                group: None,
+                global: false,
+                kind: u16::try_from(i % kinds).unwrap_or(0),
+                ts: 0,
+                features: vec![0.0; dim],
+            })
+            .collect();
+        (spec, recs)
+    };
+    if recs.is_empty() {
+        return Err("no events to replay".into());
+    }
+    let mind = watt_rl_sdk::mind::Mind::new(&spec, &bytes, 4096).map_err(|e| e.to_string())?;
+    let heads: Vec<_> = spec
+        .outcomes
+        .iter()
+        .filter_map(|o| mind.head(&o.name))
+        .collect();
+    let mut lat_ns: Vec<u64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = &recs[i % recs.len()];
+        let lap = i / recs.len();
+        let ev = SlotRow {
+            entity: u64::from(r.tenant),
+            ts: r.ts + i64::try_from(lap).unwrap_or(0) * 1000,
+            kind: r.kind,
+            features: &r.features,
+        };
+        let t0 = Instant::now();
+        mind.observe(&ev).map_err(|e| e.to_string())?;
+        for h in &heads {
+            std::hint::black_box(mind.p(*h, ev.entity));
+        }
+        lat_ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    lat_ns.sort_unstable();
+    let q = |p: f64| {
+        let i = ((lat_ns.len() as f64 - 1.0) * p).round() as usize;
+        lat_ns[i.min(lat_ns.len() - 1)] as f64 / 1000.0
+    };
+    let (p50, p99) = (q(0.5), q(0.99));
+    let budget = spec.latency_us;
+    Ok(format!(
+        "{{\"champion\":{},\"events\":{n},\"p50_us\":{},\"p99_us\":{},\"max_us\":{},\"budget_us\":{},\"within_budget\":{}}}",
+        js(&file.display().to_string()),
+        num(p50),
+        num(p99),
+        num(q(1.0)),
+        budget.map_or("null".into(), |b| b.to_string()),
+        budget.map_or("null".into(), |b| (p99 <= f64::from(b)).to_string())
+    ))
+}
+
+// ------------------------------------------------------------------------------- sim
+
+/// Run the spec's simulator (a `watt-train ppo-cabi` cartridge: `{prefix}_create/_free/_reset/
+/// _step`) for `--episodes N` episodes per curriculum level under a uniform-random policy and
+/// print reward stats. The ABI passes one `param0`, so the levels are the first curriculum
+/// parameter's `lo`, `center` and `hi` (rounded), or `--param0`. Action heads: each act's
+/// choices (each factor's for factored acts), in spec order.
+fn sim(args: &[String]) -> Result<String, String> {
+    let spec = load_spec(args)?;
+    let sim = spec
+        .simulator
+        .as_ref()
+        .ok_or("the spec declares no simulator (ProjectSpec.simulator)")?;
+    let lib = opt(args, "--cartridge")
+        .ok_or("--cartridge <lib> (the simulator's ppo-cabi cdylib) is required")?;
+    let prefix = opt(args, "--prefix").unwrap_or_else(|| "watt_env".into());
+    let episodes: u32 = opt_num(args, "--episodes", 100)?;
+    let max_steps: u32 = opt_num(args, "--max-steps", 10_000)?;
+    let seed: u64 = opt_num(args, "--seed", 0)?;
+    let obs_dim: usize = opt_num(args, "--obs-dim", spec.events.obs_dim as usize)?;
+    let act_sizes: Vec<i32> = spec
+        .acts
+        .iter()
+        .flat_map(|a| {
+            if a.factors.is_empty() {
+                vec![a.choices.len()]
+            } else {
+                a.factors.iter().map(|f| f.choices.len()).collect()
+            }
+        })
+        .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+        .collect();
+    let param = sim.curriculum.first();
+    let mut levels: Vec<i32> = match (opt(args, "--param0"), param) {
+        (Some(p), _) => vec![p.parse().map_err(|_| "--param0 needs an integer")?],
+        (None, Some(p)) => [p.lo, p.center, p.hi]
+            .iter()
+            .map(|v| v.round() as i32)
+            .collect(),
+        (None, None) => vec![0],
+    };
+    levels.dedup();
+    let mut rows = Vec::new();
+    for &p0 in &levels {
+        let mut env = cabi::Cartridge::open(&lib, &prefix, seed, p0, obs_dim, act_sizes.len())?;
+        let r = watt_client::sim::rollout(&mut env, &act_sizes, episodes, max_steps, seed);
+        let s = r.stats();
+        rows.push(format!(
+            "{{\"param0\":{p0},\"episodes\":{},\"mean\":{},\"std\":{},\"min\":{},\"p50\":{},\"max\":{},\"mean_length\":{},\"cut\":{}}}",
+            s.episodes,
+            num(s.mean),
+            num(s.std),
+            num(s.min),
+            num(s.p50),
+            num(s.max),
+            num(s.mean_length),
+            r.cut
+        ));
+    }
+    let terms: Vec<String> = sim.reward_terms.iter().map(|t| js(t)).collect();
+    let sizes: Vec<String> = act_sizes.iter().map(i32::to_string).collect();
+    Ok(format!(
+        "{{\"simulator\":{},\"cartridge\":{},\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},\"levels\":[{}]}}",
+        js(&sim.name),
+        js(&lib),
+        sizes.join(","),
+        terms.join(","),
+        param.map_or("null".into(), |p| js(&p.name)),
+        rows.join(",")
+    ))
+}
+
+/// The `watt-train ppo-cabi` cartridge ABI, loaded with `dlopen`:
+/// `create(seed: u64, param0: i32) -> *env`, `free(env)`, `reset(env, obs)`,
+/// `step(env, actions, obs, reward, done)` (auto-resets on done).
+#[cfg(unix)]
+mod cabi {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    use watt_rl_sdk::env::MultiActionEnv;
+    use watt_rl_sdk::rng::Rng;
+
+    #[cfg_attr(target_os = "linux", link(name = "dl"))]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+    const RTLD_NOW: c_int = 2;
+    /// Extra observation room past the declared width: a cartridge writing a wider obs than
+    /// declared must not write out of bounds.
+    const OBS_SLACK: usize = 4096;
+
+    type CreateFn = unsafe extern "C" fn(u64, i32) -> *mut c_void;
+    type FreeFn = unsafe extern "C" fn(*mut c_void);
+    type ResetFn = unsafe extern "C" fn(*mut c_void, *mut f32);
+    type StepFn = unsafe extern "C" fn(*mut c_void, *const i32, *mut f32, *mut f32, *mut u8);
+
+    pub struct Cartridge {
+        env: *mut c_void,
+        free: FreeFn,
+        reset: ResetFn,
+        step: StepFn,
+        obs_dim: usize,
+        heads: usize,
+    }
+
+    // SAFETY: the env handle is owned by this value and only used through `&mut self`.
+    unsafe impl Send for Cartridge {}
+
+    fn last_error() -> String {
+        // SAFETY: dlerror returns NULL or a valid C string owned by the loader.
+        unsafe {
+            let e = dlerror();
+            if e.is_null() {
+                "unknown dlopen error".into()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    impl Cartridge {
+        pub fn open(
+            lib: &str,
+            prefix: &str,
+            seed: u64,
+            param0: i32,
+            obs_dim: usize,
+            heads: usize,
+        ) -> Result<Self, String> {
+            let c = |s: &str| CString::new(s).map_err(|_| format!("`{s}` contains NUL"));
+            let path = c(lib)?;
+            // SAFETY: loading a project's own cartridge, as `watt-train ppo-cabi` does; the
+            // symbols are cast to the documented ABI.
+            unsafe {
+                let h = dlopen(path.as_ptr(), RTLD_NOW);
+                if h.is_null() {
+                    return Err(format!("{lib}: {}", last_error()));
+                }
+                let sym = |name: &str| -> Result<*mut c_void, String> {
+                    let full = c(&format!("{prefix}_{name}"))?;
+                    let p = dlsym(h, full.as_ptr());
+                    if p.is_null() {
+                        Err(format!("{lib}: missing symbol {prefix}_{name}"))
+                    } else {
+                        Ok(p)
+                    }
+                };
+                let create = std::mem::transmute::<*mut c_void, CreateFn>(sym("create")?);
+                let free = std::mem::transmute::<*mut c_void, FreeFn>(sym("free")?);
+                let reset = std::mem::transmute::<*mut c_void, ResetFn>(sym("reset")?);
+                let step = std::mem::transmute::<*mut c_void, StepFn>(sym("step")?);
+                let env = create(seed, param0);
+                if env.is_null() {
+                    return Err(format!("{lib}: {prefix}_create returned NULL"));
+                }
+                Ok(Self {
+                    env,
+                    free,
+                    reset,
+                    step,
+                    obs_dim,
+                    heads,
+                })
+            }
+        }
+    }
+
+    impl Drop for Cartridge {
+        fn drop(&mut self) {
+            // SAFETY: `env` came from `create` and is freed once.
+            unsafe { (self.free)(self.env) }
+        }
+    }
+
+    impl MultiActionEnv for Cartridge {
+        fn obs_dim(&self) -> usize {
+            self.obs_dim + OBS_SLACK
+        }
+        fn num_action_heads(&self) -> usize {
+            self.heads
+        }
+        fn reset(&mut self, _rng: &mut Rng, obs: &mut [f32]) {
+            // SAFETY: `obs` holds `obs_dim + OBS_SLACK` floats.
+            unsafe { (self.reset)(self.env, obs.as_mut_ptr()) }
+        }
+        fn step(&mut self, actions: &[i32], _rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
+            let (mut reward, mut done) = (0.0f32, 0u8);
+            // SAFETY: as in `reset`; `actions` has one entry per head.
+            unsafe {
+                (self.step)(
+                    self.env,
+                    actions.as_ptr(),
+                    obs.as_mut_ptr(),
+                    &mut reward,
+                    &mut done,
+                );
+            }
+            (reward, done != 0, false)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod cabi {
+    pub struct Cartridge;
+    impl watt_rl_sdk::env::MultiActionEnv for Cartridge {
+        fn obs_dim(&self) -> usize {
+            0
+        }
+        fn num_action_heads(&self) -> usize {
+            0
+        }
+        fn reset(&mut self, _: &mut watt_rl_sdk::rng::Rng, _: &mut [f32]) {}
+        fn step(
+            &mut self,
+            _: &[i32],
+            _: &mut watt_rl_sdk::rng::Rng,
+            _: &mut [f32],
+        ) -> (f32, bool, bool) {
+            (0.0, true, false)
+        }
+    }
+    impl Cartridge {
+        pub fn open(_: &str, _: &str, _: u64, _: i32, _: usize, _: usize) -> Result<Self, String> {
+            Err("watt-rl sim loads cartridges with dlopen (unix only)".into())
+        }
+    }
 }
