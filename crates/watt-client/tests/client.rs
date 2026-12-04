@@ -649,6 +649,7 @@ mod cli {
                     rows: vec![row(3, 1.0, 0.01, 0.99)],
                 },
             ],
+            candidate: None,
         };
         let art = ContentStore::new(r2)
             .put_bytes(doc.to_json().as_bytes(), ArtifactKind::EvalOutput)
@@ -679,6 +680,7 @@ mod cli {
             hardware: None,
             gpu_minutes: None,
             curve: Vec::new(),
+            candidate: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();

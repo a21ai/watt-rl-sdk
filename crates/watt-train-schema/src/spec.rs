@@ -562,6 +562,9 @@ wire_object! {
         hardware: Option<String>,
         gpu_minutes: Option<f64>,
         curve: Vec<crate::control::CurvePoint>,
+        /// The packed candidate this eval scores (`eval-<name>.json`); `None` (omitted) for a
+        /// single-model job.
+        candidate: Option<String>,
     }
 }
 
@@ -609,6 +612,8 @@ wire_object! {
         schema: u32,
         job_id: String,
         heads: Vec<EvalDisagreements>,
+        /// The packed candidate (`disagreements-<name>.json`); omitted for a single model.
+        candidate: Option<String>,
     }
 }
 
@@ -741,6 +746,7 @@ pub fn bootstrap(evals: &[JobEval]) -> Option<(usize, Decision)> {
         .max_by(|(i, a), (j, b)| {
             a.total_cmp(b)
                 .then_with(|| evals[*j].job_id.cmp(&evals[*i].job_id))
+                .then_with(|| evals[*j].candidate.cmp(&evals[*i].candidate))
         })?
         .0;
     Some((
@@ -1021,6 +1027,7 @@ pub(crate) mod tests {
             hardware: Some("rtx4090".into()),
             gpu_minutes: Some(12.5),
             curve: Vec::new(),
+            candidate: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -1107,6 +1114,7 @@ pub(crate) mod tests {
             schema: 1,
             job_id: "j".into(),
             heads: vec![top],
+            candidate: None,
         };
         assert_eq!(JobDisagreements::from_json(&job.to_json()).unwrap(), job);
         let many = (0..500).map(|i| row(i, 1.0, 0.0, 1.0)).collect();

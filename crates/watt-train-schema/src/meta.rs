@@ -678,9 +678,14 @@ impl Feature {
     /// The feature `job` exercises, from its name suffix.
     #[must_use]
     pub fn of(job: &TrainJobSpec) -> Option<Self> {
+        Self::of_name(&job.name)
+    }
+
+    /// The feature a job or packed-candidate name (`c13-moe`, `<job>#c13-moe`) exercises.
+    #[must_use]
+    pub fn of_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| {
-            job.name
-                .strip_suffix(f.suffix())
+            name.strip_suffix(f.suffix())
                 .is_some_and(|n| n.ends_with('-'))
         })
     }
@@ -870,6 +875,100 @@ fn same_training(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
         name: b.name.clone(),
         ..a.clone()
     } == *b
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packed sweep: K candidates in one job over the same loaded shards
+// ---------------------------------------------------------------------------------------------
+
+/// Below this many dataset records Mission Control submits a sweep as one packed job
+/// ([`pack`]). A candidate trains about `14 · sqrt(90k · n)` record-steps (the recipe's epochs
+/// rule): about 1.9M at 200k records, minutes on one GPU, the same order as a job's fixed cost
+/// (scheduling, image start, shard staging, lockbox release). Below it that fixed cost dominates
+/// and is paid once instead of K times; above it candidates gain more from running in parallel
+/// on K nodes than packing saves.
+pub const PACK_BELOW_RECORDS: u64 = 200_000;
+
+/// Whether Mission Control packs `dataset`'s sweep: fewer than [`PACK_BELOW_RECORDS`] records
+/// and a `watt-train` that implements `--candidates` (the `candidates` row of the wt02 field
+/// table is `Trainer`).
+#[must_use]
+pub fn should_pack(dataset: &DatasetEvent) -> bool {
+    dataset.n_records < PACK_BELOW_RECORDS && wt02_supports("candidates")
+}
+
+/// `(job, candidate)` of a planner name `<job>-c<i>[-<feature>]`; `(name, None)` otherwise.
+fn split_candidate(name: &str) -> (&str, Option<&str>) {
+    let tail_ok = |t: &str| {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < t.len() && (rest.is_empty() || rest.starts_with('-'))
+    };
+    match name.rfind("-c") {
+        Some(i) if tail_ok(&name[i + 2..]) => (&name[..i], Some(&name[i + 1..])),
+        _ => (name, None),
+    }
+}
+
+/// `a` and `b` train the same model: equal but for names, artifacts and timeout.
+fn trains_as(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
+    let norm = |j: &TrainJobSpec| {
+        let mut j = j.clone();
+        j.name.clear();
+        j.artifact_paths.clear();
+        j.timeout_secs = 1;
+        if let Some(w) = j.wt02.as_mut() {
+            (w.out, w.eval_out) = (None, None);
+        }
+        j.to_json()
+    };
+    norm(a) == norm(b)
+}
+
+/// Fold selected jobs (e.g. [`select`]'s) into one packed job `<job>-packed`: the first is the
+/// base, every job becomes a candidate (its overrides against the base; the first has none, so
+/// the base trains as itself) named by its planner suffix (`c0`, `c13-moe`, else `c<k>`), and
+/// the timeout is the sum. `None` when they cannot be packed: fewer than 2 or more than
+/// [`crate::MAX_PACKED_CANDIDATES`], a non-wt02 job, a difference overrides cannot carry, an
+/// invalid candidate, or a student whose teacher is not an existing `r2://` checkpoint (a
+/// sibling's output does not exist until the job ends). A student of the current champion
+/// packs: its teacher checkpoint already exists.
+#[must_use]
+pub fn pack(planned: &[&PlannedJob]) -> Option<TrainJobSpec> {
+    let k = planned.len();
+    if !(2..=crate::MAX_PACKED_CANDIDATES).contains(&k) {
+        return None;
+    }
+    let first = &planned.first()?.job;
+    let base = first.wt02.as_ref()?;
+    let mut candidates = Vec::with_capacity(k);
+    let mut timeout = 0u64;
+    for (i, p) in planned.iter().enumerate() {
+        let c = p.job.wt02.as_ref()?;
+        if c.distill_from
+            .as_deref()
+            .is_some_and(|t| !t.starts_with("r2://"))
+        {
+            return None;
+        }
+        let name = split_candidate(&p.job.name)
+            .1
+            .map_or_else(|| format!("c{i}"), str::to_string);
+        candidates.push(crate::Wt02Overrides::diff(&name, base, c));
+        timeout = timeout.saturating_add(p.job.timeout_secs);
+    }
+    let mut job = first.clone();
+    job.name = format!("{}-packed", split_candidate(&first.name).0);
+    job.timeout_secs = timeout;
+    job.artifact_paths = Vec::new();
+    let w = job.wt02.as_mut()?;
+    (w.out, w.eval_out, w.candidates) = (None, None, candidates);
+    job.artifact_paths = job.artifacts();
+    job.check_candidates(job.wt02.as_ref()?).ok()?;
+    job.candidate_jobs()
+        .iter()
+        .zip(planned)
+        .all(|(c, p)| trains_as(c, &p.job))
+        .then_some(job)
 }
 
 /// `[{"job":{..},"features":{..},"score":{..}}, ..]`: the `/plan` response.
