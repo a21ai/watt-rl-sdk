@@ -943,7 +943,7 @@ mod cli {
         assert!(ok);
         for cmd in [
             "data", "timeline", "outcome", "relabel", "export", "sim", "bench", "audit", "runs",
-            "compare", "status", "try", "train", "rollback",
+            "compare", "status", "plan", "elo", "live", "try", "train", "rollback",
         ] {
             assert!(
                 all.contains(&format!("watt-rl {cmd} ")),
@@ -1299,6 +1299,445 @@ mod cli {
         );
         assert!(
             !ok && err.contains("try: this key lacks ml_operator"),
+            "{err}"
+        );
+    }
+
+    /// A mock Mission Control for `try`: serves the spec, stores specs and starts sweeps with
+    /// the operator key `op`, and logs every request `(method, path, body)`.
+    /// Requests a mock saw: `(method, path, body)`.
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    fn try_mock(served: String) -> (Mock, Seen) {
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| {
+            log.lock().unwrap().push((
+                m.to_string(),
+                path.to_string(),
+                String::from_utf8_lossy(body).into_owned(),
+            ));
+            match (m, path) {
+                (m, "/v1/projects/toy/spec") if m.ends_with(":GET") => json(200, &served),
+                ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
+                ("op:POST", p) if p.starts_with("/v1/projects/toy/train?model=Gen&spec=") => {
+                    json(200, TRAIN_REPLY)
+                }
+                _ => json(404, "{}"),
+            }
+        }));
+        (mock, seen)
+    }
+
+    #[test]
+    fn try_combines_curriculum_latency_and_head_edits() {
+        let base = spec();
+        let (mock, seen) = try_mock(base.to_json());
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let month = "value(amount).sum().over(30d)";
+        let (ok, out, err) = cli(
+            &[
+                "try",
+                "toy",
+                "--curriculum",
+                "difficulty=2.5,1,4",
+                "--latency-us",
+                "500",
+                "--add-outcome",
+                &format!("spend={month}"),
+                "--quantiles",
+                "0.1,0.5,0.9",
+                "--outcome",
+                "alert=occurs(JobBooked).within(2d).at(Inbound)",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        let stored = ProjectSpec::from_json(&reqs[1].2).unwrap();
+        let mut want = base.clone();
+        let sim = want.simulator.as_mut().unwrap();
+        (sim.curriculum[0].center, sim.curriculum[0].hi) = (2.5, 4.0);
+        want.latency_us = Some(500);
+        want.outcomes[0].query = stored.outcomes[0].query.clone();
+        want.outcomes.push(OutcomeDef {
+            name: "spend".into(),
+            query: stored.outcomes[1].query.clone(),
+            quantiles: vec![0.1, 0.5, 0.9],
+            live: None,
+        });
+        assert_eq!(stored, want);
+        assert_eq!(
+            reqs[2].1,
+            format!(
+                "/v1/projects/toy/train?model=Gen&spec={}",
+                stored.version_id()
+            )
+        );
+        // The diff, in command-line order.
+        let v = parse(&out).unwrap();
+        let diff = arr(get(&v, "diff"));
+        let kinds: Vec<&str> = diff.iter().map(|d| s(get(d, "kind"))).collect();
+        assert_eq!(kinds, ["curriculum", "latency", "add_outcome", "outcome"]);
+        assert_eq!(s(get(&diff[0], "old")), "2,1,3");
+        assert_eq!(s(get(&diff[0], "new")), "2.5,1,4");
+        assert_eq!(s(get(&diff[1], "old")), "1000000");
+        assert_eq!(*get(&diff[2], "old"), Value::Null);
+        assert!(s(get(&diff[2], "new")).ends_with("quantiles 0.1,0.5,0.9"));
+        // Dropping a head; the text diff shows it.
+        let (ok, text, err) = cli(&["try", "toy", "--drop-head", "alert"], &env);
+        assert!(ok, "{err}");
+        assert!(
+            text.contains("alert (drop_head): occurs(JobBooked).within(7d).at(Inbound) -> -"),
+            "{text}"
+        );
+        let stored = ProjectSpec::from_json(&seen.lock().unwrap().last().unwrap().2);
+        assert!(
+            stored.is_err(),
+            "the last request is the sweep, not the spec"
+        );
+        // Every edit is checked as the spec build checks it, and nothing is stored on a bad one.
+        seen.lock().unwrap().clear();
+        for (args, want) in [
+            (
+                vec!["--curriculum", "speed=1,0,2"],
+                "no curriculum parameter `speed` in toy (parameters: difficulty)",
+            ),
+            (
+                vec!["--curriculum", "difficulty=5,1,4"],
+                "lo <= center <= hi",
+            ),
+            (vec!["--curriculum", "difficulty=1,2"], "name=center,lo,hi"),
+            (vec!["--latency-us", "1000000"], "latency_us: unchanged"),
+            (vec!["--latency-us", "0"], "positive integer"),
+            (
+                vec![
+                    "--add-outcome",
+                    "bad=occurs(JobBooked).within(1d)",
+                    "--quantiles",
+                    "0.5",
+                ],
+                "quantiles need a number outcome",
+            ),
+            (vec!["--quantiles", "0.5"], "exactly one --add-outcome"),
+            (
+                vec!["--add-outcome", "reply=occurs(JobBooked).within(1d)"],
+                "`reply` is already a head of toy",
+            ),
+            (
+                vec!["--drop-head", "nope"],
+                "no head `nope` in toy (heads: alert, reply)",
+            ),
+            // The simulator needs an act.
+            (vec!["--drop-head", "reply"], "a simulator responds to acts"),
+        ] {
+            let mut a = vec!["try", "toy"];
+            a.extend(args);
+            let (ok, _, err) = cli(&a, &env);
+            assert!(!ok && err.contains(want), "{a:?}: {err}");
+        }
+        assert!(
+            seen.lock().unwrap().iter().all(|r| r.0.ends_with(":GET")),
+            "no spec stored on a bad edit"
+        );
+    }
+
+    #[test]
+    fn plan_prints_the_ranked_candidates() {
+        use watt_rl_sdk::planner::{base_job, plan, plan_to_json};
+        use watt_rl_sdk::wire::{ArtifactKind, ArtifactRef, DatasetEvent};
+        let art = |kind| ArtifactRef {
+            bucket: None,
+            key: format!("blobs/sha256/{}", "a".repeat(64)),
+            sha256: "a".repeat(64),
+            bytes: 10,
+            kind,
+        };
+        let ds = DatasetEvent {
+            schema: 1,
+            ts_ms: 1,
+            project: "toy".into(),
+            model: "Gen".into(),
+            version_id: "0123456789abcdef".into(),
+            manifest_url: "r2://toy/datasets/0123456789abcdef/manifest.json".into(),
+            manifest: art(ArtifactKind::Dataset),
+            lockbox_version_id: "gen@0123abcd".into(),
+            lockbox: art(ArtifactKind::Lockbox),
+            n_records: 90_433,
+            n_train: 70_000,
+            n_val: 10_433,
+            n_lockbox: 10_000,
+            val_from_ms: 5,
+            n_entities: 4_000,
+            heads: vec!["alert".into()],
+            obs_dim: 3,
+            emb_dim: 0,
+            schema_hash: "00ff".into(),
+            first_ts_ms: 0,
+            last_ts_ms: 9,
+            capability_manifest: None,
+            spec_version: None,
+            spec_ref: None,
+        };
+        let mut planned = plan(&base_job(&ds, None), &[], Some(&ds));
+        assert!(planned.len() >= 2, "{}", planned.len());
+        planned[0].propensity = Some(0.75);
+        let body = plan_to_json(&planned);
+        let served = body.clone();
+        let mock = Mock::start(Arc::new(move |_m, path, _b, _base| match path {
+            "/v1/projects/toy/plan?model=Gen" => json(200, &served),
+            "/v1/projects/empty/plan" => json(200, "[]"),
+            _ => json(404, "{}"),
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, out, err) = cli(&["plan", "toy", "--model", "Gen", "--json"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), body);
+        let (ok, text, err) = cli(&["plan", "toy", "--model", "Gen"], &env);
+        assert!(ok, "{err}");
+        println!("$ watt-rl plan toy --model Gen\n{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            [
+                "rank",
+                "feature",
+                "arch",
+                "hidden",
+                "layers",
+                "p_beat",
+                "expected_elo_gain",
+                "gpu_minutes",
+                "score",
+                "propensity",
+                "name"
+            ]
+        );
+        assert_eq!(lines.len(), planned.len() + 1, "{text}");
+        let first: Vec<&str> = lines[1].split_whitespace().collect();
+        let f = &planned[0].features;
+        assert_eq!(first[0], "1");
+        assert_eq!(first[2], f.arch.as_deref().unwrap_or("-"));
+        assert_eq!(first[9], "0.75");
+        assert_eq!(first[10], planned[0].job.name);
+        let feature = |p: &watt_rl_sdk::planner::PlannedJob| {
+            watt_rl_sdk::planner::Feature::of(&p.job).map_or("top", |f| f.suffix())
+        };
+        for (line, p) in lines[1..].iter().zip(&planned) {
+            assert_eq!(line.split_whitespace().nth(1), Some(feature(p)), "{line}");
+        }
+        let (ok, text, _) = cli(&["plan", "empty"], &env);
+        assert!(ok && text.starts_with("no candidates"), "{text}");
+        let (ok, _, err) = cli(&["plan", "gone"], &env);
+        assert!(!ok && err.contains("HTTP 404"), "{err}");
+    }
+
+    /// Two promoted generations of `alert` (the second on a new lockbox) and one of `reply`.
+    fn elo_rows() -> Vec<watt_rl_sdk::wire::LedgerRow> {
+        use watt_rl_sdk::wire::{Direction, LedgerKind, LedgerRow, Verdict};
+        let row = |seq: u64, cap: &str, gen: u64, score: f64, lockbox: &str, arch: &str| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "toy", "Gen", cap);
+            r.experiment_seq = Some(seq);
+            r.run_id = Some(format!("run-{seq}"));
+            r.generation = Some(gen);
+            r.verdict = Some(Verdict::Promoted);
+            r.score = Some(score);
+            r.baseline = Some(0.5);
+            r.direction = Some(Direction::HigherIsBetter);
+            r.lockbox = Some(lockbox.into());
+            r.arch = Some(arch.into());
+            r.ts_ms = 1_764_547_200_000 + i64::try_from(seq).unwrap() * 3_600_000;
+            r
+        };
+        vec![
+            row(1, "alert", 1, 0.70, "toy/alert@0001", "mingru"),
+            row(2, "alert", 2, 0.75, "toy/alert@0002", "deltanet"),
+            row(3, "reply", 2, 0.60, "toy/reply@0001", "deltanet"),
+        ]
+    }
+
+    #[test]
+    fn elo_prints_the_generation_chain_from_mc_or_the_ledger() {
+        use watt_rl_sdk::wire::elo_history;
+        let rows = elo_rows();
+        let hist = elo_history("toy", "Gen", &rows).to_json();
+        let ledger = format!(
+            "[{}]",
+            rows.iter()
+                .map(|r| r.to_json())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let h = hist.clone();
+        let mock = Mock::start(Arc::new(move |_m, path, _b, _base| match path {
+            "/v1/projects/toy/elo?model=Gen" => json(200, &h),
+            _ => json(404, "{}"),
+        }));
+        // An older Mission Control: no /elo route, only the ledger.
+        let old_mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path.starts_with("/v1/projects/toy/experiments") {
+                json(200, &ledger)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, out, err) = cli(&["elo", "toy", "--model", "Gen", "--json"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), hist);
+        let (ok, text, err) = cli(&["elo", "toy", "--model", "Gen"], &env);
+        assert!(ok, "{err}");
+        println!("$ watt-rl elo toy --model Gen\n{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "toy / Gen");
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            ["generation", "ts", "arch", "elo", "alert", "reply"]
+        );
+        assert!(
+            lines[2].starts_with("1 ") && lines[2].contains("mingru") && lines[2].ends_with('-'),
+            "{text}"
+        );
+        assert!(
+            lines[3].starts_with("2 ") && lines[3].contains("deltanet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("lockbox_upgraded: alert: lockbox toy/alert@0001 -> toy/alert@0002 (no rebaseline: not linked)"),
+            "{text}"
+        );
+        assert!(text.contains("capability_added: reply added at "), "{text}");
+        assert!(
+            text.contains("arch_changed: arch mingru -> deltanet"),
+            "{text}"
+        );
+        assert!(text.contains("chain alert: elo "), "{text}");
+        // No /elo route: the same history, computed from the ledger (a note on stderr, not
+        // with --json).
+        let env = [
+            ("WATT_BASE_URL", old_mc.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, out, err) = cli(&["elo", "toy", "--json"], &env);
+        assert!(ok && err.is_empty(), "{err}");
+        assert_eq!(out.trim(), hist);
+        let (ok, _, err) = cli(&["elo", "toy"], &env);
+        assert!(ok && err.contains("computed from the ledger"), "{err}");
+    }
+
+    #[test]
+    fn live_prints_the_latest_observation() {
+        use watt_rl_sdk::wire::{
+            CapabilityMode, CapabilityPulse, Direction, DriftPulse, HealthCheck, HealthStatus,
+            LiveObservation, RuntimeMetric, RuntimeReport,
+        };
+        let obs = LiveObservation {
+            since_ms: Some(1_764_547_200_000),
+            capabilities: vec![CapabilityPulse {
+                id: "alert".into(),
+                mode: CapabilityMode::Shadow,
+                armed: false,
+                recent_proposals: 12,
+                outcome_count: 40,
+                mean_reward: Some(0.25),
+                reward_lcb: Some(0.1),
+                arm_ready: false,
+                last_proposed_ms: 0,
+                last_proposal: None,
+            }],
+            runtime: Some(RuntimeReport {
+                sdk_version: "0.9.6".into(),
+                loaded: true,
+                champion_generation: 7,
+                schema_hash: "0x00aa".into(),
+                obs_dim: 3,
+                total_steps: 1234,
+                active_entities: 56,
+                reloads: 2,
+                val_score: Some(0.71),
+                drift: Some(DriftPulse {
+                    samples_observed: 1000,
+                    nan_or_inf_slots: 0,
+                    dropout_slots: 1,
+                    unexpected_active_slots: 0,
+                    sigma_drift_slots: 0,
+                    max_z_score: 3.2,
+                    worst_slot: 2,
+                    tripped_mask: 0,
+                    alarm: false,
+                }),
+                reward_join: None,
+            }),
+            model_card: None,
+            recent_decisions: Vec::new(),
+            metrics: vec![RuntimeMetric {
+                key: "mind.p99_us".into(),
+                label: "p99 latency".into(),
+                value: 410.0,
+                prev_value: Some(395.0),
+                unit: "us".into(),
+                direction: Direction::LowerIsBetter,
+                primary: true,
+                regime: None,
+            }],
+            checks: vec![HealthCheck {
+                name: "mind.drift".into(),
+                status: HealthStatus::Ok,
+                detail: "no slot tripped".into(),
+            }],
+        };
+        obs.validate().unwrap();
+        let body = obs.to_json();
+        let served = body.clone();
+        let mock = Mock::start(Arc::new(move |_m, path, _b, _base| match path {
+            "/v1/projects/toy/live" => json(200, &served),
+            _ => json(404, "{}"),
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, out, err) = cli(&["live", "toy", "--json"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), body);
+        let (ok, text, err) = cli(&["live", "toy"], &env);
+        assert!(ok, "{err}");
+        println!("$ watt-rl live toy\n{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("serving generation 7 (loaded), sdk 0.9.6")
+                && lines[0].ends_with("(since 2025-12-01 00:00)"),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("drift: ok; 1000 samples, max z 3.2 (slot 2)"),
+            "{text}"
+        );
+        assert_eq!(lines[2], "capabilities:");
+        assert!(lines[4].trim_start().starts_with("alert") && lines[4].contains("shadow"));
+        assert!(
+            text.contains("metrics:") && text.contains("mind.p99_us  410"),
+            "{text}"
+        );
+        assert!(text.contains("lower_is_better"), "{text}");
+        assert!(
+            text.contains("checks:") && text.contains("no slot tripped"),
+            "{text}"
+        );
+        let (ok, _, err) = cli(&["live", "gone"], &env);
+        assert!(
+            !ok && err.contains("gone: no live observation yet"),
             "{err}"
         );
     }

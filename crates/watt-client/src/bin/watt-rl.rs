@@ -39,7 +39,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
     ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
-    ("try", "<project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']", "train on an edited copy of the project's spec (operator rights); its jobs never promote, follow with runs"),
+    ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
+    ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
+    ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
+    ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
     ("train", "<project> [--model M]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
@@ -134,6 +137,9 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("runs") => runs(rest),
         Some("compare") => compare(rest),
         Some("status") => status(rest),
+        Some("plan") => plan(rest),
+        Some("elo") => elo(rest),
+        Some("live") => live(rest),
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
@@ -362,6 +368,18 @@ fn render(cmd: &str, out: &str) -> String {
         }
         "audit" => {
             audit_text(&v, &mut s);
+            return s;
+        }
+        "plan" => {
+            plan_text(out, &mut s);
+            return s;
+        }
+        "elo" => {
+            elo_text(out, &mut s);
+            return s;
+        }
+        "live" => {
+            live_text(out, &mut s);
             return s;
         }
         _ => {}
@@ -1007,84 +1025,22 @@ fn train_text(v: &Value, out: &mut String) {
     }
 }
 
-/// Train on an edited copy of the project's spec: `GET /v1/projects/{p}/spec`, replace the
-/// named outcome's query (`--outcome name=<query>`) or act's reward (`--reward act=<query>`),
-/// check it as the spec build does, store it (`POST /v1/rl/specs`, id `spec.version_id()`) and
+/// Train on an edited copy of the project's spec: `GET /v1/projects/{p}/spec`, apply the
+/// [`spec_edits`] (an outcome's query, an act's reward, a curriculum parameter, the latency
+/// budget, an added or dropped head) with [`apply_edits`], which checks them as the spec build
+/// does, store it (`POST /v1/rl/specs`, id `spec.version_id()`) and
 /// start a sweep labelled by it (`POST /v1/projects/{p}/train?model=M&spec=<id>`). Mission
 /// Control names those jobs `…-try` and caps them at Hold: they never promote. To adopt the
 /// edit, change the project code and sync.
 fn try_spec(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let flags = |name: &str| {
-        args.windows(2)
-            .filter(|w| w[0] == name)
-            .map(|w| w[1].clone())
-            .collect::<Vec<_>>()
-    };
-    let (outcomes, rewards) = (flags("--outcome"), flags("--reward"));
-    if outcomes.is_empty() && rewards.is_empty() {
-        return Err("try needs --outcome 'name=<query>' or --reward 'act=<query>'".into());
+    let edits = spec_edits(args)?;
+    if edits.is_empty() {
+        return Err(format!("try needs an edit: {TRY_EDITS}"));
     }
     let get_spec = http("GET", &format!("/v1/projects/{p}/spec"), None, Some("try"))?;
     let mut spec = ProjectSpec::from_json(&get_spec).map_err(|e| format!("{p} spec: {e}"))?;
-    let mut diff = Vec::new();
-    for (edit, act) in outcomes
-        .iter()
-        .map(|e| (e, false))
-        .chain(rewards.iter().map(|e| (e, true)))
-    {
-        let (name, query) = edit
-            .split_once('=')
-            .ok_or_else(|| format!("`{edit}`: write the edit as name=<query>"))?;
-        let name = name.trim();
-        // Stored in canonical form, whatever spelling the shell had.
-        let query = spec
-            .events
-            .check_query(query)
-            .map_err(|e| format!("{name}: {e}"))?
-            .to_string();
-        let slot = if act {
-            spec.acts
-                .iter_mut()
-                .find(|a| a.name == name)
-                .map(|a| &mut a.reward)
-        } else {
-            spec.outcomes
-                .iter_mut()
-                .find(|o| o.name == name)
-                .map(|o| &mut o.query)
-        };
-        let Some(slot) = slot else {
-            let (kind, heads): (&str, Vec<&str>) = if act {
-                ("act", spec.acts.iter().map(|a| a.name.as_str()).collect())
-            } else {
-                (
-                    "outcome",
-                    spec.outcomes.iter().map(|o| o.name.as_str()).collect(),
-                )
-            };
-            return Err(format!(
-                "no {kind} `{name}` in {p} ({kind}s: {})",
-                if heads.is_empty() {
-                    "none".into()
-                } else {
-                    heads.join(", ")
-                }
-            ));
-        };
-        let old = std::mem::replace(slot, query.clone());
-        if old == query {
-            return Err(format!("{name}: the query is unchanged ({query})"));
-        }
-        diff.push(format!(
-            "{{\"head\":{},\"kind\":\"{}\",\"old\":{},\"new\":{}}}",
-            js(name),
-            if act { "reward" } else { "outcome" },
-            js(&old),
-            js(&query)
-        ));
-    }
-    spec.validate().map_err(|e| e.to_string())?;
+    let diff = apply_edits(&mut spec, &edits)?;
     let id = spec.version_id();
     http("POST", "/v1/rl/specs", Some(&spec.to_json()), Some("try"))?;
     let model = opt(args, "--model").unwrap_or_else(|| spec.model.clone());
@@ -1120,6 +1076,577 @@ fn try_text(v: &Value, out: &mut String) {
         train_text(r, out);
     }
     let _ = writeln!(out, "note: {}", s(v, "note"));
+}
+
+// ------------------------------------------------------------------------------- spec edits
+
+/// The spec-edit flags, as `try` (and the local `relabel` / `timeline` previews) take them.
+const TRY_EDITS: &str = "--outcome 'name=<query>', --reward 'act=<query>', --curriculum \
+                         'name=center,lo,hi', --latency-us N, --add-outcome 'name=<query>' \
+                         [--quantiles 0.1,0.5,0.9], --drop-head NAME";
+
+/// One edit of a [`ProjectSpec`] copy ([`spec_edits`] parses them, [`apply_edits`] applies).
+#[derive(Debug, Clone, PartialEq)]
+enum Edit {
+    /// `--outcome name=<query>`: an existing outcome's query.
+    Outcome(String, String),
+    /// `--reward act=<query>`: an existing act's reward query.
+    Reward(String, String),
+    /// `--curriculum name=center,lo,hi`: an existing simulator curriculum parameter.
+    Curriculum(String, [f64; 3]),
+    /// `--latency-us N`: the per-event latency budget.
+    Latency(u32),
+    /// `--add-outcome name=<query>` (`--quantiles q1,q2,..` for a number outcome).
+    AddOutcome(String, String, Vec<f64>),
+    /// `--drop-head NAME`: an outcome, act or rank.
+    DropHead(String),
+}
+
+/// The spec edits in `args`, in command-line order. `--quantiles` belongs to the one
+/// `--add-outcome`.
+fn spec_edits(args: &[String]) -> Result<Vec<Edit>, String> {
+    let named = |flag: &str, v: &str| -> Result<(String, String), String> {
+        let (name, rest) = v
+            .split_once('=')
+            .ok_or_else(|| format!("{flag} `{v}`: write it as name=<value>"))?;
+        Ok((name.trim().to_string(), rest.trim().to_string()))
+    };
+    let nums = |flag: &str, v: &str| -> Result<Vec<f64>, String> {
+        v.split(',')
+            .map(|x| {
+                x.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| format!("{flag}: `{x}` is not a number"))
+            })
+            .collect()
+    };
+    let quantiles = opt(args, "--quantiles")
+        .map(|q| nums("--quantiles", &q))
+        .transpose()?;
+    let mut edits = Vec::new();
+    for w in args.windows(2) {
+        let (flag, v) = (w[0].as_str(), w[1].as_str());
+        edits.push(match flag {
+            "--outcome" => {
+                let (n, q) = named(flag, v)?;
+                Edit::Outcome(n, q)
+            }
+            "--reward" => {
+                let (n, q) = named(flag, v)?;
+                Edit::Reward(n, q)
+            }
+            "--curriculum" => {
+                let (n, r) = named(flag, v)?;
+                let x = nums(flag, &r)?;
+                let [center, lo, hi] = x[..] else {
+                    return Err(format!("--curriculum `{v}`: write it as name=center,lo,hi"));
+                };
+                Edit::Curriculum(n, [center, lo, hi])
+            }
+            "--latency-us" => Edit::Latency(
+                v.parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("--latency-us needs a positive integer, got `{v}`"))?,
+            ),
+            "--add-outcome" => {
+                let (n, q) = named(flag, v)?;
+                Edit::AddOutcome(n, q, Vec::new())
+            }
+            "--drop-head" => Edit::DropHead(v.trim().to_string()),
+            _ => continue,
+        });
+    }
+    if let Some(qs) = quantiles {
+        let mut adds = edits
+            .iter_mut()
+            .filter_map(|e| match e {
+                Edit::AddOutcome(_, _, q) => Some(q),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        match adds.as_mut_slice() {
+            [one] => **one = qs,
+            _ => return Err("--quantiles goes with exactly one --add-outcome".into()),
+        }
+    }
+    Ok(edits)
+}
+
+/// Apply `edits` to `spec` in order, each checked as the spec build checks it (queries in
+/// canonical form, then [`ProjectSpec::validate`] on the result). Returns the diff, one JSON
+/// object per edit: `{"head","kind","old","new"}` (`old` null for an added outcome, `new` null
+/// for a dropped head). An edit that changes nothing is an error.
+fn apply_edits(spec: &mut ProjectSpec, edits: &[Edit]) -> Result<Vec<String>, String> {
+    use watt_rl_sdk::schema::spec::OutcomeDef;
+    let p = spec.project.clone();
+    let list = |names: Vec<&str>| {
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    let entry = |head: &str, kind: &str, old: Option<&str>, new: Option<&str>| {
+        format!(
+            "{{\"head\":{},\"kind\":\"{kind}\",\"old\":{},\"new\":{}}}",
+            js(head),
+            old.map_or_else(|| "null".into(), js),
+            new.map_or_else(|| "null".into(), js)
+        )
+    };
+    let mut diff = Vec::new();
+    for e in edits {
+        match e {
+            Edit::Outcome(name, q) | Edit::Reward(name, q) => {
+                let act = matches!(e, Edit::Reward(..));
+                // Stored in canonical form, whatever spelling the shell had.
+                let query = spec
+                    .events
+                    .check_query(q)
+                    .map_err(|m| format!("{name}: {m}"))?
+                    .to_string();
+                let slot = if act {
+                    spec.acts
+                        .iter_mut()
+                        .find(|a| a.name == *name)
+                        .map(|a| &mut a.reward)
+                } else {
+                    spec.outcomes
+                        .iter_mut()
+                        .find(|o| o.name == *name)
+                        .map(|o| &mut o.query)
+                };
+                let Some(slot) = slot else {
+                    let (kind, heads): (&str, Vec<&str>) = if act {
+                        ("act", spec.acts.iter().map(|a| a.name.as_str()).collect())
+                    } else {
+                        let o = spec.outcomes.iter().map(|o| o.name.as_str()).collect();
+                        ("outcome", o)
+                    };
+                    return Err(format!(
+                        "no {kind} `{name}` in {p} ({kind}s: {})",
+                        list(heads)
+                    ));
+                };
+                let old = std::mem::replace(slot, query.clone());
+                if old == query {
+                    return Err(format!("{name}: the query is unchanged ({query})"));
+                }
+                let kind = if act { "reward" } else { "outcome" };
+                diff.push(entry(name, kind, Some(&old), Some(&query)));
+            }
+            Edit::Curriculum(name, [center, lo, hi]) => {
+                let sim = spec
+                    .simulator
+                    .as_mut()
+                    .ok_or_else(|| format!("--curriculum: {p} declares no simulator"))?;
+                let Some(param) = sim.curriculum.iter_mut().find(|c| c.name == *name) else {
+                    let names = sim.curriculum.iter().map(|c| c.name.as_str()).collect();
+                    return Err(format!(
+                        "no curriculum parameter `{name}` in {p} (parameters: {})",
+                        list(names)
+                    ));
+                };
+                let old = format!("{},{},{}", param.center, param.lo, param.hi);
+                (param.center, param.lo, param.hi) = (*center, *lo, *hi);
+                let new = format!("{center},{lo},{hi}");
+                if old == new {
+                    return Err(format!("{name}: the curriculum is unchanged ({new})"));
+                }
+                diff.push(entry(name, "curriculum", Some(&old), Some(&new)));
+            }
+            Edit::Latency(us) => {
+                let old = spec.latency_us.replace(*us);
+                if old == Some(*us) {
+                    return Err(format!("latency_us: unchanged ({us})"));
+                }
+                let old = old.map(|o| o.to_string());
+                let new = us.to_string();
+                diff.push(entry("latency_us", "latency", old.as_deref(), Some(&new)));
+            }
+            Edit::AddOutcome(name, q, quantiles) => {
+                let query = spec
+                    .events
+                    .check_query(q)
+                    .map_err(|m| format!("{name}: {m}"))?
+                    .to_string();
+                if spec.head_names().contains(&name.as_str()) {
+                    return Err(format!(
+                        "`{name}` is already a head of {p}; edit it with --outcome"
+                    ));
+                }
+                spec.outcomes.push(OutcomeDef {
+                    name: name.clone(),
+                    query: query.clone(),
+                    quantiles: quantiles.clone(),
+                    live: None,
+                });
+                let new = if quantiles.is_empty() {
+                    query
+                } else {
+                    let qs: Vec<String> = quantiles.iter().map(f64::to_string).collect();
+                    format!("{query} quantiles {}", qs.join(","))
+                };
+                diff.push(entry(name, "add_outcome", None, Some(&new)));
+            }
+            Edit::DropHead(name) => {
+                let old = if let Some(i) = spec.outcomes.iter().position(|o| o.name == *name) {
+                    spec.outcomes.remove(i).query
+                } else if let Some(i) = spec.acts.iter().position(|a| a.name == *name) {
+                    spec.acts.remove(i).reward
+                } else if let Some(i) = spec.ranks.iter().position(|r| r.name == *name) {
+                    spec.ranks.remove(i).relevance
+                } else {
+                    return Err(format!(
+                        "no head `{name}` in {p} (heads: {})",
+                        list(spec.head_names())
+                    ));
+                };
+                diff.push(entry(name, "drop_head", Some(&old), None));
+            }
+        }
+    }
+    spec.validate().map_err(|e| e.to_string())?;
+    Ok(diff)
+}
+
+// ------------------------------------------------------------------------------- plan, elo, live
+
+/// `plan <project> [--model M]`: the planner's ranked candidates
+/// (`GET /v1/projects/{p}/plan?model=`, `meta::plan_to_json`), checked with `parse_plan`;
+/// `--json` is Mission Control's body as is (`[]` when there is no plan).
+fn plan(args: &[String]) -> Result<String, String> {
+    let body = get(&format!(
+        "/v1/projects/{}/plan{}",
+        pos(args, 0)?,
+        model_q(args)
+    ))?;
+    let body = body.trim();
+    if body.is_empty() || body == "null" {
+        return Ok("[]".into());
+    }
+    watt_rl_sdk::planner::parse_plan(body).map_err(|e| format!("plan: {e}"))?;
+    Ok(body.to_string())
+}
+
+/// `plan` text: one row per candidate in Mission Control's (ranked) order, ending with the
+/// job name (`train` prints the same names).
+fn plan_text(out_json: &str, out: &mut String) {
+    let Ok(plan) = watt_rl_sdk::planner::parse_plan(out_json) else {
+        return;
+    };
+    if plan.is_empty() {
+        out.push_str("no candidates (no dataset or incumbent to plan from yet)\n");
+        return;
+    }
+    let with_q = plan.iter().any(|p| p.propensity.is_some());
+    let mut header: Vec<String> = [
+        "rank",
+        "feature",
+        "arch",
+        "hidden",
+        "layers",
+        "p_beat",
+        "expected_elo_gain",
+        "gpu_minutes",
+        "score",
+    ]
+    .map(String::from)
+    .to_vec();
+    if with_q {
+        header.push("propensity".into());
+    }
+    header.push("name".into());
+    let dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    let cells: Vec<Vec<String>> = plan
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let f = &p.features;
+            let mut row = vec![
+                (i + 1).to_string(),
+                watt_rl_sdk::planner::Feature::of(&p.job)
+                    .map_or("top", watt_rl_sdk::planner::Feature::suffix)
+                    .to_string(),
+                dash(f.arch.clone()),
+                dash(f.hidden.map(|h| h.to_string())),
+                dash(f.layers.map(|l| l.to_string())),
+                sig(p.score.p_beat, 3),
+                sig(p.score.expected_elo_gain, 3),
+                sig(p.score.gpu_minutes, 3),
+                sig(p.score.score, 3),
+            ];
+            if with_q {
+                row.push(dash(p.propensity.map(|q| sig(q, 3))));
+            }
+            row.push(p.job.name.clone());
+            row
+        })
+        .collect();
+    grid(&header, &cells, 0, out);
+}
+
+/// Text form of an epoch-ms timestamp: the ISO date, minute precision.
+fn when(ms: i64) -> String {
+    iso(ms).get(..16).unwrap_or_default().replace('T', " ")
+}
+
+/// `elo <project> [--model M]`: the chain-linked Elo history
+/// (`GET /v1/projects/{p}/elo?model=`, [`EloHistory`](watt_rl_sdk::wire::EloHistory)). A
+/// Mission Control without the route (404) gets the same view computed here with
+/// `control::elo_history` over `/experiments`, the replay Mission Control itself runs.
+fn elo(args: &[String]) -> Result<String, String> {
+    use watt_rl_sdk::wire::{elo_history, EloHistory};
+    let p = pos(args, 0)?;
+    match get(&format!("/v1/projects/{p}/elo{}", model_q(args))) {
+        Ok(body) => {
+            EloHistory::from_json(&body).map_err(|e| format!("elo: {e}"))?;
+            Ok(body.trim().to_string())
+        }
+        Err(e) if e.contains(": HTTP 404") => {
+            let rows = parse_ledger_rows(&get(&format!(
+                "/v1/projects/{p}/experiments{}",
+                model_q(args)
+            ))?)
+            .map_err(|e| e.to_string())?;
+            let model = opt(args, "--model")
+                .or_else(|| rows.last().map(|r| r.model.clone()))
+                .ok_or_else(|| format!("{p}: no Elo history and no ledger rows yet"))?;
+            if !args.iter().any(|a| a == "--json") {
+                eprintln!("note: Mission Control has no /elo route; computed from the ledger");
+            }
+            Ok(elo_history(p, &model, &rows).to_json())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `elo` text: one row per promoted generation (project Elo, then one column per
+/// capability), the annotations that moved the reference, and where each chain stands.
+fn elo_text(out_json: &str, out: &mut String) {
+    use watt_rl_sdk::wire::{AnnotationKind, EloHistory};
+    let Ok(h) = EloHistory::from_json(out_json) else {
+        return;
+    };
+    let _ = writeln!(out, "{} / {}", h.project, h.model);
+    if h.points.is_empty() {
+        out.push_str("no promoted generations yet\n");
+    }
+    let mut caps: Vec<&str> = Vec::new();
+    for c in h.points.iter().flat_map(|p| &p.capabilities) {
+        if !caps.contains(&c.capability.as_str()) {
+            caps.push(&c.capability);
+        }
+    }
+    let mut header: Vec<String> = ["generation", "ts", "arch", "elo"]
+        .map(String::from)
+        .to_vec();
+    header.extend(caps.iter().map(|c| (*c).to_string()));
+    let cells: Vec<Vec<String>> = h
+        .points
+        .iter()
+        .map(|p| {
+            let mut row = vec![
+                p.generation.to_string(),
+                when(p.ts_ms),
+                p.arch.clone(),
+                format!("{:.1}", p.elo),
+            ];
+            row.extend(caps.iter().map(|c| {
+                p.capabilities
+                    .iter()
+                    .find(|x| x.capability == *c)
+                    .map_or_else(|| "-".into(), |x| format!("{:.1}", x.elo))
+            }));
+            row
+        })
+        .collect();
+    if !cells.is_empty() {
+        grid(&header, &cells, 0, out);
+    }
+    let o = |v: &Option<String>| v.clone().unwrap_or_else(|| "?".into());
+    for a in &h.annotations {
+        let what = match a.kind {
+            AnnotationKind::LockboxUpgraded => format!(
+                "{}: lockbox {} -> {}{}",
+                o(&a.capability),
+                o(&a.old_lockbox),
+                o(&a.new_lockbox),
+                if a.linked == Some(true) {
+                    " (rebaselined: the chain is linked)"
+                } else {
+                    " (no rebaseline: not linked)"
+                }
+            ),
+            AnnotationKind::CapabilityAdded => format!(
+                "{} added at {}",
+                o(&a.capability),
+                a.entry_elo
+                    .map_or_else(|| "?".into(), |e| format!("{e:.1}"))
+            ),
+            AnnotationKind::ArchChanged => format!("arch {} -> {}", o(&a.from), o(&a.to)),
+        };
+        let _ = writeln!(
+            out,
+            "gen {} ({}) {}: {what}",
+            a.generation,
+            when(a.ts_ms),
+            a.kind.as_str()
+        );
+    }
+    for c in &h.chains {
+        let _ = writeln!(
+            out,
+            "chain {}: elo {:.1}, incumbent score {}, generation {}, lockbox {}",
+            c.capability,
+            c.chained_elo,
+            sig(c.incumbent_score, 4),
+            c.generation,
+            o(&c.lockbox)
+        );
+    }
+}
+
+/// `live <project> [--model M]`: the latest live observation production posted
+/// (`GET /v1/projects/{p}/live?model=`, [`LiveObservation`](watt_rl_sdk::wire::LiveObservation)).
+fn live(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let none = || {
+        format!(
+            "{p}: no live observation yet (production posts one with each eval report or \
+             champion install)"
+        )
+    };
+    let body = get(&format!("/v1/projects/{p}/live{}", model_q(args))).map_err(|e| {
+        if e.contains(": HTTP 404") {
+            none()
+        } else {
+            e
+        }
+    })?;
+    let body = body.trim();
+    if body.is_empty() || body == "null" {
+        return Err(none());
+    }
+    watt_rl_sdk::wire::LiveObservation::from_json(body).map_err(|e| format!("live: {e}"))?;
+    Ok(body.to_string())
+}
+
+/// `live` text: the serving runtime, then capabilities, metrics and checks as tables.
+fn live_text(out_json: &str, out: &mut String) {
+    let Ok(o) = watt_rl_sdk::wire::LiveObservation::from_json(out_json) else {
+        return;
+    };
+    let opt_n = |v: Option<f64>| v.map_or_else(|| "-".into(), |x| sig(x, 4));
+    let since = o.since_ms.map_or_else(|| "process start".into(), when);
+    match &o.runtime {
+        Some(r) => {
+            let _ = writeln!(
+                out,
+                "serving generation {} ({}), sdk {}, schema {}, obs_dim {}; {} steps, {} active \
+                 entities, {} reloads, val_score {} (since {since})",
+                r.champion_generation,
+                if r.loaded { "loaded" } else { "not loaded" },
+                r.sdk_version,
+                r.schema_hash,
+                r.obs_dim,
+                r.total_steps,
+                r.active_entities,
+                r.reloads,
+                opt_n(r.val_score)
+            );
+            if let Some(d) = &r.drift {
+                let _ = writeln!(
+                    out,
+                    "drift: {}; {} samples, max z {} (slot {}), nan/inf {}, dropout {}, sigma {}",
+                    if d.alarm { "ALARM" } else { "ok" },
+                    d.samples_observed,
+                    sig(d.max_z_score, 3),
+                    d.worst_slot,
+                    d.nan_or_inf_slots,
+                    d.dropout_slots,
+                    d.sigma_drift_slots
+                );
+            }
+            if let Some(j) = &r.reward_join {
+                let _ = writeln!(
+                    out,
+                    "reward join: {} of {} decisions ({})",
+                    j.rewards_joined,
+                    j.decisions_logged,
+                    sig(j.joined_rate, 3)
+                );
+            }
+        }
+        None => {
+            let _ = writeln!(out, "no runtime report (since {since})");
+        }
+    }
+    let section = |title: &str, header: &[&str], cells: Vec<Vec<String>>, out: &mut String| {
+        if cells.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "{title}:");
+        let header: Vec<String> = header.iter().map(|h| (*h).to_string()).collect();
+        grid(&header, &cells, 2, out);
+    };
+    let caps = o
+        .capabilities
+        .iter()
+        .map(|c| {
+            vec![
+                c.id.clone(),
+                c.mode.as_str().to_string(),
+                c.armed.to_string(),
+                c.recent_proposals.to_string(),
+                c.outcome_count.to_string(),
+                opt_n(c.mean_reward),
+                opt_n(c.reward_lcb),
+                c.arm_ready.to_string(),
+            ]
+        })
+        .collect();
+    let cap_cols = [
+        "capability",
+        "mode",
+        "armed",
+        "proposals",
+        "outcomes",
+        "mean_reward",
+        "reward_lcb",
+        "arm_ready",
+    ];
+    section("capabilities", &cap_cols, caps, out);
+    let metrics = o
+        .metrics
+        .iter()
+        .map(|m| {
+            vec![
+                m.key.clone(),
+                sig(m.value, 4),
+                opt_n(m.prev_value),
+                m.unit.clone(),
+                m.direction.as_str().to_string(),
+            ]
+        })
+        .collect();
+    let metric_cols = ["metric", "value", "prev", "unit", "direction"];
+    section("metrics", &metric_cols, metrics, out);
+    let checks = o
+        .checks
+        .iter()
+        .map(|c| {
+            vec![
+                c.name.clone(),
+                c.status.as_str().to_string(),
+                c.detail.clone(),
+            ]
+        })
+        .collect();
+    section("checks", &["check", "status", "detail"], checks, out);
 }
 
 // ------------------------------------------------------------------------------- audit

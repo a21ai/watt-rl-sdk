@@ -41,7 +41,7 @@ takes `--json`.
 | Preview an outcome edit: coverage, mean, positives, warnings, samples | `watt-rl outcome try --tape tape --spec tape/spec.json 'occurs(Purchase).within(6h).at(Visit)'` | CLI |
 | Preview a reward edit, per choice | `outcome try '<reward query>'` gives coverage and mean, not per choice. `relabel` gives per-choice counts and the mean reward under the spec as it is | CLI, partly. A per-choice preview of an edited reward **needs code** (or a hand-edited `spec.json` and `relabel`) |
 | Train on an edited outcome or reward without changing code | `watt-rl try acme --outcome 'purchase_6h=<query>' [--reward 'reply=<query>']` (operator key; jobs capped at Hold) | CLI |
-| Try a different curriculum, simulator, latency budget, or an added or removed head | none. `try` edits only existing outcome queries and act rewards | **needs code**: `project()` and sync, or a new `try` flag |
+| Try a different curriculum, latency budget, or an added or removed head | `watt-rl try acme --curriculum 'level=2,1,4' --latency-us 500 --add-outcome 'spend=<query>' [--quantiles 0.1,0.5,0.9] --drop-head NAME` (edits combine with `--outcome` / `--reward`; each checked as the spec build does, shown in the diff) | CLI. A different simulator (cartridge) is still a `project()` change |
 | Adopt an edit (the champion trains on it) | edit `.outcome(..)` / `.act(..)` in `project()`, then `cargo run` | code (by design) |
 
 ## Cartridges (simulators)
@@ -61,12 +61,12 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Start a sweep | `watt-rl train acme [--model M]` (operator key) | CLI |
-| See what a sweep would run, before starting it | none. Mission Control serves `GET /v1/projects/{p}/plan?model=` | **needs code**: no `watt-rl plan` |
+| See what a sweep would run, before starting it | `watt-rl plan acme [--model M]`: rank, feature, arch, size, p_beat, expected Elo gain, GPU minutes, score, propensity (`GET /v1/projects/{p}/plan`) | CLI |
 | Follow jobs, with failure reasons | `watt-rl runs acme [--model M]` | CLI |
 | Compare two runs, per capability | `watt-rl compare acme <run_a> <run_b>`; it warns when the runs used different lockboxes | CLI |
 | Audit a job's worst lockbox disagreements | `watt-rl audit --job <id> [--outcome NAME] [--top K]`, or `--eval eval.json` | CLI |
 | Project status, and Meta vs the live path | `watt-rl status acme` | CLI |
-| Elo history, live observations | none. `status` shows the current Elo; Mission Control serves `GET /v1/projects/{p}/elo` and `/live` | **needs code**: no `watt-rl elo` / `live` |
+| Elo history, live observations | `watt-rl elo acme [--model M]` (generation chain, per-capability Elo, annotations; from `GET /v1/projects/{p}/elo`, or computed with `control::elo_history` over `/experiments` when Mission Control lacks the route) and `watt-rl live acme [--model M]` (`GET /v1/projects/{p}/live`: serving generation, runtime, drift, capability modes, metrics, checks) | CLI |
 | Roll back the champion | `watt-rl rollback acme 7 --model M --reason '...'` (operator key; ledgered) | CLI |
 | Cancel a running job | none, and no Mission Control route for it is documented | not a CLI gap |
 
@@ -103,21 +103,21 @@ Ranked by how often a research loop hits the gap, and whether the workaround is 
    `--reward 'act=<query>'`, the same flags `try` takes. They would show labels per head,
    per-choice reward and warnings under the edit, without hand-editing `spec.json`. This
    closes the local preview loop before an operator-key `try`.
-3. **More edits on `try`**: `--curriculum 'name=center,lo,hi'`, `--latency-us N`, and adding or
-   removing an outcome. Today only existing outcome queries and act rewards can be tried
-   without a code change and sync.
+3. ~~**More edits on `try`**~~: done. `--curriculum 'name=center,lo,hi'`, `--latency-us N`,
+   `--add-outcome 'name=<query>' [--quantiles ..]` and `--drop-head NAME`; the edit logic is
+   `apply_edits` in `watt-rl.rs`, for `relabel` / `timeline` to reuse.
 4. **`watt-rl champion pull <project> [--model M] [--dir D]`**: download and verify the
    current champion into a `ChampionStore` directory. `bench --champion` and any local
    scoring need one; today that takes `mind_sync` code.
 5. **`watt-rl predict`** (or `timeline --champion <file|dir>`): a champion's per-event head
    values on a local tape, next to the labels. This is the local version of `audit` for
    questions the lockbox sample does not cover.
-6. **`watt-rl plan <project> [--model M]`**: the ranked candidate jobs, from the existing
-   `GET /v1/projects/{p}/plan`, to see what `train` would submit before spending GPU time.
+6. ~~**`watt-rl plan <project> [--model M]`**~~: done.
 7. **Full export**: `export --all [--format jsonl|csv]`, the whole tape, decoded, for
    analysis outside Watt.
-8. **`watt-rl elo <project>`** and **`watt-rl live <project>`**: the existing `/elo` and
-   `/live` routes, today only as `status`'s summary.
+8. ~~**`watt-rl elo <project>`** and **`watt-rl live <project>`**~~: done. `elo` falls back to
+   `control::elo_history` over `/experiments` (the replay Mission Control runs) when `/elo`
+   answers 404.
 
 Closed by this change: `cartridge new`, `cartridge check` and `cartridge sim`. Writing a
 cartridge used to start from a hand-copied example, and nothing checked it beyond `sim`'s

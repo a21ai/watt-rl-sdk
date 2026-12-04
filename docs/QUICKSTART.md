@@ -239,6 +239,7 @@ Running the binary without `--local` calls `Project::sync`:
 A sync only records data: **Watt never trains on its own.** Training starts one way:
 
 ```sh
+$ watt-rl plan <project> [--model M]    # the ranked candidates train would submit (no GPU time)
 $ watt-rl train <project> [--model M]   # Mission Control plans the sweep and prints the job ids
 $ watt-rl runs <project>                 # follow them: verdict, score, reason per job
 ```
@@ -246,8 +247,9 @@ $ watt-rl runs <project>                 # follow them: verdict, score, reason p
 Mission Control plans the sweep from the latest dataset (`meta::plan_with`, the champion as the
 distillation teacher), checks every input exists, and submits the jobs; labels come from tape +
 spec and each job evaluates itself on the lockbox. One sweep per model at a time: a second
-`train` while one runs is refused (`a sweep is already running`). `watt-rl try` (an outcome or
-reward edit) also starts a sweep on the edited spec.
+`train` while one runs is refused (`a sweep is already running`). `watt-rl try` (outcome, reward,
+curriculum, latency budget, an added or dropped head) also starts a sweep on the edited spec.
+`watt-rl elo` shows the generation chain and `watt-rl live` production's latest observation.
 
 ## 6. How a champion is chosen
 
@@ -319,8 +321,14 @@ watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better
 watt-rl status <project>
     the project view from Mission Control (text: a summary; --json: all of it)
-watt-rl try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']
-    train on an edited copy of the project's spec (operator rights); its jobs never promote, follow with runs
+watt-rl plan <project> [--model M]
+    the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score
+watt-rl elo <project> [--model M]
+    the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations
+watt-rl live <project> [--model M]
+    the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks
+watt-rl try <project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]
+    train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs
 watt-rl train <project> [--model M]
     start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs
 watt-rl rollback <project> <generation> --model M --reason TEXT
@@ -329,6 +337,7 @@ watt-rl version
     this binary's git sha and build date (also --version)
 watt-rl self-update
     point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases
+Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
 ```
 
 **`outcome try` grammar.** The query is the text form of an outcome: paste the Rust builder
