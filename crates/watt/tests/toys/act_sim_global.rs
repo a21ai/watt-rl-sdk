@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 
 use watt::{minutes, ms, value, Category, Event, Global, Mind, Project, Scope};
-use watt_rl_sdk::mind::tenant_id;
+use watt_rl_sdk::mind::{synthetic_champion, tenant_id};
 use watt_rl_sdk::schema::outcome::Query;
 use watt_rl_sdk::schema::score::{act_value, HeadLabels, SlotEvent};
 
-use crate::common::{champion, counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
+use crate::common::{counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
 
 // ---- project code
 #[derive(Clone, Copy, Debug, PartialEq, Category)]
@@ -238,7 +238,7 @@ fn toy_act_sim_global_mind_observe_global() {
             .map(|_| out)
     };
 
-    let mind = Mind::new(&spec, &champion(&spec, &global), 16).unwrap();
+    let mind = Mind::new(&spec, &synthetic_champion(&spec, &global), 16).unwrap();
     assert_eq!(side(&mind, 1), None, "no global state yet");
     let (mut first, mut moves, mut checks) = (None, 0usize, 0usize);
     for (i, (r, g)) in tape.iter().enumerate() {
@@ -265,7 +265,7 @@ fn toy_act_sim_global_mind_observe_global() {
     let last = side(&mind, 1).unwrap();
 
     // (c) Trades alone never step the global state: the act stays at its initial value.
-    let entity_only = Mind::new(&spec, &champion(&spec, &global), 16).unwrap();
+    let entity_only = Mind::new(&spec, &synthetic_champion(&spec, &global), 16).unwrap();
     for (r, _) in tape.iter().filter(|(_, g)| !g) {
         entity_only.observe(*r).unwrap();
     }
@@ -276,8 +276,8 @@ fn toy_act_sim_global_mind_observe_global() {
     // replay with and without the ticks gives identical scores.
     let mut plain_spec = spec.clone();
     plain_spec.acts[0].scope = Scope::Entity;
-    let plain = Mind::new(&plain_spec, &champion(&plain_spec, &[]), 16).unwrap();
-    let no_ticks = Mind::new(&plain_spec, &champion(&plain_spec, &[]), 16).unwrap();
+    let plain = Mind::new(&plain_spec, &synthetic_champion(&plain_spec, &[]), 16).unwrap();
+    let no_ticks = Mind::new(&plain_spec, &synthetic_champion(&plain_spec, &[]), 16).unwrap();
     for (r, g) in &tape {
         if *g {
             plain.observe_global(*r).unwrap();

@@ -83,7 +83,9 @@ acme-alerts                              # sync:    "dataset <version>"
 ```sh
 cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin watt-rl
 watt-rl runs acme-alerts            # ledger: verdict, score, why a job failed
-watt-rl relabel --tape ./tape --spec ./tape/spec.json   # labels per head, offline
+watt-rl relabel --tape ./tape --spec ./tape/spec.json   # labels per head, offline; warns on a
+                                                        # head with 0 labels or one class
+watt-rl --help                      # every command
 ```
 
 A champion changes **only** when a job's sealed-lockbox eval strictly beats the incumbent on
@@ -110,5 +112,4 @@ let p = mind.p(booked, row.thread);                // ~8 ns cache read
 | `watt-meta` | The smallest real project (Watt's own meta-optimizer over the training ledger) |
 | `watt-rl-sdk`, `watt-train-schema`, `watt-derive` | Internals behind the facade |
 
-Examples, one per project shape: `crates/watt/tests/toys/` (bool, quantile, rank,
-act + simulator + global scope). Design contracts: `docs/WATT_INTERFACE_PLAN.md`.
+Design contracts: `docs/WATT_INTERFACE_PLAN.md`.

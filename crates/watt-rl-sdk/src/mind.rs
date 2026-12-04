@@ -62,6 +62,67 @@ pub const fn tenant_id(entity: u64) -> u32 {
     (entity ^ (entity >> 32)) as u32
 }
 
+/// A synthetic `watt-train` MinGRU champion for `spec` (deterministic weights, hidden 8): obs
+/// dim from the spec's slot, one `actor.{k}` per head in spec order (bool 2, number
+/// `max(1, quantiles)`, act its width, rank 1), plus `extra` metadata such as `scope.{k}`.
+/// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
+#[must_use]
+pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    use watt_train_schema::export as key;
+    const HID: usize = 8;
+    let obs = spec.events.obs_dim as usize;
+    let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)
+            .collect()
+    };
+    let outcomes =
+        spec.outcomes
+            .iter()
+            .map(|o| match Query::parse(&o.query).map(|q| q.value_type()) {
+                Ok(ValueType::Bool) => (2, "binary"),
+                _ => (o.quantiles.len().max(1), "continuous"),
+            });
+    let heads: Vec<(usize, &str)> = outcomes
+        .chain(spec.acts.iter().map(|a| (a.width(), "discrete")))
+        .chain(spec.ranks.iter().map(|_| (1, "continuous")))
+        .collect();
+    let mut tensors = vec![
+        ("enc.weight".into(), vec![obs, HID], w(obs * HID, 0.8, 1)),
+        ("enc.bias".into(), vec![HID], w(HID, 0.2, 2)),
+        (
+            "layers.0.mingru.weight".into(),
+            vec![HID, 3 * HID],
+            w(3 * HID * HID, 0.5, 3),
+        ),
+        (
+            "layers.0.mingru.bias".into(),
+            vec![3 * HID],
+            w(3 * HID, 0.1, 4),
+        ),
+    ];
+    for (k, (width, _)) in heads.iter().enumerate() {
+        tensors.push((
+            key::actor_weight(k),
+            vec![HID, *width],
+            w(HID * width, 1.5, 5 + k),
+        ));
+        tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
+    }
+    let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
+    let mut hdr = format!(
+        "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs}\",\"hidden\":\"{HID}\",\
+         \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"{}\",\"head_kinds\":\"{}\"",
+        spec.head_names().join(","),
+        kinds.join(",")
+    );
+    for (k, v) in extra {
+        let _ = write!(hdr, ",\"{k}\":\"{v}\"");
+    }
+    crate::deltanet::serialize_safetensors(hdr, &tensors)
+}
+
 /// How a head's raw output becomes cached values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Out {

@@ -268,7 +268,11 @@ impl ProjectSpec {
                 if f.ty == FieldType::Bool && crate::outcome::bool_value(&pr.value).is_none() {
                     return Err(err(
                         "outcomes",
-                        format!("`{}` is a bool field: compare with true or false", f.name),
+                        format!(
+                            "`{0}` is a bool field: filter with `.where_(\"{0}\", true)` or \
+                             `false` (query text `{0}==true`), not `{1}`",
+                            f.name, pr
+                        ),
                     ));
                 }
             }

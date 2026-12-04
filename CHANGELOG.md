@@ -10,6 +10,18 @@
 - **Fix: MinGRU / softmax `exp`** was a degree-5 Taylor polynomial off by up to 1.5e-4 (not the
   documented 2.8e-6); it drifted `Mind` up to 1.6e-4 from an exact trainer forward pass after
   12 steps. Now std `exp` (`policy::exp_neg`); `Mind` matches the f64 reference within 1.5e-6.
+- **Researcher UX fixes** (from a zero-context friction log). `watt::label_summary` (labelled,
+  positives, `warning`) and `relabel` / `outcome try` warnings for a head with 0 labels or a
+  bool head with one class, naming the cause (window > tape span, an order-blind `.unless`).
+  `occurs(..).where_("flag", true)` (bool filters, `watt::FilterValue`). The query parser also
+  takes the builder's `.where_(f, v)` / `.where_gt` / `.where_lt` calls, `.where(..)` chained,
+  quoted names and `Type::Name`, and says what to write for `hours(24)` and `.quantiles(..)`
+  (`Query`'s canonical `Display` is unchanged; `watt-rl try` sends the canonical form).
+  `watt-rl bench --random` (`watt_rl_sdk::mind::synthetic_champion`), `timeline --list`,
+  choice names in `timeline`, `entity` column, 6-significant-digit numbers, `runs` reason on
+  every row, `compare` errors on unknown run/job ids, no panic on a closed stdout. QUICKSTART
+  section 7 is `watt-rl --help` (tested), with the query grammar and where offline inputs
+  come from.
 - **Shrink to the minimal interface** (breaking; `watt-rl-sdk` + `watt-client` src 52.5k →
   ~19k lines). Training, eval, promotion, sweeps and lineage now live only in Watt jobs / MC.
   Deleted: `autoloop`, `sweep`, `lineage`, `fleet`, `elo`, `promote`, `managed`, `engine`

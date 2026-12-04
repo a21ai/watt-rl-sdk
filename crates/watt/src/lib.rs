@@ -31,7 +31,7 @@ pub mod ledger;
 
 pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
-pub use watt_rl_sdk::event::{Category, Event};
+pub use watt_rl_sdk::event::{Category, Event, FilterValue};
 pub use watt_rl_sdk::mind::{Head, Mind};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
@@ -70,10 +70,6 @@ pub const fn days(n: i64) -> i64 {
     n * 86_400_000
 }
 
-fn name<C: Category>(c: C) -> &'static str {
-    C::VARIANTS[usize::from(c.index())]
-}
-
 /// An event pattern under construction: `occurs(Kind::X)[.where_..(..)]`, then a window.
 #[derive(Debug, Clone)]
 pub struct Occurs {
@@ -85,7 +81,7 @@ pub struct Occurs {
 #[must_use]
 pub fn occurs<K: Category>(k: K) -> Occurs {
     Occurs {
-        kind: name(k),
+        kind: k.query_text(),
         preds: Vec::new(),
     }
 }
@@ -97,10 +93,10 @@ pub fn value(field: &str) -> Outcome {
 }
 
 impl Occurs {
-    /// Only events whose category `field` is `v`.
+    /// Only events whose category `field` is `v` (`C::V`), or bool `field` is `v` (`true`).
     #[must_use]
-    pub fn where_<C: Category>(mut self, field: &str, v: C) -> Self {
-        self.preds.push(format!("{field}=={}", name(v)));
+    pub fn where_(mut self, field: &str, v: impl FilterValue) -> Self {
+        self.preds.push(format!("{field}=={}", v.query_text()));
         self
     }
     /// Only events whose number `field` is above `v`.
@@ -191,12 +187,12 @@ impl Outcome {
     }
     #[must_use]
     pub fn until<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".until({})", name(k)))
+        self.push(&format!(".until({})", k.query_text()))
     }
     /// The outcome is 0 when an event of kind `k` occurs in the window (a veto, e.g. a decline).
     #[must_use]
     pub fn unless<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".unless({})", name(k)))
+        self.push(&format!(".unless({})", k.query_text()))
     }
     /// How many (a number outcome).
     #[must_use]
@@ -206,7 +202,7 @@ impl Outcome {
     /// Only events of kind `k` are decision points (get this label).
     #[must_use]
     pub fn at<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".at({})", name(k)))
+        self.push(&format!(".at({})", k.query_text()))
     }
     #[must_use]
     pub fn sum(self) -> Self {
@@ -315,6 +311,62 @@ pub fn labels<E: Event>(
         .collect())
 }
 
+/// One head's labels over every entity of [`labels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelSummary {
+    pub head: String,
+    /// Events with a label.
+    pub labelled: usize,
+    /// Positive labels, for a bool outcome.
+    pub positives: Option<usize>,
+    /// Why these labels cannot train the head, if they cannot: no labels, or a bool head with
+    /// one class (with the likely cause, e.g. a window longer than the rows' time span).
+    pub warning: Option<String>,
+}
+
+/// Per head: labelled events, positives (bool outcomes) and a warning for a head that would
+/// train on nothing or on a constant. Assert `warning.is_none()` in a local test.
+///
+/// # Errors
+/// See [`labels`].
+pub fn label_summary<E: Event>(
+    spec: &ProjectSpec,
+    rows: &[E],
+    end_ms: i64,
+) -> Result<Vec<LabelSummary>, String> {
+    use watt_rl_sdk::schema::outcome::{label_warning, Query, ValueType};
+    let names = spec.head_names();
+    let mut totals = vec![(0, 0); names.len()];
+    for (_, heads) in labels(spec, rows, end_ms)? {
+        for (t, h) in totals.iter_mut().zip(&heads) {
+            let (n, p) = h.counts();
+            *t = (t.0 + n, t.1 + p);
+        }
+    }
+    let span = end_ms - rows.iter().map(Event::ts_ms).min().unwrap_or(end_ms);
+    Ok(names
+        .iter()
+        .zip(totals)
+        .enumerate()
+        .map(|(i, (head, (labelled, p)))| {
+            let q = spec
+                .outcomes
+                .get(i)
+                .and_then(|o| Query::parse(&o.query).ok());
+            let positives = q
+                .as_ref()
+                .filter(|q| q.value_type() == ValueType::Bool)
+                .map(|_| p);
+            LabelSummary {
+                head: (*head).to_string(),
+                labelled,
+                positives,
+                warning: label_warning(q.as_ref(), labelled, positives, span),
+            }
+        })
+        .collect())
+}
+
 /// How many events each head labels (over every entity of [`labels`]).
 ///
 /// # Errors
@@ -324,15 +376,8 @@ pub fn label_counts<E: Event>(
     rows: &[E],
     end_ms: i64,
 ) -> Result<Vec<usize>, String> {
-    let mut counts = vec![0; spec.head_names().len()];
-    for (_, heads) in labels(spec, rows, end_ms)? {
-        for (n, h) in counts.iter_mut().zip(&heads) {
-            *n += match h {
-                HeadLabels::Outcome(l) | HeadLabels::Rank(l) => l.iter().flatten().count(),
-                HeadLabels::Act(l) => l.iter().flatten().count(),
-                HeadLabels::FactoredAct(l) => l.iter().flatten().count(),
-            };
-        }
-    }
-    Ok(counts)
+    Ok(label_summary(spec, rows, end_ms)?
+        .into_iter()
+        .map(|s| s.labelled)
+        .collect())
 }

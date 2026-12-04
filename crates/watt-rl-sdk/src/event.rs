@@ -45,6 +45,30 @@ pub trait Category: Copy {
     }
 }
 
+/// A value `occurs(..).where_(field, v)` compares a field with: a [`Category`] variant, or
+/// `true`/`false` for a bool field.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a filter value",
+    note = "`.where_(field, v)` takes a category variant (`Kind::X`) or `true`/`false`; \
+            numbers use `.where_gt(field, n)` / `.where_lt(field, n)`"
+)]
+pub trait FilterValue: Copy {
+    /// The value as the outcome query writes it.
+    fn query_text(self) -> &'static str;
+}
+
+impl<C: Category> FilterValue for C {
+    fn query_text(self) -> &'static str {
+        C::VARIANTS[usize::from(self.index())]
+    }
+}
+
+impl FilterValue for bool {
+    fn query_text(self) -> &'static str {
+        ["false", "true"][usize::from(self)]
+    }
+}
+
 /// How one field encodes into the slot.
 pub trait EventField {
     const TYPE: FieldType;

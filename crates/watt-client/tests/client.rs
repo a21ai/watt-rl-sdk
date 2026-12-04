@@ -746,6 +746,7 @@ mod cli {
         good.run_id = Some("run-1".into());
         good.job_id = Some("job-1".into());
         good.verdict = Some(Verdict::Promoted);
+        good.reason = Some("bootstrap: first champion (no incumbent)".into());
         good.score = Some(0.71);
         good.baseline = Some(0.5);
         good.direction = Some(Direction::HigherIsBetter);
@@ -786,6 +787,10 @@ mod cli {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("seq") && lines[0].ends_with("reason"));
         assert!(lines[1].contains("promoted") && lines[1].contains("0.7100"));
+        assert!(
+            lines[1].ends_with("bootstrap: first champion (no incumbent)"),
+            "{text}"
+        );
         assert!(lines[2].contains("failed") && lines[2].ends_with("cancelled: OOM on rtx4090"));
         let (ok, out, _) = cli(&["runs", "toy", "--json"], &env);
         assert!(ok);
@@ -794,6 +799,11 @@ mod cli {
         assert_eq!(rows[1].reason.as_deref(), Some("cancelled: OOM on rtx4090"));
         // An empty reason falls back to the notes column.
         assert!(lines[3].contains("failed") && lines[3].ends_with("eval download failed"));
+        // compare: run or job ids; an unknown id is an error, not empty output.
+        let (ok, out, err) = cli(&["compare", "toy", "run-1", "job-2", "--json"], &env);
+        assert!(ok && out.contains("\"outcome\":\"alert\""), "{out} {err}");
+        let (ok, _, err) = cli(&["compare", "toy", "run-1", "nope"], &env);
+        assert!(!ok && err.contains("run nope not found in toy"), "{err}");
     }
 
     #[test]
@@ -814,6 +824,93 @@ mod cli {
         }
         let (ok, _, err) = cli(&[], &[]);
         assert!(!ok && err.contains("--help"));
+        // The QUICKSTART's CLI section is this output: every usage line is in it.
+        let doc = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/QUICKSTART.md"),
+        )
+        .unwrap();
+        for line in all.lines().filter(|l| l.starts_with("watt-rl ")) {
+            assert!(
+                doc.contains(line),
+                "docs/QUICKSTART.md lacks `{line}`: paste `watt-rl --help`"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_stdout_is_not_a_panic() {
+        let d = fixture("epipe");
+        let (tape, spec) = paths(&d);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_watt-rl"))
+            .args([
+                "export", "--tape", &tape, "--spec", &spec, "--sample", "300", "--json",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(c.stdout.take());
+        let o = c.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && !err.contains("panicked"), "{err}");
+    }
+
+    #[test]
+    fn labels_that_cannot_train_a_head_warn() {
+        let d = fixture("warn");
+        let (tape, _) = paths(&d);
+        let mut s = spec();
+        for (name, query) in [
+            // An Outbound always follows an Inbound within 7d: every label is vetoed.
+            (
+                "vetoed",
+                "occurs(JobBooked).within(7d).at(Inbound).unless(Outbound)",
+            ),
+            // 30 days on a 20-day tape: nothing is complete.
+            ("month", "value(amount).sum().over(30d)"),
+        ] {
+            s.outcomes.push(OutcomeDef {
+                name: name.into(),
+                query: query.into(),
+                quantiles: Vec::new(),
+            });
+        }
+        let sp = d.join("warn.json").display().to_string();
+        std::fs::write(&sp, s.to_json()).unwrap();
+        let (ok, out, err) = cli(&["relabel", "--tape", &tape, "--spec", &sp, "--json"], &[]);
+        assert!(ok, "{err}");
+        let heads = parse(&out).unwrap();
+        let heads = arr(get(&heads, "heads"));
+        let warn = |h: &Value| match get(h, "warning") {
+            Value::Str(w) => w.clone(),
+            v => panic!("{v:?}"),
+        };
+        assert!(warn(&heads[1]).contains("use `.until(Outbound)`"), "{out}");
+        assert!(
+            warn(&heads[2]).contains("window 30d > tape span 19.8d"),
+            "{out}"
+        );
+        let (ok, text, _) = cli(&["relabel", "--tape", &tape, "--spec", &sp], &[]);
+        assert!(
+            ok && text.contains("warning: vetoed: constant label: 0 positives"),
+            "{text}"
+        );
+        let (ok, text, _) = cli(
+            &[
+                "outcome",
+                "try",
+                "--tape",
+                &tape,
+                "--spec",
+                &sp,
+                "value(amount).sum().over(30d)",
+            ],
+            &[],
+        );
+        assert!(
+            ok && text.contains("warning: 0 labels; window 30d"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -961,6 +1058,72 @@ mod cli {
         );
         assert!(ok, "{err}");
         assert!(n(get(&parse(&out).unwrap(), "labelled")) > 0.0);
+        // Filters as the Rust builder writes them; the echo is the query as typed.
+        let q = "occurs(JobBooked).where_(\"channel\", Channel::Sms).over(1d)";
+        let (ok, out, err) = cli(
+            &[
+                "outcome", "try", "--tape", &tape, "--spec", &spec, q, "--json",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(get(&v, "query"), &Value::Str(q.into()));
+        assert!(n(get(&v, "labelled")) > 0.0 && matches!(get(&v, "samples"), Value::Arr(_)));
+        let (ok, _, err) = cli(
+            &[
+                "outcome",
+                "try",
+                "--tape",
+                &tape,
+                "--spec",
+                &spec,
+                "occurs(JobBooked).within(hours(1))",
+            ],
+            &[],
+        );
+        assert!(!ok && err.contains("write 1h"), "{err}");
+        // timeline: --list, `name=id`, act choices by name.
+        let (ok, out, _) = cli(
+            &[
+                "timeline", "--tape", &tape, "--spec", &spec, "--list", "--json",
+            ],
+            &[],
+        );
+        assert!(
+            ok && out.starts_with("[{\"entity\":1,\"events\":80}"),
+            "{out}"
+        );
+        let (ok, out, err) = cli(
+            &[
+                "timeline", "--tape", &tape, "--spec", &spec, "thread=2", "--json",
+            ],
+            &[],
+        );
+        assert!(
+            ok && out.contains("\"choice\":\"Sms\"") || out.contains("\"choice\":\"Call\""),
+            "{out} {err}"
+        );
+        // bench without a champion file.
+        let (ok, out, err) = cli(
+            &[
+                "bench", "--spec", &spec, "--random", "--events", "50", "--json",
+            ],
+            &[],
+        );
+        assert!(ok && out.contains("\"champion\":\"random\""), "{out} {err}");
+        // export: f32-precision numbers (integers stay integers).
+        let (ok, out, _) = cli(
+            &[
+                "export", "--tape", &tape, "--spec", &spec, "--sample", "40", "--json",
+            ],
+            &[],
+        );
+        let mut amounts = out.split("\"amount\":").skip(1);
+        assert!(
+            ok && amounts.all(|r| r[..r.find(',').unwrap()].parse::<u8>().is_ok()),
+            "{out}"
+        );
     }
 
     fn s(v: &Value) -> &str {

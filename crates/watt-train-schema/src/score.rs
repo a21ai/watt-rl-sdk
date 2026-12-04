@@ -91,6 +91,22 @@ pub enum HeadLabels {
     Rank(Vec<Option<f32>>),
 }
 
+impl HeadLabels {
+    /// `(labelled, positives)`: events with a label, and of those the values above 0.5 (the
+    /// positives of a bool outcome; `0` for acts).
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        match self {
+            Self::Outcome(l) | Self::Rank(l) => (
+                l.iter().flatten().count(),
+                l.iter().flatten().filter(|v| **v > 0.5).count(),
+            ),
+            Self::Act(l) => (l.iter().flatten().count(), 0),
+            Self::FactoredAct(l) => (l.iter().flatten().count(), 0),
+        }
+    }
+}
+
 /// A tape event with its stream membership, in tape order (the order `sync` wrote: stream
 /// order, global events interleaved by time). "Later" across streams = later tape position.
 #[derive(Debug, Clone, Copy)]
