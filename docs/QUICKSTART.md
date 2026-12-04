@@ -303,6 +303,8 @@ watt-rl relabel --tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<que
     label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)
 watt-rl tape filter --tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]
     write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step
+watt-rl tape map --tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']
+    write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op
 watt-rl export --tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]
     N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot
 watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
@@ -316,7 +318,7 @@ watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-ste
 watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]
     replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG
 watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<model>)]
-    download and sha256-verify the current champion and its spec into DIR, for bench and predict --champion DIR (read-only)
+    download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)
 watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
 watt-rl audit --job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]
@@ -387,6 +389,29 @@ names and time buckets.
 ```sh
 watt-rl tape filter --tape tape --spec tape/spec.json --out clean --dedupe --since 2026-01-01 --fraction 0.2 --seed 1
 watt-rl relabel --tape clean --spec clean/spec.json
+```
+
+**Rewriting values: `tape map`.** Writes a copy (`--out`, same shard names, with `spec.json`)
+with values rewritten; ops run per record in command-line order and each prints records
+touched and values changed. A field is `name` (every record) or `Kind.name` (that kind's).
+`--clamp f=lo,hi`; `--winsorize f=p_lo,p_hi` (percentiles 0 to 100 of the tape's values, after
+the ops before it: one extra streamed pass); `--scale f=factor[,offset]`; `--log f`
+(`ln(max(x, 1e-9))`); `--symlog f`; `--fill f=value` (a category with no variant set, or a
+number whose slot is `0`, the same as the value `0`); `--rename-kind Old=New` and
+`--merge-kinds A,B=Target` (both sides declared kinds); `--derive 'f=<expr>'`. Every number
+in the slot is already `symlog`-encoded: an op sees the decoded value (as `export` shows it,
+6 significant digits), and the result is re-encoded the way the derive encodes (numbers
+`symlog`, bools `0`/`1`, categories one-hot). So `--symlog f` compresses the value itself, on
+top of the slot's own encoding.
+
+`--derive` fills a field the spec already declares (`f` must be in the event type: adding a
+slot is a code change) from fields of the same event: field names, numbers, `+ - * /`,
+`min(a, b)`, `max(a, b)`, `abs(a)`, `log(a)`. There is no way to name another event or a past
+value (invariant 1); a non-finite result leaves the field missing and is counted.
+
+```sh
+watt-rl tape map --tape tape --spec tape/spec.json --out mapped --winsorize amount=1,99 --scale Purchase.amount=0.01 --derive 'per_item=amount / max(items, 1)'
+watt-rl relabel --tape mapped --spec mapped/spec.json
 ```
 
 **Previewing an edit locally.** `relabel` and `timeline` take `try`'s flags, `--outcome

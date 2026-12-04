@@ -30,13 +30,14 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
     ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)"),
     ("tape filter", "--tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]", "write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step"),
+    ("tape map", "--tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']", "write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
     ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
     ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
-    ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion and its spec into DIR, for bench and predict --champion DIR (read-only)"),
+    ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)"),
     ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "--job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
@@ -126,9 +127,11 @@ fn run(args: &[String]) -> Result<String, String> {
             outcome_try(&rest[1..])
         }
         Some("relabel") => relabel(rest),
-        Some("tape") if rest.first().map(String::as_str) == Some("filter") => {
-            tape_filter(&rest[1..])
-        }
+        Some("tape") => match rest.first().map(String::as_str) {
+            Some("filter") => tape_filter(&rest[1..]),
+            Some("map") => tape_map(&rest[1..]),
+            _ => Err("usage: watt-rl tape filter|map ...; watt-rl tape --help".into()),
+        },
         Some("export") if rest.iter().any(|a| a == "--all" || a == "--format") => {
             export_stream(rest)
         }
@@ -1826,13 +1829,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
     let edits = apply_edits(&mut spec, &spec_edits(args)?)?;
     let spec = spec.compile().map_err(|e| e.to_string())?;
     let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("{dir}: {e}"))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
-        .collect();
-    files.sort();
+    let files = tape_files(&dir)?;
     let mut recs: Vec<Rec> = Vec::new();
     let mut entities: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let (mut start_ms, mut end_ms, mut dupes) = (i64::MAX, i64::MIN, 0usize);
@@ -2347,13 +2344,7 @@ fn each_record(
     obs_dim: usize,
     mut f: impl FnMut(&Rec) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{dir}: {e}"))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
-        .collect();
-    files.sort();
+    let files = tape_files(dir)?;
     let mut r = Rec {
         tenant: 0,
         group: None,
@@ -2531,7 +2522,8 @@ fn with_champion_spec(args: &[String]) -> Vec<String> {
 /// (`GET /v1/projects/{p}/spec`) and its current champion from R2
 /// (`<project>-<model>/champion/manifest.json`, lowercased, then the checkpoint it names),
 /// sha256-verified and installed into a `ChampionStore` at `DIR` (default
-/// `champions/<project>-<model>`) with the spec as `DIR/spec.json`. Read-only on R2: an
+/// `champions/<project>-<model>`) with, as `DIR/spec.json`, the spec the champion trained on
+/// ([`champion_spec`]; the current spec, with a warning, when that is unknown). Read-only on R2: an
 /// up-to-date `DIR` downloads nothing. R2 credentials: `WATT_R2_*` / `~/.config/watt/r2.env`,
 /// else Watt's presigned reads with the API key.
 fn champion_pull(args: &[String]) -> Result<String, String> {
@@ -2578,6 +2570,17 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     let m = watcher
         .last_manifest()
         .ok_or("champion manifest missing after the pull")?;
+    // The spec the champion trained on, else (with a warning) the project's current one.
+    let (spec, spec_version, warning) = match champion_spec(p, &spec.model, m.generation) {
+        Ok((s, v)) => (s, Some(v), None),
+        Err(w) => {
+            let w = format!("{w}; wrote the project's current spec instead");
+            if !args.iter().any(|a| a == "--json") {
+                eprintln!("warning: {w}");
+            }
+            (spec, None, Some(w))
+        }
+    };
     let spec_path = std::path::Path::new(&dir).join("spec.json");
     std::fs::write(&spec_path, spec.to_json())
         .map_err(|e| format!("{}: {e}", spec_path.display()))?;
@@ -2585,7 +2588,7 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let loads = watt_rl_sdk::mind::Mind::new(&spec, &bytes, 1).map(|_| ());
     let mut out = format!(
-        "{{\"project\":{},\"model\":{},\"generation\":{},\"sha256\":{},\"bytes\":{},\"path\":{},\"spec\":{},\"dir\":{},\"source\":{},\"from\":{},\"published\":\"{}\",\"lockbox_score\":{},\"downloaded\":{downloaded},\"loads\":{}",
+        "{{\"project\":{},\"model\":{},\"generation\":{},\"sha256\":{},\"bytes\":{},\"path\":{},\"spec\":{},\"spec_version\":{},\"dir\":{},\"source\":{},\"from\":{},\"published\":\"{}\",\"lockbox_score\":{},\"downloaded\":{downloaded},\"loads\":{}",
         js(p),
         js(&spec.model),
         m.generation,
@@ -2593,6 +2596,7 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
         bytes.len(),
         js(&path.display().to_string()),
         js(&spec_path.display().to_string()),
+        spec_version.as_deref().map_or_else(|| "null".into(), js),
         js(&dir),
         js(&m.source),
         js(&m.blob_key.as_ref().map_or_else(
@@ -2606,8 +2610,46 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     if let Err(e) = loads {
         let _ = write!(out, ",\"load_error\":{}", js(&e.to_string()));
     }
+    if let Some(w) = warning {
+        let _ = write!(out, ",\"warning\":{}", js(&w));
+    }
     out.push('}');
     Ok(out)
+}
+
+/// The spec the champion of generation `generation` trained on: the `spec_version` of its live
+/// promoted ledger row (`incumbents` over `/v1/projects/{p}/experiments?model=`; a row of that
+/// generation first, else the newest), served by `GET /v1/projects/{p}/spec?version=<id>`, with
+/// that id. `Err`: why it could not be had.
+fn champion_spec(p: &str, model: &str, generation: u64) -> Result<(ProjectSpec, String), String> {
+    let rows = parse_ledger_rows(&get(&format!(
+        "/v1/projects/{p}/experiments?model={model}"
+    ))?)
+    .map_err(|e| format!("{p} ledger: {e}"))?;
+    let mut live = watt_rl_sdk::wire::incumbents(p, model, &rows);
+    live.sort_by_key(|r| {
+        (
+            r.generation != Some(generation),
+            std::cmp::Reverse((r.generation, r.experiment_seq)),
+        )
+    });
+    let Some(row) = live.first() else {
+        return Err(format!("{p}/{model}: no live promoted ledger row"));
+    };
+    let Some(v) = live
+        .iter()
+        .filter(|r| r.generation == row.generation)
+        .find_map(|r| r.spec_version.clone())
+    else {
+        return Err(format!(
+            "the champion's ledger row (generation {}) has no spec_version",
+            row.generation.unwrap_or(0)
+        ));
+    };
+    let text = get(&format!("/v1/projects/{p}/spec?version={v}"))
+        .map_err(|e| format!("spec version {v}: {e}"))?;
+    let spec = ProjectSpec::from_json(&text).map_err(|e| format!("spec version {v}: {e}"))?;
+    Ok((spec, v))
 }
 
 // ------------------------------------------------------------------------------- predict
@@ -2982,6 +3024,63 @@ fn parse_time(flag: &str, v: &str) -> Result<i64, String> {
     Ok(days * 86_400_000 + ms + milli * 10_i64.pow(3 - frac.len() as u32))
 }
 
+/// The `.wt02` shards of the tape in `dir`, in name order.
+fn tape_files(dir: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// A rewritten tape (`tape filter`, `tape map`) never goes over its source.
+fn check_out(tape: &str, out: &str) -> Result<(), String> {
+    let same = std::path::Path::new(out)
+        .canonicalize()
+        .ok()
+        .is_some_and(|d| std::path::Path::new(tape).canonicalize().ok() == Some(d));
+    if same {
+        return Err(format!(
+            "--out must be a different directory from --tape (both are `{tape}`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Make `out` the destination of a rewritten tape: created, its earlier `.wt02` shards removed,
+/// the spec copied in as `spec.json`.
+fn clear_out(out: &str, spec_path: &str) -> Result<std::path::PathBuf, String> {
+    let dst = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&dst).map_err(|e| format!("create {out}: {e}"))?;
+    for p in tape_files(out)? {
+        std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+    }
+    let spec_out = dst.join("spec.json");
+    let same = std::path::Path::new(spec_path).canonicalize().ok() == spec_out.canonicalize().ok();
+    if !same {
+        std::fs::copy(spec_path, &spec_out).map_err(|e| format!("{}: {e}", spec_out.display()))?;
+    }
+    Ok(dst)
+}
+
+/// Write the shard `dst/<src's name>`: `fill` puts each `WT02` record, in order.
+fn write_shard(
+    dst: &std::path::Path,
+    src: &std::path::Path,
+    fill: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = dst.join(src.file_name().unwrap_or_default());
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::fs::File::create(&path).map_err(err)?;
+    let mut w = watt_rl_sdk::tape::Wt02ShardWriter::with_header(file, true).map_err(err)?;
+    fill(&mut |r| w.write_raw_record(r).map_err(err))?;
+    w.finish().map_err(err)?;
+    Ok(())
+}
+
 /// The steps of `tape filter`, in the order they run.
 const FILTER_STEPS: [&str; 6] = ["dedupe", "where", "drop_entity", "since", "until", "sample"];
 
@@ -3060,21 +3159,8 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
         until.is_some(),
         sample.is_some() || fraction.is_some(),
     ];
-    let (src, dst) = (std::path::Path::new(&dir), std::path::Path::new(&out));
-    if dst
-        .canonicalize()
-        .ok()
-        .is_some_and(|d| src.canonicalize().ok() == Some(d))
-    {
-        return Err("--out must be a different directory from --tape".into());
-    }
-    let mut files: Vec<_> = std::fs::read_dir(src)
-        .map_err(|e| format!("{dir}: {e}"))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
-        .collect();
-    files.sort();
+    check_out(&dir, &out)?;
+    let files = tape_files(&dir)?;
     let shards = files
         .iter()
         .map(|f| std::fs::read(f).map_err(|e| format!("{}: {e}", f.display())))
@@ -3160,35 +3246,16 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
             "every one of the {n_in} records was dropped; nothing written"
         ));
     }
-    std::fs::create_dir_all(dst).map_err(|e| format!("create {out}: {e}"))?;
-    for e in std::fs::read_dir(dst).map_err(|e| format!("{out}: {e}"))? {
-        let p = e.map_err(|e| e.to_string())?.path();
-        if p.extension().is_some_and(|x| x == "wt02") {
-            std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
-        }
-    }
+    let dst = clear_out(&out, &spec_path)?;
     let mut written = 0usize;
     for (fi, f) in files.iter().enumerate() {
-        let mut recs = kept.iter().filter(|r| r.0 == fi).peekable();
-        if recs.peek().is_none() {
+        if !kept.iter().any(|r| r.0 == fi) {
             continue;
         }
-        let path = dst.join(f.file_name().unwrap_or_default());
-        let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut w =
-            watt_rl_sdk::tape::Wt02ShardWriter::with_header(std::io::BufWriter::new(file), true)
-                .map_err(|e| e.to_string())?;
-        for r in recs {
-            w.write_raw_record(r.1)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        w.finish().map_err(|e| format!("{}: {e}", path.display()))?;
+        write_shard(&dst, f, |put| {
+            kept.iter().filter(|r| r.0 == fi).try_for_each(|r| put(r.1))
+        })?;
         written += 1;
-    }
-    let spec_out = dst.join("spec.json");
-    let same = std::path::Path::new(&spec_path).canonicalize().ok() == spec_out.canonicalize().ok();
-    if !same {
-        std::fs::copy(&spec_path, &spec_out).map_err(|e| format!("{}: {e}", spec_out.display()))?;
     }
     let mut n = n_in;
     let steps: Vec<String> = FILTER_STEPS
@@ -3218,6 +3285,718 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
         entities_in.len(),
         files.len(),
         steps.join(",")
+    ))
+}
+
+// ------------------------------------------------------------------------------- tape map
+
+/// `--log`'s floor: `ln(max(x, LOG_EPS))`, so zeros and negatives stay finite.
+const LOG_EPS: f64 = 1e-9;
+
+/// The flags of `tape map`, each taking one value; they run in command-line order.
+const MAP_OPS: [&str; 9] = [
+    "--clamp",
+    "--winsorize",
+    "--scale",
+    "--log",
+    "--symlog",
+    "--fill",
+    "--rename-kind",
+    "--merge-kinds",
+    "--derive",
+];
+
+/// The field a value op rewrites: a field index, on records of one kind (`Kind.field`) or all.
+#[derive(Clone, Copy)]
+struct MapTarget {
+    field: usize,
+    kind: Option<u16>,
+}
+
+/// A `--derive` expression over fields of the same event (invariant 1: no lookback, no other
+/// event: the grammar has no way to name one).
+enum Expr {
+    Num(f64),
+    Field(usize),
+    Neg(Box<Expr>),
+    Bin(u8, Box<Expr>, Box<Expr>),
+    Call(&'static str, Vec<Expr>),
+}
+
+impl Expr {
+    fn eval(&self, vals: &[MapVal]) -> f64 {
+        match self {
+            Self::Num(x) => *x,
+            Self::Field(i) => match vals[*i] {
+                MapVal::Num(x) => x,
+                MapVal::Cat(_) => f64::NAN,
+            },
+            Self::Neg(e) => -e.eval(vals),
+            Self::Bin(op, a, b) => {
+                let (a, b) = (a.eval(vals), b.eval(vals));
+                match op {
+                    b'+' => a + b,
+                    b'-' => a - b,
+                    b'*' => a * b,
+                    _ => a / b,
+                }
+            }
+            Self::Call(f, args) => {
+                let x = args[0].eval(vals);
+                match *f {
+                    "min" => x.min(args[1].eval(vals)),
+                    "max" => x.max(args[1].eval(vals)),
+                    "abs" => x.abs(),
+                    _ => x.max(LOG_EPS).ln(),
+                }
+            }
+        }
+    }
+}
+
+/// `(name, arity)` of `--derive`'s functions.
+const DERIVE_FNS: [(&str, usize); 4] = [("min", 2), ("max", 2), ("abs", 1), ("log", 1)];
+
+/// A tiny recursive-descent parser for `--derive`: field refs, numbers, `+ - * /`, unary
+/// minus, parentheses, `min(a, b)`, `max(a, b)`, `abs(a)`, `log(a)`.
+struct ExprParser<'a> {
+    s: &'a [u8],
+    i: usize,
+    schema: &'a watt_rl_sdk::schema::spec::EventSchema,
+}
+
+impl ExprParser<'_> {
+    fn ws(&mut self) {
+        while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.ws();
+        self.s.get(self.i).copied()
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.peek() == Some(c);
+        self.i += usize::from(hit);
+        hit
+    }
+    fn expr(&mut self) -> Result<Expr, String> {
+        let mut e = self.term()?;
+        while let Some(op @ (b'+' | b'-')) = self.peek() {
+            self.i += 1;
+            e = Expr::Bin(op, Box::new(e), Box::new(self.term()?));
+        }
+        Ok(e)
+    }
+    fn term(&mut self) -> Result<Expr, String> {
+        let mut e = self.unary()?;
+        while let Some(op @ (b'*' | b'/')) = self.peek() {
+            self.i += 1;
+            e = Expr::Bin(op, Box::new(e), Box::new(self.unary()?));
+        }
+        Ok(e)
+    }
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.eat(b'-') {
+            return Ok(Expr::Neg(Box::new(self.unary()?)));
+        }
+        self.atom()
+    }
+    fn atom(&mut self) -> Result<Expr, String> {
+        let start = self.i;
+        match self.peek() {
+            Some(b'(') => {
+                self.i += 1;
+                let e = self.expr()?;
+                if !self.eat(b')') {
+                    return Err(format!("expected `)` at byte {}", self.i));
+                }
+                Ok(e)
+            }
+            Some(c) if c.is_ascii_digit() || c == b'.' => {
+                let st = self.i;
+                while self
+                    .s
+                    .get(self.i)
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E'))
+                {
+                    self.i += 1;
+                }
+                let t = String::from_utf8_lossy(&self.s[st..self.i]);
+                t.parse()
+                    .map(Expr::Num)
+                    .map_err(|_| format!("`{t}` is not a number"))
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
+                let st = self.i;
+                while self
+                    .s
+                    .get(self.i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    self.i += 1;
+                }
+                let name = String::from_utf8_lossy(&self.s[st..self.i]).into_owned();
+                match self.s.get(self.i) {
+                    Some(b'.' | b'[') => Err(format!(
+                        "`{name}{}..`: a derive reads fields of the same event only, by bare \
+                         name; no other event, kind or lookback (invariant 1: no hand features \
+                         across events)",
+                        char::from(self.s[self.i])
+                    )),
+                    _ if self.peek() == Some(b'(') => {
+                        self.i += 1;
+                        let Some(&(f, arity)) = DERIVE_FNS.iter().find(|f| f.0 == name) else {
+                            return Err(format!(
+                                "unknown function `{name}`: the functions are min, max, abs and \
+                                 log, over fields of the same event (no lookback, invariant 1)"
+                            ));
+                        };
+                        let mut args = vec![self.expr()?];
+                        while self.eat(b',') {
+                            args.push(self.expr()?);
+                        }
+                        if !self.eat(b')') || args.len() != arity {
+                            return Err(format!("`{f}` takes {arity} argument(s): `{f}(..)`"));
+                        }
+                        Ok(Expr::Call(f, args))
+                    }
+                    _ => {
+                        let i = self
+                            .schema
+                            .fields
+                            .iter()
+                            .position(|f| f.name == name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "unknown field `{name}`; {}",
+                                    fields_of(self.schema, &[FieldType::Number, FieldType::Bool])
+                                )
+                            })?;
+                        if !matches!(
+                            self.schema.fields[i].ty,
+                            FieldType::Number | FieldType::Bool
+                        ) {
+                            return Err(format!(
+                                "`{name}` is a {} field; a derive reads number and bool fields ({})",
+                                self.schema.fields[i].ty.as_str(),
+                                fields_of(self.schema, &[FieldType::Number, FieldType::Bool])
+                            ));
+                        }
+                        Ok(Expr::Field(i))
+                    }
+                }
+            }
+            _ => Err(format!(
+                "unexpected `{}` at byte {start}",
+                String::from_utf8_lossy(self.s.get(self.i..).unwrap_or_default())
+            )),
+        }
+    }
+}
+
+/// Parse a `--derive` expression; it must use all of its text.
+fn parse_expr(text: &str, schema: &watt_rl_sdk::schema::spec::EventSchema) -> Result<Expr, String> {
+    let mut p = ExprParser {
+        s: text.as_bytes(),
+        i: 0,
+        schema,
+    };
+    let e = p.expr()?;
+    if p.peek().is_some() {
+        return Err(format!("unexpected `{}` at byte {}", &text[p.i..], p.i));
+    }
+    Ok(e)
+}
+
+/// `number fields: `a`, `b`` (the names a field error lists), for the given types.
+fn fields_of(schema: &watt_rl_sdk::schema::spec::EventSchema, tys: &[FieldType]) -> String {
+    let names: Vec<String> = schema
+        .fields
+        .iter()
+        .filter(|f| tys.contains(&f.ty))
+        .map(|f| format!("`{}`", f.name))
+        .collect();
+    let what: Vec<&str> = tys.iter().map(|t| t.as_str()).collect();
+    format!(
+        "{} fields: {}",
+        what.join("/"),
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(", ")
+        }
+    )
+}
+
+/// One `tape map` op.
+enum MapKind {
+    Clamp(f64, f64),
+    /// Percentiles; resolved to a clamp by an extra pass over the tape.
+    Winsorize(f64, f64, Option<(f64, f64)>),
+    Scale(f64, f64),
+    Log,
+    Symlog,
+    FillNum(f64),
+    FillCat(usize),
+    /// `--rename-kind` / `--merge-kinds`: these kinds become `to`.
+    Kinds(Vec<u16>, u16),
+    Derive(Expr),
+}
+
+struct MapOp {
+    flag: &'static str,
+    arg: String,
+    target: Option<MapTarget>,
+    kind: MapKind,
+    touched: usize,
+    changed: usize,
+    nonfinite: usize,
+}
+
+/// A decoded field value: a number (bools as `0`/`1`) or a category's variant index.
+#[derive(Clone, Copy, PartialEq)]
+enum MapVal {
+    Num(f64),
+    Cat(Option<usize>),
+}
+
+/// `[Kind.]field` of a value op, checked against the field types the op takes.
+fn map_target(
+    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    flag: &str,
+    text: &str,
+    tys: &[FieldType],
+) -> Result<MapTarget, String> {
+    let (kind, name) = match text.split_once('.') {
+        Some((k, f)) => {
+            schema
+                .check_kind(k)
+                .map_err(|e| format!("{flag} `{text}`: {e}"))?;
+            (kind_index(schema, k), f)
+        }
+        None => (None, text),
+    };
+    let field = schema.fields.iter().position(|f| f.name == name);
+    let Some(field) = field else {
+        if flag == "--derive" {
+            return Err(format!(
+                "--derive: declare `{name}` in the event type first (a code change); tape map \
+                 only fills declared fields ({})",
+                fields_of(schema, tys)
+            ));
+        }
+        return Err(format!(
+            "{flag}: unknown field `{name}`; {}",
+            fields_of(schema, tys)
+        ));
+    };
+    let ty = schema.fields[field].ty;
+    if !tys.contains(&ty) {
+        return Err(format!(
+            "{flag} `{name}`: a {} field; {flag} takes {}",
+            ty.as_str(),
+            fields_of(schema, tys)
+        ));
+    }
+    Ok(MapTarget { field, kind })
+}
+
+fn kind_index(schema: &watt_rl_sdk::schema::spec::EventSchema, k: &str) -> Option<u16> {
+    schema
+        .kinds
+        .iter()
+        .position(|x| x == k)
+        .and_then(|i| u16::try_from(i).ok())
+}
+
+/// `a,b` as numbers (`b` optional when `default` is given).
+fn num_pair(flag: &str, v: &str, default: Option<f64>) -> Result<(f64, f64), String> {
+    let bad = || format!("{flag} needs field=a,b with numbers, not `{v}`");
+    let mut it = v.split(',').map(|x| x.trim().parse::<f64>());
+    let a = it.next().and_then(Result::ok).ok_or_else(bad)?;
+    let b = match (it.next(), default) {
+        (Some(b), _) => b.map_err(|_| bad())?,
+        (None, Some(d)) => d,
+        (None, None) => return Err(bad()),
+    };
+    if it.next().is_some() || !a.is_finite() || !b.is_finite() {
+        return Err(bad());
+    }
+    Ok((a, b))
+}
+
+/// The `tape map` ops in command-line order, checked against the spec.
+fn map_ops(
+    args: &[String],
+    schema: &watt_rl_sdk::schema::spec::EventSchema,
+) -> Result<Vec<MapOp>, String> {
+    use FieldType::{Bool, Category, Number};
+    let mut ops = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let Some(&flag) = MAP_OPS.iter().find(|f| **f == a) else {
+            continue;
+        };
+        let v = args
+            .get(i + 1)
+            .ok_or_else(|| format!("{flag} needs a value"))?
+            .clone();
+        let split = |v: &str| {
+            v.split_once('=')
+                .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                .ok_or_else(|| format!("{flag} needs <name>=<value>, not `{v}`"))
+        };
+        let kind_of = |k: &str| {
+            schema
+                .check_kind(k)
+                .map(|()| kind_index(schema, k).unwrap_or(0))
+                .map_err(|e| format!("{flag} `{v}`: {e}"))
+        };
+        let (target, kind) = match flag {
+            "--log" | "--symlog" => (
+                Some(map_target(schema, flag, &v, &[Number])?),
+                if flag == "--log" {
+                    MapKind::Log
+                } else {
+                    MapKind::Symlog
+                },
+            ),
+            "--clamp" | "--winsorize" | "--scale" => {
+                let (f, rest) = split(&v)?;
+                let t = map_target(schema, flag, &f, &[Number])?;
+                let k = match flag {
+                    "--clamp" => {
+                        let (lo, hi) = num_pair(flag, &rest, None)?;
+                        if lo > hi {
+                            return Err(format!("--clamp `{v}`: lo is above hi"));
+                        }
+                        MapKind::Clamp(lo, hi)
+                    }
+                    "--winsorize" => {
+                        let (lo, hi) = num_pair(flag, &rest, None)?;
+                        if !(0.0 <= lo && lo < hi && hi <= 100.0) {
+                            return Err(format!(
+                                "--winsorize `{v}`: percentiles 0 <= p_lo < p_hi <= 100 \
+                                 (e.g. amount=1,99)"
+                            ));
+                        }
+                        MapKind::Winsorize(lo, hi, None)
+                    }
+                    _ => {
+                        let (factor, offset) = num_pair(flag, &rest, Some(0.0))?;
+                        MapKind::Scale(factor, offset)
+                    }
+                };
+                (Some(t), k)
+            }
+            "--fill" => {
+                let (f, val) = split(&v)?;
+                let t = map_target(schema, flag, &f, &[Number, Category])?;
+                let field = &schema.fields[t.field];
+                let k = if field.ty == Number {
+                    MapKind::FillNum(
+                        val.parse()
+                            .ok()
+                            .filter(|x: &f64| x.is_finite())
+                            .ok_or_else(|| {
+                                format!(
+                                    "--fill `{v}`: `{}` is a number field, `{val}` is not a number",
+                                    field.name
+                                )
+                            })?,
+                    )
+                } else {
+                    MapKind::FillCat(field.variants.iter().position(|x| *x == val).ok_or_else(
+                        || {
+                            format!(
+                                "--fill `{v}`: `{val}` is not a variant of `{}` ({})",
+                                field.name,
+                                field.variants.join(", ")
+                            )
+                        },
+                    )?)
+                };
+                (Some(t), k)
+            }
+            "--rename-kind" | "--merge-kinds" => {
+                let (from, to) = split(&v)?;
+                let from: Vec<&str> = from.split(',').map(str::trim).collect();
+                if flag == "--rename-kind" && from.len() != 1 {
+                    return Err(
+                        "--rename-kind takes one Old=New; --merge-kinds A,B=Target merges several"
+                            .into(),
+                    );
+                }
+                let from = from.iter().map(|k| kind_of(k)).collect::<Result<_, _>>()?;
+                (None, MapKind::Kinds(from, kind_of(&to)?))
+            }
+            _ => {
+                let (f, e) = split(&v)?;
+                let t = map_target(schema, flag, &f, &[Number, Bool])?;
+                let e = parse_expr(&e, schema).map_err(|err| format!("--derive `{v}`: {err}"))?;
+                (Some(t), MapKind::Derive(e))
+            }
+        };
+        ops.push(MapOp {
+            flag,
+            arg: v,
+            target,
+            kind,
+            touched: 0,
+            changed: 0,
+            nonfinite: 0,
+        });
+    }
+    if ops.is_empty() {
+        return Err(format!("give at least one op: {}", MAP_OPS.join(", ")));
+    }
+    Ok(ops)
+}
+
+/// `x` to 6 significant digits: a number as `export` shows it. The slot holds `symlog(x)` as
+/// an `f32`, so `symexp` gives back `2.9999998` for `3`; ops (and `--derive`'s `amount - 3`)
+/// see `3`.
+fn round_sig6(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let scale = 10f64.powi(5 - x.abs().log10().floor() as i32);
+    (x * scale).round() / scale
+}
+
+/// Decode a slot's fields (numbers to 6 significant digits, [`round_sig6`]; text fields as an
+/// empty category).
+fn map_decode(
+    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    features: &[f32],
+    kind: u16,
+    vals: &mut Vec<MapVal>,
+) {
+    let e = SlotEvent {
+        schema,
+        kind,
+        ts_ms: 0,
+        features,
+    };
+    vals.clear();
+    vals.extend(schema.fields.iter().map(|f| {
+        match f.ty {
+            FieldType::Number | FieldType::Bool => {
+                MapVal::Num(round_sig6(e.number(&f.name).unwrap_or(0.0)))
+            }
+            FieldType::Category => MapVal::Cat(
+                e.category(&f.name)
+                    .and_then(|c| f.variants.iter().position(|v| v == c)),
+            ),
+            FieldType::Text => MapVal::Cat(None),
+        }
+    }));
+}
+
+/// Apply `ops` to one record's kind and values; `dirty` marks the fields to re-encode. With
+/// `count`, each op tallies the records it touched and the values it changed.
+fn map_apply(
+    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    ops: &mut [MapOp],
+    kind: &mut u16,
+    vals: &mut [MapVal],
+    dirty: &mut [bool],
+    count: bool,
+) {
+    for op in ops {
+        if let MapKind::Kinds(from, to) = &op.kind {
+            if from.contains(kind) {
+                if count {
+                    op.touched += 1;
+                    op.changed += usize::from(*kind != *to);
+                }
+                *kind = *to;
+            }
+            continue;
+        }
+        let Some(t) = op.target else { continue };
+        if t.kind.is_some_and(|k| k != *kind) {
+            continue;
+        }
+        let old = vals[t.field];
+        let new = match (&op.kind, old) {
+            (MapKind::Clamp(lo, hi) | MapKind::Winsorize(_, _, Some((lo, hi))), MapVal::Num(x)) => {
+                MapVal::Num(x.clamp(*lo, *hi))
+            }
+            (MapKind::Scale(f, o), MapVal::Num(x)) => MapVal::Num(x * f + o),
+            (MapKind::Log, MapVal::Num(x)) => MapVal::Num(x.max(LOG_EPS).ln()),
+            (MapKind::Symlog, MapVal::Num(x)) => MapVal::Num(x.signum() * x.abs().ln_1p()),
+            // A number's missing value and `0` share the slot value `0`.
+            (MapKind::FillNum(v), MapVal::Num(0.0)) => MapVal::Num(*v),
+            (MapKind::FillCat(i), MapVal::Cat(None)) => MapVal::Cat(Some(*i)),
+            (MapKind::Derive(e), _) => {
+                let y = e.eval(vals);
+                if !y.is_finite() {
+                    op.nonfinite += usize::from(count);
+                    MapVal::Num(0.0)
+                } else if schema.fields[t.field].ty == FieldType::Bool {
+                    MapVal::Num(if y == 0.0 { 0.0 } else { 1.0 })
+                } else {
+                    MapVal::Num(y)
+                }
+            }
+            _ => old,
+        };
+        // Changed: the slot it encodes to differs (`5.0000003` decoded from `symlog(5)` and
+        // clamped to `5` is the same slot).
+        let changed = match (old, new, schema.fields[t.field].ty) {
+            (MapVal::Num(a), MapVal::Num(b), FieldType::Bool) => (a > 0.5) != (b > 0.5),
+            (MapVal::Num(a), MapVal::Num(b), _) => {
+                watt_rl_sdk::event::symlog(a) != watt_rl_sdk::event::symlog(b)
+            }
+            (a, b, _) => a != b,
+        };
+        if count {
+            op.touched += 1;
+            op.changed += usize::from(changed);
+        }
+        vals[t.field] = new;
+        dirty[t.field] |= changed;
+    }
+}
+
+/// Re-encode the dirty fields into `features` with the derive's encoding
+/// ([`watt_rl_sdk::event::write_value`]).
+fn map_encode(
+    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    vals: &[MapVal],
+    dirty: &[bool],
+    features: &mut [f32],
+) -> Result<(), String> {
+    use watt_rl_sdk::event::{write_value, Value as V};
+    for ((f, v), _) in schema.fields.iter().zip(vals).zip(dirty).filter(|x| *x.1) {
+        let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
+        let out = features
+            .get_mut(lo..hi)
+            .ok_or_else(|| format!("field `{}` is outside the slot", f.name))?;
+        let v = match (f.ty, *v) {
+            (FieldType::Bool, MapVal::Num(x)) => V::Bool(x > 0.5),
+            (_, MapVal::Num(x)) => V::Number(x),
+            (_, MapVal::Cat(Some(i))) => V::Category(&f.variants[i]),
+            (_, MapVal::Cat(None)) => V::Missing,
+        };
+        write_value(f, v, out)?;
+    }
+    Ok(())
+}
+
+/// `tape map`: a copy of a tape with values rewritten, so massaging data needs no code. Ops run
+/// per record in command-line order: `--clamp f=lo,hi`, `--winsorize f=p_lo,p_hi` (percentiles
+/// of the tape's values at that point, one extra streamed pass each), `--scale f=factor[,offset]`,
+/// `--log f` (`ln(max(x, 1e-9))`), `--symlog f`, `--fill f=value` (a missing value: a category
+/// with no variant set, a number whose slot is `0`, the same as the value `0`),
+/// `--rename-kind Old=New`, `--merge-kinds A,B=Target` and `--derive 'f=<expr>'` (fields of the
+/// same event only; `f` must be declared in the spec). A field is `name` (every record) or
+/// `Kind.name` (that kind's records). Numbers are decoded from their slot (`symexp`, to 6
+/// significant digits as `export` shows them, [`round_sig6`]), rewritten,
+/// and re-encoded as the derive does (`symlog`; bools `0`/`1`, categories one-hot), so `--log` /
+/// `--symlog` apply to the decoded value. Untouched records are copied byte for byte, into the
+/// same shard names as the source, with `spec.json`.
+fn tape_map(args: &[String]) -> Result<String, String> {
+    let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
+    let spec = load_spec(args)?;
+    let schema = &spec.events;
+    let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
+    let out = opt(args, "--out").ok_or("--out <dir> is required: where the mapped tape goes")?;
+    let mut ops = map_ops(args, schema)?;
+    check_out(&dir, &out)?;
+    let obs_dim = schema.obs_dim as usize;
+    let nf = schema.fields.len();
+    let (mut vals, mut dirty) = (Vec::with_capacity(nf), vec![false; nf]);
+    // Winsorize: the percentiles of the values the op sees, after the ops before it.
+    for k in 0..ops.len() {
+        let MapKind::Winsorize(p_lo, p_hi, None) = ops[k].kind else {
+            continue;
+        };
+        let t = ops[k].target.ok_or("winsorize without a field")?;
+        let mut xs = Vec::new();
+        let (before, _) = ops.split_at_mut(k);
+        each_record(&dir, obs_dim, |r| {
+            let mut kind = r.kind;
+            map_decode(schema, &r.features, kind, &mut vals);
+            map_apply(schema, before, &mut kind, &mut vals, &mut dirty, false);
+            if t.kind.is_none_or(|k| k == kind) {
+                if let MapVal::Num(x) = vals[t.field] {
+                    xs.push(x);
+                }
+            }
+            Ok(true)
+        })?;
+        xs.sort_by(f64::total_cmp);
+        let pct = |p: f64| {
+            let at = p / 100.0 * (xs.len().saturating_sub(1)) as f64;
+            let (i, j) = (at.floor() as usize, at.ceil() as usize);
+            xs.get(i)
+                .zip(xs.get(j))
+                .map_or(0.0, |(a, b)| a + (b - a) * (at - at.floor()))
+        };
+        ops[k].kind = MapKind::Winsorize(p_lo, p_hi, Some((pct(p_lo), pct(p_hi))));
+    }
+    let files = tape_files(&dir)?;
+    let dst = clear_out(&out, &spec_path)?;
+    let (mut n, mut rewritten) = (0usize, 0usize);
+    let mut features = Vec::with_capacity(obs_dim);
+    let mut buf = Vec::new();
+    for f in &files {
+        let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let mut shard = Wt02ShardReader::new(&bytes).map_err(|e| e.to_string())?;
+        write_shard(&dst, f, |put| {
+            while let Some(raw) = shard.next_raw() {
+                let raw = raw.map_err(|e| e.to_string())?;
+                let rec = TapeRecordRef::decode(raw).map_err(|e| e.to_string())?;
+                n += 1;
+                features.clear();
+                features.extend((0..).map_while(|i| rec.feature(i)));
+                if features.len() < obs_dim {
+                    features.resize(obs_dim, 0.0);
+                }
+                let mut kind = rec.stream_id;
+                map_decode(schema, &features, kind, &mut vals);
+                dirty.fill(false);
+                map_apply(schema, &mut ops, &mut kind, &mut vals, &mut dirty, true);
+                if kind == rec.stream_id && !dirty.contains(&true) {
+                    put(raw)?;
+                    continue;
+                }
+                map_encode(schema, &vals, &dirty, &mut features)?;
+                watt_rl_sdk::tape::rewrite_record(raw, kind, &features, &mut buf)
+                    .map_err(|e| e.to_string())?;
+                rewritten += 1;
+                put(&buf)?;
+            }
+            Ok(())
+        })?;
+    }
+    let ops_json: Vec<String> = ops
+        .iter()
+        .map(|o| {
+            let mut s = format!(
+                "{{\"op\":\"{}\",\"arg\":{},\"touched\":{},\"changed\":{}",
+                &o.flag[2..],
+                js(&o.arg),
+                o.touched,
+                o.changed
+            );
+            if let MapKind::Winsorize(_, _, Some((lo, hi))) = o.kind {
+                let _ = write!(s, ",\"lo\":{},\"hi\":{}", num(lo), num(hi));
+            }
+            if matches!(o.kind, MapKind::Derive(_)) {
+                let _ = write!(s, ",\"nonfinite\":{}", o.nonfinite);
+            }
+            s.push('}');
+            s
+        })
+        .collect();
+    Ok(format!(
+        "{{\"out\":{},\"records\":{n},\"rewritten\":{rewritten},\"shards\":{},\"ops\":[{}]}}",
+        js(&out),
+        files.len(),
+        ops_json.join(",")
     ))
 }
 

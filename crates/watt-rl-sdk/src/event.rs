@@ -303,6 +303,33 @@ pub enum Value<'a> {
     Missing,
 }
 
+/// Encode one value of field `f` into its slots `out` (`f.width` values) the derive's way:
+/// numbers `symlog(x)`, bools raw `0`/`1`, categories one-hot over `f.variants`, missing all
+/// `0` ([`DynEvent::new`] and `watt-rl tape map`, which rewrites decoded tape values).
+///
+/// # Errors
+/// A value whose type does not match the field, a category name that is not one of its
+/// variants, or an `out` narrower than the field.
+pub fn write_value(f: &FieldSpec, v: Value<'_>, out: &mut [f32]) -> Result<(), String> {
+    out.fill(0.0);
+    match (f.ty, v) {
+        (_, Value::Missing) => {}
+        (FieldType::Number, Value::Number(x)) => x.write(out),
+        (FieldType::Bool, Value::Bool(b)) => b.write(out),
+        (FieldType::Category, Value::Category(c)) => {
+            let i = f
+                .variants
+                .iter()
+                .position(|x| x == c)
+                .ok_or_else(|| format!("`{c}` is not a variant of field `{}`", f.name))?;
+            *out.get_mut(i)
+                .ok_or_else(|| format!("field `{}` is narrower than its variants", f.name))? = 1.0;
+        }
+        (ty, v) => return Err(format!("field `{}` is {}, got {v:?}", f.name, ty.as_str())),
+    }
+    Ok(())
+}
+
 /// An event whose layout comes from a spec's [`EventSchema`] at run time instead of a derive,
 /// for callers that hold a spec but not the project's event type (Mission Control scoring a
 /// Watt-RL champion). The encoding is the derive's, field by field: numbers `symlog(x)`, bools
@@ -360,21 +387,7 @@ impl DynEvent {
                 .iter()
                 .find(|(n, _)| *n == f.name)
                 .map_or(Value::Missing, |(_, v)| *v);
-            match (f.ty, v) {
-                (_, Value::Missing) => {}
-                (FieldType::Number, Value::Number(x)) => x.write(out),
-                (FieldType::Bool, Value::Bool(b)) => b.write(out),
-                (FieldType::Category, Value::Category(c)) => {
-                    let i =
-                        f.variants.iter().position(|x| x == c).ok_or_else(|| {
-                            format!("`{c}` is not a variant of field `{}`", f.name)
-                        })?;
-                    *out.get_mut(i).ok_or_else(|| {
-                        format!("field `{}` is narrower than its variants", f.name)
-                    })? = 1.0;
-                }
-                (ty, v) => return Err(format!("field `{}` is {}, got {v:?}", f.name, ty.as_str())),
-            }
+            write_value(f, v, out)?;
         }
         Ok(Self {
             entity,
