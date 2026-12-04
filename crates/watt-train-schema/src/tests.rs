@@ -1189,5 +1189,24 @@ mod plan {
             },
         );
         assert_eq!(one.len(), 1, "always the top candidate");
+
+        let mut twin = planned[0].clone();
+        twin.job.name.push_str("-twin");
+        let dup = [planned[0].clone(), twin, planned[1].clone()];
+        let free = SweepBudget {
+            max_jobs: 4,
+            gpu_minutes: f64::INFINITY,
+            min_p_beat: 0.0,
+        };
+        let picked = select(&dup, free);
+        assert_eq!(picked.len(), 2, "a byte-identical job runs once");
+        assert_eq!(picked[1].job.name, planned[1].job.name);
+        for (i, a) in picked.iter().enumerate() {
+            for b in &picked[i + 1..] {
+                let mut x = a.job.clone();
+                x.name.clone_from(&b.job.name);
+                assert_ne!(x, b.job);
+            }
+        }
     }
 }

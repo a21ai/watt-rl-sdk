@@ -656,13 +656,18 @@ impl Default for SweepBudget {
 }
 
 /// The jobs one sweep runs: best first, within the budget. Always at least the top candidate.
+/// A candidate whose job trains the same bytes as one already picked (equal but for its name;
+/// e.g. features the arch ignores) is dropped.
 #[must_use]
 pub fn select(planned: &[PlannedJob], budget: SweepBudget) -> Vec<&PlannedJob> {
-    let mut out = Vec::new();
+    let mut out: Vec<&PlannedJob> = Vec::new();
     let mut spent = 0.0;
     for p in planned {
         if out.len() >= budget.max_jobs {
             break;
+        }
+        if out.iter().any(|q| same_training(&q.job, &p.job)) {
+            continue;
         }
         if !out.is_empty()
             && (p.score.p_beat < budget.min_p_beat
@@ -674,6 +679,14 @@ pub fn select(planned: &[PlannedJob], budget: SweepBudget) -> Vec<&PlannedJob> {
         out.push(p);
     }
     out
+}
+
+/// `a` and `b` train identically: equal in every field but `name`.
+fn same_training(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
+    TrainJobSpec {
+        name: b.name.clone(),
+        ..a.clone()
+    } == *b
 }
 
 /// `[{"job":{..},"features":{..},"score":{..}}, ..]`: the `/plan` response.
