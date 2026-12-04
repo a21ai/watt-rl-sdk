@@ -112,7 +112,7 @@ pub use eval::{
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use fleet::{
-    project_scorecard_from, CapabilityDecision, CapabilityEval, CapabilitySpec,
+    project_scorecard_from, CapabilityDecision, CapabilityEval, CapabilitySpec, DecisionGates,
     GenerationCandidate, GenerationDecision, LiveBaselineScore, ModelId, ProjectModel,
     ProjectScorecard, PromotionRule, ScorecardRow,
 };

@@ -115,6 +115,7 @@ fn candidate<'a>(
         evals,
         gate: None,
         lineage_dir: dir,
+        decision_gates: None,
     }
 }
 
@@ -398,4 +399,57 @@ fn score_capabilities_scores_every_head_and_the_live_path_on_the_same_rows() {
     assert_eq!(ce.live_baseline.unwrap().score, base_auc);
     // Leak detector thresholds.
     assert!(EvalMetric::RocAuc.compute(&[0.1, 0.9, 0.2, 0.8], &[0.0, 1.0, 0.0, 1.0]) >= 0.999);
+}
+
+#[test]
+fn decision_gates_ship_with_the_champion_and_fail_closed() {
+    use watt_rl_sdk::{ChampionManifest, DecisionGates};
+    let dir = tmp_dir("gates");
+    let lineage = dir.join("lineage");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("quant", "repo");
+    let model = ProjectModel::new(
+        ModelId::new("quant", "Pumpkin"),
+        vec![CapabilitySpec::new(
+            "pnl",
+            "trimmed_mean",
+            MetricDirection::HigherIsBetter,
+            LiveStatus::Shadow,
+            0.0008,
+        )],
+    );
+    let bytes = policy_bytes(8, 16, 1.0);
+    let gates = DecisionGates::new()
+        .with("min_prob", 0.50)
+        .with("min_value", 0.0);
+    let evals = [CapabilityEval::new("pnl", 0.0039)];
+    let mut c = candidate(&model, &bytes, "mingru", &evals, &lineage);
+    c.decision_gates = Some(&gates);
+    let d = store.promote_generation(&cfg, &c).unwrap();
+    assert_eq!(d.display_name, "Pumpkin Gen 1");
+
+    // Serving reads the evaluated thresholds from the champion, never an env default.
+    let meta = store.read_meta().unwrap();
+    assert_eq!(meta.gates.require("min_prob"), Ok(0.50));
+    assert_eq!(meta.gates.require("min_value"), Ok(0.0));
+    assert!(
+        meta.gates.require("max_entry_impact").is_err(),
+        "missing gate must fail closed"
+    );
+
+    // Manifest round trip (R2 registry -> watcher -> last_manifest()).
+    let m = ChampionManifest {
+        generation: 11,
+        sha256: "a".repeat(64),
+        artifact_key: "champion/gen-11-aaaaaaaa.wrl6".into(),
+        gates: gates.clone(),
+        ..ChampionManifest::default()
+    };
+    let back = ChampionManifest::from_json(&m.to_json()).unwrap();
+    assert_eq!(back.gates, gates);
+    assert!(ChampionManifest::default()
+        .gates
+        .require("min_prob")
+        .is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

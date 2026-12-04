@@ -576,6 +576,9 @@ pub struct ChampionMeta {
     pub model_name: Option<String>,
     /// Architecture metadata (e.g. `"deltanet"`).
     pub arch: Option<String>,
+    /// Serving decision-gate thresholds (`v0.9.6`; look up with
+    /// [`crate::fleet::DecisionGates::require`], which fails closed).
+    pub gates: crate::fleet::DecisionGates,
     pub bytes: u64,
     pub scores: ChampionScores,
     /// Untyped `score` from a pre-`v0.9.6` meta file (lockbox, live, or a paired delta:
@@ -625,6 +628,10 @@ impl ChampionMeta {
                 let _ = write!(out, ",\"{k}\":null");
             }
         };
+        if !self.gates.is_empty() {
+            out.push_str(",\"gates\":");
+            out.push_str(&self.gates.to_json_object());
+        }
         num(&mut out, "lockbox_score", self.scores.lockbox_score);
         num(&mut out, "live_score", self.scores.live_score);
         if let Some(ts) = self.live_score_ts_ms {
@@ -672,6 +679,7 @@ impl ChampionMeta {
             project: st(src, "\"project\":"),
             model_name: st(src, "\"model_name\":"),
             arch: st(src, "\"arch\":"),
+            gates: crate::fleet::DecisionGates::from_json_field(src).unwrap_or_default(),
             bytes: u(src, "\"bytes\":").unwrap_or(0),
             scores: ChampionScores {
                 lockbox_score: f(src, "\"lockbox_score\":"),

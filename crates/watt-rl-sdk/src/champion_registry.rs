@@ -97,6 +97,9 @@ pub struct ChampionManifest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub loops: Option<u8>,
+    /// Serving decision-gate thresholds that ship with this champion (`v0.9.6`).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub gates: crate::fleet::DecisionGates,
 }
 
 impl Default for ChampionManifest {
@@ -115,6 +118,7 @@ impl Default for ChampionManifest {
             model_name: None,
             arch: None,
             loops: None,
+            gates: crate::fleet::DecisionGates::default(),
         }
     }
 }
@@ -234,6 +238,10 @@ impl ChampionManifest {
         if let Some(l) = self.loops {
             let _ = write!(out, ",\"loops\":{l}");
         }
+        if !self.gates.is_empty() {
+            out.push_str(",\"gates\":");
+            out.push_str(&self.gates.to_json_object());
+        }
         out.push('}');
         out
     }
@@ -289,6 +297,27 @@ impl ChampionManifest {
                     } else {
                         Some(u8::try_from(p.parse_u64()?).unwrap_or(u8::MAX))
                     };
+                }
+                "gates" => {
+                    p.expect(b'{')?;
+                    if p.peek() == Some(b'}') {
+                        p.pos += 1;
+                    } else {
+                        loop {
+                            let k = p.parse_string()?;
+                            p.expect(b':')?;
+                            let v = p.parse_f64()?;
+                            m.gates = std::mem::take(&mut m.gates).with(k, v);
+                            match p.peek() {
+                                Some(b',') => p.pos += 1,
+                                Some(b'}') => {
+                                    p.pos += 1;
+                                    break;
+                                }
+                                _ => return Err(p.err("expected ',' or '}' in gates")),
+                            }
+                        }
+                    }
                 }
                 "notes" => {
                     if p.consume_null() {
@@ -778,6 +807,7 @@ mod tests {
             model_name: Some("Taco Brain".to_string()),
             arch: Some("mingru".to_string()),
             loops: Some(2),
+            gates: crate::fleet::DecisionGates::new().with("min_prob", 0.5),
         };
         assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
         manifest.validate().unwrap();

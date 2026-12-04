@@ -21,6 +21,93 @@ use crate::lineage::{
 };
 use crate::metrics::{LcbGate, LcbGateVerdict};
 
+/// Decision-gate thresholds that ship **with the champion** (`v0.9.6`, Quant).
+///
+/// The same thresholds the lockbox eval used (e.g. `min_prob = 0.50`, `min_value = 0.0`) are
+/// stored in the champion manifest and `champion_meta.json`, so serving can never fall back to
+/// an env default that differs from what was evaluated. Lookups **fail closed**: a missing gate
+/// is an error, never a default.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DecisionGates {
+    entries: Vec<(String, f64)>,
+}
+
+impl DecisionGates {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set (or replace) gate `name` (non-finite values are rejected at lookup).
+    #[must_use]
+    pub fn with(mut self, name: impl Into<String>, value: f64) -> Self {
+        let name = name.into();
+        if let Some(e) = self.entries.iter_mut().find(|(n, _)| *n == name) {
+            e.1 = value;
+        } else {
+            self.entries.push((name, value));
+        }
+        self
+    }
+
+    /// The gate value, or an error if it is missing or non-finite (fail closed).
+    pub fn require(&self, name: &str) -> Result<f64, String> {
+        match self.entries.iter().find(|(n, _)| n == name) {
+            Some((_, v)) if v.is_finite() => Ok(*v),
+            Some((_, v)) => Err(format!("decision gate `{name}` is not finite ({v})")),
+            None => Err(format!(
+                "decision gate `{name}` missing from champion metadata: refusing to act (fail closed)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// `(name, value)` pairs in insertion order.
+    #[must_use]
+    pub fn entries(&self) -> &[(String, f64)] {
+        &self.entries
+    }
+
+    /// `{"name":value,...}` JSON object.
+    #[must_use]
+    pub fn to_json_object(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("{");
+        for (i, (n, v)) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            for ch in n.chars().filter(|c| *c != '"' && *c != '\\') {
+                out.push(ch);
+            }
+            let _ = write!(out, "\":{}", if v.is_finite() { *v } else { 0.0 });
+        }
+        out.push('}');
+        out
+    }
+
+    /// Parse the object written by [`Self::to_json_object`] from a `"gates":{...}` field inside
+    /// `src` (`None` if absent).
+    #[must_use]
+    pub fn from_json_field(src: &str) -> Option<Self> {
+        let start = src.find("\"gates\":{")? + "\"gates\":{".len();
+        let end = start + src[start..].find('}')?;
+        let mut g = Self::new();
+        for pair in src[start..end].split(',').filter(|p| !p.trim().is_empty()) {
+            let (k, v) = pair.split_once(':')?;
+            let k = k.trim().trim_matches('"');
+            let v: f64 = v.trim().parse().ok()?;
+            g = g.with(k, v);
+        }
+        Some(g)
+    }
+}
+
 /// A project's single model: `(project, name)` (`v0.9.6`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelId {
@@ -198,6 +285,8 @@ pub struct GenerationCandidate<'a> {
     /// Optional paired LCB gate applied to capabilities that carry paired returns.
     pub gate: Option<&'a LcbGate>,
     pub lineage_dir: &'a Path,
+    /// Serving thresholds the lockbox eval used; stored with the champion on promotion.
+    pub decision_gates: Option<&'a DecisionGates>,
 }
 
 /// Per-capability outcome inside a [`GenerationDecision`].
@@ -366,6 +455,7 @@ impl ChampionStore {
         } else {
             let primary = model.capabilities.first();
             let meta = crate::autoloop::ChampionMeta {
+                gates: cand.decision_gates.cloned().unwrap_or_default(),
                 project: Some(id.project.clone()),
                 model_name: Some(id.name.clone()),
                 arch: Some(arch.clone()),

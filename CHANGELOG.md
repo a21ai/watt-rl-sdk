@@ -317,3 +317,19 @@ the candidate (and the incumbent), then `promote_generation`. Register every liv
 `LiveDecisionRegistry` and add `LedgerCompletenessCheck` to the autopilot. New `ExperimentRecord`
 fields (`live_baseline`, `live_status`) and `ChampionMeta`/`ChampionManifest` fields are
 **breaking** for struct literals; older ledgers parse with them as `None`.
+
+### Quant
+
+- **Decision gates ship with the champion and fail closed:** `DecisionGates` (`.with("min_prob",
+  0.50)`, `.require(name) -> Result<f64, String>`). Pass them as
+  `GenerationCandidate::decision_gates` and they are stored in `champion_meta.json`
+  (`ChampionMeta::gates`). They also ride in the R2 `ChampionManifest::gates`, which reaches
+  serving through the watcher's `last_manifest()`. A missing or non-finite gate is an error,
+  never an env default. WMD1 itself stays a fixed 56-byte footer (watt-train writes it), so the
+  gates live in the typed metadata next to it. Fixes the `min_prob` 0.30 env fallback vs 0.50
+  lockbox skew.
+
+  *Migration (Quant):* read the entry gates with `meta.gates.require("min_prob")?` and
+  `require("min_value")?` at startup, and refuse to arm if either is missing; delete the
+  `trader.env` defaults. Correct the Gen 10 seed row (score = baseline 0.0008) with
+  `append_fleet_correction(..., ExperimentVerdict::Baseline, "seed row, not a promotion")`.
