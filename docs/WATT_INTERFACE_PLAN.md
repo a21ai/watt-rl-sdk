@@ -72,6 +72,15 @@ the derived metric + LCB + leak guard (same forward as `Mind`) → `eval.json` �
 ledger rows of the job (every job, including failed/cancelled) → `spec::decide` (strict beat on
 every outcome, LCB) → promote + install. No project-side eval, no manual promote.
 
+**Invariant: only the lockbox promotes.** A champion changes only through `spec::decide` on a
+job's lockbox eval (strict beat on every judged outcome; outcomes with fewer than
+`MIN_JUDGED_ROWS` labelled rows are noted, not judged). The single exception is
+**bootstrap**: a project with no champion seeds Gen 1 via `spec::bootstrap` (the eval'd
+candidate with the highest primary-head (first outcome) lockbox score that passed the leak
+guard), ledgered as promoted with reason `bootstrap: first champion (no incumbent)`.
+Capabilities stay shadow; from Gen 2 on, strict beat as before. MC calls these functions; it
+does not reimplement them.
+
 ## Milestones (SDK)
 
 1. Schema: `spec`, `outcome` (DSL + evaluator + tests per shape), `decide`.
