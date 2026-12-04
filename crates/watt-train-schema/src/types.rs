@@ -301,7 +301,137 @@ pub struct Wt02TrainConfig {
     pub out: Option<String>,
     pub eval_out: Option<String>,
     pub extra_args: Vec<String>,
+    /// Packed sweep (`--candidates`): train each candidate (this config with its overrides
+    /// applied) over the same loaded shards. Empty = an ordinary single-model job (omitted).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub candidates: Vec<Wt02Overrides>,
 }
+
+crate::field::wire_object! {
+    /// One candidate of a packed job ([`Wt02TrainConfig::candidates`]): the job's config with
+    /// these knobs replaced. Absent = the job's value; `0`, `""` or `false` clears it (the
+    /// `watt-train` default, or off).
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    pub struct Wt02Overrides ("wt02.candidates") {
+        /// Unique in the job, `[A-Za-z0-9_-]{1,64}`. Names the candidate's artifacts
+        /// (`candidate-<name>.wrl6`, `eval-<name>.json`) and its ledger rows (`<job>#<name>`).
+        name: String,
+        arch: Option<String>,
+        hidden: Option<u32>,
+        layers: Option<u32>,
+        lr: Option<f32>,
+        batch_size: Option<u32>,
+        epochs: Option<u32>,
+        loops: Option<u8>,
+        moe_experts: Option<u32>,
+        moe_top_k: Option<u32>,
+        attn_every: Option<u32>,
+        attn_window: Option<u32>,
+        seq_len: Option<u32>,
+        event_tokens: Option<bool>,
+        deltanet_heads: Option<u32>,
+        halting: Option<String>,
+        vod_head: Option<bool>,
+        distill_from: Option<String>,
+        latency_budget_us: Option<u32>,
+    }
+}
+
+/// A per-candidate knob: how an override value sets the config field and how a config value
+/// becomes an override (`0`/`""` = unset).
+trait Knob {
+    type Wire;
+    fn set(&mut self, w: &Self::Wire);
+    fn wire(&self) -> Self::Wire;
+}
+
+macro_rules! num_knob {
+    ($($t:ty = $zero:expr),*) => {$(
+        impl Knob for Option<$t> {
+            type Wire = $t;
+            fn set(&mut self, w: &$t) {
+                *self = (*w != $zero).then_some(*w);
+            }
+            fn wire(&self) -> $t {
+                self.unwrap_or($zero)
+            }
+        }
+    )*};
+}
+
+num_knob!(u8 = 0, u32 = 0, f32 = 0.0);
+
+impl Knob for Option<String> {
+    type Wire = String;
+    fn set(&mut self, w: &String) {
+        *self = (!w.is_empty()).then(|| w.clone());
+    }
+    fn wire(&self) -> String {
+        self.clone().unwrap_or_default()
+    }
+}
+
+impl Knob for bool {
+    type Wire = bool;
+    fn set(&mut self, w: &bool) {
+        *self = *w;
+    }
+    fn wire(&self) -> bool {
+        *self
+    }
+}
+
+macro_rules! knobs {
+    ($($f:ident),*) => {
+        impl Wt02Overrides {
+            /// No knob overridden: the candidate trains the job's own config.
+            #[must_use]
+            pub const fn is_base(&self) -> bool {
+                $(self.$f.is_none())&&*
+            }
+
+            /// Replace `c`'s overridden knobs.
+            pub fn apply(&self, c: &mut Wt02TrainConfig) {
+                $(if let Some(w) = &self.$f {
+                    Knob::set(&mut c.$f, w);
+                })*
+            }
+
+            /// The overrides that turn `base` into `cand` (knobs only).
+            #[must_use]
+            pub fn diff(name: &str, base: &Wt02TrainConfig, cand: &Wt02TrainConfig) -> Self {
+                Self {
+                    name: name.to_string(),
+                    $($f: (base.$f != cand.$f).then(|| Knob::wire(&cand.$f)),)*
+                }
+            }
+        }
+    };
+}
+
+knobs!(
+    arch,
+    hidden,
+    layers,
+    lr,
+    batch_size,
+    epochs,
+    loops,
+    moe_experts,
+    moe_top_k,
+    attn_every,
+    attn_window,
+    seq_len,
+    event_tokens,
+    deltanet_heads,
+    halting,
+    vod_head,
+    distill_from,
+    latency_budget_us
+);
 
 impl Default for Wt02TrainConfig {
     fn default() -> Self {
@@ -362,6 +492,7 @@ impl Default for Wt02TrainConfig {
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),
             extra_args: Vec::new(),
+            candidates: Vec::new(),
         }
     }
 }

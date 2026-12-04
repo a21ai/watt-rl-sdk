@@ -1365,8 +1365,10 @@ mod plan {
 
     /// watt-meta-like: 250 records, 50 ms budget, a MinGRU champion with a checkpoint. The sweep
     /// runs the top candidate plus one job each for distill, MoE and larger, all valid.
-    #[test]
-    fn select_reserves_distill_moe_and_larger() {
+    pub(super) const WATT_META_CKPT: &str = "r2://watt-meta/runs/g3/candidate.wrl6";
+
+    /// The watt-meta-like dataset, MinGRU incumbent and its plan (with a teacher checkpoint).
+    pub(super) fn watt_meta() -> (DatasetEvent, crate::TrainJobSpec, Vec<PlannedJob>) {
         let mut d = dataset();
         d.project = "watt-meta".into();
         (d.n_records, d.n_train, d.n_val, d.n_lockbox) = (250, 200, 25, 25);
@@ -1379,12 +1381,22 @@ mod plan {
         (c.deltanet_heads, c.attn_every, c.attn_window) = (None, None, None);
         (c.moe_experts, c.moe_top_k) = (None, None);
         inc.validate().unwrap();
-        let ckpt = "r2://watt-meta/runs/g3/candidate.wrl6";
+        let inputs = PlanInputs {
+            teacher_checkpoint: Some(WATT_META_CKPT),
+            ..PlanInputs::default()
+        };
+        let planned = plan_with(&inc, &[], Some(&d), inputs);
+        (d, inc, planned)
+    }
+
+    #[test]
+    fn select_reserves_distill_moe_and_larger() {
+        let (d, mut inc, planned) = watt_meta();
+        let ckpt = WATT_META_CKPT;
         let inputs = PlanInputs {
             teacher_checkpoint: Some(ckpt),
             ..PlanInputs::default()
         };
-        let planned = plan_with(&inc, &[], Some(&d), inputs);
         let picked = select(&planned, SweepBudget::default());
         assert_eq!(picked.len(), 4);
         assert_eq!(picked[0], &planned[0], "the top candidate");
@@ -1441,4 +1453,312 @@ mod plan {
             .iter()
             .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
     }
+}
+
+/// Packed sweeps: K candidates in one wt02 job (`wt02.candidates`, `--candidates`).
+mod packed {
+    use super::plan::{dataset, watt_meta, WATT_META_CKPT};
+    use crate::control::*;
+    use crate::meta::*;
+    use crate::spec::*;
+    use crate::*;
+
+    fn named(name: &str) -> Wt02Overrides {
+        Wt02Overrides::diff(name, &Wt02TrainConfig::empty(), &Wt02TrainConfig::empty())
+    }
+
+    fn two() -> TrainJobSpec {
+        let mut job = TrainJobSpec::wt02_default("p", WT02_ALL_STREAMS);
+        job.artifact_paths.clear();
+        let c = job.wt02.as_mut().unwrap();
+        (c.out, c.eval_out) = (None, None);
+        c.moe_experts = Some(4);
+        let a = Wt02Overrides {
+            hidden: Some(128),
+            ..named("c0")
+        };
+        let b = Wt02Overrides {
+            arch: Some("deltanet".into()),
+            moe_experts: Some(0),
+            halting: Some("pondernet".into()),
+            ..named("c13-moe")
+        };
+        c.candidates = vec![a, b];
+        job
+    }
+
+    /// The wire is JSON-stable, overrides apply (`0` clears), each candidate is its own job.
+    #[test]
+    fn packed_job_roundtrips_and_unpacks() {
+        let job = two();
+        let json = job.to_json();
+        assert!(
+            json.contains(r#""candidates":[{"name":"c0","hidden":128},{"name":"c13-moe","arch":"deltanet","moe_experts":0,"halting":"pondernet"}]"#),
+            "{json}"
+        );
+        assert_eq!(TrainJobSpec::from_json(&json).unwrap(), job);
+        let w = job.wt02.as_ref().unwrap();
+        assert_eq!(
+            Wt02TrainConfig::parse_candidates(&w.candidates_json()).unwrap(),
+            w.candidates
+        );
+        assert!(Wt02TrainConfig::parse_candidates(r#"[{"name":"x","dropout":1}]"#).is_err());
+        assert!(
+            Wt02TrainConfig::parse_candidates(r#"[{"hidden":1}]"#).is_err(),
+            "name required"
+        );
+
+        job.check_candidates(w).unwrap();
+        // Gated until watt-train implements `--candidates`.
+        let e = job.validate().unwrap_err();
+        assert_eq!((e.context, e.field.as_str()), ("wt02", "candidates"), "{e}");
+        assert!(
+            e.message.contains("not implemented by watt-train yet"),
+            "{e}"
+        );
+
+        let cs = job.candidate_jobs();
+        assert_eq!(cs.len(), 2);
+        let (a, b) = (cs[0].wt02.as_ref().unwrap(), cs[1].wt02.as_ref().unwrap());
+        assert_eq!(
+            (cs[0].name.as_str(), a.hidden, a.moe_experts),
+            ("p#c0", Some(128), Some(4))
+        );
+        assert_eq!(
+            (b.arch.as_deref(), b.moe_experts, b.halting.as_deref()),
+            (Some("deltanet"), None, Some("pondernet"))
+        );
+        assert_eq!(
+            (b.out.as_deref(), b.eval_out.as_deref()),
+            (Some("candidate-c13-moe.wrl6"), Some("eval-c13-moe.json"))
+        );
+        assert!(b.candidates.is_empty());
+        for c in &cs {
+            c.validate().unwrap();
+        }
+        assert_eq!(Feature::of(&cs[1]), Some(Feature::Moe));
+        assert_eq!(
+            job.artifacts(),
+            [
+                "candidate-c0.wrl6",
+                "eval-c0.json",
+                "candidate-c13-moe.wrl6",
+                "eval-c13-moe.json"
+            ]
+        );
+        assert_eq!(
+            (model_file(None), eval_file(None)),
+            ("candidate.wrl6".into(), "eval.json".into())
+        );
+    }
+
+    #[test]
+    fn packed_job_validation_errors() {
+        let err = |job: &TrainJobSpec| {
+            let w = job.wt02.as_ref().unwrap();
+            job.check_candidates(w).unwrap_err().message
+        };
+        let mut j = two();
+        j.wt02.as_mut().unwrap().candidates.truncate(1);
+        assert!(err(&j).contains("1 candidates"));
+        let mut j = two();
+        let c = j.wt02.as_mut().unwrap();
+        c.candidates = (0..=MAX_PACKED_CANDIDATES)
+            .map(|i| named(&format!("c{i}")))
+            .collect();
+        assert!(err(&j).contains("2..=8"));
+        let mut j = two();
+        j.wt02.as_mut().unwrap().candidates[1].name = "c0".into();
+        assert!(err(&j).contains("duplicate"));
+        for bad in ["", "a#b", "a/b", "a b"] {
+            let mut j = two();
+            j.wt02.as_mut().unwrap().candidates[1].name = bad.into();
+            assert!(err(&j).contains("must be [A-Za-z0-9_-]{1,64}"), "{bad}");
+        }
+        let mut j = two();
+        j.wt02.as_mut().unwrap().out = Some("candidate.wrl6".into());
+        assert!(err(&j).contains("per candidate"));
+        let mut j = two();
+        j.wt02.as_mut().unwrap().candidates[1].arch = Some("lstm".into());
+        assert!(
+            err(&j).contains("candidate `c13-moe`: wt02.arch"),
+            "{}",
+            err(&j)
+        );
+        let mut j = two();
+        j.wt02.as_mut().unwrap().candidates[0].loops = Some(9);
+        assert!(err(&j).contains("candidate `c0`: wt02.loops"));
+        // Candidates are wt02-only: a wt02 config under another mode is refused.
+        let mut j = two();
+        j.mode = TrainMode::PpoCabi;
+        assert!(j
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("mode is `ppo-cabi`"));
+    }
+
+    /// Unpacked jobs, evals and ledger rows serialize exactly as before packing existed.
+    #[test]
+    fn unpacked_objects_are_byte_identical() {
+        assert_eq!(
+            TrainJobSpec::wt02_default("p", 1).to_json(),
+            GOLDEN_WT02_DEFAULT
+        );
+        assert_eq!(
+            base_job(&dataset(), Some(50_000)).to_json(),
+            GOLDEN_BASE_JOB
+        );
+        let (_, _, planned) = watt_meta();
+        for p in &planned {
+            assert!(!p.job.to_json().contains("candidate\""));
+        }
+        let mut row = LedgerRow::new(LedgerKind::Experiment, "p", "m", "c");
+        row.job_id = Some("J".into());
+        assert_eq!(
+            row.to_json(),
+            r#"{"schema":1,"kind":"experiment","ts_ms":0,"project":"p","model":"m","capability":"c","job_id":"J"}"#
+        );
+    }
+
+    #[test]
+    fn run_key_separates_candidates() {
+        let mut row = LedgerRow::new(LedgerKind::Experiment, "p", "m", "c");
+        row.job_id = Some("J".into());
+        assert_eq!(run_key(&row), "J");
+        row.candidate = Some("c4-moe".into());
+        assert_eq!(run_key(&row), "J#c4-moe");
+        let json = row.to_json();
+        assert!(
+            json.ends_with(r#""job_id":"J","candidate":"c4-moe"}"#),
+            "{json}"
+        );
+        assert_eq!(LedgerRow::from_json(&json).unwrap(), row);
+        let mut failed = LedgerRow::new(LedgerKind::Experiment, "p", "m", "c");
+        failed.run_id = Some("job-J".into());
+        failed.candidate = Some("c4-moe".into());
+        assert_eq!(
+            run_key(&failed),
+            "J#c4-moe",
+            "failed and eval rows of a candidate agree"
+        );
+        failed.run_id = None;
+        assert_eq!(run_key(&failed), "", "no job id: anonymous");
+        let mut other = row.clone();
+        other.candidate = Some("c0".into());
+        assert_ne!(row.compute_row_id(), other.compute_row_id());
+    }
+
+    /// Each candidate's eval is its own `JobEval`: `decide` per candidate, `bootstrap` across.
+    #[test]
+    fn candidate_evals_decide_and_bootstrap() {
+        let ev = |cand: &str, score: f64| JobEval {
+            schema: 1,
+            project: "p".into(),
+            model: "m".into(),
+            job_id: "J".into(),
+            run_id: "r".into(),
+            spec_version: "s".into(),
+            dataset_version: "d".into(),
+            seed: 1,
+            model_sha256: format!("{cand:0>64}"),
+            champion_sha256: None,
+            lockbox_version_id: "p/m@0000".into(),
+            outcomes: vec![OutcomeEval {
+                name: "o".into(),
+                metric: "roc_auc".into(),
+                rows: 100,
+                candidate: score,
+                champion: None,
+                live: None,
+                lcb: None,
+                leak_suspected: false,
+            }],
+            disagreements: None,
+            hardware: None,
+            gpu_minutes: None,
+            curve: Vec::new(),
+            candidate: Some(cand.into()),
+        };
+        let evals = [ev("c0", 0.7), ev("c4-moe", 0.8), ev("c9", 0.8)];
+        for e in &evals {
+            assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), *e);
+            assert_eq!(decide(e).kind, DecisionKind::Promote);
+        }
+        assert!(evals[1].to_json().ends_with(r#""candidate":"c4-moe"}"#));
+        let (i, d) = bootstrap(&evals).unwrap();
+        assert_eq!(
+            (i, d.kind),
+            (1, DecisionKind::Promote),
+            "ties break on candidate name"
+        );
+        let mut solo = evals[0].clone();
+        solo.candidate = None;
+        assert!(!solo.to_json().contains(r#""candidate":""#));
+    }
+
+    /// The watt-meta sweep (top, distill, MoE, larger) packs into one job whose candidates train
+    /// exactly the selected jobs; the student packs because its teacher is the existing champion.
+    #[test]
+    fn pack_folds_the_watt_meta_selection() {
+        let (d, _, planned) = watt_meta();
+        assert!(d.n_records < PACK_BELOW_RECORDS);
+        assert_eq!(should_pack(&d), wt02_supports("candidates"));
+        let mut big = d.clone();
+        big.n_records = PACK_BELOW_RECORDS;
+        assert!(!should_pack(&big));
+
+        let picked = select(&planned, SweepBudget::default());
+        assert_eq!(picked.len(), 4);
+        let job = pack(&picked).expect("packable");
+        assert_eq!(job.name, "watt-meta-g3-packed");
+        assert_eq!(
+            job.timeout_secs,
+            picked.iter().map(|p| p.job.timeout_secs).sum::<u64>()
+        );
+        let w = job.wt02.as_ref().unwrap();
+        assert_eq!(w.candidates.len(), 4);
+        assert!(w.candidates[0].is_base(), "the top candidate is the base");
+        for (o, p) in w.candidates.iter().zip(&picked) {
+            assert!(
+                p.job.name.ends_with(&format!("-{}", o.name)),
+                "{} {}",
+                p.job.name,
+                o.name
+            );
+            assert_eq!(Feature::of_name(&o.name), Feature::of(&p.job));
+        }
+        let student = w
+            .candidates
+            .iter()
+            .find(|o| Feature::of_name(&o.name) == Some(Feature::Distill))
+            .unwrap();
+        assert_eq!(student.distill_from.as_deref(), Some(WATT_META_CKPT));
+        for c in job.candidate_jobs() {
+            c.validate().unwrap();
+        }
+        assert_eq!(job.artifacts().len(), 8);
+        assert_eq!(job.artifact_paths, job.artifacts());
+        assert_eq!(TrainJobSpec::from_json(&job.to_json()).unwrap(), job);
+
+        // Not packable: one job, a sibling teacher, a non-wt02 job, a non-knob difference.
+        assert!(pack(&picked[..1]).is_none());
+        let mut sib = picked[1].clone();
+        sib.job.wt02.as_mut().unwrap().distill_from = Some(model_file(Some("c0")));
+        assert!(pack(&[picked[0], &sib]).is_none());
+        let mut ppo = picked[1].clone();
+        ppo.job.wt02 = None;
+        ppo.job.mode = TrainMode::PpoCabi;
+        assert!(pack(&[picked[0], &ppo]).is_none());
+        let mut heads = picked[1].clone();
+        heads.job.wt02.as_mut().unwrap().head_weights = Some("1,2,1,1".into());
+        assert!(pack(&[picked[0], &heads]).is_none());
+        let mut other = picked[1].clone();
+        other.job.dataset_manifest_url = Some("r2://x/manifest.json".into());
+        assert!(pack(&[picked[0], &other]).is_none());
+    }
+
+    /// `to_json` at 2d891b1, before `wt02.candidates` existed.
+    const GOLDEN_WT02_DEFAULT: &str = r#"{"name":"p","mode":"wt02","dataset_manifest_url":"r2://p/manifest.json","wt02":{"datasets_dir":"/datasets/p","stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
+    const GOLDEN_BASE_JOB: &str = r#"{"name":"asg-glass-0123456789abcdef","mode":"wt02","dataset_manifest_url":"r2://asg-glass/datasets/0123456789abcdef/manifest.json","wt02":{"obs_dim":204,"act_dim":"2,2,2,2","head_names":"alert,intro,missed_call,spam","schema_hash":"255","hidden":224,"layers":4,"epochs":14,"lr":0.0018,"batch_size":256,"event_tokens":true,"ssl_next_event":true,"loss_weighting":"uncertainty","latency_budget_us":50000,"val_from_ms":5,"spec":"r2://blobs/sha256/spec","arch":"deltanet","deltanet_heads":7,"attn_every":4,"attn_window":64,"group_by_tenant":true,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
 }
