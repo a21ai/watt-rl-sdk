@@ -41,7 +41,7 @@ use crate::math::binary_prob;
 use crate::math::symexp;
 use crate::multihead::DecisionHead;
 use crate::policy::{MinGruState, PolicyError};
-use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
+use crate::runtime::{RuntimePolicy, RuntimeState};
 
 /// Number of state shards.
 pub const SHARDS: usize = 16;
@@ -556,7 +556,6 @@ pub struct Mind {
     heads: Vec<HeadMeta>,
     obs_dim: usize,
     emb_dim: usize,
-    budget: ComputeBudget,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
     /// Group tier states (built only for a `memory = "hier"` champion).
@@ -615,7 +614,6 @@ impl Mind {
             heads,
             obs_dim,
             emb_dim: spec.events.emb_dim as usize,
-            budget: ComputeBudget::default(),
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
             groups: (0..SHARDS)
@@ -840,12 +838,11 @@ impl Mind {
         let state = &mut states[s];
         let heads = &self.heads;
         let plans = &ch.plans;
-        ch.policy
-            .step_event(obs, &ev, state, self.budget, scratch, |h, out| {
-                if let (Some(m), Some(p)) = (heads.get(h), plans.get(h)) {
-                    p.write(m, out, cache);
-                }
-            })?;
+        ch.policy.step_event(obs, &ev, state, scratch, |h, out| {
+            if let (Some(m), Some(p)) = (heads.get(h), plans.get(h)) {
+                p.write(m, out, cache);
+            }
+        })?;
         if ch.qv {
             if let Some(x) = ch.policy.features(state) {
                 for (m, p) in heads.iter().zip(plans) {

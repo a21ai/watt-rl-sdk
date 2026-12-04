@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::{dot4_f32_fma8, dot_f32_fma8, PolicyError};
-use crate::ttc::{softmax_top2_margin, LoopedStepConfig, LoopedStepReport};
 
 /// Maximum per-head dimension supported on the stack (`hidden / n_heads <= 64`, matching `watt-train`).
 pub const DELTANET_MAX_HEAD_DIM: usize = 64;
@@ -311,8 +310,8 @@ pub struct DeltaNetPolicy {
     /// Universal event-token embeddings (`event_tokens="1"`, `v0.10.0`); see
     /// [`crate::events`] and [`Self::step_event`].
     pub event: Option<crate::events::EventEmbeddings>,
-    /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): replaces the hand
-    /// margin threshold in [`Self::step_looped`].
+    /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): the pass count of
+    /// [`Self::step_halting`].
     pub halting: Option<HaltingHead>,
     /// Value-of-deliberation head (`v0.10.0`): [`Self::should_deliberate`] replaces the hand
     /// System-2 trigger.
@@ -1686,74 +1685,25 @@ impl DeltaNetPolicy {
         crate::math::TwoHot { num_bins: nb }.decode_logits(&v_logits[..nb])
     }
 
-    /// Advance the DeltaNet trunk with optional adaptive looped refinement (`ple_id = 0`, `0` heap
-    /// allocations), always projecting head `0` into `logits_out`.
-    #[inline]
-    pub fn step_looped(
-        &self,
-        obs: &[f32],
-        state: &mut DeltaNetState,
-        cfg: LoopedStepConfig,
-        logits_out: &mut [f32],
-    ) -> LoopedStepReport {
-        self.step_looped_with_ple(obs, 0, state, cfg, logits_out)
-    }
-
-    /// Same as [`Self::step_looped`] with an explicit Per-Layer Lookup Embedding ID (`ple_id`, `0` allocs).
-    #[inline]
-    pub fn step_looped_with_ple(
-        &self,
-        obs: &[f32],
-        ple_id: usize,
-        state: &mut DeltaNetState,
-        cfg: LoopedStepConfig,
-        logits_out: &mut [f32],
-    ) -> LoopedStepReport {
-        let min_loops = cfg.min_loops.clamp(1, 8);
-        let max_loops = match &self.halting {
-            Some(h) => h.max_steps.clamp(min_loops, 8),
-            None => cfg.max_loops.clamp(min_loops, 8),
+    /// Advance the trunk one pass, or with a learned halting head (PonderNet) up to its
+    /// `max_steps` (`≤ 8`) passes until the cumulative halt probability `1 − Π(1 − λ_j)`
+    /// meets its threshold. Returns the passes run (`0` heap allocations).
+    pub fn step_halting(&self, obs: &[f32], state: &mut DeltaNetState) -> u8 {
+        let Some(h) = &self.halting else {
+            self.step_trunk(obs, state);
+            return 1;
         };
+        let max = h.max_steps.clamp(1, 8);
         let mut not_halted = 1.0f32;
-        let out_dim = self.heads.first().map_or(0, |h| h.num_actions);
-        let eff_n = out_dim;
-
-        let mut initial_margin = 0.0f32;
-        let mut final_margin = 0.0f32;
-        let mut loops_used = 0u8;
-
-        for tick in 1..=max_loops {
-            self.step_trunk_with_ple(obs, ple_id, state);
-            if out_dim > 0 && logits_out.len() >= out_dim {
-                self.heads[0].project(&state.x[..self.hidden], &mut logits_out[..out_dim]);
-                let margin = if eff_n >= 2 {
-                    softmax_top2_margin(&logits_out[..eff_n]).2
-                } else {
-                    1.0
-                };
-                if tick == 1 {
-                    initial_margin = margin;
-                }
-                final_margin = margin;
-            }
-            loops_used = tick;
-            if let Some(h) = &self.halting {
-                // PonderNet: cumulative halt probability 1 − Π(1 − λ_j).
-                let lambda = 1.0 / (1.0 + (-h.head.eval(&state.x[..self.hidden])).exp());
-                not_halted *= 1.0 - lambda;
-                if tick >= min_loops && 1.0 - not_halted >= h.head.threshold {
-                    break;
-                }
-            } else if tick >= min_loops && final_margin >= cfg.margin_threshold {
-                break;
+        for pass in 1..=max {
+            self.step_trunk(obs, state);
+            let lambda = 1.0 / (1.0 + (-h.head.eval(&state.x[..self.hidden])).exp());
+            not_halted *= 1.0 - lambda;
+            if 1.0 - not_halted >= h.head.threshold {
+                return pass;
             }
         }
-
-        LoopedStepReport {
-            loops_used,
-            initial_margin,
-            final_margin,
-        }
+        max
     }
 }
 
@@ -2527,18 +2477,8 @@ mod tests {
             vod: None,
         };
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
-        let cfg = crate::ttc::LoopedStepConfig {
-            min_loops: 1,
-            max_loops: 8,
-            margin_threshold: 2.0, // unreachable: without a halt head it would run all 8
-        };
-        let mut logits = [0.0f32; 8];
-        let run = |p: &DeltaNetPolicy| {
-            let mut st = p.new_state();
-            let mut l = logits;
-            p.step_looped(&obs, &mut st, cfg, &mut l).loops_used
-        };
-        assert_eq!(run(&pol), 8, "hand threshold path unchanged");
+        let run = |p: &DeltaNetPolicy| p.step_halting(&obs, &mut p.new_state());
+        assert_eq!(run(&pol), 1, "no halt head: one pass");
         let mk = |b: f32| HaltingHead {
             head: ScalarHead {
                 w: vec![0.0; hidden],
@@ -2571,7 +2511,6 @@ mod tests {
         let st = back.new_state();
         assert!(back.should_deliberate(&st), "vod 0.3 > cost 0.1");
         assert!(!pol.should_deliberate(&st), "no head, no learned trigger");
-        let _ = &mut logits;
     }
 
     #[test]

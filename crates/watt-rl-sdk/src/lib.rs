@@ -32,7 +32,6 @@ mod policy;
 pub mod rng;
 mod runtime;
 pub mod tape;
-mod ttc;
 
 pub use capability::{
     ActionKnob, CapabilityEvalResult, CapabilityMode, CapabilityRegistry, CtxFamily, OpsCapability,
@@ -54,8 +53,8 @@ pub use math::{binary_prob, symexp};
 pub use meta::PolicyMetadata;
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
-pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
-pub use runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
+pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
+pub use runtime::{RuntimePolicy, RuntimeState};
 pub use tape::{
     record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardWriter,
 };

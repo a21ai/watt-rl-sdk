@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{tenant_id, Act, Head, Mind};
-use watt_rl_sdk::{binary_prob, symexp, ComputeBudget, EventInput, RuntimePolicy, RuntimeState};
+use watt_rl_sdk::{binary_prob, symexp, EventInput, RuntimePolicy, RuntimeState};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
@@ -233,16 +233,9 @@ impl Reference {
         let mut scratch = vec![0.0f32; 8];
         let mut raw = Vec::new();
         self.policy
-            .step_event(
-                &r.x,
-                &ev,
-                state,
-                ComputeBudget::default(),
-                &mut scratch,
-                |_, o| {
-                    raw.push(o.to_vec());
-                },
-            )
+            .step_event(&r.x, &ev, state, &mut scratch, |_, o| {
+                raw.push(o.to_vec());
+            })
             .unwrap();
         let x = self.policy.features(state).unwrap().to_vec();
         Step { raw, x }

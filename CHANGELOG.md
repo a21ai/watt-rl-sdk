@@ -9,6 +9,19 @@
   key is retired and rejected; `ActDef.scope` names only the reward query's stream.
   `Event::global()` routes `Mind::observe` to `observe_global`. Golden cases `scope_group` /
   `scope_global` are replaced by `memory_hier_group` / `memory_hier_group_global`.
+  The tiers step on the **augmented input** `[features | onehot(stream) | onehot(entity_bucket)
+  | dt9 | emb]` (`obs_aug` wide; tier `enc.weight [obs_aug, H_t]`), with a global `dt` chain
+  apart from the tenants', matching watt-train's forward exactly
+  (`fixtures/golden/memory_hier_trainer`, `tests/memory_hier_trainer.rs`).
+- **Removed dead API** (no callers): adaptive looped depth (`ComputeBudget`,
+  `LoopedStepConfig` / `LoopedStepReport`, `RuntimePolicy::step_vector`,
+  `MultiHeadPolicy::step_looped`; `RuntimePolicy::step_event` loses its budget argument;
+  `DeltaNetPolicy::step_looped*` becomes `step_halting`, the PonderNet halting loop), the
+  `SplitMix64` copies of the `Rng` helpers and `Rng::{next_u32, next_f64, next_range_f32,
+  next_bool, next_normal_f32, shuffle}` / `Xoshiro256StarStar`,
+  `WattControlClient::{post_mode_change, post_proposal, post_proposal_outcome}`,
+  `WattTrainClient::get_train_job`, `TrainJobResponse::{is_terminal, is_success}` /
+  `TrainJobStatus`.
 - **Golden parity fixtures** (`fixtures/golden/`, shared with watt-train): baseline, quantile
   (sort / cumsoftplus), Q + V, Q only, temperature, hierarchical memory. Each case has the
   spec, a deterministic champion, events and the expected outputs of an independent `f64`

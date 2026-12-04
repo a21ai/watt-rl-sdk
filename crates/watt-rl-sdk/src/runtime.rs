@@ -1,44 +1,11 @@
-//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` `WRL6`/safetensors and `DeltaNet`) and
-//! test-time compute ([`ComputeBudget`]): one interface the `Mind` serves through, so an
-//! architecture change is a champion swap with **0 heap allocations** on inference.
+//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` `WRL6`/safetensors and `DeltaNet`): one
+//! interface the `Mind` serves through, so an architecture change is a champion swap with
+//! **0 heap allocations** on inference.
 
 use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
 use crate::meta::PolicyMetadata;
-use crate::multihead::{HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruState, PolicyError};
-use crate::ttc::{LoopedStepConfig, LoopedStepReport};
-
-/// First-class Test-Time Compute (TTC) scaling budget (`0` allocations).
-///
-/// Controls both recurrent / universal-transformer refinement depth (`loops`) and
-/// optional Best-of-K critic lookahead (`best_of_k`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ComputeBudget {
-    /// Adaptive or fixed internal refinement depth (`1..=4`).
-    pub loops: LoopedStepConfig,
-    /// Optional Best-of-K lookahead width (`1` = direct greedy step, `2..=16` = critic lookahead).
-    pub best_of_k: u8,
-}
-
-impl Default for ComputeBudget {
-    #[inline]
-    fn default() -> Self {
-        Self::fast()
-    }
-}
-
-impl ComputeBudget {
-    /// Single-tick, zero-overhead budget (`loops = 1`, `best_of_k = 1`).
-    #[inline]
-    #[must_use]
-    pub const fn fast() -> Self {
-        Self {
-            loops: LoopedStepConfig::fixed(1),
-            best_of_k: 1,
-        }
-    }
-}
 
 /// `true` for a `watt-train` safetensors payload with `__metadata__.arch == "mingru"`.
 fn is_mingru_safetensors(bytes: &[u8]) -> bool {
@@ -303,9 +270,10 @@ impl RuntimePolicy {
     }
 
     /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
-    /// (`scratch` must hold the widest head). Uses the event-token terms when the checkpoint
-    /// has them or `ev.fuse` is set, else the plain [`Self::step_vector`] path (honoring
-    /// `budget`). Returns the value estimate. `0` heap allocations.
+    /// (`scratch` must hold the widest head): the event-token terms when the checkpoint has
+    /// them, plus `ev.fuse` and `loops` (`MinGRU`); a `DeltaNet` without event tokens runs its
+    /// halting schedule ([`DeltaNetPolicy::step_halting`]). Returns the value estimate. `0` heap
+    /// allocations.
     ///
     /// # Errors
     /// A state of the wrong architecture or a too-small `scratch`.
@@ -314,70 +282,33 @@ impl RuntimePolicy {
         obs: &[f32],
         ev: &crate::events::EventInput<'_>,
         state: &mut RuntimeState,
-        budget: ComputeBudget,
         scratch: &mut [f32],
         mut f: F,
     ) -> Result<f32, PolicyError> {
         let value = match (self, &mut *state) {
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) if p.event.is_some() => {
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                if p.event.is_some() {
+                    p.step_event(obs, ev, st);
+                } else {
+                    p.step_halting(obs, st);
+                }
+                p.value(st)
+            }
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
                 p.step_event(obs, ev, st);
                 p.value(st)
             }
-            (Self::MultiHead(p), RuntimeState::Recurrent(st))
-                if p.event.is_some() || p.loops > 1 || !ev.fuse.is_empty() =>
-            {
-                p.step_event(obs, ev, st);
-                p.value(st)
+            _ => {
+                return Err(PolicyError::InvalidShape(
+                    "RuntimeState variant does not match RuntimePolicy architecture".into(),
+                ))
             }
-            _ => self.step_vector(obs, state, budget, scratch)?.0,
         };
-        let heads = self.num_heads();
-        for h in 0..heads {
+        for h in 0..self.num_heads() {
             let dim = self.head_logits(h, state, scratch)?;
             f(h, &scratch[..dim]);
         }
         Ok(value)
-    }
-
-    /// Architecture-agnostic single-vector step (`0` heap allocations).
-    ///
-    /// Writes primary head (`head_idx = 0`) logits/outputs into `logits_out[..output_dim()]` and
-    /// returns `(value_estimate, LoopedStepReport)` honoring `budget.loops`. Works for discrete,
-    /// binary-sigmoid, and pure-continuous head-0 policies alike.
-    pub fn step_vector(
-        &self,
-        obs: &[f32],
-        state: &mut RuntimeState,
-        budget: ComputeBudget,
-        logits_out: &mut [f32],
-    ) -> Result<(f32, LoopedStepReport), PolicyError> {
-        let out_dim = self.output_dim();
-        if logits_out.len() < out_dim {
-            return Err(PolicyError::InvalidShape(format!(
-                "logits_out len {} < output_dim {out_dim}",
-                logits_out.len()
-            )));
-        }
-        match (self, state) {
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
-                let rep = p.step_looped(obs, st, budget.loops, &mut logits_out[..out_dim]);
-                // `step_looped` only projects the first discrete head with `num_actions >= 2`;
-                // for pure-continuous, binary-sigmoid, or 1-action head-0 policies, project head 0 explicitly.
-                if let Some(h0) = p.heads.first() {
-                    if h0.kind != HeadKind::Discrete || h0.num_actions < 2 {
-                        p.head_logits(0, st, &mut logits_out[..out_dim]);
-                    }
-                }
-                Ok((p.value(st), rep))
-            }
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                let rep = p.step_looped(obs, st, budget.loops, &mut logits_out[..out_dim]);
-                Ok((p.value(st), rep))
-            }
-            _ => Err(PolicyError::InvalidShape(
-                "RuntimeState variant does not match RuntimePolicy architecture".into(),
-            )),
-        }
     }
 }
 
@@ -385,6 +316,24 @@ impl RuntimePolicy {
 mod tests {
     use super::*;
     use crate::multihead::{DecisionHead, HeadKind};
+
+    /// One plain step through [`RuntimePolicy::step_event`]; head 0's outputs into `out`.
+    fn step(pol: &RuntimePolicy, obs: &[f32], st: &mut RuntimeState, out: &mut [f32]) {
+        let ev = crate::events::EventInput {
+            stream_id: 0,
+            tenant_id: 0,
+            dt_s: 0.0,
+            emb_i8: None,
+            fuse: &[],
+        };
+        let mut scratch = [0.0f32; 8];
+        pol.step_event(obs, &ev, st, &mut scratch, |h, o| {
+            if h == 0 {
+                out.copy_from_slice(&o[..out.len()]);
+            }
+        })
+        .unwrap();
+    }
 
     #[test]
     fn runtime_policy_pure_continuous_head0_populates_outputs() {
@@ -421,14 +370,11 @@ mod tests {
         let pol = RuntimePolicy::MultiHead(mh);
         let mut st = pol.new_state(1);
         let mut out = [0.0f32; 3];
-        let (_v, rep) = pol
-            .step_vector(&obs, &mut st, ComputeBudget::fast(), &mut out)
-            .unwrap();
-        assert_eq!(rep.loops_used, 1);
+        step(&pol, &obs, &mut st, &mut out);
         for (got, want) in out.iter().zip(ref_out.iter()) {
             assert!(
                 (got - want).abs() < 1e-6,
-                "pure-continuous step_vector mismatch: got {got}, want {want}"
+                "pure-continuous step mismatch: got {got}, want {want}"
             );
         }
     }
@@ -492,13 +438,10 @@ mod tests {
         assert_eq!(pol.head_output_dim(2), Some(1));
         assert_eq!(pol.head_output_dim(3), None);
 
-        // 1. step_vector steps the trunk; head_logits(1, ..) projects head 1
+        // 1. step_event steps the trunk; head_logits(1, ..) projects head 1
         let mut st = pol.new_state(1);
         let mut h0_out = [0.0f32; 2];
-        let (_v, rep) = pol
-            .step_vector(&obs, &mut st, ComputeBudget::fast(), &mut h0_out)
-            .unwrap();
-        assert_eq!(rep.loops_used, 1);
+        step(&pol, &obs, &mut st, &mut h0_out);
         let mut h1_out = [0.0f32; 3];
         assert_eq!(pol.head_logits(1, &st, &mut h1_out).unwrap(), 3);
         for (got, want) in h1_out.iter().zip(ref_h1.iter()) {
@@ -599,10 +542,7 @@ mod tests {
         let obs = [0.5f32, -0.25, 0.75, 1.0, -0.5, 0.25];
         let mut h0 = [0.0f32; 3];
         let mut h1 = [0.0f32; 2];
-        let (_v, rep) = pol_raw
-            .step_vector(&obs, &mut st, ComputeBudget::fast(), &mut h0)
-            .unwrap();
-        assert_eq!(rep.loops_used, 1);
+        step(&pol_raw, &obs, &mut st, &mut h0);
         assert!(h0.iter().any(|&v| v.abs() > 1e-4));
         assert_eq!(pol_raw.head_logits(1, &st, &mut h1).unwrap(), 2);
         assert!(h1.iter().any(|&v| v.abs() > 1e-4));
