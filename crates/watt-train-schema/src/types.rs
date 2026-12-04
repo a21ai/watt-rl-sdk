@@ -286,6 +286,9 @@ pub struct Wt02TrainConfig {
     /// by the job runner.
     #[cfg_attr(feature = "serde", serde(default))]
     pub spec: Option<String>,
+    /// Teacher checkpoint (`r2://...`) to distill this (latency-bound) student from.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub distill_from: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -346,6 +349,7 @@ impl Default for Wt02TrainConfig {
             latency_budget_us: None,
             val_from_ms: None,
             spec: None,
+            distill_from: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),
