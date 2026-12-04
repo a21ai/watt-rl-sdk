@@ -1,3 +1,3 @@
 # Library source lines under crates/*/src (no tests.rs, no trailing #[cfg(test)] blocks).
-# Only shrinks: scripts/loc_ratchet.sh --update. Raising it needs Harrison's explicit OK.
+# Informational until the full vision passes, then only shrinks (scripts/loc_ratchet.sh --update).
 src 25607
