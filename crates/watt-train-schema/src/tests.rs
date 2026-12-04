@@ -721,3 +721,18 @@ mod r2_truth {
         );
     }
 }
+
+#[test]
+fn bitter_lesson_fields_are_refused_until_watt_train_lands_them() {
+    let mut job = wt02_job();
+    job.wt02.as_mut().unwrap().event_tokens = true;
+    job.wt02.as_mut().unwrap().recipe = Some("auto".into());
+    let e = job.validate().unwrap_err();
+    assert!(
+        e.message.contains("event_tokens") && e.message.contains("recipe"),
+        "{e}"
+    );
+    // Parsing still works (so Mission Control can report a precise error).
+    let back = TrainJobSpec::from_json(&job.to_json()).unwrap();
+    assert!(back.wt02.unwrap().event_tokens);
+}

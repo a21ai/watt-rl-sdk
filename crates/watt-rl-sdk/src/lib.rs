@@ -37,6 +37,7 @@ pub mod embed;
 pub mod engine;
 pub mod env;
 pub mod eval;
+pub mod events;
 pub mod explore;
 pub mod export;
 pub mod fleet;
@@ -55,6 +56,7 @@ pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod quant;
+pub mod recipe;
 pub mod report;
 pub mod rlvr;
 pub mod rng;
@@ -124,6 +126,10 @@ pub use eval::{
     tenant_stream_entity_key, CapabilityLockboxScore, CorrelatedEvalReport, EvalMetric,
     EvalSummary, HeadBinding, LiveDecisionBaseline, PolicyTapeEvaluator, Wt02LockboxEvaluator,
 };
+pub use events::{
+    derive_entity_vocab, dt_features, entity_bucket, EventEmbeddings, EventInput, EventTokenizer,
+    EVENT_DT_FEATURES,
+};
 pub use explore::{
     off_policy_eval, ExplorationPolicy, OffPolicyConfig, OffPolicyReport, EXPLORE_MAX_ACTIONS,
 };
@@ -186,6 +192,7 @@ pub use quant::{
     dot_i8_simd16, quantize_vec_i8, Q8Matrix, QuantizedSetLayer, QuantizedSetTransformer,
     QuantizedSetTransformerScratch,
 };
+pub use recipe::{derive_backbone, est_step_us, BackboneSpec, CpuProfile};
 pub use report::{
     attach_live_mind, decision_samples, drift_check, drift_pulse, model_card_report,
     runtime_metrics, runtime_report,

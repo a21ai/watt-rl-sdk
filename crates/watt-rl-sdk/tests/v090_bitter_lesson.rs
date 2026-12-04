@@ -156,6 +156,9 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         ],
         critic_w: vec![0.05; 16],
         critic_b: vec![0.1],
+        event: None,
+        halting: None,
+        vod: None,
     });
     let mut st_dn = pol_dn.new_state(4);
     let mut ensemble = EnsemblePolicy::new(vec![pol_wrl6.clone(), pol_dn.clone()], 4).unwrap();

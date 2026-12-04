@@ -309,9 +309,60 @@ pub struct DeltaNetPolicy {
     pub critic_w: Vec<f32>,
     /// `[critic_bins]`.
     pub critic_b: Vec<f32>,
+    /// Universal event-token embeddings (`event_tokens="1"`, `v0.10.0`); see
+    /// [`crate::events`] and [`Self::step_event`].
+    pub event: Option<crate::events::EventEmbeddings>,
+    /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): replaces the hand
+    /// margin threshold in [`Self::step_looped`].
+    pub halting: Option<HaltingHead>,
+    /// Value-of-deliberation head (`v0.10.0`): [`Self::should_deliberate`] replaces the hand
+    /// System-2 trigger.
+    pub vod: Option<ScalarHead>,
+}
+
+/// A learned scalar readout `w·x + b` over the trunk state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScalarHead {
+    /// `[hidden]`.
+    pub w: Vec<f32>,
+    pub b: f32,
+    /// Decision threshold carried in metadata (`halt_threshold` / `vod_cost`).
+    pub threshold: f32,
+}
+
+impl ScalarHead {
+    #[inline]
+    #[must_use]
+    pub fn eval(&self, x: &[f32]) -> f32 {
+        self.w.iter().zip(x).map(|(w, v)| w * v).sum::<f32>() + self.b
+    }
+}
+
+/// PonderNet halting: `λ_n = σ(w·h_n + b)`; stop once `1 − Π(1 − λ_j) ≥ threshold` or after
+/// `max_steps` passes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HaltingHead {
+    pub head: ScalarHead,
+    pub max_steps: u8,
 }
 
 impl DeltaNetPolicy {
+    /// Predicted value of one more deliberation step for the current state (`None` without a
+    /// value-of-deliberation head).
+    #[must_use]
+    pub fn value_of_deliberation(&self, state: &DeltaNetState) -> Option<f32> {
+        self.vod.as_ref().map(|h| h.eval(&state.x[..self.hidden]))
+    }
+
+    /// `true` when the learned value of deliberation exceeds its cost (`vod_cost`). Without the
+    /// head this is `false`; callers keep their own trigger.
+    #[must_use]
+    pub fn should_deliberate(&self, state: &DeltaNetState) -> bool {
+        self.vod
+            .as_ref()
+            .is_some_and(|h| h.eval(&state.x[..self.hidden]) > h.threshold)
+    }
+
     /// Per-head dimension (`hidden / n_heads`).
     #[inline]
     #[must_use]
@@ -881,6 +932,97 @@ impl DeltaNetPolicy {
             (Vec::new(), Vec::new())
         };
 
+        let meta_f32 = |k: &str, default: f32| -> f32 {
+            parsed
+                .meta
+                .get(k)
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(default)
+        };
+        let halting = if parsed.meta.get("halting").map(String::as_str) == Some("pondernet") {
+            Some(HaltingHead {
+                head: ScalarHead {
+                    w: read_f32_tensor(&parsed.tensors, data_blob, "halt.weight", &[hidden, 1])?,
+                    b: read_f32_tensor(&parsed.tensors, data_blob, "halt.bias", &[1])?[0],
+                    threshold: meta_f32("halt_threshold", 0.5),
+                },
+                max_steps: parsed
+                    .meta
+                    .get("halt_max_steps")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(4)
+                    .clamp(1, 8),
+            })
+        } else {
+            None
+        };
+        let vod = if parsed.tensors.contains_key("vod.weight") {
+            Some(ScalarHead {
+                w: read_f32_tensor(&parsed.tensors, data_blob, "vod.weight", &[hidden, 1])?,
+                b: read_f32_tensor(&parsed.tensors, data_blob, "vod.bias", &[1])?[0],
+                threshold: meta_f32("vod_cost", 0.0),
+            })
+        } else {
+            None
+        };
+        let event = if parsed.meta.get("event_tokens").map(String::as_str) == Some("1") {
+            let meta_n = |k: &str| -> Result<usize, PolicyError> {
+                parsed
+                    .meta
+                    .get(k)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        PolicyError::InvalidShape(format!("event_tokens=1 needs __metadata__.{k}"))
+                    })
+            };
+            let v_type = meta_n("event_v_type")?;
+            let v_ent = meta_n("event_v_ent")?;
+            let txt_dim = parsed
+                .meta
+                .get("event_txt_dim")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let ev = crate::events::EventEmbeddings {
+                hidden,
+                v_type,
+                v_ent,
+                txt_dim,
+                type_emb: read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    "event.type_emb",
+                    &[v_type, hidden],
+                )?,
+                ent_emb: read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    "event.ent_emb",
+                    &[v_ent, hidden],
+                )?,
+                dt_w: read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    "event.dt.weight",
+                    &[crate::events::EVENT_DT_FEATURES, hidden],
+                )?,
+                dt_b: read_f32_tensor(&parsed.tensors, data_blob, "event.dt.bias", &[hidden])?,
+                txt_w: if txt_dim > 0 {
+                    read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        "event.txt.weight",
+                        &[txt_dim, hidden],
+                    )?
+                } else {
+                    Vec::new()
+                },
+            };
+            ev.validate().map_err(PolicyError::InvalidShape)?;
+            Some(ev)
+        } else {
+            None
+        };
+
         Ok(Self {
             obs_dim,
             hidden,
@@ -914,6 +1056,9 @@ impl DeltaNetPolicy {
             heads,
             critic_w,
             critic_b,
+            event,
+            halting,
+            vod,
         })
     }
 
@@ -1100,6 +1245,40 @@ impl DeltaNetPolicy {
             ));
         }
 
+        if let Some(h) = &self.halting {
+            tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
+            tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
+        }
+        if let Some(v) = &self.vod {
+            tensors.push(("vod.weight".into(), vec![self.hidden, 1], v.w.clone()));
+            tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
+        }
+        if let Some(ev) = &self.event {
+            tensors.push((
+                "event.type_emb".into(),
+                vec![ev.v_type, ev.hidden],
+                ev.type_emb.clone(),
+            ));
+            tensors.push((
+                "event.ent_emb".into(),
+                vec![ev.v_ent, ev.hidden],
+                ev.ent_emb.clone(),
+            ));
+            tensors.push((
+                "event.dt.weight".into(),
+                vec![crate::events::EVENT_DT_FEATURES, ev.hidden],
+                ev.dt_w.clone(),
+            ));
+            tensors.push(("event.dt.bias".into(), vec![ev.hidden], ev.dt_b.clone()));
+            if ev.txt_dim > 0 {
+                tensors.push((
+                    "event.txt.weight".into(),
+                    vec![ev.txt_dim, ev.hidden],
+                    ev.txt_w.clone(),
+                ));
+            }
+        }
+
         let mut hdr = String::with_capacity(512);
         let _ = write!(
             hdr,
@@ -1155,6 +1334,23 @@ impl DeltaNetPolicy {
                 self.mm_dim, self.mm_hidden
             );
         }
+        if let Some(h) = &self.halting {
+            let _ = write!(
+                hdr,
+                ",\"halting\":\"pondernet\",\"halt_max_steps\":\"{}\",\"halt_threshold\":\"{}\"",
+                h.max_steps, h.head.threshold
+            );
+        }
+        if let Some(v) = &self.vod {
+            let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
+        }
+        if let Some(ev) = &self.event {
+            let _ = write!(
+                hdr,
+                ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
+                ev.v_type, ev.v_ent, ev.txt_dim
+            );
+        }
         hdr.push('}');
 
         let mut offset = 0usize;
@@ -1196,6 +1392,13 @@ impl DeltaNetPolicy {
     /// SWA, and Shared+Routed Sparse MoE FFN (`0` heap allocations).
     #[inline]
     pub fn step_trunk_with_ple(&self, obs: &[f32], ple_id: usize, state: &mut DeltaNetState) {
+        self.encode(obs, state);
+        self.run_schedule(ple_id, state);
+    }
+
+    /// Linear feature encoder (+ optional Multimodal hMLP branch) into `state.x`.
+    #[inline]
+    fn encode(&self, obs: &[f32], state: &mut DeltaNetState) {
         let h_dim = self.hidden;
         let o_dim = self.obs_dim;
         let n_heads = self.n_heads;
@@ -1249,8 +1452,28 @@ impl DeltaNetPolicy {
                 &mut state.x[..h_dim],
             );
         }
+    }
 
-        // 2. Execute layer schedule (supports Middle-Only Looped Recurrence `loop_start..loop_end`).
+    /// Advance the trunk by one event (`v0.10.0`): the feature encoder plus the universal
+    /// event-token terms ([`crate::events`]), then the layer schedule. Without event
+    /// embeddings this equals [`Self::step_trunk`] (`0` heap allocations).
+    #[inline]
+    pub fn step_event(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut DeltaNetState,
+    ) {
+        self.encode(obs, state);
+        if let Some(e) = &self.event {
+            e.add_into(&mut state.x, ev);
+        }
+        self.run_schedule(0, state);
+    }
+
+    #[inline]
+    fn run_schedule(&self, ple_id: usize, state: &mut DeltaNetState) {
+        // Execute layer schedule (supports Middle-Only Looped Recurrence `loop_start..loop_end`).
         if self.loop_count > 1
             && self.loop_start < self.loop_end
             && self.loop_end <= self.num_layers
@@ -1652,7 +1875,11 @@ impl DeltaNetPolicy {
         logits_out: &mut [f32],
     ) -> LoopedStepReport {
         let min_loops = cfg.min_loops.clamp(1, 8);
-        let max_loops = cfg.max_loops.clamp(min_loops, 8);
+        let max_loops = match &self.halting {
+            Some(h) => h.max_steps.clamp(min_loops, 8),
+            None => cfg.max_loops.clamp(min_loops, 8),
+        };
+        let mut not_halted = 1.0f32;
         let out_dim = self.heads.first().map_or(0, |h| h.num_actions);
         let eff_n = cfg
             .primary_head_len
@@ -1678,7 +1905,14 @@ impl DeltaNetPolicy {
                 final_margin = margin;
             }
             loops_used = tick;
-            if tick >= min_loops && final_margin >= cfg.margin_threshold {
+            if let Some(h) = &self.halting {
+                // PonderNet: cumulative halt probability 1 − Π(1 − λ_j).
+                let lambda = 1.0 / (1.0 + (-h.head.eval(&state.x[..self.hidden])).exp());
+                not_halted *= 1.0 - lambda;
+                if tick >= min_loops && 1.0 - not_halted >= h.head.threshold {
+                    break;
+                }
+            } else if tick >= min_loops && final_margin >= cfg.margin_threshold {
                 break;
             }
         }
@@ -2252,6 +2486,9 @@ mod tests {
             .unwrap()],
             critic_w: transpose_2d(&w_val, hidden, 1),
             critic_b: b_val.clone(),
+            event: None,
+            halting: None,
+            vod: None,
         };
 
         let st_bytes = pol.to_safetensors_bytes();
@@ -2292,6 +2529,257 @@ mod tests {
                 "step {step} value parity mismatch: got {v_got}, ref {v_ref}"
             );
         }
+    }
+
+    #[test]
+    fn pondernet_halting_and_value_of_deliberation_heads() {
+        let obs_dim = 6;
+        let hidden = 16;
+        let n_heads = 4;
+        let pd = 3 * hidden + 2 * n_heads;
+        let act_dim = 3;
+
+        // Deterministic pseudo-random weights in watt-train [in, out] layout
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.4
+        };
+
+        let w_enc: Vec<f32> = (0..obs_dim * hidden).map(|_| next_f()).collect();
+        let b_enc: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_in: Vec<f32> = (0..hidden * pd).map(|_| next_f()).collect();
+        let b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
+        let w_out: Vec<f32> = (0..hidden * hidden).map(|_| next_f()).collect();
+        let b_out: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_act: Vec<f32> = (0..hidden * act_dim).map(|_| next_f()).collect();
+        let b_act: Vec<f32> = (0..act_dim).map(|_| next_f()).collect();
+        let w_val: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let b_val: Vec<f32> = vec![0.125];
+
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 1,
+            symlog_critic: false,
+            critic_bins: 1,
+            schema_hash: 0xDEAD_BEEF,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
+            enc_w: transpose_2d(&w_enc, obs_dim, hidden),
+            enc_b: b_enc.clone(),
+            mm_proj: None,
+            layers: vec![DeltaNetLayer {
+                w_in: transpose_2d(&w_in, hidden, pd),
+                b_in: b_in.clone(),
+                w_out: transpose_2d(&w_out, hidden, hidden),
+                b_out: b_out.clone(),
+            }],
+            swa_layers: Vec::new(),
+            moe_layers: Vec::new(),
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                act_dim,
+                hidden,
+                transpose_2d(&w_act, hidden, act_dim),
+                b_act.clone(),
+            )
+            .unwrap()],
+            critic_w: transpose_2d(&w_val, hidden, 1),
+            critic_b: b_val.clone(),
+            event: None,
+            halting: None,
+            vod: None,
+        };
+        let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
+        let cfg = crate::ttc::LoopedStepConfig {
+            min_loops: 1,
+            max_loops: 8,
+            margin_threshold: 2.0, // unreachable: without a halt head it would run all 8
+            primary_head_len: None,
+        };
+        let mut logits = [0.0f32; 8];
+        let run = |p: &DeltaNetPolicy| {
+            let mut st = p.new_state();
+            let mut l = logits;
+            p.step_looped(&obs, &mut st, cfg, &mut l).loops_used
+        };
+        assert_eq!(run(&pol), 8, "hand threshold path unchanged");
+        let mk = |b: f32| HaltingHead {
+            head: ScalarHead {
+                w: vec![0.0; hidden],
+                b,
+                threshold: 0.5,
+            },
+            max_steps: 4,
+        };
+        let mut sure = pol.clone();
+        sure.halting = Some(mk(6.0));
+        assert_eq!(run(&sure), 1, "confident halt head stops after one pass");
+        let mut unsure = pol.clone();
+        unsure.halting = Some(mk(-6.0));
+        assert_eq!(run(&unsure), 4, "learned cap replaces max_loops");
+        // λ = σ(0) = 0.5 each pass: cumulative 0.5 after one pass meets the 0.5 threshold.
+        let mut half = pol.clone();
+        half.halting = Some(mk(0.0));
+        assert_eq!(run(&half), 1);
+
+        let mut with_vod = sure.clone();
+        with_vod.vod = Some(ScalarHead {
+            w: vec![0.0; hidden],
+            b: 0.3,
+            threshold: 0.1,
+        });
+        let back =
+            DeltaNetPolicy::from_safetensors_bytes(&with_vod.to_safetensors_bytes()).unwrap();
+        assert_eq!(back.halting, with_vod.halting);
+        assert_eq!(back.vod, with_vod.vod);
+        let st = back.new_state();
+        assert!(back.should_deliberate(&st), "vod 0.3 > cost 0.1");
+        assert!(!pol.should_deliberate(&st), "no head, no learned trigger");
+        let _ = &mut logits;
+    }
+
+    #[test]
+    fn event_tokens_roundtrip_and_step_event_matches_trunk_without_events() {
+        let obs_dim = 6;
+        let hidden = 16;
+        let n_heads = 4;
+        let pd = 3 * hidden + 2 * n_heads;
+        let act_dim = 3;
+
+        // Deterministic pseudo-random weights in watt-train [in, out] layout
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.4
+        };
+
+        let w_enc: Vec<f32> = (0..obs_dim * hidden).map(|_| next_f()).collect();
+        let b_enc: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_in: Vec<f32> = (0..hidden * pd).map(|_| next_f()).collect();
+        let b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
+        let w_out: Vec<f32> = (0..hidden * hidden).map(|_| next_f()).collect();
+        let b_out: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_act: Vec<f32> = (0..hidden * act_dim).map(|_| next_f()).collect();
+        let b_act: Vec<f32> = (0..act_dim).map(|_| next_f()).collect();
+        let w_val: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let b_val: Vec<f32> = vec![0.125];
+
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 1,
+            symlog_critic: false,
+            critic_bins: 1,
+            schema_hash: 0xDEAD_BEEF,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
+            enc_w: transpose_2d(&w_enc, obs_dim, hidden),
+            enc_b: b_enc.clone(),
+            mm_proj: None,
+            layers: vec![DeltaNetLayer {
+                w_in: transpose_2d(&w_in, hidden, pd),
+                b_in: b_in.clone(),
+                w_out: transpose_2d(&w_out, hidden, hidden),
+                b_out: b_out.clone(),
+            }],
+            swa_layers: Vec::new(),
+            moe_layers: Vec::new(),
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                act_dim,
+                hidden,
+                transpose_2d(&w_act, hidden, act_dim),
+                b_act.clone(),
+            )
+            .unwrap()],
+            critic_w: transpose_2d(&w_val, hidden, 1),
+            critic_b: b_val.clone(),
+            event: None,
+            halting: None,
+            vod: None,
+        };
+        // Without event embeddings, step_event == step_trunk.
+        let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
+        let ev = crate::events::EventInput {
+            stream_id: 1,
+            tenant_id: 42,
+            dt_s: 61.0,
+            emb_i8: None,
+        };
+        let mut a = pol.new_state();
+        let mut b = pol.new_state();
+        pol.step_trunk(&obs, &mut a);
+        pol.step_event(&obs, &ev, &mut b);
+        assert_eq!(a.x, b.x);
+
+        // With event embeddings: they change the trunk and survive a safetensors roundtrip.
+        let mut with_ev = pol.clone();
+        let v_type = 3;
+        let v_ent = crate::events::derive_entity_vocab(5);
+        with_ev.event = Some(crate::events::EventEmbeddings {
+            hidden,
+            v_type,
+            v_ent,
+            txt_dim: 0,
+            type_emb: (0..v_type * hidden).map(|i| (i as f32) * 0.01).collect(),
+            ent_emb: (0..v_ent * hidden)
+                .map(|i| ((i % 7) as f32) * 0.02)
+                .collect(),
+            dt_w: (0..crate::events::EVENT_DT_FEATURES * hidden)
+                .map(|i| ((i % 5) as f32) * 0.03)
+                .collect(),
+            dt_b: vec![0.01; hidden],
+            txt_w: Vec::new(),
+        });
+        let bytes = with_ev.to_safetensors_bytes();
+        let back = DeltaNetPolicy::from_safetensors_bytes(&bytes).expect("roundtrip");
+        assert_eq!(back.event, with_ev.event);
+        let mut c = back.new_state();
+        back.step_event(&obs, &ev, &mut c);
+        assert_ne!(c.x, a.x, "event terms change the trunk");
+        let mut d = with_ev.new_state();
+        with_ev.step_event(&obs, &ev, &mut d);
+        assert_eq!(c.x, d.x, "loaded policy steps identically");
     }
 
     #[test]
@@ -2389,6 +2877,9 @@ mod tests {
             .unwrap()],
             critic_w: (0..hidden).map(|_| next_f()).collect(),
             critic_b: vec![0.2],
+            event: None,
+            halting: None,
+            vod: None,
         };
 
         // Round-trip through SafeTensors binary format
@@ -2569,6 +3060,9 @@ mod tests {
             .unwrap()],
             critic_w: (0..hidden).map(|_| next_f()).collect(),
             critic_b: vec![0.1],
+            event: None,
+            halting: None,
+            vod: None,
         };
 
         let bytes = pol.to_safetensors_bytes();

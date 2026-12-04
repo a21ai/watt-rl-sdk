@@ -247,6 +247,35 @@ pub struct Wt02TrainConfig {
     /// Self-supervised next-observation auxiliary loss weight (`--ssl-weight`, `0` = off).
     #[cfg_attr(feature = "serde", serde(default))]
     pub ssl_weight: Option<f32>,
+    /// Universal event-token input (Bitter-Lesson pilot, `v0.10.0`; not yet in watt-train).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub event_tokens: bool,
+    /// Entity vocabulary for event tokens (`None` = derived from distinct tenants).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub event_v_ent: Option<u32>,
+    /// Self-supervised next-event pretraining as the main loss.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ssl_next_event: bool,
+    /// Learned per-loss weighting (`"uncertainty"`) instead of hand head weights.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loss_weighting: Option<String>,
+    /// Learned halting (`"pondernet"`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halting: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halt_max_steps: Option<u8>,
+    /// PonderNet KL weight toward the geometric prior (compute penalty).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halt_beta: Option<f32>,
+    /// Train a value-of-deliberation head.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub vod_head: bool,
+    /// `"auto"` = derive the backbone from data size and latency budget (`recipe::derive_backbone`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recipe: Option<String>,
+    /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub latency_budget_us: Option<u32>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -295,6 +324,16 @@ impl Default for Wt02TrainConfig {
             recency_decay: None,
             quantiles: None,
             ssl_weight: None,
+            event_tokens: false,
+            event_v_ent: None,
+            ssl_next_event: false,
+            loss_weighting: None,
+            halting: None,
+            halt_max_steps: None,
+            halt_beta: None,
+            vod_head: false,
+            recipe: None,
+            latency_budget_us: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),
@@ -658,6 +697,38 @@ pub struct PpoCabiTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub critic_warmup_updates: Option<u32>,
+    /// Universal event-token input (Bitter-Lesson pilot, `v0.10.0`; not yet in watt-train).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub event_tokens: bool,
+    /// Entity vocabulary for event tokens (`None` = derived from distinct tenants).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub event_v_ent: Option<u32>,
+    /// Self-supervised next-event pretraining as the main loss.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ssl_next_event: bool,
+    /// Learned per-loss weighting (`"uncertainty"`) instead of hand head weights.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loss_weighting: Option<String>,
+    /// Learned halting (`"pondernet"`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halting: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halt_max_steps: Option<u8>,
+    /// PonderNet KL weight toward the geometric prior (compute penalty).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub halt_beta: Option<f32>,
+    /// Train a value-of-deliberation head.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub vod_head: bool,
+    /// `"auto"` = derive the backbone from data size and latency budget (`recipe::derive_backbone`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recipe: Option<String>,
+    /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub latency_budget_us: Option<u32>,
+    /// Self-play opponent pool (R2 key of the pool JSONL).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub selfplay_pool: Option<String>,
     /// Optional Ed25519 hex signature of the C-ABI library (`lib`).
     #[cfg_attr(
         feature = "serde",
