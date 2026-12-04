@@ -1,6 +1,7 @@
 //! Derived training recipe (Bitter-Lesson pilot): a project declares data and a latency budget;
 //! the backbone (DeltaNet + one sliding-window-attention layer + sparse MoE) is derived. The
-//! same pure function runs in the SDK and in `watt-train` (`recipe: "auto"`), so both agree.
+//! same pure function runs in the SDK, Mission Control (`/plan`) and `watt-train`
+//! (`arch: "auto"`), so all three agree. [`derive_recipe`] adds the optimizer settings.
 
 /// CPU cost model for the latency check.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +119,47 @@ pub fn derive_backbone(
     }
 }
 
+/// Learning rate at the calibration point (ASG Gen 7 and the H sweep: `1.8e-3` up to H256).
+pub const BASE_LR: f64 = 1.8e-3;
+/// Epochs at the calibration point (90k records).
+pub const BASE_EPOCHS: f64 = 14.0;
+/// Records at the calibration point.
+pub const BASE_RECORDS: f64 = 90_000.0;
+
+/// The full derived recipe: backbone plus optimizer settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecipeSpec {
+    pub backbone: BackboneSpec,
+    pub lr: f64,
+    pub epochs: u32,
+}
+
+/// Derive the full recipe ([`derive_backbone`] plus optimizer settings).
+///
+/// - `lr = BASE_LR · min(1, 256/H)`: flat where measured (H ≤ 256), `1/H` (µP-style) above.
+/// - `epochs = clamp(round(BASE_EPOCHS · sqrt(BASE_RECORDS / n)), 2, 40)`: fewer passes over
+///   more data.
+///
+/// Seeded from one project; Watt Training's lr-vs-H and epochs-vs-records sweeps recalibrate it.
+#[must_use]
+pub fn derive_recipe(
+    n_records: u64,
+    latency_budget_us: Option<f64>,
+    cpu: CpuProfile,
+) -> RecipeSpec {
+    let backbone = derive_backbone(n_records, latency_budget_us, cpu);
+    let lr = BASE_LR * (256.0 / backbone.hidden as f64).min(1.0);
+    let n = (n_records as f64).max(1.0);
+    let epochs = (BASE_EPOCHS * (BASE_RECORDS / n).sqrt())
+        .round()
+        .clamp(2.0, 40.0) as u32;
+    RecipeSpec {
+        backbone,
+        lr,
+        epochs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +190,12 @@ mod tests {
             (1, 3, 2, 5)
         );
         assert_eq!(derive_backbone(20_000_000, None, cpu), mid, "deterministic");
+
+        let r = derive_recipe(90_433, None, cpu);
+        assert_eq!((r.backbone, r.epochs), (asg, 14));
+        assert!((r.lr - BASE_LR).abs() < 1e-12);
+        let big = derive_recipe(5_000_000_000, None, cpu);
+        assert!((big.lr - BASE_LR / 2.0).abs() < 1e-12, "1/H above 256");
+        assert_eq!(big.epochs, 2);
     }
 }

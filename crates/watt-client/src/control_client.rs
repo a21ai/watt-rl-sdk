@@ -14,8 +14,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::wire::{
-    CapabilityManifest, CapabilityModeChanged, ChampionInstalled, EvalReport, LedgerRow,
-    PromotionEvent, ProposalEvent, ProposalOutcomeEvent, RunEvent,
+    CapabilityManifest, CapabilityModeChanged, ChampionInstalled, DatasetEvent, EvalReport,
+    LedgerRow, PromotionEvent, ProposalEvent, ProposalOutcomeEvent, RunEvent,
 };
 
 use crate::auth::WattConfig;
@@ -237,12 +237,20 @@ impl WattControlClient {
         project: &str,
         model: Option<&str>,
     ) -> Result<Vec<LedgerRow>, String> {
-        let mut url = format!("{}/v1/projects/{project}/experiments", self.base_url);
+        let body = self
+            .get(&format!("/v1/projects/{project}/experiments"), model)?
+            .unwrap_or_else(|| "[]".to_string());
+        watt_rl_sdk::wire::parse_ledger_rows(&body).map_err(|e| e.to_string())
+    }
+
+    /// `GET {path}?model=`: `Ok(None)` on 404.
+    fn get(&self, path: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        let mut url = format!("{}{path}", self.base_url);
         if let Some(m) = model {
             url.push_str("?model=");
             url.push_str(m);
         }
-        let body = match self
+        match self
             .agent
             .get(&url)
             .set("Authorization", &self.auth_header)
@@ -250,16 +258,56 @@ impl WattControlClient {
         {
             Ok(resp) => resp
                 .into_string()
-                .map_err(|e| format!("GET {url}: read: {e}"))?,
-            Err(ureq::Error::Status(code, resp)) => {
-                return Err(format!(
-                    "GET {url}: HTTP {code}: {}",
-                    resp.into_string().unwrap_or_default()
-                ))
-            }
-            Err(e) => return Err(format!("GET {url}: {e}")),
-        };
-        watt_rl_sdk::wire::parse_ledger_rows(&body).map_err(|e| e.to_string())
+                .map(Some)
+                .map_err(|e| format!("GET {url}: read: {e}")),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(code, resp)) => Err(format!(
+                "GET {url}: HTTP {code}: {}",
+                resp.into_string().unwrap_or_default()
+            )),
+            Err(e) => Err(format!("GET {url}: {e}")),
+        }
+    }
+
+    /// The ranked candidate jobs (`GET /v1/projects/{p}/plan`); empty when the model has no
+    /// incumbent yet (start from `meta::base_job`).
+    ///
+    /// # Errors
+    /// Transport failures or a malformed plan.
+    pub fn fetch_plan(
+        &self,
+        project: &str,
+        model: &str,
+    ) -> Result<Vec<watt_rl_sdk::planner::PlannedJob>, String> {
+        match self.get(&format!("/v1/projects/{project}/plan"), Some(model))? {
+            None => Ok(Vec::new()),
+            Some(b) if b.trim().is_empty() || b.trim() == "null" => Ok(Vec::new()),
+            Some(b) => watt_rl_sdk::planner::parse_plan(&b).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The latest sealed dataset of a model (`GET /v1/projects/{p}/datasets/latest`).
+    ///
+    /// # Errors
+    /// Transport failures or a malformed event.
+    pub fn latest_dataset(
+        &self,
+        project: &str,
+        model: &str,
+    ) -> Result<Option<DatasetEvent>, String> {
+        self.get(
+            &format!("/v1/projects/{project}/datasets/latest"),
+            Some(model),
+        )?
+        .map(|b| DatasetEvent::from_json(&b).map_err(|e| e.to_string()))
+        .transpose()
+    }
+
+    /// # Errors
+    /// See [`Self::post_manifest`].
+    pub fn post_dataset(&self, e: &DatasetEvent) -> Result<PostOutcome, String> {
+        e.validate().map_err(|e| e.to_string())?;
+        self.post("/v1/rl/datasets", e.to_json())
     }
 
     /// Send the local lineage rows of `project` (from `lineage_dir`) to `/v1/rl/ledger` in

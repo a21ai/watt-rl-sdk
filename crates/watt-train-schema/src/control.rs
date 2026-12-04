@@ -422,8 +422,51 @@ wire_object! {
         /// Result metrics (val score, loss, ...).
         result: Vec<RuntimeMetric>,
         detail: Option<String>,
+        /// The sweep this run belongs to (`Job::sweep`).
+        sweep_id: Option<String>,
+        /// The [`DatasetEvent::version_id`] it trained on.
+        dataset_version: Option<String>,
         /// The project's capability manifest (attached by the SDK).
         manifest: Option<CapabilityManifest>,
+    }
+}
+
+wire_object! {
+    /// A dataset version was built and its lockbox sealed (posted by the SDK Dataset builder).
+    /// Watt keeps the latest per model (`GET /v1/projects/{p}/datasets/latest`) and `/plan`
+    /// reads `n_records` and `manifest_url` from it.
+    pub struct DatasetEvent ("dataset") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        /// Content id of the train/val manifest (`sha256[..16]`).
+        version_id: String,
+        /// `r2://<bucket>/<key>` that `TrainJobSpec.dataset_manifest_url` points at.
+        manifest_url: String,
+        manifest: ArtifactRef,
+        /// Sealed lockbox version ([`lockbox_manifest_key`]); never readable by training.
+        lockbox_version_id: String,
+        /// The sealed lockbox manifest in R2.
+        lockbox: ArtifactRef,
+        n_records: u64,
+        n_train: u64,
+        n_val: u64,
+        n_lockbox: u64,
+        /// Distinct entities (tenants).
+        n_entities: u64,
+        /// Head names in label order (one per capability with an outcome).
+        heads: Vec<String>,
+        /// Observation width.
+        obs_dim: u32,
+        /// Text embedding width (`0` = none).
+        emb_dim: u32,
+        /// Tape codec schema hash (hex).
+        schema_hash: String,
+        /// First and last event timestamps.
+        first_ts_ms: i64,
+        last_ts_ms: i64,
+        capability_manifest: Option<CapabilityManifest>,
     }
 }
 
@@ -1226,6 +1269,8 @@ impl RunEvent {
             artifacts: Vec::new(),
             result: Vec::new(),
             detail: None,
+            sweep_id: None,
+            dataset_version: None,
             manifest: None,
         }
     }
@@ -1249,6 +1294,42 @@ impl RunEvent {
             ));
         }
         self.manifest
+            .as_ref()
+            .map_or(Ok(()), CapabilityManifest::validate)
+    }
+}
+
+impl DatasetEvent {
+    /// # Errors
+    /// Wrong header, empty ids, counts that do not add up, or bad artifact refs.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("dataset", self.schema, &self.project, &self.model)?;
+        non_empty("dataset", "version_id", &self.version_id)?;
+        non_empty("dataset", "lockbox_version_id", &self.lockbox_version_id)?;
+        if !self.manifest_url.starts_with("r2://") {
+            return Err(crate::SchemaError::new(
+                "dataset",
+                "manifest_url",
+                "must be an r2:// URL",
+            ));
+        }
+        if self.n_train + self.n_val + self.n_lockbox != self.n_records {
+            return Err(crate::SchemaError::new(
+                "dataset",
+                "n_records",
+                "must equal n_train + n_val + n_lockbox",
+            ));
+        }
+        if self.n_lockbox == 0 || self.heads.is_empty() {
+            return Err(crate::SchemaError::new(
+                "dataset",
+                "heads",
+                "a dataset needs heads and a non-empty lockbox",
+            ));
+        }
+        check_refs(std::slice::from_ref(&self.manifest))?;
+        check_refs(std::slice::from_ref(&self.lockbox))?;
+        self.capability_manifest
             .as_ref()
             .map_or(Ok(()), CapabilityManifest::validate)
     }

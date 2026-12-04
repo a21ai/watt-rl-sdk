@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Planner in the schema** (one implementation for SDK and Mission Control):
+  `watt_train_schema::recipe` (moved from the SDK; `derive_recipe` adds lr and epochs),
+  `meta::{base_job, plan_grid, apply_features, plan, select, SweepBudget, PlannedJob,
+  plan_to_json, parse_plan, wt02_supports}`. Re-exported as `watt_rl_sdk::planner`.
+- `DatasetEvent` (`POST /v1/rl/datasets`); `RunEvent.sweep_id` / `dataset_version`;
+  `WattControlClient::{post_dataset, fetch_plan, latest_dataset}`.
+- Removed the NotYet `project_reward` field: rewards are capability outcomes → head labels.
 - `derive_backbone` recalibrated: parameter target `PARAMS_PER_RECORD (24) × n_records`
   (was `n/20`). ASG's 90k records now derive H224 L4 (7 heads), inside the measured
   192–256 AUC optimum; the old rule floored at H64 (−2.3 alert / −3.5 spam AUC).

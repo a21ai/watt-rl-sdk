@@ -74,6 +74,7 @@ Events carry R2 keys plus sha256 (`ArtifactRef`), never inline blobs.
 | `CapabilityModeChanged` | a capability is armed or disarmed, or flips shadow↔live (`from_mode`/`to_mode`, `from_live_status`/`to_live_status`; from `CapabilityRegistry::mode_changes(before, after)`) | `POST /v1/rl/capability-modes` |
 | `ProposalEvent` | a capability proposes an action (proposal_id = dedupe key; payload ≤16 KiB) | `POST /v1/rl/proposals` |
 | `ProposalOutcomeEvent` | a proposal is labeled or its reward joins | `POST /v1/rl/proposal-outcomes` |
+| `DatasetEvent` | the SDK Dataset builder sealed a dataset version and its lockbox | `POST /v1/rl/datasets` |
 | `LedgerRow` | corrections and backfill (one row or an array; idempotent on `row_id`) | `POST /v1/rl/ledger` |
 
 `LiveObservation` is the `/rl/mind` payload. It contains:
@@ -156,7 +157,8 @@ Mission Control appends `EvalReport.rows` to the ledger, idempotent on `row_id`.
 | `GET /v1/projects/{p}/live?model=` | `LiveObservation` | the newest `observed` from the last eval report or champion install (the old `/rl/mind` panels) |
 | `GET /v1/projects/{p}/events?model=&kind=&since_ms=` | events as stored | runs, evals, promotions, champions, capability modes |
 | `GET /v1/projects/{p}/capabilities/{id}/proposals` | proposals joined to their latest outcome | the review queue |
-| `GET /v1/projects/{p}/plan?model=` | `[{features, CandidateScore}]` | `meta::rank_candidates` over the incumbent's ± grid plus the `derive_backbone` candidate |
+| `GET /v1/projects/{p}/plan?model=` | `meta::plan_to_json`: `[{job, features, score}]` | `meta::plan(incumbent job or meta::base_job(latest dataset), history, latest dataset)`; the SDK submits `job` as-is (`meta::select` picks the sweep) |
+| `GET /v1/projects/{p}/datasets/latest?model=` | `DatasetEvent` (404 when none) | latest `DatasetEvent` of the model |
 | `GET /metrics` | Prometheus text | `control::render_metrics(&views)` |
 
 `render_metrics` series:

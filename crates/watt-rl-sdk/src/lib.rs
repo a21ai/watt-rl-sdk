@@ -56,7 +56,11 @@ pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod quant;
-pub mod recipe;
+/// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
+/// run the same function).
+pub mod recipe {
+    pub use watt_train_schema::recipe::*;
+}
 pub mod report;
 pub mod rlvr;
 pub mod rng;
@@ -194,7 +198,8 @@ pub use quant::{
     QuantizedSetTransformerScratch,
 };
 pub use recipe::{
-    derive_backbone, est_step_us, heads_for, BackboneSpec, CpuProfile, PARAMS_PER_RECORD,
+    derive_backbone, derive_recipe, est_step_us, heads_for, BackboneSpec, CpuProfile, RecipeSpec,
+    PARAMS_PER_RECORD,
 };
 pub use report::{
     attach_live_mind, dashboard_key, decision_samples, drift_check, drift_pulse, model_card_report,
@@ -246,6 +251,8 @@ pub use ttc::{
 };
 /// The Watt control-plane wire contract (shared with Mission Control).
 pub use watt_train_schema::control as wire;
+/// The meta-optimizer and planner (`/plan`, `Job::sweep`), shared with Mission Control.
+pub use watt_train_schema::meta as planner;
 
 /// Export the 4 legacy PufferLib Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`,
 /// `{prefix}_reset`, `{prefix}_step`) for a discrete-action [`Env`] implementation.

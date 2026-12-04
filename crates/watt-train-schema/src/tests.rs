@@ -966,3 +966,120 @@ mod asg_endpoint_contract {
         assert_eq!(EvalSample::from_json(&row.to_json()).unwrap(), row);
     }
 }
+
+mod plan {
+    use crate::control::*;
+    use crate::meta::*;
+
+    fn art(kind: ArtifactKind) -> ArtifactRef {
+        ArtifactRef {
+            bucket: None,
+            key: format!("blobs/sha256/{}", "a".repeat(64)),
+            sha256: "a".repeat(64),
+            bytes: 10,
+            kind,
+        }
+    }
+
+    pub(super) fn dataset() -> DatasetEvent {
+        DatasetEvent {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: 1,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            version_id: "0123456789abcdef".into(),
+            manifest_url: "r2://asg-glass/datasets/0123456789abcdef/manifest.json".into(),
+            manifest: art(ArtifactKind::Dataset),
+            lockbox_version_id: "squeegee@0123abcd".into(),
+            lockbox: art(ArtifactKind::Lockbox),
+            n_records: 90_433,
+            n_train: 70_000,
+            n_val: 10_433,
+            n_lockbox: 10_000,
+            n_entities: 4_000,
+            heads: vec![
+                "alert".into(),
+                "intro".into(),
+                "missed_call".into(),
+                "spam".into(),
+            ],
+            obs_dim: 204,
+            emb_dim: 128,
+            schema_hash: "00ff".into(),
+            first_ts_ms: 0,
+            last_ts_ms: 9,
+            capability_manifest: None,
+        }
+    }
+
+    #[test]
+    fn dataset_event_roundtrips_and_checks_counts() {
+        let d = dataset();
+        d.validate().unwrap();
+        assert_eq!(DatasetEvent::from_json(&d.to_json()).unwrap(), d);
+        let mut bad = d.clone();
+        bad.n_val += 1;
+        assert_eq!(bad.validate().unwrap_err().field, "n_records");
+        let mut bad = d;
+        bad.manifest_url = "https://x".into();
+        assert_eq!(bad.validate().unwrap_err().field, "manifest_url");
+    }
+
+    #[test]
+    fn base_job_is_fully_derived_and_valid() {
+        let job = base_job(&dataset(), Some(1000));
+        job.validate().unwrap();
+        let c = job.wt02.as_ref().unwrap();
+        assert_eq!(
+            (c.hidden, c.layers, c.deltanet_heads, c.epochs),
+            (Some(224), Some(4), Some(7), Some(14))
+        );
+        assert_eq!(
+            c.head_names.as_deref(),
+            Some("alert,intro,missed_call,spam")
+        );
+        assert_eq!(c.act_dim.as_deref(), Some("2,2,2,2"));
+        assert_eq!(c.event_tokens, wt02_supports("event_tokens"));
+        assert!(c.ssl_next_event == wt02_supports("ssl_next_event"));
+        assert_eq!(
+            job.dataset_manifest_url.as_deref(),
+            Some(dataset().manifest_url.as_str())
+        );
+        // Tight latency shrinks the backbone through the same recipe.
+        let tight = base_job(&dataset(), Some(100));
+        assert!(tight.wt02.unwrap().hidden.unwrap() < 224);
+    }
+
+    #[test]
+    fn plan_ranks_valid_jobs_and_roundtrips() {
+        let d = dataset();
+        let base = base_job(&d, None);
+        let planned = plan(&base, &[], Some(&d));
+        assert!(planned.len() >= 8, "{}", planned.len());
+        for p in &planned {
+            p.job.validate().unwrap();
+            if let Some(h) = p.features.hidden {
+                assert_eq!(h % 32, 0);
+                assert_eq!(
+                    p.job.wt02.as_ref().unwrap().deltanet_heads,
+                    Some(crate::recipe::heads_for(h as usize) as u32)
+                );
+            }
+        }
+        let back = parse_plan(&plan_to_json(&planned)).unwrap();
+        assert_eq!(back, planned);
+        assert!(parse_plan("[{\"job\":{},\"x\":1}]").is_err());
+
+        let picked = select(&planned, SweepBudget::default());
+        assert!(!picked.is_empty() && picked.len() <= 4);
+        let one = select(
+            &planned,
+            SweepBudget {
+                max_jobs: 4,
+                gpu_minutes: 0.0,
+                min_p_beat: 0.0,
+            },
+        );
+        assert_eq!(one.len(), 1, "always the top candidate");
+    }
+}

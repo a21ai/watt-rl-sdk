@@ -17,6 +17,7 @@ pub mod control;
 pub mod field;
 pub mod json;
 pub mod meta;
+pub mod recipe;
 mod types;
 
 use std::fmt::Write as _;
@@ -99,7 +100,6 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     halt_beta: Skip, Some("--halt-beta"), NotYet;
     vod_head: Skip, Some("--vod-head"), NotYet;
     latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
-    project_reward: Skip, Some("--project-reward"), NotYet;
     arch: Skip, Some("--arch"), Trainer;
     deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
     moe_experts: SkipZero, Some("--moe-experts"), Trainer;
@@ -150,7 +150,6 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
     halt_beta: Skip, Some("--halt-beta"), NotYet;
     vod_head: Skip, Some("--vod-head"), NotYet;
     latency_budget_us: Skip, Some("--latency-budget-us"), NotYet;
-    project_reward: Skip, Some("--project-reward"), NotYet;
     selfplay_pool: Skip, Some("--selfplay-pool"), NotYet;
     lib_sig: Skip, Some("--lib-sig"), Trainer;
     lib_pubkey: Skip, Some("--pubkey"), Trainer;
