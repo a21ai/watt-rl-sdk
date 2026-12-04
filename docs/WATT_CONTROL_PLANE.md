@@ -23,6 +23,28 @@ The contract is the `control` module of the shared `watt-train-schema` crate
 - Rules are implemented once, as pure functions in the same crate. Mission Control stores rows
   and calls them.
 
+## R2 is the source of truth
+
+- **Artifacts:** every model artifact (candidate and champion), sealed lockbox and eval output
+  is uploaded content-addressed to R2 at `blobs/sha256/<sha256>` (`control::blob_key`). Events
+  reference them only as `ArtifactRef { key, sha256, bytes, kind }`. `validate()` rejects
+  keys that look like local paths or URLs, and non-hex SHA-256s.
+- **Lockboxes:**
+  - A lockbox is sealed once, under its version id: `lockboxes/<project>/<capability>@<hash8>/manifest.json`
+    (`control::lockbox_manifest_key`). The manifest is a `LockboxManifest` listing the
+    content-addressed shards.
+  - watt-client `ContentStore::seal_lockbox(project, capability, shards, split_def)` uploads
+    it. Re-sealing identical content is a no-op; different content under the same version id
+    is an error.
+  - `ContentStore::fetch_lockbox(version_id, dir)` pulls it back by version id, verifies every
+    shard's SHA-256 and re-derives the version id from the bytes. Any eval is reproducible from
+    R2.
+- **Event log:** Watt persists the event log append-only to R2, with its DB as a rebuildable
+  index. The local `~/.area21/lineage` JSONL is only an offline spool:
+  - watt-client `WattControlClient::flush_ledger` sends it to `/v1/rl/ledger` (idempotent on
+    `row_id`, resumable).
+  - Events that cannot be delivered are spooled and replayed by `flush_spool`.
+
 ## Messages
 
 | Type | Posted when | Endpoint |
@@ -131,7 +153,7 @@ order. ASG's gen 6→7 lockbox rebaseline is already in the file.
 
 ## Rollout order
 
-1. Contract: this crate, released in `watt-rl-sdk` v0.9.11.
+1. Contract: this crate, released in `watt-rl-sdk` v0.9.12.
 2. Mission Control ledger store, read APIs and `/metrics`, backfilled from `~/.area21/lineage`.
 3. SDK: posting events (manifest on submission, `RunEvent`s from watt-client, `EvalReport`s
    and `PromotionEvent`s from evals, `ChampionInstalled` from the champion watcher,

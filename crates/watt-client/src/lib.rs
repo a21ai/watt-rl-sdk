@@ -16,11 +16,13 @@ pub mod autoloop_runner;
 pub mod autopilot;
 pub mod cabi_sign;
 pub mod champion_sync;
+pub mod control_client;
 pub mod dataset;
 pub mod embed;
 pub mod hot;
 pub mod llm;
 pub mod pack;
+pub mod r2_store;
 pub mod sandbox;
 pub mod sweep;
 pub mod train;
@@ -43,6 +45,7 @@ pub use champion_sync::{
     R2ChampionPublisher, R2ChampionWatcher, DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
     LOCAL_CHAMPION_MANIFEST_FILENAME,
 };
+pub use control_client::{PostOutcome, WattControlClient, LEDGER_BATCH};
 pub use dataset::{
     reassemble_chunked_shards, reassemble_chunked_shards_to, DatasetCache, DatasetCorpus,
     DatasetManifest, DatasetShard, DatasetTransport, FilePartitionRef, IncrementalDataset,
@@ -58,6 +61,7 @@ pub use pack::{
     RowAction, RowContext, Wt02BuildOptions, Wt02DatasetBuilder, Wt02PackReport, Wt02Row,
     DEFAULT_WT02_ZSTD_LEVEL,
 };
+pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
 pub use sweep::{
     submit_and_wait_batch, BatchJobOutcome, FleetLineageConfig, PromotePredicate, SweepBatch,

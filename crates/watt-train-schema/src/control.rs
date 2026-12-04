@@ -293,6 +293,72 @@ wire_object! {
 }
 
 wire_enum! {
+    /// What an [`ArtifactRef`] points at.
+    pub enum ArtifactKind {
+        /// A model checkpoint (candidate or champion).
+        Model = "model",
+        /// A sealed lockbox manifest ([`LockboxManifest`]).
+        Lockbox = "lockbox",
+        /// One sealed lockbox shard.
+        LockboxShard = "lockbox_shard",
+        /// Eval output (scores, predictions, reports).
+        EvalOutput = "eval_output",
+        Dataset = "dataset",
+        Other = "other",
+    }
+}
+
+wire_object! {
+    /// An object in R2, the source of truth. Events reference artifacts only this way, never
+    /// by local path. Content-addressed objects live at [`blob_key`]; sealed lockbox manifests
+    /// at [`lockbox_manifest_key`].
+    pub struct ArtifactRef ("artifact") {
+        /// R2 object key (no bucket, no scheme, no leading `/`).
+        key: String,
+        /// Lowercase hex SHA-256 of the object bytes.
+        sha256: String,
+        bytes: u64,
+        kind: ArtifactKind,
+    }
+}
+
+wire_object! {
+    /// One shard of a sealed lockbox.
+    pub struct LockboxShard ("lockbox.shard") {
+        /// Shard file name (hashed into the lockbox version).
+        name: String,
+        artifact: ArtifactRef,
+    }
+}
+
+wire_object! {
+    /// A sealed lockbox, stored once at [`lockbox_manifest_key`] of its version id. Any eval is
+    /// reproducible by fetching it by version id.
+    pub struct LockboxManifest ("lockbox") {
+        schema: u32,
+        /// `<project>/<capability>@<hash8>`.
+        version_id: String,
+        project: String,
+        capability: String,
+        split_def: String,
+        sealed_ms: i64,
+        shards: Vec<LockboxShard>,
+    }
+}
+
+/// Content-addressed R2 key for an object with this SHA-256: `blobs/sha256/<sha256>`.
+#[must_use]
+pub fn blob_key(sha256: &str) -> String {
+    format!("blobs/sha256/{sha256}")
+}
+
+/// R2 key of a sealed lockbox manifest: `lockboxes/<version_id>/manifest.json`.
+#[must_use]
+pub fn lockbox_manifest_key(version_id: &str) -> String {
+    format!("lockboxes/{version_id}/manifest.json")
+}
+
+wire_enum! {
     /// Phase of a training/sweep/eval run.
     pub enum RunPhase {
         Started = "started",
@@ -330,9 +396,8 @@ wire_object! {
         /// Run config: the canonical `TrainJobSpec` JSON for train runs (checked by
         /// [`RunEvent::validate`]), free-form JSON for others.
         config: Option<String>,
-        artifacts: Vec<String>,
-        /// sha256 of the produced model artifact (finished train runs).
-        artifact_sha256: Option<String>,
+        /// Produced artifacts in R2 (models, eval outputs).
+        artifacts: Vec<ArtifactRef>,
         /// Result metrics (val score, loss, ...).
         result: Vec<RuntimeMetric>,
         detail: Option<String>,
@@ -380,6 +445,12 @@ wire_object! {
         /// Experiment rows (one per capability scored) and/or rebaseline rows. Mission Control
         /// appends them to the ledger (idempotent on `row_id`).
         rows: Vec<LedgerRow>,
+        /// The sealed lockbox manifest the eval pulled (by version id).
+        lockbox: Option<ArtifactRef>,
+        /// The candidate model scored.
+        candidate: Option<ArtifactRef>,
+        /// Eval outputs (scores, predictions, reports).
+        outputs: Vec<ArtifactRef>,
         observed: Option<LiveObservation>,
         /// The project's capability manifest (attached by the SDK).
         manifest: Option<CapabilityManifest>,
@@ -394,7 +465,10 @@ wire_object! {
         project: String,
         model: String,
         generation: u64,
+        /// SHA-256 of the bytes production loaded.
         sha256: String,
+        /// The champion artifact in R2 (its `sha256` must equal `sha256`).
+        artifact: Option<ArtifactRef>,
         arch: Option<String>,
         host: Option<String>,
         previous_generation: Option<u64>,
@@ -517,7 +591,8 @@ wire_object! {
         arch: String,
         /// Chained project Elo after the decision.
         project_elo: f64,
-        champion_sha256: Option<String>,
+        /// The champion artifact in R2 (promoted generations).
+        champion: Option<ArtifactRef>,
         capabilities: Vec<PromotionCapability>,
         /// Chained Elo per capability after the decision.
         capability_elos: Vec<CapabilityElo>,
@@ -874,6 +949,94 @@ impl LiveObservation {
     }
 }
 
+/// `true` for 64 lowercase hex digits.
+#[must_use]
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl ArtifactRef {
+    /// # Errors
+    /// A bad SHA-256, or a key that looks like a local path or URL (leading `/`, `~`, `..`,
+    /// `\\`, a scheme), or is empty.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        const C: &str = "artifact";
+        if !is_sha256_hex(&self.sha256) {
+            return Err(crate::SchemaError::new(
+                C,
+                "sha256",
+                "must be 64 lowercase hex digits",
+            ));
+        }
+        let k = self.key.as_str();
+        if k.is_empty()
+            || k.starts_with('/')
+            || k.starts_with('~')
+            || k.contains("..")
+            || k.contains('\\')
+            || k.contains("://")
+            || k.bytes().any(|b| b < 0x20)
+        {
+            return Err(crate::SchemaError::new(
+                C,
+                "key",
+                format!("`{k}` is not an R2 object key"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl LockboxManifest {
+    /// # Errors
+    /// Wrong schema, empty ids, no shards, a version id not of the form
+    /// `<project>/<capability>@<hash8>`, duplicate shard names or a bad shard ref.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        const C: &str = "lockbox";
+        check_schema(C, self.schema)?;
+        non_empty(C, "project", &self.project)?;
+        non_empty(C, "capability", &self.capability)?;
+        let prefix = format!("{}/{}@", self.project, self.capability);
+        let hash8 = self.version_id.strip_prefix(&prefix).unwrap_or("");
+        if hash8.len() != 8
+            || !hash8
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(crate::SchemaError::new(
+                C,
+                "version_id",
+                format!("expected `{prefix}<hash8>`"),
+            ));
+        }
+        if self.shards.is_empty() {
+            return Err(crate::SchemaError::new(
+                C,
+                "shards",
+                "a sealed lockbox has at least one shard",
+            ));
+        }
+        for (i, sh) in self.shards.iter().enumerate() {
+            non_empty(C, "shards.name", &sh.name)?;
+            if self.shards[..i].iter().any(|o| o.name == sh.name) {
+                return Err(crate::SchemaError::new(
+                    C,
+                    "shards",
+                    format!("duplicate shard `{}`", sh.name),
+                ));
+            }
+            sh.artifact.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_refs<'a>(
+    refs: impl IntoIterator<Item = &'a ArtifactRef>,
+) -> Result<(), crate::SchemaError> {
+    refs.into_iter().try_for_each(ArtifactRef::validate)
+}
+
 fn header(
     ctx: &'static str,
     schema: u32,
@@ -908,7 +1071,6 @@ impl RunEvent {
             duration_secs: None,
             config: None,
             artifacts: Vec::new(),
-            artifact_sha256: None,
             result: Vec::new(),
             detail: None,
             manifest: None,
@@ -925,6 +1087,7 @@ impl RunEvent {
                 crate::TrainJobSpec::from_json(cfg)?;
             }
         }
+        check_refs(&self.artifacts)?;
         if self.result.len() > MAX_METRICS {
             return Err(crate::SchemaError::new(
                 "run",
@@ -949,6 +1112,9 @@ impl EvalReport {
             run_id: run_id.to_string(),
             kind,
             rows: Vec::new(),
+            lockbox: None,
+            candidate: None,
+            outputs: Vec::new(),
             observed: None,
             manifest: None,
         }
@@ -979,6 +1145,12 @@ impl EvalReport {
         if let Some(m) = &self.manifest {
             m.validate()?;
         }
+        check_refs(
+            self.lockbox
+                .iter()
+                .chain(&self.candidate)
+                .chain(&self.outputs),
+        )?;
         self.observed
             .as_ref()
             .map_or(Ok(()), LiveObservation::validate)
@@ -995,6 +1167,7 @@ impl ChampionInstalled {
             model: model.to_string(),
             generation,
             sha256: sha256.to_string(),
+            artifact: None,
             arch: None,
             host: None,
             previous_generation: None,
@@ -1008,7 +1181,23 @@ impl ChampionInstalled {
     /// Wrong header, empty sha256, or an observation over its bounds.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
         header("champion", self.schema, &self.project, &self.model)?;
-        non_empty("champion", "sha256", &self.sha256)?;
+        if !is_sha256_hex(&self.sha256) {
+            return Err(crate::SchemaError::new(
+                "champion",
+                "sha256",
+                "must be 64 lowercase hex digits",
+            ));
+        }
+        if let Some(a) = &self.artifact {
+            a.validate()?;
+            if a.sha256 != self.sha256 {
+                return Err(crate::SchemaError::new(
+                    "champion",
+                    "artifact",
+                    "sha256 differs from the loaded bytes",
+                ));
+            }
+        }
         self.observed
             .as_ref()
             .map_or(Ok(()), LiveObservation::validate)
@@ -1031,6 +1220,7 @@ impl PromotionEvent {
         check_schema("promotion", self.schema)?;
         non_empty("promotion", "project", &self.project)?;
         non_empty("promotion", "model", &self.model)?;
+        check_refs(&self.champion)?;
         self.manifest
             .as_ref()
             .map_or(Ok(()), CapabilityManifest::validate)

@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.9.12 — 2026-12-04
+
+R2 is the source of truth (Harrison).
+
+- Contract:
+  - `ArtifactRef { key, sha256, bytes, kind }` with `ArtifactKind` (`model`, `lockbox`,
+    `lockbox_shard`, `eval_output`, `dataset`, `other`). `validate()` rejects local-path or URL
+    keys and non-hex SHA-256s.
+  - `LockboxManifest` / `LockboxShard`.
+  - Canonical keys `blob_key(sha256)` (`blobs/sha256/<sha>`) and
+    `lockbox_manifest_key(version_id)`.
+  - **Breaking:**
+    - `RunEvent.artifacts` is `Vec<ArtifactRef>` (`artifact_sha256` is removed).
+    - `PromotionEvent.champion: Option<ArtifactRef>` replaces `champion_sha256`.
+    - `EvalReport` gains `lockbox`, `candidate` and `outputs` refs.
+    - `ChampionInstalled.artifact` must match the loaded `sha256`, which must be 64 hex digits.
+- watt-client `ContentStore`:
+  - `put_bytes` / `put_file` upload content-addressed and idempotently.
+  - `get_bytes` / `get_to_file` verify size and SHA-256.
+  - `seal_lockbox` seals once per version id; re-sealing identical content is a no-op and
+    conflicting content is an error.
+  - `fetch_lockbox(version_id, dir)` verifies every shard and re-derives the version id from
+    the bytes.
+- watt-client `WattControlClient`:
+  - `post_manifest/run/eval/promotion/champion_installed/mode_change` validate the event, then
+    POST. A 4xx is an error; a transport failure, 429 or 5xx spools to
+    `<lineage>/spool/events.jsonl`.
+  - `flush_spool` replays the spool in order; rejected events move to
+    `events.rejected.jsonl`.
+  - `flush_ledger(lineage_dir, project)` sends the local lineage JSONL to `/v1/rl/ledger` in
+    batches with `row_id`s, resumable from a stored offset.
+
 ## v0.9.11 — 2026-12-04
 
 Event contract completed against Harrison's list. No heartbeat, no periodic posting and no

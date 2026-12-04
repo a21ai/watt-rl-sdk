@@ -534,8 +534,13 @@ mod control_plane {
         foreign.rows[0].project = "quant".into();
         assert_eq!(foreign.validate().unwrap_err().field, "rows");
 
-        let mut champ =
-            ChampionInstalled::new("asg-glass", "Squeegee", 1, "ab12", 1_800_000_100_000);
+        let mut champ = ChampionInstalled::new(
+            "asg-glass",
+            "Squeegee",
+            1,
+            "abababababababababababababababababababababababababababababababab",
+            1_800_000_100_000,
+        );
         champ.host = Some("aspen-006".into());
         champ.validate().unwrap();
         assert_eq!(
@@ -570,7 +575,15 @@ mod control_plane {
         run.validate().unwrap();
         run.config = Some(crate::TrainJobSpec::wt02_default("asg-glass", 1).to_json());
         run.manifest = Some(manifest());
-        run.artifact_sha256 = Some("ab12".into());
+        run.artifacts = vec![ArtifactRef {
+            key: blob_key("abababababababababababababababababababababababababababababababab"),
+            sha256: "abababababababababababababababababababababababababababababababab".into(),
+            bytes: 1024,
+            kind: ArtifactKind::Model,
+        }];
+        let mut local = run.clone();
+        local.artifacts[0].key = "/Users/x/candidate.wrl6".into();
+        assert_eq!(local.validate().unwrap_err().field, "key");
         run.validate().unwrap();
         let mut bad_cfg = run.clone();
         bad_cfg.config = Some(r#"{"mode":"wt02","wt02":{"hiddn":1}}"#.into());
@@ -592,7 +605,10 @@ mod control_plane {
             },
         );
         assert_eq!(v.serving_generation, Some(1));
-        assert_eq!(v.champion_sha256.as_deref(), Some("ab12"));
+        assert_eq!(
+            v.champion_sha256.as_deref(),
+            Some("abababababababababababababababababababababababababababababababab")
+        );
         assert_eq!(
             v.capabilities[0].mode,
             CapabilityMode::Armed,
@@ -639,5 +655,69 @@ mod control_plane {
         job.capability_manifest = Some(bad);
         let e = crate::TrainJobSpec::from_json(&job.to_json()).unwrap_err();
         assert_eq!((e.context, e.field.as_str()), ("manifest", "schema"));
+    }
+}
+
+mod r2_truth {
+    use crate::control::*;
+
+    fn shard(name: &str, fill: char) -> LockboxShard {
+        let sha: String = std::iter::repeat_n(fill, 64).collect();
+        LockboxShard {
+            name: name.into(),
+            artifact: ArtifactRef {
+                key: blob_key(&sha),
+                sha256: sha,
+                bytes: 10,
+                kind: ArtifactKind::LockboxShard,
+            },
+        }
+    }
+
+    #[test]
+    fn lockbox_manifests_and_refs_are_validated() {
+        let m = LockboxManifest {
+            schema: WIRE_SCHEMA_VERSION,
+            version_id: "asg-glass/measure_alert@0a1b2c3d".into(),
+            project: "asg-glass".into(),
+            capability: "measure_alert".into(),
+            split_def: "lockbox_days=14".into(),
+            sealed_ms: 1,
+            shards: vec![shard("2026-12-01.wt02", 'a'), shard("2026-12-02.wt02", 'b')],
+        };
+        m.validate().unwrap();
+        assert_eq!(LockboxManifest::from_json(&m.to_json()).unwrap(), m);
+        assert_eq!(
+            lockbox_manifest_key(&m.version_id),
+            "lockboxes/asg-glass/measure_alert@0a1b2c3d/manifest.json"
+        );
+        let mut bad = m.clone();
+        bad.version_id = "asg-glass/other@0a1b2c3d".into();
+        assert_eq!(bad.validate().unwrap_err().field, "version_id");
+        let mut dup = m.clone();
+        dup.shards[1].name = dup.shards[0].name.clone();
+        assert!(dup.validate().is_err());
+        for key in ["/tmp/x", "~/x", "a/../b", "s3://b/k", "C:\\x", ""] {
+            let mut r = m.shards[0].artifact.clone();
+            r.key = key.into();
+            assert!(r.validate().is_err(), "{key:?}");
+        }
+        let mut r = m.shards[0].artifact.clone();
+        r.sha256 = "ABC".into();
+        assert_eq!(r.validate().unwrap_err().field, "sha256");
+
+        let sha = "c".repeat(64);
+        let mut c = ChampionInstalled::new("p", "m", 3, &sha, 1);
+        c.artifact = Some(ArtifactRef {
+            key: blob_key(&"d".repeat(64)),
+            sha256: "d".repeat(64),
+            bytes: 1,
+            kind: ArtifactKind::Model,
+        });
+        assert_eq!(
+            c.validate().unwrap_err().field,
+            "artifact",
+            "loaded bytes must match the R2 object"
+        );
     }
 }

@@ -1,0 +1,269 @@
+//! R2 is the source of truth: content-addressed artifacts and sealed lockboxes.
+//!
+//! - [`ContentStore::put_file`] / [`ContentStore::put_bytes`] upload once to
+//!   `blobs/sha256/<sha256>` and return the [`ArtifactRef`] events carry (never a local path).
+//! - [`ContentStore::seal_lockbox`] seals a lockbox's shards once under its version id
+//!   (`lockboxes/<project>/<capability>@<hash8>/manifest.json`); [`ContentStore::fetch_lockbox`]
+//!   pulls it back by version id and re-derives the version from the bytes, so any eval is
+//!   reproducible from R2.
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use watt_rl_sdk::wire::{
+    blob_key, lockbox_manifest_key, ArtifactKind, ArtifactRef, LockboxManifest, LockboxShard,
+    WIRE_SCHEMA_VERSION,
+};
+
+use crate::dataset::R2Config;
+
+/// Largest object [`ContentStore`] will read into memory on download (8 GiB).
+pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+        out.push(char::from(b"0123456789abcdef"[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Content-addressed artifact and lockbox store on R2.
+#[derive(Debug, Clone)]
+pub struct ContentStore {
+    r2: R2Config,
+    agent: ureq::Agent,
+}
+
+impl ContentStore {
+    #[must_use]
+    pub fn new(r2: R2Config) -> Self {
+        Self {
+            r2,
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(15))
+                .timeout_read(std::time::Duration::from_secs(600))
+                .build(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_agent(r2: R2Config, agent: ureq::Agent) -> Self {
+        Self { r2, agent }
+    }
+
+    /// Upload `bytes` to `blobs/sha256/<sha256>` unless an object of that size is already
+    /// there (content addressing makes the upload idempotent).
+    ///
+    /// # Errors
+    /// Upload failures.
+    pub fn put_bytes(&self, bytes: &[u8], kind: ArtifactKind) -> Result<ArtifactRef, String> {
+        let sha256 = sha256_hex(bytes);
+        let key = blob_key(&sha256);
+        let len = bytes.len() as u64;
+        if !self.r2.head_object_matches(&self.agent, &key, len) {
+            self.r2.put_object(&self.agent, &key, bytes)?;
+        }
+        Ok(ArtifactRef {
+            key,
+            sha256,
+            bytes: len,
+            kind,
+        })
+    }
+
+    /// Upload a local file content-addressed (see [`Self::put_bytes`]).
+    ///
+    /// # Errors
+    /// Read or upload failures.
+    pub fn put_file(&self, path: &Path, kind: ArtifactKind) -> Result<ArtifactRef, String> {
+        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        self.put_bytes(&bytes, kind)
+    }
+
+    fn get_raw(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let url = self.r2.presign_url("GET", key, 900);
+        match self.agent.get(&url).call() {
+            Ok(resp) => {
+                let mut out = Vec::new();
+                resp.into_reader()
+                    .take(MAX_OBJECT_BYTES + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("R2 GET {key}: read: {e}"))?;
+                if out.len() as u64 > MAX_OBJECT_BYTES {
+                    return Err(format!(
+                        "R2 GET {key}: larger than {MAX_OBJECT_BYTES} bytes"
+                    ));
+                }
+                Ok(Some(out))
+            }
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(code, resp)) => Err(format!(
+                "R2 GET {key}: HTTP {code}: {}",
+                resp.into_string().unwrap_or_default()
+            )),
+            Err(e) => Err(format!("R2 GET {key}: {e}")),
+        }
+    }
+
+    /// Download an artifact and verify its size and SHA-256.
+    ///
+    /// # Errors
+    /// Missing object, transport errors, or a size/hash mismatch.
+    pub fn get_bytes(&self, r: &ArtifactRef) -> Result<Vec<u8>, String> {
+        let bytes = self
+            .get_raw(&r.key)?
+            .ok_or_else(|| format!("R2 object `{}` not found", r.key))?;
+        if bytes.len() as u64 != r.bytes || sha256_hex(&bytes) != r.sha256 {
+            return Err(format!(
+                "R2 object `{}` does not match its ref (size or sha256)",
+                r.key
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Download a verified artifact to `dest` (written atomically).
+    ///
+    /// # Errors
+    /// See [`Self::get_bytes`]; write failures.
+    pub fn get_to_file(&self, r: &ArtifactRef, dest: &Path) -> Result<(), String> {
+        let bytes = self.get_bytes(r)?;
+        watt_rl_sdk::atomic_write_bytes(dest, &bytes)
+            .map_err(|e| format!("write {}: {e}", dest.display()))
+    }
+
+    /// Seal a lockbox once: upload each shard content-addressed and write the manifest at
+    /// `lockboxes/<version_id>/manifest.json`. The version id is the SDK's content hash of the
+    /// shard files and `split_def`. Sealing the same content again is a no-op; a different
+    /// manifest already at that key is an error (a sealed lockbox never changes).
+    ///
+    /// Returns the manifest and its [`ArtifactRef`] (kind `lockbox`) for `EvalReport.lockbox`.
+    ///
+    /// # Errors
+    /// No shards, I/O or upload failures, or a conflicting sealed manifest.
+    pub fn seal_lockbox(
+        &self,
+        project: &str,
+        capability: &str,
+        shard_paths: &[PathBuf],
+        split_def: &str,
+    ) -> Result<(LockboxManifest, ArtifactRef), String> {
+        if shard_paths.is_empty() {
+            return Err("a lockbox needs at least one shard".to_string());
+        }
+        let hash = watt_rl_sdk::lockbox_hash_shards(shard_paths, split_def)
+            .map_err(|e| format!("hash lockbox shards: {e}"))?;
+        let version_id = watt_rl_sdk::lockbox_version_id(project, capability, hash);
+        let mut sorted: Vec<&PathBuf> = shard_paths.iter().collect();
+        sorted.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        let mut shards = Vec::with_capacity(sorted.len());
+        for p in sorted {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
+            shards.push(LockboxShard {
+                name,
+                artifact: self.put_file(p, ArtifactKind::LockboxShard)?,
+            });
+        }
+        let manifest = LockboxManifest {
+            schema: WIRE_SCHEMA_VERSION,
+            version_id: version_id.clone(),
+            project: project.to_string(),
+            capability: capability.to_string(),
+            split_def: split_def.to_string(),
+            sealed_ms: now_ms(),
+            shards,
+        };
+        manifest.validate().map_err(|e| e.to_string())?;
+        let key = lockbox_manifest_key(&version_id);
+        if let Some(existing) = self.get_raw(&key)? {
+            let text = String::from_utf8(existing.clone())
+                .map_err(|_| format!("sealed manifest `{key}` is not UTF-8"))?;
+            let sealed = LockboxManifest::from_json(&text).map_err(|e| e.to_string())?;
+            if sealed.shards != manifest.shards || sealed.split_def != manifest.split_def {
+                return Err(format!(
+                    "lockbox `{version_id}` is already sealed with different content"
+                ));
+            }
+            return Ok((
+                sealed,
+                ArtifactRef {
+                    key,
+                    sha256: sha256_hex(&existing),
+                    bytes: existing.len() as u64,
+                    kind: ArtifactKind::Lockbox,
+                },
+            ));
+        }
+        let body = manifest.to_json();
+        self.r2.put_object(&self.agent, &key, body.as_bytes())?;
+        Ok((
+            manifest,
+            ArtifactRef {
+                key,
+                sha256: sha256_hex(body.as_bytes()),
+                bytes: body.len() as u64,
+                kind: ArtifactKind::Lockbox,
+            },
+        ))
+    }
+
+    /// Pull a sealed lockbox by version id into `dest_dir`: every shard is verified against
+    /// its SHA-256, and the version id is re-derived from the downloaded files, so the eval
+    /// runs on exactly the sealed bytes.
+    ///
+    /// # Errors
+    /// Missing manifest, verification failures, or a version id that does not match the bytes.
+    pub fn fetch_lockbox(
+        &self,
+        version_id: &str,
+        dest_dir: &Path,
+    ) -> Result<(LockboxManifest, Vec<PathBuf>), String> {
+        let key = lockbox_manifest_key(version_id);
+        let raw = self
+            .get_raw(&key)?
+            .ok_or_else(|| format!("lockbox `{version_id}` is not sealed in R2"))?;
+        let text = String::from_utf8(raw).map_err(|_| format!("`{key}` is not UTF-8"))?;
+        let manifest = LockboxManifest::from_json(&text).map_err(|e| e.to_string())?;
+        manifest.validate().map_err(|e| e.to_string())?;
+        if manifest.version_id != version_id {
+            return Err(format!(
+                "`{key}` holds lockbox `{}`, not `{version_id}`",
+                manifest.version_id
+            ));
+        }
+        fs::create_dir_all(dest_dir).map_err(|e| format!("create {}: {e}", dest_dir.display()))?;
+        let mut paths = Vec::with_capacity(manifest.shards.len());
+        for sh in &manifest.shards {
+            if sh.name.contains('/') || sh.name.contains('\\') || sh.name.contains("..") {
+                return Err(format!("unsafe shard name `{}`", sh.name));
+            }
+            let dest = dest_dir.join(&sh.name);
+            self.get_to_file(&sh.artifact, &dest)?;
+            paths.push(dest);
+        }
+        let hash = watt_rl_sdk::lockbox_hash_shards(&paths, &manifest.split_def)
+            .map_err(|e| format!("hash fetched shards: {e}"))?;
+        let derived =
+            watt_rl_sdk::lockbox_version_id(&manifest.project, &manifest.capability, hash);
+        if derived != version_id {
+            return Err(format!(
+                "fetched lockbox hashes to `{derived}`, not `{version_id}`"
+            ));
+        }
+        Ok((manifest, paths))
+    }
+}

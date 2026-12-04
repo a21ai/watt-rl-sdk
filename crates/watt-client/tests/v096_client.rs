@@ -743,3 +743,201 @@ fn dataset_builder_leakage_guard_fails_the_build_on_the_agentd_leak() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---------------------------------------------------------------------------------------------
+// R2 is the source of truth (v0.9.12)
+// ---------------------------------------------------------------------------------------------
+
+type Objects = Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+
+/// In-memory R2: path-style `PUT/GET/HEAD /<bucket>/<key>?<presign>`.
+fn r2_mock(objects: Objects) -> Mock {
+    Mock::start(Arc::new(move |method, path, body, _base| {
+        let key = path
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("/bucket/")
+            .to_string();
+        let mut map = objects.lock().unwrap();
+        match method {
+            "PUT" => {
+                map.insert(key, body.to_vec());
+                (200, vec![], vec![])
+            }
+            "GET" => map.get(&key).map_or_else(
+                || (404, vec![], b"NoSuchKey".to_vec()),
+                |b| (200, vec![], b.clone()),
+            ),
+            "HEAD" => map.get(&key).map_or_else(
+                || (404, vec![], vec![]),
+                |b| {
+                    (
+                        200,
+                        vec![("Content-Length".into(), b.len().to_string())],
+                        vec![],
+                    )
+                },
+            ),
+            _ => (405, vec![], vec![]),
+        }
+    }))
+}
+
+#[test]
+fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
+    use watt_client::{ContentStore, R2Config};
+    use watt_rl_sdk::wire::ArtifactKind;
+    let objects: Objects = Arc::default();
+    let mock = r2_mock(Arc::clone(&objects));
+    let store = ContentStore::new(R2Config {
+        endpoint: mock.base.clone(),
+        bucket: "bucket".into(),
+        access_key_id: "AK".into(),
+        secret_access_key: "SK".into(),
+    });
+    let dir = tmp("lockbox_seal");
+    let a = dir.join("2026-12-01.wt02");
+    let b = dir.join("2026-12-02.wt02");
+    std::fs::write(&a, b"shard-one").unwrap();
+    std::fs::write(&b, b"shard-two").unwrap();
+
+    let (m, mref) = store
+        .seal_lockbox(
+            "asg-glass",
+            "measure_alert",
+            &[b.clone(), a.clone()],
+            "lockbox_days=14",
+        )
+        .unwrap();
+    assert!(m.version_id.starts_with("asg-glass/measure_alert@"));
+    assert_eq!(mref.kind, ArtifactKind::Lockbox);
+    assert_eq!(
+        mref.key,
+        format!("lockboxes/{}/manifest.json", m.version_id)
+    );
+    assert_eq!(m.shards[0].name, "2026-12-01.wt02", "shards sorted by name");
+    assert!(m.shards[0].artifact.key.starts_with("blobs/sha256/"));
+    // Sealing the same content again is a no-op returning the sealed manifest.
+    let (again, _) = store
+        .seal_lockbox(
+            "asg-glass",
+            "measure_alert",
+            &[a.clone(), b.clone()],
+            "lockbox_days=14",
+        )
+        .unwrap();
+    assert_eq!(again.shards, m.shards);
+
+    // Any eval can pull it back by version id; bytes verified, version re-derived.
+    let out = dir.join("fetched");
+    let (fm, paths) = store.fetch_lockbox(&m.version_id, &out).unwrap();
+    assert_eq!(fm.version_id, m.version_id);
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"shard-two");
+
+    // A tampered blob fails verification.
+    objects
+        .lock()
+        .unwrap()
+        .insert(m.shards[0].artifact.key.clone(), b"tampered!".to_vec());
+    assert!(store
+        .fetch_lockbox(&m.version_id, &dir.join("bad"))
+        .is_err());
+    assert!(store
+        .fetch_lockbox("asg-glass/measure_alert@00000000", &out)
+        .is_err());
+
+    // Content-addressed artifacts: same bytes, same key, uploaded once.
+    let r1 = store
+        .put_bytes(b"model-bytes", ArtifactKind::Model)
+        .unwrap();
+    let r2 = store
+        .put_bytes(b"model-bytes", ArtifactKind::Model)
+        .unwrap();
+    assert_eq!(r1, r2);
+    r1.validate().unwrap();
+    assert_eq!(store.get_bytes(&r1).unwrap(), b"model-bytes");
+}
+
+#[test]
+fn control_client_posts_events_spools_offline_and_flushes_the_ledger() {
+    use watt_client::{PostOutcome, WattControlClient};
+    use watt_rl_sdk::wire::{RunEvent, RunPhase};
+    let up = Arc::new(AtomicBool::new(false));
+    let bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let (up_bg, bodies_bg) = (Arc::clone(&up), Arc::clone(&bodies));
+    let mock = Mock::start(Arc::new(move |_m, path, body, _b| {
+        if !up_bg.load(Ordering::SeqCst) {
+            return json(503, r#"{"ok":false}"#);
+        }
+        let text = String::from_utf8_lossy(body).to_string();
+        if text.contains("\"run_id\":\"bad\"") {
+            return json(400, r#"{"ok":false,"error":"run.run_id: nope"}"#);
+        }
+        bodies_bg.lock().unwrap().push((path.to_string(), text));
+        json(202, r#"{"ok":true}"#)
+    }));
+    let dir = tmp("control_client");
+    let client = WattControlClient::new(&WattConfig::new(&mock.base, "tok"))
+        .with_spool_dir(dir.join("spool"));
+    let run = RunEvent::new(
+        "asg-glass",
+        "Squeegee",
+        "job-1",
+        RunPhase::Started,
+        "train",
+        1,
+    );
+
+    // Watt down: spooled, nothing lost.
+    assert!(matches!(
+        client.post_run(&run).unwrap(),
+        PostOutcome::Spooled(_)
+    ));
+    assert_eq!(client.flush_spool().unwrap(), 0, "still down: kept");
+    // Watt back: flushing delivers in order and empties the spool.
+    up.store(true, Ordering::SeqCst);
+    assert_eq!(client.flush_spool().unwrap(), 1);
+    assert_eq!(client.flush_spool().unwrap(), 0);
+    assert_eq!(bodies.lock().unwrap()[0].0, "/v1/rl/runs");
+    // A rejected event is an error, not spooled.
+    let bad = RunEvent::new(
+        "asg-glass",
+        "Squeegee",
+        "bad",
+        RunPhase::Started,
+        "train",
+        1,
+    );
+    assert!(client.post_run(&bad).unwrap_err().contains("HTTP 400"));
+
+    // The local lineage JSONL is an offline spool flushed to Watt, idempotently.
+    let lineage = dir.join("lineage");
+    for score in [0.8, 0.85] {
+        let rec = ExperimentRecord::new(
+            "asg-glass",
+            "Squeegee",
+            "measure_alert",
+            "r",
+            ExperimentVerdict::Held,
+            "mingru",
+            score,
+            0.5,
+            Some(1.0),
+            MetricDirection::HigherIsBetter,
+            "auc",
+        );
+        append_fleet_experiment_to(&lineage, &rec).unwrap();
+    }
+    assert_eq!(client.flush_ledger(&lineage, "asg-glass").unwrap(), 2);
+    assert_eq!(
+        client.flush_ledger(&lineage, "asg-glass").unwrap(),
+        0,
+        "offset remembered"
+    );
+    let (path, body) = bodies.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(path, "/v1/rl/ledger");
+    let rows = watt_rl_sdk::wire::parse_ledger_rows(&body).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.row_id.is_some()));
+}
