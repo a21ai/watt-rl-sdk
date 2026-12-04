@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "wip/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: Mind allocation budget (0 allocs/op)
+        run: cargo test -p watt-rl-sdk --test mind_alloc_budget
+      - name: invariants
+        run: bash scripts/invariants.sh
+      - name: ML-LOC budget
+        run: |
+          base=$(awk '$1 == "crates/watt-meta" { print $2 }' scripts/ml_loc_baseline.txt)
+          bash scripts/ml_loc.sh crates/watt-meta "${base:-100}"
+      - name: Mind bench smoke (p99 < 50µs per op)
+        env:
+          WATT_BENCH_P99_US: "50"
+        run: cargo bench -p watt-rl-sdk --bench mind -- --quick
