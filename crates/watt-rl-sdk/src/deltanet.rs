@@ -31,17 +31,6 @@ fn silu_exact(x: f32) -> f32 {
     x * sigmoid_exact(x)
 }
 
-#[inline]
-fn symexp(y: f32) -> f32 {
-    let a = y.abs().min(20.0);
-    let mag = a.exp() - 1.0;
-    if y < 0.0 {
-        -mag
-    } else {
-        mag
-    }
-}
-
 /// Single Gated DeltaNet layer stored in inference-optimal row-major `[out_dim, in_dim]` layout.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaNetLayer {
@@ -1636,22 +1625,7 @@ impl DeltaNetPolicy {
             self.hidden,
             &mut v_logits[..nb],
         );
-        let vmax = v_logits[..nb]
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        let mut vsum = 0.0f32;
-        for v in &mut v_logits[..nb] {
-            *v = (*v - vmax).exp();
-            vsum += *v;
-        }
-        let inv_z = 1.0 / vsum.max(1e-30);
-        let half_span = 0.5 * ((nb - 1) as f32);
-        let mut ey = 0.0f32;
-        for (b, &p) in v_logits[..nb].iter().enumerate() {
-            ey += p * inv_z * ((b as f32) - half_span);
-        }
-        symexp(ey)
+        crate::math::TwoHot { num_bins: nb }.decode_logits(&v_logits[..nb])
     }
 
     /// Advance the DeltaNet trunk with optional adaptive looped refinement (`ple_id = 0`, `0` heap

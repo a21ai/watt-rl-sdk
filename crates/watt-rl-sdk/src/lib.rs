@@ -39,6 +39,7 @@ pub mod eval;
 pub mod explore;
 pub mod export;
 pub mod fleet;
+pub mod frontier;
 pub mod guard;
 pub mod index;
 pub mod introspect;
@@ -121,6 +122,10 @@ pub use fleet::{
     GenerationCandidate, GenerationDecision, LiveBaselineScore, ModelId, ProjectModel,
     ProjectScorecard, PromotionRule, ScorecardRow,
 };
+pub use frontier::{
+    elo_expected, EntityStates, OpponentPool, PfspWeighting, PoolMember, WorldModelEnv,
+    WorldModelHeads,
+};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
 pub use introspect::{
     DecisionRing, DecisionTrace, FeatureMeta, HeadMeta, HeadSummary, LineageEntry, LineageLog,
@@ -137,7 +142,7 @@ pub use lineage::{
 pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{
     fast_exp_neg_f32, fast_ln_f32, fast_ln_pos_4, fast_ln_pos_f32, fast_tanh_f32, fclamp,
-    normalize_obs_f32,
+    normalize_obs_f32, symexp, symlog, TwoHot,
 };
 pub use meta::{
     detect_arch_label, sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec,

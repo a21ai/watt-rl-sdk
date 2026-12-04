@@ -430,3 +430,34 @@ live score with `record_live_score`, and point the pod's AutoLoop at the project
 - Correct job 1796358492940007 with `append_fleet_correction(.., ExperimentVerdict::Rejected,
   "invalid: eval zero-fill + loops ignored")`, or with a `with_notes` record.
 - Delete `CLIP_RL_TRAINING_FREEZE` in favour of `WATT_TRAINING_FREEZE`.
+
+### Frontier primitives (Harrison: "fast CPU inference and GPU training", "don't go too crazy")
+
+New module `watt_rl_sdk::frontier` and math helpers. All are 0-allocation on the hot path
+(asserted with `watt-alloc-count`).
+- **Symlog / TwoHot critics:** `symlog`, `symexp`, `TwoHot { num_bins }` (`DEFAULT` = 41 bins,
+  matching `watt-train --symlog-critic`), with `encode(value, out)` and `decode_logits(logits)`.
+  DeltaNet's distributional critic now uses `TwoHot`, so there is one implementation.
+- **`EntityStates`:** bounded per-entity serving state, with an inactivity reset (e.g. Quant's
+  300 s dormancy) and LRU eviction at capacity. Replaces per-project
+  `HashMap<u32, (i64, RuntimeState)>` maps.
+- **`OpponentPool`:** a frozen-opponent pool for adversarial self-play. Elo (`elo_expected`,
+  `record_result`), PFSP sampling (`PfspWeighting::{Hard, Even, Uniform}`), drop-weakest at
+  `max_size`, and JSONL persistence.
+- **`WorldModelEnv`:** a learned world model (input `[obs, one-hot action]`; heads `next_obs`,
+  `reward`, optional `done`) served as an `Env`. Policies can train in imagination through
+  `VecEnv` / the `ppo-cabi` cartridge macros (the Dreamer / MuZero-lite split). Resets sample
+  real start observations; it truncates at `max_steps`.
+
+Already first-class and tested before this batch: looped / adaptive test-time compute
+(`ComputeBudget`, `step_adaptive`), `EnsemblePolicy` LCB, DeltaNet fast-weight memory and its
+MoE / middle-loop / Conv1D / PLE / multimodal loaders, cartridges with multiple constructors and
+truncation, per-entity eval state (`PolicyTapeEvaluator`), packed `.wt02.zst`, and the
+zero-allocation CPU hot path.
+
+**Not added, measured:** an 8-row register-blocked GEMV for DeltaNet (16 FMA chains,
+bit-identical). On the real Area21 OS checkpoint it measured 47–51 µs/rec after vs 48–55 µs/rec
+before, which is noise, so it was reverted. Further CPU gains need explicit NEON intrinsics,
+which `#![forbid(unsafe_code)]` rules out. **Not added, by design:** gradient-based test-time
+adaptation. DeltaNet's delta-rule fast weights already adapt at test time; gradient TTA belongs
+in watt-train (GPU), not the CPU SDK.
