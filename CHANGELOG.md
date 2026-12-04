@@ -33,6 +33,16 @@ Mission Control. Other projects are on hold.
   `halting`, `halt_max_steps`, `halt_beta`, `vod_head`, `recipe`, `latency_budget_us`,
   `project_reward`, plus `selfplay_pool` on ppo-cabi.
 
+- **Looped inference matches watt-train:** every looped pass is its own schedule slot, with
+  its own DeltaNet state, conv taps and attention window (`layer_schedule`, `schedule_len`;
+  `DeltaNetState::for_policy` sizes by slot). Before, passes shared one state per layer and
+  looped checkpoints served differently from training. Unlooped policies are unchanged.
+- **Trainer flags enabled:**
+  - watt-train trains `loop_start`, `loop_end`, `short_conv_k`, `ple_vocab`, `ple_dim`,
+    `mm_patch_dim` and `moe_shared_expert` on wt02; they are now `Trainer` in the schema.
+  - On ppo-cabi the same holds except `short_conv_k`. `attn_every` on ppo-cabi is back to
+    NotYet, because ppo-cabi refuses both.
+
 ### Control plane
 
 - **Endpoint-deletion contract for ASG:**
@@ -44,6 +54,9 @@ Mission Control. Other projects are on hold.
     and `dashboard_key()` normalizes legacy keys.
   - `DriftPulse.alarm`.
 - `WattControlClient::post_proposal` / `post_proposal_outcome`.
+- `ArtifactRef.bucket: Option<String>` (`None` = fleet bucket). `ChampionManifest::artifact_ref(bucket)`
+  lets the champion watcher post `ChampionInstalled.artifact` for bytes already published in
+  a project bucket, without re-uploading.
 - **`watt-eval` CLI:** `seal`, `fetch`, `history`, `compare`, `promote` (runs
   `promote_generation` from a JSON spec and posts the `EvalReport` + `PromotionEvent`),
   `flush`.

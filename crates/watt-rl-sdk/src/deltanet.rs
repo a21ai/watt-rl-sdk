@@ -200,13 +200,12 @@ impl DeltaNetState {
     /// `0` heap allocations).
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
-        let mut st = Self::with_dims(policy.num_layers, policy.hidden, policy.n_heads);
+        let schedule = policy.layer_schedule();
+        let mut st = Self::with_dims(schedule.len(), policy.hidden, policy.n_heads);
         let mut num_swa = 0usize;
-        for (l, swa) in policy.swa_layers.iter().enumerate() {
-            if swa.is_some() {
-                if l < st.swa_slot_map.len() {
-                    st.swa_slot_map[l] = num_swa;
-                }
+        for (slot, &l) in schedule.iter().enumerate() {
+            if policy.swa_layers.get(l).is_some_and(Option::is_some) {
+                st.swa_slot_map[slot] = num_swa;
                 num_swa += 1;
             }
         }
@@ -220,7 +219,7 @@ impl DeltaNetState {
         }
         if policy.conv_kernel >= 2 {
             let taps = policy.conv_kernel - 1;
-            st.conv_buf = vec![0.0f32; policy.num_layers * taps * policy.hidden];
+            st.conv_buf = vec![0.0f32; schedule.len() * taps * policy.hidden];
             st.conv_tmp = vec![0.0f32; policy.hidden];
             st.conv_kernel = policy.conv_kernel;
         }
@@ -1414,7 +1413,7 @@ impl DeltaNetPolicy {
             state.x.len() >= h_dim
                 && state.proj.len() >= pd
                 && state.o.len() >= h_dim
-                && state.s.len() >= self.num_layers * n_heads * d * d,
+                && state.s.len() >= self.schedule_len() * n_heads * d * d,
             "DeltaNetState dims smaller than policy dims"
         );
         let obs = &obs[..o_dim];
@@ -1473,31 +1472,63 @@ impl DeltaNetPolicy {
 
     #[inline]
     fn run_schedule(&self, ple_id: usize, state: &mut DeltaNetState) {
-        // Execute layer schedule (supports Middle-Only Looped Recurrence `loop_start..loop_end`).
-        if self.loop_count > 1
-            && self.loop_start < self.loop_end
-            && self.loop_end <= self.num_layers
-        {
+        // Execute the layer schedule. Each schedule slot (every pass of a looped layer is its own
+        // slot) has its own recurrent state, conv taps and attention window (`v0.10.0`), matching
+        // watt-train: pass 2 never reads pass 1's state from later timesteps.
+        let mut slot = 0usize;
+        if self.looping_active() {
             for l in 0..self.loop_start {
-                self.run_layer(l, ple_id, state);
+                self.run_layer(l, slot, ple_id, state);
+                slot += 1;
             }
             for _ in 0..self.loop_count {
                 for l in self.loop_start..self.loop_end {
-                    self.run_layer(l, ple_id, state);
+                    self.run_layer(l, slot, ple_id, state);
+                    slot += 1;
                 }
             }
             for l in self.loop_end..self.num_layers {
-                self.run_layer(l, ple_id, state);
+                self.run_layer(l, slot, ple_id, state);
+                slot += 1;
             }
         } else {
             for l in 0..self.num_layers {
-                self.run_layer(l, ple_id, state);
+                self.run_layer(l, l, ple_id, state);
             }
         }
     }
 
     #[inline]
-    fn run_layer(&self, l: usize, ple_id: usize, state: &mut DeltaNetState) {
+    fn looping_active(&self) -> bool {
+        self.loop_count > 1 && self.loop_start < self.loop_end && self.loop_end <= self.num_layers
+    }
+
+    /// Number of schedule slots (each looped pass counts; `num_layers` without looping).
+    #[must_use]
+    pub fn schedule_len(&self) -> usize {
+        if self.looping_active() {
+            self.num_layers + (self.loop_end - self.loop_start) * (self.loop_count - 1)
+        } else {
+            self.num_layers
+        }
+    }
+
+    /// The layer index run at each schedule slot (`num_layers` long without looping).
+    #[must_use]
+    pub fn layer_schedule(&self) -> Vec<usize> {
+        if !self.looping_active() {
+            return (0..self.num_layers).collect();
+        }
+        let mut out: Vec<usize> = (0..self.loop_start).collect();
+        for _ in 0..self.loop_count {
+            out.extend(self.loop_start..self.loop_end);
+        }
+        out.extend(self.loop_end..self.num_layers);
+        out
+    }
+
+    #[inline]
+    fn run_layer(&self, l: usize, slot: usize, ple_id: usize, state: &mut DeltaNetState) {
         let h_dim = self.hidden;
         let n_heads = self.n_heads;
         let d = h_dim / n_heads;
@@ -1532,7 +1563,7 @@ impl DeltaNetPolicy {
         if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
             let k = conv.kernel;
             let taps = k - 1;
-            let buf_base = l * taps * h_dim;
+            let buf_base = slot * taps * h_dim;
             let layer_buf = &mut state.conv_buf[buf_base..buf_base + taps * h_dim];
             for ch in 0..h_dim {
                 let mut c = conv.bias[ch];
@@ -1553,7 +1584,7 @@ impl DeltaNetPolicy {
 
         // C. Sequence Mixer: 3:1 Hybrid Sliding-Window Attention OR Gated DeltaNet
         if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-            let swa_idx = state.swa_slot_map[l];
+            let swa_idx = state.swa_slot_map[slot];
             let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
             let qkv_dim = 3 * h_dim;
             matvec_fma4(
@@ -1644,7 +1675,7 @@ impl DeltaNetPolicy {
                     sk_buf[i] = 0.0;
                 }
 
-                let s_base = (l * n_heads + head) * s_stride;
+                let s_base = (slot * n_heads + head) * s_stride;
                 let s_mat = &mut state.s[s_base..s_base + s_stride];
 
                 for (i, &ki) in k_buf[..d].iter().enumerate() {
@@ -2479,6 +2510,113 @@ mod tests {
         assert!(back.should_deliberate(&st), "vod 0.3 > cost 0.1");
         assert!(!pol.should_deliberate(&st), "no head, no learned trigger");
         let _ = &mut logits;
+    }
+
+    #[test]
+    fn looped_passes_have_their_own_state_like_unrolled_layers() {
+        let obs_dim = 6;
+        let hidden = 16;
+        let n_heads = 4;
+        let pd = 3 * hidden + 2 * n_heads;
+        let act_dim = 3;
+
+        // Deterministic pseudo-random weights in watt-train [in, out] layout
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.4
+        };
+
+        let w_enc: Vec<f32> = (0..obs_dim * hidden).map(|_| next_f()).collect();
+        let b_enc: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_in: Vec<f32> = (0..hidden * pd).map(|_| next_f()).collect();
+        let b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
+        let w_out: Vec<f32> = (0..hidden * hidden).map(|_| next_f()).collect();
+        let b_out: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let w_act: Vec<f32> = (0..hidden * act_dim).map(|_| next_f()).collect();
+        let b_act: Vec<f32> = (0..act_dim).map(|_| next_f()).collect();
+        let w_val: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let b_val: Vec<f32> = vec![0.125];
+
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 1,
+            symlog_critic: false,
+            critic_bins: 1,
+            schema_hash: 0xDEAD_BEEF,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
+            enc_w: transpose_2d(&w_enc, obs_dim, hidden),
+            enc_b: b_enc.clone(),
+            mm_proj: None,
+            layers: vec![DeltaNetLayer {
+                w_in: transpose_2d(&w_in, hidden, pd),
+                b_in: b_in.clone(),
+                w_out: transpose_2d(&w_out, hidden, hidden),
+                b_out: b_out.clone(),
+            }],
+            swa_layers: Vec::new(),
+            moe_layers: Vec::new(),
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                act_dim,
+                hidden,
+                transpose_2d(&w_act, hidden, act_dim),
+                b_act.clone(),
+            )
+            .unwrap()],
+            critic_w: transpose_2d(&w_val, hidden, 1),
+            critic_b: b_val.clone(),
+            event: None,
+            halting: None,
+            vod: None,
+        };
+        // A 1-layer policy looped twice == a plain 2-layer policy with the layer duplicated.
+        let mut looped = pol.clone();
+        looped.loop_start = 0;
+        looped.loop_end = 1;
+        looped.loop_count = 2;
+        let mut unrolled = pol.clone();
+        unrolled.num_layers = 2;
+        unrolled.layers = vec![pol.layers[0].clone(), pol.layers[0].clone()];
+        assert_eq!(looped.layer_schedule(), vec![0, 0]);
+        assert_eq!(looped.schedule_len(), 2);
+        let mut a = looped.new_state();
+        let mut b = unrolled.new_state();
+        assert_eq!(
+            a.s.len(),
+            b.s.len(),
+            "one recurrent state per schedule slot"
+        );
+        for t in 0..5 {
+            let obs: Vec<f32> = (0..obs_dim)
+                .map(|i| ((i + t) as f32 * 0.37).sin())
+                .collect();
+            looped.step_trunk(&obs, &mut a);
+            unrolled.step_trunk(&obs, &mut b);
+            assert_eq!(a.x, b.x, "step {t}");
+        }
+        assert_eq!(a.s, b.s);
     }
 
     #[test]

@@ -186,7 +186,7 @@ mod tests {
         let w = spec.wt02.as_ref().expect("wt02");
         assert_eq!(w.datasets_dir.as_deref(), Some("/datasets/asg-glass"));
         spec.validate()
-            .expect_err("loop_start etc. are not in watt-train yet");
+            .expect("watt-train trains loop/conv/PLE/multimodal/shared-expert now");
         assert_eq!(w.obs_dim, Some(152));
         assert_eq!(w.act_dim.as_deref(), Some("2,2,2,2"));
         assert_eq!(

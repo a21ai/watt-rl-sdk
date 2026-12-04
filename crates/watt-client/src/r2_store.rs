@@ -100,6 +100,7 @@ impl ContentStore {
             self.r2.put_object(&self.agent, &key, bytes)?;
         }
         Ok(ArtifactRef {
+            bucket: None,
             key,
             sha256,
             bytes: len,
@@ -261,6 +262,7 @@ impl ContentStore {
             return Ok((
                 sealed,
                 ArtifactRef {
+                    bucket: None,
                     key,
                     sha256: sha256_hex(&existing),
                     bytes: existing.len() as u64,
@@ -273,6 +275,7 @@ impl ContentStore {
         Ok((
             manifest,
             ArtifactRef {
+                bucket: None,
                 key,
                 sha256: sha256_hex(body.as_bytes()),
                 bytes: body.len() as u64,

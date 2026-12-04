@@ -212,16 +212,37 @@ fn cli_flags_parse_back_through_the_same_table() {
 
 #[test]
 fn validate_refuses_fields_watt_train_lacks() {
+    // wt02 now trains the frontier tricks; their flags pass through.
     let mut job = wt02_job();
-    job.wt02.as_mut().unwrap().short_conv_k = Some(4);
-    job.wt02.as_mut().unwrap().moe_shared_expert = Some(true);
-    let e = job.validate().unwrap_err();
-    assert_eq!(e.context, "wt02");
-    assert!(e.message.contains("moe_shared_expert, short_conv_k"), "{e}");
+    let c = job.wt02.as_mut().unwrap();
+    c.short_conv_k = Some(4);
+    c.moe_shared_expert = Some(true);
+    c.loop_start = Some(1);
+    c.loop_end = Some(2);
+    c.ple_vocab = Some(64);
+    c.ple_dim = Some(16);
+    c.mm_patch_dim = Some(32);
+    let args = job.to_cli_args().unwrap().join(" ");
+    for flag in [
+        "--short-conv-k 4",
+        "--moe-shared-expert",
+        "--loop-start 1",
+        "--loop-end 2",
+        "--ple-vocab 64",
+        "--ple-dim 16",
+        "--mm-patch-dim 32",
+    ] {
+        assert!(args.contains(flag), "missing `{flag}` in `{args}`");
+    }
 
-    let mut job = wt02_job();
-    job.wt02.as_mut().unwrap().moe_shared_expert = Some(false);
-    job.validate().expect("false is unset");
+    // ppo-cabi still refuses conv and hybrid attention.
+    let mut ppo = TrainJobSpec::ppo_cabi("s", ppo_cfg());
+    let p = ppo.ppo_cabi.as_mut().unwrap();
+    p.short_conv_k = Some(4);
+    p.attn_every = Some(2);
+    let e = ppo.validate().unwrap_err();
+    assert_eq!(e.context, "ppo_cabi");
+    assert!(e.message.contains("attn_every, short_conv_k"), "{e}");
 }
 
 #[test]
@@ -590,6 +611,7 @@ mod control_plane {
         run.config = Some(crate::TrainJobSpec::wt02_default("asg-glass", 1).to_json());
         run.manifest = Some(manifest());
         run.artifacts = vec![ArtifactRef {
+            bucket: None,
             key: blob_key("abababababababababababababababababababababababababababababababab"),
             sha256: "abababababababababababababababababababababababababababababababab".into(),
             bytes: 1024,
@@ -680,6 +702,7 @@ mod r2_truth {
         LockboxShard {
             name: name.into(),
             artifact: ArtifactRef {
+                bucket: None,
                 key: blob_key(&sha),
                 sha256: sha,
                 bytes: 10,
@@ -723,6 +746,7 @@ mod r2_truth {
         let sha = "c".repeat(64);
         let mut c = ChampionInstalled::new("p", "m", 3, &sha, 1);
         c.artifact = Some(ArtifactRef {
+            bucket: None,
             key: blob_key(&"d".repeat(64)),
             sha256: "d".repeat(64),
             bytes: 1,

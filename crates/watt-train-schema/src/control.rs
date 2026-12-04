@@ -331,6 +331,9 @@ wire_object! {
     /// by local path. Content-addressed objects live at [`blob_key`]; sealed lockbox manifests
     /// at [`lockbox_manifest_key`].
     pub struct ArtifactRef ("artifact") {
+        /// R2 bucket (`None` = the fleet default bucket). Lets an event point at bytes that
+        /// already live in a project bucket (e.g. a published champion) without re-uploading.
+        bucket: Option<String>,
         /// R2 object key (no bucket, no scheme, no leading `/`).
         key: String,
         /// Lowercase hex SHA-256 of the object bytes.
@@ -1119,6 +1122,19 @@ impl ArtifactRef {
                 "key",
                 format!("`{k}` is not an R2 object key"),
             ));
+        }
+        if let Some(b) = &self.bucket {
+            if b.is_empty()
+                || !b
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+            {
+                return Err(crate::SchemaError::new(
+                    C,
+                    "bucket",
+                    format!("`{b}` is not an R2 bucket name"),
+                ));
+            }
         }
         Ok(())
     }

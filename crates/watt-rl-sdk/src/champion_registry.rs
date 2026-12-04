@@ -124,6 +124,20 @@ impl Default for ChampionManifest {
 }
 
 impl ChampionManifest {
+    /// The installed checkpoint as an [`crate::wire::ArtifactRef`] (kind `model`) for
+    /// `ChampionInstalled.artifact`, pointing at `artifact_key` in the project's `bucket`
+    /// (no re-upload).
+    #[must_use]
+    pub fn artifact_ref(&self, bucket: Option<&str>) -> crate::wire::ArtifactRef {
+        crate::wire::ArtifactRef {
+            bucket: bucket.map(str::to_string),
+            key: self.artifact_key.clone(),
+            sha256: self.sha256.clone(),
+            bytes: self.size_bytes,
+            kind: crate::wire::ArtifactKind::Model,
+        }
+    }
+
     /// Validate that `self` has a sane generation, non-empty SHA-256, and safe relative
     /// `artifact_key` (rejecting path traversal or leading slashes).
     pub fn validate(&self) -> Result<(), String> {
