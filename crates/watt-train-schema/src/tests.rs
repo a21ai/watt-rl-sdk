@@ -293,3 +293,20 @@ fn gpu_is_optional_and_drives_device() {
     assert_eq!(args.iter().filter(|a| a.starts_with("--device")).count(), 1);
     assert_eq!(wt02_job().artifacts(), ["candidate.wrl6", "eval.json"]);
 }
+
+#[test]
+fn init_adapter_urls_follow_mission_controls_url_rule() {
+    let mut cfg = GrpoTrainConfig {
+        base_model: "qwen".into(),
+        ..Default::default()
+    };
+    cfg.init_adapter_url = Some("https://r2.example/a.safetensors?X-Sig=1&X-Exp=2".into());
+    let job = TrainJobSpec::grpo("q", "r2://quant/manifest.json", cfg.clone());
+    let args = job.to_cli_args().unwrap();
+    let i = args.iter().position(|a| a == "--init-adapter").unwrap();
+    assert!(args[i + 1].contains("&X-Exp"));
+    cfg.init_adapter_url = Some("https://r2.example/../etc".into());
+    assert!(TrainJobSpec::grpo("q", "r2://quant/manifest.json", cfg)
+        .validate()
+        .is_err());
+}

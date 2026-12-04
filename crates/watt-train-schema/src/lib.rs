@@ -314,6 +314,22 @@ pub fn safe_train_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `init_adapter_url` rule (Mission Control's): `http(s)://` URLs up to 2048 bytes with no
+/// `..` or control bytes (presigned query strings may contain `&`); anything else must pass
+/// [`safe_train_arg`]. Mission Control presigns `r2://` keys itself.
+///
+/// # Errors
+/// Returns a message for an unsafe value.
+pub fn safe_adapter_url(v: &str) -> Result<(), String> {
+    if v.starts_with("https://") || v.starts_with("http://") {
+        if v.len() > 2048 || v.contains("..") || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("unsafe init_adapter_url `{v}`"));
+        }
+        return Ok(());
+    }
+    safe_train_arg(v)
+}
+
 /// `r2://<project>/manifest.json` → `/datasets/<project>` (Mission Control's derivation).
 #[must_use]
 pub fn derive_datasets_dir(manifest_url: Option<&str>) -> Option<String> {
@@ -664,10 +680,16 @@ impl TrainJobSpec {
                 args.push(gpu.device().to_string());
             }
         }
-        for a in &args {
-            if !a.starts_with("--") || extra.contains(a) {
-                safe_train_arg(a).map_err(|m| SchemaError::new("job", "args", m))?;
+        for (i, a) in args.iter().enumerate() {
+            if a.starts_with("--") && !extra.contains(a) {
+                continue;
             }
+            let check = if i > 0 && args[i - 1] == "--init-adapter" {
+                safe_adapter_url(a)
+            } else {
+                safe_train_arg(a)
+            };
+            check.map_err(|m| SchemaError::new("job", "args", m))?;
         }
         Ok(args)
     }
