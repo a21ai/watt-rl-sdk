@@ -358,3 +358,34 @@ fields (`live_baseline`, `live_status`) and `ChampionMeta`/`ChampionManifest` fi
 *Migration (Shreddy's):* open the daily and intraday stores `with_ledger(..)` for model
 "Shredder", run `backfill_ledger` once on the live Intraday Gen 2 champion, write the rolling
 live score with `record_live_score`, and point the pod's AutoLoop at the project ledger.
+
+### Clip RL (audit via Dagny)
+
+- **Logged-propensity exploration:** `ExplorationPolicy { temperature, epsilon }`, with
+  `greedy()`, `epsilon_greedy(0.15)`, `softmax(t)` and `new(t, eps)`. It gives exact
+  `propensity(logits, a)`, `probs_into` and `sample(logits, rng) -> (action, propensity)` with
+  0 allocations (≤ 64 actions). Log each explored decision with `TapeRecordBuilder::logits(..)`
+  and the action in `actions[slot]`. No new WT02 field is needed, because the propensity is a
+  pure function of the logged logits and the policy's two numbers. This replaces Clip's hash
+  "15% exploration", which had no propensities.
+- **Off-policy evaluation from the tape:** `off_policy_eval(&mut candidate, records,
+  &OffPolicyConfig::new(behavior, target))`.
+  - It joins delayed rewards by `decision_seq` and recomputes behavior propensities from the
+    logged logits.
+  - It steps the candidate on every decision.
+  - It returns clipped IPS and SNIPS (`OffPolicyReport`, with LCBs, effective sample size,
+    behavior value, and `missing_logs`).
+  - A test recovers a known greedy-target value within 0.05 from 6,000 logged ε-softmax decisions.
+- **`EvalMetric::Spearman`** (tie-aware) for learned rank/value heads that replace hand blends.
+- Already covered: live-loop lineage via `ChampionStore::with_ledger`; end-to-end live-path
+  scoring via `LiveDecisionBaseline` + `score_capabilities` + `promote_generation`.
+
+*Migration (Clip, "Hookshot"):*
+- Serve the layout, caption and packaging heads through `ExplorationPolicy::sample`, logging
+  logits and action.
+- Score candidates with `off_policy_eval` before promotion.
+- Bind the 24h autoloop and the 6h WM stores `with_ledger` for "Hookshot".
+- Register the hand blends and phrase lists as `Decider::HandTunedBlend` / `PhraseList` until
+  the heads replace them.
+- Model the publish invariants (compliance, A/V sync, profanity shield, members-only, dedupe)
+  as an `InvariantSet`.

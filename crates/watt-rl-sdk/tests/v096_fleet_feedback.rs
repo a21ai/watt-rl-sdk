@@ -969,3 +969,18 @@ fn champion_meta_keeps_lockbox_and_live_scores_separate() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exploration_sample_and_propensity_are_zero_alloc() {
+    assert_installed();
+    let eg = watt_rl_sdk::ExplorationPolicy::new(0.7, 0.15);
+    let logits = [0.2f32, -1.0, 1.5, 0.0, 0.3, 2.2];
+    let mut rng = Rng::from_seed(3);
+    let ((), allocs) = count_allocs(|| {
+        for _ in 0..1000 {
+            let (a, p) = eg.sample(&logits, &mut rng);
+            assert!(p > 0.0 && (eg.propensity(&logits, a) - p).abs() < 1e-6);
+        }
+    });
+    assert_eq!(allocs, 0);
+}

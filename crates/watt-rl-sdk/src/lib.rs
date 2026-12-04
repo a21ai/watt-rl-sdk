@@ -36,6 +36,7 @@ pub mod embed;
 pub mod engine;
 pub mod env;
 pub mod eval;
+pub mod explore;
 pub mod export;
 pub mod fleet;
 pub mod guard;
@@ -109,6 +110,9 @@ pub use eval::{
     latency_decay_ok, score_capabilities, summarize_episodes, summarize_episodes_in_place,
     tenant_stream_entity_key, CapabilityLockboxScore, CorrelatedEvalReport, EvalMetric,
     EvalSummary, HeadBinding, LiveDecisionBaseline, PolicyTapeEvaluator, Wt02LockboxEvaluator,
+};
+pub use explore::{
+    off_policy_eval, ExplorationPolicy, OffPolicyConfig, OffPolicyReport, EXPLORE_MAX_ACTIONS,
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use fleet::{

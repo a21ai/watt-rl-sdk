@@ -551,3 +551,113 @@ fn every_install_path_writes_the_project_ledger_once_and_backfill_covers_old_cha
     assert_eq!(rec.verdict, ExperimentVerdict::Held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exploration_policy_propensities_are_exact_and_ope_recovers_the_target_value() {
+    use watt_rl_sdk::{off_policy_eval, ExplorationPolicy, OffPolicyConfig, Rng};
+    // Exact propensities.
+    let eg = ExplorationPolicy::epsilon_greedy(0.15);
+    let l = [0.1f32, 2.0, -1.0];
+    assert!((eg.propensity(&l, 1) - (0.85 + 0.05)).abs() < 1e-6);
+    assert!((eg.propensity(&l, 0) - 0.05).abs() < 1e-6);
+    let sm = ExplorationPolicy::new(0.5, 0.1);
+    let mut p = [0.0f32; 3];
+    sm.probs_into(&l, &mut p);
+    assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    // Sampling frequencies match propensities.
+    let mut rng = Rng::from_seed(7);
+    let mut hits = [0usize; 3];
+    for _ in 0..20_000 {
+        let (a, pa) = eg.sample(&l, &mut rng);
+        assert!((pa - eg.propensity(&l, a)).abs() < 1e-6);
+        hits[a] += 1;
+    }
+    assert!((hits[1] as f32 / 20_000.0 - 0.90).abs() < 0.01);
+
+    // OPE: behavior = softmax(T=1) + 20% uniform over logged logits; reward 1 iff action 1.
+    let obs = 8;
+    let bytes = policy_bytes(obs, 16, 1.0);
+    let behavior = ExplorationPolicy::new(1.0, 0.2);
+    let mut tape = Vec::new();
+    for i in 0..6000usize {
+        let feats: Vec<f32> = (0..obs)
+            .map(|j| (((i * 13 + j * 7) % 17) as f32 / 17.0) - 0.5)
+            .collect();
+        let logged = [0.3f32 * ((i % 5) as f32 - 2.0), 0.0];
+        let (a, _) = behavior.sample(&logged, &mut rng);
+        let seq = i as u64 + 1;
+        let mut d = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Decision, 1_760_000_000_000 + i as i64)
+            .tenant((i % 3) as u32)
+            .features(&feats)
+            .actions(&[a as i32])
+            .logits(&logged)
+            .decision_seq(seq)
+            .encode_into(&mut d)
+            .unwrap();
+        tape.push(d);
+        let mut r = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Reward, 1_760_000_000_000 + i as i64)
+            .actions(&[seq as u32 as i32, (seq >> 32) as u32 as i32])
+            .reward(if a == 1 { 1.0 } else { 0.0 })
+            .encode_into(&mut r)
+            .unwrap();
+        tape.push(r);
+    }
+    let refs: Vec<&[u8]> = tape.iter().map(Vec::as_slice).collect();
+
+    // Ground truth: how often the greedy candidate picks action 1 (stepping in tape order).
+    let mut truth_ev =
+        PolicyTapeEvaluator::from_bytes_verified(&bytes, 0x51, obs, ComputeBudget::fast()).unwrap();
+    let (mut ones, mut n) = (0usize, 0usize);
+    for raw in &refs {
+        let r = TapeRecordRef::decode(raw).unwrap();
+        if r.kind != RecordKind::Decision {
+            continue;
+        }
+        truth_ev
+            .step_record_heads(&r, |h, out| {
+                if h == 0 {
+                    n += 1;
+                    if out[1] > out[0] {
+                        ones += 1;
+                    }
+                }
+            })
+            .unwrap();
+    }
+    let truth = ones as f32 / n as f32;
+
+    let mut cand =
+        PolicyTapeEvaluator::from_bytes_verified(&bytes, 0x51, obs, ComputeBudget::fast()).unwrap();
+    let rep = off_policy_eval(
+        &mut cand,
+        &refs,
+        &OffPolicyConfig::new(behavior, ExplorationPolicy::greedy()),
+    );
+    assert_eq!(rep.usable, 6000);
+    assert_eq!(rep.missing_logs, 0);
+    assert!(
+        (rep.snips.estimate - truth).abs() < 0.05,
+        "snips {} vs truth {truth}",
+        rep.snips.estimate
+    );
+    assert!(rep.snips.lcb <= rep.snips.estimate);
+}
+
+#[test]
+fn spearman_metric_for_rank_heads() {
+    assert!(
+        (EvalMetric::Spearman.compute(&[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0]) - 1.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (EvalMetric::Spearman.compute(&[1.0, 2.0, 3.0, 4.0], &[4.0, 3.0, 2.0, 1.0]) + 1.0).abs()
+            < 1e-12
+    );
+    assert_eq!(
+        EvalMetric::Spearman.direction(),
+        MetricDirection::HigherIsBetter
+    );
+}

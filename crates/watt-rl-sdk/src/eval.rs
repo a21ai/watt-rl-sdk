@@ -593,6 +593,8 @@ pub enum EvalMetric {
     Rmse,
     /// Fraction of `round(pred) == round(label)`. Higher is better.
     Accuracy,
+    /// Spearman rank correlation (tie-aware) for rank/value heads. Higher is better.
+    Spearman,
 }
 
 impl EvalMetric {
@@ -603,13 +605,16 @@ impl EvalMetric {
             Self::Mae => "mae",
             Self::Rmse => "rmse",
             Self::Accuracy => "accuracy",
+            Self::Spearman => "spearman",
         }
     }
 
     #[must_use]
     pub const fn direction(self) -> crate::lineage::MetricDirection {
         match self {
-            Self::RocAuc | Self::Accuracy => crate::lineage::MetricDirection::HigherIsBetter,
+            Self::RocAuc | Self::Accuracy | Self::Spearman => {
+                crate::lineage::MetricDirection::HigherIsBetter
+            }
             Self::Mae | Self::Rmse => crate::lineage::MetricDirection::LowerIsBetter,
         }
     }
@@ -625,6 +630,10 @@ impl EvalMetric {
             Self::RocAuc => {
                 let (p, l): (Vec<f32>, Vec<bool>) = rows.map(|(&p, &l)| (p, l >= 0.5)).unzip();
                 f64::from(crate::metrics::roc_auc(&p, &l))
+            }
+            Self::Spearman => {
+                let (p, l): (Vec<f32>, Vec<f32>) = rows.map(|(&p, &l)| (p, l)).unzip();
+                spearman(&p, &l)
             }
             Self::Mae | Self::Rmse | Self::Accuracy => {
                 let mut n = 0usize;
@@ -753,7 +762,9 @@ pub fn score_capabilities(
             let rows = labels[i].len();
             let leak_suspected = rows >= 100
                 && match b.metric {
-                    EvalMetric::RocAuc | EvalMetric::Accuracy => candidate >= 0.999,
+                    EvalMetric::RocAuc | EvalMetric::Accuracy | EvalMetric::Spearman => {
+                        candidate >= 0.999
+                    }
                     EvalMetric::Mae | EvalMetric::Rmse => candidate <= 1e-6,
                 };
             CapabilityLockboxScore {
@@ -768,4 +779,44 @@ pub fn score_capabilities(
             }
         })
         .collect()
+}
+
+fn average_ranks(v: &[f32]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_unstable_by(|&a, &b| v[a].total_cmp(&v[b]));
+    let mut ranks = vec![0.0f64; v.len()];
+    let mut i = 0usize;
+    while i < idx.len() {
+        let mut j = i + 1;
+        while j < idx.len() && v[idx[j]] == v[idx[i]] {
+            j += 1;
+        }
+        let r = (i + j + 1) as f64 / 2.0;
+        for &k in &idx[i..j] {
+            ranks[k] = r;
+        }
+        i = j;
+    }
+    ranks
+}
+
+/// Tie-aware Spearman rank correlation (`NaN` for fewer than 2 rows or zero variance).
+fn spearman(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    if n < 2 {
+        return f64::NAN;
+    }
+    let ra = average_ranks(&a[..n]);
+    let rb = average_ranks(&b[..n]);
+    let mean = (n as f64 + 1.0) / 2.0;
+    let (mut cov, mut va, mut vb) = (0.0f64, 0.0f64, 0.0f64);
+    for (x, y) in ra.iter().zip(&rb) {
+        cov += (x - mean) * (y - mean);
+        va += (x - mean) * (x - mean);
+        vb += (y - mean) * (y - mean);
+    }
+    if va <= 0.0 || vb <= 0.0 {
+        return f64::NAN;
+    }
+    cov / (va.sqrt() * vb.sqrt())
 }
