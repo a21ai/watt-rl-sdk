@@ -128,9 +128,15 @@ behavior fixes are marked **behavior change**; API breaks (allowed for this WIP)
     | obs 32, H 128 | 16–20 M rec/s | 40–46 k rec/s, 18 allocs/rec | 22–25 k rec/s | 93–98 k rec/s, p50 10.2 µs/rec, 0 allocs |
     | obs 64, H 256 | 23–25 M rec/s | 14 k rec/s, 18 allocs/rec | 7.5–8.2 k rec/s | 28–30 k rec/s, p50 33–36 µs/rec, 0 allocs |
 
-    The fleet's reported 159–313 rec/s is below every SDK pattern measured here, so the
-    remaining gap is in the calling code (not identified yet: the project and code path behind
-    those numbers were not available). The SDK floor is now the MinGRU trunk GEMV
+    Root-caused against the real report (Area21 OS `area21-tape eval`, 249,161 lockbox rows,
+    `gen2_tenant_posw.wrl7`, which is a raw `deltanet` SafeTensors checkpoint: H=256, L=2,
+    4 heads). The real run now takes **13.7 s = 18,159 rec/s** and matches the SDK microbench on the
+    same file (56.6 µs/rec, 17.7k rec/s at `loops=1`; 100 µs/rec at `loops=2`; 0 allocs per
+    record; `new_state` 0.4 µs; load 2.9 ms once). A `sample` profile is ~100% DeltaNet
+    `matvec_fma4` / `run_layer`. The reported 159–313 rec/s does not reproduce with the current
+    binary; it was most likely measured on an older build or a contended machine. Real-checkpoint
+    bench: `WATT_BENCH_MODEL=<path> cargo test --release -p watt-rl-sdk --test v096_fleet_feedback
+    bench_real_checkpoint -- --ignored --nocapture`. The SDK floor is now the MinGRU trunk GEMV
     (~10 µs at H=128, L=2). A 4-entity `step_trunk_batch4` path was tried and dropped: no
     measurable gain, because the kernel is compute-bound, not bandwidth-bound. Benchmarks use
     a std-only harness (p50 / max-of-5 / allocs per op) to keep 0 new dependencies; criterion

@@ -806,3 +806,53 @@ fn export_cabi_env_extra_constructor_and_truncation() {
         sdk_v096_trunc_easy_free(e);
     }
 }
+
+/// `WATT_BENCH_MODEL=/path/model cargo test --release -p watt-rl-sdk --test v096_fleet_feedback bench_real_checkpoint -- --ignored --nocapture`
+#[test]
+#[ignore = "needs WATT_BENCH_MODEL"]
+fn bench_real_checkpoint_step() {
+    let Ok(path) = std::env::var("WATT_BENCH_MODEL") else {
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let t0 = Instant::now();
+    let (pol, _) = RuntimePolicy::from_bytes_verified(&bytes, 0, 0, false).unwrap();
+    eprintln!(
+        "[real] load {:?} arch={} in_dim={} heads={}",
+        t0.elapsed(),
+        pol.arch_name(),
+        pol.input_dim(),
+        pol.num_heads()
+    );
+    let mut st = pol.new_state(1);
+    let obs = vec![0.1f32; pol.input_dim()];
+    let mut buf = vec![0.0f32; 16];
+    for loops in [1u8, 2] {
+        let budget = ComputeBudget::looped(loops);
+        let n = 2000;
+        let t0 = Instant::now();
+        let ((), allocs) = count_allocs(|| {
+            for _ in 0..n {
+                pol.step_vector(&obs, &mut st, budget, &mut buf).unwrap();
+                for h in 1..pol.num_heads() {
+                    let d = pol.head_output_dim(h).unwrap();
+                    pol.head_logits(h, &st, &mut buf[..d]).unwrap();
+                }
+            }
+        });
+        let ns = t0.elapsed().as_nanos() as f64 / n as f64;
+        eprintln!(
+            "[real] loops={loops}: {ns:.0} ns/rec ({:.0} rec/s), allocs/rec={:.2}",
+            1e9 / ns,
+            allocs as f64 / n as f64
+        );
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let _ = pol.new_state(1);
+        }
+        eprintln!(
+            "[real] new_state: {:.0} ns",
+            t0.elapsed().as_nanos() as f64 / 200.0
+        );
+    }
+}
