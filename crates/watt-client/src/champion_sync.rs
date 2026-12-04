@@ -71,6 +71,9 @@ struct PresignPutBatchResp {
 struct PresignGetBatchReq<'a> {
     project: &'a str,
     keys: &'a [&'a str],
+    /// Keys are absolute fleet-bucket keys (`blobs/sha256/...`), not under `<project>/`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    absolute: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -610,11 +613,12 @@ impl R2ChampionWatcher {
             }
         }
 
-        let Some(wrl6_bytes) = self.fetch_object_opt(&manifest.artifact_key)? else {
-            return Err(format!(
-                "remote champion artifact `{}` not found (404)",
-                manifest.artifact_key
-            ));
+        let (key, absolute) = manifest
+            .blob_key
+            .as_deref()
+            .map_or((manifest.artifact_key.as_str(), false), |b| (b, true));
+        let Some(wrl6_bytes) = self.fetch_object_at(key, absolute)? else {
+            return Err(format!("remote champion artifact `{key}` not found (404)"));
         };
 
         // 1. Verify SHA-256 strictly before touching disk.
@@ -750,16 +754,25 @@ impl R2ChampionWatcher {
     }
 
     fn fetch_object_opt(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.fetch_object_at(key, false)
+    }
+
+    /// `key` under `<project>/`, or an absolute fleet-bucket key.
+    fn fetch_object_at(&self, key: &str, absolute: bool) -> Result<Option<Vec<u8>>, String> {
         match &self.transport {
             DatasetTransport::Direct(r2) => {
-                let r2_key = format!("{}/{key}", self.project);
+                let r2_key = if absolute {
+                    key.to_string()
+                } else {
+                    format!("{}/{key}", self.project)
+                };
                 let url = r2.presign_url("GET", &r2_key, 300);
                 get_bytes_with_retry(&self.agent, &url, &format!("R2 GET {r2_key}"))
             }
             DatasetTransport::WattPresign {
                 presign_url,
                 auth_header,
-            } => self.fetch_keyless_opt(presign_url, auth_header, key),
+            } => self.fetch_keyless_opt(presign_url, auth_header, key, absolute),
         }
     }
 
@@ -768,6 +781,7 @@ impl R2ChampionWatcher {
         presign_url: &str,
         auth_header: &str,
         key: &str,
+        absolute: bool,
     ) -> Result<Option<Vec<u8>>, String> {
         // Primary contract: POST {base_url}/v1/datasets/presign-get
         //   { "project": "<project>", "keys": ["<key>"] }
@@ -776,6 +790,7 @@ impl R2ChampionWatcher {
         let req = PresignGetBatchReq {
             project: &self.project,
             keys: &[key],
+            absolute,
         };
         let body = serde_json::to_string(&req)
             .map_err(|e| format!("champion presign-get encode failed: {e}"))?;

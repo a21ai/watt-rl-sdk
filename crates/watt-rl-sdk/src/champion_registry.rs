@@ -100,6 +100,14 @@ pub struct ChampionManifest {
     /// Serving decision-gate thresholds that ship with this champion (`v0.9.6`).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub gates: crate::fleet::DecisionGates,
+    /// Absolute key of the checkpoint in the fleet bucket (`blobs/sha256/<sha256>`, written
+    /// once by the training job). When set it wins over `artifact_key`: Watt publishes the
+    /// manifest without copying the bytes (storage rule).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub blob_key: Option<String>,
 }
 
 impl Default for ChampionManifest {
@@ -119,6 +127,7 @@ impl Default for ChampionManifest {
             arch: None,
             loops: None,
             gates: crate::fleet::DecisionGates::default(),
+            blob_key: None,
         }
     }
 }
@@ -131,7 +140,10 @@ impl ChampionManifest {
     pub fn artifact_ref(&self, bucket: Option<&str>) -> crate::wire::ArtifactRef {
         crate::wire::ArtifactRef {
             bucket: bucket.map(str::to_string),
-            key: self.artifact_key.clone(),
+            key: self
+                .blob_key
+                .clone()
+                .unwrap_or_else(|| self.artifact_key.clone()),
             sha256: self.sha256.clone(),
             bytes: self.size_bytes,
             kind: crate::wire::ArtifactKind::Model,
@@ -149,6 +161,13 @@ impl ChampionManifest {
                 "champion manifest sha256 must be 64 hex chars, got `{}`",
                 self.sha256
             ));
+        }
+        let unsafe_key = |k: &str| k.starts_with('/') || k.contains("..") || k.contains('\\');
+        if let Some(b) = &self.blob_key {
+            if b.is_empty() || unsafe_key(b) {
+                return Err(format!("champion manifest has unsafe blob_key `{b}`"));
+            }
+            return Ok(());
         }
         if self.artifact_key.is_empty()
             || self.artifact_key.starts_with('/')
@@ -252,6 +271,11 @@ impl ChampionManifest {
         if let Some(l) = self.loops {
             let _ = write!(out, ",\"loops\":{l}");
         }
+        if let Some(b) = &self.blob_key {
+            out.push_str(",\"blob_key\":\"");
+            push_json_esc(&mut out, b);
+            out.push('"');
+        }
         if !self.gates.is_empty() {
             out.push_str(",\"gates\":");
             out.push_str(&self.gates.to_json_object());
@@ -280,6 +304,13 @@ impl ChampionManifest {
                 "sha256" => m.sha256 = p.parse_string()?,
                 "schema_hash" => m.schema_hash = p.parse_u64()?,
                 "artifact_key" => m.artifact_key = p.parse_string()?,
+                "blob_key" => {
+                    m.blob_key = if p.consume_null() {
+                        None
+                    } else {
+                        Some(p.parse_string()?)
+                    };
+                }
                 "size_bytes" => m.size_bytes = p.parse_u64()?,
                 "lockbox_score" => m.lockbox_score = p.parse_f64()?,
                 "source" => m.source = p.parse_string()?,
@@ -822,6 +853,7 @@ mod tests {
             arch: Some("mingru".to_string()),
             loops: Some(2),
             gates: crate::fleet::DecisionGates::new().with("min_prob", 0.5),
+            blob_key: None,
         };
         assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
         manifest.validate().unwrap();
@@ -848,5 +880,32 @@ mod tests {
         assert!(manifest
             .verify_wmd1_schema(&bytes, Some(0x1111_2222_3333_4444))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod blob_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_key_manifest_roundtrips_and_validates_without_artifact_key() {
+        let m = ChampionManifest {
+            generation: 3,
+            sha256: "a".repeat(64),
+            blob_key: Some(format!("blobs/sha256/{}", "a".repeat(64))),
+            ..Default::default()
+        };
+        m.validate().unwrap();
+        let back = ChampionManifest::from_json(&m.to_json()).unwrap();
+        assert_eq!(back.blob_key, m.blob_key);
+        assert_eq!(
+            back.artifact_ref(None).key,
+            format!("blobs/sha256/{}", "a".repeat(64))
+        );
+        let bad = ChampionManifest {
+            blob_key: Some("../x".into()),
+            ..m
+        };
+        assert!(bad.validate().is_err());
     }
 }
