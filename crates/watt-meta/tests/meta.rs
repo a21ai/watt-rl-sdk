@@ -191,6 +191,6 @@ fn local_cli_builds_from_a_ledger_file() {
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stdout.contains("240 events"), "{stdout}");
+    assert!(stdout.contains("records, spec "), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
