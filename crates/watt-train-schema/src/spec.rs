@@ -526,8 +526,8 @@ pub const MIN_JUDGED_ROWS: u64 = 20;
 /// Promotion rule (invariant 5): **Promote** on a strict beat on every outcome over the better
 /// of the rescored champion and the live path, with a positive LCB where computed; **Hold**
 /// when every outcome beats but some LCB is not positive; otherwise **Reject**. A suspected
-/// leak or a non-finite score rejects. With no champion and no live path (first model), any
-/// finite score promotes. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox rows are
+/// leak or a non-finite score rejects. With no champion and no live path, any finite score
+/// promotes. A project with no champion at all seeds Gen 1 through [`bootstrap`] instead. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox rows are
 /// noted and skipped; if every outcome is skipped the job rejects.
 #[must_use]
 pub fn decide(eval: &JobEval) -> Decision {
@@ -587,6 +587,47 @@ pub fn decide(eval: &JobEval) -> Decision {
     };
     reasons.extend(skipped);
     Decision { kind, reasons }
+}
+
+/// [`bootstrap`]'s reason on the promoted ledger row.
+pub const BOOTSTRAP_REASON: &str = "bootstrap: first champion (no incumbent)";
+
+/// The single exception to "only the lockbox promotes" (and still lockbox-scored): a project
+/// with **no champion yet** seeds Gen 1 from its eval'd candidates. Returns the index into
+/// `evals` of the one with the highest primary-head (the spec's first outcome) lockbox score,
+/// among those with a finite primary score and no head leak-suspected, and a Promote decision
+/// with [`BOOTSTRAP_REASON`] for MC to ledger. Ties go to the smaller `job_id`. `None` when any
+/// eval carries a champion (Gen 2+ is [`decide`]'s strict beat) or nothing qualifies.
+/// Capabilities stay shadow: this picks the champion, it never flips a capability live.
+#[must_use]
+pub fn bootstrap(evals: &[JobEval]) -> Option<(usize, Decision)> {
+    if evals
+        .iter()
+        .any(|e| e.champion_sha256.is_some() || e.outcomes.iter().any(|o| o.champion.is_some()))
+    {
+        return None;
+    }
+    let primary = |e: &JobEval| {
+        let p = e.outcomes.first()?;
+        (p.candidate.is_finite() && !e.outcomes.iter().any(|o| o.leak_suspected))
+            .then_some(p.candidate)
+    };
+    let best = evals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((i, primary(e)?)))
+        .max_by(|(i, a), (j, b)| {
+            a.total_cmp(b)
+                .then_with(|| evals[*j].job_id.cmp(&evals[*i].job_id))
+        })?
+        .0;
+    Some((
+        best,
+        Decision {
+            kind: DecisionKind::Promote,
+            reasons: vec![BOOTSTRAP_REASON.to_string()],
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -840,5 +881,42 @@ pub(crate) mod tests {
         );
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
+
+        // Bootstrap: no incumbent → the best primary-head score is Gen 1 (watt-meta's sweep).
+        let job = |id: &str, auc: f64, nmae: f64| {
+            let mut e = ev(vec![
+                o("promoted", auc, None, Some(0.5)),
+                o("elo", nmae, None, None),
+            ]);
+            e.job_id = id.into();
+            e
+        };
+        let sweep = [
+            job("002", 0.542, -0.0234),
+            job("003", 0.686, -0.0555),
+            job("004", 0.581, -0.0262),
+        ];
+        let (i, d) = bootstrap(&sweep).expect("no champion");
+        assert_eq!(sweep[i].job_id, "003", "primary head wins, not the others");
+        assert_eq!(d.kind, DecisionKind::Promote);
+        assert_eq!(d.reasons, [BOOTSTRAP_REASON]);
+        let mut leaky = sweep.clone();
+        leaky[1].outcomes[1].leak_suspected = true;
+        assert_eq!(
+            leaky[bootstrap(&leaky).unwrap().0].job_id,
+            "004",
+            "leak guard"
+        );
+        let tie = [job("b", 0.6, 0.0), job("a", 0.6, 0.0)];
+        assert_eq!(
+            tie[bootstrap(&tie).unwrap().0].job_id,
+            "a",
+            "ties: smaller job_id"
+        );
+        let mut gen2 = sweep.clone();
+        gen2[0].champion_sha256 = Some("c".repeat(64));
+        assert!(bootstrap(&gen2).is_none(), "an incumbent means strict beat");
+        assert!(bootstrap(&[job("x", f64::NAN, 0.0)]).is_none());
+        assert!(bootstrap(&[]).is_none());
     }
 }
