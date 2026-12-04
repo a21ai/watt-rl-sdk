@@ -36,9 +36,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
     ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
-    ("try", "<project> --outcome 'name=<query>' [--reward 'act=<query>']", "preview an outcome/reward edit on Watt"),
-    ("train", "<project> [--model M]", "start a training sweep (the one way training starts); prints job ids, follow with runs"),
-    ("backtest", "<project> <outcome>", "backtest an outcome on Watt"),
+    ("try", "<project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']", "train on an edited copy of the project's spec (operator key); its jobs never promote, follow with runs"),
+    ("train", "<project> [--model M]", "start a training sweep (operator key; the one way training starts); prints job ids, follow with runs"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator key; ledgered)"),
 ];
 
@@ -119,10 +118,6 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("status") => get(&format!("/v1/projects/{}", pos(rest, 0)?)),
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
-        Some("backtest") => post(
-            &format!("/v1/projects/{}/backtest", pos(rest, 0)?),
-            &format!("{{\"outcome\":{}}}", js(pos(rest, 1)?)),
-        ),
         Some("rollback") => rollback(rest),
         _ => Err(USAGE.to_string()),
     }
@@ -298,6 +293,21 @@ fn render(cmd: &str, out: &str) -> String {
             return s;
         }
     }
+    match cmd {
+        "train" => {
+            train_text(&v, &mut s);
+            return s;
+        }
+        "try" => {
+            try_text(&v, &mut s);
+            return s;
+        }
+        "audit" => {
+            audit_text(&v, &mut s);
+            return s;
+        }
+        _ => {}
+    }
     if cmd == "status" {
         if let Some(Value::Arr(caps)) = field(&v, "capabilities") {
             status_text(&v, caps, &mut s);
@@ -470,8 +480,20 @@ fn grid(header: &[String], cells: &[Vec<String>], indent: usize, out: &mut Strin
 
 // ------------------------------------------------------------------------------- Watt APIs
 
-fn http(method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
-    let cfg = WattConfig::from_env(Some("watt-rl"))?;
+/// `train`, `try` and `rollback` change what Watt runs or serves: they carry the operator key
+/// (`operator: Some(command)`); every read carries the read key.
+fn http(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    operator: Option<&str>,
+) -> Result<String, String> {
+    let cfg = match operator {
+        None => WattConfig::from_env(Some("watt-rl"))?,
+        Some(cmd) => {
+            WattConfig::operator_from_env(Some("watt-rl")).ok_or_else(|| operator_key(cmd))?
+        }
+    };
     let url = format!("{}{path}", cfg.base_url.trim_end_matches('/'));
     let req = cfg
         .agent()
@@ -497,14 +519,21 @@ fn http(method: &str, path: &str, body: Option<&str>) -> Result<String, String> 
         }
         Err(e) => Err(format!("{method} {url}: {e}")),
     }
+    .map_err(|e| match operator {
+        Some(cmd) if e.contains(": HTTP 403") => operator_key(cmd),
+        _ => e,
+    })
+}
+
+fn operator_key(cmd: &str) -> String {
+    format!(
+        "{cmd} needs the operator key (WATT_OPERATOR_KEY / ~/.config/watt/operator.key); \
+         keys are minted by ops — ask ops"
+    )
 }
 
 fn get(path: &str) -> Result<String, String> {
-    http("GET", path, None)
-}
-
-fn post(path: &str, body: &str) -> Result<String, String> {
-    http("POST", path, Some(body))
+    http("GET", path, None, None)
 }
 
 fn model_q(args: &[String]) -> String {
@@ -596,7 +625,7 @@ fn compare(args: &[String]) -> Result<String, String> {
     ))?)
     .map_err(|e| e.to_string())?;
     use watt_rl_sdk::wire::Direction;
-    type Scores = BTreeMap<String, (f64, Option<Direction>)>;
+    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>)>;
     let score = |run: &str| -> Result<Scores, String> {
         let mine: Vec<_> = rows
             .iter()
@@ -613,7 +642,10 @@ fn compare(args: &[String]) -> Result<String, String> {
         }
         let s: Scores = mine
             .iter()
-            .filter_map(|r| Some((r.capability.clone(), (r.score?, r.direction))))
+            .filter_map(|r| {
+                let lockbox = r.lockbox.as_deref();
+                Some((r.capability.clone(), (r.score?, r.direction, lockbox)))
+            })
             .collect();
         if s.is_empty() {
             let why = mine.iter().find_map(|r| {
@@ -636,12 +668,37 @@ fn compare(args: &[String]) -> Result<String, String> {
         Ok(s)
     };
     let (sa, sb) = (score(a)?, score(b)?);
+    // The newer of two lockboxes: the one the ledger used last.
+    let last_used = |lb: &str| {
+        rows.iter()
+            .filter(|r| r.lockbox.as_deref() == Some(lb))
+            .map(|r| r.ts_ms)
+            .max()
+    };
     let mut out = String::from("[");
-    for (i, (cap, (va, dir))) in sa.iter().enumerate() {
-        let vb = sb.get(cap).map(|x| x.0);
+    for (i, (cap, (va, dir, la))) in sa.iter().enumerate() {
+        let (vb, lb) = (sb.get(cap).map(|x| x.0), sb.get(cap).and_then(|x| x.2));
         if i > 0 {
             out.push(',');
         }
+        let comparable = vb.is_none() || la == &lb;
+        let warning = match (comparable, la, lb) {
+            (true, ..) => String::new(),
+            (false, Some(x), Some(y)) => {
+                let newer = if last_used(y) > last_used(x) { b } else { a };
+                format!(
+                    ",\"warning\":{}",
+                    js(&format!(
+                        "scores are not comparable: lockbox {x} vs {y}; {newer}, scored on the \
+                         newer lockbox, is the fair one (rescore the other on it)"
+                    ))
+                )
+            }
+            (false, ..) => format!(
+                ",\"warning\":{}",
+                js("scores may not be comparable: one run has no lockbox recorded")
+            ),
+        };
         let lower = dir.or(sb.get(cap).and_then(|x| x.1)) == Some(Direction::LowerIsBetter);
         let better = vb.map_or("null", |vb| match (vb - va).partial_cmp(&0.0) {
             Some(std::cmp::Ordering::Equal) | None => "\"=\"",
@@ -649,11 +706,13 @@ fn compare(args: &[String]) -> Result<String, String> {
             _ => "\"a\"",
         });
         out.push_str(&format!(
-            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better}}}",
+            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{},\"comparable\":{comparable}{warning}}}",
             js(cap),
             num(*va),
             vb.map_or("null".into(), num),
             vb.map_or("null".into(), |v| sig(v - va, 4)),
+            la.map_or("null".into(), js),
+            lb.map_or("null".into(), js),
         ));
     }
     out.push(']');
@@ -672,7 +731,12 @@ fn rollback(args: &[String]) -> Result<String, String> {
     let reason = opt(args, "--reason").ok_or("--reason is required (it is ledgered)")?;
     let req = RollbackRequest::new(&model, generation, &reason);
     req.validate().map_err(|e| e.to_string())?;
-    post(&format!("/v1/projects/{p}/rollback"), &req.to_json())
+    http(
+        "POST",
+        &format!("/v1/projects/{p}/rollback"),
+        Some(&req.to_json()),
+        Some("rollback"),
+    )
 }
 
 /// Start a training sweep: `POST /v1/projects/{p}/train[?model=M]`. Mission Control plans it
@@ -680,9 +744,19 @@ fn rollback(args: &[String]) -> Result<String, String> {
 /// this is the one way training starts (Watt never retrains on its own). Prints the job ids;
 /// follow them with `watt-rl runs`.
 fn train(args: &[String]) -> Result<String, String> {
-    let p = pos(args, 0)?;
-    post(&format!("/v1/projects/{p}/train{}", model_q(args)), "{}").map_err(|e| {
-        if e.contains("409") {
+    start_sweep("train", pos(args, 0)?, &model_q(args))
+}
+
+/// `POST /v1/projects/{p}/train{query}` with the operator key; a 409 is a sweep in flight.
+fn start_sweep(cmd: &str, p: &str, query: &str) -> Result<String, String> {
+    http(
+        "POST",
+        &format!("/v1/projects/{p}/train{query}"),
+        Some("{}"),
+        Some(cmd),
+    )
+    .map_err(|e| {
+        if e.contains(": HTTP 409") {
             format!("a sweep is already running for {p}: follow it with `watt-rl runs {p}` ({e})")
         } else {
             e
@@ -690,28 +764,154 @@ fn train(args: &[String]) -> Result<String, String> {
     })
 }
 
-fn try_spec(args: &[String]) -> Result<String, String> {
-    let p = pos(args, 0)?;
-    let mut edits = Vec::new();
-    for (flag, kind) in [("--outcome", "outcome"), ("--reward", "reward")] {
-        if let Some(e) = opt(args, flag) {
-            let (name, query) = e.split_once('=').ok_or("edit as name=<query>")?;
-            // Watt gets the canonical form, whatever spelling the shell had.
-            let query = Query::parse(query)?.to_string();
-            edits.push(format!(
-                "{{\"kind\":\"{kind}\",\"name\":{},\"query\":{}}}",
-                js(name),
-                js(&query)
-            ));
+/// `train`'s reply: one line per job, the refused candidates with their reason, the follow
+/// command.
+fn train_text(v: &Value, out: &mut String) {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_else(|| "-".into());
+    let header: Vec<String> = ["job_id", "feature", "arch", "hidden", "name"]
+        .map(String::from)
+        .to_vec();
+    let jobs = match field(v, "jobs") {
+        Some(Value::Arr(a)) => a.as_slice(),
+        _ => &[],
+    };
+    let cells: Vec<Vec<String>> = jobs
+        .iter()
+        .map(|j| header.iter().map(|k| s(j, k)).collect())
+        .collect();
+    if cells.is_empty() {
+        out.push_str("no jobs started\n");
+    } else {
+        grid(&header, &cells, 0, out);
+    }
+    if let Some(Value::Arr(refused)) = field(v, "refused") {
+        for r in refused {
+            let what = ["feature", "name", "arch"]
+                .iter()
+                .find_map(|k| field(r, k).and_then(scalar))
+                .unwrap_or_default();
+            let why = field(r, "reason").map_or_else(|| compact(r), compact);
+            let _ = writeln!(out, "refused {what}: {why}");
         }
     }
-    if edits.is_empty() {
-        return Err("try needs --outcome or --reward".into());
+    if let Some(f) = field(v, "follow").and_then(scalar) {
+        let _ = writeln!(out, "follow: {f}");
     }
-    post(
-        &format!("/v1/projects/{p}/try"),
-        &format!("{{\"edits\":[{}]}}", edits.join(",")),
-    )
+}
+
+/// Train on an edited copy of the project's spec: `GET /v1/projects/{p}/spec`, replace the
+/// named outcome's query (`--outcome name=<query>`) or act's reward (`--reward act=<query>`),
+/// check it as the spec build does, store it (`POST /v1/rl/specs`, id `spec.version_id()`) and
+/// start a sweep labelled by it (`POST /v1/projects/{p}/train?model=M&spec=<id>`). Mission
+/// Control names those jobs `…-try` and caps them at Hold: they never promote. To adopt the
+/// edit, change the project code and sync.
+fn try_spec(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let flags = |name: &str| {
+        args.windows(2)
+            .filter(|w| w[0] == name)
+            .map(|w| w[1].clone())
+            .collect::<Vec<_>>()
+    };
+    let (outcomes, rewards) = (flags("--outcome"), flags("--reward"));
+    if outcomes.is_empty() && rewards.is_empty() {
+        return Err("try needs --outcome 'name=<query>' or --reward 'act=<query>'".into());
+    }
+    let get_spec = http("GET", &format!("/v1/projects/{p}/spec"), None, Some("try"))?;
+    let mut spec = ProjectSpec::from_json(&get_spec).map_err(|e| format!("{p} spec: {e}"))?;
+    let mut diff = Vec::new();
+    for (edit, act) in outcomes
+        .iter()
+        .map(|e| (e, false))
+        .chain(rewards.iter().map(|e| (e, true)))
+    {
+        let (name, query) = edit
+            .split_once('=')
+            .ok_or_else(|| format!("`{edit}`: write the edit as name=<query>"))?;
+        let name = name.trim();
+        // Stored in canonical form, whatever spelling the shell had.
+        let query = spec
+            .events
+            .check_query(query)
+            .map_err(|e| format!("{name}: {e}"))?
+            .to_string();
+        let slot = if act {
+            spec.acts
+                .iter_mut()
+                .find(|a| a.name == name)
+                .map(|a| &mut a.reward)
+        } else {
+            spec.outcomes
+                .iter_mut()
+                .find(|o| o.name == name)
+                .map(|o| &mut o.query)
+        };
+        let Some(slot) = slot else {
+            let (kind, heads): (&str, Vec<&str>) = if act {
+                ("act", spec.acts.iter().map(|a| a.name.as_str()).collect())
+            } else {
+                (
+                    "outcome",
+                    spec.outcomes.iter().map(|o| o.name.as_str()).collect(),
+                )
+            };
+            return Err(format!(
+                "no {kind} `{name}` in {p} ({kind}s: {})",
+                if heads.is_empty() {
+                    "none".into()
+                } else {
+                    heads.join(", ")
+                }
+            ));
+        };
+        let old = std::mem::replace(slot, query.clone());
+        if old == query {
+            return Err(format!("{name}: the query is unchanged ({query})"));
+        }
+        diff.push(format!(
+            "{{\"head\":{},\"kind\":\"{}\",\"old\":{},\"new\":{}}}",
+            js(name),
+            if act { "reward" } else { "outcome" },
+            js(&old),
+            js(&query)
+        ));
+    }
+    spec.validate().map_err(|e| e.to_string())?;
+    let id = spec.version_id();
+    http("POST", "/v1/rl/specs", Some(&spec.to_json()), Some("try"))?;
+    let model = opt(args, "--model").unwrap_or_else(|| spec.model.clone());
+    let reply = start_sweep("try", p, &format!("?model={model}&spec={id}"))?;
+    Ok(format!(
+        "{{\"spec\":{},\"diff\":[{}],\"reply\":{reply},\"note\":{}}}",
+        js(&id),
+        diff.join(","),
+        js(TRY_NOTE)
+    ))
+}
+
+const TRY_NOTE: &str = "try jobs never promote (capped at Hold); to adopt the edit, change \
+                        the project code and sync";
+
+/// `try`: the spec diff, `train`'s reply, the note.
+fn try_text(v: &Value, out: &mut String) {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_default();
+    let _ = writeln!(out, "spec {}:", s(v, "spec"));
+    if let Some(Value::Arr(diff)) = field(v, "diff") {
+        for d in diff {
+            let _ = writeln!(
+                out,
+                "  {} ({}): {} -> {}",
+                s(d, "head"),
+                s(d, "kind"),
+                s(d, "old"),
+                s(d, "new")
+            );
+        }
+    }
+    if let Some(r) = field(v, "reply") {
+        train_text(r, out);
+    }
+    let _ = writeln!(out, "note: {}", s(v, "note"));
 }
 
 // ------------------------------------------------------------------------------- audit
@@ -780,6 +980,46 @@ fn audit(args: &[String]) -> Result<String, String> {
     }
     out.push_str("]}");
     Ok(out)
+}
+
+/// `audit` text: per head a `head:` line with its total, then one row per disagreement.
+fn audit_text(v: &Value, out: &mut String) {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_else(|| "-".into());
+    let n = |x: &Value, k: &str| s(x, k).parse().map_or_else(|_| "-".into(), |f| sig(f, 4));
+    let _ = writeln!(out, "job {}", s(v, "job_id"));
+    let header: Vec<String> = ["event_ref", "entity", "time", "label", "score", "conf"]
+        .map(String::from)
+        .to_vec();
+    let Some(Value::Arr(heads)) = field(v, "heads") else {
+        return;
+    };
+    for h in heads {
+        let rows = match field(h, "rows") {
+            Some(Value::Arr(a)) => a.as_slice(),
+            _ => &[],
+        };
+        let _ = writeln!(
+            out,
+            "{}: {} disagreements, top {}",
+            s(h, "head"),
+            s(h, "total"),
+            rows.len()
+        );
+        let cells: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    s(r, "event_ref"),
+                    s(r, "entity"),
+                    s(r, "ts_ms").parse().map_or_else(|_| "-".into(), iso),
+                    n(r, "label"),
+                    n(r, "score"),
+                    n(r, "confidence"),
+                ]
+            })
+            .collect();
+        grid(&header, &cells, 2, out);
+    }
 }
 
 // ------------------------------------------------------------------------------- local tape

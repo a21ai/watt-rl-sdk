@@ -209,6 +209,7 @@ computed exactly as `watt-train` computes them from the tape.
 | Setting | Lookup order |
 |---|---|
 | API key | `WATT_API_KEY` → `WATT_API_KEY_FILE` (a path) → `~/.config/watt/<service>.key`. `<service>` is the project name for `sync` (`acme-alerts.key`) and `watt-rl` for the CLI. There is no fallback to a shared key. |
+| Operator key | `WATT_OPERATOR_KEY` → `WATT_OPERATOR_KEY_FILE` (a path) → `~/.config/watt/operator.key`. Only `watt-rl train`, `try` and `rollback` use it; every read command (`status`, `runs`, `compare`, `audit`, ...) uses the API key. Keys are minted by ops: ask ops for one. Without it, or when Mission Control answers 403, those commands fail with `needs the operator key`. |
 | Watt URL | `WATT_BASE_URL` (or `WATT_MISSION_CONTROL_URL`; a trailing `/v1` is stripped), default `https://watt.area21.io` |
 | R2 store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY`, each from the env or else from `~/.config/watt/r2.env` (`KEY=value` lines) |
 | Work dir | `WATT_WORK_DIR`, default `~/.area21/watt/<project>` (tape shards, upload ledger, spool) |
@@ -313,12 +314,10 @@ watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better
 watt-rl status <project>
     the project view from Mission Control (text: a summary; --json: all of it)
-watt-rl try <project> --outcome 'name=<query>' [--reward 'act=<query>']
-    preview an outcome/reward edit on Watt
+watt-rl try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']
+    train on an edited copy of the project's spec (operator key); its jobs never promote, follow with runs
 watt-rl train <project> [--model M]
-    start a training sweep (the one way training starts); prints job ids, follow with runs
-watt-rl backtest <project> <outcome>
-    backtest an outcome on Watt
+    start a training sweep (operator key; the one way training starts); prints job ids, follow with runs
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator key; ledgered)
 Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
@@ -393,6 +392,18 @@ export_cabi_env!(Amm); // exports watt_env_create / _free / _reset / _step
 
 `cargo build --release`, then `watt-rl sim --spec spec.json --cartridge
 target/release/libacme_amm.dylib` (`.so` on Linux).
+
+**Try** (`try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']`, operator
+key) trains on an edited copy of the project's spec: it fetches the spec Watt has, replaces that
+outcome's query (or that act's reward), checks it as the build does (an unknown head lists the
+valid ones), stores it and starts a sweep labelled by it. It prints the diff (old → new query)
+and the jobs. Try jobs are named `…-try` and never promote (capped at Hold); to adopt the edit,
+change the project code and sync. To preview labels without training, use `outcome try`.
+
+**Compare across lockboxes.** `compare` shows each run's lockbox per capability. When they
+differ the scores are not comparable (`comparable: false` in `--json`, a warning in text): the
+run scored on the newer lockbox is the fair one, so rescore the other on it before reading the
+delta.
 
 **Rollback** (`rollback <project> <generation> --model M --reason TEXT`) needs an operator key;
 Mission Control points the champion back and ledgers the reason. Every other champion change

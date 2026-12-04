@@ -77,6 +77,7 @@ watt-rl runs acme-alerts                 # follow them
 | What | Where |
 |---|---|
 | API key | `WATT_API_KEY`, else `WATT_API_KEY_FILE=<path>`, else `~/.config/watt/<service>.key` (`<service>` = project name for `sync`, `watt-rl` for the CLI) |
+| Operator key (`watt-rl train`, `try`, `rollback`) | `WATT_OPERATOR_KEY`, else `WATT_OPERATOR_KEY_FILE=<path>`, else `~/.config/watt/operator.key`. Read commands use the API key. Ops mint operator keys: ask ops. |
 | R2 content store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY` in the env or in `~/.config/watt/r2.env` |
 | Watt URL | `WATT_BASE_URL` (default `https://watt.area21.io`) |
 

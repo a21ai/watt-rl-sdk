@@ -113,18 +113,8 @@ impl WattConfig {
     /// **Never** falls back to `shared-dogfood.key` so per-service token & request
     /// attribution stays clean across all verticals.
     pub fn from_env(service_name: Option<&str>) -> Result<Self, String> {
-        let base_url = std::env::var("WATT_BASE_URL")
-            .or_else(|_| std::env::var("WATT_MISSION_CONTROL_URL"))
-            .ok()
-            .map(|s| normalize_base_url(&s))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-
-        let api_key = std::env::var("WATT_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(read_key_env_file)
+        let api_key = env_key("WATT_API_KEY")
+            .or_else(|| read_key_env_file("WATT_API_KEY_FILE"))
             .or_else(|| read_key_file(service_name))
             .ok_or_else(|| match service_name {
                 Some(svc) => format!(
@@ -136,13 +126,34 @@ impl WattConfig {
                 }
             })?;
 
-        Ok(Self {
+        Ok(Self::with_key(service_name, api_key))
+    }
+
+    /// The operator key, for Mission Control's write routes (start a sweep, try a spec edit,
+    /// roll back), strictly in order: `WATT_OPERATOR_KEY`, `WATT_OPERATOR_KEY_FILE` (a path),
+    /// `~/.config/watt/operator.key`. Ops mint operator keys. `None` when none is set.
+    #[must_use]
+    pub fn operator_from_env(service_name: Option<&str>) -> Option<Self> {
+        let api_key = env_key("WATT_OPERATOR_KEY")
+            .or_else(|| read_key_env_file("WATT_OPERATOR_KEY_FILE"))
+            .or_else(|| read_key_file(Some("operator")))?;
+        Some(Self::with_key(service_name, api_key))
+    }
+
+    fn with_key(service_name: Option<&str>, api_key: String) -> Self {
+        let base_url = std::env::var("WATT_BASE_URL")
+            .or_else(|_| std::env::var("WATT_MISSION_CONTROL_URL"))
+            .ok()
+            .map(|s| normalize_base_url(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        Self {
             base_url,
             api_key,
             timeout: Duration::from_secs(45),
             max_retries: 3,
             service_name: service_name.map(str::to_string),
-        })
+        }
     }
 
     #[must_use]
@@ -169,8 +180,15 @@ impl WattConfig {
     }
 }
 
-fn read_key_env_file() -> Option<String> {
-    let path = std::env::var("WATT_API_KEY_FILE").ok()?;
+fn env_key(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_key_env_file(var: &str) -> Option<String> {
+    let path = std::env::var(var).ok()?;
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;

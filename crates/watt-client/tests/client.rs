@@ -14,6 +14,7 @@ use watt_client::WattConfig;
 type Route = dyn Fn(&str, &str, &[u8], &str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync;
 
 /// Minimal HTTP/1.1 mock: `route(method, path, body, base_url) -> (status, headers, body)`.
+/// The method is prefixed with the request's bearer token, if any: `"op:POST"`.
 struct Mock {
     base: String,
     stop: Arc<AtomicBool>,
@@ -87,7 +88,13 @@ fn handle(mut s: TcpStream, route: &Route, base: &str) {
     let mut first = hdr.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("");
-    let (status, headers, body) = route(method, path, &raw[hdr_end..], base);
+    let token = hdr.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("authorization")
+            .then(|| v.trim().strip_prefix("Bearer "))?
+    });
+    let method = token.map_or_else(|| method.to_string(), |t| format!("{t}:{method}"));
+    let (status, headers, body) = route(&method, path, &raw[hdr_end..], base);
     let mut resp = format!(
         "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -718,7 +725,32 @@ mod cli {
         // Text form shows both heads.
         let (ok, text, _) = cli(&["audit", "--eval", &ep], &env);
         assert!(ok);
-        assert!(text.contains("confidence") && text.contains("churn"));
+        // Text: a `head:` line with its total, then one readable row per disagreement.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "job job-7", "{text}");
+        assert_eq!(lines[1], "alert: 3 disagreements, top 3", "{text}");
+        let cols: Vec<&str> = lines[2].split_whitespace().collect();
+        assert_eq!(
+            cols,
+            ["event_ref", "entity", "time", "label", "score", "conf"]
+        );
+        let cols: Vec<&str> = lines[3].split_whitespace().collect();
+        assert_eq!(
+            cols,
+            [
+                "shard-0#2",
+                "2",
+                "1970-01-01T00:00:01.000Z",
+                "1",
+                "0.02",
+                "0.98"
+            ],
+            "{text}"
+        );
+        assert!(
+            text.contains("churn: 1 disagreements, top 1") && !text.contains('['),
+            "{text}"
+        );
         // From Mission Control by job id.
         let served = doc.to_json();
         let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
@@ -767,6 +799,7 @@ mod cli {
         good.score = Some(0.71);
         good.baseline = Some(0.5);
         good.direction = Some(Direction::HigherIsBetter);
+        good.lockbox = Some("toy/alert@00001111".into());
         let mut failed = good.clone();
         failed.experiment_seq = Some(2);
         failed.run_id = Some("run-2".into());
@@ -787,6 +820,9 @@ mod cli {
         later.run_id = Some("run-4".into());
         later.job_id = Some("job-4".into());
         later.score = Some(0.69);
+        // Scored on a newer lockbox: the two runs' scores are not comparable.
+        later.lockbox = Some("toy/alert@00002222".into());
+        later.ts_ms = good.ts_ms + 1000;
         let body = format!(
             "[{},{},{},{}]",
             good.to_json(),
@@ -836,12 +872,25 @@ mod cli {
         assert!(ok, "{err}");
         assert_eq!(
             out.trim(),
-            r#"[{"outcome":"alert","a":0.71,"b":0.69,"delta":-0.02,"better":"a"}]"#
+            r#"[{"outcome":"alert","a":0.71,"b":0.69,"delta":-0.02,"better":"a","lockbox_a":"toy/alert@00001111","lockbox_b":"toy/alert@00002222","comparable":false,"warning":"scores are not comparable: lockbox toy/alert@00001111 vs toy/alert@00002222; job-4, scored on the newer lockbox, is the fair one (rescore the other on it)"}]"#
         );
         let (ok, text, _) = cli(&["compare", "toy", "run-4", "run-1"], &env);
+        let lines: Vec<&str> = text.lines().collect();
         assert!(
-            ok && text.lines().nth(1).unwrap().ends_with("0.02   b"),
+            ok && lines[1].contains("0.02   b")
+                && lines[1].contains("toy/alert@00002222  toy/alert@00001111  false"),
             "{text}"
+        );
+        assert!(
+            lines[2].starts_with("warning: alert: scores are not comparable")
+                && lines[2].contains("run-4, scored on the newer lockbox"),
+            "{text}"
+        );
+        // Same lockbox: comparable, no warning.
+        let (ok, out, _) = cli(&["compare", "toy", "run-1", "run-1", "--json"], &env);
+        assert!(
+            ok && out.contains("\"comparable\":true") && !out.contains("warning"),
+            "{out}"
         );
         let (ok, _, err) = cli(&["compare", "toy", "run-1", "job-2"], &env);
         assert!(
@@ -892,7 +941,7 @@ mod cli {
         assert!(ok);
         for cmd in [
             "data", "timeline", "outcome", "relabel", "export", "sim", "bench", "audit", "runs",
-            "compare", "status", "try", "train", "backtest", "rollback",
+            "compare", "status", "try", "train", "rollback",
         ] {
             assert!(
                 all.contains(&format!("watt-rl {cmd} ")),
@@ -904,6 +953,7 @@ mod cli {
         }
         let (ok, _, err) = cli(&[], &[]);
         assert!(!ok && err.contains("--help"));
+        assert!(!all.contains("backtest"), "MC has no backtest route");
         // The QUICKSTART's CLI section is this output: every usage line is in it.
         let doc = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/QUICKSTART.md"),
@@ -1046,31 +1096,70 @@ mod cli {
         );
     }
 
+    const TRAIN_REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"1001","name":"toy-c0","feature":"distill","arch":"mingru","hidden":128},{"job_id":"1002","name":"toy-c1","feature":"moe","arch":"deltanet","hidden":256}],"refused":[{"feature":"larger","reason":"over the latency budget"}],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
+
     #[test]
-    fn train_starts_a_sweep_through_mission_control() {
+    fn train_starts_a_sweep_with_the_operator_key() {
         let busy = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&busy);
         let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
-            if m == "POST" && path == "/v1/projects/toy/train?model=Gen" {
-                if flag.swap(true, Ordering::SeqCst) {
-                    json(409, "{\"error\":\"sweep in flight\"}")
-                } else {
-                    json(
-                        200,
-                        "{\"jobs\":[{\"job_id\":\"1001\",\"name\":\"toy-c0\"}]}",
-                    )
-                }
-            } else {
+            if path != "/v1/projects/toy/train?model=Gen" {
                 json(404, "{}")
+            } else if m != "op:POST" {
+                json(403, "{\"error\":\"operator key required\"}")
+            } else if flag.swap(true, Ordering::SeqCst) {
+                json(409, "{\"error\":\"sweep in flight\"}")
+            } else {
+                json(200, TRAIN_REPLY)
             }
         }));
-        let env = [
+        let read = [
             ("WATT_BASE_URL", mock.base.as_str()),
             ("WATT_API_KEY", "tok"),
         ];
+        // The read key alone: fail fast, before any request.
+        let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &read);
+        assert!(
+            !ok && err.contains("train needs the operator key (WATT_OPERATOR_KEY")
+                && err.contains("ask ops"),
+            "{err}"
+        );
+        // A key Mission Control refuses (403): the same message.
+        let wrong = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_OPERATOR_KEY", "nope"),
+        ];
+        let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &wrong);
+        assert!(!ok && err.contains("train needs the operator key"), "{err}");
+        // WATT_OPERATOR_KEY_FILE; --json prints the reply as is.
+        let key = tmp("operator_key").join("operator.key");
+        std::fs::write(&key, "op\n").unwrap();
+        let key = key.display().to_string();
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_OPERATOR_KEY_FILE", key.as_str()),
+        ];
         let (ok, out, err) = cli(&["train", "toy", "--model", "Gen", "--json"], &env);
         assert!(ok, "{err}");
-        assert!(out.contains("\"1001\""), "{out}");
+        assert_eq!(out.trim(), TRAIN_REPLY);
+        busy.store(false, Ordering::SeqCst);
+        // Text: one line per job, the refused ones with their reason, the follow command.
+        let (ok, text, err) = cli(&["train", "toy", "--model", "Gen"], &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("job_id") && lines[0].ends_with("name"),
+            "{text}"
+        );
+        let cols: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!(
+            cols,
+            ["1001", "distill", "mingru", "128", "toy-c0"],
+            "{text}"
+        );
+        assert!(lines[2].starts_with("1002") && lines[2].contains("deltanet"));
+        assert_eq!(lines[3], "refused larger: over the latency budget");
+        assert_eq!(lines[4], "follow: watt-rl runs toy --model Gen");
         let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &env);
         assert!(
             !ok && err.contains("already running") && err.contains("watt-rl runs toy"),
@@ -1079,12 +1168,117 @@ mod cli {
     }
 
     #[test]
+    fn try_trains_on_an_edited_spec_that_never_promotes() {
+        let base = spec();
+        let served = base.to_json();
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| {
+            log.lock().unwrap().push((
+                m.to_string(),
+                path.to_string(),
+                String::from_utf8_lossy(body).into_owned(),
+            ));
+            match (m, path) {
+                ("op:GET", "/v1/projects/toy/spec") => json(200, &served),
+                ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
+                ("op:POST", p) if p.starts_with("/v1/projects/toy/train?model=Gen&spec=") => {
+                    json(200, TRAIN_REPLY)
+                }
+                _ => json(404, "{}"),
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_OPERATOR_KEY", "op"),
+        ];
+        let q = "occurs(JobBooked).within(2d).at(Inbound)";
+        let edit = format!("alert={q}");
+        let (ok, out, err) = cli(&["try", "toy", "--outcome", &edit, "--json"], &env);
+        assert!(ok, "{err}");
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        // The stored spec is the served one with only that query replaced; the sweep is
+        // labelled by its version id.
+        let stored = ProjectSpec::from_json(&reqs[1].2).unwrap();
+        let mut want = base.clone();
+        want.outcomes[0].query = stored.outcomes[0].query.clone();
+        assert_eq!(stored, want);
+        assert!(
+            stored.outcomes[0].query.contains("2d"),
+            "{}",
+            stored.outcomes[0].query
+        );
+        let id = stored.version_id();
+        assert_eq!(
+            reqs[2].1,
+            format!("/v1/projects/toy/train?model=Gen&spec={id}")
+        );
+        let v = parse(&out).unwrap();
+        assert_eq!(s(get(&v, "spec")), id);
+        let d = &arr(get(&v, "diff"))[0];
+        assert_eq!(s(get(d, "head")), "alert");
+        assert_eq!(s(get(d, "old")), base.outcomes[0].query);
+        assert_eq!(
+            s(get(&arr(get(get(&v, "reply"), "jobs"))[0], "job_id")),
+            "1001"
+        );
+        // Text: the diff, the jobs, the note.
+        let (ok, text, err) = cli(
+            &[
+                "try",
+                "toy",
+                "--reward",
+                "reply=occurs(JobBooked).within(2d)",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert!(
+            text.contains("reply (reward): occurs(JobBooked).within(1d) -> ")
+                && text.contains("1001")
+                && text.contains("follow: watt-rl runs toy --model Gen")
+                && text.contains("never promote")
+                && text.contains("change the project code and sync"),
+            "{text}"
+        );
+        // Unknown heads list the valid ones; a bad query fails the spec-time check; neither
+        // stores a spec.
+        seen.lock().unwrap().clear();
+        let (ok, _, err) = cli(&["try", "toy", "--outcome", &format!("nope={q}")], &env);
+        assert!(
+            !ok && err.contains("no outcome `nope` in toy (outcomes: alert)"),
+            "{err}"
+        );
+        let (ok, _, err) = cli(&["try", "toy", "--reward", &format!("alert={q}")], &env);
+        assert!(!ok && err.contains("(acts: reply)"), "{err}");
+        let (ok, _, err) = cli(
+            &["try", "toy", "--outcome", "alert=occurs(Nope).within(1d)"],
+            &env,
+        );
+        assert!(!ok && err.contains("Nope"), "{err}");
+        assert!(
+            seen.lock().unwrap().iter().all(|r| r.0 == "op:GET"),
+            "no spec stored on a bad edit"
+        );
+        // The operator key is required.
+        let (ok, _, err) = cli(
+            &["try", "toy", "--outcome", &edit],
+            &[
+                ("WATT_BASE_URL", mock.base.as_str()),
+                ("WATT_API_KEY", "tok"),
+            ],
+        );
+        assert!(!ok && err.contains("try needs the operator key"), "{err}");
+    }
+
+    #[test]
     fn rollback_posts_a_validated_request() {
         use watt_rl_sdk::wire::RollbackRequest;
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let log = Arc::clone(&seen);
         let mock = Mock::start(Arc::new(move |m, path, body, _base| {
-            if m == "POST" && path == "/v1/projects/toy/rollback" {
+            if m == "op:POST" && path == "/v1/projects/toy/rollback" {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(body).into_owned());
@@ -1095,7 +1289,7 @@ mod cli {
         }));
         let env = [
             ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_API_KEY", "tok"),
+            ("WATT_OPERATOR_KEY", "op"),
         ];
         let (ok, _, err) = cli(
             &[

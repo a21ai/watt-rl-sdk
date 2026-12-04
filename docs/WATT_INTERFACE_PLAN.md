@@ -209,7 +209,7 @@ job's fixed cost are shared.
 2. `watt-derive` + event schema/tokenizer + tape writer; `Project::sync`.
 3. `Mind` (0-alloc hot path, alloc + latency CI gates).
 4. ASG on the interface (branch), toy tests, one per shape (`crates/watt/tests/toys/`): `toy_bool`, `toy_quantile`, `toy_rank`, `toy_act_sim_global`.
-5. CLI (`data, timeline, outcome try, try, backtest, sim, runs/compare, audit/relabel, status,
+5. CLI (`data, timeline, outcome try, try, sim, runs/compare, audit/relabel, status,
    rollback, bench`).
 6. Delete: autoloop, sweep, lineage writers, promote variants, 5 engines → `Mind`, dataset
    builder, job runner, codecs/HeadSpec/Labeler, `OpsCapability` → `{id, write_flag, propose}`.
