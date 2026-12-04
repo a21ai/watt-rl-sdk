@@ -1,15 +1,106 @@
 # `watt-rl-sdk`
 
-Canonical public Rust SDK mirror for Area21 / Watt RL workloads (zero credentials required for `cargo build` / Docker / Kaniko / CI):
+Write a Watt project in ~40 lines of Rust: derive your event type, declare what you want
+predicted or decided, `sync`. Watt labels the tape, trains, scores on a sealed lockbox and
+promotes. You serve the champion with `Mind`. There are no hyperparameters on the project side.
 
-- **`watt-rl-sdk`** (`v0.7.1`): Strictly zero-dependency (`default = []`, optional `serde`), `#![forbid(unsafe_code)]`, zero-alloc PufferLib 4.0 `MinGruPolicy` (`forward_step`, `forward_batch_4`) & `MultiHeadPolicy`, 16-wide SIMD `Int8Index` / `top_k_cosine_i8_pre_flat`, `FeatureCodec` + non-breaking 56B `WMD1` footer, `warmup_from_tape`, `head_continuous_guarded`, `WT02` tape, `AutoLoopScheduler`, and branchless math.
-- **`watt-client`** (`v0.7.1`): Minimal `ureq`-based Watt API client (`WattConfig`, `WattEmbedClient`, `WattLlmClient`, `WattSandboxClient`, `HotPolicy<P>`, and Cloudflare R2 S3v4 `DatasetCache`).
-- **`watt-store`** (`v0.7.1`): Canonical column families (`CF_TAPE`, `CF_RL_STATE`, `CF_SHADOW`), `RocksTuning`, `MemoryKvStore`, and version-agnostic `rocksdb_options!` / `rocksdb_cf_options!` / `define_rocks_tape_store!` macros (`rocksdb 0.22 / 0.23 / 0.24`).
-- **`watt-alloc-count`**: Zero-allocation test harness (`CountingAlloc`, `count_allocs`).
+**Full walkthrough: [docs/QUICKSTART.md](docs/QUICKSTART.md).**
 
-## Usage (`Cargo.toml`)
+## 1. Depend on the facade
+
 ```toml
-watt-rl-sdk = { git = "https://github.com/a21ai/watt-rl-sdk.git", tag = "v0.7.1" }
-watt-client = { git = "https://github.com/a21ai/watt-rl-sdk.git", tag = "v0.7.1" }
-watt-store  = { git = "https://github.com/a21ai/watt-rl-sdk.git", tag = "v0.7.1" }
+[dependencies]
+watt = { git = "https://github.com/a21ai/watt-rl-sdk.git" }   # pin a `rev` in production
+watt-client = { git = "https://github.com/a21ai/watt-rl-sdk.git" }  # only to hot-reload champions
 ```
+
+## 2. Define events and the project (`src/lib.rs`)
+
+```rust
+use watt::{hours, ms, occurs, value, Category, Event, Project};
+
+#[derive(Clone, Copy, Debug, PartialEq, Category)]
+pub enum Kind { Inbound, Outbound, JobBooked }
+
+#[derive(Clone, Copy, Debug, PartialEq, Category)]
+pub enum Channel { Sms, Call }
+
+#[derive(Debug, Event)]
+pub struct Msg {
+    #[watt(entity)] pub thread: u64,  // one memory per entity
+    #[watt(ts)]     pub ts_ms: i64,
+    #[watt(kind)]   pub kind: Kind,
+    pub amount: f32,                  // number  -> symlog slot
+    pub channel: Channel,             // category -> one-hot
+    pub urgent: Option<bool>,
+}
+
+pub fn project(rows: &[Msg]) -> Project<&[Msg]> {
+    Project::new("acme-alerts", "Alert")
+        .events(rows)
+        .outcome("booked_4h",
+            occurs(Kind::JobBooked).within(hours(4)).at(Kind::Inbound).unless(Kind::Outbound))
+        .outcome("spend_24h",
+            value("amount").sum().over(hours(24)).quantiles(&[0.1, 0.5, 0.9]))
+        .latency(ms(5))
+}
+```
+
+## 3. The binary is one line (`src/main.rs`)
+
+```rust
+fn main() -> Result<(), String> {
+    watt::main(acme_alerts::project, acme_alerts::fetch, acme_alerts::load)
+}
+```
+
+`fetch()` returns your production events, `load(path)` reads a file for offline builds
+(see the quickstart for both).
+
+```sh
+acme-alerts --local events.json ./tape   # offline: "864 records, spec 5c1d185ae786f2ec"
+acme-alerts                              # sync:    "dataset <version>"
+```
+
+## 4. Configure (sync and the CLI)
+
+| What | Where |
+|---|---|
+| API key | `WATT_API_KEY`, else `WATT_API_KEY_FILE=<path>`, else `~/.config/watt/<service>.key` (`<service>` = project name for `sync`, `watt-rl` for the CLI) |
+| R2 content store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY` in the env or in `~/.config/watt/r2.env` |
+| Watt URL | `WATT_BASE_URL` (default `https://watt.area21.io`) |
+
+## 5. Read results
+
+```sh
+cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin watt-rl
+watt-rl runs acme-alerts            # ledger: verdict, score, why a job failed
+watt-rl relabel --tape ./tape --spec ./tape/spec.json   # labels per head, offline
+```
+
+A champion changes **only** when a job's sealed-lockbox eval strictly beats the incumbent on
+every judged outcome (≥ 20 labelled lockbox rows), with no suspected leak and a positive
+LCB (else *Hold*). The first champion of a project is bootstrapped from the best candidate.
+
+## 6. Serve with `Mind`
+
+```rust
+let mind = watt::Mind::new(&spec, &champion_bytes, 65_536)?;
+let booked = mind.head("booked_4h").unwrap();      // resolve once
+mind.observe(&row)?;                               // ~3 µs p50, 0 allocs
+let p = mind.p(booked, row.thread);                // ~8 ns cache read
+```
+
+`observe` p99 ≈ 4 µs, `p` / `choose` ≈ 10 ns, 0 allocations per op (H=64 MinGRU, release).
+
+## Crates
+
+| Crate | What a project uses it for |
+|---|---|
+| `watt` | The facade: `Event`/`Category` derives, `Project`, outcome builders, `main`, `Mind` |
+| `watt-client` | `watt-rl` CLI, champion hot reload (`mind_sync::watch_champion`) |
+| `watt-meta` | The smallest real project (Watt's own meta-optimizer over the training ledger) |
+| `watt-rl-sdk`, `watt-train-schema`, `watt-derive` | Internals behind the facade |
+
+Examples, one per project shape: `crates/watt/tests/toys/` (bool, quantile, rank,
+act + simulator + global scope). Design contracts: `docs/WATT_INTERFACE_PLAN.md`.
