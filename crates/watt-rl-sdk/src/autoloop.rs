@@ -10,13 +10,56 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::embed::push_json_escaped;
 use crate::eval::EvalSummary;
+
+/// `true` when the fleet training freeze is on (`v0.9.6`): `WATT_TRAINING_FREEZE` is `1`,
+/// `true` or `yes`, or the file `~/.area21/TRAINING_FREEZE` exists. Every SDK job-submission
+/// path refuses to submit while it is on.
+#[must_use]
+pub fn training_freeze_active() -> bool {
+    match FREEZE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let env = std::env::var_os("WATT_TRAINING_FREEZE");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    training_freeze_from(env.as_deref().and_then(|v| v.to_str()), home.as_deref())
+}
+
+static FREEZE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Process-wide override for [`training_freeze_active`]: `Some(false)` lets mock-server tests
+/// submit while a real freeze marker exists on the host, `Some(true)` forces the freeze, `None`
+/// restores env/file detection (`v0.9.6`).
+pub fn set_training_freeze_override(value: Option<bool>) {
+    let v = match value {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    FREEZE_OVERRIDE.store(v, Ordering::Relaxed);
+}
+
+/// Pure form of [`training_freeze_active`] for tests and custom launchers.
+#[must_use]
+pub fn training_freeze_from(env_value: Option<&str>, home: Option<&Path>) -> bool {
+    if let Some(v) = env_value {
+        if matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            return true;
+        }
+    }
+    home.is_some_and(|h| h.join(".area21").join("TRAINING_FREEZE").exists())
+}
 
 /// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename`
 /// (creating parent directories if needed). Never leaves half-written files on disk.
@@ -1014,17 +1057,35 @@ impl ChampionStore {
     }
 
     /// Atomically promote `candidate_bytes` gated by a custom domain predicate (e.g. ASG multi-head
-    /// AUC delta, Clip-RL `SegIoU + viral + dur` Publish Gate, Quant dual-friction `1x+2x+-top3` +
-    /// latency-decay gate).
+    /// AUC delta, Clip-RL Publish Gate, Quant dual-friction gate).
+    ///
+    /// `v0.9.6`: the candidate must also **strictly beat** `incumbent_score` (the incumbent
+    /// re-scored on the current lockbox) in `direction`; ties and `NaN` lose. `None` is only valid
+    /// when no champion exists on disk.
     pub fn try_promote_with_gate(
         &self,
         cfg: &AutoRetrainConfig,
         candidate_bytes: &[u8],
         score: f32,
+        incumbent_score: Option<f32>,
+        direction: crate::lineage::MetricDirection,
         domain_gate: impl FnOnce() -> bool,
     ) -> io::Result<PromoteOutcome> {
         if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             return Ok(PromoteOutcome::RejectedLiveGuard);
+        }
+        if incumbent_score.is_none() && self.champion_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a champion exists on disk: pass its score re-evaluated on the current lockbox",
+            ));
+        }
+        if !crate::lineage::strictly_beats(
+            f64::from(score),
+            incumbent_score.map(f64::from),
+            direction,
+        ) {
+            return Ok(PromoteOutcome::RejectedDidNotBeatChampion);
         }
         if !domain_gate() {
             return Ok(PromoteOutcome::RejectedLockboxGate);
@@ -1033,37 +1094,11 @@ impl ChampionStore {
             candidate_bytes,
             &ChampionScores {
                 lockbox_score: Some(f64::from(score)),
+                direction: Some(direction),
                 ..ChampionScores::default()
             },
         )?;
         Ok(PromoteOutcome::Promoted { generation: gen })
-    }
-
-    /// Atomically promote `candidate_bytes` using the unified Bitter-Lesson [`crate::metrics::LcbGate`]
-    /// over paired `(candidate_returns, incumbent_returns)` (`0` hand-tuned delta heuristics).
-    pub fn promote_with_lcb_gate(
-        &self,
-        cfg: &AutoRetrainConfig,
-        candidate_bytes: &[u8],
-        candidate_returns: &[f32],
-        incumbent_returns: &[f32],
-        gate: &crate::metrics::LcbGate,
-    ) -> io::Result<(PromoteOutcome, crate::metrics::LcbGateVerdict)> {
-        let verdict = gate.evaluate_paired(candidate_returns, incumbent_returns);
-        if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
-            return Ok((PromoteOutcome::RejectedLiveGuard, verdict));
-        }
-        if !verdict.passed {
-            return Ok((PromoteOutcome::RejectedDidNotBeatChampion, verdict));
-        }
-        let gen = self.atomic_write_champion(
-            candidate_bytes,
-            &ChampionScores {
-                paired_delta_mean: Some(f64::from(verdict.mean)),
-                ..ChampionScores::default()
-            },
-        )?;
-        Ok((PromoteOutcome::Promoted { generation: gen }, verdict))
     }
 
     /// One-call atomic promotion + Fleet Experiment Ledger logging (`v0.9.5`, args struct in
@@ -1588,7 +1623,10 @@ impl AutoLoopScheduler {
                 let forced = trigger_bg.swap(false, Ordering::AcqRel);
                 if forced || now_ms >= next_allowed_ms {
                     let counts = counts_fn();
-                    if forced || trigger.should_trigger(&cfg, counts, now_ms) {
+                    if training_freeze_active() {
+                        // v0.9.6: fleet training freeze; check again later.
+                        next_allowed_ms = now_ms + 60_000;
+                    } else if forced || trigger.should_trigger(&cfg, counts, now_ms) {
                         let spec = SandboxJobSpec::from_config(&cfg, job_timeout_secs);
                         match submit_fn(&spec) {
                             Ok(job_id) => {

@@ -358,6 +358,8 @@ fn daily_wt02_sink_open_fresh_and_multidiscrete_masked_and_atomic_write() {
 
 #[test]
 fn autoloop_scheduler_trigger_now_fires_immediately() {
+    // The host may carry a real fleet freeze marker; this test drives a local scheduler only.
+    watt_rl_sdk::set_training_freeze_override(Some(false));
     let dir = std::env::temp_dir().join(format!("watt_v074_sched_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
 

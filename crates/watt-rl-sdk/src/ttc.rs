@@ -430,6 +430,17 @@ pub struct LookaheadResult {
     pub scores: [LookaheadScore; MAX_LOOKAHEAD_CANDIDATES],
 }
 
+impl LookaheadResult {
+    /// The populated, ranked scores (`&scores[..total_evaluated]`, clamped to
+    /// [`MAX_LOOKAHEAD_CANDIDATES`]). Use this instead of slicing `scores` with a count summed
+    /// across chunks (`v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub fn scores(&self) -> &[LookaheadScore] {
+        &self.scores[..usize::from(self.total_evaluated).min(MAX_LOOKAHEAD_CANDIDATES)]
+    }
+}
+
 impl Default for LookaheadResult {
     #[inline]
     fn default() -> Self {

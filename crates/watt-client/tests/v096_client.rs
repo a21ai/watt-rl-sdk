@@ -125,6 +125,8 @@ fn tmp(tag: &str) -> PathBuf {
 }
 
 fn client(base: &str) -> WattTrainClient {
+    // The host may carry a real fleet freeze marker; these tests only talk to local mocks.
+    watt_rl_sdk::set_training_freeze_override(Some(false));
     WattTrainClient::new(WattConfig::new(base, "watt_test"))
         .with_artifact_retry(4, Duration::from_millis(5))
 }
@@ -226,6 +228,7 @@ fn submit_and_wait_error_carries_stderr_tail_and_all_streams_serializes_null() {
 // ---------------------------------------------------------------------------------------------
 
 fn sweep_mock() -> Mock {
+    watt_rl_sdk::set_training_freeze_override(Some(false));
     let n = Arc::new(AtomicUsize::new(0));
     Mock::start(Arc::new(move |m, path, _b, _| {
         if m == "POST" && path == "/v1/train/jobs" {

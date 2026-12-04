@@ -984,3 +984,57 @@ fn exploration_sample_and_propensity_are_zero_alloc() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn clip_feedback_freeze_flag_strict_gate_scores_accessor_and_notes() {
+    use watt_rl_sdk::{training_freeze_from, LookaheadResult};
+    // Freeze switch.
+    let home = tmp_dir("freeze_home");
+    assert!(!training_freeze_from(None, Some(&home)));
+    assert!(training_freeze_from(Some("1"), Some(&home)));
+    assert!(training_freeze_from(Some(" TRUE "), None));
+    assert!(!training_freeze_from(Some("0"), Some(&home)));
+    std::fs::create_dir_all(home.join(".area21")).unwrap();
+    std::fs::write(home.join(".area21/TRAINING_FREEZE"), b"harrison 2026-12-04").unwrap();
+    assert!(training_freeze_from(None, Some(&home)));
+
+    // try_promote_with_gate now requires a strict beat over the re-scored incumbent.
+    let dir = tmp_dir("gate_strict");
+    let store = ChampionStore::open(&dir).unwrap();
+    let cfg = AutoRetrainConfig::default_for("clip", "repo");
+    let up = MetricDirection::HigherIsBetter;
+    assert!(matches!(
+        store
+            .try_promote_with_gate(&cfg, b"g24", 0.8877, None, up, || true)
+            .unwrap(),
+        PromoteOutcome::Promoted { .. }
+    ));
+    // Clip WM gen 25 (0.8756) < gen 24 (0.8877): rejected even though the domain gate passes.
+    assert_eq!(
+        store
+            .try_promote_with_gate(&cfg, b"g25", 0.8756, Some(0.8877), up, || true)
+            .unwrap(),
+        PromoteOutcome::RejectedDidNotBeatChampion
+    );
+    assert!(store
+        .try_promote_with_gate(&cfg, b"g25", 0.9, None, up, || true)
+        .is_err());
+
+    // LookaheadResult::scores() is clamped to what was evaluated.
+    let r = LookaheadResult::default();
+    assert!(r.scores().is_empty());
+
+    // Free-text notes round-trip through the ledger.
+    let rec = rec("clip", "world_model", ExperimentVerdict::Rejected, 0.5)
+        .with_job_id("1796358492940007")
+        .with_arch("deltanet")
+        .with_notes("invalid: eval zero-fill + loops ignored");
+    let back = parse_record_line(&rec.to_json_line()).unwrap();
+    assert_eq!(
+        back.notes.as_deref(),
+        Some("invalid: eval zero-fill + loops ignored")
+    );
+    assert_eq!(back.job_id.as_deref(), Some("1796358492940007"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -119,6 +119,8 @@ pub struct ExperimentRecord {
     pub live_baseline: Option<f64>,
     /// Live status of this capability when the record was written (`v0.9.6`).
     pub live_status: Option<LiveStatus>,
+    /// Free-text note (e.g. `"invalid: eval zero-fill + loops ignored"`, `v0.9.6`).
+    pub notes: Option<String>,
     /// Standardized Intelligence Elo (`1000.0` = baseline; auto-computed if `0.0` or non-finite).
     pub intelligence_elo: f64,
 }
@@ -161,6 +163,7 @@ impl ExperimentRecord {
             job_id: None,
             live_baseline: None,
             live_status: None,
+            notes: None,
             intelligence_elo,
         }
     }
@@ -185,6 +188,14 @@ impl ExperimentRecord {
     #[must_use]
     pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
         self.arch = arch.into();
+        self
+    }
+
+    /// Attach a free-text note (`v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
+        self.notes = Some(notes.into());
         self
     }
 
@@ -261,6 +272,11 @@ impl ExperimentRecord {
                 let _ = write!(out, "\"{}\"", st.as_str());
             }
             None => out.push_str("null"),
+        }
+        if let Some(ref n) = self.notes {
+            out.push_str(",\"notes\":\"");
+            push_json_esc(&mut out, n);
+            out.push('"');
         }
         out.push_str(",\"job_id\":");
         match &self.job_id {
@@ -716,6 +732,7 @@ pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
         metric_desc: extract_str_field(line, "\"metric_desc\":").unwrap_or_default(),
         job_id: extract_str_field(line, "\"job_id\":"),
         live_baseline: extract_f64_field(line, "\"live_baseline\":"),
+        notes: extract_str_field(line, "\"notes\":"),
         live_status: extract_str_field(line, "\"live_status\":")
             .as_deref()
             .and_then(LiveStatus::parse_str),

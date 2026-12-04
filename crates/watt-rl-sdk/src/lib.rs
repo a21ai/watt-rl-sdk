@@ -70,9 +70,10 @@ pub use guard::{
 };
 
 pub use autoloop::{
-    atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
-    ChampionMeta, ChampionScores, ChampionStore, LedgerBinding, LineagePromote, PromoteDecision,
-    PromoteOutcome, RescoredPromote, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
+    atomic_write_bytes, set_training_freeze_override, training_freeze_active, training_freeze_from,
+    AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig, ChampionMeta,
+    ChampionScores, ChampionStore, LedgerBinding, LineagePromote, PromoteDecision, PromoteOutcome,
+    RescoredPromote, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,

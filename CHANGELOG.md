@@ -389,3 +389,44 @@ live score with `record_live_score`, and point the pod's AutoLoop at the project
   the heads replace them.
 - Model the publish invariants (compliance, A/V sync, profanity shield, members-only, dedupe)
   as an `InvariantSet`.
+
+### Clip RL (feedback)
+
+- **Strict beat in every promote path:**
+  - `ChampionStore::try_promote_with_gate(cfg, bytes, score, incumbent_score: Option<f32>,
+    direction, domain_gate)` now requires a strict beat over the re-scored incumbent before the
+    domain gate runs. Ties and NaN lose, and `None` while a champion exists is an error.
+    **Breaking.**
+  - `promote_with_lcb_gate` (an LCB against a static baseline only: the Twetch/Clip
+    false-promotion pattern) is **removed**. Use `promote_if_lcb_and_strictly_better` or
+    `promote_generation`.
+  - `promote_if_better`, the strict/ledger/generation paths and `promote_if_better_with_lineage`
+    were already strict, or now record `held`.
+- **Fleet training freeze switch:** `training_freeze_active()` is true when
+  `WATT_TRAINING_FREEZE=1|true|yes|on` is set or `~/.area21/TRAINING_FREEZE` exists. While it
+  is on:
+  - `WattTrainClient::submit_train_job` and `WattSandboxClient::submit` refuse with an error.
+  - `AutoLoopScheduler` skips submissions and re-checks every 60 s.
+  - The pure form `training_freeze_from(env, home)` is for tests.
+  - `set_training_freeze_override(Some(false))` lets mock-server tests run on a frozen host
+    (aspen-004 currently has `~/.area21/TRAINING_FREEZE`).
+  - Replaces per-project flags such as `CLIP_RL_TRAINING_FREEZE`.
+- **AutoLoopRunner writes the fleet ledger:** with `ChampionStore::with_ledger(..)`, held and
+  rejected cycle outcomes are mirrored to the project ledger (job_id + verdict note).
+  Promotions are already written by the store install.
+- **`ExperimentRecord::notes` + `with_notes`:** a free-text note, alongside `with_job_id` and
+  `with_arch`. **Breaking** for struct literals.
+- **`LookaheadResult::scores()`:** returns the populated scores, clamped to
+  `MAX_LOOKAHEAD_CANDIDATES`. Use it instead of slicing `scores` with a count summed across
+  chunks (the Clip Studio crash-loop).
+- `RuntimePolicy::num_heads()` / `head_logits(i)` already exist for every variant, and
+  `PolicyTapeEvaluator::step_record_heads` yields every head. Use these rather than a per-arch
+  match (the DeltaNet zero-fill bug).
+
+*Migration (Clip):*
+- Pass `Some(incumbent_rescored)` and the metric direction to `try_promote_with_gate`.
+- Replace `promote_with_lcb_gate`.
+- Bind the 24h/6h stores `with_ledger`.
+- Correct job 1796358492940007 with `append_fleet_correction(.., ExperimentVerdict::Rejected,
+  "invalid: eval zero-fill + loops ignored")`, or with a `with_notes` record.
+- Delete `CLIP_RL_TRAINING_FREEZE` in favour of `WATT_TRAINING_FREEZE`.

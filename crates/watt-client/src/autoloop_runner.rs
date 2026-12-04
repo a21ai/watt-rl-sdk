@@ -687,6 +687,48 @@ impl AutoLoopRunner {
             duration_secs: Some(duration_secs),
         };
         let _ = log.append(&entry);
+        self.mirror_to_fleet_ledger(verdict, val_score, job_id);
+    }
+
+    /// v0.9.6: when the store is bound to the project ledger
+    /// ([`watt_rl_sdk::ChampionStore::with_ledger`]), mirror non-promoted outcomes there too
+    /// (promotions are written by the store install itself).
+    fn mirror_to_fleet_ledger(&self, verdict: &str, val_score: f32, job_id: &str) {
+        use watt_rl_sdk::{ExperimentRecord, ExperimentVerdict};
+        let Some(b) = self.store.ledger() else {
+            return;
+        };
+        if verdict == "promoted" {
+            return;
+        }
+        let v = if verdict.contains("reject") || verdict.contains("fail") {
+            ExperimentVerdict::Rejected
+        } else {
+            ExperimentVerdict::Held
+        };
+        let score = f64::from(val_score);
+        for cap in &b.capabilities {
+            let rec = ExperimentRecord::new(
+                &b.model.project,
+                &b.model.name,
+                cap,
+                format!("autoloop-{job_id}"),
+                v,
+                "",
+                score,
+                score,
+                None,
+                b.direction,
+                &b.metric,
+            )
+            .with_job_id(job_id)
+            .with_notes(verdict);
+            let _ = watt_rl_sdk::append_fleet_experiment_scoped_to(
+                &b.lineage_dir,
+                &rec,
+                watt_rl_sdk::CounterScope::Model,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1606,6 +1648,7 @@ mod tests {
 
     #[test]
     fn autoloop_runner_5_step_pipeline_and_guards() {
+        watt_rl_sdk::set_training_freeze_override(Some(false));
         let candidate_raw = Arc::new(make_raw_wrl6());
         let status_polls = Arc::new(AtomicUsize::new(0));
         let r2_puts = Arc::new(AtomicUsize::new(0));
@@ -1929,6 +1972,7 @@ mod tests {
 
     #[test]
     fn v074_eval_role_dynamic_incumbent_and_sandbox_4xx_body_surfacing() {
+        watt_rl_sdk::set_training_freeze_override(Some(false));
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -2047,6 +2091,7 @@ mod tests {
 
     #[test]
     fn v081_autoloop_runner_uses_first_class_train_jobs_api() {
+        watt_rl_sdk::set_training_freeze_override(Some(false));
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
