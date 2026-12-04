@@ -26,9 +26,10 @@ use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("init", "<project> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a new project: events, one outcome, a sample, a label test"),
     ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
-    ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list", "one entity's events with every head's label; --list: entity ids and event counts"),
+    ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']", "one entity's events with every head's label; --list: entity ids and event counts; --outcome/--reward: label under that edit of the spec (as try, locally)"),
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
-    ("relabel", "--tape <dir> --spec <spec.json> [--strict]", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning"),
+    ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)"),
+    ("tape filter", "--tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]", "write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10)]", "N evenly spaced records, fields decoded, with feature_names for the slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
     ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
@@ -123,6 +124,9 @@ fn run(args: &[String]) -> Result<String, String> {
             outcome_try(&rest[1..])
         }
         Some("relabel") => relabel(rest),
+        Some("tape") if rest.first().map(String::as_str) == Some("filter") => {
+            tape_filter(&rest[1..])
+        }
         Some("export") => export(rest),
         Some("sim") => sim(rest),
         Some("cartridge") => match rest.first().map(String::as_str) {
@@ -383,6 +387,21 @@ fn render(cmd: &str, out: &str) -> String {
             return s;
         }
         _ => {}
+    }
+    if let (true, Some(Value::Arr(edits)), Value::Obj(rest)) = (
+        matches!(cmd, "relabel" | "timeline"),
+        field(&v, "edits"),
+        &v,
+    ) {
+        s.push_str(&edits_line(edits));
+        let rest: Vec<_> = rest.iter().filter(|(k, _)| k != "edits").cloned().collect();
+        // An edited timeline is `{"edits","events"}`: the events as the plain timeline's table.
+        let body = match rest.as_slice() {
+            [(k, events)] if k == "events" && cmd == "timeline" => events.clone(),
+            _ => Value::Obj(rest),
+        };
+        text(&body, 0, &mut s);
+        return s;
     }
     if cmd == "status" {
         if let Some(Value::Arr(caps)) = field(&v, "capabilities") {
@@ -1789,10 +1808,14 @@ struct Tape {
     end_ms: i64,
     dupes: usize,
     days: Vec<i64>,
+    /// Spec edits (`--outcome`, `--reward`, `--add-outcome`, ...) applied to the spec ([`apply_edits`]'s diff).
+    edits: Vec<String>,
 }
 
 fn load(args: &[String]) -> Result<Tape, String> {
-    let spec = load_spec(args)?.compile().map_err(|e| e.to_string())?;
+    let mut spec = load_spec(args)?;
+    let edits = apply_edits(&mut spec, &spec_edits(args)?)?;
+    let spec = spec.compile().map_err(|e| e.to_string())?;
     let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{dir}: {e}"))?
@@ -1847,6 +1870,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
         end_ms,
         dupes,
         days,
+        edits,
     })
 }
 
@@ -1968,7 +1992,35 @@ fn timeline(args: &[String]) -> Result<String, String> {
         out.push('}');
     }
     out.push(']');
-    Ok(out)
+    Ok(with_edits(&t, "events", out))
+}
+
+/// A local result under `--outcome` / `--reward` edits: `{"edits":[..],"<key>":result}`;
+/// without edits, `result` as it is.
+fn with_edits(t: &Tape, key: &str, result: String) -> String {
+    if t.edits.is_empty() {
+        result
+    } else {
+        format!("{{\"edits\":[{}],{}:{result}}}", t.edits.join(","), js(key))
+    }
+}
+
+/// The one-line header of an edited spec: `edited: head (kind): old -> new; ..`.
+fn edits_line(edits: &[Value]) -> String {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_default();
+    let parts: Vec<String> = edits
+        .iter()
+        .map(|d| {
+            format!(
+                "{} ({}): {} -> {}",
+                s(d, "head"),
+                s(d, "kind"),
+                s(d, "old"),
+                s(d, "new")
+            )
+        })
+        .collect();
+    format!("edited: {}\n", parts.join("; "))
 }
 
 fn outcome_try(args: &[String]) -> Result<String, String> {
@@ -2119,8 +2171,13 @@ fn relabel(args: &[String]) -> Result<String, String> {
         h.push('}');
         heads.push(h);
     }
+    let edits = if t.edits.is_empty() {
+        String::new()
+    } else {
+        format!("\"edits\":[{}],", t.edits.join(","))
+    };
     Ok(format!(
-        "{{\"spec_version\":{},\"events\":{n},\"tape_end_ms\":{},\"heads\":[{}]}}",
+        "{{{edits}\"spec_version\":{},\"events\":{n},\"tape_end_ms\":{},\"heads\":[{}]}}",
         js(&spec.version_id()),
         t.end_ms,
         heads.join(",")
@@ -2192,6 +2249,291 @@ fn export(args: &[String]) -> Result<String, String> {
     }
     out.push_str("]}");
     Ok(out)
+}
+
+// ------------------------------------------------------------------------------- tape filter
+
+/// `--since` / `--until`: ms since the epoch, or a UTC date `YYYY-MM-DD[THH:MM[:SS[.mmm]]][Z]`.
+fn parse_time(flag: &str, v: &str) -> Result<i64, String> {
+    if let Ok(ms) = v.parse::<i64>() {
+        return Ok(ms);
+    }
+    let bad = || {
+        format!("{flag} needs ms since the epoch or a UTC date YYYY-MM-DD[THH:MM:SSZ], not `{v}`")
+    };
+    let s = v.strip_suffix('Z').unwrap_or(v);
+    let (date, time) = s.split_once('T').unwrap_or((s, ""));
+    let num = |x: &str| x.parse::<i64>().map_err(|_| bad());
+    let d = date.split('-').map(num).collect::<Result<Vec<_>, _>>()?;
+    let [y, m, day] = d[..] else {
+        return Err(bad());
+    };
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let t = if hms.is_empty() {
+        Vec::new()
+    } else {
+        hms.split(':').map(num).collect::<Result<Vec<_>, _>>()?
+    };
+    let milli = if frac.is_empty() { 0 } else { num(frac)? };
+    let ok = (1..=12).contains(&m)
+        && (1..=31).contains(&day)
+        && t.len() <= 3
+        && t.iter()
+            .zip([24, 60, 60])
+            .all(|(x, hi)| (0..hi).contains(x))
+        && frac.len() <= 3
+        && (frac.is_empty() || !hms.is_empty());
+    if !ok {
+        return Err(bad());
+    }
+    // Howard Hinnant's days_from_civil (the inverse of `iso`).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let unit = [3_600_000, 60_000, 1000];
+    let ms: i64 = t.iter().zip(unit).map(|(x, u)| x * u).sum();
+    Ok(days * 86_400_000 + ms + milli * 10_i64.pow(3 - frac.len() as u32))
+}
+
+/// The steps of `tape filter`, in the order they run.
+const FILTER_STEPS: [&str; 6] = ["dedupe", "where", "drop_entity", "since", "until", "sample"];
+
+/// `tape filter`: a cleaned copy of a tape. Each shard's kept records are copied byte for byte
+/// into a shard of the same name under `--out` (its time bucket unchanged; a shard left empty
+/// is not written; earlier `.wt02` files there are replaced), with `spec.json`. Steps, in order:
+/// `--dedupe` (the tape builder's [`watt_client::DupeKey`]: the first of exact duplicates
+/// stays), `--where` / `--kind` (a record matching any pattern stays), `--drop-entity`,
+/// `--since` (inclusive), `--until` (exclusive), `--sample N` / `--fraction F` (N, or a share F
+/// of the remaining entities, each with its whole stream, ranked by a `--seed`ed hash). Global
+/// records are never dropped by entity or sampling. Reports records in, kept and dropped per
+/// step.
+fn tape_filter(args: &[String]) -> Result<String, String> {
+    let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
+    let spec = load_spec(args)?;
+    let schema = &spec.events;
+    let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
+    let out = opt(args, "--out").ok_or("--out <dir> is required: where the filtered tape goes")?;
+    let values = |name: &str| {
+        args.windows(2)
+            .filter(|w| w[0] == name)
+            .map(|w| w[1].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut patterns = Vec::new();
+    for w in values("--where") {
+        patterns.push(
+            schema
+                .check_pattern_text(&w)
+                .map_err(|e| format!("--where `{w}`: {e}"))?,
+        );
+    }
+    for k in values("--kind").iter().flat_map(|v| v.split(',')) {
+        patterns.push(
+            schema
+                .check_pattern_text(k)
+                .map_err(|e| format!("--kind `{k}`: {e}"))?,
+        );
+    }
+    let mut drop_entities = std::collections::HashSet::new();
+    for id in values("--drop-entity").iter().flat_map(|v| v.split(',')) {
+        let e: u64 = id
+            .trim()
+            .parse()
+            .map_err(|_| format!("--drop-entity needs numeric entity ids, not `{id}`"))?;
+        drop_entities.insert(watt_rl_sdk::mind::tenant_id(e));
+    }
+    let since = opt(args, "--since")
+        .map(|v| parse_time("--since", &v))
+        .transpose()?;
+    let until = opt(args, "--until")
+        .map(|v| parse_time("--until", &v))
+        .transpose()?;
+    let sample: Option<usize> = opt(args, "--sample")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| format!("--sample needs a count, not `{v}`"))
+        })
+        .transpose()?;
+    let fraction: Option<f64> = opt(args, "--fraction")
+        .map(|v| match v.parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => Ok(f),
+            _ => Err(format!("--fraction needs a share in (0, 1], not `{v}`")),
+        })
+        .transpose()?;
+    if sample.is_some() && fraction.is_some() {
+        return Err("--sample N or --fraction F, not both".into());
+    }
+    let seed: u64 = opt_num(args, "--seed", 0)?;
+    let dedupe = args.iter().any(|a| a == "--dedupe");
+    let active = [
+        dedupe,
+        !patterns.is_empty(),
+        !drop_entities.is_empty(),
+        since.is_some(),
+        until.is_some(),
+        sample.is_some() || fraction.is_some(),
+    ];
+    let (src, dst) = (std::path::Path::new(&dir), std::path::Path::new(&out));
+    if dst
+        .canonicalize()
+        .ok()
+        .is_some_and(|d| src.canonicalize().ok() == Some(d))
+    {
+        return Err("--out must be a different directory from --tape".into());
+    }
+    let mut files: Vec<_> = std::fs::read_dir(src)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
+        .collect();
+    files.sort();
+    let shards = files
+        .iter()
+        .map(|f| std::fs::read(f).map_err(|e| format!("{}: {e}", f.display())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let obs_dim = schema.obs_dim as usize;
+    let mut obs = vec![0.0f32; obs_dim];
+    let mut key = watt_client::DupeKey::with_capacity(obs_dim);
+    let mut seen = std::collections::HashSet::new();
+    let mut dropped = [0usize; FILTER_STEPS.len()];
+    let (mut n_in, mut entities_in) = (0usize, std::collections::BTreeSet::new());
+    // (shard, raw record, tenant, global) of every record that survives the per-record steps.
+    let mut kept: Vec<(usize, &[u8], u32, bool)> = Vec::new();
+    for (fi, bytes) in shards.iter().enumerate() {
+        let mut r = Wt02ShardReader::new(bytes).map_err(|e| e.to_string())?;
+        while let Some(raw) = r.next_raw() {
+            let raw = raw.map_err(|e| e.to_string())?;
+            let rec = TapeRecordRef::decode(raw).map_err(|e| e.to_string())?;
+            n_in += 1;
+            if !rec.is_global() {
+                entities_in.insert(rec.tenant_id);
+            }
+            let step = if dedupe
+                && !seen.insert(key.of(
+                    (
+                        rec.is_global(),
+                        u64::from(rec.tenant_id),
+                        rec.group_id(),
+                        rec.stream_id,
+                        rec.ts_ms,
+                    ),
+                    (0..).map_while(|i| rec.feature(i)),
+                    rec.emb_i8_raw().map(|(s, q)| (s, q.iter().copied())),
+                )) {
+                Some(0)
+            } else if !patterns.is_empty() && {
+                let k = rec.copy_features_into(&mut obs);
+                obs[k..].fill(0.0);
+                let ev = SlotEvent {
+                    schema,
+                    kind: rec.stream_id,
+                    ts_ms: rec.ts_ms,
+                    features: &obs,
+                };
+                !patterns.iter().any(|p| p.matches(&ev))
+            } {
+                Some(1)
+            } else if !rec.is_global() && drop_entities.contains(&rec.tenant_id) {
+                Some(2)
+            } else if since.is_some_and(|s| rec.ts_ms < s) {
+                Some(3)
+            } else if until.is_some_and(|u| rec.ts_ms >= u) {
+                Some(4)
+            } else {
+                None
+            };
+            match step {
+                Some(s) => dropped[s] += 1,
+                None => kept.push((fi, raw, rec.tenant_id, rec.is_global())),
+            }
+        }
+    }
+    if active[5] {
+        let mut ents: Vec<u32> = kept.iter().filter(|r| !r.3).map(|r| r.2).collect();
+        ents.sort_unstable();
+        ents.dedup();
+        let rank = |e: &u32| {
+            let mut b = [0u8; 12];
+            b[..8].copy_from_slice(&seed.to_le_bytes());
+            b[8..].copy_from_slice(&e.to_le_bytes());
+            watt_rl_sdk::fnv1a_64(&b)
+        };
+        ents.sort_by_cached_key(rank);
+        let n =
+            sample.unwrap_or_else(|| (fraction.unwrap_or(1.0) * ents.len() as f64).ceil() as usize);
+        ents.truncate(n);
+        ents.sort_unstable();
+        let before = kept.len();
+        kept.retain(|r| r.3 || ents.binary_search(&r.2).is_ok());
+        dropped[5] = before - kept.len();
+    }
+    if kept.is_empty() {
+        return Err(format!(
+            "every one of the {n_in} records was dropped; nothing written"
+        ));
+    }
+    std::fs::create_dir_all(dst).map_err(|e| format!("create {out}: {e}"))?;
+    for e in std::fs::read_dir(dst).map_err(|e| format!("{out}: {e}"))? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        if p.extension().is_some_and(|x| x == "wt02") {
+            std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        }
+    }
+    let mut written = 0usize;
+    for (fi, f) in files.iter().enumerate() {
+        let mut recs = kept.iter().filter(|r| r.0 == fi).peekable();
+        if recs.peek().is_none() {
+            continue;
+        }
+        let path = dst.join(f.file_name().unwrap_or_default());
+        let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut w =
+            watt_rl_sdk::tape::Wt02ShardWriter::with_header(std::io::BufWriter::new(file), true)
+                .map_err(|e| e.to_string())?;
+        for r in recs {
+            w.write_raw_record(r.1)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        w.finish().map_err(|e| format!("{}: {e}", path.display()))?;
+        written += 1;
+    }
+    let spec_out = dst.join("spec.json");
+    let same = std::path::Path::new(&spec_path).canonicalize().ok() == spec_out.canonicalize().ok();
+    if !same {
+        std::fs::copy(&spec_path, &spec_out).map_err(|e| format!("{}: {e}", spec_out.display()))?;
+    }
+    let mut n = n_in;
+    let steps: Vec<String> = FILTER_STEPS
+        .iter()
+        .zip(dropped)
+        .zip(active)
+        .filter(|(_, on)| *on)
+        .map(|((name, d), _)| {
+            let s = format!(
+                "{{\"step\":\"{name}\",\"in\":{n},\"kept\":{},\"dropped\":{d}}}",
+                n - d
+            );
+            n -= d;
+            s
+        })
+        .collect();
+    let entities_out = kept
+        .iter()
+        .filter(|r| !r.3)
+        .map(|r| r.2)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    Ok(format!(
+        "{{\"out\":{},\"records_in\":{n_in},\"records_out\":{},\"entities_in\":{},\"entities_out\":{entities_out},\"shards_in\":{},\"shards_out\":{written},\"steps\":[{}]}}",
+        js(&out),
+        kept.len(),
+        entities_in.len(),
+        files.len(),
+        steps.join(",")
+    ))
 }
 
 // ------------------------------------------------------------------------------- bench
@@ -2836,6 +3178,29 @@ mod tests {
         let mut out = String::new();
         super::status_text(&v, &[], &mut out);
         assert!(!out.contains(" vs "));
+    }
+
+    #[test]
+    fn tape_filter_times_read_ms_and_utc_dates() {
+        let t = |v: &str| super::parse_time("--since", v);
+        assert_eq!(t("1767225600000"), Ok(1_767_225_600_000));
+        for (v, want) in [
+            ("2026-01-01", "2026-01-01T00:00:00.000Z"),
+            ("2000-02-29T12:34:56.789Z", "2000-02-29T12:34:56.789Z"),
+            ("2000-02-29T12:34", "2000-02-29T12:34:00.000Z"),
+            ("1969-12-31T23:59:59.5Z", "1969-12-31T23:59:59.500Z"),
+        ] {
+            assert_eq!(super::iso(t(v).unwrap()), want, "{v}");
+        }
+        for v in [
+            "2026-13-01",
+            "2026-01",
+            "2026-01-01T25:00",
+            "2026-01-01T.5",
+            "today",
+        ] {
+            assert!(t(v).unwrap_err().contains("--since needs"), "{v}");
+        }
     }
 
     #[test]

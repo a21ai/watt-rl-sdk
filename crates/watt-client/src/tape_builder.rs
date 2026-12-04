@@ -124,7 +124,7 @@ impl BuiltTape {
         let obs_dim = E::OBS_DIM;
         let mut b = Buffered::default();
         let mut seen: HashSet<u64> = HashSet::new();
-        let mut key: Vec<u8> = Vec::with_capacity(48 + obs_dim * 4);
+        let mut key = DupeKey::with_capacity(obs_dim);
         let mut slot = vec![0.0f32; obs_dim];
         let (mut n_dup, mut emb_dim) = (0u64, 0usize);
         let tagged = events
@@ -136,20 +136,12 @@ impl BuiltTape {
             ev.encode(&mut slot);
             let text = ev.text();
             let entity = if is_global { 0 } else { ev.entity() };
-            key.clear();
-            key.push(u8::from(is_global));
-            key.extend_from_slice(&entity.to_le_bytes());
-            key.extend_from_slice(&ev.group().map_or(0, |g| g ^ 1).to_le_bytes());
-            key.extend_from_slice(&ev.kind().to_le_bytes());
-            key.extend_from_slice(&ev.ts_ms().to_le_bytes());
-            for f in &slot {
-                key.extend_from_slice(&f.to_bits().to_le_bytes());
-            }
-            if let Some((s, q)) = text {
-                key.extend_from_slice(&s.to_bits().to_le_bytes());
-                key.extend(q.iter().map(|b| b.to_le_bytes()[0]));
-            }
-            if !seen.insert(fnv1a_64(&key)) {
+            let h = key.of(
+                (is_global, entity, ev.group(), ev.kind(), ev.ts_ms()),
+                slot.iter().copied(),
+                text.map(|(s, q)| (s, q.iter().map(|b| b.to_le_bytes()[0]))),
+            );
+            if !seen.insert(h) {
                 n_dup += 1;
                 continue;
             }
@@ -343,6 +335,45 @@ impl BuiltTape {
             c.post_dataset(&ev)?;
         }
         Ok(ev)
+    }
+}
+
+/// The identity exact duplicates are dropped by (the builder here, `watt-rl tape filter
+/// --dedupe`): `(global, entity, group, kind, ts_ms)`, every slot value's bits, and the text
+/// embedding (scale and bytes), hashed (`fnv1a_64`). On a built tape the entity is its
+/// `tenant_id`, the same for every event of one entity.
+pub struct DupeKey(Vec<u8>);
+
+impl DupeKey {
+    /// A key buffer for slots of `obs_dim` values.
+    #[must_use]
+    pub fn with_capacity(obs_dim: usize) -> Self {
+        Self(Vec::with_capacity(48 + obs_dim * 4))
+    }
+
+    /// The key's hash: `head` is `(global, entity, group, kind, ts_ms)`.
+    pub fn of(
+        &mut self,
+        head: (bool, u64, Option<u64>, u16, i64),
+        slot: impl IntoIterator<Item = f32>,
+        text: Option<(f32, impl IntoIterator<Item = u8>)>,
+    ) -> u64 {
+        let (global, entity, group, kind, ts_ms) = head;
+        let k = &mut self.0;
+        k.clear();
+        k.push(u8::from(global));
+        k.extend_from_slice(&entity.to_le_bytes());
+        k.extend_from_slice(&group.map_or(0, |g| g ^ 1).to_le_bytes());
+        k.extend_from_slice(&kind.to_le_bytes());
+        k.extend_from_slice(&ts_ms.to_le_bytes());
+        for f in slot {
+            k.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        if let Some((s, q)) = text {
+            k.extend_from_slice(&s.to_bits().to_le_bytes());
+            k.extend(q);
+        }
+        fnv1a_64(k)
     }
 }
 

@@ -25,13 +25,14 @@ takes `--json`.
 | Inspect: volume, entities, days, gaps, duplicates, per-kind counts, schema hash | `watt-rl data --tape tape --spec tape/spec.json` | CLI |
 | Inspect one entity, with every head's label per event | `watt-rl timeline --tape tape --spec tape/spec.json 42` (`--list`: ids and counts) | CLI |
 | Inspect decoded records and the feature slot | `watt-rl export --tape tape --spec tape/spec.json --sample 50` | CLI |
-| Sample | `export --sample N` (evenly spaced records, JSON) | CLI, read-only. A sampled tape (N entities, a date range) to train on **needs code**: a filter in `load()` / `fetch()` |
+| Sample | `export --sample N` (evenly spaced records, JSON); a sampled tape: `watt-rl tape filter --tape tape --spec tape/spec.json --out small --sample 50 --seed 1` (or `--fraction 0.1`; whole entities) | CLI |
 | Export the whole tape (JSONL/CSV) | none. `export` caps at `--sample N` and has no CSV | **needs code** |
-| Clean: drop bad rows, clamp outliers, fix units | none. `data` reports problems but nothing rewrites a tape | **needs code**: a `retain` / `map` in `load()` / `fetch()`, then rebuild |
-| Dedupe | `data` counts `dupes` (same entity, kind, ts and slot, back to back). Removing them: none; the tape builder keeps every event | **needs code**: `dedup_by` in `load()` |
-| Filter (kinds, entities, time window) | none on the tape | **needs code**: a filter in `load()` / `fetch()` |
+| Clean: drop bad rows | `watt-rl tape filter ... --out clean --where 'Purchase.where(amount<1000000)'` (records matching a pattern stay) | CLI |
+| Clean: clamp outliers, fix units | none: `tape filter` keeps or drops records, it never rewrites a value | **needs code**: a `map` in `load()` / `fetch()`, then rebuild |
+| Dedupe | `data` counts `dupes` (same entity, kind, ts and slot, back to back); `watt-rl tape filter ... --out clean --dedupe` drops exact duplicates by the tape builder's key | CLI |
+| Filter (kinds, entities, time window) | `watt-rl tape filter ... --out f [--kind A,B] [--where '<pattern>'] [--drop-entity ID,..] [--since T] [--until T]` | CLI |
 | Relabel: label counts under the current spec | `watt-rl relabel --tape tape --spec tape/spec.json [--strict]` | CLI |
-| Relabel under an edited outcome, locally | `outcome try` for one query (below). For every head at once: hand-edit a copy of `spec.json`, then `relabel --spec edited.json` | CLI, by editing JSON. No `--outcome name=<q>` flag on `relabel` |
+| Relabel under an edited outcome, locally | `watt-rl relabel --tape tape --spec tape/spec.json --outcome 'purchase_6h=<query>'` (`timeline` too); `outcome try` for one bare query | CLI |
 | Add or change a field, or a kind | the `#[derive(Event)]` struct | code (by design) |
 
 ## Outcomes and rewards
@@ -39,7 +40,7 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Preview an outcome edit: coverage, mean, positives, warnings, samples | `watt-rl outcome try --tape tape --spec tape/spec.json 'occurs(Purchase).within(6h).at(Visit)'` | CLI |
-| Preview a reward edit, per choice | `outcome try '<reward query>'` gives coverage and mean, not per choice. `relabel` gives per-choice counts and the mean reward under the spec as it is | CLI, partly. A per-choice preview of an edited reward **needs code** (or a hand-edited `spec.json` and `relabel`) |
+| Preview a reward edit, per choice | `watt-rl relabel --tape tape --spec tape/spec.json --reward 'reply=<query>'`: per-choice counts and mean reward under the edit; `timeline <entity> --reward ..` per event | CLI |
 | Train on an edited outcome or reward without changing code | `watt-rl try acme --outcome 'purchase_6h=<query>' [--reward 'reply=<query>']` (operator key; jobs capped at Hold) | CLI |
 | Try a different curriculum, latency budget, or an added or removed head | `watt-rl try acme --curriculum 'level=2,1,4' --latency-us 500 --add-outcome 'spend=<query>' [--quantiles 0.1,0.5,0.9] --drop-head NAME` (edits combine with `--outcome` / `--reward`; each checked as the spec build does, shown in the diff) | CLI. A different simulator (cartridge) is still a `project()` change |
 | Adopt an edit (the champion trains on it) | edit `.outcome(..)` / `.act(..)` in `project()`, then `cargo run` | code (by design) |
@@ -94,18 +95,17 @@ takes `--json`.
 
 Ranked by how often a research loop hits the gap, and whether the workaround is writing Rust.
 
-1. **`watt-rl tape filter`**, to dedupe, filter and sample a tape: `--tape in --spec s --out
-   out [--dedupe] [--kinds A,B] [--since T] [--until T] [--entities N | --entity-file F]
-   [--drop-entity ID]`. It writes new `.wt02` shards with the same spec. Today every data
-   cleaning step is a code change in `load()` / `fetch()`, the most frequent reason a
-   researcher would write Rust.
-2. **Local spec edits on `relabel` and `timeline`**: `--outcome 'name=<query>'` and
-   `--reward 'act=<query>'`, the same flags `try` takes. They would show labels per head,
-   per-choice reward and warnings under the edit, without hand-editing `spec.json`. This
-   closes the local preview loop before an operator-key `try`.
-3. ~~**More edits on `try`**~~: done. `--curriculum 'name=center,lo,hi'`, `--latency-us N`,
-   `--add-outcome 'name=<query>' [--quantiles ..]` and `--drop-head NAME`; the edit logic is
-   `apply_edits` in `watt-rl.rs`, for `relabel` / `timeline` to reuse.
+1. ~~**`watt-rl tape filter`**~~ **done**: `--tape in --spec s --out out [--dedupe] [--where
+   '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N |
+   --fraction F] [--seed S]`. It copies kept records into same-named `.wt02` shards plus
+   `spec.json` and prints kept and dropped per step. Value rewrites (clamping, unit fixes)
+   remain code.
+2. ~~**Local spec edits on `relabel` and `timeline`**~~ **done**: `--outcome 'name=<query>'`
+   and `--reward 'act=<query>'`, the same edit and checks as `try`, with a one-line diff
+   header.
+3. ~~**More edits on `try`**~~ **done**: `--curriculum 'name=center,lo,hi'`, `--latency-us N`,
+   `--add-outcome 'name=<query>' [--quantiles ..]` and `--drop-head NAME`; one edit
+   implementation (`spec_edits` + `apply_edits`) serves `try`, `relabel` and `timeline`.
 4. **`watt-rl champion pull <project> [--model M] [--dir D]`**: download and verify the
    current champion into a `ChampionStore` directory. `bench --champion` and any local
    scoring need one; today that takes `mind_sync` code.

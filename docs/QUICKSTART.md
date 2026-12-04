@@ -295,12 +295,14 @@ watt-rl init <project> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a new project: events, one outcome, a sample, a label test
 watt-rl data --tape <dir> --spec <spec.json>
     events, entities, days, dupes, per-kind counts, schema hash
-watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list
-    one entity's events with every head's label; --list: entity ids and event counts
+watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']
+    one entity's events with every head's label; --list: entity ids and event counts; --outcome/--reward: label under that edit of the spec (as try, locally)
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
     label coverage and mean of an outcome query
-watt-rl relabel --tape <dir> --spec <spec.json> [--strict]
-    label counts per head under the current spec (no training); --strict: exit non-zero on any warning
+watt-rl relabel --tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']
+    label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)
+watt-rl tape filter --tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]
+    write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step
 watt-rl export --tape <dir> --spec <spec.json> [--sample N (10)]
     N evenly spaced records, fields decoded, with feature_names for the slot
 watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
@@ -368,6 +370,26 @@ watt-rl outcome try --tape tape --spec tape/spec.json 'occurs(Kind::Booked).wher
 watt-rl outcome try --tape tape --spec tape/spec.json 'value(amount).on(Purchase).sum().over(2d).at(View)'
 watt-rl outcome try --tape tape --spec tape/spec.json 'value("amount").sum().over(days(2)).quantiles(&[0.1, 0.9])'
 ```
+
+**Cleaning a tape: `tape filter`.** Writes a filtered copy (`--out`, with `spec.json`) that
+every local command reads; nothing in the project changes. Steps run in this order and each
+prints records in, kept and dropped: `--dedupe` (exact duplicates, by the tape builder's key),
+`--where` (a pattern in the query grammar, e.g. `'Inbound.where(amount>4.5)'`; `--kind A,B`
+for bare kinds; a record matching any pattern stays), `--drop-entity 7,9`, `--since` /
+`--until` (ms, or a UTC date `2026-01-31` / `2026-01-31T12:00:00Z`; `[since, until)`), then
+`--sample N` / `--fraction F` (whole entities, chosen by a `--seed`ed hash). Shards keep their
+names and time buckets.
+
+```sh
+watt-rl tape filter --tape tape --spec tape/spec.json --out clean --dedupe --since 2026-01-01 --fraction 0.2 --seed 1
+watt-rl relabel --tape clean --spec clean/spec.json
+```
+
+**Previewing an edit locally.** `relabel` and `timeline` take `try`'s flags, `--outcome
+'name=<query>'` and `--reward 'act=<query>'` (repeatable). The edit is applied to the loaded spec
+in memory and checked as `try` checks it; the output starts with the diff
+(`edited: alert (outcome): <old> -> <new>`; `--json`: an `edits` array, and `timeline`'s rows
+move under `events`). Preview here, then `try` to train on it.
 
 **`export` features.** `features` is the model's input slot for the event and
 `feature_names` names each position: `amount(symlog)` for a number, `vip` for a bool (0/1),
