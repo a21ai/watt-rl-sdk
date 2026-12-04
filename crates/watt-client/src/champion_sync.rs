@@ -16,15 +16,121 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use watt_rl_sdk::{
-    champion_artifact_key_with_ext, ChampionManifest, ChampionStore, PolicyMetadata,
-    CHAMPION_MANIFEST_KEY,
+    champion_artifact_key_with_ext, ChampionManifest, PolicyMetadata, CHAMPION_MANIFEST_KEY,
 };
 
-use crate::auth::{format_ureq_error, WattConfig};
+use crate::auth::{atomic_write_bytes, format_ureq_error, WattConfig};
 use crate::dataset::{DatasetTransport, R2Config, R2_DEFAULT_PUT_TIMEOUT_SECS};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
+
+/// Local champion directory the [`R2ChampionWatcher`] installs into: the checkpoint
+/// (`champion.wrl6` by default) plus `champion_meta.json` carrying a monotonic `generation`.
+#[derive(Debug, Clone)]
+pub struct ChampionStore {
+    dir: std::path::PathBuf,
+    filename: String,
+}
+
+impl ChampionStore {
+    /// Open (creating) a champion directory using the default `"champion.wrl6"` filename.
+    ///
+    /// # Errors
+    /// The directory cannot be created.
+    pub fn open(dir: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_with_filename(dir, "champion.wrl6")
+    }
+
+    /// Open (creating) a champion directory with a custom checkpoint filename.
+    ///
+    /// # Errors
+    /// The directory cannot be created.
+    pub fn open_with_filename(
+        dir: impl AsRef<Path>,
+        filename: impl Into<String>,
+    ) -> std::io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            filename: filename.into(),
+        })
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    #[must_use]
+    pub fn champion_path(&self) -> std::path::PathBuf {
+        self.dir.join(&self.filename)
+    }
+
+    fn meta_path(&self) -> std::path::PathBuf {
+        self.dir.join("champion_meta.json")
+    }
+
+    /// The installed champion generation (`0` if none).
+    #[must_use]
+    pub fn champion_generation(&self) -> u64 {
+        let Ok(s) = std::fs::read_to_string(self.meta_path()) else {
+            return 0;
+        };
+        s.split_once("\"generation\":")
+            .map(|(_, rest)| {
+                rest.trim_start()
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .fold(0u64, |g, d| {
+                        g.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+                    })
+            })
+            .unwrap_or(0)
+    }
+
+    /// `Some(champion_path)` when a generation newer than `last_seen_gen` is installed
+    /// (updating `last_seen_gen`).
+    #[must_use]
+    pub fn poll_reload(&self, last_seen_gen: &mut u64) -> Option<std::path::PathBuf> {
+        let cur = self.champion_generation();
+        let path = self.champion_path();
+        (cur > *last_seen_gen && path.exists()).then(|| {
+            *last_seen_gen = cur;
+            path
+        })
+    }
+
+    /// Atomically install verified checkpoint `bytes` (weights first, then the meta file).
+    /// The new generation is `max(local + 1, remote_generation)`. Returns it.
+    ///
+    /// # Errors
+    /// I/O failures writing the checkpoint or the meta file.
+    pub fn install_verified_champion(
+        &self,
+        bytes: &[u8],
+        lockbox_score: Option<f32>,
+        remote_generation: Option<u64>,
+    ) -> std::io::Result<u64> {
+        atomic_write_bytes(&self.champion_path(), bytes)?;
+        let gen = self
+            .champion_generation()
+            .saturating_add(1)
+            .max(remote_generation.unwrap_or(0));
+        let mut meta = format!(
+            "{{\"generation\":{gen},\"filename\":\"{}\",\"bytes\":{}",
+            self.filename.escape_default(),
+            bytes.len()
+        );
+        if let Some(s) = lockbox_score.filter(|s| s.is_finite()) {
+            meta.push_str(&format!(",\"lockbox_score\":{s}"));
+        }
+        meta.push('}');
+        atomic_write_bytes(&self.meta_path(), meta.as_bytes())?;
+        Ok(gen)
+    }
+}
 
 /// File name of the last verified remote manifest persisted next to the local champion
 /// (`<ChampionStore::dir()>/champion_manifest.json`, `v0.9.6`).
@@ -536,10 +642,7 @@ impl R2ChampionWatcher {
             })
             .unwrap_or(false);
         if changed || !self.local_manifest_path().exists() {
-            let _ = watt_rl_sdk::atomic_write_bytes(
-                self.local_manifest_path(),
-                manifest.to_json().as_bytes(),
-            );
+            let _ = atomic_write_bytes(&self.local_manifest_path(), manifest.to_json().as_bytes());
         }
     }
 

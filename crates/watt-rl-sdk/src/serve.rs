@@ -5,12 +5,12 @@
 //!   past `max_entities` the least recently seen entity's slot is reset and reused.
 //! - `dt` is the gap to the entity's previous event ([`crate::events`]); event-token terms are
 //!   added when the checkpoint has them ([`RuntimePolicy::step_event`]).
-//! - Outputs are per-head probabilities of class 1 ([`crate::eval::binary_prob`]).
+//! - Outputs are per-head probabilities of class 1 ([`crate::math::binary_prob`]).
 
 use std::collections::HashMap;
 
-use crate::eval::binary_prob;
 use crate::events::EventInput;
+use crate::math::binary_prob;
 use crate::policy::PolicyError;
 use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 use crate::tape::TapeRecordRef;

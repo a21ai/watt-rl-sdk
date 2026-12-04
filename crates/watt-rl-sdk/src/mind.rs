@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::ProjectSpec;
 
-use crate::eval::binary_prob;
 use crate::event::Event;
 use crate::events::EventInput;
+use crate::math::binary_prob;
 use crate::math::symexp;
 use crate::policy::PolicyError;
 use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};

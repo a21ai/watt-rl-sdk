@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Shrink to the minimal interface** (breaking; `watt-rl-sdk` + `watt-client` src 52.5k →
+  ~19k lines). Training, eval, promotion, sweeps and lineage now live only in Watt jobs / MC.
+  Deleted: `autoloop`, `sweep`, `lineage`, `fleet`, `elo`, `promote`, `managed`, `engine`
+  (`VerifiedEngine`), `MinGruPolicy`, `SetTransformer`/`quant`, `frontier`, `introspect`,
+  `rlvr`, `explore`, `shadow`, `guard` (`FeatureCodec`), `monitor`, `leakage`, `split`,
+  `index`, `decision`, `report`, `eval`, `export`, `metrics`, the legacy `export_watt_cabi!`
+  macros, tape `DailyWt02Sink`/`SlidingWindowExtractor`/`read_recent_*`, WMD1 stamping;
+  watt-client `autoloop_runner`, `autopilot`, `sweep`, `pack`, `promote`, `sandbox`, `hot`,
+  `cabi_sign`, `flush_ledger`, train-client wait/download/batch; bins `watt-eval`,
+  `watt-elo-history`; the `watt-store` crate. `RuntimePolicy` is `MultiHead | DeltaNet`.
+  `OpsCapability` is `id`, `write_flag`, `kind`, `is_armed`, `gate_name`, `propose`.
+  `ChampionManifest` drops `model_card` and `gates`. Moved: `lockbox_hash_*`,
+  `lockbox_version_id`, `LockboxHasher` → `watt_train_schema::lockbox` (re-exported at the
+  old SDK paths). `ChampionStore` (minimal local champion dir) → `watt_client`.
 - **Invariant CI** (`scripts/invariants.sh`): #11 no project names in SDK source (doc
   examples now use generic names), per-project ML-LOC budget (`scripts/ml_loc.sh`, ratchet
   in `scripts/ml_loc_baseline.txt`), #2 no hand knobs on `Project` and #3 no `label` hooks on

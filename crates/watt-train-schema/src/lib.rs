@@ -16,6 +16,7 @@
 pub mod control;
 pub mod field;
 pub mod json;
+pub mod lockbox;
 pub mod meta;
 pub mod outcome;
 pub mod recipe;
