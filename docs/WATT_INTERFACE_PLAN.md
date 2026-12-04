@@ -66,6 +66,22 @@ act → per-choice Q / mean return.
   runtime env here: CABI cartridges are the envs. Builder: `.simulator(name).reward_terms(&[..])
   .curriculum(name, center, lo, hi)`.
 
+**C6. Head export keys** (`watt_train_schema::export`, the single source of truth; `k` = spec
+head index: outcomes, acts, ranks). `Mind` switches each on when the champion carries it; a
+champion without them serves exactly as before.
+- Quantile heads: metadata `quantiles.{k}` = levels CSV (must equal `OutcomeDef.quantiles`),
+  `actor.{k}` one symlog output per level; metadata `quantile_monotone.{k}` = `sort` (default)
+  or `cumsoftplus` (`q_0 = r_0`, `q_i = q_{i-1} + softplus(r_i)`). `Mind::quantile` /
+  `interval` / `quantiles`; `p` = the median.
+- Act Q + V: `q.{k}.weight [H, A_k]` + `q.{k}.bias [A_k]`, optional `v.{k}.weight [H, 1]` +
+  `v.{k}.bias [1]` (absent V = `Σ π Q`, `π = softmax(logits / T)`). `choose` = argmax Q;
+  `Mind::value` / `advantage`.
+- Calibration temperature: `temperature.{k} [1]` (`T > 0`, bool and act heads): logits / T
+  before sigmoid / softmax (`Mind::p`, `Mind::probs`).
+- Group / global memory: metadata `scope.{k}` = `group` / `global` (must equal `ActDef.scope`):
+  the act reads the state of the entity's group (stepped by every event with that group id) or
+  of the global stream (`Mind::observe_global`).
+
 **C4. Eval in the job** (watt-train + MC): train → record model sha256 → MC releases the sealed
 lockbox (and champion artifact) to that job only → score candidate, champion, live path with
 the derived metric + LCB + leak guard (same forward as `Mind`) → `eval.json` → MC writes the
