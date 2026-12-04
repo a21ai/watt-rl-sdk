@@ -346,13 +346,6 @@ pub struct HaltingHead {
 }
 
 impl DeltaNetPolicy {
-    /// Predicted value of one more deliberation step for the current state (`None` without a
-    /// value-of-deliberation head).
-    #[must_use]
-    pub fn value_of_deliberation(&self, state: &DeltaNetState) -> Option<f32> {
-        self.vod.as_ref().map(|h| h.eval(&state.x[..self.hidden]))
-    }
-
     /// `true` when the learned value of deliberation exceeds its cost (`vod_cost`). Without the
     /// head this is `false`; callers keep their own trigger.
     #[must_use]
@@ -1723,10 +1716,7 @@ impl DeltaNetPolicy {
         };
         let mut not_halted = 1.0f32;
         let out_dim = self.heads.first().map_or(0, |h| h.num_actions);
-        let eff_n = cfg
-            .primary_head_len
-            .filter(|&k| k > 0 && k <= out_dim)
-            .unwrap_or(out_dim);
+        let eff_n = out_dim;
 
         let mut initial_margin = 0.0f32;
         let mut final_margin = 0.0f32;
@@ -2541,7 +2531,6 @@ mod tests {
             min_loops: 1,
             max_loops: 8,
             margin_threshold: 2.0, // unreachable: without a halt head it would run all 8
-            primary_head_len: None,
         };
         let mut logits = [0.0f32; 8];
         let run = |p: &DeltaNetPolicy| {
@@ -2788,7 +2777,7 @@ mod tests {
         // With event embeddings: they change the trunk and survive a safetensors roundtrip.
         let mut with_ev = pol.clone();
         let v_type = 3;
-        let v_ent = crate::events::derive_entity_vocab(5);
+        let v_ent = 16;
         with_ev.event = Some(crate::events::EventEmbeddings {
             hidden,
             v_type,

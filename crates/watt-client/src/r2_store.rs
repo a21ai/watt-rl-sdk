@@ -15,12 +15,12 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use watt_rl_sdk::wire::{
     blob_key, lockbox_manifest_key, ArtifactKind, ArtifactRef, LockboxManifest, LockboxShard,
     WIRE_SCHEMA_VERSION,
 };
 
+use crate::auth::{now_ms, sha256_hex};
 use crate::dataset::{DatasetCache, R2Config};
 
 /// Default download cache bound (20 GiB).
@@ -28,22 +28,6 @@ pub const DEFAULT_CACHE_BYTES: u64 = 20 << 30;
 
 /// Largest object [`ContentStore`] will read into memory on download (8 GiB).
 pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
-        out.push(char::from(b"0123456789abcdef"[usize::from(b & 0x0f)]));
-    }
-    out
-}
 
 /// Content-addressed artifact and lockbox store on R2.
 #[derive(Debug, Clone)]

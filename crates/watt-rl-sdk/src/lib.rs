@@ -2,10 +2,11 @@
 //!
 //! - [`event`]: `#[derive(watt::Event)]` schema, tokenizer (one fixed slot per event) and the
 //!   WT02 tape writer ([`tape`]).
-//! - [`mind`]: the one runtime (`Mind`), serving every outcome head through [`RuntimePolicy`]
-//!   (`MinGRU` [`MultiHeadPolicy`] and [`DeltaNetPolicy`] inference kernels).
+//! - [`mind`]: the one runtime (`Mind`), serving every outcome head through the `MinGRU`
+//!   [`MultiHeadPolicy`] and `DeltaNet` inference kernels.
+//! - [`env`](mod@env) + [`export_cabi_env!`]: simulators as native `watt-train ppo-cabi` cartridges
+//!   (the envs behind `ProjectSpec.simulator`).
 //! - [`capability`]: fail-closed [`OpsCapability`] proposals.
-//! - [`env`](mod@env) + [`export_cabi_env!`]: simulators as native `watt-train ppo-cabi` cartridges.
 //! - [`embed`]: `int8` Matryoshka text/image embeddings.
 //! - [`schema`] (`watt-train-schema`): spec, outcomes, scoring, planner, wire types, lockbox.
 //!
@@ -15,30 +16,22 @@
 #![forbid(unsafe_code)]
 
 pub mod capability;
-pub mod champion_registry;
+mod champion_registry;
 pub mod deltanet;
-pub mod embed;
+mod embed;
 pub mod env;
 pub mod event;
-pub mod events;
+mod events;
 mod head_ext;
-pub mod math;
-pub mod meta;
+mod math;
+mod meta;
 pub mod mind;
-pub mod multihead;
-pub mod policy;
-/// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
-/// run the same function).
-pub mod recipe {
-    pub use watt_train_schema::recipe::*;
-}
+mod multihead;
+mod policy;
 pub mod rng;
-pub mod runtime;
-pub mod serve;
+mod runtime;
 pub mod tape;
-pub mod text;
-pub mod train;
-pub mod ttc;
+mod ttc;
 
 pub use capability::{
     ActionKnob, CapabilityEvalResult, CapabilityMode, CapabilityRegistry, CtxFamily, OpsCapability,
@@ -47,62 +40,30 @@ pub use capability::{
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
-pub use deltanet::{
-    Conv1dLayer, DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, MultimodalProj,
-    PleLayer, SwaLayer, DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_CONV_K, DELTANET_MAX_HEAD_DIM,
-    DELTANET_MAX_MOE_EXPERTS,
-};
 pub use embed::{
-    build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
-    parse_embed_response_quantized, quantize_matryoshka_into, top_k_cosine_i8, Detection,
-    EmbedInput, QuantizedVec, QuantizedVecRef, DEFAULT_MATRYOSHKA_DIMS,
-    DEFAULT_WATT_EMBED_BASE_URL, WATT_AUDIO_MODEL, WATT_EMBED_MODEL,
+    build_embed_request_json, parse_embed_response_quantized, Detection, EmbedInput, QuantizedVec,
+    WATT_EMBED_MODEL,
 };
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
-pub use events::{
-    derive_entity_vocab, dt_features, entity_bucket, EventEmbeddings, EventInput, EventTokenizer,
-    EVENT_DT_FEATURES,
-};
-pub use math::{binary_prob, fclamp, symexp, symlog, TwoHot};
-pub use meta::{
-    sdk_version_tuple, PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES,
-    POLICY_FOOTER_MAGIC,
-};
-pub use multihead::{
-    clamped_continuous, listwise_probs_into, ConstraintMask, DecisionHead, HeadKind,
-    MultiHeadPolicy, POLICY_V6_MAGIC,
-};
-pub use policy::{MinGruState, PolicyError};
-pub use recipe::{
-    derive_backbone, derive_recipe, est_step_us, heads_for, BackboneSpec, CpuProfile, RecipeSpec,
-    PARAMS_PER_RECORD,
-};
+pub use events::EventInput;
+pub use math::{binary_prob, symexp};
+pub use meta::PolicyMetadata;
+pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
+pub use policy::PolicyError;
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
 pub use runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 pub use tape::{
-    encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
-    encode_record_slices_tagged, encode_record_slices_with_logits, record_flags,
-    yyyymmdd_from_ts_ms, RecordKind, TapeError, TapeKey, TapeRecord, TapeRecordBuilder,
-    TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC,
-    TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
+    record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardWriter,
 };
-pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
-pub use train::{
-    ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig, SchemaError,
-    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig, WT02_ALL_STREAMS,
-};
-pub use ttc::{softmax_top2_margin, LoopedStepConfig, LoopedStepReport};
 /// The shared schema crate (spec, outcomes, scoring, planner, wire types, lockbox).
 pub use watt_train_schema as schema;
 /// The Watt control-plane wire contract (shared with Mission Control).
 pub use watt_train_schema::control as wire;
-pub use watt_train_schema::lockbox::{
-    lockbox_hash_named, lockbox_hash_records, lockbox_hash_shards, lockbox_version_id,
-    LockboxHasher,
-};
+pub use watt_train_schema::hash::fnv1a_64;
+pub use watt_train_schema::lockbox::lockbox_version_id;
 /// The meta-optimizer and planner (`/plan`, `Job::sweep`), shared with Mission Control.
 pub use watt_train_schema::meta as planner;
 

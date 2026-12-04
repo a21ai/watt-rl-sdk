@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,9 +30,6 @@ fn unique_tmp_path(dst: &Path, tag: &str) -> PathBuf {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     dst.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
 }
-
-/// One `ListObjectsV2` page: `(key, size)` pairs and the next continuation token.
-pub type ObjectListing = (Vec<(String, u64)>, Option<String>);
 
 /// Cloudflare R2 (S3v4-compatible) bucket configuration.
 #[derive(Debug, Clone)]
@@ -84,56 +81,6 @@ impl R2Config {
     #[must_use]
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> String {
         self.presign(method, Some(object_key), "", expires_secs)
-    }
-
-    /// One page of `ListObjectsV2` under `prefix` (S3v4 presigned `GET` on the bucket).
-    /// Returns `(key, size)` pairs and the continuation token for the next page (`None` when
-    /// the listing is complete).
-    ///
-    /// # Errors
-    /// Transport/HTTP errors (with the response body) or an unparseable listing.
-    pub fn list_objects(
-        &self,
-        agent: &ureq::Agent,
-        prefix: &str,
-        continuation: Option<&str>,
-    ) -> Result<ObjectListing, String> {
-        let url = self.presign("GET", None, &list_query(prefix, continuation), 300);
-        let body = match agent.get(&url).call() {
-            Ok(resp) => resp
-                .into_string()
-                .map_err(|e| format!("R2 list {prefix}: read body: {e}"))?,
-            Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                return Err(format!("R2 list {prefix}: HTTP {code}: {text}"));
-            }
-            Err(e) => return Err(format!("R2 list {prefix}: {e}")),
-        };
-        parse_list_objects_v2(&body)
-    }
-
-    /// Every `(key, size)` under `prefix`, following continuation tokens (at most `max_pages`
-    /// pages of up to 1000 keys).
-    ///
-    /// # Errors
-    /// See [`Self::list_objects`]; also when more than `max_pages` pages exist.
-    pub fn list_all_objects(
-        &self,
-        agent: &ureq::Agent,
-        prefix: &str,
-        max_pages: usize,
-    ) -> Result<Vec<(String, u64)>, String> {
-        let mut out = Vec::new();
-        let mut token: Option<String> = None;
-        for _ in 0..max_pages {
-            let (page, next) = self.list_objects(agent, prefix, token.as_deref())?;
-            out.extend(page);
-            match next {
-                Some(t) => token = Some(t),
-                None => return Ok(out),
-            }
-        }
-        Err(format!("R2 list {prefix}: more than {max_pages} pages"))
     }
 
     /// S3v4 query presigning shared by objects (`object_key: Some`) and bucket-level requests
@@ -770,9 +717,7 @@ impl R2Publisher {
                 "refusing R2Publisher upload for `{project}`: 0 shards provided"
             ));
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now_ms = crate::auth::now_ms();
 
         let mut manifest = DatasetManifest {
             project: project.to_string(),
@@ -1157,9 +1102,7 @@ impl IncrementalDataset {
         }
 
         let mut ledger = self.load_ledger()?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now_ms = crate::auth::now_ms();
 
         let mut skipped_sealed = 0usize;
         let mut skipped_unchanged_open = 0usize;
@@ -1617,192 +1560,6 @@ impl IncrementalDataset {
     }
 }
 
-/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards from a **read-only**
-/// `src_dir` (recursing into corpus subdirectories) into a **writable** `dst_dir` using
-/// `O(1)`-RAM 64 KiB streaming + atomic rename, without modifying or deleting anything in `src_dir`.
-///
-/// Ideal for GPU sandboxes where `/datasets/<project>` is bind-mounted read-only.
-/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
-pub fn reassemble_chunked_shards_to(
-    src_dir: impl AsRef<Path>,
-    dst_dir: impl AsRef<Path>,
-) -> std::io::Result<Vec<PathBuf>> {
-    fn collect_parts_rel(
-        root: &Path,
-        dir: &Path,
-        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
-    ) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_parts_rel(root, &path, groups)?;
-                continue;
-            }
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
-                if !base_name.is_empty()
-                    && part_str.len() == 4
-                    && part_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    if let Ok(idx) = part_str.parse::<usize>() {
-                        let rel_base = path
-                            .with_file_name(base_name)
-                            .strip_prefix(root)
-                            .unwrap_or(&path)
-                            .to_path_buf();
-                        groups.entry(rel_base).or_default().push((idx, path));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let src_root = src_dir.as_ref();
-    let dst_root = dst_dir.as_ref();
-    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
-    collect_parts_rel(src_root, src_root, &mut groups)?;
-
-    let mut reassembled = Vec::with_capacity(groups.len());
-    let mut buf = [0u8; 64 * 1024];
-    for (rel_base, mut parts) in groups {
-        parts.sort_by_key(|(idx, _)| *idx);
-        for (expected, (got, _)) in parts.iter().enumerate() {
-            if expected != *got {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "missing chunk part{:04} for {} (found part{:04})",
-                        expected,
-                        rel_base.display(),
-                        got
-                    ),
-                ));
-            }
-        }
-        let dst_path = dst_root.join(&rel_base);
-        if let Some(parent) = dst_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = unique_tmp_path(&dst_path, "reassemble");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp_path)?;
-            for (_, part_path) in &parts {
-                let mut inp = File::open(part_path)?;
-                loop {
-                    let n = inp.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                }
-            }
-            out.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        fs::rename(&tmp_path, &dst_path)?;
-        reassembled.push(dst_path);
-    }
-    Ok(reassembled)
-}
-
-/// Reassemble `<base>.part0000`, `<base>.part0001`, ... chunked shards inside `dir`
-/// (recursing into corpus subdirectories) back into `<base>` using `O(1)`-RAM 64 KiB streaming
-/// + atomic rename, removing the `.partNNNN` files once reassembled.
-///
-/// Fails cleanly if any part index is missing (non-contiguous sequence from `0000`).
-pub fn reassemble_chunked_shards(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
-    fn collect_parts(
-        dir: &Path,
-        groups: &mut BTreeMap<PathBuf, Vec<(usize, PathBuf)>>,
-    ) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect_parts(&path, groups)?;
-                continue;
-            }
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Some((base_name, part_str)) = name.rsplit_once(".part") {
-                if !base_name.is_empty()
-                    && part_str.len() == 4
-                    && part_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    if let Ok(idx) = part_str.parse::<usize>() {
-                        let base_path = path.with_file_name(base_name);
-                        groups.entry(base_path).or_default().push((idx, path));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let mut groups: BTreeMap<PathBuf, Vec<(usize, PathBuf)>> = BTreeMap::new();
-    collect_parts(dir.as_ref(), &mut groups)?;
-
-    let mut reassembled = Vec::with_capacity(groups.len());
-    let mut buf = [0u8; 64 * 1024];
-    for (base_path, mut parts) in groups {
-        parts.sort_by_key(|(idx, _)| *idx);
-        for (expected, (got, _)) in parts.iter().enumerate() {
-            if expected != *got {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "missing chunk part{:04} for {} (found part{:04})",
-                        expected,
-                        base_path.display(),
-                        got
-                    ),
-                ));
-            }
-        }
-        let tmp_path = unique_tmp_path(&base_path, "reassemble");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp_path)?;
-            for (_, part_path) in &parts {
-                let mut inp = File::open(part_path)?;
-                loop {
-                    let n = inp.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.write_all(&buf[..n])?;
-                }
-            }
-            out.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        fs::rename(&tmp_path, &base_path)?;
-        for (_, part_path) in parts {
-            let _ = fs::remove_file(part_path);
-        }
-        reassembled.push(base_path);
-    }
-    Ok(reassembled)
-}
-
 fn load_r2_env_file(custom_path: Option<&Path>) -> Vec<(String, String)> {
     let path = match custom_path {
         Some(p) => p.to_path_buf(),
@@ -1939,7 +1696,7 @@ impl DatasetCache {
 
     /// Insert verified bytes into the LRU cache, evicting oldest blobs if over `max_bytes`.
     pub fn put_verified(&self, expected_sha256: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let got = hex::encode(Sha256::digest(bytes));
+        let got = crate::auth::sha256_hex(bytes);
         if !got.eq_ignore_ascii_case(expected_sha256) {
             return Err(format!(
                 "sha256 mismatch: expected {expected_sha256}, got {got}"
@@ -2004,26 +1761,6 @@ impl DatasetCache {
             }
         }
     }
-
-    /// Compute SHA-256 hex digest of a local file using a streaming 64 KiB stack buffer
-    /// (zero full-file heap allocation).
-    pub fn sha256_file(path: &Path) -> Result<String, String> {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest: [u8; 32] = hasher.finalize().into();
-        let hex_buf = hex_encode_32(&digest);
-        Ok(std::str::from_utf8(&hex_buf).unwrap_or("").to_string())
-    }
 }
 
 #[inline]
@@ -2062,71 +1799,6 @@ fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
         out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
     out
-}
-
-#[inline]
-/// Canonical (sorted, encoded) `ListObjectsV2` query: `continuation-token`, `list-type=2`,
-/// `prefix`.
-fn list_query(prefix: &str, continuation: Option<&str>) -> String {
-    let mut qs = String::with_capacity(48 + prefix.len() + continuation.map_or(0, str::len));
-    if let Some(t) = continuation {
-        qs.push_str("continuation-token=");
-        push_pct_encoded(&mut qs, t);
-        qs.push('&');
-    }
-    qs.push_str("list-type=2&prefix=");
-    push_pct_encoded(&mut qs, prefix);
-    qs
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
-}
-
-fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
-}
-
-/// Parse a `ListObjectsV2` XML body into `(key, size)` pairs and the next continuation token.
-fn parse_list_objects_v2(xml: &str) -> Result<ObjectListing, String> {
-    if !xml.contains("<ListBucketResult") {
-        return Err(format!(
-            "R2 list: unexpected response: {}",
-            xml.chars().take(200).collect::<String>()
-        ));
-    }
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(i) = rest.find("<Contents>") {
-        let after = &rest[i + "<Contents>".len()..];
-        let end = after
-            .find("</Contents>")
-            .ok_or_else(|| "R2 list: unterminated <Contents>".to_string())?;
-        let item = &after[..end];
-        let key =
-            xml_tag(item, "Key").ok_or_else(|| "R2 list: <Contents> without <Key>".to_string())?;
-        let size = xml_tag(item, "Size")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        out.push((xml_unescape(key), size));
-        rest = &after[end..];
-    }
-    let truncated = xml_tag(xml, "IsTruncated").is_some_and(|v| v.trim() == "true");
-    let next = if truncated {
-        xml_tag(xml, "NextContinuationToken").map(xml_unescape)
-    } else {
-        None
-    };
-    Ok((out, next))
 }
 
 fn push_pct_encoded(out: &mut String, s: &str) {
@@ -2193,56 +1865,6 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn list_objects_v2_query_and_xml_parse() {
-        assert_eq!(
-            list_query("watt-ledger/", None),
-            "list-type=2&prefix=watt-ledger%2F"
-        );
-        assert_eq!(
-            list_query("a b", Some("tok/=")),
-            "continuation-token=tok%2F%3D&list-type=2&prefix=a%20b"
-        );
-        let xml = "<?xml version=\"1.0\"?><ListBucketResult><Name>b</Name><IsTruncated>true</IsTruncated>\
-<Contents><Key>watt-ledger/asg&amp;x.jsonl</Key><Size>42</Size></Contents>\
-<Contents><Key>watt-ledger/quant.jsonl</Key><LastModified>x</LastModified><Size>7</Size></Contents>\
-<NextContinuationToken>abc&amp;d</NextContinuationToken></ListBucketResult>";
-        let (items, next) = parse_list_objects_v2(xml).unwrap();
-        assert_eq!(
-            items,
-            vec![
-                ("watt-ledger/asg&x.jsonl".to_string(), 42),
-                ("watt-ledger/quant.jsonl".to_string(), 7)
-            ]
-        );
-        assert_eq!(next.as_deref(), Some("abc&d"));
-        let (_, done) = parse_list_objects_v2(
-            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-        )
-        .unwrap();
-        assert_eq!(done, None);
-        assert!(parse_list_objects_v2("<Error><Code>AccessDenied</Code></Error>").is_err());
-
-        let cfg = R2Config {
-            endpoint: "https://acct.r2.cloudflarestorage.com".into(),
-            bucket: "watt".into(),
-            access_key_id: "AK".into(),
-            secret_access_key: "SK".into(),
-        };
-        let url = cfg.presign("GET", None, &list_query("watt-ledger/", None), 300);
-        assert!(
-            url.starts_with("https://acct.r2.cloudflarestorage.com/watt?X-Amz-Algorithm="),
-            "{url}"
-        );
-        assert!(url.contains(
-            "&X-Amz-SignedHeaders=host&list-type=2&prefix=watt-ledger%2F&X-Amz-Signature="
-        ));
-        let obj = cfg.presign_url("GET", "/k/v.bin", 300);
-        assert!(
-            obj.starts_with("https://acct.r2.cloudflarestorage.com/watt/k/v.bin?X-Amz-Algorithm=")
-        );
-    }
 
     #[test]
     fn lockbox_upload_is_rejected_and_r2_presign_is_well_formed() {
@@ -2721,7 +2343,8 @@ mod tests {
     }
 
     #[test]
-    fn v077_streaming_file_partitions_auto_chunk_reassemble_and_dataset_corpus() {
+    fn v077_streaming_file_partitions_auto_chunk_and_dataset_corpus() {
+        use std::io::Write;
         use std::net::TcpListener;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -2862,33 +2485,6 @@ mod tests {
         assert_eq!(r1.skipped_sealed, 0);
         assert_eq!(r1.total_shards, 5);
 
-        // Verify read-only-safe `reassemble_chunked_shards_to(src, dst)` leaves src untouched!
-        let ro_out = root.join("reassembled_out");
-        let ro_files = reassemble_chunked_shards_to(&dl_dir, &ro_out).expect("reassemble_to");
-        assert_eq!(ro_files.len(), 1);
-        assert_eq!(ro_files[0], ro_out.join("blackbull").join("big.qtap.zst"));
-        assert_eq!(fs::read(&ro_files[0]).unwrap(), big_payload);
-        assert!(
-            dl_dir
-                .join("blackbull")
-                .join("big.qtap.zst.part0000")
-                .exists(),
-            "reassemble_chunked_shards_to must never mutate or delete src_dir"
-        );
-
-        // Verify in-place `reassemble_chunked_shards` reconstructs big.qtap.zst byte-for-byte & cleans up parts!
-        let reassembled = reassemble_chunked_shards(&dl_dir).expect("reassemble");
-        assert_eq!(reassembled.len(), 1);
-        assert_eq!(
-            reassembled[0],
-            dl_dir.join("blackbull").join("big.qtap.zst")
-        );
-        assert_eq!(fs::read(&reassembled[0]).unwrap(), big_payload);
-        assert!(!dl_dir
-            .join("blackbull")
-            .join("big.qtap.zst.part0000")
-            .exists());
-
         // Run 2: remove sealed files from disk to prove 0 disk opens / 0 hashes / 0 PUTs for sealed chunks!
         fs::remove_file(&big_path).unwrap();
         fs::remove_file(wt02_dir.join("20250101.wt02")).unwrap();
@@ -2902,13 +2498,6 @@ mod tests {
         assert_eq!(r2.total_shards, 5);
         assert_eq!(presign_calls.load(Ordering::SeqCst), 4); // 2 shard waves + 2 fresh manifest presigns
         assert_eq!(put_calls.load(Ordering::SeqCst), 8); // 6 + 2
-
-        // Verify reassemble_chunked_shards rejects missing chunk part0001
-        let broken_dir = root.join("broken_parts");
-        fs::create_dir_all(&broken_dir).unwrap();
-        fs::write(broken_dir.join("foo.bin.part0000"), b"aaa").unwrap();
-        fs::write(broken_dir.join("foo.bin.part0002"), b"ccc").unwrap();
-        assert!(reassemble_chunked_shards(&broken_dir).is_err());
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);

@@ -1,7 +1,7 @@
 //! Native training client (`POST /v1/train/jobs`): submit a planner-built job, read its status.
 
 use serde::Deserialize;
-use watt_rl_sdk::train::TrainJobSpec;
+use watt_rl_sdk::schema::TrainJobSpec;
 
 use crate::auth::WattConfig;
 

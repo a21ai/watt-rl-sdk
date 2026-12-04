@@ -217,20 +217,16 @@ pub struct MinGruState {
     pub hidden: Vec<f32>,
     pub(crate) x: Vec<f32>,
     pub(crate) next_x: Vec<f32>,
-    logits: Vec<f32>,
-    probs: Vec<f32>,
 }
 
 impl MinGruState {
-    /// Allocate state and scratch buffers directly from `(num_layers, hidden, num_actions)`.
+    /// Allocate state and scratch buffers for `(num_layers, hidden)`.
     #[must_use]
-    pub fn with_dims(num_layers: usize, hidden: usize, num_actions: usize) -> Self {
+    pub fn with_dims(num_layers: usize, hidden: usize) -> Self {
         Self {
             hidden: vec![0.0; num_layers * hidden],
             x: vec![0.0; hidden],
             next_x: vec![0.0; hidden],
-            logits: vec![0.0; num_actions],
-            probs: vec![0.0; num_actions],
         }
     }
 
@@ -238,33 +234,5 @@ impl MinGruState {
     #[inline]
     pub fn reset(&mut self) {
         self.hidden.fill(0.0);
-    }
-
-    /// Copy all recurrent state and scratch slices in-place from `other` (`0` allocations).
-    ///
-    /// Panics if `self` and `other` were allocated with different dimensions.
-    #[inline]
-    pub fn copy_from(&mut self, other: &Self) {
-        self.hidden.copy_from_slice(&other.hidden);
-        self.x.copy_from_slice(&other.x);
-        self.next_x.copy_from_slice(&other.next_x);
-        let n_logits = self.logits.len().min(other.logits.len());
-        self.logits[..n_logits].copy_from_slice(&other.logits[..n_logits]);
-        let n_probs = self.probs.len().min(other.probs.len());
-        self.probs[..n_probs].copy_from_slice(&other.probs[..n_probs]);
-    }
-
-    /// Borrow the logits scratch.
-    #[inline]
-    #[must_use]
-    pub fn logits(&self) -> &[f32] {
-        &self.logits
-    }
-
-    /// Borrow the probabilities scratch.
-    #[inline]
-    #[must_use]
-    pub fn probs(&self) -> &[f32] {
-        &self.probs
     }
 }

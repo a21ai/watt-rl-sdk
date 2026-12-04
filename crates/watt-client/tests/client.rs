@@ -396,7 +396,7 @@ mod cli {
             let amount = (i % 7) as f32;
             let sms = (i / 4) % 2 == 0;
             let features = [
-                watt_rl_sdk::symlog(amount),
+                watt_rl_sdk::event::symlog(f64::from(amount)),
                 f32::from(u8::from(sms)),
                 f32::from(u8::from(!sms)),
             ];

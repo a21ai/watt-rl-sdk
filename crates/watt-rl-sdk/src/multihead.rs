@@ -11,79 +11,9 @@
 //! `sigmoid`, `lerp`) as the original `MinGRU` policy, running the shared trunk **ONCE** per
 //! tick and projecting all `K` heads with `0` heap allocations.
 
-use std::fs;
-use std::path::Path;
-
 use crate::policy::{
     align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
 };
-
-/// Operational safety-floor clamp for continuous policy outputs (`0` allocations).
-///
-/// Returns `(clamped_value, was_clamped)` so callers can log `record_flags::CLAMPED`
-/// whenever a retention floor, OT cap, budget limit, or risk firewall overrides the raw
-/// policy output.
-#[inline]
-#[must_use]
-pub fn clamped_continuous(raw: f32, min: f32, max: f32) -> (f32, bool) {
-    let clamped = raw.clamp(min, max);
-    (clamped, (clamped - raw).abs() > 0.0 || !raw.is_finite())
-}
-
-/// Fixed-capacity stack-allocated action mask (`0` allocations) for operational constraints
-/// (e.g. a minimum staffing floor / OT cap, crew caps, a spot no-short mask).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConstraintMask<const MAX_ACTIONS: usize> {
-    bits: [u8; MAX_ACTIONS],
-    len: usize,
-}
-
-impl<const MAX_ACTIONS: usize> ConstraintMask<MAX_ACTIONS> {
-    /// Start with all `num_actions` allowed (`1`).
-    #[inline]
-    #[must_use]
-    pub const fn allow_all(num_actions: usize) -> Self {
-        let len = if num_actions <= MAX_ACTIONS {
-            num_actions
-        } else {
-            MAX_ACTIONS
-        };
-        Self {
-            bits: [1u8; MAX_ACTIONS],
-            len,
-        }
-    }
-
-    /// Block action `idx` (`0`).
-    #[inline]
-    pub fn forbid(&mut self, idx: usize) {
-        if idx < self.len {
-            self.bits[idx] = 0;
-        }
-    }
-
-    /// Allow action `idx` (`1`).
-    #[inline]
-    pub fn allow(&mut self, idx: usize) {
-        if idx < self.len {
-            self.bits[idx] = 1;
-        }
-    }
-
-    /// Returns `true` if action `idx` is allowed.
-    #[inline]
-    #[must_use]
-    pub const fn is_allowed(&self, idx: usize) -> bool {
-        idx < self.len && self.bits[idx] != 0
-    }
-
-    /// Borrow the active `&[u8]` mask slice for `DecisionHead::argmax_masked` / `softmax_probs`.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bits[..self.len]
-    }
-}
 
 /// Binary magic header for `PolicyV6` checkpoints (`"WRL6"`).
 pub const POLICY_V6_MAGIC: [u8; 4] = *b"WRL6";
@@ -105,13 +35,11 @@ pub enum HeadKind {
     Listwise = 3,
 }
 
-/// Softmax over the first `n_valid` listwise scores into `out` (`0` allocations); slots past
-/// `n_valid` get probability 0.
-pub fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
+/// Softmax over the first `n_valid` scores into `out` (`0` allocations); slots past `n_valid`
+/// get probability 0.
+pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
     let n = n_valid.min(scores.len()).min(out.len());
-    for o in out.iter_mut() {
-        *o = 0.0;
-    }
+    out.fill(0.0);
     if n == 0 {
         return;
     }
@@ -278,150 +206,6 @@ impl DecisionHead {
         }
         best_a
     }
-
-    /// Action-masked greedy argmax (`mask[a] != 0` means valid; `0` allocations).
-    ///
-    /// Falls back to unmasked [`Self::argmax`] if every action in `mask` is `0`.
-    #[inline]
-    #[must_use]
-    pub fn argmax_masked(&self, x: &[f32], mask: &[u8]) -> usize {
-        let h = x.len();
-        let n = self.num_actions.min(mask.len());
-        let mut best_a = usize::MAX;
-        let mut best_v = f32::NEG_INFINITY;
-        let mut a = 0usize;
-        while a + 4 <= n {
-            let m0 = mask[a];
-            let m1 = mask[a + 1];
-            let m2 = mask[a + 2];
-            let m3 = mask[a + 3];
-            if m0 != 0 && m1 != 0 && m2 != 0 && m3 != 0 {
-                // Fast 4-row fused path: load `x` ONCE across 4 valid weight rows.
-                let b0 = a * h;
-                let (d0, d1, d2, d3) = dot4_f32_fma8(
-                    &self.weight[b0..b0 + h],
-                    &self.weight[b0 + h..b0 + 2 * h],
-                    &self.weight[b0 + 2 * h..b0 + 3 * h],
-                    &self.weight[b0 + 3 * h..b0 + 4 * h],
-                    x,
-                );
-                let vals = [
-                    d0 + self.bias[a],
-                    d1 + self.bias[a + 1],
-                    d2 + self.bias[a + 2],
-                    d3 + self.bias[a + 3],
-                ];
-                for (k, &v) in vals.iter().enumerate() {
-                    if v > best_v {
-                        best_v = v;
-                        best_a = a + k;
-                    }
-                }
-            } else if (m0 | m1 | m2 | m3) != 0 {
-                for k in 0..4 {
-                    if mask[a + k] != 0 {
-                        let idx = a + k;
-                        let v =
-                            dot_f32_fma8(&self.weight[idx * h..(idx + 1) * h], x) + self.bias[idx];
-                        if v > best_v {
-                            best_v = v;
-                            best_a = idx;
-                        }
-                    }
-                }
-            }
-            a += 4;
-        }
-        while a < n {
-            if mask[a] != 0 {
-                let v = dot_f32_fma8(&self.weight[a * h..(a + 1) * h], x) + self.bias[a];
-                if v > best_v {
-                    best_v = v;
-                    best_a = a;
-                }
-            }
-            a += 1;
-        }
-        if best_a == usize::MAX {
-            self.argmax(x)
-        } else {
-            best_a
-        }
-    }
-
-    /// Numerically stable temperature-scaled softmax with optional action mask (`0` allocations).
-    #[inline]
-    pub fn softmax_probs(
-        &self,
-        x: &[f32],
-        temperature: f32,
-        mask: Option<&[u8]>,
-        probs_out: &mut [f32],
-    ) {
-        let inv_t = if temperature > 1e-6 {
-            1.0 / temperature
-        } else {
-            1.0
-        };
-        let n = self.num_actions;
-        debug_assert!(probs_out.len() >= n);
-        let out = &mut probs_out[..n];
-        self.project(x, out);
-
-        let mut max_v = f32::NEG_INFINITY;
-        if let Some(m) = mask {
-            for (a, v) in out.iter_mut().enumerate() {
-                if m.get(a).copied().unwrap_or(0) != 0 {
-                    *v *= inv_t;
-                    if *v > max_v {
-                        max_v = *v;
-                    }
-                } else {
-                    *v = f32::NEG_INFINITY;
-                }
-            }
-        } else {
-            for v in out.iter_mut() {
-                *v *= inv_t;
-                if *v > max_v {
-                    max_v = *v;
-                }
-            }
-        }
-        let mut sum = 0.0f32;
-        for v in out.iter_mut() {
-            if *v == f32::NEG_INFINITY {
-                *v = 0.0;
-            } else {
-                let e = crate::policy::fast_exp_neg_accurate(max_v - *v);
-                *v = e;
-                sum += e;
-            }
-        }
-        if sum > 0.0 {
-            let inv_sum = 1.0 / sum;
-            for v in out.iter_mut() {
-                *v *= inv_sum;
-            }
-        }
-    }
-
-    /// Elementwise calibrated sigmoid probabilities (`0` allocations).
-    ///
-    /// Ideal for multi-label classification and binary AUC heads (e.g. voice / spam).
-    #[inline]
-    pub fn sigmoid_probs(&self, x: &[f32], probs_out: &mut [f32]) {
-        self.project(x, probs_out);
-        for out in probs_out.iter_mut().take(self.num_actions) {
-            *out = sigmoid(*out);
-        }
-    }
-
-    /// Continuous regression outputs (`0` allocations; alias for linear projection).
-    #[inline]
-    pub fn predict_continuous(&self, x: &[f32], out: &mut [f32]) {
-        self.project(x, out);
-    }
 }
 
 /// Shared `MinGRU` trunk + `K` thin decision heads (`PolicyV6`).
@@ -522,15 +306,7 @@ impl MultiHeadPolicy {
     /// Allocate a matching [`MinGruState`] sized for this policy's shared trunk + largest head.
     #[must_use]
     pub fn new_state(&self) -> MinGruState {
-        let max_act = self.heads.iter().map(|h| h.num_actions).max().unwrap_or(1);
-        MinGruState::with_dims(self.num_layers, self.hidden, max_act)
-    }
-
-    /// Look up a head index by name (e.g. `"staffing"`, `"dispatch"`).
-    #[inline]
-    #[must_use]
-    pub fn head_index(&self, name: &str) -> Option<usize> {
-        self.heads.iter().position(|h| h.name == name)
+        MinGruState::with_dims(self.num_layers, self.hidden)
     }
 
     /// Advance the shared `MinGRU` trunk by ONE step (`0` heap allocations).
@@ -689,11 +465,7 @@ impl MultiHeadPolicy {
                 return 1.0;
             }
             self.heads[hi].project(&state.x[..self.hidden], &mut scratch[..n]);
-            let eff_n = cfg
-                .primary_head_len
-                .filter(|&k| k > 0 && k <= n)
-                .unwrap_or(n);
-            crate::ttc::softmax_top2_margin(&scratch[..eff_n]).2
+            crate::ttc::softmax_top2_margin(&scratch[..n]).2
         };
 
         self.step_trunk(obs, state);
@@ -716,24 +488,6 @@ impl MultiHeadPolicy {
         }
     }
 
-    /// Run the shared trunk ONCE and compute greedy actions for ALL `K` heads (`0` allocations).
-    ///
-    /// Writes `min(out_actions.len(), self.heads.len())` actions and returns the count written.
-    #[inline]
-    pub fn forward_all(
-        &self,
-        obs: &[f32],
-        state: &mut MinGruState,
-        out_actions: &mut [i32],
-    ) -> usize {
-        self.step_trunk(obs, state);
-        let k = out_actions.len().min(self.heads.len());
-        for (head, slot) in self.heads.iter().take(k).zip(out_actions.iter_mut()) {
-            *slot = head.argmax(&state.x) as i32;
-        }
-        k
-    }
-
     /// Project logits for a specific head `head_idx` after [`Self::step_trunk`] (`0` allocations).
     #[inline]
     pub fn head_logits(
@@ -747,84 +501,6 @@ impl MultiHeadPolicy {
         };
         head.project(&state.x[..self.hidden], logits_out);
         true
-    }
-
-    /// Action-masked greedy argmax for `head_idx` after [`Self::step_trunk`] (`0` allocations).
-    #[inline]
-    #[must_use]
-    pub fn head_argmax_masked(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        mask: &[u8],
-    ) -> Option<usize> {
-        self.heads
-            .get(head_idx)
-            .map(|h| h.argmax_masked(&state.x[..self.hidden], mask))
-    }
-
-    /// Temperature-scaled (optionally masked) softmax probabilities for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_softmax_probs(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        temperature: f32,
-        mask: Option<&[u8]>,
-        probs_out: &mut [f32],
-    ) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.softmax_probs(&state.x[..self.hidden], temperature, mask, probs_out);
-        true
-    }
-
-    /// Calibrated elementwise sigmoid probabilities for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_sigmoid_probs(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        probs_out: &mut [f32],
-    ) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.sigmoid_probs(&state.x[..self.hidden], probs_out);
-        true
-    }
-
-    /// Continuous regression outputs for `head_idx` (`0` allocations).
-    #[inline]
-    pub fn head_continuous(&self, head_idx: usize, state: &MinGruState, out: &mut [f32]) -> bool {
-        let Some(head) = self.heads.get(head_idx) else {
-            return false;
-        };
-        head.predict_continuous(&state.x[..self.hidden], out);
-        true
-    }
-
-    /// Deserialize a `WRL6` binary and refuse to load if its `WMD1` footer carries a
-    /// non-zero `schema_hash` that disagrees with `expected_schema_hash`.
-    pub fn from_bytes_verified(
-        bytes: &[u8],
-        expected_schema_hash: u64,
-    ) -> Result<(Self, Option<crate::meta::PolicyMetadata>), PolicyError> {
-        let meta = crate::meta::PolicyMetadata::strip_from(bytes).map(|(_, m)| m);
-        if let Some(m) = meta {
-            if m.schema_hash != 0
-                && expected_schema_hash != 0
-                && m.schema_hash != expected_schema_hash
-            {
-                return Err(PolicyError::InvalidShape(format!(
-                    "policy schema_hash mismatch: checkpoint=0x{:016x}, runtime=0x{:016x}",
-                    m.schema_hash, expected_schema_hash
-                )));
-            }
-        }
-        let policy = Self::from_bytes(bytes)?;
-        Ok((policy, meta))
     }
 
     /// Compute the scalar value estimate after [`Self::step_trunk`] (`0` allocations).
@@ -1188,12 +864,6 @@ impl MultiHeadPolicy {
             loops: 1,
         })
     }
-
-    /// Load a `PolicyV6` binary file from disk.
-    pub fn load_bin(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(&bytes)
-    }
 }
 
 #[cfg(test)]
@@ -1283,7 +953,6 @@ mod mingru_safetensors_tests {
         // Through the runtime: detected as MinGRU, steps the event path.
         let (rp, meta) =
             crate::runtime::RuntimePolicy::from_bytes_verified(&bytes, 0xABCD, 5, false).unwrap();
-        assert!(rp.has_event_tokens());
         assert_eq!(meta.schema_hash, 0xABCD);
         let mut st = rp.new_state(1);
         let mut scratch = vec![0.0f32; 2];

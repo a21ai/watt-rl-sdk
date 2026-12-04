@@ -150,22 +150,6 @@ impl PolicyMetadata {
             raw
         }
     }
-
-    /// Stamp the trained recurrent loop depth (`1..=8`) into `flags` so the runtime honors
-    /// `loops > 1` automatically on hot-reload with zero train↔infer skew.
-    #[inline]
-    #[must_use]
-    pub const fn with_loops(mut self, loops: u8) -> Self {
-        let clamped = if loops < 1 {
-            1
-        } else if loops > 8 {
-            8
-        } else {
-            loops
-        };
-        self.flags = (self.flags & !POLICY_FLAG_LOOPS_MASK) | (clamped as u16);
-        self
-    }
 }
 #[cfg(test)]
 mod tests {

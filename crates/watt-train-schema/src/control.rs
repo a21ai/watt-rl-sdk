@@ -25,7 +25,6 @@
 use std::fmt::Write as _;
 
 use crate::field::{wire_enum, wire_object};
-use crate::json::push_esc;
 
 /// Contract version carried by every message (`schema`).
 pub const WIRE_SCHEMA_VERSION: u32 = 1;
@@ -1059,12 +1058,7 @@ impl LedgerRow {
     pub fn compute_row_id(&self) -> String {
         let mut r = self.clone();
         r.row_id = None;
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in r.to_json().bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("{h:016x}")
+        format!("{:016x}", crate::hash::fnv1a_64(r.to_json().as_bytes()))
     }
 
     /// Set `row_id` when unset.
@@ -2365,11 +2359,7 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
 }
 
 /// JSON-escape helper for callers building envelopes around these messages.
-pub fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    push_esc(out, s);
-    out.push('"');
-}
+pub use crate::json::push_str as push_json_str;
 
 pub use crate::timeline::{
     elo_timeline, ChampionStep, EloTimeline, LockboxUpgrade, TimelineExperiment,

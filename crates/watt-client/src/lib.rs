@@ -9,36 +9,28 @@
 
 #![forbid(unsafe_code)]
 
-pub mod auth;
-pub mod champion_sync;
-pub mod control_client;
-pub mod dataset;
-pub mod embed;
-pub mod llm;
+mod auth;
+mod champion_sync;
+mod control_client;
+mod dataset;
+mod embed;
+mod llm;
 pub mod mind_sync;
-pub mod project;
-pub mod r2_store;
+mod project;
+mod r2_store;
 pub mod sim;
-pub mod tape_builder;
+mod tape_builder;
 pub mod train;
 
 pub use auth::WattConfig;
 pub use champion_sync::{
-    ChampionPublishReport, ChampionStore, ChampionSyncOutcome, ChampionWatchHandle,
-    ChampionWatchStats, R2ChampionPublisher, R2ChampionWatcher,
-    DEFAULT_CHAMPION_POLL_INTERVAL_SECS, LOCAL_CHAMPION_MANIFEST_FILENAME,
+    ChampionStore, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatchStats, R2ChampionWatcher,
+    DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
 };
 pub use control_client::{PostOutcome, WattControlClient};
-pub use dataset::{
-    reassemble_chunked_shards, reassemble_chunked_shards_to, DatasetCache, DatasetManifest,
-    DatasetShard, DatasetTransport, FilePartitionRef, IncrementalDataset, IncrementalSyncReport,
-    ObjectListing, PublishedEntry, R2Config, R2PublishReport, R2Publisher,
-    DEFAULT_PRESIGN_WAVE_SIZE, PRESIGN_MAX_BATCH, R2_DEFAULT_MAX_CONCURRENT_PUTS,
-    R2_DEFAULT_PUT_TIMEOUT_SECS,
-};
+pub use dataset::{DatasetCache, DatasetShard, R2Config};
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use llm::{ChatMessage, WattLlmClient};
 pub use project::{factor, Global, GlobalEvents, NoGlobal, OutcomeQuery, Project, Synced};
 pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
 pub use tape_builder::BuiltTape;
-pub use train::{TrainJobResponse, TrainJobStatus, WattTrainClient};

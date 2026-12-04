@@ -38,48 +38,6 @@ impl ComputeBudget {
             best_of_k: 1,
         }
     }
-
-    /// Fixed-depth looped refinement budget (`loops` clamped to `1..=8`).
-    #[inline]
-    #[must_use]
-    pub const fn looped(loops: u8) -> Self {
-        Self {
-            loops: LoopedStepConfig::fixed(loops),
-            best_of_k: 1,
-        }
-    }
-
-    /// Adaptive early-exit looped refinement budget (`min_loops..=max_loops`).
-    #[inline]
-    #[must_use]
-    pub const fn adaptive(min_loops: u8, max_loops: u8, margin_threshold: f32) -> Self {
-        Self {
-            loops: LoopedStepConfig::new(min_loops, max_loops, margin_threshold),
-            best_of_k: 1,
-        }
-    }
-
-    /// Set Best-of-K critic lookahead width (`1..=16`).
-    #[inline]
-    #[must_use]
-    pub const fn with_best_of_k(mut self, k: u8) -> Self {
-        self.best_of_k = if k < 1 {
-            1
-        } else if k > 16 {
-            16
-        } else {
-            k
-        };
-        self
-    }
-
-    /// Restrict early-exit margin calculation on flat `MultiDiscrete` policies to `&logits[..len]`.
-    #[inline]
-    #[must_use]
-    pub const fn with_primary_head_len(mut self, len: usize) -> Self {
-        self.loops = self.loops.with_primary_head_len(len);
-        self
-    }
 }
 
 /// `true` for a `watt-train` safetensors payload with `__metadata__.arch == "mingru"`.
@@ -206,30 +164,6 @@ impl RuntimePolicy {
             )));
         }
         Ok((policy, meta))
-    }
-
-    /// Test-time adaptation by replay (`v0.9.6`): advance `state` through recent observations
-    /// so a fresh or restarted state carries recent context (DeltaNet fast weights `S`, MinGRU
-    /// `h`). Observations whose width differs from
-    /// [`Self::input_dim`] are skipped. Returns the number of steps replayed (`0` allocations).
-    pub fn warmup<'a, I>(&self, state: &mut RuntimeState, recent: I) -> usize
-    where
-        I: IntoIterator<Item = &'a [f32]>,
-    {
-        let dim = self.input_dim();
-        let mut n = 0usize;
-        for obs in recent {
-            if obs.len() != dim {
-                continue;
-            }
-            match (self, &mut *state) {
-                (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_trunk(obs, st),
-                (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_trunk(obs, st),
-                _ => return n,
-            }
-            n += 1;
-        }
-        n
     }
 
     /// Architecture family label (`"wrl6_multihead"`, `"deltanet"`).
@@ -365,16 +299,6 @@ impl RuntimePolicy {
                 "head_logits requires MultiHead/DeltaNet + matching state (got {})",
                 self.arch_name()
             ))),
-        }
-    }
-
-    /// `true` when the checkpoint carries universal event-token embeddings
-    /// ([`crate::events`]); its inputs then need [`Self::step_event`].
-    #[must_use]
-    pub const fn has_event_tokens(&self) -> bool {
-        match self {
-            Self::DeltaNet(p) => p.event.is_some(),
-            Self::MultiHead(p) => p.event.is_some(),
         }
     }
 

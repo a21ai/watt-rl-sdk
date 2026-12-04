@@ -12,8 +12,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::wire::{
-    CapabilityManifest, CapabilityModeChanged, ChampionInstalled, DatasetEvent, EvalReport,
-    LedgerRow, PromotionEvent, ProposalEvent, ProposalOutcomeEvent, RunEvent,
+    CapabilityManifest, CapabilityModeChanged, ChampionInstalled, DatasetEvent, LedgerRow,
+    ProposalEvent, ProposalOutcomeEvent, RunEvent,
 };
 
 use crate::auth::WattConfig;
@@ -129,20 +129,6 @@ impl WattControlClient {
     pub fn post_run(&self, e: &RunEvent) -> Result<PostOutcome, String> {
         e.validate().map_err(|e| e.to_string())?;
         self.post("/v1/rl/runs", e.to_json())
-    }
-
-    /// # Errors
-    /// See [`Self::post_manifest`].
-    pub fn post_eval(&self, e: &EvalReport) -> Result<PostOutcome, String> {
-        e.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/evals", e.to_json())
-    }
-
-    /// # Errors
-    /// See [`Self::post_manifest`].
-    pub fn post_promotion(&self, e: &PromotionEvent) -> Result<PostOutcome, String> {
-        e.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/promotions", e.to_json())
     }
 
     /// # Errors
