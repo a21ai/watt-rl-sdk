@@ -30,6 +30,9 @@ pub struct BackboneSpec {
     pub est_step_us: f64,
 }
 
+/// Backbone parameters per training record (see [`derive_backbone`]).
+pub const PARAMS_PER_RECORD: f64 = 24.0;
+
 /// Smallest and largest derived hidden width.
 pub const MIN_HIDDEN: usize = 64;
 pub const MAX_HIDDEN: usize = 512;
@@ -64,7 +67,9 @@ pub fn est_step_us(hidden: usize, layers: usize, attn_window: usize, cpu: CpuPro
 /// Derive the backbone from the number of training records and an optional per-step CPU
 /// latency budget.
 ///
-/// - Parameter target `P ≈ n_records / 20`.
+/// - Parameter target `P = PARAMS_PER_RECORD · n_records` (`12·layers·H²` units). Calibrated
+///   on ASG (90k records, 4 heads, de-duplicated val AUC): AUC peaks at `H ≈ 192–256`, L4, and
+///   the old `n/20` rule's `H = 64` floor cost ~2–3.5 AUC points. Re-check on more projects.
 /// - `layers` = 4 below 1e6 records, 6 below 1e8, else 8.
 /// - `H = round32(sqrt(P / (12·layers)))`, clamped to `64..=512`.
 /// - `n_heads = H/64` when 64 divides `H`, else `H/32` (head_dim ≤ 64, watt-train's cap). One
@@ -86,7 +91,7 @@ pub fn derive_backbone(
     } else {
         8
     };
-    let params = n / 20.0;
+    let params = n * PARAMS_PER_RECORD;
     let mut hidden = round32((params / (12.0 * layers as f64)).sqrt());
     let attn_window = if n > 1e7 { 128 } else { 64 };
     let (moe_experts, moe_top_k) = if n < 1e6 {
@@ -120,8 +125,11 @@ mod tests {
     #[test]
     fn backbone_grows_with_data_and_shrinks_to_the_latency_budget() {
         let cpu = CpuProfile::default();
-        let small = derive_backbone(50_000, None, cpu);
+        let small = derive_backbone(2_000, None, cpu);
         assert_eq!((small.hidden, small.layers, small.moe_experts), (64, 4, 0));
+        // ASG calibration point: 90,433 records → H in the measured 192–256 optimum.
+        let asg = derive_backbone(90_433, None, cpu);
+        assert_eq!((asg.hidden, asg.layers, asg.n_heads), (224, 4, 7));
         let mid = derive_backbone(20_000_000, None, cpu);
         assert_eq!(mid.layers, 6);
         assert_eq!(mid.moe_experts, 4);

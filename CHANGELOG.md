@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `derive_backbone` recalibrated: parameter target `PARAMS_PER_RECORD (24) × n_records`
+  (was `n/20`). ASG's 90k records now derive H224 L4 (7 heads), inside the measured
+  192–256 AUC optimum; the old rule floored at H64 (−2.3 alert / −3.5 spam AUC).
 - `Wt02TrainConfig::event_entity: Option<bool>` (`--event-entity`, Trainer): the event-token
   entity term is opt-in; watt-train defaults it off.
 - `WattControlClient`: a 400 for an "unknown field" (Watt runs an older contract than the
