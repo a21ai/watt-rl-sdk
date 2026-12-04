@@ -240,6 +240,18 @@ impl TrainMode {
 }
 
 impl TrainGpuPreference {
+    /// `watt-train --device` value for this preference (Mission Control's mapping): `cuda`,
+    /// `metal` or `vulkan` as asked, otherwise `gpu` (any GPU, never a silent CPU fallback).
+    #[must_use]
+    pub fn device(&self) -> &'static str {
+        match self.backend.trim().to_ascii_lowercase().as_str() {
+            "cuda" => "cuda",
+            "metal" => "metal",
+            "vulkan" => "vulkan",
+            _ => "gpu",
+        }
+    }
+
     fn write_json(&self, out: &mut String) {
         out.push_str("{\"backend\":");
         push_str(out, &self.backend);
@@ -376,8 +388,10 @@ impl TrainJobSpec {
         }
         push_key(&mut out, "artifact_paths", &mut first);
         self.artifact_paths.write(Emit::Plain, &mut out);
-        push_key(&mut out, "gpu", &mut first);
-        self.gpu.write_json(&mut out);
+        if let Some(gpu) = &self.gpu {
+            push_key(&mut out, "gpu", &mut first);
+            gpu.write_json(&mut out);
+        }
         let _ = write!(out, ",\"timeout_secs\":{}}}", self.timeout_secs);
         out
     }
@@ -412,7 +426,7 @@ impl TrainJobSpec {
             lora_sft: None,
             grpo: None,
             artifact_paths: Vec::new(),
-            gpu: TrainGpuPreference::default(),
+            gpu: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         };
         let mut saw_mode = false;
@@ -452,7 +466,9 @@ impl TrainJobSpec {
                         .map_err(err)?
                         .unwrap_or_default();
                 }
-                "gpu" if *val != Value::Null => out.gpu = TrainGpuPreference::from_json_value(val)?,
+                "gpu" if *val != Value::Null => {
+                    out.gpu = Some(TrainGpuPreference::from_json_value(val)?)
+                }
                 "gpu" => {}
                 "timeout_secs" => {
                     out.timeout_secs = Option::<u64>::parse(val)
@@ -638,12 +654,62 @@ impl TrainJobSpec {
             args.push("eval.json".to_string());
         }
         args.extend(extra.iter().cloned());
+        // A GPU job never defaults to `--device auto` (silent CPU fallback).
+        if let Some(gpu) = &self.gpu {
+            if !args
+                .iter()
+                .any(|a| a == "--device" || a.starts_with("--device="))
+            {
+                args.push("--device".to_string());
+                args.push(gpu.device().to_string());
+            }
+        }
         for a in &args {
             if !a.starts_with("--") || extra.contains(a) {
                 safe_train_arg(a).map_err(|m| SchemaError::new("job", "args", m))?;
             }
         }
         Ok(args)
+    }
+
+    /// Artifacts to collect: `artifact_paths` when given, else the mode's outputs (`out`, plus
+    /// `eval_out` for wt02/ppo-cabi or `eval.json` for lora-sft/grpo), as Mission Control does.
+    #[must_use]
+    pub fn artifacts(&self) -> Vec<String> {
+        if !self.artifact_paths.is_empty() {
+            return self.artifact_paths.clone();
+        }
+        let (out, eval, default_out) = match self.mode {
+            TrainMode::Wt02 => {
+                let c = self.wt02.as_ref();
+                (
+                    c.and_then(|c| c.out.clone()),
+                    c.and_then(|c| c.eval_out.clone()),
+                    "candidate.wrl6",
+                )
+            }
+            TrainMode::PpoCabi => {
+                let c = self.ppo_cabi.as_ref();
+                (
+                    c.and_then(|c| c.out.clone()),
+                    c.and_then(|c| c.eval_out.clone()),
+                    "candidate.wrl6",
+                )
+            }
+            TrainMode::LoraSft => (
+                self.lora_sft.as_ref().and_then(|c| c.out.clone()),
+                Some("eval.json".to_string()),
+                "adapter.safetensors",
+            ),
+            TrainMode::Grpo => (
+                self.grpo.as_ref().and_then(|c| c.out.clone()),
+                Some("eval.json".to_string()),
+                "adapter.safetensors",
+            ),
+        };
+        let mut v = vec![out.unwrap_or_else(|| default_out.to_string())];
+        v.extend(eval);
+        v
     }
 
     /// Check the job the way Mission Control will before running it: mode/config match,

@@ -1011,7 +1011,8 @@ pub struct TrainJobSpec {
     pub lora_sft: Option<LoraSftTrainConfig>,
     pub grpo: Option<GrpoTrainConfig>,
     pub artifact_paths: Vec<String>,
-    pub gpu: TrainGpuPreference,
+    /// GPU placement (`None` = no GPU requirement: Mission Control adds no `--device`).
+    pub gpu: Option<TrainGpuPreference>,
     pub timeout_secs: u64,
 }
 
@@ -1046,7 +1047,7 @@ impl TrainJobSpec {
             lora_sft: None,
             grpo: None,
             artifact_paths: vec!["candidate.wrl6".to_string(), "eval.json".to_string()],
-            gpu: TrainGpuPreference::default(),
+            gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
         }
     }
@@ -1073,7 +1074,7 @@ impl TrainJobSpec {
             lora_sft: None,
             grpo: None,
             artifact_paths,
-            gpu: TrainGpuPreference::default(),
+            gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
         }
     }
@@ -1098,11 +1099,11 @@ impl TrainJobSpec {
             lora_sft: Some(cfg),
             grpo: None,
             artifact_paths: vec![out],
-            gpu: TrainGpuPreference {
+            gpu: Some(TrainGpuPreference {
                 backend: "any".to_string(),
                 min_vram_gb: 4,
                 os: None,
-            },
+            }),
             timeout_secs: 3600,
         }
     }
@@ -1127,11 +1128,11 @@ impl TrainJobSpec {
             lora_sft: None,
             grpo: Some(cfg),
             artifact_paths: vec![out],
-            gpu: TrainGpuPreference {
+            gpu: Some(TrainGpuPreference {
                 backend: "any".to_string(),
                 min_vram_gb: 8,
                 os: None,
-            },
+            }),
             timeout_secs: 3600,
         }
     }

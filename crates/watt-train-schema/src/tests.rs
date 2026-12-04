@@ -155,7 +155,10 @@ fn cli_args_match_mission_control_mapping() {
         assert!(joined.contains(expect), "missing `{expect}` in `{joined}`");
     }
     assert!(!joined.contains("--huber-delta"), "zero means off");
-    assert!(joined.ends_with("--seed 7"), "extra_args go last");
+    assert!(
+        joined.ends_with("--seed 7 --device gpu"),
+        "extra_args, then --device (MC order)"
+    );
 
     let ppo = TrainJobSpec::ppo_cabi("s", ppo_cfg().with_lib_signature("pk", "sig"));
     let joined = ppo.to_cli_args().unwrap().join(" ");
@@ -180,7 +183,7 @@ fn cli_args_match_mission_control_mapping() {
         "{joined}"
     );
     assert!(
-        joined.ends_with("--out adapter.safetensors --eval-out eval.json"),
+        joined.ends_with("--out adapter.safetensors --eval-out eval.json --device gpu"),
         "{joined}"
     );
 }
@@ -265,4 +268,28 @@ fn every_struct_field_has_one_table_row() {
         flags.dedup();
         assert_eq!(flags.len(), total, "duplicate CLI flag");
     }
+}
+
+#[test]
+fn gpu_is_optional_and_drives_device() {
+    let job = TrainJobSpec::from_json(
+        r#"{"mode":"wt02","dataset_manifest_url":"r2://asg/manifest.json"}"#,
+    )
+    .unwrap();
+    assert_eq!(job.gpu, None);
+    assert!(!job.to_json().contains("\"gpu\""));
+    assert!(!job.to_cli_args().unwrap().contains(&"--device".to_string()));
+    assert_eq!(job.artifacts(), ["candidate.wrl6"]);
+
+    let job = TrainJobSpec::from_json(
+        r#"{"mode":"wt02","dataset_manifest_url":"r2://asg/manifest.json","gpu":{"backend":"CUDA","min_vram_gb":8}}"#,
+    )
+    .unwrap();
+    let args = job.to_cli_args().unwrap();
+    assert_eq!(&args[args.len() - 2..], ["--device", "cuda"]);
+    let mut explicit = wt02_job();
+    explicit.wt02.as_mut().unwrap().extra_args = vec!["--device=cpu".into()];
+    let args = explicit.to_cli_args().unwrap();
+    assert_eq!(args.iter().filter(|a| a.starts_with("--device")).count(), 1);
+    assert_eq!(wt02_job().artifacts(), ["candidate.wrl6", "eval.json"]);
 }

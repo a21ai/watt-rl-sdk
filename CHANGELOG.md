@@ -541,6 +541,10 @@ Adding a struct field without a table row does not compile.
 - **Fix:** `AutoRetrainConfig::wt02_default`'s `--datasets ${WATT_DATASETS_DIR:-/datasets}/<vid>`
   was copied into `datasets_dir`, which MC's `safe_train_arg` rejects (`$`), so the autoloop
   runner's fallback job could never run. Shell placeholders now keep `/datasets/<vid>`.
+- **Breaking:** `TrainJobSpec::gpu` is `Option<TrainGpuPreference>` (Harrison). `None` = no GPU
+  requirement: no `gpu` key, no `--device`. `Some` adds `--device cuda|metal|vulkan|gpu` after
+  `extra_args` unless one is given (Mission Control's rule). The SDK builders still set
+  `Some(default)`. New `TrainGpuPreference::device()` and `TrainJobSpec::artifacts()`.
 - Still open: SDK and CLI defaults disagree (hidden 64/128, lr 3e-4/3e-3, batch 256/64). The
   SDK keeps sending its values; switching `Default` to `empty()` is Harrison's call.
 - Phase 2 (separate watt branch for review): Mission Control parses requests with this crate

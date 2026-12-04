@@ -85,7 +85,7 @@ pub fn train_job_from_retrain_config(
         lora_sft: None,
         grpo: None,
         artifact_paths,
-        gpu: TrainGpuPreference::default(),
+        gpu: Some(TrainGpuPreference::default()),
         timeout_secs,
     }
 }
