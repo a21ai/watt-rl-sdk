@@ -45,12 +45,14 @@ pub struct Project<I = (), G = NoGlobal> {
     work_dir: PathBuf,
 }
 
-/// What [`Project::outcome`] takes: a query (text, or the `watt` builder) and, for number
-/// outcomes, the quantile levels to predict.
+/// What [`Project::outcome`] takes: a query (text, or the `watt` builder), for number
+/// outcomes the quantile levels to predict, and the live path's prediction field (`.live(..)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutcomeQuery {
     pub query: String,
     pub quantiles: Vec<f64>,
+    /// See `OutcomeDef::live`.
+    pub live: Option<String>,
 }
 
 impl From<&str> for OutcomeQuery {
@@ -58,6 +60,7 @@ impl From<&str> for OutcomeQuery {
         Self {
             query: q.to_string(),
             quantiles: Vec::new(),
+            live: None,
         }
     }
 }
@@ -67,6 +70,7 @@ impl From<String> for OutcomeQuery {
         Self {
             query,
             quantiles: Vec::new(),
+            live: None,
         }
     }
 }
@@ -189,6 +193,7 @@ impl<I, G> Project<I, G> {
             name: name.into(),
             query: q.query,
             quantiles: q.quantiles,
+            live: q.live,
         });
         self
     }
@@ -237,6 +242,16 @@ impl<I, G> Project<I, G> {
             scope: Scope::Entity,
             propensity: None,
         });
+        self
+    }
+
+    /// The number field on the last declared act's decision events holding the logging
+    /// policy's probability of the choice taken (enables unbiased off-policy scoring).
+    #[must_use]
+    pub fn propensity(mut self, field: &str) -> Self {
+        if let Some(a) = self.acts.last_mut() {
+            a.propensity = Some(field.to_string());
+        }
         self
     }
 

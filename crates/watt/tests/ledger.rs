@@ -16,14 +16,16 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
             "promoted",
             occurs(Kind::Promoted)
                 .until(Kind::RunStarted)
-                .at(Kind::RunStarted),
+                .at(Kind::RunStarted)
+                .live("heuristic_p_beat"),
         )
         .outcome(
             "elo_gain",
             value("elo_delta")
                 .sum()
                 .until(Kind::RunStarted)
-                .at(Kind::RunStarted),
+                .at(Kind::RunStarted)
+                .live("heuristic_elo"),
         )
         .act(
             "next_config",
@@ -32,6 +34,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
             value("elo_per_gpu_min").sum().until(Kind::RunStarted),
         )
+        .propensity("propensity")
         .latency(ms(50))
 }
 
@@ -80,7 +83,7 @@ fn build_local_spec_and_labels() {
 
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     assert_eq!(labels.len(), 3);
-    let (mut pos, mut neg, mut acts, mut elo) = (0, 0, 0, 0);
+    let (mut pos, mut neg, mut acts, mut elo, mut explored) = (0, 0, 0, 0, 0);
     for (entity, heads) in &labels {
         let kinds: Vec<&Kind> = ev
             .iter()
@@ -106,6 +109,7 @@ fn build_local_spec_and_labels() {
             panic!("act head")
         };
         acts += a.iter().flatten().count();
+        explored += a.iter().flatten().filter(|l| l.propensity > 0.0).count();
     }
     assert!(
         pos > 0 && neg > 0,
@@ -121,6 +125,13 @@ fn build_local_spec_and_labels() {
         acts > 0,
         "next_config labelled at runs with a config change"
     );
+    assert!(
+        explored > 0 && explored < acts,
+        "IPS-defined on the explored runs only: {explored} of {acts}"
+    );
+    let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
+    assert_eq!(live, [Some("heuristic_p_beat"), Some("heuristic_elo")]);
+    assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
     let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
     assert_eq!(counts[0], pos + neg);
     assert_eq!(counts[2], acts);
@@ -156,5 +167,127 @@ fn cli_local_builds_from_a_ledger_file() {
         watt::cli(&[], per_run, no_fetch, watt::ledger::from_file),
         Err("offline".into())
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn heuristic_fields_are_causal() {
+    use watt_rl_sdk::planner::{outcomes_from_rows, rank_candidates};
+    use watt_rl_sdk::wire::Verdict;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let started = |ev: &[Run]| -> Vec<Run> {
+        ev.iter()
+            .filter(|e| e.kind == Kind::RunStarted)
+            .cloned()
+            .collect()
+    };
+    let a = started(&ev);
+    assert!(a
+        .iter()
+        .all(|e| e.heuristic_p_beat.is_some() && e.heuristic_elo.is_some()));
+    // The first run has no history: the heuristic's Beta(1, 3) prior.
+    assert_eq!(a[0].heuristic_p_beat, Some(0.25));
+    // Recomputed by hand for one mid run: earlier rows only.
+    let mid = &a[60];
+    let earlier: Vec<LedgerRow> = rows
+        .iter()
+        .filter(|r| r.ts_ms < mid.ts_ms + 1)
+        .cloned()
+        .collect();
+    let row = rows.iter().find(|r| r.ts_ms == mid.ts_ms + 1).unwrap();
+    let job =
+        watt_rl_sdk::schema::TrainJobSpec::from_json(row.job_spec.as_deref().unwrap()).unwrap();
+    let f = watt_rl_sdk::planner::features_from_job(&job, row.rows);
+    let s = rank_candidates(&outcomes_from_rows(&earlier), &[f])[0].clone();
+    assert_eq!(mid.heuristic_p_beat, Some(s.p_beat));
+    assert_eq!(mid.heuristic_elo, Some(s.p_beat * s.expected_elo_gain));
+    // Rewriting every later verdict moves no earlier run's prediction, only later ones.
+    let cut = mid.ts_ms;
+    let mut flipped = rows.clone();
+    for r in flipped.iter_mut().filter(|r| r.ts_ms > cut) {
+        r.verdict = Some(Verdict::Promoted);
+    }
+    let b = started(&runs(&flipped));
+    let (mut same, mut moved) = (0, 0);
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.ts_ms, y.ts_ms);
+        if x.ts_ms <= cut {
+            assert_eq!(
+                (x.heuristic_p_beat, x.heuristic_elo),
+                (y.heuristic_p_beat, y.heuristic_elo),
+                "no peeking at later rows (run at {})",
+                x.ts_ms
+            );
+            same += 1;
+        } else if x.heuristic_p_beat != y.heuristic_p_beat {
+            moved += 1;
+        }
+    }
+    assert!(same > 0 && moved > 0, "{same} unchanged, {moved} moved");
+}
+
+#[test]
+fn ledger_rows_carry_propensity_and_candidate_set() {
+    let rows = synthetic();
+    let logged: Vec<&LedgerRow> = rows.iter().filter(|r| r.propensity.is_some()).collect();
+    assert!(!logged.is_empty() && logged.len() < rows.len());
+    // Unset: omitted on the wire; set: round-trips.
+    let plain = rows.iter().find(|r| r.propensity.is_none()).unwrap();
+    assert!(!plain.to_json().contains("propensity") && !plain.to_json().contains("candidate_set"));
+    let mut r = logged[0].clone();
+    r.candidate_set = Some("[{\"name\":\"c1\"}]".into());
+    let back = LedgerRow::from_json(&r.to_json()).unwrap();
+    assert_eq!(back, r);
+    assert_eq!(back.propensity, logged[0].propensity);
+    // The events carry it on RunStarted.
+    let ev = runs(&rows);
+    let with: Vec<&Run> = ev
+        .iter()
+        .filter(|e| e.kind == Kind::RunStarted && e.propensity.is_some())
+        .collect();
+    assert_eq!(with.len(), logged.len());
+}
+
+#[test]
+fn meta_scores_rank_candidates_with_a_champion() {
+    use watt_rl_sdk::planner::{outcomes_from_rows, plan_grid, ConfigFeatures};
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = tmp("meta_scores");
+    let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let history: Vec<Run> = ev
+        .iter()
+        .filter(|e| e.model == "p-a/Alpha")
+        .cloned()
+        .collect();
+    let mut base = ConfigFeatures::unknown("wt02", Some(90_000));
+    (base.arch, base.hidden, base.layers, base.lr, base.epochs) = (
+        Some("mingru".into()),
+        Some(128),
+        Some(4),
+        Some(1.8e-3),
+        Some(8),
+    );
+    let candidates = plan_grid(&base, None);
+    let outcomes = outcomes_from_rows(&rows);
+    let s = watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates).unwrap();
+    assert_eq!(s.len(), candidates.len());
+    assert!(s.iter().all(|v| v.is_finite()), "{s:?}");
+    assert!(
+        s.iter().any(|v| *v != s[0]),
+        "candidates score differently: {s:?}"
+    );
+    // Isolated and repeatable: same answer again, and one candidate alone scores the same.
+    let again =
+        watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates).unwrap();
+    assert_eq!(again, s);
+    let alone = watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates[3..4])
+        .unwrap();
+    assert!((alone[0] - s[3]).abs() < 1e-6, "{} vs {}", alone[0], s[3]);
+    // No history: NaN (a Ranker ranks it last; the heuristic order stays).
+    let none = watt::ledger::meta_scores(&spec, &champion, &[], &outcomes, &candidates).unwrap();
+    assert!(none.iter().all(|v| v.is_nan()));
     let _ = std::fs::remove_dir_all(&dir);
 }

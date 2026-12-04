@@ -203,6 +203,74 @@ job's fixed cost are shared.
   when present: `wt02.candidates` (job), `candidate` (eval, disagreements, ledger row). It parses
   every unpacked object unchanged.
 
+### Meta vs the heuristic planner
+
+Question: does `watt-meta` (the Meta model over the ledger) beat the heuristic planner
+(`meta::rank_candidates`)? It is measured on both of Meta's jobs, on the sealed lockbox, by the
+same gate that promotes any model.
+
+- **Prediction heads: live path = the heuristic.** `OutcomeDef.live` (`.live("field")` in the
+  `watt` builder) names a number field on each scored event that holds the live decision
+  path's prediction (a probability for bool outcomes, a value for number outcomes). Validation:
+  the field exists and is a number. `score::live_score(spec, outcome, lockbox events, labels)`
+  scores it with the outcome's derived metric (ROC-AUC / negative MAE) on exactly the labelled
+  rows the candidate is scored on; `None` when a labelled row lacks the field.
+  `watt::ledger::runs` fills `heuristic_p_beat` and `heuristic_elo` on every `RunStarted`
+  causally: `rank_candidates(outcomes_from_rows(rows strictly before it, minus its own job),
+  [its config])`, `heuristic_elo = p_beat · E[gain | beat]`. watt-meta declares
+  `.live("heuristic_p_beat")` on `promoted` and `.live("heuristic_elo")` on `elo_gain`.
+  These fields are also model inputs (the live field must be a declared event field, and every
+  field is an input): stacking is allowed, since a model that beats the heuristic with the
+  heuristic's prediction as an input still beats it on the same rows.
+- **Which config next: off-policy value.** The heuristic is deterministic, so IPS of any other
+  policy is undefined on its picks. `SweepBudget.explore = Some(Explore { eps, temperature,
+  seed })` keeps the top candidate and reserved features deterministic (propensity 1) and draws
+  every other slot from the eligible candidates `E` with `eps/|E| + (1-eps) ·
+  softmax(score/T)`, deterministic per seed. `select_logged` returns the jobs with
+  `PlannedJob.propensity` (the draw's probability); `candidate_set_json` gives the full set
+  (`name`, `features`, `score`, `selected`, first draw's `propensity`, summing to 1).
+  `watt::ledger` reads `LedgerRow.propensity` into `Run.propensity`; watt-meta's `next_config`
+  act has `.propensity("propensity")`, so `score::act_value` is defined on explored runs (rows
+  without a propensity add nothing to it).
+- **Shadow ranking.** `watt::ledger::meta_scores(spec, champion, history, outcomes,
+  candidates)` scores each candidate config by the Meta champion's expected `elo_gain` for a run
+  of it next (the label is 0 unless promoted, so this is `P(promoted) · E[gain | promoted]`).
+  It builds its own `Mind` (no entity rewind exists) and replays the model's history once per
+  candidate on that candidate's own entity, so candidates never see each other. `PlanInputs
+  .ranker = Some(Ranker(&f))` makes `plan_with` order by `f`; `p_beat` and `gpu_minutes` stay the
+  heuristic's (so `select`'s budget and `min_p_beat` are unchanged). The heuristic stays the
+  default; a NaN score ranks last.
+- **Status.** `watt-rl status <p>` prints, per model, `Meta vs heuristic: promoted 0.81 vs 0.74
+  (+0.07), elo_gain -0.21 vs -0.30 (+0.09)` from the latest judged ledger row of each head
+  (`score` vs `live_baseline`; the name is `live_baseline_name`, else "heuristic"); `--json`
+  carries it as `vs_live`. No line without a `live_baseline`.
+
+**Handover rule.** Mission Control switches `/plan` to the Meta ranker when Meta strictly beats
+the heuristic on both: (1) every prediction head, on the lockbox, over `live` (`decide`
+promotes: strict beat over `max(champion, live)`); and (2) the IPS value of `next_config`
+(`act_value` of Meta's choices) over the heuristic's on the same explored rows. Until then the
+Meta pick is shadow-logged only.
+
+What each side does:
+
+- **watt-train** (eval in the job): for every outcome with `live`, call `score::live_score`
+  with the lockbox events and that head's labels and write it to `OutcomeEval.live`; `None`
+  leaves `live` unset (note it). `decide` is unchanged.
+- **Mission Control**: run sweeps with `explore` on (vary and log `seed` per sweep), submit
+  `select_logged`'s jobs, and write `propensity` (the job's) and `candidate_set`
+  (`candidate_set_json`) on each of the job's ledger rows. On `/plan`, also compute
+  `meta_scores` with the current watt-meta champion and log the Meta pick next to the heuristic
+  pick (shadow); write `live_baseline` (= `OutcomeEval.live`) and `live_baseline_name =
+  "heuristic"` on watt-meta's rows. Apply the handover rule, then plan with `PlanInputs.ranker`.
+- Caveat: watt-meta's `elo_gain` label is the lockbox score gain on promotion (`score -
+  incumbent`), while the heuristic's `E[gain]` is chained `intelligence_elo` from
+  `outcomes_from_rows`. Until those units agree, the `elo_gain` comparison is not meaningful;
+  `promoted` (AUC) and `next_config` (IPS) are.
+- Compat: `OutcomeDef.live`, `LedgerRow.propensity`, `LedgerRow.candidate_set` and the `/plan`
+  item's `propensity` are optional and omitted when unset (existing spec ids do not move). An old
+  strict parser rejects exactly these keys when present: `live` (spec outcome),
+  `propensity`/`candidate_set` (ledger row), `propensity` (plan item).
+
 ## Milestones (SDK)
 
 1. Schema: `spec`, `outcome` (DSL + evaluator + tests per shape), `decide`.

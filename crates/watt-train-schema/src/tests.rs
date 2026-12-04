@@ -1350,6 +1350,7 @@ mod plan {
             gpu_minutes: f64::INFINITY,
             min_p_beat: 0.0,
             reserve_features: false,
+            explore: None,
         };
         let picked = select(&dup, free);
         assert_eq!(picked.len(), 2, "a byte-identical job runs once");
@@ -1452,6 +1453,122 @@ mod plan {
         assert!(none
             .iter()
             .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
+    }
+
+    #[test]
+    fn explore_logs_propensities_deterministically_per_seed() {
+        let (_, _, planned) = watt_meta();
+        let budget = |seed| SweepBudget {
+            max_jobs: 8,
+            gpu_minutes: f64::INFINITY,
+            min_p_beat: 0.0,
+            explore: Some(Explore {
+                eps: 0.3,
+                temperature: 0.05,
+                seed,
+            }),
+            ..SweepBudget::default()
+        };
+        let a = select_logged(&planned, budget(7));
+        assert_eq!(
+            a,
+            select_logged(&planned, budget(7)),
+            "same seed, same picks"
+        );
+        assert_eq!(a.len(), 8);
+        let refs: Vec<&PlannedJob> = select(&planned, budget(7));
+        assert_eq!(refs.len(), a.len());
+        for (r, l) in refs.iter().zip(&a) {
+            assert_eq!((&r.job, r.propensity), (&l.job, None));
+            let p = l.propensity.unwrap();
+            assert!(p > 0.0 && p <= 1.0, "{p}");
+        }
+        // The top candidate and the reserved features are deterministic (propensity 1).
+        assert_eq!(a[0].job, planned[0].job);
+        assert_eq!(a[0].propensity, Some(1.0));
+        for f in Feature::ALL {
+            let r = a.iter().find(|p| Feature::of(&p.job) == Some(f)).unwrap();
+            assert_eq!(r.propensity, Some(1.0), "{f:?}");
+        }
+        let sampled = a.iter().filter(|p| p.propensity < Some(1.0)).count();
+        assert!(sampled > 0, "some slots are drawn");
+        let seeds: Vec<_> = (0..16)
+            .map(|s| select_logged(&planned, budget(s)))
+            .collect();
+        assert!(
+            seeds.iter().any(|b| *b != a),
+            "other seeds pick differently"
+        );
+
+        // The candidate set: every candidate, the first draw's distribution sums to 1.
+        let set = candidate_set_json(&planned, budget(7));
+        let crate::json::Value::Arr(items) = crate::json::parse(&set).unwrap() else {
+            panic!("array")
+        };
+        assert_eq!(items.len(), planned.len());
+        let (mut sum, mut carried, mut selected) = (0.0, 0, 0);
+        for it in &items {
+            let crate::json::Value::Obj(f) = it else {
+                panic!("object")
+            };
+            let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            assert!(get("name").is_some() && get("features").is_some() && get("score").is_some());
+            if let Some(crate::json::Value::Num(q)) = get("propensity") {
+                sum += q.parse::<f64>().unwrap();
+                carried += 1;
+            }
+            if matches!(get("selected"), Some(crate::json::Value::Bool(true))) {
+                selected += 1;
+            }
+        }
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        assert_eq!(
+            carried,
+            planned.len() - 4,
+            "all but the 4 deterministic slots"
+        );
+        assert_eq!(selected, a.len());
+
+        // Greedy (explore off): no propensities anywhere; the plan round-trips them.
+        let greedy = SweepBudget {
+            explore: None,
+            ..budget(7)
+        };
+        assert!(select_logged(&planned, greedy)
+            .iter()
+            .all(|p| p.propensity.is_none()));
+        assert!(!candidate_set_json(&planned, greedy).contains("propensity"));
+        assert!(!plan_to_json(&planned).contains("propensity"));
+        assert_eq!(parse_plan(&plan_to_json(&a)).unwrap(), a);
+    }
+
+    #[test]
+    fn an_external_ranker_reorders_the_plan() {
+        let (d, inc, heuristic) = watt_meta();
+        // Prefer the smallest hidden width: the opposite of nothing in particular, but fixed.
+        let smallest = |c: &[ConfigFeatures]| -> Vec<f64> {
+            c.iter()
+                .map(|f| -f64::from(f.hidden.unwrap_or(u32::MAX)))
+                .collect()
+        };
+        let inputs = PlanInputs {
+            teacher_checkpoint: Some(WATT_META_CKPT),
+            ranker: Some(Ranker(&smallest)),
+            ..PlanInputs::default()
+        };
+        let planned = plan_with(&inc, &[], Some(&d), inputs);
+        assert_eq!(planned.len(), heuristic.len());
+        let min = planned.iter().filter_map(|p| p.features.hidden).min();
+        assert_eq!(planned[0].features.hidden, min);
+        assert!(planned
+            .windows(2)
+            .all(|w| w[0].score.score >= w[1].score.score));
+        // p_beat and cost stay the heuristic's for the same candidate.
+        let h = heuristic
+            .iter()
+            .find(|p| p.job.name == planned[0].job.name)
+            .unwrap();
+        assert_eq!(h.score.p_beat, planned[0].score.p_beat);
     }
 }
 

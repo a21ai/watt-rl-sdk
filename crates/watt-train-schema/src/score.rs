@@ -391,6 +391,33 @@ pub fn outcome_metric(t: ValueType, preds: &[f32], labels: &[f32]) -> f64 {
     }
 }
 
+/// The live decision path's lockbox score of outcome `outcome` (index into `spec.outcomes`),
+/// for `OutcomeEval.live`: its `live` field's values on `events`, scored against `labels` (that
+/// head's labels, one per event, from [`CompiledSpec::labels`] / [`CompiledSpec::tape_labels`])
+/// with the outcome's derived metric (ROC-AUC for bool, negative MAE for number) on exactly the
+/// labelled rows the candidate is scored on. `None` when the outcome declares no `live` field,
+/// no row is labelled, or a labelled row lacks a finite live value (the live path is then not
+/// defined on the candidate's rows).
+#[must_use]
+pub fn live_score(
+    spec: &CompiledSpec,
+    outcome: usize,
+    events: &[SlotEvent<'_>],
+    labels: &[Option<f32>],
+) -> Option<f64> {
+    let field = spec.spec.outcomes.get(outcome)?.live.as_deref()?;
+    let t = spec.outcomes.get(outcome)?.value_type();
+    let (mut preds, mut ys) = (Vec::new(), Vec::new());
+    for (e, y) in events.iter().zip(labels) {
+        if let Some(y) = y {
+            let p = e.number(field).filter(|p| p.is_finite())?;
+            preds.push(p as f32);
+            ys.push(*y);
+        }
+    }
+    (!ys.is_empty()).then(|| outcome_metric(t, &preds, &ys))
+}
+
 /// Inverse-propensity estimate of the mean reward of a policy's choices on logged decisions:
 /// `Σ [choice == taken] · reward / propensity / n` (unbiased for the policy's value).
 #[must_use]
@@ -659,6 +686,75 @@ mod tests {
         assert!(ndcg(&[0.0, 0.0], &[1.0, 0.0], &[1, 1], 0) < 1.0);
         assert!(ndcg(&[0.0], &[0.0], &[1], 0).is_nan());
         assert!((neg_pinball(&[1.0, 1.0], &[2.0, 0.0], 0.9) + 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn live_score_is_the_live_fields_metric_on_the_labelled_rows() {
+        let mut s = asg_spec();
+        let id = s.version_id();
+        assert!(!s.to_json().contains("\"live\""), "unset live is omitted");
+        s.outcomes[0].live = Some("amount".into());
+        assert_ne!(s.version_id(), id);
+        let back = ProjectSpec::from_json(&s.to_json()).unwrap();
+        assert_eq!(back.outcomes[0].live.as_deref(), Some("amount"));
+        let spec = s.compile().unwrap();
+        let schema = &spec.spec.events;
+        // `amount` (slot 2, symlog) holds the live path's P(JobBooked).
+        let slots: Vec<[f32; 3]> = [0.9f32, 0.2, 0.6, 0.4, 0.7]
+            .iter()
+            .map(|p| [1.0, 0.0, p.ln_1p()])
+            .collect();
+        let events: Vec<SlotEvent<'_>> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, f)| SlotEvent {
+                schema,
+                kind: 0,
+                ts_ms: i as i64,
+                features: f,
+            })
+            .collect();
+        // Row 4 (0.7) is unlabelled and must not count: positives {0.9, 0.4} over negatives
+        // {0.2, 0.6} order 3 of 4 pairs.
+        let labels = [Some(1.0), Some(0.0), Some(0.0), Some(1.0), None];
+        let auc = live_score(&spec, 0, &events, &labels).unwrap();
+        assert!((auc - 0.75).abs() < 1e-9, "{auc}");
+        let labels = [Some(1.0), Some(0.0), Some(1.0), Some(0.0), None];
+        let auc = live_score(&spec, 0, &events, &labels).unwrap();
+        assert!((auc - 1.0).abs() < 1e-9, "{auc}");
+        // A number outcome scores negative MAE on the same rows.
+        let mut n = s.clone();
+        n.outcomes[0].query = "value(amount).sum().within(7d).at(Inbound)".into();
+        let ns = n.compile().unwrap();
+        let mae = live_score(&ns, 0, &events, &[Some(1.0), None, None, None, Some(0.5)]).unwrap();
+        assert!((mae + (0.1 + 0.2) / 2.0).abs() < 1e-5, "{mae}");
+        // No live field, no labelled row, or a labelled row without the field: undefined.
+        assert_eq!(
+            asg_spec()
+                .compile()
+                .ok()
+                .and_then(|c| live_score(&c, 0, &events, &labels)),
+            None
+        );
+        assert_eq!(live_score(&spec, 0, &events, &[None; 5]), None);
+        let bare: [f32; 2] = [1.0, 0.0];
+        let short = [SlotEvent {
+            schema,
+            kind: 0,
+            ts_ms: 0,
+            features: &bare,
+        }];
+        assert_eq!(live_score(&spec, 0, &short, &[Some(1.0)]), None);
+        // Validation: the field exists and is a number.
+        for bad in ["channel", "nope"] {
+            let mut b = s.clone();
+            b.outcomes[0].live = Some(bad.into());
+            assert!(b
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("number field"));
+        }
     }
 
     #[test]

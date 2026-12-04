@@ -116,7 +116,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("audit") => audit(rest),
         Some("runs") => runs(rest),
         Some("compare") => compare(rest),
-        Some("status") => get(&format!("/v1/projects/{}", pos(rest, 0)?)),
+        Some("status") => status(rest),
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("backtest") => post(
@@ -308,7 +308,88 @@ fn render(cmd: &str, out: &str) -> String {
     s
 }
 
-/// `status` text: one summary line, one row per capability (`--json` has every field).
+/// `GET /v1/projects/{p}`, plus `vs_live`: [`vs_live_lines`] over its ledger, when any (a
+/// ledger that fails to load just leaves it out).
+fn status(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let v = get(&format!("/v1/projects/{p}"))?;
+    let lines = get(&format!("/v1/projects/{p}/experiments"))
+        .ok()
+        .and_then(|t| parse_ledger_rows(&t).ok())
+        .map(|rows| vs_live_lines(&rows))
+        .unwrap_or_default();
+    let body = v.trim_end();
+    match body.strip_suffix('}') {
+        Some(head) if !lines.is_empty() => {
+            let items: Vec<String> = lines.iter().map(|l| js(l)).collect();
+            let sep = if head.trim_end().ends_with('{') {
+                ""
+            } else {
+                ","
+            };
+            Ok(format!("{head}{sep}\"vs_live\":[{}]}}", items.join(",")))
+        }
+        _ => Ok(v),
+    }
+}
+
+/// Per model, the latest judged experiment row of each capability that carries a
+/// `live_baseline`, as one line: `Meta vs heuristic: promoted 0.81 vs 0.74 (+0.07), elo_gain
+/// -0.21 vs -0.30 (+0.09)` (the champion's lockbox `score` vs the live path's on the same
+/// rows; the live path is named by `live_baseline_name`, else "heuristic"). Empty without any.
+fn vs_live_lines(rows: &[watt_rl_sdk::wire::LedgerRow]) -> Vec<String> {
+    use watt_rl_sdk::wire::LedgerKind;
+    let mut judged: Vec<&watt_rl_sdk::wire::LedgerRow> = rows
+        .iter()
+        .filter(|r| r.kind == LedgerKind::Experiment && r.score.is_some())
+        .filter(|r| r.live_baseline.is_some())
+        .filter(|r| {
+            matches!(
+                r.verdict,
+                Some(Verdict::Promoted | Verdict::Rejected | Verdict::Held)
+            )
+        })
+        .collect();
+    judged.sort_by_key(|r| r.ts_ms);
+    // (model, [(capability, latest row)]) in first-seen order.
+    let mut by: Vec<(&str, Vec<(&str, &watt_rl_sdk::wire::LedgerRow)>)> = Vec::new();
+    for r in judged {
+        let i = by
+            .iter()
+            .position(|(m, _)| *m == r.model)
+            .unwrap_or_else(|| {
+                by.push((&r.model, Vec::new()));
+                by.len() - 1
+            });
+        let heads = &mut by[i].1;
+        match heads.iter_mut().find(|(c, _)| *c == r.capability) {
+            Some(h) => h.1 = r,
+            None => heads.push((&r.capability, r)),
+        }
+    }
+    by.into_iter()
+        .map(|(model, heads)| {
+            let name = heads
+                .iter()
+                .find_map(|(_, r)| r.live_baseline_name.as_deref())
+                .unwrap_or("heuristic");
+            let parts: Vec<String> = heads
+                .iter()
+                .map(|(c, r)| {
+                    let (a, b) = (
+                        r.score.unwrap_or(f64::NAN),
+                        r.live_baseline.unwrap_or(f64::NAN),
+                    );
+                    format!("{c} {a:.2} vs {b:.2} ({:+.2})", a - b)
+                })
+                .collect();
+            format!("{model} vs {name}: {}", parts.join(", "))
+        })
+        .collect()
+}
+
+/// `status` text: one summary line, a `<model> vs <live path>` line per model with judged live
+/// baselines, one row per capability (`--json` has every field).
 fn status_text(v: &Value, caps: &[Value], out: &mut String) {
     let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_else(|| "-".into());
     let n = |x: &Value, k: &str, d| s(x, k).parse().map_or_else(|_| "-".into(), |f| sig(f, d));
@@ -324,6 +405,11 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         s(v, "promoted"),
         s(v, "experiments"),
     );
+    if let Some(Value::Arr(lines)) = field(v, "vs_live") {
+        for l in lines.iter().filter_map(scalar) {
+            let _ = writeln!(out, "{l}");
+        }
+    }
     let header: Vec<String> = ["capability", "kind", "metric", "lockbox", "mode", "armed"]
         .map(String::from)
         .to_vec();
@@ -1618,6 +1704,43 @@ mod tests {
         assert_eq!(super::levels(&p(20.0, 5.0, 80.0)), (vec![5, 20, 80], None));
         assert_eq!(super::levels(&p(1.0, 1.0, 2.0)), (vec![1, 2], None));
         assert_eq!(super::levels(&p(1.0, 0.6, 1.4)).0, [1]);
+    }
+
+    #[test]
+    fn status_prints_meta_vs_the_live_path_per_head() {
+        use watt_rl_sdk::wire::{LedgerKind, LedgerRow, Verdict};
+        let row = |ts, cap: &str, score, live: Option<f64>, verdict| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "watt-meta", "Meta", cap);
+            (r.ts_ms, r.score, r.live_baseline, r.verdict) = (ts, Some(score), live, Some(verdict));
+            r
+        };
+        let rows = [
+            row(1, "promoted", 0.70, Some(0.74), Verdict::Rejected),
+            row(2, "promoted", 0.81, Some(0.74), Verdict::Promoted),
+            row(2, "elo_gain", -0.21, Some(-0.30), Verdict::Promoted),
+            row(3, "promoted", 0.99, Some(0.10), Verdict::Failed),
+            row(3, "next_config", 0.5, None, Verdict::Held),
+        ];
+        assert_eq!(
+            super::vs_live_lines(&rows),
+            ["Meta vs heuristic: promoted 0.81 vs 0.74 (+0.07), elo_gain -0.21 vs -0.30 (+0.09)"]
+        );
+        assert!(
+            super::vs_live_lines(&rows[4..]).is_empty(),
+            "no live_baseline: no line"
+        );
+        // Rendered under the summary line; absent without `vs_live`.
+        let v = super::json::parse(
+            "{\"project\":\"watt-meta\",\"capabilities\":[],\"vs_live\":[\"Meta vs heuristic: x\"]}",
+        )
+        .unwrap();
+        let mut out = String::new();
+        super::status_text(&v, &[], &mut out);
+        assert_eq!(out.lines().nth(1), Some("Meta vs heuristic: x"));
+        let v = super::json::parse("{\"project\":\"p\",\"capabilities\":[]}").unwrap();
+        let mut out = String::new();
+        super::status_text(&v, &[], &mut out);
+        assert!(!out.contains(" vs "));
     }
 
     #[test]

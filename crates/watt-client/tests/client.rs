@@ -352,6 +352,7 @@ mod cli {
                 name: "alert".into(),
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
                 quantiles: Vec::new(),
+                live: None,
             }],
             acts: vec![ActDef {
                 name: "reply".into(),
@@ -984,6 +985,7 @@ mod cli {
                 name: name.into(),
                 query: query.into(),
                 quantiles: Vec::new(),
+                live: None,
             });
         }
         let sp = d.join("warn.json").display().to_string();

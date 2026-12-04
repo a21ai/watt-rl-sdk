@@ -145,11 +145,13 @@ impl Occurs {
     }
 }
 
-/// A declared outcome query (the text `watt-train` parses) and its quantile levels.
+/// A declared outcome query (the text `watt-train` parses), its quantile levels and its live
+/// path's prediction field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     query: String,
     quantiles: Vec<f64>,
+    live: Option<String>,
 }
 
 impl From<Outcome> for OutcomeQuery {
@@ -157,6 +159,7 @@ impl From<Outcome> for OutcomeQuery {
         Self {
             query: o.query,
             quantiles: o.quantiles,
+            live: o.live,
         }
     }
 }
@@ -166,6 +169,7 @@ impl Outcome {
         Self {
             query,
             quantiles: Vec::new(),
+            live: None,
         }
     }
     fn push(mut self, s: &str) -> Self {
@@ -177,6 +181,14 @@ impl Outcome {
     #[must_use]
     pub fn quantiles(mut self, levels: &[f64]) -> Self {
         self.quantiles = levels.to_vec();
+        self
+    }
+    /// The live decision path's prediction of this outcome is the number `field` of each
+    /// scored event (e.g. a heuristic's probability): `watt-train` scores it on the lockbox
+    /// rows the candidate is scored on, and promotion needs a strict beat over it.
+    #[must_use]
+    pub fn live(mut self, field: &str) -> Self {
+        self.live = Some(field.to_string());
         self
     }
     #[must_use]
