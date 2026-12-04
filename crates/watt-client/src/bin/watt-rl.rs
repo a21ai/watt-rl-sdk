@@ -2,35 +2,19 @@
 //! tape (local shards or Watt) and calls Watt APIs. Training, evaluation and promotion only
 //! happen in Watt jobs; nothing here trains or promotes.
 //!
-//! ```text
-//! watt-rl data      --tape <dir> --spec <spec.json>
-//! watt-rl timeline  --tape <dir> --spec <spec.json> <entity>
-//! watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
-//! watt-rl relabel   --tape <dir> --spec <spec.json>          (label counts per head, no training)
-//! watt-rl export    --tape <dir> --spec <spec.json> --sample N
-//! watt-rl sim       --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S]
-//!                   [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
-//! watt-rl bench     --spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]
-//! watt-rl audit     --job <id> | --eval <eval.json> [--top K] [--outcome NAME]
-//! watt-rl runs      <project> [--model M]
-//! watt-rl compare   <project> <run_a> <run_b> [--model M]
-//! watt-rl status    <project>
-//! watt-rl try       <project> --outcome 'name=<query>' [--reward 'act=<query>']
-//! watt-rl train     <project> --model M [--jobs N]   (until Watt auto-trains on sync)
-//! watt-rl backtest  <project> <outcome>
-//! watt-rl rollback  <project> <generation> --model M --reason TEXT   (operator key)
-//! ```
+//! The commands are [`COMMANDS`] (`watt-rl --help`; docs/QUICKSTART.md section 7 is its output).
 //! Every command prints a human-readable summary, or JSON with `--json` (errors too:
 //! `{"error":"..."}` on stdout, non-zero exit).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use watt_client::WattConfig;
 use watt_rl_sdk::schema::json::{self, Value};
-use watt_rl_sdk::schema::outcome::{EventAccess, Query, ValueType};
+use watt_rl_sdk::schema::outcome::{label_warning, EventAccess, Query, ValueType};
 use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
     top_disagreements, FieldType, JobDisagreements, JobEval, ProjectSpec,
@@ -41,15 +25,15 @@ use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
-    ("timeline", "--tape <dir> --spec <spec.json> <entity>", "one entity's events with every head's label"),
+    ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list", "one entity's events with every head's label; --list: entity ids and event counts"),
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
     ("relabel", "--tape <dir> --spec <spec.json>", "label counts per head under the current spec (no training)"),
     ("export", "--tape <dir> --spec <spec.json> --sample N", "N evenly spaced records, fields decoded"),
     ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S] [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]", "run the simulator cartridge per curriculum level; reward stats"),
-    ("bench", "--spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]", "Mind latency p50/p99 vs the spec's budget"),
+    ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "--job <id> | --eval <eval.json> [--top K] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
-    ("runs", "<project> [--model M]", "ledger rows, with why failed jobs failed"),
-    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs"),
+    ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
+    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids)"),
     ("status", "<project>", "the project view from Mission Control"),
     ("try", "<project> --outcome 'name=<query>' [--reward 'act=<query>']", "preview an outcome/reward edit on Watt"),
     ("train", "<project> --model M [--jobs N]", "submit the planner's best jobs (until Watt auto-trains on sync)"),
@@ -79,26 +63,31 @@ fn main() -> ExitCode {
             .first()
             .map(String::as_str)
             .filter(|c| !c.starts_with('-') && COMMANDS.iter().any(|x| x.0 == *c));
-        print!("{}", help(cmd));
+        emit(&help(cmd));
         return ExitCode::SUCCESS;
     }
     match run(&args) {
         Ok(out) if as_json => {
-            println!("{out}");
+            emit(&format!("{out}\n"));
             ExitCode::SUCCESS
         }
         Ok(out) => {
-            print!("{}", render(args.first().map_or("", String::as_str), &out));
+            emit(&render(args.first().map_or("", String::as_str), &out));
             ExitCode::SUCCESS
         }
         Err(e) => {
             if as_json {
-                println!("{{\"error\":{}}}", js(&e));
+                emit(&format!("{{\"error\":{}}}\n", js(&e)));
             }
             eprintln!("watt-rl: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Write to stdout; a closed pipe (`watt-rl runs p --json | head`) just ends the output.
+fn emit(s: &str) {
+    let _ = std::io::stdout().lock().write_all(s.as_bytes());
 }
 
 /// Every command returns its result as JSON; [`render`] turns it into text without `--json`.
@@ -149,7 +138,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = !matches!(a.as_str(), "--json");
+            skip = !matches!(a.as_str(), "--json" | "--list" | "--random");
         } else {
             out.push(a.as_str());
         }
@@ -170,12 +159,23 @@ fn js(s: &str) -> String {
     out
 }
 
-/// A JSON number, `null` when not finite.
+/// A JSON number to 6 significant digits (tape values are f32 through `symlog`: `12`, not
+/// `11.999999`; integer parts are never rounded), `null` when not finite.
 fn num(v: f64) -> String {
-    if v.is_finite() {
-        v.to_string()
+    if !v.is_finite() {
+        return "null".into();
+    }
+    let d = usize::try_from(5 - v.abs().max(1e-12).log10().floor() as i32).unwrap_or(0);
+    let s = format!("{v:.d$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
     } else {
-        "null".into()
+        &s
+    };
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.into()
     }
 }
 
@@ -267,13 +267,14 @@ fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// Columns are every key in first-seen order; nested values are shown as compact JSON.
+/// Columns are every key in first-seen order; nested values are shown as compact JSON. A
+/// row's `warning` is a line under the table, named by the row's first cell.
 fn table(rows: &[Value], indent: usize, out: &mut String) {
     let mut cols: Vec<&str> = Vec::new();
     for r in rows {
         if let Value::Obj(f) = r {
             for (k, _) in f {
-                if !cols.contains(&k.as_str()) {
+                if k != "warning" && !cols.contains(&k.as_str()) {
                     cols.push(k);
                 }
             }
@@ -289,6 +290,11 @@ fn table(rows: &[Value], indent: usize, out: &mut String) {
         .collect();
     let header: Vec<String> = cols.iter().map(|c| (*c).to_string()).collect();
     grid(&header, &cells, indent, out);
+    for (r, c) in rows.iter().zip(&cells) {
+        if let Some(w) = field(r, "warning").and_then(scalar) {
+            let _ = writeln!(out, "{}warning: {}: {w}", " ".repeat(indent), c[0]);
+        }
+    }
 }
 
 fn grid(header: &[String], cells: &[Vec<String>], indent: usize, out: &mut String) {
@@ -387,17 +393,15 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
-            // Failed (and cancelled) jobs have no score: their reason/notes say why.
-            let why = if r.verdict == Some(Verdict::Failed) {
-                r.reason
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or(r.notes.as_deref())
-                    .unwrap_or("(no reason recorded)")
-                    .to_string()
-            } else {
-                String::new()
-            };
+            // Every row's reason (a bootstrap, a hold, why a job failed), else its notes.
+            let why = r
+                .reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(r.notes.as_deref().filter(|s| !s.is_empty()))
+                .or((r.verdict == Some(Verdict::Failed)).then_some("(no reason recorded)"))
+                .unwrap_or_default()
+                .to_string();
             vec![
                 r.experiment_seq.map_or("-".into(), |s| s.to_string()),
                 opt_s(r.run_id.as_deref()),
@@ -421,13 +425,26 @@ fn compare(args: &[String]) -> Result<String, String> {
         model_q(args)
     ))?)
     .map_err(|e| e.to_string())?;
-    let score = |run: &str| -> BTreeMap<String, f64> {
-        rows.iter()
-            .filter(|r| r.run_id.as_deref() == Some(run))
+    let score = |run: &str| -> Result<BTreeMap<String, f64>, String> {
+        let mine: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                [&r.run_id, &r.job_id]
+                    .iter()
+                    .any(|id| id.as_deref() == Some(run))
+            })
+            .collect();
+        if mine.is_empty() {
+            return Err(format!(
+                "run {run} not found in {p} (run or job id; see watt-rl runs {p})"
+            ));
+        }
+        Ok(mine
+            .iter()
             .filter_map(|r| Some((r.capability.clone(), r.score?)))
-            .collect()
+            .collect())
     };
-    let (sa, sb) = (score(a), score(b));
+    let (sa, sb) = (score(a)?, score(b)?);
     let mut out = String::from("[");
     for (i, (cap, va)) in sa.iter().enumerate() {
         let vb = sb.get(cap).copied();
@@ -503,11 +520,12 @@ fn try_spec(args: &[String]) -> Result<String, String> {
     for (flag, kind) in [("--outcome", "outcome"), ("--reward", "reward")] {
         if let Some(e) = opt(args, flag) {
             let (name, query) = e.split_once('=').ok_or("edit as name=<query>")?;
-            Query::parse(query)?;
+            // Watt gets the canonical form, whatever spelling the shell had.
+            let query = Query::parse(query)?.to_string();
             edits.push(format!(
                 "{{\"kind\":\"{kind}\",\"name\":{},\"query\":{}}}",
                 js(name),
-                js(query)
+                js(&query)
             ));
         }
     }
@@ -605,6 +623,7 @@ struct Tape {
     recs: Vec<Rec>,
     /// Record indices per tenant, in stream order.
     entities: BTreeMap<u32, Vec<usize>>,
+    start_ms: i64,
     end_ms: i64,
     dupes: usize,
     days: Vec<i64>,
@@ -622,7 +641,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
     files.sort();
     let mut recs: Vec<Rec> = Vec::new();
     let mut entities: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let (mut end_ms, mut dupes) = (i64::MIN, 0usize);
+    let (mut start_ms, mut end_ms, mut dupes) = (i64::MAX, i64::MIN, 0usize);
     let mut days = Vec::new();
     let obs_dim = spec.spec.events.obs_dim as usize;
     for f in &files {
@@ -649,6 +668,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
                 ts: rec.ts_ms,
                 features,
             });
+            start_ms = start_ms.min(rec.ts_ms);
             end_ms = end_ms.max(rec.ts_ms);
             let d = rec.ts_ms.div_euclid(86_400_000);
             if !days.contains(&d) {
@@ -661,6 +681,7 @@ fn load(args: &[String]) -> Result<Tape, String> {
         spec,
         recs,
         entities,
+        start_ms,
         end_ms,
         dupes,
         days,
@@ -707,11 +728,43 @@ fn data(args: &[String]) -> Result<String, String> {
     ))
 }
 
+/// The tape's time span.
+fn span(t: &Tape) -> i64 {
+    t.end_ms.saturating_sub(t.start_ms).max(0)
+}
+
+/// An act label's choice names (one per factor for a factored act).
+fn choice_names(spec: &ProjectSpec, act: usize, idx: &[u16]) -> String {
+    let a = &spec.acts[act];
+    let name = |choices: &[String], i: u16| js(choices.get(usize::from(i)).map_or("?", |c| c));
+    if a.factors.is_empty() {
+        name(&a.choices, idx[0])
+    } else {
+        let n: Vec<String> = a
+            .factors
+            .iter()
+            .zip(idx)
+            .map(|(f, i)| name(&f.choices, *i))
+            .collect();
+        format!("[{}]", n.join(","))
+    }
+}
+
 fn timeline(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
-    let entity: u64 = pos(args, 0)?
-        .parse()
-        .map_err(|_| "entity must be the numeric entity id")?;
+    if args.iter().any(|a| a == "--list") {
+        let rows: Vec<String> = t
+            .entities
+            .iter()
+            .map(|(e, evs)| format!("{{\"entity\":{e},\"events\":{}}}", evs.len()))
+            .collect();
+        return Ok(format!("[{}]", rows.join(",")));
+    }
+    // `customer=7` reads as `7`.
+    let raw = pos(args, 0)?;
+    let entity: u64 = raw.rsplit('=').next().unwrap_or(raw).parse().map_err(|_| {
+        format!("entity must be the numeric entity id, not `{raw}` (watt-rl timeline --list)")
+    })?;
     let tenant = watt_rl_sdk::mind::tenant_id(entity);
     let evs = t.entities.get(&tenant).ok_or("no events for that entity")?;
     let sl = slots(&t, evs);
@@ -727,15 +780,18 @@ fn timeline(args: &[String]) -> Result<String, String> {
             e.ts_ms,
             js(e.kind())
         ));
-        for (h, l) in names.iter().zip(&labels) {
+        for (k, (h, l)) in names.iter().zip(&labels).enumerate() {
+            let act = k.wrapping_sub(t.spec.spec.outcomes.len());
             let v = match l {
-                HeadLabels::Outcome(v) | HeadLabels::Rank(v) => v[i].map(|x| x.to_string()),
-                HeadLabels::FactoredAct(v) => v[i]
-                    .as_ref()
-                    .map(|a| format!("{{\"choices\":{:?},\"reward\":{}}}", a.choices, a.reward)),
-                HeadLabels::Act(v) => {
-                    v[i].map(|a| format!("{{\"choice\":{},\"reward\":{}}}", a.choice, a.reward))
-                }
+                HeadLabels::Outcome(v) | HeadLabels::Rank(v) => v[i].map(|x| num(x.into())),
+                HeadLabels::FactoredAct(v) => v[i].as_ref().map(|a| {
+                    let c = choice_names(&t.spec.spec, act, &a.choices);
+                    format!("{{\"choices\":{c},\"reward\":{}}}", num(a.reward.into()))
+                }),
+                HeadLabels::Act(v) => v[i].map(|a| {
+                    let c = choice_names(&t.spec.spec, act, &[a.choice]);
+                    format!("{{\"choice\":{c},\"reward\":{}}}", num(a.reward.into()))
+                }),
             };
             out.push_str(&format!(
                 ",{}:{}",
@@ -751,8 +807,9 @@ fn timeline(args: &[String]) -> Result<String, String> {
 
 fn outcome_try(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
-    let q = Query::parse(pos(args, 0)?)?;
-    let (mut defined, mut total, mut sum) = (0usize, 0usize, 0.0f64);
+    let text = pos(args, 0)?;
+    let q = Query::parse(text)?;
+    let (mut defined, mut total, mut sum, mut pos) = (0usize, 0usize, 0.0f64, 0usize);
     let mut samples: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for (tenant, evs) in &t.entities {
@@ -764,12 +821,14 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
             total += 1;
             if let Some(v) = l {
                 defined += 1;
+                pos += usize::from(*v > 0.5);
                 sum += f64::from(*v);
                 if samples.len() < 10 && (*v != 0.0 || samples.len() < 5) {
                     samples.push(format!(
-                        "{{\"tenant\":{tenant},\"ts_ms\":{},\"kind\":{},\"value\":{v}}}",
+                        "{{\"entity\":{tenant},\"ts_ms\":{},\"kind\":{},\"value\":{}}}",
                         e.ts_ms,
-                        js(e.kind())
+                        js(e.kind()),
+                        num(f64::from(*v))
                     ));
                 }
             }
@@ -780,9 +839,12 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
     } else {
         f64::NAN
     };
+    let positives = (q.value_type() == ValueType::Bool).then_some(pos);
+    let warning = label_warning(Some(&q), defined, positives, span(&t))
+        .map_or_else(String::new, |w| format!(",\"warning\":{}", js(&w)));
     Ok(format!(
-        "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{},\"samples\":[{}]}}",
-        js(&q.to_string()),
+        "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{}{warning},\"samples\":[{}]}}",
+        js(text.trim()),
         q.value_type(),
         defined as f64 / total.max(1) as f64,
         num(mean),
@@ -812,11 +874,12 @@ fn relabel(args: &[String]) -> Result<String, String> {
     let mut heads = Vec::new();
     for (i, (name, l)) in spec.head_names().iter().zip(&labels).enumerate() {
         let mut h = format!("{{\"head\":{}", js(name));
+        let (_, pos) = l.counts();
+        let is_bool = types.get(i) == Some(&ValueType::Bool);
         let labelled = match l {
             HeadLabels::Outcome(v) => {
                 let vals: Vec<f32> = v.iter().flatten().copied().collect();
-                if types.get(i) == Some(&ValueType::Bool) {
-                    let pos = vals.iter().filter(|x| **x > 0.5).count();
+                if is_bool {
                     h.push_str(&format!(",\"type\":\"bool\",\"positives\":{pos}"));
                 } else {
                     let mean =
@@ -867,9 +930,17 @@ fn relabel(args: &[String]) -> Result<String, String> {
             }
         };
         h.push_str(&format!(
-            ",\"labelled\":{labelled},\"coverage\":{}}}",
+            ",\"labelled\":{labelled},\"coverage\":{}",
             num(labelled as f64 / n.max(1) as f64)
         ));
+        let q = spec
+            .outcomes
+            .get(i)
+            .and_then(|o| Query::parse(&o.query).ok());
+        if let Some(w) = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), span(&t)) {
+            h.push_str(&format!(",\"warning\":{}", js(&w)));
+        }
+        h.push('}');
         heads.push(h);
     }
     Ok(format!(
@@ -895,7 +966,7 @@ fn export(args: &[String]) -> Result<String, String> {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"tenant\":{},\"ts_ms\":{},\"kind\":{},\"global\":{}",
+            "{{\"entity\":{},\"ts_ms\":{},\"kind\":{},\"global\":{}",
             r.tenant,
             r.ts,
             js(e.kind()),
@@ -962,19 +1033,29 @@ impl watt_rl_sdk::event::Event for SlotRow<'_> {
     }
 }
 
-/// `Mind` latency on the local champion: `observe` + reading every outcome head, per event,
-/// over `--events N` events (the tape's, cycled, or synthetic zero slots over 64 entities).
-/// p50/p99 against the spec's `latency_us` budget.
+/// `Mind` latency on the local champion (or `--random`: a synthetic one of the spec's shape):
+/// `observe` + reading every outcome head, per event, over `--events N` events (the tape's,
+/// cycled, or synthetic zero slots over 64 entities). p50/p99 against the spec's `latency_us`.
 fn bench(args: &[String]) -> Result<String, String> {
-    let path = opt(args, "--champion").ok_or("--champion <file|dir> is required")?;
-    let file = if std::path::Path::new(&path).is_dir() {
-        watt_client::ChampionStore::open(&path)
-            .map_err(|e| format!("{path}: {e}"))?
-            .champion_path()
+    let (file, bytes) = if args.iter().any(|a| a == "--random") {
+        let spec = load_spec(args)?;
+        (
+            "random".into(),
+            watt_rl_sdk::mind::synthetic_champion(&spec, &[]),
+        )
     } else {
-        path.into()
+        let path =
+            opt(args, "--champion").ok_or("--champion <file|dir> or --random is required")?;
+        let file = if std::path::Path::new(&path).is_dir() {
+            watt_client::ChampionStore::open(&path)
+                .map_err(|e| format!("{path}: {e}"))?
+                .champion_path()
+        } else {
+            path.into()
+        };
+        let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        (file.display().to_string(), bytes)
     };
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let n: usize = opt_num(args, "--events", 10_000)?;
     let (spec, recs) = if opt(args, "--tape").is_some() {
         let t = load(args)?;
@@ -1030,7 +1111,7 @@ fn bench(args: &[String]) -> Result<String, String> {
     let budget = spec.latency_us;
     Ok(format!(
         "{{\"champion\":{},\"events\":{n},\"p50_us\":{},\"p99_us\":{},\"max_us\":{},\"budget_us\":{},\"within_budget\":{}}}",
-        js(&file.display().to_string()),
+        js(&file),
         num(p50),
         num(p99),
         num(q(1.0)),

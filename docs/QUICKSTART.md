@@ -37,7 +37,7 @@ One struct is your event type. Attributes say which field is which:
 | `#[watt(group)]` | `u64` / `Option<u64>` | Parent unit (a channel, a market): shared memory and rank candidate sets |
 | `#[watt(text)]` | `&[i8]`, `Vec<i8>`, `(f32, Vec<i8>)`, `Option<_>` | A precomputed int8 embedding |
 | `#[watt(skip)]` | anything | Not model input |
-| *(none)* | numbers, `bool`, a `Category` enum, `Option<_>` of these | Features: numbers → `symlog` (spec `"number"`), `bool` → raw `0`/`1` (spec `"bool"`, filter with `.where(f==true)`), categories → one-hot (`"category"`), `None` → zeros |
+| *(none)* | numbers, `bool`, a `Category` enum, `Option<_>` of these | Features: numbers → `symlog` (spec `"number"`), `bool` → raw `0`/`1` (spec `"bool"`, filter with `.where_("f", true)`), categories → one-hot (`"category"`), `None` → zeros |
 
 `src/lib.rs` (the main example; the toys in `crates/watt/tests/toys/` are the same shapes):
 
@@ -87,19 +87,20 @@ pub fn load(path: &str) -> Result<Vec<Msg>, String> {
 
 An outcome is one model head: a query over the entity's **future** events (later stream
 positions of the same entity, never the event itself). Durations: `ms(n)`, `secs(n)`,
-`minutes(n)`, `hours(n)`, `days(n)`.
+`minutes(n)`, `hours(n)`, `days(n)`. `.over(d)` is the same as `.within(d)` (it reads better
+after an aggregate).
 
 | You write | Value | Mirrors |
 |---|---|---|
 | `occurs(K::X).within(d)` | bool: an `X` within `d` | `toys/bool_outcome.rs` |
 | `occurs(K::X).until(K::Y)` | bool: an `X` before the next `Y` | `crates/watt-meta/src/lib.rs` |
 | `occurs(K::X).between(off, d)` | bool: an `X` in `[t+off, t+off+d]` | |
-| `occurs(K::X).where_("field", C::V)` / `.where_gt("f", v)` / `.where_lt("f", v)` | filter the pattern | |
+| `occurs(K::X).where_("field", C::V)` / `.where_("flag", true)` / `.where_gt("f", v)` / `.where_lt("f", v)` | filter the pattern: a category variant, a bool `true`/`false`, a number bound | |
 | `occurs(..).within(d).count()` | number: how many | |
 | `value("f").sum()` / `.mean()` / `.max()` / `.min()` / `.last()` then `.over(d)` / `.until(K::Y)` / `.between(..)` | number | `toys/quantile.rs` |
 | `... .quantiles(&[0.1, 0.5, 0.9])` | number as a calibrated band (levels in (0,1), increasing) | `toys/quantile.rs` |
 | `... .at(K::X)` | only `X` events are decision points (get a label) | |
-| `... .unless(K::Z)` | 0 if a `Z` occurs in the window (a veto) | |
+| `... .unless(K::Z)` | 0 if a `Z` occurs **anywhere** in the window, before or after the `X` (a veto). For "X unless Z happens first" use `occurs(K::X).until(K::Z)` | |
 
 Rank, act, simulator and global stream:
 
@@ -153,7 +154,9 @@ time bucket; earlier shards there are replaced), split by time into train / val 
 (the newest ≥ 15% of records are the lockbox, the newest ≥ 15% of the rest are val), and
 writes `<dir>/spec.json` for the `watt-rl` commands below.
 
-**Check labels before you sync.** A test that builds locally and asserts every head gets labels (this mirrors `crates/watt-meta/tests/meta.rs`):
+**Check labels before you sync.** A test that builds locally and asserts every head gets
+labels, and every bool head gets both classes (a head that trains on a constant looks healthy
+otherwise):
 
 ```rust
 // tests/local.rs
@@ -162,10 +165,15 @@ fn every_head_labels() {
     let rows = acme_alerts::load("events.json").unwrap();
     let dir = std::path::Path::new("tape");
     let (spec, tape) = acme_alerts::project(&rows).build_local(dir).unwrap();
-    let counts = watt::label_counts(&spec, &rows, tape.last_ts_ms).unwrap();
-    assert!(counts.iter().all(|n| *n > 0), "labelled per head: {counts:?}");
+    std::fs::write(dir.join("spec.json"), spec.to_json()).unwrap(); // for `watt-rl` (as --local)
+    let heads = watt::label_summary(&spec, &rows, tape.last_ts_ms).unwrap();
+    assert!(heads.iter().all(|h| h.warning.is_none()), "{heads:#?}");
 }
 ```
+
+`label_summary` gives per head `labelled`, `positives` (bool outcomes) and a `warning` when the
+head has 0 labels or a bool head is all one class, with the likely cause (a window longer
+than the data, an `.unless(..)` veto). `watt::label_counts` is just the `labelled` counts.
 
 `watt::labels(&spec, &rows, end_ms)` gives the per-entity labels themselves; they are
 computed exactly as `watt-train` computes them from the tape.
@@ -211,7 +219,8 @@ planner's jobs.
 Each job is scored on the lockbox, which is released to the job only after the trained
 model's hash is recorded. Per outcome: the candidate, the rescored champion and the live
 decision path are scored on the same rows with the derived metric (higher is better: bool →
-`roc_auc`, number → `neg_mae`, quantiles → `neg_pinball`, rank → NDCG@10, act → mean return),
+`roc_auc`, number → `neg_mae`, quantiles → `neg_pinball`, rank → NDCG@10, act → `act_value`,
+the mean return of the policy's choices; `watt-rl status` shows these names),
 plus a paired lower confidence bound (LCB) of candidate − max(champion, live) and a leak guard.
 Then `spec::decide`:
 
@@ -237,41 +246,101 @@ cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin w
 ```
 
 `watt-rl` reads your spec and tape (local) or calls Watt (remote). It never trains or
-promotes by itself. There is no per-command `--help`; with no arguments it prints the usage
-line. **Every command takes `--json`**: the result as JSON on stdout (errors as
-`{"error":"..."}`, non-zero exit); without it, the same result as text.
-
-Local (need `--tape <dir>` with `.wt02` shards and `--spec <spec.json>`, see section 3):
-
-```text
-watt-rl data      --tape <dir> --spec <spec.json>              events, entities, days, dupes, per-kind counts, schema_hash
-watt-rl timeline  --tape <dir> --spec <spec.json> <entity>     one entity's events with every head's label
-watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'  label coverage/mean of a query, e.g. 'occurs(JobBooked).within(1h).at(Inbound)'
-watt-rl relabel   --tape <dir> --spec <spec.json>              label counts per head under the current spec (no training)
-watt-rl export    --tape <dir> --spec <spec.json> --sample N   N evenly spaced records, fields decoded
-watt-rl sim       --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S]
-                  [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
-                                                               random-policy reward stats per curriculum level
-watt-rl bench     --spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]
-                                                               Mind observe+read p50/p99 vs the spec's latency budget
-watt-rl audit     --eval <eval.json> [--top K] [--outcome NAME]
-                                                               top confident disagreements of a job's lockbox eval (from R2)
-```
-
-Remote (API key + `WATT_BASE_URL`):
+promotes by itself. `watt-rl --help` lists every command, `watt-rl <command> --help` one.
+**Every command takes `--json`**: the result as JSON on stdout (errors as
+`{"error":"..."}`, non-zero exit); without it, the same result as text. Local commands need
+`--tape <dir>` (the `.wt02` shards) and `--spec <spec.json>` (section 3); remote ones the API
+key and `WATT_BASE_URL`.
 
 ```text
-watt-rl runs      <project> [--model M]                 ledger rows: seq, run, job, outcome, verdict, score, failure reason
-watt-rl compare   <project> <run_a> <run_b> [--model M] per-outcome scores and delta
-watt-rl status    <project>                             the project as Watt sees it
-watt-rl try       <project> --outcome 'name=<query>' [--reward 'act=<query>']   ask Watt to try an edited outcome/reward (no client rebuild)
-watt-rl train     <project> --model M [--jobs N]        submit the planner's best jobs for the latest dataset
-watt-rl backtest  <project> <outcome>
-watt-rl rollback  <project> <generation>                NOT SUPPORTED: always fails (no control-plane endpoint;
-                                                        a champion changes only through spec::decide)
+watt-rl data --tape <dir> --spec <spec.json>
+    events, entities, days, dupes, per-kind counts, schema hash
+watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list
+    one entity's events with every head's label; --list: entity ids and event counts
+watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
+    label coverage and mean of an outcome query
+watt-rl relabel --tape <dir> --spec <spec.json>
+    label counts per head under the current spec (no training)
+watt-rl export --tape <dir> --spec <spec.json> --sample N
+    N evenly spaced records, fields decoded
+watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S] [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
+    run the simulator cartridge per curriculum level; reward stats
+watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N]
+    Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
+watt-rl audit --job <id> | --eval <eval.json> [--top K] [--outcome NAME]
+    a job's top lockbox disagreements, worst first
+watt-rl runs <project> [--model M]
+    ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
+watt-rl compare <project> <run_a> <run_b> [--model M]
+    per-capability score deltas of two runs (run or job ids)
+watt-rl status <project>
+    the project view from Mission Control
+watt-rl try <project> --outcome 'name=<query>' [--reward 'act=<query>']
+    preview an outcome/reward edit on Watt
+watt-rl train <project> --model M [--jobs N]
+    submit the planner's best jobs (until Watt auto-trains on sync)
+watt-rl backtest <project> <outcome>
+    backtest an outcome on Watt
+watt-rl rollback <project> <generation> --model M --reason TEXT
+    point the champion back to a generation (operator key; ledgered)
+Every command takes --json (errors too: {"error":...}, non-zero exit).
 ```
 
-Real output from the section 3 tape (`timeline` takes the `#[watt(entity)]` value):
+**`outcome try` grammar.** The query is the text form of an outcome: paste the Rust builder
+call, or write it short.
+
+| Write | Same as (Rust) | Notes |
+|---|---|---|
+| `occurs(Booked)` / `occurs(Kind::Booked)` | `occurs(Kind::Booked)` | kinds and fields bare, quoted or as `Type::Name` |
+| `value(amount).sum()` / `.mean()` / `.max()` / `.min()` / `.last()` | `value("amount").sum()` | |
+| `.within(4h)`, `.over(1d)`, `.between(1h,1d)` | `.within(hours(4))`, `.over(days(1))` | durations `30s`, `15m`, `4h`, `7d`, `500ms`; `.over` = `.within` |
+| `.until(Close)`, `.at(Inbound)`, `.unless(Declined)`, `.count()` | the same calls | |
+| `.where_(channel, Sms)`, `.where_(vip, true)`, `.where_gt(amount, 4)`, `.where_lt(amount, 4)` | the same calls | also `occurs(Msg.where(channel==Sms,amount>4))` |
+| *(no `.quantiles(..)`)* | `.quantiles(&[..])` | a head option, not part of the labels |
+
+The echo prints the query as you typed it. A head whose labels cannot train it (0 labels, a
+bool head with one class) gets a `warning` in `outcome try` and `relabel`, with the likely
+cause, e.g. `window 20d > tape span 13.5d: every label is masked or incomplete`.
+
+**Offline inputs: where they come from.**
+
+| Input | From |
+|---|---|
+| `bench --champion <file\|dir>` | A `ChampionStore` directory that `watt_client::mind_sync::watch_champion` keeps current (section 8), or the champion artifact named in Mission Control's champion manifest. Without one: `bench --random` times `Mind` on a synthetic champion of your spec's shape. |
+| `audit --eval <eval.json>` | A job's eval document: `GET /v1/train/jobs/{id}/eval` with your API key. `audit --job <id>` fetches the disagreements directly. |
+| `sim --cartridge <lib>` | Your simulator compiled as a `cdylib` with `export_cabi_env!` (below); the spec names it with `.simulator(..)`. |
+
+A cartridge (`Cargo.toml`: `[lib] crate-type = ["cdylib"]`, dependency
+`watt-rl-sdk = { git = "https://github.com/a21ai/watt-rl-sdk.git" }`):
+
+```rust
+use watt_rl_sdk::{export_cabi_env, CartridgeEnv, Rng};
+
+pub struct Amm { t: u32 }
+
+impl CartridgeEnv for Amm {
+    fn create(_seed: u64, _param0: i32) -> Self { Self { t: 0 } } // param0: curriculum level
+    fn obs_dim(&self) -> usize { 4 }
+    fn num_actions(&self) -> usize { 3 }                          // the act's choices
+    fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) { self.t = 0; obs.fill(0.0); }
+    fn step(&mut self, a: i32, _: &mut Rng, obs: &mut [f32]) -> (f32, bool) {
+        self.t += 1;
+        obs[0] = a as f32;
+        (if a == 0 { 1.0 } else { 0.0 }, self.t >= 100)           // (reward, done)
+    }
+}
+
+export_cabi_env!(Amm); // exports watt_env_create / _free / _reset / _step
+```
+
+`cargo build --release`, then `watt-rl sim --spec spec.json --cartridge
+target/release/libacme_amm.dylib` (`.so` on Linux).
+
+**Rollback** (`rollback <project> <generation> --model M --reason TEXT`) needs an operator key;
+Mission Control points the champion back and ledgers the reason. Every other champion change
+goes through a lockbox eval (section 6).
+
+Real output from the section 3 tape (`timeline` takes the `#[watt(entity)]` value; `timeline --list` lists them):
 
 ```text
 $ watt-rl relabel --tape ./tape --spec ./tape/spec.json
@@ -280,12 +349,12 @@ events: 864
 tape_end_ms: 844500000
 heads:
   head       type    positives  labelled  coverage            mean
-  booked_4h  bool    208        624       0.7222222222222222
-  spend_24h  number             768       0.8888888888888888  66.5
+  booked_4h  bool    208        624       0.722222
+  spend_24h  number             768       0.888889  66.5
 ```
 
-`audit` needs the job's `eval.json` on disk (Mission Control serves no eval endpoint) and
-R2 credentials.
+`audit --eval` reads the disagreements artifact the `eval.json` names from R2 (R2 credentials);
+`audit --job` needs only the API key.
 
 ## 8. Serving with `Mind`
 
@@ -348,13 +417,13 @@ release; CI fails if any op's p99 reaches 50 µs):
 
 Zero allocations hold once an entity's shard is warm; state is 16 preallocated shards with
 CLOCK eviction at `max_entities`. On your own champion: `watt-rl bench --spec spec.json
---champion <dir>`.
+--champion <dir>` (or `--random` before you have one).
 
 ## 9. Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| A head has 0 labels (`relabel` / `label_counts`), or a bool head is all positives | The window is longer than the tape span: a label whose window does not fit before the tape end is masked (only already-occurred bools survive). Shorten the window or use `.until(K::X)`; check with `watt-rl outcome try`. |
+| A head has 0 labels, or a bool head is all one class (a `warning` in `relabel`, `outcome try`, `label_summary`) | The window is longer than the tape span: a label whose window does not fit before the tape end is masked (only already-occurred bools survive). Shorten the window or use `.until(K::X)`. All 0 with `.unless(K::Z)`: a `Z` is somewhere in every window (order is ignored); use `.until(K::Z)` for "before Z". Check with `watt-rl outcome try`. |
 | Job ledger reason `<outcome>: N labelled lockbox rows < 20 (not judged)` | Too few labels in the lockbox (the newest ~15% of the tape). Not a failure by itself; if every outcome is not judged the job rejects. More data or a denser `.at(..)`. |
 | `no outcome has 20+ labelled lockbox rows` | Same, for all outcomes. |
 | `N shard(s) of events: need at least 3 (train, val, lockbox)` | The tape spans too little time to split. Supply more history. |
@@ -362,4 +431,3 @@ CLOCK eviction at `max_entities`. On your own champion: `watt-rl bench --spec sp
 | `missing R2 config \`WATT_R2_…\` (not in env or r2.env)` | Add the key to the env or `~/.config/watt/r2.env`. |
 | `Mind::new` / `install` refuses the champion (shape or schema hash mismatch) | The event type or declarations changed since that champion trained: the spec (and `schema_hash`, see `watt-rl data`) differs. Sync the new spec and serve the champion trained on it. |
 | `... is not a number field`, `quantiles ... increasing`, `needs a name` | Declaration errors, reported at spec time (`build_local`, `sync`, `spec`). |
-| `rollback ... not supported by the control plane` | Expected: there is no rollback; a champion changes only via a lockbox eval. |
