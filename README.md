@@ -1,8 +1,8 @@
 # `watt-rl-sdk`
 
 Write a Watt project in ~40 lines of Rust: derive your event type, declare what you want
-predicted or decided, `sync`. Watt labels the tape, trains, scores on a sealed lockbox and
-promotes. You serve the champion with `Mind`. There are no hyperparameters on the project side.
+predicted or decided, `sync`, then `watt-rl train`. Watt labels the tape, trains, scores on a
+sealed lockbox and promotes. You serve the champion with `Mind`. There are no hyperparameters on the project side.
 
 **Full walkthrough: [docs/QUICKSTART.md](docs/QUICKSTART.md).**
 
@@ -67,7 +67,9 @@ fn main() -> Result<(), String> {
 
 ```sh
 acme-alerts --local events.json ./tape   # offline: "864 records, spec 5c1d185ae786f2ec"
-acme-alerts                              # sync:    "dataset <version>"
+acme-alerts                              # sync:    "dataset <version>" (records data only)
+watt-rl train acme-alerts                # the one way training starts; prints job ids
+watt-rl runs acme-alerts                 # follow them
 ```
 
 ## 4. Configure (sync and the CLI)

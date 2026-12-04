@@ -1122,6 +1122,48 @@ mod plan {
             [("a", true, 0.0), ("b", true, 13.5), ("c", false, 0.0)]
         );
         assert_eq!(o[0].gpu_minutes, 3.0);
+        // Backfilled rows carry only an arch label.
+        let mut backfill = row("old", "promoted", 40, Verdict::Rejected, None);
+        backfill.job_spec = None;
+        backfill.arch = Some("mingru-h384-l3-loops2-e12-lr0.002-heads6-x9".into());
+        let o = outcomes_from_rows(&[backfill]);
+        let f = &o[0].features;
+        assert_eq!(
+            (
+                f.arch.as_deref(),
+                f.hidden,
+                f.layers,
+                f.loops,
+                f.epochs,
+                f.lr
+            ),
+            (
+                Some("mingru"),
+                Some(384),
+                Some(3),
+                Some(2),
+                Some(12),
+                Some(0.002)
+            )
+        );
+        assert!(crate::meta::ConfigFeatures::from_arch_label("h384-l3", None).is_none());
+        let lab = |l: &str| crate::meta::ConfigFeatures::from_arch_label(l, None).unwrap();
+        let p = lab("mingru-h384-l2-loops2-dt-ppo-obs204");
+        assert_eq!(
+            (p.mode.as_str(), p.hidden, p.loops),
+            ("ppo_cabi", Some(384), Some(2))
+        );
+        let w = lab("wrl6_multihead (ClipWorldModel 128-dim, schema 0x63a8, MinGRU H=128 L=2)");
+        assert_eq!(
+            (w.arch.as_deref(), w.hidden, w.layers),
+            (Some("mingru"), Some(128), Some(2))
+        );
+        let d = lab("deltanet-h256-l2-dh4-obs204");
+        assert_eq!(
+            (d.arch.as_deref(), d.hidden, d.layers),
+            (Some("deltanet"), Some(256), Some(2))
+        );
+        assert_eq!(lab("deltanet").hidden, None);
         assert_eq!(o[0].features.n_records, Some(40));
     }
 
@@ -1368,12 +1410,18 @@ mod plan {
                 m.moe_top_k,
                 m.deltanet_heads
             ),
-            (Some("auto"), Some(4), Some(2), Some(2))
+            (Some("deltanet"), Some(4), Some(2), Some(2)),
+            "explicit MoE needs deltanet; watt-train's auto refuses the flags"
         );
         let l = get(Feature::Larger);
         assert_eq!(
             (l.arch.as_deref(), l.hidden, l.loops),
             (Some("auto"), Some(256), Some(2))
+        );
+        assert_eq!(
+            (l.moe_experts, l.moe_top_k, l.attn_every, l.attn_window),
+            (None, None, None, None),
+            "auto sizes MoE and SWA itself"
         );
         let s = get(Feature::Distill);
         assert_eq!(

@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
     ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
     ("try", "<project> --outcome 'name=<query>' [--reward 'act=<query>']", "preview an outcome/reward edit on Watt"),
-    ("train", "<project> --model M [--jobs N (1)]", "submit the planner's best jobs (until Watt auto-trains on sync)"),
+    ("train", "<project> [--model M]", "start a training sweep (the one way training starts); prints job ids, follow with runs"),
     ("backtest", "<project> <outcome>", "backtest an outcome on Watt"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator key; ledgered)"),
 ];
@@ -675,41 +675,19 @@ fn rollback(args: &[String]) -> Result<String, String> {
     post(&format!("/v1/projects/{p}/rollback"), &req.to_json())
 }
 
-/// Submit the planner's best jobs for the model's latest dataset (`/plan`, or planned locally
-/// from the latest `DatasetEvent` when Watt has no plan yet). Prints the job ids.
+/// Start a training sweep: `POST /v1/projects/{p}/train[?model=M]`. Mission Control plans it
+/// (`meta::plan_with`, the champion as teacher), preflights the inputs and submits the jobs;
+/// this is the one way training starts (Watt never retrains on its own). Prints the job ids;
+/// follow them with `watt-rl runs`.
 fn train(args: &[String]) -> Result<String, String> {
-    use watt_rl_sdk::planner;
     let p = pos(args, 0)?;
-    let model = opt(args, "--model").ok_or("--model is required")?;
-    let jobs: usize = opt_num(args, "--jobs", 1)?;
-    let cfg = WattConfig::from_env(Some("watt-rl"))?;
-    let control = watt_client::WattControlClient::new(&cfg);
-    let mut planned = control.fetch_plan(p, &model)?;
-    if planned.is_empty() {
-        let d = control
-            .latest_dataset(p, &model)?
-            .ok_or("no dataset yet: run the project's sync first")?;
-        let spec = get(&format!("/v1/projects/{p}/spec"))?;
-        let latency = ProjectSpec::from_json(&spec)
-            .map_err(|e| e.to_string())?
-            .latency_us;
-        planned = planner::plan(&planner::base_job(&d, latency), &[], Some(&d));
-    }
-    let budget = planner::SweepBudget {
-        max_jobs: jobs.max(1),
-        ..planner::SweepBudget::default()
-    };
-    let train = watt_client::train::WattTrainClient::new(cfg);
-    let mut ids = Vec::new();
-    for pj in planner::select(&planned, budget) {
-        let r = train.submit_train_job(&pj.job)?;
-        ids.push(format!(
-            "{{\"job_id\":{},\"name\":{}}}",
-            js(r.key()),
-            js(&pj.job.name)
-        ));
-    }
-    Ok(format!("[{}]", ids.join(",")))
+    post(&format!("/v1/projects/{p}/train{}", model_q(args)), "{}").map_err(|e| {
+        if e.contains("409") {
+            format!("a sweep is already running for {p}: follow it with `watt-rl runs {p}` ({e})")
+        } else {
+            e
+        }
+    })
 }
 
 fn try_spec(args: &[String]) -> Result<String, String> {

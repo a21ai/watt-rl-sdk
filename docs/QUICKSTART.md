@@ -236,9 +236,18 @@ Running the binary without `--local` calls `Project::sync`:
 5. **DatasetEvent**: posted to Watt with the spec version; the line printed is
    `dataset <version>`.
 
-Watt then trains from the dataset: labels from tape + spec, jobs from the planner, eval in the
-job. If no job appears for a new dataset, `watt-rl train <project> --model <M>` submits the
-planner's jobs.
+A sync only records data: **Watt never trains on its own.** Training starts one way:
+
+```sh
+$ watt-rl train <project> [--model M]   # Mission Control plans the sweep and prints the job ids
+$ watt-rl runs <project>                 # follow them: verdict, score, reason per job
+```
+
+Mission Control plans the sweep from the latest dataset (`meta::plan_with`, the champion as the
+distillation teacher), checks every input exists, and submits the jobs; labels come from tape +
+spec and each job evaluates itself on the lockbox. One sweep per model at a time: a second
+`train` while one runs is refused (`a sweep is already running`). `watt-rl try` (an outcome or
+reward edit) also starts a sweep on the edited spec.
 
 ## 6. How a champion is chosen
 
@@ -306,8 +315,8 @@ watt-rl status <project>
     the project view from Mission Control (text: a summary; --json: all of it)
 watt-rl try <project> --outcome 'name=<query>' [--reward 'act=<query>']
     preview an outcome/reward edit on Watt
-watt-rl train <project> --model M [--jobs N (1)]
-    submit the planner's best jobs (until Watt auto-trains on sync)
+watt-rl train <project> [--model M]
+    start a training sweep (the one way training starts); prints job ids, follow with runs
 watt-rl backtest <project> <outcome>
     backtest an outcome on Watt
 watt-rl rollback <project> <generation> --model M --reason TEXT

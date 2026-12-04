@@ -95,6 +95,56 @@ impl ConfigFeatures {
     }
 }
 
+impl ConfigFeatures {
+    /// Features from a ledger `arch` label, the backfilled history's only config record:
+    /// `mingru-h384-l2-loops2-dt-ppo-obs204`, `deltanet-h256-l2-dh4`, or `wrl6_multihead (..,
+    /// MinGRU H=128 L=2)`. Tokens: the arch (`wrl6_*` is the MinGRU runtime), `h<hidden>`,
+    /// `l<layers>`, `loops<n>`, `e<epochs>`, `lr<rate>`, `moe<experts>`, `attn<every>`,
+    /// `seq<len>`, `ppo` (mode `ppo_cabi`); `H=`/`L=` inside the parentheses; anything else
+    /// (`dt`, `obs204`, `dh6`: derived or not a knob) is skipped. `None` without an arch.
+    #[must_use]
+    pub fn from_arch_label(label: &str, n_records: Option<u64>) -> Option<Self> {
+        let (base, note) = label.split_once(" (").unwrap_or((label, ""));
+        let mut parts = base.trim().split('-');
+        // An arch name, not a knob like `h384`: at least two letters before any digit.
+        let arch = parts
+            .next()
+            .filter(|a| a.chars().take_while(char::is_ascii_alphabetic).count() >= 2)?;
+        let mut f = Self::unknown("wt02", n_records);
+        f.arch = Some(
+            if arch.starts_with("wrl6") {
+                "mingru"
+            } else {
+                arch
+            }
+            .to_string(),
+        );
+        let mut set = |k: &str, v: &str| {
+            let n = || v.parse::<u32>().ok();
+            match k {
+                "h" | "H=" => f.hidden = n(),
+                "l" | "L=" => f.layers = n(),
+                "loops" => f.loops = v.parse().ok(),
+                "e" | "epochs" => f.epochs = n(),
+                "lr" => f.lr = v.parse().ok(),
+                "moe" => f.moe_experts = n(),
+                "attn" => f.attn_every = n(),
+                "seq" => f.seq_len = n(),
+                "ppo" => f.mode = "ppo_cabi".to_string(),
+                _ => {}
+            }
+        };
+        for p in parts.chain(note.split([' ', ',', ')'])) {
+            let split = p
+                .find(|c: char| c.is_ascii_digit() || c == '.')
+                .unwrap_or(p.len());
+            let (k, v) = p.split_at(split);
+            set(k, v);
+        }
+        Some(f)
+    }
+}
+
 /// Features of a train job (`n_records` from the dataset manifest when known).
 #[must_use]
 pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFeatures {
@@ -270,18 +320,18 @@ pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
             }
             _ => 0.0,
         };
-        let Some(job) = r
+        // The job when recorded; else the arch label backfilled rows carry
+        // (`mingru-h384-l3-loops2`).
+        let features = r
             .job_spec
             .as_deref()
             .and_then(|j| TrainJobSpec::from_json(j).ok())
-        else {
+            .map(|job| features_from_job(&job, r.rows))
+            .or_else(|| ConfigFeatures::from_arch_label(r.arch.as_deref()?, r.rows));
+        let Some(features) = features else {
             continue;
         };
-        let id = r
-            .job_id
-            .clone()
-            .or_else(|| r.run_id.clone())
-            .unwrap_or_default();
+        let id = crate::control::run_key(r);
         let gpu = r.gpu_minutes.unwrap_or(0.0);
         match out.iter_mut().find(|o| o.run_id == id) {
             Some(o) => {
@@ -291,7 +341,7 @@ pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
             }
             None => out.push(ExperimentOutcome {
                 run_id: id,
-                features: features_from_job(&job, r.rows),
+                features,
                 beat: live,
                 elo_delta: delta,
                 gpu_minutes: gpu,
@@ -496,6 +546,13 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         if c.attn_every.is_none() {
             c.attn_window = None;
         }
+        // `auto` sizes SWA and MoE itself; watt-train refuses explicit flags with it.
+        if c.arch.as_deref() == Some("auto") {
+            c.moe_experts = None;
+            c.moe_top_k = None;
+            c.attn_every = None;
+            c.attn_window = None;
+        }
     } else if let Some(c) = job.ppo_cabi.as_mut() {
         c.arch.clone_from(&f.arch);
         c.hidden = f.hidden;
@@ -632,13 +689,12 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     out
 }
 
-/// `f` with sparse MoE on (4 experts unless set): MoE needs a DeltaNet backbone in
-/// `watt-train`, so any other arch (e.g. MinGRU) becomes `"auto"`.
+/// `f` with sparse MoE on (4 experts unless set): explicit MoE needs `arch: "deltanet"` in
+/// `watt-train` (`auto` sizes MoE itself and refuses the flags), so any other arch becomes
+/// `"deltanet"`.
 fn moe_on(f: &ConfigFeatures) -> ConfigFeatures {
     let mut t = f.clone();
-    if !matches!(t.arch.as_deref(), Some("deltanet" | "auto")) {
-        t.arch = Some("auto".to_string());
-    }
+    t.arch = Some("deltanet".to_string());
     t.moe_experts = Some(f.moe_experts.unwrap_or(4));
     t
 }

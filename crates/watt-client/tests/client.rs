@@ -1045,6 +1045,38 @@ mod cli {
     }
 
     #[test]
+    fn train_starts_a_sweep_through_mission_control() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&busy);
+        let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
+            if m == "POST" && path == "/v1/projects/toy/train?model=Gen" {
+                if flag.swap(true, Ordering::SeqCst) {
+                    json(409, "{\"error\":\"sweep in flight\"}")
+                } else {
+                    json(
+                        200,
+                        "{\"jobs\":[{\"job_id\":\"1001\",\"name\":\"toy-c0\"}]}",
+                    )
+                }
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, out, err) = cli(&["train", "toy", "--model", "Gen", "--json"], &env);
+        assert!(ok, "{err}");
+        assert!(out.contains("\"1001\""), "{out}");
+        let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &env);
+        assert!(
+            !ok && err.contains("already running") && err.contains("watt-rl runs toy"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn rollback_posts_a_validated_request() {
         use watt_rl_sdk::wire::RollbackRequest;
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
