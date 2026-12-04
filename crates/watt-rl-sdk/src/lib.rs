@@ -57,7 +57,6 @@ pub mod mind;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
-pub mod project;
 pub mod quant;
 /// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
 /// run the same function).

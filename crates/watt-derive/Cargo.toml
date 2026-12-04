@@ -1,0 +1,9 @@
+[package]
+name = "watt-derive"
+version = "0.10.0"
+edition = "2021"
+publish = false
+description = "Zero-dependency derives for the Watt project interface: Event and Category"
+
+[lib]
+proc-macro = true

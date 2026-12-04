@@ -310,6 +310,18 @@ impl WattControlClient {
         self.post("/v1/rl/datasets", e.to_json())
     }
 
+    /// Post the project spec (`POST /v1/rl/specs`); Watt stores it by `version_id`.
+    ///
+    /// # Errors
+    /// An invalid spec or a 4xx from Watt.
+    pub fn post_spec(
+        &self,
+        s: &watt_rl_sdk::schema::spec::ProjectSpec,
+    ) -> Result<PostOutcome, String> {
+        s.validate().map_err(|e| e.to_string())?;
+        self.post("/v1/rl/specs", s.to_json())
+    }
+
     /// Send the local lineage rows of `project` (from `lineage_dir`) to `/v1/rl/ledger` in
     /// batches of [`LEDGER_BATCH`], each carrying its deterministic `row_id`, and prune every
     /// acknowledged row from the local file: the local JSONL is only a spool of unsent rows.

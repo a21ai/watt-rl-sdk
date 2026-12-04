@@ -1,0 +1,324 @@
+//! The tape builder: a project's events (`#[derive(watt::Event)]`) become a versioned,
+//! label-free training tape in R2 plus a sealed lockbox. Labels are computed by `watt-train`
+//! from the tape and the project spec (`watt_train_schema::score::CompiledSpec::labels`).
+//!
+//! 1. Events are grouped by entity in input (stream) order and written as `WT02` records, one
+//!    daily shard per UTC day: `features` = the derived slot ([`Event::encode`]), `emb` = the
+//!    text embedding, `stream_id` = kind, `tenant_id` = `mind::tenant_id` of the entity (the runtime's fold), no actions.
+//!    Exact duplicate events are dropped.
+//! 2. Split by day, newest last (derived, no knobs): the newest days holding at least
+//!    [`LOCKBOX_FRACTION`] of records are the lockbox; the newest remaining days holding at least
+//!    [`VAL_FRACTION`] of the rest are validation (`val_from_ms`).
+//! 3. [`BuiltTape::publish`]: the lockbox is sealed in R2 (local copies removed), train + val
+//!    are published, a [`DatasetEvent`] carrying the spec version is posted to Watt.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use watt_rl_sdk::event::Event;
+use watt_rl_sdk::mind::tenant_id;
+use watt_rl_sdk::schema::spec::ProjectSpec;
+use watt_rl_sdk::tape::{DailyWt02Sink, RecordKind};
+use watt_rl_sdk::text::fnv1a_64;
+use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, LockboxManifest, WIRE_SCHEMA_VERSION};
+
+use crate::control_client::WattControlClient;
+use crate::dataset::{FilePartitionRef, IncrementalDataset};
+use crate::r2_store::ContentStore;
+
+/// Share of records the lockbox holds (newest whole days).
+pub const LOCKBOX_FRACTION: f64 = 0.15;
+/// Share of the remaining records validation holds (newest whole days before the lockbox).
+pub const VAL_FRACTION: f64 = 0.15;
+/// Scrub policy recorded in the dataset manifest: derived numeric slots and embeddings.
+pub const SCRUB_POLICY: &str = "wt02-event-slot-tape-no-pii-v1";
+
+const DAY_MS: i64 = 86_400_000;
+
+/// A built (local) tape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltTape {
+    pub project: String,
+    pub model: String,
+    pub dir: PathBuf,
+    /// Train shards, oldest first.
+    pub train: Vec<PathBuf>,
+    /// Validation shards (published with train).
+    pub val: Vec<PathBuf>,
+    /// Lockbox shards (never published for training).
+    pub lockbox: Vec<PathBuf>,
+    pub n_train: u64,
+    pub n_val: u64,
+    pub n_lockbox: u64,
+    /// Start of the first validation day.
+    pub val_from_ms: i64,
+    pub n_duplicates: u64,
+    pub n_entities: u64,
+    pub obs_dim: usize,
+    /// Width of the text embeddings (`0` = none).
+    pub emb_dim: usize,
+    pub first_ts_ms: i64,
+    pub last_ts_ms: i64,
+}
+
+/// One entity's events, columnar.
+#[derive(Default)]
+struct Stream {
+    ts: Vec<i64>,
+    kind: Vec<u16>,
+    slots: Vec<f32>,
+    emb_scale: Vec<f32>,
+    emb_len: Vec<u32>,
+    emb: Vec<i8>,
+}
+
+impl BuiltTape {
+    #[must_use]
+    pub const fn n_records(&self) -> u64 {
+        self.n_train + self.n_val + self.n_lockbox
+    }
+
+    /// R2 dataset name of a model: `<project>-<model>` lowercased.
+    #[must_use]
+    pub fn r2_name(&self) -> String {
+        format!("{}-{}", self.project, self.model).to_ascii_lowercase()
+    }
+
+    /// Build the tape of `events` (in stream order) under `dir`, replacing earlier shards.
+    ///
+    /// # Errors
+    /// No events, I/O, or too few days to split.
+    pub fn build<'a, E: Event + 'a>(
+        project: &str,
+        model: &str,
+        events: impl IntoIterator<Item = &'a E>,
+        dir: &Path,
+    ) -> Result<Self, String> {
+        let obs_dim = E::OBS_DIM;
+        let mut order: Vec<u64> = Vec::new();
+        let mut streams: HashMap<u64, Stream> = HashMap::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut key: Vec<u8> = Vec::with_capacity(32 + obs_dim * 4);
+        let mut slot = vec![0.0f32; obs_dim];
+        let (mut n_dup, mut emb_dim) = (0u64, 0usize);
+        for ev in events {
+            slot.fill(0.0);
+            ev.encode(&mut slot);
+            let text = ev.text();
+            key.clear();
+            key.extend_from_slice(&ev.entity().to_le_bytes());
+            key.extend_from_slice(&ev.kind().to_le_bytes());
+            key.extend_from_slice(&ev.ts_ms().to_le_bytes());
+            for f in &slot {
+                key.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+            if let Some((s, q)) = text {
+                key.extend_from_slice(&s.to_bits().to_le_bytes());
+                key.extend(q.iter().map(|b| b.to_le_bytes()[0]));
+            }
+            if !seen.insert(fnv1a_64(&key)) {
+                n_dup += 1;
+                continue;
+            }
+            let st = streams.entry(ev.entity()).or_insert_with(|| {
+                order.push(ev.entity());
+                Stream::default()
+            });
+            st.ts.push(ev.ts_ms());
+            st.kind.push(ev.kind());
+            st.slots.extend_from_slice(&slot);
+            match text {
+                Some((s, q)) => {
+                    emb_dim = emb_dim.max(q.len());
+                    st.emb_scale.push(s);
+                    st.emb_len.push(u32::try_from(q.len()).unwrap_or(u32::MAX));
+                    st.emb.extend_from_slice(q);
+                }
+                None => {
+                    st.emb_scale.push(0.0);
+                    st.emb_len.push(0);
+                }
+            }
+        }
+        if order.is_empty() {
+            return Err("no events".into());
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let mut sink =
+            DailyWt02Sink::open_fresh(dir).map_err(|e| format!("open {}: {e}", dir.display()))?;
+        let schema_hash =
+            u64::from_str_radix(&watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash, 16)
+                .unwrap_or(0);
+        let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
+        let (mut first, mut last) = (i64::MAX, i64::MIN);
+        for entity in &order {
+            let st = &streams[entity];
+            let mut emb_off = 0usize;
+            for i in 0..st.ts.len() {
+                let n = st.emb_len[i] as usize;
+                let emb = (n > 0).then(|| (st.emb_scale[i], &st.emb[emb_off..emb_off + n]));
+                emb_off += n;
+                sink.append_record(
+                    RecordKind::Event,
+                    0,
+                    st.ts[i],
+                    tenant_id(*entity),
+                    st.kind[i],
+                    schema_hash,
+                    &st.slots[i * obs_dim..(i + 1) * obs_dim],
+                    emb,
+                    &[],
+                    &[],
+                    0.0,
+                )
+                .map_err(|e| format!("append record: {e}"))?;
+                *per_day.entry(st.ts[i].div_euclid(DAY_MS)).or_default() += 1;
+                first = first.min(st.ts[i]);
+                last = last.max(st.ts[i]);
+            }
+        }
+        sink.flush().map_err(|e| format!("flush: {e}"))?;
+        let days: Vec<(i64, u64)> = per_day.into_iter().collect();
+        let (lockbox_days, n_lockbox) = newest_days_holding(&days, LOCKBOX_FRACTION);
+        let rest = &days[..days.len() - lockbox_days];
+        let (val_days, n_val) = newest_days_holding(rest, VAL_FRACTION);
+        if rest.len() <= val_days || n_lockbox == 0 {
+            return Err(format!(
+                "{} day(s) of events: need at least 3 (train, val, lockbox)",
+                days.len()
+            ));
+        }
+        let path_of = |day: i64| -> PathBuf {
+            let b = watt_rl_sdk::tape::yyyymmdd_from_ts_ms(day * DAY_MS);
+            dir.join(format!(
+                "{}.wt02",
+                std::str::from_utf8(&b).unwrap_or("19700101")
+            ))
+        };
+        let train_days = &rest[..rest.len() - val_days];
+        let val = &rest[rest.len() - val_days..];
+        Ok(Self {
+            project: project.to_string(),
+            model: model.to_string(),
+            dir: dir.to_path_buf(),
+            train: train_days.iter().map(|d| path_of(d.0)).collect(),
+            val: val.iter().map(|d| path_of(d.0)).collect(),
+            lockbox: days[days.len() - lockbox_days..]
+                .iter()
+                .map(|d| path_of(d.0))
+                .collect(),
+            n_train: train_days.iter().map(|d| d.1).sum(),
+            n_val,
+            n_lockbox,
+            val_from_ms: val[0].0 * DAY_MS,
+            n_duplicates: n_dup,
+            n_entities: order.len() as u64,
+            obs_dim,
+            emb_dim,
+            first_ts_ms: first,
+            last_ts_ms: last,
+        })
+    }
+
+    /// Seal the lockbox, publish train + val, post the [`DatasetEvent`] (spooled when Watt is
+    /// unreachable) and return it.
+    ///
+    /// # Errors
+    /// R2 failures (nothing is posted), or a 4xx from Watt.
+    pub fn publish(
+        &self,
+        store: &ContentStore,
+        publisher: &IncrementalDataset,
+        control: Option<&WattControlClient>,
+        spec: &ProjectSpec,
+    ) -> Result<DatasetEvent, String> {
+        let spec_version = spec.version_id();
+        let split_def =
+            format!("days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION})|spec={spec_version}");
+        let (lb, lb_ref): (LockboxManifest, _) =
+            store.seal_lockbox(&self.project, &self.model, &self.lockbox, &split_def, true)?;
+        let parts: Vec<FilePartitionRef> = self
+            .train
+            .iter()
+            .chain(&self.val)
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                FilePartitionRef::sealed(name, p)
+            })
+            .collect();
+        let report = publisher.sync_file_partitions(&self.r2_name(), SCRUB_POLICY, &parts)?;
+        let manifest_json = serde_json::to_vec(&report.manifest)
+            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
+        let manifest_ref = store.put_bytes(&manifest_json, ArtifactKind::Dataset)?;
+        let ev = DatasetEvent {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: now_ms(),
+            project: self.project.clone(),
+            model: self.model.clone(),
+            version_id: format!("{:016x}", report.dataset_hash_prefix),
+            manifest_url: report.manifest_url.clone(),
+            manifest: manifest_ref,
+            lockbox_version_id: lb.version_id,
+            lockbox: lb_ref,
+            n_records: self.n_records(),
+            n_train: self.n_train,
+            n_val: self.n_val,
+            n_lockbox: self.n_lockbox,
+            val_from_ms: self.val_from_ms,
+            n_entities: self.n_entities,
+            heads: spec.head_names().iter().map(|s| (*s).to_string()).collect(),
+            obs_dim: u32::try_from(self.obs_dim).unwrap_or(u32::MAX),
+            emb_dim: u32::try_from(self.emb_dim).unwrap_or(u32::MAX),
+            schema_hash: spec.events.schema_hash.clone(),
+            first_ts_ms: self.first_ts_ms,
+            last_ts_ms: self.last_ts_ms,
+            capability_manifest: None,
+            spec_version: Some(spec_version),
+        };
+        ev.validate().map_err(|e| e.to_string())?;
+        if let Some(c) = control {
+            c.post_dataset(&ev)?;
+        }
+        Ok(ev)
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The fewest newest days whose records reach `fraction` of `days`' total (at least one day
+/// when `days` is non-empty). Returns `(days, records)`.
+fn newest_days_holding(days: &[(i64, u64)], fraction: f64) -> (usize, u64) {
+    let total: u64 = days.iter().map(|d| d.1).sum();
+    let want = (total as f64 * fraction).ceil() as u64;
+    let mut n = 0u64;
+    for (k, d) in days.iter().rev().enumerate() {
+        n += d.1;
+        if n >= want.max(1) {
+            return (k + 1, n);
+        }
+    }
+    (days.len(), n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_days_reach_the_fraction() {
+        let days = [(1, 50), (2, 30), (3, 10), (4, 10)];
+        assert_eq!(newest_days_holding(&days, 0.15), (2, 20));
+        assert_eq!(newest_days_holding(&days, 0.05), (1, 10));
+        assert_eq!(newest_days_holding(&days[..1], 0.15), (1, 50));
+        assert_eq!(newest_days_holding(&[], 0.15), (0, 0));
+    }
+}

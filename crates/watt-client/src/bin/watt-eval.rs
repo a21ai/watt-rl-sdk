@@ -277,8 +277,8 @@ fn promote(args: &[String]) -> Result<String, String> {
     );
     let champ = ChampionStore::open(&store_dir).map_err(|e| e.to_string())?;
     let store = if post { store().ok() } else { None };
-    let decision = watt_client::job::promote_and_report(
-        watt_client::job::ReportTo {
+    let decision = watt_client::promote::promote_and_report(
+        watt_client::promote::ReportTo {
             control: client.as_ref(),
             store: store.as_ref(),
             manifest: None,
