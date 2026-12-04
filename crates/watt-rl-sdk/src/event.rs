@@ -214,6 +214,62 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
     }
 }
 
+/// Decode up to `limit` records of one `WT02` train/val shard into a JSON array of named
+/// events (`watt-rl export`; Mission Control calls this, never on lockbox shards):
+/// `{"tenant_id","ts_ms","kind", <field>: value | variant, ...}`.
+///
+/// # Errors
+/// A malformed shard.
+pub fn shard_json(shard: &[u8], schema: &EventSchema, limit: usize) -> Result<String, String> {
+    use watt_train_schema::outcome::EventAccess;
+    let mut r = crate::tape::Wt02ShardReader::new(shard).map_err(|e| e.to_string())?;
+    let mut obs = vec![0.0f32; schema.obs_dim as usize];
+    let mut out = String::from("[");
+    let mut n = 0usize;
+    while let Some(raw) = r.next_raw() {
+        if n >= limit {
+            break;
+        }
+        let rec = crate::tape::TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let k = rec.copy_features_into(&mut obs);
+        obs[k..].fill(0.0);
+        let ev = watt_train_schema::score::SlotEvent {
+            schema,
+            kind: rec.stream_id,
+            ts_ms: rec.ts_ms,
+            features: &obs,
+        };
+        if n > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"tenant_id\":{},\"ts_ms\":{},\"kind\":",
+            rec.tenant_id, rec.ts_ms
+        ));
+        watt_train_schema::json::push_str(&mut out, ev.kind());
+        for f in &schema.fields {
+            let v = match f.ty {
+                FieldType::Number => ev.number(&f.name).map(|x| x.to_string()),
+                FieldType::Category => ev.category(&f.name).map(|c| {
+                    let mut s = String::new();
+                    watt_train_schema::json::push_str(&mut s, c);
+                    s
+                }),
+                FieldType::Text => continue,
+            };
+            out.push(',');
+            watt_train_schema::json::push_str(&mut out, &f.name);
+            out.push(':');
+            out.push_str(v.as_deref().unwrap_or("null"));
+        }
+        out.push('}');
+        n += 1;
+    }
+    out.push(']');
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -347,60 +403,4 @@ pub(crate) mod tests {
             "{js}"
         );
     }
-}
-
-/// Decode up to `limit` records of one `WT02` train/val shard into a JSON array of named
-/// events (`watt-rl export`; Mission Control calls this, never on lockbox shards):
-/// `{"tenant_id","ts_ms","kind", <field>: value | variant, ...}`.
-///
-/// # Errors
-/// A malformed shard.
-pub fn shard_json(shard: &[u8], schema: &EventSchema, limit: usize) -> Result<String, String> {
-    use watt_train_schema::outcome::EventAccess;
-    let mut r = crate::tape::Wt02ShardReader::new(shard).map_err(|e| e.to_string())?;
-    let mut obs = vec![0.0f32; schema.obs_dim as usize];
-    let mut out = String::from("[");
-    let mut n = 0usize;
-    while let Some(raw) = r.next_raw() {
-        if n >= limit {
-            break;
-        }
-        let rec = crate::tape::TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let k = rec.copy_features_into(&mut obs);
-        obs[k..].fill(0.0);
-        let ev = watt_train_schema::score::SlotEvent {
-            schema,
-            kind: rec.stream_id,
-            ts_ms: rec.ts_ms,
-            features: &obs,
-        };
-        if n > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"tenant_id\":{},\"ts_ms\":{},\"kind\":",
-            rec.tenant_id, rec.ts_ms
-        ));
-        watt_train_schema::json::push_str(&mut out, ev.kind());
-        for f in &schema.fields {
-            let v = match f.ty {
-                FieldType::Number => ev.number(&f.name).map(|x| x.to_string()),
-                FieldType::Category => ev.category(&f.name).map(|c| {
-                    let mut s = String::new();
-                    watt_train_schema::json::push_str(&mut s, c);
-                    s
-                }),
-                FieldType::Text => continue,
-            };
-            out.push(',');
-            watt_train_schema::json::push_str(&mut out, &f.name);
-            out.push(':');
-            out.push_str(v.as_deref().unwrap_or("null"));
-        }
-        out.push('}');
-        n += 1;
-    }
-    out.push(']');
-    Ok(out)
 }
