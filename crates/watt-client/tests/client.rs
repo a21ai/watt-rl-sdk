@@ -683,6 +683,7 @@ mod cli {
                 live: None,
                 lcb: None,
                 leak_suspected: false,
+                positives: None,
             }],
             disagreements: Some(art),
             hardware: None,

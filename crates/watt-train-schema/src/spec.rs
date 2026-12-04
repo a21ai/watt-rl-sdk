@@ -539,6 +539,9 @@ wire_object! {
         metric: String,
         /// Labelled lockbox rows scored.
         rows: u64,
+        /// Positive labels among `rows` (bool heads). A one-class lockbox can't rank anything:
+        /// fewer than [`MIN_CLASS_ROWS`] of either class is "not judged" in [`decide`].
+        positives: Option<u64>,
         candidate: f64,
         /// The champion rescored on the same rows.
         champion: Option<f64>,
@@ -661,6 +664,9 @@ pub fn top_disagreements(
 /// Fewest labelled lockbox rows an outcome needs before [`decide`] judges it.
 pub const MIN_JUDGED_ROWS: u64 = 20;
 
+/// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it.
+pub const MIN_CLASS_ROWS: u64 = 5;
+
 /// Promotion rule (invariant 5): **Promote** on a strict beat on every outcome over the better
 /// of the rescored champion and the live path, with a positive LCB where computed; **Hold**
 /// when every outcome beats but some LCB is not positive; otherwise **Reject**. A suspected
@@ -678,6 +684,16 @@ pub fn decide(eval: &JobEval) -> Decision {
     let mut skipped = Vec::new();
     for o in &eval.outcomes {
         // Too few labelled lockbox rows to judge: noted, never failing the job.
+        if let Some(p) = o
+            .positives
+            .filter(|p| (*p).min(o.rows.saturating_sub(*p)) < MIN_CLASS_ROWS)
+        {
+            skipped.push(format!(
+                "{}: {p} of {} lockbox labels positive: fewer than {MIN_CLASS_ROWS} of one class (not judged)",
+                o.name, o.rows
+            ));
+            continue;
+        }
         if o.rows < MIN_JUDGED_ROWS {
             skipped.push(format!(
                 "{}: {} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)",
@@ -1022,6 +1038,7 @@ pub(crate) mod tests {
             live: l,
             lcb: None,
             leak_suspected: false,
+            positives: None,
         };
         let ev = |outcomes: Vec<OutcomeEval>| JobEval {
             schema: 1,
@@ -1100,6 +1117,21 @@ pub(crate) mod tests {
         );
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
+        // A one-class bool lockbox: AUC is undefined (0.5 for every model), so not judged.
+        let mut one_class = o("promoted", 0.5, Some(0.5), None);
+        one_class.positives = Some(1);
+        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), one_class.clone()]));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert!(d
+            .reasons
+            .iter()
+            .any(|r| r.contains("1 of 100") && r.contains("not judged")));
+        one_class.positives = Some(50);
+        assert_eq!(
+            k(vec![one_class]),
+            DecisionKind::Reject,
+            "two classes: a tie loses"
+        );
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
             event_ref: format!("shard-0#{i}"),

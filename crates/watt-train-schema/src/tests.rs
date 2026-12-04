@@ -1790,6 +1790,7 @@ mod packed {
                 live: None,
                 lcb: None,
                 leak_suspected: false,
+                positives: None,
             }],
             disagreements: None,
             hardware: None,
