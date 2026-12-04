@@ -72,6 +72,8 @@ Events carry R2 keys plus sha256 (`ArtifactRef`), never inline blobs.
 | `PromotionEvent` | `promote_generation` decides: the champion (`generation`, `champion_sha256`, `arch`), per-capability bars and scores, the chained Elo per capability (`capability_elos`) and for the project (`project_elo`) | `POST /v1/rl/promotions` |
 | `ChampionInstalled` | the champion watcher sees production actually load a gen/sha (optional `observed`) | `POST /v1/rl/champions` |
 | `CapabilityModeChanged` | a capability is armed or disarmed, or flips shadow↔live (`from_mode`/`to_mode`, `from_live_status`/`to_live_status`; from `CapabilityRegistry::mode_changes(before, after)`) | `POST /v1/rl/capability-modes` |
+| `ProposalEvent` | a capability proposes an action (proposal_id = dedupe key; payload ≤16 KiB) | `POST /v1/rl/proposals` |
+| `ProposalOutcomeEvent` | a proposal is labeled or its reward joins | `POST /v1/rl/proposal-outcomes` |
 | `LedgerRow` | corrections and backfill (one row or an array; idempotent on `row_id`) | `POST /v1/rl/ledger` |
 
 `LiveObservation` is the `/rl/mind` payload. It contains:
@@ -102,6 +104,16 @@ The SDK fills it with `attach_live_mind(&mut obs, &LiveMindSnapshot)` and watt-c
 
 Observation lists are bounded: 64 decisions, 256 metrics, 128 checks. `validate()` enforces the
 bounds.
+
+**Dashboard naming (enforced):** every `RuntimeMetric.key` and `HealthCheck.name` is
+`<scope>.<name>[.<more>]`: lowercase letters, digits and `_`, at least two segments, ≤96 chars
+(`control::is_dashboard_key`). The scope is the capability id for capability metrics, otherwise
+the subsystem. Examples: `measure_alert.would_alert`, `measure_alert.latency_p95_ms`,
+`unified_4head.loops`, `llm.health`, `runtime.feature_drift`. The SDK's `dashboard_key()`
+normalizes legacy keys.
+
+**Per-entity eval rows** (e.g. per-thread alert evals) are not inlined in events. They are JSONL
+of `EvalSample` rows in R2, referenced from `EvalReport.outputs` with kind `eval_output`.
 
 ### Eval results
 
@@ -143,6 +155,8 @@ Mission Control appends `EvalReport.rows` to the ledger, idempotent on `row_id`.
 | `GET /v1/projects/{p}/experiments?model=&since_ms=` | `[LedgerRow]` | stored rows |
 | `GET /v1/projects/{p}/live?model=` | `LiveObservation` | the newest `observed` from the last eval report or champion install (the old `/rl/mind` panels) |
 | `GET /v1/projects/{p}/events?model=&kind=&since_ms=` | events as stored | runs, evals, promotions, champions, capability modes |
+| `GET /v1/projects/{p}/capabilities/{id}/proposals` | proposals joined to their latest outcome | the review queue |
+| `GET /v1/projects/{p}/plan?model=` | `[{features, CandidateScore}]` | `meta::rank_candidates` over the incumbent's ± grid plus the `derive_backbone` candidate |
 | `GET /metrics` | Prometheus text | `control::render_metrics(&views)` |
 
 `render_metrics` series:

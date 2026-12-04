@@ -1,6 +1,82 @@
 # Changelog
 
-## Unreleased (v0.10.0 in progress) — storage rule
+## Unreleased — v0.10.0 (Bitter-Lesson pilot on ASG)
+
+One coherent release (Harrison: no interim tags). Active stack: ASG + SDK + watt-train + Watt
+Mission Control. Other projects are on hold.
+
+### Architecture (north star: a project declares event streams, outcomes, its `OpsCapability` registry and a latency budget; everything else is derived)
+
+- **Universal event tokens** (`events`):
+  - `EventTokenizer` (bounded per-tenant gap tracking) and `EventEmbeddings`.
+  - `DeltaNetPolicy::step_event` computes `enc(features) + type_emb[stream] +
+    ent_emb[hash(tenant)] + dt9·W + deq(emb_i8)·W_txt`, with exact formulas (`dt_features`,
+    `entity_bucket`, `derive_entity_vocab`) agreed with watt-train.
+  - Safetensors keys `event.*` and metadata `event_*`.
+  - Hand features are eval baselines only.
+- **Learned test-time compute:**
+  - PonderNet halting (`HaltingHead`, `halt.*`, `halting="pondernet"`) replaces the hand
+    margin threshold in `DeltaNetPolicy::step_looped` when present.
+  - A value-of-deliberation head (`vod.*`, `vod_cost`) adds `should_deliberate()` and
+    `value_of_deliberation()`.
+- **Derived backbone:** `recipe::derive_backbone(n_records, latency_budget_us, CpuProfile)`
+  (DeltaNet + one top SWA layer + sparse MoE, sized from data and shrunk to the CPU budget);
+  `est_step_us`.
+- **Heads:** `HeadKind::Listwise = 3` plus `listwise_probs_into`.
+- **Project-level reward:** `CapabilityManifest.outcome: Option<OutcomeSpec>`, the one
+  business outcome; capability heads are auxiliaries.
+- **Meta-optimizer:** `watt_train_schema::meta` (`features_from_job`,
+  `outcomes_from_events`, `rank_candidates`). P(beats champion) and expected chained-Elo gain
+  per GPU-minute from the Watt ledger. Mission Control serves `/v1/projects/{p}/plan`.
+- **Trainer schema fields, NotYet until watt-train lands each one** (`validate()` and MC
+  refuse them): `event_tokens`, `event_v_ent`, `ssl_next_event`, `loss_weighting`,
+  `halting`, `halt_max_steps`, `halt_beta`, `vod_head`, `recipe`, `latency_budget_us`,
+  `project_reward`, plus `selfplay_pool` on ppo-cabi.
+
+### Control plane
+
+- **Endpoint-deletion contract for ASG:**
+  - `ProposalEvent` / `ProposalOutcomeEvent` feed the Watt review queue.
+  - `EvalSample` is the line format of `eval_output` R2 artifacts (per-thread evals).
+  - `CapabilityView.recent_proposals` and its metric.
+  - `RuntimeMetric.key` / `HealthCheck.name` must follow `<scope>.<name>`
+    (`is_dashboard_key`, enforced). The SDK drift check is renamed `runtime.feature_drift`,
+    and `dashboard_key()` normalizes legacy keys.
+  - `DriftPulse.alarm`.
+- `WattControlClient::post_proposal` / `post_proposal_outcome`.
+- **`watt-eval` CLI:** `seal`, `fetch`, `history`, `compare`, `promote` (runs
+  `promote_generation` from a JSON spec and posts the `EvalReport` + `PromotionEvent`),
+  `flush`.
+
+### Fixes and friction (Quant)
+
+- **Behavior change:** `strictly_beats(x, Some(NaN))` is now `false`; a NaN incumbent fails
+  closed.
+- `ExperimentVerdict: FromStr`.
+- `FleetCorrection::with_run_id` / `targets`: corrections can target one run when
+  `experiment_seq` repeats. Mirrored on the wire as `LedgerRow.corrects_run_id`.
+- `CartridgeEnv` / `CartridgeMultiEnv`: `step` and `step_ext` default to each other
+  (implement either), and `create` is optional with the constructor export form.
+- Autopilot:
+  - `AutopilotCheck::check_with_prior` sees earlier results.
+  - `ProcessState` is `Deserialize`, with `ProcessState::from_check`.
+  - `ProcessInfo` and `process_details` give uptime, CPU, RSS and command line in one `ps`
+    call, and `ProcessCheck` records them.
+- **Breaking:** `AutoLoopScheduler` is **off by default**. It runs only with
+  `AutoRetrainConfig::schedule_secs > 0` (`with_schedule_secs`); otherwise `spawn` starts no
+  thread (`is_running() == false`). Retraining is meant to come from the Watt control plane.
+
+### Migration (ASG; other projects are on hold)
+
+- **`GenerationCandidate` struct literals:** add `ledger_rows: None`, or pass Watt's rows
+  from `WattControlClient::fetch_ledger`, which is required once the local spool is pruned.
+- **`DeltaNetPolicy` struct literals** (watt-train): add `event: None, halting: None, vod:
+  None`.
+- **`CapabilityLockboxScore` literals:** add `lockbox_hash`.
+- **Metric keys and check names** must be `<scope>.<name>`.
+- **AutoLoop users** who want the old behaviour set `schedule_secs`.
+
+### Storage rule
 
 Local storage rule (Harrison): RocksDB only for small key/values; everything large only in R2,
 never duplicated. Locally only a bounded sha256 download cache and a small spool of unsent
