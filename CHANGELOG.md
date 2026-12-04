@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — v0.10.0 (Bitter-Lesson pilot on ASG)
+## v0.10.0 — 2026-12-04 (Bitter-Lesson pilot on ASG)
 
 One coherent release (Harrison: no interim tags). Active stack: ASG + SDK + watt-train + Watt
 Mission Control. Other projects are on hold.
@@ -19,7 +19,7 @@ Mission Control. Other projects are on hold.
     margin threshold in `DeltaNetPolicy::step_looped` when present.
   - A value-of-deliberation head (`vod.*`, `vod_cost`) adds `should_deliberate()` and
     `value_of_deliberation()`.
-- **Derived backbone:** `recipe::derive_backbone(n_records, latency_budget_us, CpuProfile)`
+- **Derived backbone:** `recipe::derive_backbone(n_records, latency_budget_us, CpuProfile)` (`n_heads` = `heads_for(H)`: H/64 when 64 divides H, else H/32, matching watt-train)
   (DeltaNet + one top SWA layer + sparse MoE, sized from data and shrunk to the CPU budget);
   `est_step_us`.
 - **Heads:** `HeadKind::Listwise = 3` plus `listwise_probs_into`.

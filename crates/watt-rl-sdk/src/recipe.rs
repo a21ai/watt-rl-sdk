@@ -34,6 +34,21 @@ pub struct BackboneSpec {
 pub const MIN_HIDDEN: usize = 64;
 pub const MAX_HIDDEN: usize = 512;
 
+/// Heads for a hidden width: `H/64` when 64 divides it, else `H/32` (head_dim never exceeds 64).
+#[must_use]
+pub const fn heads_for(hidden: usize) -> usize {
+    if hidden.is_multiple_of(64) {
+        hidden / 64
+    } else {
+        let h = hidden / 32;
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+}
+
 fn round32(x: f64) -> usize {
     (((x / 32.0).round() as usize) * 32).clamp(MIN_HIDDEN, MAX_HIDDEN)
 }
@@ -52,7 +67,8 @@ pub fn est_step_us(hidden: usize, layers: usize, attn_window: usize, cpu: CpuPro
 /// - Parameter target `P ≈ n_records / 20`.
 /// - `layers` = 4 below 1e6 records, 6 below 1e8, else 8.
 /// - `H = round32(sqrt(P / (12·layers)))`, clamped to `64..=512`.
-/// - `n_heads = max(1, H/64)`. One SWA layer at the top (`attn_every = layers`), window 64,
+/// - `n_heads = H/64` when 64 divides `H`, else `H/32` (head_dim ≤ 64, watt-train's cap). One
+///   SWA layer at the top (`attn_every = layers`), window 64,
 ///   or 128 above 1e7 records.
 /// - MoE: none below 1e6 records, 4 experts below 1e8, else 8, with top-2.
 /// - Then `H` shrinks by 32 (not below 64) until [`est_step_us`] fits the budget.
@@ -88,7 +104,7 @@ pub fn derive_backbone(
     BackboneSpec {
         hidden,
         layers,
-        n_heads: (hidden / 64).max(1),
+        n_heads: heads_for(hidden),
         attn_every: layers,
         attn_window,
         moe_experts,
@@ -118,7 +134,11 @@ mod tests {
         let tight = derive_backbone(5_000_000_000, Some(50.0), cpu);
         assert!(tight.hidden < big.hidden);
         assert!(tight.est_step_us <= 50.0 || tight.hidden == MIN_HIDDEN);
-        assert_eq!(tight.n_heads, (tight.hidden / 64).max(1));
+        assert_eq!(tight.n_heads, heads_for(tight.hidden));
+        assert_eq!(
+            (heads_for(64), heads_for(96), heads_for(128), heads_for(160)),
+            (1, 3, 2, 5)
+        );
         assert_eq!(derive_backbone(20_000_000, None, cpu), mid, "deterministic");
     }
 }

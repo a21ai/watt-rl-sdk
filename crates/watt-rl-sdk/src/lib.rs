@@ -193,7 +193,7 @@ pub use quant::{
     dot_i8_simd16, quantize_vec_i8, Q8Matrix, QuantizedSetLayer, QuantizedSetTransformer,
     QuantizedSetTransformerScratch,
 };
-pub use recipe::{derive_backbone, est_step_us, BackboneSpec, CpuProfile};
+pub use recipe::{derive_backbone, est_step_us, heads_for, BackboneSpec, CpuProfile};
 pub use report::{
     attach_live_mind, dashboard_key, decision_samples, drift_check, drift_pulse, model_card_report,
     runtime_metrics, runtime_report,
