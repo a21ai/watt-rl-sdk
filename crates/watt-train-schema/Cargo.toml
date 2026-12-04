@@ -1,6 +1,6 @@
 [package]
 name = "watt-train-schema"
-version = "0.9.9"
+version = "0.9.10"
 edition = "2021"
 publish = false
 description = "Shared typed POST /v1/train/jobs schema (SDK, Mission Control, watt-train): one field table drives JSON, strict parsing, CLI args and validation"

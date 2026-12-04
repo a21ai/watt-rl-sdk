@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.9.10 — 2026-12-04
+
+- **Breaking: all training-freeze code is removed** (Harrison). A freeze is Harrison telling
+  agents to stop work; it never lives in code.
+  - Deleted: `training_freeze_active`, `training_freeze_active_for`, `training_freeze_for`,
+    `training_freeze_from`, `set_training_freeze_override`, the `WATT_TRAINING_FREEZE`,
+    `~/.area21/TRAINING_FREEZE` and `training_freeze.d` checks, and the autoloop scheduler's
+    freeze skip.
+  - `WattTrainClient::submit_train_job` and `WattSandboxClient::submit` always submit.
+  - Migration: delete any calls to these functions.
+- watt-client `R2Config::list_objects(agent, prefix, continuation)` returns `(Vec<(key,
+  size)>, next_token)` (S3 ListObjectsV2, presigned with the same SigV4 code as
+  `presign_url`). `R2Config::list_all_objects(agent, prefix, max_pages)` follows the
+  continuation tokens. Asked for by Watt ops for the R2 ledger rebuild, so Mission Control
+  carries no SigV4 of its own. `presign_url` now shares one signer with bucket-level requests.
+
 ## v0.9.9 — 2026-12-04
 
 No heartbeat (Harrison): the control plane is event-driven. Nothing is posted on a timer.

@@ -31,6 +31,9 @@ fn unique_tmp_path(dst: &Path, tag: &str) -> PathBuf {
     dst.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
 }
 
+/// One `ListObjectsV2` page: `(key, size)` pairs and the next continuation token.
+pub type ObjectListing = (Vec<(String, u64)>, Option<String>);
+
 /// Cloudflare R2 (S3v4-compatible) bucket configuration.
 #[derive(Debug, Clone)]
 pub struct R2Config {
@@ -80,6 +83,69 @@ impl R2Config {
     /// Generate an S3v4 presigned URL (`GET` or `PUT`) valid for `expires_secs` (zero proxy load!).
     #[must_use]
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> String {
+        self.presign(method, Some(object_key), "", expires_secs)
+    }
+
+    /// One page of `ListObjectsV2` under `prefix` (S3v4 presigned `GET` on the bucket).
+    /// Returns `(key, size)` pairs and the continuation token for the next page (`None` when
+    /// the listing is complete).
+    ///
+    /// # Errors
+    /// Transport/HTTP errors (with the response body) or an unparseable listing.
+    pub fn list_objects(
+        &self,
+        agent: &ureq::Agent,
+        prefix: &str,
+        continuation: Option<&str>,
+    ) -> Result<ObjectListing, String> {
+        let url = self.presign("GET", None, &list_query(prefix, continuation), 300);
+        let body = match agent.get(&url).call() {
+            Ok(resp) => resp
+                .into_string()
+                .map_err(|e| format!("R2 list {prefix}: read body: {e}"))?,
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                return Err(format!("R2 list {prefix}: HTTP {code}: {text}"));
+            }
+            Err(e) => return Err(format!("R2 list {prefix}: {e}")),
+        };
+        parse_list_objects_v2(&body)
+    }
+
+    /// Every `(key, size)` under `prefix`, following continuation tokens (at most `max_pages`
+    /// pages of up to 1000 keys).
+    ///
+    /// # Errors
+    /// See [`Self::list_objects`]; also when more than `max_pages` pages exist.
+    pub fn list_all_objects(
+        &self,
+        agent: &ureq::Agent,
+        prefix: &str,
+        max_pages: usize,
+    ) -> Result<Vec<(String, u64)>, String> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..max_pages {
+            let (page, next) = self.list_objects(agent, prefix, token.as_deref())?;
+            out.extend(page);
+            match next {
+                Some(t) => token = Some(t),
+                None => return Ok(out),
+            }
+        }
+        Err(format!("R2 list {prefix}: more than {max_pages} pages"))
+    }
+
+    /// S3v4 query presigning shared by objects (`object_key: Some`) and bucket-level requests
+    /// (`None`, e.g. listing). `extra_qs` is already canonical (sorted, percent-encoded) and
+    /// sorts after the `X-Amz-*` parameters (lowercase keys).
+    fn presign(
+        &self,
+        method: &str,
+        object_key: Option<&str>,
+        extra_qs: &str,
+        expires_secs: u64,
+    ) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -92,7 +158,7 @@ impl R2Config {
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://");
-        let clean_key = object_key.trim_start_matches('/');
+        let clean_key = object_key.map(|k| k.trim_start_matches('/'));
         let expires = expires_secs.clamp(60, 86_400);
 
         // Build canonical_qs once into a single pre-sized buffer.
@@ -106,14 +172,20 @@ impl R2Config {
         canonical_qs.push_str("&X-Amz-Expires=");
         let _ = write!(&mut canonical_qs, "{expires}");
         canonical_qs.push_str("&X-Amz-SignedHeaders=host");
+        if !extra_qs.is_empty() {
+            canonical_qs.push('&');
+            canonical_qs.push_str(extra_qs);
+        }
 
         // Hash canonical request directly without allocating an intermediate String.
         let mut hasher = Sha256::new();
         hasher.update(method.as_bytes());
         hasher.update(b"\n/");
         hasher.update(self.bucket.as_bytes());
-        hasher.update(b"/");
-        hasher.update(clean_key.as_bytes());
+        if let Some(k) = clean_key {
+            hasher.update(b"/");
+            hasher.update(k.as_bytes());
+        }
         hasher.update(b"\n");
         hasher.update(canonical_qs.as_bytes());
         hasher.update(b"\nhost:");
@@ -149,7 +221,7 @@ impl R2Config {
             self.endpoint.len()
                 + 2
                 + self.bucket.len()
-                + clean_key.len()
+                + clean_key.map_or(0, str::len)
                 + 1
                 + canonical_qs.len()
                 + 81,
@@ -157,8 +229,10 @@ impl R2Config {
         url.push_str(&self.endpoint);
         url.push('/');
         url.push_str(&self.bucket);
-        url.push('/');
-        url.push_str(clean_key);
+        if let Some(k) = clean_key {
+            url.push('/');
+            url.push_str(k);
+        }
         url.push('?');
         url.push_str(&canonical_qs);
         url.push_str("&X-Amz-Signature=");
@@ -2418,6 +2492,70 @@ fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
 }
 
 #[inline]
+/// Canonical (sorted, encoded) `ListObjectsV2` query: `continuation-token`, `list-type=2`,
+/// `prefix`.
+fn list_query(prefix: &str, continuation: Option<&str>) -> String {
+    let mut qs = String::with_capacity(48 + prefix.len() + continuation.map_or(0, str::len));
+    if let Some(t) = continuation {
+        qs.push_str("continuation-token=");
+        push_pct_encoded(&mut qs, t);
+        qs.push('&');
+    }
+    qs.push_str("list-type=2&prefix=");
+    push_pct_encoded(&mut qs, prefix);
+    qs
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+/// Parse a `ListObjectsV2` XML body into `(key, size)` pairs and the next continuation token.
+fn parse_list_objects_v2(xml: &str) -> Result<ObjectListing, String> {
+    if !xml.contains("<ListBucketResult") {
+        return Err(format!(
+            "R2 list: unexpected response: {}",
+            xml.chars().take(200).collect::<String>()
+        ));
+    }
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<Contents>") {
+        let after = &rest[i + "<Contents>".len()..];
+        let end = after
+            .find("</Contents>")
+            .ok_or_else(|| "R2 list: unterminated <Contents>".to_string())?;
+        let item = &after[..end];
+        let key =
+            xml_tag(item, "Key").ok_or_else(|| "R2 list: <Contents> without <Key>".to_string())?;
+        let size = xml_tag(item, "Size")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push((xml_unescape(key), size));
+        rest = &after[end..];
+    }
+    let truncated = xml_tag(xml, "IsTruncated").is_some_and(|v| v.trim() == "true");
+    let next = if truncated {
+        xml_tag(xml, "NextContinuationToken").map(xml_unescape)
+    } else {
+        None
+    };
+    Ok((out, next))
+}
+
 fn push_pct_encoded(out: &mut String, s: &str) {
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
@@ -2482,6 +2620,56 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_objects_v2_query_and_xml_parse() {
+        assert_eq!(
+            list_query("watt-ledger/", None),
+            "list-type=2&prefix=watt-ledger%2F"
+        );
+        assert_eq!(
+            list_query("a b", Some("tok/=")),
+            "continuation-token=tok%2F%3D&list-type=2&prefix=a%20b"
+        );
+        let xml = "<?xml version=\"1.0\"?><ListBucketResult><Name>b</Name><IsTruncated>true</IsTruncated>\
+<Contents><Key>watt-ledger/asg&amp;x.jsonl</Key><Size>42</Size></Contents>\
+<Contents><Key>watt-ledger/quant.jsonl</Key><LastModified>x</LastModified><Size>7</Size></Contents>\
+<NextContinuationToken>abc&amp;d</NextContinuationToken></ListBucketResult>";
+        let (items, next) = parse_list_objects_v2(xml).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                ("watt-ledger/asg&x.jsonl".to_string(), 42),
+                ("watt-ledger/quant.jsonl".to_string(), 7)
+            ]
+        );
+        assert_eq!(next.as_deref(), Some("abc&d"));
+        let (_, done) = parse_list_objects_v2(
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(done, None);
+        assert!(parse_list_objects_v2("<Error><Code>AccessDenied</Code></Error>").is_err());
+
+        let cfg = R2Config {
+            endpoint: "https://acct.r2.cloudflarestorage.com".into(),
+            bucket: "watt".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+        };
+        let url = cfg.presign("GET", None, &list_query("watt-ledger/", None), 300);
+        assert!(
+            url.starts_with("https://acct.r2.cloudflarestorage.com/watt?X-Amz-Algorithm="),
+            "{url}"
+        );
+        assert!(url.contains(
+            "&X-Amz-SignedHeaders=host&list-type=2&prefix=watt-ledger%2F&X-Amz-Signature="
+        ));
+        let obj = cfg.presign_url("GET", "/k/v.bin", 300);
+        assert!(
+            obj.starts_with("https://acct.r2.cloudflarestorage.com/watt/k/v.bin?X-Amz-Algorithm=")
+        );
+    }
 
     #[test]
     fn lockbox_upload_is_rejected_and_r2_presign_is_well_formed() {

@@ -837,8 +837,6 @@ fn v05_autoloop_trigger_sandbox_spec_champion_store_and_puffer4_multihead_bin() 
 
 #[test]
 fn v06_autoloop_scheduler_and_simd_256_bank_scan_perf() {
-    // The host may carry a real fleet freeze marker; this test drives a local scheduler only.
-    watt_rl_sdk::set_training_freeze_override(Some(false));
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;

@@ -208,17 +208,8 @@ impl WattTrainClient {
         self
     }
 
-    /// Submit a native training job to `POST /v1/train/jobs`.
-    ///
-    /// `v0.9.6`: refuses while the fleet training freeze is on
-    /// ([`watt_rl_sdk::training_freeze_active`]).
+    /// Submit a native training job to `POST /v1/train/jobs` (validated first).
     pub fn submit_train_job(&self, spec: &TrainJobSpec) -> Result<TrainJobResponse, String> {
-        if watt_rl_sdk::training_freeze_active_for(&spec.name) {
-            return Err(
-                "training freeze is on (WATT_TRAINING_FREEZE / ~/.area21/TRAINING_FREEZE): not submitting"
-                    .to_string(),
-            );
-        }
         spec.validate()
             .map_err(|e| format!("train job spec rejected before submit: {e}"))?;
         let body = spec.to_json();

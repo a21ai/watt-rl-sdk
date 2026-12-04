@@ -68,12 +68,6 @@ impl WattSandboxClient {
 
     /// Submit a `SandboxJobSpec` to `POST /v1/sandbox/jobs`.
     pub fn submit(&self, spec: &SandboxJobSpec) -> Result<SandboxJobResponse, String> {
-        if watt_rl_sdk::training_freeze_active_for(&spec.vertical_id) {
-            return Err(
-                "training freeze is on (WATT_TRAINING_FREEZE / ~/.area21/TRAINING_FREEZE): not submitting"
-                    .to_string(),
-            );
-        }
         let body = spec.to_json();
         let resp = self
             .agent

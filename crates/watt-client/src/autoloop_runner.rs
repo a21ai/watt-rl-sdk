@@ -1656,7 +1656,6 @@ mod tests {
 
     #[test]
     fn autoloop_runner_5_step_pipeline_and_guards() {
-        watt_rl_sdk::set_training_freeze_override(Some(false));
         let candidate_raw = Arc::new(make_raw_wrl6());
         let status_polls = Arc::new(AtomicUsize::new(0));
         let r2_puts = Arc::new(AtomicUsize::new(0));
@@ -1980,7 +1979,6 @@ mod tests {
 
     #[test]
     fn v074_eval_role_dynamic_incumbent_and_sandbox_4xx_body_surfacing() {
-        watt_rl_sdk::set_training_freeze_override(Some(false));
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -2099,7 +2097,6 @@ mod tests {
 
     #[test]
     fn v081_autoloop_runner_uses_first_class_train_jobs_api() {
-        watt_rl_sdk::set_training_freeze_override(Some(false));
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};

@@ -1040,7 +1040,6 @@ mod tests {
 
     #[test]
     fn v082_sweep_runner_end_to_end_parallel_train_jobs_and_jsonl_resume() {
-        watt_rl_sdk::set_training_freeze_override(Some(false));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -1179,7 +1178,6 @@ mod tests {
 
     #[test]
     fn v092_sweep_batch_and_submit_and_wait_batch_parallel_download_and_partial_failure() {
-        watt_rl_sdk::set_training_freeze_override(Some(false));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
