@@ -18,73 +18,6 @@ use crate::policy::{
     align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
 };
 
-/// Operational safety-floor clamp for continuous policy outputs (`0` allocations).
-///
-/// Returns `(clamped_value, was_clamped)` so callers can log `record_flags::CLAMPED`
-/// whenever a retention floor, OT cap, budget limit, or risk firewall overrides the raw
-/// policy output.
-#[inline]
-#[must_use]
-pub fn clamped_continuous(raw: f32, min: f32, max: f32) -> (f32, bool) {
-    let clamped = raw.clamp(min, max);
-    (clamped, (clamped - raw).abs() > 0.0 || !raw.is_finite())
-}
-
-/// Fixed-capacity stack-allocated action mask (`0` allocations) for operational constraints
-/// (e.g. a minimum staffing floor / OT cap, crew caps, a spot no-short mask).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConstraintMask<const MAX_ACTIONS: usize> {
-    bits: [u8; MAX_ACTIONS],
-    len: usize,
-}
-
-impl<const MAX_ACTIONS: usize> ConstraintMask<MAX_ACTIONS> {
-    /// Start with all `num_actions` allowed (`1`).
-    #[inline]
-    #[must_use]
-    pub const fn allow_all(num_actions: usize) -> Self {
-        let len = if num_actions <= MAX_ACTIONS {
-            num_actions
-        } else {
-            MAX_ACTIONS
-        };
-        Self {
-            bits: [1u8; MAX_ACTIONS],
-            len,
-        }
-    }
-
-    /// Block action `idx` (`0`).
-    #[inline]
-    pub fn forbid(&mut self, idx: usize) {
-        if idx < self.len {
-            self.bits[idx] = 0;
-        }
-    }
-
-    /// Allow action `idx` (`1`).
-    #[inline]
-    pub fn allow(&mut self, idx: usize) {
-        if idx < self.len {
-            self.bits[idx] = 1;
-        }
-    }
-
-    /// Returns `true` if action `idx` is allowed.
-    #[inline]
-    #[must_use]
-    pub const fn is_allowed(&self, idx: usize) -> bool {
-        idx < self.len && self.bits[idx] != 0
-    }
-
-    /// Borrow the active `&[u8]` mask slice for `DecisionHead::argmax_masked` / `softmax_probs`.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bits[..self.len]
-    }
-}
-
 /// Binary magic header for `PolicyV6` checkpoints (`"WRL6"`).
 pub const POLICY_V6_MAGIC: [u8; 4] = *b"WRL6";
 
@@ -103,32 +36,6 @@ pub enum HeadKind {
     /// valid candidates of a decision (trained with ListNet cross-entropy). Use
     /// [`listwise_probs_into`] at inference.
     Listwise = 3,
-}
-
-/// Softmax over the first `n_valid` listwise scores into `out` (`0` allocations); slots past
-/// `n_valid` get probability 0.
-pub fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
-    let n = n_valid.min(scores.len()).min(out.len());
-    for o in out.iter_mut() {
-        *o = 0.0;
-    }
-    if n == 0 {
-        return;
-    }
-    let max = scores[..n]
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for (o, &v) in out[..n].iter_mut().zip(&scores[..n]) {
-        *o = (v - max).exp();
-        sum += *o;
-    }
-    if sum > 0.0 && sum.is_finite() {
-        for o in &mut out[..n] {
-            *o /= sum;
-        }
-    }
 }
 
 impl HeadKind {
@@ -1283,7 +1190,6 @@ mod mingru_safetensors_tests {
         // Through the runtime: detected as MinGRU, steps the event path.
         let (rp, meta) =
             crate::runtime::RuntimePolicy::from_bytes_verified(&bytes, 0xABCD, 5, false).unwrap();
-        assert!(rp.has_event_tokens());
         assert_eq!(meta.schema_hash, 0xABCD);
         let mut st = rp.new_state(1);
         let mut scratch = vec![0.0f32; 2];

@@ -18,10 +18,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::event::Event;
+use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::tape::{record_flags, RecordKind, TapeRecordBuilder, Wt02ShardWriter};
-use watt_rl_sdk::text::fnv1a_64;
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, LockboxManifest, WIRE_SCHEMA_VERSION};
 
 use crate::control_client::WattControlClient;

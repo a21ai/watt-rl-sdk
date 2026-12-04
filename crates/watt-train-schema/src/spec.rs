@@ -440,12 +440,7 @@ impl ProjectSpec {
     /// Content id of the spec (`fnv1a` of its canonical JSON, hex).
     #[must_use]
     pub fn version_id(&self) -> String {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in self.to_json().bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        format!("{h:016x}")
+        format!("{:016x}", crate::hash::fnv1a_64(self.to_json().as_bytes()))
     }
 }
 

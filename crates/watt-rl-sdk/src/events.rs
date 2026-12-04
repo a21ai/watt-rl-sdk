@@ -18,17 +18,10 @@
 //! `event.txt.weight [E,H]`. Metadata: `event_tokens="1"`, `event_v_type`, `event_v_ent`,
 //! `event_txt_dim`, `event_dt_scales="4"`.
 
-use std::collections::HashMap;
-
-use crate::tape::TapeRecordRef;
-use crate::text::fnv1a_64;
+use watt_train_schema::hash::fnv1a_64;
 
 /// Width of the `dt` feature vector.
 pub const EVENT_DT_FEATURES: usize = 9;
-/// Largest derived entity vocabulary.
-pub const MAX_ENTITY_VOCAB: usize = 4096;
-/// Smallest derived entity vocabulary.
-pub const MIN_ENTITY_VOCAB: usize = 16;
 
 /// `dt9` features of a gap of `dt_s` seconds (see the module docs).
 #[inline]
@@ -52,15 +45,6 @@ pub const fn entity_bucket(tenant_id: u32, v_ent: usize) -> usize {
         return 0;
     }
     (fnv1a_64(&tenant_id.to_le_bytes()) % v_ent as u64) as usize
-}
-
-/// Derived entity vocabulary: `clamp(next_pow2(2 × distinct tenants), 16, 4096)`.
-#[must_use]
-pub fn derive_entity_vocab(distinct_tenants: usize) -> usize {
-    distinct_tenants
-        .saturating_mul(2)
-        .next_power_of_two()
-        .clamp(MIN_ENTITY_VOCAB, MAX_ENTITY_VOCAB)
 }
 
 /// One event's non-feature inputs.
@@ -159,54 +143,6 @@ impl EventEmbeddings {
     }
 }
 
-/// Turns tape records into [`EventInput`]s, tracking each tenant's previous timestamp.
-/// The map is bounded: when it reaches `max_tenants` it is cleared (gaps then restart at 0).
-#[derive(Debug, Clone)]
-pub struct EventTokenizer {
-    last_ts_ms: HashMap<u32, i64>,
-    max_tenants: usize,
-}
-
-impl Default for EventTokenizer {
-    fn default() -> Self {
-        Self::new(1 << 16)
-    }
-}
-
-impl EventTokenizer {
-    #[must_use]
-    pub fn new(max_tenants: usize) -> Self {
-        Self {
-            last_ts_ms: HashMap::with_capacity(max_tenants.min(1024)),
-            max_tenants: max_tenants.max(1),
-        }
-    }
-
-    /// The event inputs of `rec` (updates the tenant's last timestamp).
-    pub fn input<'a>(&mut self, rec: &TapeRecordRef<'a>) -> EventInput<'a> {
-        if self.last_ts_ms.len() >= self.max_tenants
-            && !self.last_ts_ms.contains_key(&rec.tenant_id)
-        {
-            self.last_ts_ms.clear();
-        }
-        let prev = self.last_ts_ms.insert(rec.tenant_id, rec.ts_ms);
-        let dt_s = prev.map_or(0.0, |p| {
-            (rec.ts_ms.saturating_sub(p)).max(0) as f32 / 1000.0
-        });
-        EventInput {
-            stream_id: rec.stream_id,
-            tenant_id: rec.tenant_id,
-            dt_s,
-            emb_i8: rec.emb_i8_raw(),
-        }
-    }
-
-    /// Forget all tenants (e.g. between replay passes).
-    pub fn reset(&mut self) {
-        self.last_ts_ms.clear();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,10 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn vocab_and_buckets_are_derived_deterministically() {
-        assert_eq!(derive_entity_vocab(0), 16);
-        assert_eq!(derive_entity_vocab(300), 1024);
-        assert_eq!(derive_entity_vocab(1_000_000), 4096);
+    fn buckets_are_deterministic() {
         assert_eq!(entity_bucket(7, 1024), entity_bucket(7, 1024));
         assert!(entity_bucket(7, 1024) < 1024);
     }

@@ -12,6 +12,7 @@
 //! `encode` writes into a caller slot with 0 allocations; the same code feeds the tape
 //! (`Project::sync`) and the runtime (`Mind::observe`).
 
+use watt_train_schema::hash::{fnv1a_64, fnv1a_extend, FNV_OFFSET};
 use watt_train_schema::spec::{EventSchema, FieldSpec, FieldType};
 
 /// `sign(x) · ln(1 + |x|)`.
@@ -148,12 +149,12 @@ macro_rules! int_entity {
 int_entity!(u32, u64, i64, usize);
 impl EventEntity for &str {
     fn entity_id(&self) -> u64 {
-        crate::text::fnv1a_64(self.as_bytes())
+        fnv1a_64(self.as_bytes())
     }
 }
 impl EventEntity for String {
     fn entity_id(&self) -> u64 {
-        crate::text::fnv1a_64(self.as_bytes())
+        fnv1a_64(self.as_bytes())
     }
 }
 
@@ -215,13 +216,8 @@ pub struct FieldDesc {
 pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
     let mut slot = 0u32;
     let mut fields = Vec::with_capacity(E::FIELDS.len() + 1);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |s: &str| {
-        for b in s.bytes().chain([0xff]) {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
+    let mut h = FNV_OFFSET;
+    let mut mix = |s: &str| h = fnv1a_extend(fnv1a_extend(h, s.as_bytes()), &[0xff]);
     for k in E::KINDS {
         mix(k);
     }

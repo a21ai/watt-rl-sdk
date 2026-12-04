@@ -1059,12 +1059,7 @@ impl LedgerRow {
     pub fn compute_row_id(&self) -> String {
         let mut r = self.clone();
         r.row_id = None;
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in r.to_json().bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("{h:016x}")
+        format!("{:016x}", crate::hash::fnv1a_64(r.to_json().as_bytes()))
     }
 
     /// Set `row_id` when unset.

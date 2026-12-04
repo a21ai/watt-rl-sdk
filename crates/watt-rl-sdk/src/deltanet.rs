@@ -2788,7 +2788,7 @@ mod tests {
         // With event embeddings: they change the trunk and survive a safetensors roundtrip.
         let mut with_ev = pol.clone();
         let v_type = 3;
-        let v_ent = crate::events::derive_entity_vocab(5);
+        let v_ent = 16;
         with_ev.event = Some(crate::events::EventEmbeddings {
             hidden,
             v_type,

@@ -15,6 +15,7 @@
 
 pub mod control;
 pub mod field;
+pub mod hash;
 pub mod json;
 pub mod lockbox;
 pub mod meta;

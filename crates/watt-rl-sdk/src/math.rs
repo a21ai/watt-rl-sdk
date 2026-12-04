@@ -20,13 +20,6 @@ pub fn binary_prob(out: &[f32]) -> f32 {
     }
 }
 
-/// DreamerV3 `symlog(x) = sign(x) * ln(1 + |x|)` (`v0.9.6`).
-#[inline]
-#[must_use]
-pub fn symlog(x: f32) -> f32 {
-    x.signum() * x.abs().ln_1p()
-}
-
 /// Inverse of [`symlog`]: `sign(y) * (exp(|y|) - 1)`, with `|y|` clamped to `20` (`v0.9.6`).
 #[inline]
 #[must_use]
@@ -48,29 +41,9 @@ pub struct TwoHot {
 }
 
 impl TwoHot {
-    /// The `watt-train` default (41 bins).
-    pub const DEFAULT: Self = Self { num_bins: 41 };
-
     #[inline]
     fn half_span(self) -> f32 {
         0.5 * (self.num_bins.max(1) - 1) as f32
-    }
-
-    /// Encode a scalar target as a TwoHot vector into `out[..num_bins]` (`0` allocations).
-    pub fn encode(self, value: f32, out: &mut [f32]) {
-        let n = self.num_bins.min(out.len());
-        out[..n].fill(0.0);
-        if n == 0 {
-            return;
-        }
-        let pos = (symlog(value) + self.half_span()).clamp(0.0, (n - 1) as f32);
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(n - 1);
-        let w_hi = pos - lo as f32;
-        out[lo] += 1.0 - w_hi;
-        if hi != lo {
-            out[hi] += w_hi;
-        }
     }
 
     /// Decode critic logits to a scalar: `symexp(E_softmax[bin value])` (`0` allocations,
