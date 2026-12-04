@@ -333,7 +333,7 @@ impl BuiltTape {
             schema_hash: spec.events.schema_hash.clone(),
             first_ts_ms: self.first_ts_ms,
             last_ts_ms: self.last_ts_ms,
-            capability_manifest: None,
+            capability_manifest: Some(spec.manifest(env!("CARGO_PKG_VERSION"))),
             spec_version: Some(spec_version),
             spec_ref,
         };

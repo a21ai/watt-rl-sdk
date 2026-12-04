@@ -378,6 +378,54 @@ impl ProjectSpec {
         Ok(())
     }
 
+    /// The capability manifest Watt shows for this spec: one shadow capability per head, the
+    /// first primary, scored by its derived metric. Arming stays the project's product code
+    /// (`OpsCapability`), never the spec.
+    #[must_use]
+    pub fn manifest(&self, sdk_version: &str) -> crate::control::CapabilityManifest {
+        use crate::control::{CapabilityEntry, CapabilityManifest, CapabilityMode, Direction};
+        let metric_of = |name: &str| -> (&'static str, f64) {
+            match self.outcomes.iter().find(|o| o.name == name) {
+                Some(o) => match Query::parse(&o.query).map(|q| q.value_type()) {
+                    Ok(ValueType::Number) => (derived_metric(ValueType::Number), 0.0),
+                    _ => (derived_metric(ValueType::Bool), 0.5),
+                },
+                None => ("act_value", 0.0),
+            }
+        };
+        let capabilities = self
+            .head_names()
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let (metric, anchor) = metric_of(name);
+                CapabilityEntry {
+                    id: name.to_string(),
+                    kind: "outcome".into(),
+                    write_flag: format!("ARM_{}", name.to_ascii_uppercase()),
+                    head: Some(name.to_string()),
+                    metric: Some(metric.to_string()),
+                    direction: Direction::HigherIsBetter,
+                    anchor,
+                    ceiling: None,
+                    primary: i == 0,
+                    decided_by: None,
+                    mode: CapabilityMode::Shadow,
+                    live_status: None,
+                }
+            })
+            .collect();
+        CapabilityManifest {
+            schema: crate::control::WIRE_SCHEMA_VERSION,
+            project: self.project.clone(),
+            model: self.model.clone(),
+            display_name: None,
+            sdk_version: sdk_version.to_string(),
+            capabilities,
+            outcome: None,
+        }
+    }
+
     /// Head order of the model: outcomes, then acts, then ranks, as declared.
     #[must_use]
     pub fn head_names(&self) -> Vec<&str> {
@@ -574,6 +622,10 @@ pub(crate) mod tests {
     fn spec_validates_and_roundtrips() {
         let s = asg_spec();
         s.validate().unwrap();
+        let m = s.manifest("test");
+        m.validate().unwrap();
+        assert_eq!(m.capabilities.len(), s.head_names().len());
+        assert!(m.capabilities[0].primary);
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
         assert_eq!(s.head_names(), vec!["measure_alert", "missed_call_reply"]);
         assert_eq!(s.version_id(), asg_spec().version_id());

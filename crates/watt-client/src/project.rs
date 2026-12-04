@@ -388,6 +388,7 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
         let (spec, tape) = self.build_local(&dir)?;
         let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
         control.post_spec(&spec)?;
+        control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
         let dataset = tape.publish(
             &store,
             &publisher,
