@@ -284,7 +284,7 @@ cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin w
 promotes by itself. `watt-rl --help` lists every command, `watt-rl <command> --help` one.
 **Every command takes `--json`**: the result as JSON on stdout (errors as
 `{"error":"..."}` on stdout only, non-zero exit); without it, the same result as text, errors
-on stderr. Timestamps show as `ts_ms` and, in `timeline` and `export`, also as UTC ISO `ts`. Local commands need
+on stderr. Timestamps show as `ts_ms` and, in `timeline`, `export` and `predict`, also as UTC ISO `ts`. Local commands need
 `--tape <dir>` (the `.wt02` shards) and `--spec <spec.json>` (section 3); remote ones the API
 key and `WATT_BASE_URL`.
 
@@ -299,8 +299,8 @@ watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
     label coverage and mean of an outcome query
 watt-rl relabel --tape <dir> --spec <spec.json> [--strict]
     label counts per head under the current spec (no training); --strict: exit non-zero on any warning
-watt-rl export --tape <dir> --spec <spec.json> [--sample N (10)]
-    N evenly spaced records, fields decoded, with feature_names for the slot
+watt-rl export --tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]
+    N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot
 watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics
 watt-rl cartridge check <lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
@@ -309,6 +309,10 @@ watt-rl cartridge sim (same as sim)
     an alias for sim
 watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
     run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
+watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]
+    replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG
+watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<model>)]
+    download and sha256-verify the current champion and its spec into DIR, for bench and predict --champion DIR (read-only)
 watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
 watt-rl audit --job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]
