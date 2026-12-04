@@ -446,7 +446,11 @@ mod cli {
     /// Run the built `watt-rl` with only the given `WATT_*` env: `(success, stdout, stderr)`.
     fn cli(args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_watt-rl"));
-        c.args(args).env("HOME", tmp("cli_home"));
+        // One HOME per process, never wiped: `tmp` removes its dir, which races parallel tests.
+        let home =
+            std::env::temp_dir().join(format!("watt_client_cli_home_{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        c.args(args).env("HOME", home);
         for (k, _) in std::env::vars() {
             if k.starts_with("WATT_") {
                 c.env_remove(k);
