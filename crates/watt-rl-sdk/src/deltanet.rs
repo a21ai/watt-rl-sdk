@@ -411,25 +411,7 @@ impl DeltaNetPolicy {
     /// Transposes weight matrices from `[in_dim, out_dim]` to `[out_dim, in_dim]` once at load
     /// time so every live inference step runs contiguous 4-row FMA dot products with `0` allocs.
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
-        if bytes.len() < 16 {
-            return Err(PolicyError::InvalidShape(
-                "deltanet safetensors too short".into(),
-            ));
-        }
-        let header_len = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) as usize;
-        if header_len < 2 || 8usize.saturating_add(header_len) > bytes.len() {
-            return Err(PolicyError::InvalidShape(format!(
-                "invalid safetensors header_len {header_len} for payload len {}",
-                bytes.len()
-            )));
-        }
-        let header_str = std::str::from_utf8(&bytes[8..8 + header_len])
-            .map_err(|e| PolicyError::Parse(format!("safetensors header utf8: {e}")))?;
-        let data_blob = &bytes[8 + header_len..];
-
-        let parsed = parse_safetensors_header(header_str)?;
+        let (parsed, data_blob) = split_safetensors(bytes)?;
         if parsed.meta.get("arch").map(String::as_str) != Some("deltanet") {
             return Err(PolicyError::InvalidShape(format!(
                 "safetensors __metadata__.arch is not 'deltanet' (got {:?})",
@@ -858,60 +840,7 @@ impl DeltaNetPolicy {
             }
         }
 
-        // Discover actor.0, actor.1, ... sequentially
-        let head_kinds: Vec<HeadKind> = parsed
-            .meta
-            .get("head_kinds")
-            .map(|csv| {
-                csv.split(',')
-                    .map(|k| match k.trim().to_ascii_lowercase().as_str() {
-                        "continuous" | "cont" | "c" => HeadKind::Continuous,
-                        "binary" | "sigmoid" | "b" => HeadKind::BinarySigmoid,
-                        _ => HeadKind::Discrete,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let head_names: Vec<String> = parsed
-            .meta
-            .get("head_names")
-            .map(|csv| csv.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default();
-
-        let mut heads = Vec::new();
-        let mut hi = 0usize;
-        while let Some(info) = parsed.tensors.get(&format!("actor.{hi}.weight")) {
-            if info.shape.len() != 2 || info.shape[0] != hidden {
-                return Err(PolicyError::InvalidShape(format!(
-                    "actor.{hi}.weight shape {:?} incompatible with hidden={hidden}",
-                    info.shape
-                )));
-            }
-            let act_dim = info.shape[1];
-            let w_raw = read_f32_tensor(
-                &parsed.tensors,
-                data_blob,
-                &format!("actor.{hi}.weight"),
-                &[hidden, act_dim],
-            )?;
-            let b = read_f32_tensor(
-                &parsed.tensors,
-                data_blob,
-                &format!("actor.{hi}.bias"),
-                &[act_dim],
-            )?;
-            let w_t = transpose_2d(&w_raw, hidden, act_dim);
-            let name = head_names
-                .get(hi)
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("head_{hi}"));
-            let kind = head_kinds.get(hi).copied().unwrap_or(HeadKind::Discrete);
-            heads.push(DecisionHead::with_kind(
-                name, kind, act_dim, hidden, w_t, b,
-            )?);
-            hi += 1;
-        }
+        let heads = read_actor_heads(&parsed, data_blob, hidden)?;
         if heads.is_empty() {
             return Err(PolicyError::InvalidShape(
                 "deltanet safetensors missing actor.0.weight".into(),
@@ -964,67 +893,7 @@ impl DeltaNetPolicy {
         } else {
             None
         };
-        let event = if parsed.meta.get("event_tokens").map(String::as_str) == Some("1") {
-            let meta_n = |k: &str| -> Result<usize, PolicyError> {
-                parsed
-                    .meta
-                    .get(k)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .ok_or_else(|| {
-                        PolicyError::InvalidShape(format!("event_tokens=1 needs __metadata__.{k}"))
-                    })
-            };
-            let v_type = meta_n("event_v_type")?;
-            let v_ent = meta_n("event_v_ent")?;
-            let txt_dim = parsed
-                .meta
-                .get("event_txt_dim")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            let ev = crate::events::EventEmbeddings {
-                hidden,
-                v_type,
-                v_ent,
-                txt_dim,
-                type_emb: read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    "event.type_emb",
-                    &[v_type, hidden],
-                )?,
-                ent_emb: if v_ent > 0 {
-                    read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        "event.ent_emb",
-                        &[v_ent, hidden],
-                    )?
-                } else {
-                    Vec::new()
-                },
-                dt_w: read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    "event.dt.weight",
-                    &[crate::events::EVENT_DT_FEATURES, hidden],
-                )?,
-                dt_b: read_f32_tensor(&parsed.tensors, data_blob, "event.dt.bias", &[hidden])?,
-                txt_w: if txt_dim > 0 {
-                    read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        "event.txt.weight",
-                        &[txt_dim, hidden],
-                    )?
-                } else {
-                    Vec::new()
-                },
-            };
-            ev.validate().map_err(PolicyError::InvalidShape)?;
-            Some(ev)
-        } else {
-            None
-        };
+        let event = read_event_tensors(&parsed, data_blob, hidden)?;
 
         Ok(Self {
             obs_dim,
@@ -1223,18 +1092,7 @@ impl DeltaNetPolicy {
                 ));
             }
         }
-        for (h, head) in self.heads.iter().enumerate() {
-            tensors.push((
-                format!("actor.{h}.weight"),
-                vec![self.hidden, head.num_actions],
-                transpose_2d(&head.weight, head.num_actions, self.hidden),
-            ));
-            tensors.push((
-                format!("actor.{h}.bias"),
-                vec![head.num_actions],
-                head.bias.clone(),
-            ));
-        }
+        push_actor_tensors(&mut tensors, &self.heads, self.hidden);
         if !self.critic_w.is_empty() {
             tensors.push((
                 "critic.weight".into(),
@@ -1257,31 +1115,7 @@ impl DeltaNetPolicy {
             tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
         }
         if let Some(ev) = &self.event {
-            tensors.push((
-                "event.type_emb".into(),
-                vec![ev.v_type, ev.hidden],
-                ev.type_emb.clone(),
-            ));
-            if ev.v_ent > 0 {
-                tensors.push((
-                    "event.ent_emb".into(),
-                    vec![ev.v_ent, ev.hidden],
-                    ev.ent_emb.clone(),
-                ));
-            }
-            tensors.push((
-                "event.dt.weight".into(),
-                vec![crate::events::EVENT_DT_FEATURES, ev.hidden],
-                ev.dt_w.clone(),
-            ));
-            tensors.push(("event.dt.bias".into(), vec![ev.hidden], ev.dt_b.clone()));
-            if ev.txt_dim > 0 {
-                tensors.push((
-                    "event.txt.weight".into(),
-                    vec![ev.txt_dim, ev.hidden],
-                    ev.txt_w.clone(),
-                ));
-            }
+            push_event_tensors(&mut tensors, ev);
         }
 
         let mut hdr = String::with_capacity(512);
@@ -1349,40 +1183,11 @@ impl DeltaNetPolicy {
         if let Some(v) = &self.vod {
             let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
         }
+        push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
-            let _ = write!(
-                hdr,
-                ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
-                ev.v_type, ev.v_ent, ev.txt_dim
-            );
+            push_event_meta(&mut hdr, ev);
         }
-        hdr.push('}');
-
-        let mut offset = 0usize;
-        for (name, shape, data) in &tensors {
-            let nbytes = data.len() * 4;
-            let _ = write!(hdr, ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[");
-            for (i, d) in shape.iter().enumerate() {
-                if i > 0 {
-                    hdr.push(',');
-                }
-                let _ = write!(hdr, "{d}");
-            }
-            let _ = write!(hdr, "],\"data_offsets\":[{offset},{}]}}", offset + nbytes);
-            offset += nbytes;
-        }
-        hdr.push('}');
-
-        let hdr_bytes = hdr.as_bytes();
-        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + offset);
-        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(hdr_bytes);
-        for (_, _, data) in &tensors {
-            for &v in data {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        out
+        serialize_safetensors(hdr, &tensors)
     }
 
     /// Advance the shared Gated DeltaNet trunk by ONE step (`ple_id = 0`, `0` heap allocations).
@@ -2010,7 +1815,266 @@ fn matvec_fma4_add(w: &[f32], b: &[f32], x: &[f32], rows: usize, cols: usize, ou
     }
 }
 
-fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+/// `actor.{k}.weight [H, A_k]` + `.bias` for every head.
+pub(crate) fn push_actor_tensors(
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+    heads: &[DecisionHead],
+    hidden: usize,
+) {
+    for (h, head) in heads.iter().enumerate() {
+        tensors.push((
+            format!("actor.{h}.weight"),
+            vec![hidden, head.num_actions],
+            transpose_2d(&head.weight, head.num_actions, hidden),
+        ));
+        tensors.push((
+            format!("actor.{h}.bias"),
+            vec![head.num_actions],
+            head.bias.clone(),
+        ));
+    }
+}
+
+/// `head_names` / `head_kinds` metadata.
+pub(crate) fn push_head_meta(hdr: &mut String, heads: &[DecisionHead]) {
+    hdr.push_str(",\"head_names\":\"");
+    for (i, h) in heads.iter().enumerate() {
+        if i > 0 {
+            hdr.push(',');
+        }
+        hdr.push_str(&h.name.replace(['"', ',', '\\'], "_"));
+    }
+    hdr.push_str("\",\"head_kinds\":\"");
+    for (i, h) in heads.iter().enumerate() {
+        if i > 0 {
+            hdr.push(',');
+        }
+        hdr.push_str(match h.kind {
+            HeadKind::Discrete => "discrete",
+            HeadKind::BinarySigmoid => "binary",
+            HeadKind::Continuous => "continuous",
+            HeadKind::Listwise => "listwise",
+        });
+    }
+    hdr.push('"');
+}
+
+/// Read `actor.0`, `actor.1`, ... (names and kinds from metadata).
+pub(crate) fn read_actor_heads(
+    parsed: &ParsedHeader,
+    data_blob: &[u8],
+    hidden: usize,
+) -> Result<Vec<DecisionHead>, PolicyError> {
+    let head_kinds: Vec<HeadKind> = parsed
+        .meta
+        .get("head_kinds")
+        .map(|csv| {
+            csv.split(',')
+                .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+                    "continuous" | "cont" | "c" => HeadKind::Continuous,
+                    "binary" | "sigmoid" | "b" => HeadKind::BinarySigmoid,
+                    "listwise" | "l" => HeadKind::Listwise,
+                    _ => HeadKind::Discrete,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let head_names: Vec<String> = parsed
+        .meta
+        .get("head_names")
+        .map(|csv| csv.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    let mut heads = Vec::new();
+    let mut hi = 0usize;
+    while let Some(info) = parsed.tensors.get(&format!("actor.{hi}.weight")) {
+        if info.shape.len() != 2 || info.shape[0] != hidden {
+            return Err(PolicyError::InvalidShape(format!(
+                "actor.{hi}.weight shape {:?} incompatible with hidden={hidden}",
+                info.shape
+            )));
+        }
+        let act_dim = info.shape[1];
+        let w_raw = read_f32_tensor(
+            &parsed.tensors,
+            data_blob,
+            &format!("actor.{hi}.weight"),
+            &[hidden, act_dim],
+        )?;
+        let b = read_f32_tensor(
+            &parsed.tensors,
+            data_blob,
+            &format!("actor.{hi}.bias"),
+            &[act_dim],
+        )?;
+        let name = head_names
+            .get(hi)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("head_{hi}"));
+        let kind = head_kinds.get(hi).copied().unwrap_or(HeadKind::Discrete);
+        heads.push(DecisionHead::with_kind(
+            name,
+            kind,
+            act_dim,
+            hidden,
+            transpose_2d(&w_raw, hidden, act_dim),
+            b,
+        )?);
+        hi += 1;
+    }
+    Ok(heads)
+}
+
+/// Write the `__metadata__` keys of universal event tokens (shared by every arch).
+pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::events::EventEmbeddings) {
+    let _ = write!(
+        hdr,
+        ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
+        ev.v_type, ev.v_ent, ev.txt_dim
+    );
+}
+
+/// Append the `event.*` tensors (`[in, out]`).
+pub(crate) fn push_event_tensors(
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+    ev: &crate::events::EventEmbeddings,
+) {
+    tensors.push((
+        "event.type_emb".into(),
+        vec![ev.v_type, ev.hidden],
+        ev.type_emb.clone(),
+    ));
+    if ev.v_ent > 0 {
+        tensors.push((
+            "event.ent_emb".into(),
+            vec![ev.v_ent, ev.hidden],
+            ev.ent_emb.clone(),
+        ));
+    }
+    tensors.push((
+        "event.dt.weight".into(),
+        vec![crate::events::EVENT_DT_FEATURES, ev.hidden],
+        ev.dt_w.clone(),
+    ));
+    tensors.push(("event.dt.bias".into(), vec![ev.hidden], ev.dt_b.clone()));
+    if ev.txt_dim > 0 {
+        tensors.push((
+            "event.txt.weight".into(),
+            vec![ev.txt_dim, ev.hidden],
+            ev.txt_w.clone(),
+        ));
+    }
+}
+
+/// Read the `event.*` tensors when `__metadata__.event_tokens == "1"`.
+pub(crate) fn read_event_tensors(
+    parsed: &ParsedHeader,
+    data_blob: &[u8],
+    hidden: usize,
+) -> Result<Option<crate::events::EventEmbeddings>, PolicyError> {
+    if parsed.meta.get("event_tokens").map(String::as_str) != Some("1") {
+        return Ok(None);
+    }
+    let meta_n = |k: &str| -> Result<usize, PolicyError> {
+        parsed
+            .meta
+            .get(k)
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| {
+                PolicyError::InvalidShape(format!("event_tokens=1 needs __metadata__.{k}"))
+            })
+    };
+    let v_type = meta_n("event_v_type")?;
+    let v_ent = meta_n("event_v_ent")?;
+    let txt_dim = parsed
+        .meta
+        .get("event_txt_dim")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let t = &parsed.tensors;
+    let ev = crate::events::EventEmbeddings {
+        hidden,
+        v_type,
+        v_ent,
+        txt_dim,
+        type_emb: read_f32_tensor(t, data_blob, "event.type_emb", &[v_type, hidden])?,
+        ent_emb: if v_ent > 0 {
+            read_f32_tensor(t, data_blob, "event.ent_emb", &[v_ent, hidden])?
+        } else {
+            Vec::new()
+        },
+        dt_w: read_f32_tensor(
+            t,
+            data_blob,
+            "event.dt.weight",
+            &[crate::events::EVENT_DT_FEATURES, hidden],
+        )?,
+        dt_b: read_f32_tensor(t, data_blob, "event.dt.bias", &[hidden])?,
+        txt_w: if txt_dim > 0 {
+            read_f32_tensor(t, data_blob, "event.txt.weight", &[txt_dim, hidden])?
+        } else {
+            Vec::new()
+        },
+    };
+    ev.validate().map_err(PolicyError::InvalidShape)?;
+    Ok(Some(ev))
+}
+
+/// Finish a safetensors file: `hdr` holds `{"__metadata__":{...` without the closing brace.
+pub(crate) fn serialize_safetensors(
+    mut hdr: String,
+    tensors: &[(String, Vec<usize>, Vec<f32>)],
+) -> Vec<u8> {
+    hdr.push('}');
+    let mut offset = 0usize;
+    for (name, shape, data) in tensors {
+        let nbytes = data.len() * 4;
+        let _ = write!(hdr, ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[");
+        for (i, d) in shape.iter().enumerate() {
+            if i > 0 {
+                hdr.push(',');
+            }
+            let _ = write!(hdr, "{d}");
+        }
+        let _ = write!(hdr, "],\"data_offsets\":[{offset},{}]}}", offset + nbytes);
+        offset += nbytes;
+    }
+    hdr.push('}');
+    let hdr_bytes = hdr.as_bytes();
+    let mut out = Vec::with_capacity(8 + hdr_bytes.len() + offset);
+    out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(hdr_bytes);
+    for (_, _, data) in tensors {
+        for &v in data {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Split a safetensors payload into its parsed header and data blob.
+pub(crate) fn split_safetensors(bytes: &[u8]) -> Result<(ParsedHeader, &[u8]), PolicyError> {
+    if bytes.len() < 16 {
+        return Err(PolicyError::InvalidShape("safetensors too short".into()));
+    }
+    let header_len = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]) as usize;
+    if header_len < 2 || 8usize.saturating_add(header_len) > bytes.len() {
+        return Err(PolicyError::InvalidShape(format!(
+            "invalid safetensors header_len {header_len} for payload len {}",
+            bytes.len()
+        )));
+    }
+    let header_str = std::str::from_utf8(&bytes[8..8 + header_len])
+        .map_err(|e| PolicyError::Parse(format!("safetensors header utf8: {e}")))?;
+    Ok((
+        parse_safetensors_header(header_str)?,
+        &bytes[8 + header_len..],
+    ))
+}
+
+pub(crate) fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut dst = vec![0.0f32; rows * cols];
     for r in 0..rows {
         let row_base = r * cols;
@@ -2025,18 +2089,21 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 // Minimal zero-dependency SafeTensors JSON header parser
 // ---------------------------------------------------------------------------
 
-struct TensorInfo {
+pub(crate) struct TensorInfo {
     dtype: String,
     shape: Vec<usize>,
     offsets: (usize, usize),
 }
 
-struct ParsedHeader {
-    meta: HashMap<String, String>,
-    tensors: HashMap<String, TensorInfo>,
+pub(crate) struct ParsedHeader {
+    pub(crate) meta: HashMap<String, String>,
+    pub(crate) tensors: HashMap<String, TensorInfo>,
 }
 
-fn parse_meta_usize(meta: &HashMap<String, String>, key: &str) -> Result<usize, PolicyError> {
+pub(crate) fn parse_meta_usize(
+    meta: &HashMap<String, String>,
+    key: &str,
+) -> Result<usize, PolicyError> {
     let raw = meta.get(key).ok_or_else(|| {
         PolicyError::InvalidShape(format!("safetensors missing __metadata__.{key}"))
     })?;
@@ -2053,7 +2120,7 @@ fn parse_hex_or_dec_u64(s: &str) -> u64 {
     }
 }
 
-fn read_f32_tensor(
+pub(crate) fn read_f32_tensor(
     tensors: &HashMap<String, TensorInfo>,
     blob: &[u8],
     name: &str,
@@ -2094,7 +2161,7 @@ fn read_f32_tensor(
 /// Parse a safetensors JSON header with the shared strict JSON parser (`watt_train_schema::json`,
 /// the one JSON parser of the stack). Unknown tensor fields are ignored; metadata values may be
 /// strings, numbers or booleans.
-fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, PolicyError> {
+pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, PolicyError> {
     use watt_train_schema::json::{parse, Value};
     let err = |m: String| PolicyError::Parse(format!("safetensors header: {m}"));
     let root = parse(hdr).map_err(|e| err(e.to_string()))?;

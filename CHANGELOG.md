@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **MinGRU safetensors with event tokens** (`arch="mingru"`, Watt Training's layout):
+  `MultiHeadPolicy::{to,from}_safetensors_bytes`, `step_event` (`loops` ticks of encoder +
+  `event.*` + layers), fields `event` / `loops`; `RuntimePolicy` detects it. Shared
+  safetensors helpers (`split_safetensors`, `serialize_safetensors`, actor/event tensor
+  read/write, `head_names`/`head_kinds` metadata now also written by DeltaNet).
+- `EventEngine::with_loops` (WRL6 champions whose loop count lives in the champion manifest):
+  the RuntimeEngine and the incumbent lockbox score honour it.
+- Fix: `EventEngine::step_record` stepped an empty feature buffer.
 - **`watt_client::Project`**: `.events(src).capabilities(reg, state).latency_us(b)` then
   `.serve()` / `.train_once()` / `.run()` (serve + retrain on +10% events). Env-only config.
 - **One RuntimeEngine** (`watt_client::RuntimeEngine` over `watt_rl_sdk::serve::EventEngine`):

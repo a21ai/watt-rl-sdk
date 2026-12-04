@@ -165,7 +165,8 @@ fn install(
         spec.obs_dim,
         ComputeBudget::default(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_loops(manifest.loops);
     // Warm off the hot path: replay every entity's events, then swap.
     if let Some(src) = &spec.warm_from {
         let mut failed = 0usize;

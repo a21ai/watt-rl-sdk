@@ -940,6 +940,8 @@ fn v07_guard_primitives_and_int8_index_zero_alloc_perf() {
         heads: vec![head],
         value_w: vec![],
         value_b: 0.0,
+        event: None,
+        loops: 1,
     };
     let mut raw = policy.to_bytes();
     let meta = PolicyMetadata {

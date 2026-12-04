@@ -48,6 +48,8 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         ],
         value_w: vec![0.05; 16],
         value_b: 0.1,
+        event: None,
+        loops: 1,
     };
     let pol_wrl6 = RuntimePolicy::MultiHead(mh);
     let mut st_wrl6 = pol_wrl6.new_state(4);

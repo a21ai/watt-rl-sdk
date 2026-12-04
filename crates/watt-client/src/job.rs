@@ -240,18 +240,21 @@ impl Job {
             .collect::<Result<_, _>>()?;
         let records = lockbox_records(&blobs)?;
         let specs = heads.specs();
-        let score = |bytes: &[u8]| -> Result<Vec<CapabilityLockboxScore>, String> {
-            let mut e = EventEngine::from_bytes(
-                bytes,
-                ctx.schema_hash,
-                ctx.obs_dim,
-                ComputeBudget::default(),
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(score_lockbox(&mut e, &records, &specs))
-        };
+        let score_with =
+            |bytes: &[u8], loops: Option<u8>| -> Result<Vec<CapabilityLockboxScore>, String> {
+                let mut e = EventEngine::from_bytes(
+                    bytes,
+                    ctx.schema_hash,
+                    ctx.obs_dim,
+                    ComputeBudget::default(),
+                )
+                .map_err(|e| e.to_string())?
+                .with_loops(loops);
+                Ok(score_lockbox(&mut e, &records, &specs))
+            };
+        let score = |bytes: &[u8]| score_with(bytes, None);
         let incumbent = match std::fs::read(ctx.champions.champion_path()) {
-            Ok(b) => Some(score(&b)?),
+            Ok(b) => Some(score_with(&b, local_champion_loops(&ctx.champions))?),
             Err(_) => None,
         };
         let mut candidates = Vec::new();
@@ -502,6 +505,15 @@ fn report_rows(
     if let Err(e) = c.post_eval(&report) {
         eprintln!("watt job: ledger rows for {run_id}: {e}");
     }
+}
+
+/// `loops` of the locally installed champion's manifest (written by the champion watcher).
+fn local_champion_loops(store: &ChampionStore) -> Option<u8> {
+    let path = store
+        .dir()
+        .join(crate::champion_sync::LOCAL_CHAMPION_MANIFEST_FILENAME);
+    let text = std::fs::read_to_string(path).ok()?;
+    watt_rl_sdk::ChampionManifest::from_json(&text).ok()?.loops
 }
 
 /// Raw records of lockbox shard files (in the given order).

@@ -87,6 +87,13 @@ impl ComputeBudget {
     }
 }
 
+/// `true` for a `watt-train` safetensors payload with `__metadata__.arch == "mingru"`.
+fn is_mingru_safetensors(bytes: &[u8]) -> bool {
+    bytes.get(8..).is_some_and(|b| b.first() == Some(&b'{'))
+        && crate::deltanet::split_safetensors(bytes)
+            .is_ok_and(|(p, _)| p.meta.get("arch").map(String::as_str) == Some("mingru"))
+}
+
 /// Architecture-agnostic reusable inference state (`0` heap allocations after creation).
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -153,6 +160,8 @@ impl RuntimePolicy {
                 }
             } else if payload.len() >= 4 && payload[0..4] == POLICY_V6_MAGIC {
                 Self::MultiHead(MultiHeadPolicy::from_bytes(payload)?)
+            } else if is_mingru_safetensors(payload) {
+                Self::MultiHead(MultiHeadPolicy::from_safetensors_bytes(payload)?)
             } else if DeltaNetPolicy::looks_like_safetensors(payload) {
                 Self::DeltaNet(DeltaNetPolicy::from_safetensors_bytes(payload)?)
             } else {
@@ -165,6 +174,23 @@ impl RuntimePolicy {
                 )?)
             };
             (policy, meta)
+        } else if is_mingru_safetensors(bytes) {
+            let mh = MultiHeadPolicy::from_safetensors_bytes(bytes)?;
+            let sh = MultiHeadPolicy::safetensors_schema_hash(bytes);
+            if expected_schema_hash != 0 && sh != 0 && sh != expected_schema_hash {
+                return Err(PolicyError::InvalidShape(format!(
+                    "RuntimePolicy MinGRU schema_hash mismatch: checkpoint=0x{sh:016x}, expected=0x{expected_schema_hash:016x}"
+                )));
+            }
+            let meta = PolicyMetadata {
+                schema_hash: if sh != 0 { sh } else { expected_schema_hash },
+                obs_dim: mh.obs_dim as u32,
+                hidden_size: mh.hidden as u32,
+                num_layers: mh.num_layers as u16,
+                num_actions: mh.heads.first().map_or(0, |h| h.num_actions as u16),
+                ..PolicyMetadata::default()
+            };
+            (Self::MultiHead(mh), meta)
         } else if DeltaNetPolicy::looks_like_safetensors(bytes) {
             let dn = DeltaNetPolicy::from_safetensors_bytes(bytes)?;
             if expected_schema_hash != 0
@@ -366,7 +392,11 @@ impl RuntimePolicy {
     /// ([`crate::events`]); its inputs then need [`Self::step_event`].
     #[must_use]
     pub const fn has_event_tokens(&self) -> bool {
-        matches!(self, Self::DeltaNet(p) if p.event.is_some())
+        match self {
+            Self::DeltaNet(p) => p.event.is_some(),
+            Self::MultiHead(p) => p.event.is_some(),
+            _ => false,
+        }
     }
 
     /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
@@ -387,6 +417,12 @@ impl RuntimePolicy {
     ) -> Result<f32, PolicyError> {
         let value = match (self, &mut *state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) if p.event.is_some() => {
+                p.step_event(obs, ev, st);
+                p.value(st)
+            }
+            (Self::MultiHead(p), RuntimeState::Recurrent(st))
+                if p.event.is_some() || p.loops > 1 =>
+            {
                 p.step_event(obs, ev, st);
                 p.value(st)
             }
@@ -1126,6 +1162,8 @@ mod tests {
             .unwrap()],
             value_w: vec![0.05; 16],
             value_b: 0.1,
+            event: None,
+            loops: 1,
         };
         let mut wrl6_bytes = mh.to_bytes();
         let meta = PolicyMetadata {
@@ -1194,6 +1232,8 @@ mod tests {
             .unwrap()],
             value_w: vec![0.1; 8],
             value_b: 0.2,
+            event: None,
+            loops: 1,
         };
         // Reference direct MultiHeadPolicy projection
         let mut ref_st = mh.new_state();
@@ -1268,6 +1308,8 @@ mod tests {
             ],
             value_w: vec![0.05; 8],
             value_b: 0.3,
+            event: None,
+            loops: 1,
         };
         let mut ref_st = mh.new_state();
         let obs = [0.4f32, 0.2, -0.1, 0.8];
@@ -1448,6 +1490,8 @@ mod tests {
             .unwrap()],
             value_w: vec![0.0; 8],
             value_b: 0.75,
+            event: None,
+            loops: 1,
         };
         let pol = RuntimePolicy::MultiHead(mh);
         let mut st = pol.new_state(1);
@@ -1505,6 +1549,8 @@ mod tests {
                 ],
                 value_w: vec![0.0; 8],
                 value_b: vb,
+                event: None,
+                loops: 1,
             })
         };
         let mut ens = EnsemblePolicy::new(

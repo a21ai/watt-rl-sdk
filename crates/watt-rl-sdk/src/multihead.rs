@@ -444,6 +444,11 @@ pub struct MultiHeadPolicy {
     /// Optional scalar value head `[hidden]` + bias.
     pub value_w: Vec<f32>,
     pub value_b: f32,
+    /// Universal event-token embeddings ([`crate::events`]), added to the encoder output
+    /// before layer 0 ([`Self::step_event`]). Only safetensors checkpoints carry them.
+    pub event: Option<crate::events::EventEmbeddings>,
+    /// Trunk ticks per event in [`Self::step_event`] (`--loops`; `1` = one pass).
+    pub loops: u8,
 }
 
 impl MultiHeadPolicy {
@@ -510,6 +515,8 @@ impl MultiHeadPolicy {
             heads,
             value_w,
             value_b,
+            event: None,
+            loops: 1,
         })
     }
 
@@ -549,8 +556,39 @@ impl MultiHeadPolicy {
             state.hidden.len() >= self.num_layers * h_dim && state.x.len() >= h_dim,
             "state dims smaller than policy dims"
         );
-        let obs = &obs[..o_dim];
+        self.encode(&obs[..o_dim], state);
+        self.run_layers(state);
+    }
 
+    /// One event (`v0.11`): `loops` ticks of encoder + event-token terms + layers. Without
+    /// event embeddings and with `loops == 1` this equals [`Self::step_trunk`]
+    /// (`0` heap allocations).
+    pub fn step_event(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut MinGruState,
+    ) {
+        assert!(
+            obs.len() >= self.obs_dim,
+            "obs len {} < obs_dim {}",
+            obs.len(),
+            self.obs_dim
+        );
+        for _ in 0..self.loops.max(1) {
+            self.encode(&obs[..self.obs_dim], state);
+            if let Some(e) = &self.event {
+                e.add_into(&mut state.x, ev);
+            }
+            self.run_layers(state);
+        }
+    }
+
+    /// Linear encoder into `state.x`.
+    #[inline]
+    fn encode(&self, obs: &[f32], state: &mut MinGruState) {
+        let h_dim = self.hidden;
+        let o_dim = self.obs_dim;
         // 1. Linear encoder: x = obs @ enc_w^T + enc_b (4-row simultaneous 8-wide FMA).
         let mut row = 0usize;
         while row + 4 <= h_dim {
@@ -573,7 +611,12 @@ impl MultiHeadPolicy {
             state.x[row] = dot_f32_fma8(w_row, obs) + self.enc_b[row];
             row += 1;
         }
+    }
 
+    /// The stacked MinGRU layers over `state.x`.
+    #[inline]
+    fn run_layers(&self, state: &mut MinGruState) {
+        let h_dim = self.hidden;
         // 2. Stacked fused MinGRU layers: 3-row 16-wide FMA (12 NEON accumulators, zero spills).
         let row_triple = 3 * h_dim;
         let layer_w_stride = h_dim * row_triple;
@@ -952,6 +995,156 @@ impl MultiHeadPolicy {
         }
     }
 
+    /// The stacked `[hidden, gate, proj]` rows of layer `l` (`[3H, H]`, out × in).
+    fn stacked_layer(&self, l: usize) -> Vec<f32> {
+        let h = self.hidden;
+        let stride = 3 * h;
+        let inter = &self.layers_interleaved[l * h * stride..(l + 1) * h * stride];
+        let mut out = vec![0.0f32; 3 * h * h];
+        for (row, tri) in inter.chunks_exact(stride).enumerate() {
+            for b in 0..3 {
+                out[(b * h + row) * h..(b * h + row + 1) * h]
+                    .copy_from_slice(&tri[b * h..(b + 1) * h]);
+            }
+        }
+        out
+    }
+
+    /// `watt-train` safetensors (`arch="mingru"`, `v0.11`): every weight `[in, out]` row-major.
+    ///
+    /// - `enc.weight [obs_dim, H]`, `enc.bias [H]` (raw features only);
+    /// - `layers.{l}.mingru.weight [H, 3H]` (output columns `[hidden | gate | proj]`),
+    ///   `layers.{l}.mingru.bias [3H]`;
+    /// - `actor.{k}.weight [H, A_k]` + `.bias`, optional `critic.weight [H, 1]` + `.bias`;
+    /// - optional `event.*` (as DeltaNet).
+    ///
+    /// Metadata: `arch`, `obs_dim`, `hidden`, `layers`, `loops`, `head_names`, `head_kinds`,
+    /// `schema_hash` (when non-zero), `event_*`.
+    #[must_use]
+    pub fn to_safetensors_bytes(&self, schema_hash: u64) -> Vec<u8> {
+        use crate::deltanet::{
+            push_actor_tensors, push_event_meta, push_event_tensors, push_head_meta,
+            serialize_safetensors, transpose_2d,
+        };
+        use std::fmt::Write as _;
+        let h = self.hidden;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            (
+                "enc.weight".into(),
+                vec![self.obs_dim, h],
+                transpose_2d(&self.enc_w, h, self.obs_dim),
+            ),
+            ("enc.bias".into(), vec![h], self.enc_b.clone()),
+        ];
+        for l in 0..self.num_layers {
+            tensors.push((
+                format!("layers.{l}.mingru.weight"),
+                vec![h, 3 * h],
+                transpose_2d(&self.stacked_layer(l), 3 * h, h),
+            ));
+            tensors.push((
+                format!("layers.{l}.mingru.bias"),
+                vec![3 * h],
+                self.layers_bias[l * 3 * h..(l + 1) * 3 * h].to_vec(),
+            ));
+        }
+        push_actor_tensors(&mut tensors, &self.heads, h);
+        if !self.value_w.is_empty() {
+            tensors.push(("critic.weight".into(), vec![h, 1], self.value_w.clone()));
+            tensors.push(("critic.bias".into(), vec![1], vec![self.value_b]));
+        }
+        if let Some(ev) = &self.event {
+            push_event_tensors(&mut tensors, ev);
+        }
+        let mut hdr = String::with_capacity(512);
+        let _ = write!(
+            hdr,
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"layers\":\"{}\",\"loops\":\"{}\"",
+            self.obs_dim,
+            self.num_layers,
+            self.loops.max(1)
+        );
+        if schema_hash != 0 {
+            let _ = write!(hdr, ",\"schema_hash\":\"0x{schema_hash:016x}\"");
+        }
+        push_head_meta(&mut hdr, &self.heads);
+        if let Some(ev) = &self.event {
+            push_event_meta(&mut hdr, ev);
+        }
+        serialize_safetensors(hdr, &tensors)
+    }
+
+    /// Parse [`Self::to_safetensors_bytes`] output (and `watt-train`'s MinGRU export).
+    ///
+    /// # Errors
+    /// Not `arch="mingru"`, missing or mis-shaped tensors.
+    pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
+        use crate::deltanet::{
+            parse_meta_usize, read_actor_heads, read_event_tensors, read_f32_tensor,
+            split_safetensors, transpose_2d,
+        };
+        let (parsed, blob) = split_safetensors(bytes)?;
+        if parsed.meta.get("arch").map(String::as_str) != Some("mingru") {
+            return Err(PolicyError::InvalidShape(format!(
+                "safetensors __metadata__.arch is not 'mingru' (got {:?})",
+                parsed.meta.get("arch")
+            )));
+        }
+        let obs_dim = parse_meta_usize(&parsed.meta, "obs_dim")?;
+        let h = parse_meta_usize(&parsed.meta, "hidden")?;
+        let layers = parse_meta_usize(&parsed.meta, "layers")?;
+        let loops = parsed
+            .meta
+            .get("loops")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let t = &parsed.tensors;
+        let enc_w = transpose_2d(
+            &read_f32_tensor(t, blob, "enc.weight", &[obs_dim, h])?,
+            obs_dim,
+            h,
+        );
+        let enc_b = read_f32_tensor(t, blob, "enc.bias", &[h])?;
+        let mut layers_w = Vec::with_capacity(layers);
+        let mut layers_b = Vec::with_capacity(layers);
+        for l in 0..layers {
+            let w = read_f32_tensor(t, blob, &format!("layers.{l}.mingru.weight"), &[h, 3 * h])?;
+            layers_w.push(transpose_2d(&w, h, 3 * h));
+            layers_b.push(read_f32_tensor(
+                t,
+                blob,
+                &format!("layers.{l}.mingru.bias"),
+                &[3 * h],
+            )?);
+        }
+        let heads = read_actor_heads(&parsed, blob, h)?;
+        let (value_w, value_b) = if t.contains_key("critic.weight") {
+            (
+                read_f32_tensor(t, blob, "critic.weight", &[h, 1])?,
+                read_f32_tensor(t, blob, "critic.bias", &[1])?[0],
+            )
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let mut p = Self::new(
+            obs_dim, h, layers, enc_w, enc_b, layers_w, layers_b, heads, value_w, value_b,
+        )?;
+        p.event = read_event_tensors(&parsed, blob, h)?;
+        p.loops = loops;
+        Ok(p)
+    }
+
+    /// `__metadata__.schema_hash` of a MinGRU safetensors payload (`0` when absent).
+    #[must_use]
+    pub fn safetensors_schema_hash(bytes: &[u8]) -> u64 {
+        crate::deltanet::split_safetensors(bytes)
+            .ok()
+            .and_then(|(p, _)| p.meta.get("schema_hash").cloned())
+            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    }
+
     /// Serialize to compact 16-byte-aligned `PolicyV6` binary format (`WRL6`).
     ///
     /// Emits format version `6` when all heads are `Discrete` (100% wire-compatible with v0.2),
@@ -1148,6 +1341,8 @@ impl MultiHeadPolicy {
             heads,
             value_w,
             value_b,
+            event: None,
+            loops: 1,
         })
     }
 
@@ -1191,6 +1386,8 @@ impl MultiHeadPolicy {
             heads: vec![head],
             value_w: policy.w_val.clone().unwrap_or_default(),
             value_b: 0.0,
+            event: None,
+            loops: 1,
         }
     }
 
@@ -1239,6 +1436,143 @@ impl MultiHeadPolicy {
             heads,
             value_w: single.w_val.unwrap_or_default(),
             value_b: 0.0,
+            event: None,
+            loops: 1,
         })
+    }
+}
+
+#[cfg(test)]
+mod mingru_safetensors_tests {
+    use super::*;
+    use crate::events::{EventEmbeddings, EventInput, EVENT_DT_FEATURES};
+
+    fn w(n: usize, s: f32, k: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
+            .collect()
+    }
+
+    fn policy(event: bool, loops: u8) -> MultiHeadPolicy {
+        let (inp, h) = (5usize, 8usize);
+        let heads = vec![
+            DecisionHead::new("alert", 2, h, w(2 * h, 0.8, 1), vec![0.0, 0.1]).unwrap(),
+            DecisionHead::with_kind(
+                "spam",
+                HeadKind::BinarySigmoid,
+                1,
+                h,
+                w(h, 0.5, 2),
+                vec![0.2],
+            )
+            .unwrap(),
+        ];
+        let mut p = MultiHeadPolicy::new(
+            inp,
+            h,
+            2,
+            w(h * inp, 0.6, 3),
+            w(h, 0.1, 4),
+            vec![w(3 * h * h, 0.4, 5), w(3 * h * h, 0.4, 6)],
+            vec![w(3 * h, 0.1, 7), w(3 * h, 0.1, 8)],
+            heads,
+            w(h, 0.3, 9),
+            0.05,
+        )
+        .unwrap();
+        p.loops = loops;
+        if event {
+            p.event = Some(EventEmbeddings {
+                hidden: h,
+                v_type: 3,
+                v_ent: 0,
+                txt_dim: 2,
+                type_emb: w(3 * h, 0.5, 10),
+                ent_emb: Vec::new(),
+                dt_w: w(EVENT_DT_FEATURES * h, 0.2, 11),
+                dt_b: w(h, 0.1, 12),
+                txt_w: w(2 * h, 0.3, 13),
+            });
+        }
+        p
+    }
+
+    #[test]
+    fn roundtrips_and_steps_like_the_original() {
+        let p = policy(true, 2);
+        let bytes = p.to_safetensors_bytes(0xABCD);
+        let q = MultiHeadPolicy::from_safetensors_bytes(&bytes).unwrap();
+        assert_eq!(MultiHeadPolicy::safetensors_schema_hash(&bytes), 0xABCD);
+        assert_eq!((q.obs_dim, q.hidden, q.num_layers, q.loops), (5, 8, 2, 2));
+        assert_eq!(q.heads.len(), 2);
+        assert_eq!(q.heads[1].kind, HeadKind::BinarySigmoid);
+        assert_eq!(q.heads[1].name, "spam");
+        assert_eq!(q.event, p.event);
+        assert_eq!(q.layers_interleaved, p.layers_interleaved);
+        assert_eq!(q.enc_w, p.enc_w);
+
+        let obs = [0.3f32, -0.2, 1.0, 0.5, 0.0];
+        let q8 = [10u8, 250u8];
+        let ev = EventInput {
+            stream_id: 1,
+            tenant_id: 7,
+            dt_s: 42.0,
+            emb_i8: Some((0.05, &q8)),
+        };
+        let (mut a, mut b) = (p.new_state(), q.new_state());
+        for _ in 0..3 {
+            p.step_event(&obs, &ev, &mut a);
+            q.step_event(&obs, &ev, &mut b);
+        }
+        assert_eq!(a.x, b.x);
+
+        // Through the runtime: detected as MinGRU, steps the event path.
+        let (rp, meta) =
+            crate::runtime::RuntimePolicy::from_bytes_verified(&bytes, 0xABCD, 5, false).unwrap();
+        assert!(rp.has_event_tokens());
+        assert_eq!(meta.schema_hash, 0xABCD);
+        let mut st = rp.new_state(1);
+        let mut scratch = vec![0.0f32; 2];
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.clear();
+            rp.step_event(
+                &obs,
+                &ev,
+                &mut st,
+                crate::runtime::ComputeBudget::default(),
+                &mut scratch,
+                |h, out| {
+                    seen.push((h, out.to_vec()));
+                },
+            )
+            .unwrap();
+        }
+        let mut expect = [0.0f32; 2];
+        p.head_logits(0, &a, &mut expect);
+        assert_eq!(seen[0].1, expect.to_vec());
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn without_events_one_loop_equals_step_trunk() {
+        let p = policy(false, 1);
+        let obs = [0.3f32, -0.2, 1.0, 0.5, 0.0];
+        let ev = EventInput {
+            stream_id: 0,
+            tenant_id: 1,
+            dt_s: 0.0,
+            emb_i8: None,
+        };
+        let (mut a, mut b) = (p.new_state(), p.new_state());
+        p.step_event(&obs, &ev, &mut a);
+        p.step_trunk(&obs, &mut b);
+        assert_eq!(a.x, b.x);
+        assert!(
+            MultiHeadPolicy::from_safetensors_bytes(&policy(false, 1).to_safetensors_bytes(0))
+                .unwrap()
+                .event
+                .is_none()
+        );
     }
 }

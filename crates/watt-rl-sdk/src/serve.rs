@@ -72,6 +72,17 @@ impl EventEngine {
         Ok(Self::new(policy, budget, DEFAULT_MAX_ENTITIES))
     }
 
+    /// Trunk ticks per event for a MinGRU champion whose loop count lives in its champion
+    /// manifest rather than the checkpoint (WRL6, e.g. Gen 7's `loops: 2`). No-op for other
+    /// architectures.
+    #[must_use]
+    pub fn with_loops(mut self, loops: Option<u8>) -> Self {
+        if let (RuntimePolicy::MultiHead(p), Some(n)) = (&mut self.policy, loops) {
+            p.loops = n.max(1);
+        }
+        self
+    }
+
     #[must_use]
     pub const fn policy(&self) -> &RuntimePolicy {
         &self.policy

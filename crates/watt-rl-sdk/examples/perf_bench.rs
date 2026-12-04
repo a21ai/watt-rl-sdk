@@ -140,6 +140,8 @@ fn main() {
         ],
         value_w: vec![0.01; mh_h],
         value_b: 0.0,
+        event: None,
+        loops: 1,
     };
     let mut mh_state = mh.new_state();
     let obs152: Vec<f32> = (0..mh_obs_dim).map(|_| rng.next_f32() - 0.5).collect();
