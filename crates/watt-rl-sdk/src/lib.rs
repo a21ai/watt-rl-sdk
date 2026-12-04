@@ -30,6 +30,7 @@
 pub mod autoloop;
 pub mod capability;
 pub mod champion_registry;
+pub mod deltanet;
 pub mod embed;
 pub mod engine;
 pub mod env;
@@ -39,6 +40,7 @@ pub mod guard;
 pub mod index;
 pub mod introspect;
 mod json;
+pub mod lineage;
 pub mod managed;
 pub mod math;
 pub mod meta;
@@ -76,6 +78,11 @@ pub use capability::{
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
+};
+pub use deltanet::{DeltaNetLayer, DeltaNetPolicy, DeltaNetState, DELTANET_MAX_HEAD_DIM};
+pub use lineage::{
+    append_fleet_experiment, append_fleet_experiment_to, compute_intelligence_elo,
+    fleet_lineage_dir, fleet_lineage_path, ExperimentRecord, ExperimentVerdict,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,

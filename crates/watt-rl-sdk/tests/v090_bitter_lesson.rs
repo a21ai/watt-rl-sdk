@@ -6,9 +6,9 @@ use watt_alloc_count::{count as count_allocs, Counting};
 use watt_rl_sdk::{
     confusion_at_threshold, doubly_robust_estimate, expected_calibration_error, fit_temperature,
     ips_estimate, snips_estimate, softmax_sample_with_propensity, CapabilityMode,
-    CapabilityRegistry, ComputeBudget, CtxFamily, DecisionHead, HeadKind, LcbGate, MultiHeadPolicy,
-    ObservationFrame, OpsCapability, ProposedAction, RecordKind, Rng, RuntimePolicy,
-    SetTransformer, TapeRecordBuilder, TapeRecordRef,
+    CapabilityRegistry, ComputeBudget, CtxFamily, DecisionHead, DeltaNetLayer, DeltaNetPolicy,
+    HeadKind, LcbGate, MultiHeadPolicy, ObservationFrame, OpsCapability, ProposedAction,
+    RecordKind, Rng, RuntimePolicy, SetTransformer, TapeRecordBuilder, TapeRecordRef,
 };
 
 #[global_allocator]
@@ -53,6 +53,31 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let st_model = SetTransformer::new_deterministic(8, 16, 2, 32, 1, 4, 7).unwrap();
     let pol_q8 = RuntimePolicy::QuantizedSetTransformer(st_model.quantize_q8());
     let mut st_q8 = pol_q8.new_state(4);
+    let dn_pd = 3 * 16 + 2 * 4;
+    let pol_dn = RuntimePolicy::DeltaNet(DeltaNetPolicy {
+        obs_dim: 8,
+        hidden: 16,
+        n_heads: 4,
+        num_layers: 1,
+        symlog_critic: false,
+        critic_bins: 1,
+        schema_hash: 0,
+        enc_w: vec![0.05; 16 * 8],
+        enc_b: vec![0.0; 16],
+        layers: vec![DeltaNetLayer {
+            w_in: vec![0.02; dn_pd * 16],
+            b_in: vec![0.0; dn_pd],
+            w_out: vec![0.02; 16 * 16],
+            b_out: vec![0.0; 16],
+        }],
+        heads: vec![
+            DecisionHead::with_kind("act", HeadKind::Discrete, 4, 16, vec![0.1; 4 * 16], vec![0.0; 4]).unwrap(),
+            DecisionHead::with_kind("aux", HeadKind::Continuous, 2, 16, vec![0.2; 2 * 16], vec![0.5, -0.5]).unwrap(),
+        ],
+        critic_w: vec![0.05; 16],
+        critic_b: vec![0.1],
+    });
+    let mut st_dn = pol_dn.new_state(4);
 
     let obs = [0.5f32; 8];
     let cands = [0.25f32; 4 * 8];
@@ -68,6 +93,13 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
             .unwrap();
         pol_wrl6
             .step_head(1, &obs, &mut st_wrl6, ComputeBudget::looped(2), &mut aux_out)
+            .unwrap();
+        pol_dn
+            .step_vector(&obs, &mut st_dn, ComputeBudget::fast(), &mut logits)
+            .unwrap();
+        pol_dn.head_logits(1, &st_dn, &mut aux_out).unwrap();
+        pol_dn
+            .step_head(1, &obs, &mut st_dn, ComputeBudget::fast(), &mut aux_out)
             .unwrap();
         pol_q8
             .step_vector(&obs, &mut st_q8, ComputeBudget::looped(2), &mut logits)

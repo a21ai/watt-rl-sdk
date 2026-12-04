@@ -5,6 +5,7 @@
 //! Upgrading a vertical from a 64-hidden `MinGRU` (`WRL6`) to a looped `Q8 SetTransformer`
 //! (`WST1`) becomes a zero-downtime champion swap with **0 heap allocations** on inference.
 
+use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
 use crate::meta::PolicyMetadata;
 use crate::multihead::{HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruPolicy, MinGruState, PolicyError};
@@ -90,6 +91,7 @@ impl ComputeBudget {
 #[derive(Debug, Clone)]
 pub enum RuntimeState {
     Recurrent(MinGruState),
+    DeltaNet(DeltaNetState),
     SetF32(SetTransformerScratch),
     SetQ8(QuantizedSetTransformerScratch),
 }
@@ -98,62 +100,95 @@ impl RuntimeState {
     /// Reset recurrent hidden state (no-op for stateless set transformers; `0` allocs).
     #[inline]
     pub fn reset(&mut self) {
-        if let Self::Recurrent(st) = self {
-            st.reset();
+        match self {
+            Self::Recurrent(st) => st.reset(),
+            Self::DeltaNet(st) => st.reset(),
+            Self::SetF32(_) | Self::SetQ8(_) => {}
         }
     }
 }
 
-/// Architecture-agnostic verified policy runtime supporting recurrent (`WRL6`, `.bin`) and
-/// relational (`WST1` `f32` & `Q8` `SetTransformer`) champions behind one uniform interface.
+/// Architecture-agnostic verified policy runtime supporting recurrent (`WRL6`, `.bin`, `deltanet-safetensors`)
+/// and relational (`WST1` `f32` & `Q8` `SetTransformer`) champions behind one uniform interface.
 #[derive(Debug, Clone)]
 pub enum RuntimePolicy {
     MultiHead(MultiHeadPolicy),
     MinGru(MinGruPolicy),
+    DeltaNet(DeltaNetPolicy),
     SetTransformer(SetTransformer),
     QuantizedSetTransformer(QuantizedSetTransformer),
 }
 
 impl RuntimePolicy {
-    /// Auto-detect and strictly verify a binary champion (`WRL6`, `WST1`, or `.bin`) carrying
-    /// a `WMD1` metadata footer.
+    /// Auto-detect and strictly verify a binary champion (`WRL6`, `WST1`, `deltanet-safetensors`,
+    /// or `.bin`).
     ///
-    /// If `quantize_set_transformer` is `true` and the payload is `WST1`, automatically
-    /// quantizes weights to per-row symmetric `Q8` (`~4x` smaller, SIMD `sdot` inference).
+    /// - `WRL6`, `WST1`, and `.bin` checkpoints require a `WMD1` metadata footer.
+    /// - `deltanet-safetensors` checkpoints work both with a `WMD1` footer AND as raw `watt-train`
+    ///   SafeTensors files (validating `__metadata__.schema_hash` when present and always enforcing
+    ///   `expected_in_dim`).
+    /// - If `quantize_set_transformer` is `true` and the payload is `WST1`, automatically
+    ///   quantizes weights to per-row symmetric `Q8` (`~4x` smaller, SIMD `sdot` inference).
     pub fn from_bytes_verified(
         bytes: &[u8],
         expected_schema_hash: u64,
         expected_in_dim: usize,
         quantize_set_transformer: bool,
     ) -> Result<(Self, PolicyMetadata), PolicyError> {
-        let (payload, meta) = PolicyMetadata::strip_from(bytes).ok_or_else(|| {
-            PolicyError::InvalidShape(
-                "RuntimePolicy refuses checkpoint without WMD1 metadata footer".into(),
-            )
-        })?;
-        if expected_schema_hash != 0 && meta.schema_hash != expected_schema_hash {
-            return Err(PolicyError::InvalidShape(format!(
-                "RuntimePolicy schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
-                meta.schema_hash, expected_schema_hash
-            )));
-        }
-        let policy = if payload.len() >= 4 && payload[0..4] == SET_TRANSFORMER_MAGIC {
-            let st = SetTransformer::from_bytes(payload)?;
-            if quantize_set_transformer {
-                Self::QuantizedSetTransformer(st.quantize_q8())
-            } else {
-                Self::SetTransformer(st)
+        let (policy, meta) = if let Some((payload, meta)) = PolicyMetadata::strip_from(bytes) {
+            if expected_schema_hash != 0 && meta.schema_hash != expected_schema_hash {
+                return Err(PolicyError::InvalidShape(format!(
+                    "RuntimePolicy schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
+                    meta.schema_hash, expected_schema_hash
+                )));
             }
-        } else if payload.len() >= 4 && payload[0..4] == POLICY_V6_MAGIC {
-            Self::MultiHead(MultiHeadPolicy::from_bytes(payload)?)
+            let policy = if payload.len() >= 4 && payload[0..4] == SET_TRANSFORMER_MAGIC {
+                let st = SetTransformer::from_bytes(payload)?;
+                if quantize_set_transformer {
+                    Self::QuantizedSetTransformer(st.quantize_q8())
+                } else {
+                    Self::SetTransformer(st)
+                }
+            } else if payload.len() >= 4 && payload[0..4] == POLICY_V6_MAGIC {
+                Self::MultiHead(MultiHeadPolicy::from_bytes(payload)?)
+            } else if DeltaNetPolicy::looks_like_safetensors(payload) {
+                Self::DeltaNet(DeltaNetPolicy::from_safetensors_bytes(payload)?)
+            } else {
+                Self::MinGru(MinGruPolicy::from_bin_bytes(
+                    payload,
+                    meta.obs_dim as usize,
+                    meta.hidden_size as usize,
+                    meta.num_layers as usize,
+                    meta.num_actions as usize,
+                )?)
+            };
+            (policy, meta)
+        } else if DeltaNetPolicy::looks_like_safetensors(bytes) {
+            let dn = DeltaNetPolicy::from_safetensors_bytes(bytes)?;
+            if expected_schema_hash != 0 && dn.schema_hash != 0 && dn.schema_hash != expected_schema_hash
+            {
+                return Err(PolicyError::InvalidShape(format!(
+                    "RuntimePolicy DeltaNet schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
+                    dn.schema_hash, expected_schema_hash
+                )));
+            }
+            let meta = PolicyMetadata {
+                schema_hash: if dn.schema_hash != 0 {
+                    dn.schema_hash
+                } else {
+                    expected_schema_hash
+                },
+                obs_dim: dn.obs_dim as u32,
+                hidden_size: dn.hidden as u32,
+                num_layers: dn.num_layers as u16,
+                num_actions: dn.heads.first().map_or(0, |h| h.num_actions as u16),
+                ..PolicyMetadata::default()
+            };
+            (Self::DeltaNet(dn), meta)
         } else {
-            Self::MinGru(MinGruPolicy::from_bin_bytes(
-                payload,
-                meta.obs_dim as usize,
-                meta.hidden_size as usize,
-                meta.num_layers as usize,
-                meta.num_actions as usize,
-            )?)
+            return Err(PolicyError::InvalidShape(
+                "RuntimePolicy refuses checkpoint without WMD1 metadata footer".into(),
+            ));
         };
         if expected_in_dim != 0 && policy.input_dim() != expected_in_dim {
             return Err(PolicyError::InvalidShape(format!(
@@ -164,13 +199,14 @@ impl RuntimePolicy {
         Ok((policy, meta))
     }
 
-    /// Architecture family label (`"wrl6_multihead"`, `"mingru"`, `"wst1_f32"`, `"wst1_q8"`).
+    /// Architecture family label (`"wrl6_multihead"`, `"mingru"`, `"deltanet"`, `"wst1_f32"`, `"wst1_q8"`).
     #[inline]
     #[must_use]
     pub const fn arch_name(&self) -> &'static str {
         match self {
             Self::MultiHead(_) => "wrl6_multihead",
             Self::MinGru(_) => "mingru",
+            Self::DeltaNet(_) => "deltanet",
             Self::SetTransformer(_) => "wst1_f32",
             Self::QuantizedSetTransformer(_) => "wst1_q8",
         }
@@ -183,12 +219,13 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => p.obs_dim,
             Self::MinGru(p) => p.obs_dim,
+            Self::DeltaNet(p) => p.obs_dim,
             Self::SetTransformer(p) => p.in_dim,
             Self::QuantizedSetTransformer(p) => p.in_dim,
         }
     }
 
-    /// Primary output width (head 0 actions for `MultiHead`, `num_actions` for `MinGru`,
+    /// Primary output width (head 0 actions for `MultiHead`/`DeltaNet`, `num_actions` for `MinGru`,
     /// `out_dim` per entity for `SetTransformer`).
     #[inline]
     #[must_use]
@@ -196,6 +233,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => p.heads.first().map_or(0, |h| h.num_actions),
             Self::MinGru(p) => p.num_actions,
+            Self::DeltaNet(p) => p.heads.first().map_or(0, |h| h.num_actions),
             Self::SetTransformer(p) => p.out_dim,
             Self::QuantizedSetTransformer(p) => p.out_dim,
         }
@@ -209,17 +247,19 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => RuntimeState::Recurrent(p.new_state()),
             Self::MinGru(p) => RuntimeState::Recurrent(p.new_state()),
+            Self::DeltaNet(p) => RuntimeState::DeltaNet(p.new_state()),
             Self::SetTransformer(p) => RuntimeState::SetF32(p.new_scratch(cap)),
             Self::QuantizedSetTransformer(p) => RuntimeState::SetQ8(p.new_scratch(cap)),
         }
     }
 
-    /// Number of output heads exposed by this policy (`heads.len()` for `MultiHead`, `1` otherwise).
+    /// Number of output heads exposed by this policy (`heads.len()` for `MultiHead`/`DeltaNet`, `1` otherwise).
     #[inline]
     #[must_use]
     pub fn num_heads(&self) -> usize {
         match self {
             Self::MultiHead(p) => p.heads.len(),
+            Self::DeltaNet(p) => p.heads.len(),
             Self::MinGru(_) | Self::SetTransformer(_) | Self::QuantizedSetTransformer(_) => 1,
         }
     }
@@ -230,6 +270,7 @@ impl RuntimePolicy {
     pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
         match self {
             Self::MultiHead(p) => p.heads.get(head_idx).map(|h| h.num_actions),
+            Self::DeltaNet(p) => p.heads.get(head_idx).map(|h| h.num_actions),
             Self::MinGru(p) => (head_idx == 0).then_some(p.num_actions),
             Self::SetTransformer(p) => (head_idx == 0).then_some(p.out_dim),
             Self::QuantizedSetTransformer(p) => (head_idx == 0).then_some(p.out_dim),
@@ -240,7 +281,8 @@ impl RuntimePolicy {
     /// the trunk (`0` heap allocations).
     ///
     /// Useful after a single [`Self::step_vector`] call when a multi-head evaluator needs to read
-    /// `head_idx > 0` without re-stepping the shared trunk or matching `RuntimePolicy::MultiHead`.
+    /// `head_idx > 0` without re-stepping the shared trunk or matching `RuntimePolicy::MultiHead`
+    /// / `RuntimePolicy::DeltaNet`.
     pub fn head_logits(
         &self,
         head_idx: usize,
@@ -265,8 +307,25 @@ impl RuntimePolicy {
                 p.head_logits(head_idx, st, &mut logits_out[..dim]);
                 Ok(dim)
             }
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                let Some(head) = p.heads.get(head_idx) else {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "head_idx {head_idx} out of range (num_heads={})",
+                        p.heads.len()
+                    )));
+                };
+                let dim = head.num_actions;
+                if logits_out.len() < dim {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "logits_out len {} < head {head_idx} dim {dim}",
+                        logits_out.len()
+                    )));
+                }
+                p.head_logits(head_idx, st, &mut logits_out[..dim]);
+                Ok(dim)
+            }
             _ => Err(PolicyError::InvalidShape(format!(
-                "head_logits requires MultiHead + Recurrent state (got {})",
+                "head_logits requires MultiHead/DeltaNet + matching state (got {})",
                 self.arch_name()
             ))),
         }
@@ -335,6 +394,10 @@ impl RuntimePolicy {
                         final_margin,
                     },
                 ))
+            }
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                let rep = p.step_looped(obs, st, budget.loops, &mut logits_out[..out_dim]);
+                Ok((p.value(st), rep))
             }
             (Self::SetTransformer(p), RuntimeState::SetF32(sc)) => {
                 let loops = budget.loops.max_loops.clamp(1, 4);
@@ -416,7 +479,33 @@ impl RuntimePolicy {
                 p.head_logits(head_idx, st, &mut logits_out[..head_dim]);
                 Ok((p.value(st), rep))
             }
-            (Self::MultiHead(_), _) => Err(PolicyError::InvalidShape(
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                let Some(head) = p.heads.get(head_idx) else {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "head_idx {head_idx} out of range (num_heads={})",
+                        p.heads.len()
+                    )));
+                };
+                let head_dim = head.num_actions;
+                if logits_out.len() < head_dim {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "logits_out len {} < head {head_idx} dim {head_dim}",
+                        logits_out.len()
+                    )));
+                }
+                let primary_dim = p.heads.first().map_or(0, |h| h.num_actions);
+                let mut stack_scratch = [0.0f32; 64];
+                let rep = if primary_dim > 0 && primary_dim <= stack_scratch.len() {
+                    p.step_looped(obs, st, budget.loops, &mut stack_scratch[..primary_dim])
+                } else if primary_dim > 0 && logits_out.len() >= primary_dim {
+                    p.step_looped(obs, st, budget.loops, &mut logits_out[..primary_dim])
+                } else {
+                    p.step_looped(obs, st, budget.loops, &mut [])
+                };
+                p.head_logits(head_idx, st, &mut logits_out[..head_dim]);
+                Ok((p.value(st), rep))
+            }
+            (Self::MultiHead(_) | Self::DeltaNet(_), _) => Err(PolicyError::InvalidShape(
                 "RuntimeState variant does not match RuntimePolicy architecture".into(),
             )),
             _ => Err(PolicyError::InvalidShape(format!(
@@ -479,6 +568,15 @@ impl RuntimePolicy {
                     if needs_head0_proj {
                         p.head_logits(0, st, out);
                     }
+                }
+                Ok(())
+            }
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                for i in 0..n_entities {
+                    st.reset();
+                    let row = &entities[i * in_dim..(i + 1) * in_dim];
+                    let out = &mut scores_out[i * out_dim..(i + 1) * out_dim];
+                    let _ = p.step_looped(row, st, budget.loops, out);
                 }
                 Ok(())
             }
@@ -728,5 +826,85 @@ mod tests {
         // 3. Out-of-range head returns Err
         assert!(pol.step_head(3, &obs, &mut st, ComputeBudget::fast(), &mut h1_out).is_err());
         assert!(pol.head_logits(3, &st, &mut h1_out).is_err());
+    }
+
+    #[test]
+    fn runtime_policy_loads_deltanet_safetensors_raw_and_wmd1_multihead() {
+        use crate::deltanet::{DeltaNetLayer, DeltaNetPolicy};
+
+        let obs_dim = 6;
+        let hidden = 16;
+        let n_heads = 4;
+        let pd = 3 * hidden + 2 * n_heads;
+        let dn = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 1,
+            symlog_critic: false,
+            critic_bins: 1,
+            schema_hash: 0x55AA,
+            enc_w: vec![0.1; hidden * obs_dim],
+            enc_b: vec![0.05; hidden],
+            layers: vec![DeltaNetLayer {
+                w_in: vec![0.05; pd * hidden],
+                b_in: vec![0.0; pd],
+                w_out: vec![0.05; hidden * hidden],
+                b_out: vec![0.0; hidden],
+            }],
+            heads: vec![
+                DecisionHead::with_kind("act0", HeadKind::Discrete, 3, hidden, vec![0.2; 3 * hidden], vec![0.1, -0.1, 0.2]).unwrap(),
+                DecisionHead::with_kind("reg1", HeadKind::Continuous, 2, hidden, vec![0.15; 2 * hidden], vec![1.0, -0.5]).unwrap(),
+            ],
+            critic_w: vec![0.1; hidden],
+            critic_b: vec![0.25],
+        };
+
+        // 1. Raw watt-train deltanet-safetensors (no WMD1 footer)
+        let raw_bytes = dn.to_safetensors_bytes();
+        let (pol_raw, meta_raw) =
+            RuntimePolicy::from_bytes_verified(&raw_bytes, 0x55AA, obs_dim, false).unwrap();
+        assert_eq!(pol_raw.arch_name(), "deltanet");
+        assert_eq!(pol_raw.num_heads(), 2);
+        assert_eq!(pol_raw.head_output_dim(0), Some(3));
+        assert_eq!(pol_raw.head_output_dim(1), Some(2));
+        assert_eq!(meta_raw.schema_hash, 0x55AA);
+
+        let mut st = pol_raw.new_state(1);
+        let obs = [0.5f32, -0.25, 0.75, 1.0, -0.5, 0.25];
+        let mut h0 = [0.0f32; 3];
+        let mut h1 = [0.0f32; 2];
+        let (_v, rep) = pol_raw
+            .step_vector(&obs, &mut st, ComputeBudget::fast(), &mut h0)
+            .unwrap();
+        assert_eq!(rep.loops_used, 1);
+        assert!(h0.iter().any(|&v| v.abs() > 1e-4));
+        assert_eq!(pol_raw.head_logits(1, &st, &mut h1).unwrap(), 2);
+        assert!(h1.iter().any(|&v| v.abs() > 1e-4));
+
+        let mut h1_step = [0.0f32; 2];
+        pol_raw
+            .step_head(1, &obs, &mut st, ComputeBudget::fast(), &mut h1_step)
+            .unwrap();
+        assert!(h1_step.iter().all(|v| v.is_finite()));
+
+        // 2. WMD1-stamped deltanet-safetensors
+        let mut stamped = raw_bytes.clone();
+        stamp_wmd1_footer(
+            &mut stamped,
+            PolicyMetadata {
+                schema_hash: 0x77BB,
+                obs_dim: obs_dim as u32,
+                hidden_size: hidden as u32,
+                num_layers: 1,
+                num_actions: 3,
+                ..PolicyMetadata::default()
+            },
+        )
+        .unwrap();
+        let (pol_wmd, meta_wmd) =
+            RuntimePolicy::from_bytes_verified(&stamped, 0x77BB, obs_dim, false).unwrap();
+        assert_eq!(pol_wmd.arch_name(), "deltanet");
+        assert_eq!(meta_wmd.schema_hash, 0x77BB);
     }
 }
