@@ -1110,7 +1110,7 @@ mod cli {
         );
     }
 
-    const TRAIN_REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"1001","name":"toy-c0","feature":"distill","arch":"mingru","hidden":128},{"job_id":"1002","name":"toy-c1","feature":"moe","arch":"deltanet","hidden":256}],"refused":[{"feature":"larger","reason":"over the latency budget"}],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
+    const TRAIN_REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"1001","name":"toy-c0-distill","feature":"top","arch":"mingru","hidden":128},{"job_id":"1002","name":"toy-c1-moe","feature":"top","arch":"deltanet","hidden":256}],"refused":[{"feature":"larger","reason":"over the latency budget"}],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
 
     #[test]
     fn train_starts_a_sweep_with_an_operator_key() {
@@ -1179,7 +1179,7 @@ mod cli {
         let cols: Vec<&str> = lines[1].split_whitespace().collect();
         assert_eq!(
             cols,
-            ["1001", "distill", "mingru", "128", "toy-c0"],
+            ["1001", "distill", "mingru", "128", "toy-c0-distill"],
             "{text}"
         );
         assert!(lines[2].starts_with("1002") && lines[2].contains("deltanet"));

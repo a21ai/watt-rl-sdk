@@ -381,10 +381,20 @@ fn render(cmd: &str, out: &str) -> String {
 fn status(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let v = get(&format!("/v1/projects/{p}"))?;
+    // Only the heads the current spec still has (a dropped head's old rows are history).
+    let heads: Option<Vec<String>> = get(&format!("/v1/projects/{p}/spec"))
+        .ok()
+        .and_then(|t| ProjectSpec::from_json(&t).ok())
+        .map(|s| s.head_names().into_iter().map(str::to_string).collect());
     let lines = get(&format!("/v1/projects/{p}/experiments"))
         .ok()
         .and_then(|t| parse_ledger_rows(&t).ok())
-        .map(|rows| vs_live_lines(&rows))
+        .map(|mut rows| {
+            if let Some(h) = &heads {
+                rows.retain(|r| h.iter().any(|n| *n == r.capability));
+            }
+            vs_live_lines(&rows)
+        })
         .unwrap_or_default();
     let body = v.trim_end();
     match body.strip_suffix('}') {
@@ -961,9 +971,21 @@ fn train_text(v: &Value, out: &mut String) {
         Some(Value::Arr(a)) => a.as_slice(),
         _ => &[],
     };
+    // The feature comes from the job's name (`…-moe`), the planner's own tag; "top" otherwise.
+    let feature = |j: &Value| {
+        field(j, "name")
+            .and_then(scalar)
+            .and_then(|n| watt_rl_sdk::planner::Feature::of_name(&n))
+            .map_or_else(|| "top".to_string(), |f| f.suffix().to_string())
+    };
     let cells: Vec<Vec<String>> = jobs
         .iter()
-        .map(|j| header.iter().map(|k| s(j, k)).collect())
+        .map(|j| {
+            header
+                .iter()
+                .map(|k| if k == "feature" { feature(j) } else { s(j, k) })
+                .collect()
+        })
         .collect();
     if cells.is_empty() {
         out.push_str("no jobs started\n");
