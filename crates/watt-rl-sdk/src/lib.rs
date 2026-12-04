@@ -195,7 +195,7 @@ pub use quant::{
 };
 pub use recipe::{derive_backbone, est_step_us, BackboneSpec, CpuProfile};
 pub use report::{
-    attach_live_mind, decision_samples, drift_check, drift_pulse, model_card_report,
+    attach_live_mind, dashboard_key, decision_samples, drift_check, drift_pulse, model_card_report,
     runtime_metrics, runtime_report,
 };
 pub use rlvr::{

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::wire::{
     CapabilityManifest, CapabilityModeChanged, ChampionInstalled, EvalReport, LedgerRow,
-    PromotionEvent, RunEvent,
+    PromotionEvent, ProposalEvent, ProposalOutcomeEvent, RunEvent,
 };
 
 use crate::auth::WattConfig;
@@ -159,6 +159,20 @@ impl WattControlClient {
     pub fn post_mode_change(&self, e: &CapabilityModeChanged) -> Result<PostOutcome, String> {
         e.validate().map_err(|e| e.to_string())?;
         self.post("/v1/rl/capability-modes", e.to_json())
+    }
+
+    /// # Errors
+    /// See [`Self::post_manifest`].
+    pub fn post_proposal(&self, e: &ProposalEvent) -> Result<PostOutcome, String> {
+        e.validate().map_err(|e| e.to_string())?;
+        self.post("/v1/rl/proposals", e.to_json())
+    }
+
+    /// # Errors
+    /// See [`Self::post_manifest`].
+    pub fn post_proposal_outcome(&self, e: &ProposalOutcomeEvent) -> Result<PostOutcome, String> {
+        e.validate().map_err(|e| e.to_string())?;
+        self.post("/v1/rl/proposal-outcomes", e.to_json())
     }
 
     /// Replay spooled events in order. Stops at the first transient failure and keeps the

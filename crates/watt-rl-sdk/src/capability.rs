@@ -1220,6 +1220,7 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
             display_name: display_name.map(str::to_string),
             sdk_version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities,
+            outcome: None,
         }
     }
 

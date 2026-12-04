@@ -122,6 +122,20 @@ wire_object! {
 }
 
 wire_object! {
+    /// The project's one business outcome (Bitter-Lesson pilot): the reward the model is
+    /// trained to move, learned from joined future outcomes with no hand shaping. Capability
+    /// heads are auxiliaries. Example for ASG: `booked_measures`, revenue per lead.
+    pub struct OutcomeSpec ("manifest.outcome") {
+        name: String,
+        metric: String,
+        direction: Direction,
+        unit: String,
+        /// How long after a decision the outcome is known (join window).
+        horizon_secs: u64,
+    }
+}
+
+wire_object! {
     /// The project's one model and its capabilities. Mission Control upserts project + model +
     /// capabilities from it.
     pub struct CapabilityManifest ("manifest") {
@@ -132,6 +146,8 @@ wire_object! {
         display_name: Option<String>,
         sdk_version: String,
         capabilities: Vec<CapabilityEntry>,
+        /// The project-level reward (`None` until declared).
+        outcome: Option<OutcomeSpec>,
     }
 }
 
@@ -157,6 +173,8 @@ wire_object! {
         worst_slot: u32,
         /// Bitmask of tripped slots (low 64).
         tripped_mask: u64,
+        /// The runtime's drift alarm is raised: any slot tripped or carrying NaN/Inf.
+        alarm: bool,
     }
 }
 
@@ -479,6 +497,67 @@ wire_object! {
     }
 }
 
+/// Largest `payload` of a [`ProposalEvent`] (bytes).
+pub const MAX_PROPOSAL_PAYLOAD: usize = 16 * 1024;
+
+wire_object! {
+    /// One proposed action of a capability (posted when proposed). Watt serves the review
+    /// queue from these (`GET /v1/projects/{p}/capabilities/{id}/proposals`).
+    pub struct ProposalEvent ("proposal") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        capability: String,
+        /// Stable id (the capability's dedupe key).
+        proposal_id: String,
+        /// What the proposal is about (e.g. a conversation or customer id).
+        entity_ref: Option<String>,
+        summary: String,
+        /// The proposal payload as compact JSON, at most [`MAX_PROPOSAL_PAYLOAD`] bytes.
+        payload: Option<String>,
+        policy_score: Option<f64>,
+        decision_seq: Option<u64>,
+        mode: CapabilityMode,
+    }
+}
+
+wire_object! {
+    /// A proposal was labeled or its outcome/reward joined (posted when that happens).
+    pub struct ProposalOutcomeEvent ("proposal_outcome") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        capability: String,
+        proposal_id: String,
+        /// Reviewer label (e.g. `approve`, `reject`, `wrong_customer`).
+        label: Option<String>,
+        reward: Option<f64>,
+        reviewer: Option<String>,
+    }
+}
+
+wire_object! {
+    /// One row of a per-entity eval output: the line format of an `EvalReport.outputs`
+    /// artifact (kind `eval_output`, JSONL in R2). Use it for per-thread alert evals and the
+    /// like, instead of inlining rows in events.
+    pub struct EvalSample ("eval_sample") {
+        capability: String,
+        /// The thing scored (e.g. a conversation id).
+        entity_ref: String,
+        /// Customer / tenant label for display.
+        customer: Option<String>,
+        prediction: f64,
+        label: Option<f64>,
+        /// The live decision path's prediction on the same row.
+        baseline: Option<f64>,
+        /// `match`, `model_only`, `baseline_only`, ... (free-form comparison bucket).
+        comparison: Option<String>,
+        review_url: Option<String>,
+    }
+}
+
 wire_object! {
     /// A capability's write flag flipped or its mode changed.
     pub struct CapabilityModeChanged ("capability_mode") {
@@ -690,6 +769,8 @@ wire_object! {
         reward_lcb: Option<f64>,
         arm_ready: bool,
         last_proposed_ms: u64,
+        /// Proposals in the latest observation window.
+        recent_proposals: u64,
     }
 }
 
@@ -902,6 +983,16 @@ impl CapabilityManifest {
                 ));
             }
         }
+        if let Some(o) = &self.outcome {
+            non_empty(C, "outcome.name", &o.name)?;
+            if o.horizon_secs == 0 {
+                return Err(crate::SchemaError::new(
+                    C,
+                    "outcome.horizon_secs",
+                    "must be > 0",
+                ));
+            }
+        }
         if self.capabilities.iter().filter(|c| c.primary).count() > 1 {
             return Err(crate::SchemaError::new(
                 C,
@@ -911,6 +1002,25 @@ impl CapabilityManifest {
         }
         Ok(())
     }
+}
+
+/// `true` for a dashboard key `<scope>.<name>[.<more>]`: two or more dot-separated segments
+/// of lowercase ASCII letters, digits and `_` (e.g. `measure_alert.would_alert_rate`,
+/// `llm.health`). Scope is the capability id for capability metrics, else the subsystem.
+#[must_use]
+pub fn is_dashboard_key(s: &str) -> bool {
+    let mut n = 0usize;
+    for seg in s.split('.') {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+        n += 1;
+    }
+    n >= 2 && s.len() <= 96
 }
 
 impl LiveObservation {
@@ -945,6 +1055,30 @@ impl LiveObservation {
                     "observation",
                     field,
                     format!("{len} entries, at most {max}"),
+                ));
+            }
+        }
+        for m in &self.metrics {
+            if !is_dashboard_key(&m.key) {
+                return Err(crate::SchemaError::new(
+                    "observation",
+                    "metrics.key",
+                    format!(
+                        "`{}` is not `<scope>.<name>` (lowercase, digits, `_`)",
+                        m.key
+                    ),
+                ));
+            }
+        }
+        for c in &self.checks {
+            if !is_dashboard_key(&c.name) {
+                return Err(crate::SchemaError::new(
+                    "observation",
+                    "checks.name",
+                    format!(
+                        "`{}` is not `<subsystem>.<check>` (lowercase, digits, `_`)",
+                        c.name
+                    ),
                 ));
             }
         }
@@ -1204,6 +1338,38 @@ impl ChampionInstalled {
         self.observed
             .as_ref()
             .map_or(Ok(()), LiveObservation::validate)
+    }
+}
+
+impl ProposalEvent {
+    /// # Errors
+    /// Wrong header, empty ids, or an oversized payload.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("proposal", self.schema, &self.project, &self.model)?;
+        non_empty("proposal", "capability", &self.capability)?;
+        non_empty("proposal", "proposal_id", &self.proposal_id)?;
+        if self
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.len() > MAX_PROPOSAL_PAYLOAD)
+        {
+            return Err(crate::SchemaError::new(
+                "proposal",
+                "payload",
+                format!("larger than {MAX_PROPOSAL_PAYLOAD} bytes; store it in R2 instead"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ProposalOutcomeEvent {
+    /// # Errors
+    /// Wrong header or empty ids.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("proposal_outcome", self.schema, &self.project, &self.model)?;
+        non_empty("proposal_outcome", "capability", &self.capability)?;
+        non_empty("proposal_outcome", "proposal_id", &self.proposal_id)
     }
 }
 
@@ -1649,6 +1815,7 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
                 .find(|c| c.capability == id)
                 .map(|c| c.chained_elo),
             outcome_count: pulse.map_or(0, |p| p.outcome_count),
+            recent_proposals: pulse.map_or(0, |p| p.recent_proposals),
             mean_reward: pulse.and_then(|p| p.mean_reward),
             reward_lcb: pulse.and_then(|p| p.reward_lcb),
             arm_ready: pulse.is_some_and(|p| p.arm_ready),
@@ -1796,6 +1963,11 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             "watt_rl_capability_beats_live_path",
             "gauge",
             "1 when the champion beats the live path.",
+        ),
+        (
+            "watt_rl_capability_recent_proposals",
+            "gauge",
+            "Proposals in the latest observation window.",
         ),
         (
             "watt_rl_capability_armed",
@@ -1996,6 +2168,12 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
                 sample(&mut out, "watt_rl_capability_beats_live_path", &l, b(x));
             }
             sample(&mut out, "watt_rl_capability_armed", &l, b(c.armed));
+            sample(
+                &mut out,
+                "watt_rl_capability_recent_proposals",
+                &l,
+                c.recent_proposals as f64,
+            );
             sample(&mut out, "watt_rl_capability_arm_ready", &l, b(c.arm_ready));
             sample(
                 &mut out,

@@ -337,6 +337,13 @@ mod control_plane {
                 mode: CapabilityMode::Shadow,
                 live_status: Some(LiveStatus::Shadow),
             }],
+            outcome: Some(OutcomeSpec {
+                name: "booked_measures".into(),
+                metric: "booked_per_lead".into(),
+                direction: Direction::HigherIsBetter,
+                unit: "ratio".into(),
+                horizon_secs: 14 * 86_400,
+            }),
         }
     }
 
@@ -389,6 +396,12 @@ mod control_plane {
         let mut dup = m.clone();
         dup.capabilities.push(dup.capabilities[0].clone());
         assert!(dup.validate().is_err());
+        let mut no_horizon = m.clone();
+        no_horizon.outcome.as_mut().unwrap().horizon_secs = 0;
+        assert_eq!(
+            no_horizon.validate().unwrap_err().field,
+            "outcome.horizon_secs"
+        );
     }
 
     #[test]
@@ -482,6 +495,7 @@ mod control_plane {
                 max_z_score: 6.5,
                 worst_slot: 28,
                 tripped_mask: 1 << 28,
+                alarm: true,
             }),
             reward_join: Some(RewardJoinPulse {
                 decisions_logged: 100,
@@ -490,7 +504,7 @@ mod control_plane {
             }),
         });
         hb.metrics = vec![RuntimeMetric {
-            key: "forecast_mape".into(),
+            key: "revenue.forecast_mape".into(),
             label: "Revenue forecast MAPE".into(),
             value: 0.12,
             prev_value: Some(0.14),
@@ -500,7 +514,7 @@ mod control_plane {
             regime: None,
         }];
         hb.checks = vec![HealthCheck {
-            name: "feature_drift".into(),
+            name: "runtime.feature_drift".into(),
             status: HealthStatus::Fail,
             detail: "1 slot tripped".into(),
         }];
@@ -634,9 +648,9 @@ mod control_plane {
         assert!(text
             .contains("watt_rl_drift_tripped_slots{project=\"asg-glass\",model=\"Squeegee\"} 1"));
         assert!(text.contains(
-            "watt_rl_metric{project=\"asg-glass\",model=\"Squeegee\",key=\"forecast_mape\"} 0.12"
+            "watt_rl_metric{project=\"asg-glass\",model=\"Squeegee\",key=\"revenue.forecast_mape\"} 0.12"
         ));
-        assert!(text.contains("watt_rl_check_status{project=\"asg-glass\",model=\"Squeegee\",check=\"feature_drift\"} 2"));
+        assert!(text.contains("watt_rl_check_status{project=\"asg-glass\",model=\"Squeegee\",check=\"runtime.feature_drift\"} 2"));
         assert!(text.contains("watt_rl_last_eval_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
         assert!(
             text.contains("watt_rl_serving_generation{project=\"asg-glass\",model=\"Squeegee\"} 1")
@@ -844,5 +858,69 @@ mod meta_optimizer {
 
     fn ranked_feature() -> ConfigFeatures {
         features_from_job(&crate::TrainJobSpec::wt02_default("p", 1), Some(1_000_000))
+    }
+}
+
+mod asg_endpoint_contract {
+    use crate::control::*;
+
+    #[test]
+    fn proposals_eval_samples_and_dashboard_keys() {
+        assert!(is_dashboard_key("measure_alert.would_alert_rate"));
+        assert!(is_dashboard_key("llm.health"));
+        for bad in ["feature_drift", "LLM.health", "a..b", "a.b-c", ""] {
+            assert!(!is_dashboard_key(bad), "{bad:?}");
+        }
+        let mut obs = LiveObservation::new(None);
+        obs.checks.push(HealthCheck {
+            name: "feature_drift".into(),
+            status: HealthStatus::Ok,
+            detail: String::new(),
+        });
+        assert_eq!(obs.validate().unwrap_err().field, "checks.name");
+
+        let mut p = ProposalEvent {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: 1,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            capability: "measure_alert".into(),
+            proposal_id: "conv-9:alert".into(),
+            entity_ref: Some("conv-9".into()),
+            summary: "Text customer to book a measure".into(),
+            payload: Some("{\"channel\":\"sms\"}".into()),
+            policy_score: Some(0.82),
+            decision_seq: Some(77),
+            mode: CapabilityMode::Shadow,
+        };
+        p.validate().unwrap();
+        assert_eq!(ProposalEvent::from_json(&p.to_json()).unwrap(), p);
+        p.payload = Some("x".repeat(MAX_PROPOSAL_PAYLOAD + 1));
+        assert_eq!(p.validate().unwrap_err().field, "payload");
+
+        let o = ProposalOutcomeEvent {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: 2,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            capability: "measure_alert".into(),
+            proposal_id: "conv-9:alert".into(),
+            label: Some("approve".into()),
+            reward: Some(1.0),
+            reviewer: Some("ops".into()),
+        };
+        o.validate().unwrap();
+
+        let row = EvalSample {
+            capability: "measure_alert".into(),
+            entity_ref: "conv-9".into(),
+            customer: Some("Acme".into()),
+            prediction: 0.91,
+            label: Some(1.0),
+            baseline: Some(0.0),
+            comparison: Some("model_only".into()),
+            review_url: Some("https://asg.example/review/conv-9".into()),
+        };
+        assert_eq!(EvalSample::from_json(&row.to_json()).unwrap(), row);
     }
 }

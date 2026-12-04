@@ -26,6 +26,7 @@ pub fn drift_pulse(d: &DriftReport) -> wire::DriftPulse {
         max_z_score: fin(d.max_z_score).unwrap_or(0.0),
         worst_slot: d.worst_slot,
         tripped_mask: d.tripped_mask,
+        alarm: d.tripped_mask != 0 || d.nan_or_inf_slots > 0,
     }
 }
 
@@ -128,7 +129,36 @@ pub fn decision_samples(traces: &[DecisionTrace], max: usize) -> Vec<wire::Decis
         .collect()
 }
 
-/// Metric cards (scorecards, monitoring forecasts) as wire metrics.
+/// Normalize a project metric key to the dashboard scheme `<scope>.<name>`: lowercase, other
+/// characters → `_`, and a `metrics.` scope when the key has none.
+#[must_use]
+pub fn dashboard_key(raw: &str) -> String {
+    let mut k: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '_' | '.' => c,
+            'A'..='Z' => c.to_ascii_lowercase(),
+            _ => '_',
+        })
+        .collect();
+    k = k
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(".");
+    if k.is_empty() {
+        k.push_str("unnamed");
+    }
+    if !k.contains('.') {
+        k.insert_str(0, "metrics.");
+    }
+    k.truncate(96);
+    k
+}
+
+/// Metric cards (scorecards, monitoring forecasts) as wire metrics; keys normalized with
+/// [`dashboard_key`].
 #[must_use]
 pub fn runtime_metrics(specs: &[MetricSpec]) -> Vec<wire::RuntimeMetric> {
     specs
@@ -136,7 +166,7 @@ pub fn runtime_metrics(specs: &[MetricSpec]) -> Vec<wire::RuntimeMetric> {
         .take(wire::MAX_METRICS)
         .filter_map(|m| {
             Some(wire::RuntimeMetric {
-                key: m.key.clone(),
+                key: dashboard_key(&m.key),
                 label: m.label.clone(),
                 value: fin(m.value)?,
                 prev_value: m.prev_value.and_then(fin),
@@ -177,7 +207,7 @@ pub fn drift_check(d: &DriftReport) -> wire::HealthCheck {
         )
     };
     wire::HealthCheck {
-        name: "feature_drift".to_string(),
+        name: "runtime.feature_drift".to_string(),
         status,
         detail,
     }
@@ -192,7 +222,7 @@ pub fn attach_live_mind(obs: &mut wire::LiveObservation, mind: &LiveMindSnapshot
     if let Some(latest) = mind.lineage.iter().max_by_key(|e| (e.generation, e.ts_ms)) {
         obs.metrics = runtime_metrics(&latest.metrics);
     }
-    obs.checks.retain(|c| c.name != "feature_drift");
+    obs.checks.retain(|c| c.name != "runtime.feature_drift");
     if obs.checks.len() < wire::MAX_CHECKS {
         obs.checks.push(drift_check(&mind.telemetry.last_drift));
     }
@@ -268,6 +298,12 @@ mod tests {
             regime: None,
         }]);
         assert_eq!(m[0].direction, wire::Direction::LowerIsBetter);
+        assert_eq!(m[0].key, "metrics.mape");
+        assert_eq!(
+            dashboard_key("Measure Alert.P95 Latency"),
+            "measure_alert.p95_latency"
+        );
+        assert!(wire::is_dashboard_key(&dashboard_key("weird--KEY!!")));
         assert_eq!(m[0].prev_value, None, "non-finite dropped");
     }
 }

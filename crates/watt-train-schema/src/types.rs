@@ -276,6 +276,10 @@ pub struct Wt02TrainConfig {
     /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
+    /// Train toward the project's declared business outcome (`OutcomeSpec.name`), with
+    /// capability heads as auxiliaries.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub project_reward: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -334,6 +338,7 @@ impl Default for Wt02TrainConfig {
             vod_head: false,
             recipe: None,
             latency_budget_us: None,
+            project_reward: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),
@@ -726,6 +731,10 @@ pub struct PpoCabiTrainConfig {
     /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
+    /// Train toward the project's declared business outcome (`OutcomeSpec.name`), with
+    /// capability heads as auxiliaries.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub project_reward: Option<String>,
     /// Self-play opponent pool (R2 key of the pool JSONL).
     #[cfg_attr(feature = "serde", serde(default))]
     pub selfplay_pool: Option<String>,
