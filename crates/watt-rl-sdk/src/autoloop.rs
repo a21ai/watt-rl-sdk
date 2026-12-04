@@ -525,6 +525,18 @@ impl<'a> RescoredPromote<'a> {
     }
 }
 
+/// Arguments for [`ChampionStore::promote_if_better_with_lineage`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy)]
+pub struct LineagePromote<'a> {
+    pub candidate_bytes: &'a [u8],
+    pub candidate_returns: &'a [f32],
+    pub incumbent_returns: &'a [f32],
+    pub gate: &'a crate::metrics::LcbGate,
+    pub experiment: &'a crate::lineage::ExperimentRecord,
+    /// Ledger directory (`None` = [`crate::lineage::fleet_lineage_dir`]).
+    pub lineage_dir: Option<&'a Path>,
+}
+
 /// Result of a strict promotion attempt (`v0.9.6`).
 #[derive(Debug, Clone)]
 pub struct PromoteDecision {
@@ -755,55 +767,42 @@ impl ChampionStore {
         Ok((PromoteOutcome::Promoted { generation: gen }, verdict))
     }
 
-    /// One-call atomic promotion + Fleet Experiment Ledger logging (`v0.9.5`):
+    /// One-call atomic promotion + Fleet Experiment Ledger logging (`v0.9.5`, args struct in
+    /// `v0.9.6`):
     ///
-    /// 1. Evaluates paired `(candidate_returns, incumbent_returns)` against `gate` (`LcbGate`).
+    /// 1. Evaluates paired `(candidate_returns, incumbent_returns)` against `req.gate`.
     /// 2. If promoted (and permitted by `cfg.target_stage`), atomically swaps the champion
     ///    checkpoint (`tmp -> rename`) and updates `champion_meta.json`.
     /// 3. Appends the finalized [`crate::lineage::ExperimentRecord`] (`promoted`, `held` on live
-    ///    guard, or `rejected`) to `~/.area21/lineage/<slug>.jsonl` so Grafana never desyncs.
-    #[allow(clippy::too_many_arguments)]
+    ///    guard, or `rejected`) to `req.lineage_dir` (default `~/.area21/lineage`).
+    ///
+    /// Prefer [`Self::promote_if_lcb_and_strictly_better`], which also requires a strict scalar
+    /// beat over the incumbent re-scored on the current lockbox.
     pub fn promote_if_better_with_lineage(
         &self,
         cfg: &AutoRetrainConfig,
-        candidate_bytes: &[u8],
-        candidate_returns: &[f32],
-        incumbent_returns: &[f32],
-        gate: &crate::metrics::LcbGate,
-        experiment: &crate::lineage::ExperimentRecord,
+        req: &LineagePromote<'_>,
     ) -> io::Result<(
         PromoteOutcome,
         crate::metrics::LcbGateVerdict,
         crate::lineage::ExperimentRecord,
     )> {
-        let dir = crate::lineage::fleet_lineage_dir();
-        self.promote_if_better_with_lineage_in(
-            cfg,
+        let default_dir;
+        let lineage_dir = match req.lineage_dir {
+            Some(d) => d,
+            None => {
+                default_dir = crate::lineage::fleet_lineage_dir();
+                default_dir.as_path()
+            }
+        };
+        let LineagePromote {
             candidate_bytes,
             candidate_returns,
             incumbent_returns,
             gate,
             experiment,
-            &dir,
-        )
-    }
-
-    /// Same as [`Self::promote_if_better_with_lineage`], writing the Fleet Experiment Ledger JSONL into `lineage_dir`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn promote_if_better_with_lineage_in(
-        &self,
-        cfg: &AutoRetrainConfig,
-        candidate_bytes: &[u8],
-        candidate_returns: &[f32],
-        incumbent_returns: &[f32],
-        gate: &crate::metrics::LcbGate,
-        experiment: &crate::lineage::ExperimentRecord,
-        lineage_dir: &Path,
-    ) -> io::Result<(
-        PromoteOutcome,
-        crate::metrics::LcbGateVerdict,
-        crate::lineage::ExperimentRecord,
-    )> {
+            ..
+        } = *req;
         // v0.9.6: the promoted generation is `max(store, ledger) + 1`, so an unseeded or
         // restored store never writes a generation the ledger has already used.
         let ledger_gen = crate::lineage::fleet_counters_in(

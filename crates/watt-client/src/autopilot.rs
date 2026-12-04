@@ -10,10 +10,12 @@
 //! drift, SLOs). `v0.9.6` adds [`AutopilotCheck`] so projects can attach domain checks, and
 //! [`AutopilotReport`] always carries `step1_monitor_required: true` to make that explicit.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use watt_rl_sdk::fleet_lineage_path;
@@ -28,6 +30,22 @@ pub struct AutopilotCheckConfig {
     pub champion_meta_path: Option<PathBuf>,
     pub fleet_learnings_path: Option<PathBuf>,
     pub lineage_dir: Option<PathBuf>,
+    /// How much git state to collect (`v0.9.6`, default [`GitProbe::Full`]).
+    pub git_probe: GitProbe,
+    /// Reuse a git result for the same `repo_dir` for this long (`v0.9.6`, default `None`).
+    pub git_cache_ttl: Option<Duration>,
+}
+
+/// Git probing level for [`AutopilotSnapshot::collect`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitProbe {
+    /// `rev-parse HEAD` + `status --porcelain` (the `v0.9.5` behavior).
+    #[default]
+    Full,
+    /// `rev-parse HEAD` only; skips the (slow on big repos) `git status`.
+    HeadOnly,
+    /// No git subprocesses.
+    Off,
 }
 
 impl AutopilotCheckConfig {
@@ -39,7 +57,23 @@ impl AutopilotCheckConfig {
             champion_meta_path: None,
             fleet_learnings_path: None,
             lineage_dir: None,
+            git_probe: GitProbe::Full,
+            git_cache_ttl: None,
         }
+    }
+
+    /// Choose how much git state to collect (`v0.9.6`).
+    #[must_use]
+    pub fn with_git_probe(mut self, probe: GitProbe) -> Self {
+        self.git_probe = probe;
+        self
+    }
+
+    /// Cache git results per `repo_dir` for `ttl` across calls in this process (`v0.9.6`).
+    #[must_use]
+    pub fn with_git_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.git_cache_ttl = Some(ttl);
+        self
     }
 
     #[must_use]
@@ -88,6 +122,8 @@ pub struct AutopilotSnapshot {
     pub project: String,
     pub git_head: Option<String>,
     pub git_dirty: bool,
+    /// `"fresh"`, `"cached"`, `"head_only"`, or `"off"` (`v0.9.6`).
+    pub git_probe: &'static str,
     pub active_jobs: Vec<ActiveJobSummary>,
     pub active_jobs_error: Option<String>,
     pub champion_meta: Option<serde_json::Value>,
@@ -114,7 +150,8 @@ impl AutopilotSnapshot {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
-        let (git_head, git_dirty) = inspect_git(&cfg.repo_dir);
+        let (git_head, git_dirty, git_probe) =
+            inspect_git_cached(&cfg.repo_dir, cfg.git_probe, cfg.git_cache_ttl);
 
         let (active_jobs, active_jobs_error) = match train_client {
             Some(client) => match client.list_active() {
@@ -163,6 +200,7 @@ impl AutopilotSnapshot {
             project: cfg.project.clone(),
             git_head,
             git_dirty,
+            git_probe,
             active_jobs,
             active_jobs_error,
             champion_meta,
@@ -295,6 +333,223 @@ impl AutopilotSnapshot {
             overall,
             step1_monitor_required: true,
         }
+    }
+}
+
+type GitCache = Mutex<HashMap<(PathBuf, bool), (Instant, Option<String>, bool)>>;
+
+fn inspect_git_cached(
+    repo_dir: &Path,
+    probe: GitProbe,
+    ttl: Option<Duration>,
+) -> (Option<String>, bool, &'static str) {
+    if probe == GitProbe::Off {
+        return (None, false, "off");
+    }
+    let full = probe == GitProbe::Full;
+    static CACHE: OnceLock<GitCache> = OnceLock::new();
+    let key = (repo_dir.to_path_buf(), full);
+    if let Some(ttl) = ttl {
+        if let Some((at, head, dirty)) = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&key).cloned())
+        {
+            if at.elapsed() < ttl {
+                return (head, dirty, "cached");
+            }
+        }
+    }
+    let (head, dirty) = if full {
+        inspect_git(repo_dir)
+    } else {
+        (git_head(repo_dir), false)
+    };
+    if ttl.is_some() {
+        if let Ok(mut c) = CACHE.get_or_init(Default::default).lock() {
+            c.insert(key, (Instant::now(), head.clone(), dirty));
+        }
+    }
+    (head, dirty, if full { "fresh" } else { "head_only" })
+}
+
+fn git_head(repo_dir: &Path) -> Option<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Result of a process probe (`v0.9.6`). `ProbeFailed` means the probe itself could not run
+/// (e.g. `pgrep` missing or erroring), which is different from the process being down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProcessState {
+    Running { pids: Vec<u32> },
+    NotRunning,
+    ProbeFailed { error: String },
+}
+
+/// Probe whether a process whose full command line contains `pattern` is running
+/// (`pgrep -f`, `v0.9.6`).
+#[must_use]
+pub fn probe_process(pattern: &str) -> ProcessState {
+    match Command::new("pgrep").arg("-lf").arg(pattern).output() {
+        Err(e) => ProcessState::ProbeFailed {
+            error: format!("pgrep: {e}"),
+        },
+        Ok(o) => match o.status.code() {
+            Some(0) => {
+                // Skip ourselves and concurrent `pgrep` probes whose argv carries the pattern.
+                let pids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| {
+                        let (pid, cmd) = l.trim().split_once(' ').unwrap_or((l.trim(), ""));
+                        let is_probe = cmd
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|c| c == "pgrep" || c.ends_with("/pgrep"));
+                        (!is_probe).then(|| pid.parse().ok()).flatten()
+                    })
+                    .filter(|&pid| pid != std::process::id())
+                    .collect();
+                if pids.is_empty() {
+                    ProcessState::NotRunning
+                } else {
+                    ProcessState::Running { pids }
+                }
+            }
+            Some(1) => ProcessState::NotRunning,
+            code => ProcessState::ProbeFailed {
+                error: format!(
+                    "pgrep exit {code:?}: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            },
+        },
+    }
+}
+
+/// Built-in [`AutopilotCheck`]: a process must be running (`v0.9.6`). Running is `Ok`, not
+/// running is `Fail`, and a failed probe is `Warn` (state unknown).
+#[derive(Debug, Clone)]
+pub struct ProcessCheck {
+    pub name: String,
+    pub pattern: String,
+}
+
+impl ProcessCheck {
+    #[must_use]
+    pub fn new(name: impl Into<String>, pattern: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            pattern: pattern.into(),
+        }
+    }
+}
+
+impl AutopilotCheck for ProcessCheck {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check(&self, _snapshot: &AutopilotSnapshot) -> DomainCheckResult {
+        let state = probe_process(&self.pattern);
+        let (status, detail) = match &state {
+            ProcessState::Running { pids } => {
+                (CheckStatus::Ok, format!("running ({} pids)", pids.len()))
+            }
+            ProcessState::NotRunning => (
+                CheckStatus::Fail,
+                format!("no process matches `{}`", self.pattern),
+            ),
+            ProcessState::ProbeFailed { error } => {
+                (CheckStatus::Warn, format!("probe failed: {error}"))
+            }
+        };
+        DomainCheckResult::new(&self.name, status, detail)
+            .with_data(serde_json::to_value(&state).unwrap_or_default())
+    }
+}
+
+/// Built-in [`AutopilotCheck`]: an HTTP endpoint must answer `2xx` within `timeout`, optionally
+/// with a body containing `expect` (`v0.9.6`).
+#[derive(Debug, Clone)]
+pub struct EndpointCheck {
+    pub name: String,
+    pub url: String,
+    pub timeout: Duration,
+    pub expect: Option<String>,
+}
+
+impl EndpointCheck {
+    #[must_use]
+    pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            url: url.into(),
+            timeout: Duration::from_secs(5),
+            expect: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn expecting(mut self, body_contains: impl Into<String>) -> Self {
+        self.expect = Some(body_contains.into());
+        self
+    }
+}
+
+impl AutopilotCheck for EndpointCheck {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check(&self, _snapshot: &AutopilotSnapshot) -> DomainCheckResult {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(self.timeout)
+            .user_agent(crate::auth::USER_AGENT)
+            .build();
+        let t0 = Instant::now();
+        let res = agent.get(&self.url).call();
+        let ms = t0.elapsed().as_millis() as u64;
+        let (status, detail, code) = match res {
+            Ok(r) => {
+                let code = r.status();
+                let body = r.into_string().unwrap_or_default();
+                match &self.expect {
+                    Some(e) if !body.contains(e.as_str()) => (
+                        CheckStatus::Fail,
+                        format!("{code} but body lacks `{e}`"),
+                        Some(code),
+                    ),
+                    _ => (CheckStatus::Ok, format!("{code} in {ms} ms"), Some(code)),
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => (
+                CheckStatus::Fail,
+                format!("HTTP {code} in {ms} ms"),
+                Some(code),
+            ),
+            Err(e) => (CheckStatus::Fail, format!("unreachable: {e}"), None),
+        };
+        DomainCheckResult::new(&self.name, status, detail).with_data(serde_json::json!({
+            "url": self.url,
+            "http_status": code,
+            "latency_ms": ms,
+        }))
     }
 }
 

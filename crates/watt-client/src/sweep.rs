@@ -358,7 +358,7 @@ impl SweepRunner {
                             }
                         };
                         let done = match train_ref.wait_train_job_until_done(
-                            &submitted.id,
+                            submitted.key(),
                             poll_interval,
                             max_wait,
                         ) {
@@ -367,22 +367,31 @@ impl SweepRunner {
                                 return (
                                     tid,
                                     cfg,
-                                    Err((Some(submitted.id), None, t0.elapsed().as_secs_f64(), e)),
+                                    Err((
+                                        Some(submitted.key().to_string()),
+                                        None,
+                                        t0.elapsed().as_secs_f64(),
+                                        e,
+                                    )),
                                 );
                             }
                         };
                         let wall = t0.elapsed().as_secs_f64().max(0.01);
                         if !done.is_success() {
                             let msg = done.failure_summary();
-                            return (tid, cfg, Err((Some(done.id), done.node, wall, msg)));
+                            return (
+                                tid,
+                                cfg,
+                                Err((Some(done.key().to_string()), done.node, wall, msg)),
+                            );
                         }
-                        match train_ref.download_train_artifact(&done.id, &art_name) {
+                        match train_ref.download_train_artifact(done.key(), &art_name) {
                             Ok(bytes) if !bytes.is_empty() => (
                                 tid,
                                 cfg,
                                 Ok(TrialArtifact {
                                     trial_id: tid,
-                                    job_id: done.id,
+                                    job_id: done.key().to_string(),
                                     node: done.node,
                                     bytes,
                                     wall_secs: wall,
@@ -392,13 +401,17 @@ impl SweepRunner {
                                 tid,
                                 cfg,
                                 Err((
-                                    Some(done.id),
+                                    Some(done.key().to_string()),
                                     done.node,
                                     wall,
                                     format!("empty artifact `{art_name}`"),
                                 )),
                             ),
-                            Err(e) => (tid, cfg, Err((Some(done.id), done.node, wall, e))),
+                            Err(e) => (
+                                tid,
+                                cfg,
+                                Err((Some(done.key().to_string()), done.node, wall, e)),
+                            ),
                         }
                     });
                     handles.push(handle);
@@ -884,7 +897,7 @@ fn run_batch_inner(
                         }
                     };
                     let done = match train.wait_train_job_until_done(
-                        &submitted.id,
+                        submitted.key(),
                         poll_interval,
                         max_wait,
                     ) {
@@ -893,7 +906,7 @@ fn run_batch_inner(
                             return BatchJobOutcome {
                                 index: idx,
                                 name: spec.name.clone(),
-                                job_id: Some(submitted.id),
+                                job_id: Some(submitted.key().to_string()),
                                 node: None,
                                 wall_secs: t0.elapsed().as_secs_f64(),
                                 artifact_name: None,
@@ -909,7 +922,7 @@ fn run_batch_inner(
                         return BatchJobOutcome {
                             index: idx,
                             name: spec.name.clone(),
-                            job_id: Some(done.id),
+                            job_id: Some(done.key().to_string()),
                             node: done.node,
                             wall_secs: wall,
                             artifact_name: None,
@@ -918,13 +931,13 @@ fn run_batch_inner(
                             error: Some(msg),
                         };
                     }
-                    let bytes = match train.download_train_artifact(&done.id, &art_name) {
+                    let bytes = match train.download_train_artifact(done.key(), &art_name) {
                         Ok(b) if !b.is_empty() => b,
                         Ok(_) => {
                             return BatchJobOutcome {
                                 index: idx,
                                 name: spec.name.clone(),
-                                job_id: Some(done.id),
+                                job_id: Some(done.key().to_string()),
                                 node: done.node,
                                 wall_secs: wall,
                                 artifact_name: Some(art_name),
@@ -937,7 +950,7 @@ fn run_batch_inner(
                             return BatchJobOutcome {
                                 index: idx,
                                 name: spec.name.clone(),
-                                job_id: Some(done.id),
+                                job_id: Some(done.key().to_string()),
                                 node: done.node,
                                 wall_secs: wall,
                                 artifact_name: Some(art_name),
@@ -992,7 +1005,7 @@ fn run_batch_inner(
                     BatchJobOutcome {
                         index: idx,
                         name: spec.name.clone(),
-                        job_id: Some(done.id),
+                        job_id: Some(done.key().to_string()),
                         node: done.node,
                         wall_secs: wall,
                         artifact_name: Some(art_name),

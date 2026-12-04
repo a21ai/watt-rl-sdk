@@ -646,3 +646,98 @@ fn bench_wrl7_lockbox_eval_before_after() {
         assert_eq!(after_allocs, 0);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// 5. Cartridge extra constructors + truncation (item 13)
+// ---------------------------------------------------------------------------------------------
+
+struct TruncWorld {
+    t: u32,
+    limit: u32,
+}
+
+impl TruncWorld {
+    fn easy(_seed: u64, _param0: i32) -> Self {
+        Self { t: 0, limit: 2 }
+    }
+}
+
+impl watt_rl_sdk::CartridgeEnv for TruncWorld {
+    fn create(_seed: u64, _param0: i32) -> Self {
+        Self { t: 0, limit: 5 }
+    }
+    fn obs_dim(&self) -> usize {
+        1
+    }
+    fn num_actions(&self) -> usize {
+        2
+    }
+    fn reset(&mut self, _rng: &mut Rng, obs_out: &mut [f32]) {
+        self.t = 0;
+        obs_out[0] = 0.0;
+    }
+    fn step(&mut self, _action: i32, _rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool) {
+        self.t += 1;
+        obs_out[0] = self.t as f32;
+        (1.0, false)
+    }
+    fn step_ext(
+        &mut self,
+        action: i32,
+        rng: &mut Rng,
+        obs_out: &mut [f32],
+    ) -> watt_rl_sdk::CartridgeStep {
+        let (reward, terminated) = self.step(action, rng, obs_out);
+        watt_rl_sdk::CartridgeStep {
+            reward,
+            terminated,
+            truncated: self.t >= self.limit,
+        }
+    }
+}
+
+watt_rl_sdk::export_cabi_env!(sdk_v096_trunc_default, TruncWorld);
+watt_rl_sdk::export_cabi_env!(sdk_v096_trunc_easy, TruncWorld, TruncWorld::easy);
+
+#[allow(unsafe_code)]
+extern "C" {
+    fn sdk_v096_trunc_default_create(seed: u64, param0: i32) -> *mut core::ffi::c_void;
+    fn sdk_v096_trunc_easy_create(seed: u64, param0: i32) -> *mut core::ffi::c_void;
+    fn sdk_v096_trunc_easy_step(
+        env: *mut core::ffi::c_void,
+        actions: *const i32,
+        obs_out: *mut f32,
+        reward_out: *mut f32,
+        done_out: *mut u8,
+    );
+    fn sdk_v096_trunc_easy_free(env: *mut core::ffi::c_void);
+    fn sdk_v096_trunc_default_free(env: *mut core::ffi::c_void);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn export_cabi_env_extra_constructor_and_truncation() {
+    use watt_rl_sdk::Env;
+    // In-process adapter reports truncation separately.
+    let mut env = watt_rl_sdk::CartridgeEnvAdapter(TruncWorld::easy(0, 0));
+    let mut rng = Rng::from_seed(1);
+    let mut obs = [0.0f32];
+    assert_eq!(env.step(0, &mut rng, &mut obs), (1.0, false, false));
+    assert_eq!(env.step(0, &mut rng, &mut obs), (1.0, false, true));
+
+    // C ABI: the `easy` constructor truncates after 2 steps -> done=1 + auto-reset.
+    let (mut rew, mut done) = (0.0f32, 0u8);
+    let act = [0i32];
+    // SAFETY: valid, correctly sized buffers for the exported C ABI.
+    unsafe {
+        let d = sdk_v096_trunc_default_create(0, 0);
+        assert!(!d.is_null());
+        sdk_v096_trunc_default_free(d);
+        let e = sdk_v096_trunc_easy_create(0, 0);
+        sdk_v096_trunc_easy_step(e, act.as_ptr(), obs.as_mut_ptr(), &mut rew, &mut done);
+        assert_eq!(done, 0);
+        sdk_v096_trunc_easy_step(e, act.as_ptr(), obs.as_mut_ptr(), &mut rew, &mut done);
+        assert_eq!((done, obs[0]), (1, 0.0));
+        sdk_v096_trunc_easy_free(e);
+    }
+}

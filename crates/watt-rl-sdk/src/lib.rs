@@ -68,8 +68,8 @@ pub use guard::{
 
 pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
-    ChampionStore, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts, RetrainTrigger,
-    SandboxJobSpec, TargetStage,
+    ChampionStore, LineagePromote, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts,
+    RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
@@ -96,8 +96,8 @@ pub use engine::{
     VerifiedEngine, VerifiedPolicy,
 };
 pub use env::{
-    CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, Env, EnvSpec,
-    EpisodeStats, MultiActionEnv, VecEnv, WattLog,
+    CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
+    Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
 pub use eval::{
     latency_decay_ok, summarize_episodes, summarize_episodes_in_place, tenant_stream_entity_key,
@@ -320,8 +320,32 @@ macro_rules! export_watt_cabi {
 /// - `v0.9.6` multi-action: `export_cabi_env!(multi MyWorld);` /
 ///   `export_cabi_env!(multi my_prefix, MyWorld);` export a [`CartridgeMultiEnv`] (one `i32`
 ///   per action head) through [`export_watt_ppo_cabi_multi!`], the blessed multi-action path.
+/// - `v0.9.6` extra constructors: `export_cabi_env!(my_easy, MyWorld, MyWorld::easy);` (and
+///   `export_cabi_env!(multi my_hard, MyWorld, MyWorld::hard);`) export a variant built by any
+///   `fn(seed: u64, param0: i32) -> MyWorld`, so one type can ship several cartridges under
+///   distinct prefixes. Implement `step_ext` to report truncation separately from termination.
 #[macro_export]
 macro_rules! export_cabi_env {
+    (multi $prefix:ident, $env_ty:ty, $ctor:expr $(,)?) => {
+        $crate::export_watt_ppo_cabi_multi!(
+            $prefix,
+            $crate::CartridgeMultiEnvAdapter<$env_ty>,
+            |seed: u64, param0: i32| {
+                let ctor: fn(u64, i32) -> $env_ty = $ctor;
+                $crate::CartridgeMultiEnvAdapter(ctor(seed, param0))
+            }
+        );
+    };
+    ($prefix:ident, $env_ty:ty, $ctor:expr $(,)?) => {
+        $crate::export_watt_ppo_cabi!(
+            $prefix,
+            $crate::CartridgeEnvAdapter<$env_ty>,
+            |seed: u64, param0: i32| {
+                let ctor: fn(u64, i32) -> $env_ty = $ctor;
+                $crate::CartridgeEnvAdapter(ctor(seed, param0))
+            }
+        );
+    };
     (multi $prefix:ident, $env_ty:ty $(,)?) => {
         $crate::export_watt_ppo_cabi_multi!(
             $prefix,

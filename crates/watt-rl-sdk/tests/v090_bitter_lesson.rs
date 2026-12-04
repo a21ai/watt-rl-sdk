@@ -305,7 +305,17 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         "return",
     );
     let (outcome, verdict, persisted) = store
-        .promote_if_better_with_lineage_in(&cfg, b"WRL6-BYTES", &rews, &inc, &gate, &exp, &tmp_dir)
+        .promote_if_better_with_lineage(
+            &cfg,
+            &watt_rl_sdk::LineagePromote {
+                candidate_bytes: b"WRL6-BYTES",
+                candidate_returns: &rews,
+                incumbent_returns: &inc,
+                gate: &gate,
+                experiment: &exp,
+                lineage_dir: Some(&tmp_dir),
+            },
+        )
         .unwrap();
     assert!(verdict.passed);
     assert!(matches!(

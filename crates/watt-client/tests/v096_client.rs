@@ -10,9 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use watt_client::{
-    AutopilotCheckConfig, AutopilotSnapshot, CheckStatus, DomainCheckResult, FleetLineageConfig,
-    RowAction, SweepRunner, TrialEval, WattConfig, WattTrainClient, Wt02BuildOptions,
-    Wt02DatasetBuilder,
+    AutopilotCheck, AutopilotCheckConfig, AutopilotSnapshot, CheckStatus, DomainCheckResult,
+    EndpointCheck, FleetLineageConfig, GitProbe, ProcessCheck, ProcessState, RowAction,
+    SweepRunner, TrialEval, WattConfig, WattTrainClient, Wt02BuildOptions, Wt02DatasetBuilder,
 };
 use watt_rl_sdk::{
     append_fleet_correction_to, append_fleet_experiment_to, ExperimentRecord, ExperimentVerdict,
@@ -483,5 +483,120 @@ fn autopilot_extension_checks_report_worst_status_and_skip_corrections() {
     assert!(report
         .to_json_pretty()
         .contains("\"step1_monitor_required\": true"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn submit_and_wait_keys_on_job_id_and_exposes_submit_response() {
+    let mock = Mock::start(Arc::new(|m, path, _b, _| match (m, path) {
+        ("POST", "/v1/train/jobs") => json(
+            202,
+            r#"{"id":"local-7","job_id":"mc-42","run":42,"status":"queued"}"#,
+        ),
+        ("GET", "/v1/train/jobs/mc-42") => {
+            json(200, r#"{"id":"mc-42","status":"succeeded","exit_code":0}"#)
+        }
+        ("GET", p) if p.starts_with("/v1/train/jobs/mc-42/artifacts/") => {
+            (200, vec![], b"WRL6".to_vec())
+        }
+        ("GET", "/v1/train/jobs/bad-1") => json(
+            200,
+            r#"{"id":"bad-1","status":"failed","exit_code":3,"node":"aspen-006","stderr_tail":"panic: x"}"#,
+        ),
+        _ => json(404, "{}"),
+    }));
+    let c = client(&mock.base);
+    let spec = TrainJobSpec::wt02_default("asg", 1);
+    let ok = c
+        .submit_and_wait(
+            &spec,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(ok.submit.job_id.as_deref(), Some("mc-42"));
+    assert_eq!(ok.submit.run, Some(42));
+    assert_eq!(ok.artifact_bytes, b"WRL6");
+
+    let mock2 = Mock::start(Arc::new(|m, path, _b, _| match (m, path) {
+        ("POST", "/v1/train/jobs") => json(202, r#"{"id":"bad-1","status":"queued"}"#),
+        ("GET", "/v1/train/jobs/bad-1") => json(
+            200,
+            r#"{"id":"bad-1","status":"failed","exit_code":3,"node":"aspen-006","stderr_tail":"panic: x"}"#,
+        ),
+        _ => json(404, "{}"),
+    }));
+    let err = client(&mock2.base)
+        .submit_and_wait_detailed(
+            &spec,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(err.submit.as_ref().unwrap().id, "bad-1");
+    assert_eq!(
+        err.status.as_ref().unwrap().node.as_deref(),
+        Some("aspen-006")
+    );
+    assert!(err.message.contains("panic: x") && err.message.contains("aspen-006"));
+}
+
+#[test]
+fn autopilot_git_probe_levels_and_builtin_process_endpoint_checks() {
+    let dir = tmp("ap2");
+    let off = AutopilotSnapshot::collect(
+        &AutopilotCheckConfig::new("ap2", &dir).with_git_probe(GitProbe::Off),
+        None,
+        || serde_json::Value::Null,
+    );
+    assert_eq!(off.git_probe, "off");
+    let cfg = AutopilotCheckConfig::new("ap2", &dir).with_git_cache_ttl(Duration::from_secs(60));
+    assert_eq!(
+        AutopilotSnapshot::collect(&cfg, None, || serde_json::Value::Null).git_probe,
+        "fresh"
+    );
+    assert_eq!(
+        AutopilotSnapshot::collect(&cfg, None, || serde_json::Value::Null).git_probe,
+        "cached"
+    );
+    let head = AutopilotSnapshot::collect(
+        &AutopilotCheckConfig::new("ap2", &dir).with_git_probe(GitProbe::HeadOnly),
+        None,
+        || serde_json::Value::Null,
+    );
+    assert_eq!(head.git_probe, "head_only");
+
+    let mock = Mock::start(Arc::new(|_m, path, _b, _| match path {
+        "/healthz" => json(200, r#"{"ok":true}"#),
+        _ => json(503, "{}"),
+    }));
+    let up = EndpointCheck::new("api", format!("{}/healthz", mock.base)).expecting("\"ok\":true");
+    let down = EndpointCheck::new("api2", format!("{}/other", mock.base));
+    let proc_missing = ProcessCheck::new("ghost", "watt-v096-no-such-process-zz9");
+    assert_eq!(up.name(), "api");
+    let report = AutopilotSnapshot::collect_with_checks(
+        &AutopilotCheckConfig::new("ap2", &dir).with_git_probe(GitProbe::Off),
+        None,
+        || serde_json::Value::Null,
+        &[&up, &down, &proc_missing],
+    );
+    assert_eq!(report.checks[0].status, CheckStatus::Ok);
+    assert_eq!(report.checks[1].status, CheckStatus::Fail);
+    // NotRunning is Fail; if pgrep is unavailable the probe reports Warn (ProbeFailed), never Ok.
+    assert_ne!(
+        report.checks[2].status,
+        CheckStatus::Ok,
+        "{:?}",
+        report.checks[2]
+    );
+    assert_eq!(report.overall, CheckStatus::Fail);
+    assert!(matches!(
+        watt_client::probe_process("watt-v096-no-such-process-zz9"),
+        ProcessState::NotRunning | ProcessState::ProbeFailed { .. }
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }

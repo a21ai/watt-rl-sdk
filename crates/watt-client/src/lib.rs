@@ -31,8 +31,9 @@ pub use autoloop_runner::{
     AutoLoopRunner, EvalRole, ExportedDataset, ExportedShard,
 };
 pub use autopilot::{
-    ActiveJobSummary, AutopilotCheck, AutopilotCheckConfig, AutopilotReport, AutopilotSnapshot,
-    CheckStatus, DomainCheckResult,
+    probe_process, ActiveJobSummary, AutopilotCheck, AutopilotCheckConfig, AutopilotReport,
+    AutopilotSnapshot, CheckStatus, DomainCheckResult, EndpointCheck, GitProbe, ProcessCheck,
+    ProcessState,
 };
 pub use cabi_sign::{
     load_or_generate_signing_key, sign_cabi_library, verify_cabi_library, SignedCabiLib,
@@ -63,6 +64,6 @@ pub use sweep::{
     SweepReport, SweepRunner, TrialArtifact, TrialEval, TrialRecord,
 };
 pub use train::{
-    TrainJobResponse, TrainJobStatus, TrainRunResult, WattTrainClient,
+    TrainJobResponse, TrainJobStatus, TrainRunError, TrainRunResult, WattTrainClient,
     DEFAULT_TRAIN_ARTIFACT_ATTEMPTS, DEFAULT_TRAIN_ARTIFACT_TIMEOUT_SECS,
 };

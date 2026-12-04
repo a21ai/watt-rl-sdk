@@ -254,6 +254,26 @@ pub trait CartridgeEnv: Sized + Send + 'static {
     /// Advance one step with `action`, write next observation into `obs_out`, and return
     /// `(reward, done)` (`0` allocs).
     fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+
+    /// Like [`Self::step`] but distinguishes termination from truncation (time limit, data
+    /// end, `v0.9.6`). Defaults to `step` with `truncated = false`. Both end the episode in the
+    /// `ppo-cabi` ABI (`done_out = 1`, auto-reset); in-process [`Env`] users see them apart.
+    fn step_ext(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> CartridgeStep {
+        let (reward, terminated) = self.step(action, rng, obs_out);
+        CartridgeStep {
+            reward,
+            terminated,
+            truncated: false,
+        }
+    }
+}
+
+/// Step result for [`CartridgeEnv::step_ext`] / [`CartridgeMultiEnv::step_ext`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CartridgeStep {
+    pub reward: f32,
+    pub terminated: bool,
+    pub truncated: bool,
 }
 
 /// Zero-cost adapter bridging any [`CartridgeEnv`] into the canonical [`Env`] trait.
@@ -275,8 +295,8 @@ impl<T: CartridgeEnv> Env for CartridgeEnvAdapter<T> {
 
     #[inline]
     fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool, bool) {
-        let (rew, done) = self.0.step(action, rng, obs_out);
-        (rew, done, false)
+        let st = self.0.step_ext(action, rng, obs_out);
+        (st.reward, st.terminated, st.truncated)
     }
 }
 
@@ -302,6 +322,16 @@ pub trait CartridgeMultiEnv: Sized + Send + 'static {
     /// Advance one step with one action per head, write the next observation into `obs_out`,
     /// and return `(reward, done)` (`0` allocs).
     fn step(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+
+    /// Like [`Self::step`] but distinguishes termination from truncation (`v0.9.6`).
+    fn step_ext(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> CartridgeStep {
+        let (reward, terminated) = self.step(actions, rng, obs_out);
+        CartridgeStep {
+            reward,
+            terminated,
+            truncated: false,
+        }
+    }
 }
 
 /// Zero-cost adapter bridging any [`CartridgeMultiEnv`] into [`MultiActionEnv`] (`v0.9.6`).
@@ -325,7 +355,7 @@ impl<T: CartridgeMultiEnv> MultiActionEnv for CartridgeMultiEnvAdapter<T> {
 
     #[inline]
     fn step(&mut self, actions: &[i32], rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
-        let (rew, done) = self.0.step(actions, rng, obs);
-        (rew, done, false)
+        let st = self.0.step_ext(actions, rng, obs);
+        (st.reward, st.terminated, st.truncated)
     }
 }

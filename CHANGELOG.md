@@ -2,9 +2,10 @@
 
 ## Unreleased — v0.9.6 (WIP, not tagged)
 
-Fleet-feedback batch (Dagny, approved by Harrison). Additive: no new external dependencies,
-`watt-rl-sdk` still has 0 normal dependencies and `#![forbid(unsafe_code)]`. Two deliberate
-behavior fixes are marked **behavior change**.
+Fleet-feedback batch (Dagny, approved by Harrison). No new external dependencies;
+`watt-rl-sdk` still has 0 normal dependencies and `#![forbid(unsafe_code)]`. Deliberate
+behavior fixes are marked **behavior change**; API breaks (allowed for this WIP) are marked
+**breaking**.
 
 ### Correctness
 
@@ -139,3 +140,45 @@ behavior fixes are marked **behavior change**.
 
     *Migration:* replace per-record model loading or history replay in lockbox eval with
     `PolicyTapeEvaluator::from_bytes_verified(..).evaluate_correlated(..)`.
+
+### Quant follow-ups
+
+11. **`submit_and_wait` keys on `job_id`**: polls and downloads by `TrainJobResponse::key()`
+    (`job_id` when MC returns one, else `id`). `TrainRunResult::submit` exposes the submit
+    response (**breaking**: new field on a pub-field struct). New `submit_and_wait_detailed`
+    returns a `TrainRunError { submit, status, message }`; failures include node,
+    `unschedulable`, and the stderr/stdout tails. `SweepRunner` and `submit_and_wait_batch` key
+    on `job_id` too.
+
+    *Migration:* read `result.submit.job_id`; use `submit_and_wait_detailed` where you need the
+    node or tails as data.
+
+12. **`promote_if_better_with_lineage` takes a `LineagePromote` args struct**, and
+    `promote_if_better_with_lineage_in` is removed (`lineage_dir: Option<&Path>` is in the
+    struct). No `#[allow(clippy::too_many_arguments)]` left on it. **Breaking.**
+
+    *Migration:* `store.promote_if_better_with_lineage(&cfg, &LineagePromote { candidate_bytes,
+    candidate_returns, incumbent_returns, gate: &gate, experiment: &exp, lineage_dir:
+    Some(&dir) })`, or move to `promote_if_lcb_and_strictly_better`.
+
+13. **Cartridge constructors and truncation**: `export_cabi_env!(prefix, MyWorld, ctor)` and
+    `export_cabi_env!(multi prefix, MyWorld, ctor)` export a variant built by any
+    `fn(u64, i32) -> MyWorld`, so one type ships several cartridges under distinct prefixes.
+    `CartridgeEnv::step_ext` / `CartridgeMultiEnv::step_ext` return `CartridgeStep { reward,
+    terminated, truncated }` (default: `step` with `truncated = false`). The C ABI ends the
+    episode on either; the `Env`/`MultiActionEnv` adapters report them separately.
+
+    *Migration:* Quant: one `export_cabi_env!` per constructor; implement `step_ext` for
+    time-limit or data-end truncation.
+
+14. **Autopilot probes**: `AutopilotCheckConfig::with_git_probe(GitProbe::{Full, HeadOnly,
+    Off})` and `with_git_cache_ttl(..)` (per-`repo_dir`, in-process);
+    `AutopilotSnapshot::git_probe` reports `fresh` / `cached` / `head_only` / `off`. Built-in
+    checks: `ProcessCheck` (`pgrep -f`, with `ProcessState::{Running, NotRunning,
+    ProbeFailed}`; a failed probe is `Warn`, not "down") and `EndpointCheck` (HTTP `2xx` within a
+    timeout, optional body match), plus `probe_process`. These plug into `collect_with_checks`
+    (item 9). New pub fields on `AutopilotCheckConfig` / `AutopilotSnapshot`. **Breaking** only
+    for struct-literal construction.
+
+    *Migration:* replace hand-written process/endpoint probes with `ProcessCheck` /
+    `EndpointCheck`; use `GitProbe::HeadOnly` or a cache TTL on large repos.

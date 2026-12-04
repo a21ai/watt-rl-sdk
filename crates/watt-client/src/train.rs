@@ -58,6 +58,15 @@ impl TrainJobResponse {
             && self.exit_code.unwrap_or(0) == 0
     }
 
+    /// Canonical job key: `job_id` when MC returns one, else `id` (`v0.9.6`).
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self.job_id.as_deref() {
+            Some(j) if !j.is_empty() => j,
+            _ => &self.id,
+        }
+    }
+
     /// Human-readable failure summary including MC's stderr/stdout tails (`v0.9.6`).
     #[must_use]
     pub fn failure_summary(&self) -> String {
@@ -83,11 +92,32 @@ impl TrainJobResponse {
 /// Completed training run returned by [`WattTrainClient::submit_and_wait`] (`v0.9.5`).
 #[derive(Debug, Clone)]
 pub struct TrainRunResult {
+    /// Response of the initial `POST /v1/train/jobs` (`v0.9.6`).
+    pub submit: TrainJobResponse,
     pub status: TrainJobStatus,
     pub artifact_name: String,
     pub artifact_bytes: Vec<u8>,
     pub wall_secs: f64,
 }
+
+/// Structured failure from [`WattTrainClient::submit_and_wait_detailed`] (`v0.9.6`).
+#[derive(Debug, Clone)]
+pub struct TrainRunError {
+    /// Submit response, when the submit itself succeeded.
+    pub submit: Option<Box<TrainJobResponse>>,
+    /// Last polled status, when polling reached a terminal state.
+    pub status: Option<Box<TrainJobStatus>>,
+    /// Human-readable message (includes node and stdout/stderr tails when known).
+    pub message: String,
+}
+
+impl std::fmt::Display for TrainRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TrainRunError {}
 
 /// Default whole-request timeout for train artifact downloads, including the `302` follow to
 /// the presigned R2 URL (`v0.9.6`; the 45s API agent timed out on multi-MB checkpoints).
@@ -110,7 +140,10 @@ pub struct WattTrainClient {
 fn job_failure_message(done: &TrainJobStatus) -> String {
     let mut msg = format!(
         "train job {} failed (status={}, exit_code={:?}, error={:?}",
-        done.id, done.status, done.exit_code, done.error
+        done.key(),
+        done.status,
+        done.exit_code,
+        done.error
     );
     if let Some(node) = done.node.as_deref() {
         msg.push_str(", node=");
@@ -427,17 +460,54 @@ impl WattTrainClient {
     where
         F: FnMut(&TrainJobStatus),
     {
+        self.submit_and_wait_detailed(spec, poll_interval, max_wait, on_status)
+            .map_err(|e| e.message)
+    }
+
+    /// Same as [`Self::submit_and_wait`], returning a structured [`TrainRunError`] that keeps the
+    /// submit response and last status (`v0.9.6`). Polls and downloads by
+    /// [`TrainJobResponse::key`] (`job_id` when present).
+    pub fn submit_and_wait_detailed<F>(
+        &self,
+        spec: &TrainJobSpec,
+        poll_interval: Duration,
+        max_wait: Duration,
+        on_status: F,
+    ) -> Result<TrainRunResult, TrainRunError>
+    where
+        F: FnMut(&TrainJobStatus),
+    {
         let t0 = Instant::now();
-        let submitted = self.submit_train_job(spec)?;
-        let done = self.wait_train_job_until_done_with_progress(
-            &submitted.id,
+        let submitted = self
+            .submit_train_job(spec)
+            .map_err(|message| TrainRunError {
+                submit: None,
+                status: None,
+                message,
+            })?;
+        let key = submitted.key().to_string();
+        let done = match self.wait_train_job_until_done_with_progress(
+            &key,
             poll_interval,
             max_wait,
             on_status,
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(TrainRunError {
+                    submit: Some(Box::new(submitted)),
+                    status: None,
+                    message: format!("train job {key}: {e}"),
+                })
+            }
+        };
         let wall_secs = t0.elapsed().as_secs_f64();
         if !done.is_success() {
-            return Err(job_failure_message(&done));
+            return Err(TrainRunError {
+                message: job_failure_message(&done),
+                submit: Some(Box::new(submitted)),
+                status: Some(Box::new(done)),
+            });
         }
         let artifact_name = spec
             .artifact_paths
@@ -445,14 +515,25 @@ impl WattTrainClient {
             .cloned()
             .or_else(|| done.artifacts.first().cloned())
             .unwrap_or_else(|| "candidate.wrl6".to_string());
-        let artifact_bytes = self.download_train_artifact(&done.id, &artifact_name)?;
-        if artifact_bytes.is_empty() {
-            return Err(format!(
-                "train job {} returned empty artifact '{artifact_name}'",
-                done.id
-            ));
-        }
+        let artifact_bytes = match self.download_train_artifact(&key, &artifact_name) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                return Err(TrainRunError {
+                    message: format!("train job {key} returned empty artifact '{artifact_name}'"),
+                    submit: Some(Box::new(submitted)),
+                    status: Some(Box::new(done)),
+                })
+            }
+            Err(e) => {
+                return Err(TrainRunError {
+                    message: format!("train job {key}: {e}"),
+                    submit: Some(Box::new(submitted)),
+                    status: Some(Box::new(done)),
+                })
+            }
+        };
         Ok(TrainRunResult {
+            submit: submitted,
             status: done,
             artifact_name,
             artifact_bytes,
