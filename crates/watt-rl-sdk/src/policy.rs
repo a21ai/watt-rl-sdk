@@ -46,30 +46,18 @@ pub(crate) const fn align16(offset_bytes: usize) -> usize {
     (offset_bytes + 15) & !15
 }
 
-/// High-accuracy 100% branchless `exp(-x)` for `x >= 0.0` (`max_abs_err < 2.8e-6`,
-/// zero `libm::expf` call overhead — inlineable in MinGRU gate and softmax loops).
+/// `exp(-x)` for `x >= 0.0` (std `exp`, within about 1 ulp). The former degree-5
+/// Taylor polynomial erred by up to `1.5e-4` near `f -> 1` (`ln2^6 / 6!`), which compounds
+/// through the recurrent state and breaks parity with the trainer's exact forward pass.
 #[inline(always)]
-pub(crate) fn fast_exp_neg_accurate(x: f32) -> f32 {
-    let x = x.min(88.7);
-    let z = x * core::f32::consts::LOG2_E;
-    let k = z.floor();
-    let f = z - k;
-    // Degree-5 minimax polynomial for 2^(-f) on [0, 1) (max err < 2.8e-6)
-    let p = (-0.001_333_355_8_f32)
-        .mul_add(f, 0.009_618_129)
-        .mul_add(f, -0.055_504_11)
-        .mul_add(f, 0.240_226_5)
-        .mul_add(f, -core::f32::consts::LN_2)
-        .mul_add(f, 1.0);
-    let ki = k as i32;
-    let scale_bits = ((127 - ki).max(0) as u32) << 23;
-    p * f32::from_bits(scale_bits)
+pub(crate) fn exp_neg(x: f32) -> f32 {
+    (-x.min(88.7)).exp()
 }
 
-/// Overflow-free fast inline sigmoid matching CUDA/PyTorch `sigmoid` within `< 2.8e-6`.
+/// Overflow-free sigmoid matching PyTorch `sigmoid` to f32 rounding.
 #[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
-    let z = fast_exp_neg_accurate(x.abs());
+    let z = exp_neg(x.abs());
     let inv = 1.0 / (1.0 + z);
     if x >= 0.0 {
         inv

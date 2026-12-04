@@ -2,7 +2,7 @@
 //! ticks reusing the same recurrent weights until the primary discrete head's softmax margin
 //! exceeds `margin_threshold`), and [`softmax_top2_margin`]. `0` heap allocations.
 
-use crate::policy::fast_exp_neg_accurate;
+use crate::policy::exp_neg;
 
 /// Configuration for adaptive looped depth (`step_looped`).
 ///
@@ -92,7 +92,7 @@ pub fn softmax_top2_margin(logits: &[f32]) -> (usize, f32, f32) {
     let mut top2_e = -1.0f32;
     for (i, &v) in logits.iter().enumerate() {
         let e = if v.is_finite() {
-            fast_exp_neg_accurate((max_v - v).max(0.0))
+            exp_neg((max_v - v).max(0.0))
         } else {
             0.0
         };

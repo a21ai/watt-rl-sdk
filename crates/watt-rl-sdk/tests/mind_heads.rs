@@ -6,7 +6,6 @@
 
 use std::alloc::System;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
@@ -14,6 +13,10 @@ use watt_rl_sdk::mind::{tenant_id, Act, Head, Mind};
 use watt_rl_sdk::{binary_prob, symexp, ComputeBudget, EventInput, RuntimePolicy, RuntimeState};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
+
+#[path = "support/champion.rs"]
+mod support;
+use support::{safetensors, Tensor};
 
 #[global_allocator]
 static ALLOC: Counting<System> = Counting(System);
@@ -115,8 +118,6 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
     }
 }
 
-type Tensor = (String, Vec<usize>, Vec<f32>);
-
 fn w(n: usize, scale: f32, seed: usize) -> Vec<f32> {
     (0..n)
         .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)
@@ -144,33 +145,20 @@ fn champion(extra: &[Tensor], meta: &[(String, String)]) -> Vec<u8> {
         tensors.push((key::actor_bias(k), vec![width], w(width, 0.3, 9 + k)));
     }
     tensors.extend(extra.iter().cloned());
-    let mut hdr = format!(
-        "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{OBS}\",\"hidden\":\"{H}\",\"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"alert,amount,reply\",\"head_kinds\":\"binary,continuous,discrete\""
-    );
-    for (k, v) in meta {
-        let _ = write!(hdr, ",\"{k}\":\"{v}\"");
-    }
-    hdr.push('}');
-    let mut offset = 0usize;
-    for (name, shape, data) in &tensors {
-        let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
-        let end = offset + data.len() * 4;
-        let _ = write!(
-            hdr,
-            ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
-            dims.join(",")
-        );
-        offset = end;
-    }
-    hdr.push('}');
-    let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
-    out.extend_from_slice(hdr.as_bytes());
-    for (_, _, data) in &tensors {
-        for v in data {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    out
+    let mut all: Vec<(String, String)> = [
+        ("arch", "mingru".to_string()),
+        ("obs_dim", OBS.to_string()),
+        ("hidden", H.to_string()),
+        ("layers", "1".into()),
+        ("loops", "1".into()),
+        ("head_names", "alert,amount,reply".into()),
+        ("head_kinds", "binary,continuous,discrete".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    all.extend(meta.iter().cloned());
+    safetensors(&all, &tensors)
 }
 
 fn q_tensors(with_v: bool) -> Vec<Tensor> {

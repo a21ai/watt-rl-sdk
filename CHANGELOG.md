@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Golden parity fixtures** (`fixtures/golden/`, shared with watt-train): baseline, quantile
+  (sort / cumsoftplus), Q + V, Q only, temperature, group and global scope. Each case has the
+  spec, a deterministic champion, events and the expected outputs of an independent `f64`
+  reference; `crates/watt-rl-sdk/tests/golden.rs` regenerates them (`WATT_GOLDEN_REGEN=1`),
+  fails CI on byte drift and checks `Mind` within 1e-5.
+- **Fix: MinGRU / softmax `exp`** was a degree-5 Taylor polynomial off by up to 1.5e-4 (not the
+  documented 2.8e-6); it drifted `Mind` up to 1.6e-4 from an exact trainer forward pass after
+  12 steps. Now std `exp` (`policy::exp_neg`); `Mind` matches the f64 reference within 1.5e-6.
 - **Shrink to the minimal interface** (breaking; `watt-rl-sdk` + `watt-client` src 52.5k →
   ~19k lines). Training, eval, promotion, sweeps and lineage now live only in Watt jobs / MC.
   Deleted: `autoloop`, `sweep`, `lineage`, `fleet`, `elo`, `promote`, `managed`, `engine`
