@@ -66,6 +66,13 @@ if [ "${SKIP_CARGO:-0}" != 1 ]; then
   fi
 fi
 
+if bash scripts/loc_ratchet.sh >/dev/null; then
+  echo "ok  LOC ratchet (crates/ only shrinks)"
+else
+  bash scripts/loc_ratchet.sh || true
+  fail=1
+fi
+
 if [ "$fail" != 0 ]; then
   echo "invariants: FAILED" >&2
   exit 1
