@@ -3,6 +3,7 @@
 
 use watt::{hours, ms, occurs, Category, Event, Project};
 use watt_rl_sdk::schema::score::roc_auc;
+use watt_rl_sdk::schema::spec::{FieldType, ProjectSpec};
 
 use crate::common::{
     assert_labels_match, counts, outcome, project_loc, read_tape, reference, tape_labels, tmp, Rng,
@@ -108,6 +109,21 @@ fn toy_bool() {
     assert_eq!((tape.n_duplicates, tape.n_entities), (1, 16));
     assert_eq!(spec.head_names(), vec!["alert"]);
 
+    // A bool field is its own spec type: one raw 0/1 slot, `"ty":"bool"` on the wire.
+    let urgent = spec
+        .events
+        .fields
+        .iter()
+        .find(|f| f.name == "urgent")
+        .unwrap();
+    assert_eq!(
+        (urgent.ty, urgent.slot, urgent.width),
+        (FieldType::Bool, 3, 1)
+    );
+    let json = spec.to_json();
+    assert!(json.contains(r#""name":"urgent","ty":"bool""#), "{json}");
+    assert_eq!(ProjectSpec::from_json(&json).unwrap(), spec);
+
     // Tape round trip: every row once, labels from the tape == labels from the raw rows.
     let recs = read_tape(&spec, &tape);
     assert_eq!(recs.len(), n_rows);
@@ -115,6 +131,18 @@ fn toy_bool() {
     let alert = outcome(&labels[0]);
     let want = reference(&rows[..n_rows], &spec.outcomes[0].query, tape.last_ts_ms);
     assert_labels_match(alert, &recs, &want);
+
+    // The bool slot holds exactly 0.0 / 1.0 (no symlog), and both values occur.
+    let slots: Vec<f32> = recs.iter().map(|r| r.feats[3]).collect();
+    assert!(slots.iter().all(|v| *v == 0.0 || *v == 1.0));
+    assert!(slots.contains(&0.0) && slots.contains(&1.0));
+    // `watt-rl export` prints the bool as true/false.
+    let shard = std::fs::read(&tape.train[0]).unwrap();
+    let out = watt_rl_sdk::event::shard_json(&shard, &spec.events, usize::MAX).unwrap();
+    assert!(
+        out.contains(r#""urgent":true"#) && out.contains(r#""urgent":false"#),
+        "{out}"
+    );
 
     // Label counts: only inbounds are labelled, all but the last few hours' are, both classes.
     let (labelled, _) = counts(alert);

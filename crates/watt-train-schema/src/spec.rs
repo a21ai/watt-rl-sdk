@@ -14,6 +14,8 @@ wire_enum! {
         Category = "category",
         /// Precomputed `i8` embedding (the tape's `emb`).
         Text = "text",
+        /// Exactly `0.0` / `1.0` in one slot (no `symlog`).
+        Bool = "bool",
     }
 }
 
@@ -22,9 +24,10 @@ wire_object! {
     pub struct FieldSpec ("spec.field") {
         name: String,
         ty: FieldType,
-        /// First feature slot (Number, Category).
+        /// First feature slot (Number, Bool, Category).
         slot: u32,
-        /// Slots used (1 for Number, variant count for Category, embedding width for Text).
+        /// Slots used (1 for Number and Bool, variant count for Category, embedding width for
+        /// Text).
         width: u32,
         variants: Vec<String>,
     }
@@ -262,6 +265,12 @@ impl ProjectSpec {
                         format!("`{}` has no variant `{}`", f.name, pr.value),
                     ));
                 }
+                if f.ty == FieldType::Bool && crate::outcome::bool_value(&pr.value).is_none() {
+                    return Err(err(
+                        "outcomes",
+                        format!("`{}` is a bool field: compare with true or false", f.name),
+                    ));
+                }
             }
             Ok(())
         };
@@ -270,7 +279,9 @@ impl ProjectSpec {
             match &q.measure {
                 crate::outcome::Measure::Occurs { pattern, .. } => check_pattern(pattern)?,
                 crate::outcome::Measure::Value { field: name, .. } => {
-                    if !field(name).is_some_and(|f| f.ty == FieldType::Number) {
+                    if !field(name)
+                        .is_some_and(|f| matches!(f.ty, FieldType::Number | FieldType::Bool))
+                    {
                         return Err(err("outcomes", format!("`{name}` is not a number field")));
                     }
                 }
@@ -673,6 +684,41 @@ pub(crate) mod tests {
             simulator: None,
             latency_us: Some(5000),
         }
+    }
+
+    #[test]
+    fn bool_fields_take_true_false_predicates_and_rate_values() {
+        use crate::outcome::EventAccess;
+        let mut s = asg_spec();
+        s.events.fields.push(FieldSpec {
+            name: "urgent".into(),
+            ty: FieldType::Bool,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+        });
+        s.events.obs_dim = 4;
+        s.outcomes[0].query = "occurs(JobBooked).within(7d).at(Inbound.where(urgent==true))".into();
+        s.validate().unwrap();
+        assert!(s.to_json().contains(r#""ty":"bool""#));
+        assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
+        s.outcomes[0].query = "value(urgent).mean().over(7d).at(Inbound)".into();
+        s.validate().unwrap();
+        s.outcomes[0].query = "occurs(JobBooked).within(7d).at(Inbound.where(urgent==yes))".into();
+        assert!(s.validate().is_err());
+        // The slot view reads the raw 0/1 (no symexp) and matches `==true`.
+        let feats = [1.0, 0.0, 0.0, 1.0];
+        let ev = crate::score::SlotEvent {
+            schema: &s.events,
+            kind: 0,
+            ts_ms: 0,
+            features: &feats,
+        };
+        assert_eq!(ev.number("urgent"), Some(1.0));
+        let p = crate::outcome::Pattern::parse("Inbound.where(urgent==true)").unwrap();
+        assert!(p.matches(&ev));
+        let p = crate::outcome::Pattern::parse("Inbound.where(urgent==false)").unwrap();
+        assert!(!p.matches(&ev));
     }
 
     #[test]

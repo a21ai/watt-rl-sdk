@@ -50,11 +50,13 @@ impl EventAccess for SlotEvent<'_> {
             .schema
             .fields
             .iter()
-            .find(|f| f.name == field && f.ty == FieldType::Number)?;
-        self.features
-            .get(f.slot as usize)
-            .map(|y| symexp(f64::from(*y)))
-            .filter(|v| v.is_finite())
+            .find(|f| f.name == field && matches!(f.ty, FieldType::Number | FieldType::Bool))?;
+        let y = f64::from(*self.features.get(f.slot as usize)?);
+        match f.ty {
+            // Bool slots are raw 0/1: no symlog to invert.
+            FieldType::Bool => Some(if y > 0.5 { 1.0 } else { 0.0 }),
+            _ => Some(symexp(y)).filter(|v| v.is_finite()),
+        }
     }
 }
 

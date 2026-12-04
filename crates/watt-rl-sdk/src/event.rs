@@ -73,7 +73,7 @@ macro_rules! number_field {
 number_field!(f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize, isize);
 
 impl EventField for bool {
-    const TYPE: FieldType = FieldType::Number;
+    const TYPE: FieldType = FieldType::Bool;
     const WIDTH: usize = 1;
     #[inline]
     fn write(&self, out: &mut [f32]) {
@@ -291,6 +291,7 @@ pub fn shard_json(shard: &[u8], schema: &EventSchema, limit: usize) -> Result<St
         for f in &schema.fields {
             let v = match f.ty {
                 FieldType::Number => ev.number(&f.name).map(|x| x.to_string()),
+                FieldType::Bool => ev.number(&f.name).map(|x| (x > 0.5).to_string()),
                 FieldType::Category => ev.category(&f.name).map(|c| {
                     let mut s = String::new();
                     watt_train_schema::json::push_str(&mut s, c);

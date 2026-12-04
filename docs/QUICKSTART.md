@@ -37,7 +37,7 @@ One struct is your event type. Attributes say which field is which:
 | `#[watt(group)]` | `u64` / `Option<u64>` | Parent unit (a channel, a market): shared memory and rank candidate sets |
 | `#[watt(text)]` | `&[i8]`, `Vec<i8>`, `(f32, Vec<i8>)`, `Option<_>` | A precomputed int8 embedding |
 | `#[watt(skip)]` | anything | Not model input |
-| *(none)* | numbers, `bool`, a `Category` enum, `Option<_>` of these | Features: numbers → `symlog`, categories → one-hot, `None` → zeros |
+| *(none)* | numbers, `bool`, a `Category` enum, `Option<_>` of these | Features: numbers → `symlog` (spec `"number"`), `bool` → raw `0`/`1` (spec `"bool"`, filter with `.where(f==true)`), categories → one-hot (`"category"`), `None` → zeros |
 
 `src/lib.rs` (the main example; the toys in `crates/watt/tests/toys/` are the same shapes):
 
@@ -285,7 +285,7 @@ heads:
 ```
 
 `audit` needs the job's `eval.json` on disk (Mission Control serves no eval endpoint) and
-R2 credentials. Note: `export` shows `bool` fields un-`symlog`ged (`true` prints as `1.718…`).
+R2 credentials.
 
 ## 8. Serving with `Mind`
 

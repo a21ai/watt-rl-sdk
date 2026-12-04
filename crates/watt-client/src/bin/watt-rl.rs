@@ -877,6 +877,9 @@ fn export(args: &[String]) -> Result<String, String> {
         for f in &t.spec.spec.events.fields {
             let v = match f.ty {
                 FieldType::Number => e.number(&f.name).map_or("null".into(), num),
+                FieldType::Bool => e
+                    .number(&f.name)
+                    .map_or("null".into(), |x| (x > 0.5).to_string()),
                 FieldType::Category => e.category(&f.name).map_or("null".into(), js),
                 FieldType::Text => continue,
             };
