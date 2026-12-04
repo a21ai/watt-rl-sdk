@@ -62,6 +62,7 @@ pub struct Project<F: CtxFamily, State: 'static, P: 'static = String> {
     state: Option<Arc<State>>,
     latency_budget_us: Option<u32>,
     work_dir: PathBuf,
+    warm: bool,
 }
 
 impl<F: CtxFamily, State: Send + Sync + 'static, P: Send + Sync + 'static> Project<F, State, P> {
@@ -86,6 +87,7 @@ impl<F: CtxFamily, State: Send + Sync + 'static, P: Send + Sync + 'static> Proje
             state: None,
             latency_budget_us: None,
             work_dir,
+            warm: true,
         }
     }
 
@@ -113,6 +115,15 @@ impl<F: CtxFamily, State: Send + Sync + 'static, P: Send + Sync + 'static> Proje
     #[must_use]
     pub const fn latency_us(mut self, us: u32) -> Self {
         self.latency_budget_us = Some(us);
+        self
+    }
+
+    /// Replay every entity's events into each new champion before it serves (default `true`).
+    /// Turn it off when the project scores whole histories with
+    /// [`RuntimeEngine::score_sequence`].
+    #[must_use]
+    pub const fn warm(mut self, on: bool) -> Self {
+        self.warm = on;
         self
     }
 
@@ -248,7 +259,7 @@ impl<F: CtxFamily, State: Send + Sync + 'static, P: Send + Sync + 'static> Proje
             model: self.model.clone(),
             schema_hash: events.schema_hash(),
             obs_dim: events.obs_dim(),
-            warm_from: Some(Arc::clone(events)),
+            warm_from: self.warm.then(|| Arc::clone(events)),
             control: Some(control),
         };
         let watcher = R2ChampionWatcher::from_watt_config(&cfg, &self.project, self.champions()?);

@@ -203,6 +203,56 @@ impl EventEngine {
         r.map(|n| &self.probs[..n])
     }
 
+    /// Score one entity's whole event sequence from a fresh state, without touching the
+    /// per-entity states (`dt` from consecutive events). For callers that re-score histories or
+    /// prefixes of them; returns per-head P(class 1) after the last event (`NaN` when empty).
+    ///
+    /// # Errors
+    /// See [`Self::step`].
+    pub fn score_sequence(&mut self, events: &[EventRecord]) -> Result<&[f32], PolicyError> {
+        let mut state = self.policy.new_state(1);
+        self.probs.fill(f32::NAN);
+        let mut prev: Option<i64> = None;
+        let mut emb = std::mem::take(&mut self.emb);
+        let mut res = Ok(());
+        for ev in events {
+            let n = ev.obs.len().min(self.obs.len());
+            self.obs[..n].copy_from_slice(&ev.obs[..n]);
+            self.obs[n..].fill(0.0);
+            emb.clear();
+            let scale = ev.emb.as_ref().map(|(s, q)| {
+                emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
+                *s
+            });
+            let dt_s = prev.map_or(0.0, |p| (ev.ts_ms.saturating_sub(p)).max(0) as f32 / 1000.0);
+            prev = Some(ev.ts_ms);
+            let input = EventInput {
+                stream_id: ev.stream_id,
+                tenant_id: ev.tenant_id,
+                dt_s,
+                emb_i8: scale.map(|s| (s, emb.as_slice())),
+            };
+            let probs = &mut self.probs;
+            if let Err(e) = self.policy.step_event(
+                &self.obs,
+                &input,
+                &mut state,
+                self.budget,
+                &mut self.scratch,
+                |h, out| {
+                    if let Some(p) = probs.get_mut(h) {
+                        *p = binary_prob(out);
+                    }
+                },
+            ) {
+                res = Err(e);
+                break;
+            }
+        }
+        self.emb = emb;
+        res.map(|()| self.probs.as_slice())
+    }
+
     /// Step a tape record (the Evaluator's path).
     ///
     /// # Errors
@@ -319,5 +369,24 @@ pub(crate) mod tests {
         assert_eq!(e.entities(), 2);
         let back = e.step(1, 0, 4000, &x, None).unwrap()[0];
         assert!((back - fresh).abs() < 1e-6, "evicted tenant restarts fresh");
+
+        // A whole-sequence score equals stepping a fresh tenant, and leaves states alone.
+        let evs: Vec<EventRecord> = (0..3)
+            .map(|i| EventRecord {
+                tenant_id: 9,
+                ts_ms: i * 1000,
+                obs: x.to_vec(),
+                ..EventRecord::default()
+            })
+            .collect();
+        let before = e.entities();
+        let seq = e.score_sequence(&evs).unwrap()[0];
+        assert_eq!(e.entities(), before);
+        let mut f = EventEngine::new(tiny_policy(), ComputeBudget::default(), 4);
+        let mut last = 0.0;
+        for ev in &evs {
+            last = f.step_event(ev).unwrap()[0];
+        }
+        assert!((seq - last).abs() < 1e-6);
     }
 }

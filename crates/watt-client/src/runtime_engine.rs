@@ -135,6 +135,14 @@ impl RuntimeEngine {
         self.score_into(ev, &mut out).then_some(out)
     }
 
+    /// Score one entity's whole event sequence from a fresh state (no per-entity state is
+    /// touched; see [`EventEngine::score_sequence`]). `None` when no champion serves yet.
+    #[must_use]
+    pub fn score_sequence(&self, events: &[EventRecord]) -> Option<Vec<f32>> {
+        let mut g = self.shared.engine.lock().ok()?;
+        g.as_mut()?.score_sequence(events).ok().map(<[f32]>::to_vec)
+    }
+
     /// Stop watching R2 (serving continues with the current champion).
     pub fn stop(&mut self) {
         if let Some(h) = self.watch.take() {
