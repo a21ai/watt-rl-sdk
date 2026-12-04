@@ -690,7 +690,11 @@ mod control_plane {
         same_job.capability = "other_head".into();
         let mut other_job = first.clone();
         other_job.job_id = Some("job-2".into());
-        let three = [first, same_job, other_job];
+        let mut failed = first.clone();
+        failed.job_id = None;
+        failed.run_id = Some("job-job-2".into());
+        failed.verdict = Some(Verdict::Failed);
+        let three = [first, same_job, other_job, failed];
         let counted = project_view(
             "asg-glass",
             "Squeegee",
@@ -700,8 +704,8 @@ mod control_plane {
             },
         );
         assert_eq!(
-            (counted.experiments, counted.runs),
-            (3, Some(2)),
+            (counted.experiments, counted.runs, counted.promoted),
+            (4, Some(2), 2),
             "rows per head, runs per job"
         );
         assert_eq!(
