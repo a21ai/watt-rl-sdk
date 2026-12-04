@@ -1010,6 +1010,7 @@ mod plan {
             first_ts_ms: 0,
             last_ts_ms: 9,
             capability_manifest: None,
+            spec_version: None,
         }
     }
 

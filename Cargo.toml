@@ -6,4 +6,6 @@ members = [
     "crates/watt-store",
     "crates/alloc-count",
     "crates/watt-train-schema",
+    "crates/watt-derive",
+    "crates/watt",
 ]

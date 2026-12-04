@@ -473,6 +473,8 @@ wire_object! {
         first_ts_ms: i64,
         last_ts_ms: i64,
         capability_manifest: Option<CapabilityManifest>,
+        /// [`crate::spec::ProjectSpec::version_id`] the tape was built for (labels, heads).
+        spec_version: Option<String>,
     }
 }
 

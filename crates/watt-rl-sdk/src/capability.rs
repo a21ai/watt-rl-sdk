@@ -802,23 +802,6 @@ pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
         None
     }
 
-    /// The capability's outcome for event `i` of one entity's stream: the training label of
-    /// its [`Self::head`] (`None` = undefined for this event, masked). It may read later events
-    /// (`events[i + 1..]`) up to the outcome's horizon; the Dataset builder never trains on
-    /// rows the lockbox holds.
-    fn label(&self, _events: &[crate::project::EventRecord], _i: usize) -> Option<f32> {
-        None
-    }
-
-    /// Every event's outcome for one entity at once (`out.len() == events.len()`). Override it
-    /// when outcomes are computed per entity in one pass (joins, horizons); the default calls
-    /// [`Self::label`] per event.
-    fn labels(&self, events: &[crate::project::EventRecord], out: &mut [Option<f32>]) {
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = self.label(events, i);
-        }
-    }
-
     /// Lockbox metric for this capability's head, an [`crate::eval::EvalMetric`] name
     /// (`"roc_auc"`, `"entity_roc_auc"`, `"best_f2"`, `"first_fire_f2"`, ...; `v0.9.6`).
     fn metric(&self) -> Option<&'static str> {

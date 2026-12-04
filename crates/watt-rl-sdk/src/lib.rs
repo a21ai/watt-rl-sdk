@@ -56,7 +56,6 @@ pub mod metrics;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
-pub mod project;
 pub mod quant;
 /// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
 /// run the same function).
@@ -254,6 +253,7 @@ pub use ttc::{
     LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 /// The Watt control-plane wire contract (shared with Mission Control).
+pub use watt_train_schema as schema;
 pub use watt_train_schema::control as wire;
 /// The meta-optimizer and planner (`/plan`, `Job::sweep`), shared with Mission Control.
 pub use watt_train_schema::meta as planner;

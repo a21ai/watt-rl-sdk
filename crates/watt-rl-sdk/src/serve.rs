@@ -1,5 +1,5 @@
 //! The one event-stepping path, shared by live serving (`watt_client::RuntimeEngine`) and the
-//! lockbox Evaluator ([`score_lockbox`]), so eval scores exactly what production runs.
+//! lockbox evaluation in the Watt job, so eval scores exactly what production runs.
 //!
 //! - One recurrent state per entity (`tenant_id`; all streams of an entity share it), bounded:
 //!   past `max_entities` the least recently seen entity's slot is reset and reused.
@@ -9,10 +9,9 @@
 
 use std::collections::HashMap;
 
-use crate::eval::{binary_prob, CapabilityLockboxScore};
+use crate::eval::binary_prob;
 use crate::events::EventInput;
 use crate::policy::PolicyError;
-use crate::project::{EventRecord, HeadSpec};
 use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 use crate::tape::TapeRecordRef;
 
@@ -179,78 +178,33 @@ impl EventEngine {
         Ok(&self.probs)
     }
 
-    /// Step a project event.
+    /// Step a project event (`#[derive(watt::Event)]`): its derived slot, kind, text and
+    /// entity ([`crate::event::tenant_of`]).
     ///
     /// # Errors
     /// See [`Self::step`].
-    pub fn step_event(&mut self, ev: &EventRecord) -> Result<&[f32], PolicyError> {
+    pub fn step_event<E: crate::event::Event>(&mut self, ev: &E) -> Result<&[f32], PolicyError> {
+        let n = E::OBS_DIM.min(self.obs.len());
+        self.obs.fill(0.0);
+        if n == E::OBS_DIM {
+            ev.encode(&mut self.obs[..n]);
+        }
         let mut emb = std::mem::take(&mut self.emb);
         emb.clear();
-        let e = ev.emb.as_ref().map(|(s, q)| {
+        let scale = ev.text().map(|(s, q)| {
             emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
-            *s
+            s
         });
         let r = self
-            .step(
-                ev.tenant_id,
-                ev.stream_id,
-                ev.ts_ms,
-                &ev.obs,
-                e.map(|s| (s, emb.as_slice())),
+            .step_loaded(
+                crate::event::tenant_of(ev.entity()),
+                ev.kind(),
+                ev.ts_ms(),
+                scale.map(|s| (s, emb.as_slice())),
             )
             .map(<[f32]>::len);
         self.emb = emb;
         r.map(|n| &self.probs[..n])
-    }
-
-    /// Score one entity's whole event sequence from a fresh state, without touching the
-    /// per-entity states (`dt` from consecutive events). For callers that re-score histories or
-    /// prefixes of them; returns per-head P(class 1) after the last event (`NaN` when empty).
-    ///
-    /// # Errors
-    /// See [`Self::step`].
-    pub fn score_sequence(&mut self, events: &[EventRecord]) -> Result<&[f32], PolicyError> {
-        let mut state = self.policy.new_state(1);
-        self.probs.fill(f32::NAN);
-        let mut prev: Option<i64> = None;
-        let mut emb = std::mem::take(&mut self.emb);
-        let mut res = Ok(());
-        for ev in events {
-            let n = ev.obs.len().min(self.obs.len());
-            self.obs[..n].copy_from_slice(&ev.obs[..n]);
-            self.obs[n..].fill(0.0);
-            emb.clear();
-            let scale = ev.emb.as_ref().map(|(s, q)| {
-                emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
-                *s
-            });
-            let dt_s = prev.map_or(0.0, |p| (ev.ts_ms.saturating_sub(p)).max(0) as f32 / 1000.0);
-            prev = Some(ev.ts_ms);
-            let input = EventInput {
-                stream_id: ev.stream_id,
-                tenant_id: ev.tenant_id,
-                dt_s,
-                emb_i8: scale.map(|s| (s, emb.as_slice())),
-            };
-            let probs = &mut self.probs;
-            if let Err(e) = self.policy.step_event(
-                &self.obs,
-                &input,
-                &mut state,
-                self.budget,
-                &mut self.scratch,
-                |h, out| {
-                    if let Some(p) = probs.get_mut(h) {
-                        *p = binary_prob(out);
-                    }
-                },
-            ) {
-                res = Err(e);
-                break;
-            }
-        }
-        self.emb = emb;
-        res.map(|()| self.probs.as_slice())
     }
 
     /// Step a tape record (the Evaluator's path).
@@ -262,62 +216,6 @@ impl EventEngine {
         self.obs[n..].fill(0.0);
         self.step_loaded(rec.tenant_id, rec.stream_id, rec.ts_ms, rec.emb_i8_raw())
     }
-}
-
-/// Score every head on lockbox records (shards in day order, records in file order) with the
-/// same stepping path as production. Head `i` of `heads` is model head `i` and dataset label
-/// slot `i` (WT02 action; `-1` = masked). Every record steps the model; only labeled ones
-/// count.
-#[must_use]
-pub fn score_lockbox(
-    engine: &mut EventEngine,
-    records: &[&[u8]],
-    heads: &[HeadSpec<'_>],
-) -> Vec<CapabilityLockboxScore> {
-    let k = heads.len();
-    let mut preds: Vec<Vec<f32>> = vec![Vec::new(); k];
-    let mut labels: Vec<Vec<f32>> = vec![Vec::new(); k];
-    let mut ents: Vec<Vec<u64>> = vec![Vec::new(); k];
-    let mut content = crate::elo::LockboxHasher::new();
-    for raw in records {
-        content.record(raw);
-        let Ok(rec) = TapeRecordRef::decode(raw) else {
-            continue;
-        };
-        let Ok(p) = engine.step_record(&rec) else {
-            continue;
-        };
-        for i in 0..k {
-            let Some(y) = rec.action(i).filter(|a| *a >= 0) else {
-                continue;
-            };
-            preds[i].push(p.get(i).copied().unwrap_or(f32::NAN));
-            labels[i].push(y as f32);
-            ents[i].push(u64::from(rec.tenant_id));
-        }
-    }
-    let lc = crate::leakage::LeakageConfig::default();
-    heads
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let candidate = h.metric.compute_grouped(&preds[i], &labels[i], &ents[i]);
-            let rows = labels[i].len();
-            CapabilityLockboxScore {
-                capability: h.capability.to_string(),
-                metric: h.metric,
-                rows,
-                candidate,
-                live_baseline: None,
-                leak_suspected: rows >= lc.min_rows && h.metric.is_implausible(candidate, &lc),
-                lockbox_hash: {
-                    let mut c = content;
-                    c.split_def(&format!("{}|head={i}|{:?}", h.capability, h.metric));
-                    c.finish()
-                },
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -369,24 +267,5 @@ pub(crate) mod tests {
         assert_eq!(e.entities(), 2);
         let back = e.step(1, 0, 4000, &x, None).unwrap()[0];
         assert!((back - fresh).abs() < 1e-6, "evicted tenant restarts fresh");
-
-        // A whole-sequence score equals stepping a fresh tenant, and leaves states alone.
-        let evs: Vec<EventRecord> = (0..3)
-            .map(|i| EventRecord {
-                tenant_id: 9,
-                ts_ms: i * 1000,
-                obs: x.to_vec(),
-                ..EventRecord::default()
-            })
-            .collect();
-        let before = e.entities();
-        let seq = e.score_sequence(&evs).unwrap()[0];
-        assert_eq!(e.entities(), before);
-        let mut f = EventEngine::new(tiny_policy(), ComputeBudget::default(), 4);
-        let mut last = 0.0;
-        for ev in &evs {
-            last = f.step_event(ev).unwrap()[0];
-        }
-        assert!((seq - last).abs() < 1e-6);
     }
 }
