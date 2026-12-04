@@ -15,6 +15,8 @@ tensors and metadata, a champion from your new exporter works in `Mind` as soon 
 | `temperature` | calibration temperature on the bool head and the act head |
 | `memory_hier_group` | `memory = hier`, group tier only (`global.hidden = 0`) |
 | `memory_hier_group_global` | `memory = hier`, group tier + global tier |
+| `act_mask` | `act_mask = decision` on the `memory_hier_group_global` shape (section 1c) |
+| `rank` | a rank head `pick` (`actor.3 [H,1]`) and per-group candidate orderings (section 1d) |
 | `memory_hier_trainer` | **exported by `watt-train`** from its own forward (see below) |
 
 `memory_hier_trainer/trainer_fixture.json` is the other direction: `watt-train`'s reference
@@ -108,6 +110,24 @@ Heads, from the features `x`:
   `v = Σ probs * q`, `advantage = q - v`, `choose = argmax q`. Without Q: `q`, `v` and
   `advantage` are `null` and `choose = argmax logits`.
 
+### 1c. Act mask (`act_mask = decision`)
+
+Before step 3, on every event with `"global": false` whose `kind` is an act's decision kind
+(`reply` decides at `A`), zero that act's choice slots in `obs`: its `field` (`channel`, slots
+`[2, 5)` here; `FieldSpec.slot .. slot + width` in `spec.json`), or every factor field for a
+factored act. `obs` in `events.json` is the **unmasked** encoding. The masked `obs` is what
+everything reads: `enc`, the event tokens and the tier `x_aug`. Global records (events 2, 6,
+10 are global kind-`A` records) are never masked; kind-`B` events are not masked.
+
+### 1d. Rank heads (`rank`)
+
+`pick` is head `k = 3` (#outcomes + #acts + 0): `score = x · actor.3.weight + actor.3.bias`
+(raw, no transform; `head_kinds` entry `continuous`), compared as `reads[].pick.score`.
+`expected.json` → `rankings`: per decision event (kind `A`), `candidates` = the later kind-`B`
+events of its `group` up to that group's next decision, `scores` = each candidate entity's
+score read right after its own event, `order` = `candidates` sorted by score descending.
+Neighbouring scores differ by more than 1e-3, so your order must match exactly.
+
 ## 2. Exporter parity: export our weights from your trainer
 
 For each case, load the tensors from `champion.safetensors` into your model (or set the same
@@ -116,7 +136,7 @@ weights), export with your exporter for the case's `spec.json`, and compare with
 - every tensor: same name, shape, dtype and **byte-identical** data;
 - every `__metadata__` key and value identical (`arch`, `obs_dim`, `hidden`, `layers`, `loops`,
   `head_names`, `head_kinds`, plus `quantiles.{k}`, `quantile_monotone.{k}`, `memory`,
-  `group.hidden`, `global.hidden`, `group.layers`, `global.layers`). The retired `scope.{k}`
+  `group.hidden`, `global.hidden`, `group.layers`, `global.layers`, `act_mask`). The retired `scope.{k}`
   key must not appear: `Mind` rejects it.
 
 Compare per tensor and per key, not whole files: JSON key order and header padding may
@@ -125,7 +145,7 @@ differ between writers, and `Mind` does not depend on them.
 **Head index `k`** in every key (`actor.{k}`, `q.{k}`, `v.{k}`, `temperature.{k}`,
 `quantiles.{k}`, `quantile_monotone.{k}`) is the head's position in spec order:
 all `outcomes`, then all `acts`, then all `ranks`. Here: `0 = alert`, `1 = amount`,
-`2 = reply`.
+`2 = reply`, and in `rank` also `3 = pick` (`actor.3.*`).
 
 ## Regenerating (SDK side)
 

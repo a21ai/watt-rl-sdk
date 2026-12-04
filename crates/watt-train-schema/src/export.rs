@@ -39,6 +39,11 @@
 //!   metadata [`tier_hidden`]`(t)` = `H_t` (`global.hidden = 0` or absent: no global tier and no
 //!   `global.*` / `fuse.global.*`) and [`tier_layers`]`(t)` = `"1"`. [`MEMORY`] absent or
 //!   [`MEMORY_ENTITY`]: none of these keys exist and the champion serves as before.
+//! - **Act mask** (champion-wide): metadata [`ACT_MASK`] = [`ACT_MASK_DECISION`] zeroes, on
+//!   every non-global event whose kind is an act's decision `kind`, that act's own choice
+//!   slots (its `field`, or every factor field) in the event features before anything reads
+//!   them (entity encoder, event tokens, the tier input). Other fields are untouched. Absent:
+//!   no mask; any other value is rejected.
 //! - **Retired:** per-head `scope.{k}` ([`RETIRED_SCOPE`]); `ActDef.scope` names only the stream
 //!   the reward query reads. `Mind` rejects a champion carrying it.
 
@@ -150,6 +155,11 @@ pub fn tier_mingru_bias(t: &str) -> String {
 pub fn fuse_weight(t: &str) -> String {
     format!("fuse.{t}.weight")
 }
+
+/// Metadata: the act mask ([`ACT_MASK_DECISION`]; absent = no mask).
+pub const ACT_MASK: &str = "act_mask";
+/// [`ACT_MASK`] value: zero each act's choice slots on its decision events.
+pub const ACT_MASK_DECISION: &str = "decision";
 
 /// [`quantile_monotone`] value: sort the raw outputs ascending.
 pub const MONOTONE_SORT: &str = "sort";

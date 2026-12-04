@@ -6,7 +6,7 @@
 //!   byte-compares them with the committed files. `WATT_GOLDEN_REGEN=1` rewrites them instead.
 //! - [`mind_matches_golden`] loads every committed case through the public API (`Mind::new`,
 //!   `observe`, which routes global events to `observe_global`, the accessors) and compares
-//!   with `expected.json` within [`TOL`].
+//!   with `expected.json` within [`TOL`], plus the `rank` case's per-group orderings.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::mind::{Act, Mind};
 use watt_train_schema::export as key;
 use watt_train_schema::json::{self, Value};
-use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
+use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, RankDef, Scope};
 
 #[path = "support/champion.rs"]
 mod support;
@@ -31,6 +31,25 @@ const CHOICES: usize = 3;
 const LEVELS: [f64; 3] = [0.1, 0.5, 0.9];
 /// The entities every step reads (all of them).
 const ENTITIES: [u64; 3] = [1, 2, 3];
+/// The `rank` case's entities: decision makers and candidates.
+const RANK_ENTITIES: [u64; 6] = [1, 2, 3, 4, 5, 6];
+/// The `rank` case's events: `(entity, group, kind)`, kind `A` = decision, `B` = candidate.
+const RANK_EVENTS: [(u64, u64, u16); 12] = [
+    (1, 10, 0),
+    (2, 10, 1),
+    (3, 10, 1),
+    (4, 10, 1),
+    (5, 11, 0),
+    (6, 11, 1),
+    (2, 11, 1),
+    (3, 11, 1),
+    (1, 10, 0),
+    (4, 10, 1),
+    (6, 10, 1),
+    (2, 10, 1),
+];
+/// Smallest gap between neighbouring candidate scores of a ranking (orders stable under `TOL`).
+const RANK_GAP: f64 = 1e-3;
 const KINDS: [&str; 2] = ["A", "B"];
 /// `memory = hier` cases carry event tokens: `V_type = KINDS`, `V_ent` buckets, no text.
 const V_ENT: usize = 4;
@@ -139,6 +158,10 @@ struct Case {
     temp: Option<(f32, f32)>,
     /// `memory = "hier"` with `(group.hidden, global.hidden)`.
     hier: Option<(usize, usize)>,
+    /// `act_mask = "decision"`.
+    mask: bool,
+    /// A rank head `pick` (`actor.3`, decision `A`, candidate `B`) and [`RANK_EVENTS`].
+    rank: bool,
 }
 
 const fn case(name: &'static str, about: &'static str) -> Case {
@@ -151,6 +174,17 @@ const fn case(name: &'static str, about: &'static str) -> Case {
         v: false,
         temp: None,
         hier: None,
+        mask: false,
+        rank: false,
+    }
+}
+
+/// The entities every step of `c` reads.
+const fn entities(c: &Case) -> &'static [u64] {
+    if c.rank {
+        &RANK_ENTITIES
+    } else {
+        &ENTITIES
     }
 }
 
@@ -244,11 +278,57 @@ fn cases() -> Vec<Case> {
                  out of the entities' dt chains.",
             )
         },
+        Case {
+            hier: Some((6, 4)),
+            mask: true,
+            ..case(
+                "act_mask",
+                "`act_mask = decision` on `memory_hier_group_global`'s champion shape: on every \
+                 non-global event of kind `A` (the decision kind of act `reply`, field \
+                 `channel`), the `channel` slots (obs[2..5]) are zeroed before anything reads \
+                 the features: the entity encoder and the group tier's augmented input both \
+                 see the masked obs. `amount` and `urgent` are untouched. Global records are \
+                 never masked (events 2, 6 and 10 are global kind-`A` records and keep their \
+                 channel). Kind `B` events are not masked. `events.json` `obs` is the unmasked \
+                 encoding; apply the mask yourself.",
+            )
+        },
+        Case {
+            rank: true,
+            ..case(
+                "rank",
+                "A rank head `pick` (decision `A`, candidate `B`, head 3 = after the 2 outcomes \
+                 and 1 act): `actor.3.weight [H,1]`, `actor.3.bias [1]`, `head_kinds` \
+                 `continuous`; its raw output is the candidate's score (`reads[].pick.score`, \
+                 `Mind::p`). Entities 1..6; groups 10 and 11 carry candidate sets (no memory \
+                 tiers: the group does not enter the trunk). `expected.json` `rankings`: per \
+                 decision event, the candidate events of its group up to that group's next \
+                 decision, each candidate's score read right after its own event, and `order` \
+                 = the candidate events sorted by score descending (neighbouring scores differ \
+                 by more than 1e-3, so the order is stable under the tolerance).",
+            )
+        },
     ]
 }
 
 /// The event sequence of `c` (integer arithmetic only, so bytes never depend on libm).
 fn events(c: &Case) -> Vec<Ev> {
+    if c.rank {
+        return RANK_EVENTS
+            .iter()
+            .enumerate()
+            .map(|(i, &(entity, g, kind))| Ev {
+                entity,
+                group: Some(g),
+                global: false,
+                ts: 1_700_000_000_000 + i as i64 * 90_000,
+                kind,
+                amount: ((i * 29 % 37) as f32 - 18.0) / 4.0,
+                urgent: i % 3 == 2,
+                channel: (i % 3) as u16,
+            })
+            .collect();
+    }
     const ORDER: [u64; 12] = [1, 2, 1, 3, 2, 2, 1, 3, 3, 1, 2, 1];
     (0..ORDER.len())
         .map(|i| {
@@ -302,7 +382,16 @@ fn spec(c: &Case) -> ProjectSpec {
             scope: Scope::Entity,
             propensity: None,
         }],
-        ranks: Vec::new(),
+        ranks: if c.rank {
+            vec![RankDef {
+                name: "pick".into(),
+                decision: "A".into(),
+                candidate: "B".into(),
+                relevance: "value(amount).sum().over(1d)".into(),
+            }]
+        } else {
+            Vec::new()
+        },
         simulator: None,
         latency_us: None,
     }
@@ -350,6 +439,10 @@ fn tensors(c: &Case) -> Vec<Tensor> {
         t.push(tensor(key::actor_weight(k), vec![H, width], scale));
         t.push(tensor(key::actor_bias(k), vec![width], 0.5));
     }
+    if c.rank {
+        t.push(tensor(key::actor_weight(3), vec![H, 1], 2.0));
+        t.push(tensor(key::actor_bias(3), vec![1], 0.5));
+    }
     if c.q {
         t.push(tensor(key::q_weight(2), vec![H, CHOICES], 3.0));
         t.push(tensor(key::q_bias(2), vec![CHOICES], 0.5));
@@ -387,6 +480,15 @@ fn tiers(c: &Case) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+/// `s` for the `rank` case, else nothing.
+const fn rank_suffix(c: &Case, s: &'static str) -> &'static str {
+    if c.rank {
+        s
+    } else {
+        ""
+    }
+}
+
 fn metadata(c: &Case) -> Vec<(String, String)> {
     let mut m: Vec<(String, String)> = [
         ("arch", "mingru".to_string()),
@@ -394,12 +496,24 @@ fn metadata(c: &Case) -> Vec<(String, String)> {
         ("hidden", H.to_string()),
         ("layers", "1".into()),
         ("loops", "1".into()),
-        ("head_names", "alert,amount,reply".into()),
-        ("head_kinds", "binary,continuous,discrete".into()),
+        (
+            "head_names",
+            format!("alert,amount,reply{}", rank_suffix(c, ",pick")),
+        ),
+        (
+            "head_kinds",
+            format!(
+                "binary,continuous,discrete{}",
+                rank_suffix(c, ",continuous")
+            ),
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    if c.mask {
+        m.push((key::ACT_MASK.into(), key::ACT_MASK_DECISION.into()));
+    }
     if let Some(mono) = c.mono {
         let csv: Vec<String> = c.levels.iter().map(ToString::to_string).collect();
         m.push((key::quantiles(1), csv.join(",")));
@@ -495,6 +609,8 @@ struct Outputs {
     q: Option<Vec<f64>>,
     v: Option<f64>,
     choose: usize,
+    /// The rank head's score (`rank` case).
+    score: Option<f64>,
     /// Raw outputs, for the generator's coverage checks.
     raw_amount: Vec<f64>,
     logit_best: usize,
@@ -607,7 +723,11 @@ impl<'a> Reference<'a> {
 
     /// Step `e`; returns `(group term fused, global term fused)`.
     fn observe(&mut self, e: &Ev) -> (bool, bool) {
-        let obs: Vec<f64> = obs_of(e).iter().map(|&v| f64::from(v)).collect();
+        let mut obs: Vec<f64> = obs_of(e).iter().map(|&v| f64::from(v)).collect();
+        // The act mask: `reply` decides at kind `A` (index 0) on `channel` (slots 2..5).
+        if self.c.mask && !e.global && e.kind == 0 {
+            obs[2..OBS].fill(0.0);
+        }
         let (hier, global) = (self.c.hier.is_some(), self.c.hier.is_some_and(|t| t.1 > 0));
         if e.global {
             assert!(global, "global events need a global tier");
@@ -679,6 +799,13 @@ impl<'a> Reference<'a> {
             }
         });
         Outputs {
+            score: c.rank.then(|| {
+                linear(
+                    x,
+                    self.w(&key::actor_weight(3)),
+                    self.w(&key::actor_bias(3)),
+                )[0]
+            }),
             alert_p,
             amount_p,
             quantiles,
@@ -739,10 +866,18 @@ fn events_json(evs: &[Ev]) -> String {
     s
 }
 
-fn read_json(entity: u64, r: Option<&Outputs>) -> String {
+fn read_json(entity: u64, r: Option<&Outputs>, rank: bool) -> String {
+    let pick = |v: String| {
+        if rank {
+            format!(", \"pick\": {v}")
+        } else {
+            String::new()
+        }
+    };
     let Some(own) = r else {
         return format!(
-            "{{\"entity\": {entity}, \"alert\": null, \"amount\": null, \"reply\": null}}"
+            "{{\"entity\": {entity}, \"alert\": null, \"amount\": null, \"reply\": null{}}}",
+            pick("null".into())
         );
     };
     let reply = opt(Some(own), |o| {
@@ -761,10 +896,11 @@ fn read_json(entity: u64, r: Option<&Outputs>) -> String {
     });
     format!(
         "{{\"entity\": {entity}, \"alert\": {{\"p\": {}}}, \"amount\": {{\"p\": {}, \
-         \"quantiles\": {}}}, \"reply\": {reply}}}",
+         \"quantiles\": {}}}, \"reply\": {reply}{}}}",
         f(own.alert_p),
         f(own.amount_p),
-        opt(own.quantiles.as_deref(), list)
+        opt(own.quantiles.as_deref(), list),
+        pick(opt(own.score, |v| format!("{{\"score\": {}}}", f(v))))
     )
 }
 
@@ -773,19 +909,24 @@ fn read_json(entity: u64, r: Option<&Outputs>) -> String {
 fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     let mut r = Reference::new(c, t);
     let mut s = format!(
-        "{{\n\"tolerance\": {TOL:e},\n\"heads\": [\"alert\", \"amount\", \"reply\"],\n\"steps\": [\n"
+        "{{\n\"tolerance\": {TOL:e},\n\"heads\": [\"alert\", \"amount\", \"reply\"{}],\n\"steps\": [\n",
+        rank_suffix(c, ", \"pick\"")
     );
+    // Score of each event's entity right after the event (`rank` case).
+    let mut scores = Vec::new();
     let (mut crossed, mut q_differs) = (false, false);
     // Entity steps with / without a fused group term and with / without a global term.
     let mut fused = [[false; 2]; 2];
     for (i, e) in evs.iter().enumerate() {
         let (grp, glb) = r.observe(e);
+        scores.push(r.read(e.entity).and_then(|o| o.score));
         if !e.global {
             fused[0][usize::from(grp)] = true;
             fused[1][usize::from(glb)] = true;
         }
         let _ = writeln!(s, "  {{\"event\": {i}, \"reads\": [");
-        for (j, &ent) in ENTITIES.iter().enumerate() {
+        let ents = entities(c);
+        for (j, &ent) in ents.iter().enumerate() {
             let read = r.read(ent);
             if let Some(own) = read {
                 assert!(
@@ -796,13 +937,49 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
                 crossed |= own.raw_amount.windows(2).any(|p| p[0] > p[1]);
                 q_differs |= own.q.is_some() && own.choose != own.logit_best;
             }
-            let sep = if j + 1 == ENTITIES.len() { "" } else { "," };
-            let _ = writeln!(s, "    {}{sep}", read_json(ent, read));
+            let sep = if j + 1 == ents.len() { "" } else { "," };
+            let _ = writeln!(s, "    {}{sep}", read_json(ent, read, c.rank));
         }
         let sep = if i + 1 == evs.len() { "" } else { "," };
         let _ = writeln!(s, "  ]}}{sep}");
     }
+    if c.rank {
+        s.push_str("],\n\"rankings\": [\n");
+        let sets = rank_sets(evs);
+        for (n, (d, cands)) in sets.iter().enumerate() {
+            let sc: Vec<f64> = cands.iter().map(|&i| scores[i].unwrap()).collect();
+            let mut order = cands.clone();
+            order.sort_by(|&a, &b| scores[b].unwrap().total_cmp(&scores[a].unwrap()));
+            let gap = order
+                .windows(2)
+                .map(|w| scores[w[0]].unwrap() - scores[w[1]].unwrap())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                gap > RANK_GAP,
+                "rank: ranking {n} order unstable (gap {gap})"
+            );
+            let idx = |v: &[usize]| format!("{v:?}");
+            let _ = writeln!(
+                s,
+                "  {{\"group\": {}, \"decision\": {d}, \"candidates\": {}, \"scores\": {}, \
+                 \"order\": {}}}{}",
+                evs[*d].group.unwrap(),
+                idx(cands),
+                list(&sc),
+                idx(&order),
+                if n + 1 == sets.len() { "" } else { "," }
+            );
+        }
+        assert!(sets.len() >= 3 && sets.iter().all(|s| s.1.len() >= 3));
+    }
     s.push_str("]\n}\n");
+    if c.mask {
+        let masked = |g: bool| evs.iter().any(|e| e.global == g && e.kind == 0);
+        assert!(
+            masked(false) && masked(true),
+            "act_mask: masked and global A events"
+        );
+    }
     if c.mono.is_some() {
         assert!(crossed, "{}: raw quantile outputs must cross", c.name);
     }
@@ -821,13 +998,29 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     s
 }
 
+/// Ranking sets of the `rank` case: each decision event (kind `A`) with the candidate events
+/// (kind `B`) of its group up to that group's next decision.
+fn rank_sets(evs: &[Ev]) -> Vec<(usize, Vec<usize>)> {
+    let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, e) in evs.iter().enumerate() {
+        if e.kind == 0 {
+            sets.push((i, Vec::new()));
+        } else if let Some(set) = sets.iter_mut().rev().find(|s| evs[s.0].group == e.group) {
+            set.1.push(i);
+        }
+    }
+    sets
+}
+
 fn readme(c: &Case) -> String {
     format!(
         "# Golden case `{}`\n\n{} Load `champion.safetensors` with `spec.json`, feed \
          `events.json` in order and, after every event, compare each head's outputs for \
          entities {:?} with `expected.json` within {TOL:e} absolute. Generated by \
          `crates/watt-rl-sdk/tests/golden.rs`; do not edit.\n",
-        c.name, c.about, ENTITIES
+        c.name,
+        c.about,
+        entities(c)
     )
 }
 
@@ -999,8 +1192,11 @@ fn check_case(dir: &Path) -> f32 {
         worst: 0.0,
     };
     let mut buf = [0.0f32; 16];
+    let pick = spec.ranks.first().map(|r| mind.head(&r.name).unwrap());
+    let mut scores = Vec::new();
     for (e, step) in events.iter().zip(steps) {
         mind.observe(e).unwrap();
+        scores.push(pick.and_then(|h| mind.p(h, e.entity)));
         for r in items(field(step, "reads")) {
             let ent: u64 = num(field(r, "entity"));
             for o in &spec.outcomes {
@@ -1022,6 +1218,23 @@ fn check_case(dir: &Path) -> f32 {
                 let act = mind.act(&a.name).unwrap();
                 check_act(&mind, &mut ck, act, ent, field(r, &a.name));
             }
+            for rk in &spec.ranks {
+                let want = field(r, &rk.name);
+                let got = ck.some("score", mind.p(mind.head(&rk.name).unwrap(), ent), want);
+                if let Some(v) = got {
+                    ck.near("score", v, field(want, "score"));
+                }
+            }
+        }
+    }
+    if let Some(sets) = opt_field(&expected, "rankings") {
+        for set in items(sets) {
+            let idx = |k: &str| -> Vec<usize> { items(field(set, k)).iter().map(num).collect() };
+            let mut cands = idx("candidates");
+            let got: Vec<f32> = cands.iter().map(|&i| scores[i].unwrap()).collect();
+            ck.all("ranking scores", &got, field(set, "scores"));
+            cands.sort_by(|&a, &b| scores[b].unwrap().total_cmp(&scores[a].unwrap()));
+            assert_eq!(cands, idx("order"), "{}: ranking order", ck.case);
         }
     }
     ck.worst
@@ -1071,7 +1284,7 @@ fn mind_matches_golden() {
         .filter(|p| p.is_dir() && !p.ends_with(TRAINER_CASE))
         .collect();
     dirs.sort();
-    assert!(dirs.len() >= 8, "missing golden cases: {dirs:?}");
+    assert!(dirs.len() >= 10, "missing golden cases: {dirs:?}");
     for d in &dirs {
         let worst = check_case(d);
         let name = d.file_name().unwrap().to_string_lossy();
