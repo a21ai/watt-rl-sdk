@@ -137,9 +137,8 @@ pub fn runs(rows: &[LedgerRow]) -> Vec<Run> {
 /// # Errors
 /// Missing `WATT_*` configuration or transport failures.
 pub fn fetch() -> Result<Vec<Run>, String> {
-    let control = watt_client::WattControlClient::new(&watt_client::WattConfig::from_env(Some(
-        "watt-ledger",
-    ))?);
+    let control =
+        watt_client::WattControlClient::new(&watt_client::WattConfig::from_env(Some("watt-rl"))?);
     Ok(runs(&control.fetch_all_ledgers()?))
 }
 

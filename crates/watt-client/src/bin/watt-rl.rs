@@ -36,16 +36,22 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
     ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
-    ("try", "<project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']", "train on an edited copy of the project's spec (operator key); its jobs never promote, follow with runs"),
-    ("train", "<project> [--model M]", "start a training sweep (operator key; the one way training starts); prints job ids, follow with runs"),
-    ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator key; ledgered)"),
+    ("try", "<project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']", "train on an edited copy of the project's spec (operator rights); its jobs never promote, follow with runs"),
+    ("train", "<project> [--model M]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs"),
+    ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
+    ("version", "", "this binary's git sha and build date (also --version)"),
+    ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
 ];
 
 /// `watt-rl --help` (every command) or `watt-rl <command> --help` (one).
 fn help(cmd: Option<&str>) -> String {
     let mut out = String::new();
     for (name, usage, what) in COMMANDS.iter().filter(|c| cmd.is_none_or(|n| n == c.0)) {
-        let _ = writeln!(out, "watt-rl {name} {usage}\n    {what}");
+        let _ = writeln!(
+            out,
+            "{}\n    {what}",
+            format!("watt-rl {name} {usage}").trim_end()
+        );
     }
     if cmd.is_none() {
         out.push_str("Every command takes --json (errors too: {\"error\":...} on stdout only, non-zero exit).\n");
@@ -119,6 +125,8 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
+        Some("--version" | "version") => Ok(version()),
+        Some("self-update") => self_update(),
         _ => Err(USAGE.to_string()),
     }
 }
@@ -480,20 +488,15 @@ fn grid(header: &[String], cells: &[Vec<String>], indent: usize, out: &mut Strin
 
 // ------------------------------------------------------------------------------- Watt APIs
 
-/// `train`, `try` and `rollback` change what Watt runs or serves: they carry the operator key
-/// (`operator: Some(command)`); every read carries the read key.
+/// One key for every command (`WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`);
+/// `train`, `try` and `rollback` (`operator: Some(command)`) need operator rights on it.
 fn http(
     method: &str,
     path: &str,
     body: Option<&str>,
     operator: Option<&str>,
 ) -> Result<String, String> {
-    let cfg = match operator {
-        None => WattConfig::from_env(Some("watt-rl"))?,
-        Some(cmd) => {
-            WattConfig::operator_from_env(Some("watt-rl")).ok_or_else(|| operator_key(cmd))?
-        }
-    };
+    let cfg = WattConfig::from_env(Some("watt-rl"))?;
     let url = format!("{}{path}", cfg.base_url.trim_end_matches('/'));
     let req = cfg
         .agent()
@@ -525,9 +528,48 @@ fn http(
     })
 }
 
+fn version() -> String {
+    format!(
+        "{{\"sha\":{},\"built\":{}}}",
+        js(env!("WATT_RL_SHA")),
+        js(env!("WATT_RL_DATE"))
+    )
+}
+
+/// Re-point the shared install (`$WATT_RL_LINK`, default `/opt/homebrew/bin/watt-rl`) at the
+/// newest `watt-rl-<sha>` in `~/.area21/bin/watt-rl-releases` (`scripts/release-cli.sh` puts
+/// each wip/next build there), so every agent runs the same binary.
+fn self_update() -> Result<String, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
+    let dir = std::path::Path::new(&home).join(".area21/bin/watt-rl-releases");
+    let link = std::env::var("WATT_RL_LINK").unwrap_or_else(|_| "/opt/homebrew/bin/watt-rl".into());
+    let newest = std::fs::read_dir(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("watt-rl-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
+        .ok_or_else(|| format!("no watt-rl-<sha> build in {}", dir.display()))?;
+    let current = std::fs::read_link(&link).ok();
+    if current.as_deref() == Some(newest.as_path()) {
+        return Ok(format!(
+            "{{\"up_to_date\":{}}}",
+            js(&newest.display().to_string())
+        ));
+    }
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&newest, &link).map_err(|e| format!("{link}: {e}"))?;
+    Ok(format!(
+        "{{\"link\":{},\"now\":{}}}",
+        js(&link),
+        js(&newest.display().to_string())
+    ))
+}
+
 fn operator_key(cmd: &str) -> String {
     format!(
-        "{cmd} needs the operator key (WATT_OPERATOR_KEY / ~/.config/watt/operator.key); \
+        "{cmd} needs operator rights on your key (~/.config/watt/watt-rl.key); \
          keys are minted by ops — ask ops"
     )
 }

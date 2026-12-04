@@ -1099,7 +1099,7 @@ mod cli {
     const TRAIN_REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"1001","name":"toy-c0","feature":"distill","arch":"mingru","hidden":128},{"job_id":"1002","name":"toy-c1","feature":"moe","arch":"deltanet","hidden":256}],"refused":[{"feature":"larger","reason":"over the latency budget"}],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
 
     #[test]
-    fn train_starts_a_sweep_with_the_operator_key() {
+    fn train_starts_a_sweep_with_an_operator_key() {
         let busy = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&busy);
         let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
@@ -1117,27 +1117,27 @@ mod cli {
             ("WATT_BASE_URL", mock.base.as_str()),
             ("WATT_API_KEY", "tok"),
         ];
-        // The read key alone: fail fast, before any request.
+        // A key without operator rights: Mission Control answers 403.
         let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &read);
         assert!(
-            !ok && err.contains("train needs the operator key (WATT_OPERATOR_KEY")
+            !ok && err.contains("train needs operator rights on your key")
                 && err.contains("ask ops"),
             "{err}"
         );
-        // A key Mission Control refuses (403): the same message.
+        // Any refused key: the same message.
         let wrong = [
             ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_OPERATOR_KEY", "nope"),
+            ("WATT_API_KEY", "nope"),
         ];
         let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &wrong);
-        assert!(!ok && err.contains("train needs the operator key"), "{err}");
-        // WATT_OPERATOR_KEY_FILE; --json prints the reply as is.
+        assert!(!ok && err.contains("train needs operator rights"), "{err}");
+        // WATT_API_KEY_FILE; --json prints the reply as is.
         let key = tmp("operator_key").join("operator.key");
         std::fs::write(&key, "op\n").unwrap();
         let key = key.display().to_string();
         let env = [
             ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_OPERATOR_KEY_FILE", key.as_str()),
+            ("WATT_API_KEY_FILE", key.as_str()),
         ];
         let (ok, out, err) = cli(&["train", "toy", "--model", "Gen", "--json"], &env);
         assert!(ok, "{err}");
@@ -1180,17 +1180,20 @@ mod cli {
                 String::from_utf8_lossy(body).into_owned(),
             ));
             match (m, path) {
-                ("op:GET", "/v1/projects/toy/spec") => json(200, &served),
+                (m, "/v1/projects/toy/spec") if m.ends_with(":GET") => json(200, &served),
                 ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
                 ("op:POST", p) if p.starts_with("/v1/projects/toy/train?model=Gen&spec=") => {
                     json(200, TRAIN_REPLY)
+                }
+                (m, _) if m.ends_with(":POST") => {
+                    json(403, "{\"error\":\"operator key required\"}")
                 }
                 _ => json(404, "{}"),
             }
         }));
         let env = [
             ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_OPERATOR_KEY", "op"),
+            ("WATT_API_KEY", "op"),
         ];
         let q = "occurs(JobBooked).within(2d).at(Inbound)";
         let edit = format!("alert={q}");
@@ -1258,10 +1261,10 @@ mod cli {
         );
         assert!(!ok && err.contains("Nope"), "{err}");
         assert!(
-            seen.lock().unwrap().iter().all(|r| r.0 == "op:GET"),
+            seen.lock().unwrap().iter().all(|r| r.0.ends_with(":GET")),
             "no spec stored on a bad edit"
         );
-        // The operator key is required.
+        // Operator rights are required.
         let (ok, _, err) = cli(
             &["try", "toy", "--outcome", &edit],
             &[
@@ -1269,7 +1272,7 @@ mod cli {
                 ("WATT_API_KEY", "tok"),
             ],
         );
-        assert!(!ok && err.contains("try needs the operator key"), "{err}");
+        assert!(!ok && err.contains("try needs operator rights"), "{err}");
     }
 
     #[test]
@@ -1289,7 +1292,7 @@ mod cli {
         }));
         let env = [
             ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_OPERATOR_KEY", "op"),
+            ("WATT_API_KEY", "op"),
         ];
         let (ok, _, err) = cli(
             &[

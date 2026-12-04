@@ -6,6 +6,8 @@ sealed lockbox and promotes. You serve the champion with `Mind`. There are no hy
 
 **Full walkthrough: [docs/QUICKSTART.md](docs/QUICKSTART.md).**
 
+**Agents: run `watt-rl`; never build it yourself.** Every agent shares one install (`watt-rl --version` shows the build; `watt-rl self-update` moves to the newest). No per-project setup: one key at `~/.config/watt/watt-rl.key`.
+
 ## Start from zero: `watt-rl init`
 
 ```sh
@@ -76,8 +78,7 @@ watt-rl runs acme-alerts                 # follow them
 
 | What | Where |
 |---|---|
-| API key | `WATT_API_KEY`, else `WATT_API_KEY_FILE=<path>`, else `~/.config/watt/<service>.key` (`<service>` = project name for `sync`, `watt-rl` for the CLI) |
-| Operator key (`watt-rl train`, `try`, `rollback`) | `WATT_OPERATOR_KEY`, else `WATT_OPERATOR_KEY_FILE=<path>`, else `~/.config/watt/operator.key`. Read commands use the API key. Ops mint operator keys: ask ops. |
+| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback` need operator rights on it. Keys are minted by ops: ask ops. |
 | R2 content store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY` in the env or in `~/.config/watt/r2.env` |
 | Watt URL | `WATT_BASE_URL` (default `https://watt.area21.io`) |
 

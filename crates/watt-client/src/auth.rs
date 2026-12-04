@@ -129,17 +129,6 @@ impl WattConfig {
         Ok(Self::with_key(service_name, api_key))
     }
 
-    /// The operator key, for Mission Control's write routes (start a sweep, try a spec edit,
-    /// roll back), strictly in order: `WATT_OPERATOR_KEY`, `WATT_OPERATOR_KEY_FILE` (a path),
-    /// `~/.config/watt/operator.key`. Ops mint operator keys. `None` when none is set.
-    #[must_use]
-    pub fn operator_from_env(service_name: Option<&str>) -> Option<Self> {
-        let api_key = env_key("WATT_OPERATOR_KEY")
-            .or_else(|| read_key_env_file("WATT_OPERATOR_KEY_FILE"))
-            .or_else(|| read_key_file(Some("operator")))?;
-        Some(Self::with_key(service_name, api_key))
-    }
-
     fn with_key(service_name: Option<&str>, api_key: String) -> Self {
         let base_url = std::env::var("WATT_BASE_URL")
             .or_else(|_| std::env::var("WATT_MISSION_CONTROL_URL"))

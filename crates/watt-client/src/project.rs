@@ -376,7 +376,7 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
     /// # Errors
     /// Missing configuration, an invalid spec, build, R2 or Watt failures.
     pub fn sync(self) -> Result<Synced, String> {
-        let cfg = WattConfig::from_env(Some(&self.project))?;
+        let cfg = WattConfig::from_env(Some("watt-rl"))?;
         let control = WattControlClient::new(&cfg).with_spool_dir(self.work_dir.join("spool"));
         let store = ContentStore::new(R2Config::from_env()?);
         let publisher = IncrementalDataset::open(

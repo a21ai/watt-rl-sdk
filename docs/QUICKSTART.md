@@ -208,8 +208,7 @@ computed exactly as `watt-train` computes them from the tape.
 
 | Setting | Lookup order |
 |---|---|
-| API key | `WATT_API_KEY` → `WATT_API_KEY_FILE` (a path) → `~/.config/watt/<service>.key`. `<service>` is the project name for `sync` (`acme-alerts.key`) and `watt-rl` for the CLI. There is no fallback to a shared key. |
-| Operator key | `WATT_OPERATOR_KEY` → `WATT_OPERATOR_KEY_FILE` (a path) → `~/.config/watt/operator.key`. Only `watt-rl train`, `try` and `rollback` use it; every read command (`status`, `runs`, `compare`, `audit`, ...) uses the API key. Keys are minted by ops: ask ops for one. Without it, or when Mission Control answers 403, those commands fail with `needs the operator key`. |
+| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback` need operator rights on it. Keys are minted by ops: ask ops. |
 | Watt URL | `WATT_BASE_URL` (or `WATT_MISSION_CONTROL_URL`; a trailing `/v1` is stripped), default `https://watt.area21.io` |
 | R2 store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY`, each from the env or else from `~/.config/watt/r2.env` (`KEY=value` lines) |
 | Work dir | `WATT_WORK_DIR`, default `~/.area21/watt/<project>` (tape shards, upload ledger, spool) |
@@ -315,11 +314,15 @@ watt-rl compare <project> <run_a> <run_b> [--model M]
 watt-rl status <project>
     the project view from Mission Control (text: a summary; --json: all of it)
 watt-rl try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']
-    train on an edited copy of the project's spec (operator key); its jobs never promote, follow with runs
+    train on an edited copy of the project's spec (operator rights); its jobs never promote, follow with runs
 watt-rl train <project> [--model M]
-    start a training sweep (operator key; the one way training starts); prints job ids, follow with runs
+    start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs
 watt-rl rollback <project> <generation> --model M --reason TEXT
-    point the champion back to a generation (operator key; ledgered)
+    point the champion back to a generation (operator rights; ledgered)
+watt-rl version
+    this binary's git sha and build date (also --version)
+watt-rl self-update
+    point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases
 Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
 ```
 
@@ -405,7 +408,7 @@ differ the scores are not comparable (`comparable: false` in `--json`, a warning
 run scored on the newer lockbox is the fair one, so rescore the other on it before reading the
 delta.
 
-**Rollback** (`rollback <project> <generation> --model M --reason TEXT`) needs an operator key;
+**Rollback** (`rollback <project> <generation> --model M --reason TEXT`) needs operator rights on your key;
 Mission Control points the champion back and ledgers the reason. Every other champion change
 goes through a lockbox eval (section 6).
 
@@ -498,7 +501,7 @@ CLOCK eviction at `max_entities`. On your own champion: `watt-rl bench --spec sp
 | Job ledger reason `<outcome>: N labelled lockbox rows < 20 (not judged)` | Too few labels in the lockbox (the newest ~15% of the tape). Not a failure by itself; if every outcome is not judged the job rejects. More data or a denser `.at(..)`. |
 | `no outcome has 20+ labelled lockbox rows` | Same, for all outcomes. |
 | `N shard(s) of events: need at least 3 (train, val, lockbox)` | The tape spans too little time to split. Supply more history. |
-| `WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/<service>.key not found` | Set one of them; the file name is per service (project name for `sync`, `watt-rl` for the CLI). |
+| `WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/watt-rl.key not found` | Put your key at `~/.config/watt/watt-rl.key` (ask ops for one). |
 | `missing R2 config \`WATT_R2_…\` (not in env or r2.env)` | Add the key to the env or `~/.config/watt/r2.env`. |
 | `Mind::new` / `install` refuses the champion (shape or schema hash mismatch) | The event type or declarations changed since that champion trained: the spec (and `schema_hash`, see `watt-rl data`) differs. Sync the new spec and serve the champion trained on it. |
 | `... is not a number field`, `quantiles ... increasing`, `needs a name` | Declaration errors, reported at spec time (`build_local`, `sync`, `spec`). |
