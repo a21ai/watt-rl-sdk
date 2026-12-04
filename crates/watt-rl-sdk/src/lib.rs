@@ -99,10 +99,11 @@ pub use deltanet::{
 };
 pub use elo::{
     append_rebaseline_to, backfill_rebaseline, elo_history, ledger_row_from_line,
-    lockbox_hash_records, lockbox_hash_shards, lockbox_version_id, project_elo_history,
-    project_elo_history_from, read_ledger_rows_from, record_rebaseline_if_changed, CapabilityChain,
-    CapabilityElo, EloAnnotation, EloAnnotationKind, EloHistory, EloPoint, LedgerKind, LedgerRow,
-    LockboxHasher, RebaselineBackfill, RebaselineRecord,
+    lockbox_hash_named, lockbox_hash_records, lockbox_hash_shards, lockbox_version_id,
+    project_elo_history, project_elo_history_from, read_ledger_rows_from,
+    record_rebaseline_if_changed, CapabilityChain, CapabilityElo, EloAnnotation, EloAnnotationKind,
+    EloHistory, EloPoint, LedgerKind, LedgerRow, LockboxHasher, RebaselineBackfill,
+    RebaselineRecord,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
@@ -128,9 +129,9 @@ pub use explore::{
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use fleet::{
-    project_scorecard_from, CapabilityDecision, CapabilityEval, CapabilitySpec, DecisionGates,
-    GenerationCandidate, GenerationDecision, LiveBaselineScore, ModelId, ProjectModel,
-    ProjectScorecard, ScorecardRow,
+    ledger_pruned_marker, project_scorecard_from, CapabilityDecision, CapabilityEval,
+    CapabilitySpec, DecisionGates, GenerationCandidate, GenerationDecision, LiveBaselineScore,
+    ModelId, ProjectModel, ProjectScorecard, ScorecardRow,
 };
 pub use frontier::{
     elo_expected, plan_rollouts, EntityStates, OpponentPool, PfspWeighting, PoolMember,

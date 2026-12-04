@@ -210,47 +210,67 @@ impl WattControlClient {
         Ok(delivered)
     }
 
-    fn ledger_offset_path(&self, project: &str) -> PathBuf {
-        let slug: String = project
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        self.spool_dir.join(format!("{slug}.ledger.flushed"))
+    /// The project's ledger as Watt stores it (`GET /v1/projects/{p}/experiments`), for
+    /// `GenerationCandidate::ledger_rows` once the local spool has been pruned.
+    ///
+    /// # Errors
+    /// Transport/HTTP errors or rows that fail the strict contract.
+    pub fn fetch_ledger(
+        &self,
+        project: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<LedgerRow>, String> {
+        let mut url = format!("{}/v1/projects/{project}/experiments", self.base_url);
+        if let Some(m) = model {
+            url.push_str("?model=");
+            url.push_str(m);
+        }
+        let body = match self
+            .agent
+            .get(&url)
+            .set("Authorization", &self.auth_header)
+            .call()
+        {
+            Ok(resp) => resp
+                .into_string()
+                .map_err(|e| format!("GET {url}: read: {e}"))?,
+            Err(ureq::Error::Status(code, resp)) => {
+                return Err(format!(
+                    "GET {url}: HTTP {code}: {}",
+                    resp.into_string().unwrap_or_default()
+                ))
+            }
+            Err(e) => return Err(format!("GET {url}: {e}")),
+        };
+        watt_rl_sdk::wire::parse_ledger_rows(&body).map_err(|e| e.to_string())
     }
 
-    /// Send the local lineage rows of `project` (from `lineage_dir`) that Watt has not
-    /// acknowledged yet, in batches of [`LEDGER_BATCH`], each row carrying its deterministic
-    /// `row_id`. Progress is stored next to the spool, so a later call resumes. Returns how
+    /// Send the local lineage rows of `project` (from `lineage_dir`) to `/v1/rl/ledger` in
+    /// batches of [`LEDGER_BATCH`], each carrying its deterministic `row_id`, and prune every
+    /// acknowledged row from the local file: the local JSONL is only a spool of unsent rows.
+    /// After the first prune a `<slug>.pruned` marker is written, and `promote_generation`
+    /// then needs `GenerationCandidate::ledger_rows` from [`Self::fetch_ledger`]. Returns how
     /// many rows were delivered.
     ///
     /// # Errors
-    /// A 4xx from Watt (the batch is wrong), a transient failure (retry later), or I/O.
+    /// A 4xx from Watt (the batch is wrong), a transient failure (retry later), or I/O. Rows
+    /// already acknowledged stay pruned.
     pub fn flush_ledger(&self, lineage_dir: &Path, project: &str) -> Result<usize, String> {
-        let rows: Vec<LedgerRow> = watt_rl_sdk::read_ledger_rows_from(lineage_dir, project)
-            .into_iter()
-            .map(LedgerRow::with_row_id)
+        let path = lineage_dir.join(format!("{}.jsonl", slug(project)));
+        let Ok(contents) = fs::read_to_string(&path) else {
+            return Ok(0);
+        };
+        let pending: Vec<(String, LedgerRow)> = contents
+            .lines()
+            .filter_map(|l| {
+                watt_rl_sdk::ledger_row_from_line(l).map(|r| (l.to_string(), r.with_row_id()))
+            })
             .collect();
-        let offset_path = self.ledger_offset_path(project);
-        let mut done: usize = fs::read_to_string(&offset_path)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        if done > rows.len() {
-            done = 0; // the local file was replaced; row_id makes a full resend safe.
-        }
-        let start = done;
-        fs::create_dir_all(&self.spool_dir)
-            .map_err(|e| format!("create {}: {e}", self.spool_dir.display()))?;
-        for chunk in rows[done..].chunks(LEDGER_BATCH) {
+        let mut delivered = 0usize;
+        for chunk in pending.chunks(LEDGER_BATCH) {
             let mut body = String::with_capacity(chunk.len() * 512 + 2);
             body.push('[');
-            for (i, r) in chunk.iter().enumerate() {
+            for (i, (_, r)) in chunk.iter().enumerate() {
                 if i > 0 {
                     body.push(',');
                 }
@@ -259,19 +279,63 @@ impl WattControlClient {
             body.push(']');
             match self.send("/v1/rl/ledger", &body) {
                 Ok(()) => {
-                    done += chunk.len();
-                    watt_rl_sdk::atomic_write_bytes(&offset_path, done.to_string().as_bytes())
-                        .map_err(|e| format!("write ledger offset: {e}"))?;
+                    let acked: std::collections::HashSet<&str> =
+                        chunk.iter().map(|(l, _)| l.as_str()).collect();
+                    prune_lines(&path, &acked)?;
+                    fs::write(
+                        watt_rl_sdk::ledger_pruned_marker(lineage_dir, project),
+                        b"local ledger rows acknowledged by Watt were pruned\n",
+                    )
+                    .map_err(|e| format!("write pruned marker: {e}"))?;
+                    delivered += chunk.len();
                 }
                 Err(Failure::Rejected(m) | Failure::Transient(m)) => {
-                    return Err(format!(
-                        "{m} ({} of {} rows sent)",
-                        done - start,
-                        rows.len() - start
-                    ));
+                    return Err(format!("{m} ({delivered} of {} rows sent)", pending.len()));
                 }
             }
         }
-        Ok(done - start)
+        Ok(delivered)
     }
+}
+
+fn slug(project: &str) -> String {
+    let mut out = String::with_capacity(project.len());
+    for ch in project.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, '-' | '_' | ' ') {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+/// Rewrite `path` without the `acked` lines. Lines appended while rewriting are kept: the
+/// rewrite retries when the file grew in between.
+fn prune_lines(path: &Path, acked: &std::collections::HashSet<&str>) -> Result<(), String> {
+    for _ in 0..5 {
+        let before =
+            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut kept = String::with_capacity(before.len());
+        for l in before.lines() {
+            if !acked.contains(l) {
+                kept.push_str(l);
+                kept.push('\n');
+            }
+        }
+        let len_now = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len_now != before.len() as u64 {
+            continue;
+        }
+        return watt_rl_sdk::atomic_write_bytes(path, kept.as_bytes())
+            .map_err(|e| format!("rewrite {}: {e}", path.display()));
+    }
+    Err(format!(
+        "{} kept changing while pruning; retry the flush",
+        path.display()
+    ))
 }

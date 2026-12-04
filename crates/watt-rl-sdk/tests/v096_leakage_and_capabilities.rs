@@ -137,6 +137,7 @@ fn implausible_lockbox_scores_need_an_explicit_allow_and_block_promotion() {
         gate: None,
         lineage_dir: &dir.join("lineage"),
         decision_gates: None,
+        ledger_rows: None,
     };
     let cfg = AutoRetrainConfig::default_for("area21-os", "repo");
     let err = store.promote_generation(&cfg, &cand).unwrap_err();
@@ -285,6 +286,7 @@ fn ops_capability_registry_derives_model_ledger_registry_and_grafana_snapshot() 
                 gate: None,
                 lineage_dir: &lineage,
                 decision_gates: None,
+                ledger_rows: None,
             },
         )
         .unwrap();

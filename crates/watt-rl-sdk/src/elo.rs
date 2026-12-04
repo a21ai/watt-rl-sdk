@@ -90,15 +90,33 @@ pub fn lockbox_hash_records(records: &[&[u8]], split_def: &str) -> u64 {
 /// # Errors
 /// I/O errors reading a shard.
 pub fn lockbox_hash_shards(paths: &[impl AsRef<Path>], split_def: &str) -> io::Result<u64> {
-    let mut sorted: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
-    sorted.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let named: Vec<(String, &Path)> = paths
+        .iter()
+        .map(|p| {
+            let p = p.as_ref();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (name, p)
+        })
+        .collect();
+    let refs: Vec<(&str, &Path)> = named.iter().map(|(n, p)| (n.as_str(), *p)).collect();
+    lockbox_hash_named(&refs, split_def)
+}
+
+/// Same hash as [`lockbox_hash_shards`] for files whose shard names differ from their paths
+/// (e.g. shards held in a sha256-keyed download cache): `(shard name, path)` pairs, hashed
+/// in name order.
+///
+/// # Errors
+/// I/O errors reading a shard.
+pub fn lockbox_hash_named(entries: &[(&str, &Path)], split_def: &str) -> io::Result<u64> {
+    let mut sorted: Vec<&(&str, &Path)> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
     let mut h = LockboxHasher::new();
     let mut buf = vec![0u8; 1 << 16];
-    for p in sorted {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    for (name, p) in sorted {
         h.record(name.as_bytes());
         let mut f = fs::File::open(p)?;
         loop {

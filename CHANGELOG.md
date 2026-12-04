@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (v0.10.0 in progress) — storage rule
+
+Local storage rule (Harrison): RocksDB only for small key/values; everything large only in R2,
+never duplicated. Locally only a bounded sha256 download cache and a small spool of unsent
+events.
+
+- watt-client `ContentStore`:
+  - Downloads go through a bounded sha256-keyed cache (`DatasetCache`, default
+    `~/.area21/cache`, 20 GiB; `with_cache`). New `get_cached(ref)`; `get_to_file` is removed.
+  - **Breaking:** `fetch_lockbox(version_id)` returns `(shard name, cache path)` pairs and
+    makes no copy. It refuses a lockbox larger than the cache bound.
+  - **Breaking:** `seal_lockbox(.., remove_local)` deletes the local shards once R2 confirms
+    every shard.
+- `WattControlClient`:
+  - `flush_ledger` prunes acknowledged rows from the local lineage JSONL, which now holds only
+    unsent rows, and writes the `<slug>.pruned` marker. The offset file is gone.
+  - New `fetch_ledger(project, model)` (`GET /v1/projects/{p}/experiments`).
+- `promote_generation`:
+  - Decides from ledger rows: `GenerationCandidate::ledger_rows` (Watt's rows, merged with
+    unacked local rows by `row_id`), or the local spool when offline. With `ledger_rows: None`
+    it refuses a pruned spool.
+  - It no longer writes local `project_elo` cache rows.
+  - **Breaking:** new field `GenerationCandidate::ledger_rows`.
+- SDK `lockbox_hash_named` (shards hashed by name from any path, e.g. cache paths) and
+  `ledger_pruned_marker`. `DatasetCache::max_bytes`.
+
 ## v0.9.12 — 2026-12-04
 
 R2 is the source of truth (Harrison).

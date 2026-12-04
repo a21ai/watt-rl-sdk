@@ -75,6 +75,7 @@ impl Rig {
                 gate: None,
                 lineage_dir: &lineage,
                 decision_gates: None,
+                ledger_rows: None,
             },
         )
     }
@@ -338,5 +339,51 @@ fn backfilled_rebaseline_chains_asg_gen6_to_gen7() {
     assert_eq!(
         upgrade.ts_ms, after.points[1].ts_ms,
         "placed at gen 7, not at write time"
+    );
+}
+
+#[test]
+fn pruned_spool_decides_from_watt_rows_never_from_a_partial_local_file() {
+    let rig = Rig::new("pruned");
+    let m = model(&["alert"]);
+    rig.gen(&m, "mingru", &[ev("alert", 0.80, LOCKBOX_A)])
+        .unwrap();
+    // Simulate a flush: Watt now holds the rows; the local spool is pruned.
+    let watt_rows = watt_rl_sdk::read_ledger_rows_from(&rig.lineage(), "p");
+    std::fs::write(rig.lineage().join("p.jsonl"), b"").unwrap();
+    std::fs::write(watt_rl_sdk::ledger_pruned_marker(&rig.lineage(), "p"), b"").unwrap();
+
+    // Without Watt's rows the decision is refused (the local file no longer has the incumbent).
+    let err = rig
+        .gen(&m, "mingru", &[ev("alert", 0.79, LOCKBOX_A)])
+        .unwrap_err();
+    assert!(err.to_string().contains("ledger_rows"), "{err}");
+
+    // With them, the incumbent (0.80) is known: 0.79 is rejected, generation stays 1.
+    let lineage = rig.lineage();
+    let evals = [ev("alert", 0.79, LOCKBOX_A)];
+    let d = rig
+        .store
+        .promote_generation(
+            &rig.cfg,
+            &GenerationCandidate {
+                model: &m,
+                bytes: b"ckpt",
+                arch: Some("mingru"),
+                run_id: "run2",
+                job_id: None,
+                evals: &evals,
+                gate: None,
+                lineage_dir: &lineage,
+                decision_gates: None,
+                ledger_rows: Some(&watt_rows),
+            },
+        )
+        .unwrap();
+    assert_eq!(d.outcome, PromoteOutcome::RejectedDidNotBeatChampion);
+    assert_eq!(d.generation, 1);
+    assert_eq!(
+        d.records[0].experiment_seq, 2,
+        "seq continues from Watt's rows"
     );
 }

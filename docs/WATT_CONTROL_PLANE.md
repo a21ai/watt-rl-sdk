@@ -45,6 +45,23 @@ The contract is the `control` module of the shared `watt-train-schema` crate
     `row_id`, resumable).
   - Events that cannot be delivered are spooled and replayed by `flush_spool`.
 
+### Local storage rule
+
+RocksDB (watt-store) holds only small key/values. Everything large lives only in R2 and is
+never duplicated. Locally there are exactly two things:
+- **A bounded download cache keyed by sha256** (watt-client `DatasetCache`, used by
+  `ContentStore::get_cached` and `fetch_lockbox`). It is evicted freely and always
+  re-fetchable. `fetch_lockbox` returns cache paths and makes no other copy.
+  `seal_lockbox(.., remove_local: true)` deletes the local shards once R2 confirms them.
+- **The small offline spool of unsent events and rows.** It is deleted once Watt acks:
+  `flush_spool` empties `events.jsonl`, and `flush_ledger` prunes acknowledged rows from the
+  lineage JSONL and writes `<slug>.pruned`. From then on `promote_generation` decides from
+  `GenerationCandidate::ledger_rows` (`WattControlClient::fetch_ledger`, merged with unacked
+  local rows) and refuses to decide from a pruned local file. It no longer writes a local
+  `project_elo` cache.
+
+Events carry R2 keys plus sha256 (`ArtifactRef`), never inline blobs.
+
 ## Messages
 
 | Type | Posted when | Endpoint |
@@ -153,7 +170,7 @@ order. ASG's gen 6→7 lockbox rebaseline is already in the file.
 
 ## Rollout order
 
-1. Contract: this crate, released in `watt-rl-sdk` v0.9.12.
+1. Contract: this crate, released in `watt-rl-sdk` v0.9.13.
 2. Mission Control ledger store, read APIs and `/metrics`, backfilled from `~/.area21/lineage`.
 3. SDK: posting events (manifest on submission, `RunEvent`s from watt-client, `EvalReport`s
    and `PromotionEvent`s from evals, `ChampionInstalled` from the champion watcher,

@@ -2358,6 +2358,12 @@ impl DatasetCache {
         Ok(())
     }
 
+    /// The size bound (bytes).
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     /// Path of a content-addressed shard on disk (`<root>/blobs/<sha256>`).
     #[must_use]
     pub fn blob_path(&self, sha256: &str) -> PathBuf {

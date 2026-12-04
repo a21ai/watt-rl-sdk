@@ -6,6 +6,10 @@
 //!   (`lockboxes/<project>/<capability>@<hash8>/manifest.json`); [`ContentStore::fetch_lockbox`]
 //!   pulls it back by version id and re-derives the version from the bytes, so any eval is
 //!   reproducible from R2.
+//!
+//! Storage rule (Harrison): large things live only in R2. Locally there is only a bounded
+//! download cache keyed by sha256 ([`DatasetCache`], evicted freely, always re-fetchable),
+//! and sealing can remove the local shard copies once R2 holds them.
 
 use std::fs;
 use std::io::Read as _;
@@ -17,7 +21,10 @@ use watt_rl_sdk::wire::{
     WIRE_SCHEMA_VERSION,
 };
 
-use crate::dataset::R2Config;
+use crate::dataset::{DatasetCache, R2Config};
+
+/// Default download cache bound (20 GiB).
+pub const DEFAULT_CACHE_BYTES: u64 = 20 << 30;
 
 /// Largest object [`ContentStore`] will read into memory on download (8 GiB).
 pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
@@ -43,6 +50,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub struct ContentStore {
     r2: R2Config,
     agent: ureq::Agent,
+    cache: DatasetCache,
+}
+
+fn default_cache() -> DatasetCache {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    DatasetCache::new(home.join(".area21").join("cache"), DEFAULT_CACHE_BYTES)
 }
 
 impl ContentStore {
@@ -54,12 +67,24 @@ impl ContentStore {
                 .timeout_connect(std::time::Duration::from_secs(15))
                 .timeout_read(std::time::Duration::from_secs(600))
                 .build(),
+            cache: default_cache(),
         }
     }
 
     #[must_use]
-    pub const fn with_agent(r2: R2Config, agent: ureq::Agent) -> Self {
-        Self { r2, agent }
+    pub fn with_agent(r2: R2Config, agent: ureq::Agent) -> Self {
+        Self {
+            r2,
+            agent,
+            cache: default_cache(),
+        }
+    }
+
+    /// Use `cache` (sha256-keyed, LRU-bounded) for downloads instead of `~/.area21/cache`.
+    #[must_use]
+    pub fn with_cache(mut self, cache: DatasetCache) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// Upload `bytes` to `blobs/sha256/<sha256>` unless an object of that size is already
@@ -133,14 +158,19 @@ impl ContentStore {
         Ok(bytes)
     }
 
-    /// Download a verified artifact to `dest` (written atomically).
+    /// Path of a verified artifact in the download cache, fetching it from R2 on a miss. The
+    /// cache is bounded and keyed by sha256; a path may be evicted later and is always
+    /// re-fetchable.
     ///
     /// # Errors
-    /// See [`Self::get_bytes`]; write failures.
-    pub fn get_to_file(&self, r: &ArtifactRef, dest: &Path) -> Result<(), String> {
+    /// See [`Self::get_bytes`]; cache write failures.
+    pub fn get_cached(&self, r: &ArtifactRef) -> Result<PathBuf, String> {
+        let path = self.cache.blob_path(&r.sha256);
+        if fs::metadata(&path).is_ok_and(|m| m.len() == r.bytes) {
+            return Ok(path);
+        }
         let bytes = self.get_bytes(r)?;
-        watt_rl_sdk::atomic_write_bytes(dest, &bytes)
-            .map_err(|e| format!("write {}: {e}", dest.display()))
+        self.cache.put_verified(&r.sha256, &bytes)
     }
 
     /// Seal a lockbox once: upload each shard content-addressed and write the manifest at
@@ -149,10 +179,40 @@ impl ContentStore {
     /// manifest already at that key is an error (a sealed lockbox never changes).
     ///
     /// Returns the manifest and its [`ArtifactRef`] (kind `lockbox`) for `EvalReport.lockbox`.
+    /// With `remove_local`, the local shard files are deleted once every shard is confirmed in
+    /// R2 at its size (R2 is the only full copy).
     ///
     /// # Errors
     /// No shards, I/O or upload failures, or a conflicting sealed manifest.
     pub fn seal_lockbox(
+        &self,
+        project: &str,
+        capability: &str,
+        shard_paths: &[PathBuf],
+        split_def: &str,
+        remove_local: bool,
+    ) -> Result<(LockboxManifest, ArtifactRef), String> {
+        let sealed = self.seal_lockbox_inner(project, capability, shard_paths, split_def)?;
+        if remove_local {
+            for sh in &sealed.0.shards {
+                if !self
+                    .r2
+                    .head_object_matches(&self.agent, &sh.artifact.key, sh.artifact.bytes)
+                {
+                    return Err(format!(
+                        "sealed shard `{}` not confirmed in R2; keeping local copies",
+                        sh.name
+                    ));
+                }
+            }
+            for p in shard_paths {
+                fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            }
+        }
+        Ok(sealed)
+    }
+
+    fn seal_lockbox_inner(
         &self,
         project: &str,
         capability: &str,
@@ -221,17 +281,18 @@ impl ContentStore {
         ))
     }
 
-    /// Pull a sealed lockbox by version id into `dest_dir`: every shard is verified against
-    /// its SHA-256, and the version id is re-derived from the downloaded files, so the eval
-    /// runs on exactly the sealed bytes.
+    /// Pull a sealed lockbox by version id into the download cache: every shard is verified
+    /// against its SHA-256 and the version id is re-derived from the cached bytes, so the eval
+    /// runs on exactly the sealed bytes. Returns `(shard name, cache path)` pairs in manifest
+    /// order; no other local copy is made.
     ///
     /// # Errors
-    /// Missing manifest, verification failures, or a version id that does not match the bytes.
+    /// Missing manifest, a lockbox larger than the cache bound, verification failures, or a
+    /// version id that does not match the bytes.
     pub fn fetch_lockbox(
         &self,
         version_id: &str,
-        dest_dir: &Path,
-    ) -> Result<(LockboxManifest, Vec<PathBuf>), String> {
+    ) -> Result<(LockboxManifest, Vec<(String, PathBuf)>), String> {
         let key = lockbox_manifest_key(version_id);
         let raw = self
             .get_raw(&key)?
@@ -245,17 +306,21 @@ impl ContentStore {
                 manifest.version_id
             ));
         }
-        fs::create_dir_all(dest_dir).map_err(|e| format!("create {}: {e}", dest_dir.display()))?;
-        let mut paths = Vec::with_capacity(manifest.shards.len());
-        for sh in &manifest.shards {
-            if sh.name.contains('/') || sh.name.contains('\\') || sh.name.contains("..") {
-                return Err(format!("unsafe shard name `{}`", sh.name));
-            }
-            let dest = dest_dir.join(&sh.name);
-            self.get_to_file(&sh.artifact, &dest)?;
-            paths.push(dest);
+        let total: u64 = manifest.shards.iter().map(|s| s.artifact.bytes).sum();
+        if total > self.cache.max_bytes() {
+            return Err(format!(
+                "lockbox `{version_id}` ({total} bytes) exceeds the download cache bound"
+            ));
         }
-        let hash = watt_rl_sdk::lockbox_hash_shards(&paths, &manifest.split_def)
+        let mut shards = Vec::with_capacity(manifest.shards.len());
+        for sh in &manifest.shards {
+            shards.push((sh.name.clone(), self.get_cached(&sh.artifact)?));
+        }
+        let named: Vec<(&str, &Path)> = shards
+            .iter()
+            .map(|(n, p)| (n.as_str(), p.as_path()))
+            .collect();
+        let hash = watt_rl_sdk::lockbox_hash_named(&named, &manifest.split_def)
             .map_err(|e| format!("hash fetched shards: {e}"))?;
         let derived =
             watt_rl_sdk::lockbox_version_id(&manifest.project, &manifest.capability, hash);
@@ -264,6 +329,6 @@ impl ContentStore {
                 "fetched lockbox hashes to `{derived}`, not `{version_id}`"
             ));
         }
-        Ok((manifest, paths))
+        Ok((manifest, shards))
     }
 }

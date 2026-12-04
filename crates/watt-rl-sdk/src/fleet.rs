@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::autoloop::{AutoRetrainConfig, ChampionStore, PromoteOutcome, TargetStage};
 use crate::lineage::{
     compute_intelligence_elo, strictly_beats, ExperimentRecord, ExperimentVerdict, LiveStatus,
-    MetricDirection, ProjectEloRecord,
+    MetricDirection,
 };
 use crate::metrics::{LcbGate, LcbGateVerdict};
 
@@ -306,6 +306,45 @@ pub struct GenerationCandidate<'a> {
     pub lineage_dir: &'a Path,
     /// Serving thresholds the lockbox eval used; stored with the champion on promotion.
     pub decision_gates: Option<&'a DecisionGates>,
+    /// The project's ledger as stored by Watt (`WattControlClient::fetch_ledger`). Unacked
+    /// local rows in `lineage_dir` are merged in (deduplicated by `row_id`). `None` reads
+    /// only the local spool, which is refused once it has been pruned after a flush (the
+    /// history then lives only in Watt/R2).
+    pub ledger_rows: Option<&'a [crate::wire::LedgerRow]>,
+}
+
+/// Marker written next to a project's local ledger spool once acknowledged rows were pruned
+/// (`<slug>.pruned`): from then on the full history is only in Watt.
+#[must_use]
+pub fn ledger_pruned_marker(lineage_dir: &Path, project: &str) -> std::path::PathBuf {
+    lineage_dir.join(format!("{}.pruned", crate::lineage::sanitize_slug(project)))
+}
+
+/// The ledger rows `promote_generation` decides on: Watt's rows plus unacked local rows.
+fn decision_rows(cand: &GenerationCandidate<'_>) -> io::Result<Vec<crate::wire::LedgerRow>> {
+    let project = &cand.model.id.project;
+    let local = crate::elo::read_ledger_rows_from(cand.lineage_dir, project);
+    let Some(remote) = cand.ledger_rows else {
+        if ledger_pruned_marker(cand.lineage_dir, project).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the local ledger spool was pruned after flushing to Watt: pass \
+                 GenerationCandidate::ledger_rows from WattControlClient::fetch_ledger",
+            ));
+        }
+        return Ok(local);
+    };
+    let mut seen: std::collections::HashSet<String> = remote
+        .iter()
+        .map(|r| r.row_id.clone().unwrap_or_else(|| r.compute_row_id()))
+        .collect();
+    let mut rows = remote.to_vec();
+    for r in local {
+        if seen.insert(r.compute_row_id()) {
+            rows.push(r);
+        }
+    }
+    Ok(rows)
 }
 
 /// Per-capability outcome inside a [`GenerationDecision`].
@@ -355,7 +394,7 @@ impl ChampionStore {
     /// an inconclusive paired LCB on a passing generation gives [`PromoteOutcome::Held`].
     ///
     /// Writes one ledger row per capability, all sharing one `experiment_seq` and generation,
-    /// and on promotion a [`ProjectEloRecord`].
+    /// to the local spool in `lineage_dir` (flushed to Watt by `WattControlClient`).
     ///
     /// # Errors
     /// `InvalidInput` when a capability of the model has no eval, or a `Live` capability has
@@ -402,7 +441,9 @@ impl ChampionStore {
             ));
         }
         // Ledger v2: lockbox version per capability, and re-baselines for lockbox changes.
-        let hist = crate::elo::project_elo_history_from(cand.lineage_dir, &id.project, &id.name);
+        let mut rows = decision_rows(cand)?;
+        let hist = crate::elo::elo_history(&id.project, &id.name, &rows);
+        let incumbent_rows = crate::wire::incumbents(&id.project, &id.name, &rows);
         let mut lockboxes: Vec<Option<String>> = Vec::with_capacity(model.capabilities.len());
         let mut rebaselines: Vec<crate::elo::RebaselineRecord> = Vec::new();
         for spec in &model.capabilities {
@@ -462,13 +503,10 @@ impl ChampionStore {
                 .find(|e| e.capability == spec.name)
                 .expect("validated above");
             let incumbent = ev.incumbent.or_else(|| {
-                crate::lineage::read_fleet_incumbent_from(
-                    cand.lineage_dir,
-                    &id.project,
-                    &id.name,
-                    &spec.name,
-                )
-                .map(|r| r.score)
+                incumbent_rows
+                    .iter()
+                    .find(|r| r.capability == spec.name)
+                    .and_then(|r| r.score)
             });
             let baseline = ev.live_baseline.as_ref().map(|b| b.score);
             let bar = match (
@@ -523,8 +561,19 @@ impl ChampionStore {
                 .iter()
                 .all(|d| d.capability == model.primary || !d.regressed);
 
-        let (max_seq, ledger_gen) =
-            crate::lineage::fleet_counters_in(cand.lineage_dir, &id.project, &id.name, None);
+        let mine = || {
+            rows.iter().filter(|r| {
+                r.project == id.project
+                    && r.model == id.name
+                    && r.kind == crate::wire::LedgerKind::Experiment
+            })
+        };
+        let max_seq = mine().filter_map(|r| r.experiment_seq).max().unwrap_or(0);
+        let ledger_gen = mine()
+            .filter(|r| r.verdict == Some(crate::wire::Verdict::Promoted))
+            .filter_map(|r| r.generation)
+            .max()
+            .unwrap_or(0);
         let incumbent_gen = self.champion_generation().max(ledger_gen);
         let (outcome, verdict) = if !rule_ok {
             (
@@ -564,7 +613,7 @@ impl ChampionStore {
         };
 
         for r in &rebaselines {
-            crate::elo::append_rebaseline_to(cand.lineage_dir, r)?;
+            rows.push(crate::elo::append_rebaseline_to(cand.lineage_dir, r)?.to_ledger_row());
         }
         let seq = max_seq + 1;
         let mut records = Vec::with_capacity(decisions.len());
@@ -589,31 +638,18 @@ impl ChampionStore {
             rec.generation = generation;
             rec.live_status = Some(spec.status);
             rec.live_baseline = ev.and_then(|e| e.live_baseline.as_ref()).map(|b| b.score);
-            records.push(crate::lineage::append_fleet_experiment_scoped_to(
+            let written = crate::lineage::append_fleet_experiment_scoped_to(
                 cand.lineage_dir,
                 &rec,
                 crate::lineage::CounterScope::Model,
-            )?);
-        }
-        let project_elo =
-            crate::elo::project_elo_history_from(cand.lineage_dir, &id.project, &id.name)
-                .latest()
-                .map_or(1000.0, |p| p.elo);
-        if verdict == ExperimentVerdict::Promoted {
-            crate::lineage::append_project_elo_to(
-                cand.lineage_dir,
-                &ProjectEloRecord {
-                    ts_ms: 0,
-                    project: id.project.clone(),
-                    model: id.name.clone(),
-                    generation,
-                    arch: arch.clone(),
-                    elo: project_elo,
-                    display_name: id.display(generation),
-                    capabilities: decisions.len() as u32,
-                },
             )?;
+            rows.push(written.to_ledger_row());
+            records.push(written);
         }
+        // Elo is derived from the ledger (Watt serves the same replay); no local Elo cache.
+        let project_elo = crate::elo::elo_history(&id.project, &id.name, &rows)
+            .latest()
+            .map_or(1000.0, |p| p.elo);
         Ok(GenerationDecision {
             outcome,
             verdict,

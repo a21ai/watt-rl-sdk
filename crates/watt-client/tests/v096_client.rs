@@ -771,13 +771,8 @@ fn r2_mock(objects: Objects) -> Mock {
             ),
             "HEAD" => map.get(&key).map_or_else(
                 || (404, vec![], vec![]),
-                |b| {
-                    (
-                        200,
-                        vec![("Content-Length".into(), b.len().to_string())],
-                        vec![],
-                    )
-                },
+                // The mock derives Content-Length from the body; ureq does not read a HEAD body.
+                |b| (200, vec![], b.clone()),
             ),
             _ => (405, vec![], vec![]),
         }
@@ -790,13 +785,14 @@ fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
     use watt_rl_sdk::wire::ArtifactKind;
     let objects: Objects = Arc::default();
     let mock = r2_mock(Arc::clone(&objects));
+    let dir = tmp("lockbox_seal");
     let store = ContentStore::new(R2Config {
         endpoint: mock.base.clone(),
         bucket: "bucket".into(),
         access_key_id: "AK".into(),
         secret_access_key: "SK".into(),
-    });
-    let dir = tmp("lockbox_seal");
+    })
+    .with_cache(watt_client::DatasetCache::new(dir.join("cache"), 64 << 20));
     let a = dir.join("2026-12-01.wt02");
     let b = dir.join("2026-12-02.wt02");
     std::fs::write(&a, b"shard-one").unwrap();
@@ -808,6 +804,7 @@ fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
             "measure_alert",
             &[b.clone(), a.clone()],
             "lockbox_days=14",
+            false,
         )
         .unwrap();
     assert!(m.version_id.starts_with("asg-glass/measure_alert@"));
@@ -825,26 +822,36 @@ fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
             "measure_alert",
             &[a.clone(), b.clone()],
             "lockbox_days=14",
+            true,
         )
         .unwrap();
     assert_eq!(again.shards, m.shards);
+    assert!(
+        !a.exists() && !b.exists(),
+        "R2 holds the only full copy after sealing"
+    );
 
     // Any eval can pull it back by version id; bytes verified, version re-derived.
-    let out = dir.join("fetched");
-    let (fm, paths) = store.fetch_lockbox(&m.version_id, &out).unwrap();
+    let (fm, shards) = store.fetch_lockbox(&m.version_id).unwrap();
     assert_eq!(fm.version_id, m.version_id);
-    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"shard-two");
+    assert_eq!(shards[1].0, "2026-12-02.wt02");
+    assert_eq!(std::fs::read(&shards[1].1).unwrap(), b"shard-two");
+    assert!(
+        shards[1].1.starts_with(dir.join("cache")),
+        "served from the sha256 cache, no extra copy"
+    );
 
-    // A tampered blob fails verification.
+    // A tampered blob fails verification (fresh cache, so it is fetched from R2).
     objects
         .lock()
         .unwrap()
         .insert(m.shards[0].artifact.key.clone(), b"tampered!".to_vec());
-    assert!(store
-        .fetch_lockbox(&m.version_id, &dir.join("bad"))
-        .is_err());
-    assert!(store
-        .fetch_lockbox("asg-glass/measure_alert@00000000", &out)
+    let cold = store
+        .clone()
+        .with_cache(watt_client::DatasetCache::new(dir.join("cold"), 64 << 20));
+    assert!(cold.fetch_lockbox(&m.version_id).is_err());
+    assert!(cold
+        .fetch_lockbox("asg-glass/measure_alert@00000000")
         .is_err());
 
     // Content-addressed artifacts: same bytes, same key, uploaded once.
@@ -933,8 +940,14 @@ fn control_client_posts_events_spools_offline_and_flushes_the_ledger() {
     assert_eq!(
         client.flush_ledger(&lineage, "asg-glass").unwrap(),
         0,
-        "offset remembered"
+        "acked rows pruned"
     );
+    let local = std::fs::read_to_string(lineage.join("asg-glass.jsonl")).unwrap();
+    assert!(
+        local.trim().is_empty(),
+        "the local JSONL holds only unsent rows: {local}"
+    );
+    assert!(watt_rl_sdk::ledger_pruned_marker(&lineage, "asg-glass").exists());
     let (path, body) = bodies.lock().unwrap().last().cloned().unwrap();
     assert_eq!(path, "/v1/rl/ledger");
     let rows = watt_rl_sdk::wire::parse_ledger_rows(&body).unwrap();

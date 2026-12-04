@@ -116,6 +116,7 @@ fn candidate<'a>(
         gate: None,
         lineage_dir: dir,
         decision_gates: None,
+        ledger_rows: None,
     }
 }
 
