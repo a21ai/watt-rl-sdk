@@ -81,6 +81,72 @@ guard), ledgered as promoted with reason `bootstrap: first champion (no incumben
 Capabilities stay shadow; from Gen 2 on, strict beat as before. MC calls these functions; it
 does not reimplement them.
 
+**C7. Packed sweep** (watt-train + MC; `meta::pack`, `Wt02TrainConfig::candidates`): for a
+small dataset one wt02 job trains K planner candidates over the same loaded shards instead of
+K jobs. Each candidate is still its own model, eval and ledger run; only the shard load and the
+job's fixed cost are shared.
+
+- When: `meta::should_pack(dataset)`, i.e. `n_records < PACK_BELOW_RECORDS` (200 000: below it
+  a candidate trains about 2M record-steps, the same order as a job's fixed cost) and the
+  `candidates` row of the wt02 field table is `Trainer`. It is `NotYet` until watt-train ships
+  `--candidates`, so `validate` refuses packed jobs and `should_pack` is false; flipping the row
+  is the switch.
+- MC builds the job with `meta::pack(&meta::select(..))`: the first selected job is the base;
+  every selected job becomes a candidate (the first with no overrides, so the base trains as
+  itself) named by its planner suffix (`c0`, `c13-moe`; `Feature::of_name` reads the tag). The
+  job is `<job>-packed`, its timeout the sum. `pack` returns `None` (submit the jobs one by one)
+  for fewer than 2 or more than `MAX_PACKED_CANDIDATES` (8) jobs, a non-wt02 job, a difference
+  overrides cannot carry (dataset, heads, ...), or a student whose `distill_from` is not an
+  `r2://` checkpoint. A student of the current champion packs: its teacher already exists. A
+  student of a sibling candidate cannot: that teacher does not exist until the job ends.
+- Wire: `wt02.candidates` is a list of overrides; absent = the base's value, `0` / `""` /
+  `false` clears it (watt-train default, or off). Omitted when empty, so unpacked jobs are
+  byte-identical. `out` and `eval_out` must be unset (they are per candidate).
+
+```json
+{"name":"watt-meta-g3-packed","mode":"wt02",
+ "dataset_manifest_url":"r2://watt-meta/datasets/<version>/manifest.json",
+ "wt02":{"...":"the base (top) candidate's config","arch":"mingru","hidden":128,"layers":2,
+   "loops":2,"epochs":40,"latency_budget_us":50000,
+   "candidates":[
+     {"name":"c0"},
+     {"name":"c13-moe","arch":"auto","moe_experts":4,"moe_top_k":2,"deltanet_heads":2},
+     {"name":"c17-larger","arch":"auto","hidden":256,"deltanet_heads":4},
+     {"name":"c18-distill","hidden":64,"layers":4,
+      "distill_from":"r2://watt-meta/runs/g3/candidate.wrl6"}]},
+ "artifact_paths":["candidate-c0.wrl6","eval-c0.json","candidate-c13-moe.wrl6",
+   "eval-c13-moe.json","candidate-c17-larger.wrl6","eval-c17-larger.json",
+   "candidate-c18-distill.wrl6","eval-c18-distill.json"],
+ "gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":7200}
+```
+
+  Override keys: `name` (required, unique, `[A-Za-z0-9_-]{1,64}`), `arch`, `hidden`, `layers`,
+  `lr`, `batch_size`, `epochs`, `loops`, `moe_experts`, `moe_top_k`, `attn_every`,
+  `attn_window`, `seq_len`, `event_tokens`, `deltanet_heads`, `halting`, `vod_head`,
+  `distill_from`, `latency_budget_us`. 2 ≤ K ≤ 8, and every candidate's effective config
+  (`TrainJobSpec::candidate_jobs`) must pass `validate` on its own.
+- MC writes `candidates.json` (`Wt02TrainConfig::candidates_json()`) next to the job and runs
+  `watt-train train-wt02 <base flags> --candidates candidates.json` with no `--out`
+  (`to_cli_args` emits exactly that).
+- watt-train `--candidates <file>` (`Wt02TrainConfig::parse_candidates`): load and stage the
+  shards once; then for each candidate in order, apply its overrides to the base flags (same
+  as `TrainJobSpec::candidate_jobs`), train, write `candidate-<name>.wrl6`, record its sha256,
+  and only then ask MC for the lockbox release for that sha (C4, per candidate); score it and
+  write `eval-<name>.json` (`JobEval.candidate = name`) and `disagreements-<name>.json`
+  (`JobDisagreements.candidate = name`). A failing candidate fails alone: write its eval with
+  no outcomes (`decide` rejects) and go on. Names: `model_file(Some(name))`,
+  `eval_file(Some(name))`.
+- MC ledgers one set of rows per candidate, each with `LedgerRow.candidate = name` and that
+  candidate's `model_sha256`, `job_spec` = the candidate's effective job; `run_key` is
+  `<job>#<name>`, so runs, promotions and meta outcomes count candidates separately and the
+  failed and eval rows of a candidate agree. `spec::decide` runs per candidate unchanged;
+  `spec::bootstrap` takes every candidate's `JobEval` (ties break on job then candidate). If
+  the job dies, MC writes a failed row per candidate.
+- Compat: `JobEval.candidate`, `JobDisagreements.candidate` and `LedgerRow.candidate` are
+  optional and omitted when `None`. An old (pinned) strict parser rejects exactly these keys
+  when present: `wt02.candidates` (job), `candidate` (eval, disagreements, ledger row). It parses
+  every unpacked object unchanged.
+
 ## Milestones (SDK)
 
 1. Schema: `spec`, `outcome` (DSL + evaluator + tests per shape), `decide`.

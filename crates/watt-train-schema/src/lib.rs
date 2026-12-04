@@ -29,7 +29,7 @@ use std::fmt::Write as _;
 pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue, Support};
 pub use types::{
     ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
-    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig, WT02_ALL_STREAMS,
+    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02Overrides, Wt02TrainConfig, WT02_ALL_STREAMS,
 };
 
 use field::field_table;
@@ -130,6 +130,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     out: Skip, Some("--out"), Trainer;
     eval_out: Skip, Some("--eval-out"), Trainer;
     extra_args: Skip, None, Trainer;
+    candidates: Skip, None, NotYet;
 });
 
 field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
@@ -214,6 +215,24 @@ field_table!(GrpoTrainConfig, "grpo", aliases [] {
 });
 
 impl Wt02TrainConfig {
+    /// [`CANDIDATES_FILE`]'s content: the candidates as a JSON array.
+    #[must_use]
+    pub fn candidates_json(&self) -> String {
+        let mut out = String::with_capacity(64 * self.candidates.len() + 2);
+        self.candidates.write(Emit::Plain, &mut out);
+        out
+    }
+
+    /// Strict parse of [`CANDIDATES_FILE`] (what `watt-train --candidates` reads).
+    ///
+    /// # Errors
+    /// [`SchemaError`] on syntax errors, wrong types or unknown keys.
+    pub fn parse_candidates(text: &str) -> Result<Vec<Wt02Overrides>, SchemaError> {
+        let v =
+            json::parse(text).map_err(|e| SchemaError::new("wt02", "candidates", e.to_string()))?;
+        Vec::<Wt02Overrides>::parse(&v).map_err(|m| SchemaError::new("wt02", "candidates", m))
+    }
+
     /// A config with every field unset: `watt-train` defaults everywhere. Strict parsing
     /// starts from this, so absent JSON keys stay absent.
     #[must_use]
@@ -324,6 +343,29 @@ impl TrainGpuPreference {
         }
         Ok(out)
     }
+}
+
+/// Most candidates one packed job trains ([`Wt02TrainConfig::candidates`]): bounds the job's
+/// wall time and its artifact list.
+pub const MAX_PACKED_CANDIDATES: usize = 8;
+
+/// The file Mission Control writes [`Wt02TrainConfig::candidates`] to (a JSON array) and
+/// passes as `watt-train train-wt02 --candidates <file>`.
+pub const CANDIDATES_FILE: &str = "candidates.json";
+
+/// The model artifact: `candidate.wrl6`, or `candidate-<name>.wrl6` for a packed candidate.
+#[must_use]
+pub fn model_file(candidate: Option<&str>) -> String {
+    candidate.map_or_else(
+        || "candidate.wrl6".to_string(),
+        |n| format!("candidate-{n}.wrl6"),
+    )
+}
+
+/// The eval document: `eval.json`, or `eval-<name>.json` for a packed candidate.
+#[must_use]
+pub fn eval_file(candidate: Option<&str>) -> String {
+    candidate.map_or_else(|| "eval.json".to_string(), |n| format!("eval-{n}.json"))
 }
 
 /// Default `timeout_secs` when a request omits it (matches Mission Control).
@@ -547,6 +589,70 @@ impl TrainJobSpec {
         Ok(out)
     }
 
+    /// A packed job's candidates as single-model jobs: named `<job>#<candidate>`, overrides
+    /// applied, writing [`model_file`] and [`eval_file`] of the candidate. Empty when unpacked.
+    #[must_use]
+    pub fn candidate_jobs(&self) -> Vec<Self> {
+        let Some(c) = &self.wt02 else {
+            return Vec::new();
+        };
+        c.candidates
+            .iter()
+            .map(|o| {
+                let mut j = self.clone();
+                j.name = format!("{}#{}", self.name, o.name);
+                let (out, eval) = (model_file(Some(&o.name)), eval_file(Some(&o.name)));
+                j.artifact_paths = vec![out.clone(), eval.clone()];
+                if let Some(w) = j.wt02.as_mut() {
+                    w.candidates = Vec::new();
+                    o.apply(w);
+                    (w.out, w.eval_out) = (Some(out), Some(eval));
+                }
+                j
+            })
+            .collect()
+    }
+
+    fn check_candidates(&self, c: &Wt02TrainConfig) -> Result<(), SchemaError> {
+        let k = c.candidates.len();
+        if k == 0 {
+            return Ok(());
+        }
+        let err = |m: String| SchemaError::new("wt02", "candidates", m);
+        if !(2..=MAX_PACKED_CANDIDATES).contains(&k) {
+            return Err(err(format!(
+                "{k} candidates; a packed job trains 2..={MAX_PACKED_CANDIDATES}"
+            )));
+        }
+        if c.out.is_some() || c.eval_out.is_some() {
+            return Err(err(
+                "out and eval_out are per candidate (candidate-<name>.wrl6, eval-<name>.json); unset them"
+                    .to_string(),
+            ));
+        }
+        for (i, o) in c.candidates.iter().enumerate() {
+            let n = o.name.as_str();
+            if n.is_empty()
+                || n.len() > 64
+                || !n
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(err(format!(
+                    "candidate name `{n}` must be [A-Za-z0-9_-]{{1,64}}"
+                )));
+            }
+            if c.candidates[..i].iter().any(|p| p.name == n) {
+                return Err(err(format!("duplicate candidate name `{n}`")));
+            }
+        }
+        for (o, j) in c.candidates.iter().zip(self.candidate_jobs()) {
+            j.check_fields()
+                .map_err(|e| err(format!("candidate `{}`: {e}", o.name)))?;
+        }
+        Ok(())
+    }
+
     fn check_fields(&self) -> Result<(), SchemaError> {
         if self.timeout_secs == 0 {
             return Err(SchemaError::new("job", "timeout_secs", "must be > 0"));
@@ -569,6 +675,7 @@ impl TrainJobSpec {
         match self.mode {
             TrainMode::Wt02 => {
                 if let Some(c) = &self.wt02 {
+                    self.check_candidates(c)?;
                     check_supported("wt02", &c.not_yet_supported())?;
                     check_loops("wt02", c.loops)?;
                     check_non_negative("wt02", "weight_decay", c.weight_decay)?;
@@ -696,10 +803,14 @@ impl TrainJobSpec {
                     args.push(dir);
                 }
                 c.push_cli_args(&mut args);
+                if !c.candidates.is_empty() {
+                    args.push("--candidates".to_string());
+                    args.push(CANDIDATES_FILE.to_string());
+                }
                 let extra: &[String] = self.wt02.as_ref().map_or(&[], |c| c.extra_args.as_slice());
                 (
                     extra,
-                    if c.out.is_some() {
+                    if c.out.is_some() || !c.candidates.is_empty() {
                         ""
                     } else {
                         "candidate.wrl6"
@@ -778,6 +889,10 @@ impl TrainJobSpec {
     pub fn artifacts(&self) -> Vec<String> {
         if !self.artifact_paths.is_empty() {
             return self.artifact_paths.clone();
+        }
+        let packed = self.candidate_jobs();
+        if !packed.is_empty() {
+            return packed.into_iter().flat_map(|j| j.artifact_paths).collect();
         }
         let (out, eval, default_out) = match self.mode {
             TrainMode::Wt02 => {

@@ -734,6 +734,9 @@ wire_object! {
         gpu_minutes: Option<f64>,
         /// Per-epoch train/val curve, at most [`MAX_CURVE_POINTS`].
         curve: Vec<CurvePoint>,
+        /// The packed candidate the row scores ([`crate::spec::JobEval::candidate`]); omitted
+        /// for a single-model job.
+        candidate: Option<String>,
     }
 }
 
@@ -1040,6 +1043,7 @@ impl LedgerRow {
             hardware: None,
             gpu_minutes: None,
             curve: Vec::new(),
+            candidate: None,
         }
     }
 
@@ -2097,19 +2101,24 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
     }
 }
 
-/// One job's key across its ledger rows: `job_id`, else `run_id` without a `job-` prefix (failed
-/// rows carry `run_id: "job-<id>"`, eval rows `job_id: "<id>"`), else `""`.
+/// One run's key across its ledger rows: `job_id`, else `run_id` without a `job-` prefix (failed
+/// rows carry `run_id: "job-<id>"`, eval rows `job_id: "<id>"`), else `""`. A packed job's
+/// candidate is its own run: `<job>#<candidate>`.
 #[must_use]
 pub fn run_key(r: &LedgerRow) -> String {
-    r.job_id
+    let job = r
+        .job_id
         .as_deref()
         .or_else(|| {
             r.run_id
                 .as_deref()
                 .map(|id| id.strip_prefix("job-").unwrap_or(id))
         })
-        .unwrap_or_default()
-        .to_string()
+        .unwrap_or_default();
+    match r.candidate.as_deref() {
+        Some(c) if !job.is_empty() => format!("{job}#{c}"),
+        _ => job.to_string(),
+    }
 }
 
 /// Distinct jobs among `rows` by [`run_key`]; a row with no id counts alone.
