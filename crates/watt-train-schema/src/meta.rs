@@ -388,7 +388,10 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         c.obs_dim = Some(dataset.obs_dim);
         c.head_names = Some(dataset.heads.join(","));
         c.act_dim = Some(vec!["2"; dataset.heads.len()].join(","));
-        c.schema_hash = Some(dataset.schema_hash.clone());
+        // `--schema-hash` takes a decimal u64; the DatasetEvent carries hex.
+        c.schema_hash = u64::from_str_radix(dataset.schema_hash.trim_start_matches("0x"), 16)
+            .ok()
+            .map(|h| h.to_string());
         c.group_by_tenant = Some(true);
         c.latency_budget_us = latency_budget_us;
         c.val_from_ms = Some(dataset.val_from_ms);
