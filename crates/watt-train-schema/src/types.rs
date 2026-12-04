@@ -253,6 +253,10 @@ pub struct Wt02TrainConfig {
     /// Entity vocabulary for event tokens (`None` = derived from distinct tenants).
     #[cfg_attr(feature = "serde", serde(default))]
     pub event_v_ent: Option<u32>,
+    /// Include the entity term in event tokens (`--event-entity`; default off: depth-1
+    /// tenants such as conversations memorize).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub event_entity: Option<bool>,
     /// Self-supervised next-event pretraining as the main loss.
     #[cfg_attr(feature = "serde", serde(default))]
     pub ssl_next_event: bool,
@@ -327,6 +331,7 @@ impl Default for Wt02TrainConfig {
             ssl_weight: None,
             event_tokens: false,
             event_v_ent: None,
+            event_entity: None,
             ssl_next_event: false,
             loss_weighting: None,
             halting: None,

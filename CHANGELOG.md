@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Wt02TrainConfig::event_entity: Option<bool>` (`--event-entity`, Trainer): the event-token
+  entity term is opt-in; watt-train defaults it off.
 - `WattControlClient`: a 400 for an "unknown field" (Watt runs an older contract than the
   client) is spooled and replayed later instead of dropped. Found when ASG's v0.10.0 events
   met a Watt still on v0.9.12.

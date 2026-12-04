@@ -91,6 +91,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     ssl_weight: SkipZero, Some("--ssl-weight"), Trainer;
     event_tokens: Skip, Some("--event-tokens"), Trainer;
     event_v_ent: Skip, Some("--event-v-ent"), NotYet;
+    event_entity: Skip, Some("--event-entity"), Trainer;
     ssl_next_event: Skip, Some("--ssl-next-event"), NotYet;
     loss_weighting: Skip, Some("--loss-weighting"), NotYet;
     halting: Skip, Some("--halting"), NotYet;

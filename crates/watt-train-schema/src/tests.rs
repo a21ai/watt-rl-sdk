@@ -768,8 +768,14 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     c.event_tokens = true;
     c.arch = Some("auto".into());
     c.latency_budget_us = Some(500);
+    c.event_entity = Some(true);
     let args = job.to_cli_args().unwrap().join(" ");
-    for flag in ["--event-tokens", "--arch auto", "--latency-budget-us 500"] {
+    for flag in [
+        "--event-tokens",
+        "--arch auto",
+        "--latency-budget-us 500",
+        "--event-entity",
+    ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
     // Still refused: SSL next-event and halting are not in watt-train yet.
