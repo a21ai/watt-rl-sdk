@@ -391,7 +391,7 @@ fn status(args: &[String]) -> Result<String, String> {
         .and_then(|t| parse_ledger_rows(&t).ok())
         .map(|mut rows| {
             if let Some(h) = &heads {
-                rows.retain(|r| h.iter().any(|n| *n == r.capability));
+                rows.retain(|r| h.contains(&r.capability));
             }
             vs_live_lines(&rows)
         })
