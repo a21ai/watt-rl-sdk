@@ -192,22 +192,23 @@ pub struct LedgerRun<'a> {
     pub features: ConfigFeatures,
     /// Features of the same model's previous run that had a job.
     pub prev: Option<ConfigFeatures>,
-    /// `score` minus the re-scored incumbent (else `baseline`), positive = better.
+    /// `score` minus the re-scored incumbent (else `baseline`), positive = better: the lockbox
+    /// score gain, not Elo.
     pub gain: Option<f64>,
+    /// Chained Intelligence-Elo gained by this row ([`chained_elo_gains`], the units of
+    /// [`outcomes_from_rows`] and the heuristic's `expected_elo_gain`): its `intelligence_elo`
+    /// minus the same capability's previous live promotion when it is a live promotion, else 0.
+    pub elo_gain: f64,
 }
 
 /// Experiment rows (any order) as [`LedgerRun`]s in time order; rebaselines and corrections
 /// are skipped.
 #[must_use]
 pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
-    let mut rows: Vec<&LedgerRow> = rows
-        .iter()
-        .filter(|r| r.kind == LedgerKind::Experiment)
-        .collect();
-    rows.sort_by_key(|r| r.ts_ms);
     let mut last: Vec<(String, ConfigFeatures)> = Vec::new();
-    rows.into_iter()
-        .map(|row| {
+    chained_elo_gains(rows)
+        .into_iter()
+        .map(|(row, _, elo_gain)| {
             let model = format!("{}/{}", row.project, row.model);
             let features = row
                 .job_spec
@@ -237,6 +238,7 @@ pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
                 features,
                 prev,
                 gain,
+                elo_gain,
             }
         })
         .collect()
@@ -290,13 +292,14 @@ pub fn outcomes_from_events(
         .collect()
 }
 
-/// [`ExperimentOutcome`]s from Mission Control's own ledger rows (experiment rows with a
-/// `job_spec`), one per job: `beat` when any of the job's rows is a live (uncorrected)
-/// promotion, `elo_delta` the sum over those rows of `intelligence_elo` minus the same
-/// capability's previous live promotion (0 for the first), `gpu_minutes` from the rows.
-/// Rows without a parseable `job_spec` are skipped. Order: the job's first row in time.
+/// Experiment rows (any order) in time order (stable), each with whether it is a live
+/// (uncorrected) promotion and the chained Intelligence-Elo it gained: its `intelligence_elo`
+/// minus the same `<project>/<model>/<capability>`'s previous live promotion (0 for the first,
+/// for rows that are not live promotions, and for rows without `intelligence_elo`). The one
+/// definition of a run's Elo gain: [`outcomes_from_rows`] sums it per job, [`ledger_runs`]
+/// carries it per row (`watt::ledger`'s `elo_delta`).
 #[must_use]
-pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
+pub fn chained_elo_gains(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
     let demoted = crate::control::demoted_keys(&rows.iter().collect::<Vec<_>>());
     let mut sorted: Vec<&LedgerRow> = rows
         .iter()
@@ -304,22 +307,37 @@ pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
         .collect();
     sorted.sort_by_key(|r| r.ts_ms);
     let mut last_elo: Vec<(String, f64)> = Vec::new();
-    let mut out: Vec<ExperimentOutcome> = Vec::new();
-    for r in sorted {
-        let live = crate::control::is_live_promotion(r, &demoted);
-        let key = format!("{}/{}/{}", r.project, r.model, r.capability);
-        let delta = match (live, r.intelligence_elo) {
-            (true, Some(e)) => {
-                let prev = last_elo.iter_mut().find(|(k, _)| *k == key);
-                let d = prev.as_ref().map_or(0.0, |(_, p)| e - *p);
-                match prev {
-                    Some(slot) => slot.1 = e,
-                    None => last_elo.push((key, e)),
+    sorted
+        .into_iter()
+        .map(|r| {
+            let live = crate::control::is_live_promotion(r, &demoted);
+            let delta = match (live, r.intelligence_elo) {
+                (true, Some(e)) => {
+                    let key = format!("{}/{}/{}", r.project, r.model, r.capability);
+                    let prev = last_elo.iter_mut().find(|(k, _)| *k == key);
+                    let d = prev.as_ref().map_or(0.0, |(_, p)| e - *p);
+                    match prev {
+                        Some(slot) => slot.1 = e,
+                        None => last_elo.push((key, e)),
+                    }
+                    d
                 }
-                d
-            }
-            _ => 0.0,
-        };
+                _ => 0.0,
+            };
+            (r, live, delta)
+        })
+        .collect()
+}
+
+/// [`ExperimentOutcome`]s from Mission Control's own ledger rows (experiment rows with a
+/// `job_spec`), one per job: `beat` when any of the job's rows is a live (uncorrected)
+/// promotion, `elo_delta` the sum over those rows of `intelligence_elo` minus the same
+/// capability's previous live promotion (0 for the first), `gpu_minutes` from the rows.
+/// Rows without a parseable `job_spec` are skipped. Order: the job's first row in time.
+#[must_use]
+pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
+    let mut out: Vec<ExperimentOutcome> = Vec::new();
+    for (r, live, delta) in chained_elo_gains(rows) {
         // The job when recorded; else the arch label backfilled rows carry
         // (`mingru-h384-l3-loops2`).
         let features = r

@@ -184,20 +184,32 @@ job's fixed cost are shared.
 - MC writes `candidates.json` (`Wt02TrainConfig::candidates_json()`) next to the job and runs
   `watt-train train-wt02 <base flags> --candidates candidates.json` with no `--out`
   (`to_cli_args` emits exactly that).
-- watt-train `--candidates <file>` (`Wt02TrainConfig::parse_candidates`): load and stage the
-  shards once; then for each candidate in order, apply its overrides to the base flags (same
-  as `TrainJobSpec::candidate_jobs`), train, write `candidate-<name>.wrl6`, record its sha256,
-  and only then ask MC for the lockbox release for that sha (C4, per candidate); score it and
-  write `eval-<name>.json` (`JobEval.candidate = name`) and `disagreements-<name>.json`
-  (`JobDisagreements.candidate = name`). A failing candidate fails alone: write its eval with
-  no outcomes (`decide` rejects) and go on. Names: `model_file(Some(name))`,
-  `eval_file(Some(name))`.
+- watt-train `--candidates <file>` (`Wt02TrainConfig::parse_candidates`), as built: load and
+  stage the shards once, then train every candidate in order (its overrides applied to the base
+  flags, same as `TrainJobSpec::candidate_jobs`), writing `candidate-<name>.wrl6`. Only after
+  all of them have trained does sandboxd run the per-candidate handshake, one candidate at a
+  time and in order: hash `candidate-<name>.wrl6` → post `model-hash {sha256, candidate}` →
+  that candidate's lockbox release (C4) → eval → post. Each release still happens only after
+  that candidate's own hash, so no candidate is ever trained or tuned with its lockbox
+  released.
+- Files per candidate (`model_file`, `eval_file`, `job_eval_file`, `disagreements_file` with
+  `Some(name)` / `name`):
+  - `eval-<name>.json`: the training summary (watt-train's `--eval-out` for that candidate),
+    not the JobEval;
+  - `job_eval-<name>.json`: the candidate's `JobEval` (`JobEval.candidate = name`), the
+    document MC decides on;
+  - `disagreements-<name>.json`: its `JobDisagreements` (`candidate = name`).
+- A failing candidate fails alone: it writes `{"ok":false,"candidate":"<name>",..,"error":
+  "<why>"}` as its `eval-<name>.json` summary and posts no JobEval; the others go on. MC's
+  failed-row sweep (the job's candidates with no JobEval once it ends) writes that
+  candidate's failed ledger row.
 - MC ledgers one set of rows per candidate, each with `LedgerRow.candidate = name` and that
   candidate's `model_sha256`, `job_spec` = the candidate's effective job; `run_key` is
   `<job>#<name>`, so runs, promotions and meta outcomes count candidates separately and the
   failed and eval rows of a candidate agree. `spec::decide` runs per candidate unchanged;
   `spec::bootstrap` takes every candidate's `JobEval` (ties break on job then candidate). If
-  the job dies, MC writes a failed row per candidate.
+  the job dies, MC writes a failed row per candidate; if it ends with some candidates failed,
+  the same failed-row sweep writes a row for each candidate that posted no JobEval.
 - Compat: `JobEval.candidate`, `JobDisagreements.candidate` and `LedgerRow.candidate` are
   optional and omitted when `None`. An old (pinned) strict parser rejects exactly these keys
   when present: `wt02.candidates` (job), `candidate` (eval, disagreements, ledger row). It parses

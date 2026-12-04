@@ -62,12 +62,46 @@ fn ledger_to_events() {
     }
     let promoted: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::Promoted).collect();
     assert!(!promoted.is_empty());
-    assert!(promoted
+    // Chained Intelligence-Elo: each model's first promotion gains 0, every later one > 0.
+    for model in ["p-a/Alpha", "p-b/Beta", "p-c/Gamma"] {
+        let gains: Vec<f64> = promoted
+            .iter()
+            .filter(|e| e.model == model)
+            .map(|e| e.elo_delta.unwrap())
+            .collect();
+        assert!(gains.len() > 1 && gains[0] == 0.0, "{model}: {gains:?}");
+        assert!(gains[1..].iter().all(|g| *g > 0.0), "{model}: {gains:?}");
+    }
+    assert!(ev
         .iter()
-        .all(|e| e.elo_delta.is_some_and(|d| d > 0.0)));
+        .filter(|e| e.kind != Kind::Promoted)
+        .all(|e| e.elo_delta.is_none()));
     assert!(ev.iter().any(|e| e.kind == Kind::RunFailed));
     assert!(ev.iter().any(|e| e.hardware == Hardware::M3Max));
     assert!(ev.iter().any(|e| e.arch == Arch::DeltaNet));
+}
+
+/// `elo_delta` (the `elo_gain` label) is in the heuristic's units: per job it equals
+/// `outcomes_from_rows`' `elo_delta`, the history `heuristic_elo` is ranked from.
+#[test]
+fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
+    use watt_rl_sdk::planner::outcomes_from_rows;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let outcomes = outcomes_from_rows(&rows);
+    let done: Vec<&Run> = ev.iter().filter(|e| e.kind != Kind::RunStarted).collect();
+    assert_eq!(done.len(), outcomes.len(), "one job per row");
+    let mut by_ts: Vec<&LedgerRow> = rows.iter().collect();
+    by_ts.sort_by_key(|r| r.ts_ms);
+    for (r, e) in by_ts.iter().zip(&done) {
+        assert_eq!(r.ts_ms, e.ts_ms);
+        let job = r.job_id.as_deref().unwrap();
+        let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
+        assert_eq!(e.elo_delta.unwrap_or(0.0), o.elo_delta, "{job}");
+    }
+    // Not the lockbox score gain (0.71..0.73 - 0.70): Elo points (200·log2 of the ratio).
+    let max = done.iter().filter_map(|e| e.elo_delta).fold(0.0, f64::max);
+    assert!(max > 5.0, "{max}");
 }
 
 #[test]

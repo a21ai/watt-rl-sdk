@@ -1,5 +1,6 @@
 //! `watt-rl init`: scaffold a new Watt project (crate, one event type, one bool outcome, a
-//! JSON loader, a synthetic sample and a test that every head labels).
+//! JSON loader, a synthetic sample and a test that every head labels). `watt-rl cartridge new`:
+//! scaffold a simulator cartridge (a `cdylib` exporting the `ppo-cabi` ABI) the same way.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -10,6 +11,9 @@ const MAIN_RS: &str = include_str!("../templates/init/main.rs.tmpl");
 const LOCAL_RS: &str = include_str!("../templates/init/local.rs.tmpl");
 const README_MD: &str = include_str!("../templates/init/README.md.tmpl");
 const GITIGNORE: &str = "/target\n/tape\n";
+const CART_CARGO_TOML: &str = include_str!("../templates/cartridge/Cargo.toml.tmpl");
+const CART_LIB_RS: &str = include_str!("../templates/cartridge/lib.rs.tmpl");
+const CART_README_MD: &str = include_str!("../templates/cartridge/README.md.tmpl");
 
 /// Names a new project may not take: they collide with its own dependencies or std crates.
 const RESERVED: &[&str] = &[
@@ -114,31 +118,86 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
 /// # Errors
 /// An invalid name, a non-empty `dir`, or a write failed.
 pub fn scaffold(name: &str, dir: &Path, sdk: &SdkSource) -> Result<Vec<&'static str>, String> {
+    write_crate(
+        name,
+        dir,
+        sdk,
+        &[
+            ("Cargo.toml", CARGO_TOML),
+            ("src/lib.rs", LIB_RS),
+            ("src/main.rs", MAIN_RS),
+            ("tests/local.rs", LOCAL_RS),
+            ("data/events.json", ""),
+            ("README.md", README_MD),
+            (".gitignore", GITIGNORE),
+        ],
+    )
+}
+
+/// Write a simulator cartridge crate into `dir` (`crate-type = ["cdylib"]`, one
+/// `CartridgeMultiEnv` exported with `export_cabi_env!`, unit tests, a README); returns the
+/// files written, relative to `dir`.
+///
+/// # Errors
+/// An invalid name, a non-empty `dir`, or a write failed.
+pub fn scaffold_cartridge(
+    name: &str,
+    dir: &Path,
+    sdk: &SdkSource,
+) -> Result<Vec<&'static str>, String> {
+    write_crate(
+        name,
+        dir,
+        sdk,
+        &[
+            ("Cargo.toml", CART_CARGO_TOML),
+            ("src/lib.rs", CART_LIB_RS),
+            ("README.md", CART_README_MD),
+            (".gitignore", GITIGNORE),
+        ],
+    )
+}
+
+/// The built cartridge's path relative to its crate: `target/release/lib<krate>.dylib` (this
+/// platform's `cdylib` name).
+#[must_use]
+pub fn cartridge_lib(name: &str) -> String {
+    format!(
+        "target/release/{}{}{}",
+        std::env::consts::DLL_PREFIX,
+        name.replace('-', "_"),
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// Fill each template (`{{name}}`, `{{krate}}`, `{{watt}}`, `{{lib}}`; `data/events.json` is
+/// [`sample_events`]) and write it under `dir`.
+fn write_crate(
+    name: &str,
+    dir: &Path,
+    sdk: &SdkSource,
+    templates: &[(&'static str, &str)],
+) -> Result<Vec<&'static str>, String> {
     validate_name(name)?;
     check_dir(dir)?;
     let krate = name.replace('-', "_");
-    let fill = |t: &str| {
-        t.replace("{{name}}", name)
-            .replace("{{krate}}", &krate)
-            .replace("{{watt}}", &sdk.dep())
-    };
-    let files: [(&'static str, String); 7] = [
-        ("Cargo.toml", fill(CARGO_TOML)),
-        ("src/lib.rs", fill(LIB_RS)),
-        ("src/main.rs", fill(MAIN_RS)),
-        ("tests/local.rs", fill(LOCAL_RS)),
-        ("data/events.json", sample_events()),
-        ("README.md", fill(README_MD)),
-        (".gitignore", GITIGNORE.to_string()),
-    ];
-    for (rel, body) in &files {
+    let lib = cartridge_lib(name);
+    for (rel, t) in templates {
+        let body = if *rel == "data/events.json" {
+            sample_events()
+        } else {
+            t.replace("{{name}}", name)
+                .replace("{{krate}}", &krate)
+                .replace("{{watt}}", &sdk.dep())
+                .replace("{{lib}}", &lib)
+        };
         let path = dir.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    Ok(files.map(|(rel, _)| rel).to_vec())
+    Ok(templates.iter().map(|(rel, _)| *rel).collect())
 }
 
 /// A synthetic sample: 20 users over 10 days, a visit about once a day; Pro and returning
@@ -236,6 +295,29 @@ mod tests {
         assert!(toml.contains(r#"watt = { path = "/x/\"y" }"#), "{toml}");
         let main = std::fs::read_to_string(empty.join("src/main.rs")).unwrap();
         assert!(main.contains("watt::main(my_proj::project"), "{main}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cartridge_scaffold_is_a_cdylib_exporting_one_env() {
+        let d = std::env::temp_dir().join(format!("watt_cart_new_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let files = scaffold_cartridge("my-sim", &d, &SdkSource::Rev("wip/next".into())).unwrap();
+        assert_eq!(
+            files,
+            ["Cargo.toml", "src/lib.rs", "README.md", ".gitignore"]
+        );
+        let toml = std::fs::read_to_string(d.join("Cargo.toml")).unwrap();
+        assert!(toml.contains("crate-type = [\"cdylib\"]"), "{toml}");
+        assert!(toml.contains("name = \"my-sim\"") && toml.contains("rev = \"wip/next\""));
+        let lib = std::fs::read_to_string(d.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("export_cabi_env!(multi World)"), "{lib}");
+        assert!(!lib.contains("{{"), "unfilled placeholder: {lib}");
+        let readme = std::fs::read_to_string(d.join("README.md")).unwrap();
+        assert!(readme.contains(&cartridge_lib("my-sim")), "{readme}");
+        assert!(cartridge_lib("my-sim").contains("my_sim"));
+        let err = scaffold_cartridge("my-sim", &d, &SdkSource::release()).unwrap_err();
+        assert!(err.contains("not empty"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1,0 +1,120 @@
+//! `{{name}}`: a Watt simulator cartridge. The only code to write is the env's dynamics:
+//! `create`, `reset` and `step_ext` below. `export_cabi_env!` turns it into the four C symbols
+//! `watt-train ppo-cabi` loads (`watt_env_create/_free/_reset/_step`).
+//!
+//! Contract (checked by `watt-rl cartridge check`):
+//! - `reset` and `step_ext` write exactly `OBS_DIM` finite values into `obs`;
+//! - `actions[h]` is in `0..ACT_SIZES[h]`, one entry per action head, in the spec's act order
+//!   (each act's choices; each factor's for a factored act);
+//! - the same `(seed, param0)` gives the same episodes: draw randomness only from `rng`;
+//! - `param0` is the curriculum level (`.curriculum(..)` in the project: the first parameter's
+//!   `lo`, `center` and `hi`, rounded to an `i32`; scale small values, e.g. per mille).
+//!
+//! The example: walk to a target on a line. Each step picks left / stay / right; reward is
+//! the distance closed, +1 on reaching the target; episodes are cut after `MAX_STEPS`.
+#![deny(unsafe_code)]
+
+use watt::{export_cabi_env, CartridgeMultiEnv, CartridgeStep, Rng};
+
+/// Observation width: `[position, target, time left]`.
+pub const OBS_DIM: usize = 3;
+/// Choices per action head, in the spec's act order.
+pub const ACT_SIZES: [i32; 1] = [3];
+/// Steps before an episode is truncated.
+pub const MAX_STEPS: u32 = 64;
+
+pub struct World {
+    /// Curriculum level: the target is up to `1 + level` steps away.
+    level: i32,
+    pos: i32,
+    target: i32,
+    t: u32,
+}
+
+impl World {
+    fn observe(&self, obs: &mut [f32]) {
+        obs[0] = self.pos as f32;
+        obs[1] = self.target as f32;
+        obs[2] = (MAX_STEPS - self.t) as f32 / MAX_STEPS as f32;
+    }
+}
+
+impl CartridgeMultiEnv for World {
+    /// One env per `(seed, param0)`. The seed also seeds `rng` (the macro does it).
+    fn create(_seed: u64, param0: i32) -> Self {
+        Self {
+            level: param0.clamp(0, 1000),
+            pos: 0,
+            target: 0,
+            t: 0,
+        }
+    }
+
+    fn obs_dim(&self) -> usize {
+        OBS_DIM
+    }
+
+    fn num_action_heads(&self) -> usize {
+        ACT_SIZES.len()
+    }
+
+    /// Start an episode: draw its state from `rng`, write the first observation.
+    fn reset(&mut self, rng: &mut Rng, obs: &mut [f32]) {
+        let span = usize::try_from(self.level).unwrap_or(0) + 1;
+        let away = i32::try_from(1 + rng.next_usize(span)).unwrap_or(1);
+        (self.pos, self.t) = (0, 0);
+        self.target = if rng.next_usize(2) == 0 { away } else { -away };
+        self.observe(obs);
+    }
+
+    /// Apply one action per head, write the next observation, return the reward and whether
+    /// the episode ended (`terminated`: reached the target; `truncated`: out of time). The
+    /// trainer resets on either.
+    fn step_ext(&mut self, actions: &[i32], _rng: &mut Rng, obs: &mut [f32]) -> CartridgeStep {
+        let before = (self.target - self.pos).abs();
+        self.pos += actions[0].clamp(0, 2) - 1;
+        self.t += 1;
+        let after = (self.target - self.pos).abs();
+        let terminated = after == 0;
+        let reward = (before - after) as f32 + if terminated { 1.0 } else { 0.0 };
+        self.observe(obs);
+        CartridgeStep {
+            reward,
+            terminated,
+            truncated: !terminated && self.t >= MAX_STEPS,
+        }
+    }
+}
+
+export_cabi_env!(multi World);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(seed: u64, level: i32) -> (Vec<f32>, f32) {
+        let mut rng = Rng::from_seed(seed);
+        let mut env = World::create(seed, level);
+        let mut obs = [0.0f32; OBS_DIM];
+        env.reset(&mut rng, &mut obs);
+        let mut trace = obs.to_vec();
+        let mut ret = 0.0;
+        for t in 0..MAX_STEPS {
+            let s = env.step_ext(&[i32::try_from(t % 3).unwrap()], &mut rng, &mut obs);
+            assert!(obs.iter().all(|x| x.is_finite()) && s.reward.is_finite());
+            trace.extend_from_slice(&obs);
+            ret += s.reward;
+            if s.terminated || s.truncated {
+                return (trace, ret);
+            }
+        }
+        panic!("the episode never ended");
+    }
+
+    #[test]
+    fn episodes_end_and_repeat_per_seed() {
+        for level in [0, 5, 50] {
+            assert_eq!(episode(7, level), episode(7, level), "deterministic per seed");
+        }
+    }
+}

@@ -576,8 +576,8 @@ wire_object! {
         hardware: Option<String>,
         gpu_minutes: Option<f64>,
         curve: Vec<crate::control::CurvePoint>,
-        /// The packed candidate this eval scores (`eval-<name>.json`); `None` (omitted) for a
-        /// single-model job.
+        /// The packed candidate this eval scores (`job_eval-<name>.json`; `eval-<name>.json` is
+        /// its training summary); `None` (omitted) for a single-model job.
         candidate: Option<String>,
     }
 }
