@@ -66,6 +66,7 @@ pub mod report;
 pub mod rlvr;
 pub mod rng;
 pub mod runtime;
+pub mod serve;
 pub mod shadow;
 pub mod split;
 pub mod sweep;

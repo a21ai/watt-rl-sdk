@@ -23,9 +23,7 @@ use std::process::ExitCode;
 
 use serde::Deserialize;
 use watt_client::{ContentStore, R2Config, WattConfig, WattControlClient};
-use watt_rl_sdk::wire::{
-    self, EvalKind, EvalReport, LedgerRow, PromotionCapability, PromotionEvent,
-};
+use watt_rl_sdk::wire::{self, LedgerRow};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -221,8 +219,8 @@ struct PromoteSpec {
 
 fn promote(args: &[String]) -> Result<String, String> {
     use watt_rl_sdk::{
-        AutoRetrainConfig, CapabilityEval, CapabilitySpec, ChampionStore, GenerationCandidate,
-        LiveStatus, MetricDirection, ModelId, ProjectModel,
+        CapabilityEval, CapabilitySpec, ChampionStore, GenerationCandidate, LiveStatus,
+        MetricDirection, ModelId, ProjectModel,
     };
     let p = positional(args);
     let path = p
@@ -272,106 +270,37 @@ fn promote(args: &[String]) -> Result<String, String> {
     let bytes = std::fs::read(&spec.candidate).map_err(|e| format!("read candidate: {e}"))?;
     let post = !flag(args, "--no-post");
     let client = if post { Some(control()?) } else { None };
-    let remote = match &client {
-        Some(c) => Some(c.fetch_ledger(&spec.project, Some(&spec.model))?),
-        None => None,
-    };
     let lineage = watt_rl_sdk::fleet_lineage_dir();
     let store_dir = opt(args, "--store").map_or_else(
         || lineage.join("champions").join(&spec.project),
         PathBuf::from,
     );
     let champ = ChampionStore::open(&store_dir).map_err(|e| e.to_string())?;
-    let cfg = AutoRetrainConfig::default_for(&spec.project, "");
-    let decision = champ
-        .promote_generation(
-            &cfg,
-            &GenerationCandidate {
-                model: &model,
-                bytes: &bytes,
-                arch: spec.arch.as_deref(),
-                run_id: &spec.run_id,
-                job_id: spec.job_id.as_deref(),
-                evals: &evals,
-                gate: None,
-                lineage_dir: &lineage,
-                decision_gates: None,
-                ledger_rows: remote.as_deref(),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    let summary = format!(
+    let store = if post { store().ok() } else { None };
+    let decision = watt_client::job::promote_and_report(
+        watt_client::job::ReportTo {
+            control: client.as_ref(),
+            store: store.as_ref(),
+            manifest: None,
+        },
+        &champ,
+        &GenerationCandidate {
+            model: &model,
+            bytes: &bytes,
+            arch: spec.arch.as_deref(),
+            run_id: &spec.run_id,
+            job_id: spec.job_id.as_deref(),
+            evals: &evals,
+            gate: None,
+            lineage_dir: &lineage,
+            decision_gates: None,
+            ledger_rows: None,
+        },
+    )?;
+    Ok(format!(
         "{{\"outcome\":\"{:?}\",\"generation\":{},\"display_name\":\"{}\",\"project_elo\":{}}}",
         decision.outcome, decision.generation, decision.display_name, decision.project_elo
-    );
-    if let Some(c) = client {
-        let now = now_ms();
-        let champion = match store() {
-            Ok(s) if decision.verdict == watt_rl_sdk::ExperimentVerdict::Promoted => {
-                Some(s.put_bytes(&bytes, wire::ArtifactKind::Model)?)
-            }
-            _ => None,
-        };
-        let mut report = EvalReport::new(
-            &spec.project,
-            &spec.model,
-            &spec.run_id,
-            EvalKind::Lockbox,
-            now,
-        );
-        report.rows = decision
-            .records
-            .iter()
-            .map(watt_rl_sdk::ExperimentRecord::to_ledger_row)
-            .collect();
-        report.candidate.clone_from(&champion);
-        c.post_eval(&report)?;
-        let event = PromotionEvent {
-            schema: wire::WIRE_SCHEMA_VERSION,
-            ts_ms: now,
-            project: spec.project.clone(),
-            model: spec.model.clone(),
-            run_id: spec.run_id.clone(),
-            job_id: spec.job_id.clone(),
-            outcome: outcome_wire(&decision.outcome),
-            verdict: decision.verdict.into(),
-            generation: decision.generation,
-            display_name: decision.display_name.clone(),
-            arch: decision.arch.clone(),
-            project_elo: decision.project_elo,
-            champion,
-            capabilities: decision
-                .capabilities
-                .iter()
-                .map(|d| PromotionCapability {
-                    capability: d.capability.clone(),
-                    bar: d.bar,
-                    candidate: d.candidate,
-                    beat: d.beat,
-                    regressed: d.regressed,
-                    lockbox: None,
-                    lcb: d.lcb.as_ref().map(|l| f64::from(l.lcb)),
-                })
-                .collect(),
-            capability_elos: Vec::new(),
-            manifest: None,
-        };
-        c.post_promotion(&event)?;
-        c.flush_ledger(&lineage, &spec.project)?;
-    }
-    Ok(summary)
-}
-
-fn outcome_wire(o: &watt_rl_sdk::PromoteOutcome) -> wire::PromotionOutcome {
-    use watt_rl_sdk::PromoteOutcome as P;
-    match o {
-        P::Promoted { .. } => wire::PromotionOutcome::Promoted,
-        P::RejectedDidNotBeatChampion => wire::PromotionOutcome::RejectedDidNotBeatChampion,
-        P::RejectedLockboxGate => wire::PromotionOutcome::RejectedLockboxGate,
-        P::RejectedLiveGuard => wire::PromotionOutcome::RejectedLiveGuard,
-        P::Held => wire::PromotionOutcome::Held,
-        P::Unseeded => wire::PromotionOutcome::Unseeded,
-    }
+    ))
 }
 
 fn flush(args: &[String]) -> Result<String, String> {
@@ -383,10 +312,4 @@ fn flush(args: &[String]) -> Result<String, String> {
     Ok(format!(
         "delivered {events} spooled events and {rows} ledger rows"
     ))
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }

@@ -33,6 +33,9 @@ pub enum ExperimentVerdict {
     /// An eval-only run: scored, no promotion attempted (`v0.9.8`).
     #[cfg_attr(feature = "serde", serde(rename = "evaluated"))]
     Evaluated,
+    /// A job that produced no scorable model (no score, never in an Elo chain).
+    #[cfg_attr(feature = "serde", serde(rename = "failed"))]
+    Failed,
 }
 
 impl std::str::FromStr for ExperimentVerdict {
@@ -45,6 +48,7 @@ impl std::str::FromStr for ExperimentVerdict {
             "rejected" => Ok(Self::Rejected),
             "baseline" => Ok(Self::Baseline),
             "evaluated" => Ok(Self::Evaluated),
+            "failed" => Ok(Self::Failed),
             other => Err(format!("unknown verdict `{other}`")),
         }
     }
@@ -60,6 +64,7 @@ impl ExperimentVerdict {
             Self::Rejected => "rejected",
             Self::Baseline => "baseline",
             Self::Evaluated => "evaluated",
+            Self::Failed => "failed",
         }
     }
 }
@@ -440,7 +445,8 @@ pub fn append_fleet_experiment_scoped_to(
             ExperimentVerdict::Held
             | ExperimentVerdict::Rejected
             | ExperimentVerdict::Baseline
-            | ExperimentVerdict::Evaluated => max_promoted_gen,
+            | ExperimentVerdict::Evaluated
+            | ExperimentVerdict::Failed => max_promoted_gen,
         };
     }
     if !finalized.intelligence_elo.is_finite() || finalized.intelligence_elo == 0.0 {
@@ -1001,6 +1007,7 @@ impl From<ExperimentVerdict> for wire::Verdict {
             ExperimentVerdict::Rejected => Self::Rejected,
             ExperimentVerdict::Baseline => Self::Baseline,
             ExperimentVerdict::Evaluated => Self::Evaluated,
+            ExperimentVerdict::Failed => Self::Failed,
         }
     }
 }
@@ -1013,6 +1020,7 @@ impl From<wire::Verdict> for ExperimentVerdict {
             wire::Verdict::Rejected => Self::Rejected,
             wire::Verdict::Baseline => Self::Baseline,
             wire::Verdict::Evaluated => Self::Evaluated,
+            wire::Verdict::Failed => Self::Failed,
         }
     }
 }

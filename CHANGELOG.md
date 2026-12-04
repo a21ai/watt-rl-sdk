@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **`watt_client::Project`**: `.events(src).capabilities(reg, state).latency_us(b)` then
+  `.serve()` / `.train_once()` / `.run()` (serve + retrain on +10% events). Env-only config.
+- **One RuntimeEngine** (`watt_client::RuntimeEngine` over `watt_rl_sdk::serve::EventEngine`):
+  per-tenant bounded state, dt + event tokens, champion hot-swap after warm-up replay,
+  `ChampionInstalled` on every install. The same `EventEngine` scores the lockbox
+  (`serve::score_lockbox`), so eval runs exactly what production runs.
+- **`Job::train` / `Job::sweep`** (`watt_client::job`): `/plan` (or local `planner::plan` from
+  `base_job`) → `select` → parallel train jobs (`RunEvent`s with config, sweep id, dataset
+  version; checkpoints CAS in R2) → sealed-lockbox eval of incumbent + candidates →
+  `promote_and_report` (shared with `watt-eval promote`) → champion published to R2.
+  **Every job ends as ledger rows**: the winner via promotion, losers `rejected` with the
+  reason, failures `failed` (new verdict; no score, `reason` required) — one
+  `experiment_seq` per sweep.
+- `RuntimePolicy::{step_event, has_event_tokens}`.
 - **Project surface** (`watt_rl_sdk::project`): `EventRecord`, `EventSource`, `Heads` /
   `HeadSpec` from a `CapabilityRegistry`; `OpsCapability::label(events, i)` is the
   capability's outcome (training label; `None` = masked, WT02 action `-1`).

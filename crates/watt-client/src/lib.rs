@@ -21,9 +21,12 @@ pub mod dataset;
 pub mod dataset_builder;
 pub mod embed;
 pub mod hot;
+pub mod job;
 pub mod llm;
 pub mod pack;
+pub mod project;
 pub mod r2_store;
+pub mod runtime_engine;
 pub mod sandbox;
 pub mod sweep;
 pub mod train;
@@ -54,15 +57,19 @@ pub use dataset::{
     R2Publisher, Wt02Partitioner, DEFAULT_PRESIGN_WAVE_SIZE, PRESIGN_MAX_BATCH,
     R2_DEFAULT_MAX_CONCURRENT_PUTS, R2_DEFAULT_PUT_TIMEOUT_SECS,
 };
+pub use dataset_builder::{BuiltDataset, DatasetBuilder};
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
+pub use job::{Job, JobContext, SweepOutcome};
 pub use llm::{ChatMessage, WattLlmClient};
 pub use pack::{
     pack_wt02_zst_shards, pack_wt02_zst_shards_with_level, BuiltWt02Dataset, PackedWt02Shard,
     RowAction, RowContext, Wt02BuildOptions, Wt02DatasetBuilder, Wt02PackReport, Wt02Row,
     DEFAULT_WT02_ZSTD_LEVEL,
 };
+pub use project::{Project, ProjectHandle};
 pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
+pub use runtime_engine::{RuntimeEngine, RuntimeSpec};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
 pub use sweep::{
     submit_and_wait_batch, BatchJobOutcome, FleetLineageConfig, PromotePredicate, SweepBatch,

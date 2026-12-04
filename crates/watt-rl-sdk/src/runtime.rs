@@ -362,6 +362,49 @@ impl RuntimePolicy {
         }
     }
 
+    /// `true` when the checkpoint carries universal event-token embeddings
+    /// ([`crate::events`]); its inputs then need [`Self::step_event`].
+    #[must_use]
+    pub const fn has_event_tokens(&self) -> bool {
+        matches!(self, Self::DeltaNet(p) if p.event.is_some())
+    }
+
+    /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
+    /// (`scratch` must hold the widest head). Uses the event-token terms when the checkpoint
+    /// has them, else the plain [`Self::step_vector`] path (honoring `budget`). Returns the
+    /// value estimate. `0` heap allocations.
+    ///
+    /// # Errors
+    /// A state of the wrong architecture or a too-small `scratch`.
+    pub fn step_event<F: FnMut(usize, &[f32])>(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+        budget: ComputeBudget,
+        scratch: &mut [f32],
+        mut f: F,
+    ) -> Result<f32, PolicyError> {
+        let value = match (self, &mut *state) {
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) if p.event.is_some() => {
+                p.step_event(obs, ev, st);
+                p.value(st)
+            }
+            _ => self.step_vector(obs, state, budget, scratch)?.0,
+        };
+        let heads = self.num_heads();
+        if heads == 1 && !matches!(self, Self::MultiHead(_) | Self::DeltaNet(_)) {
+            let dim = self.output_dim().min(scratch.len());
+            f(0, &scratch[..dim]);
+            return Ok(value);
+        }
+        for h in 0..heads {
+            let dim = self.head_logits(h, state, scratch)?;
+            f(h, &scratch[..dim]);
+        }
+        Ok(value)
+    }
+
     /// Architecture-agnostic single-vector step with an explicit Per-Layer Lookup Embedding ID
     /// (`ple_id`, e.g. `tenant_id`) for `DeltaNet` policies (`0` heap allocations).
     ///

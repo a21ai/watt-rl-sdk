@@ -47,6 +47,9 @@ wire_enum! {
         Baseline = "baseline",
         /// An eval-only run (`watt-eval run`): scored, no promotion attempted.
         Evaluated = "evaluated",
+        /// A job that produced no scorable model (training, download or eval failed,
+        /// canceled). No score; `reason` says why. Never part of an Elo chain.
+        Failed = "failed",
     }
 }
 
@@ -962,7 +965,11 @@ impl LedgerRow {
                 need(self.generation.as_ref(), C, "generation")?;
                 need(self.experiment_seq.as_ref(), C, "experiment_seq")?;
                 need(self.verdict.as_ref(), C, "verdict")?;
-                need(self.score.as_ref(), C, "score")?;
+                if self.verdict == Some(Verdict::Failed) {
+                    need(self.reason.as_ref(), C, "reason")?;
+                } else {
+                    need(self.score.as_ref(), C, "score")?;
+                }
                 need(self.baseline.as_ref(), C, "baseline")?;
                 need(self.direction.as_ref(), C, "direction")?;
             }
