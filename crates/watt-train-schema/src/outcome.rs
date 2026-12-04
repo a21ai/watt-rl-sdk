@@ -398,12 +398,14 @@ impl Query {
         out: &mut [Option<f32>],
     ) {
         for (i, o) in out.iter_mut().enumerate().take(events.len()) {
-            *o = self.evaluate_at(events, i, tape_end_ms);
+            *o = self.label_at(&events[i], &events[i + 1..], tape_end_ms);
         }
     }
 
-    fn evaluate_at<E: EventAccess>(&self, ev: &[E], i: usize, tape_end_ms: i64) -> Option<f32> {
-        let e = &ev[i];
+    /// The label of event `e` given the events that follow it (`future`, in stream order):
+    /// the one-event form of [`Self::evaluate`]. Scoped rewards pass another stream's later
+    /// events as `future`.
+    pub fn label_at<E: EventAccess>(&self, e: &E, future: &[E], tape_end_ms: i64) -> Option<f32> {
         if self.at.as_ref().is_some_and(|p| !p.matches(e)) {
             return None;
         }
@@ -420,7 +422,7 @@ impl Query {
                 (t.saturating_add(*o), hi, tape_end_ms >= hi)
             }
             Window::Until(p) => {
-                let end = ev[i + 1..]
+                let end = future
                     .iter()
                     .find(|x| p.matches(*x))
                     .map(EventAccess::ts_ms);
@@ -431,7 +433,7 @@ impl Query {
             Window::Until(p) => Some(p),
             _ => None,
         };
-        let window = ev[i + 1..]
+        let window = future
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(*x)))
             .take_while(|x| x.ts_ms() <= hi)

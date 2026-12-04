@@ -2,7 +2,8 @@
 //! and promote a project's one model. Built by `watt_client::Project` from the derived
 //! `Event` schema and the declared outcomes; no hyperparameters exist here.
 
-use crate::field::{wire_enum, wire_object};
+use crate::field::{wire_enum, wire_object, CliArg, Emit, FieldValue};
+use crate::json::Value;
 use crate::outcome::{Query, ValueType};
 
 wire_enum! {
@@ -48,6 +49,80 @@ wire_object! {
         name: String,
         /// [`Query`] text form.
         query: String,
+        /// Number outcomes only: calibrated quantile levels the head predicts (each in `(0, 1)`,
+        /// strictly increasing). Empty = the derived default (median). Scored by pinball loss.
+        quantiles: Vec<f64>,
+    }
+}
+
+/// Which stream an act's reward query reads after the decision event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// The deciding entity's own later events (the default; omitted on the wire).
+    #[default]
+    Entity,
+    /// Later events (tape order) of any entity sharing the decision's `#[watt(group)]` id.
+    Group,
+    /// Later events (tape order) of the project-wide global stream (`Project::global`).
+    Global,
+}
+
+impl Scope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entity => "entity",
+            Self::Group => "group",
+            Self::Global => "global",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Entity, Self::Group, Self::Global]
+            .into_iter()
+            .find(|v| v.as_str() == s)
+    }
+}
+
+impl FieldValue for Scope {
+    fn absent() -> Option<Self> {
+        Some(Self::Entity)
+    }
+    fn omit(&self) -> bool {
+        *self == Self::Entity
+    }
+    fn is_set(&self) -> bool {
+        true
+    }
+    fn write(&self, _: Emit, out: &mut String) {
+        out.push('"');
+        out.push_str(self.as_str());
+        out.push('"');
+    }
+    fn parse(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Str(s) => {
+                Self::parse(s).ok_or_else(|| format!("unknown scope `{s}` (entity, group, global)"))
+            }
+            other => Err(format!("expected string, got {}", other.kind())),
+        }
+    }
+    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
+        let s = s.ok_or("flag needs a value")?;
+        Self::parse(s).ok_or_else(|| format!("unknown scope `{s}`"))
+    }
+    fn cli(&self, _: Emit) -> CliArg {
+        CliArg::Value(self.as_str().to_string())
+    }
+}
+
+wire_object! {
+    /// One factor of a factored (multi-discrete) act: the decision event's category `field`
+    /// holds the factor's choice taken.
+    pub struct FactorDef ("spec.factor") {
+        field: String,
+        choices: Vec<String>,
     }
 }
 
@@ -58,16 +133,77 @@ wire_object! {
         name: String,
         /// Decision events: the kind whose `field` holds the choice taken.
         kind: String,
+        /// Single-discrete acts: the category field holding the choice (`""` when factored).
         field: String,
+        /// Single-discrete acts: the choices (empty when factored).
         choices: Vec<String>,
-        /// Reward [`Query`] evaluated at the decision event.
+        /// Factored (multi-discrete) acts: one choice per factor, taken jointly; the head
+        /// outputs every factor's choices concatenated ([`ActDef::width`]). Empty = single.
+        factors: Vec<FactorDef>,
+        /// Reward [`Query`] evaluated at the decision event over the [`Scope`] stream.
         reward: String,
+        scope: Scope,
         /// Number field on the decision event holding the logging policy's probability of the
         /// choice taken (`None` = a deterministic hand rule, propensity 1). Needed for
         /// unbiased off-policy scoring of `choose()`.
         propensity: Option<String>,
     }
 }
+
+impl ActDef {
+    /// Outputs of the act's head: `choices.len()`, or the sum over factors.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        if self.factors.is_empty() {
+            self.choices.len()
+        } else {
+            self.factors.iter().map(|f| f.choices.len()).sum()
+        }
+    }
+}
+
+wire_object! {
+    /// A declared ranking: at a `decision` event the model scores the candidate set, i.e. the
+    /// later `candidate` events with the decision's `#[watt(group)]` id, up to that group's next
+    /// decision (`CompiledSpec::rank_sets`). Each candidate's label is
+    /// its `relevance` [`Query`] evaluated at the candidate event (its own entity's future).
+    /// Derived loss: listwise; derived metric: [`RANK_METRIC`] at [`NDCG_K`] per group.
+    pub struct RankDef ("spec.rank") {
+        name: String,
+        decision: String,
+        candidate: String,
+        relevance: String,
+    }
+}
+
+wire_object! {
+    /// One curriculum parameter of a simulator: a prior the planner samples around.
+    pub struct ParamPrior ("spec.param") {
+        name: String,
+        center: f64,
+        lo: f64,
+        hi: f64,
+    }
+}
+
+wire_object! {
+    /// Simulator mode: a hand-written environment (a CABI cartridge named `name`) that
+    /// responds to the project's acts. Optional: it accelerates and grounds training; promotion
+    /// still happens only on real (lockbox + live) outcomes.
+    pub struct SimulatorDef ("spec.simulator") {
+        name: String,
+        /// Reward terms the env reports per step (`watt sim` breaks reward down by term).
+        reward_terms: Vec<String>,
+        /// Planner-sweepable env parameters.
+        curriculum: Vec<ParamPrior>,
+    }
+}
+
+/// Cutoff of the derived ranking metric (a protocol constant, not a knob).
+pub const NDCG_K: usize = 10;
+
+/// Derived lockbox metric of a rank head (higher is better).
+pub const RANK_METRIC: &str = "ndcg";
 
 wire_object! {
     pub struct ProjectSpec ("spec") {
@@ -77,9 +213,17 @@ wire_object! {
         events: EventSchema,
         outcomes: Vec<OutcomeDef>,
         acts: Vec<ActDef>,
+        ranks: Vec<RankDef>,
+        simulator: Option<SimulatorDef>,
         /// Per-event CPU latency budget (microseconds); sizes the backbone.
         latency_us: Option<u32>,
     }
+}
+
+fn has_dups(names: &[&str]) -> bool {
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0] == w[1])
 }
 
 impl ProjectSpec {
@@ -92,19 +236,24 @@ impl ProjectSpec {
         if self.project.is_empty() || self.model.is_empty() {
             return Err(err("project", "project and model are required".into()));
         }
-        if self.outcomes.is_empty() && self.acts.is_empty() {
+        if self.outcomes.is_empty() && self.acts.is_empty() && self.ranks.is_empty() {
             return Err(err(
                 "outcomes",
-                "declare at least one outcome or act".into(),
+                "declare at least one outcome, act or rank".into(),
             ));
         }
-        let kinds = &self.events.kinds;
-        let check_pattern = |p: &crate::outcome::Pattern| -> Result<(), crate::SchemaError> {
-            if !kinds.contains(&p.kind) {
-                return Err(err("outcomes", format!("unknown event kind `{}`", p.kind)));
+        let field = |name: &str| self.events.fields.iter().find(|f| f.name == name);
+        let check_kind = |ctx: &str, k: &str| {
+            if self.events.kinds.iter().any(|x| x == k) {
+                Ok(())
+            } else {
+                Err(err(ctx, format!("unknown event kind `{k}`")))
             }
+        };
+        let check_pattern = |p: &crate::outcome::Pattern| -> Result<(), crate::SchemaError> {
+            check_kind("outcomes", &p.kind)?;
             for pr in &p.preds {
-                let Some(f) = self.events.fields.iter().find(|f| f.name == pr.field) else {
+                let Some(f) = field(&pr.field) else {
                     return Err(err("outcomes", format!("unknown field `{}`", pr.field)));
                 };
                 if f.ty == FieldType::Category && !f.variants.contains(&pr.value) {
@@ -120,14 +269,9 @@ impl ProjectSpec {
             let q = Query::parse(q).map_err(|m| err("outcomes", m))?;
             match &q.measure {
                 crate::outcome::Measure::Occurs { pattern, .. } => check_pattern(pattern)?,
-                crate::outcome::Measure::Value { field, .. } => {
-                    if !self
-                        .events
-                        .fields
-                        .iter()
-                        .any(|f| &f.name == field && f.ty == FieldType::Number)
-                    {
-                        return Err(err("outcomes", format!("`{field}` is not a number field")));
+                crate::outcome::Measure::Value { field: name, .. } => {
+                    if !field(name).is_some_and(|f| f.ty == FieldType::Number) {
+                        return Err(err("outcomes", format!("`{name}` is not a number field")));
                     }
                 }
             }
@@ -139,46 +283,109 @@ impl ProjectSpec {
             }
             Ok(q)
         };
+        // Non-empty choices that are variants of a category field.
+        let check_choices = |act: &str, f: &str, choices: &[String]| {
+            let ok = !choices.is_empty()
+                && field(f).is_some_and(|fs| {
+                    fs.ty == FieldType::Category && choices.iter().all(|c| fs.variants.contains(c))
+                });
+            if ok {
+                Ok(())
+            } else {
+                Err(err(
+                    "acts",
+                    format!("`{act}` choices must be variants of category field `{f}`"),
+                ))
+            }
+        };
         let mut names: Vec<&str> = Vec::new();
         for o in &self.outcomes {
-            check_query(&o.query)?;
+            let q = check_query(&o.query)?;
+            let qs = &o.quantiles;
+            if !qs.is_empty() && q.value_type() != ValueType::Number {
+                return Err(err(
+                    "outcomes",
+                    format!("`{}`: quantiles need a number outcome", o.name),
+                ));
+            }
+            if qs.iter().any(|q| !(*q > 0.0 && *q < 1.0)) || qs.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(err(
+                    "outcomes",
+                    format!(
+                        "`{}`: quantiles must be in (0, 1) and strictly increasing",
+                        o.name
+                    ),
+                ));
+            }
             names.push(&o.name);
         }
         for a in &self.acts {
             check_query(&a.reward)?;
-            if !kinds.contains(&a.kind) {
-                return Err(err("acts", format!("unknown event kind `{}`", a.kind)));
-            }
-            let Some(f) = self.events.fields.iter().find(|f| f.name == a.field) else {
-                return Err(err("acts", format!("unknown field `{}`", a.field)));
-            };
-            if f.ty != FieldType::Category || a.choices.iter().any(|c| !f.variants.contains(c)) {
+            check_kind("acts", &a.kind)?;
+            if a.factors.is_empty() {
+                check_choices(&a.name, &a.field, &a.choices)?;
+            } else if !a.choices.is_empty() || !a.field.is_empty() {
                 return Err(err(
                     "acts",
-                    format!("`{}` choices must be variants of `{}`", a.name, a.field),
+                    format!(
+                        "`{}`: a factored act has no top-level field/choices",
+                        a.name
+                    ),
                 ));
+            } else {
+                for f in &a.factors {
+                    check_choices(&a.name, &f.field, &f.choices)?;
+                }
             }
             names.push(&a.name);
         }
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.len() != names.len() {
+        for r in &self.ranks {
+            check_kind("ranks", &r.decision)?;
+            check_kind("ranks", &r.candidate)?;
+            check_query(&r.relevance)?;
+            names.push(&r.name);
+        }
+        if let Some(sim) = &self.simulator {
+            let bad = |m: &str| err("simulator", m.to_string());
+            if sim.name.is_empty() {
+                return Err(bad("a simulator needs a name"));
+            }
+            if self.acts.is_empty() {
+                return Err(bad("a simulator responds to acts: declare at least one"));
+            }
+            let mut terms: Vec<&str> = sim.reward_terms.iter().map(String::as_str).collect();
+            terms.extend(sim.curriculum.iter().map(|p| p.name.as_str()));
+            if terms.iter().any(|t| t.is_empty()) || has_dups(&terms) {
+                return Err(bad("reward terms and parameters need unique names"));
+            }
+            if let Some(p) = sim
+                .curriculum
+                .iter()
+                .find(|p| !(p.lo < p.hi && p.lo <= p.center && p.center <= p.hi))
+            {
+                return Err(err(
+                    "simulator",
+                    format!("`{}`: need lo <= center <= hi and lo < hi", p.name),
+                ));
+            }
+        }
+        if has_dups(&names) {
             return Err(err(
                 "outcomes",
-                "outcome and act names must be unique".into(),
+                "outcome, act and rank names must be unique".into(),
             ));
         }
         Ok(())
     }
 
-    /// Head order of the model: outcomes then acts, as declared.
+    /// Head order of the model: outcomes, then acts, then ranks, as declared.
     #[must_use]
     pub fn head_names(&self) -> Vec<&str> {
         self.outcomes
             .iter()
             .map(|o| o.name.as_str())
             .chain(self.acts.iter().map(|a| a.name.as_str()))
+            .chain(self.ranks.iter().map(|r| r.name.as_str()))
             .collect()
     }
 
@@ -345,15 +552,20 @@ pub(crate) mod tests {
             outcomes: vec![OutcomeDef {
                 name: "measure_alert".into(),
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
+                quantiles: Vec::new(),
             }],
             acts: vec![ActDef {
                 name: "missed_call_reply".into(),
                 kind: "Outbound".into(),
                 field: "channel".into(),
                 choices: vec!["Sms".into(), "Call".into()],
+                factors: Vec::new(),
                 reward: "occurs(Reply).within(2h)".into(),
+                scope: Scope::Entity,
                 propensity: None,
             }],
+            ranks: Vec::new(),
+            simulator: None,
             latency_us: Some(5000),
         }
     }
@@ -378,6 +590,93 @@ pub(crate) mod tests {
         let mut bad = asg_spec();
         bad.acts[0].name = "measure_alert".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn fit_check_fields_validate_and_roundtrip() {
+        let msg = |s: ProjectSpec| s.validate().unwrap_err().message;
+        // Old specs (no new keys) parse unchanged; defaults are omitted on the wire.
+        let json = asg_spec().to_json();
+        for k in ["quantiles", "factors", "scope", "ranks", "simulator"] {
+            assert!(!json.contains(k), "{k}");
+        }
+        let mut s = asg_spec();
+        s.outcomes.push(OutcomeDef {
+            name: "spend".into(),
+            query: "value(amount).sum().within(1d)".into(),
+            quantiles: vec![0.1, 0.5, 0.9],
+        });
+        s.acts[0].scope = Scope::Global;
+        s.acts.push(ActDef {
+            name: "factored".into(),
+            kind: "Outbound".into(),
+            field: String::new(),
+            choices: Vec::new(),
+            factors: vec![FactorDef {
+                field: "channel".into(),
+                choices: vec!["Sms".into(), "Call".into()],
+            }],
+            reward: "occurs(Reply).within(2h)".into(),
+            scope: Scope::Group,
+            propensity: None,
+        });
+        s.ranks.push(RankDef {
+            name: "best_reply".into(),
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+        });
+        s.simulator = Some(SimulatorDef {
+            name: "reply-sim".into(),
+            reward_terms: vec!["replies".into(), "cost".into()],
+            curriculum: vec![ParamPrior {
+                name: "load".into(),
+                center: 1.0,
+                lo: 0.5,
+                hi: 2.0,
+            }],
+        });
+        s.validate().unwrap();
+        assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
+        assert_eq!(s.acts[1].width(), 2);
+        assert_eq!(s.head_names()[4], "best_reply");
+        let mut b = s.clone();
+        b.outcomes[0].quantiles = vec![0.5];
+        assert!(msg(b).contains("number outcome"));
+        for qs in [vec![0.0, 0.5], vec![0.5, 0.5], vec![0.9, 0.1], vec![1.0]] {
+            let mut b = s.clone();
+            b.outcomes[1].quantiles = qs;
+            assert!(msg(b).contains("strictly increasing"));
+        }
+        let mut b = s.clone();
+        b.acts[1].choices = vec!["Sms".into()];
+        assert!(msg(b).contains("factored"));
+        let mut b = s.clone();
+        b.acts[1].factors[0].choices = vec!["Fax".into()];
+        assert!(msg(b).contains("variants"));
+        let mut b = s.clone();
+        b.ranks[0].candidate = "Nope".into();
+        assert!(msg(b).contains("unknown event kind"));
+        let mut b = s.clone();
+        b.ranks[0].name = "spend".into();
+        assert!(msg(b).contains("unique"));
+        let mut b = s.clone();
+        if let Some(sim) = b.simulator.as_mut() {
+            sim.curriculum[0].center = 3.0;
+        }
+        assert!(msg(b).contains("lo <= center"));
+        let mut b = s.clone();
+        if let Some(sim) = b.simulator.as_mut() {
+            sim.reward_terms.push("load".into());
+        }
+        assert!(msg(b).contains("unique names"));
+        let mut b = s;
+        b.acts.clear();
+        assert!(msg(b).contains("responds to acts"));
+        assert!(ProjectSpec::from_json(
+            &json.replace("\"reward\"", "\"scope\":\"galaxy\",\"reward\"")
+        )
+        .is_err());
     }
 
     #[test]

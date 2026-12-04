@@ -360,7 +360,10 @@ fn timeline(args: &[String]) -> Result<String, String> {
         ));
         for (h, l) in names.iter().zip(&labels) {
             let v = match l {
-                HeadLabels::Outcome(v) => v[i].map(|x| x.to_string()),
+                HeadLabels::Outcome(v) | HeadLabels::Rank(v) => v[i].map(|x| x.to_string()),
+                HeadLabels::FactoredAct(v) => v[i]
+                    .as_ref()
+                    .map(|a| format!("{{\"choices\":{:?},\"reward\":{}}}", a.choices, a.reward)),
                 HeadLabels::Act(v) => {
                     v[i].map(|a| format!("{{\"choice\":{},\"reward\":{}}}", a.choice, a.reward))
                 }

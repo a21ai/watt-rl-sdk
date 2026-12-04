@@ -2,24 +2,25 @@
 //! label-free training tape in R2 plus a sealed lockbox. Labels are computed by `watt-train`
 //! from the tape and the project spec (`watt_train_schema::score::CompiledSpec::labels`).
 //!
-//! 1. Events are grouped by entity in input (stream) order and written as `WT02` records, one
-//!    daily shard per UTC day: `features` = the derived slot ([`Event::encode`]), `emb` = the
-//!    text embedding, `stream_id` = kind, `tenant_id` = `mind::tenant_id` of the entity (the runtime's fold), no actions.
-//!    Exact duplicate events are dropped.
+//! 1. Events (and `Project::global` events) are written as `WT02` records in time order (stable),
+//!    one daily shard per UTC day: `features` = the derived slot ([`Event::encode`]), `emb` = the
+//!    text embedding, `stream_id` = kind, `tenant_id` = `mind::tenant_id` of the entity (the
+//!    runtime's fold; 0 and flag `GLOBAL` for global events), `#[watt(group)]` = flag `HAS_GROUP`
+//!    and `group_id`, no actions. Exact duplicate events are dropped.
 //! 2. Split by day, newest last (derived, no knobs): the newest days holding at least
 //!    [`LOCKBOX_FRACTION`] of records are the lockbox; the newest remaining days holding at least
 //!    [`VAL_FRACTION`] of the rest are validation (`val_from_ms`).
 //! 3. [`BuiltTape::publish`]: the lockbox is sealed in R2 (local copies removed), train + val
 //!    are published, a [`DatasetEvent`] carrying the spec version is posted to Watt.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::event::Event;
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::ProjectSpec;
-use watt_rl_sdk::tape::{DailyWt02Sink, RecordKind};
+use watt_rl_sdk::tape::{record_flags, DailyWt02Sink, RecordKind, TapeRecordBuilder};
 use watt_rl_sdk::text::fnv1a_64;
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, LockboxManifest, WIRE_SCHEMA_VERSION};
 
@@ -62,14 +63,18 @@ pub struct BuiltTape {
     pub last_ts_ms: i64,
 }
 
-/// One entity's events, columnar.
+/// Buffered events, columnar, in input order (entity events first, then global events).
 #[derive(Default)]
-struct Stream {
+struct Buffered {
+    entity: Vec<u64>,
+    group: Vec<Option<u64>>,
+    global: Vec<bool>,
     ts: Vec<i64>,
     kind: Vec<u16>,
     slots: Vec<f32>,
     emb_scale: Vec<f32>,
-    emb_len: Vec<u32>,
+    /// `(start, len)` into `emb`.
+    emb_at: Vec<(usize, usize)>,
     emb: Vec<i8>,
 }
 
@@ -95,19 +100,43 @@ impl BuiltTape {
         events: impl IntoIterator<Item = &'a E>,
         dir: &Path,
     ) -> Result<Self, String> {
+        Self::build_with_global(project, model, events, std::iter::empty(), dir)
+    }
+
+    /// [`Self::build`] plus `global` events: the project-wide stream (market ticks, fleet
+    /// state), written with the `GLOBAL` flag and `tenant_id` 0. The tape is in time order
+    /// (stable: each entity's stream order is kept, and at the same millisecond an entity event
+    /// precedes a global one, so a context event never leaks into an earlier decision).
+    /// `#[watt(group)]` ids are written as `HAS_GROUP`.
+    ///
+    /// # Errors
+    /// No (entity) events, I/O, or too few days to split.
+    pub fn build_with_global<'a, E: Event + 'a>(
+        project: &str,
+        model: &str,
+        events: impl IntoIterator<Item = &'a E>,
+        global: impl IntoIterator<Item = &'a E>,
+        dir: &Path,
+    ) -> Result<Self, String> {
         let obs_dim = E::OBS_DIM;
-        let mut order: Vec<u64> = Vec::new();
-        let mut streams: HashMap<u64, Stream> = HashMap::new();
+        let mut b = Buffered::default();
         let mut seen: HashSet<u64> = HashSet::new();
-        let mut key: Vec<u8> = Vec::with_capacity(32 + obs_dim * 4);
+        let mut key: Vec<u8> = Vec::with_capacity(48 + obs_dim * 4);
         let mut slot = vec![0.0f32; obs_dim];
         let (mut n_dup, mut emb_dim) = (0u64, 0usize);
-        for ev in events {
+        let tagged = events
+            .into_iter()
+            .map(|e| (e, false))
+            .chain(global.into_iter().map(|e| (e, true)));
+        for (ev, is_global) in tagged {
             slot.fill(0.0);
             ev.encode(&mut slot);
             let text = ev.text();
+            let entity = if is_global { 0 } else { ev.entity() };
             key.clear();
-            key.extend_from_slice(&ev.entity().to_le_bytes());
+            key.push(u8::from(is_global));
+            key.extend_from_slice(&entity.to_le_bytes());
+            key.extend_from_slice(&ev.group().map_or(0, |g| g ^ 1).to_le_bytes());
             key.extend_from_slice(&ev.kind().to_le_bytes());
             key.extend_from_slice(&ev.ts_ms().to_le_bytes());
             for f in &slot {
@@ -121,29 +150,28 @@ impl BuiltTape {
                 n_dup += 1;
                 continue;
             }
-            let st = streams.entry(ev.entity()).or_insert_with(|| {
-                order.push(ev.entity());
-                Stream::default()
-            });
-            st.ts.push(ev.ts_ms());
-            st.kind.push(ev.kind());
-            st.slots.extend_from_slice(&slot);
-            match text {
-                Some((s, q)) => {
-                    emb_dim = emb_dim.max(q.len());
-                    st.emb_scale.push(s);
-                    st.emb_len.push(u32::try_from(q.len()).unwrap_or(u32::MAX));
-                    st.emb.extend_from_slice(q);
-                }
-                None => {
-                    st.emb_scale.push(0.0);
-                    st.emb_len.push(0);
-                }
-            }
+            b.entity.push(entity);
+            b.group.push(ev.group());
+            b.global.push(is_global);
+            b.ts.push(ev.ts_ms());
+            b.kind.push(ev.kind());
+            b.slots.extend_from_slice(&slot);
+            let (scale, q) = text.unwrap_or((0.0, &[]));
+            emb_dim = emb_dim.max(q.len());
+            b.emb_scale.push(scale);
+            b.emb_at.push((b.emb.len(), q.len()));
+            b.emb.extend_from_slice(q);
         }
-        if order.is_empty() {
+        let entities: HashSet<u64> = (0..b.ts.len())
+            .filter(|&i| !b.global[i])
+            .map(|i| b.entity[i])
+            .collect();
+        if entities.is_empty() {
             return Err("no events".into());
         }
+        // Tape order: time, stable (see above).
+        let mut order: Vec<usize> = (0..b.ts.len()).collect();
+        order.sort_by_key(|&i| b.ts[i]);
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let mut sink =
             DailyWt02Sink::open_fresh(dir).map_err(|e| format!("open {}: {e}", dir.display()))?;
@@ -152,31 +180,32 @@ impl BuiltTape {
                 .unwrap_or(0);
         let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
         let (mut first, mut last) = (i64::MAX, i64::MIN);
-        for entity in &order {
-            let st = &streams[entity];
-            let mut emb_off = 0usize;
-            for i in 0..st.ts.len() {
-                let n = st.emb_len[i] as usize;
-                let emb = (n > 0).then(|| (st.emb_scale[i], &st.emb[emb_off..emb_off + n]));
-                emb_off += n;
-                sink.append_record(
-                    RecordKind::Event,
-                    0,
-                    st.ts[i],
-                    tenant_id(*entity),
-                    st.kind[i],
-                    schema_hash,
-                    &st.slots[i * obs_dim..(i + 1) * obs_dim],
-                    emb,
-                    &[],
-                    &[],
-                    0.0,
-                )
-                .map_err(|e| format!("append record: {e}"))?;
-                *per_day.entry(st.ts[i].div_euclid(DAY_MS)).or_default() += 1;
-                first = first.min(st.ts[i]);
-                last = last.max(st.ts[i]);
+        let mut rec: Vec<u8> = Vec::with_capacity(64 + obs_dim * 4 + emb_dim);
+        for i in order {
+            let ts = b.ts[i];
+            let (start, len) = b.emb_at[i];
+            let mut r = TapeRecordBuilder::new(RecordKind::Event, ts)
+                .stream(b.kind[i])
+                .schema_hash(schema_hash)
+                .features(&b.slots[i * obs_dim..(i + 1) * obs_dim]);
+            r = if b.global[i] {
+                r.flags(record_flags::GLOBAL)
+            } else {
+                r.tenant(tenant_id(b.entity[i]))
+            };
+            if len > 0 {
+                r = r.emb_i8(b.emb_scale[i], &b.emb[start..start + len]);
             }
+            if let Some(g) = b.group[i] {
+                r = r.group(g);
+            }
+            r.encode_into(&mut rec)
+                .map_err(|e| format!("encode record: {e}"))?;
+            sink.append_raw(ts, &rec)
+                .map_err(|e| format!("append record: {e}"))?;
+            *per_day.entry(ts.div_euclid(DAY_MS)).or_default() += 1;
+            first = first.min(ts);
+            last = last.max(ts);
         }
         sink.flush().map_err(|e| format!("flush: {e}"))?;
         let days: Vec<(i64, u64)> = per_day.into_iter().collect();
@@ -213,7 +242,7 @@ impl BuiltTape {
             n_lockbox,
             val_from_ms: val[0].0 * DAY_MS,
             n_duplicates: n_dup,
-            n_entities: order.len() as u64,
+            n_entities: entities.len() as u64,
             obs_dim,
             emb_dim,
             first_ts_ms: first,

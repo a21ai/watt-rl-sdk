@@ -397,6 +397,48 @@ impl FieldValue for Vec<f32> {
     }
 }
 
+/// A list of finite numbers; optional on the wire (absent = empty, empty is omitted).
+impl FieldValue for Vec<f64> {
+    fn absent() -> Option<Self> {
+        Some(Self::new())
+    }
+    fn omit(&self) -> bool {
+        self.is_empty()
+    }
+    fn is_set(&self) -> bool {
+        !self.is_empty()
+    }
+    fn write(&self, emit: Emit, out: &mut String) {
+        out.push('[');
+        for (i, v) in self.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            v.write(emit, out);
+        }
+        out.push(']');
+    }
+    fn parse(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Arr(items) => items.iter().map(f64::parse).collect(),
+            other => Err(format!("expected number array, got {}", other.kind())),
+        }
+    }
+    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
+        need_value(s)?
+            .split(',')
+            .map(|p| f64::parse_cli(Some(p.trim())))
+            .collect()
+    }
+    fn cli(&self, _: Emit) -> CliArg {
+        if self.is_empty() {
+            return CliArg::Skip;
+        }
+        let parts: Vec<String> = self.iter().map(ToString::to_string).collect();
+        CliArg::Value(parts.join(","))
+    }
+}
+
 impl FieldValue for ContinuousHeadSpec {
     const ARITY: Arity = Arity::OptionalValue;
     fn is_set(&self) -> bool {

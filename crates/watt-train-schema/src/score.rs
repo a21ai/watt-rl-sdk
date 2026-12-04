@@ -68,11 +68,38 @@ pub struct ActLabel {
     pub propensity: f32,
 }
 
-/// One head's labels for one entity's events.
+/// The label of a factored act at one decision event: the joint choice taken and its reward.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoredActLabel {
+    /// Per factor (`ActDef::factors` order), the index into that factor's `choices`.
+    pub choices: Vec<u16>,
+    pub reward: f32,
+    /// Probability the logging policy gave the joint choice taken.
+    pub propensity: f32,
+}
+
+/// One head's labels, one entry per event (`None` = no label at that event).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeadLabels {
     Outcome(Vec<Option<f32>>),
     Act(Vec<Option<ActLabel>>),
+    FactoredAct(Vec<Option<FactoredActLabel>>),
+    /// Relevance of each candidate event (`None` at every other event). The candidate set of a
+    /// decision is the candidates sharing its group id (`TapeEvent::group`).
+    Rank(Vec<Option<f32>>),
+}
+
+/// A tape event with its stream membership, in tape order (the order `sync` wrote: stream
+/// order, global events interleaved by time). "Later" across streams = later tape position.
+#[derive(Debug, Clone, Copy)]
+pub struct TapeEvent<'a> {
+    /// The tape's `tenant_id` (ignored when `global`).
+    pub tenant: u32,
+    /// `TapeRecordRef::group_id`.
+    pub group: Option<u64>,
+    /// `TapeRecordRef::is_global`.
+    pub global: bool,
+    pub event: SlotEvent<'a>,
 }
 
 /// A spec with its queries parsed once.
@@ -81,6 +108,7 @@ pub struct CompiledSpec {
     pub spec: ProjectSpec,
     outcomes: Vec<Query>,
     rewards: Vec<Query>,
+    relevance: Vec<Query>,
 }
 
 impl ProjectSpec {
@@ -90,8 +118,9 @@ impl ProjectSpec {
     /// See [`ProjectSpec::validate`].
     pub fn compile(&self) -> Result<CompiledSpec, crate::SchemaError> {
         self.validate()?;
-        let parse =
-            |q: &str| Query::parse(q).map_err(|m| crate::SchemaError::new("spec", "outcomes", m));
+        let parse = |q: &String| {
+            Query::parse(q).map_err(|m| crate::SchemaError::new("spec", "outcomes", m))
+        };
         Ok(CompiledSpec {
             outcomes: self
                 .outcomes
@@ -103,53 +132,184 @@ impl ProjectSpec {
                 .iter()
                 .map(|a| parse(&a.reward))
                 .collect::<Result<_, _>>()?,
+            relevance: self
+                .ranks
+                .iter()
+                .map(|r| parse(&r.relevance))
+                .collect::<Result<_, _>>()?,
             spec: self.clone(),
         })
     }
 }
 
+/// Events of one stream: tape positions and the events, both in tape order.
+#[derive(Default)]
+struct Stream<'a> {
+    pos: Vec<usize>,
+    ev: Vec<SlotEvent<'a>>,
+}
+
+impl<'a> Stream<'a> {
+    fn push(&mut self, i: usize, e: SlotEvent<'a>) {
+        self.pos.push(i);
+        self.ev.push(e);
+    }
+    /// The events after tape position `i`.
+    fn after(&self, i: usize) -> &[SlotEvent<'a>] {
+        &self.ev[self.pos.partition_point(|&p| p <= i)..]
+    }
+}
+
 impl CompiledSpec {
-    /// Value type of each outcome head (acts are separate).
+    /// Value type of each outcome head (acts and ranks are separate).
     #[must_use]
     pub fn outcome_types(&self) -> Vec<ValueType> {
         self.outcomes.iter().map(Query::value_type).collect()
     }
 
-    /// Labels of every head (outcomes then acts, [`ProjectSpec::head_names`] order) for one
-    /// entity's events in stream order. `tape_end_ms` is the last timestamp the tape covers.
+    /// Labels of every head ([`ProjectSpec::head_names`] order) for ONE stream's events in
+    /// stream order: every query, whatever its act's [`crate::spec::Scope`], reads this stream.
+    /// Use [`Self::tape_labels`] for group/global scopes. `tape_end_ms` is the last timestamp
+    /// the tape covers.
     #[must_use]
     pub fn labels(&self, events: &[SlotEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
-        let mut out = Vec::with_capacity(self.outcomes.len() + self.rewards.len());
+        self.heads(events, |i, _| Some(&events[i + 1..]), tape_end_ms)
+    }
+
+    /// Labels of every head for a whole tape (all entities and the global stream, tape order);
+    /// entry `i` of each head is tape event `i`'s. Outcomes and ranks read the event's own
+    /// stream (its entity, or the global stream); acts read their scope's stream: the entity's,
+    /// the decision's group (`None` without a group id), or the global stream.
+    #[must_use]
+    pub fn tape_labels(&self, tape: &[TapeEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
+        use std::collections::HashMap;
+        let mut streams: Vec<Stream<'_>> = Vec::new();
+        let mut own: Vec<usize> = Vec::with_capacity(tape.len());
+        let mut by_key: HashMap<(bool, u32), usize> = HashMap::new();
+        let mut groups: HashMap<u64, Stream<'_>> = HashMap::new();
+        for (i, t) in tape.iter().enumerate() {
+            let key = (t.global, if t.global { 0 } else { t.tenant });
+            let s = *by_key.entry(key).or_insert_with(|| {
+                streams.push(Stream::default());
+                streams.len() - 1
+            });
+            streams[s].push(i, t.event);
+            own.push(s);
+            if let (Some(g), false) = (t.group, t.global) {
+                groups.entry(g).or_default().push(i, t.event);
+            }
+        }
+        let global = by_key.get(&(true, 0)).map(|&s| &streams[s]);
+        let all: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
+        self.heads(
+            &all,
+            |i, scope| match scope {
+                crate::spec::Scope::Entity => Some(streams[own[i]].after(i)),
+                crate::spec::Scope::Group => groups.get(&tape[i].group?).map(|s| s.after(i)),
+                crate::spec::Scope::Global => Some(global.map_or(&[][..], |s| s.after(i))),
+            },
+            tape_end_ms,
+        )
+    }
+
+    /// Candidate sets of rank head `rank` (index into `spec.ranks`): for each candidate event,
+    /// the tape position of the decision that opened its set, i.e. the latest earlier decision
+    /// with the same group id (`None` elsewhere, or with no such decision). These are the
+    /// lists the listwise loss and [`ndcg`] group by.
+    #[must_use]
+    pub fn rank_sets(&self, rank: usize, tape: &[TapeEvent<'_>]) -> Vec<Option<usize>> {
+        let Some(r) = self.spec.ranks.get(rank) else {
+            return vec![None; tape.len()];
+        };
+        let mut open: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        tape.iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let g = t.group?;
+                let kind = t.event.kind();
+                if kind == r.decision {
+                    open.insert(g, i);
+                }
+                (kind == r.candidate)
+                    .then(|| open.get(&g).copied())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// Every head's labels; `future(i, scope)` is what follows event `i` in `scope`'s stream.
+    fn heads<'s, 'e: 's>(
+        &self,
+        events: &[SlotEvent<'e>],
+        future: impl Fn(usize, crate::spec::Scope) -> Option<&'s [SlotEvent<'e>]>,
+        end: i64,
+    ) -> Vec<HeadLabels> {
+        let own = |i: usize| future(i, crate::spec::Scope::Entity);
+        let mut out = Vec::with_capacity(self.spec.head_names().len());
         for q in &self.outcomes {
-            let mut l = vec![None; events.len()];
-            q.evaluate(events, tape_end_ms, &mut l);
-            out.push(HeadLabels::Outcome(l));
+            out.push(HeadLabels::Outcome(
+                (0..events.len())
+                    .map(|i| q.label_at(&events[i], own(i)?, end))
+                    .collect(),
+            ));
         }
         for (a, q) in self.spec.acts.iter().zip(&self.rewards) {
-            let mut r = vec![None; events.len()];
-            q.evaluate(events, tape_end_ms, &mut r);
-            let labels = events
-                .iter()
-                .zip(r)
-                .map(|(e, reward)| {
-                    if e.kind() != a.kind {
-                        return None;
-                    }
-                    let taken = e.category(&a.field)?;
-                    let choice = a.choices.iter().position(|c| c == taken)?;
-                    let propensity = a
-                        .propensity
-                        .as_deref()
-                        .and_then(|f| e.number(f))
-                        .map_or(1.0, |p| p as f32);
-                    Some(ActLabel {
-                        choice: u16::try_from(choice).ok()?,
-                        reward: reward?,
-                        propensity,
+            let reward = |i: usize| -> Option<(f32, f32)> {
+                let e = &events[i];
+                if e.kind() != a.kind {
+                    return None;
+                }
+                let r = q.label_at(e, future(i, a.scope)?, end)?;
+                let p = a.propensity.as_deref().and_then(|f| e.number(f));
+                Some((r, p.map_or(1.0, |p| p as f32)))
+            };
+            let pick = |e: &SlotEvent<'_>, field: &str, choices: &[String]| {
+                let taken = e.category(field)?;
+                u16::try_from(choices.iter().position(|c| c == taken)?).ok()
+            };
+            out.push(if a.factors.is_empty() {
+                HeadLabels::Act(
+                    (0..events.len())
+                        .map(|i| {
+                            let (reward, propensity) = reward(i)?;
+                            Some(ActLabel {
+                                choice: pick(&events[i], &a.field, &a.choices)?,
+                                reward,
+                                propensity,
+                            })
+                        })
+                        .collect(),
+                )
+            } else {
+                HeadLabels::FactoredAct(
+                    (0..events.len())
+                        .map(|i| {
+                            let (reward, propensity) = reward(i)?;
+                            let choices = a
+                                .factors
+                                .iter()
+                                .map(|f| pick(&events[i], &f.field, &f.choices))
+                                .collect::<Option<_>>()?;
+                            Some(FactoredActLabel {
+                                choices,
+                                reward,
+                                propensity,
+                            })
+                        })
+                        .collect(),
+                )
+            });
+        }
+        for (r, q) in self.spec.ranks.iter().zip(&self.relevance) {
+            out.push(HeadLabels::Rank(
+                (0..events.len())
+                    .map(|i| {
+                        (events[i].kind() == r.candidate)
+                            .then(|| q.label_at(&events[i], own(i)?, end))
+                            .flatten()
                     })
-                })
-                .collect();
-            out.push(HeadLabels::Act(labels));
+                    .collect(),
+            ));
         }
         out
     }
@@ -228,6 +388,69 @@ pub fn act_value(choices: &[u16], logged: &[ActLabel]) -> f64 {
         .map(|(_, l)| f64::from(l.reward) / f64::from(l.propensity))
         .sum();
     s / n as f64
+}
+
+/// Mean NDCG@`k` (`k == 0` = whole list) over candidate groups: rows sharing `groups[i]` form
+/// one list ranked by `scores` descending. Gain is the relevance itself (clamped at 0), so
+/// count/amount relevances need no exponent; tied scores rank the less relevant row first (no
+/// credit for constant scores). Groups with no positive relevance are skipped; `NaN` when no
+/// group counts.
+#[must_use]
+pub fn ndcg(scores: &[f32], rel: &[f32], groups: &[u64], k: usize) -> f64 {
+    let n = scores.len().min(rel.len()).min(groups.len());
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by_key(|&i| groups[i]);
+    let dcg = |rows: &[usize]| -> f64 {
+        rows.iter()
+            .take(if k == 0 { rows.len() } else { k })
+            .enumerate()
+            .map(|(r, &i)| f64::from(rel[i].max(0.0)) / (r as f64 + 2.0).log2())
+            .sum()
+    };
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for g in idx.chunk_by(|a, b| groups[*a] == groups[*b]) {
+        let mut ideal = g.to_vec();
+        ideal.sort_by(|a, b| rel[*b].total_cmp(&rel[*a]));
+        let best = dcg(&ideal);
+        if best <= 0.0 {
+            continue;
+        }
+        let mut ranked = g.to_vec();
+        ranked.sort_by(|a, b| {
+            let (sa, sb) = (scores[*a], scores[*b]);
+            let (sa, sb) = (
+                if sa.is_finite() { sa } else { f32::MIN },
+                if sb.is_finite() { sb } else { f32::MIN },
+            );
+            sb.total_cmp(&sa).then(rel[*a].total_cmp(&rel[*b]))
+        });
+        sum += dcg(&ranked) / best;
+        count += 1;
+    }
+    if count == 0 {
+        f64::NAN
+    } else {
+        sum / count as f64
+    }
+}
+
+/// Negative mean pinball loss of quantile-`q` predictions (higher is better): the derived
+/// metric of one level of a number outcome with `quantiles`.
+#[must_use]
+pub fn neg_pinball(preds: &[f32], labels: &[f32], q: f64) -> f64 {
+    let (mut n, mut acc) = (0usize, 0.0f64);
+    for (p, y) in preds.iter().zip(labels) {
+        if p.is_finite() && y.is_finite() {
+            let d = f64::from(y - p);
+            acc += (q * d).max((q - 1.0) * d);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        f64::NAN
+    } else {
+        -acc / n as f64
+    }
 }
 
 /// Leak guard: an implausibly perfect score on enough rows.
@@ -320,6 +543,104 @@ mod tests {
             ])
         );
         assert_eq!(events[1].category("channel"), Some("Call"));
+    }
+
+    #[test]
+    fn scoped_factored_and_rank_labels_over_a_tape() {
+        use crate::spec::{FactorDef, RankDef, Scope};
+        let mut s = asg_spec();
+        // Reward = Replies after the decision; Entity / Group / Global scope.
+        for (name, scope) in [("g", Scope::Group), ("w", Scope::Global)] {
+            let mut a = s.acts[0].clone();
+            a.name = name.into();
+            a.scope = scope;
+            s.acts.push(a);
+        }
+        s.acts[2].field = String::new();
+        s.acts[2].choices.clear();
+        s.acts[2].factors = vec![FactorDef {
+            field: "channel".into(),
+            choices: vec!["Sms".into(), "Call".into()],
+        }];
+        s.ranks.push(RankDef {
+            name: "r".into(),
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+        });
+        let spec = s.compile().unwrap();
+        let schema = &spec.spec.events;
+        static SMS: [f32; 3] = [1.0, 0.0, 0.0];
+        static CALL: [f32; 3] = [0.0, 1.0, 0.0];
+        let t = |tenant, group, global, kind, ts, f: &'static [f32]| TapeEvent {
+            tenant,
+            group,
+            global,
+            event: SlotEvent {
+                schema,
+                kind,
+                ts_ms: ts,
+                features: f,
+            },
+        };
+        // Entity 1 decides (Outbound) in group 7; entity 2 (same group) and the global stream
+        // reply later; entity 1 itself never does.
+        let tape = [
+            t(1, Some(7), false, 1, 0, &CALL),
+            t(2, Some(7), false, 4, 10, &SMS),
+            t(0, None, true, 4, 20, &SMS),
+            t(3, None, false, 1, 30, &SMS),
+        ];
+        let day = 86_400_000;
+        let l = spec.tape_labels(&tape, 2 * day);
+        let reward_at_0 = |h: &HeadLabels| match h {
+            HeadLabels::Act(v) => v[0].map(|a| (a.choice, a.reward)),
+            HeadLabels::FactoredAct(v) => v[0].as_ref().map(|a| (a.choices[0], a.reward)),
+            _ => None,
+        };
+        assert_eq!(reward_at_0(&l[1]), Some((1, 0.0)), "entity: no own reply");
+        assert_eq!(
+            reward_at_0(&l[2]),
+            Some((1, 1.0)),
+            "group: entity 2 replied"
+        );
+        assert_eq!(
+            reward_at_0(&l[3]),
+            Some((1, 1.0)),
+            "global: the global reply"
+        );
+        // Without a group id a group-scoped decision has no label.
+        let HeadLabels::Act(g) = &l[2] else {
+            panic!("group head")
+        };
+        assert_eq!(g[3], None);
+        let HeadLabels::FactoredAct(w) = &l[3] else {
+            panic!("factored head")
+        };
+        assert_eq!(w[3].as_ref().map(|a| a.reward), Some(0.0));
+        // Rank relevance at candidates only, over the candidate's own stream.
+        assert_eq!(
+            l[4],
+            HeadLabels::Rank(vec![Some(0.0), None, None, Some(0.0)])
+        );
+        // `labels` over one stream agrees with the Entity scope.
+        let one: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
+        assert_eq!(reward_at_0(&spec.labels(&one, 2 * day)[3]), Some((1, 1.0)));
+    }
+
+    #[test]
+    fn ndcg_and_pinball() {
+        // Group 1 ranked perfectly, group 2 inverted; group 3 has no relevant row (skipped).
+        let scores = [0.9, 0.1, 0.2, 0.8, 0.5, 0.4];
+        let rel = [3.0, 1.0, 3.0, 0.0, 0.0, 0.0];
+        let groups = [1, 1, 2, 2, 3, 3];
+        let inv = (3.0 / 3f64.log2()) / 3.0;
+        assert!((ndcg(&scores, &rel, &groups, 0) - (1.0 + inv) / 2.0).abs() < 1e-9);
+        assert!((ndcg(&scores, &rel, &groups[..2], 1) - 1.0).abs() < 1e-9);
+        // Constant scores get the pessimistic order.
+        assert!(ndcg(&[0.0, 0.0], &[1.0, 0.0], &[1, 1], 0) < 1.0);
+        assert!(ndcg(&[0.0], &[0.0], &[1], 0).is_nan());
+        assert!((neg_pinball(&[1.0, 1.0], &[2.0, 0.0], 0.9) + 0.5).abs() < 1e-9);
     }
 
     #[test]

@@ -40,6 +40,32 @@ entity, a query looks only at events `j > i` of that entity:
 Value type derives head + loss + metric: bool → BCE / AUC; number → symlog quantile / MAE;
 act → per-choice Q / mean return.
 
+**C5. Fleet fit check** (tape flags + spec fields; old tapes/specs read unchanged):
+- Tape (WT02 `record_flags`): bit 10 `HAS_GROUP` → trailing `group_id: u64` LE after every other
+  trailer (`TapeRecordRef::group_id()`), from `#[watt(group)]` (`Event::group()`); bit 11
+  `GLOBAL` → the project-wide stream, `tenant_id` 0 and ignored (`is_global()`), from
+  `Project::global(iter)` (same `Event` type). `sync` now writes the tape in time order
+  (stable; at the same ms entity events precede global ones), so "later" across streams =
+  later tape position.
+- `OutcomeDef.quantiles: Vec<f64>` (number outcomes; each in (0,1), strictly increasing;
+  metric `neg_pinball`). Builder: `value(..)...quantiles(&[0.1, 0.5, 0.9])`.
+- `RankDef { name, decision, candidate, relevance }` in `ProjectSpec.ranks` (heads after acts):
+  a candidate set = later `candidate` events with the decision's group id, up to that group's
+  next decision (`CompiledSpec::rank_sets`); label `HeadLabels::Rank` = relevance at each
+  candidate (its own entity's future); metric `ndcg(scores, rel, groups, k)` @ `NDCG_K = 10`.
+- Factored acts: `ActDef.factors: Vec<FactorDef { field, choices }>` (then `field = ""`,
+  `choices = []`); head width = Σ factor choices (`ActDef::width`); label
+  `HeadLabels::FactoredAct(FactoredActLabel { choices: Vec<u16>, reward, propensity })`.
+  Builder: `.factored_act(name, Kind::X, &[factor("side", &[..]), ..], reward)`.
+- `ActDef.scope: Scope { Entity (default, omitted), Group, Global }`: the reward query reads the
+  entity's, the decision's group's (no group id → no label) or the global stream after the
+  decision. `CompiledSpec::tape_labels(&[TapeEvent], end)` applies scopes; `labels(&[SlotEvent])`
+  stays one-stream. Builder: `.scope(Scope::Global)` after an act.
+- `ProjectSpec.simulator: Option<SimulatorDef { name, reward_terms, curriculum: Vec<ParamPrior
+  { name, center, lo, hi }> }>` (needs ≥1 act; unique names; lo ≤ center ≤ hi, lo < hi). No
+  runtime env here: CABI cartridges are the envs. Builder: `.simulator(name).reward_terms(&[..])
+  .curriculum(name, center, lo, hi)`.
+
 **C4. Eval in the job** (watt-train + MC): train → record model sha256 → MC releases the sealed
 lockbox (and champion artifact) to that job only → score candidate, champion, live path with
 the derived metric + LCB + leak guard (same forward as `Mind`) → `eval.json` → MC writes the
@@ -51,7 +77,7 @@ every outcome, LCB) → promote + install. No project-side eval, no manual promo
 1. Schema: `spec`, `outcome` (DSL + evaluator + tests per shape), `decide`.
 2. `watt-derive` + event schema/tokenizer + tape writer; `Project::sync`.
 3. `Mind` (0-alloc hot path, alloc + latency CI gates).
-4. ASG on the interface (branch), toy tests: bool, number, rank, act+sim+global.
+4. ASG on the interface (branch), toy tests: bool, number (`toys.rs`), rank, act+sim+global (`fit_check_toys.rs`).
 5. CLI (`data, timeline, outcome try, try, backtest, sim, runs/compare, audit/relabel, status,
    rollback, bench`).
 6. Delete: autoloop, sweep, lineage writers, promote variants, 5 engines → `Mind`, dataset

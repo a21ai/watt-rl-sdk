@@ -252,6 +252,7 @@ fn main() {
         actions: vec![1i32, 0, 2, 1],
         hidden: vec![0.0f32; 128],
         cont_targets: Vec::new(),
+        group_id: None,
         reward: 0.5,
     };
     bench(

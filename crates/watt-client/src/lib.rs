@@ -65,7 +65,7 @@ pub use pack::{
     RowAction, RowContext, Wt02BuildOptions, Wt02DatasetBuilder, Wt02PackReport, Wt02Row,
     DEFAULT_WT02_ZSTD_LEVEL,
 };
-pub use project::{Project, Synced};
+pub use project::{factor, Global, GlobalEvents, NoGlobal, OutcomeQuery, Project, Synced};
 pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
 pub use sweep::{
