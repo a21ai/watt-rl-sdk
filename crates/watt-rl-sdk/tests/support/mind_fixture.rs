@@ -244,6 +244,24 @@ pub fn warm_hier() -> Warm {
     w
 }
 
+/// [`warm`] on [`champion`] with `act_mask = "decision"` (`channel` zeroed on `Outbound`).
+#[must_use]
+pub fn warm_masked() -> Warm {
+    let bytes = champion();
+    let len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let hdr = std::str::from_utf8(&bytes[8..8 + len]).unwrap().trim_end();
+    let meta = format!("\"{}\":\"{}\",", key::ACT_MASK, key::ACT_MASK_DECISION);
+    let hdr = hdr.replacen(
+        "\"__metadata__\":{",
+        &format!("\"__metadata__\":{{{meta}"),
+        1,
+    );
+    let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(&bytes[8 + len..]);
+    warm_with(&out)
+}
+
 fn warm_with(bytes: &[u8]) -> Warm {
     let mind = Mind::new(&spec(), bytes, 4096).unwrap();
     let booked = mind.head("booked").unwrap();

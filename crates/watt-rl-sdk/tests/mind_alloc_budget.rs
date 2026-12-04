@@ -1,6 +1,6 @@
 //! Allocation budget per `Mind` inference op (docs: Area21 Rust perf standard): after warm-up,
 //! `observe`, `p` (bool and number heads) and `choose` each allocate 0 times, with and without
-//! hierarchical memory.
+//! hierarchical memory and with the act mask.
 
 use std::alloc::System;
 
@@ -63,6 +63,19 @@ fn choose_is_zero_alloc() {
         let (best, n) = count(|| w.mind.choose(w.reply, e, &mut scores));
         assert!(best.is_some_and(|b| b < 2), "{best:?}");
         within_budget("choose", n, BUDGET);
+    }
+}
+
+#[test]
+fn act_mask_observe_is_zero_alloc() {
+    assert_installed();
+    let mut w = fixture::warm_masked();
+    for _ in 0..OPS {
+        let r = fixture::row(w.next);
+        w.next += 1;
+        let (res, n) = count(|| w.mind.observe(&r));
+        res.unwrap();
+        within_budget("observe(act_mask)", n, BUDGET);
     }
 }
 

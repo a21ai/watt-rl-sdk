@@ -1,0 +1,14 @@
+[
+  {"entity": 1, "group": 10, "global": false, "ts": 1700000000000, "kind": "A", "fields": {"amount": -4.5, "urgent": false, "channel": "x"}, "obs": [-1.704748, 0, 1, 0, 0]},
+  {"entity": 2, "group": 10, "global": false, "ts": 1700000090000, "kind": "B", "fields": {"amount": 2.75, "urgent": false, "channel": "y"}, "obs": [1.3217559, 0, 0, 1, 0]},
+  {"entity": 3, "group": 10, "global": false, "ts": 1700000180000, "kind": "B", "fields": {"amount": 0.75, "urgent": true, "channel": "z"}, "obs": [0.5596158, 1, 0, 0, 1]},
+  {"entity": 4, "group": 10, "global": false, "ts": 1700000270000, "kind": "B", "fields": {"amount": -1.25, "urgent": false, "channel": "x"}, "obs": [-0.8109302, 0, 1, 0, 0]},
+  {"entity": 5, "group": 11, "global": false, "ts": 1700000360000, "kind": "A", "fields": {"amount": -3.25, "urgent": false, "channel": "y"}, "obs": [-1.446919, 0, 0, 1, 0]},
+  {"entity": 6, "group": 11, "global": false, "ts": 1700000450000, "kind": "B", "fields": {"amount": 4, "urgent": true, "channel": "z"}, "obs": [1.609438, 1, 0, 0, 1]},
+  {"entity": 2, "group": 11, "global": false, "ts": 1700000540000, "kind": "B", "fields": {"amount": 2, "urgent": false, "channel": "x"}, "obs": [1.0986123, 0, 1, 0, 0]},
+  {"entity": 3, "group": 11, "global": false, "ts": 1700000630000, "kind": "B", "fields": {"amount": 0, "urgent": false, "channel": "y"}, "obs": [0, 0, 0, 1, 0]},
+  {"entity": 1, "group": 10, "global": false, "ts": 1700000720000, "kind": "A", "fields": {"amount": -2, "urgent": true, "channel": "z"}, "obs": [-1.0986123, 1, 0, 0, 1]},
+  {"entity": 4, "group": 10, "global": false, "ts": 1700000810000, "kind": "B", "fields": {"amount": -4, "urgent": false, "channel": "x"}, "obs": [-1.609438, 0, 1, 0, 0]},
+  {"entity": 6, "group": 10, "global": false, "ts": 1700000900000, "kind": "B", "fields": {"amount": 3.25, "urgent": false, "channel": "y"}, "obs": [1.446919, 0, 0, 1, 0]},
+  {"entity": 2, "group": 10, "global": false, "ts": 1700000990000, "kind": "B", "fields": {"amount": 1.25, "urgent": true, "channel": "z"}, "obs": [0.8109302, 1, 0, 0, 1]}
+]

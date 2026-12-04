@@ -641,8 +641,6 @@ impl<'a> TapeRecordRef<'a> {
 /// training with zero format conversion and zero double-uploads.
 pub struct Wt02ShardWriter<W: Write> {
     writer: BufWriter<W>,
-    records_written: u64,
-    bytes_written: u64,
 }
 
 impl<W: Write> Wt02ShardWriter<W> {
@@ -655,20 +653,13 @@ impl<W: Write> Wt02ShardWriter<W> {
     /// is `true` (pass `false` when appending to an existing non-empty daily `.wt02` shard).
     pub fn with_header(writer: W, write_header: bool) -> io::Result<Self> {
         let mut bw = BufWriter::with_capacity(64 * 1024, writer);
-        let bytes_written = if write_header {
+        if write_header {
             let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
             hdr[0..4].copy_from_slice(&WT02_SHARD_MAGIC);
             hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
             bw.write_all(&hdr)?;
-            WT02_SHARD_HEADER_BYTES as u64
-        } else {
-            0
-        };
-        Ok(Self {
-            writer: bw,
-            records_written: 0,
-            bytes_written,
-        })
+        }
+        Ok(Self { writer: bw })
     }
 
     /// Flush buffered bytes without consuming the writer.
@@ -684,21 +675,7 @@ impl<W: Write> Wt02ShardWriter<W> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wt02 frame > u32::MAX"))?;
         self.writer.write_all(&len.to_le_bytes())?;
         self.writer.write_all(wt02_bytes)?;
-        self.records_written += 1;
-        self.bytes_written += 4 + wt02_bytes.len() as u64;
         Ok(())
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn records_written(&self) -> u64 {
-        self.records_written
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn bytes_written(&self) -> u64 {
-        self.bytes_written
     }
 
     /// Flush buffered bytes and return the underlying writer.

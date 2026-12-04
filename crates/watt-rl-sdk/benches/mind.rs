@@ -59,6 +59,14 @@ fn benches(c: &mut Criterion) {
             black_box(w.mind.choose(reply, black_box(e), &mut scores))
         });
     });
+    let mut mw = fixture::warm_masked();
+    g.bench_function("observe_act_mask", |b| {
+        b.iter(|| {
+            let r = fixture::row(mw.next);
+            mw.next += 1;
+            mw.mind.observe(black_box(&r)).unwrap();
+        });
+    });
     let mut hw = fixture::warm_hier();
     g.bench_function("observe_hier", |b| {
         b.iter(|| {

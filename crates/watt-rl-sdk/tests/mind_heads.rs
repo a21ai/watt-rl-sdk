@@ -646,3 +646,94 @@ fn hot_path_with_every_extension_does_not_allocate() {
     });
     assert_eq!(allocs, 0, "hot path allocated");
 }
+
+/// `act_mask = "decision"` metadata.
+fn mask_meta() -> Vec<(String, String)> {
+    vec![(key::ACT_MASK.into(), key::ACT_MASK_DECISION.into())]
+}
+
+/// `row(i)` with the act's choice field `b` (slot 1) set to `b`.
+fn with_choice(i: i64, b: f32) -> Row {
+    let mut r = row(i);
+    r.x[1] = b;
+    r
+}
+
+#[test]
+fn act_mask_on_vs_off_differs_on_decision_events() {
+    let sp = spec(&[], Scope::Entity);
+    let off = Mind::new(&sp, &champion(&[], &[]), 64).unwrap();
+    let on = Mind::new(&sp, &champion(&[], &mask_meta()), 64).unwrap();
+    // Row 1 is kind A (`reply`'s decision kind) with a non-zero `b`.
+    let r = row(1);
+    assert!(matches!(r.kind, Kind::A) && r.x[1] != 0.0);
+    off.observe(&r).unwrap();
+    on.observe(&r).unwrap();
+    assert_ne!(bits(&off, r.entity), bits(&on, r.entity));
+    // Masking == zeroing `b` by hand on the unmasked champion.
+    let zeroed = Mind::new(&sp, &champion(&[], &[]), 64).unwrap();
+    zeroed.observe(&with_choice(1, 0.0)).unwrap();
+    assert_eq!(bits(&zeroed, r.entity), bits(&on, r.entity));
+}
+
+#[test]
+fn act_mask_makes_decision_outputs_independent_of_the_choice() {
+    let sp = spec(&[], Scope::Entity);
+    let bytes = champion(&[], &mask_meta());
+    let run = |b: f32, i: i64| {
+        let m = Mind::new(&sp, &bytes, 64).unwrap();
+        m.observe(&with_choice(i, b)).unwrap();
+        bits(&m, row(i).entity)
+    };
+    // Decision kind A: the choice slot never reaches the model.
+    assert!(matches!(row(1).kind, Kind::A));
+    assert_eq!(run(-2.0, 1), run(3.5, 1));
+    // Kind B is no decision event of any act: `b` is read as usual.
+    assert!(matches!(row(3).kind, Kind::B));
+    assert_ne!(run(-2.0, 3), run(3.5, 3));
+}
+
+#[test]
+fn act_mask_skips_global_records_and_feeds_the_group_tier() {
+    let sp = spec(&[], Scope::Entity);
+    let (t, mut m) = hier(5, 4, 1.0);
+    m.extend(mask_meta());
+    let bytes = champion(&t, &m);
+    let after = |first: Row| {
+        let mind = Mind::new(&sp, &bytes, 64).unwrap();
+        mind.observe(&first).unwrap();
+        let r = Row {
+            entity: 9,
+            ..row(3)
+        };
+        mind.observe(&r).unwrap();
+        bits(&mind, 9)
+    };
+    // A global kind-A record is not masked: its `b` changes what later entities read.
+    let global = |b| Row {
+        global: true,
+        ..with_choice(1, b)
+    };
+    assert_ne!(after(global(-2.0)), after(global(3.5)));
+    // An entity's kind-A record is masked everywhere, its group tier input included.
+    let ent = |b| with_choice(1, b);
+    assert_eq!(after(ent(-2.0)), after(ent(3.5)));
+}
+
+#[test]
+fn act_mask_absent_is_byte_identical_and_bad_values_are_rejected() {
+    let sp = spec(&[], Scope::Entity);
+    let bytes = champion(&[], &[]);
+    let mind = Mind::new(&sp, &bytes, 64).unwrap();
+    let mut reference = Reference::new(&bytes);
+    for i in 0..20 {
+        let r = row(i);
+        mind.observe(&r).unwrap();
+        let s = reference.step(r.entity, tenant_id(r.entity), &r);
+        let p = mind.p(ALERT, r.entity).unwrap();
+        assert_eq!(p.to_bits(), binary_prob(&s.raw[0]).to_bits());
+    }
+    let bad = [(key::ACT_MASK.to_string(), "choice".to_string())];
+    let err = Mind::new(&sp, &champion(&[], &bad), 8).err().unwrap();
+    assert!(err.to_string().contains("act_mask `choice`"), "{err}");
+}

@@ -153,19 +153,6 @@ impl QuantizedVec {
             q: q.iter().map(|&b| b as i8).collect(),
         })
     }
-
-    /// Dequantize into an `f32` observation slice (`0` allocations).
-    #[inline]
-    pub fn dequantize_into(&self, out: &mut [f32]) {
-        dequantize_into(self.scale, &self.q, out);
-    }
-
-    /// Zero-allocation cosine similarity directly on `int8` quantized vectors.
-    #[inline]
-    #[must_use]
-    pub fn cosine(&self, other: &Self) -> f32 {
-        cosine_i8(&self.q, &other.q)
-    }
 }
 
 /// Single-pass 4-wide SIMD norm + max-abs calculation for Matryoshka L2+int8 quantization.
@@ -219,55 +206,6 @@ fn matryoshka_norm_and_scale(src: &[f32]) -> (f32, f32, bool) {
     let max_abs = raw_max_abs * inv_norm;
     let scale = if max_abs > 1e-9 { max_abs / 127.0 } else { 1.0 };
     (scale, inv_norm / scale, all_finite)
-}
-
-/// Zero-allocation dequantization from `(scale, q)` directly into a `MinGRU` observation slice.
-#[inline]
-pub fn dequantize_into(scale: f32, q: &[i8], out: &mut [f32]) {
-    let n = q.len().min(out.len());
-    for (dst, &qi) in out[..n].iter_mut().zip(&q[..n]) {
-        *dst = (qi as f32) * scale;
-    }
-}
-
-/// Zero-allocation 8-wide SIMD-friendly cosine similarity directly on two `int8` quantized slices.
-#[inline]
-#[must_use]
-pub fn cosine_i8(a: &[i8], b: &[i8]) -> f32 {
-    let n = a.len().min(b.len());
-    if n == 0 {
-        return 0.0;
-    }
-    let (ac, ar) = a[..n].as_chunks::<8>();
-    let (bc, br) = b[..n].as_chunks::<8>();
-    let mut dot = [0i32; 8];
-    let mut na = [0i32; 8];
-    let mut nb = [0i32; 8];
-    for (x, y) in ac.iter().zip(bc.iter()) {
-        for k in 0..8 {
-            let xi = x[k] as i32;
-            let yi = y[k] as i32;
-            dot[k] += xi * yi;
-            na[k] += xi * xi;
-            nb[k] += yi * yi;
-        }
-    }
-    let mut d: i64 = dot.iter().map(|&v| v as i64).sum();
-    let mut sa: i64 = na.iter().map(|&v| v as i64).sum();
-    let mut sb: i64 = nb.iter().map(|&v| v as i64).sum();
-    for (&x, &y) in ar.iter().zip(br.iter()) {
-        let xi = x as i64;
-        let yi = y as i64;
-        d += xi * yi;
-        sa += xi * xi;
-        sb += yi * yi;
-    }
-    let denom = ((sa as f64) * (sb as f64)).sqrt();
-    if denom > 1e-9 {
-        (d as f64 / denom) as f32
-    } else {
-        0.0
-    }
 }
 
 /// Build an OpenAI-compatible JSON request body for Watt's `POST /v1/embeddings`

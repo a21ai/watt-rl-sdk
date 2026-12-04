@@ -24,22 +24,28 @@
 //!   ([`Mind::probs`]);
 //! - hierarchical memory (`memory = "hier"`): a group tier per group id and an optional global
 //!   tier ([`Mind::observe_global`]) whose last outputs are fused into the entity trunk's input;
-//!   every head still reads the entity state.
+//!   every head still reads the entity state;
+//! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
+//!   act's own choice slots are zeroed before anything reads the features.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use watt_train_schema::export as key;
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::ProjectSpec;
+use watt_train_schema::spec::{FieldType, ProjectSpec};
 
+use crate::deltanet::split_safetensors;
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, Monotone};
 use crate::hier::{self, Hier, Tier};
 use crate::math::binary_prob;
 use crate::math::symexp;
-use crate::multihead::DecisionHead;
+use crate::meta::PolicyMetadata;
+use crate::multihead::{DecisionHead, POLICY_V6_MAGIC};
 use crate::policy::{MinGruState, PolicyError};
 use crate::runtime::{RuntimePolicy, RuntimeState};
 
@@ -70,7 +76,6 @@ pub const fn tenant_id(entity: u64) -> u32 {
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
     use std::fmt::Write as _;
-    use watt_train_schema::export as key;
     const HID: usize = 8;
     let obs = spec.events.obs_dim as usize;
     let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
@@ -312,6 +317,22 @@ struct Champion {
     qv: bool,
     /// `memory = "hier"`: the group / global tiers.
     hier: Option<Hier>,
+    /// `act_mask = "decision"`: zero [`Mind::masks`] on entity events.
+    act_mask: bool,
+}
+
+/// The champion's `act_mask` metadata: `true` for `"decision"`, `false` when absent.
+fn act_mask(bytes: &[u8]) -> Result<bool, PolicyError> {
+    let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
+    if payload.starts_with(&POLICY_V6_MAGIC) {
+        return Ok(false);
+    }
+    let (h, _) = split_safetensors(payload)?;
+    match h.meta.get(key::ACT_MASK).map(String::as_str) {
+        None => Ok(false),
+        Some(key::ACT_MASK_DECISION) => Ok(true),
+        Some(o) => Err(PolicyError::InvalidShape(format!("unknown act_mask `{o}`"))),
+    }
 }
 
 /// FNV-style hasher for `u64` keys (no SipHash on the hot path).
@@ -556,6 +577,9 @@ pub struct Mind {
     heads: Vec<HeadMeta>,
     obs_dim: usize,
     emb_dim: usize,
+    /// Per event kind: the feature slots of every act deciding at that kind (its `field` or
+    /// factor fields), zeroed when the champion has `act_mask = "decision"`.
+    masks: Vec<Vec<Range<usize>>>,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
     /// Group tier states (built only for a `memory = "hier"` champion).
@@ -607,6 +631,19 @@ impl Mind {
             });
         }
         let obs_dim = spec.events.obs_dim as usize;
+        let ev = &spec.events;
+        let mut masks = vec![Vec::new(); ev.kinds.len()];
+        for a in &spec.acts {
+            let Some(k) = ev.kinds.iter().position(|x| *x == a.kind) else {
+                continue;
+            };
+            let names: Vec<&str> = a.factors.iter().map(|f| f.field.as_str()).collect();
+            masks[k].extend(ev.fields.iter().filter_map(|f| {
+                let own = f.name == a.field || names.contains(&f.name.as_str());
+                let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
+                (own && f.ty != FieldType::Text).then(|| lo.min(obs_dim)..hi.min(obs_dim))
+            }));
+        }
         let mut first = Self::build(&heads, champion, obs_dim, None)?;
         first.generation = 1;
         let cap = max_entities.div_ceil(SHARDS).max(1);
@@ -614,6 +651,7 @@ impl Mind {
             heads,
             obs_dim,
             emb_dim: spec.events.emb_dim as usize,
+            masks,
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
             groups: (0..SHARDS)
@@ -709,6 +747,7 @@ impl Mind {
             off += width;
         }
         Ok(Champion {
+            act_mask: act_mask(bytes)?,
             qv: plans.iter().any(|p| p.q.is_some()),
             hier,
             policy,
@@ -821,6 +860,11 @@ impl Mind {
         } = sh;
         let n = E::OBS_DIM.min(obs.len());
         e.encode(&mut obs[..n]);
+        if ch.act_mask {
+            for r in self.masks.get(usize::from(e.kind())).into_iter().flatten() {
+                obs[r.clone()].fill(0.0);
+            }
+        }
         emb.clear();
         let scale = e.text().map(|(scale, q)| {
             emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
@@ -857,7 +901,8 @@ impl Mind {
     /// [`Self::choose`]. A global event ([`Event::global`]) goes to [`Self::observe_global`].
     /// With hierarchical memory the entity step reads the previous group / global tier
     /// outputs, then the event's group tier steps on its [`hier::Aug`] input (the entity's
-    /// bucket and `dt`). 0 allocations once the shards are built.
+    /// bucket and `dt`). With `act_mask = "decision"` the features it reads (trunk and group
+    /// tier) have the event kind's act choice slots zeroed. 0 allocations once built.
     ///
     /// # Errors
     /// A policy step failure.

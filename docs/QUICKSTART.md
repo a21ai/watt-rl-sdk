@@ -348,7 +348,7 @@ watt-rl outcome try --tape tape --spec tape/spec.json 'value("amount").sum().ove
 `channel=Sms` per category variant. An act's own choice field (`coupon` at a `Checkout`) is
 an input like any other field today: the slot carries the choice taken. Checkpoints trained
 with `act_mask = "decision"` zero that field on decision events, so the policy does not read
-the action it is choosing; Mind will apply that mask for you (coming).
+the action it is choosing; `Mind` applies that mask for you when the champion says so.
 
 **Offline inputs: where they come from.**
 

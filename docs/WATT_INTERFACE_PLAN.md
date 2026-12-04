@@ -109,6 +109,16 @@ champion without them serves exactly as before.
   tokens with text, both tiers; checked by `tests/memory_hier_trainer.rs`). Every head reads the entity
   state. `ActDef.scope` names only the stream the reward query reads; the old per-head
   `scope.{k}` export key is retired and `Mind` rejects it.
+- Act mask (champion-wide): metadata `act_mask = decision` (absent = no mask, byte-identical
+  to before; any other value is rejected at load). For every spec act, on a non-global event
+  whose kind is the act's decision `kind`, the act's own choice slots (`field`, or every
+  factor field of a factored act; `FieldSpec.slot .. slot + width`) are zeroed in the event
+  features before anything reads them: the entity encoder, event tokens and the group tier's
+  `x_aug`. Other fields of the event are untouched; global records are never masked. `Mind`
+  precomputes the slot ranges per kind at load (0 allocations per event).
+- Rank heads: `actor.{k}.weight [H, 1]` + `actor.{k}.bias [1]`, `k` = #outcomes + #acts + i,
+  `head_kinds` `continuous`; the raw output is the candidate's score (`Mind::p`). A ranking
+  sorts a group's candidate events by score.
 - Golden parity fixtures for every key above: `fixtures/golden/` (README for the trainer team);
   generated and checked by `crates/watt-rl-sdk/tests/golden.rs`.
 
