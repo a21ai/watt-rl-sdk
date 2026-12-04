@@ -1,0 +1,401 @@
+//! Harrison's fleet direction as SDK primitives: one named model per project, live-path
+//! baselines, project Elo + scorecard, ledger completeness, typed invariants.
+
+use std::path::PathBuf;
+
+use watt_rl_sdk::{
+    project_scorecard_from, read_fleet_history_from, score_capabilities, stamp_wmd1_footer,
+    AutoRetrainConfig, CapabilityEval, CapabilitySpec, ChampionStore, ComputeBudget, Decider,
+    DecisionHead, EvalMetric, ExperimentVerdict, GenerationCandidate, HeadBinding, HeadKind,
+    InvariantKind, InvariantSet, LiveDecisionBaseline, LiveDecisionRegistry, LiveStatus,
+    MetricDirection, ModelId, MultiHeadPolicy, PolicyMetadata, PolicyTapeEvaluator, ProjectModel,
+    PromoteOutcome, PromotionRule, RecordKind, TapeRecordBuilder, TapeRecordRef,
+};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("watt_v096_dir_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn policy_bytes(obs: usize, hidden: usize, seed: f32) -> Vec<u8> {
+    let w = |n: usize, k: f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((((i * 7919) % 97) as f32) / 97.0 - 0.5) * k * seed)
+            .collect()
+    };
+    let s = 1.0 / (hidden as f32).sqrt();
+    let heads = vec![
+        DecisionHead::with_kind(
+            "alert",
+            HeadKind::Discrete,
+            2,
+            hidden,
+            w(2 * hidden, s),
+            vec![0.0; 2],
+        )
+        .unwrap(),
+        DecisionHead::with_kind(
+            "revenue",
+            HeadKind::Continuous,
+            1,
+            hidden,
+            w(hidden, s),
+            vec![0.0],
+        )
+        .unwrap(),
+    ];
+    let p = MultiHeadPolicy::new(
+        obs,
+        hidden,
+        1,
+        w(hidden * obs, 1.0 / (obs as f32).sqrt()),
+        vec![0.0; hidden],
+        vec![w(3 * hidden * hidden, s)],
+        vec![vec![0.0; 3 * hidden]],
+        heads,
+        Vec::new(),
+        0.0,
+    )
+    .unwrap();
+    let mut bytes = p.to_bytes();
+    stamp_wmd1_footer(
+        &mut bytes,
+        PolicyMetadata {
+            obs_dim: obs as u32,
+            hidden_size: hidden as u32,
+            num_layers: 1,
+            num_actions: 2,
+            schema_hash: 0x51,
+            ..PolicyMetadata::default()
+        },
+    )
+    .unwrap();
+    bytes
+}
+
+fn glass() -> ProjectModel {
+    ProjectModel::new(
+        ModelId::new("asg", "Glass"),
+        vec![
+            CapabilitySpec::new(
+                "measure_alert",
+                "roc_auc",
+                MetricDirection::HigherIsBetter,
+                LiveStatus::Live,
+                0.70,
+            )
+            .with_ceiling(1.0),
+            CapabilitySpec::new(
+                "revenue",
+                "mae",
+                MetricDirection::LowerIsBetter,
+                LiveStatus::Shadow,
+                10.0,
+            )
+            .with_ceiling(0.0),
+        ],
+    )
+}
+
+fn candidate<'a>(
+    model: &'a ProjectModel,
+    bytes: &'a [u8],
+    arch: &'a str,
+    evals: &'a [CapabilityEval],
+    dir: &'a std::path::Path,
+) -> GenerationCandidate<'a> {
+    GenerationCandidate {
+        model,
+        bytes,
+        arch: Some(arch),
+        run_id: "run",
+        job_id: Some("job-1"),
+        evals,
+        gate: None,
+        lineage_dir: dir,
+    }
+}
+
+#[test]
+fn one_named_model_generations_survive_arch_changes_and_must_beat_the_live_path() {
+    let dir = tmp_dir("gen");
+    let lineage = dir.join("lineage");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("asg", "repo");
+    let model = glass();
+    let bytes = policy_bytes(8, 16, 1.0);
+
+    // A live head without a scored live decision path is refused.
+    let no_base = [
+        CapabilityEval::new("measure_alert", 0.82),
+        CapabilityEval::new("revenue", 8.0),
+    ];
+    let err = store
+        .promote_generation(
+            &cfg,
+            &candidate(&model, &bytes, "mingru", &no_base, &lineage),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Gen 1 (MinGRU): beats the rule parser on the live head, revenue has no bar yet.
+    let g1 = [
+        CapabilityEval::new("measure_alert", 0.82).with_live_baseline("rule_parser_or_gen4", 0.75),
+        CapabilityEval::new("revenue", 8.0),
+    ];
+    let d1 = store
+        .promote_generation(&cfg, &candidate(&model, &bytes, "mingru", &g1, &lineage))
+        .unwrap();
+    assert_eq!(d1.outcome, PromoteOutcome::Promoted { generation: 1 });
+    assert_eq!(d1.display_name, "Glass Gen 1");
+    assert_eq!(d1.records.len(), 2);
+    assert!(d1
+        .records
+        .iter()
+        .all(|r| r.generation == 1 && r.experiment_seq == 1));
+    assert_eq!(d1.records[0].live_baseline, Some(0.75));
+    assert_eq!(d1.records[0].live_status, Some(LiveStatus::Live));
+    assert_eq!(d1.records[0].model, "Glass");
+    let meta = store.read_meta().unwrap();
+    assert_eq!(meta.model_name.as_deref(), Some("Glass"));
+    assert_eq!(meta.arch.as_deref(), Some("mingru"));
+
+    // Beats the incumbent (0.82) but loses to a stronger live path (0.90) -> rejected.
+    let lose_live = [
+        CapabilityEval::new("measure_alert", 0.85).with_live_baseline("rule_parser_or_gen4", 0.90),
+        CapabilityEval::new("revenue", 7.0),
+    ];
+    let d = store
+        .promote_generation(
+            &cfg,
+            &candidate(&model, &bytes, "deltanet", &lose_live, &lineage),
+        )
+        .unwrap();
+    assert_eq!(d.outcome, PromoteOutcome::RejectedDidNotBeatChampion);
+    assert!(d.capabilities[0].regressed);
+    assert_eq!(d.generation, 1);
+
+    // Better alert, worse revenue: default rule (no regression) rejects...
+    let mixed = [
+        CapabilityEval::new("measure_alert", 0.88).with_live_baseline("rule_parser_or_gen4", 0.75),
+        CapabilityEval::new("revenue", 9.0),
+    ];
+    let d = store
+        .promote_generation(
+            &cfg,
+            &candidate(&model, &bytes, "deltanet", &mixed, &lineage),
+        )
+        .unwrap();
+    assert_eq!(d.verdict, ExperimentVerdict::Rejected);
+    // ...a primary-capability rule still requires the others not to regress.
+    let primary = glass().with_rule(PromotionRule::Primary("measure_alert".into()));
+    let d = store
+        .promote_generation(
+            &cfg,
+            &candidate(&primary, &bytes, "deltanet", &mixed, &lineage),
+        )
+        .unwrap();
+    assert_eq!(d.verdict, ExperimentVerdict::Rejected);
+
+    // Gen 2 switches architecture (DeltaNet) and beats every bar: lineage continues.
+    let g2 = [
+        CapabilityEval::new("measure_alert", 0.88).with_live_baseline("rule_parser_or_gen4", 0.75),
+        CapabilityEval::new("revenue", 6.5),
+    ];
+    let d2 = store
+        .promote_generation(&cfg, &candidate(&model, &bytes, "deltanet", &g2, &lineage))
+        .unwrap();
+    assert_eq!(d2.outcome, PromoteOutcome::Promoted { generation: 2 });
+    assert_eq!(d2.display_name, "Glass Gen 2");
+    assert!(d2.project_elo > d1.project_elo);
+
+    // Ties lose, even against a matching live path.
+    let tie = [
+        CapabilityEval::new("measure_alert", 0.88).with_live_baseline("rule_parser_or_gen4", 0.88),
+        CapabilityEval::new("revenue", 6.5),
+    ];
+    let d = store
+        .promote_generation(&cfg, &candidate(&model, &bytes, "deltanet", &tie, &lineage))
+        .unwrap();
+    assert_eq!(d.verdict, ExperimentVerdict::Rejected);
+
+    // Scorecard: "what the current gen can do", plus one Elo line across both archs.
+    let card = project_scorecard_from(&lineage, &model);
+    assert_eq!(card.display_name, "Glass Gen 2");
+    assert_eq!(card.arch, "deltanet");
+    assert_eq!(card.elo_history.len(), 2);
+    assert_eq!(card.elo_history[0].arch, "mingru");
+    assert_eq!(card.elo, Some(d2.project_elo));
+    let alert = &card.rows[0];
+    assert_eq!(
+        (alert.lockbox_score, alert.live_baseline),
+        (Some(0.88), Some(0.75))
+    );
+    assert_eq!(alert.beats_live_path, Some(true));
+    assert_eq!(alert.status, LiveStatus::Live);
+    assert_eq!(card.rows[1].lockbox_score, Some(6.5));
+
+    // Every attempt is in the ledger (2 capabilities x 7 attempts), one seq per attempt.
+    let hist = read_fleet_history_from(&lineage, "asg", "Glass");
+    assert_eq!(hist.len(), 12);
+    let seqs: std::collections::BTreeSet<u64> = hist.iter().map(|r| r.experiment_seq).collect();
+    assert_eq!(seqs.len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn registry_flags_unledgered_models_and_heuristic_deciders() {
+    let dir = tmp_dir("reg");
+    let lineage = dir.join("lineage");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("asg", "repo");
+    let model = glass();
+    let bytes = policy_bytes(8, 16, 1.0);
+    let id = model.id.clone();
+
+    let reg = LiveDecisionRegistry::new("asg")
+        .register_live_decision_model("measure_alert_sms", &id, "measure_alert")
+        .guarded_by(vec![
+            ("kill_switch".into(), InvariantKind::KillSwitch),
+            ("already_alerted_today".into(), InvariantKind::Dedupe),
+        ])
+        .register_decision(
+            "lead_priority",
+            Decider::PhraseList {
+                description: "urgent/asap keyword list".into(),
+            },
+        );
+    let audit = reg.audit(&lineage);
+    assert_eq!(audit.missing_from_ledger.len(), 1, "Glass not promoted yet");
+    assert_eq!(audit.heuristic_deciders.len(), 1);
+    assert_eq!(audit.heuristic_deciders[0].1, "phrase_list");
+
+    let evals = [
+        CapabilityEval::new("measure_alert", 0.8).with_live_baseline("rule_parser", 0.7),
+        CapabilityEval::new("revenue", 9.0),
+    ];
+    store
+        .promote_generation(&cfg, &candidate(&model, &bytes, "mingru", &evals, &lineage))
+        .unwrap();
+    let audit = reg.audit(&lineage);
+    assert!(audit.missing_from_ledger.is_empty());
+    assert!(
+        !audit.is_clean(),
+        "the phrase list is still a heuristic decider"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariants_only_veto_and_are_typed() {
+    struct Ctx {
+        booked: bool,
+        kill: bool,
+    }
+    let not_booked = ("already_booked", InvariantKind::FactJoin, |c: &Ctx| {
+        !c.booked
+    });
+    let kill = ("kill_switch", InvariantKind::KillSwitch, |c: &Ctx| !c.kill);
+    let set = InvariantSet::new().with(&kill).with(&not_booked);
+    assert!(set
+        .check(&Ctx {
+            booked: false,
+            kill: false
+        })
+        .is_ok());
+    let veto = set
+        .check(&Ctx {
+            booked: true,
+            kill: false,
+        })
+        .unwrap_err();
+    assert_eq!(
+        (veto.name.as_str(), veto.kind),
+        ("already_booked", InvariantKind::FactJoin)
+    );
+    assert_eq!(set.describe().len(), 2);
+}
+
+struct RuleParser;
+
+impl LiveDecisionBaseline for RuleParser {
+    fn name(&self) -> &str {
+        "rule_parser_v3"
+    }
+    fn predict(&mut self, capability: &str, rec: &TapeRecordRef<'_>) -> Option<f32> {
+        // The shipping rule: alert when feature 0 is positive; revenue = feature 1.
+        match capability {
+            "measure_alert" => rec.feature(0).map(|f| if f > 0.0 { 1.0 } else { 0.0 }),
+            "revenue" => rec.feature(1),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn score_capabilities_scores_every_head_and_the_live_path_on_the_same_rows() {
+    let obs = 8;
+    let bytes = policy_bytes(obs, 16, 1.0);
+    let mut tape = Vec::new();
+    for i in 0..400usize {
+        let f0 = if i % 3 == 0 { 0.5 } else { -0.5 };
+        let feats: Vec<f32> = (0..obs)
+            .map(|j| {
+                if j == 0 {
+                    f0
+                } else {
+                    ((i * 7 + j) % 11) as f32 / 11.0
+                }
+            })
+            .collect();
+        let mut buf = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Decision, 1_760_000_000_000 + i as i64)
+            .tenant((i % 4) as u32)
+            .features(&feats)
+            .cont_targets(&[if f0 > 0.0 { 1.0 } else { 0.0 }, 2.0 * feats[1]])
+            .encode_into(&mut buf)
+            .unwrap();
+        tape.push(buf);
+    }
+    let refs: Vec<&[u8]> = tape.iter().map(Vec::as_slice).collect();
+    let heads = [
+        HeadBinding {
+            capability: "measure_alert".into(),
+            head_idx: 0,
+            metric: EvalMetric::RocAuc,
+            label: |r| r.cont_target(0),
+            pred: |o| o[1] - o[0],
+        },
+        HeadBinding {
+            capability: "revenue".into(),
+            head_idx: 1,
+            metric: EvalMetric::Mae,
+            label: |r| r.cont_target(1),
+            pred: |o| o[0],
+        },
+    ];
+    let mut ev =
+        PolicyTapeEvaluator::from_bytes_verified(&bytes, 0x51, obs, ComputeBudget::fast()).unwrap();
+    let mut rule = RuleParser;
+    let scores = score_capabilities(&mut ev, &refs, &heads, Some(&mut rule));
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].rows, 400);
+    assert_eq!(
+        scores[0].metric.direction(),
+        MetricDirection::HigherIsBetter
+    );
+    // The shipping rule is the label generator here: perfect AUC, and the scorer reports it.
+    let (name, base_auc) = scores[0].live_baseline.clone().unwrap();
+    assert_eq!(name, "rule_parser_v3");
+    assert!((base_auc - 1.0).abs() < 1e-9);
+    assert!(scores[0].candidate.is_finite() && scores[0].candidate < 0.999);
+    assert!(!scores[0].leak_suspected);
+    // Revenue baseline = feature 1, label = 2 * feature 1 -> MAE = mean(feature 1).
+    assert!(scores[1].live_baseline.as_ref().unwrap().1 > 0.0);
+    let ce = scores[0].to_capability_eval();
+    assert_eq!(ce.live_baseline.unwrap().score, base_auc);
+    // Leak detector thresholds.
+    assert!(EvalMetric::RocAuc.compute(&[0.1, 0.9, 0.2, 0.8], &[0.0, 1.0, 0.0, 1.0]) >= 0.999);
+}

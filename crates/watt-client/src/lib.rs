@@ -32,8 +32,8 @@ pub use autoloop_runner::{
 };
 pub use autopilot::{
     probe_process, ActiveJobSummary, AutopilotCheck, AutopilotCheckConfig, AutopilotReport,
-    AutopilotSnapshot, CheckStatus, DomainCheckResult, EndpointCheck, GitProbe, ProcessCheck,
-    ProcessState,
+    AutopilotSnapshot, CheckStatus, DomainCheckResult, EndpointCheck, GitProbe,
+    LedgerCompletenessCheck, ProcessCheck, ProcessState,
 };
 pub use cabi_sign::{
     load_or_generate_signing_key, sign_cabi_library, verify_cabi_library, SignedCabiLib,

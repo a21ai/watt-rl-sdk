@@ -30,12 +30,14 @@
 pub mod autoloop;
 pub mod capability;
 pub mod champion_registry;
+pub mod decision;
 pub mod deltanet;
 pub mod embed;
 pub mod engine;
 pub mod env;
 pub mod eval;
 pub mod export;
+pub mod fleet;
 pub mod guard;
 pub mod index;
 pub mod introspect;
@@ -80,6 +82,10 @@ pub use capability::{
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
+pub use decision::{
+    Decider, HardInvariant, InvariantKind, InvariantSet, InvariantVeto, LiveDecision,
+    LiveDecisionRegistry, RegistryAudit,
+};
 pub use deltanet::{
     Conv1dLayer, DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, MultimodalProj,
     PleLayer, SwaLayer, DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_CONV_K, DELTANET_MAX_HEAD_DIM,
@@ -100,10 +106,16 @@ pub use env::{
     Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
 pub use eval::{
-    latency_decay_ok, summarize_episodes, summarize_episodes_in_place, tenant_stream_entity_key,
-    CorrelatedEvalReport, EvalSummary, PolicyTapeEvaluator, Wt02LockboxEvaluator,
+    latency_decay_ok, score_capabilities, summarize_episodes, summarize_episodes_in_place,
+    tenant_stream_entity_key, CapabilityLockboxScore, CorrelatedEvalReport, EvalMetric,
+    EvalSummary, HeadBinding, LiveDecisionBaseline, PolicyTapeEvaluator, Wt02LockboxEvaluator,
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
+pub use fleet::{
+    project_scorecard_from, CapabilityDecision, CapabilityEval, CapabilitySpec,
+    GenerationCandidate, GenerationDecision, LiveBaselineScore, ModelId, ProjectModel,
+    ProjectScorecard, PromotionRule, ScorecardRow,
+};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
 pub use introspect::{
     DecisionRing, DecisionTrace, FeatureMeta, HeadMeta, HeadSummary, LineageEntry, LineageLog,
@@ -111,10 +123,11 @@ pub use introspect::{
 };
 pub use lineage::{
     append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
-    append_fleet_experiment_scoped_to, append_fleet_experiment_to, compute_intelligence_elo,
-    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, incumbent, parse_record_line,
-    read_fleet_incumbent, read_fleet_incumbent_from, strictly_beats, CounterScope,
-    ExperimentRecord, ExperimentVerdict, FleetCorrection,
+    append_fleet_experiment_scoped_to, append_fleet_experiment_to, append_project_elo_to,
+    compute_intelligence_elo, fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, incumbent,
+    parse_record_line, project_elo_history_from, read_fleet_history_from, read_fleet_incumbent,
+    read_fleet_incumbent_from, strictly_beats, CounterScope, ExperimentRecord, ExperimentVerdict,
+    FleetCorrection, LiveStatus, ProjectEloRecord,
 };
 pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{

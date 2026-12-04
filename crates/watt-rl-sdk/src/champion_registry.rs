@@ -78,6 +78,25 @@ pub struct ChampionManifest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub notes: Option<String>,
+    /// Generic project model name (e.g. `"Roswell"`, `v0.9.6`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub model_name: Option<String>,
+    /// Architecture metadata (e.g. `"deltanet"`, `v0.9.6`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub arch: Option<String>,
+    /// Typed runtime config: looped recurrent depth the champion was trained with (`v0.9.6`,
+    /// replaces `loops=2` in free-form `notes`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub loops: Option<u8>,
 }
 
 impl Default for ChampionManifest {
@@ -93,6 +112,9 @@ impl Default for ChampionManifest {
             published_at_ms: 0,
             model_card: None,
             notes: None,
+            model_name: None,
+            arch: None,
+            loops: None,
         }
     }
 }
@@ -202,6 +224,16 @@ impl ChampionManifest {
             push_json_esc(&mut out, notes);
             out.push('"');
         }
+        for (k, v) in [("model_name", &self.model_name), ("arch", &self.arch)] {
+            if let Some(v) = v {
+                let _ = write!(out, ",\"{k}\":\"");
+                push_json_esc(&mut out, v);
+                out.push('"');
+            }
+        }
+        if let Some(l) = self.loops {
+            let _ = write!(out, ",\"loops\":{l}");
+        }
         out.push('}');
         out
     }
@@ -236,6 +268,27 @@ impl ChampionManifest {
                     } else {
                         m.model_card = Some(p.parse_model_card()?);
                     }
+                }
+                "model_name" => {
+                    m.model_name = if p.consume_null() {
+                        None
+                    } else {
+                        Some(p.parse_string()?)
+                    };
+                }
+                "arch" => {
+                    m.arch = if p.consume_null() {
+                        None
+                    } else {
+                        Some(p.parse_string()?)
+                    };
+                }
+                "loops" => {
+                    m.loops = if p.consume_null() {
+                        None
+                    } else {
+                        Some(u8::try_from(p.parse_u64()?).unwrap_or(u8::MAX))
+                    };
                 }
                 "notes" => {
                     if p.consume_null() {
@@ -722,6 +775,9 @@ mod tests {
                 }],
             }),
             notes: Some("gen-7 beat incumbent by +4.2%".to_string()),
+            model_name: Some("Taco Brain".to_string()),
+            arch: Some("mingru".to_string()),
+            loops: Some(2),
         };
         assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
         manifest.validate().unwrap();

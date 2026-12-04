@@ -553,6 +553,58 @@ impl AutopilotCheck for EndpointCheck {
     }
 }
 
+/// Built-in [`AutopilotCheck`]: ledger completeness and zero heuristic deciders (`v0.9.6`).
+///
+/// `Fail` when a live decision is made by a model with no promoted record in the project
+/// ledger, or by a heuristic decider (rule parser, phrase list, hand-tuned blend, side model).
+#[derive(Debug, Clone)]
+pub struct LedgerCompletenessCheck {
+    pub registry: watt_rl_sdk::LiveDecisionRegistry,
+    pub lineage_dir: PathBuf,
+}
+
+impl LedgerCompletenessCheck {
+    #[must_use]
+    pub fn new(
+        registry: watt_rl_sdk::LiveDecisionRegistry,
+        lineage_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            registry,
+            lineage_dir: lineage_dir.into(),
+        }
+    }
+}
+
+impl AutopilotCheck for LedgerCompletenessCheck {
+    fn name(&self) -> &str {
+        "ledger_completeness"
+    }
+
+    fn check(&self, _snapshot: &AutopilotSnapshot) -> DomainCheckResult {
+        let audit = self.registry.audit(&self.lineage_dir);
+        let status = if audit.is_clean() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Fail
+        };
+        let detail = format!(
+            "{} live decisions; {} live models missing from the ledger; {} heuristic deciders",
+            self.registry.decisions.len(),
+            audit.missing_from_ledger.len(),
+            audit.heuristic_deciders.len()
+        );
+        DomainCheckResult::new("ledger_completeness", status, detail).with_data(serde_json::json!({
+            "missing_from_ledger": audit.missing_from_ledger.iter().map(|(d, m, c)| {
+                serde_json::json!({"decision": d, "model": m, "capability": c})
+            }).collect::<Vec<_>>(),
+            "heuristic_deciders": audit.heuristic_deciders.iter().map(|(d, k, desc)| {
+                serde_json::json!({"decision": d, "kind": k, "description": desc})
+            }).collect::<Vec<_>>(),
+        }))
+    }
+}
+
 fn inspect_git(repo_dir: &Path) -> (Option<String>, bool) {
     let head = Command::new("git")
         .arg("-C")

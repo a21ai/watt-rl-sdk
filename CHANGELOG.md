@@ -259,3 +259,61 @@ you have it), call `seed_from_ledger` on fresh stores, and add `Held` / `Unseede
 
     *Migration:* none; tie-promotions stop. ASG can append `FleetCorrection`s for the gens
     1/3/4 tie rows during the lineage audit.
+
+### Fleet direction (Harrison, relayed via ASG): one named model per project
+
+New modules `watt_rl_sdk::fleet` and `watt_rl_sdk::decision`; ASG adopts first.
+
+- **One model per project:** `ProjectModel { id: ModelId, capabilities: Vec<CapabilitySpec>,
+  rule: PromotionRule }`. Each capability is a head with `metric`, `direction`, `status`
+  (`LiveStatus::{Live, Shadow, LoggedOnly}`), a fixed Elo `anchor`, and an optional `ceiling`.
+  The generation counter and Elo belong to `(project, model name)`, so architecture changes
+  (MinGRU → DeltaNet) continue the same lineage.
+- **Named models:** `ModelId { project, name }`, displayed as `"<Name> Gen N"`
+  (`ModelId::display`). The architecture is metadata only:
+  - Ledger rows use `model = name` and `arch` as a field.
+  - `ChampionMeta` gains `project`, `model_name` and `arch`.
+  - `ChampionManifest` gains `model_name`, `arch`, and typed `loops`, which replaces `loops=2`
+    in `notes`.
+- **Generation promotion:** `ChampionStore::promote_generation(&cfg, &GenerationCandidate)`.
+  - Per capability, the bar is the better of the incumbent (re-scored on today's lockbox, or the
+    ledger's score) and the **live decision path** score on the same lockbox. Ties and NaN lose.
+  - `PromotionRule::{NoRegressionAndOneStrictBeat (default), Primary(cap), AllStrict}`. An
+    inconclusive paired LCB on a passing generation gives `Held`.
+  - A `Live` capability without a live baseline is an `InvalidInput` error.
+  - It writes one ledger row per capability, all sharing one `experiment_seq` and generation,
+    each carrying `live_baseline` and `live_status` (new `ExperimentRecord` fields).
+- **Project Elo + scorecard:**
+  - Every promotion appends a `ProjectEloRecord` (`"kind":"project_elo"`, skipped by counters):
+    the mean per-capability Elo against fixed anchors, so it is comparable across architectures.
+  - `project_elo_history_from(dir, project, model)` gives Grafana's one line per project.
+  - `project_scorecard_from(dir, &ProjectModel) -> ProjectScorecard` is "what the current gen can
+    do": per capability, the lockbox score, the live-path baseline, `beats_live_path` and the live
+    status.
+- **Score the live path:**
+  - Implement `LiveDecisionBaseline` for whatever ships today (rule parser, old model, blend).
+  - `score_capabilities(&mut PolicyTapeEvaluator, records, &[HeadBinding], Some(&mut baseline))`
+    scores every head and the live path on the same rows in one pass (`EvalMetric::{RocAuc, Mae,
+    Rmse, Accuracy}`), with a `leak_suspected` flag (AUC/accuracy ≥ 0.999 or error ≤ 1e-6 on
+    ≥ 100 rows).
+  - `CapabilityLockboxScore::to_capability_eval()` feeds `promote_generation`.
+  - `PolicyTapeEvaluator::step_record_heads` yields every head per record.
+- **Ledger completeness:**
+  - `LiveDecisionRegistry::new(project).register_live_decision_model(decision, &model_id,
+    capability)` and `.audit(lineage_dir) -> RegistryAudit` flag live models with no promoted
+    ledger record.
+  - In watt-client, `LedgerCompletenessCheck` plugs into `AutopilotSnapshot::collect_with_checks`.
+- **Zero heuristic deciders:**
+  - `Decider::{Model, RuleParser, PhraseList, HandTunedBlend, SideModel}`. Everything but `Model`
+    is flagged by the audit.
+  - Hard invariants are typed: the `HardInvariant` trait (or a `(name, InvariantKind, predicate)`
+    tuple) and `InvariantSet::check` returning the first `InvariantVeto`.
+  - `InvariantKind::{KillSwitch, Dedupe, FactJoin, Compliance, RateLimit, Validation}`, attached to
+    decisions with `.guarded_by(..)` for audits.
+
+*Migration:* pick a model name, declare a `ProjectModel` with every capability and its live
+status, implement `LiveDecisionBaseline` for today's decision path, call `score_capabilities` for
+the candidate (and the incumbent), then `promote_generation`. Register every live decision in a
+`LiveDecisionRegistry` and add `LedgerCompletenessCheck` to the autopilot. New `ExperimentRecord`
+fields (`live_baseline`, `live_status`) and `ChampionMeta`/`ChampionManifest` fields are
+**breaking** for struct literals; older ledgers parse with them as `None`.

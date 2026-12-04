@@ -570,6 +570,12 @@ impl ChampionScores {
 pub struct ChampionMeta {
     pub generation: u64,
     pub filename: String,
+    /// Project slug (`v0.9.6` one-model-per-project).
+    pub project: Option<String>,
+    /// Generic project model name (e.g. `"Roswell"`); generations read `"<Name> Gen N"`.
+    pub model_name: Option<String>,
+    /// Architecture metadata (e.g. `"deltanet"`).
+    pub arch: Option<String>,
     pub bytes: u64,
     pub scores: ChampionScores,
     /// Untyped `score` from a pre-`v0.9.6` meta file (lockbox, live, or a paired delta:
@@ -600,6 +606,17 @@ impl ChampionMeta {
         let _ = write!(out, "{{\"generation\":{},\"filename\":\"", self.generation);
         push_json_escaped(&mut out, &self.filename);
         let _ = write!(out, "\",\"bytes\":{}", self.bytes);
+        for (k, v) in [
+            ("project", &self.project),
+            ("model_name", &self.model_name),
+            ("arch", &self.arch),
+        ] {
+            if let Some(v) = v {
+                let _ = write!(out, ",\"{k}\":\"");
+                push_json_escaped(&mut out, v);
+                out.push('"');
+            }
+        }
         let num = |out: &mut String, k: &str, v: Option<f64>| match v.filter(|x| x.is_finite()) {
             Some(x) => {
                 let _ = write!(out, ",\"{k}\":{x}");
@@ -652,6 +669,9 @@ impl ChampionMeta {
         Self {
             generation: u(src, "\"generation\":").unwrap_or(0),
             filename: st(src, "\"filename\":").unwrap_or_default(),
+            project: st(src, "\"project\":"),
+            model_name: st(src, "\"model_name\":"),
+            arch: st(src, "\"arch\":"),
             bytes: u(src, "\"bytes\":").unwrap_or(0),
             scores: ChampionScores {
                 lockbox_score: f(src, "\"lockbox_score\":"),
@@ -1243,6 +1263,20 @@ impl ChampionStore {
         scores: &ChampionScores,
         remote_generation: Option<u64>,
     ) -> io::Result<u64> {
+        let meta = ChampionMeta {
+            scores: scores.clone(),
+            ..ChampionMeta::default()
+        };
+        self.install_with_meta(bytes, meta, remote_generation)
+    }
+
+    /// Install `bytes` and write `meta` (generation, filename and size are filled in).
+    pub(crate) fn install_with_meta(
+        &self,
+        bytes: &[u8],
+        mut meta: ChampionMeta,
+        remote_generation: Option<u64>,
+    ) -> io::Result<u64> {
         let champ = self.champion_path();
         if champ.exists() {
             let _ = fs::copy(&champ, self.prev_champion_path());
@@ -1253,13 +1287,9 @@ impl ChampionStore {
             .champion_generation()
             .saturating_add(1)
             .max(remote_generation.unwrap_or(0));
-        let meta = ChampionMeta {
-            generation: next_gen,
-            filename: self.filename.clone(),
-            bytes: bytes.len() as u64,
-            scores: scores.clone(),
-            ..ChampionMeta::default()
-        };
+        meta.generation = next_gen;
+        meta.filename.clone_from(&self.filename);
+        meta.bytes = bytes.len() as u64;
         atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())?;
         Ok(next_gen)
     }

@@ -463,6 +463,44 @@ impl PolicyTapeEvaluator {
         Ok((value, &self.logits[..dim]))
     }
 
+    /// Advance the entity of `rec` by one step and call `f(head_idx, head_output)` for every
+    /// head (`0` allocations after the entity is first seen). Returns the value estimate.
+    pub fn step_record_heads<F>(
+        &mut self,
+        rec: &crate::tape::TapeRecordRef<'_>,
+        mut f: F,
+    ) -> Result<f32, crate::policy::PolicyError>
+    where
+        F: FnMut(usize, &[f32]),
+    {
+        let slot = self.slot_for(rec);
+        let n = rec.copy_features_into(&mut self.obs);
+        self.obs[n..].fill(0.0);
+        let dim0 = self.policy.output_dim().min(self.logits.len());
+        let (value, _) = self.policy.step_vector(
+            &self.obs,
+            &mut self.states[slot],
+            self.budget,
+            &mut self.logits,
+        )?;
+        f(0, &self.logits[..dim0]);
+        for h in 1..self.policy.num_heads() {
+            let dim = self
+                .policy
+                .head_output_dim(h)
+                .unwrap_or(0)
+                .min(self.logits.len());
+            if self
+                .policy
+                .head_logits(h, &self.states[slot], &mut self.logits[..dim])
+                .is_ok()
+            {
+                f(h, &self.logits[..dim]);
+            }
+        }
+        Ok(value)
+    }
+
     fn slot_for(&mut self, rec: &crate::tape::TapeRecordRef<'_>) -> usize {
         let key = (self.entity_key)(rec);
         if let Some(&s) = self.slots.get(&key) {
@@ -542,4 +580,192 @@ impl PolicyTapeEvaluator {
             unmatched_decisions,
         }
     }
+}
+
+/// Lockbox metric for one capability (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalMetric {
+    /// Binary ROC-AUC (labels `>= 0.5` are positive). Higher is better.
+    RocAuc,
+    /// Mean absolute error. Lower is better.
+    Mae,
+    /// Root mean squared error. Lower is better.
+    Rmse,
+    /// Fraction of `round(pred) == round(label)`. Higher is better.
+    Accuracy,
+}
+
+impl EvalMetric {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RocAuc => "roc_auc",
+            Self::Mae => "mae",
+            Self::Rmse => "rmse",
+            Self::Accuracy => "accuracy",
+        }
+    }
+
+    #[must_use]
+    pub const fn direction(self) -> crate::lineage::MetricDirection {
+        match self {
+            Self::RocAuc | Self::Accuracy => crate::lineage::MetricDirection::HigherIsBetter,
+            Self::Mae | Self::Rmse => crate::lineage::MetricDirection::LowerIsBetter,
+        }
+    }
+
+    /// Compute the metric over paired `(prediction, label)` rows (non-finite rows skipped).
+    #[must_use]
+    pub fn compute(self, preds: &[f32], labels: &[f32]) -> f64 {
+        let rows = preds
+            .iter()
+            .zip(labels)
+            .filter(|(p, l)| p.is_finite() && l.is_finite());
+        match self {
+            Self::RocAuc => {
+                let (p, l): (Vec<f32>, Vec<bool>) = rows.map(|(&p, &l)| (p, l >= 0.5)).unzip();
+                f64::from(crate::metrics::roc_auc(&p, &l))
+            }
+            Self::Mae | Self::Rmse | Self::Accuracy => {
+                let mut n = 0usize;
+                let mut acc = 0.0f64;
+                for (&p, &l) in rows {
+                    n += 1;
+                    let d = f64::from(p) - f64::from(l);
+                    acc += match self {
+                        Self::Mae => d.abs(),
+                        Self::Rmse => d * d,
+                        _ => f64::from(u8::from(p.round() == l.round())),
+                    };
+                }
+                if n == 0 {
+                    return f64::NAN;
+                }
+                let m = acc / n as f64;
+                if self == Self::Rmse {
+                    m.sqrt()
+                } else {
+                    m
+                }
+            }
+        }
+    }
+}
+
+/// Binds one model head to a capability for [`score_capabilities`] (`v0.9.6`).
+#[derive(Debug, Clone)]
+pub struct HeadBinding {
+    pub capability: String,
+    pub head_idx: usize,
+    pub metric: EvalMetric,
+    /// Ground-truth label for a record (`None` = record not labelled for this capability).
+    pub label: fn(&crate::tape::TapeRecordRef<'_>) -> Option<f32>,
+    /// Scalar prediction from the head's raw output.
+    pub pred: fn(&[f32]) -> f32,
+}
+
+/// The decision path that ships today, scored on the same lockbox rows (`v0.9.6`).
+///
+/// Implement it for whatever decides in production now (rule parser, old model, hand-tuned
+/// blend), so promotion is measured against what actually ships.
+pub trait LiveDecisionBaseline {
+    /// Name recorded in the ledger (e.g. `"rule_parser_v3"`).
+    fn name(&self) -> &str;
+    /// Prediction for `capability` on `rec`, in the same units as the model's prediction.
+    fn predict(&mut self, capability: &str, rec: &crate::tape::TapeRecordRef<'_>) -> Option<f32>;
+}
+
+/// Per-capability result of [`score_capabilities`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityLockboxScore {
+    pub capability: String,
+    pub metric: EvalMetric,
+    pub rows: usize,
+    pub candidate: f64,
+    /// `(baseline name, score)` of the live decision path on the same rows.
+    pub live_baseline: Option<(String, f64)>,
+    /// `true` when the candidate is implausibly perfect (AUC/accuracy `>= 0.999` or error
+    /// `<= 1e-6` on `>= 100` rows): check for label leakage before trusting it.
+    pub leak_suspected: bool,
+}
+
+impl CapabilityLockboxScore {
+    /// Convert into a [`crate::fleet::CapabilityEval`] for
+    /// [`crate::autoloop::ChampionStore::promote_generation`].
+    #[must_use]
+    pub fn to_capability_eval(&self) -> crate::fleet::CapabilityEval {
+        let mut ev = crate::fleet::CapabilityEval::new(&self.capability, self.candidate);
+        if let Some((name, score)) = &self.live_baseline {
+            ev = ev.with_live_baseline(name, *score);
+        }
+        ev
+    }
+}
+
+/// Score every bound head of `evaluator` **and** the live decision path on the same lockbox
+/// rows in one pass (`v0.9.6`). Every record steps the model (recurrent context matches
+/// serving); only records with a label for a capability count toward it.
+pub fn score_capabilities(
+    evaluator: &mut PolicyTapeEvaluator,
+    records: &[&[u8]],
+    heads: &[HeadBinding],
+    mut live_baseline: Option<&mut dyn LiveDecisionBaseline>,
+) -> Vec<CapabilityLockboxScore> {
+    let k = heads.len();
+    let mut preds: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
+    let mut base: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
+    let mut labels: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
+    let mut row_pred = vec![f32::NAN; k];
+    for raw in records {
+        let Ok(rec) = crate::tape::TapeRecordRef::decode(raw) else {
+            continue;
+        };
+        row_pred.fill(f32::NAN);
+        let stepped = evaluator.step_record_heads(&rec, |h, out| {
+            for (i, b) in heads.iter().enumerate() {
+                if b.head_idx == h {
+                    row_pred[i] = (b.pred)(out);
+                }
+            }
+        });
+        if stepped.is_err() {
+            continue;
+        }
+        for (i, b) in heads.iter().enumerate() {
+            let Some(y) = (b.label)(&rec) else {
+                continue;
+            };
+            labels[i].push(y);
+            preds[i].push(row_pred[i]);
+            let bp = live_baseline
+                .as_deref_mut()
+                .and_then(|lb| lb.predict(&b.capability, &rec))
+                .unwrap_or(f32::NAN);
+            base[i].push(bp);
+        }
+    }
+    let base_name = live_baseline.as_ref().map(|lb| lb.name().to_string());
+    heads
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let candidate = b.metric.compute(&preds[i], &labels[i]);
+            let rows = labels[i].len();
+            let leak_suspected = rows >= 100
+                && match b.metric {
+                    EvalMetric::RocAuc | EvalMetric::Accuracy => candidate >= 0.999,
+                    EvalMetric::Mae | EvalMetric::Rmse => candidate <= 1e-6,
+                };
+            CapabilityLockboxScore {
+                capability: b.capability.clone(),
+                metric: b.metric,
+                rows,
+                candidate,
+                live_baseline: base_name
+                    .as_ref()
+                    .map(|n| (n.clone(), b.metric.compute(&base[i], &labels[i]))),
+                leak_suspected,
+            }
+        })
+        .collect()
 }

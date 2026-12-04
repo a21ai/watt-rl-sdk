@@ -600,3 +600,56 @@ fn autopilot_git_probe_levels_and_builtin_process_endpoint_checks() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ledger_completeness_check_fails_on_unledgered_or_heuristic_deciders() {
+    let dir = tmp("ledger_check");
+    let id = watt_rl_sdk::ModelId::new("ap3", "Roswell");
+    let reg = watt_rl_sdk::LiveDecisionRegistry::new("ap3")
+        .register_live_decision_model("wake_t3", &id, "wake_t3");
+    let check = watt_client::LedgerCompletenessCheck::new(reg.clone(), &dir);
+    let cfg = AutopilotCheckConfig::new("ap3", &dir).with_git_probe(GitProbe::Off);
+    let r =
+        AutopilotSnapshot::collect_with_checks(&cfg, None, || serde_json::Value::Null, &[&check]);
+    assert_eq!(r.overall, CheckStatus::Fail);
+    assert_eq!(
+        r.checks[0].data["missing_from_ledger"][0]["model"],
+        "Roswell"
+    );
+
+    let mut rec = ExperimentRecord::new(
+        "ap3",
+        "Roswell",
+        "wake_t3",
+        "r",
+        ExperimentVerdict::Promoted,
+        "deltanet",
+        0.8,
+        0.7,
+        Some(1.0),
+        MetricDirection::HigherIsBetter,
+        "roc_auc",
+    );
+    rec.generation = 1;
+    append_fleet_experiment_to(&dir, &rec).unwrap();
+    let r =
+        AutopilotSnapshot::collect_with_checks(&cfg, None, || serde_json::Value::Null, &[&check]);
+    assert_eq!(r.overall, CheckStatus::Ok);
+
+    let bad = watt_client::LedgerCompletenessCheck::new(
+        reg.register_decision(
+            "reflex_blend",
+            watt_rl_sdk::Decider::HandTunedBlend {
+                description: "0.5*p_err+0.3*p_esc+0.2*H".into(),
+            },
+        ),
+        &dir,
+    );
+    let r = AutopilotSnapshot::collect_with_checks(&cfg, None, || serde_json::Value::Null, &[&bad]);
+    assert_eq!(r.overall, CheckStatus::Fail);
+    assert_eq!(
+        r.checks[0].data["heuristic_deciders"][0]["kind"],
+        "hand_tuned_blend"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

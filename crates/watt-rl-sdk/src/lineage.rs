@@ -45,6 +45,43 @@ impl ExperimentVerdict {
     }
 }
 
+/// Where a capability's decisions currently go (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LiveStatus {
+    /// The model's output makes the production decision.
+    #[cfg_attr(feature = "serde", serde(rename = "live"))]
+    Live,
+    /// The model runs next to production and is compared, but does not decide.
+    #[cfg_attr(feature = "serde", serde(rename = "shadow"))]
+    Shadow,
+    /// The model's output is only logged.
+    #[cfg_attr(feature = "serde", serde(rename = "logged_only"))]
+    LoggedOnly,
+}
+
+impl LiveStatus {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Shadow => "shadow",
+            Self::LoggedOnly => "logged_only",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "live" => Some(Self::Live),
+            "shadow" => Some(Self::Shadow),
+            "logged_only" => Some(Self::LoggedOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Canonical Area21 Fleet Experiment Ledger record (`~/.area21/lineage/<slug>.jsonl`).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -77,6 +114,11 @@ pub struct ExperimentRecord {
     pub direction: MetricDirection,
     pub metric_desc: String,
     pub job_id: Option<String>,
+    /// Score of the decision path that ships today (rule, parser, or old model) on the same
+    /// lockbox, in this record's metric (`v0.9.6`).
+    pub live_baseline: Option<f64>,
+    /// Live status of this capability when the record was written (`v0.9.6`).
+    pub live_status: Option<LiveStatus>,
     /// Standardized Intelligence Elo (`1000.0` = baseline; auto-computed if `0.0` or non-finite).
     pub intelligence_elo: f64,
 }
@@ -117,6 +159,8 @@ impl ExperimentRecord {
             direction,
             metric_desc: metric_desc.into(),
             job_id: None,
+            live_baseline: None,
+            live_status: None,
             intelligence_elo,
         }
     }
@@ -204,7 +248,21 @@ impl ExperimentRecord {
             self.direction.as_str()
         );
         push_json_esc(&mut out, &self.metric_desc);
-        out.push_str("\",\"job_id\":");
+        out.push_str("\",\"live_baseline\":");
+        match self.live_baseline {
+            Some(v) if v.is_finite() => {
+                let _ = write!(out, "{v}");
+            }
+            _ => out.push_str("null"),
+        }
+        out.push_str(",\"live_status\":");
+        match self.live_status {
+            Some(st) => {
+                let _ = write!(out, "\"{}\"", st.as_str());
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"job_id\":");
         match &self.job_id {
             Some(jid) => {
                 out.push('"');
@@ -415,7 +473,7 @@ fn scan_counters(path: &Path, project: &str, model: &str, capability: Option<&st
         if !line.contains(&proj_needle) || !line.contains(&model_needle) {
             continue;
         }
-        if line.contains(CORRECTION_KIND_NEEDLE) {
+        if line.contains(AUX_KIND_NEEDLE) {
             continue;
         }
         if let Some(ref cn) = cap_needle {
@@ -439,6 +497,8 @@ fn scan_counters(path: &Path, project: &str, model: &str, capability: Option<&st
 }
 
 const CORRECTION_KIND_NEEDLE: &str = "\"kind\":\"correction\"";
+/// Any non-experiment ledger line (corrections, project Elo rows) carries a `"kind"` key.
+const AUX_KIND_NEEDLE: &str = "\"kind\":\"";
 
 /// Strict scalar beat in the metric's direction (`v0.9.6`).
 ///
@@ -605,6 +665,9 @@ pub fn read_fleet_incumbent_from(
             }
             continue;
         }
+        if line.contains(AUX_KIND_NEEDLE) {
+            continue;
+        }
         if line.contains("\"verdict\":\"promoted\"") {
             if let Some(rec) = parse_record_line(line) {
                 promoted.push(rec);
@@ -624,7 +687,7 @@ pub fn read_fleet_incumbent_from(
 /// Parse one ledger JSONL line written by [`ExperimentRecord::to_json_line`] (`v0.9.6`).
 #[must_use]
 pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
-    if line.contains(CORRECTION_KIND_NEEDLE) {
+    if line.contains(AUX_KIND_NEEDLE) {
         return None;
     }
     let verdict = match extract_str_field(line, "\"verdict\":")?.as_str() {
@@ -652,8 +715,118 @@ pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
         ),
         metric_desc: extract_str_field(line, "\"metric_desc\":").unwrap_or_default(),
         job_id: extract_str_field(line, "\"job_id\":"),
+        live_baseline: extract_f64_field(line, "\"live_baseline\":"),
+        live_status: extract_str_field(line, "\"live_status\":")
+            .as_deref()
+            .and_then(LiveStatus::parse_str),
         intelligence_elo: extract_f64_field(line, "\"intelligence_elo\":").unwrap_or(1000.0),
     })
+}
+
+/// Project-level Intelligence Elo for one generation of a project's model (`v0.9.6`).
+///
+/// One row per promoted generation; Grafana draws one line per project from these rows
+/// regardless of architecture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectEloRecord {
+    pub ts_ms: i64,
+    pub project: String,
+    /// Generic project model name (e.g. `"Roswell"`).
+    pub model: String,
+    pub generation: u64,
+    /// Architecture metadata only (e.g. `"deltanet"`).
+    pub arch: String,
+    /// Mean per-capability Elo against each capability's fixed anchor.
+    pub elo: f64,
+    /// `"<Name> Gen N"`.
+    pub display_name: String,
+    pub capabilities: u32,
+}
+
+impl ProjectEloRecord {
+    /// Single-line JSONL form (`"kind":"project_elo"`).
+    #[must_use]
+    pub fn to_json_line(&self) -> String {
+        let mut out = String::with_capacity(224);
+        let _ = write!(
+            out,
+            "{{\"ts_ms\":{},\"kind\":\"project_elo\",\"project\":\"",
+            self.ts_ms
+        );
+        push_json_esc(&mut out, &self.project);
+        out.push_str("\",\"model\":\"");
+        push_json_esc(&mut out, &self.model);
+        let _ = write!(out, "\",\"generation\":{},\"arch\":\"", self.generation);
+        push_json_esc(&mut out, &self.arch);
+        let _ = write!(
+            out,
+            "\",\"elo\":{},\"display_name\":\"",
+            finite_or_zero(self.elo)
+        );
+        push_json_esc(&mut out, &self.display_name);
+        let _ = write!(out, "\",\"capabilities\":{}}}", self.capabilities);
+        out
+    }
+}
+
+/// Append a [`ProjectEloRecord`] to the project ledger in `dir` (`v0.9.6`).
+pub fn append_project_elo_to(dir: &Path, rec: &ProjectEloRecord) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(&rec.project)));
+    let mut r = rec.clone();
+    if r.ts_ms == 0 {
+        r.ts_ms = now_ms();
+    }
+    let mut line = r.to_json_line();
+    line.push('\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.flush()
+}
+
+/// Project Elo history (one point per generation, oldest first) for `(project, model)`
+/// (`v0.9.6`).
+#[must_use]
+pub fn project_elo_history_from(dir: &Path, project: &str, model: &str) -> Vec<ProjectEloRecord> {
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ProjectEloRecord> = contents
+        .lines()
+        .filter(|l| {
+            l.contains("\"kind\":\"project_elo\"")
+                && extract_str_field(l, "\"project\":").as_deref() == Some(project)
+                && extract_str_field(l, "\"model\":").as_deref() == Some(model)
+        })
+        .map(|l| ProjectEloRecord {
+            ts_ms: extract_f64_field(l, "\"ts_ms\":").map_or(0, |v| v as i64),
+            project: project.to_string(),
+            model: model.to_string(),
+            generation: extract_u64_field(l, "\"generation\":").unwrap_or(0),
+            arch: extract_str_field(l, "\"arch\":").unwrap_or_default(),
+            elo: extract_f64_field(l, "\"elo\":").unwrap_or(1000.0),
+            display_name: extract_str_field(l, "\"display_name\":").unwrap_or_default(),
+            capabilities: extract_u64_field(l, "\"capabilities\":").unwrap_or(0) as u32,
+        })
+        .collect();
+    out.sort_by_key(|r| (r.generation, r.ts_ms));
+    out
+}
+
+/// Every record (all verdicts, corrections not applied) for `(project, model)` from the ledger
+/// in `dir`, oldest first (`v0.9.6`).
+#[must_use]
+pub fn read_fleet_history_from(dir: &Path, project: &str, model: &str) -> Vec<ExperimentRecord> {
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .filter_map(parse_record_line)
+        .filter(|r| r.project == project && r.model == model)
+        .collect()
 }
 
 /// Find `key` at a JSON key position (preceded by `{` or `,`), so `"experiment_seq":` never
