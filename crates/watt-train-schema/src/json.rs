@@ -333,6 +333,40 @@ pub fn push_key(out: &mut String, key: &str, first: &mut bool) {
     out.push_str("\":");
 }
 
+/// Append `v` as compact JSON (numbers keep their source text, so a round trip is exact).
+pub fn push_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Num(n) => out.push_str(n),
+        Value::Str(s) => push_str(out, s),
+        Value::Arr(items) => {
+            out.push('[');
+            for (i, x) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_value(out, x);
+            }
+            out.push(']');
+        }
+        Value::Obj(fields) => {
+            out.push('{');
+            let mut first = true;
+            for (k, x) in fields {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                push_str(out, k);
+                out.push(':');
+                push_value(out, x);
+            }
+            out.push('}');
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +386,14 @@ mod tests {
             ])
         );
         assert_eq!(f[1].1, Value::Str("x\"é😀".into()));
+    }
+
+    #[test]
+    fn push_value_round_trips() {
+        let src = r#"{"a":[1,-2.5e3,true,null],"b":"x\"\n","c":{}}"#;
+        let mut out = String::new();
+        push_value(&mut out, &parse(src).unwrap());
+        assert_eq!(out, src);
     }
 
     #[test]

@@ -309,3 +309,558 @@ fn control_client_posts_events_spools_offline_and_flushes() {
         "kept until Watt accepts it"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// `watt-rl` CLI: every subcommand against offline fixtures (local tape + spec, local mocks)
+// ---------------------------------------------------------------------------------------------
+
+mod cli {
+    use super::*;
+    use std::process::Command;
+    use watt_rl_sdk::schema::json::{parse, Value};
+    use watt_rl_sdk::schema::spec::{
+        ActDef, EventSchema, FieldSpec, FieldType, OutcomeDef, ParamPrior, ProjectSpec, Scope,
+        SimulatorDef,
+    };
+    use watt_rl_sdk::tape::{RecordKind, TapeRecordBuilder, Wt02ShardWriter};
+
+    const DAY: i64 = 86_400_000;
+
+    fn spec() -> ProjectSpec {
+        let field = |name: &str, ty, slot, width, variants: &[&str]| FieldSpec {
+            name: name.into(),
+            ty,
+            slot,
+            width,
+            variants: variants.iter().map(|v| (*v).to_string()).collect(),
+        };
+        ProjectSpec {
+            schema: 1,
+            project: "toy".into(),
+            model: "Gen".into(),
+            events: EventSchema {
+                kinds: vec!["Inbound".into(), "Outbound".into(), "JobBooked".into()],
+                fields: vec![
+                    field("amount", FieldType::Number, 0, 1, &[]),
+                    field("channel", FieldType::Category, 1, 2, &["Sms", "Call"]),
+                ],
+                obs_dim: 3,
+                emb_dim: 0,
+                schema_hash: "00000000000000aa".into(),
+            },
+            outcomes: vec![OutcomeDef {
+                name: "alert".into(),
+                query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
+                quantiles: Vec::new(),
+            }],
+            acts: vec![ActDef {
+                name: "reply".into(),
+                kind: "Outbound".into(),
+                field: "channel".into(),
+                choices: vec!["Sms".into(), "Call".into()],
+                factors: Vec::new(),
+                reward: "occurs(JobBooked).within(1d)".into(),
+                scope: Scope::Entity,
+                propensity: None,
+            }],
+            ranks: Vec::new(),
+            simulator: Some(SimulatorDef {
+                name: "toy-sim".into(),
+                reward_terms: vec!["booked".into()],
+                curriculum: vec![ParamPrior {
+                    name: "difficulty".into(),
+                    center: 2.0,
+                    lo: 1.0,
+                    hi: 3.0,
+                }],
+            }),
+            // Generous: the test binary is a debug build.
+            latency_us: Some(1_000_000),
+        }
+    }
+
+    /// `spec.json` + a one-shard tape: 4 entities, an event every 6h for 20 days, cycling
+    /// Inbound, Outbound, Inbound, JobBooked.
+    fn fixture(tag: &str) -> PathBuf {
+        let dir = tmp(&format!("cli_{tag}"));
+        std::fs::write(dir.join("spec.json"), spec().to_json()).unwrap();
+        let tape = dir.join("tape");
+        std::fs::create_dir_all(&tape).unwrap();
+        let f = std::fs::File::create(tape.join("2026-12-01.wt02")).unwrap();
+        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
+        let mut rec = Vec::new();
+        for i in 0..(20 * 4 * 4) {
+            let entity = (i % 4) as u64 + 1;
+            let ts = 1_764_547_200_000 + (i / 4) * (DAY / 4) + (i % 4);
+            let kind = [0u16, 1, 0, 2][((i / 4) % 4) as usize];
+            let amount = (i % 7) as f32;
+            let sms = (i / 4) % 2 == 0;
+            let features = [
+                watt_rl_sdk::symlog(amount),
+                f32::from(u8::from(sms)),
+                f32::from(u8::from(!sms)),
+            ];
+            TapeRecordBuilder::new(RecordKind::Event, ts)
+                .stream(kind)
+                .tenant(watt_rl_sdk::mind::tenant_id(entity))
+                .features(&features)
+                .encode_into(&mut rec)
+                .unwrap();
+            w.write_raw_record(&rec).unwrap();
+        }
+        w.finish().unwrap();
+        dir
+    }
+
+    fn champion() -> Vec<u8> {
+        use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
+        let hidden = 8;
+        let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
+                .collect()
+        };
+        let heads = vec![
+            DecisionHead::new("alert", 2, hidden, w(2 * hidden, 0.8, 1), vec![0.0, 0.1]).unwrap(),
+            DecisionHead::new("reply", 2, hidden, w(2 * hidden, 0.5, 2), vec![0.0, 0.0]).unwrap(),
+        ];
+        MultiHeadPolicy::new(
+            3,
+            hidden,
+            2,
+            w(hidden * 3, 0.6, 3),
+            vec![0.0; hidden],
+            vec![
+                w(3 * hidden * hidden, 0.2, 5),
+                w(3 * hidden * hidden, 0.2, 6),
+            ],
+            vec![vec![0.0; 3 * hidden], vec![0.0; 3 * hidden]],
+            heads,
+            Vec::new(),
+            0.0,
+        )
+        .unwrap()
+        .to_safetensors_bytes(0)
+    }
+
+    /// Run the built `watt-rl` with only the given `WATT_*` env: `(success, stdout, stderr)`.
+    fn cli(args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_watt-rl"));
+        c.args(args).env("HOME", tmp("cli_home"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("WATT_") {
+                c.env_remove(k);
+            }
+        }
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    }
+
+    fn get<'a>(v: &'a Value, k: &str) -> &'a Value {
+        match v {
+            Value::Obj(f) => &f.iter().find(|(x, _)| x == k).unwrap().1,
+            _ => panic!("not an object: {v:?}"),
+        }
+    }
+
+    fn arr(v: &Value) -> &[Value] {
+        match v {
+            Value::Arr(a) => a,
+            _ => panic!("not an array: {v:?}"),
+        }
+    }
+
+    fn n(v: &Value) -> f64 {
+        match v {
+            Value::Num(s) => s.parse().unwrap(),
+            _ => panic!("not a number: {v:?}"),
+        }
+    }
+
+    fn paths(d: &std::path::Path) -> (String, String) {
+        (
+            d.join("tape").display().to_string(),
+            d.join("spec.json").display().to_string(),
+        )
+    }
+
+    #[test]
+    fn relabel_counts_labels_per_head_from_the_tape() {
+        let d = fixture("relabel");
+        let (tape, spec) = paths(&d);
+        let (ok, out, err) = cli(
+            &["relabel", "--tape", &tape, "--spec", &spec, "--json"],
+            &[],
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(n(get(&v, "events")), 320.0);
+        let heads = arr(get(&v, "heads"));
+        assert_eq!(heads.len(), 2);
+        let alert = &heads[0];
+        assert_eq!(get(alert, "type"), &Value::Str("bool".into()));
+        let labelled = n(get(alert, "labelled"));
+        assert_eq!(
+            labelled, 160.0,
+            "every Inbound row (a booking always follows)"
+        );
+        assert!(n(get(alert, "positives")) > 0.0);
+        let reply = &heads[1];
+        assert_eq!(get(reply, "type"), &Value::Str("act".into()));
+        let choices = get(reply, "choices");
+        assert_eq!(
+            n(get(choices, "Sms")) + n(get(choices, "Call")),
+            n(get(reply, "labelled"))
+        );
+        assert_eq!(n(get(reply, "labelled")), 80.0);
+        // Text form: a per-head table.
+        let (ok, text, _) = cli(&["relabel", "--tape", &tape, "--spec", &spec], &[]);
+        assert!(ok);
+        assert!(text.contains("heads:") && text.contains("head") && text.contains("alert"));
+    }
+
+    #[test]
+    fn export_samples_records_with_decoded_fields() {
+        let d = fixture("export");
+        let (tape, spec) = paths(&d);
+        let (ok, out, err) = cli(
+            &[
+                "export", "--tape", &tape, "--spec", &spec, "--sample", "5", "--json",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        let rows = arr(&v);
+        assert_eq!(rows.len(), 5);
+        for r in rows {
+            let f = get(r, "fields");
+            assert!(matches!(get(f, "channel"), Value::Str(c) if c == "Sms" || c == "Call"));
+            let amount = n(get(f, "amount"));
+            assert!((amount - amount.round()).abs() < 1e-3 && (0.0..7.0).contains(&amount));
+            assert_eq!(arr(get(r, "features")).len(), 3);
+        }
+        assert!(
+            n(get(&rows[4], "ts_ms")) > n(get(&rows[0], "ts_ms")),
+            "spread over the tape"
+        );
+    }
+
+    #[test]
+    fn bench_reports_p50_p99_against_the_latency_budget() {
+        let d = fixture("bench");
+        let (tape, spec) = paths(&d);
+        let champ = d.join("champion.wrl6");
+        std::fs::write(&champ, champion()).unwrap();
+        for extra in [vec!["--tape", tape.as_str()], vec![]] {
+            let c = champ.display().to_string();
+            let mut args = vec![
+                "bench",
+                "--spec",
+                &spec,
+                "--champion",
+                &c,
+                "--events",
+                "500",
+                "--json",
+            ];
+            args.extend(extra);
+            let (ok, out, err) = cli(&args, &[]);
+            assert!(ok, "{err}");
+            let v = parse(&out).unwrap();
+            assert_eq!(n(get(&v, "events")), 500.0);
+            let (p50, p99) = (n(get(&v, "p50_us")), n(get(&v, "p99_us")));
+            assert!(p50 > 0.0 && p50 <= p99);
+            assert_eq!(n(get(&v, "budget_us")), 1_000_000.0);
+            assert_eq!(get(&v, "within_budget"), &Value::Bool(true));
+        }
+        // A champion directory resolves to its checkpoint file.
+        let dir = d.display().to_string();
+        let (ok, _, err) = cli(
+            &[
+                "bench",
+                "--spec",
+                &spec,
+                "--champion",
+                &dir,
+                "--events",
+                "10",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+    }
+
+    #[test]
+    fn audit_fetches_top_disagreements_from_r2() {
+        use watt_client::{ContentStore, R2Config};
+        use watt_rl_sdk::schema::spec::{JobEval, OutcomeEval};
+        use watt_rl_sdk::wire::ArtifactKind;
+        let objects: Objects = Arc::default();
+        let mock = r2_mock(Arc::clone(&objects));
+        let d = tmp("cli_audit");
+        let r2 = R2Config {
+            endpoint: mock.base.clone(),
+            bucket: "bucket".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+        };
+        let rows = "{\"outcome\":\"alert\",\"tenant\":1,\"label\":0,\"pred\":0.91,\"confidence\":0.91}\n\
+                    {\"outcome\":\"alert\",\"tenant\":2,\"label\":1,\"pred\":0.02,\"confidence\":0.98}\n\
+                    {\"outcome\":\"churn\",\"tenant\":3,\"label\":1,\"pred\":0.01,\"confidence\":0.99}\n\
+                    {\"outcome\":\"alert\",\"tenant\":4,\"label\":1,\"pred\":0.30}\n";
+        let art = ContentStore::new(r2)
+            .put_bytes(rows.as_bytes(), ArtifactKind::EvalOutput)
+            .unwrap();
+        let eval = JobEval {
+            schema: 1,
+            project: "toy".into(),
+            model: "Gen".into(),
+            job_id: "job-7".into(),
+            run_id: "run-7".into(),
+            spec_version: "s".into(),
+            dataset_version: "d".into(),
+            seed: 1,
+            model_sha256: "0".repeat(64),
+            champion_sha256: None,
+            lockbox_version_id: "toy/alert@0000abcd".into(),
+            outcomes: vec![OutcomeEval {
+                name: "alert".into(),
+                metric: "roc_auc".into(),
+                rows: 40,
+                candidate: 0.7,
+                champion: None,
+                live: None,
+                lcb: None,
+                leak_suspected: false,
+            }],
+            disagreements: Some(art),
+            hardware: None,
+            gpu_minutes: None,
+            curve: Vec::new(),
+        };
+        let eval_path = d.join("eval.json");
+        std::fs::write(&eval_path, eval.to_json()).unwrap();
+        let ep = eval_path.display().to_string();
+        let env = [
+            ("WATT_R2_ENDPOINT", mock.base.as_str()),
+            ("WATT_R2_BUCKET", "bucket"),
+            ("WATT_R2_ACCESS_KEY_ID", "AK"),
+            ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+        ];
+        let (ok, out, err) = cli(
+            &[
+                "audit",
+                "--eval",
+                &ep,
+                "--outcome",
+                "alert",
+                "--top",
+                "2",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(get(&v, "job_id"), &Value::Str("job-7".into()));
+        assert_eq!(n(get(&v, "total")), 4.0);
+        let top = arr(get(&v, "rows"));
+        assert_eq!(top.len(), 2);
+        assert_eq!(
+            n(get(&top[0], "tenant")),
+            2.0,
+            "most confident alert row first"
+        );
+        assert_eq!(n(get(&top[1], "tenant")), 1.0);
+        // Text form is a table of the rows.
+        let (ok, text, _) = cli(&["audit", "--eval", &ep], &env);
+        assert!(ok);
+        assert!(text.contains("confidence") && text.contains("churn"));
+        // A tampered artifact fails verification.
+        let key = eval.disagreements.as_ref().unwrap().key.clone();
+        objects.lock().unwrap().insert(key, b"tampered".to_vec());
+        let (ok, out, _) = cli(&["audit", "--eval", &ep, "--json"], &env);
+        assert!(!ok && out.contains("\"error\""));
+    }
+
+    #[test]
+    fn runs_show_failure_reasons() {
+        use watt_rl_sdk::wire::{Direction, LedgerKind, LedgerRow, Verdict};
+        let mut good = LedgerRow::new(LedgerKind::Experiment, "toy", "Gen", "alert");
+        good.generation = Some(1);
+        good.experiment_seq = Some(1);
+        good.run_id = Some("run-1".into());
+        good.job_id = Some("job-1".into());
+        good.verdict = Some(Verdict::Promoted);
+        good.score = Some(0.71);
+        good.baseline = Some(0.5);
+        good.direction = Some(Direction::HigherIsBetter);
+        let mut failed = good.clone();
+        failed.experiment_seq = Some(2);
+        failed.run_id = Some("run-2".into());
+        failed.job_id = Some("job-2".into());
+        failed.verdict = Some(Verdict::Failed);
+        failed.score = None;
+        failed.reason = Some("cancelled: OOM on rtx4090".into());
+        let mut noted = failed.clone();
+        noted.experiment_seq = Some(3);
+        noted.run_id = Some("run-3".into());
+        noted.reason = Some(String::new());
+        noted.notes = Some("eval download failed".into());
+        for r in [&good, &failed] {
+            r.validate().unwrap();
+        }
+        let body = format!(
+            "[{},{},{}]",
+            good.to_json(),
+            failed.to_json(),
+            noted.to_json()
+        );
+        let mock = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path.starts_with("/v1/projects/toy/experiments") {
+                json(200, &body)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, text, err) = cli(&["runs", "toy"], &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("seq") && lines[0].ends_with("reason"));
+        assert!(lines[1].contains("promoted") && lines[1].contains("0.7100"));
+        assert!(lines[2].contains("failed") && lines[2].ends_with("cancelled: OOM on rtx4090"));
+        let (ok, out, _) = cli(&["runs", "toy", "--json"], &env);
+        assert!(ok);
+        let rows = watt_rl_sdk::wire::parse_ledger_rows(&out).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].reason.as_deref(), Some("cancelled: OOM on rtx4090"));
+        // An empty reason falls back to the notes column.
+        assert!(lines[3].contains("failed") && lines[3].ends_with("eval download failed"));
+    }
+
+    #[test]
+    fn rollback_is_a_clear_unsupported_error() {
+        let (ok, out, err) = cli(&["rollback", "toy", "3", "--json"], &[]);
+        assert!(!ok);
+        assert!(err.contains("not supported by the control plane"), "{err}");
+        let v = parse(&out).unwrap();
+        assert!(matches!(get(&v, "error"), Value::Str(e) if e.contains("generation 3")));
+        let (ok, _, err) = cli(&["rollback", "toy", "x"], &[]);
+        assert!(!ok && err.contains("generation must be a number"));
+    }
+
+    #[test]
+    fn sim_needs_a_simulator_and_a_cartridge() {
+        let d = fixture("sim");
+        let (_, spec) = paths(&d);
+        let (ok, _, err) = cli(&["sim", "--spec", &spec, "--json"], &[]);
+        assert!(!ok && err.contains("--cartridge"), "{err}");
+        let missing = d.join("nope.dylib").display().to_string();
+        let (ok, out, err) = cli(
+            &["sim", "--spec", &spec, "--cartridge", &missing, "--json"],
+            &[],
+        );
+        assert!(
+            !ok && err.contains("nope.dylib") && out.contains("\"error\""),
+            "{err}"
+        );
+        let mut no_sim = super::cli::spec();
+        no_sim.simulator = None;
+        let p = d.join("nosim.json");
+        std::fs::write(&p, no_sim.to_json()).unwrap();
+        let (ok, _, err) = cli(&["sim", "--spec", &p.display().to_string()], &[]);
+        assert!(!ok && err.contains("declares no simulator"), "{err}");
+    }
+
+    #[test]
+    fn sim_rollout_stats_per_episode() {
+        use watt_rl_sdk::env::MultiActionEnv;
+        use watt_rl_sdk::rng::Rng;
+        /// Reward = action of head 0; ends after `len` steps.
+        struct Toy {
+            t: u32,
+            len: u32,
+        }
+        impl MultiActionEnv for Toy {
+            fn obs_dim(&self) -> usize {
+                2
+            }
+            fn num_action_heads(&self) -> usize {
+                1
+            }
+            fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) {
+                self.t = 0;
+                obs.fill(0.0);
+            }
+            fn step(&mut self, a: &[i32], _: &mut Rng, _: &mut [f32]) -> (f32, bool, bool) {
+                self.t += 1;
+                (a[0] as f32, self.t >= self.len, false)
+            }
+        }
+        let mut env = Toy { t: 0, len: 10 };
+        let r = watt_client::sim::rollout(&mut env, &[2], 200, 1000, 7);
+        assert_eq!(r.returns.len(), 200);
+        assert_eq!(r.cut, 0);
+        let s = r.stats();
+        assert_eq!(s.mean_length, 10.0);
+        assert!(
+            (s.mean - 5.0).abs() < 0.6,
+            "uniform over {{0,1}} x 10 steps: {}",
+            s.mean
+        );
+        assert!(s.min <= s.p50 && s.p50 <= s.max && s.std > 0.0);
+        assert_eq!(
+            watt_client::sim::rollout(&mut env, &[2], 200, 1000, 7),
+            r,
+            "seeded"
+        );
+        // Episodes longer than max_steps are cut.
+        let cut = watt_client::sim::rollout(&mut Toy { t: 0, len: 50 }, &[2], 3, 5, 1);
+        assert_eq!((cut.cut, cut.lengths[0]), (3, 5));
+    }
+
+    #[test]
+    fn data_timeline_outcome_try_print_json_and_text() {
+        let d = fixture("data");
+        let (tape, spec) = paths(&d);
+        let (ok, out, err) = cli(&["data", "--tape", &tape, "--spec", &spec, "--json"], &[]);
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        assert_eq!((n(get(&v, "events")), n(get(&v, "entities"))), (320.0, 4.0));
+        let (ok, text, _) = cli(&["data", "--tape", &tape, "--spec", &spec], &[]);
+        assert!(ok && text.contains("events: 320") && text.contains("per_kind:"));
+        let (ok, out, err) = cli(
+            &["timeline", "--tape", &tape, "--spec", &spec, "2", "--json"],
+            &[],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(arr(&parse(&out).unwrap()).len(), 80);
+        let (ok, out, err) = cli(
+            &[
+                "outcome",
+                "try",
+                "--tape",
+                &tape,
+                "--spec",
+                &spec,
+                "occurs(JobBooked).within(1d)",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        assert!(n(get(&parse(&out).unwrap(), "labelled")) > 0.0);
+    }
+}

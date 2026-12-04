@@ -18,6 +18,7 @@ pub mod llm;
 pub mod mind_sync;
 pub mod project;
 pub mod r2_store;
+pub mod sim;
 pub mod tape_builder;
 pub mod train;
 
