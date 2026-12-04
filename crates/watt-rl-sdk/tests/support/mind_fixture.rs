@@ -1,9 +1,11 @@
 //! Synthetic `Mind` champion shared by the allocation-budget test and the criterion bench:
-//! a bool outcome head, a number outcome head and an act head over a 2-layer `MinGRU` trunk.
+//! a bool outcome head, a number outcome head and an act head over a 2-layer `MinGRU` trunk,
+//! plain or with hierarchical memory (groups of 4 threads, a global tier).
 
 use watt_rl_sdk::event::{write_category, Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{Act, Head, Mind};
 use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
+use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
 /// Trunk width of the fixture champion.
@@ -77,6 +79,9 @@ impl Event for Row {
     fn text(&self) -> Option<(f32, &[i8])> {
         None
     }
+    fn group(&self) -> Option<u64> {
+        Some(self.thread / 4)
+    }
 }
 
 /// Outcomes `booked` (bool) and `spend` (number), act `reply` (2 choices).
@@ -117,15 +122,16 @@ pub fn spec() -> ProjectSpec {
     }
 }
 
+fn w(n: usize, s: f32, k: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
+        .collect()
+}
+
 /// Deterministic SDK safetensors champion matching [`spec`].
 #[must_use]
 pub fn champion() -> Vec<u8> {
     let h = HIDDEN;
-    let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
-        (0..n)
-            .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
-            .collect()
-    };
     let heads = vec![
         DecisionHead::new("booked", 2, h, w(2 * h, 0.8, 1), vec![0.0, 0.1]).unwrap(),
         DecisionHead::new("spend", 1, h, w(h, 0.4, 4), vec![0.2]).unwrap(),
@@ -145,6 +151,54 @@ pub fn champion() -> Vec<u8> {
     )
     .unwrap()
     .to_safetensors_bytes(0)
+}
+
+/// [`champion`] with `memory = hier`: a group tier (`Hg = 32`) and a global tier (`Hb = 16`).
+#[must_use]
+pub fn champion_hier() -> Vec<u8> {
+    let bytes = champion();
+    let len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let hdr = std::str::from_utf8(&bytes[8..8 + len]).unwrap().trim_end();
+    let mut data = bytes[8 + len..].to_vec();
+    let mut meta = format!("\"{}\":\"{}\"", key::MEMORY, key::MEMORY_HIER);
+    let mut tensors = String::new();
+    for (t, n, k) in [(key::GROUP, 32, 7), (key::GLOBAL, 16, 8)] {
+        meta += &format!(
+            ",\"{}\":\"{n}\",\"{}\":\"1\"",
+            key::tier_hidden(t),
+            key::tier_layers(t)
+        );
+        for (name, shape, s) in [
+            (key::tier_enc_weight(t), vec![3, n], 0.6),
+            (key::tier_enc_bias(t), vec![n], 0.1),
+            (key::tier_mingru_weight(t), vec![n, 3 * n], 0.2),
+            (key::tier_mingru_bias(t), vec![3 * n], 0.1),
+            (key::fuse_weight(t), vec![n, HIDDEN], 0.2),
+        ] {
+            let start = data.len();
+            data.extend(
+                w(shape.iter().product(), s, k)
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes()),
+            );
+            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+            tensors += &format!(
+                ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{}]}}",
+                dims.join(","),
+                data.len()
+            );
+        }
+    }
+    let hdr = hdr.replacen(
+        "\"__metadata__\":{",
+        &format!("\"__metadata__\":{{{meta},"),
+        1,
+    );
+    let hdr = format!("{}{tensors}}}", &hdr[..hdr.len() - 1]);
+    let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(&data);
+    out
 }
 
 /// The `i`-th event of the fixture stream.
@@ -179,7 +233,19 @@ pub struct Warm {
 
 #[must_use]
 pub fn warm() -> Warm {
-    let mind = Mind::new(&spec(), &champion(), 4096).unwrap();
+    warm_with(&champion())
+}
+
+/// [`warm`] on [`champion_hier`], every group and the global tier stepped too.
+#[must_use]
+pub fn warm_hier() -> Warm {
+    let w = warm_with(&champion_hier());
+    w.mind.observe_global(&row(0)).unwrap();
+    w
+}
+
+fn warm_with(bytes: &[u8]) -> Warm {
+    let mind = Mind::new(&spec(), bytes, 4096).unwrap();
     let booked = mind.head("booked").unwrap();
     let spend = mind.head("spend").unwrap();
     let reply = mind.act("reply").unwrap();

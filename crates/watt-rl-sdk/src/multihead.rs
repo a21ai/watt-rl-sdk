@@ -335,9 +335,9 @@ impl MultiHeadPolicy {
         self.run_layers(state);
     }
 
-    /// One event (`v0.11`): `loops` ticks of encoder + event-token terms + layers. Without
-    /// event embeddings and with `loops == 1` this equals [`Self::step_trunk`]
-    /// (`0` heap allocations).
+    /// One event (`v0.11`): `loops` ticks of encoder + event-token terms + `ev.fuse` + layers.
+    /// Without event embeddings, with an empty `ev.fuse` and `loops == 1` this equals
+    /// [`Self::step_trunk`] (`0` heap allocations).
     pub fn step_event(
         &self,
         obs: &[f32],
@@ -354,6 +354,9 @@ impl MultiHeadPolicy {
             self.encode(&obs[..self.obs_dim], state);
             if let Some(e) = &self.event {
                 e.add_into(&mut state.x, ev);
+            }
+            for (x, a) in state.x.iter_mut().zip(ev.fuse) {
+                *x += a;
             }
             self.run_layers(state);
         }
@@ -942,6 +945,7 @@ mod mingru_safetensors_tests {
             tenant_id: 7,
             dt_s: 42.0,
             emb_i8: Some((0.05, &q8)),
+            fuse: &[],
         };
         let (mut a, mut b) = (p.new_state(), q.new_state());
         for _ in 0..3 {
@@ -986,6 +990,7 @@ mod mingru_safetensors_tests {
             tenant_id: 1,
             dt_s: 0.0,
             emb_i8: None,
+            fuse: &[],
         };
         let (mut a, mut b) = (p.new_state(), p.new_state());
         p.step_event(&obs, &ev, &mut a);

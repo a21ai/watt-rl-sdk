@@ -84,9 +84,21 @@ champion without them serves exactly as before.
   `Mind::value` / `advantage`.
 - Calibration temperature: `temperature.{k} [1]` (`T > 0`, bool and act heads): logits / T
   before sigmoid / softmax (`Mind::p`, `Mind::probs`).
-- Group / global memory: metadata `scope.{k}` = `group` / `global` (must equal `ActDef.scope`):
-  the act reads the state of the entity's group (stepped by every event with that group id) or
-  of the global stream (`Mind::observe_global`).
+- Hierarchical memory (champion-wide): metadata `memory = hier` (absent / `entity` = entity
+  state only, byte-identical to before). A group tier and an optional global tier, each a
+  one-layer MinGRU with the trunk's cell: `group.enc.weight [obs_dim, Hg]` + `.bias [Hg]`,
+  `group.layers.0.mingru.weight [Hg, 3Hg]` + `.bias [3Hg]`, `fuse.group.weight [Hg, H]` (no
+  bias); the same under `global.*` / `fuse.global.weight [Hb, H]`. Metadata `group.hidden` =
+  Hg (> 0), `global.hidden` = Hb (0 = no global tier, no `global.*` / `fuse.global.*`),
+  `group.layers` = `global.layers` = `1`. Each tier caches its MinGRU **output**
+  `y = σ(a_p)·s + (1−σ(a_p))·x_t` (zeros before its first step; group states in a bounded CLOCK
+  map sized by `max_entities`). Entity event with group g: `x_in = enc(x) + event terms +
+  y_grp[g]·fuse.group + y_glb·fuse.global` (previous outputs; no group → no group term; added
+  once per record, every loop tick reads the same `x_in`), step the trunk + heads, then
+  `y_grp[g] ← MinGRU_grp(enc_grp(x))`. Global event (`Event::global`, or
+  `Mind::observe_global`): `y_glb ← MinGRU_glb(enc_glb(x))` only. Every head reads the entity
+  state. `ActDef.scope` names only the stream the reward query reads; the old per-head
+  `scope.{k}` export key is retired and `Mind` rejects it.
 - Golden parity fixtures for every key above: `fixtures/golden/` (README for the trainer team);
   generated and checked by `crates/watt-rl-sdk/tests/golden.rs`.
 

@@ -304,8 +304,8 @@ impl RuntimePolicy {
 
     /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
     /// (`scratch` must hold the widest head). Uses the event-token terms when the checkpoint
-    /// has them, else the plain [`Self::step_vector`] path (honoring `budget`). Returns the
-    /// value estimate. `0` heap allocations.
+    /// has them or `ev.fuse` is set, else the plain [`Self::step_vector`] path (honoring
+    /// `budget`). Returns the value estimate. `0` heap allocations.
     ///
     /// # Errors
     /// A state of the wrong architecture or a too-small `scratch`.
@@ -324,7 +324,7 @@ impl RuntimePolicy {
                 p.value(st)
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st))
-                if p.event.is_some() || p.loops > 1 =>
+                if p.event.is_some() || p.loops > 1 || !ev.fuse.is_empty() =>
             {
                 p.step_event(obs, ev, st);
                 p.value(st)

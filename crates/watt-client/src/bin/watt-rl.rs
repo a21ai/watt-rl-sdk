@@ -1000,9 +1000,11 @@ fn export(args: &[String]) -> Result<String, String> {
 // ------------------------------------------------------------------------------- bench
 
 /// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`: the slot is copied
-/// as recorded.
+/// as recorded (group id and `GLOBAL` flag included, for hierarchical memory).
 struct SlotRow<'a> {
     entity: u64,
+    group: Option<u64>,
+    global: bool,
     ts: i64,
     kind: u16,
     features: &'a [f32],
@@ -1029,6 +1031,12 @@ impl watt_rl_sdk::event::Event for SlotRow<'_> {
     }
     fn text(&self) -> Option<(f32, &[i8])> {
         None
+    }
+    fn group(&self) -> Option<u64> {
+        self.group
+    }
+    fn global(&self) -> bool {
+        self.global
     }
 }
 
@@ -1080,6 +1088,8 @@ fn bench(args: &[String]) -> Result<String, String> {
         let lap = i / recs.len();
         let ev = SlotRow {
             entity: u64::from(r.tenant),
+            group: r.group,
+            global: r.global,
             ts: r.ts + i64::try_from(lap).unwrap_or(0) * 1000,
             kind: r.kind,
             features: &r.features,

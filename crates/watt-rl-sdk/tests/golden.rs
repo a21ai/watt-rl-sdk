@@ -5,8 +5,8 @@
 //!   independent `f64` reference forward pass written here from the export contract) and
 //!   byte-compares them with the committed files. `WATT_GOLDEN_REGEN=1` rewrites them instead.
 //! - [`mind_matches_golden`] loads every committed case through the public API (`Mind::new`,
-//!   `observe` / `observe_global`, the accessors) and compares with `expected.json` within
-//!   [`TOL`].
+//!   `observe`, which routes global events to `observe_global`, the accessors) and compares
+//!   with `expected.json` within [`TOL`].
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -29,7 +29,7 @@ const OBS: usize = 5;
 const H: usize = 12;
 const CHOICES: usize = 3;
 const LEVELS: [f64; 3] = [0.1, 0.5, 0.9];
-/// The entities every step reads (all of them, so group / global sharing shows).
+/// The entities every step reads (all of them).
 const ENTITIES: [u64; 3] = [1, 2, 3];
 const KINDS: [&str; 2] = ["A", "B"];
 const REGEN: &str = "WATT_GOLDEN_REGEN";
@@ -54,7 +54,7 @@ impl Category for Channel {
 struct Ev {
     entity: u64,
     group: Option<u64>,
-    /// `true`: fed to `Mind::observe_global` (the global stream), else `Mind::observe`.
+    /// `true`: a global record (`Mind::observe` routes it to `Mind::observe_global`).
     global: bool,
     ts: i64,
     kind: u16,
@@ -106,6 +106,9 @@ impl Event for Ev {
     fn group(&self) -> Option<u64> {
         self.group
     }
+    fn global(&self) -> bool {
+        self.global
+    }
 }
 
 fn obs_of(e: &Ev) -> [f32; OBS] {
@@ -128,7 +131,8 @@ struct Case {
     v: bool,
     /// `temperature.0` (alert) and `temperature.2` (reply).
     temp: Option<(f32, f32)>,
-    scope: Scope,
+    /// `memory = "hier"` with `(group.hidden, global.hidden)`.
+    hier: Option<(usize, usize)>,
 }
 
 const fn case(name: &'static str, about: &'static str) -> Case {
@@ -140,7 +144,7 @@ const fn case(name: &'static str, about: &'static str) -> Case {
         q: false,
         v: false,
         temp: None,
-        scope: Scope::Entity,
+        hier: None,
     }
 }
 
@@ -204,25 +208,28 @@ fn cases() -> Vec<Case> {
             )
         },
         Case {
-            scope: Scope::Group,
+            hier: Some((6, 0)),
             ..case(
-                "scope_group",
-                "`reply` has `scope.2 = group` (spec `ActDef.scope = group`): one extra \
-                 MinGRU state per group id, stepped by every event carrying that group, and \
-                 `reply` for an entity reads the state of the group of that entity's latest \
-                 event with a group (null before it has one). `alert` / `amount` still read \
-                 the entity's own state. Events without a group step only the entity.",
+                "memory_hier_group",
+                "`memory = hier` with a group tier only (`group.hidden = 6`, `global.hidden = \
+                 0`): a one-layer MinGRU per group id (`group.enc.*`, \
+                 `group.layers.0.mingru.*`, the entity trunk's cell) whose last output y_grp \
+                 (zeros before the group's first step) is fused into the entity trunk input: \
+                 x_in = enc(obs) + y_grp[g] · fuse.group.weight (no bias). An entity event \
+                 fuses the previous y_grp of its group, steps the entity trunk and the heads, \
+                 then steps the group tier on group.enc(obs). Events without a group (1, 7) \
+                 add no group term and step no group. Every head reads the entity state.",
             )
         },
         Case {
-            scope: Scope::Global,
+            hier: Some((6, 4)),
             ..case(
-                "scope_global",
-                "`reply` has `scope.2 = global`: events with `global: true` step only the one \
-                 project-wide state (`Mind::observe_global`; they touch no entity), the others \
-                 step only their entity. `reply` for any entity already seen reads the global \
-                 state (null before the first global event); `alert` / `amount` read the \
-                 entity's own state.",
+                "memory_hier_group_global",
+                "`memory = hier` with a group tier (`group.hidden = 6`) and a global tier \
+                 (`global.hidden = 4`): as `memory_hier_group`, plus y_glb · \
+                 fuse.global.weight in every entity step's x_in (zeros before the first global \
+                 event). Events with `global: true` step only the global tier on \
+                 global.enc(obs): no entity, no group, no heads.",
             )
         },
     ]
@@ -234,15 +241,15 @@ fn events(c: &Case) -> Vec<Ev> {
     (0..ORDER.len())
         .map(|i| {
             let n = i as i64;
-            let group = match c.scope {
+            let group = match c.hier {
                 // Groups move over time; events 1 (entity 2 before any group) and 7 carry none.
-                Scope::Group if i != 1 && i != 7 => Some(10 + ((i / 3) % 2) as u64),
+                Some(_) if i != 1 && i != 7 => Some(10 + ((i / 3) % 2) as u64),
                 _ => None,
             };
             Ev {
                 entity: ORDER[i],
                 group,
-                global: c.scope == Scope::Global && i % 4 == 2,
+                global: c.hier.is_some_and(|(_, hb)| hb > 0) && i % 4 == 2,
                 ts: 1_700_000_000_000 + n * 60_000 + n * n * 1000,
                 kind: u16::from(i % 4 == 3),
                 amount: ((i * 37 % 41) as f32 - 20.0) / 4.0,
@@ -280,7 +287,7 @@ fn spec(c: &Case) -> ProjectSpec {
             choices: Channel::VARIANTS.iter().map(|s| (*s).to_string()).collect(),
             factors: Vec::new(),
             reward: "occurs(B).within(1d)".into(),
-            scope: c.scope,
+            scope: Scope::Entity,
             propensity: None,
         }],
         ranks: Vec::new(),
@@ -343,7 +350,23 @@ fn tensors(c: &Case) -> Vec<Tensor> {
         t.push((key::temperature(0), vec![1], vec![ta]));
         t.push((key::temperature(2), vec![1], vec![tr]));
     }
+    for (tier, n) in tiers(c) {
+        t.push(tensor(key::tier_enc_weight(tier), vec![OBS, n], 1.2));
+        t.push(tensor(key::tier_enc_bias(tier), vec![n], 0.4));
+        t.push(tensor(key::tier_mingru_weight(tier), vec![n, 3 * n], 1.0));
+        t.push(tensor(key::tier_mingru_bias(tier), vec![3 * n], 0.4));
+        t.push(tensor(key::fuse_weight(tier), vec![n, H], 0.8));
+    }
     t
+}
+
+/// The tiers of `c` with their widths (none without `memory = "hier"`).
+fn tiers(c: &Case) -> Vec<(&'static str, usize)> {
+    let (hg, hb) = c.hier.unwrap_or_default();
+    [(key::GROUP, hg), (key::GLOBAL, hb)]
+        .into_iter()
+        .filter(|t| t.1 > 0)
+        .collect()
 }
 
 fn metadata(c: &Case) -> Vec<(String, String)> {
@@ -364,8 +387,13 @@ fn metadata(c: &Case) -> Vec<(String, String)> {
         m.push((key::quantiles(1), csv.join(",")));
         m.push((key::quantile_monotone(1), mono.to_string()));
     }
-    if c.scope != Scope::Entity {
-        m.push((key::scope(2), c.scope.as_str().to_string()));
+    if let Some((hg, hb)) = c.hier {
+        m.push((key::MEMORY.into(), key::MEMORY_HIER.into()));
+        m.push((key::tier_hidden(key::GROUP), hg.to_string()));
+        m.push((key::tier_hidden(key::GLOBAL), hb.to_string()));
+        for (tier, _) in tiers(c) {
+            m.push((key::tier_layers(tier), "1".into()));
+        }
     }
     m
 }
@@ -448,10 +476,11 @@ struct Outputs {
 struct Reference<'a> {
     c: &'a Case,
     t: &'a [Tensor],
-    /// MinGRU hidden state per stream: `(0, entity)`, `(1, group)`, `(2, 0)` global.
+    /// MinGRU state per stream: `(0, entity)` trunk, `(1, group)` / `(2, 0)` tiers.
     hidden: HashMap<(u8, u64), Vec<f64>>,
-    out: HashMap<(u8, u64), Outputs>,
-    entity_group: HashMap<u64, u64>,
+    /// Last output y of each tier stream.
+    y: HashMap<(u8, u64), Vec<f64>>,
+    out: HashMap<u64, Outputs>,
 }
 
 impl<'a> Reference<'a> {
@@ -460,8 +489,8 @@ impl<'a> Reference<'a> {
             c,
             t,
             hidden: HashMap::new(),
+            y: HashMap::new(),
             out: HashMap::new(),
-            entity_group: HashMap::new(),
         }
     }
 
@@ -469,25 +498,67 @@ impl<'a> Reference<'a> {
         get(self.t, name).unwrap_or_else(|| panic!("tensor {name}"))
     }
 
-    /// One MinGRU step of stream `key` on `obs`; caches every head's outputs.
-    fn step(&mut self, key: (u8, u64), obs: &[f32]) {
-        let obs: Vec<f64> = obs.iter().map(|&v| f64::from(v)).collect();
-        let x_in = linear(&obs, self.w("enc.weight"), self.w("enc.bias"));
+    /// `obs · {prefix}enc.weight + {prefix}enc.bias`.
+    fn enc(&self, prefix: &str, obs: &[f64]) -> Vec<f64> {
+        let (w, b) = (format!("{prefix}enc.weight"), format!("{prefix}enc.bias"));
+        linear(obs, self.w(&w), self.w(&b))
+    }
+
+    /// One MinGRU step of stream `key` (weights `{prefix}layers.0.mingru.*`) on `x_in`;
+    /// returns the output `y = σ(a_p)·s + (1 − σ(a_p))·x_in`.
+    fn cell(&mut self, key: (u8, u64), prefix: &str, x_in: &[f64]) -> Vec<f64> {
+        let n = x_in.len();
         let pre = linear(
-            &x_in,
-            self.w("layers.0.mingru.weight"),
-            self.w("layers.0.mingru.bias"),
+            x_in,
+            self.w(&format!("{prefix}layers.0.mingru.weight")),
+            self.w(&format!("{prefix}layers.0.mingru.bias")),
         );
-        let s = self.hidden.entry(key).or_insert_with(|| vec![0.0; H]);
-        let mut x = vec![0.0; H];
-        for j in 0..H {
-            let (h, g, p) = (pre[j], sigmoid(pre[H + j]), sigmoid(pre[2 * H + j]));
-            let h_tilde = if h >= 0.0 { h + 0.5 } else { sigmoid(h) };
-            s[j] += g * (h_tilde - s[j]);
-            x[j] = p * s[j] + (1.0 - p) * x_in[j];
+        let s = self.hidden.entry(key).or_insert_with(|| vec![0.0; n]);
+        (0..n)
+            .map(|j| {
+                let (h, g, p) = (pre[j], sigmoid(pre[n + j]), sigmoid(pre[2 * n + j]));
+                let h_tilde = if h >= 0.0 { h + 0.5 } else { sigmoid(h) };
+                s[j] += g * (h_tilde - s[j]);
+                p * s[j] + (1.0 - p) * x_in[j]
+            })
+            .collect()
+    }
+
+    /// `x += y_key · fuse.{tier}.weight` when tier stream `key` has an output.
+    fn fuse(&self, key: (u8, u64), tier: &str, x: &mut [f64]) -> bool {
+        let Some(y) = self.y.get(&key) else {
+            return false;
+        };
+        let f = linear(y, self.w(&key::fuse_weight(tier)), &[0.0; H]);
+        x.iter_mut().zip(f).for_each(|(a, b)| *a += b);
+        true
+    }
+
+    /// Step `e`; returns `(group term fused, global term fused)`.
+    fn observe(&mut self, e: &Ev) -> (bool, bool) {
+        let obs: Vec<f64> = obs_of(e).iter().map(|&v| f64::from(v)).collect();
+        let (hier, global) = (self.c.hier.is_some(), self.c.hier.is_some_and(|t| t.1 > 0));
+        if e.global {
+            assert!(global, "global events need a global tier");
+            let x = self.enc("global.", &obs);
+            let y = self.cell((2, 0), "global.", &x);
+            self.y.insert((2, 0), y);
+            return (false, false);
         }
+        let mut x_in = self.enc("", &obs);
+        let grp = hier
+            && e.group
+                .is_some_and(|g| self.fuse((1, g), key::GROUP, &mut x_in));
+        let glb = global && self.fuse((2, 0), key::GLOBAL, &mut x_in);
+        let x = self.cell((0, e.entity), "", &x_in);
         let o = self.heads(&x);
-        self.out.insert(key, o);
+        self.out.insert(e.entity, o);
+        if let (true, Some(g)) = (hier, e.group) {
+            let xg = self.enc("group.", &obs);
+            let y = self.cell((1, g), "group.", &xg);
+            self.y.insert((1, g), y);
+        }
+        (grp, glb)
     }
 
     fn heads(&self, x: &[f64]) -> Outputs {
@@ -544,38 +615,9 @@ impl<'a> Reference<'a> {
         }
     }
 
-    fn observe(&mut self, e: &Ev) {
-        let obs = obs_of(e);
-        if e.global {
-            assert_eq!(
-                self.c.scope,
-                Scope::Global,
-                "global events need a global head"
-            );
-            self.step((2, 0), &obs);
-            return;
-        }
-        self.step((0, e.entity), &obs);
-        if let Some(g) = e.group {
-            self.entity_group.insert(e.entity, g);
-            if self.c.scope == Scope::Group {
-                self.step((1, g), &obs);
-            }
-        }
-    }
-
-    /// `(entity outputs, reply outputs)` for `entity`; `None` before its first event.
-    fn read(&self, entity: u64) -> Option<(&Outputs, Option<&Outputs>)> {
-        let own = self.out.get(&(0, entity))?;
-        let reply = match self.c.scope {
-            Scope::Entity => Some(own),
-            Scope::Group => self
-                .entity_group
-                .get(&entity)
-                .and_then(|g| self.out.get(&(1, *g))),
-            Scope::Global => self.out.get(&(2, 0)),
-        };
-        Some((own, reply))
+    /// Every head's outputs for `entity`; `None` before its first event.
+    fn read(&self, entity: u64) -> Option<&Outputs> {
+        self.out.get(&entity)
     }
 }
 
@@ -621,13 +663,13 @@ fn events_json(evs: &[Ev]) -> String {
     s
 }
 
-fn read_json(entity: u64, r: Option<(&Outputs, Option<&Outputs>)>) -> String {
-    let Some((own, reply)) = r else {
+fn read_json(entity: u64, r: Option<&Outputs>) -> String {
+    let Some(own) = r else {
         return format!(
             "{{\"entity\": {entity}, \"alert\": null, \"amount\": null, \"reply\": null}}"
         );
     };
-    let reply = opt(reply, |o| {
+    let reply = opt(Some(own), |o| {
         let adv = o.q.as_ref().zip(o.v).map(|(q, v)| {
             let a: Vec<f64> = q.iter().map(|qa| qa - v).collect();
             list(&a)
@@ -657,37 +699,29 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     let mut s = format!(
         "{{\n\"tolerance\": {TOL:e},\n\"heads\": [\"alert\", \"amount\", \"reply\"],\n\"steps\": [\n"
     );
-    let (mut crossed, mut q_differs, mut shared, mut split, mut null_before) =
-        (false, false, false, false, false);
+    let (mut crossed, mut q_differs) = (false, false);
+    // Entity steps with / without a fused group term and with / without a global term.
+    let mut fused = [[false; 2]; 2];
     for (i, e) in evs.iter().enumerate() {
-        r.observe(e);
+        let (grp, glb) = r.observe(e);
+        if !e.global {
+            fused[0][usize::from(grp)] = true;
+            fused[1][usize::from(glb)] = true;
+        }
         let _ = writeln!(s, "  {{\"event\": {i}, \"reads\": [");
         for (j, &ent) in ENTITIES.iter().enumerate() {
             let read = r.read(ent);
-            if let Some((own, reply)) = read {
+            if let Some(own) = read {
                 assert!(
                     own.raw_amount.iter().all(|v| v.abs() < 3.0),
                     "{}: keep symlog outputs small so 1e-5 abs holds after symexp",
                     c.name
                 );
                 crossed |= own.raw_amount.windows(2).any(|p| p[0] > p[1]);
-                match reply {
-                    Some(o) => q_differs |= o.q.is_some() && o.choose != o.logit_best,
-                    None => null_before = true,
-                }
+                q_differs |= own.q.is_some() && own.choose != own.logit_best;
             }
             let sep = if j + 1 == ENTITIES.len() { "" } else { "," };
             let _ = writeln!(s, "    {}{sep}", read_json(ent, read));
-        }
-        if c.scope == Scope::Group {
-            let probs: Vec<_> = ENTITIES
-                .iter()
-                .filter_map(|&e| r.read(e).and_then(|x| x.1).map(|o| o.probs.clone()))
-                .collect();
-            for (a, b) in probs.iter().zip(probs.iter().skip(1)) {
-                shared |= a == b;
-                split |= a != b;
-            }
         }
         let sep = if i + 1 == evs.len() { "" } else { "," };
         let _ = writeln!(s, "  ]}}{sep}");
@@ -699,15 +733,14 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     if c.q {
         assert!(q_differs, "{}: argmax Q must differ from argmax pi", c.name);
     }
-    if c.scope == Scope::Group {
-        assert!(shared && split, "{}: groups must share and split", c.name);
-    }
-    if c.scope != Scope::Entity {
+    if let Some((_, hb)) = c.hier {
         assert!(
-            null_before,
-            "{}: a read before the shared state exists",
+            fused[0] == [true; 2],
+            "{}: steps with and without y_grp",
             c.name
         );
+        let glb = if hb > 0 { [true; 2] } else { [true, false] };
+        assert!(fused[1] == glb, "{}: steps with and without y_glb", c.name);
     }
     s
 }
@@ -891,11 +924,7 @@ fn check_case(dir: &Path) -> f32 {
     };
     let mut buf = [0.0f32; 16];
     for (e, step) in events.iter().zip(steps) {
-        if e.global {
-            mind.observe_global(e).unwrap();
-        } else {
-            mind.observe(e).unwrap();
-        }
+        mind.observe(e).unwrap();
         for r in items(field(step, "reads")) {
             let ent: u64 = num(field(r, "entity"));
             for o in &spec.outcomes {
