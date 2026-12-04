@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.9.11 — 2026-12-04
+
+Event contract completed against Harrison's list. No heartbeat, no periodic posting and no
+polling.
+
+- `CapabilityManifest` is attached as `manifest` to every `RunEvent`, `EvalReport` and
+  `PromotionEvent`, and is validated with them.
+- `RunEvent` gains `config` (for train runs, the canonical `TrainJobSpec` JSON, checked
+  strictly by `validate()`), `artifact_sha256` and `result` (metrics).
+- `PromotionEvent` gains `capability_elos` (chained Elo per capability).
+- `CapabilityModeChanged` gains `from_live_status` / `to_live_status` for shadow↔live flips.
+  `CapabilityRegistry::mode_changes` fills them for model-backed capabilities.
+
 ## v0.9.10 — 2026-12-04
 
 - **Breaking: all training-freeze code is removed** (Harrison). A freeze is Harrison telling

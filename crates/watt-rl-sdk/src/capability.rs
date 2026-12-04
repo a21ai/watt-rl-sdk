@@ -1240,6 +1240,13 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
                 wire::CapabilityMode::Shadow
             }
         };
+        let live = |armed: bool| {
+            if armed {
+                wire::LiveStatus::Live
+            } else {
+                wire::LiveStatus::Shadow
+            }
+        };
         let ts_ms = crate::lineage::now_ms();
         self.caps
             .iter()
@@ -1255,6 +1262,8 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
                     from_mode: Some(mode(was)),
                     to_mode: mode(now),
                     armed: now,
+                    from_live_status: c.head().map(|_| live(was)),
+                    to_live_status: c.head().map(|_| live(now)),
                     actor: actor.map(str::to_string),
                     reason: None,
                 })

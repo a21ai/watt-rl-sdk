@@ -327,8 +327,17 @@ wire_object! {
         /// Training mode for train runs (`wt02`, `ppo-cabi`, ...).
         mode: Option<String>,
         duration_secs: Option<u64>,
+        /// Run config: the canonical `TrainJobSpec` JSON for train runs (checked by
+        /// [`RunEvent::validate`]), free-form JSON for others.
+        config: Option<String>,
         artifacts: Vec<String>,
+        /// sha256 of the produced model artifact (finished train runs).
+        artifact_sha256: Option<String>,
+        /// Result metrics (val score, loss, ...).
+        result: Vec<RuntimeMetric>,
         detail: Option<String>,
+        /// The project's capability manifest (attached by the SDK).
+        manifest: Option<CapabilityManifest>,
     }
 }
 
@@ -372,6 +381,8 @@ wire_object! {
         /// appends them to the ledger (idempotent on `row_id`).
         rows: Vec<LedgerRow>,
         observed: Option<LiveObservation>,
+        /// The project's capability manifest (attached by the SDK).
+        manifest: Option<CapabilityManifest>,
     }
 }
 
@@ -406,6 +417,9 @@ wire_object! {
         from_mode: Option<CapabilityMode>,
         to_mode: CapabilityMode,
         armed: bool,
+        /// Shadow / live flips of where the capability's decisions go.
+        from_live_status: Option<LiveStatus>,
+        to_live_status: Option<LiveStatus>,
         /// Who or what flipped it (operator, deploy, autopilot).
         actor: Option<String>,
         reason: Option<String>,
@@ -505,6 +519,10 @@ wire_object! {
         project_elo: f64,
         champion_sha256: Option<String>,
         capabilities: Vec<PromotionCapability>,
+        /// Chained Elo per capability after the decision.
+        capability_elos: Vec<CapabilityElo>,
+        /// The project's capability manifest (attached by the SDK).
+        manifest: Option<CapabilityManifest>,
     }
 }
 
@@ -888,8 +906,12 @@ impl RunEvent {
             job_id: None,
             mode: None,
             duration_secs: None,
+            config: None,
             artifacts: Vec::new(),
+            artifact_sha256: None,
+            result: Vec::new(),
             detail: None,
+            manifest: None,
         }
     }
 
@@ -897,7 +919,22 @@ impl RunEvent {
     /// Wrong schema version or empty project/model/run_id.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
         header("run", self.schema, &self.project, &self.model)?;
-        non_empty("run", "run_id", &self.run_id)
+        non_empty("run", "run_id", &self.run_id)?;
+        if self.kind == "train" {
+            if let Some(cfg) = &self.config {
+                crate::TrainJobSpec::from_json(cfg)?;
+            }
+        }
+        if self.result.len() > MAX_METRICS {
+            return Err(crate::SchemaError::new(
+                "run",
+                "result",
+                format!("at most {MAX_METRICS} metrics"),
+            ));
+        }
+        self.manifest
+            .as_ref()
+            .map_or(Ok(()), CapabilityManifest::validate)
     }
 }
 
@@ -913,6 +950,7 @@ impl EvalReport {
             kind,
             rows: Vec::new(),
             observed: None,
+            manifest: None,
         }
     }
 
@@ -937,6 +975,9 @@ impl EvalReport {
                 ));
             }
             r.validate()?;
+        }
+        if let Some(m) = &self.manifest {
+            m.validate()?;
         }
         self.observed
             .as_ref()
@@ -989,7 +1030,10 @@ impl PromotionEvent {
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
         check_schema("promotion", self.schema)?;
         non_empty("promotion", "project", &self.project)?;
-        non_empty("promotion", "model", &self.model)
+        non_empty("promotion", "model", &self.model)?;
+        self.manifest
+            .as_ref()
+            .map_or(Ok(()), CapabilityManifest::validate)
     }
 }
 

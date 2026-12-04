@@ -27,12 +27,12 @@ The contract is the `control` module of the shared `watt-train-schema` crate
 
 | Type | Posted when | Endpoint |
 |---|---|---|
-| `CapabilityManifest` | the registry changes; also inline on every train job as `capability_manifest` | `POST /v1/rl/manifest` |
-| `RunEvent` | a run starts, finishes, fails or is canceled (train job, sweep trial, local eval run) | `POST /v1/rl/runs` |
+| `CapabilityManifest` | the registry changes; also attached as `manifest` to every `RunEvent`, `EvalReport` and `PromotionEvent`, and as `capability_manifest` on every train job (built automatically by `CapabilityRegistry::manifest` from the `OpsCapability` impls) | `POST /v1/rl/manifest` |
+| `RunEvent` | a run starts, finishes, fails or is canceled (train job, sweep trial, local eval run). Carries the job (`job_id`, `mode`), the `config` (canonical `TrainJobSpec` JSON for train runs) and the result (`artifacts`, `artifact_sha256`, `result` metrics) | `POST /v1/rl/runs` |
 | `EvalReport` | a project's lockbox eval or rebaseline completes. Carries its ledger rows plus `observed`, the live observations since the last report | `POST /v1/rl/evals` |
-| `PromotionEvent` | `promote_generation` decides | `POST /v1/rl/promotions` |
+| `PromotionEvent` | `promote_generation` decides: the champion (`generation`, `champion_sha256`, `arch`), per-capability bars and scores, the chained Elo per capability (`capability_elos`) and for the project (`project_elo`) | `POST /v1/rl/promotions` |
 | `ChampionInstalled` | the champion watcher sees production actually load a gen/sha (optional `observed`) | `POST /v1/rl/champions` |
-| `CapabilityModeChanged` | a write flag flips or a mode changes (`CapabilityRegistry::mode_changes(before, after)`) | `POST /v1/rl/capability-modes` |
+| `CapabilityModeChanged` | a capability is armed or disarmed, or flips shadow↔live (`from_mode`/`to_mode`, `from_live_status`/`to_live_status`; from `CapabilityRegistry::mode_changes(before, after)`) | `POST /v1/rl/capability-modes` |
 | `LedgerRow` | corrections and backfill (one row or an array; idempotent on `row_id`) | `POST /v1/rl/ledger` |
 
 `LiveObservation` is the `/rl/mind` payload. It contains:
@@ -131,7 +131,7 @@ order. ASG's gen 6→7 lockbox rebaseline is already in the file.
 
 ## Rollout order
 
-1. Contract: this crate, released in `watt-rl-sdk` v0.9.9.
+1. Contract: this crate, released in `watt-rl-sdk` v0.9.11.
 2. Mission Control ledger store, read APIs and `/metrics`, backfilled from `~/.area21/lineage`.
 3. SDK: posting events (manifest on submission, `RunEvent`s from watt-client, `EvalReport`s
    and `PromotionEvent`s from evals, `ChampionInstalled` from the champion watcher,

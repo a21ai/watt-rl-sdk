@@ -404,6 +404,7 @@ fn registry_writes_the_watt_manifest_events_and_ledger_rows() {
     );
     assert_eq!(flips[0].capability, "measure_alert");
     assert_eq!(flips[0].to_mode, wire::CapabilityMode::Armed);
+    assert_eq!(flips[0].to_live_status, Some(wire::LiveStatus::Live));
     flips[0].validate().unwrap();
     assert!(reg
         .mode_changes(&squeegee, &Armed(true), &Armed(true), None)

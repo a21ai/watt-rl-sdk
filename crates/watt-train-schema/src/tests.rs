@@ -553,11 +553,13 @@ mod control_plane {
             from_mode: Some(CapabilityMode::Shadow),
             to_mode: CapabilityMode::Armed,
             armed: true,
+            from_live_status: Some(LiveStatus::Shadow),
+            to_live_status: Some(LiveStatus::Live),
             actor: Some("harrison".into()),
             reason: None,
         };
         flip.validate().unwrap();
-        let run = RunEvent::new(
+        let mut run = RunEvent::new(
             "asg-glass",
             "Squeegee",
             "job-7",
@@ -566,6 +568,13 @@ mod control_plane {
             1_799_999_000_000,
         );
         run.validate().unwrap();
+        run.config = Some(crate::TrainJobSpec::wt02_default("asg-glass", 1).to_json());
+        run.manifest = Some(manifest());
+        run.artifact_sha256 = Some("ab12".into());
+        run.validate().unwrap();
+        let mut bad_cfg = run.clone();
+        bad_cfg.config = Some(r#"{"mode":"wt02","wt02":{"hiddn":1}}"#.into());
+        assert_eq!(bad_cfg.validate().unwrap_err().field, "hiddn");
         assert_eq!(RunEvent::from_json(&run.to_json()).unwrap(), run);
 
         let m = manifest();
