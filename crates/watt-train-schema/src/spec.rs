@@ -532,7 +532,15 @@ pub fn decide(eval: &JobEval) -> Decision {
     if eval.outcomes.is_empty() {
         reasons.push("no outcomes scored".to_string());
     }
+    let mut scored = 0usize;
+    let mut skipped = Vec::new();
     for o in &eval.outcomes {
+        // A head with no labelled lockbox rows can't be judged: noted, never failing the job.
+        if o.rows == 0 {
+            skipped.push(format!("{}: no labelled lockbox rows (not judged)", o.name));
+            continue;
+        }
+        scored += 1;
         let bar = match (o.champion, o.live) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -558,6 +566,9 @@ pub fn decide(eval: &JobEval) -> Decision {
             ));
         }
     }
+    if scored == 0 && !eval.outcomes.is_empty() {
+        reasons.push("no outcome has labelled lockbox rows".to_string());
+    }
     let kind = if reasons.is_empty() {
         DecisionKind::Promote
     } else if hold && reasons.iter().all(|r| r.contains("LCB")) {
@@ -565,6 +576,7 @@ pub fn decide(eval: &JobEval) -> Decision {
     } else {
         DecisionKind::Reject
     };
+    reasons.extend(skipped);
     Decision { kind, reasons }
 }
 
@@ -797,6 +809,16 @@ pub(crate) mod tests {
         assert_eq!(d.kind, DecisionKind::Reject);
         assert!(d.reasons[0].contains("leak"));
         assert_eq!(k(vec![]), DecisionKind::Reject);
+        let mut empty = o("b", f64::NAN, None, None);
+        empty.rows = 0;
+        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), empty.clone()]));
+        assert_eq!(
+            d.kind,
+            DecisionKind::Promote,
+            "an unlabelled head is skipped"
+        );
+        assert!(d.reasons[0].contains("not judged"));
+        assert_eq!(k(vec![empty]), DecisionKind::Reject);
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
     }

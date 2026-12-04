@@ -111,7 +111,7 @@ fn build_local_spec_and_labels() {
     assert_eq!(spec.latency_us, Some(50_000));
     assert_eq!(
         spec.head_names(),
-        vec!["promoted_7d", "elo_7d", "next_config"]
+        vec!["promoted", "elo_gain", "next_config"]
     );
     assert_eq!(tape.n_entities, 3);
     assert_eq!(tape.n_records(), 240);

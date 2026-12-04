@@ -1,23 +1,26 @@
 //! The meta-optimizer as a Watt-RL project over the Watt ledger (`watt::ledger`).
 
 use watt::ledger::{Kind, NextConfig, Run};
-use watt::{days, ms, occurs, value, Project};
+use watt::{ms, occurs, value, Project};
 
-/// P(promoted within 7 days of a run), Elo gained, and which config change to try next.
+/// Per run (its window ends at the model's next run): promoted?, Elo gained, and which config
+/// change to try next.
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
     Project::new("watt-meta", "Meta")
         .events(runs)
         .outcome(
-            "promoted_7d",
-            occurs(Kind::Promoted).within(days(7)).at(Kind::RunStarted),
+            "promoted",
+            occurs(Kind::Promoted)
+                .until(Kind::RunStarted)
+                .at(Kind::RunStarted),
         )
         .outcome(
-            "elo_7d",
+            "elo_gain",
             value("elo_delta")
                 .sum()
-                .within(days(7))
+                .until(Kind::RunStarted)
                 .at(Kind::RunStarted),
         )
         .act(
@@ -25,7 +28,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             Kind::RunStarted,
             "next",
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().within(days(7)),
+            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
         )
         .latency(ms(50))
 }
