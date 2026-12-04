@@ -7,9 +7,9 @@ use watt_rl_sdk::{
     project_scorecard_from, read_fleet_history_from, score_capabilities, stamp_wmd1_footer,
     AutoRetrainConfig, CapabilityEval, CapabilitySpec, ChampionStore, ComputeBudget, Decider,
     DecisionHead, EvalMetric, ExperimentVerdict, GenerationCandidate, HeadBinding, HeadKind,
-    InvariantKind, InvariantSet, LiveDecisionBaseline, LiveDecisionRegistry, LiveStatus,
-    MetricDirection, ModelId, MultiHeadPolicy, PolicyMetadata, PolicyTapeEvaluator, ProjectModel,
-    PromoteOutcome, RecordKind, TapeRecordBuilder, TapeRecordRef,
+    InvariantKind, InvariantSet, LabelSource, LiveDecisionBaseline, LiveDecisionRegistry,
+    LiveStatus, MetricDirection, ModelId, MultiHeadPolicy, PolicyMetadata, PolicyTapeEvaluator,
+    ProjectModel, PromoteOutcome, RecordKind, TapeRecordBuilder, TapeRecordRef,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -387,14 +387,14 @@ fn score_capabilities_scores_every_head_and_the_live_path_on_the_same_rows() {
             capability: "measure_alert".into(),
             head_idx: 0,
             metric: EvalMetric::RocAuc,
-            label: |r| r.cont_target(0),
+            label: LabelSource::Fn(|r| r.cont_target(0)),
             pred: |o| o[1] - o[0],
         },
         HeadBinding {
             capability: "revenue".into(),
             head_idx: 1,
             metric: EvalMetric::Mae,
-            label: |r| r.cont_target(1),
+            label: LabelSource::Fn(|r| r.cont_target(1)),
             pred: |o| o[0],
         },
     ];

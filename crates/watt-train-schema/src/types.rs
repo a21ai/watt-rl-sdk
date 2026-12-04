@@ -277,6 +277,10 @@ pub struct Wt02TrainConfig {
     /// Per-step CPU latency budget in microseconds for `arch: "auto"` (derived backbone).
     #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
+    /// Validate on exactly the records with `ts_ms >= val_from_ms` (set by the Dataset
+    /// builder; `None` = `watt-train`'s newest-fraction rule).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub val_from_ms: Option<i64>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -335,6 +339,7 @@ impl Default for Wt02TrainConfig {
             halt_beta: None,
             vod_head: false,
             latency_budget_us: None,
+            val_from_ms: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),

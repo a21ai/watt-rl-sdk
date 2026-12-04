@@ -778,12 +778,12 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-    // Still refused: SSL next-event and halting are not in watt-train yet.
+    // SSL next-event trains (watt-train 01ec3ab2); halting is still refused.
     job.wt02.as_mut().unwrap().ssl_next_event = true;
     job.wt02.as_mut().unwrap().halting = Some("pondernet".into());
     let e = job.validate().unwrap_err();
     assert!(
-        e.message.contains("halting") && e.message.contains("ssl_next_event"),
+        e.message.contains("halting") && !e.message.contains("ssl_next_event"),
         "{e}"
     );
     // Event tokens and the multimodal tail are exclusive.
@@ -996,6 +996,7 @@ mod plan {
             n_train: 70_000,
             n_val: 10_433,
             n_lockbox: 10_000,
+            val_from_ms: 5,
             n_entities: 4_000,
             heads: vec![
                 "alert".into(),
@@ -1058,7 +1059,11 @@ mod plan {
         assert!(planned.len() >= 8, "{}", planned.len());
         for p in &planned {
             p.job.validate().unwrap();
-            if let Some(h) = p.features.hidden {
+            if let Some(h) = p
+                .features
+                .hidden
+                .filter(|_| p.features.arch.as_deref() == Some("deltanet"))
+            {
                 assert_eq!(h % 32, 0);
                 assert_eq!(
                     p.job.wt02.as_ref().unwrap().deltanet_heads,
@@ -1066,6 +1071,15 @@ mod plan {
                 );
             }
         }
+        let mingru = planned
+            .iter()
+            .find(|p| p.features.arch.as_deref() == Some("mingru"))
+            .expect("recurrent alternative");
+        let m = mingru.job.wt02.as_ref().unwrap();
+        assert_eq!(
+            (m.hidden, m.layers, m.loops, m.deltanet_heads),
+            (Some(384), Some(2), Some(2), None)
+        );
         let back = parse_plan(&plan_to_json(&planned)).unwrap();
         assert_eq!(back, planned);
         assert!(parse_plan("[{\"job\":{},\"x\":1}]").is_err());

@@ -93,13 +93,14 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     event_tokens: Skip, Some("--event-tokens"), Trainer;
     event_v_ent: Skip, Some("--event-v-ent"), NotYet;
     event_entity: Skip, Some("--event-entity"), Trainer;
-    ssl_next_event: Skip, Some("--ssl-next-event"), NotYet;
-    loss_weighting: Skip, Some("--loss-weighting"), NotYet;
+    ssl_next_event: Skip, Some("--ssl-next-event"), Trainer;
+    loss_weighting: Skip, Some("--loss-weighting"), Trainer;
     halting: Skip, Some("--halting"), NotYet;
     halt_max_steps: Skip, Some("--halt-max-steps"), NotYet;
     halt_beta: Skip, Some("--halt-beta"), NotYet;
     vod_head: Skip, Some("--vod-head"), NotYet;
     latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
+    val_from_ms: Skip, Some("--val-from-ms"), Trainer;
     arch: Skip, Some("--arch"), Trainer;
     deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
     moe_experts: SkipZero, Some("--moe-experts"), Trainer;

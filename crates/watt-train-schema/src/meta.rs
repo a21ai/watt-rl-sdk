@@ -314,6 +314,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         c.schema_hash = Some(dataset.schema_hash.clone());
         c.group_by_tenant = Some(true);
         c.latency_budget_us = latency_budget_us;
+        c.val_from_ms = Some(dataset.val_from_ms);
         c.event_tokens = wt02_supports("event_tokens");
         c.ssl_next_event = wt02_supports("ssl_next_event");
         if wt02_supports("loss_weighting") {
@@ -341,10 +342,17 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.attn_every = f.attn_every;
         c.seq_len = f.seq_len;
         c.event_tokens = f.event_tokens;
-        if c.arch.as_deref() == Some("deltanet") {
-            c.deltanet_heads = f
-                .hidden
-                .map(|h| crate::recipe::heads_for(h as usize) as u32);
+        c.deltanet_heads = if c.arch.as_deref() == Some("deltanet") {
+            f.hidden
+                .map(|h| crate::recipe::heads_for(h as usize) as u32)
+        } else {
+            None
+        };
+        if c.moe_experts.is_none() {
+            c.moe_top_k = None;
+        }
+        if c.attn_every.is_none() {
+            c.attn_window = None;
         }
     } else if let Some(c) = job.ppo_cabi.as_mut() {
         c.arch.clone_from(&f.arch);
@@ -445,7 +453,17 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
         c.attn_every = u32::try_from(r.backbone.attn_every).ok();
         c.lr = Some(r.lr);
         c.epochs = Some(r.epochs);
-        push(c);
+        push(c.clone());
+        // The recurrent alternative at about the same parameter count: MinGRU, 2 layers,
+        // looped twice, hidden ×√3 (at ASG's 90k records: H384 L2 ×2, the Gen 7 backbone).
+        let mut m = c;
+        m.arch = Some("mingru".to_string());
+        m.hidden = Some(round32(r.backbone.hidden as f64 * 3f64.sqrt()));
+        m.layers = Some(2);
+        m.loops = Some(2);
+        m.moe_experts = None;
+        m.attn_every = None;
+        push(m);
     }
     out
 }
@@ -469,6 +487,9 @@ pub fn plan(
     let mut base = base.clone();
     if let Some(d) = dataset {
         base.dataset_manifest_url = Some(d.manifest_url.clone());
+        if let Some(c) = base.wt02.as_mut() {
+            c.val_from_ms = Some(d.val_from_ms);
+        }
     }
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));

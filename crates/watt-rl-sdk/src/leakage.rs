@@ -12,7 +12,7 @@
 //! - (c) [`FieldTiming`] per [`crate::guard::FeatureCodec`] slot and [`validate_codec_timing`]:
 //!   outcome-time fields can never be model inputs.
 
-use crate::eval::{CapabilityLockboxScore, EvalMetric, HeadBinding};
+use crate::eval::{CapabilityLockboxScore, HeadBinding};
 use crate::tape::{RecordKind, TapeRecordRef};
 
 /// When a feature slot's value becomes known (`v0.9.6`).
@@ -229,7 +229,7 @@ pub fn scan_tape_leakage(
         let n = rec.copy_features_into(&mut obs);
         obs[n..].fill(0.0);
         for (i, h) in heads.iter().enumerate() {
-            if let Some(y) = (h.label)(&rec) {
+            if let Some(y) = h.label.read(&rec) {
                 feats[i].extend_from_slice(&obs);
                 ys[i].push(y);
             }
@@ -322,12 +322,7 @@ pub fn check_lockbox_scores(
         if s.rows < cfg.min_rows || cfg.allowed(&s.capability) || !s.candidate.is_finite() {
             continue;
         }
-        let implausible = match s.metric {
-            EvalMetric::RocAuc | EvalMetric::Accuracy | EvalMetric::Spearman => {
-                s.candidate >= cfg.suspicious_score
-            }
-            EvalMetric::Mae | EvalMetric::Rmse => s.candidate <= cfg.suspicious_error,
-        };
+        let implausible = s.metric.is_implausible(s.candidate, cfg);
         if implausible {
             report.findings.push(LeakFinding {
                 capability: s.capability.clone(),

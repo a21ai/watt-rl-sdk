@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Project surface** (`watt_rl_sdk::project`): `EventRecord`, `EventSource`, `Heads` /
+  `HeadSpec` from a `CapabilityRegistry`; `OpsCapability::label(events, i)` is the
+  capability's outcome (training label; `None` = masked, WT02 action `-1`).
+- **One Dataset builder** (`watt_client::dataset_builder`): events + outcomes → daily WT02
+  shards, dedup, day split (lockbox ≥ 15% newest, val ≥ 15% of the rest, `val_from_ms`),
+  leakage scan, sealed lockbox in R2, train/val publish, `DatasetEvent`.
+- **Evaluator metrics:** `EvalMetric::{BestF2, EntityRocAuc, FirstFireF2}` (+ `parse`,
+  `compute_grouped`, `is_implausible`); `HeadBinding.label` is a `LabelSource`
+  (`Action(i)` / `ContTarget(i)` / `Fn`); `binary_prob`.
+- wt02 `ssl_next_event` and `loss_weighting` are Trainer (watt-train `01ec3ab2`);
+  `val_from_ms` (`--val-from-ms`). `meta::plan_grid` adds the param-matched MinGRU L2 ×2
+  alternative to the derived DeltaNet.
 - **Planner in the schema** (one implementation for SDK and Mission Control):
   `watt_train_schema::recipe` (moved from the SDK; `derive_recipe` adds lr and epochs),
   `meta::{base_job, plan_grid, apply_features, plan, select, SweepBudget, PlannedJob,

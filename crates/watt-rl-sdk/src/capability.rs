@@ -802,7 +802,16 @@ pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
         None
     }
 
-    /// Lockbox metric label for this capability's head (e.g. `"turn_roc_auc"`, `v0.9.6`).
+    /// The capability's outcome for event `i` of one entity's stream: the training label of
+    /// its [`Self::head`] (`None` = undefined for this event, masked). It may read later events
+    /// (`events[i + 1..]`) up to the outcome's horizon; the Dataset builder never trains on
+    /// rows the lockbox holds.
+    fn label(&self, _events: &[crate::project::EventRecord], _i: usize) -> Option<f32> {
+        None
+    }
+
+    /// Lockbox metric for this capability's head, an [`crate::eval::EvalMetric`] name
+    /// (`"roc_auc"`, `"entity_roc_auc"`, `"best_f2"`, `"first_fire_f2"`, ...; `v0.9.6`).
     fn metric(&self) -> Option<&'static str> {
         None
     }

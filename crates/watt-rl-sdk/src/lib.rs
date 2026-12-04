@@ -55,6 +55,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
+pub mod project;
 pub mod quant;
 /// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
 /// run the same function).
@@ -126,9 +127,10 @@ pub use env::{
     Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
 pub use eval::{
-    latency_decay_ok, score_capabilities, summarize_episodes, summarize_episodes_in_place,
-    tenant_stream_entity_key, CapabilityLockboxScore, CorrelatedEvalReport, EvalMetric,
-    EvalSummary, HeadBinding, LiveDecisionBaseline, PolicyTapeEvaluator, Wt02LockboxEvaluator,
+    binary_prob, latency_decay_ok, score_capabilities, summarize_episodes,
+    summarize_episodes_in_place, tenant_stream_entity_key, CapabilityLockboxScore,
+    CorrelatedEvalReport, EvalMetric, EvalSummary, HeadBinding, LabelSource, LiveDecisionBaseline,
+    PolicyTapeEvaluator, Wt02LockboxEvaluator,
 };
 pub use events::{
     derive_entity_vocab, dt_features, entity_bucket, EventEmbeddings, EventInput, EventTokenizer,

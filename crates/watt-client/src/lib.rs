@@ -18,6 +18,7 @@ pub mod cabi_sign;
 pub mod champion_sync;
 pub mod control_client;
 pub mod dataset;
+pub mod dataset_builder;
 pub mod embed;
 pub mod hot;
 pub mod llm;

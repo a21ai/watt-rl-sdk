@@ -595,6 +595,16 @@ pub enum EvalMetric {
     Accuracy,
     /// Spearman rank correlation (tie-aware) for rank/value heads. Higher is better.
     Spearman,
+    /// Best F2 over all thresholds (row level). Higher is better.
+    BestF2,
+    /// ROC-AUC per entity: the entity's max score vs whether any of its rows is positive.
+    /// Higher is better.
+    EntityRocAuc,
+    /// Alerting quality: per entity, the first row whose score crosses the threshold "fires".
+    /// A fire within ±1 row of the entity's first positive row is a true positive, any other
+    /// fire a false positive, a positive entity without a correct fire a false negative. Best
+    /// F2 over thresholds `0.05..=0.95` (step `0.05`). Higher is better.
+    FirstFireF2,
 }
 
 impl EvalMetric {
@@ -606,22 +616,66 @@ impl EvalMetric {
             Self::Rmse => "rmse",
             Self::Accuracy => "accuracy",
             Self::Spearman => "spearman",
+            Self::BestF2 => "best_f2",
+            Self::EntityRocAuc => "entity_roc_auc",
+            Self::FirstFireF2 => "first_fire_f2",
         }
+    }
+
+    /// Parse [`Self::as_str`] names (plus the aliases `turn_roc_auc`, `auc`,
+    /// `conv_roc_auc`/`conversation_roc_auc`, `f2`).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "roc_auc" | "turn_roc_auc" | "auc" => Self::RocAuc,
+            "mae" => Self::Mae,
+            "rmse" => Self::Rmse,
+            "accuracy" => Self::Accuracy,
+            "spearman" => Self::Spearman,
+            "best_f2" | "f2" => Self::BestF2,
+            "entity_roc_auc" | "conv_roc_auc" | "conversation_roc_auc" => Self::EntityRocAuc,
+            "first_fire_f2" => Self::FirstFireF2,
+            _ => return None,
+        })
+    }
+
+    /// `true` for an implausibly perfect score (label leakage suspected): at least
+    /// `cfg.suspicious_score` for scores, at most `cfg.suspicious_error` for errors.
+    #[must_use]
+    pub fn is_implausible(self, score: f64, cfg: &crate::leakage::LeakageConfig) -> bool {
+        match self.direction() {
+            crate::lineage::MetricDirection::HigherIsBetter => score >= cfg.suspicious_score,
+            crate::lineage::MetricDirection::LowerIsBetter => score <= cfg.suspicious_error,
+        }
+    }
+
+    /// `true` when the metric needs entity ids ([`Self::compute_grouped`]).
+    #[must_use]
+    pub const fn is_grouped(self) -> bool {
+        matches!(self, Self::EntityRocAuc | Self::FirstFireF2)
     }
 
     #[must_use]
     pub const fn direction(self) -> crate::lineage::MetricDirection {
         match self {
-            Self::RocAuc | Self::Accuracy | Self::Spearman => {
-                crate::lineage::MetricDirection::HigherIsBetter
-            }
+            Self::RocAuc
+            | Self::Accuracy
+            | Self::Spearman
+            | Self::BestF2
+            | Self::EntityRocAuc
+            | Self::FirstFireF2 => crate::lineage::MetricDirection::HigherIsBetter,
             Self::Mae | Self::Rmse => crate::lineage::MetricDirection::LowerIsBetter,
         }
     }
 
     /// Compute the metric over paired `(prediction, label)` rows (non-finite rows skipped).
+    /// Grouped metrics treat every row as its own entity; use [`Self::compute_grouped`].
     #[must_use]
     pub fn compute(self, preds: &[f32], labels: &[f32]) -> f64 {
+        if self.is_grouped() {
+            let ids: Vec<u64> = (0..preds.len() as u64).collect();
+            return self.compute_grouped(preds, labels, &ids);
+        }
         let rows = preds
             .iter()
             .zip(labels)
@@ -635,6 +689,11 @@ impl EvalMetric {
                 let (p, l): (Vec<f32>, Vec<f32>) = rows.map(|(&p, &l)| (p, l)).unzip();
                 spearman(&p, &l)
             }
+            Self::BestF2 => {
+                let (p, l): (Vec<f32>, Vec<bool>) = rows.map(|(&p, &l)| (p, l >= 0.5)).unzip();
+                f64::from(crate::metrics::best_f_beta(&p, &l, 2.0).f_beta)
+            }
+            Self::EntityRocAuc | Self::FirstFireF2 => unreachable!("grouped"),
             Self::Mae | Self::Rmse | Self::Accuracy => {
                 let mut n = 0usize;
                 let mut acc = 0.0f64;
@@ -661,6 +720,105 @@ impl EvalMetric {
     }
 }
 
+impl EvalMetric {
+    /// Compute over rows in time order with each row's entity id (row metrics ignore ids).
+    #[must_use]
+    pub fn compute_grouped(self, preds: &[f32], labels: &[f32], entities: &[u64]) -> f64 {
+        if !self.is_grouped() {
+            return self.compute(preds, labels);
+        }
+        let n = preds.len().min(labels.len()).min(entities.len());
+        // Group row indices per entity, keeping time order.
+        let mut slot: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for i in 0..n {
+            if !preds[i].is_finite() || !labels[i].is_finite() {
+                continue;
+            }
+            let g = *slot.entry(entities[i]).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[g].push(i);
+        }
+        match self {
+            Self::EntityRocAuc => {
+                let (p, l): (Vec<f32>, Vec<bool>) = groups
+                    .iter()
+                    .map(|g| {
+                        let mx = g
+                            .iter()
+                            .map(|&i| preds[i])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        (mx, g.iter().any(|&i| labels[i] >= 0.5))
+                    })
+                    .unzip();
+                f64::from(crate::metrics::roc_auc(&p, &l))
+            }
+            _ => {
+                let mut best = 0.0f64;
+                for step in 1..=19 {
+                    let t = step as f32 * 0.05;
+                    let (mut tp, mut fp, mut fneg) = (0u64, 0u64, 0u64);
+                    for g in &groups {
+                        let first_pos = g.iter().position(|&i| labels[i] >= 0.5);
+                        let fire = g.iter().position(|&i| preds[i] >= t);
+                        match (first_pos, fire) {
+                            (Some(p), Some(f)) if f.abs_diff(p) <= 1 => tp += 1,
+                            (Some(_), Some(_)) => {
+                                fp += 1;
+                                fneg += 1;
+                            }
+                            (Some(_), None) => fneg += 1,
+                            (None, Some(_)) => fp += 1,
+                            (None, None) => {}
+                        }
+                    }
+                    let denom = 5 * tp + 4 * fneg + fp;
+                    if denom > 0 {
+                        best = best.max(5.0 * tp as f64 / denom as f64);
+                    }
+                }
+                best
+            }
+        }
+    }
+}
+
+/// Where a [`HeadBinding`] reads a record's ground truth.
+#[derive(Debug, Clone, Copy)]
+pub enum LabelSource {
+    /// WT02 action `idx` (the Dataset builder's label slot; `-1` = masked).
+    Action(usize),
+    /// Continuous target `idx` (`NaN` = masked).
+    ContTarget(usize),
+    /// Any function of the record.
+    Fn(fn(&crate::tape::TapeRecordRef<'_>) -> Option<f32>),
+}
+
+impl LabelSource {
+    #[inline]
+    #[must_use]
+    pub fn read(self, rec: &crate::tape::TapeRecordRef<'_>) -> Option<f32> {
+        match self {
+            Self::Action(i) => rec.action(i).filter(|a| *a >= 0).map(|a| a as f32),
+            Self::ContTarget(i) => rec.cont_target(i).filter(|y| y.is_finite()),
+            Self::Fn(f) => f(rec),
+        }
+    }
+}
+
+/// Probability of class 1 from a head's raw output: softmax over 2 logits, sigmoid of 1.
+#[inline]
+#[must_use]
+pub fn binary_prob(out: &[f32]) -> f32 {
+    match out {
+        [z] => 1.0 / (1.0 + (-z).exp()),
+        [a, b, ..] => 1.0 / (1.0 + (a - b).exp()),
+        [] => f32::NAN,
+    }
+}
+
 /// Binds one model head to a capability for [`score_capabilities`] (`v0.9.6`).
 #[derive(Debug, Clone)]
 pub struct HeadBinding {
@@ -668,7 +826,7 @@ pub struct HeadBinding {
     pub head_idx: usize,
     pub metric: EvalMetric,
     /// Ground-truth label for a record (`None` = record not labelled for this capability).
-    pub label: fn(&crate::tape::TapeRecordRef<'_>) -> Option<f32>,
+    pub label: LabelSource,
     /// Scalar prediction from the head's raw output.
     pub pred: fn(&[f32]) -> f32,
 }
@@ -730,6 +888,7 @@ pub fn score_capabilities(
     let mut preds: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
     let mut base: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
     let mut labels: Vec<Vec<f32>> = vec![Vec::with_capacity(records.len()); k];
+    let mut ents: Vec<Vec<u64>> = vec![Vec::with_capacity(records.len()); k];
     let mut row_pred = vec![f32::NAN; k];
     for raw in records {
         let Ok(rec) = crate::tape::TapeRecordRef::decode(raw) else {
@@ -746,11 +905,13 @@ pub fn score_capabilities(
         if stepped.is_err() {
             continue;
         }
+        let ent = (evaluator.entity_key)(&rec);
         for (i, b) in heads.iter().enumerate() {
-            let Some(y) = (b.label)(&rec) else {
+            let Some(y) = b.label.read(&rec) else {
                 continue;
             };
             labels[i].push(y);
+            ents[i].push(ent);
             preds[i].push(row_pred[i]);
             let bp = live_baseline
                 .as_deref_mut()
@@ -768,24 +929,21 @@ pub fn score_capabilities(
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let candidate = b.metric.compute(&preds[i], &labels[i]);
+            let candidate = b.metric.compute_grouped(&preds[i], &labels[i], &ents[i]);
             let rows = labels[i].len();
             let lc = crate::leakage::LeakageConfig::default();
-            let leak_suspected = rows >= lc.min_rows
-                && match b.metric {
-                    EvalMetric::RocAuc | EvalMetric::Accuracy | EvalMetric::Spearman => {
-                        candidate >= lc.suspicious_score
-                    }
-                    EvalMetric::Mae | EvalMetric::Rmse => candidate <= lc.suspicious_error,
-                };
+            let leak_suspected = rows >= lc.min_rows && b.metric.is_implausible(candidate, &lc);
             CapabilityLockboxScore {
                 capability: b.capability.clone(),
                 metric: b.metric,
                 rows,
                 candidate,
-                live_baseline: base_name
-                    .as_ref()
-                    .map(|n| (n.clone(), b.metric.compute(&base[i], &labels[i]))),
+                live_baseline: base_name.as_ref().map(|n| {
+                    (
+                        n.clone(),
+                        b.metric.compute_grouped(&base[i], &labels[i], &ents[i]),
+                    )
+                }),
                 leak_suspected,
                 lockbox_hash: {
                     let mut h = content;

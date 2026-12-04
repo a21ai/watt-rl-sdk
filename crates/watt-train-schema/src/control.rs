@@ -453,6 +453,9 @@ wire_object! {
         n_train: u64,
         n_val: u64,
         n_lockbox: u64,
+        /// Validation is the published records with `ts_ms >= val_from_ms`
+        /// (`Wt02TrainConfig::val_from_ms`).
+        val_from_ms: i64,
         /// Distinct entities (tenants).
         n_entities: u64,
         /// Head names in label order (one per capability with an outcome).
