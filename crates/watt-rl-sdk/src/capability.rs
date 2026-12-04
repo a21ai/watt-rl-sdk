@@ -822,6 +822,13 @@ pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
         None
     }
 
+    /// `true` for the project model's primary capability: it must strictly beat its bar to
+    /// promote; the others must only not regress (`v0.9.6`). If none is marked, the first
+    /// model-backed capability is primary.
+    fn is_primary(&self) -> bool {
+        false
+    }
+
     /// What actually decides this capability live today when it is not the armed model head
     /// (e.g. `"parser OR old 6-head"`, `v0.9.6`). Audits treat it as a heuristic decider.
     fn decided_by(&self) -> Option<&'static str> {
@@ -1147,7 +1154,15 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
                 spec
             })
             .collect();
-        crate::fleet::ProjectModel::new(model, caps)
+        let pm = crate::fleet::ProjectModel::new(model, caps);
+        match self
+            .caps
+            .iter()
+            .find(|c| c.head().is_some() && c.is_primary())
+        {
+            Some(p) => pm.with_primary(p.id()),
+            None => pm,
+        }
     }
 
     /// Live-decision registry derived from the same capabilities (`v0.9.6`): an armed,

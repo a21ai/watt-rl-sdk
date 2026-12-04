@@ -121,7 +121,7 @@ pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use fleet::{
     project_scorecard_from, CapabilityDecision, CapabilityEval, CapabilitySpec, DecisionGates,
     GenerationCandidate, GenerationDecision, LiveBaselineScore, ModelId, ProjectModel,
-    ProjectScorecard, PromotionRule, ScorecardRow,
+    ProjectScorecard, ScorecardRow,
 };
 pub use frontier::{
     elo_expected, EntityStates, OpponentPool, PfspWeighting, PoolMember, WorldModelEnv,

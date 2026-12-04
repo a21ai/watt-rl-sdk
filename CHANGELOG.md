@@ -511,3 +511,12 @@ New module `watt_rl_sdk::leakage`; it fails loudly in builds and evals.
   defaults disagree (hidden 64/128, lr 3e-4/3e-3, batch 256/64). The fix is one shared typed
   TrainJob schema crate (SDK + MC + watt-train, `deny_unknown_fields`). That is queued for
   Harrison's architecture pass.
+
+### Promotion rule (Harrison's decision)
+
+`PromotionRule` is removed. A `ProjectModel` now has one `primary` capability: the first
+capability by default, `ProjectModel::with_primary(id)` to choose, or `OpsCapability::is_primary()`
+when it is derived from the registry. `promote_generation` promotes only when the **primary
+strictly beats its bar** (the better of the re-scored incumbent and the live decision path) **and
+no other capability regresses** against its own bar. An unknown primary is an `InvalidInput`
+error. **Breaking.**

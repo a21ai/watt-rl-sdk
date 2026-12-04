@@ -9,7 +9,7 @@ use watt_rl_sdk::{
     DecisionHead, EvalMetric, ExperimentVerdict, GenerationCandidate, HeadBinding, HeadKind,
     InvariantKind, InvariantSet, LiveDecisionBaseline, LiveDecisionRegistry, LiveStatus,
     MetricDirection, ModelId, MultiHeadPolicy, PolicyMetadata, PolicyTapeEvaluator, ProjectModel,
-    PromoteOutcome, PromotionRule, RecordKind, TapeRecordBuilder, TapeRecordRef,
+    PromoteOutcome, RecordKind, TapeRecordBuilder, TapeRecordRef,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -190,8 +190,8 @@ fn one_named_model_generations_survive_arch_changes_and_must_beat_the_live_path(
         )
         .unwrap();
     assert_eq!(d.verdict, ExperimentVerdict::Rejected);
-    // ...a primary-capability rule still requires the others not to regress.
-    let primary = glass().with_rule(PromotionRule::Primary("measure_alert".into()));
+    // ...and with revenue as the primary, the revenue regression still rejects.
+    let primary = glass().with_primary("revenue");
     let d = store
         .promote_generation(
             &cfg,
@@ -211,6 +211,26 @@ fn one_named_model_generations_survive_arch_changes_and_must_beat_the_live_path(
     assert_eq!(d2.outcome, PromoteOutcome::Promoted { generation: 2 });
     assert_eq!(d2.display_name, "Glass Gen 2");
     assert!(d2.project_elo > d1.project_elo);
+
+    // The primary (measure_alert) must strictly win: improving only revenue is not enough.
+    let only_secondary = [
+        CapabilityEval::new("measure_alert", 0.88).with_live_baseline("rule_parser_or_gen4", 0.75),
+        CapabilityEval::new("revenue", 6.0),
+    ];
+    let d = store
+        .promote_generation(
+            &cfg,
+            &candidate(&model, &bytes, "deltanet", &only_secondary, &lineage),
+        )
+        .unwrap();
+    assert_eq!(d.verdict, ExperimentVerdict::Rejected);
+    let bad_primary = glass().with_primary("nope");
+    assert!(store
+        .promote_generation(
+            &cfg,
+            &candidate(&bad_primary, &bytes, "deltanet", &only_secondary, &lineage)
+        )
+        .is_err());
 
     // Ties lose, even against a matching live path.
     let tie = [
@@ -240,9 +260,9 @@ fn one_named_model_generations_survive_arch_changes_and_must_beat_the_live_path(
 
     // Every attempt is in the ledger (2 capabilities x 7 attempts), one seq per attempt.
     let hist = read_fleet_history_from(&lineage, "asg", "Glass");
-    assert_eq!(hist.len(), 12);
+    assert_eq!(hist.len(), 14);
     let seqs: std::collections::BTreeSet<u64> = hist.iter().map(|r| r.experiment_seq).collect();
-    assert_eq!(seqs.len(), 6);
+    assert_eq!(seqs.len(), 7);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

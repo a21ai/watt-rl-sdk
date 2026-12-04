@@ -174,39 +174,37 @@ impl CapabilitySpec {
     }
 }
 
-/// How per-capability results combine into one promotion decision.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PromotionRule {
-    /// No capability regresses against its bar, and at least one strictly beats it (default).
-    #[default]
-    NoRegressionAndOneStrictBeat,
-    /// The named primary capability strictly beats its bar; the others must not regress.
-    Primary(String),
-    /// Every capability strictly beats its bar.
-    AllStrict,
-}
-
 /// A project's single model and its capabilities.
+///
+/// Promotion rule (`v0.9.6`, Harrison): the **primary** capability must strictly beat its bar,
+/// and no other capability may regress against its bar. The primary defaults to the first
+/// capability ([`Self::with_primary`] to change it).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectModel {
     pub id: ModelId,
     pub capabilities: Vec<CapabilitySpec>,
-    pub rule: PromotionRule,
+    /// Name of the primary capability.
+    pub primary: String,
 }
 
 impl ProjectModel {
     #[must_use]
     pub fn new(id: ModelId, capabilities: Vec<CapabilitySpec>) -> Self {
+        let primary = capabilities
+            .first()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         Self {
             id,
             capabilities,
-            rule: PromotionRule::default(),
+            primary,
         }
     }
 
+    /// Choose the primary capability (must be one of `capabilities`).
     #[must_use]
-    pub fn with_rule(mut self, rule: PromotionRule) -> Self {
-        self.rule = rule;
+    pub fn with_primary(mut self, capability: impl Into<String>) -> Self {
+        self.primary = capability.into();
         self
     }
 
@@ -449,16 +447,21 @@ impl ChampionStore {
             });
         }
 
-        let rule_ok = match &model.rule {
-            PromotionRule::NoRegressionAndOneStrictBeat => {
-                decisions.iter().all(|d| !d.regressed) && decisions.iter().any(|d| d.beat)
-            }
-            PromotionRule::Primary(p) => {
-                decisions.iter().any(|d| &d.capability == p && d.beat)
-                    && decisions.iter().all(|d| &d.capability == p || !d.regressed)
-            }
-            PromotionRule::AllStrict => decisions.iter().all(|d| d.beat),
-        };
+        if !model.capabilities.iter().any(|c| c.name == model.primary) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "primary capability `{}` is not one of the model's capabilities",
+                    model.primary
+                ),
+            ));
+        }
+        let rule_ok = decisions
+            .iter()
+            .any(|d| d.capability == model.primary && d.beat)
+            && decisions
+                .iter()
+                .all(|d| d.capability == model.primary || !d.regressed);
         let project_elo = if decisions.is_empty() {
             1000.0
         } else {
