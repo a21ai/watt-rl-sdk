@@ -117,6 +117,69 @@ pub struct SweepRunner {
     pub lcb_gate: Option<(LcbGate, Vec<f32>)>,
     pub schema_hash: u64,
     pub stderr_progress: bool,
+    promote_predicate: Option<PromotePredicate>,
+}
+
+/// Caller-supplied predicate deciding whether a lockbox-evaluated sweep trial may be recorded as
+/// `Promoted` in the Fleet Experiment Ledger (`v0.9.6`).
+pub type PromotePredicate = Box<dyn FnMut(&TrialEval, &TrialArtifact) -> bool + Send>;
+
+/// Ledger verdict for one sweep trial (`v0.9.6`): `Promoted` only via the caller's predicate,
+/// `Rejected` on failure or a failed paired LCB gate, `Held` otherwise.
+fn classify_trial(
+    eval: Option<&TrialEval>,
+    artifact: Option<&TrialArtifact>,
+    lcb_gate: Option<&(LcbGate, Vec<f32>)>,
+    promote_predicate: Option<&mut PromotePredicate>,
+) -> ExperimentVerdict {
+    let (Some(eval), Some(artifact)) = (eval, artifact) else {
+        return ExperimentVerdict::Rejected;
+    };
+    if let Some((gate, inc)) = lcb_gate {
+        if !eval.returns.is_empty() && !gate.evaluate_paired(&eval.returns, inc).passed {
+            return ExperimentVerdict::Rejected;
+        }
+    }
+    if promote_predicate.is_some_and(|pred| pred(eval, artifact)) {
+        ExperimentVerdict::Promoted
+    } else {
+        ExperimentVerdict::Held
+    }
+}
+
+fn append_trial_record(
+    fl: &FleetLineageConfig,
+    run_id: String,
+    verdict: ExperimentVerdict,
+    score: f64,
+    job_id: Option<&str>,
+    error: Option<&str>,
+) {
+    let metric_desc = match error {
+        Some(e) => {
+            let short: String = e.chars().take(160).collect();
+            format!("{} (failed: {short})", fl.metric_desc)
+        }
+        None => fl.metric_desc.clone(),
+    };
+    let exp_rec = ExperimentRecord::new(
+        &fl.project,
+        &fl.model,
+        &fl.capability,
+        run_id,
+        verdict,
+        &fl.arch,
+        if score.is_finite() { score } else { fl.baseline },
+        fl.baseline,
+        fl.ceiling,
+        fl.direction,
+        metric_desc,
+    )
+    .with_job_id_opt(job_id);
+    let _ = match fl.lineage_dir {
+        Some(ref dir) => append_fleet_experiment_to(dir, &exp_rec),
+        None => append_fleet_experiment(&exp_rec),
+    };
 }
 
 impl SweepRunner {
@@ -141,6 +204,7 @@ impl SweepRunner {
             lcb_gate: None,
             schema_hash: 0,
             stderr_progress: false,
+            promote_predicate: None,
         }
     }
 
@@ -178,6 +242,11 @@ impl SweepRunner {
     }
 
     /// Automatically record every sweep trial to `~/.area21/lineage/<slug>.jsonl` (`v0.9.5`).
+    ///
+    /// `v0.9.6`: trials default to `held`; failed jobs, failed lockbox evals, and failed paired
+    /// LCB gates are written as `rejected`; `promoted` is written **only** when the predicate set
+    /// via [`Self::with_promote_predicate`] returns `true`. A sweep's in-run best is never a
+    /// promotion by itself.
     #[must_use]
     pub fn with_fleet_lineage(mut self, cfg: FleetLineageConfig) -> Self {
         self.fleet_lineage = Some(cfg);
@@ -189,6 +258,18 @@ impl SweepRunner {
     #[must_use]
     pub fn with_lcb_gate(mut self, gate: LcbGate, incumbent_returns: Vec<f32>) -> Self {
         self.lcb_gate = Some((gate, incumbent_returns));
+        self
+    }
+
+    /// Decide which trials may be recorded as `Promoted` in the Fleet Experiment Ledger
+    /// (`v0.9.6`). Typical predicate: re-score the incumbent on the current lockbox and call
+    /// [`watt_rl_sdk::strictly_beats`]. Without a predicate no trial is ever recorded as promoted.
+    #[must_use]
+    pub fn with_promote_predicate<P>(mut self, predicate: P) -> Self
+    where
+        P: FnMut(&TrialEval, &TrialArtifact) -> bool + Send + 'static,
+    {
+        self.promote_predicate = Some(Box::new(predicate));
         self
     }
 
@@ -284,19 +365,8 @@ impl SweepRunner {
                         };
                         let wall = t0.elapsed().as_secs_f64().max(0.01);
                         if !done.is_success() {
-                            return (
-                                tid,
-                                cfg,
-                                Err((
-                                    Some(done.id),
-                                    done.node,
-                                    wall,
-                                    format!(
-                                        "train job failed (status={}, exit_code={:?}, error={:?})",
-                                        done.status, done.exit_code, done.error
-                                    ),
-                                )),
-                            );
+                            let msg = done.failure_summary();
+                            return (tid, cfg, Err((Some(done.id), done.node, wall, msg)));
                         }
                         match train_ref.download_train_artifact(&done.id, &art_name) {
                             Ok(bytes) if !bytes.is_empty() => (
@@ -365,37 +435,21 @@ impl SweepRunner {
                                     if is_new_best { " [NEW BEST]" } else { "" }
                                 );
                             }
+                            let verdict = classify_trial(
+                                Some(&eval),
+                                Some(&artifact),
+                                self.lcb_gate.as_ref(),
+                                self.promote_predicate.as_mut(),
+                            );
                             if let Some(ref fl) = self.fleet_lineage {
-                                let gate_passed = match (&self.lcb_gate, eval.returns.is_empty()) {
-                                    (Some((gate, inc)), false) => {
-                                        gate.evaluate_paired(&eval.returns, inc).passed
-                                    }
-                                    _ => is_new_best,
-                                };
-                                let verdict = if gate_passed && is_new_best {
-                                    ExperimentVerdict::Promoted
-                                } else {
-                                    ExperimentVerdict::Rejected
-                                };
-                                let exp_rec = ExperimentRecord::new(
-                                    &fl.project,
-                                    &fl.model,
-                                    &fl.capability,
+                                append_trial_record(
+                                    fl,
                                     format!("sweep-t{tid}"),
                                     verdict,
-                                    &fl.arch,
                                     eval.score,
-                                    fl.baseline,
-                                    fl.ceiling,
-                                    fl.direction,
-                                    &fl.metric_desc,
-                                )
-                                .with_job_id(&artifact.job_id);
-                                if let Some(ref dir) = fl.lineage_dir {
-                                    let _ = append_fleet_experiment_to(dir, &exp_rec);
-                                } else {
-                                    let _ = append_fleet_experiment(&exp_rec);
-                                }
+                                    Some(&artifact.job_id),
+                                    None,
+                                );
                             }
                             if let Some(ref log) = self.lineage_log {
                                 let ts_ms = SystemTime::now()
@@ -405,11 +459,7 @@ impl SweepRunner {
                                     generation: tid,
                                     ts_ms,
                                     schema_hash: self.schema_hash,
-                                    verdict: if is_new_best {
-                                        "promoted".to_string()
-                                    } else {
-                                        "held".to_string()
-                                    },
+                                    verdict: verdict.as_str().to_string(),
                                     val_score: eval.score as f32,
                                     lift_vs_gen0_pct: None,
                                     lift_vs_incumbent_pct: None,
@@ -427,6 +477,16 @@ impl SweepRunner {
                         }
                         Err(e) => {
                             self.protein.observe(&cfg, 0.0, artifact.wall_secs, true);
+                            if let Some(ref fl) = self.fleet_lineage {
+                                append_trial_record(
+                                    fl,
+                                    format!("sweep-t{tid}"),
+                                    ExperimentVerdict::Rejected,
+                                    f64::NAN,
+                                    Some(&artifact.job_id),
+                                    Some(&format!("lockbox eval failed: {e}")),
+                                );
+                            }
                             records.push(TrialRecord {
                                 trial_id: tid,
                                 job_id: Some(artifact.job_id),
@@ -443,6 +503,16 @@ impl SweepRunner {
                         self.protein.observe(&cfg, 0.0, wall, true);
                         if self.stderr_progress {
                             eprintln!("[sweep] trial #{tid} FAILED ({wall:.1}s): {err}");
+                        }
+                        if let Some(ref fl) = self.fleet_lineage {
+                            append_trial_record(
+                                fl,
+                                format!("sweep-t{tid}"),
+                                ExperimentVerdict::Rejected,
+                                f64::NAN,
+                                job_id.as_deref(),
+                                Some(&err),
+                            );
                         }
                         records.push(TrialRecord {
                             trial_id: tid,
@@ -524,36 +594,20 @@ impl SweepRunner {
                             .as_ref()
                             .is_none_or(|b| eval.score > b.score);
                         if let Some(ref fl) = self.fleet_lineage {
-                            let gate_passed = match (&self.lcb_gate, eval.returns.is_empty()) {
-                                (Some((gate, inc)), false) => {
-                                    gate.evaluate_paired(&eval.returns, inc).passed
-                                }
-                                _ => is_new_best,
-                            };
-                            let verdict = if gate_passed && is_new_best {
-                                ExperimentVerdict::Promoted
-                            } else {
-                                ExperimentVerdict::Rejected
-                            };
-                            let exp_rec = ExperimentRecord::new(
-                                &fl.project,
-                                &fl.model,
-                                &fl.capability,
+                            let verdict = classify_trial(
+                                Some(&eval),
+                                Some(&art),
+                                self.lcb_gate.as_ref(),
+                                self.promote_predicate.as_mut(),
+                            );
+                            append_trial_record(
+                                fl,
                                 format!("grid-t{tid}"),
                                 verdict,
-                                &fl.arch,
                                 eval.score,
-                                fl.baseline,
-                                fl.ceiling,
-                                fl.direction,
-                                &fl.metric_desc,
-                            )
-                            .with_job_id(&job_id);
-                            if let Some(ref dir) = fl.lineage_dir {
-                                let _ = append_fleet_experiment_to(dir, &exp_rec);
-                            } else {
-                                let _ = append_fleet_experiment(&exp_rec);
-                            }
+                                Some(&job_id),
+                                None,
+                            );
                         }
                         let rec = TrialRecord {
                             trial_id: tid,
@@ -572,6 +626,16 @@ impl SweepRunner {
                         records.push(rec);
                     }
                     Err(e) => {
+                        if let Some(ref fl) = self.fleet_lineage {
+                            append_trial_record(
+                                fl,
+                                format!("grid-t{tid}"),
+                                ExperimentVerdict::Rejected,
+                                f64::NAN,
+                                Some(&job_id),
+                                Some(&format!("lockbox eval failed: {e}")),
+                            );
+                        }
                         records.push(TrialRecord {
                             trial_id: tid,
                             job_id: Some(job_id),
@@ -585,6 +649,16 @@ impl SweepRunner {
                     }
                 }
             } else {
+                if let Some(ref fl) = self.fleet_lineage {
+                    append_trial_record(
+                        fl,
+                        format!("grid-t{tid}"),
+                        ExperimentVerdict::Rejected,
+                        f64::NAN,
+                        outcome.job_id.as_deref(),
+                        Some(outcome.error.as_deref().unwrap_or("job failed")),
+                    );
+                }
                 records.push(TrialRecord {
                     trial_id: tid,
                     job_id: outcome.job_id,
@@ -821,6 +895,7 @@ fn run_batch_inner(
                     };
                     let wall = t0.elapsed().as_secs_f64().max(0.01);
                     if !done.is_success() {
+                        let msg = done.failure_summary();
                         return BatchJobOutcome {
                             index: idx,
                             name: spec.name.clone(),
@@ -830,10 +905,7 @@ fn run_batch_inner(
                             artifact_name: None,
                             artifact_bytes: None,
                             artifact_path: None,
-                            error: Some(format!(
-                                "train job failed (status={}, exit_code={:?}, error={:?})",
-                                done.status, done.exit_code, done.error
-                            )),
+                            error: Some(msg),
                         };
                     }
                     let bytes = match train.download_train_artifact(&done.id, &art_name) {

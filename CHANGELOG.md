@@ -1,0 +1,141 @@
+# Changelog
+
+## Unreleased — v0.9.6 (WIP, not tagged)
+
+Fleet-feedback batch (Dagny, approved by Harrison). Additive: no new external dependencies,
+`watt-rl-sdk` still has 0 normal dependencies and `#![forbid(unsafe_code)]`. Two deliberate
+behavior fixes are marked **behavior change**.
+
+### Correctness
+
+1. **Lineage verdicts and strict promotion**
+   - `SweepRunner::with_fleet_lineage` now records every trial as `held` by default, writes
+     failed jobs and failed lockbox evals as `rejected` (with `job_id` and a short error in
+     `metric_desc`), and writes `promoted` only when the new
+     `SweepRunner::with_promote_predicate(|eval, artifact| ...)` returns `true`. The sweep's
+     in-run best is never a promotion by itself. The optional `LineageLog` uses the same
+     verdict. **Behavior change.**
+   - `ExperimentVerdict::Baseline` (added in v0.9.4) is unchanged.
+   - `ExperimentRecord::with_arch`, `with_job_id_opt`, `with_verdict`;
+     `watt_rl_sdk::detect_arch_label(bytes)`. `promote_if_better_with_lineage*` fills an empty
+     `arch` from the checkpoint bytes.
+   - New `ChampionStore::promote_if_strictly_better` and
+     `ChampionStore::promote_if_lcb_and_strictly_better` take a `RescoredPromote` whose
+     `incumbent_score` is the incumbent **re-scored on the current lockbox**. Ties and `NaN`
+     lose (`watt_rl_sdk::strictly_beats`). Passing `incumbent_score: None` while a champion
+     exists is an `InvalidInput` error. Results come back as `PromoteDecision`
+     (`outcome`, `verdict`, `beat_incumbent`, `lcb`, `record`).
+   - Promoted generations are `max(store, ledger) + 1` in the new methods and in
+     `promote_if_better_with_lineage_in`, so an unseeded store never writes a duplicate
+     generation into a ledger that is already ahead (Twetch).
+   - `promote_if_better` and the AutoLoop eval-only verdict reject ties even with the default
+     `min_improvement_delta = 0.0` (ASG gens 1/3/4 tie-promotions). **Behavior change.**
+   - Ledger helpers: `read_fleet_incumbent[_from]` (latest valid promotion per
+     `(project, model, capability)`), `append_fleet_correction[_to]` + `FleetCorrection`
+     (append-only demotion of false `promoted` rows), `parse_record_line`,
+     `fleet_counters_in`, and `append_fleet_experiment_scoped_to(.., CounterScope::Capability)`
+     for per-capability generation/seq counters.
+   - Not done: a `PromoteOutcome::Held` variant. Adding a variant breaks exhaustive `match`es
+     in every vertical; the new APIs report `held` through `PromoteDecision::verdict` instead.
+     Revisit with the planned breaking release.
+
+   *Migration:* add `.with_promote_predicate(...)` to sweeps that should promote; replace
+   `promote_if_better_with_lineage` with `promote_if_lcb_and_strictly_better` (or
+   `promote_if_strictly_better`) and pass the incumbent's score re-run on today's lockbox;
+   correct false `promoted` rows with `append_fleet_correction`.
+
+2. **`R2ChampionWatcher` restart gap**
+   - The last verified manifest is persisted to `<store dir>/champion_manifest.json`
+     (`LOCAL_CHAMPION_MANIFEST_FILENAME`) and reloaded on construction when it matches the
+     champion bytes on disk. `R2ChampionWatcher::last_manifest()`,
+     `ChampionWatchHandle::last_manifest()`, `local_manifest_path()`.
+   - `spawn_with_bytes_callback` / `spawn_with_callback` fire once on the first poll after
+     construction when that poll did not install a new champion (up to date, no remote
+     manifest, or a network error) but a matching local champion + manifest exist.
+   - `ChampionStore::dir()`.
+
+   *Migration:* delete local restart workarounds (e.g. ASG `57f7aab`); read per-champion
+   runtime config such as `loops=2` from the callback's manifest or `last_manifest()`.
+
+3. **`download_train_artifact`**: both hops (MC and the `302` presigned R2 follow) use a
+   600 s timeout (`DEFAULT_TRAIN_ARTIFACT_TIMEOUT_SECS`) instead of the 45 s API agent, with
+   4 attempts and exponential backoff on transport errors, `408`/`429`/`5xx`, and truncated
+   bodies (`Content-Length` checked). `WattTrainClient::with_artifact_timeout`,
+   `with_artifact_retry`.
+
+   *Migration:* none; remove caller-side retry loops.
+
+4. **`WattTrainClient::list_active`**: `GET /v1/train/jobs?status=active` (live on MC
+   `bbdc6b7e`), falling back on `405` to `POST /v1/train/jobs/list` with `{"status":"active"}`.
+   It never POSTs to `/v1/train/jobs`, which would submit a job.
+
+   *Migration:* none.
+
+### Fit gaps
+
+5. **Multi-action cartridges**: `CartridgeMultiEnv` + `CartridgeMultiEnvAdapter`, exported with
+   `export_cabi_env!(multi MyWorld);` or `export_cabi_env!(multi my_prefix, MyWorld);`, built
+   on `export_watt_ppo_cabi_multi!`, which is the blessed multi-action path.
+
+   *Migration:* implement `CartridgeMultiEnv` instead of hand-written `MultiActionEnv` + macro.
+
+6. **`Wt02DatasetBuilder::build_with_options(.., Wt02BuildOptions)`**:
+   `with_lockbox_last_days(n)` seals the last `n` UTC days (train/val split the rest in the
+   `train_frac : val_frac` ratio); `with_row_transform(|row: &mut Wt02Row, ctx| RowAction)` for
+   PII scrubbing or dropping rows (`ctx.day` for per-day logic); `with_residual_baseline`.
+   Re-encoding now goes through the lossless `Wt02Row`, which fixes a v0.9.5 bug where
+   `with_causal_residual_window` dropped `decision_seq`, logits, `schema_hash`, and `int8`
+   embeddings from every record.
+
+   *Migration:* projects with their own lockbox-by-date or scrub passes switch to
+   `build_with_options`. Rebuild any v0.9.5 dataset made with `with_causal_residual_window`.
+
+7. **`RollingCausalResidualizer::with_baseline(window, CausalBaseline)`**: `RollingMean`
+   (default, unchanged), `RollingMedian`, `Ewma { alpha }`, `LastValue`,
+   `SeasonalLag { lag }`, `Fixed(v)`. All causal and 0-alloc per observation.
+
+   *Migration:* none; opt in where a mean baseline is wrong (spiky or seasonal targets).
+
+8. **`submit_and_wait`**: `TrainJobSpec::wt02_for_stream(project, None)`,
+   `Wt02TrainConfig::with_all_streams()` / `with_stream(Option<u16>)`, and `--stream all` send
+   `"stream":null` (`WT02_ALL_STREAMS`). The artifact download retries (item 3). Failure errors
+   (here, in `SweepRunner` and in `submit_and_wait_batch`) now include node, `unschedulable`,
+   and the stderr/stdout tails (`TrainJobResponse::failure_summary()`).
+
+   *Migration:* drop `on_status` tail capture used only for error messages.
+
+9. **`AutopilotSnapshot::collect_with_checks(.., &[&dyn AutopilotCheck])`** returns an
+   `AutopilotReport` with per-check `DomainCheckResult`s, the worst `CheckStatus`, and
+   `step1_monitor_required: true`. A `(name, closure)` tuple implements `AutopilotCheck`.
+   Panicking checks report `Fail`. The last-verdict probe skips correction lines.
+   `AutopilotSnapshot` is fleet hygiene; it is **not** a replacement for a project's Step-1
+   production monitor.
+
+   *Migration:* move domain checks from the `domain_health` closure into `AutopilotCheck`s.
+
+### Perf
+
+10. **`PolicyTapeEvaluator`** (`watt_rl_sdk::eval`): loads a `WRL6`/`WRL7`/`DeltaNet`/`WST1`
+    champion once, keeps one recurrent state per entity (default key `(tenant_id, stream_id)`,
+    overridable), steps every decision in tape order, and joins delayed rewards by
+    `decision_seq`. A repeat evaluation performs **0 heap allocations** (asserted with
+    `watt-alloc-count`).
+
+    Release bench (`cargo test --release -p watt-rl-sdk --test v096_fleet_feedback --
+    --ignored --nocapture`, Apple M3 Max, 20k decisions × 64 entities, WRL7 2 heads, L=2):
+
+    | Shape | Baseline-only join | Before: per-record load | Before: history replay | After: `PolicyTapeEvaluator` |
+    | --- | --- | --- | --- | --- |
+    | obs 32, H 128 | 16–20 M rec/s | 40–46 k rec/s, 18 allocs/rec | 22–25 k rec/s | 93–98 k rec/s, p50 10.2 µs/rec, 0 allocs |
+    | obs 64, H 256 | 23–25 M rec/s | 14 k rec/s, 18 allocs/rec | 7.5–8.2 k rec/s | 28–30 k rec/s, p50 33–36 µs/rec, 0 allocs |
+
+    The fleet's reported 159–313 rec/s is below every SDK pattern measured here, so the
+    remaining gap is in the calling code (not identified yet: the project and code path behind
+    those numbers were not available). The SDK floor is now the MinGRU trunk GEMV
+    (~10 µs at H=128, L=2). A 4-entity `step_trunk_batch4` path was tried and dropped: no
+    measurable gain, because the kernel is compute-bound, not bandwidth-bound. Benchmarks use
+    a std-only harness (p50 / max-of-5 / allocs per op) to keep 0 new dependencies; criterion
+    was not added.
+
+    *Migration:* replace per-record model loading or history replay in lockbox eval with
+    `PolicyTapeEvaluator::from_bytes_verified(..).evaluate_correlated(..)`.

@@ -471,6 +471,74 @@ pub enum PromoteOutcome {
     RejectedDidNotBeatChampion,
 }
 
+/// Inputs for [`ChampionStore::promote_if_strictly_better`] /
+/// [`ChampionStore::promote_if_lcb_and_strictly_better`] (`v0.9.6`).
+///
+/// Every score and return series must come from the **current** sealed lockbox: re-score the
+/// incumbent on it instead of reusing its historical score.
+#[derive(Debug, Clone, Copy)]
+pub struct RescoredPromote<'a> {
+    pub candidate_bytes: &'a [u8],
+    /// Candidate scalar lockbox metric.
+    pub candidate_score: f64,
+    /// Incumbent re-scored on the same current lockbox (`None` only when no champion exists).
+    pub incumbent_score: Option<f64>,
+    pub direction: crate::lineage::MetricDirection,
+    /// Paired per-sample candidate returns (used only by the LCB variant).
+    pub candidate_returns: &'a [f32],
+    /// Paired per-sample incumbent returns on the same samples (used only by the LCB variant).
+    pub incumbent_returns: &'a [f32],
+    /// Ledger counter scope (default per `(project, model)`).
+    pub counter_scope: crate::lineage::CounterScope,
+}
+
+impl<'a> RescoredPromote<'a> {
+    #[must_use]
+    pub fn new(
+        candidate_bytes: &'a [u8],
+        candidate_score: f64,
+        incumbent_score: Option<f64>,
+        direction: crate::lineage::MetricDirection,
+    ) -> Self {
+        Self {
+            candidate_bytes,
+            candidate_score,
+            incumbent_score,
+            direction,
+            candidate_returns: &[],
+            incumbent_returns: &[],
+            counter_scope: crate::lineage::CounterScope::Model,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_paired_returns(mut self, candidate: &'a [f32], incumbent: &'a [f32]) -> Self {
+        self.candidate_returns = candidate;
+        self.incumbent_returns = incumbent;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_counter_scope(mut self, scope: crate::lineage::CounterScope) -> Self {
+        self.counter_scope = scope;
+        self
+    }
+}
+
+/// Result of a strict promotion attempt (`v0.9.6`).
+#[derive(Debug, Clone)]
+pub struct PromoteDecision {
+    pub outcome: PromoteOutcome,
+    /// Ledger verdict (`Promoted`, `Held` for live-guarded winners, `Rejected` otherwise).
+    pub verdict: crate::lineage::ExperimentVerdict,
+    /// Whether the candidate strictly beat the re-scored incumbent.
+    pub beat_incumbent: bool,
+    /// Paired LCB verdict when an [`crate::metrics::LcbGate`] was applied.
+    pub lcb: Option<crate::metrics::LcbGateVerdict>,
+    /// Finalized ledger record (persisted when a `lineage_dir` was given).
+    pub record: crate::lineage::ExperimentRecord,
+}
+
 #[derive(Debug, Default)]
 struct PollCache {
     mtime_ns: AtomicU64,
@@ -561,6 +629,13 @@ impl ChampionStore {
         self.champion_path.clone()
     }
 
+    /// Directory holding the champion, `prev_*` backup, and `champion_meta.json` (`v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     #[inline]
     #[must_use]
     pub fn prev_champion_path(&self) -> PathBuf {
@@ -623,8 +698,11 @@ impl ChampionStore {
             return Ok(PromoteOutcome::RejectedLockboxGate);
         }
         if let Some(inc) = incumbent_eval {
-            if candidate_eval.trimmed_mean_top_k
-                < inc.trimmed_mean_top_k + cfg.min_improvement_delta
+            // v0.9.6: strict beat. Ties (and NaN) never promote, even with the default
+            // `min_improvement_delta = 0.0`.
+            let target = inc.trimmed_mean_top_k + cfg.min_improvement_delta;
+            if candidate_eval.trimmed_mean_top_k.partial_cmp(&target)
+                != Some(std::cmp::Ordering::Greater)
             {
                 return Ok(PromoteOutcome::RejectedDidNotBeatChampion);
             }
@@ -724,13 +802,29 @@ impl ChampionStore {
         crate::metrics::LcbGateVerdict,
         crate::lineage::ExperimentRecord,
     )> {
-        let (outcome, verdict) = self.promote_with_lcb_gate(
-            cfg,
-            candidate_bytes,
-            candidate_returns,
-            incumbent_returns,
-            gate,
-        )?;
+        // v0.9.6: the promoted generation is `max(store, ledger) + 1`, so an unseeded or
+        // restored store never writes a generation the ledger has already used.
+        let ledger_gen = crate::lineage::fleet_counters_in(
+            lineage_dir,
+            &experiment.project,
+            &experiment.model,
+            None,
+        )
+        .1;
+        let incumbent_gen = self.champion_generation().max(ledger_gen);
+        let verdict = gate.evaluate_paired(candidate_returns, incumbent_returns);
+        let outcome = if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
+            PromoteOutcome::RejectedLiveGuard
+        } else if !verdict.passed {
+            PromoteOutcome::RejectedDidNotBeatChampion
+        } else {
+            let generation = self.install_verified_champion(
+                candidate_bytes,
+                Some(verdict.mean),
+                Some(incumbent_gen + 1),
+            )?;
+            PromoteOutcome::Promoted { generation }
+        };
         let mut rec = experiment.clone();
         match outcome {
             PromoteOutcome::Promoted { generation } => {
@@ -739,15 +833,123 @@ impl ChampionStore {
             }
             PromoteOutcome::RejectedLiveGuard => {
                 rec.verdict = crate::lineage::ExperimentVerdict::Held;
-                rec.generation = self.champion_generation();
+                rec.generation = incumbent_gen;
             }
             _ => {
                 rec.verdict = crate::lineage::ExperimentVerdict::Rejected;
-                rec.generation = self.champion_generation();
+                rec.generation = incumbent_gen;
             }
+        }
+        if rec.arch.is_empty() {
+            rec.arch = crate::meta::detect_arch_label(candidate_bytes).to_string();
         }
         let persisted = crate::lineage::append_fleet_experiment_to(lineage_dir, &rec)?;
         Ok((outcome, verdict, persisted))
+    }
+
+    /// Strict promotion gate against the incumbent **re-scored on the current lockbox**
+    /// (`v0.9.6`).
+    ///
+    /// Promotes only when `req.candidate_score` strictly beats `req.incumbent_score` in
+    /// `req.direction` (ties and `NaN` lose; see [`crate::lineage::strictly_beats`]). Never
+    /// compares against a historical max or a static baseline.
+    ///
+    /// - `req.incumbent_score == None` is only accepted when no champion exists on disk yet;
+    ///   otherwise returns `ErrorKind::InvalidInput` (re-score the incumbent first).
+    /// - Live-guarded candidates are recorded as `held`, losers as `rejected`.
+    /// - When `lineage_dir` is `Some`, appends the finalized record to that ledger directory
+    ///   (`~/.area21/lineage` via [`crate::lineage::fleet_lineage_dir`] is the usual choice).
+    ///   The promoted `generation` is `max(store, ledger) + 1`, so an unseeded store can never
+    ///   write a duplicate generation into a ledger that is already ahead.
+    pub fn promote_if_strictly_better(
+        &self,
+        cfg: &AutoRetrainConfig,
+        req: &RescoredPromote<'_>,
+        experiment: &crate::lineage::ExperimentRecord,
+        lineage_dir: Option<&Path>,
+    ) -> io::Result<PromoteDecision> {
+        self.promote_rescored(cfg, req, None, experiment, lineage_dir)
+    }
+
+    /// [`Self::promote_if_strictly_better`] plus the paired [`crate::metrics::LcbGate`] over
+    /// `(req.candidate_returns, req.incumbent_returns)` (`v0.9.6`). Both gates must pass; the
+    /// paired returns must come from the same current lockbox as the scalar scores.
+    pub fn promote_if_lcb_and_strictly_better(
+        &self,
+        cfg: &AutoRetrainConfig,
+        req: &RescoredPromote<'_>,
+        gate: &crate::metrics::LcbGate,
+        experiment: &crate::lineage::ExperimentRecord,
+        lineage_dir: Option<&Path>,
+    ) -> io::Result<PromoteDecision> {
+        self.promote_rescored(cfg, req, Some(gate), experiment, lineage_dir)
+    }
+
+    fn promote_rescored(
+        &self,
+        cfg: &AutoRetrainConfig,
+        req: &RescoredPromote<'_>,
+        gate: Option<&crate::metrics::LcbGate>,
+        experiment: &crate::lineage::ExperimentRecord,
+        lineage_dir: Option<&Path>,
+    ) -> io::Result<PromoteDecision> {
+        use crate::lineage::{strictly_beats, ExperimentVerdict};
+
+        if req.incumbent_score.is_none() && self.champion_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a champion exists on disk: pass its score re-evaluated on the current lockbox \
+                 as RescoredPromote::incumbent_score",
+            ));
+        }
+        let lcb = gate.map(|g| g.evaluate_paired(req.candidate_returns, req.incumbent_returns));
+        let beats = strictly_beats(req.candidate_score, req.incumbent_score, req.direction);
+        let gate_ok = lcb.is_none_or(|v| v.passed);
+
+        let store_gen = self.champion_generation();
+        let ledger_gen = lineage_dir.map_or(0, |dir| {
+            let cap = match req.counter_scope {
+                crate::lineage::CounterScope::Model => None,
+                crate::lineage::CounterScope::Capability => Some(experiment.capability.as_str()),
+            };
+            crate::lineage::fleet_counters_in(dir, &experiment.project, &experiment.model, cap).1
+        });
+        let incumbent_gen = store_gen.max(ledger_gen);
+
+        let (outcome, verdict) = if !(beats && gate_ok) {
+            (PromoteOutcome::RejectedDidNotBeatChampion, ExperimentVerdict::Rejected)
+        } else if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
+            (PromoteOutcome::RejectedLiveGuard, ExperimentVerdict::Held)
+        } else {
+            let gen = self.install_verified_champion(
+                req.candidate_bytes,
+                Some(req.candidate_score as f32),
+                Some(incumbent_gen + 1),
+            )?;
+            (PromoteOutcome::Promoted { generation: gen }, ExperimentVerdict::Promoted)
+        };
+
+        let mut rec = experiment.clone();
+        rec.verdict = verdict;
+        rec.score = req.candidate_score;
+        rec.generation = match outcome {
+            PromoteOutcome::Promoted { generation } => generation,
+            _ => incumbent_gen,
+        };
+        if rec.arch.is_empty() {
+            rec.arch = crate::meta::detect_arch_label(req.candidate_bytes).to_string();
+        }
+        let record = match lineage_dir {
+            Some(dir) => crate::lineage::append_fleet_experiment_scoped_to(dir, &rec, req.counter_scope)?,
+            None => rec,
+        };
+        Ok(PromoteDecision {
+            outcome,
+            verdict,
+            beat_incumbent: beats,
+            lcb,
+            record,
+        })
     }
 
     /// Atomically install an already-verified champion checkpoint (e.g. downloaded from the

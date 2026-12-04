@@ -341,6 +341,34 @@ where
     stamp_wmd1_footer(bytes, meta)
 }
 
+/// Best-effort architecture label for a champion checkpoint, for ledger `arch` fields
+/// (`v0.9.6`, `0` heap allocations).
+///
+/// Returns `"wrl7_multihead"`, `"wrl6_multihead"`, `"wst1"`, `"deltanet"`, `"mingru_bin"`
+/// (raw PufferLib `.bin` with `WMD1` footer), or `"unknown"`.
+#[must_use]
+pub fn detect_arch_label(bytes: &[u8]) -> &'static str {
+    let (payload, has_footer) = match PolicyMetadata::strip_from(bytes) {
+        Some((p, _)) => (p, true),
+        None => (bytes, false),
+    };
+    if payload.len() >= 8 && payload[0..4] == *b"WRL6" {
+        let ver = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+        return if ver == 7 { "wrl7_multihead" } else { "wrl6_multihead" };
+    }
+    if payload.len() >= 4 && payload[0..4] == *b"WST1" {
+        return "wst1";
+    }
+    if crate::deltanet::DeltaNetPolicy::looks_like_safetensors(payload) {
+        return "deltanet";
+    }
+    if has_footer {
+        "mingru_bin"
+    } else {
+        "unknown"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

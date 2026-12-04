@@ -311,3 +311,225 @@ impl Wt02LockboxEvaluator {
         }
     }
 }
+
+/// Default per-record entity key for [`PolicyTapeEvaluator`]: `(tenant_id, stream_id)`.
+#[inline]
+#[must_use]
+pub fn tenant_stream_entity_key(rec: &crate::tape::TapeRecordRef<'_>) -> u64 {
+    (u64::from(rec.tenant_id) << 16) | u64::from(rec.stream_id)
+}
+
+/// Load-once, one-pass policy evaluator over `WT02` lockbox tapes (`v0.9.6`).
+///
+/// Scoring a `WRL6`/`WRL7`/`DeltaNet`/`WST1` champion on a lockbox used to be written per
+/// record (re-loading the checkpoint, re-allocating a state, or replaying history inside the
+/// score closure), which ran at a few hundred records/s. This evaluator:
+///
+/// - parses the checkpoint **once** ([`Self::from_bytes_verified`]),
+/// - keeps one recurrent [`crate::runtime::RuntimeState`] per entity (default key
+///   [`tenant_stream_entity_key`]) and advances it on **every** decision in tape order, so
+///   recurrent context matches live serving,
+/// - reuses its join map, obs/logits buffers, and return buffer across calls, so a repeat
+///   evaluation over a tape whose entities were already seen performs **0 heap allocations**.
+pub struct PolicyTapeEvaluator {
+    policy: crate::runtime::RuntimePolicy,
+    budget: crate::runtime::ComputeBudget,
+    head_idx: usize,
+    entity_key: fn(&crate::tape::TapeRecordRef<'_>) -> u64,
+    slots: std::collections::HashMap<u64, usize>,
+    states: Vec<crate::runtime::RuntimeState>,
+    obs: Vec<f32>,
+    logits: Vec<f32>,
+    rewards_by_seq: std::collections::HashMap<u64, f32>,
+    returns: Vec<f32>,
+}
+
+
+impl PolicyTapeEvaluator {
+    /// Wrap an already-loaded policy.
+    #[must_use]
+    pub fn new(policy: crate::runtime::RuntimePolicy, budget: crate::runtime::ComputeBudget) -> Self {
+        let in_dim = policy.input_dim();
+        let out_dim = (0..policy.num_heads())
+            .filter_map(|h| policy.head_output_dim(h))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            policy,
+            budget,
+            head_idx: 0,
+            entity_key: tenant_stream_entity_key,
+            slots: std::collections::HashMap::new(),
+            states: Vec::new(),
+            obs: vec![0.0; in_dim],
+            logits: vec![0.0; out_dim],
+            rewards_by_seq: std::collections::HashMap::new(),
+            returns: Vec::new(),
+        }
+    }
+
+    /// Parse and verify a checkpoint once (see [`crate::runtime::RuntimePolicy::from_bytes_verified`]).
+    pub fn from_bytes_verified(
+        bytes: &[u8],
+        expected_schema_hash: u64,
+        expected_in_dim: usize,
+        budget: crate::runtime::ComputeBudget,
+    ) -> Result<Self, crate::policy::PolicyError> {
+        let (policy, _) = crate::runtime::RuntimePolicy::from_bytes_verified(
+            bytes,
+            expected_schema_hash,
+            expected_in_dim,
+            false,
+        )?;
+        Ok(Self::new(policy, budget))
+    }
+
+    /// Score head `head_idx` instead of head 0.
+    #[must_use]
+    pub fn with_head(mut self, head_idx: usize) -> Self {
+        self.head_idx = head_idx;
+        self
+    }
+
+    /// Override how records map to recurrent entities (e.g. by a feature-encoded entity id).
+    #[must_use]
+    pub fn with_entity_key(mut self, key: fn(&crate::tape::TapeRecordRef<'_>) -> u64) -> Self {
+        self.entity_key = key;
+        self
+    }
+
+    /// Pre-size internal maps for `entities` entities and `decisions` decisions per tape.
+    #[must_use]
+    pub fn with_capacity(mut self, entities: usize, decisions: usize) -> Self {
+        self.slots.reserve(entities);
+        self.states.reserve(entities);
+        self.rewards_by_seq.reserve(decisions);
+        self.returns.reserve(decisions);
+        self
+    }
+
+    /// The wrapped policy.
+    #[must_use]
+    pub const fn policy(&self) -> &crate::runtime::RuntimePolicy {
+        &self.policy
+    }
+
+    /// Number of distinct entities seen so far.
+    #[must_use]
+    pub fn entities(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Reset every entity's recurrent state to zero without freeing it (`0` allocations).
+    pub fn reset_states(&mut self) {
+        for st in &mut self.states {
+            st.reset();
+        }
+    }
+
+    /// Advance the entity of `rec` by one step and return `(value, head logits)`.
+    ///
+    /// Allocates only the first time an entity is seen. Missing trailing features are zero-filled.
+    pub fn step_record(
+        &mut self,
+        rec: &crate::tape::TapeRecordRef<'_>,
+    ) -> Result<(f32, &[f32]), crate::policy::PolicyError> {
+        let slot = self.slot_for(rec);
+        let n = rec.copy_features_into(&mut self.obs);
+        self.obs[n..].fill(0.0);
+        let dim = self
+            .policy
+            .head_output_dim(self.head_idx)
+            .unwrap_or(0)
+            .min(self.logits.len());
+        let (value, _) = self.policy.step_head(
+            self.head_idx,
+            &self.obs,
+            &mut self.states[slot],
+            self.budget,
+            &mut self.logits,
+        )?;
+        Ok((value, &self.logits[..dim]))
+    }
+
+    fn slot_for(&mut self, rec: &crate::tape::TapeRecordRef<'_>) -> usize {
+        let key = (self.entity_key)(rec);
+        if let Some(&s) = self.slots.get(&key) {
+            return s;
+        }
+        let s = self.states.len();
+        self.states.push(self.policy.new_state(1));
+        self.slots.insert(key, s);
+        s
+    }
+
+    /// One-pass correlated lockbox evaluation.
+    ///
+    /// Joins `Reward` records onto `Decision` records by `decision_seq` (like
+    /// [`Wt02LockboxEvaluator::evaluate_correlated`]), steps the policy on **every** decision in
+    /// tape order, and calls `score_fn(&decision, head_logits, value, joined_reward)` for matched
+    /// decisions. Decisions that fail to step count as unmatched.
+    pub fn evaluate_correlated<'a, F>(
+        &mut self,
+        records: &[&'a [u8]],
+        trim_top_k: usize,
+        mut score_fn: F,
+    ) -> CorrelatedEvalReport
+    where
+        F: FnMut(&crate::tape::TapeRecordRef<'a>, &[f32], f32, f32) -> f32,
+    {
+        use crate::tape::{RecordKind, TapeRecordRef};
+
+        self.rewards_by_seq.clear();
+        self.returns.clear();
+        let mut rewards_seen = 0usize;
+        for raw in records {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind == RecordKind::Reward {
+                rewards_seen += 1;
+                if let Some(seq) = rec.correlated_decision_seq() {
+                    *self.rewards_by_seq.entry(seq).or_insert(0.0) += rec.reward;
+                }
+            }
+        }
+
+        let mut decisions_seen = 0usize;
+        let mut unmatched_decisions = 0usize;
+        for raw in records {
+            let Ok(rec) = TapeRecordRef::decode(raw) else {
+                continue;
+            };
+            if rec.kind != RecordKind::Decision {
+                continue;
+            }
+            decisions_seen += 1;
+            let joined = rec
+                .decision_seq()
+                .and_then(|seq| self.rewards_by_seq.get(&seq).copied());
+            let Ok((value, logits)) = self.step_record(&rec) else {
+                unmatched_decisions += 1;
+                continue;
+            };
+            match joined {
+                Some(r) => {
+                    let score = score_fn(&rec, logits, value, r);
+                    self.returns.push(score);
+                }
+                None => unmatched_decisions += 1,
+            }
+        }
+
+        let matched_decisions = self.returns.len();
+        let summary = summarize_episodes_in_place(&mut self.returns, trim_top_k);
+        CorrelatedEvalReport {
+            summary,
+            decisions_seen,
+            rewards_seen,
+            matched_decisions,
+            unmatched_decisions,
+        }
+    }
+}

@@ -1,0 +1,593 @@
+//! `v0.9.6` fleet-feedback batch: strict promotion + ledger, configurable residual baselines,
+//! multi-action cartridges, and the load-once `PolicyTapeEvaluator` (alloc budget + bench).
+
+use std::alloc::System;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
+use watt_rl_sdk::{
+    append_fleet_correction_to, append_fleet_experiment_scoped_to, append_fleet_experiment_to,
+    detect_arch_label, fleet_counters_in, parse_record_line, read_fleet_incumbent_from,
+    stamp_wmd1_footer, strictly_beats, AutoRetrainConfig, CartridgeMultiEnv, CausalBaseline,
+    ChampionStore, ComputeBudget, CounterScope, DecisionHead, EvalSummary, ExperimentRecord,
+    ExperimentVerdict, FleetCorrection, HeadKind, MetricDirection, MultiHeadPolicy,
+    PolicyMetadata, PolicyTapeEvaluator, PromoteOutcome, RecordKind, RescoredPromote, Rng,
+    RollingCausalResidualizer, RuntimePolicy, TapeRecordBuilder, TapeRecordRef, TargetStage,
+};
+
+#[global_allocator]
+static ALLOC: Counting<System> = Counting(System);
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("watt_v096_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn rec(project: &str, cap: &str, verdict: ExperimentVerdict, score: f64) -> ExperimentRecord {
+    ExperimentRecord::new(
+        project,
+        "unified",
+        cap,
+        "run",
+        verdict,
+        "",
+        score,
+        0.5,
+        None,
+        MetricDirection::LowerIsBetter,
+        "mae",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Lineage / strict promotion
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn strictly_beats_ties_and_nan_lose() {
+    use MetricDirection::{HigherIsBetter as Hi, LowerIsBetter as Lo};
+    assert!(strictly_beats(0.9, Some(0.8), Hi));
+    assert!(!strictly_beats(0.8, Some(0.8), Hi));
+    assert!(!strictly_beats(0.7, Some(0.8), Hi));
+    assert!(strictly_beats(0.3, Some(0.4), Lo));
+    assert!(!strictly_beats(0.445, Some(0.385), Lo));
+    assert!(!strictly_beats(f64::NAN, Some(0.1), Hi));
+    assert!(strictly_beats(0.1, Some(f64::NAN), Hi));
+    assert!(strictly_beats(0.1, None, Hi));
+    assert!(!strictly_beats(f64::INFINITY, None, Hi));
+}
+
+#[test]
+fn ledger_round_trip_corrections_incumbent_and_capability_counters() {
+    let dir = tmp_dir("ledger");
+    let p = "twetch-rl";
+
+    // Interleaved capabilities with per-capability counters.
+    let a1 = append_fleet_experiment_scoped_to(
+        &dir,
+        &rec(p, "nft_true_value", ExperimentVerdict::Promoted, 0.385).with_job_id("job-1").with_arch("wrl7_multihead"),
+        CounterScope::Capability,
+    )
+    .unwrap();
+    let b1 = append_fleet_experiment_scoped_to(
+        &dir,
+        &rec(p, "feed_ranker", ExperimentVerdict::Promoted, 0.2),
+        CounterScope::Capability,
+    )
+    .unwrap();
+    let a2 = append_fleet_experiment_scoped_to(
+        &dir,
+        &rec(p, "nft_true_value", ExperimentVerdict::Promoted, 0.445),
+        CounterScope::Capability,
+    )
+    .unwrap();
+    assert_eq!((a1.generation, a1.experiment_seq), (1, 1));
+    assert_eq!((b1.generation, b1.experiment_seq), (1, 1));
+    assert_eq!((a2.generation, a2.experiment_seq), (2, 2));
+    assert_eq!(fleet_counters_in(&dir, p, "unified", Some("nft_true_value")), (2, 2));
+    assert_eq!(fleet_counters_in(&dir, p, "unified", None), (2, 2));
+
+    // Parse round trip (job_id + arch survive).
+    let line = std::fs::read_to_string(dir.join("twetch-rl.jsonl")).unwrap();
+    let first = parse_record_line(line.lines().next().unwrap()).unwrap();
+    assert_eq!(first.job_id.as_deref(), Some("job-1"));
+    assert_eq!(first.arch, "wrl7_multihead");
+    assert_eq!(first.verdict, ExperimentVerdict::Promoted);
+    assert!((first.score - 0.385).abs() < 1e-12);
+    assert_eq!(first.direction, MetricDirection::LowerIsBetter);
+
+    // Incumbent = latest promoted (gen 2, the regression)...
+    let inc = read_fleet_incumbent_from(&dir, p, "unified", "nft_true_value").unwrap();
+    assert_eq!(inc.generation, 2);
+
+    // ...until an append-only correction demotes it; then gen 1 is the incumbent again.
+    append_fleet_correction_to(
+        &dir,
+        &FleetCorrection::new(
+            p,
+            "unified",
+            "nft_true_value",
+            a2.experiment_seq,
+            ExperimentVerdict::Rejected,
+            "regression: MAE 0.385 -> 0.445",
+        ),
+    )
+    .unwrap();
+    let inc = read_fleet_incumbent_from(&dir, p, "unified", "nft_true_value").unwrap();
+    assert_eq!((inc.generation, inc.experiment_seq), (1, 1));
+    // Correction lines never count as experiments.
+    assert_eq!(fleet_counters_in(&dir, p, "unified", Some("nft_true_value")), (2, 2));
+    let next = append_fleet_experiment_scoped_to(
+        &dir,
+        &rec(p, "nft_true_value", ExperimentVerdict::Held, 0.39),
+        CounterScope::Capability,
+    )
+    .unwrap();
+    assert_eq!((next.generation, next.experiment_seq), (2, 3));
+    assert!(read_fleet_incumbent_from(&dir, p, "unified", "missing").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn wrl7_bytes(obs: usize, hidden: usize, layers: usize, seed: f32) -> Vec<u8> {
+    let w = |n: usize, k: f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((((i * 7919) % 97) as f32) / 97.0 - 0.5) * k * seed)
+            .collect()
+    };
+    let scale = 1.0 / (hidden as f32).sqrt();
+    let heads = vec![
+        DecisionHead::with_kind("action", HeadKind::Discrete, 6, hidden, w(6 * hidden, scale), vec![0.0; 6]).unwrap(),
+        DecisionHead::with_kind("size", HeadKind::Continuous, 1, hidden, w(hidden, scale), vec![0.0]).unwrap(),
+    ];
+    let p = MultiHeadPolicy::new(
+        obs,
+        hidden,
+        layers,
+        w(hidden * obs, 1.0 / (obs as f32).sqrt()),
+        vec![0.0; hidden],
+        (0..layers).map(|_| w(3 * hidden * hidden, scale)).collect(),
+        (0..layers).map(|_| vec![0.0; 3 * hidden]).collect(),
+        heads,
+        w(hidden, scale),
+        0.0,
+    )
+    .unwrap();
+    let mut bytes = p.to_bytes();
+    let meta = PolicyMetadata {
+        obs_dim: obs as u32,
+        hidden_size: hidden as u32,
+        num_layers: layers as u16,
+        num_actions: 6,
+        schema_hash: 0xA5A5,
+        ..PolicyMetadata::default()
+    };
+    stamp_wmd1_footer(&mut bytes, meta).unwrap();
+    bytes
+}
+
+#[test]
+fn promote_if_strictly_better_uses_rescored_incumbent_and_ledger_generation() {
+    let dir = tmp_dir("promote");
+    let lineage = dir.join("lineage");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("asg", "repo");
+    let cand = wrl7_bytes(8, 16, 1, 1.0);
+    assert_eq!(detect_arch_label(&cand), "wrl7_multihead");
+
+    // Ledger is already at gen 8 (store unseeded): first promotion must be gen 9, not gen 1.
+    for _ in 0..8 {
+        append_fleet_experiment_to(&lineage, &rec("asg", "alerts", ExperimentVerdict::Promoted, 0.5)).unwrap();
+    }
+    let exp = rec("asg", "alerts", ExperimentVerdict::Held, 0.0);
+    let d = store
+        .promote_if_strictly_better(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.40, None, MetricDirection::LowerIsBetter),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap();
+    assert_eq!(d.outcome, PromoteOutcome::Promoted { generation: 9 });
+    assert_eq!(d.record.generation, 9);
+    assert_eq!(d.record.arch, "wrl7_multihead");
+    assert_eq!(store.champion_generation(), 9);
+
+    // A champion now exists: omitting the re-scored incumbent is an error.
+    let err = store
+        .promote_if_strictly_better(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.1, None, MetricDirection::LowerIsBetter),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Tie on the current lockbox -> rejected, generation unchanged.
+    let tie = store
+        .promote_if_strictly_better(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.40, Some(0.40), MetricDirection::LowerIsBetter),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap();
+    assert_eq!(tie.outcome, PromoteOutcome::RejectedDidNotBeatChampion);
+    assert_eq!(tie.verdict, ExperimentVerdict::Rejected);
+    assert_eq!(tie.record.generation, 9);
+    assert_eq!(store.champion_generation(), 9);
+
+    // LCB variant: strict scalar beat but paired gate fails -> rejected.
+    let cand_r = vec![0.0f32; 40];
+    let inc_r = vec![0.0f32; 40];
+    let lcb = store
+        .promote_if_lcb_and_strictly_better(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.30, Some(0.40), MetricDirection::LowerIsBetter)
+                .with_paired_returns(&cand_r, &inc_r),
+            &watt_rl_sdk::LcbGate::new(30, 1.96, 0.0001),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap();
+    assert!(!lcb.lcb.unwrap().passed);
+    assert_eq!(lcb.verdict, ExperimentVerdict::Rejected);
+
+    // Live guard -> held.
+    let mut live = cfg.clone();
+    live.target_stage = TargetStage::Live;
+    let held = store
+        .promote_if_strictly_better(
+            &live,
+            &RescoredPromote::new(&cand, 0.30, Some(0.40), MetricDirection::LowerIsBetter),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap();
+    assert_eq!(held.verdict, ExperimentVerdict::Held);
+    assert_eq!(held.outcome, PromoteOutcome::RejectedLiveGuard);
+
+    // Strict beat -> gen 10.
+    let win = store
+        .promote_if_strictly_better(
+            &cfg,
+            &RescoredPromote::new(&cand, 0.30, Some(0.40), MetricDirection::LowerIsBetter),
+            &exp,
+            Some(&lineage),
+        )
+        .unwrap();
+    assert_eq!(win.outcome, PromoteOutcome::Promoted { generation: 10 });
+    let inc = read_fleet_incumbent_from(&lineage, "asg", "unified", "alerts").unwrap();
+    assert_eq!(inc.generation, 10);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn promote_if_better_rejects_ties_with_default_delta() {
+    let dir = tmp_dir("tie");
+    let store = ChampionStore::open(&dir).unwrap();
+    let cfg = AutoRetrainConfig::default_for("asg", "repo");
+    assert_eq!(cfg.min_improvement_delta, 0.0);
+    let ev = EvalSummary {
+        num_episodes: 100,
+        num_active: 100,
+        mean_return: 11.59377,
+        median_return: 11.59377,
+        median_active_return: 11.59377,
+        trimmed_mean_top_k: 11.59377,
+        win_rate: 0.9,
+        active_rate: 1.0,
+        max_drawdown: 0.0,
+        worst_episode: 0.0,
+        best_episode: 20.0,
+    };
+    let out = store.promote_if_better(&cfg, b"WRL6-tie", &ev, Some(&ev)).unwrap();
+    assert_eq!(out, PromoteOutcome::RejectedDidNotBeatChampion);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Residual baselines
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn residualizer_baselines_are_causal_and_zero_alloc() {
+    assert_installed();
+    let series = [10.0f32, 20.0, 30.0, 100.0, 40.0, 50.0, 60.0, 70.0];
+
+    let mut med = RollingCausalResidualizer::with_baseline(3, CausalBaseline::RollingMedian);
+    let bases: Vec<f32> = series.iter().map(|&t| med.residualize_and_observe(t).1).collect();
+    // median of [10]=10, [10,20]=15, [10,20,30]=20, [20,30,100]=30, [30,100,40]=40 ...
+    assert_eq!(&bases[..6], &[0.0, 10.0, 15.0, 20.0, 30.0, 40.0]);
+
+    let mut last = RollingCausalResidualizer::with_baseline(1, CausalBaseline::LastValue);
+    let (r, b) = last.residualize_and_observe(5.0);
+    assert_eq!((r, b), (5.0, 0.0));
+    assert_eq!(last.residualize_and_observe(8.0), (3.0, 5.0));
+
+    let mut ew = RollingCausalResidualizer::with_baseline(1, CausalBaseline::Ewma { alpha: 0.5 });
+    ew.residualize_and_observe(10.0);
+    assert_eq!(ew.residualize_and_observe(20.0).1, 10.0);
+    assert_eq!(ew.residualize_and_observe(0.0).1, 15.0);
+
+    let mut seas = RollingCausalResidualizer::with_baseline(2, CausalBaseline::SeasonalLag { lag: 7 });
+    assert_eq!(seas.window(), 7);
+    for d in 0..7 {
+        seas.residualize_and_observe(d as f32);
+    }
+    // Day 7 is compared against day 0 (lag 7), day 8 against day 1.
+    assert_eq!(seas.residualize_and_observe(100.0).1, 0.0);
+    assert_eq!(seas.residualize_and_observe(100.0).1, 1.0);
+
+    let mut fixed = RollingCausalResidualizer::with_baseline(4, CausalBaseline::Fixed(2.5));
+    assert_eq!(fixed.residualize_and_observe(3.0), (0.5, 2.5));
+
+    // Default stays the v0.9.5 rolling mean.
+    let mut mean = RollingCausalResidualizer::new(3);
+    assert_eq!(mean.baseline_kind(), CausalBaseline::RollingMean);
+    mean.residualize_and_observe(10.0);
+    assert_eq!(mean.residualize_and_observe(20.0).1, 10.0);
+
+    let ((), allocs) = count_allocs(|| {
+        for _ in 0..1000 {
+            for &t in &series {
+                let _ = med.residualize_and_observe(t);
+                let _ = seas.residualize_and_observe(t);
+                let _ = ew.residualize_and_observe(t);
+            }
+        }
+    });
+    assert_eq!(allocs, 0, "residualize_and_observe must stay 0-alloc for every baseline");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Multi-action cartridge export
+// ---------------------------------------------------------------------------------------------
+
+struct ThreeHeadWorld {
+    t: u32,
+}
+
+impl CartridgeMultiEnv for ThreeHeadWorld {
+    fn create(_seed: u64, _param0: i32) -> Self {
+        Self { t: 0 }
+    }
+    fn obs_dim(&self) -> usize {
+        2
+    }
+    fn num_action_heads(&self) -> usize {
+        3
+    }
+    fn reset(&mut self, _rng: &mut Rng, obs_out: &mut [f32]) {
+        self.t = 0;
+        obs_out.fill(0.0);
+    }
+    fn step(&mut self, actions: &[i32], _rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool) {
+        self.t += 1;
+        obs_out[0] = actions.iter().sum::<i32>() as f32;
+        obs_out[1] = self.t as f32;
+        (actions[2] as f32, self.t >= 4)
+    }
+}
+
+watt_rl_sdk::export_cabi_env!(multi sdk_v096_multi, ThreeHeadWorld);
+
+#[allow(unsafe_code)]
+extern "C" {
+    fn sdk_v096_multi_create(seed: u64, param0: i32) -> *mut core::ffi::c_void;
+    fn sdk_v096_multi_free(env: *mut core::ffi::c_void);
+    fn sdk_v096_multi_reset(env: *mut core::ffi::c_void, obs_out: *mut f32);
+    fn sdk_v096_multi_step(
+        env: *mut core::ffi::c_void,
+        actions: *const i32,
+        obs_out: *mut f32,
+        reward_out: *mut f32,
+        done_out: *mut u8,
+    );
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn export_cabi_env_multi_passes_every_action_head() {
+    let mut obs = [0.0f32; 2];
+    let mut rew = 0.0f32;
+    let mut done = 0u8;
+    let acts = [1i32, 2, 3];
+    // SAFETY: exercising the exported C ABI with valid, correctly sized buffers.
+    unsafe {
+        let env = sdk_v096_multi_create(7, 0);
+        sdk_v096_multi_reset(env, obs.as_mut_ptr());
+        sdk_v096_multi_step(env, acts.as_ptr(), obs.as_mut_ptr(), &mut rew, &mut done);
+        assert_eq!((obs[0], obs[1], rew, done), (6.0, 1.0, 3.0, 0));
+        for _ in 0..3 {
+            sdk_v096_multi_step(env, acts.as_ptr(), obs.as_mut_ptr(), &mut rew, &mut done);
+        }
+        assert_eq!(done, 1);
+        assert_eq!(obs, [0.0, 0.0], "auto-reset after done");
+        sdk_v096_multi_free(env);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. PolicyTapeEvaluator: correctness, alloc budget, before/after throughput
+// ---------------------------------------------------------------------------------------------
+
+/// Interleaved decisions for `entities` entities + correlated delayed rewards.
+fn lockbox_tape(n_decisions: usize, entities: u32, obs: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(n_decisions * 2);
+    let mut feats = vec![0.0f32; obs];
+    for i in 0..n_decisions {
+        let seq = i as u64 + 1;
+        for (j, f) in feats.iter_mut().enumerate() {
+            *f = (((i * 31 + j * 17) % 23) as f32) / 23.0 - 0.5;
+        }
+        let mut buf = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Decision, 1_760_000_000_000 + i as i64)
+            .tenant(i as u32 % entities)
+            .stream(1)
+            .schema_hash(0xA5A5)
+            .features(&feats)
+            .actions(&[(i % 6) as i32])
+            .decision_seq(seq)
+            .encode_into(&mut buf)
+            .unwrap();
+        out.push(buf);
+        let mut rbuf = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Reward, 1_760_000_000_000 + i as i64)
+            .tenant(i as u32 % entities)
+            .stream(1)
+            .actions(&[seq as u32 as i32, (seq >> 32) as u32 as i32])
+            .reward(if i % 3 == 0 { 1.0 } else { -0.25 })
+            .encode_into(&mut rbuf)
+            .unwrap();
+        out.push(rbuf);
+    }
+    out
+}
+
+fn score(_rec: &TapeRecordRef<'_>, logits: &[f32], _value: f32, reward: f32) -> f32 {
+    let mut best = 0usize;
+    for (i, &l) in logits.iter().enumerate() {
+        if l > logits[best] {
+            best = i;
+        }
+    }
+    if best.is_multiple_of(2) {
+        reward
+    } else {
+        -reward
+    }
+}
+
+#[test]
+fn policy_tape_evaluator_matches_manual_stepping_and_is_zero_alloc_on_repeat() {
+    assert_installed();
+    let bytes = wrl7_bytes(16, 32, 2, 1.0);
+    let tape = lockbox_tape(600, 5, 16);
+    let refs: Vec<&[u8]> = tape.iter().map(Vec::as_slice).collect();
+
+    let mut ev = PolicyTapeEvaluator::from_bytes_verified(&bytes, 0xA5A5, 16, ComputeBudget::fast())
+        .unwrap()
+        .with_capacity(8, 1024);
+    let rep = ev.evaluate_correlated(&refs, 0, score);
+    assert_eq!(rep.decisions_seen, 600);
+    assert_eq!(rep.rewards_seen, 600);
+    assert_eq!(rep.matched_decisions, 600);
+    assert_eq!(ev.entities(), 5);
+
+    // Manual reference: one policy, one state per tenant, step every decision in order.
+    let (pol, _) = RuntimePolicy::from_bytes_verified(&bytes, 0xA5A5, 16, false).unwrap();
+    let mut states: Vec<_> = (0..5).map(|_| pol.new_state(1)).collect();
+    let mut obs = [0.0f32; 16];
+    let mut logits = [0.0f32; 6];
+    let mut manual = Vec::new();
+    for raw in &refs {
+        let r = TapeRecordRef::decode(raw).unwrap();
+        if r.kind != RecordKind::Decision {
+            continue;
+        }
+        r.copy_features_into(&mut obs);
+        let (v, _) = pol
+            .step_vector(&obs, &mut states[r.tenant_id as usize], ComputeBudget::fast(), &mut logits)
+            .unwrap();
+        let i = r.decision_seq().unwrap() - 1;
+        let reward = if i % 3 == 0 { 1.0 } else { -0.25 };
+        manual.push(score(&r, &logits, v, reward));
+    }
+    let manual_sum = watt_rl_sdk::summarize_episodes(&manual, 0);
+    assert!((rep.summary.mean_return - manual_sum.mean_return).abs() < 1e-6);
+
+    // Allocation budget: a repeat evaluation (same entities) performs 0 heap allocations.
+    ev.reset_states();
+    let (rep2, allocs) = count_allocs(|| ev.evaluate_correlated(&refs, 0, score));
+    assert_eq!(allocs, 0, "repeat PolicyTapeEvaluator::evaluate_correlated must be 0-alloc");
+    assert!((rep2.summary.mean_return - rep.summary.mean_return).abs() < 1e-6);
+}
+
+/// `cargo test --release -p watt-rl-sdk --test v096_fleet_feedback -- --ignored --nocapture`
+#[test]
+#[ignore = "release-mode throughput bench"]
+fn bench_wrl7_lockbox_eval_before_after() {
+    for &(obs, hidden) in &[(32usize, 128usize), (64, 256)] {
+        let bytes = wrl7_bytes(obs, hidden, 2, 1.0);
+        let n_big = 20_000usize;
+        let tape = lockbox_tape(n_big, 64, obs);
+        let refs: Vec<&[u8]> = tape.iter().map(Vec::as_slice).collect();
+
+        // Baseline-only: decode + join, no model.
+        let t0 = Instant::now();
+        let base = watt_rl_sdk::Wt02LockboxEvaluator::evaluate_correlated(&refs, 0, |_, r| r);
+        let base_rps = base.matched_decisions as f64 / t0.elapsed().as_secs_f64();
+
+        // BEFORE (per-record model load + fresh state, the pattern found in fleet eval code).
+        let n_small = 400usize;
+        let small: Vec<&[u8]> = refs[..n_small * 2].to_vec();
+        let mut obs_buf = vec![0.0f32; obs];
+        let mut logits = vec![0.0f32; 6];
+        let t0 = Instant::now();
+        let (before, before_allocs) = count_allocs(|| {
+            watt_rl_sdk::Wt02LockboxEvaluator::evaluate_correlated(&small, 0, |r, reward| {
+                let (pol, _) = RuntimePolicy::from_bytes_verified(&bytes, 0xA5A5, obs, false).unwrap();
+                let mut st = pol.new_state(1);
+                r.copy_features_into(&mut obs_buf);
+                let (v, _) = pol.step_vector(&obs_buf, &mut st, ComputeBudget::fast(), &mut logits).unwrap();
+                score(r, &logits, v, reward)
+            })
+        });
+        let before_rps = before.matched_decisions as f64 / t0.elapsed().as_secs_f64();
+
+        // BEFORE-2 (shared model, but replays the entity's full history per decision).
+        let t0 = Instant::now();
+        let (pol, _) = RuntimePolicy::from_bytes_verified(&bytes, 0xA5A5, obs, false).unwrap();
+        let decisions: Vec<TapeRecordRef<'_>> = small
+            .iter()
+            .filter_map(|b| TapeRecordRef::decode(b).ok())
+            .filter(|r| r.kind == RecordKind::Decision)
+            .collect();
+        let mut st = pol.new_state(1);
+        let mut replay_n = 0usize;
+        for (i, d) in decisions.iter().enumerate() {
+            st.reset();
+            for prev in decisions[..=i].iter().filter(|p| p.tenant_id == d.tenant_id) {
+                prev.copy_features_into(&mut obs_buf);
+                let _ = pol.step_vector(&obs_buf, &mut st, ComputeBudget::fast(), &mut logits).unwrap();
+            }
+            replay_n += 1;
+        }
+        let replay_rps = replay_n as f64 / t0.elapsed().as_secs_f64();
+
+        // AFTER: PolicyTapeEvaluator (load once, per-entity state, one pass).
+        let mut ev = PolicyTapeEvaluator::from_bytes_verified(&bytes, 0xA5A5, obs, ComputeBudget::fast())
+            .unwrap()
+            .with_capacity(64, n_big);
+        let _ = ev.evaluate_correlated(&refs, 0, score); // warm (allocates entity states once)
+        let mut lat = Vec::with_capacity(5);
+        let mut after_allocs = 0;
+        let mut matched = 0usize;
+        for _ in 0..5 {
+            ev.reset_states();
+            let t0 = Instant::now();
+            let (rep, a) = count_allocs(|| ev.evaluate_correlated(&refs, 0, score));
+            lat.push(t0.elapsed().as_secs_f64());
+            after_allocs += a;
+            matched = rep.matched_decisions;
+        }
+        lat.sort_by(f64::total_cmp);
+        let after_rps = matched as f64 / lat[lat.len() / 2];
+        let per_rec_ns_p50 = lat[lat.len() / 2] * 1e9 / matched as f64;
+        let per_rec_ns_max = lat[lat.len() - 1] * 1e9 / matched as f64;
+        eprintln!(
+            "[bench v0.9.6] WRL7 obs={obs} H={hidden} L=2 heads=2 | baseline-only {base_rps:.0} rec/s | \
+             before(per-record load) {before_rps:.0} rec/s, {:.1} allocs/rec | \
+             before(history replay, n={n_small}) {replay_rps:.0} rec/s | \
+             after PolicyTapeEvaluator {after_rps:.0} rec/s (p50 {per_rec_ns_p50:.0} ns/rec, max-of-5 {per_rec_ns_max:.0} ns/rec), {} allocs over 5 passes | speedup {:.0}x",
+            before_allocs as f64 / before.matched_decisions as f64,
+            after_allocs,
+            after_rps / before_rps,
+        );
+        assert_eq!(after_allocs, 0);
+    }
+}

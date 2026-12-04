@@ -68,7 +68,8 @@ pub use guard::{
 
 pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
-    ChampionStore, PromoteOutcome, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
+    ChampionStore, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts,
+    RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
@@ -85,8 +86,11 @@ pub use deltanet::{
     DELTANET_MAX_MOE_EXPERTS,
 };
 pub use lineage::{
-    append_fleet_experiment, append_fleet_experiment_to, compute_intelligence_elo,
-    fleet_lineage_dir, fleet_lineage_path, ExperimentRecord, ExperimentVerdict,
+    append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
+    append_fleet_experiment_scoped_to, append_fleet_experiment_to, compute_intelligence_elo,
+    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, parse_record_line,
+    read_fleet_incumbent, read_fleet_incumbent_from, strictly_beats, CounterScope,
+    ExperimentRecord, ExperimentVerdict, FleetCorrection,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
@@ -99,11 +103,12 @@ pub use engine::{
     VerifiedEngine, VerifiedPolicy,
 };
 pub use env::{
-    CartridgeEnv, CartridgeEnvAdapter, Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
+    CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, Env, EnvSpec,
+    EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
 pub use eval::{
     latency_decay_ok, summarize_episodes, summarize_episodes_in_place, CorrelatedEvalReport,
-    EvalSummary, Wt02LockboxEvaluator,
+    tenant_stream_entity_key, EvalSummary, PolicyTapeEvaluator, Wt02LockboxEvaluator,
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
@@ -117,13 +122,13 @@ pub use math::{
     normalize_obs_f32,
 };
 pub use meta::{
-    sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
+    detect_arch_label, sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
     PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
 };
 pub use metrics::{
     best_f_beta, confusion_at_threshold, doubly_robust_estimate, expected_calibration_error,
     fit_temperature, ips_estimate, roc_auc, snips_estimate, trimmed_mean, BestFBeta,
-    ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate, RollingCausalResidualizer,
+    CausalBaseline, ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate, RollingCausalResidualizer,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
@@ -174,7 +179,7 @@ pub use tape::{
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 pub use train::{
     ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
-    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig,
+    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig, WT02_ALL_STREAMS,
 };
 pub use transformer::{
     SetTransformer, SetTransformerLayer, SetTransformerScratch, MAX_SET_ENTITIES, MAX_SET_LAYERS,
@@ -313,8 +318,25 @@ macro_rules! export_watt_cabi {
 ///   and `watt_env_step`.
 /// - `export_cabi_env!(my_prefix, MyWorld);` exports `{my_prefix}_create`, `{my_prefix}_free`,
 ///   `{my_prefix}_reset`, and `{my_prefix}_step`.
+/// - `v0.9.6` multi-action: `export_cabi_env!(multi MyWorld);` /
+///   `export_cabi_env!(multi my_prefix, MyWorld);` export a [`CartridgeMultiEnv`] (one `i32`
+///   per action head) through [`export_watt_ppo_cabi_multi!`], the blessed multi-action path.
 #[macro_export]
 macro_rules! export_cabi_env {
+    (multi $prefix:ident, $env_ty:ty $(,)?) => {
+        $crate::export_watt_ppo_cabi_multi!(
+            $prefix,
+            $crate::CartridgeMultiEnvAdapter<$env_ty>,
+            |seed: u64, param0: i32| {
+                $crate::CartridgeMultiEnvAdapter(
+                    <$env_ty as $crate::CartridgeMultiEnv>::create(seed, param0),
+                )
+            }
+        );
+    };
+    (multi $env_ty:ty $(,)?) => {
+        $crate::export_cabi_env!(multi watt_env, $env_ty);
+    };
     ($env_ty:ty $(,)?) => {
         $crate::export_cabi_env!(watt_env, $env_ty);
     };

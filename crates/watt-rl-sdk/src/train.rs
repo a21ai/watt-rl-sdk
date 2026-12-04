@@ -74,6 +74,11 @@ pub enum ContinuousHeadSpec {
     Csv(String),
 }
 
+/// Sentinel [`Wt02TrainConfig::stream`] value meaning "no stream filter: train on every
+/// stream" (`v0.9.6`). Serialized as `"stream":null`, which Watt Mission Control maps to
+/// omitting `--stream`.
+pub const WT02_ALL_STREAMS: u16 = u16::MAX;
+
 /// Typed config for `mode: "wt02"` (`watt-train train-wt02`).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -279,6 +284,23 @@ impl Default for Wt02TrainConfig {
 }
 
 impl Wt02TrainConfig {
+    /// Train on every stream (`"stream":null`, `v0.9.6`).
+    #[must_use]
+    pub const fn with_all_streams(mut self) -> Self {
+        self.stream = WT02_ALL_STREAMS;
+        self
+    }
+
+    /// Set an optional stream filter (`None` = every stream, `v0.9.6`).
+    #[must_use]
+    pub const fn with_stream(mut self, stream: Option<u16>) -> Self {
+        self.stream = match stream {
+            Some(s) => s,
+            None => WT02_ALL_STREAMS,
+        };
+        self
+    }
+
     /// Set explicit observation dimension (`obs_dim`).
     #[inline]
     #[must_use]
@@ -977,7 +999,15 @@ pub struct TrainJobSpec {
 }
 
 impl TrainJobSpec {
-    /// Build a zero-boilerplate `mode: "wt02"` training spec for `project` & `stream`.
+    /// Same as [`Self::wt02_default`] with an optional stream filter: `None` trains on every
+    /// stream (`"stream":null`, `v0.9.6`).
+    #[must_use]
+    pub fn wt02_for_stream(project: impl Into<String>, stream: Option<u16>) -> Self {
+        Self::wt02_default(project, stream.unwrap_or(WT02_ALL_STREAMS))
+    }
+
+    /// Build a zero-boilerplate `mode: "wt02"` training spec for `project` & `stream`
+    /// ([`WT02_ALL_STREAMS`] disables the stream filter).
     #[must_use]
     pub fn wt02_default(project: impl Into<String>, stream: u16) -> Self {
         let project = project.into();
@@ -1117,7 +1147,9 @@ impl TrainJobSpec {
                     idx += 2;
                 }
                 ("--stream" | "--stream-id", Some(v)) => {
-                    if let Ok(n) = v.parse() {
+                    if matches!(v, "all" | "none" | "*") {
+                        wt02.stream = WT02_ALL_STREAMS;
+                    } else if let Ok(n) = v.parse() {
                         wt02.stream = n;
                     }
                     idx += 2;
@@ -1347,10 +1379,15 @@ impl TrainJobSpec {
             Some(w) => {
                 out.push_str("{\"datasets_dir\":");
                 push_opt_str(&mut out, w.datasets_dir.as_deref());
+                out.push_str(",\"stream\":");
+                if w.stream == WT02_ALL_STREAMS {
+                    out.push_str("null");
+                } else {
+                    let _ = write!(out, "{}", w.stream);
+                }
                 let _ = write!(
                     out,
-                    ",\"stream\":{},\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":",
-                    w.stream,
+                    ",\"hidden\":{},\"layers\":{},\"epochs\":{},\"lr\":{},\"batch_size\":{},\"loops\":{},\"continuous_head\":",
                     w.hidden,
                     w.layers,
                     w.epochs,

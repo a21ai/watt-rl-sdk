@@ -279,3 +279,53 @@ impl<T: CartridgeEnv> Env for CartridgeEnvAdapter<T> {
         (rew, done, false)
     }
 }
+
+/// Safe multi-action (MultiDiscrete) cartridge trait (`v0.9.6`).
+///
+/// The multi-action counterpart of [`CartridgeEnv`]: implement it in 100% safe Rust and export
+/// the 4 `watt-train ppo-cabi` symbols with `export_cabi_env!(multi MyWorld);` (or
+/// `export_cabi_env!(multi my_prefix, MyWorld);`). `watt-train` passes one `i32` per action head
+/// (`--act-sizes 6,5,3`), borrowed zero-copy as `&[i32]`.
+pub trait CartridgeMultiEnv: Sized + Send + 'static {
+    /// Construct a new cartridge environment instance for `(seed, param0)`.
+    fn create(seed: u64, param0: i32) -> Self;
+
+    /// Observation vector width (`obs_out.len()`).
+    fn obs_dim(&self) -> usize;
+
+    /// Number of discrete action heads (`>= 1`).
+    fn num_action_heads(&self) -> usize;
+
+    /// Reset episode state and write initial observation into `obs_out[..obs_dim()]` (`0` allocs).
+    fn reset(&mut self, rng: &mut Rng, obs_out: &mut [f32]);
+
+    /// Advance one step with one action per head, write the next observation into `obs_out`,
+    /// and return `(reward, done)` (`0` allocs).
+    fn step(&mut self, actions: &[i32], rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+}
+
+/// Zero-cost adapter bridging any [`CartridgeMultiEnv`] into [`MultiActionEnv`] (`v0.9.6`).
+pub struct CartridgeMultiEnvAdapter<T: CartridgeMultiEnv>(pub T);
+
+impl<T: CartridgeMultiEnv> MultiActionEnv for CartridgeMultiEnvAdapter<T> {
+    #[inline]
+    fn obs_dim(&self) -> usize {
+        self.0.obs_dim()
+    }
+
+    #[inline]
+    fn num_action_heads(&self) -> usize {
+        self.0.num_action_heads()
+    }
+
+    #[inline]
+    fn reset(&mut self, rng: &mut Rng, obs: &mut [f32]) {
+        self.0.reset(rng, obs);
+    }
+
+    #[inline]
+    fn step(&mut self, actions: &[i32], rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
+        let (rew, done) = self.0.step(actions, rng, obs);
+        (rew, done, false)
+    }
+}

@@ -724,29 +724,72 @@ pub fn fit_temperature(logits: &[f32], labels: &[bool]) -> f32 {
     ((0.5 * (lo + hi)).exp() as f32).clamp(0.05, 10.0)
 }
 
-/// Strictly causal rolling-mean baseline residualizer (`v0.9.5`, `0` heap allocations after creation).
+/// Causal baseline subtracted by [`RollingCausalResidualizer`] (`v0.9.6`). Every variant only
+/// sees strictly prior observations.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CausalBaseline {
+    /// Mean of the last `window` observations (the `v0.9.5` behavior).
+    #[default]
+    RollingMean,
+    /// Median of the last `window` observations (robust to spikes).
+    RollingMedian,
+    /// Exponentially weighted mean with smoothing `alpha` in `(0, 1]` (window ignored).
+    Ewma { alpha: f32 },
+    /// The most recent prior observation (naive persistence forecast).
+    LastValue,
+    /// The observation exactly `lag` steps ago (seasonal naive, e.g. `lag = 7` for daily rows
+    /// with a weekly cycle); falls back to the rolling mean until `lag` rows were seen.
+    /// `window` is raised to at least `lag`.
+    SeasonalLag { lag: usize },
+    /// A fixed constant (e.g. a known long-run mean or `0.0` to disable residualization).
+    Fixed(f32),
+}
+
+/// Strictly causal rolling baseline residualizer (`0` heap allocations after construction).
 ///
-/// Computes `residual_t = target_t - mean(target_{t-W..t})` using ONLY strictly prior observations,
-/// eliminating target leakage when training continuous regression / forecast heads (`Shreddy's`,
-/// `Quant`, `ASG`).
+/// For every chronological target `y_t`, returns `y_t - baseline(y_{<t})` where the baseline is
+/// chosen by [`CausalBaseline`] (default: rolling mean), so training never leaks future targets.
 #[derive(Debug, Clone)]
 pub struct RollingCausalResidualizer {
     ring: Vec<f32>,
     pos: usize,
     count: usize,
     sum: f64,
+    kind: CausalBaseline,
+    ewma: Option<f32>,
+    last: Option<f32>,
+    scratch: Vec<f32>,
 }
 
 impl RollingCausalResidualizer {
-    /// Allocate a fixed-window causal residualizer (`window` clamped to `>= 1`).
+    /// Allocate a fixed-window causal rolling-mean residualizer (`window` clamped to `>= 1`).
     #[must_use]
     pub fn new(window: usize) -> Self {
-        let cap = window.max(1);
+        Self::with_baseline(window, CausalBaseline::RollingMean)
+    }
+
+    /// Allocate a residualizer with an explicit [`CausalBaseline`] (`v0.9.6`).
+    #[must_use]
+    pub fn with_baseline(window: usize, kind: CausalBaseline) -> Self {
+        let cap = match kind {
+            CausalBaseline::SeasonalLag { lag } => window.max(lag).max(1),
+            _ => window.max(1),
+        };
+        let scratch = if matches!(kind, CausalBaseline::RollingMedian) {
+            vec![0.0f32; cap]
+        } else {
+            Vec::new()
+        };
         Self {
             ring: vec![0.0f32; cap],
             pos: 0,
             count: 0,
             sum: 0.0,
+            kind,
+            ewma: None,
+            last: None,
+            scratch,
         }
     }
 
@@ -762,14 +805,56 @@ impl RollingCausalResidualizer {
         self.count
     }
 
-    /// Current causal baseline mean over strictly prior observations (`0.0` before first sample).
+    /// Configured baseline kind.
     #[inline]
     #[must_use]
-    pub fn baseline(&self) -> f32 {
+    pub const fn baseline_kind(&self) -> CausalBaseline {
+        self.kind
+    }
+
+    #[inline]
+    fn rolling_mean(&self) -> f32 {
         if self.count == 0 {
             0.0
         } else {
             (self.sum / (self.count as f64)) as f32
+        }
+    }
+
+    /// Current causal baseline over strictly prior observations (`0.0` before the first sample
+    /// for data-driven kinds; `0` heap allocations).
+    #[must_use]
+    pub fn baseline(&self) -> f32 {
+        match self.kind {
+            CausalBaseline::RollingMean | CausalBaseline::RollingMedian => self.rolling_mean(),
+            CausalBaseline::Ewma { .. } => self.ewma.unwrap_or(0.0),
+            CausalBaseline::LastValue => self.last.unwrap_or(0.0),
+            CausalBaseline::SeasonalLag { lag } => {
+                let cap = self.ring.len();
+                if lag >= 1 && self.count >= lag {
+                    self.ring[(self.pos + cap - lag) % cap]
+                } else {
+                    self.rolling_mean()
+                }
+            }
+            CausalBaseline::Fixed(v) => v,
+        }
+    }
+
+    fn current_baseline(&mut self) -> f32 {
+        if !matches!(self.kind, CausalBaseline::RollingMedian) || self.count == 0 {
+            return self.baseline();
+        }
+        let n = self.count;
+        let buf = &mut self.scratch[..n];
+        buf.copy_from_slice(&self.ring[..n]);
+        let mid = n / 2;
+        let (_, &mut hi, _) = buf.select_nth_unstable_by(mid, f32::total_cmp);
+        if n % 2 == 1 {
+            hi
+        } else {
+            let lo = buf[..mid].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            0.5 * (lo + hi)
         }
     }
 
@@ -780,14 +865,16 @@ impl RollingCausalResidualizer {
         self.pos = 0;
         self.count = 0;
         self.sum = 0.0;
+        self.ewma = None;
+        self.last = None;
     }
 
     /// Compute leak-free `(residual, causal_baseline)` for `target`, then push `target` into the
-    /// rolling window (`0` heap allocations). Non-finite targets yield `(0.0, baseline)` without
-    /// polluting the window.
+    /// history (`0` heap allocations). Non-finite targets yield `(0.0, baseline)` without
+    /// polluting the history.
     #[inline]
     pub fn residualize_and_observe(&mut self, target: f32) -> (f32, f32) {
-        let base = self.baseline();
+        let base = self.current_baseline();
         if !target.is_finite() {
             return (0.0, base);
         }
@@ -804,6 +891,14 @@ impl RollingCausalResidualizer {
         if self.pos == cap {
             self.pos = 0;
         }
+        if let CausalBaseline::Ewma { alpha } = self.kind {
+            let a = if alpha.is_finite() { alpha.clamp(1e-6, 1.0) } else { 1.0 };
+            self.ewma = Some(match self.ewma {
+                Some(prev) => a.mul_add(target - prev, prev),
+                None => target,
+            });
+        }
+        self.last = Some(target);
         (residual, base)
     }
 

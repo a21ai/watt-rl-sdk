@@ -128,6 +128,30 @@ impl ExperimentRecord {
         self
     }
 
+    /// Set or clear the Watt training `job_id` (`v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub fn with_job_id_opt(mut self, job_id: Option<impl Into<String>>) -> Self {
+        self.job_id = job_id.map(Into::into);
+        self
+    }
+
+    /// Override the architecture label (e.g. `"wrl7_multihead"`, `"deltanet"`, `v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = arch.into();
+        self
+    }
+
+    /// Override the verdict (`v0.9.6`).
+    #[inline]
+    #[must_use]
+    pub const fn with_verdict(mut self, verdict: ExperimentVerdict) -> Self {
+        self.verdict = verdict;
+        self
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_generation(mut self, generation: u64) -> Self {
@@ -292,10 +316,35 @@ pub fn append_fleet_experiment_to(
     dir: &Path,
     record: &ExperimentRecord,
 ) -> io::Result<ExperimentRecord> {
+    append_fleet_experiment_scoped_to(dir, record, CounterScope::Model)
+}
+
+/// Which ledger records share one `generation` / `experiment_seq` counter (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CounterScope {
+    /// One counter per `(project, model)` (the `v0.9.3`–`v0.9.5` behavior).
+    #[default]
+    Model,
+    /// One counter per `(project, model, capability)`, so heads of a unified multi-head model
+    /// (e.g. `nft_true_value` vs `feed_ranker`) never interleave generations.
+    Capability,
+}
+
+/// Same as [`append_fleet_experiment_to`] with an explicit [`CounterScope`] (`v0.9.6`).
+pub fn append_fleet_experiment_scoped_to(
+    dir: &Path,
+    record: &ExperimentRecord,
+    scope: CounterScope,
+) -> io::Result<ExperimentRecord> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.jsonl", sanitize_slug(&record.project)));
 
-    let (max_seq, max_promoted_gen) = scan_model_counters(&path, &record.project, &record.model);
+    let cap = match scope {
+        CounterScope::Model => None,
+        CounterScope::Capability => Some(record.capability.as_str()),
+    };
+    let (max_seq, max_promoted_gen) =
+        scan_counters(&path, &record.project, &record.model, cap);
 
     let mut finalized = record.clone();
     if finalized.ts_ms == 0 {
@@ -330,7 +379,21 @@ pub fn append_fleet_experiment_to(
     Ok(finalized)
 }
 
-fn scan_model_counters(path: &Path, project: &str, model: &str) -> (u64, u64) {
+/// Read `(max_experiment_seq, max_promoted_generation)` for `(project, model)` — or for
+/// `(project, model, capability)` when `capability` is `Some` — from the ledger in `dir`
+/// (`v0.9.6`). Correction lines are ignored.
+#[must_use]
+pub fn fleet_counters_in(
+    dir: &Path,
+    project: &str,
+    model: &str,
+    capability: Option<&str>,
+) -> (u64, u64) {
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
+    scan_counters(&path, project, model, capability)
+}
+
+fn scan_counters(path: &Path, project: &str, model: &str, capability: Option<&str>) -> (u64, u64) {
     let Ok(contents) = fs::read_to_string(path) else {
         return (0, 0);
     };
@@ -338,10 +401,19 @@ fn scan_model_counters(path: &Path, project: &str, model: &str) -> (u64, u64) {
     let mut max_promoted_gen = 0u64;
     let proj_needle = format!("\"project\":\"{}\"", escape_json(project));
     let model_needle = format!("\"model\":\"{}\"", escape_json(model));
+    let cap_needle = capability.map(|c| format!("\"capability\":\"{}\"", escape_json(c)));
 
     for line in contents.lines() {
         if !line.contains(&proj_needle) || !line.contains(&model_needle) {
             continue;
+        }
+        if line.contains(CORRECTION_KIND_NEEDLE) {
+            continue;
+        }
+        if let Some(ref cn) = cap_needle {
+            if !line.contains(cn.as_str()) {
+                continue;
+            }
         }
         if let Some(seq) = extract_u64_field(line, "\"experiment_seq\":") {
             max_seq = max_seq.max(seq);
@@ -358,9 +430,271 @@ fn scan_model_counters(path: &Path, project: &str, model: &str) -> (u64, u64) {
     (max_seq, max_promoted_gen)
 }
 
+const CORRECTION_KIND_NEEDLE: &str = "\"kind\":\"correction\"";
+
+/// Strict scalar beat in the metric's direction (`v0.9.6`).
+///
+/// - Ties lose (`candidate == incumbent` is **not** a beat).
+/// - A non-finite candidate always loses; a non-finite incumbent is beaten by any finite
+///   candidate.
+/// - `incumbent == None` (no incumbent exists yet) is beaten by any finite candidate.
+#[inline]
+#[must_use]
+pub fn strictly_beats(candidate: f64, incumbent: Option<f64>, direction: MetricDirection) -> bool {
+    if !candidate.is_finite() {
+        return false;
+    }
+    let Some(inc) = incumbent else {
+        return true;
+    };
+    if !inc.is_finite() {
+        return true;
+    }
+    match direction {
+        MetricDirection::HigherIsBetter => candidate > inc,
+        MetricDirection::LowerIsBetter => candidate < inc,
+    }
+}
+
+/// Append-only correction of an earlier ledger record (`v0.9.6`).
+///
+/// Lets operators fix false `promoted` rows (e.g. regressions promoted by a gate that only
+/// compared against a static baseline) without rewriting history. Readers such as
+/// [`read_fleet_incumbent_from`] apply corrections; counters ignore correction lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetCorrection {
+    /// UTC epoch milliseconds (auto-populated if `0`).
+    pub ts_ms: i64,
+    pub project: String,
+    pub model: String,
+    pub capability: String,
+    /// `experiment_seq` of the record being corrected.
+    pub corrects_experiment_seq: u64,
+    /// Verdict the corrected record should have carried (usually `Rejected` or `Held`).
+    pub corrected_verdict: ExperimentVerdict,
+    /// Human-readable reason (e.g. `"regression: MAE 0.385 -> 0.445 vs incumbent"`).
+    pub reason: String,
+}
+
+impl FleetCorrection {
+    #[must_use]
+    pub fn new(
+        project: impl Into<String>,
+        model: impl Into<String>,
+        capability: impl Into<String>,
+        corrects_experiment_seq: u64,
+        corrected_verdict: ExperimentVerdict,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            ts_ms: now_ms(),
+            project: project.into(),
+            model: model.into(),
+            capability: capability.into(),
+            corrects_experiment_seq,
+            corrected_verdict,
+            reason: reason.into(),
+        }
+    }
+
+    /// Single-line JSONL form (`"kind":"correction"`; deliberately carries no `verdict` or
+    /// `experiment_seq` key so older readers never count it as an experiment or promotion).
+    #[must_use]
+    pub fn to_json_line(&self) -> String {
+        let mut out = String::with_capacity(256);
+        let _ = write!(out, "{{\"ts_ms\":{},\"kind\":\"correction\",\"project\":\"", self.ts_ms);
+        push_json_esc(&mut out, &self.project);
+        out.push_str("\",\"model\":\"");
+        push_json_esc(&mut out, &self.model);
+        out.push_str("\",\"capability\":\"");
+        push_json_esc(&mut out, &self.capability);
+        let _ = write!(
+            out,
+            "\",\"corrects_experiment_seq\":{},\"corrected_verdict\":\"{}\",\"reason\":\"",
+            self.corrects_experiment_seq,
+            self.corrected_verdict.as_str()
+        );
+        push_json_esc(&mut out, &self.reason);
+        out.push_str("\"}");
+        out
+    }
+}
+
+/// Append a [`FleetCorrection`] to `~/.area21/lineage/<slug>.jsonl` (`v0.9.6`).
+pub fn append_fleet_correction(correction: &FleetCorrection) -> io::Result<FleetCorrection> {
+    append_fleet_correction_to(&fleet_lineage_dir(), correction)
+}
+
+/// Same as [`append_fleet_correction`], writing into an explicit directory `dir`.
+pub fn append_fleet_correction_to(
+    dir: &Path,
+    correction: &FleetCorrection,
+) -> io::Result<FleetCorrection> {
+    if correction.corrects_experiment_seq == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FleetCorrection.corrects_experiment_seq must be >= 1",
+        ));
+    }
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(&correction.project)));
+    let mut finalized = correction.clone();
+    if finalized.ts_ms == 0 {
+        finalized.ts_ms = now_ms();
+    }
+    let mut line = finalized.to_json_line();
+    line.push('\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.flush()?;
+    Ok(finalized)
+}
+
+/// Read the current incumbent for `(project, model, capability)` from `~/.area21/lineage`
+/// (`v0.9.6`). See [`read_fleet_incumbent_from`].
+#[must_use]
+pub fn read_fleet_incumbent(project: &str, model: &str, capability: &str) -> Option<ExperimentRecord> {
+    read_fleet_incumbent_from(&fleet_lineage_dir(), project, model, capability)
+}
+
+/// Read the latest `promoted` record for `(project, model, capability)` from the ledger in
+/// `dir`, skipping any record whose `experiment_seq` was later demoted by a
+/// [`FleetCorrection`] (`v0.9.6`). Returns `None` when no valid promotion exists.
+#[must_use]
+pub fn read_fleet_incumbent_from(
+    dir: &Path,
+    project: &str,
+    model: &str,
+    capability: &str,
+) -> Option<ExperimentRecord> {
+    let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
+    let contents = fs::read_to_string(path).ok()?;
+    let mut demoted: Vec<u64> = Vec::new();
+    let mut promoted: Vec<ExperimentRecord> = Vec::new();
+    for line in contents.lines() {
+        if extract_str_field(line, "\"project\":").as_deref() != Some(project)
+            || extract_str_field(line, "\"model\":").as_deref() != Some(model)
+            || extract_str_field(line, "\"capability\":").as_deref() != Some(capability)
+        {
+            continue;
+        }
+        if line.contains(CORRECTION_KIND_NEEDLE) {
+            if let Some(seq) = extract_u64_field(line, "\"corrects_experiment_seq\":") {
+                if extract_str_field(line, "\"corrected_verdict\":").as_deref() == Some("promoted") {
+                    demoted.retain(|&s| s != seq);
+                } else {
+                    demoted.push(seq);
+                }
+            }
+            continue;
+        }
+        if line.contains("\"verdict\":\"promoted\"") {
+            if let Some(rec) = parse_record_line(line) {
+                promoted.push(rec);
+            }
+        }
+    }
+    promoted
+        .into_iter()
+        .filter(|r| !demoted.contains(&r.experiment_seq))
+        .max_by(|a, b| {
+            a.generation
+                .cmp(&b.generation)
+                .then(a.experiment_seq.cmp(&b.experiment_seq))
+        })
+}
+
+/// Parse one ledger JSONL line written by [`ExperimentRecord::to_json_line`] (`v0.9.6`).
+#[must_use]
+pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
+    if line.contains(CORRECTION_KIND_NEEDLE) {
+        return None;
+    }
+    let verdict = match extract_str_field(line, "\"verdict\":")?.as_str() {
+        "promoted" => ExperimentVerdict::Promoted,
+        "held" => ExperimentVerdict::Held,
+        "rejected" => ExperimentVerdict::Rejected,
+        "baseline" => ExperimentVerdict::Baseline,
+        _ => return None,
+    };
+    Some(ExperimentRecord {
+        ts_ms: extract_f64_field(line, "\"ts_ms\":").map_or(0, |v| v as i64),
+        project: extract_str_field(line, "\"project\":")?,
+        model: extract_str_field(line, "\"model\":")?,
+        capability: extract_str_field(line, "\"capability\":").unwrap_or_default(),
+        run_id: extract_str_field(line, "\"run_id\":").unwrap_or_default(),
+        generation: extract_u64_field(line, "\"generation\":").unwrap_or(0),
+        experiment_seq: extract_u64_field(line, "\"experiment_seq\":").unwrap_or(0),
+        verdict,
+        arch: extract_str_field(line, "\"arch\":").unwrap_or_default(),
+        score: extract_f64_field(line, "\"score\":").unwrap_or(0.0),
+        baseline: extract_f64_field(line, "\"baseline\":").unwrap_or(0.0),
+        ceiling: extract_f64_field(line, "\"ceiling\":"),
+        direction: MetricDirection::parse_str(
+            &extract_str_field(line, "\"direction\":").unwrap_or_default(),
+        ),
+        metric_desc: extract_str_field(line, "\"metric_desc\":").unwrap_or_default(),
+        job_id: extract_str_field(line, "\"job_id\":"),
+        intelligence_elo: extract_f64_field(line, "\"intelligence_elo\":").unwrap_or(1000.0),
+    })
+}
+
+/// Find `key` at a JSON key position (preceded by `{` or `,`), so `"experiment_seq":` never
+/// matches inside `"corrects_experiment_seq":`.
+fn find_key(line: &str, key: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(key) {
+        let idx = from + rel;
+        if idx == 0 || matches!(bytes[idx - 1], b'{' | b',' | b' ') {
+            return Some(idx + key.len());
+        }
+        from = idx + 1;
+    }
+    None
+}
+
+fn extract_str_field(line: &str, key: &str) -> Option<String> {
+    let start = find_key(line, key)?;
+    let rest = line[start..].trim_start();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let cp = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_f64_field(line: &str, key: &str) -> Option<f64> {
+    let start = find_key(line, key)?;
+    let rest = line[start..].trim_start();
+    let end = rest
+        .bytes()
+        .position(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<f64>().ok()
+}
+
 fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
-    let idx = line.find(key)?;
-    let rest = line[idx + key.len()..].trim_start();
+    let start = find_key(line, key)?;
+    let rest = line[start..].trim_start();
     let end = rest
         .bytes()
         .position(|b| !b.is_ascii_digit())

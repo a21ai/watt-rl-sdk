@@ -58,6 +58,12 @@ impl TrainJobResponse {
             && self.exit_code.unwrap_or(0) == 0
     }
 
+    /// Human-readable failure summary including MC's stderr/stdout tails (`v0.9.6`).
+    #[must_use]
+    pub fn failure_summary(&self) -> String {
+        job_failure_message(self)
+    }
+
     /// Convert to [`SandboxJobStatus`] so existing `AutoLoopRunner::with_on_status` callbacks
     /// work seamlessly without breaking downstream signatures.
     #[must_use]
@@ -83,11 +89,56 @@ pub struct TrainRunResult {
     pub wall_secs: f64,
 }
 
+/// Default whole-request timeout for train artifact downloads, including the `302` follow to
+/// the presigned R2 URL (`v0.9.6`; the 45s API agent timed out on multi-MB checkpoints).
+pub const DEFAULT_TRAIN_ARTIFACT_TIMEOUT_SECS: u64 = 600;
+
+/// Default attempts for train artifact downloads (transient errors retried with backoff).
+pub const DEFAULT_TRAIN_ARTIFACT_ATTEMPTS: u32 = 4;
+
 /// First-class HTTP client for Watt Mission Control's `/v1/train/jobs` API.
 pub struct WattTrainClient {
     agent: ureq::Agent,
     jobs_url: String,
     auth_header: String,
+    artifact_timeout: Duration,
+    artifact_attempts: u32,
+    artifact_backoff: Duration,
+}
+
+/// Format a failed terminal job, including MC's stdout/stderr tails (`v0.9.6`).
+fn job_failure_message(done: &TrainJobStatus) -> String {
+    let mut msg = format!(
+        "train job {} failed (status={}, exit_code={:?}, error={:?}",
+        done.id, done.status, done.exit_code, done.error
+    );
+    if let Some(node) = done.node.as_deref() {
+        msg.push_str(", node=");
+        msg.push_str(node);
+    }
+    if let Some(u) = done.unschedulable.as_deref() {
+        msg.push_str(", unschedulable=");
+        msg.push_str(u);
+    }
+    msg.push(')');
+    for (label, tail) in [("stderr", &done.stderr_tail), ("stdout", &done.stdout_tail)] {
+        if let Some(t) = tail.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let start = t.len().saturating_sub(2000);
+            let start = (start..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(t.len());
+            msg.push_str("\n--- ");
+            msg.push_str(label);
+            msg.push_str(" tail ---\n");
+            msg.push_str(&t[start..]);
+        }
+    }
+    msg
+}
+
+fn is_transient_ureq(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Transport(_) => true,
+        ureq::Error::Status(code, _) => *code >= 500 || *code == 429 || *code == 408,
+    }
 }
 
 impl WattTrainClient {
@@ -100,7 +151,26 @@ impl WattTrainClient {
             agent,
             jobs_url,
             auth_header,
+            artifact_timeout: Duration::from_secs(DEFAULT_TRAIN_ARTIFACT_TIMEOUT_SECS),
+            artifact_attempts: DEFAULT_TRAIN_ARTIFACT_ATTEMPTS,
+            artifact_backoff: Duration::from_secs(1),
         }
+    }
+
+    /// Override the artifact download timeout (covers the redirect follow, `v0.9.6`).
+    #[must_use]
+    pub fn with_artifact_timeout(mut self, timeout: Duration) -> Self {
+        self.artifact_timeout = timeout.max(Duration::from_secs(1));
+        self
+    }
+
+    /// Override artifact download attempts (`>= 1`) and the initial backoff (doubles per retry,
+    /// capped at 30s, `v0.9.6`).
+    #[must_use]
+    pub fn with_artifact_retry(mut self, attempts: u32, initial_backoff: Duration) -> Self {
+        self.artifact_attempts = attempts.max(1);
+        self.artifact_backoff = initial_backoff;
+        self
     }
 
     /// Submit a native training job to `POST /v1/train/jobs`.
@@ -226,6 +296,12 @@ impl WattTrainClient {
     /// Download a produced artifact (e.g. `candidate.wrl6`) from
     /// `GET /v1/train/jobs/{id}/artifacts/{name}` (handles `302` redirect to presigned R2 GET URL,
     /// stripping `Authorization` on redirect).
+    ///
+    /// `v0.9.6`: both hops use the artifact timeout (default
+    /// [`DEFAULT_TRAIN_ARTIFACT_TIMEOUT_SECS`]) instead of the 45s API agent, and transient
+    /// failures (transport errors, `408`/`429`/`5xx`, truncated bodies) are retried up to
+    /// [`DEFAULT_TRAIN_ARTIFACT_ATTEMPTS`] times with exponential backoff, re-requesting a fresh
+    /// presigned URL each attempt.
     pub fn download_train_artifact(
         &self,
         job_id: &str,
@@ -235,36 +311,89 @@ impl WattTrainClient {
         let url = format!("{}/{job_id}/artifacts/{clean}", self.jobs_url);
         let no_redir_agent = ureq::AgentBuilder::new()
             .redirects(0)
-            .timeout(Duration::from_secs(120))
+            .timeout(self.artifact_timeout)
             .user_agent(crate::auth::USER_AGENT)
             .build();
+        let follow_agent = ureq::AgentBuilder::new()
+            .timeout(self.artifact_timeout)
+            .user_agent(crate::auth::USER_AGENT)
+            .build();
+        let mut backoff = self.artifact_backoff;
+        let mut last_err = String::new();
+        for attempt in 1..=self.artifact_attempts {
+            match self.download_artifact_once(&no_redir_agent, &follow_agent, &url) {
+                Ok(bytes) => return Ok(bytes),
+                Err((err, transient)) => {
+                    if !transient || attempt == self.artifact_attempts {
+                        return Err(if attempt > 1 {
+                            format!("{err} (after {attempt} attempts)")
+                        } else {
+                            err
+                        });
+                    }
+                    last_err = err;
+                    std::thread::sleep(backoff);
+                    backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn download_artifact_once(
+        &self,
+        no_redir_agent: &ureq::Agent,
+        follow_agent: &ureq::Agent,
+        url: &str,
+    ) -> Result<Vec<u8>, (String, bool)> {
         let resp = no_redir_agent
-            .get(&url)
+            .get(url)
             .set("Authorization", &self.auth_header)
             .call();
         let final_resp = match resp {
             Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
                 let loc = r
                     .header("Location")
-                    .ok_or_else(|| "train artifact redirect missing Location header".to_string())?
+                    .ok_or_else(|| {
+                        ("train artifact redirect missing Location header".to_string(), false)
+                    })?
                     .to_string();
-                self.agent.get(&loc).call().map_err(|e| {
-                    crate::auth::format_ureq_error("train artifact redirect download failed", e)
+                follow_agent.get(&loc).call().map_err(|e| {
+                    let transient = is_transient_ureq(&e);
+                    (
+                        crate::auth::format_ureq_error("train artifact redirect download failed", e),
+                        transient,
+                    )
                 })?
             }
             Ok(r) => r,
             Err(e) => {
-                return Err(crate::auth::format_ureq_error(
-                    "train artifact download failed",
-                    e,
+                let transient = is_transient_ureq(&e);
+                return Err((
+                    crate::auth::format_ureq_error("train artifact download failed", e),
+                    transient,
                 ));
             }
         };
-        let mut bytes = Vec::new();
+        let expected_len = final_resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let mut bytes = Vec::with_capacity(expected_len.unwrap_or(0));
         final_resp
             .into_reader()
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("train artifact read failed: {e}"))?;
+            .map_err(|e| (format!("train artifact read failed: {e}"), true))?;
+        if let Some(n) = expected_len {
+            if bytes.len() != n {
+                return Err((
+                    format!(
+                        "train artifact truncated: got {} of {n} bytes",
+                        bytes.len()
+                    ),
+                    true,
+                ));
+            }
+        }
         Ok(bytes)
     }
 
@@ -299,10 +428,7 @@ impl WattTrainClient {
             self.wait_train_job_until_done_with_progress(&submitted.id, poll_interval, max_wait, on_status)?;
         let wall_secs = t0.elapsed().as_secs_f64();
         if !done.is_success() {
-            return Err(format!(
-                "train job {} failed (status={}, exit_code={:?}, error={:?})",
-                done.id, done.status, done.exit_code, done.error
-            ));
+            return Err(job_failure_message(&done));
         }
         let artifact_name = spec
             .artifact_paths
@@ -353,8 +479,11 @@ impl WattTrainClient {
         }
     }
 
-    /// List all non-terminal (queued/running) training jobs on Watt Mission Control
-    /// (`GET /v1/train/jobs?status=active`, `v0.9.5`).
+    /// List all non-terminal (queued/running) training jobs on Watt Mission Control.
+    ///
+    /// Tries `GET /v1/train/jobs?status=active`; on `405 Method Not Allowed` (older MC builds)
+    /// falls back to `POST /v1/train/jobs/list` with `{"status":"active"}` (`v0.9.6`). It never
+    /// POSTs to `/v1/train/jobs` itself, which would submit a job.
     pub fn list_active(&self) -> Result<Vec<TrainJobStatus>, String> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -362,13 +491,35 @@ impl WattTrainClient {
             Vec(Vec<TrainJobStatus>),
             Wrapped { jobs: Vec<TrainJobStatus> },
         }
-        let url = format!("{}?status=active", self.jobs_url);
-        let resp = self
+        let get_url = format!("{}?status=active", self.jobs_url);
+        let resp = match self
             .agent
-            .get(&url)
+            .get(&get_url)
             .set("Authorization", &self.auth_header)
             .call()
-            .map_err(|e| crate::auth::format_ureq_error("list active train jobs failed", e))?;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(405, _)) => {
+                let post_url = format!("{}/list", self.jobs_url);
+                self.agent
+                    .post(&post_url)
+                    .set("Authorization", &self.auth_header)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"status":"active"}"#)
+                    .map_err(|e| {
+                        crate::auth::format_ureq_error(
+                            "list active train jobs failed (GET returned 405, POST /list fallback)",
+                            e,
+                        )
+                    })?
+            }
+            Err(e) => {
+                return Err(crate::auth::format_ureq_error(
+                    "list active train jobs failed",
+                    e,
+                ))
+            }
+        };
         let parsed: JobsListResp = resp
             .into_json()
             .map_err(|e| format!("list active train jobs json decode failed: {e}"))?;

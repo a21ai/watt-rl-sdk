@@ -4,6 +4,11 @@
 //! structured snapshot covering git HEAD/dirty state, active Watt training jobs,
 //! `champion_meta.json`, last `~/.area21/lineage/<slug>.jsonl` age & verdict,
 //! `fleet_learnings.md` presence, and an arbitrary domain health hook closure.
+//!
+//! **Not a Step-1 monitor.** `AutopilotSnapshot` is fleet hygiene (git, jobs, ledger freshness).
+//! It never replaces a project's own Step-1 production monitor (live PnL, error rates, model
+//! drift, SLOs). `v0.9.6` adds [`AutopilotCheck`] so projects can attach domain checks, and
+//! [`AutopilotReport`] always carries `step1_monitor_required: true` to make that explicit.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -176,6 +181,123 @@ impl AutopilotSnapshot {
     }
 }
 
+/// Severity of one [`AutopilotCheck`] result (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// Result of one project-specific [`AutopilotCheck`] (`v0.9.6`).
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainCheckResult {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+    pub data: serde_json::Value,
+}
+
+impl DomainCheckResult {
+    #[must_use]
+    pub fn new(name: impl Into<String>, status: CheckStatus, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            data: serde_json::Value::Null,
+        }
+    }
+
+    #[must_use]
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = data;
+        self
+    }
+}
+
+/// Project-specific extension check run by [`AutopilotSnapshot::collect_with_checks`]
+/// (`v0.9.6`). Checks see the collected snapshot, so they can combine fleet state with domain
+/// state (e.g. "champion older than 7 days while shadow PnL is negative").
+///
+/// These checks extend fleet hygiene; they are **not** a replacement for the project's Step-1
+/// production monitor.
+pub trait AutopilotCheck {
+    /// Stable check name (e.g. `"quant.recorder_launchd"`).
+    fn name(&self) -> &str;
+    /// Run the check.
+    fn check(&self, snapshot: &AutopilotSnapshot) -> DomainCheckResult;
+}
+
+impl<F> AutopilotCheck for (&str, F)
+where
+    F: Fn(&AutopilotSnapshot) -> DomainCheckResult,
+{
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn check(&self, snapshot: &AutopilotSnapshot) -> DomainCheckResult {
+        (self.1)(snapshot)
+    }
+}
+
+/// Snapshot plus extension-check results (`v0.9.6`).
+#[derive(Debug, Clone, Serialize)]
+pub struct AutopilotReport {
+    pub snapshot: AutopilotSnapshot,
+    pub checks: Vec<DomainCheckResult>,
+    /// Worst status across `checks` (`Ok` when there are none).
+    pub overall: CheckStatus,
+    /// Always `true`: this report never replaces the project's Step-1 production monitor.
+    pub step1_monitor_required: bool,
+}
+
+impl AutopilotReport {
+    /// Serialize this report to pretty-printed JSON.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl AutopilotSnapshot {
+    /// [`Self::collect`] plus project-specific [`AutopilotCheck`]s (`v0.9.6`). A panicking check
+    /// is reported as `Fail` instead of aborting the snapshot.
+    pub fn collect_with_checks<F>(
+        cfg: &AutopilotCheckConfig,
+        train_client: Option<&WattTrainClient>,
+        domain_health_fn: F,
+        checks: &[&dyn AutopilotCheck],
+    ) -> AutopilotReport
+    where
+        F: FnOnce() -> serde_json::Value,
+    {
+        let snapshot = Self::collect(cfg, train_client, domain_health_fn);
+        let results: Vec<DomainCheckResult> = checks
+            .iter()
+            .map(|c| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.check(&snapshot)))
+                    .unwrap_or_else(|_| {
+                        DomainCheckResult::new(c.name(), CheckStatus::Fail, "check panicked")
+                    })
+            })
+            .collect();
+        let overall = results
+            .iter()
+            .map(|r| r.status)
+            .max()
+            .unwrap_or(CheckStatus::Ok);
+        AutopilotReport {
+            snapshot,
+            checks: results,
+            overall,
+            step1_monitor_required: true,
+        }
+    }
+}
+
 fn inspect_git(repo_dir: &Path) -> (Option<String>, bool) {
     let head = Command::new("git")
         .arg("-C")
@@ -203,7 +325,12 @@ fn inspect_lineage(path: &Path, now_ms: i64) -> (Option<u64>, Option<String>) {
     let Ok(contents) = fs::read_to_string(path) else {
         return (None, None);
     };
-    let Some(last_line) = contents.lines().rev().find(|l| !l.trim().is_empty()) else {
+    // v0.9.6: skip append-only correction lines when reporting the last verdict.
+    let Some(last_line) = contents
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.contains("\"kind\":\"correction\""))
+    else {
         return (None, None);
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(last_line) else {

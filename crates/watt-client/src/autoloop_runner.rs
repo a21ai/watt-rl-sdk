@@ -1208,7 +1208,7 @@ impl AutoLoopRunner {
         );
         let beats_incumbent = self.config.incumbent_eval.as_ref().is_none_or(|inc| {
             eval.trimmed_mean_top_k
-                >= inc.trimmed_mean_top_k + self.config.retrain.min_improvement_delta
+                > inc.trimmed_mean_top_k + self.config.retrain.min_improvement_delta
         });
         let verdict = if !passes_gate {
             "reject_lockbox_gate"

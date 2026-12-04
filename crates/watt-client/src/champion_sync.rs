@@ -26,6 +26,19 @@ use crate::dataset::{DatasetTransport, R2Config, R2_DEFAULT_PUT_TIMEOUT_SECS};
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
 
+/// File name of the last verified remote manifest persisted next to the local champion
+/// (`<ChampionStore::dir()>/champion_manifest.json`, `v0.9.6`).
+pub const LOCAL_CHAMPION_MANIFEST_FILENAME: &str = "champion_manifest.json";
+
+fn load_local_manifest(path: &Path, local_sha256: Option<&str>) -> Option<ChampionManifest> {
+    let src = std::fs::read_to_string(path).ok()?;
+    let m = ChampionManifest::from_json(&src).ok()?;
+    // Only trust a persisted manifest that describes the exact champion bytes on disk.
+    local_sha256
+        .is_some_and(|s| s.eq_ignore_ascii_case(&m.sha256))
+        .then_some(m)
+}
+
 #[derive(Debug, Serialize)]
 struct PresignPutObjectReq<'a> {
     key: &'a str,
@@ -432,6 +445,10 @@ impl R2ChampionWatcher {
         let local_sha256 = std::fs::read(store.champion_path())
             .ok()
             .map(|b| sha256_hex(&b));
+        let last_manifest = load_local_manifest(
+            &store.dir().join(LOCAL_CHAMPION_MANIFEST_FILENAME),
+            local_sha256.as_deref(),
+        );
         Self {
             project: project.into().trim().trim_matches('/').to_string(),
             store,
@@ -443,7 +460,7 @@ impl R2ChampionWatcher {
             state: Arc::new(Mutex::new(ChampionWatchStats {
                 local_generation,
                 local_sha256,
-                last_manifest: None,
+                last_manifest,
                 reloads: 0,
                 consecutive_errors: 0,
                 last_error: None,
@@ -488,6 +505,43 @@ impl R2ChampionWatcher {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Last verified champion manifest (`v0.9.6`).
+    ///
+    /// Survives pod restarts: on construction it is reloaded from
+    /// [`Self::local_manifest_path`] when that file describes the champion bytes on disk, so
+    /// per-champion runtime config carried in the manifest (e.g. `notes`/`model_card` with
+    /// `loops=2`) is available before the first network round trip.
+    #[must_use]
+    pub fn last_manifest(&self) -> Option<ChampionManifest> {
+        self.state.lock().ok().and_then(|g| g.last_manifest.clone())
+    }
+
+    /// Path of the persisted manifest (`<store dir>/champion_manifest.json`, `v0.9.6`).
+    #[must_use]
+    pub fn local_manifest_path(&self) -> std::path::PathBuf {
+        self.store.dir().join(LOCAL_CHAMPION_MANIFEST_FILENAME)
+    }
+
+    fn remember_manifest(&self, manifest: &ChampionManifest) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let changed = st.last_manifest.as_ref() != Some(manifest);
+                if changed {
+                    st.last_manifest = Some(manifest.clone());
+                }
+                changed
+            })
+            .unwrap_or(false);
+        if changed || !self.local_manifest_path().exists() {
+            let _ = watt_rl_sdk::atomic_write_bytes(
+                self.local_manifest_path(),
+                manifest.to_json().as_bytes(),
+            );
+        }
     }
 
     /// Perform one synchronous check against `r2://<project>/champion/manifest.json`.
@@ -540,6 +594,7 @@ impl R2ChampionWatcher {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case(&manifest.sha256));
         if manifest.generation <= local_gen && same_hash {
+            self.remember_manifest(&manifest);
             return Ok((
                 ChampionSyncOutcome::UpToDate {
                     generation: local_gen,
@@ -591,9 +646,9 @@ impl R2ChampionWatcher {
         if let Ok(mut st) = self.state.lock() {
             st.local_generation = local_generation;
             st.local_sha256 = Some(got_sha);
-            st.last_manifest = Some(manifest.clone());
             st.reloads = st.reloads.saturating_add(1);
         }
+        self.remember_manifest(&manifest);
 
         Ok((
             ChampionSyncOutcome::Updated {
@@ -626,6 +681,11 @@ impl R2ChampionWatcher {
     /// Same as [`Self::spawn`], invoking `on_update(&manifest, &champion_path, &bytes)` with the
     /// already-verified in-memory checkpoint bytes so callers never have to re-read `champion_path()`
     /// from disk.
+    ///
+    /// `v0.9.6`: the callback also fires **once on the first poll after construction** when that
+    /// poll did not install a new champion (up to date, no remote manifest, or a network error)
+    /// but a local champion plus a matching manifest exist. A restarted pod therefore re-applies
+    /// per-champion runtime config (e.g. `loops=2`) without waiting for the next promotion.
     #[must_use]
     pub fn spawn_with_bytes_callback<F>(self, on_update: F) -> ChampionWatchHandle
     where
@@ -641,8 +701,24 @@ impl R2ChampionWatcher {
         let join = thread::Builder::new()
             .name(format!("watt-champion-watch-{project}"))
             .spawn(move || {
+                let mut first_poll = true;
                 loop {
-                    match self.poll_once_tracked() {
+                    let res = self.poll_once_tracked();
+                    let installed = matches!(
+                        res,
+                        Ok((ChampionSyncOutcome::Updated { .. }, Some(_)))
+                    );
+                    if first_poll && !installed {
+                        if let (Some(m), Ok(bytes)) =
+                            (self.last_manifest(), std::fs::read(&champion_path))
+                        {
+                            if sha256_hex(&bytes).eq_ignore_ascii_case(&m.sha256) {
+                                on_update(&m, &champion_path, &bytes);
+                            }
+                        }
+                    }
+                    first_poll = false;
+                    match res {
                         Ok((ChampionSyncOutcome::Updated { manifest, .. }, Some(bytes))) => {
                             on_update(&manifest, &champion_path, &bytes);
                         }
@@ -811,6 +887,12 @@ impl ChampionWatchHandle {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Last verified champion manifest (persisted across restarts, `v0.9.6`).
+    #[must_use]
+    pub fn last_manifest(&self) -> Option<ChampionManifest> {
+        self.stats.lock().ok().and_then(|g| g.last_manifest.clone())
     }
 
     /// Signal the background thread to stop and wait for it to exit cleanly.
@@ -1416,6 +1498,88 @@ mod tests {
         handle.stop();
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v096_restart_fires_callback_once_and_persists_last_manifest() {
+        let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let corrupt_key = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base_url, srv) =
+            spawn_mock_r2_server(Arc::clone(&r2_db), Arc::clone(&corrupt_key), Arc::clone(&stop));
+
+        let dir = std::env::temp_dir().join(format!("watt_v096_restart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChampionStore::open(&dir).expect("open ChampionStore");
+        let cfg = WattConfig::new(&base_url, "test-watt-api-key");
+        let schema: u64 = 0x0102_0304_0506_0708;
+
+        let publisher = R2ChampionPublisher::from_watt_config(&cfg);
+        let wrl6 = make_stamped_wrl6(4, 8, schema, 1.5);
+        let m1 = ChampionManifest {
+            generation: 7,
+            schema_hash: schema,
+            lockbox_score: 0.91,
+            source: "autopilot".to_string(),
+            notes: Some("loops=2".to_string()),
+            ..ChampionManifest::default()
+        };
+        publisher.publish("asg", &wrl6, &m1).unwrap();
+
+        // 1. First pod: installs gen 7 and persists the manifest next to the champion.
+        let w1 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
+            .with_expected_schema_hash(schema);
+        assert!(matches!(
+            w1.poll_once().unwrap(),
+            ChampionSyncOutcome::Updated { .. }
+        ));
+        assert_eq!(w1.last_manifest().unwrap().notes.as_deref(), Some("loops=2"));
+        assert!(w1.local_manifest_path().exists());
+
+        // 2. Restarted pod: manifest is known before any network call...
+        let w2 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
+            .with_poll_interval(Duration::from_secs(30))
+            .with_expected_schema_hash(schema);
+        assert_eq!(w2.last_manifest().unwrap().generation, 7);
+
+        // ...and the callback fires exactly once on the first (up-to-date) poll.
+        let fired = Arc::new(Mutex::new(Vec::<(u64, Option<String>, usize)>::new()));
+        let fired_cb = Arc::clone(&fired);
+        let handle = w2.spawn_with_bytes_callback(move |m, _path, bytes| {
+            fired_cb
+                .lock()
+                .unwrap()
+                .push((m.generation, m.notes.clone(), bytes.len()));
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && fired.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(150));
+        let got = fired.lock().unwrap().clone();
+        assert_eq!(got, vec![(7, Some("loops=2".to_string()), wrl6.len())]);
+        assert_eq!(handle.last_manifest().unwrap().generation, 7);
+        handle.stop();
+
+        // 3. Offline restart (server down): the persisted manifest still drives one callback.
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        let fired2 = Arc::new(Mutex::new(0usize));
+        let fired2_cb = Arc::clone(&fired2);
+        let handle2 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
+            .with_poll_interval(Duration::from_secs(30))
+            .with_on_error(|_| {})
+            .spawn_with_bytes_callback(move |m, _, _| {
+                assert_eq!(m.notes.as_deref(), Some("loops=2"));
+                *fired2_cb.lock().unwrap() += 1;
+            });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && *fired2.lock().unwrap() == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*fired2.lock().unwrap(), 1);
+        handle2.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

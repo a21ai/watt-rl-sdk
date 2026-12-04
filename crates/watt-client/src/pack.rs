@@ -11,9 +11,179 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use watt_rl_sdk::{
-    RollingCausalResidualizer, SplitKind, TapeRecord, TapeSplit, Wt02ShardWriter,
-    WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
+    CausalBaseline, RecordKind, RollingCausalResidualizer, SplitKind, TapeRecordBuilder,
+    TapeRecordRef, TapeSplit, Wt02ShardWriter, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Lossless owned `WT02` row handed to [`Wt02BuildOptions::row_transform`] (`v0.9.6`).
+///
+/// Unlike `TapeRecord`, it round-trips every optional tail (`schema_hash`, `int8` embedding,
+/// logged logits, `decision_seq`, continuous targets), so delayed-reward joins keep working
+/// after a transform.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wt02Row {
+    pub kind: RecordKind,
+    pub flags: u16,
+    pub ts_ms: i64,
+    pub tenant_id: u32,
+    pub stream_id: u16,
+    pub schema_hash: u64,
+    pub features: Vec<f32>,
+    pub emb_i8: Option<(f32, Vec<i8>)>,
+    pub actions: Vec<i32>,
+    pub hidden: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub decision_seq: Option<u64>,
+    pub cont_targets: Vec<f32>,
+    pub reward: f32,
+}
+
+impl Wt02Row {
+    /// Decode an owned row from raw `WT02` bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let v = TapeRecordRef::decode(bytes).map_err(|e| format!("decode WT02 record: {e}"))?;
+        let mut features = vec![0.0f32; v.num_features()];
+        v.copy_features_into(&mut features);
+        let mut actions = vec![0i32; v.num_actions()];
+        v.copy_actions_into(&mut actions);
+        let hidden = v
+            .hidden_raw_le()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let mut logits = vec![0.0f32; v.num_logits()];
+        v.copy_logits_into(&mut logits);
+        let mut cont_targets = vec![0.0f32; v.num_cont_targets()];
+        v.copy_cont_targets_into(&mut cont_targets);
+        let emb_i8 = v
+            .emb_i8_raw()
+            .map(|(scale, q)| (scale, q.iter().map(|&b| b as i8).collect()));
+        Ok(Self {
+            kind: v.kind,
+            flags: v.flags,
+            ts_ms: v.ts_ms,
+            tenant_id: v.tenant_id,
+            stream_id: v.stream_id,
+            schema_hash: v.schema_hash(),
+            features,
+            emb_i8,
+            actions,
+            hidden,
+            logits,
+            decision_seq: v.decision_seq(),
+            cont_targets,
+            reward: v.reward,
+        })
+    }
+
+    /// UTC day index (`ts_ms / 86_400_000`, floor).
+    #[inline]
+    #[must_use]
+    pub const fn day(&self) -> i64 {
+        self.ts_ms.div_euclid(MS_PER_DAY)
+    }
+
+    /// Encode back into `buf` (replacing its contents).
+    pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), String> {
+        let mut b = TapeRecordBuilder::new(self.kind, self.ts_ms)
+            .flags(self.flags)
+            .tenant(self.tenant_id)
+            .stream(self.stream_id)
+            .schema_hash(self.schema_hash)
+            .features(&self.features)
+            .actions(&self.actions)
+            .hidden(&self.hidden)
+            .logits(&self.logits)
+            .cont_targets(&self.cont_targets)
+            .reward(self.reward);
+        if let Some((scale, ref q)) = self.emb_i8 {
+            b = b.emb_i8(scale, q);
+        }
+        if let Some(seq) = self.decision_seq {
+            b = b.decision_seq(seq);
+        }
+        b.encode_into(buf).map_err(|e| format!("encode WT02 record: {e}"))
+    }
+}
+
+/// Context passed to [`Wt02BuildOptions::row_transform`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy)]
+pub struct RowContext<'a> {
+    /// UTC day index of the row (`ts_ms / 86_400_000`).
+    pub day: i64,
+    /// Input file the row came from.
+    pub source: &'a Path,
+    /// 0-based chronological index of the row across all inputs (before drops).
+    pub index: usize,
+}
+
+/// What [`Wt02BuildOptions::row_transform`] wants done with a row (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    /// Keep the (possibly modified) row.
+    Keep,
+    /// Drop the row from every split.
+    Drop,
+}
+
+type RowTransform<'f> = Box<dyn FnMut(&mut Wt02Row, &RowContext<'_>) -> RowAction + 'f>;
+
+/// Extra options for [`Wt02DatasetBuilder::build_with_options`] (`v0.9.6`).
+#[derive(Default)]
+pub struct Wt02BuildOptions<'f> {
+    /// Seal the last `N` UTC days (relative to the newest row) as the lockbox instead of the
+    /// fraction left over by `train_frac + val_frac`. Train/val then split the remaining rows in
+    /// the `train_frac : val_frac` ratio.
+    pub lockbox_last_days: Option<u32>,
+    /// Per-row transform (e.g. PII scrub) applied before residualization and splitting. Use
+    /// [`RowContext::day`] for per-day logic.
+    pub row_transform: Option<RowTransform<'f>>,
+    /// Baseline used by the causal residualizer when
+    /// [`Wt02DatasetBuilder::with_causal_residual_window`] is set (default rolling mean).
+    pub residual_baseline: CausalBaseline,
+}
+
+impl<'f> Wt02BuildOptions<'f> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_lockbox_last_days(mut self, days: u32) -> Self {
+        self.lockbox_last_days = Some(days.max(1));
+        self
+    }
+
+    #[must_use]
+    pub fn with_row_transform<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&mut Wt02Row, &RowContext<'_>) -> RowAction + 'f,
+    {
+        self.row_transform = Some(Box::new(f));
+        self
+    }
+
+    #[must_use]
+    pub fn with_residual_baseline(mut self, baseline: CausalBaseline) -> Self {
+        self.residual_baseline = baseline;
+        self
+    }
+}
+
+impl std::fmt::Debug for Wt02BuildOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wt02BuildOptions")
+            .field("lockbox_last_days", &self.lockbox_last_days)
+            .field("row_transform", &self.row_transform.is_some())
+            .field("residual_baseline", &self.residual_baseline)
+            .finish()
+    }
+}
 
 /// Default zstd compression level for [`pack_wt02_zst_shards`] (fast, ~3–5× ratio on `f32` tapes).
 pub const DEFAULT_WT02_ZSTD_LEVEL: i32 = 3;
@@ -347,6 +517,18 @@ impl Wt02DatasetBuilder {
         out_dir: impl AsRef<Path>,
         lockbox_dir: impl AsRef<Path>,
     ) -> Result<BuiltWt02Dataset, String> {
+        self.build_with_options(in_dir, out_dir, lockbox_dir, Wt02BuildOptions::default())
+    }
+
+    /// [`Self::build`] with a last-N-days sealed lockbox, a per-row transform hook (PII scrub),
+    /// and a configurable residual baseline (`v0.9.6`).
+    pub fn build_with_options(
+        &self,
+        in_dir: impl AsRef<Path>,
+        out_dir: impl AsRef<Path>,
+        lockbox_dir: impl AsRef<Path>,
+        mut opts: Wt02BuildOptions<'_>,
+    ) -> Result<BuiltWt02Dataset, String> {
         let in_dir = in_dir.as_ref();
         let out_dir = out_dir.as_ref();
         let lockbox_dir = lockbox_dir.as_ref();
@@ -379,11 +561,15 @@ impl Wt02DatasetBuilder {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // 2. Decode raw record frames in strict chronological order (applying causal residualizer
-        //    if configured).
+        // 2. Decode raw record frames in strict chronological order (applying the row transform
+        //    and causal residualizer if configured; both re-encode losslessly via `Wt02Row`).
         let mut raw_records: Vec<Vec<u8>> = Vec::new();
-        let mut residualizer = self.residual_window.map(RollingCausalResidualizer::new);
-        let mut reencode_buf = Vec::new();
+        let mut record_ts: Vec<i64> = Vec::new();
+        let mut residualizer = self
+            .residual_window
+            .map(|w| RollingCausalResidualizer::with_baseline(w, opts.residual_baseline));
+        let needs_owned = residualizer.is_some() || opts.row_transform.is_some();
+        let mut row_index = 0usize;
 
         for (_, path, is_zst) in &files {
             let file_bytes = fs::read(path)
@@ -410,34 +596,92 @@ impl Wt02DatasetBuilder {
                 }
                 let frame = &raw[pos..pos + len];
                 pos += len;
-                if let Some(ref mut rez) = residualizer {
-                    let mut owned = TapeRecord::decode(frame)
-                        .map_err(|e| format!("decode record {}: {e}", path.display()))?;
-                    if !owned.cont_targets.is_empty() {
-                        let (r0, _) = rez.residualize_and_observe(owned.cont_targets[0]);
-                        owned.cont_targets[0] = r0;
-                    } else {
-                        owned.reward = rez.residualize_and_observe(owned.reward).0;
+                let idx = row_index;
+                row_index += 1;
+                if needs_owned {
+                    let mut row = Wt02Row::decode(frame)
+                        .map_err(|e| format!("{e} in {}", path.display()))?;
+                    if let Some(ref mut f) = opts.row_transform {
+                        let ctx = RowContext {
+                            day: row.day(),
+                            source: path,
+                            index: idx,
+                        };
+                        if f(&mut row, &ctx) == RowAction::Drop {
+                            continue;
+                        }
                     }
-                    owned
-                        .encode_into(&mut reencode_buf)
-                        .map_err(|e| format!("re-encode record: {e}"))?;
-                    raw_records.push(reencode_buf.clone());
+                    if let Some(ref mut rez) = residualizer {
+                        if let Some(t0) = row.cont_targets.first_mut() {
+                            *t0 = rez.residualize_and_observe(*t0).0;
+                        } else {
+                            row.reward = rez.residualize_and_observe(row.reward).0;
+                        }
+                    }
+                    let mut buf = Vec::with_capacity(frame.len());
+                    row.encode_into(&mut buf)?;
+                    record_ts.push(row.ts_ms);
+                    raw_records.push(buf);
                 } else {
+                    let ts = TapeRecordRef::decode(frame).map_or(0, |v| v.ts_ms);
+                    record_ts.push(ts);
                     raw_records.push(frame.to_vec());
                 }
             }
         }
 
+        // Optional last-N-days lockbox: move every row at/after the cutoff day to the end so
+        // the sealed lockbox is exactly those days and train/val never contain them.
+        let lockbox_days_count = if let Some(days) = opts.lockbox_last_days {
+            let max_day = record_ts.iter().map(|t| t.div_euclid(MS_PER_DAY)).max();
+            match max_day {
+                Some(max_day) => {
+                    let cutoff_ms = (max_day - i64::from(days) + 1) * MS_PER_DAY;
+                    let mut keep = Vec::with_capacity(raw_records.len());
+                    let mut sealed = Vec::new();
+                    for (rec, &ts) in raw_records.drain(..).zip(record_ts.iter()) {
+                        if ts >= cutoff_ms {
+                            sealed.push(rec);
+                        } else {
+                            keep.push(rec);
+                        }
+                    }
+                    let n = sealed.len();
+                    keep.extend(sealed);
+                    raw_records = keep;
+                    Some(n)
+                }
+                None => Some(0),
+            }
+        } else {
+            None
+        };
+
         let total = raw_records.len();
-        let train_pct = (self.train_frac.clamp(0.0, 1.0) * 100.0).round() as usize;
-        let val_pct = (self.val_frac.clamp(0.0, 1.0) * 100.0)
-            .round()
-            .min((100usize.saturating_sub(train_pct)) as f64) as usize;
-        let split = TapeSplit::new(train_pct, val_pct);
-        let train_r = split.bounds(total, SplitKind::Train);
-        let val_r = split.bounds(total, SplitKind::Val);
-        let lockbox_r = split.bounds(total, SplitKind::Lockbox);
+        let (train_r, val_r, lockbox_r) = if let Some(n_lock) = lockbox_days_count {
+            let tv = total - n_lock;
+            let tf = self.train_frac.max(0.0);
+            let vf = self.val_frac.max(0.0);
+            let denom = tf + vf;
+            let train_n = if denom > 0.0 {
+                ((tv as f64) * tf / denom).round() as usize
+            } else {
+                tv
+            }
+            .min(tv);
+            (0..train_n, train_n..tv, tv..total)
+        } else {
+            let train_pct = (self.train_frac.clamp(0.0, 1.0) * 100.0).round() as usize;
+            let val_pct = (self.val_frac.clamp(0.0, 1.0) * 100.0)
+                .round()
+                .min((100usize.saturating_sub(train_pct)) as f64) as usize;
+            let split = TapeSplit::new(train_pct, val_pct);
+            (
+                split.bounds(total, SplitKind::Train),
+                split.bounds(total, SplitKind::Val),
+                split.bounds(total, SplitKind::Lockbox),
+            )
+        };
         let tv_end = val_r.end;
         let train_records = train_r.len();
         let val_records = val_r.len();
