@@ -1997,6 +1997,94 @@ mod cli {
     }
 
     #[test]
+    fn planner_reads_and_flips_and_train_shows_the_shadow() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| match (m, path) {
+            (m, "/v1/projects/toy/planner?model=Gen") if m.ends_with(":GET") => {
+                json(200, "{\"ok\":true,\"ranker\":\"heuristic\"}")
+            }
+            ("op:POST", "/v1/projects/toy/planner") => {
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(body).into_owned());
+                json(200, "{\"ok\":true,\"ranker\":\"meta\"}")
+            }
+            (m, _) if m.ends_with(":POST") => json(403, "{\"error\":\"operator\"}"),
+            ("op:GET", "/v1/projects/toy/train?model=Gen") => json(404, "{}"),
+            _ => json(404, "{}"),
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let (ok, out, err) = cli(&["planner", "toy", "--model", "Gen", "--json"], &env);
+        assert!(ok && out.contains("heuristic"), "{err}");
+        let (ok, _, err) = cli(
+            &[
+                "planner",
+                "toy",
+                "--model",
+                "Gen",
+                "--use",
+                "meta",
+                "--reason",
+                "gate green",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            "{\"model\":\"Gen\",\"ranker\":\"meta\",\"reason\":\"gate green\"}"
+        );
+        let (ok, _, err) = cli(&["planner", "toy", "--model", "Gen", "--use", "meta"], &env);
+        assert!(!ok && err.contains("--reason"), "{err}");
+        let (ok, _, err) = cli(
+            &[
+                "planner", "toy", "--model", "Gen", "--use", "best", "--reason", "x",
+            ],
+            &env,
+        );
+        assert!(!ok && err.contains("meta|heuristic"), "{err}");
+        let plain = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+        ];
+        let (ok, _, err) = cli(
+            &[
+                "planner", "toy", "--model", "Gen", "--use", "meta", "--reason", "x",
+            ],
+            &plain,
+        );
+        assert!(!ok && err.contains("lacks ml_operator"), "{err}");
+        // train's text shows the shadow line and the gate.
+        let reply = r#"{"ok":true,"jobs":[],"refused":[],"try":null,"follow":"watt-rl runs toy --model Gen","meta_shadow":{"champion_generation":1,"heuristic_pick":"toy-c0","meta_pick":"toy-c13-moe","agree":false,"meta_beats_heuristic":false,"gate":[{"head":"promoted","meta":0.7,"heuristic":0.74,"beat":false,"reason":null},{"head":"next_config","meta":null,"heuristic":null,"beat":false,"reason":"not judged"}],"meta_scores":[]}}"#;
+        let train = Mock::start(Arc::new(move |m, path, _b, _base| {
+            if m == "op:POST" && path == "/v1/projects/toy/train?model=Gen" {
+                json(200, reply)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", train.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let (ok, text, err) = cli(&["train", "toy", "--model", "Gen"], &env);
+        assert!(ok, "{err}");
+        assert!(text.contains("heuristic picks toy-c0, Meta picks toy-c13-moe (agree: false); Meta beats heuristic: false"), "{text}");
+        assert!(
+            text.contains("promoted: meta 0.7 vs heuristic 0.74: no beat"),
+            "{text}"
+        );
+        assert!(
+            text.contains("next_config: meta - vs heuristic -: not judged"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn rollback_posts_a_validated_request() {
         use watt_rl_sdk::wire::RollbackRequest;
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();

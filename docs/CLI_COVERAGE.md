@@ -123,3 +123,5 @@ Closed: 4 (`champion pull`), 5 (`predict`) and 7 (`export --all --format jsonl|c
 `cartridge new`, `cartridge check` and `cartridge sim`. Writing a
 cartridge used to start from a hand-copied example, and nothing checked it beyond `sim`'s
 reward statistics.
+
+**Planner handover** (human flip): `watt-rl planner <p> --model M` shows which ranker plans the model's sweeps; `--use meta|heuristic --reason TEXT` flips it (operator rights, logged, reversible). `watt-rl train` prints Mission Control's `meta_shadow`: the heuristic's and Meta's picks and the per-head gate (`Meta beats heuristic: true|false`). CLI.

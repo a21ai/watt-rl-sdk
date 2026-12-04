@@ -47,6 +47,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
     ("train", "<project> [--model M]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs"),
+    ("planner", "<project> [--model M] [--use meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps; --use flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
@@ -156,6 +157,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
+        Some("planner") => planner(rest),
         Some("--version" | "version") => Ok(version()),
         Some("self-update") => self_update(),
         _ => Err(USAGE.to_string()),
@@ -961,6 +963,32 @@ fn compare(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
+/// `GET /v1/projects/{p}/planner?model=M` (any key), or with `--use meta|heuristic --reason`
+/// `POST` the flip (operator rights; Mission Control logs it with the reason).
+fn planner(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let Some(ranker) = opt(args, "--use") else {
+        return get(&format!("/v1/projects/{p}/planner{}", model_q(args)));
+    };
+    if ranker != "meta" && ranker != "heuristic" {
+        return Err(format!("--use meta|heuristic, not `{ranker}`"));
+    }
+    let model = opt(args, "--model").ok_or("--model is required to flip the planner")?;
+    let reason = opt(args, "--reason").ok_or("--reason is required (it is logged)")?;
+    let body = format!(
+        "{{\"model\":{},\"ranker\":{},\"reason\":{}}}",
+        js(&model),
+        js(&ranker),
+        js(&reason)
+    );
+    http(
+        "POST",
+        &format!("/v1/projects/{p}/planner"),
+        Some(&body),
+        Some("planner"),
+    )
+}
+
 /// Point the model's champion back to an earlier generation (`POST /v1/projects/{p}/rollback`,
 /// [`RollbackRequest`]). Mission Control accepts it from an operator key only and ledgers a
 /// `rollback` row with the reason.
@@ -1046,6 +1074,38 @@ fn train_text(v: &Value, out: &mut String) {
                 .unwrap_or_default();
             let why = field(r, "reason").map_or_else(|| compact(r), compact);
             let _ = writeln!(out, "refused {what}: {why}");
+        }
+    }
+    if let Some(m) = field(v, "meta_shadow") {
+        let g = |k: &str| field(m, k).and_then(scalar).unwrap_or_else(|| "-".into());
+        let _ = writeln!(
+            out,
+            "shadow (champion gen {}): heuristic picks {}, Meta picks {} (agree: {}); Meta beats heuristic: {}",
+            g("champion_generation"),
+            g("heuristic_pick"),
+            g("meta_pick"),
+            g("agree"),
+            g("meta_beats_heuristic")
+        );
+        if let Some(Value::Arr(gate)) = field(m, "gate") {
+            for h in gate {
+                let c = |k: &str| field(h, k).and_then(scalar).unwrap_or_else(|| "-".into());
+                let _ = writeln!(
+                    out,
+                    "  {}: meta {} vs heuristic {}: {}",
+                    c("head"),
+                    c("meta"),
+                    c("heuristic"),
+                    field(h, "reason")
+                        .and_then(scalar)
+                        .filter(|r| r != "null" && r != "-")
+                        .unwrap_or_else(|| if c("beat") == "true" {
+                            "beat".into()
+                        } else {
+                            "no beat".into()
+                        })
+                );
+            }
         }
     }
     if let Some(f) = field(v, "follow").and_then(scalar) {
