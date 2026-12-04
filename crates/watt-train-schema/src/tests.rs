@@ -451,6 +451,48 @@ mod control_plane {
     }
 
     #[test]
+    fn rollback_is_a_validated_wire_request_and_moves_the_incumbent_back() {
+        let req = RollbackRequest::new("Squeegee", 1, "gen 3 regressed in prod");
+        assert!(req.validate().is_ok());
+        assert_eq!(RollbackRequest::from_json(&req.to_json()).unwrap(), req);
+        assert_eq!(
+            RollbackRequest::new("Squeegee", 1, "")
+                .validate()
+                .unwrap_err()
+                .field,
+            "reason"
+        );
+        let mut rb = LedgerRow::new(LedgerKind::Rollback, "asg-glass", "Squeegee", "*");
+        assert_eq!(rb.validate().unwrap_err().field, "generation");
+        rb.generation = Some(1);
+        rb.reason = Some("gen 3 regressed in prod".into());
+        rb.ts_ms = 3_500;
+        assert!(rb.validate().is_ok());
+        assert_eq!(parse_ledger_rows(&rb.to_json()).unwrap()[0], rb);
+        let gen = |rows: &[LedgerRow]| {
+            incumbents("asg-glass", "Squeegee", rows)
+                .iter()
+                .map(|r| r.generation)
+                .collect::<Vec<_>>()
+        };
+        let a = "asg-glass/measure_alert@aaaaaaaa";
+        let mut rows = vec![
+            promoted(1, 1, 0.7, a),
+            promoted(2, 2, 0.8, a),
+            promoted(3, 3, 0.9, a),
+        ];
+        assert_eq!(gen(&rows), [Some(3)]);
+        rows.push(rb);
+        assert_eq!(gen(&rows), [Some(1)], "rollback to gen 1");
+        rows.push(promoted(4, 4, 0.95, a));
+        assert_eq!(
+            gen(&rows),
+            [Some(4)],
+            "a later promotion supersedes the rollback"
+        );
+    }
+
+    #[test]
     fn elo_replay_runs_on_in_memory_rows() {
         let e = |s: f64| intelligence_elo(s, 0.5, Some(1.0), Direction::HigherIsBetter);
         let mut rb = LedgerRow::new(

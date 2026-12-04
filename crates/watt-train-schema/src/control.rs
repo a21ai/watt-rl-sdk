@@ -76,6 +76,9 @@ wire_enum! {
         Experiment = "experiment",
         Rebaseline = "rebaseline",
         Correction = "correction",
+        /// An operator moved the model's champion back to `generation`
+        /// (`POST /v1/projects/{p}/rollback`, operator key only).
+        Rollback = "rollback",
     }
 }
 
@@ -735,6 +738,39 @@ wire_object! {
 }
 
 wire_object! {
+    /// `POST /v1/projects/{project}/rollback` (operator key only): point `model`'s champion back
+    /// to `to_generation`. Mission Control ledgers it as a [`LedgerKind::Rollback`] row
+    /// (`generation` = `to_generation`, `reason`); [`incumbents`] folds it.
+    pub struct RollbackRequest ("rollback") {
+        schema: u32,
+        model: String,
+        to_generation: u64,
+        reason: String,
+    }
+}
+
+impl RollbackRequest {
+    #[must_use]
+    pub fn new(model: &str, to_generation: u64, reason: &str) -> Self {
+        Self {
+            schema: WIRE_SCHEMA_VERSION,
+            model: model.to_string(),
+            to_generation,
+            reason: reason.to_string(),
+        }
+    }
+
+    /// # Errors
+    /// A wrong schema version or an empty model or reason.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        const C: &str = "rollback";
+        check_schema(C, self.schema)?;
+        non_empty(C, "model", &self.model)?;
+        non_empty(C, "reason", &self.reason)
+    }
+}
+
+wire_object! {
     /// Per-capability part of a [`PromotionEvent`].
     pub struct PromotionCapability ("promotion.capability") {
         capability: String,
@@ -1040,6 +1076,10 @@ impl LedgerRow {
                         "must be finite",
                     ));
                 }
+            }
+            LedgerKind::Rollback => {
+                need(self.generation.as_ref(), C, "generation")?;
+                need(self.reason.as_ref(), C, "reason")?;
             }
             LedgerKind::Correction => {
                 need(
@@ -1852,15 +1892,31 @@ pub fn incumbents<'a>(project: &str, model: &str, rows: &'a [LedgerRow]) -> Vec<
         .collect();
     let demoted = demoted_keys(&mine);
     let mut out: Vec<&LedgerRow> = Vec::new();
-    for r in mine.into_iter().filter(|r| is_live_promotion(r, &demoted)) {
-        let key = (r.generation, r.experiment_seq);
-        match out.iter_mut().find(|o| o.capability == r.capability) {
-            Some(o) if (o.generation, o.experiment_seq) <= key => *o = r,
-            Some(_) => {}
-            None => out.push(r),
+    for (i, r) in mine.iter().enumerate() {
+        if r.kind == LedgerKind::Rollback {
+            // Every capability goes back to its best live promotion at or below the target.
+            let to = r.generation;
+            out.clear();
+            for p in mine[..i]
+                .iter()
+                .filter(|p| is_live_promotion(p, &demoted) && p.generation <= to)
+            {
+                take_newer(&mut out, p);
+            }
+        } else if is_live_promotion(r, &demoted) {
+            take_newer(&mut out, r);
         }
     }
     out
+}
+
+fn take_newer<'a>(out: &mut Vec<&'a LedgerRow>, r: &'a LedgerRow) {
+    let key = (r.generation, r.experiment_seq);
+    match out.iter_mut().find(|o| o.capability == r.capability) {
+        Some(o) if (o.generation, o.experiment_seq) <= key => *o = r,
+        Some(_) => {}
+        None => out.push(r),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
