@@ -399,66 +399,6 @@ pub fn dot_i8_simd16(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
-/// 4-vector simultaneous 8-wide SIMD `int8` dot product: loads each `query` chunk ONCE across
-/// 4 candidate vectors (`v0..v3`) with contiguous unit-stride lanes so LLVM emits NEON
-/// `smull`/`smlal` with zero deinterleaving overhead.
-#[inline(always)]
-#[must_use]
-pub(crate) fn dot4_i8_simd16(
-    q: &[i8],
-    v0: &[i8],
-    v1: &[i8],
-    v2: &[i8],
-    v3: &[i8],
-) -> (i32, i32, i32, i32) {
-    let n = q.len();
-    let (cq, rq) = q.as_chunks::<8>();
-    let (c0, r0) = v0[..n].as_chunks::<8>();
-    let (c1, r1) = v1[..n].as_chunks::<8>();
-    let (c2, r2) = v2[..n].as_chunks::<8>();
-    let (c3, r3) = v3[..n].as_chunks::<8>();
-
-    let mut a0 = [0i32; 8];
-    let mut a1 = [0i32; 8];
-    let mut a2 = [0i32; 8];
-    let mut a3 = [0i32; 8];
-
-    for ((((qv, x0), x1), x2), x3) in cq
-        .iter()
-        .zip(c0.iter())
-        .zip(c1.iter())
-        .zip(c2.iter())
-        .zip(c3.iter())
-    {
-        for k in 0..8 {
-            let qk = i32::from(qv[k]);
-            a0[k] += qk * i32::from(x0[k]);
-            a1[k] += qk * i32::from(x1[k]);
-            a2[k] += qk * i32::from(x2[k]);
-            a3[k] += qk * i32::from(x3[k]);
-        }
-    }
-
-    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
-    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
-    let mut s2 = ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7]));
-    let mut s3 = ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7]));
-    for ((((&qv, &x0), &x1), &x2), &x3) in rq
-        .iter()
-        .zip(r0.iter())
-        .zip(r1.iter())
-        .zip(r2.iter())
-        .zip(r3.iter())
-    {
-        let qk = i32::from(qv);
-        s0 += qk * i32::from(x0);
-        s1 += qk * i32::from(x1);
-        s2 += qk * i32::from(x2);
-        s3 += qk * i32::from(x3);
-    }
-    (s0, s1, s2, s3)
-}
-
 /// 4-vector simultaneous 8-wide SIMD `int8` dot product directly over raw RocksDB `&[u8]` blobs.
 #[inline(always)]
 #[must_use]
@@ -515,132 +455,6 @@ fn dot4_u8_as_i8_simd16(
         s3 += qk * i32::from(x3 as i8);
     }
     (s0, s1, s2, s3)
-}
-
-/// Precompute `1.0 / ||v||_2` for an `int8` vector so repeated cosine queries pay
-/// 1 integer MAC/dim instead of 3 (`0` allocations).
-#[inline]
-#[must_use]
-pub fn inv_norm_i8(v: &[i8]) -> f32 {
-    let n2 = dot_i8_simd16(v, v) as f32;
-    if n2 > 1e-9 {
-        1.0 / n2.sqrt()
-    } else {
-        0.0
-    }
-}
-
-/// Ultra-fast pre-normalized `int8` cosine similarity (`< 7 ns` for 128-dim, `0` allocs).
-#[inline(always)]
-#[must_use]
-pub fn cosine_i8_pre(a: &[i8], inv_a: f32, b: &[i8], inv_b: f32) -> f32 {
-    (dot_i8_simd16(a, b) as f32) * (inv_a * inv_b)
-}
-
-/// Zero-allocation 4-way batched flat-bank top-`k` cosine scan over a contiguous `[N * dim]`
-/// `i8` slab with precomputed `inv_norms[N]` (ideal for 4K–175K item catalogs).
-///
-/// Writes descending `(index, score)` pairs into `out` and returns the count written (`<= out.len()`).
-pub fn top_k_cosine_i8_pre_flat(
-    query: &[i8],
-    inv_q: f32,
-    inv_norms: &[f32],
-    q_flat: &[i8],
-    dim: usize,
-    exclude_idx: Option<usize>,
-    out: &mut [(usize, f32)],
-) -> usize {
-    let k = out.len();
-    if k == 0 || dim == 0 || query.len() != dim || inv_q == 0.0 {
-        return 0;
-    }
-    let n = inv_norms.len().min(q_flat.len() / dim);
-    let mut count = 0usize;
-    let mut min_raw = f32::NEG_INFINITY;
-
-    #[inline(never)]
-    fn insert_top_k(
-        idx: usize,
-        raw_score: f32,
-        out: &mut [(usize, f32)],
-        count: &mut usize,
-        min_raw: &mut f32,
-    ) {
-        let k = out.len();
-        if *count < k {
-            let mut pos = *count;
-            while pos > 0 && out[pos - 1].1 < raw_score {
-                out[pos] = out[pos - 1];
-                pos -= 1;
-            }
-            out[pos] = (idx, raw_score);
-            *count += 1;
-            if *count == k {
-                *min_raw = out[k - 1].1;
-            }
-        } else if raw_score > *min_raw {
-            let mut pos = k - 1;
-            while pos > 0 && out[pos - 1].1 < raw_score {
-                out[pos] = out[pos - 1];
-                pos -= 1;
-            }
-            out[pos] = (idx, raw_score);
-            *min_raw = out[k - 1].1;
-        }
-    }
-
-    let mut scan_range = |start: usize, end: usize| {
-        let mut i = start;
-        while i + 4 <= end {
-            let b0 = i * dim;
-            let (d0, d1, d2, d3) = dot4_i8_simd16(
-                query,
-                &q_flat[b0..b0 + dim],
-                &q_flat[b0 + dim..b0 + 2 * dim],
-                &q_flat[b0 + 2 * dim..b0 + 3 * dim],
-                &q_flat[b0 + 3 * dim..b0 + 4 * dim],
-            );
-            let r0 = (d0 as f32) * inv_norms[i];
-            let r1 = (d1 as f32) * inv_norms[i + 1];
-            let r2 = (d2 as f32) * inv_norms[i + 2];
-            let r3 = (d3 as f32) * inv_norms[i + 3];
-            if count < k || r0.max(r1).max(r2.max(r3)) > min_raw {
-                if count < k || r0 > min_raw {
-                    insert_top_k(i, r0, out, &mut count, &mut min_raw);
-                }
-                if count < k || r1 > min_raw {
-                    insert_top_k(i + 1, r1, out, &mut count, &mut min_raw);
-                }
-                if count < k || r2 > min_raw {
-                    insert_top_k(i + 2, r2, out, &mut count, &mut min_raw);
-                }
-                if count < k || r3 > min_raw {
-                    insert_top_k(i + 3, r3, out, &mut count, &mut min_raw);
-                }
-            }
-            i += 4;
-        }
-        while i < end {
-            let vec = &q_flat[i * dim..(i + 1) * dim];
-            let r = (dot_i8_simd16(query, vec) as f32) * inv_norms[i];
-            if count < k || r > min_raw {
-                insert_top_k(i, r, out, &mut count, &mut min_raw);
-            }
-            i += 1;
-        }
-    };
-
-    match exclude_idx {
-        Some(ex) if ex < n => {
-            scan_range(0, ex);
-            scan_range(ex + 1, n);
-        }
-        _ => scan_range(0, n),
-    }
-    for slot in out.iter_mut().take(count) {
-        slot.1 *= inv_q;
-    }
-    count
 }
 
 /// Zero-allocation 8-wide SIMD-friendly cosine similarity directly on two `int8` quantized slices.
@@ -954,11 +768,59 @@ pub fn parse_embed_response_quantized(
     response_json: &str,
     dims: usize,
 ) -> Result<Vec<QuantizedVec>, PolicyError> {
-    let raw_vecs = crate::json::parse_embeddings_response_json(response_json)?;
+    let raw_vecs = parse_embeddings_response_json(response_json)?;
     Ok(raw_vecs
         .into_iter()
         .map(|v| QuantizedVec::quantize_matryoshka(&v, dims))
         .collect())
+}
+
+/// `{"data":[{"index":i,"embedding":[..]}, ..]}` -> embeddings in `index` order (items without
+/// an `index` take their array position). Parsed with the shared strict JSON reader.
+fn parse_embeddings_response_json(text: &str) -> Result<Vec<Vec<f32>>, PolicyError> {
+    use watt_train_schema::json::{parse, Value};
+    let bad = |m: &str| PolicyError::Parse(format!("embeddings response: {m}"));
+    let root = parse(text).map_err(|e| bad(&e.to_string()))?;
+    let Value::Obj(fields) = root else {
+        return Err(bad("expected an object"));
+    };
+    let mut items: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (k, v) in fields {
+        if k != "data" {
+            continue;
+        }
+        let Value::Arr(data) = v else {
+            return Err(bad("'data' must be an array"));
+        };
+        for (pos, item) in data.into_iter().enumerate() {
+            let Value::Obj(item) = item else {
+                return Err(bad("data item must be an object"));
+            };
+            let mut idx = pos;
+            let mut emb = None;
+            for (ik, iv) in item {
+                match (ik.as_str(), iv) {
+                    ("index", Value::Num(n)) => {
+                        idx = n.parse().map_err(|_| bad("invalid 'index'"))?;
+                    }
+                    ("embedding", Value::Arr(xs)) => {
+                        let mut out = Vec::with_capacity(xs.len());
+                        for x in xs {
+                            let Value::Num(n) = x else {
+                                return Err(bad("embedding values must be numbers"));
+                            };
+                            out.push(n.parse::<f32>().map_err(|_| bad("invalid number"))?);
+                        }
+                        emb = Some(out);
+                    }
+                    _ => {}
+                }
+            }
+            items.push((idx, emb.ok_or_else(|| bad("item missing 'embedding'"))?));
+        }
+    }
+    items.sort_by_key(|(idx, _)| *idx);
+    Ok(items.into_iter().map(|(_, v)| v).collect())
 }
 
 pub(crate) fn push_json_escaped(out: &mut String, s: &str) {

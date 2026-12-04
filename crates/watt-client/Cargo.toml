@@ -19,4 +19,3 @@ zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 watt-alloc-count = { path = "../alloc-count" }
-watt-store = { path = "../watt-store" }

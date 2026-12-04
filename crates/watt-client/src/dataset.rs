@@ -920,34 +920,6 @@ impl R2Publisher {
     }
 }
 
-/// Reference to one dataset partition (e.g. daily `20261201.wt02.zst`, `20261201.qtap.zst`,
-/// or individual VOD `<vod_id>.cliptl04.zst`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionRef {
-    pub name: String,
-    /// `true` once the partition is immutable/closed (never re-read, re-hashed, or `HEAD`-checked
-    /// once recorded in `published.json`).
-    pub sealed: bool,
-}
-
-impl PartitionRef {
-    #[must_use]
-    pub fn sealed(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            sealed: true,
-        }
-    }
-
-    #[must_use]
-    pub fn open(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            sealed: false,
-        }
-    }
-}
-
 /// One entry persisted in the local `published.json` sealed-partition ledger.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublishedEntry {
@@ -956,7 +928,7 @@ pub struct PublishedEntry {
     pub sealed: bool,
 }
 
-/// Audit summary returned by [`IncrementalDataset::sync_partitions`].
+/// Audit summary returned by [`IncrementalDataset::sync_file_partitions`].
 #[derive(Debug, Clone)]
 pub struct IncrementalSyncReport {
     pub manifest_url: String,
@@ -1139,245 +1111,6 @@ impl IncrementalDataset {
         }
         fs::rename(&tmp_path, &self.ledger_path)
             .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))
-    }
-
-    /// Incrementally sync `partitions` to R2 with zero wasted disk I/O, CPU, or network:
-    /// - Partitions already in `published.json` with `sealed: true` are skipped completely
-    ///   (`read_bytes_fn` is NEVER called, no SHA-256, no `HEAD` request).
-    /// - New or open (`sealed: false`) partitions call `read_bytes_fn(name)`, enforce
-    ///   `*lockbox*` rejection + `pii_scrubbed: true`, SHA-256 + `HEAD` dedup + S3v4 `PUT`.
-    /// - Atomically updates `published.json` and uploads the full sorted `manifest.json`.
-    pub fn sync_partitions<F>(
-        &self,
-        project: &str,
-        scrub_policy: &str,
-        partitions: &[PartitionRef],
-        mut read_bytes_fn: F,
-    ) -> Result<IncrementalSyncReport, String>
-    where
-        F: FnMut(&str) -> Result<Vec<u8>, String>,
-    {
-        if project.trim().is_empty() {
-            return Err("IncrementalDataset: project name must not be empty".into());
-        }
-        if scrub_policy.trim().is_empty() {
-            return Err(format!(
-                "refusing IncrementalDataset sync for `{project}`: scrub_policy must be non-empty"
-            ));
-        }
-        if partitions.is_empty() {
-            return Err(format!(
-                "refusing IncrementalDataset sync for `{project}`: 0 partitions provided"
-            ));
-        }
-        for p in partitions {
-            DatasetCache::validate_shard_name(&p.name)?;
-        }
-
-        let mut ledger = self.load_ledger()?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-
-        let mut skipped_sealed = 0usize;
-        let mut skipped_unchanged_open = 0usize;
-        let mut uploaded = 0usize;
-        let mut deduped_via_head = 0usize;
-        let mut active_shards: Vec<DatasetShard> = Vec::with_capacity(partitions.len());
-        // Staged changed/new partitions: (name, sha256, bytes, overwrite)
-        let mut pending_uploads: Vec<(String, String, Vec<u8>, bool)> = Vec::new();
-
-        for p in partitions {
-            let r2_key = format!("{project}/{}", p.name);
-            if let Some(existing) = ledger.get(&p.name) {
-                if existing.sealed {
-                    skipped_sealed += 1;
-                    active_shards.push(DatasetShard {
-                        name: p.name.clone(),
-                        sha256: existing.sha256.clone(),
-                        bytes: existing.bytes,
-                        r2_key,
-                    });
-                    continue;
-                }
-            }
-
-            let bytes = read_bytes_fn(&p.name)?;
-            let digest_bytes: [u8; 32] = Sha256::digest(&bytes).into();
-            let digest_hex = hex_encode_32(&digest_bytes);
-            let sha256 = std::str::from_utf8(&digest_hex).unwrap_or("").to_string();
-            let nbytes = bytes.len() as u64;
-
-            let unchanged = ledger
-                .get(&p.name)
-                .is_some_and(|e| e.sha256 == sha256 && e.bytes == nbytes);
-            if unchanged {
-                skipped_unchanged_open += 1;
-            } else {
-                pending_uploads.push((p.name.clone(), sha256.clone(), bytes, !p.sealed));
-            }
-
-            ledger.insert(
-                p.name.clone(),
-                PublishedEntry {
-                    sha256: sha256.clone(),
-                    bytes: nbytes,
-                    sealed: p.sealed,
-                },
-            );
-            active_shards.push(DatasetShard {
-                name: p.name.clone(),
-                sha256,
-                bytes: nbytes,
-                r2_key,
-            });
-        }
-
-        // Canonical sorted manifest over all active shards
-        active_shards.sort_by(|a, b| a.name.cmp(&b.name));
-        let manifest = DatasetManifest {
-            project: project.to_string(),
-            version: 1,
-            updated_ms: now_ms,
-            pii_scrubbed: true,
-            scrub_policy: scrub_policy.to_string(),
-            shards: active_shards,
-        };
-        manifest.validate_for_upload()?;
-
-        let manifest_bytes = serde_json::to_vec(&manifest)
-            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
-        let manifest_digest_raw: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-        let manifest_digest_hex = hex_encode_32(&manifest_digest_raw);
-        let manifest_sha256 = std::str::from_utf8(&manifest_digest_hex).unwrap_or("");
-        let dataset_hash_prefix = u64::from_le_bytes([
-            manifest_digest_raw[0],
-            manifest_digest_raw[1],
-            manifest_digest_raw[2],
-            manifest_digest_raw[3],
-            manifest_digest_raw[4],
-            manifest_digest_raw[5],
-            manifest_digest_raw[6],
-            manifest_digest_raw[7],
-        ]);
-
-        let manifest_url = match &self.publisher.transport {
-            DatasetTransport::Direct(r2) => {
-                let mut put_jobs: Vec<(String, &str, &[u8])> = Vec::new();
-                for (name, _sha, bytes, _overwrite) in &pending_uploads {
-                    let r2_key = format!("{project}/{name}");
-                    if r2.head_object_matches(&self.publisher.agent, &r2_key, bytes.len() as u64) {
-                        deduped_via_head += 1;
-                    } else {
-                        let url = r2.presign_url("PUT", &r2_key, 900);
-                        put_jobs.push((url, name.as_str(), bytes.as_slice()));
-                    }
-                }
-                let job_refs: Vec<(&str, &str, &str, &[u8])> = put_jobs
-                    .iter()
-                    .map(|(url, name, bytes)| {
-                        (url.as_str(), *name, "application/octet-stream", *bytes)
-                    })
-                    .collect();
-                self.publisher.put_batch_concurrent(&job_refs)?;
-                uploaded += job_refs.len();
-                let manifest_key = format!("{project}/manifest.json");
-                r2.put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
-                format!("r2://{project}/manifest.json")
-            }
-            DatasetTransport::WattPresign {
-                presign_url,
-                auth_header,
-            } => {
-                let mut req_objs = Vec::with_capacity(pending_uploads.len() + 1);
-                for (name, sha, bytes, overwrite) in &pending_uploads {
-                    req_objs.push(PresignObjectReq {
-                        key: name,
-                        sha256: sha,
-                        bytes: bytes.len() as u64,
-                        content_type: "application/octet-stream",
-                        overwrite: *overwrite,
-                    });
-                }
-                req_objs.push(PresignObjectReq {
-                    key: "manifest.json",
-                    sha256: manifest_sha256,
-                    bytes: manifest_bytes.len() as u64,
-                    content_type: "application/json",
-                    overwrite: true,
-                });
-
-                let resp =
-                    self.publisher
-                        .request_presign(presign_url, auth_header, project, &req_objs)?;
-                let mut manifest_put_url: Option<&str> = None;
-                let mut shard_jobs: Vec<(&str, &str, &str, &[u8])> = Vec::new();
-                for obj in &resp.objects {
-                    if obj.key == "manifest.json" {
-                        if obj.status == "upload" {
-                            let url = obj.put_url.as_deref().ok_or_else(|| {
-                                "presign returned status=upload for manifest.json without put_url"
-                                    .to_string()
-                            })?;
-                            manifest_put_url = Some(url);
-                        }
-                        continue;
-                    }
-                    if obj.status == "exists" {
-                        deduped_via_head += 1;
-                    } else if obj.status == "upload" {
-                        let url = obj.put_url.as_deref().ok_or_else(|| {
-                            format!(
-                                "presign returned status=upload for `{}` without put_url",
-                                obj.key
-                            )
-                        })?;
-                        let (_, _, payload, _) = pending_uploads
-                            .iter()
-                            .find(|(n, _, _, _)| n == &obj.key)
-                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        shard_jobs.push((
-                            url,
-                            obj.key.as_str(),
-                            "application/octet-stream",
-                            payload.as_slice(),
-                        ));
-                    } else {
-                        return Err(format!(
-                            "presign returned unexpected status `{}` for `{}`",
-                            obj.status, obj.key
-                        ));
-                    }
-                }
-                self.publisher.put_batch_concurrent(&shard_jobs)?;
-                uploaded += shard_jobs.len();
-                if let Some(murl) = manifest_put_url {
-                    self.publisher.put_presigned_url(
-                        murl,
-                        "manifest.json",
-                        "application/json",
-                        &manifest_bytes,
-                    )?;
-                }
-                resp.manifest_url
-                    .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
-            }
-        };
-
-        // Atomically persist updated `published.json` ledger (unique tmp -> rename)
-        self.save_ledger(&ledger)?;
-
-        let total_shards = manifest.shards.len();
-        Ok(IncrementalSyncReport {
-            manifest_url,
-            dataset_hash_prefix,
-            skipped_sealed,
-            skipped_unchanged_open,
-            uploaded,
-            deduped_via_head,
-            total_shards,
-            manifest,
-        })
     }
 
     /// Streaming `O(1)`-RAM incremental sync for large on-disk file partitions (`500 MB–2 GB+`).
@@ -2058,184 +1791,6 @@ pub fn reassemble_chunked_shards(dir: impl AsRef<Path>) -> std::io::Result<Vec<P
     Ok(reassembled)
 }
 
-/// First-class multi-corpus dataset composition builder (`v0.7.7`).
-///
-/// Composes multiple named corpora (e.g. historical sealed backfill + rolling live tape +
-/// daily `WT02` shards with trailing lockbox holdout) with automatic `*lockbox*` hard-rejection,
-/// producing a sorted `Vec<FilePartitionRef>` ready for [`IncrementalDataset::sync_file_partitions`].
-#[derive(Debug, Clone, Default)]
-pub struct DatasetCorpus {
-    partitions: Vec<FilePartitionRef>,
-}
-
-impl DatasetCorpus {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            partitions: Vec::new(),
-        }
-    }
-
-    fn prefixed_name(corpus_name: &str, file_name: &str) -> Result<String, String> {
-        let clean = corpus_name.trim().trim_matches('/');
-        let full = if clean.is_empty() {
-            file_name.to_string()
-        } else {
-            format!("{clean}/{file_name}")
-        };
-        DatasetCache::validate_shard_name(&full)?;
-        Ok(full)
-    }
-
-    /// Add one explicit file partition (hard-rejecting `*lockbox*` or unsafe names).
-    pub fn add_file(
-        mut self,
-        name: impl Into<String>,
-        path: impl Into<PathBuf>,
-        sealed: bool,
-    ) -> Result<Self, String> {
-        let name = name.into();
-        DatasetCache::validate_shard_name(&name)?;
-        self.partitions.push(FilePartitionRef {
-            name,
-            path: path.into(),
-            sealed,
-        });
-        Ok(self)
-    }
-
-    fn add_dir_with_seal(
-        mut self,
-        corpus_name: &str,
-        dir: &Path,
-        sealed: bool,
-    ) -> Result<Self, String> {
-        let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        for entry in rd {
-            let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if fname.starts_with('.') || fname.ends_with(".tmp") {
-                continue;
-            }
-            let full_name = Self::prefixed_name(corpus_name, fname)?;
-            entries.push((full_name, path));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in entries {
-            self.partitions
-                .push(FilePartitionRef { name, path, sealed });
-        }
-        Ok(self)
-    }
-
-    /// Add all regular files in `dir` under `corpus_name/` as **sealed** (immutable backfill)
-    /// partitions, hard-rejecting any `*lockbox*` file or corpus name.
-    pub fn add_sealed_dir(
-        self,
-        corpus_name: impl AsRef<str>,
-        dir: impl AsRef<Path>,
-    ) -> Result<Self, String> {
-        self.add_dir_with_seal(corpus_name.as_ref(), dir.as_ref(), true)
-    }
-
-    /// Add all regular files in `dir` under `corpus_name/` as **open** (rolling/growing)
-    /// partitions, hard-rejecting any `*lockbox*` file or corpus name.
-    pub fn add_open_dir(
-        self,
-        corpus_name: impl AsRef<str>,
-        dir: impl AsRef<Path>,
-    ) -> Result<Self, String> {
-        self.add_dir_with_seal(corpus_name.as_ref(), dir.as_ref(), false)
-    }
-
-    /// Add daily `WT02` shards from `dir` via [`Wt02Partitioner::train_val_partitions`],
-    /// structurally holding out the trailing `lockbox_days` and sealing past UTC days.
-    pub fn add_wt02_dir(
-        mut self,
-        corpus_name: impl AsRef<str>,
-        dir: impl AsRef<Path>,
-        lockbox_days: usize,
-    ) -> Result<Self, String> {
-        let parts = Wt02Partitioner::train_val_partitions(dir.as_ref(), lockbox_days)
-            .map_err(|e| format!("partition wt02 dir {}: {e}", dir.as_ref().display()))?;
-        for (pref, path) in parts {
-            let full_name = Self::prefixed_name(corpus_name.as_ref(), &pref.name)?;
-            self.partitions.push(FilePartitionRef {
-                name: full_name,
-                path,
-                sealed: pref.sealed,
-            });
-        }
-        Ok(self)
-    }
-
-    /// Finalize into a deterministically sorted `Vec<FilePartitionRef>` ready for
-    /// [`IncrementalDataset::sync_file_partitions`].
-    #[must_use]
-    pub fn build(mut self) -> Vec<FilePartitionRef> {
-        self.partitions.sort_by(|a, b| a.name.cmp(&b.name));
-        self.partitions
-    }
-}
-
-/// Lazy daily `WT02` shard partitioner for [`IncrementalDataset`] (`v0.7.4`).
-///
-/// Structurally holds out the trailing `lockbox_days` shards locally (via
-/// `watt_rl_sdk::tape::split_train_val_and_lockbox_shards`) and marks every past UTC day
-/// (`YYYYMMDD < today`) as [`PartitionRef::sealed`] without reading or compressing any file.
-pub struct Wt02Partitioner;
-
-impl Wt02Partitioner {
-    /// Build a lazy `(PartitionRef, PathBuf)` list for all train+val daily `.wt02` / `.wt02.zst`
-    /// shards in `dir`, holding out the trailing `lockbox_days` shards and sealing every past day
-    /// relative to the current UTC clock.
-    pub fn train_val_partitions(
-        dir: impl AsRef<Path>,
-        lockbox_days: usize,
-    ) -> std::io::Result<Vec<(PartitionRef, PathBuf)>> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        Self::train_val_partitions_at(dir, lockbox_days, now_ms)
-    }
-
-    /// Deterministic version of [`Self::train_val_partitions`] taking an explicit UTC `now_ms`.
-    pub fn train_val_partitions_at(
-        dir: impl AsRef<Path>,
-        lockbox_days: usize,
-        now_ms: i64,
-    ) -> std::io::Result<Vec<(PartitionRef, PathBuf)>> {
-        let (train_val, _lockbox) =
-            watt_rl_sdk::tape::split_train_val_and_lockbox_shards(dir, lockbox_days)?;
-        let today_bytes = watt_rl_sdk::tape::yyyymmdd_from_ts_ms(now_ms);
-        let today = std::str::from_utf8(&today_bytes).unwrap_or("99999999");
-
-        let mut out = Vec::with_capacity(train_val.len());
-        for path in train_val {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let prefix = name.get(..8).unwrap_or("");
-            let is_valid_day = prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_digit());
-            let sealed = is_valid_day && prefix < today;
-            let pref = if sealed {
-                PartitionRef::sealed(name)
-            } else {
-                PartitionRef::open(name)
-            };
-            out.push((pref, path));
-        }
-        Ok(out)
-    }
-}
-
 fn load_r2_env_file(custom_path: Option<&Path>) -> Vec<(String, String)> {
     let path = match custom_path {
         Some(p) => p.to_path_buf(),
@@ -2821,133 +2376,6 @@ mod tests {
     }
 
     #[test]
-    fn incremental_dataset_skips_sealed_partitions_with_zero_io_or_network() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let req_count = Arc::new(AtomicUsize::new(0));
-        let req_srv = Arc::clone(&req_count);
-
-        // Run 1: HEAD+PUT (day1) + HEAD+PUT (day2) + PUT (manifest) = 5 reqs
-        // Run 2: day1 sealed (0 reqs!) + HEAD+PUT (day2 updated) + PUT (manifest) = 3 reqs
-        // Total = 8 reqs
-        let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(8) {
-                let mut s = stream.unwrap();
-                let mut req_bytes = Vec::new();
-                let mut chunk = [0u8; 2048];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                loop {
-                    let n = s.read(&mut chunk).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req_bytes.extend_from_slice(&chunk[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
-                            for line in hdr.lines() {
-                                if let Some(v) = line
-                                    .strip_prefix("Content-Length:")
-                                    .or_else(|| line.strip_prefix("content-length:"))
-                                {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if req_bytes.len() >= he + content_len {
-                            break;
-                        }
-                    }
-                }
-                req_srv.fetch_add(1, Ordering::Relaxed);
-                let req = String::from_utf8_lossy(&req_bytes);
-                let first = req.lines().next().unwrap_or("");
-                if first.starts_with("HEAD ") {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                    );
-                } else {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                    );
-                }
-            }
-        });
-
-        let dir = std::env::temp_dir().join(format!("watt_inc_ds_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let pubr = R2Publisher::new(R2Config {
-            endpoint: format!("http://{addr}"),
-            bucket: "watt-rl-datasets".into(),
-            access_key_id: "AKIA".into(),
-            secret_access_key: "SEC".into(),
-        });
-        let inc = IncrementalDataset::open(&dir, pubr).unwrap();
-
-        // Guard: *lockbox* rejected before reading
-        assert!(inc
-            .sync_partitions(
-                "quant",
-                "no-pii-v1",
-                &[PartitionRef::sealed("20261201_lockbox.qtap.zst")],
-                |_| unreachable!("must reject lockbox before reading"),
-            )
-            .is_err());
-
-        // Run 1: upload 1 sealed + 1 open partition
-        let parts = [
-            PartitionRef::sealed("20261130.qtap.zst"),
-            PartitionRef::open("20261201.qtap.zst"),
-        ];
-        let mut read_day1 = 0usize;
-        let r1 = inc
-            .sync_partitions("quant", "no-pii-v1", &parts, |name| {
-                if name == "20261130.qtap.zst" {
-                    read_day1 += 1;
-                    Ok(b"day1-sealed-bytes".to_vec())
-                } else {
-                    Ok(b"day2-v1".to_vec())
-                }
-            })
-            .expect("run 1");
-        assert_eq!(read_day1, 1);
-        assert_eq!(r1.skipped_sealed, 0);
-        assert_eq!(r1.uploaded, 2);
-        assert_eq!(r1.total_shards, 2);
-        assert_eq!(req_count.load(Ordering::Relaxed), 5);
-
-        // Run 2: day1 is sealed -> MUST NOT call read_bytes_fn or send HEAD/PUT!
-        let r2 = inc
-            .sync_partitions("quant", "no-pii-v1", &parts, |name| {
-                if name == "20261130.qtap.zst" {
-                    panic!("sealed partition must never be re-read!");
-                }
-                Ok(b"day2-v2-grown".to_vec())
-            })
-            .expect("run 2");
-        assert_eq!(r2.skipped_sealed, 1);
-        assert_eq!(r2.uploaded, 1);
-        assert_eq!(r2.total_shards, 2);
-        assert_eq!(r2.manifest.shards[0].name, "20261130.qtap.zst");
-        assert_eq!(r2.manifest.shards[1].name, "20261201.qtap.zst");
-        assert_eq!(req_count.load(Ordering::Relaxed), 8);
-
-        let _ = srv.join();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn keyless_presign_publisher_and_incremental_dataset_honor_wire_contract() {
         use std::io::Write;
         use std::net::TcpListener;
@@ -2974,7 +2402,7 @@ mod tests {
         //   1 POST /v1/datasets/presign (ONLY day2 + manifest!) + 2 PUTs = 3 reqs
         // Total = 10 reqs
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(10) {
+            for stream in listener.incoming().take(3) {
                 let mut s = stream.unwrap();
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -3103,38 +2531,7 @@ mod tests {
         assert_eq!(presign_calls.load(Ordering::Relaxed), 1);
         assert_eq!(put_calls.load(Ordering::Relaxed), 2); // 1 shard + 1 manifest.json
 
-        // Test B & C: keyless IncrementalDataset skips sealed partitions completely
-        let dir = std::env::temp_dir().join(format!("watt_inc_keyless_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let inc = IncrementalDataset::open(&dir, pubr).unwrap();
-        let parts = [
-            PartitionRef::sealed("20261130.wt02"),
-            PartitionRef::open("20261201.wt02"),
-        ];
-        let r1 = inc
-            .sync_partitions("shreddys", "no-pii-v1", &parts, |name| {
-                Ok(format!("v1-{name}").into_bytes())
-            })
-            .expect("keyless inc run 1");
-        assert_eq!(r1.uploaded, 2);
-        assert_eq!(r1.skipped_sealed, 0);
-
-        let r2 = inc
-            .sync_partitions("shreddys", "no-pii-v1", &parts, |name| {
-                if name == "20261130.wt02" {
-                    panic!("sealed partition must not be read in keyless mode!");
-                }
-                Ok(b"v2-grown-open-shard".to_vec())
-            })
-            .expect("keyless inc run 2");
-        assert_eq!(r2.skipped_sealed, 1);
-        assert_eq!(r2.uploaded, 1);
-        assert_eq!(r2.total_shards, 2);
-        assert_eq!(presign_calls.load(Ordering::Relaxed), 3);
-        assert_eq!(put_calls.load(Ordering::Relaxed), 7); // 2 + 3 + 2
-
         let _ = srv.join();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3157,28 +2554,6 @@ mod tests {
             .err()
             .expect("must reject existing directory at ledger.json");
         assert!(err.to_string().contains("existing directory"));
-
-        // 2. Wt02Partitioner holds out lockbox_days and seals past UTC days without reading files
-        let wt02_dir = dir.join("wt02");
-        fs::create_dir_all(&wt02_dir).unwrap();
-        for name in [
-            "20261128.wt02",
-            "20261129.wt02",
-            "20261130.wt02",
-            "20261201.wt02",
-            "20261202.wt02",
-        ] {
-            fs::write(wt02_dir.join(name), b"dummy").unwrap();
-        }
-        // now_ms = 2026-12-01 UTC -> 20261202 held out as lockbox (1 day); 1128/1129/1130 sealed; 1201 open
-        let now_20261201_ms = 1_796_083_200_000i64;
-        let parts = Wt02Partitioner::train_val_partitions_at(&wt02_dir, 1, now_20261201_ms)
-            .expect("partitioner");
-        assert_eq!(parts.len(), 4);
-        assert!(parts[0].0.sealed && parts[0].0.name == "20261128.wt02");
-        assert!(parts[1].0.sealed && parts[1].0.name == "20261129.wt02");
-        assert!(parts[2].0.sealed && parts[2].0.name == "20261130.wt02");
-        assert!(!parts[3].0.sealed && parts[3].0.name == "20261201.wt02");
 
         // 3. Auto-chunking 260 shards (+ manifest = 261 objs -> 2 presign POSTs: 256 + 5) +
         //    transient 500 retry on first PUT + 400 error body surfacing!
@@ -3353,14 +2728,6 @@ mod tests {
         fs::create_dir_all(&wt02_dir).unwrap();
         fs::create_dir_all(&dl_dir).unwrap();
 
-        // 1. DatasetCorpus hard-rejects *lockbox* files
-        let bad_dir = root.join("bad_corpus");
-        fs::create_dir_all(&bad_dir).unwrap();
-        fs::write(bad_dir.join("20261201_lockbox.qtap.zst"), b"secret").unwrap();
-        assert!(DatasetCorpus::new()
-            .add_sealed_dir("bad", &bad_dir)
-            .is_err());
-
         // 2. Build multi-corpus files: 2500B sealed file (will chunk into 1024+1024+452),
         //    1 open live file, and 2 daily wt02 files (1 held out as lockbox).
         let big_payload: Vec<u8> = (0..2500usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
@@ -3371,21 +2738,11 @@ mod tests {
         fs::write(wt02_dir.join("20250101.wt02"), b"old-day-wt02").unwrap();
         fs::write(wt02_dir.join("20250102.wt02"), b"lockbox-holdout-wt02").unwrap();
 
-        let corpus = DatasetCorpus::new()
-            .add_sealed_dir("blackbull", &bb_dir)
-            .unwrap()
-            .add_open_dir("live", &live_dir)
-            .unwrap()
-            .add_wt02_dir("daily", &wt02_dir, 1)
-            .unwrap()
-            .build();
-        assert_eq!(corpus.len(), 3);
-        assert_eq!(corpus[0].name, "blackbull/big.qtap.zst");
-        assert!(corpus[0].sealed);
-        assert_eq!(corpus[1].name, "daily/20250101.wt02");
-        assert!(corpus[1].sealed);
-        assert_eq!(corpus[2].name, "live/today.qtap.zst");
-        assert!(!corpus[2].sealed);
+        let corpus = vec![
+            FilePartitionRef::sealed("blackbull/big.qtap.zst", &big_path),
+            FilePartitionRef::sealed("daily/20250101.wt02", wt02_dir.join("20250101.wt02")),
+            FilePartitionRef::open("live/today.qtap.zst", &live_path),
+        ];
 
         // 3. Mock keyless presign + R2 PUT server that saves uploaded bytes into `dl_dir`
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

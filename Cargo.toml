@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/watt-rl-sdk",
     "crates/watt-client",
-    "crates/watt-store",
     "crates/alloc-count",
     "crates/watt-train-schema",
     "crates/watt-derive",

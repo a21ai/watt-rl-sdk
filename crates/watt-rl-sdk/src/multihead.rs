@@ -8,15 +8,14 @@
 //! - **Video editing:** `["cut_start", "cut_end", "style", "caption", "audio", "hook"]`
 //!
 //! Uses the exact same interleaved 8-wide FMA kernels (`dot_f32_fma8`, `dot3_f32_fma8`,
-//! `sigmoid`, `lerp`) as [`crate::MinGruPolicy`], running the shared trunk **ONCE** per
+//! `sigmoid`, `lerp`) as the original `MinGRU` policy, running the shared trunk **ONCE** per
 //! tick and projecting all `K` heads with `0` heap allocations.
 
 use std::fs;
 use std::path::Path;
 
 use crate::policy::{
-    align16, dot3_f32_fma8, dot4_f32_fma8, dot_batch4_f32_fma8, dot_f32_fma8, lerp, sigmoid,
-    MinGruPolicy, MinGruState, PolicyError,
+    align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
 };
 
 /// Operational safety-floor clamp for continuous policy outputs (`0` allocations).
@@ -435,7 +434,7 @@ pub struct MultiHeadPolicy {
     pub enc_w: Vec<f32>,
     pub enc_b: Vec<f32>,
     /// Contiguous interleaved MinGRU weights `[num_layers * 3 * hidden * hidden]`
-    /// matching [`crate::MinGruPolicy`] cache layout (`[hidden_row_h, gate_row_h, proj_row_h]`).
+    /// matching the `MinGRU` cache layout (`[hidden_row_h, gate_row_h, proj_row_h]`).
     pub layers_interleaved: Vec<f32>,
     /// Contiguous per-layer bias `[num_layers * 3 * hidden]`.
     pub layers_bias: Vec<f32>,
@@ -660,115 +659,6 @@ impl MultiHeadPolicy {
         }
     }
 
-    /// Advance 4 independent [`MinGruState`]s simultaneously in a single pass over the shared
-    /// weights (`4×` less weight memory bandwidth, `0` heap allocations, bit-for-bit identical
-    /// to calling [`Self::step_trunk`] 4 times).
-    #[inline]
-    pub fn step_trunk_batch4(&self, obs: [&[f32]; 4], states: [&mut MinGruState; 4]) {
-        let h_dim = self.hidden;
-        let o_dim = self.obs_dim;
-        let [o0, o1, o2, o3] = obs;
-        let [s0, s1, s2, s3] = states;
-        assert!(
-            o0.len() >= o_dim && o1.len() >= o_dim && o2.len() >= o_dim && o3.len() >= o_dim,
-            "obs len < obs_dim {o_dim}"
-        );
-        let o0 = &o0[..o_dim];
-        let o1 = &o1[..o_dim];
-        let o2 = &o2[..o_dim];
-        let o3 = &o3[..o_dim];
-
-        // 1. Batched linear encoder: each enc_w row read ONCE for all 4 candidates.
-        for (row, (w_row, &b)) in self
-            .enc_w
-            .chunks_exact(o_dim)
-            .zip(self.enc_b.iter())
-            .enumerate()
-        {
-            let (d0, d1, d2, d3) = dot_batch4_f32_fma8(w_row, o0, o1, o2, o3);
-            s0.x[row] = d0 + b;
-            s1.x[row] = d1 + b;
-            s2.x[row] = d2 + b;
-            s3.x[row] = d3 + b;
-        }
-
-        // 2. Batched MinGRU layers: each interleaved weight triple read ONCE for all 4 candidates.
-        let row_triple = 3 * h_dim;
-        let layer_w_stride = h_dim * row_triple;
-        for l in 0..self.num_layers {
-            let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
-            let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
-            let st_base = l * h_dim;
-            let b_h = &bias[..h_dim];
-            let b_g = &bias[h_dim..2 * h_dim];
-            let b_p = &bias[2 * h_dim..row_triple];
-
-            let x0 = &s0.x[..h_dim];
-            let x1 = &s1.x[..h_dim];
-            let x2 = &s2.x[..h_dim];
-            let x3 = &s3.x[..h_dim];
-
-            for (row, w_triple) in inter.chunks_exact(row_triple).enumerate() {
-                let wh = &w_triple[..h_dim];
-                let wg = &w_triple[h_dim..2 * h_dim];
-                let wp = &w_triple[2 * h_dim..row_triple];
-                let (dh0, dh1, dh2, dh3) = dot_batch4_f32_fma8(wh, x0, x1, x2, x3);
-                let (dg0, dg1, dg2, dg3) = dot_batch4_f32_fma8(wg, x0, x1, x2, x3);
-                let (dp0, dp1, dp2, dp3) = dot_batch4_f32_fma8(wp, x0, x1, x2, x3);
-
-                let bh = b_h[row];
-                let bg = b_g[row];
-                let bp = b_p[row];
-                let st_idx = st_base + row;
-
-                #[inline(always)]
-                #[allow(clippy::too_many_arguments)]
-                fn mingru_cell(
-                    dh: f32,
-                    dg: f32,
-                    dp: f32,
-                    bh: f32,
-                    bg: f32,
-                    bp: f32,
-                    prev_h: f32,
-                    x_val: f32,
-                ) -> (f32, f32) {
-                    let hidden = dh + bh;
-                    let gate_sig = sigmoid(dg + bg);
-                    let hidden_tilde = if hidden >= 0.0 {
-                        hidden + 0.5
-                    } else {
-                        sigmoid(hidden)
-                    };
-                    let mingru_out = lerp(prev_h, hidden_tilde, gate_sig);
-                    let proj_sig = sigmoid(dp + bp);
-                    let next_x = proj_sig.mul_add(mingru_out, (1.0 - proj_sig) * x_val);
-                    (mingru_out, next_x)
-                }
-
-                let (m0, n0) = mingru_cell(dh0, dg0, dp0, bh, bg, bp, s0.hidden[st_idx], x0[row]);
-                s0.hidden[st_idx] = m0;
-                s0.next_x[row] = n0;
-
-                let (m1, n1) = mingru_cell(dh1, dg1, dp1, bh, bg, bp, s1.hidden[st_idx], x1[row]);
-                s1.hidden[st_idx] = m1;
-                s1.next_x[row] = n1;
-
-                let (m2, n2) = mingru_cell(dh2, dg2, dp2, bh, bg, bp, s2.hidden[st_idx], x2[row]);
-                s2.hidden[st_idx] = m2;
-                s2.next_x[row] = n2;
-
-                let (m3, n3) = mingru_cell(dh3, dg3, dp3, bh, bg, bp, s3.hidden[st_idx], x3[row]);
-                s3.hidden[st_idx] = m3;
-                s3.next_x[row] = n3;
-            }
-            std::mem::swap(&mut s0.x, &mut s0.next_x);
-            std::mem::swap(&mut s1.x, &mut s1.next_x);
-            std::mem::swap(&mut s2.x, &mut s2.next_x);
-            std::mem::swap(&mut s3.x, &mut s3.next_x);
-        }
-    }
-
     /// Advance the shared `MinGRU` trunk with adaptive looped depth (`1..=max_loops` internal
     /// refinement ticks reusing the exact same recurrent weights; `0` extra parameters, `0` allocs).
     ///
@@ -913,53 +803,6 @@ impl MultiHeadPolicy {
         };
         head.predict_continuous(&state.x[..self.hidden], out);
         true
-    }
-
-    /// Continuous regression outputs guarded against `NaN`/`Inf` and out-of-range collapse
-    /// (`0` allocations). Returns `None` if `head_idx` is out of range.
-    #[inline]
-    pub fn head_continuous_guarded(
-        &self,
-        head_idx: usize,
-        state: &MinGruState,
-        bounds: &[crate::guard::OutputBound],
-        out: &mut [f32],
-    ) -> Option<crate::guard::GuardReport> {
-        if !self.head_continuous(head_idx, state, out) {
-            return None;
-        }
-        Some(crate::guard::guard_continuous_outputs(out, bounds))
-    }
-
-    /// Replay historical `(stream_id, obs)` steps into `state` so a freshly started or
-    /// restarted pod NEVER serves from a cold all-zero `MinGruState`, while filtering out
-    /// unrelated streams (e.g. high-frequency camera SSL ticks) via `stream_mask` (`0` allocs).
-    pub fn warmup_from_tape<'a, I>(
-        &self,
-        state: &mut MinGruState,
-        steps: I,
-        stream_mask: u64,
-        min_warmup_steps: usize,
-    ) -> crate::guard::WarmupReport
-    where
-        I: IntoIterator<Item = (u8, &'a [f32])>,
-    {
-        let mut replayed = 0usize;
-        let mut skipped = 0usize;
-        for (stream_id, obs) in steps {
-            let bit = if stream_id < 64 { 1u64 << stream_id } else { 0 };
-            if (stream_mask & bit) == 0 || obs.len() != self.obs_dim {
-                skipped += 1;
-                continue;
-            }
-            self.step_trunk(obs, state);
-            replayed += 1;
-        }
-        crate::guard::WarmupReport {
-            steps_replayed: replayed,
-            steps_skipped: skipped,
-            is_warm: replayed >= min_warmup_steps,
-        }
     }
 
     /// Deserialize a `WRL6` binary and refuse to load if its `WMD1` footer carries a
@@ -1350,95 +1193,6 @@ impl MultiHeadPolicy {
     pub fn load_bin(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
         let bytes = fs::read(path)?;
         Self::from_bytes(&bytes)
-    }
-
-    /// Parse a `PolicyV6` multi-head checkpoint from a PyTorch/CUDA-exported JSON string
-    /// (zero external dependencies; parity with [`MinGruPolicy::from_json_str`]).
-    pub fn from_json_str(src: &str) -> Result<Self, PolicyError> {
-        crate::json::parse_multihead_json(src)
-    }
-
-    /// Load a `PolicyV6` multi-head checkpoint from a JSON file on disk.
-    pub fn load_json(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
-        let src = fs::read_to_string(path)?;
-        Self::from_json_str(&src)
-    }
-
-    /// 1-line drop-in conversion from a [`MinGruPolicy`] (e.g. raw PufferLib 4.0 `.bin` or v5 JSON)
-    /// into a single-head [`MultiHeadPolicy`] preserving bit-exact inference & critic value head.
-    #[must_use]
-    pub fn from_mingru_policy(policy: &MinGruPolicy, head_name: impl Into<String>) -> Self {
-        let head = DecisionHead {
-            name: head_name.into(),
-            kind: HeadKind::Discrete,
-            num_actions: policy.num_actions,
-            weight: policy.w_dec.clone(),
-            bias: vec![0.0; policy.num_actions],
-        };
-        Self {
-            obs_dim: policy.obs_dim,
-            hidden: policy.hidden,
-            num_layers: policy.num_layers,
-            enc_w: policy.w_enc.clone(),
-            enc_b: vec![0.0; policy.hidden],
-            layers_interleaved: policy.w_mingru_interleaved.clone(),
-            layers_bias: vec![0.0; policy.num_layers * 3 * policy.hidden],
-            heads: vec![head],
-            value_w: policy.w_val.clone().unwrap_or_default(),
-            value_b: 0.0,
-            event: None,
-            loops: 1,
-        }
-    }
-
-    /// Direct loader from a raw 16-byte-aligned PufferLib 4.0 `.bin` multi-head checkpoint
-    /// (`encoder [H, obs_dim] | decoder [sum(head_actions) + 1, H] | num_layers * [3H, H]`).
-    ///
-    /// Splits the stacked decoder rows across `head_specs: &[(&str, usize)]` and keeps the
-    /// trailing critic value row in `value_w`, matching `kernels.cu` bit-for-bit.
-    pub fn from_puffer4_bin(
-        bytes: &[u8],
-        obs_dim: usize,
-        hidden: usize,
-        num_layers: usize,
-        head_specs: &[(&str, usize)],
-    ) -> Result<Self, PolicyError> {
-        if head_specs.is_empty() {
-            return Err(PolicyError::InvalidShape(
-                "head_specs must be non-empty".into(),
-            ));
-        }
-        let total_actions: usize = head_specs.iter().map(|(_, n)| *n).sum();
-        let single =
-            MinGruPolicy::from_bin_bytes(bytes, obs_dim, hidden, num_layers, total_actions)?;
-        let mut heads = Vec::with_capacity(head_specs.len());
-        let mut row_off = 0usize;
-        for &(name, n_act) in head_specs {
-            let start = row_off * hidden;
-            let end = (row_off + n_act) * hidden;
-            heads.push(DecisionHead::new(
-                name,
-                n_act,
-                hidden,
-                single.w_dec[start..end].to_vec(),
-                vec![0.0; n_act],
-            )?);
-            row_off += n_act;
-        }
-        Ok(Self {
-            obs_dim,
-            hidden,
-            num_layers,
-            enc_w: single.w_enc,
-            enc_b: vec![0.0; hidden],
-            layers_interleaved: single.w_mingru_interleaved,
-            layers_bias: vec![0.0; num_layers * 3 * hidden],
-            heads,
-            value_w: single.w_val.unwrap_or_default(),
-            value_b: 0.0,
-            event: None,
-            loops: 1,
-        })
     }
 }
 

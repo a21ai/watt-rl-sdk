@@ -223,7 +223,7 @@ impl ContentStore {
         if shard_paths.is_empty() {
             return Err("a lockbox needs at least one shard".to_string());
         }
-        let hash = watt_rl_sdk::lockbox_hash_shards(shard_paths, split_def)
+        let hash = watt_rl_sdk::schema::lockbox::lockbox_hash_shards(shard_paths, split_def)
             .map_err(|e| format!("hash lockbox shards: {e}"))?;
         let version_id = watt_rl_sdk::lockbox_version_id(project, capability, hash);
         let mut sorted: Vec<&PathBuf> = shard_paths.iter().collect();
@@ -323,7 +323,7 @@ impl ContentStore {
             .iter()
             .map(|(n, p)| (n.as_str(), p.as_path()))
             .collect();
-        let hash = watt_rl_sdk::lockbox_hash_named(&named, &manifest.split_def)
+        let hash = watt_rl_sdk::schema::lockbox::lockbox_hash_named(&named, &manifest.split_def)
             .map_err(|e| format!("hash fetched shards: {e}"))?;
         let derived =
             watt_rl_sdk::lockbox_version_id(&manifest.project, &manifest.capability, hash);

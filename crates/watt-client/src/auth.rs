@@ -8,6 +8,49 @@ pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
 /// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
 pub const USER_AGENT: &str = "watt-client/0.9.5 (area21.io)";
 
+/// Local Watt state directory (`AREA21_LINEAGE_DIR` if set, else `~/.area21/lineage`): holds
+/// the control-plane spool.
+#[must_use]
+pub fn local_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("AREA21_LINEAGE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    home.join(".area21").join("lineage")
+}
+
+/// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename` (creating
+/// parent directories if needed). Never leaves half-written files on disk.
+pub(crate) fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let res = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)
+}
+
 /// Format a `ureq::Error`, surfacing the full HTTP 4xx/5xx response body (truncated to 2 KiB)
 /// so callers immediately see server validation messages instead of bare status codes.
 pub(crate) fn format_ureq_error(ctx: &str, err: ureq::Error) -> String {
