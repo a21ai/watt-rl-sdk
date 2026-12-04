@@ -87,6 +87,8 @@ champion without them serves exactly as before.
 - Group / global memory: metadata `scope.{k}` = `group` / `global` (must equal `ActDef.scope`):
   the act reads the state of the entity's group (stepped by every event with that group id) or
   of the global stream (`Mind::observe_global`).
+- Golden parity fixtures for every key above: `fixtures/golden/` (README for the trainer team);
+  generated and checked by `crates/watt-rl-sdk/tests/golden.rs`.
 
 **C4. Eval in the job** (watt-train + MC): train → record model sha256 → MC releases the sealed
 lockbox (and champion artifact) to that job only → score candidate, champion, live path with

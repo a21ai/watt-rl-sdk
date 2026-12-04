@@ -1,0 +1,66 @@
+{
+"tolerance": 1e-5,
+"heads": ["alert", "amount", "reply"],
+"steps": [
+  {"event": 0, "reads": [
+    {"entity": 1, "alert": {"p": 0.70466006}, "amount": {"p": 0.033888165, "quantiles": [-0.18031771, 0.033888165, 0.20089504]}, "reply": {"probs": [0.5151564, 0.31621718, 0.16862644], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 2, "alert": null, "amount": null, "reply": null},
+    {"entity": 3, "alert": null, "amount": null, "reply": null}
+  ]},
+  {"event": 1, "reads": [
+    {"entity": 1, "alert": {"p": 0.70466006}, "amount": {"p": 0.033888165, "quantiles": [-0.18031771, 0.033888165, 0.20089504]}, "reply": {"probs": [0.5151564, 0.31621718, 0.16862644], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 2, "alert": {"p": 0.28476405}, "amount": {"p": 0.02086438, "quantiles": [-0.0030483704, 0.02086438, 1.6184745]}, "reply": {"probs": [0.11791033, 0.43184757, 0.4502421], "q": null, "v": null, "advantage": null, "choose": 2}},
+    {"entity": 3, "alert": null, "amount": null, "reply": null}
+  ]},
+  {"event": 2, "reads": [
+    {"entity": 1, "alert": {"p": 0.2320624}, "amount": {"p": 0.11172142, "quantiles": [-0.31661415, 0.11172142, 2.2749486]}, "reply": {"probs": [0.14917788, 0.69208544, 0.15873668], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.28476405}, "amount": {"p": 0.02086438, "quantiles": [-0.0030483704, 0.02086438, 1.6184745]}, "reply": {"probs": [0.11791033, 0.43184757, 0.4502421], "q": null, "v": null, "advantage": null, "choose": 2}},
+    {"entity": 3, "alert": null, "amount": null, "reply": null}
+  ]},
+  {"event": 3, "reads": [
+    {"entity": 1, "alert": {"p": 0.2320624}, "amount": {"p": 0.11172142, "quantiles": [-0.31661415, 0.11172142, 2.2749486]}, "reply": {"probs": [0.14917788, 0.69208544, 0.15873668], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.28476405}, "amount": {"p": 0.02086438, "quantiles": [-0.0030483704, 0.02086438, 1.6184745]}, "reply": {"probs": [0.11791033, 0.43184757, 0.4502421], "q": null, "v": null, "advantage": null, "choose": 2}},
+    {"entity": 3, "alert": {"p": 0.28478846}, "amount": {"p": 0.012235018, "quantiles": [-0.49274647, 0.012235018, 0.7685967]}, "reply": {"probs": [0.14720808, 0.5520978, 0.30069414], "q": null, "v": null, "advantage": null, "choose": 1}}
+  ]},
+  {"event": 4, "reads": [
+    {"entity": 1, "alert": {"p": 0.2320624}, "amount": {"p": 0.11172142, "quantiles": [-0.31661415, 0.11172142, 2.2749486]}, "reply": {"probs": [0.14917788, 0.69208544, 0.15873668], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.33490655}, "amount": {"p": 0.0959758, "quantiles": [0.013498519, 0.0959758, 1.387175]}, "reply": {"probs": [0.15768272, 0.3806948, 0.46162245], "q": null, "v": null, "advantage": null, "choose": 2}},
+    {"entity": 3, "alert": {"p": 0.28478846}, "amount": {"p": 0.012235018, "quantiles": [-0.49274647, 0.012235018, 0.7685967]}, "reply": {"probs": [0.14720808, 0.5520978, 0.30069414], "q": null, "v": null, "advantage": null, "choose": 1}}
+  ]},
+  {"event": 5, "reads": [
+    {"entity": 1, "alert": {"p": 0.2320624}, "amount": {"p": 0.11172142, "quantiles": [-0.31661415, 0.11172142, 2.2749486]}, "reply": {"probs": [0.14917788, 0.69208544, 0.15873668], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.31706834}, "amount": {"p": 0.17646024, "quantiles": [-0.22090428, 0.17646024, 1.457854]}, "reply": {"probs": [0.27552938, 0.5910213, 0.13344933], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 3, "alert": {"p": 0.28478846}, "amount": {"p": 0.012235018, "quantiles": [-0.49274647, 0.012235018, 0.7685967]}, "reply": {"probs": [0.14720808, 0.5520978, 0.30069414], "q": null, "v": null, "advantage": null, "choose": 1}}
+  ]},
+  {"event": 6, "reads": [
+    {"entity": 1, "alert": {"p": 0.41579434}, "amount": {"p": -0.047504652, "quantiles": [-0.230887, -0.047504652, 0.65161157]}, "reply": {"probs": [0.34554276, 0.41876522, 0.23569202], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.31706834}, "amount": {"p": 0.17646024, "quantiles": [-0.22090428, 0.17646024, 1.457854]}, "reply": {"probs": [0.27552938, 0.5910213, 0.13344933], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 3, "alert": {"p": 0.28478846}, "amount": {"p": 0.012235018, "quantiles": [-0.49274647, 0.012235018, 0.7685967]}, "reply": {"probs": [0.14720808, 0.5520978, 0.30069414], "q": null, "v": null, "advantage": null, "choose": 1}}
+  ]},
+  {"event": 7, "reads": [
+    {"entity": 1, "alert": {"p": 0.41579434}, "amount": {"p": -0.047504652, "quantiles": [-0.230887, -0.047504652, 0.65161157]}, "reply": {"probs": [0.34554276, 0.41876522, 0.23569202], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.31706834}, "amount": {"p": 0.17646024, "quantiles": [-0.22090428, 0.17646024, 1.457854]}, "reply": {"probs": [0.27552938, 0.5910213, 0.13344933], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 3, "alert": {"p": 0.5814898}, "amount": {"p": 0.56128514, "quantiles": [-0.049797677, 0.56128514, 0.64531106]}, "reply": {"probs": [0.3279444, 0.29725197, 0.37480363], "q": null, "v": null, "advantage": null, "choose": 2}}
+  ]},
+  {"event": 8, "reads": [
+    {"entity": 1, "alert": {"p": 0.41579434}, "amount": {"p": -0.047504652, "quantiles": [-0.230887, -0.047504652, 0.65161157]}, "reply": {"probs": [0.34554276, 0.41876522, 0.23569202], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.31706834}, "amount": {"p": 0.17646024, "quantiles": [-0.22090428, 0.17646024, 1.457854]}, "reply": {"probs": [0.27552938, 0.5910213, 0.13344933], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 3, "alert": {"p": 0.4423997}, "amount": {"p": 0.41913795, "quantiles": [-0.24128678, 0.41913795, 0.8702221]}, "reply": {"probs": [0.49619225, 0.4305248, 0.07328296], "q": null, "v": null, "advantage": null, "choose": 0}}
+  ]},
+  {"event": 9, "reads": [
+    {"entity": 1, "alert": {"p": 0.5451903}, "amount": {"p": 0.14185691, "quantiles": [-0.3189405, 0.14185691, 0.46158487]}, "reply": {"probs": [0.51351255, 0.32447824, 0.16200922], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 2, "alert": {"p": 0.31706834}, "amount": {"p": 0.17646024, "quantiles": [-0.22090428, 0.17646024, 1.457854]}, "reply": {"probs": [0.27552938, 0.5910213, 0.13344933], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 3, "alert": {"p": 0.4423997}, "amount": {"p": 0.41913795, "quantiles": [-0.24128678, 0.41913795, 0.8702221]}, "reply": {"probs": [0.49619225, 0.4305248, 0.07328296], "q": null, "v": null, "advantage": null, "choose": 0}}
+  ]},
+  {"event": 10, "reads": [
+    {"entity": 1, "alert": {"p": 0.5451903}, "amount": {"p": 0.14185691, "quantiles": [-0.3189405, 0.14185691, 0.46158487]}, "reply": {"probs": [0.51351255, 0.32447824, 0.16200922], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 2, "alert": {"p": 0.51578593}, "amount": {"p": 0.74482334, "quantiles": [0.005753757, 0.74482334, 0.95366895]}, "reply": {"probs": [0.37548652, 0.30614278, 0.3183707], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 3, "alert": {"p": 0.4423997}, "amount": {"p": 0.41913795, "quantiles": [-0.24128678, 0.41913795, 0.8702221]}, "reply": {"probs": [0.49619225, 0.4305248, 0.07328296], "q": null, "v": null, "advantage": null, "choose": 0}}
+  ]},
+  {"event": 11, "reads": [
+    {"entity": 1, "alert": {"p": 0.17573799}, "amount": {"p": 0.071468085, "quantiles": [-0.35582086, 0.071468085, 2.932231]}, "reply": {"probs": [0.12953809, 0.70163107, 0.16883087], "q": null, "v": null, "advantage": null, "choose": 1}},
+    {"entity": 2, "alert": {"p": 0.51578593}, "amount": {"p": 0.74482334, "quantiles": [0.005753757, 0.74482334, 0.95366895]}, "reply": {"probs": [0.37548652, 0.30614278, 0.3183707], "q": null, "v": null, "advantage": null, "choose": 0}},
+    {"entity": 3, "alert": {"p": 0.4423997}, "amount": {"p": 0.41913795, "quantiles": [-0.24128678, 0.41913795, 0.8702221]}, "reply": {"probs": [0.49619225, 0.4305248, 0.07328296], "q": null, "v": null, "advantage": null, "choose": 0}}
+  ]}
+]
+}
