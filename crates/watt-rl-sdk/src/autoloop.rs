@@ -675,6 +675,81 @@ impl ChampionStore {
         Ok((PromoteOutcome::Promoted { generation: gen }, verdict))
     }
 
+    /// One-call atomic promotion + Fleet Experiment Ledger logging (`v0.9.5`):
+    ///
+    /// 1. Evaluates paired `(candidate_returns, incumbent_returns)` against `gate` (`LcbGate`).
+    /// 2. If promoted (and permitted by `cfg.target_stage`), atomically swaps the champion
+    ///    checkpoint (`tmp -> rename`) and updates `champion_meta.json`.
+    /// 3. Appends the finalized [`crate::lineage::ExperimentRecord`] (`promoted`, `held` on live
+    ///    guard, or `rejected`) to `~/.area21/lineage/<slug>.jsonl` so Grafana never desyncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_if_better_with_lineage(
+        &self,
+        cfg: &AutoRetrainConfig,
+        candidate_bytes: &[u8],
+        candidate_returns: &[f32],
+        incumbent_returns: &[f32],
+        gate: &crate::metrics::LcbGate,
+        experiment: &crate::lineage::ExperimentRecord,
+    ) -> io::Result<(
+        PromoteOutcome,
+        crate::metrics::LcbGateVerdict,
+        crate::lineage::ExperimentRecord,
+    )> {
+        let dir = crate::lineage::fleet_lineage_dir();
+        self.promote_if_better_with_lineage_in(
+            cfg,
+            candidate_bytes,
+            candidate_returns,
+            incumbent_returns,
+            gate,
+            experiment,
+            &dir,
+        )
+    }
+
+    /// Same as [`Self::promote_if_better_with_lineage`], writing the Fleet Experiment Ledger JSONL into `lineage_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_if_better_with_lineage_in(
+        &self,
+        cfg: &AutoRetrainConfig,
+        candidate_bytes: &[u8],
+        candidate_returns: &[f32],
+        incumbent_returns: &[f32],
+        gate: &crate::metrics::LcbGate,
+        experiment: &crate::lineage::ExperimentRecord,
+        lineage_dir: &Path,
+    ) -> io::Result<(
+        PromoteOutcome,
+        crate::metrics::LcbGateVerdict,
+        crate::lineage::ExperimentRecord,
+    )> {
+        let (outcome, verdict) = self.promote_with_lcb_gate(
+            cfg,
+            candidate_bytes,
+            candidate_returns,
+            incumbent_returns,
+            gate,
+        )?;
+        let mut rec = experiment.clone();
+        match outcome {
+            PromoteOutcome::Promoted { generation } => {
+                rec.verdict = crate::lineage::ExperimentVerdict::Promoted;
+                rec.generation = generation;
+            }
+            PromoteOutcome::RejectedLiveGuard => {
+                rec.verdict = crate::lineage::ExperimentVerdict::Held;
+                rec.generation = self.champion_generation();
+            }
+            _ => {
+                rec.verdict = crate::lineage::ExperimentVerdict::Rejected;
+                rec.generation = self.champion_generation();
+            }
+        }
+        let persisted = crate::lineage::append_fleet_experiment_to(lineage_dir, &rec)?;
+        Ok((outcome, verdict, persisted))
+    }
+
     /// Atomically install an already-verified champion checkpoint (e.g. downloaded from the
     /// R2 Champion Registry by `R2ChampionWatcher` after `sha256` and `WMD1` `schema_hash`
     /// verification), backing up the previous champion to `prev_*` and bumping the monotonic

@@ -74,6 +74,15 @@ impl TrainJobResponse {
     }
 }
 
+/// Completed training run returned by [`WattTrainClient::submit_and_wait`] (`v0.9.5`).
+#[derive(Debug, Clone)]
+pub struct TrainRunResult {
+    pub status: TrainJobStatus,
+    pub artifact_name: String,
+    pub artifact_bytes: Vec<u8>,
+    pub wall_secs: f64,
+}
+
 /// First-class HTTP client for Watt Mission Control's `/v1/train/jobs` API.
 pub struct WattTrainClient {
     agent: ureq::Agent,
@@ -270,5 +279,103 @@ impl WattTrainClient {
         max_wait: Duration,
     ) -> Vec<crate::sweep::BatchJobOutcome> {
         crate::sweep::submit_and_wait_batch(self, specs, parallelism, poll_interval, max_wait)
+    }
+
+    /// One-call ergonomic submit -> poll with progress callback -> download primary checkpoint
+    /// bytes (`v0.9.5`).
+    pub fn submit_and_wait<F>(
+        &self,
+        spec: &TrainJobSpec,
+        poll_interval: Duration,
+        max_wait: Duration,
+        on_status: F,
+    ) -> Result<TrainRunResult, String>
+    where
+        F: FnMut(&TrainJobStatus),
+    {
+        let t0 = Instant::now();
+        let submitted = self.submit_train_job(spec)?;
+        let done =
+            self.wait_train_job_until_done_with_progress(&submitted.id, poll_interval, max_wait, on_status)?;
+        let wall_secs = t0.elapsed().as_secs_f64();
+        if !done.is_success() {
+            return Err(format!(
+                "train job {} failed (status={}, exit_code={:?}, error={:?})",
+                done.id, done.status, done.exit_code, done.error
+            ));
+        }
+        let artifact_name = spec
+            .artifact_paths
+            .first()
+            .cloned()
+            .or_else(|| done.artifacts.first().cloned())
+            .unwrap_or_else(|| "candidate.wrl6".to_string());
+        let artifact_bytes = self.download_train_artifact(&done.id, &artifact_name)?;
+        if artifact_bytes.is_empty() {
+            return Err(format!(
+                "train job {} returned empty artifact '{artifact_name}'",
+                done.id
+            ));
+        }
+        Ok(TrainRunResult {
+            status: done,
+            artifact_name,
+            artifact_bytes,
+            wall_secs,
+        })
+    }
+
+    /// Cancel an active training job (`POST /v1/train/jobs/{id}/cancel`, falling back to
+    /// `DELETE /v1/train/jobs/{id}`, `v0.9.5`).
+    pub fn cancel(&self, job_id: &str) -> Result<TrainJobStatus, String> {
+        let post_url = format!("{}/{job_id}/cancel", self.jobs_url);
+        let resp = self
+            .agent
+            .post(&post_url)
+            .set("Authorization", &self.auth_header)
+            .call();
+        match resp {
+            Ok(r) => r
+                .into_json::<TrainJobStatus>()
+                .map_err(|e| format!("train job cancel json decode failed: {e}")),
+            Err(ureq::Error::Status(404 | 405, _)) => {
+                let del_url = format!("{}/{job_id}", self.jobs_url);
+                let r = self
+                    .agent
+                    .delete(&del_url)
+                    .set("Authorization", &self.auth_header)
+                    .call()
+                    .map_err(|e| crate::auth::format_ureq_error("train job cancel failed", e))?;
+                r.into_json::<TrainJobStatus>()
+                    .map_err(|e| format!("train job cancel json decode failed: {e}"))
+            }
+            Err(e) => Err(crate::auth::format_ureq_error("train job cancel failed", e)),
+        }
+    }
+
+    /// List all non-terminal (queued/running) training jobs on Watt Mission Control
+    /// (`GET /v1/train/jobs?status=active`, `v0.9.5`).
+    pub fn list_active(&self) -> Result<Vec<TrainJobStatus>, String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum JobsListResp {
+            Vec(Vec<TrainJobStatus>),
+            Wrapped { jobs: Vec<TrainJobStatus> },
+        }
+        let url = format!("{}?status=active", self.jobs_url);
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &self.auth_header)
+            .call()
+            .map_err(|e| crate::auth::format_ureq_error("list active train jobs failed", e))?;
+        let parsed: JobsListResp = resp
+            .into_json()
+            .map_err(|e| format!("list active train jobs json decode failed: {e}"))?;
+        let jobs = match parsed {
+            JobsListResp::Vec(v) => v,
+            JobsListResp::Wrapped { jobs } => jobs,
+        };
+        Ok(jobs.into_iter().filter(|j| !j.is_terminal()).collect())
     }
 }

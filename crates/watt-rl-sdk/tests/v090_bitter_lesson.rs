@@ -256,6 +256,43 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         "LcbGate / OPE / calibration / propensity sampling must be 0-alloc"
     );
 
+    // 3b. RollingCausalResidualizer is strictly 0-alloc after creation
+    let mut rez = watt_rl_sdk::RollingCausalResidualizer::new(8);
+    let mut rez_out = [0.0f32; 10];
+    let (_, allocs_rez) = count_allocs(|| {
+        assert_eq!(rez.residualize_slice_into(&rews, &mut rez_out), 10);
+    });
+    assert_eq!(allocs_rez, 0, "RollingCausalResidualizer must be 0-alloc");
+
+    // 3c. ChampionStore::promote_if_better_in atomically updates champion + lineage JSONL
+    let tmp_dir = std::env::temp_dir().join(format!("watt_v095_promote_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = watt_rl_sdk::ChampionStore::open_with_filename(&tmp_dir, "champion.wrl6").unwrap();
+    let cfg = watt_rl_sdk::AutoRetrainConfig::wt02_default("demo-promote", 1);
+    let exp = watt_rl_sdk::ExperimentRecord::new(
+        "demo-promote",
+        "main",
+        "routing",
+        "run-promote-1",
+        watt_rl_sdk::ExperimentVerdict::Held,
+        "deltanet",
+        1.8,
+        0.9,
+        None,
+        watt_rl_sdk::MetricDirection::HigherIsBetter,
+        "return",
+    );
+    let (outcome, verdict, persisted) = store
+        .promote_if_better_with_lineage_in(&cfg, b"WRL6-BYTES", &rews, &inc, &gate, &exp, &tmp_dir)
+        .unwrap();
+    assert!(verdict.passed);
+    assert!(matches!(outcome, watt_rl_sdk::PromoteOutcome::Promoted { generation: 1 }));
+    assert_eq!(persisted.verdict, watt_rl_sdk::ExperimentVerdict::Promoted);
+    assert_eq!(persisted.generation, 1);
+    assert_eq!(persisted.experiment_seq, 1);
+    assert!(tmp_dir.join("demo-promote.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
     // 4. Unified GAT CapabilityRegistry zero-copy borrowed pass
     struct BorrowedTape<'a> {
         vals: &'a [f32],

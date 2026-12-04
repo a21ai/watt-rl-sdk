@@ -724,6 +724,100 @@ pub fn fit_temperature(logits: &[f32], labels: &[bool]) -> f32 {
     ((0.5 * (lo + hi)).exp() as f32).clamp(0.05, 10.0)
 }
 
+/// Strictly causal rolling-mean baseline residualizer (`v0.9.5`, `0` heap allocations after creation).
+///
+/// Computes `residual_t = target_t - mean(target_{t-W..t})` using ONLY strictly prior observations,
+/// eliminating target leakage when training continuous regression / forecast heads (`Shreddy's`,
+/// `Quant`, `ASG`).
+#[derive(Debug, Clone)]
+pub struct RollingCausalResidualizer {
+    ring: Vec<f32>,
+    pos: usize,
+    count: usize,
+    sum: f64,
+}
+
+impl RollingCausalResidualizer {
+    /// Allocate a fixed-window causal residualizer (`window` clamped to `>= 1`).
+    #[must_use]
+    pub fn new(window: usize) -> Self {
+        let cap = window.max(1);
+        Self {
+            ring: vec![0.0f32; cap],
+            pos: 0,
+            count: 0,
+            sum: 0.0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn window(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Current causal baseline mean over strictly prior observations (`0.0` before first sample).
+    #[inline]
+    #[must_use]
+    pub fn baseline(&self) -> f32 {
+        if self.count == 0 {
+            0.0
+        } else {
+            (self.sum / (self.count as f64)) as f32
+        }
+    }
+
+    /// Reset history to empty (`0` heap allocations).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.pos = 0;
+        self.count = 0;
+        self.sum = 0.0;
+    }
+
+    /// Compute leak-free `(residual, causal_baseline)` for `target`, then push `target` into the
+    /// rolling window (`0` heap allocations). Non-finite targets yield `(0.0, baseline)` without
+    /// polluting the window.
+    #[inline]
+    pub fn residualize_and_observe(&mut self, target: f32) -> (f32, f32) {
+        let base = self.baseline();
+        if !target.is_finite() {
+            return (0.0, base);
+        }
+        let residual = target - base;
+        let cap = self.ring.len();
+        if self.count == cap {
+            self.sum -= f64::from(self.ring[self.pos]);
+        } else {
+            self.count += 1;
+        }
+        self.ring[self.pos] = target;
+        self.sum += f64::from(target);
+        self.pos += 1;
+        if self.pos == cap {
+            self.pos = 0;
+        }
+        (residual, base)
+    }
+
+    /// Residualize a chronological slice of targets into `residuals_out` (`0` heap allocations).
+    #[inline]
+    pub fn residualize_slice_into(&mut self, targets: &[f32], residuals_out: &mut [f32]) -> usize {
+        let n = targets.len().min(residuals_out.len());
+        for (&t, dst) in targets[..n].iter().zip(residuals_out[..n].iter_mut()) {
+            *dst = self.residualize_and_observe(t).0;
+        }
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +894,19 @@ mod tests {
         assert!((gate_ref.z_score - 1.645).abs() < 1e-6);
         let gate_owned = LcbGate::from(arm_cfg);
         assert_eq!(gate_owned, gate_ref);
+
+        // 8. RollingCausalResidualizer (strictly causal, zero target leakage)
+        let mut rez = RollingCausalResidualizer::new(3);
+        let (r0, b0) = rez.residualize_and_observe(10.0);
+        assert!((b0 - 0.0).abs() < 1e-6 && (r0 - 10.0).abs() < 1e-6);
+        let (r1, b1) = rez.residualize_and_observe(20.0);
+        assert!((b1 - 10.0).abs() < 1e-6 && (r1 - 10.0).abs() < 1e-6);
+        let (r2, b2) = rez.residualize_and_observe(30.0);
+        assert!((b2 - 15.0).abs() < 1e-6 && (r2 - 15.0).abs() < 1e-6);
+        let (r3, b3) = rez.residualize_and_observe(40.0);
+        assert!((b3 - 20.0).abs() < 1e-6 && (r3 - 20.0).abs() < 1e-6);
+        // Window=3 evicted 10.0 -> mean(20,30,40) = 30.0
+        let (r4, b4) = rez.residualize_and_observe(30.0);
+        assert!((b4 - 30.0).abs() < 1e-6 && r4.abs() < 1e-6);
     }
 }

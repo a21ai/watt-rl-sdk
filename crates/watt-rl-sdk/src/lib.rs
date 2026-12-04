@@ -98,7 +98,9 @@ pub use engine::{
     encode_cold_start_wt02, verify_replay_determinism, EpisodeReset, ReplayAuditReport,
     VerifiedEngine, VerifiedPolicy,
 };
-pub use env::{Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog};
+pub use env::{
+    CartridgeEnv, CartridgeEnvAdapter, Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
+};
 pub use eval::{
     latency_decay_ok, summarize_episodes, summarize_episodes_in_place, CorrelatedEvalReport,
     EvalSummary, Wt02LockboxEvaluator,
@@ -121,7 +123,7 @@ pub use meta::{
 pub use metrics::{
     best_f_beta, confusion_at_threshold, doubly_robust_estimate, expected_calibration_error,
     fit_temperature, ips_estimate, roc_auc, snips_estimate, trimmed_mean, BestFBeta,
-    ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate,
+    ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate, RollingCausalResidualizer,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
@@ -301,6 +303,29 @@ macro_rules! export_watt_cabi {
                 }
             }
         };
+    };
+}
+
+/// Export a safe [`CartridgeEnv`] implementation as a native `watt-train ppo-cabi` `cdylib`
+/// cartridge with zero `unsafe extern "C"` boilerplate (`v0.9.5`).
+///
+/// - `export_cabi_env!(MyWorld);` exports `watt_env_create`, `watt_env_free`, `watt_env_reset`,
+///   and `watt_env_step`.
+/// - `export_cabi_env!(my_prefix, MyWorld);` exports `{my_prefix}_create`, `{my_prefix}_free`,
+///   `{my_prefix}_reset`, and `{my_prefix}_step`.
+#[macro_export]
+macro_rules! export_cabi_env {
+    ($env_ty:ty $(,)?) => {
+        $crate::export_cabi_env!(watt_env, $env_ty);
+    };
+    ($prefix:ident, $env_ty:ty $(,)?) => {
+        $crate::export_watt_ppo_cabi!(
+            $prefix,
+            $crate::CartridgeEnvAdapter<$env_ty>,
+            |seed: u64, param0: i32| {
+                $crate::CartridgeEnvAdapter(<$env_ty as $crate::CartridgeEnv>::create(seed, param0))
+            }
+        );
     };
 }
 

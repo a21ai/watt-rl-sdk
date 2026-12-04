@@ -232,3 +232,50 @@ impl<E: Env> VecEnv<E> {
         out
     }
 }
+
+/// Safe, zero-boilerplate Self-Play / World-Model Cartridge trait (`v0.9.5`).
+///
+/// Implement `CartridgeEnv` in 100% safe Rust and export all 4 `watt-train ppo-cabi` C-ABI
+/// symbols with a single `export_cabi_env!(MyWorld);` (or `export_cabi_env!(my_prefix, MyWorld);`)
+/// macro call — zero `unsafe extern "C"` boilerplate required!
+pub trait CartridgeEnv: Sized + Send + 'static {
+    /// Construct a new cartridge environment instance for `(seed, param0)`.
+    fn create(seed: u64, param0: i32) -> Self;
+
+    /// Observation vector width (`obs_out.len()`).
+    fn obs_dim(&self) -> usize;
+
+    /// Number of discrete actions.
+    fn num_actions(&self) -> usize;
+
+    /// Reset episode state and write initial observation into `obs_out[..obs_dim()]` (`0` allocs).
+    fn reset(&mut self, rng: &mut Rng, obs_out: &mut [f32]);
+
+    /// Advance one step with `action`, write next observation into `obs_out`, and return
+    /// `(reward, done)` (`0` allocs).
+    fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool);
+}
+
+/// Zero-cost adapter bridging any [`CartridgeEnv`] into the canonical [`Env`] trait.
+pub struct CartridgeEnvAdapter<T: CartridgeEnv>(pub T);
+
+impl<T: CartridgeEnv> Env for CartridgeEnvAdapter<T> {
+    #[inline]
+    fn spec(&self) -> EnvSpec {
+        EnvSpec {
+            obs_dim: self.0.obs_dim(),
+            num_actions: self.0.num_actions(),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, rng: &mut Rng, obs_out: &mut [f32]) {
+        self.0.reset(rng, obs_out);
+    }
+
+    #[inline]
+    fn step(&mut self, action: i32, rng: &mut Rng, obs_out: &mut [f32]) -> (f32, bool, bool) {
+        let (rew, done) = self.0.step(action, rng, obs_out);
+        (rew, done, false)
+    }
+}

@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod autoloop_runner;
+pub mod autopilot;
 pub mod cabi_sign;
 pub mod champion_sync;
 pub mod dataset;
@@ -29,6 +30,7 @@ pub use autoloop_runner::{
     AutoLoopCli, AutoLoopCommand, AutoLoopDaemon, AutoLoopRunConfig, AutoLoopRunOutcome,
     AutoLoopRunner, EvalRole, ExportedDataset, ExportedShard,
 };
+pub use autopilot::{ActiveJobSummary, AutopilotCheckConfig, AutopilotSnapshot};
 pub use cabi_sign::{
     load_or_generate_signing_key, sign_cabi_library, verify_cabi_library, SignedCabiLib,
 };
@@ -47,12 +49,12 @@ pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
 pub use llm::{ChatMessage, WattLlmClient};
 pub use pack::{
-    pack_wt02_zst_shards, pack_wt02_zst_shards_with_level, PackedWt02Shard, Wt02PackReport,
-    DEFAULT_WT02_ZSTD_LEVEL,
+    pack_wt02_zst_shards, pack_wt02_zst_shards_with_level, BuiltWt02Dataset, PackedWt02Shard,
+    Wt02DatasetBuilder, Wt02PackReport, DEFAULT_WT02_ZSTD_LEVEL,
 };
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
 pub use sweep::{
-    submit_and_wait_batch, BatchJobOutcome, SweepBatch, SweepReport, SweepRunner, TrialArtifact,
-    TrialEval, TrialRecord,
+    submit_and_wait_batch, BatchJobOutcome, FleetLineageConfig, SweepBatch, SweepReport,
+    SweepRunner, TrialArtifact, TrialEval, TrialRecord,
 };
-pub use train::{TrainJobResponse, TrainJobStatus, WattTrainClient};
+pub use train::{TrainJobResponse, TrainJobStatus, TrainRunResult, WattTrainClient};

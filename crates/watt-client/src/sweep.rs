@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use watt_rl_sdk::{
-    LineageEntry, LineageLog, MetricSpec, Protein, TrainJobSpec, TrialConfig,
+    append_fleet_experiment, append_fleet_experiment_to, ExperimentRecord, ExperimentVerdict,
+    LcbGate, LineageEntry, LineageLog, MetricDirection, MetricSpec, Protein, TrainJobSpec,
+    TrialConfig,
 };
 
 use crate::train::WattTrainClient;
@@ -32,6 +34,8 @@ pub struct TrialEval {
     pub score: f64,
     /// Optional breakdown metrics logged to [`LineageLog`] if attached.
     pub metrics: Vec<MetricSpec>,
+    /// Optional per-episode / per-sample returns for automatic [`LcbGate`] paired promotion gating.
+    pub returns: Vec<f32>,
 }
 
 impl TrialEval {
@@ -40,6 +44,7 @@ impl TrialEval {
         Self {
             score,
             metrics: Vec::new(),
+            returns: Vec::new(),
         }
     }
 
@@ -48,6 +53,27 @@ impl TrialEval {
         self.metrics = metrics;
         self
     }
+
+    /// Attach per-episode / per-sample returns for automatic [`LcbGate`] gating in [`SweepRunner`].
+    #[must_use]
+    pub fn with_returns(mut self, returns: Vec<f32>) -> Self {
+        self.returns = returns;
+        self
+    }
+}
+
+/// Automatic Fleet Experiment Ledger configuration for [`SweepRunner`] (`v0.9.5`).
+#[derive(Debug, Clone)]
+pub struct FleetLineageConfig {
+    pub project: String,
+    pub model: String,
+    pub capability: String,
+    pub arch: String,
+    pub baseline: f64,
+    pub ceiling: Option<f64>,
+    pub direction: MetricDirection,
+    pub metric_desc: String,
+    pub lineage_dir: Option<PathBuf>,
 }
 
 /// Leaderboard entry for one completed (or failed) sweep trial.
@@ -87,6 +113,8 @@ pub struct SweepRunner {
     pub max_wait: Duration,
     pub state_path: Option<PathBuf>,
     pub lineage_log: Option<LineageLog>,
+    pub fleet_lineage: Option<FleetLineageConfig>,
+    pub lcb_gate: Option<(LcbGate, Vec<f32>)>,
     pub schema_hash: u64,
     pub stderr_progress: bool,
 }
@@ -109,6 +137,8 @@ impl SweepRunner {
             max_wait: Duration::from_secs(3600),
             state_path: None,
             lineage_log: None,
+            fleet_lineage: None,
+            lcb_gate: None,
             schema_hash: 0,
             stderr_progress: false,
         }
@@ -144,6 +174,21 @@ impl SweepRunner {
     pub fn with_lineage_log(mut self, log: LineageLog, schema_hash: u64) -> Self {
         self.lineage_log = Some(log);
         self.schema_hash = schema_hash;
+        self
+    }
+
+    /// Automatically record every sweep trial to `~/.area21/lineage/<slug>.jsonl` (`v0.9.5`).
+    #[must_use]
+    pub fn with_fleet_lineage(mut self, cfg: FleetLineageConfig) -> Self {
+        self.fleet_lineage = Some(cfg);
+        self
+    }
+
+    /// Attach a paired [`LcbGate`] + incumbent returns so [`SweepRunner`] automatically classifies
+    /// trials as `Promoted` vs `Rejected` in the Fleet Experiment Ledger (`v0.9.5`).
+    #[must_use]
+    pub fn with_lcb_gate(mut self, gate: LcbGate, incumbent_returns: Vec<f32>) -> Self {
+        self.lcb_gate = Some((gate, incumbent_returns));
         self
     }
 
@@ -320,6 +365,38 @@ impl SweepRunner {
                                     if is_new_best { " [NEW BEST]" } else { "" }
                                 );
                             }
+                            if let Some(ref fl) = self.fleet_lineage {
+                                let gate_passed = match (&self.lcb_gate, eval.returns.is_empty()) {
+                                    (Some((gate, inc)), false) => {
+                                        gate.evaluate_paired(&eval.returns, inc).passed
+                                    }
+                                    _ => is_new_best,
+                                };
+                                let verdict = if gate_passed && is_new_best {
+                                    ExperimentVerdict::Promoted
+                                } else {
+                                    ExperimentVerdict::Rejected
+                                };
+                                let exp_rec = ExperimentRecord::new(
+                                    &fl.project,
+                                    &fl.model,
+                                    &fl.capability,
+                                    format!("sweep-t{tid}"),
+                                    verdict,
+                                    &fl.arch,
+                                    eval.score,
+                                    fl.baseline,
+                                    fl.ceiling,
+                                    fl.direction,
+                                    &fl.metric_desc,
+                                )
+                                .with_job_id(&artifact.job_id);
+                                if let Some(ref dir) = fl.lineage_dir {
+                                    let _ = append_fleet_experiment_to(dir, &exp_rec);
+                                } else {
+                                    let _ = append_fleet_experiment(&exp_rec);
+                                }
+                            }
                             if let Some(ref log) = self.lineage_log {
                                 let ts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -400,6 +477,136 @@ impl SweepRunner {
             best_artifact,
             trials: records,
             pareto_indices,
+        })
+    }
+
+    /// Execute an explicit grid or multi-seed list of [`TrialConfig`]s in parallel waves with the
+    /// exact same lockbox evaluation, [`LcbGate`] gating, and automatic `~/.area21/lineage`
+    /// experiment logging as [`Self::run`] (`v0.9.5`).
+    pub fn run_grid<B, E>(
+        &mut self,
+        configs: &[TrialConfig],
+        mut build_spec: B,
+        mut eval_fn: E,
+    ) -> Result<SweepReport, String>
+    where
+        B: FnMut(&TrialConfig, u64) -> TrainJobSpec,
+        E: FnMut(&TrialArtifact, &TrialConfig) -> Result<TrialEval, String>,
+    {
+        let mut records: Vec<TrialRecord> = Vec::with_capacity(configs.len());
+        let mut best_record: Option<TrialRecord> = None;
+        let mut best_artifact: Option<Vec<u8>> = None;
+        let specs: Vec<TrainJobSpec> = configs
+            .iter()
+            .enumerate()
+            .map(|(i, cfg)| build_spec(cfg, (i + 1) as u64))
+            .collect();
+        let outcomes = submit_and_wait_batch(
+            &self.train,
+            &specs,
+            self.parallelism,
+            self.poll_interval,
+            self.max_wait,
+        );
+        for (i, (cfg, outcome)) in configs.iter().zip(outcomes).enumerate() {
+            let tid = (i + 1) as u64;
+            if let (Some(bytes), Some(job_id)) = (outcome.artifact_bytes, outcome.job_id.clone()) {
+                let art = TrialArtifact {
+                    trial_id: tid,
+                    job_id: job_id.clone(),
+                    node: outcome.node.clone(),
+                    bytes,
+                    wall_secs: outcome.wall_secs,
+                };
+                match eval_fn(&art, cfg) {
+                    Ok(eval) => {
+                        let is_new_best = best_record
+                            .as_ref()
+                            .is_none_or(|b| eval.score > b.score);
+                        if let Some(ref fl) = self.fleet_lineage {
+                            let gate_passed = match (&self.lcb_gate, eval.returns.is_empty()) {
+                                (Some((gate, inc)), false) => {
+                                    gate.evaluate_paired(&eval.returns, inc).passed
+                                }
+                                _ => is_new_best,
+                            };
+                            let verdict = if gate_passed && is_new_best {
+                                ExperimentVerdict::Promoted
+                            } else {
+                                ExperimentVerdict::Rejected
+                            };
+                            let exp_rec = ExperimentRecord::new(
+                                &fl.project,
+                                &fl.model,
+                                &fl.capability,
+                                format!("grid-t{tid}"),
+                                verdict,
+                                &fl.arch,
+                                eval.score,
+                                fl.baseline,
+                                fl.ceiling,
+                                fl.direction,
+                                &fl.metric_desc,
+                            )
+                            .with_job_id(&job_id);
+                            if let Some(ref dir) = fl.lineage_dir {
+                                let _ = append_fleet_experiment_to(dir, &exp_rec);
+                            } else {
+                                let _ = append_fleet_experiment(&exp_rec);
+                            }
+                        }
+                        let rec = TrialRecord {
+                            trial_id: tid,
+                            job_id: Some(job_id),
+                            node: outcome.node,
+                            config: cfg.clone(),
+                            score: eval.score,
+                            wall_secs: outcome.wall_secs,
+                            is_failure: false,
+                            error: None,
+                        };
+                        if is_new_best {
+                            best_record = Some(rec.clone());
+                            best_artifact = Some(art.bytes);
+                        }
+                        records.push(rec);
+                    }
+                    Err(e) => {
+                        records.push(TrialRecord {
+                            trial_id: tid,
+                            job_id: Some(job_id),
+                            node: outcome.node,
+                            config: cfg.clone(),
+                            score: f64::NEG_INFINITY,
+                            wall_secs: outcome.wall_secs,
+                            is_failure: true,
+                            error: Some(e),
+                        });
+                    }
+                }
+            } else {
+                records.push(TrialRecord {
+                    trial_id: tid,
+                    job_id: outcome.job_id,
+                    node: outcome.node,
+                    config: cfg.clone(),
+                    score: f64::NEG_INFINITY,
+                    wall_secs: outcome.wall_secs,
+                    is_failure: true,
+                    error: outcome.error,
+                });
+            }
+        }
+        records.sort_by(|a, b| match (a.is_failure, b.is_failure) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            _ => b.score.total_cmp(&a.score),
+        });
+        Ok(SweepReport {
+            best: best_record,
+            best_artifact,
+            trials: records,
+            pareto_indices: Vec::new(),
         })
     }
 }
