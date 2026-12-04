@@ -2,7 +2,5 @@
 # here is over budget: the check fails when it grows past its number, and the number may only
 # go down (delete the line once the project is under 100).
 #
-# watt-meta: ~60 lines are the event schema the meta project asks for (7 kinds, 4 categories,
 # 16 fields) and ~50 are the ledger-row -> event adapter; the facade has no by-name event
 # loader, so every field is mapped by hand.
-crates/watt-meta 181

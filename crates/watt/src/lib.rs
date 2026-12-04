@@ -24,6 +24,10 @@
 
 use std::fmt;
 
+extern crate self as watt;
+
+pub mod ledger;
+
 pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event};

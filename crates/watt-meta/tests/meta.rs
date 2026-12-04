@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use watt::ledger::{runs, Kind, NextConfig, Run};
 use watt::Event;
-use watt_meta::{project, runs, Kind, NextConfig, Run};
+use watt_meta::project;
 use watt_rl_sdk::schema::score::{HeadLabels, SlotEvent};
 use watt_rl_sdk::schema::TrainJobSpec;
 use watt_rl_sdk::wire::{parse_ledger_rows, Direction, LedgerKind, LedgerRow, Verdict};
@@ -95,8 +96,10 @@ fn ledger_to_events() {
         .iter()
         .all(|e| e.elo_delta.is_some_and(|d| d > 0.0)));
     assert!(ev.iter().any(|e| e.kind == Kind::RunFailed));
-    assert!(ev.iter().any(|e| e.hardware == watt_meta::Hardware::M3Max));
-    assert!(ev.iter().any(|e| e.arch == watt_meta::Arch::DeltaNet));
+    assert!(ev
+        .iter()
+        .any(|e| e.hardware == watt::ledger::Hardware::M3Max));
+    assert!(ev.iter().any(|e| e.arch == watt::ledger::Arch::DeltaNet));
 }
 
 #[test]
