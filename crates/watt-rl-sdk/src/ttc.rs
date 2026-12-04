@@ -551,10 +551,10 @@ pub fn best_of_k_lookahead(
     }
 
     let score_state = |idx: usize,
-                           cand_id: u32,
-                           st: &MinGruState,
-                           logits_buf: &mut [f32],
-                           approved_count: &mut u8|
+                       cand_id: u32,
+                       st: &MinGruState,
+                       logits_buf: &mut [f32],
+                       approved_count: &mut u8|
      -> LookaheadScore {
         let (approve_prob, margin) = if let Some(h0) = critic.heads.first() {
             let n = h0.num_actions.min(logits_buf.len());
@@ -760,7 +760,12 @@ where
     while idx < k {
         scratch.states[0].copy_from(base_state);
         critic.step_trunk(candidates[idx].obs, &mut scratch.states[0]);
-        result.scores[idx] = eval_one(idx, &candidates[idx], &scratch.states[0], &mut approved_count);
+        result.scores[idx] = eval_one(
+            idx,
+            &candidates[idx],
+            &scratch.states[0],
+            &mut approved_count,
+        );
         idx += 1;
     }
 

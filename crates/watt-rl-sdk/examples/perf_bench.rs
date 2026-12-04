@@ -29,7 +29,10 @@ use watt_rl_sdk::transformer::SetTransformer;
 
 fn bench<F: FnMut()>(name: &str, iters: usize, mut f: F) {
     if let Some(filter) = std::env::args().nth(1) {
-        if !name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) {
+        if !name
+            .to_ascii_lowercase()
+            .contains(&filter.to_ascii_lowercase())
+        {
             return;
         }
     }
@@ -275,24 +278,32 @@ fn main() {
     let grpo_rewards: Vec<f32> = (0..512).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
     let mut grpo_adv = vec![0.0f32; 512];
     let grpo_cfg = GrpoConfig::default();
-    bench("[v086] grpo_group_advantages_into (512 mono)", 5_000, || {
-        black_box(grpo_group_advantages_into(
-            black_box(&grpo_gids_mono),
-            black_box(&grpo_rewards),
-            grpo_cfg,
-            &mut grpo_adv,
-        ));
-        black_box(&grpo_adv);
-    });
-    bench("[v086] grpo_group_advantages_into (512 inter)", 5_000, || {
-        black_box(grpo_group_advantages_into(
-            black_box(&grpo_gids_inter),
-            black_box(&grpo_rewards),
-            grpo_cfg,
-            &mut grpo_adv,
-        ));
-        black_box(&grpo_adv);
-    });
+    bench(
+        "[v086] grpo_group_advantages_into (512 mono)",
+        5_000,
+        || {
+            black_box(grpo_group_advantages_into(
+                black_box(&grpo_gids_mono),
+                black_box(&grpo_rewards),
+                grpo_cfg,
+                &mut grpo_adv,
+            ));
+            black_box(&grpo_adv);
+        },
+    );
+    bench(
+        "[v086] grpo_group_advantages_into (512 inter)",
+        5_000,
+        || {
+            black_box(grpo_group_advantages_into(
+                black_box(&grpo_gids_inter),
+                black_box(&grpo_rewards),
+                grpo_cfg,
+                &mut grpo_adv,
+            ));
+            black_box(&grpo_adv);
+        },
+    );
 
     // 12. GRPO token loss (256 tokens with ref_logprobs)
     let new_lps: Vec<f32> = (0..256).map(|_| -rng.next_f32() * 3.0).collect();
@@ -338,9 +349,13 @@ fn main() {
     for _ in 0..40 {
         let _ = mon.observe(&obs152);
     }
-    bench("[v086] ObsMonitor::observe_with_drivers (152d)", 500_000, || {
-        black_box(mon.observe_with_drivers(black_box(&obs152)));
-    });
+    bench(
+        "[v086] ObsMonitor::observe_with_drivers (152d)",
+        500_000,
+        || {
+            black_box(mon.observe_with_drivers(black_box(&obs152)));
+        },
+    );
 
     // 15. text::hash_bag_into (64-dim realistic CRM/SMS text)
     let sample_text = "Customer requested emergency commercial storefront glass replacement for double-pane tempered door in Denver CO before 4pm rush";
@@ -355,10 +370,14 @@ fn main() {
     rec.encode_into(&mut enc_buf).unwrap();
     let view = TapeRecordRef::decode(&enc_buf).unwrap();
     let mut feat_dst = [0.0f32; 152];
-    bench("[v086] TapeRecordRef::copy_features_into (152d)", 1_000_000, || {
-        black_box(view.copy_features_into(&mut feat_dst));
-        black_box(&feat_dst);
-    });
+    bench(
+        "[v086] TapeRecordRef::copy_features_into (152d)",
+        1_000_000,
+        || {
+            black_box(view.copy_features_into(&mut feat_dst));
+            black_box(&feat_dst);
+        },
+    );
 
     // 17. SlidingWindowExtractor::push (64-dim x W=16 steady-state)
     let mut swe = SlidingWindowExtractor::<64, 16>::new(0.2);
@@ -367,11 +386,15 @@ fn main() {
         swe.push(t * 1000, &obs64);
     }
     let mut swe_ts = 32_000i64;
-    bench("[v086] SlidingWindowExtractor::push (64d x 16)", 1_000_000, || {
-        swe_ts += 1000;
-        swe.push(swe_ts, black_box(&obs64));
-        black_box(swe.last_ts_ms());
-    });
+    bench(
+        "[v086] SlidingWindowExtractor::push (64d x 16)",
+        1_000_000,
+        || {
+            swe_ts += 1000;
+            swe.push(swe_ts, black_box(&obs64));
+            black_box(swe.last_ts_ms());
+        },
+    );
 
     // 18. normalize_obs_f32 (128-dim) alias under [v086]
     bench("[v086] normalize_obs_f32 (128-dim)", 1_000_000, || {
@@ -391,13 +414,23 @@ fn main() {
     });
 
     let ep_returns_src: Vec<f32> = (0..1024)
-        .map(|i| if i % 5 == 0 { 0.0 } else { rng.next_f32() * 4.0 - 1.5 })
+        .map(|i| {
+            if i % 5 == 0 {
+                0.0
+            } else {
+                rng.next_f32() * 4.0 - 1.5
+            }
+        })
         .collect();
     let mut ep_buf = ep_returns_src.clone();
-    bench("[r2] summarize_episodes_in_place (1024 eps)", 20_000, || {
-        ep_buf.copy_from_slice(&ep_returns_src);
-        black_box(summarize_episodes_in_place(black_box(&mut ep_buf), 5));
-    });
+    bench(
+        "[r2] summarize_episodes_in_place (1024 eps)",
+        20_000,
+        || {
+            ep_buf.copy_from_slice(&ep_returns_src);
+            black_box(summarize_episodes_in_place(black_box(&mut ep_buf), 5));
+        },
+    );
 
     let mut eval_blobs: Vec<(TapeKey, Vec<u8>)> = Vec::with_capacity(512);
     for seq in 0..256u64 {
@@ -437,10 +470,8 @@ fn main() {
         .unwrap();
         eval_blobs.push((TapeKey::new(*b"20261202", 10_000 + seq), rb));
     }
-    let eval_entries: Vec<(TapeKey, &[u8])> = eval_blobs
-        .iter()
-        .map(|(k, b)| (*k, b.as_slice()))
-        .collect();
+    let eval_entries: Vec<(TapeKey, &[u8])> =
+        eval_blobs.iter().map(|(k, b)| (*k, b.as_slice())).collect();
     bench("[r2] Wt02LockboxEvaluator (512 recs)", 5_000, || {
         black_box(Wt02LockboxEvaluator::evaluate_keyed_correlated(
             black_box(&eval_entries),
@@ -449,12 +480,16 @@ fn main() {
         ));
     });
 
-    bench("[r2] guard_continuous_outputs (16 clean)", 2_000_000, || {
-        black_box(guard_continuous_outputs(
-            black_box(&mut g_out),
-            black_box(&g_bounds),
-        ));
-    });
+    bench(
+        "[r2] guard_continuous_outputs (16 clean)",
+        2_000_000,
+        || {
+            black_box(guard_continuous_outputs(
+                black_box(&mut g_out),
+                black_box(&g_bounds),
+            ));
+        },
+    );
 
     let head32 = DecisionHead::with_kind(
         "disc32",
@@ -475,9 +510,13 @@ fn main() {
     let mut st_scratch = st.new_scratch(32);
     let st_entities: Vec<f32> = (0..32 * 32).map(|_| rng.next_f32() - 0.5).collect();
     let mut st_scores = vec![0.0f32; 32 * 4];
-    bench("[r2] SetTransformer::forward_into (32x32->64x2)", 1_000, || {
-        st.forward_into(black_box(&st_entities), 32, &mut st_scratch, &mut st_scores)
-            .unwrap();
-        black_box(&st_scores);
-    });
+    bench(
+        "[r2] SetTransformer::forward_into (32x32->64x2)",
+        1_000,
+        || {
+            st.forward_into(black_box(&st_entities), 32, &mut st_scratch, &mut st_scores)
+                .unwrap();
+            black_box(&st_scores);
+        },
+    );
 }

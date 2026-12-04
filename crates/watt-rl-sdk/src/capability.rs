@@ -612,7 +612,11 @@ impl CapabilityOutcomeLedger {
         capability_id: &str,
         cfg: &ArmReadinessConfig,
     ) -> CapabilityTelemetry {
-        let count = self.proposals_count.get(capability_id).copied().unwrap_or(0);
+        let count = self
+            .proposals_count
+            .get(capability_id)
+            .copied()
+            .unwrap_or(0);
         let last_ms = self
             .last_proposed_ms
             .get(capability_id)
@@ -701,7 +705,12 @@ impl<P> ProposedAction<P> {
 
     /// Append a structured numeric [`ActionKnob`] to this proposal.
     #[must_use]
-    pub fn with_knob(mut self, name: impl Into<String>, value: f32, unit: impl Into<String>) -> Self {
+    pub fn with_knob(
+        mut self,
+        name: impl Into<String>,
+        value: f32,
+        unit: impl Into<String>,
+    ) -> Self {
         self.knobs.push(ActionKnob::new(name, value, unit));
         self
     }
@@ -1154,7 +1163,10 @@ mod tests {
         reg.register(FailClosedDefaultCap);
         reg.register(LateOrderSmsCap);
         assert_eq!(reg.len(), 2);
-        assert_eq!(reg.capabilities()[0].gate_name(), "capability:triage_ticket");
+        assert_eq!(
+            reg.capabilities()[0].gate_name(),
+            "capability:triage_ticket"
+        );
 
         let mut state = FakeState::default();
         let ctx = FakeCtx {
@@ -1374,14 +1386,22 @@ mod tests {
                 tag: &local_tag,
                 latencies: &local_latencies,
             };
-            reg.run_shadow_pass_into(&state, &ctx, |_cap, _act, mode| {
-                assert_eq!(mode, CapabilityMode::ShadowOnly);
-                true
-            }, &mut out);
+            reg.run_shadow_pass_into(
+                &state,
+                &ctx,
+                |_cap, _act, mode| {
+                    assert_eq!(mode, CapabilityMode::ShadowOnly);
+                    true
+                },
+                &mut out,
+            );
         }
         assert_eq!(out.len(), 1);
         assert!(out[0].recorded);
-        assert_eq!(out[0].proposed.as_ref().unwrap().dedupe_key, "spike:quote-42");
+        assert_eq!(
+            out[0].proposed.as_ref().unwrap().dedupe_key,
+            "spike:quote-42"
+        );
         assert_eq!(reg.status_views(&state, |_| 1).len(), 1);
     }
 

@@ -32,7 +32,11 @@ impl FeatureCodec<[f32; 4]> for TestCodec {
     const SCHEMA_VERSION: u32 = 1;
 
     fn schema_hash() -> u64 {
-        schema_hash_fields(Self::SCHEMA_VERSION, Self::OBS_DIM, &["f0", "f1", "f2", "f3"])
+        schema_hash_fields(
+            Self::SCHEMA_VERSION,
+            Self::OBS_DIM,
+            &["f0", "f1", "f2", "f3"],
+        )
     }
 
     fn encode(&self, ctx: &[f32; 4], out: &mut [f32]) {
@@ -81,15 +85,9 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
 
     let store = ChampionStore::open_with_filename(&store_dir, "champion.wrl6").unwrap();
     let sink = DailyWt02Sink::open(&wt02_dir).unwrap();
-    let mut managed = ManagedEngine::new(
-        store,
-        TestCodec,
-        Vec::new(),
-        1,
-        EpisodeReset::Continuous,
-    )
-    .with_tenant_id(42)
-    .with_wt02_sink(sink);
+    let mut managed = ManagedEngine::new(store, TestCodec, Vec::new(), 1, EpisodeReset::Continuous)
+        .with_tenant_id(42)
+        .with_wt02_sink(sink);
 
     // 1. Cold-start mode: poll_reload_wt02 returns false, step_or_cold_start logs shadow WT02.
     assert!(!managed.is_loaded());
@@ -116,7 +114,10 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     let mut v1 = make_test_wrl6(0.1);
     let meta1 = stamp_wmd1_for_codec::<TestCodec, [f32; 4]>(&mut v1, 0.85).unwrap();
     let (maj, min, pat) = sdk_version_tuple();
-    assert_eq!((meta1.sdk_major, meta1.sdk_minor, meta1.sdk_patch), (maj, min, pat));
+    assert_eq!(
+        (meta1.sdk_major, meta1.sdk_minor, meta1.sdk_patch),
+        (maj, min, pat)
+    );
     assert_eq!(meta1.schema_hash, TestCodec::schema_hash());
     assert_eq!(meta1.obs_dim, 4);
     assert!((meta1.val_score - 0.85).abs() < 1e-6);
@@ -127,9 +128,8 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     assert!(managed.is_loaded());
 
     // 3. Unchanged poll_reload_wt02 is a 0-alloc no-op; live step_or_cold_start is 0-alloc.
-    let (_, allocs_poll) = watt_alloc_count::count(|| {
-        managed.poll_reload_wt02(&wt02_dir, 4).unwrap()
-    });
+    let (_, allocs_poll) =
+        watt_alloc_count::count(|| managed.poll_reload_wt02(&wt02_dir, 4).unwrap());
     assert_eq!(allocs_poll, 0, "unchanged poll_reload_wt02 must allocate 0");
 
     let (res_live, allocs_step) = watt_alloc_count::count(|| {
@@ -153,10 +153,23 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     // Verify seed_if_missing does NOT overwrite existing champion & stamp_wmd1_for_codec_with_shape works on raw .bin
     assert!(!managed.seed_if_missing(b"should-not-overwrite").unwrap());
     let mut raw_bin = vec![0u8; watt_rl_sdk::expected_bin_bytes(4, 8, 1, 3)];
-    let bin_meta =
-        watt_rl_sdk::stamp_wmd1_for_codec_with_shape::<TestCodec, [f32; 4]>(&mut raw_bin, 8, 1, 3, 0.77)
-            .unwrap();
-    assert_eq!((bin_meta.obs_dim, bin_meta.hidden_size, bin_meta.num_layers, bin_meta.num_actions), (4, 8, 1, 3));
+    let bin_meta = watt_rl_sdk::stamp_wmd1_for_codec_with_shape::<TestCodec, [f32; 4]>(
+        &mut raw_bin,
+        8,
+        1,
+        3,
+        0.77,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            bin_meta.obs_dim,
+            bin_meta.hidden_size,
+            bin_meta.num_layers,
+            bin_meta.num_actions
+        ),
+        (4, 8, 1, 3)
+    );
     assert_eq!(bin_meta.schema_hash, TestCodec::schema_hash());
 
     let snap = managed.telemetry_snapshot();
@@ -165,7 +178,10 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     assert_eq!(snap.sdk_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(snap.reward_join.rewards_joined, 8);
     let json = snap.to_json();
-    assert!(json.contains(&format!("\"sdk_version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+    assert!(json.contains(&format!(
+        "\"sdk_version\":\"{}\"",
+        env!("CARGO_PKG_VERSION")
+    )));
     assert!(json.contains("\"loaded\":true"));
     assert!(json.contains("\"worst_slot\":null"));
     let prom = snap.to_prometheus("watt_rl");
@@ -181,7 +197,10 @@ fn managed_engine_cold_start_hot_reload_keyed_reward_and_telemetry() {
     assert!(managed.poll_reload_wt02(&wt02_dir, 4).unwrap() || managed.is_loaded());
     let snap2 = managed.telemetry_snapshot();
     if snap2.reloads >= 2 {
-        assert_eq!(snap2.active_entities, 0, "hot-reload must clear entity_states");
+        assert_eq!(
+            snap2.active_entities, 0,
+            "hot-reload must clear entity_states"
+        );
     }
 
     let _ = fs::remove_dir_all(&base);
@@ -261,17 +280,53 @@ fn daily_wt02_sink_open_fresh_and_multidiscrete_masked_and_atomic_write() {
     // First export writes 2 records
     {
         let mut s = DailyWt02Sink::open_fresh(&dir).unwrap();
-        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[1.0], None, &[], &[], 0.0)
-            .unwrap();
-        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[2.0], None, &[], &[], 0.0)
-            .unwrap();
+        s.append_record(
+            RecordKind::Event,
+            0,
+            ts,
+            1,
+            1,
+            0,
+            &[1.0],
+            None,
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        s.append_record(
+            RecordKind::Event,
+            0,
+            ts,
+            1,
+            1,
+            0,
+            &[2.0],
+            None,
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
         s.flush().unwrap();
     }
     // Second snapshot export via `open_fresh` must clear old *.wt02 and NOT duplicate-append!
     {
         let mut s = DailyWt02Sink::open_fresh(&dir).unwrap();
-        s.append_record(RecordKind::Event, 0, ts, 1, 1, 0, &[9.0], None, &[], &[], 0.0)
-            .unwrap();
+        s.append_record(
+            RecordKind::Event,
+            0,
+            ts,
+            1,
+            1,
+            0,
+            &[9.0],
+            None,
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
         s.flush().unwrap();
     }
     let shard_bytes = fs::read(dir.join("20251201.wt02")).unwrap();
@@ -354,8 +409,14 @@ fn zero_clone_wt02_default_omits_repo_from_sandbox_job_json() {
     );
     let spec = watt_rl_sdk::SandboxJobSpec::from_config(&cfg, 900);
     let json = spec.to_json();
-    assert!(!json.contains("\"repo\":"), "zero-clone job must omit repo: {json}");
-    assert!(!json.contains("\"branch\":"), "zero-clone job must omit empty branch: {json}");
+    assert!(
+        !json.contains("\"repo\":"),
+        "zero-clone job must omit repo: {json}"
+    );
+    assert!(
+        !json.contains("\"branch\":"),
+        "zero-clone job must omit empty branch: {json}"
+    );
     assert!(json.contains("\"image\":\"rust-rl\""));
     assert!(json.contains("watt-puffer train-wt02 --datasets ${WATT_DATASETS_DIR:-/datasets}/shreddys --stream 1 --out candidate.wrl6"));
 
@@ -456,7 +517,10 @@ fn v077_live_mind_ring_zero_alloc_outcome_stamp_lineage_and_stateless_what_if() 
     let (step_res, allocs_step) = watt_alloc_count::count(|| {
         managed.step_or_cold_start(&[5.0, 2.0, 0.5, -0.5], 7, day_ts + 2000, &mut act)
     });
-    assert_eq!(allocs_step, 0, "step_or_cold_start with DecisionRing must allocate 0");
+    assert_eq!(
+        allocs_step, 0,
+        "step_or_cold_start with DecisionRing must allocate 0"
+    );
 
     // Stamping correlated reward onto DecisionRing must allocate 0 bytes!
     let (_, allocs_rew) = watt_alloc_count::count(|| {
@@ -464,13 +528,18 @@ fn v077_live_mind_ring_zero_alloc_outcome_stamp_lineage_and_stateless_what_if() 
             .log_correlated_reward(step_res.decision_seq, day_ts + 3000, 2.75, false)
             .unwrap();
     });
-    assert_eq!(allocs_rew, 0, "log_correlated_reward with DecisionRing must allocate 0");
+    assert_eq!(
+        allocs_rew, 0,
+        "log_correlated_reward with DecisionRing must allocate 0"
+    );
 
     let latest = managed.decision_ring().unwrap().latest().unwrap();
     assert_eq!(latest.decision_seq, step_res.decision_seq);
     assert_eq!(latest.outcome, Some(2.75));
     assert_eq!(latest.head_summaries.len(), 1);
-    assert!(latest.head_summaries[0].confidence > 0.0 && latest.head_summaries[0].confidence <= 1.0);
+    assert!(
+        latest.head_summaries[0].confidence > 0.0 && latest.head_summaries[0].confidence <= 1.0
+    );
     assert!(latest.state_delta > 0.0);
     // Slot 0 was perturbed to 5.0 (far from ~1.1 mean) so it should be the top driver!
     assert_eq!(latest.top_drivers[0].0, 0);
@@ -489,7 +558,14 @@ fn v077_live_mind_ring_zero_alloc_outcome_stamp_lineage_and_stateless_what_if() 
     );
 
     let proj = managed
-        .project_forward(None, &[&[1.0, 2.0, 0.5, -0.5], &[1.5, 2.0, 0.5, -0.5], &[2.0, 2.0, 0.5, -0.5]])
+        .project_forward(
+            None,
+            &[
+                &[1.0, 2.0, 0.5, -0.5],
+                &[1.5, 2.0, 0.5, -0.5],
+                &[2.0, 2.0, 0.5, -0.5],
+            ],
+        )
         .unwrap();
     assert_eq!(proj.len(), 3);
     assert_eq!(
@@ -597,13 +673,7 @@ fn v086_multistream_filtered_warmup_and_step_keyed_loops_zero_alloc() {
         .install_verified_champion(&stamped, Some(0.9), Some(1))
         .unwrap();
 
-    let mut managed = ManagedEngine::new(
-        store,
-        TestCodec,
-        Vec::new(),
-        1,
-        EpisodeReset::Continuous,
-    );
+    let mut managed = ManagedEngine::new(store, TestCodec, Vec::new(), 1, EpisodeReset::Continuous);
     assert!(managed.poll_reload_wt02(&wt02_dir, 16).unwrap());
 
     // Warmup must have replayed all 20 stream=1 records and calibrated ObsMonitor!

@@ -292,7 +292,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn err(&self, msg: impl Into<String>) -> String {
-        format!("ChampionManifest JSON: {} (at byte {})", msg.into(), self.pos)
+        format!(
+            "ChampionManifest JSON: {} (at byte {})",
+            msg.into(),
+            self.pos
+        )
     }
 
     #[inline]

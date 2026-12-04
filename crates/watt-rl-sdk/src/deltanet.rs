@@ -535,7 +535,9 @@ impl DeltaNetPolicy {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(16);
             if d == 0 {
-                return Err(PolicyError::InvalidShape("deltanet ple_dim must be > 0".into()));
+                return Err(PolicyError::InvalidShape(
+                    "deltanet ple_dim must be > 0".into(),
+                ));
             }
             d
         } else {
@@ -557,9 +559,11 @@ impl DeltaNetPolicy {
                 .get("mm_hidden")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or_else(|| (hidden / 2).max(32));
-            let w1_raw = read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.weight", &[mm_dim, mh])?;
+            let w1_raw =
+                read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.weight", &[mm_dim, mh])?;
             let b1 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.bias", &[mh])?;
-            let w2_raw = read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.weight", &[mh, hidden])?;
+            let w2_raw =
+                read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.weight", &[mh, hidden])?;
             let b2 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.bias", &[hidden])?;
             (
                 mh,
@@ -579,7 +583,8 @@ impl DeltaNetPolicy {
         let proj_dim = 3 * hidden + 2 * n_heads;
         let tab_dim = obs_dim - mm_dim;
 
-        let enc_w_raw = read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[tab_dim, hidden])?;
+        let enc_w_raw =
+            read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[tab_dim, hidden])?;
         let enc_b = read_f32_tensor(&parsed.tensors, data_blob, "enc.bias", &[hidden])?;
         let enc_w = transpose_2d(&enc_w_raw, tab_dim, hidden);
 
@@ -863,7 +868,9 @@ impl DeltaNetPolicy {
                 .cloned()
                 .unwrap_or_else(|| format!("head_{hi}"));
             let kind = head_kinds.get(hi).copied().unwrap_or(HeadKind::Discrete);
-            heads.push(DecisionHead::with_kind(name, kind, act_dim, hidden, w_t, b)?);
+            heads.push(DecisionHead::with_kind(
+                name, kind, act_dim, hidden, w_t, b,
+            )?);
             hi += 1;
         }
         if heads.is_empty() {
@@ -976,7 +983,11 @@ impl DeltaNetPolicy {
                     vec![self.hidden, pd],
                     transpose_2d(&blk.w_in, pd, self.hidden),
                 ));
-                tensors.push((format!("layers.{l}.in_proj.bias"), vec![pd], blk.b_in.clone()));
+                tensors.push((
+                    format!("layers.{l}.in_proj.bias"),
+                    vec![pd],
+                    blk.b_in.clone(),
+                ));
                 tensors.push((
                     format!("layers.{l}.out_proj.weight"),
                     vec![self.hidden, self.hidden],
@@ -1081,7 +1092,11 @@ impl DeltaNetPolicy {
                 vec![self.hidden, head.num_actions],
                 transpose_2d(&head.weight, head.num_actions, self.hidden),
             ));
-            tensors.push((format!("actor.{h}.bias"), vec![head.num_actions], head.bias.clone()));
+            tensors.push((
+                format!("actor.{h}.bias"),
+                vec![head.num_actions],
+                head.bias.clone(),
+            ));
         }
         if !self.critic_w.is_empty() {
             tensors.push((
@@ -1247,7 +1262,9 @@ impl DeltaNetPolicy {
         }
 
         // 2. Execute layer schedule (supports Middle-Only Looped Recurrence `loop_start..loop_end`).
-        if self.loop_count > 1 && self.loop_start < self.loop_end && self.loop_end <= self.num_layers
+        if self.loop_count > 1
+            && self.loop_start < self.loop_end
+            && self.loop_end <= self.num_layers
         {
             for l in 0..self.loop_start {
                 self.run_layer(l, ple_id, state);
@@ -1775,9 +1792,9 @@ struct ParsedHeader {
 }
 
 fn parse_meta_usize(meta: &HashMap<String, String>, key: &str) -> Result<usize, PolicyError> {
-    let raw = meta
-        .get(key)
-        .ok_or_else(|| PolicyError::InvalidShape(format!("safetensors missing __metadata__.{key}")))?;
+    let raw = meta.get(key).ok_or_else(|| {
+        PolicyError::InvalidShape(format!("safetensors missing __metadata__.{key}"))
+    })?;
     raw.parse::<usize>()
         .map_err(|e| PolicyError::Parse(format!("invalid __metadata__.{key}='{raw}': {e}")))
 }
@@ -1843,7 +1860,11 @@ impl<'a> StParser<'a> {
     }
 
     fn err(&self, msg: impl Into<String>) -> PolicyError {
-        PolicyError::Parse(format!("safetensors json: {} (byte {})", msg.into(), self.pos))
+        PolicyError::Parse(format!(
+            "safetensors json: {} (byte {})",
+            msg.into(),
+            self.pos
+        ))
     }
 
     fn skip_ws(&mut self) {
@@ -1912,7 +1933,8 @@ impl<'a> StParser<'a> {
         }
         let s = std::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| self.err("invalid integer utf8"))?;
-        s.parse::<usize>().map_err(|e| self.err(format!("int parse: {e}")))
+        s.parse::<usize>()
+            .map_err(|e| self.err(format!("int parse: {e}")))
     }
 
     fn parse_usize_array(&mut self) -> Result<Vec<usize>, PolicyError> {
@@ -2192,7 +2214,9 @@ mod tests {
         // Deterministic pseudo-random weights in watt-train [in, out] layout
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut next_f = || -> f32 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
             (u - 0.5) * 0.4
         };
@@ -2271,7 +2295,9 @@ mod tests {
         let mut logits_got = [0.0f32; 3];
 
         for step in 0..5 {
-            let obs: Vec<f32> = (0..obs_dim).map(|i| ((step * 7 + i) as f32) * 0.15 - 0.5).collect();
+            let obs: Vec<f32> = (0..obs_dim)
+                .map(|i| ((step * 7 + i) as f32) * 0.15 - 0.5)
+                .collect();
             loaded.step_trunk(&obs, &mut st_loaded);
             assert!(loaded.head_logits(0, &st_loaded, &mut logits_got));
             let v_got = loaded.value(&st_loaded);
@@ -2309,7 +2335,9 @@ mod tests {
 
         let mut seed = 0xCAFE_BABE_1234_5678u64;
         let mut next_f = || -> f32 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
             (u - 0.5) * 0.35
         };
@@ -2408,21 +2436,22 @@ mod tests {
         let mut l1 = [0.0f32; 3];
         let mut l2 = [0.0f32; 3];
         for step in 0..6 {
-            let obs = [
-                (step as f32) * 0.2 - 0.5,
-                0.3,
-                -(step as f32) * 0.1,
-                0.7,
-            ];
+            let obs = [(step as f32) * 0.2 - 0.5, 0.3, -(step as f32) * 0.1, 0.7];
             pol.step_trunk(&obs, &mut st1);
             loaded.step_trunk(&obs, &mut st2);
             pol.head_logits(0, &st1, &mut l1);
             loaded.head_logits(0, &st2, &mut l2);
             for (a, b) in l1.iter().zip(l2.iter()) {
-                assert!((a - b).abs() < 1e-6, "roundtrip mismatch at step {step}: {a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "roundtrip mismatch at step {step}: {a} vs {b}"
+                );
             }
         }
-        assert_eq!(st2.swa_len[0], 3, "SWA ring len should cap at attn_window=3");
+        assert_eq!(
+            st2.swa_len[0], 3,
+            "SWA ring len should cap at attn_window=3"
+        );
         let _ = d;
 
         // Episode reset clears SWA ring buffer + DeltaNet state so step 0 reproduces identically!
@@ -2458,7 +2487,9 @@ mod tests {
 
         let mut seed = 0x1122_3344_5566_7788u64;
         let mut next_f = || -> f32 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
             (u - 0.5) * 0.25
         };
@@ -2569,7 +2600,10 @@ mod tests {
         let bytes = pol.to_safetensors_bytes();
         let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
         assert!(loaded.moe_shared_expert);
-        assert_eq!((loaded.loop_start, loaded.loop_end, loaded.loop_count), (1, 3, 2));
+        assert_eq!(
+            (loaded.loop_start, loaded.loop_end, loaded.loop_count),
+            (1, 3, 2)
+        );
         assert_eq!(loaded.conv_kernel, 3);
         assert_eq!((loaded.ple_vocab, loaded.ple_dim), (8, 4));
         assert_eq!((loaded.mm_dim, loaded.mm_hidden), (3, 16));
@@ -2585,7 +2619,10 @@ mod tests {
             pol.head_logits(0, &st1, &mut l1);
             loaded.head_logits(0, &st2, &mut l2);
             for (a, b) in l1.iter().zip(l2.iter()) {
-                assert!((a - b).abs() < 1e-6, "v0.9.5 roundtrip mismatch at step {step}: {a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "v0.9.5 roundtrip mismatch at step {step}: {a} vs {b}"
+                );
             }
         }
 

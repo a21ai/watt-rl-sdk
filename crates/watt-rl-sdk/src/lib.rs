@@ -68,8 +68,8 @@ pub use guard::{
 
 pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
-    ChampionStore, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts,
-    RetrainTrigger, SandboxJobSpec, TargetStage,
+    ChampionStore, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts, RetrainTrigger,
+    SandboxJobSpec, TargetStage,
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
@@ -84,13 +84,6 @@ pub use deltanet::{
     Conv1dLayer, DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, MultimodalProj,
     PleLayer, SwaLayer, DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_CONV_K, DELTANET_MAX_HEAD_DIM,
     DELTANET_MAX_MOE_EXPERTS,
-};
-pub use lineage::{
-    append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
-    append_fleet_experiment_scoped_to, append_fleet_experiment_to, compute_intelligence_elo,
-    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, parse_record_line,
-    read_fleet_incumbent, read_fleet_incumbent_from, strictly_beats, CounterScope,
-    ExperimentRecord, ExperimentVerdict, FleetCorrection,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
@@ -107,8 +100,8 @@ pub use env::{
     EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
 pub use eval::{
-    latency_decay_ok, summarize_episodes, summarize_episodes_in_place, CorrelatedEvalReport,
-    tenant_stream_entity_key, EvalSummary, PolicyTapeEvaluator, Wt02LockboxEvaluator,
+    latency_decay_ok, summarize_episodes, summarize_episodes_in_place, tenant_stream_entity_key,
+    CorrelatedEvalReport, EvalSummary, PolicyTapeEvaluator, Wt02LockboxEvaluator,
 };
 pub use export::{EpisodeExporter, ExportError, ExportOptions, ExportSummary};
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
@@ -116,19 +109,28 @@ pub use introspect::{
     DecisionRing, DecisionTrace, FeatureMeta, HeadMeta, HeadSummary, LineageEntry, LineageLog,
     LiveMindSnapshot, MetricDirection, MetricSpec, ModelCard, DEFAULT_DECISION_RING_CAPACITY,
 };
+pub use lineage::{
+    append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
+    append_fleet_experiment_scoped_to, append_fleet_experiment_to, compute_intelligence_elo,
+    fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, parse_record_line,
+    read_fleet_incumbent, read_fleet_incumbent_from, strictly_beats, CounterScope,
+    ExperimentRecord, ExperimentVerdict, FleetCorrection,
+};
 pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{
     fast_exp_neg_f32, fast_ln_f32, fast_ln_pos_4, fast_ln_pos_f32, fast_tanh_f32, fclamp,
     normalize_obs_f32,
 };
 pub use meta::{
-    detect_arch_label, sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec, stamp_wmd1_for_codec_with_shape,
-    PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES, POLICY_FOOTER_MAGIC,
+    detect_arch_label, sdk_version_tuple, stamp_wmd1_footer, stamp_wmd1_for_codec,
+    stamp_wmd1_for_codec_with_shape, PolicyMetadata, POLICY_FLAG_LOOPS_MASK, POLICY_FOOTER_BYTES,
+    POLICY_FOOTER_MAGIC,
 };
 pub use metrics::{
     best_f_beta, confusion_at_threshold, doubly_robust_estimate, expected_calibration_error,
     fit_temperature, ips_estimate, roc_auc, snips_estimate, trimmed_mean, BestFBeta,
-    CausalBaseline, ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate, RollingCausalResidualizer,
+    CausalBaseline, ConfusionMatrix, LcbGate, LcbGateVerdict, OpeEstimate,
+    RollingCausalResidualizer,
 };
 pub use monitor::{
     DriftReport, ObsFingerprint, ObsFingerprintBuilder, ObsMonitor, RewardJoinMonitor,
@@ -169,12 +171,10 @@ pub use tape::{
     encode_record_slices, encode_record_slices_full, encode_record_slices_magic,
     encode_record_slices_tagged, encode_record_slices_with_logits, export_train_val_only,
     read_recent_wt02_records, read_recent_wt02_records_filtered, record_flags,
-    split_train_val_and_lockbox_shards,
-    yyyymmdd_from_ts_ms, DailyWt02Sink, RecordKind, SlidingWindowExtractor, TapeError, TapeKey,
-    TapeRecord, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardStreamReader,
-    Wt02ShardWriter,
-    TAPE_ENVELOPE_MAGIC, TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES,
-    WT02_SHARD_MAGIC,
+    split_train_val_and_lockbox_shards, yyyymmdd_from_ts_ms, DailyWt02Sink, RecordKind,
+    SlidingWindowExtractor, TapeError, TapeKey, TapeRecord, TapeRecordBuilder, TapeRecordRef,
+    Wt02ShardReader, Wt02ShardStreamReader, Wt02ShardWriter, TAPE_ENVELOPE_MAGIC,
+    TAPE_ENVELOPE_VERSION, TAPE_HEADER_BYTES, WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 pub use train::{
@@ -188,8 +188,7 @@ pub use transformer::{
 pub use ttc::{
     best_of_k_lookahead, best_of_k_lookahead_with, softmax_sample_with_propensity,
     softmax_top2_margin, CriticVerdict, LookaheadCandidate, LookaheadResult, LookaheadScore,
-    LookaheadScratch, LoopedStepConfig,
-    LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
+    LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 
 /// Export the 4 legacy PufferLib Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`,
@@ -506,9 +505,7 @@ macro_rules! export_watt_ppo_cabi_multi {
 
             #[allow(unsafe_code)]
             #[export_name = concat!(stringify!($prefix), "_free")]
-            pub unsafe extern "C" fn __watt_ppo_cabi_multi_free(
-                handle: *mut ::core::ffi::c_void,
-            ) {
+            pub unsafe extern "C" fn __watt_ppo_cabi_multi_free(handle: *mut ::core::ffi::c_void) {
                 if !handle.is_null() {
                     drop(::std::boxed::Box::from_raw(
                         handle as *mut __WattPpoCabiMultiHandle,

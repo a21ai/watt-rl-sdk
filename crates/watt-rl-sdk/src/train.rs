@@ -1882,9 +1882,15 @@ mod tests {
         let w = spec.wt02.as_ref().expect("wt02");
         assert_eq!(w.obs_dim, Some(152));
         assert_eq!(w.act_dim.as_deref(), Some("2,2,2,2"));
-        assert_eq!(w.head_names.as_deref(), Some("intro,missed_call,alert,spam"));
+        assert_eq!(
+            w.head_names.as_deref(),
+            Some("intro,missed_call,alert,spam")
+        );
         assert_eq!(w.head_weights.as_deref(), Some("1.0,1.2,1.5,1.0"));
-        assert_eq!(w.continuous_head, ContinuousHeadSpec::Csv("0,0,1,0".to_string()));
+        assert_eq!(
+            w.continuous_head,
+            ContinuousHeadSpec::Csv("0,0,1,0".to_string())
+        );
         assert_eq!(w.schema_hash.as_deref(), Some("0x1234"));
         assert_eq!(w.weight_decay, Some(0.02));
         assert!(w.anneal_lr);
@@ -1961,7 +1967,8 @@ mod tests {
         .with_grad_accum(4)
         .with_shuffle_seed(42)
         .with_skip_samples(1000);
-        let lora_json = TrainJobSpec::lora_sft("rust-evolve", "r2://re/manifest.json", lora).to_json();
+        let lora_json =
+            TrainJobSpec::lora_sft("rust-evolve", "r2://re/manifest.json", lora).to_json();
         assert!(lora_json.contains("\"max_seq_len\":4096"));
         assert!(lora_json.contains("\"grad_accum\":4"));
         assert!(lora_json.contains("\"shuffle_seed\":42"));
@@ -1975,7 +1982,8 @@ mod tests {
         .with_grad_accum(8)
         .with_shuffle_seed(77)
         .with_skip_samples(250);
-        let grpo_json = TrainJobSpec::grpo("rust-evolve-grpo", "r2://re/manifest.json", grpo).to_json();
+        let grpo_json =
+            TrainJobSpec::grpo("rust-evolve-grpo", "r2://re/manifest.json", grpo).to_json();
         assert!(grpo_json.contains("\"max_seq_len\":2048"));
         assert!(grpo_json.contains("\"grad_accum\":8"));
         assert!(grpo_json.contains("\"shuffle_seed\":77"));

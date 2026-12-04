@@ -155,30 +155,32 @@ impl TokenTrajectory {
         }
 
         let mut off = 52usize;
-        let read_u32_vec = |buf: &[u8], off: &mut usize, count: usize| -> Result<Vec<u32>, TapeError> {
-            let need = count.checked_mul(4).ok_or(TapeError::Truncated)?;
-            if buf.len().saturating_sub(*off) < need {
-                return Err(TapeError::Truncated);
-            }
-            let mut v = Vec::with_capacity(count);
-            for c in buf[*off..*off + need].as_chunks::<4>().0 {
-                v.push(u32::from_le_bytes(*c));
-            }
-            *off += need;
-            Ok(v)
-        };
-        let read_f32_vec = |buf: &[u8], off: &mut usize, count: usize| -> Result<Vec<f32>, TapeError> {
-            let need = count.checked_mul(4).ok_or(TapeError::Truncated)?;
-            if buf.len().saturating_sub(*off) < need {
-                return Err(TapeError::Truncated);
-            }
-            let mut v = Vec::with_capacity(count);
-            for c in buf[*off..*off + need].as_chunks::<4>().0 {
-                v.push(f32::from_le_bytes(*c));
-            }
-            *off += need;
-            Ok(v)
-        };
+        let read_u32_vec =
+            |buf: &[u8], off: &mut usize, count: usize| -> Result<Vec<u32>, TapeError> {
+                let need = count.checked_mul(4).ok_or(TapeError::Truncated)?;
+                if buf.len().saturating_sub(*off) < need {
+                    return Err(TapeError::Truncated);
+                }
+                let mut v = Vec::with_capacity(count);
+                for c in buf[*off..*off + need].as_chunks::<4>().0 {
+                    v.push(u32::from_le_bytes(*c));
+                }
+                *off += need;
+                Ok(v)
+            };
+        let read_f32_vec =
+            |buf: &[u8], off: &mut usize, count: usize| -> Result<Vec<f32>, TapeError> {
+                let need = count.checked_mul(4).ok_or(TapeError::Truncated)?;
+                if buf.len().saturating_sub(*off) < need {
+                    return Err(TapeError::Truncated);
+                }
+                let mut v = Vec::with_capacity(count);
+                for c in buf[*off..*off + need].as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(*c));
+                }
+                *off += need;
+                Ok(v)
+            };
 
         let prompt_tokens = read_u32_vec(bytes, &mut off, n_prompt)?;
         let completion_tokens = read_u32_vec(bytes, &mut off, n_comp)?;
@@ -833,7 +835,11 @@ fn push_escaped(out: &mut String, s: &str) {
 }
 
 fn fmt_f32(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -891,7 +897,18 @@ mod tests {
 
         // 1. Monotonic fast path (with NaN, Inf, singleton, and zero-variance group)
         let g_mono = vec![1, 1, 1, 1, 2, 3, 3, 4, 4, 4];
-        let r_mono = vec![1.0, 2.0, f32::NAN, 4.0, 9.0, 5.0, 5.0, -1.0, f32::INFINITY, 3.0];
+        let r_mono = vec![
+            1.0,
+            2.0,
+            f32::NAN,
+            4.0,
+            9.0,
+            5.0,
+            5.0,
+            -1.0,
+            f32::INFINITY,
+            3.0,
+        ];
         for cfg in [cfg_norm, cfg_unnorm] {
             let got = grpo_group_advantages(&g_mono, &r_mono, cfg);
             let exp = reference_group_advantages(&g_mono, &r_mono, cfg);
@@ -903,7 +920,13 @@ mod tests {
         // 2. Interleaved <= 192 groups (stack open-addressed table fast path)
         let g_inter: Vec<u64> = (0..240u64).map(|i| (i * 7) % 40).collect();
         let r_inter: Vec<f32> = (0..240)
-            .map(|i| if i % 29 == 0 { f32::NAN } else { (i as f32) * 0.13 - 5.0 })
+            .map(|i| {
+                if i % 29 == 0 {
+                    f32::NAN
+                } else {
+                    (i as f32) * 0.13 - 5.0
+                }
+            })
             .collect();
         for cfg in [cfg_norm, cfg_unnorm] {
             let got = grpo_group_advantages(&g_inter, &r_inter, cfg);

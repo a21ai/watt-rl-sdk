@@ -180,7 +180,10 @@ impl WattEmbedClient {
         instruction: Option<&str>,
         out: &mut Vec<EmbedItemResult>,
     ) -> Result<(), String> {
-        let items = chunk.iter().map(|&t| EmbedItem::Text(t.to_string())).collect();
+        let items = chunk
+            .iter()
+            .map(|&t| EmbedItem::Text(t.to_string()))
+            .collect();
         let mut req = EmbedRequest::new(items);
         req.dimensions = dimensions;
         req.instruction = instruction.map(str::to_string);
@@ -206,7 +209,10 @@ impl WattEmbedClient {
         instruction: Option<&str>,
         out: &mut Vec<Option<EmbedItemResult>>,
     ) -> Result<(), String> {
-        let items = chunk.iter().map(|&t| EmbedItem::Text(t.to_string())).collect();
+        let items = chunk
+            .iter()
+            .map(|&t| EmbedItem::Text(t.to_string()))
+            .collect();
         let mut req = EmbedRequest::new(items);
         req.dimensions = dimensions;
         req.instruction = instruction.map(str::to_string);
@@ -269,7 +275,9 @@ impl WattEmbedClient {
         detect: bool,
     ) -> Result<Vec<EmbedItemResult>, String> {
         if self.is_circuit_open() {
-            return Err("embed circuit breaker open (backing off after consecutive failures)".into());
+            return Err(
+                "embed circuit breaker open (backing off after consecutive failures)".into(),
+            );
         }
         let mut body = json!({
             "model": req.model,
@@ -457,8 +465,7 @@ mod tests {
 
         let mut cfg = WattConfig::new(format!("http://{addr}"), "test-key");
         cfg.max_retries = 0;
-        let client = WattEmbedClient::new(cfg)
-            .with_circuit_breaker(2, Duration::from_secs(60));
+        let client = WattEmbedClient::new(cfg).with_circuit_breaker(2, Duration::from_secs(60));
 
         // 1. 422 batch bisection: isolates "POISON" and succeeds on the 3 valid items!
         let res = client
@@ -469,7 +476,10 @@ mod tests {
         assert!(res[1].is_none());
         assert!(res[2].is_some());
         assert!(res[3].is_some());
-        assert!(!client.is_circuit_open(), "422 must not trip circuit breaker");
+        assert!(
+            !client.is_circuit_open(),
+            "422 must not trip circuit breaker"
+        );
 
         // 2. Two 500s open the circuit breaker -> 3rd call fails fast without hitting server!
         assert!(client.embed_texts(&["CRASH"], Some(4), 1, None).is_err());

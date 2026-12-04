@@ -135,8 +135,24 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         conv_layers: vec![Some(mk_conv()), Some(mk_conv())],
         ple_layers: vec![Some(mk_ple()), Some(mk_ple())],
         heads: vec![
-            DecisionHead::with_kind("act", HeadKind::Discrete, 4, 16, vec![0.1; 4 * 16], vec![0.0; 4]).unwrap(),
-            DecisionHead::with_kind("aux", HeadKind::Continuous, 2, 16, vec![0.2; 2 * 16], vec![0.5, -0.5]).unwrap(),
+            DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                4,
+                16,
+                vec![0.1; 4 * 16],
+                vec![0.0; 4],
+            )
+            .unwrap(),
+            DecisionHead::with_kind(
+                "aux",
+                HeadKind::Continuous,
+                2,
+                16,
+                vec![0.2; 2 * 16],
+                vec![0.5, -0.5],
+            )
+            .unwrap(),
         ],
         critic_w: vec![0.05; 16],
         critic_b: vec![0.1],
@@ -159,11 +175,15 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         pol_wrl6
             .step_adaptive(&obs, &mut st_wrl6, 1, 4, 1e-3, &mut logits)
             .unwrap();
+        pol_wrl6.head_logits(1, &st_wrl6, &mut aux_out).unwrap();
         pol_wrl6
-            .head_logits(1, &st_wrl6, &mut aux_out)
-            .unwrap();
-        pol_wrl6
-            .step_head(1, &obs, &mut st_wrl6, ComputeBudget::looped(2), &mut aux_out)
+            .step_head(
+                1,
+                &obs,
+                &mut st_wrl6,
+                ComputeBudget::looped(2),
+                &mut aux_out,
+            )
             .unwrap();
         pol_dn
             .step_vector(&obs, &mut st_dn, ComputeBudget::fast(), &mut logits)
@@ -235,7 +255,9 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let pi = [0.5f32; 10];
     let mu = [0.5f32; 10];
     let probs = [0.8f32, 0.2, 0.9, 0.1, 0.7, 0.3, 0.85, 0.15, 0.6, 0.4];
-    let labels = [true, false, true, false, true, false, true, false, true, false];
+    let labels = [
+        true, false, true, false, true, false, true, false, true, false,
+    ];
     let gate = LcbGate::new(5, 1.96, 0.05);
     let mut rng = Rng::from_seed(123);
 
@@ -286,7 +308,10 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         .promote_if_better_with_lineage_in(&cfg, b"WRL6-BYTES", &rews, &inc, &gate, &exp, &tmp_dir)
         .unwrap();
     assert!(verdict.passed);
-    assert!(matches!(outcome, watt_rl_sdk::PromoteOutcome::Promoted { generation: 1 }));
+    assert!(matches!(
+        outcome,
+        watt_rl_sdk::PromoteOutcome::Promoted { generation: 1 }
+    ));
     assert_eq!(persisted.verdict, watt_rl_sdk::ExperimentVerdict::Promoted);
     assert_eq!(persisted.generation, 1);
     assert_eq!(persisted.experiment_seq, 1);
@@ -319,7 +344,12 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let mut eval_out = Vec::with_capacity(2);
     let (_, allocs_cap) = count_allocs(|| {
         let ctx = BorrowedTape { vals: &obs };
-        reg.run_shadow_pass_into(&(), &ctx, |_c, _a, m| m == CapabilityMode::Armed, &mut eval_out);
+        reg.run_shadow_pass_into(
+            &(),
+            &ctx,
+            |_c, _a, m| m == CapabilityMode::Armed,
+            &mut eval_out,
+        );
     });
     assert_eq!(
         allocs_cap, 0,

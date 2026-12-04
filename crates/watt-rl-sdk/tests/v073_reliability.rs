@@ -394,7 +394,10 @@ fn daily_wt02_sink_lockbox_holdout_lazy_reload_and_cold_start_encode() {
             .unwrap()
     });
     assert!(res_none.is_none());
-    assert_eq!(poll_allocs, 0, "unchanged poll_reload_wt02_with must be 0 allocs");
+    assert_eq!(
+        poll_allocs, 0,
+        "unchanged poll_reload_wt02_with must be 0 allocs"
+    );
 
     // Promote v2 -> load_warmup IS called and warms up from daily WT02 dir!
     let v2 = make_stamped_bin(22);

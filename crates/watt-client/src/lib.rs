@@ -46,8 +46,8 @@ pub use dataset::{
     reassemble_chunked_shards, reassemble_chunked_shards_to, DatasetCache, DatasetCorpus,
     DatasetManifest, DatasetShard, DatasetTransport, FilePartitionRef, IncrementalDataset,
     IncrementalSyncReport, PartitionRef, PublishedEntry, R2Config, R2PublishReport, R2Publisher,
-    Wt02Partitioner, DEFAULT_PRESIGN_WAVE_SIZE, PRESIGN_MAX_BATCH,
-    R2_DEFAULT_MAX_CONCURRENT_PUTS, R2_DEFAULT_PUT_TIMEOUT_SECS,
+    Wt02Partitioner, DEFAULT_PRESIGN_WAVE_SIZE, PRESIGN_MAX_BATCH, R2_DEFAULT_MAX_CONCURRENT_PUTS,
+    R2_DEFAULT_PUT_TIMEOUT_SECS,
 };
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use hot::HotPolicy;
@@ -59,8 +59,8 @@ pub use pack::{
 };
 pub use sandbox::{SandboxJobResponse, SandboxJobStatus, WattSandboxClient};
 pub use sweep::{
-    submit_and_wait_batch, BatchJobOutcome, FleetLineageConfig, SweepBatch, SweepReport,
-    PromotePredicate, SweepRunner, TrialArtifact, TrialEval, TrialRecord,
+    submit_and_wait_batch, BatchJobOutcome, FleetLineageConfig, PromotePredicate, SweepBatch,
+    SweepReport, SweepRunner, TrialArtifact, TrialEval, TrialRecord,
 };
 pub use train::{
     TrainJobResponse, TrainJobStatus, TrainRunResult, WattTrainClient,

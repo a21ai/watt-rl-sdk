@@ -365,7 +365,14 @@ impl SetTransformer {
                     let n_row = &mut scratch.norm_buf[i * d..(i + 1) * d];
                     rms_norm(h_row, &layer.norm1_w, n_row);
                 }
-                gemm_nt(&layer.w_q, &scratch.norm_buf, n_entities, d, d, &mut scratch.q);
+                gemm_nt(
+                    &layer.w_q,
+                    &scratch.norm_buf,
+                    n_entities,
+                    d,
+                    d,
+                    &mut scratch.q,
+                );
                 gemm_nt_head_major(
                     &layer.w_k,
                     &scratch.norm_buf,
@@ -450,7 +457,14 @@ impl SetTransformer {
                 }
 
                 // 2c. Batched output projection + residual: h += attn_out @ w_o^T
-                gemm_nt_add(&layer.w_o, &scratch.attn_out, n_entities, d, d, &mut scratch.h);
+                gemm_nt_add(
+                    &layer.w_o,
+                    &scratch.attn_out,
+                    n_entities,
+                    d,
+                    d,
+                    &mut scratch.h,
+                );
 
                 // 2d. Pre-FFN RMSNorm + fused SwiGLU (gate + up in one pass over norm_buf) + residual:
                 //     h += (silu(n @ w_gate^T) * (n @ w_up^T)) @ w_down^T
@@ -468,7 +482,14 @@ impl SetTransformer {
                     d,
                     &mut scratch.ff_act,
                 );
-                gemm_nt_add(&layer.w_down, &scratch.ff_act, n_entities, d, f, &mut scratch.h);
+                gemm_nt_add(
+                    &layer.w_down,
+                    &scratch.ff_act,
+                    n_entities,
+                    d,
+                    f,
+                    &mut scratch.h,
+                );
             }
         }
 
@@ -557,7 +578,9 @@ impl SetTransformer {
 
     fn from_raw_wst1(bytes: &[u8]) -> Result<Self, PolicyError> {
         if bytes.len() < WST1_HEADER_BYTES {
-            return Err(PolicyError::Parse("WST1 buffer shorter than 32-byte header".into()));
+            return Err(PolicyError::Parse(
+                "WST1 buffer shorter than 32-byte header".into(),
+            ));
         }
         if bytes[0..4] != SET_TRANSFORMER_MAGIC {
             return Err(PolicyError::Parse("invalid WST1 magic header".into()));
@@ -905,8 +928,8 @@ fn gemm_nt_head_major(
         let xi = &x[i * cols..(i + 1) * cols];
         for head in 0..n_heads {
             let r_base = head * head_dim;
-            let oi = &mut out[head * head_stride + i * head_dim
-                ..head * head_stride + (i + 1) * head_dim];
+            let oi = &mut out
+                [head * head_stride + i * head_dim..head * head_stride + (i + 1) * head_dim];
             let mut hd = 0usize;
             while hd + 4 <= head_dim {
                 let b0 = (r_base + hd) * cols;

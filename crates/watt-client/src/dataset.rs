@@ -25,10 +25,7 @@ static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a collision-free sibling temp path (unique across concurrent processes AND threads).
 fn unique_tmp_path(dst: &Path, tag: &str) -> PathBuf {
-    let name = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("shard");
+    let name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("shard");
     let pid = std::process::id();
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     dst.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
@@ -149,7 +146,13 @@ impl R2Config {
         let sig_hex = hex_encode_32(&sig_bytes);
 
         let mut url = String::with_capacity(
-            self.endpoint.len() + 2 + self.bucket.len() + clean_key.len() + 1 + canonical_qs.len() + 81,
+            self.endpoint.len()
+                + 2
+                + self.bucket.len()
+                + clean_key.len()
+                + 1
+                + canonical_qs.len()
+                + 81,
         );
         url.push_str(&self.endpoint);
         url.push('/');
@@ -346,7 +349,8 @@ fn put_file_range_with_retry(
     let len_str = len.to_string();
     let mut attempt = 0usize;
     loop {
-        let mut file = File::open(path).map_err(|e| format!("{ctx}: open {}: {e}", path.display()))?;
+        let mut file =
+            File::open(path).map_err(|e| format!("{ctx}: open {}: {e}", path.display()))?;
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| format!("{ctx}: seek {} to {offset}: {e}", path.display()))?;
@@ -967,10 +971,7 @@ impl IncrementalDataset {
     ///   it immediately if an existing directory occupies that path (catching broken bind mounts).
     /// - Otherwise treats `ledger_path` as a directory and stores `published.json` inside it
     ///   (also rejecting if `published.json` is an existing directory).
-    pub fn open(
-        ledger_path: impl AsRef<Path>,
-        publisher: R2Publisher,
-    ) -> std::io::Result<Self> {
+    pub fn open(ledger_path: impl AsRef<Path>, publisher: R2Publisher) -> std::io::Result<Self> {
         let p = ledger_path.as_ref();
         let file_path = if p.is_file() || p.extension().is_some_and(|e| e == "json") {
             if p.is_dir() {
@@ -1232,9 +1233,9 @@ impl IncrementalDataset {
                     overwrite: true,
                 });
 
-                let resp = self
-                    .publisher
-                    .request_presign(presign_url, auth_header, project, &req_objs)?;
+                let resp =
+                    self.publisher
+                        .request_presign(presign_url, auth_header, project, &req_objs)?;
                 let mut manifest_put_url: Option<&str> = None;
                 let mut shard_jobs: Vec<(&str, &str, &str, &[u8])> = Vec::new();
                 for obj in &resp.objects {
@@ -1407,8 +1408,8 @@ impl IncrementalDataset {
                 }
             }
 
-            let meta = fs::metadata(&p.path)
-                .map_err(|e| format!("stat {}: {e}", p.path.display()))?;
+            let meta =
+                fs::metadata(&p.path).map_err(|e| format!("stat {}: {e}", p.path.display()))?;
             let file_len = meta.len();
 
             if let Some(chunk_sz) = self.max_chunk_bytes.filter(|&c| c > 0 && file_len > c) {
@@ -2054,7 +2055,8 @@ impl DatasetCorpus {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, path) in entries {
-            self.partitions.push(FilePartitionRef { name, path, sealed });
+            self.partitions
+                .push(FilePartitionRef { name, path, sealed });
         }
         Ok(self)
     }
@@ -2167,7 +2169,10 @@ fn load_r2_env_file(custom_path: Option<&Path>) -> Vec<(String, String)> {
             let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else {
                 return Vec::new();
             };
-            PathBuf::from(home).join(".config").join("watt").join("r2.env")
+            PathBuf::from(home)
+                .join(".config")
+                .join("watt")
+                .join("r2.env")
         }
     };
     let Ok(text) = fs::read_to_string(path) else {
@@ -3102,7 +3107,12 @@ mod tests {
 
         let pubr = R2Publisher::from_watt(&base, "watt_test_key").with_max_concurrency(4);
         let owned: Vec<(String, Vec<u8>)> = (0..260)
-            .map(|i| (format!("shard_{i:03}.wt02"), format!("payload-{i}").into_bytes()))
+            .map(|i| {
+                (
+                    format!("shard_{i:03}.wt02"),
+                    format!("payload-{i}").into_bytes(),
+                )
+            })
             .collect();
         let refs: Vec<(&str, &[u8])> = owned
             .iter()
@@ -3296,16 +3306,25 @@ mod tests {
         assert_eq!(ro_files[0], ro_out.join("blackbull").join("big.qtap.zst"));
         assert_eq!(fs::read(&ro_files[0]).unwrap(), big_payload);
         assert!(
-            dl_dir.join("blackbull").join("big.qtap.zst.part0000").exists(),
+            dl_dir
+                .join("blackbull")
+                .join("big.qtap.zst.part0000")
+                .exists(),
             "reassemble_chunked_shards_to must never mutate or delete src_dir"
         );
 
         // Verify in-place `reassemble_chunked_shards` reconstructs big.qtap.zst byte-for-byte & cleans up parts!
         let reassembled = reassemble_chunked_shards(&dl_dir).expect("reassemble");
         assert_eq!(reassembled.len(), 1);
-        assert_eq!(reassembled[0], dl_dir.join("blackbull").join("big.qtap.zst"));
+        assert_eq!(
+            reassembled[0],
+            dl_dir.join("blackbull").join("big.qtap.zst")
+        );
         assert_eq!(fs::read(&reassembled[0]).unwrap(), big_payload);
-        assert!(!dl_dir.join("blackbull").join("big.qtap.zst.part0000").exists());
+        assert!(!dl_dir
+            .join("blackbull")
+            .join("big.qtap.zst.part0000")
+            .exists());
 
         // Run 2: remove sealed files from disk to prove 0 disk opens / 0 hashes / 0 PUTs for sealed chunks!
         fs::remove_file(&big_path).unwrap();
@@ -3409,10 +3428,7 @@ mod tests {
                     let req_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
                     let project = req_json["project"].as_str().unwrap();
                     let objs = req_json["objects"].as_array().unwrap();
-                    let keys: Vec<&str> = objs
-                        .iter()
-                        .map(|o| o["key"].as_str().unwrap())
-                        .collect();
+                    let keys: Vec<&str> = objs.iter().map(|o| o["key"].as_str().unwrap()).collect();
                     ev_srv
                         .lock()
                         .unwrap()
@@ -3507,10 +3523,8 @@ mod tests {
 
     #[test]
     fn dataset_cache_put_verified_is_safe_under_concurrent_writers() {
-        let root = std::env::temp_dir().join(format!(
-            "watt_cache_race_test_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("watt_cache_race_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let payload = vec![0xABu8; 32 * 1024];
         let sha = hex::encode(Sha256::digest(&payload));
@@ -3523,7 +3537,9 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let cache = DatasetCache::new(&root, 64 * 1024 * 1024);
                 for _ in 0..16 {
-                    let p = cache.put_verified(&sha, &payload).expect("concurrent put_verified");
+                    let p = cache
+                        .put_verified(&sha, &payload)
+                        .expect("concurrent put_verified");
                     assert!(p.exists());
                 }
             }));

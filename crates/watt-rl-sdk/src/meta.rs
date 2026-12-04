@@ -354,7 +354,11 @@ pub fn detect_arch_label(bytes: &[u8]) -> &'static str {
     };
     if payload.len() >= 8 && payload[0..4] == *b"WRL6" {
         let ver = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-        return if ver == 7 { "wrl7_multihead" } else { "wrl6_multihead" };
+        return if ver == 7 {
+            "wrl7_multihead"
+        } else {
+            "wrl6_multihead"
+        };
     }
     if payload.len() >= 4 && payload[0..4] == *b"WST1" {
         return "wst1";

@@ -167,7 +167,9 @@ impl RuntimePolicy {
             (policy, meta)
         } else if DeltaNetPolicy::looks_like_safetensors(bytes) {
             let dn = DeltaNetPolicy::from_safetensors_bytes(bytes)?;
-            if expected_schema_hash != 0 && dn.schema_hash != 0 && dn.schema_hash != expected_schema_hash
+            if expected_schema_hash != 0
+                && dn.schema_hash != 0
+                && dn.schema_hash != expected_schema_hash
             {
                 return Err(PolicyError::InvalidShape(format!(
                     "RuntimePolicy DeltaNet schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
@@ -354,7 +356,8 @@ impl RuntimePolicy {
             )));
         }
         if let (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) = (self, &mut *state) {
-            let rep = p.step_looped_with_ple(obs, ple_id, st, budget.loops, &mut logits_out[..out_dim]);
+            let rep =
+                p.step_looped_with_ple(obs, ple_id, st, budget.loops, &mut logits_out[..out_dim]);
             return Ok((p.value(st), rep));
         }
         self.step_vector(obs, state, budget, logits_out)
@@ -722,13 +725,7 @@ impl RuntimePolicy {
             )));
         }
         let mut scores_buf = [0.0f32; 16 * 16];
-        self.score_entities(
-            candidates,
-            k,
-            state,
-            budget,
-            &mut scores_buf[..k * out_dim],
-        )?;
+        self.score_entities(candidates, k, state, budget, &mut scores_buf[..k * out_dim])?;
         let mut best_idx = 0usize;
         let mut best_score = f32::NEG_INFINITY;
         for i in 0..k {
@@ -876,7 +873,9 @@ impl EnsemblePolicy {
     #[inline]
     #[must_use]
     pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
-        self.policies.first().and_then(|p| p.head_output_dim(head_idx))
+        self.policies
+            .first()
+            .and_then(|p| p.head_output_dim(head_idx))
     }
 
     /// Reset recurrent state across all `K` ensemble members (`0` heap allocations).
@@ -932,8 +931,7 @@ impl EnsemblePolicy {
 
         let k = self.policies.len();
         for (i, (pol, st)) in self.policies.iter().zip(self.states.iter_mut()).enumerate() {
-            let (v, _rep) =
-                pol.step_head(head_idx, obs, st, budget, &mut self.scratch[..dim])?;
+            let (v, _rep) = pol.step_head(head_idx, obs, st, budget, &mut self.scratch[..dim])?;
             let n = (i + 1) as f32;
             let inv_n = 1.0 / n;
             let dv = v - v_mean;
@@ -1047,10 +1045,15 @@ mod tests {
             enc_b: vec![0.0; 16],
             layers_interleaved: vec![0.02; 3 * 16 * 16],
             layers_bias: vec![0.0; 3 * 16],
-            heads: vec![
-                DecisionHead::with_kind("act", HeadKind::Discrete, 4, 16, vec![0.1; 4 * 16], vec![0.0; 4])
-                    .unwrap(),
-            ],
+            heads: vec![DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                4,
+                16,
+                vec![0.1; 4 * 16],
+                vec![0.0; 4],
+            )
+            .unwrap()],
             value_w: vec![0.05; 16],
             value_b: 0.1,
         };
@@ -1089,8 +1092,14 @@ mod tests {
         assert_eq!(rep2.loops_used, 2);
 
         let mut scores = [0.0f32; 3 * 4];
-        pol2.score_entities(&[0.25; 3 * 8], 3, &mut st2, ComputeBudget::looped(2), &mut scores)
-            .unwrap();
+        pol2.score_entities(
+            &[0.25; 3 * 8],
+            3,
+            &mut st2,
+            ComputeBudget::looped(2),
+            &mut scores,
+        )
+        .unwrap();
         assert!(scores.iter().all(|v| v.is_finite()));
     }
 
@@ -1159,8 +1168,15 @@ mod tests {
             layers_interleaved: vec![0.04; 3 * 8 * 8],
             layers_bias: vec![0.0; 3 * 8],
             heads: vec![
-                DecisionHead::with_kind("act0", HeadKind::Discrete, 2, 8, vec![0.1; 2 * 8], vec![0.1, -0.1])
-                    .unwrap(),
+                DecisionHead::with_kind(
+                    "act0",
+                    HeadKind::Discrete,
+                    2,
+                    8,
+                    vec![0.1; 2 * 8],
+                    vec![0.1, -0.1],
+                )
+                .unwrap(),
                 DecisionHead::with_kind(
                     "act1",
                     HeadKind::Discrete,
@@ -1170,8 +1186,15 @@ mod tests {
                     vec![0.25, -0.5, 0.75],
                 )
                 .unwrap(),
-                DecisionHead::with_kind("reg2", HeadKind::Continuous, 1, 8, vec![0.4; 8], vec![2.0])
-                    .unwrap(),
+                DecisionHead::with_kind(
+                    "reg2",
+                    HeadKind::Continuous,
+                    1,
+                    8,
+                    vec![0.4; 8],
+                    vec![2.0],
+                )
+                .unwrap(),
             ],
             value_w: vec![0.05; 8],
             value_b: 0.3,
@@ -1209,7 +1232,9 @@ mod tests {
         assert!((h2_out[0] - ref_h2[0]).abs() < 1e-6);
 
         // 3. Out-of-range head returns Err
-        assert!(pol.step_head(3, &obs, &mut st, ComputeBudget::fast(), &mut h1_out).is_err());
+        assert!(pol
+            .step_head(3, &obs, &mut st, ComputeBudget::fast(), &mut h1_out)
+            .is_err());
         assert!(pol.head_logits(3, &st, &mut h1_out).is_err());
     }
 
@@ -1257,8 +1282,24 @@ mod tests {
             conv_layers: Vec::new(),
             ple_layers: Vec::new(),
             heads: vec![
-                DecisionHead::with_kind("act0", HeadKind::Discrete, 3, hidden, vec![0.2; 3 * hidden], vec![0.1, -0.1, 0.2]).unwrap(),
-                DecisionHead::with_kind("reg1", HeadKind::Continuous, 2, hidden, vec![0.15; 2 * hidden], vec![1.0, -0.5]).unwrap(),
+                DecisionHead::with_kind(
+                    "act0",
+                    HeadKind::Discrete,
+                    3,
+                    hidden,
+                    vec![0.2; 3 * hidden],
+                    vec![0.1, -0.1, 0.2],
+                )
+                .unwrap(),
+                DecisionHead::with_kind(
+                    "reg1",
+                    HeadKind::Continuous,
+                    2,
+                    hidden,
+                    vec![0.15; 2 * hidden],
+                    vec![1.0, -0.5],
+                )
+                .unwrap(),
             ],
             critic_w: vec![0.1; hidden],
             critic_b: vec![0.25],
@@ -1370,10 +1411,24 @@ mod tests {
                 layers_interleaved: vec![0.0; 3 * 8 * 8],
                 layers_bias: vec![0.0; 3 * 8],
                 heads: vec![
-                    DecisionHead::with_kind("h0", HeadKind::Continuous, 2, 8, vec![0.0; 2 * 8], vec![b0, b1])
-                        .unwrap(),
-                    DecisionHead::with_kind("h1", HeadKind::Continuous, 1, 8, vec![0.0; 8], vec![b0 * 2.0])
-                        .unwrap(),
+                    DecisionHead::with_kind(
+                        "h0",
+                        HeadKind::Continuous,
+                        2,
+                        8,
+                        vec![0.0; 2 * 8],
+                        vec![b0, b1],
+                    )
+                    .unwrap(),
+                    DecisionHead::with_kind(
+                        "h1",
+                        HeadKind::Continuous,
+                        1,
+                        8,
+                        vec![0.0; 8],
+                        vec![b0 * 2.0],
+                    )
+                    .unwrap(),
                 ],
                 value_w: vec![0.0; 8],
                 value_b: vb,
@@ -1389,7 +1444,14 @@ mod tests {
         let mut std = [0.0f32; 2];
         let mut lcb = [0.0f32; 2];
         let vs = ens
-            .step_lcb(&[0.0; 4], ComputeBudget::fast(), 2.0, &mut mean, &mut std, &mut lcb)
+            .step_lcb(
+                &[0.0; 4],
+                ComputeBudget::fast(),
+                2.0,
+                &mut mean,
+                &mut std,
+                &mut lcb,
+            )
             .unwrap();
         let expected_sd = (8.0f32 / 3.0).sqrt();
         assert!((mean[0] - 3.0).abs() < 1e-5);

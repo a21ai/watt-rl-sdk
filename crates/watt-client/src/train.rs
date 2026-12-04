@@ -124,7 +124,9 @@ fn job_failure_message(done: &TrainJobStatus) -> String {
     for (label, tail) in [("stderr", &done.stderr_tail), ("stdout", &done.stdout_tail)] {
         if let Some(t) = tail.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             let start = t.len().saturating_sub(2000);
-            let start = (start..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(t.len());
+            let start = (start..t.len())
+                .find(|&i| t.is_char_boundary(i))
+                .unwrap_or(t.len());
             msg.push_str("\n--- ");
             msg.push_str(label);
             msg.push_str(" tail ---\n");
@@ -355,13 +357,19 @@ impl WattTrainClient {
                 let loc = r
                     .header("Location")
                     .ok_or_else(|| {
-                        ("train artifact redirect missing Location header".to_string(), false)
+                        (
+                            "train artifact redirect missing Location header".to_string(),
+                            false,
+                        )
                     })?
                     .to_string();
                 follow_agent.get(&loc).call().map_err(|e| {
                     let transient = is_transient_ureq(&e);
                     (
-                        crate::auth::format_ureq_error("train artifact redirect download failed", e),
+                        crate::auth::format_ureq_error(
+                            "train artifact redirect download failed",
+                            e,
+                        ),
                         transient,
                     )
                 })?
@@ -386,10 +394,7 @@ impl WattTrainClient {
         if let Some(n) = expected_len {
             if bytes.len() != n {
                 return Err((
-                    format!(
-                        "train artifact truncated: got {} of {n} bytes",
-                        bytes.len()
-                    ),
+                    format!("train artifact truncated: got {} of {n} bytes", bytes.len()),
                     true,
                 ));
             }
@@ -424,8 +429,12 @@ impl WattTrainClient {
     {
         let t0 = Instant::now();
         let submitted = self.submit_train_job(spec)?;
-        let done =
-            self.wait_train_job_until_done_with_progress(&submitted.id, poll_interval, max_wait, on_status)?;
+        let done = self.wait_train_job_until_done_with_progress(
+            &submitted.id,
+            poll_interval,
+            max_wait,
+            on_status,
+        )?;
         let wall_secs = t0.elapsed().as_secs_f64();
         if !done.is_success() {
             return Err(job_failure_message(&done));

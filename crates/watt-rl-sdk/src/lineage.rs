@@ -343,8 +343,7 @@ pub fn append_fleet_experiment_scoped_to(
         CounterScope::Model => None,
         CounterScope::Capability => Some(record.capability.as_str()),
     };
-    let (max_seq, max_promoted_gen) =
-        scan_counters(&path, &record.project, &record.model, cap);
+    let (max_seq, max_promoted_gen) = scan_counters(&path, &record.project, &record.model, cap);
 
     let mut finalized = record.clone();
     if finalized.ts_ms == 0 {
@@ -502,7 +501,11 @@ impl FleetCorrection {
     #[must_use]
     pub fn to_json_line(&self) -> String {
         let mut out = String::with_capacity(256);
-        let _ = write!(out, "{{\"ts_ms\":{},\"kind\":\"correction\",\"project\":\"", self.ts_ms);
+        let _ = write!(
+            out,
+            "{{\"ts_ms\":{},\"kind\":\"correction\",\"project\":\"",
+            self.ts_ms
+        );
         push_json_esc(&mut out, &self.project);
         out.push_str("\",\"model\":\"");
         push_json_esc(&mut out, &self.model);
@@ -553,7 +556,11 @@ pub fn append_fleet_correction_to(
 /// Read the current incumbent for `(project, model, capability)` from `~/.area21/lineage`
 /// (`v0.9.6`). See [`read_fleet_incumbent_from`].
 #[must_use]
-pub fn read_fleet_incumbent(project: &str, model: &str, capability: &str) -> Option<ExperimentRecord> {
+pub fn read_fleet_incumbent(
+    project: &str,
+    model: &str,
+    capability: &str,
+) -> Option<ExperimentRecord> {
     read_fleet_incumbent_from(&fleet_lineage_dir(), project, model, capability)
 }
 
@@ -580,7 +587,8 @@ pub fn read_fleet_incumbent_from(
         }
         if line.contains(CORRECTION_KIND_NEEDLE) {
             if let Some(seq) = extract_u64_field(line, "\"corrects_experiment_seq\":") {
-                if extract_str_field(line, "\"corrected_verdict\":").as_deref() == Some("promoted") {
+                if extract_str_field(line, "\"corrected_verdict\":").as_deref() == Some("promoted")
+                {
                     demoted.retain(|&s| s != seq);
                 } else {
                     demoted.push(seq);
@@ -766,21 +774,37 @@ mod tests {
     #[test]
     fn intelligence_elo_matches_bounded_and_unbounded_specs() {
         // Baseline == 1000.0
-        assert!((compute_intelligence_elo(0.80, 0.80, Some(1.0), MetricDirection::HigherIsBetter) - 1000.0).abs() < 1e-9);
+        assert!(
+            (compute_intelligence_elo(0.80, 0.80, Some(1.0), MetricDirection::HigherIsBetter)
+                - 1000.0)
+                .abs()
+                < 1e-9
+        );
         // Halving error to ceiling (0.80 -> 0.90 toward 1.0) == +200.0 Elo
-        assert!((compute_intelligence_elo(0.90, 0.80, Some(1.0), MetricDirection::HigherIsBetter) - 1200.0).abs() < 1e-6);
+        assert!(
+            (compute_intelligence_elo(0.90, 0.80, Some(1.0), MetricDirection::HigherIsBetter)
+                - 1200.0)
+                .abs()
+                < 1e-6
+        );
         // Unbounded MAE halved (10.0 -> 5.0, LowerIsBetter) == +200.0 Elo
-        assert!((compute_intelligence_elo(5.0, 10.0, None, MetricDirection::LowerIsBetter) - 1200.0).abs() < 1e-6);
+        assert!(
+            (compute_intelligence_elo(5.0, 10.0, None, MetricDirection::LowerIsBetter) - 1200.0)
+                .abs()
+                < 1e-6
+        );
         // Unbounded PnL doubled (2.0 -> 4.0, HigherIsBetter) == +200.0 Elo
-        assert!((compute_intelligence_elo(4.0, 2.0, None, MetricDirection::HigherIsBetter) - 1200.0).abs() < 1e-6);
+        assert!(
+            (compute_intelligence_elo(4.0, 2.0, None, MetricDirection::HigherIsBetter) - 1200.0)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
     fn append_fleet_experiment_enforces_distinct_generation_and_experiment_seq() {
-        let dir = std::env::temp_dir().join(format!(
-            "watt_fleet_lineage_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("watt_fleet_lineage_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
         // 1. First promoted run -> experiment_seq = 1, generation = 1
@@ -861,9 +885,21 @@ mod tests {
         let contents = fs::read_to_string(dir.join("shreddys-tacos.jsonl")).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 4);
-        assert!(lines[0].contains("\"verdict\":\"promoted\"") && lines[0].contains("\"generation\":1") && lines[0].contains("\"experiment_seq\":1"));
-        assert!(lines[1].contains("\"verdict\":\"rejected\"") && lines[1].contains("\"generation\":1") && lines[1].contains("\"experiment_seq\":2"));
-        assert!(lines[3].contains("\"verdict\":\"promoted\"") && lines[3].contains("\"generation\":2") && lines[3].contains("\"experiment_seq\":4"));
+        assert!(
+            lines[0].contains("\"verdict\":\"promoted\"")
+                && lines[0].contains("\"generation\":1")
+                && lines[0].contains("\"experiment_seq\":1")
+        );
+        assert!(
+            lines[1].contains("\"verdict\":\"rejected\"")
+                && lines[1].contains("\"generation\":1")
+                && lines[1].contains("\"experiment_seq\":2")
+        );
+        assert!(
+            lines[3].contains("\"verdict\":\"promoted\"")
+                && lines[3].contains("\"generation\":2")
+                && lines[3].contains("\"experiment_seq\":4")
+        );
 
         // 5. Baseline verdict -> experiment_seq = 5, generation stays 2
         let r5 = ExperimentRecord::new(

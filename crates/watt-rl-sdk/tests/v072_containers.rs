@@ -28,7 +28,11 @@ impl FeatureCodec<TestCtx> for TestCodec {
     const SCHEMA_VERSION: u32 = 1;
 
     fn schema_hash() -> u64 {
-        schema_hash_fields(Self::SCHEMA_VERSION, Self::OBS_DIM, &["x0", "x1", "x2", "x3"])
+        schema_hash_fields(
+            Self::SCHEMA_VERSION,
+            Self::OBS_DIM,
+            &["x0", "x1", "x2", "x3"],
+        )
     }
 
     fn encode(&self, ctx: &TestCtx, out: &mut [f32]) {
@@ -193,7 +197,10 @@ fn verified_engine_refuses_schema_mismatch_and_zero_alloc_steps() {
         assert_eq!(decoded.stream_id, 0);
         assert_eq!(decoded.schema_hash(), good_hash);
     });
-    assert_eq!(allocs, 0, "VerifiedEngine::step + WT02 encode must be 0 allocs");
+    assert_eq!(
+        allocs, 0,
+        "VerifiedEngine::step + WT02 encode must be 0 allocs"
+    );
 
     // 4. Test FixedSteps(8) reset (Worth) and PerEntity reset
     let mut worth_engine = VerifiedEngine::load_and_warmup(

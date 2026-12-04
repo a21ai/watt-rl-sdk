@@ -39,10 +39,16 @@ pub fn load_or_generate_signing_key(key_path: &Path) -> Result<SigningKey, Strin
         let raw = fs::read(key_path)
             .map_err(|e| format!("failed to read Ed25519 key {}: {e}", key_path.display()))?;
         let seed_bytes: [u8; 32] = if raw.len() == 32 {
-            raw.try_into().map_err(|_| "invalid 32-byte key".to_string())?
+            raw.try_into()
+                .map_err(|_| "invalid 32-byte key".to_string())?
         } else {
             let trimmed = std::str::from_utf8(&raw)
-                .map_err(|e| format!("Ed25519 key {} is neither 32 raw bytes nor UTF-8 hex: {e}", key_path.display()))?
+                .map_err(|e| {
+                    format!(
+                        "Ed25519 key {} is neither 32 raw bytes nor UTF-8 hex: {e}",
+                        key_path.display()
+                    )
+                })?
                 .trim();
             let decoded = hex::decode(trimmed)
                 .map_err(|e| format!("invalid hex in Ed25519 key {}: {e}", key_path.display()))?;
@@ -110,8 +116,8 @@ pub fn verify_cabi_library(
     pubkey_hex: &str,
     sig_hex: &str,
 ) -> Result<(), String> {
-    let bytes = fs::read(lib_path.as_ref())
-        .map_err(|e| format!("failed to read C-ABI library: {e}"))?;
+    let bytes =
+        fs::read(lib_path.as_ref()).map_err(|e| format!("failed to read C-ABI library: {e}"))?;
     let pk_bytes: [u8; 32] = hex::decode(pubkey_hex.trim())
         .map_err(|e| format!("invalid pubkey_hex: {e}"))?
         .try_into()
@@ -133,10 +139,7 @@ mod tests {
 
     #[test]
     fn sign_and_verify_cabi_library_roundtrip_and_tamper_detection() {
-        let dir = std::env::temp_dir().join(format!(
-            "watt_cabi_sign_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("watt_cabi_sign_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let lib = dir.join("libdummy.so");

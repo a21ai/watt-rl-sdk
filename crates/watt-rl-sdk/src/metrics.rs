@@ -84,11 +84,7 @@ impl ConfusionMatrix {
 /// Non-finite scores are treated as negative predictions (`< threshold`).
 #[inline]
 #[must_use]
-pub fn confusion_at_threshold(
-    scores: &[f32],
-    labels: &[bool],
-    threshold: f32,
-) -> ConfusionMatrix {
+pub fn confusion_at_threshold(scores: &[f32], labels: &[bool], threshold: f32) -> ConfusionMatrix {
     let n = scores.len().min(labels.len());
     let mut cm = ConfusionMatrix::default();
     for (&s, &y) in scores[..n].iter().zip(&labels[..n]) {
@@ -441,7 +437,10 @@ pub fn ips_estimate(
     max_weight: f32,
     z_score: f32,
 ) -> OpeEstimate {
-    let n = rewards.len().min(target_probs.len()).min(behavior_probs.len());
+    let n = rewards
+        .len()
+        .min(target_probs.len())
+        .min(behavior_probs.len());
     if n == 0 {
         return OpeEstimate::default();
     }
@@ -501,7 +500,10 @@ pub fn snips_estimate(
     max_weight: f32,
     z_score: f32,
 ) -> OpeEstimate {
-    let n = rewards.len().min(target_probs.len()).min(behavior_probs.len());
+    let n = rewards
+        .len()
+        .min(target_probs.len())
+        .min(behavior_probs.len());
     if n == 0 {
         return OpeEstimate::default();
     }
@@ -695,7 +697,11 @@ pub fn fit_temperature(logits: &[f32], labels: &[bool]) -> f32 {
             loss += if y { sp - x } else { sp };
             cnt += 1;
         }
-        if cnt == 0 { 0.0 } else { loss / (cnt as f64) }
+        if cnt == 0 {
+            0.0
+        } else {
+            loss / (cnt as f64)
+        }
     };
 
     // Golden-section search in log-temperature space for scale-invariant precision.
@@ -892,7 +898,11 @@ impl RollingCausalResidualizer {
             self.pos = 0;
         }
         if let CausalBaseline::Ewma { alpha } = self.kind {
-            let a = if alpha.is_finite() { alpha.clamp(1e-6, 1.0) } else { 1.0 };
+            let a = if alpha.is_finite() {
+                alpha.clamp(1e-6, 1.0)
+            } else {
+                1.0
+            };
             self.ewma = Some(match self.ewma {
                 Some(prev) => a.mul_add(target - prev, prev),
                 None => target,
@@ -972,8 +982,14 @@ mod tests {
         let ece = expected_calibration_error(&[0.9, 0.9, 0.1, 0.1], &[true, true, false, false], 5);
         assert!(ece < 0.15);
         // Overconfident logits -> fitted T > 1.0
-        let t_fit = fit_temperature(&[6.0, 6.0, 6.0, -6.0, -6.0, -6.0, 6.0, -6.0], &[true, true, false, false, false, true, true, false]);
-        assert!(t_fit > 1.5, "expected T > 1.5 for overconfident logits, got {t_fit}");
+        let t_fit = fit_temperature(
+            &[6.0, 6.0, 6.0, -6.0, -6.0, -6.0, 6.0, -6.0],
+            &[true, true, false, false, false, true, true, false],
+        );
+        assert!(
+            t_fit > 1.5,
+            "expected T > 1.5 for overconfident logits, got {t_fit}"
+        );
 
         // 7. From<&ArmReadinessConfig> / From<ArmReadinessConfig> for LcbGate
         let arm_cfg = crate::capability::ArmReadinessConfig {

@@ -217,15 +217,9 @@ impl WattSandboxClient {
                     .header("Location")
                     .ok_or_else(|| "sandbox artifact redirect missing Location header".to_string())?
                     .to_string();
-                self.agent
-                    .get(&loc)
-                    .call()
-                    .map_err(|e| {
-                        crate::auth::format_ureq_error(
-                            "sandbox artifact redirect download failed",
-                            e,
-                        )
-                    })?
+                self.agent.get(&loc).call().map_err(|e| {
+                    crate::auth::format_ureq_error("sandbox artifact redirect download failed", e)
+                })?
             }
             Ok(r) => r,
             Err(e) => {
@@ -299,8 +293,7 @@ mod tests {
                         );
                     }
                     4 => {
-                        let body =
-                            r#"{"id":"job-t1","status":"succeeded","node":"aspen-006","exit_code":0}"#;
+                        let body = r#"{"id":"job-t1","status":"succeeded","node":"aspen-006","exit_code":0}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),

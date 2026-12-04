@@ -557,7 +557,9 @@ fn parse_generation_bytes(bytes: &[u8]) -> u64 {
     }
     let mut val = 0u64;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
-        val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
+        val = val
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as u64);
         i += 1;
     }
     val
@@ -917,7 +919,10 @@ impl ChampionStore {
         let incumbent_gen = store_gen.max(ledger_gen);
 
         let (outcome, verdict) = if !(beats && gate_ok) {
-            (PromoteOutcome::RejectedDidNotBeatChampion, ExperimentVerdict::Rejected)
+            (
+                PromoteOutcome::RejectedDidNotBeatChampion,
+                ExperimentVerdict::Rejected,
+            )
         } else if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             (PromoteOutcome::RejectedLiveGuard, ExperimentVerdict::Held)
         } else {
@@ -926,7 +931,10 @@ impl ChampionStore {
                 Some(req.candidate_score as f32),
                 Some(incumbent_gen + 1),
             )?;
-            (PromoteOutcome::Promoted { generation: gen }, ExperimentVerdict::Promoted)
+            (
+                PromoteOutcome::Promoted { generation: gen },
+                ExperimentVerdict::Promoted,
+            )
         };
 
         let mut rec = experiment.clone();
@@ -940,7 +948,9 @@ impl ChampionStore {
             rec.arch = crate::meta::detect_arch_label(req.candidate_bytes).to_string();
         }
         let record = match lineage_dir {
-            Some(dir) => crate::lineage::append_fleet_experiment_scoped_to(dir, &rec, req.counter_scope)?,
+            Some(dir) => {
+                crate::lineage::append_fleet_experiment_scoped_to(dir, &rec, req.counter_scope)?
+            }
             None => rec,
         };
         Ok(PromoteDecision {

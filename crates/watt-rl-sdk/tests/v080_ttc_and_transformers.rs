@@ -7,8 +7,8 @@ use watt_alloc_count::Counting;
 use watt_rl_sdk::{
     best_of_k_lookahead, schema_hash_fields, stamp_wmd1_footer, stamp_wmd1_for_codec,
     ChampionStore, DecisionHead, EpisodeReset, FeatureCodec, HeadKind, LookaheadCandidate,
-    LookaheadScratch, LoopedStepConfig, ManagedEngine, MultiHeadPolicy, PolicyMetadata,
-    SelfQaGate, SetTransformer, VerifiedEngine,
+    LookaheadScratch, LoopedStepConfig, ManagedEngine, MultiHeadPolicy, PolicyMetadata, SelfQaGate,
+    SetTransformer, VerifiedEngine,
 };
 
 #[global_allocator]
@@ -42,7 +42,9 @@ fn build_test_multihead(
 ) -> MultiHeadPolicy {
     let mut rng = watt_rl_sdk::Rng::from_seed(seed);
     let mut gen = |n: usize, scale: f32| -> Vec<f32> {
-        (0..n).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect()
+        (0..n)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+            .collect()
     };
     let enc_w = gen(hidden * obs_dim, 0.2);
     let enc_b = vec![0.0; hidden];
@@ -96,9 +98,8 @@ fn v080_step_looped_zero_alloc_on_multihead_verified_and_managed_engine() {
 
     // Force multiple refinement ticks by setting margin_threshold = 0.99
     let cfg = LoopedStepConfig::new(1, 4, 0.99);
-    let (rep, allocs) = watt_alloc_count::count(|| {
-        pol.step_looped(&obs, &mut state, cfg, &mut logits_scratch)
-    });
+    let (rep, allocs) =
+        watt_alloc_count::count(|| pol.step_looped(&obs, &mut state, cfg, &mut logits_scratch));
     assert_eq!(allocs, 0, "MultiHeadPolicy::step_looped must be 0-alloc");
     assert!(rep.loops_used >= 1 && rep.loops_used <= 4);
     assert!(rep.initial_margin.is_finite() && rep.final_margin.is_finite());
@@ -124,9 +125,8 @@ fn v080_step_looped_zero_alloc_on_multihead_verified_and_managed_engine() {
         0,
     )
     .unwrap();
-    let ((_, v_rep), v_allocs) = watt_alloc_count::count(|| {
-        verified.step_looped(&obs, 1_700_000_001_000, Some(7), cfg)
-    });
+    let ((_, v_rep), v_allocs) =
+        watt_alloc_count::count(|| verified.step_looped(&obs, 1_700_000_001_000, Some(7), cfg));
     assert_eq!(v_allocs, 0, "VerifiedEngine::step_looped must be 0-alloc");
     assert!(v_rep.loops_used >= 1 && v_rep.loops_used <= 4);
 
@@ -134,14 +134,8 @@ fn v080_step_looped_zero_alloc_on_multihead_verified_and_managed_engine() {
     let root = std::env::temp_dir().join(format!("watt_v080_managed_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let store = ChampionStore::open(root.join("champions")).unwrap();
-    let mut managed = ManagedEngine::new(
-        store,
-        TestCodec,
-        vec![],
-        0,
-        EpisodeReset::Continuous,
-    )
-    .with_default_decision_ring();
+    let mut managed = ManagedEngine::new(store, TestCodec, vec![], 0, EpisodeReset::Continuous)
+        .with_default_decision_ring();
     managed.seed_if_missing(&bytes).unwrap();
     assert!(managed.poll_reload_wt02(&root, 16).unwrap());
 
@@ -208,7 +202,13 @@ fn v080_best_of_k_lookahead_zero_alloc_stateless_and_self_qa_gate() {
     // Strict SelfQaGate that rejects everything -> best_index == None
     let strict_gate = SelfQaGate::new(0.9999, 1000.0);
     let (rej, rej_allocs) = watt_alloc_count::count(|| {
-        best_of_k_lookahead(&critic, &base_state, &cands, Some(&strict_gate), &mut scratch)
+        best_of_k_lookahead(
+            &critic,
+            &base_state,
+            &cands,
+            Some(&strict_gate),
+            &mut scratch,
+        )
     });
     assert_eq!(rej_allocs, 0);
     assert_eq!(rej.approved_count, 0);
@@ -229,9 +229,8 @@ fn v080_set_transformer_zero_alloc_wst1_wmd1_and_release_benchmark() {
     let mut scores_l2 = vec![0.0f32; 32];
 
     // 2. 0-alloc guard on forward_into (K=32, d=64, H=4, L=2) & forward_looped_into (loops=2)
-    let (r1, a1) = watt_alloc_count::count(|| {
-        model.forward_into(&entities, 32, &mut scratch, &mut scores_l1)
-    });
+    let (r1, a1) =
+        watt_alloc_count::count(|| model.forward_into(&entities, 32, &mut scratch, &mut scores_l1));
     r1.expect("forward_into succeeds");
     assert_eq!(a1, 0, "SetTransformer::forward_into must be 0-alloc");
 
@@ -239,10 +238,7 @@ fn v080_set_transformer_zero_alloc_wst1_wmd1_and_release_benchmark() {
         model.forward_looped_into(&entities, 32, 2, &mut scratch, &mut scores_l2)
     });
     r2.expect("forward_looped_into succeeds");
-    assert_eq!(
-        a2, 0,
-        "SetTransformer::forward_looped_into must be 0-alloc"
-    );
+    assert_eq!(a2, 0, "SetTransformer::forward_looped_into must be 0-alloc");
     assert!(scores_l1.iter().all(|v| v.is_finite()));
     assert!(scores_l2.iter().all(|v| v.is_finite()));
     // Looped depth=2 should produce distinct refined scores from depth=1
@@ -345,7 +341,13 @@ fn v080_set_transformer_zero_alloc_wst1_wmd1_and_release_benchmark() {
     let gate = SelfQaGate::new(0.2, -5.0);
     let t2 = Instant::now();
     for _ in 0..iters {
-        let _ = best_of_k_lookahead(&critic, &base_state, &la_cands, Some(&gate), &mut la_scratch);
+        let _ = best_of_k_lookahead(
+            &critic,
+            &base_state,
+            &la_cands,
+            Some(&gate),
+            &mut la_scratch,
+        );
     }
     let la_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
@@ -362,12 +364,7 @@ fn v080_set_transformer_zero_alloc_wst1_wmd1_and_release_benchmark() {
 fn v081_quantized_set_transformer_batch4_parity_and_fused_monitor() {
     // 1. step_trunk_batch4 exact parity + 0-alloc guard
     let pol = build_test_multihead(16, 64, 2, 777);
-    let obs_arr: [[f32; 16]; 4] = [
-        [0.1; 16],
-        [-0.2; 16],
-        [0.35; 16],
-        [-0.45; 16],
-    ];
+    let obs_arr: [[f32; 16]; 4] = [[0.1; 16], [-0.2; 16], [0.35; 16], [-0.45; 16]];
     let mut seq_states = [
         pol.new_state(),
         pol.new_state(),
@@ -418,14 +415,23 @@ fn v081_quantized_set_transformer_batch4_parity_and_fused_monitor() {
     let mut q_scratch = q_model.new_scratch(32);
     let mut f_scores = vec![0.0f32; 32];
     let mut q_scores = vec![0.0f32; 32];
-    model.forward_into(&entities, 32, &mut f_scratch, &mut f_scores).unwrap();
+    model
+        .forward_into(&entities, 32, &mut f_scratch, &mut f_scores)
+        .unwrap();
     let (qr, q_allocs) = watt_alloc_count::count(|| {
         q_model.forward_into(&entities, 32, &mut q_scratch, &mut q_scores)
     });
     qr.unwrap();
-    assert_eq!(q_allocs, 0, "QuantizedSetTransformer::forward_into must be 0-alloc");
+    assert_eq!(
+        q_allocs, 0,
+        "QuantizedSetTransformer::forward_into must be 0-alloc"
+    );
 
-    let dot: f32 = f_scores.iter().zip(q_scores.iter()).map(|(a, b)| a * b).sum();
+    let dot: f32 = f_scores
+        .iter()
+        .zip(q_scores.iter())
+        .map(|(a, b)| a * b)
+        .sum();
     let nf: f32 = f_scores.iter().map(|a| a * a).sum::<f32>().sqrt();
     let nq: f32 = q_scores.iter().map(|a| a * a).sum::<f32>().sqrt();
     let cos = dot / (nf * nq).max(1e-12);
@@ -552,9 +558,8 @@ fn v081_rlvr_token_trajectory_grpo_advantages_and_lora_meta() {
     let new_lps = [-0.35f32, -0.85, -0.15, -0.10];
     let old_lps = [-0.40f32, -0.80, -0.20, -0.10];
     let ref_lps = [-0.50f32, -0.75, -0.25, -0.15];
-    let (loss_rep, loss_allocs) = watt_alloc_count::count(|| {
-        grpo_token_loss(&new_lps, &old_lps, Some(&ref_lps), 1.0, cfg)
-    });
+    let (loss_rep, loss_allocs) =
+        watt_alloc_count::count(|| grpo_token_loss(&new_lps, &old_lps, Some(&ref_lps), 1.0, cfg));
     assert_eq!(loss_allocs, 0, "grpo_token_loss must be 0-alloc");
     assert_eq!(loss_rep.tokens, 4);
     assert!(loss_rep.loss.is_finite());
@@ -570,7 +575,12 @@ fn v081_rlvr_token_trajectory_grpo_advantages_and_lora_meta() {
         rank: 16,
         alpha: 32.0,
         dropout: 0.0,
-        target_modules: vec!["q_proj".into(), "k_proj".into(), "v_proj".into(), "o_proj".into()],
+        target_modules: vec![
+            "q_proj".into(),
+            "k_proj".into(),
+            "v_proj".into(),
+            "o_proj".into(),
+        ],
         adapter_format: "safetensors".into(),
         max_seq_len: 4096,
         tokenizer_hash: 0x1122_3344_5566_7788,
@@ -652,32 +662,33 @@ fn v082_primary_head_len_and_best_of_k_lookahead_with() {
 
     let mut st_sub = vp.new_state();
     let cfg_sub = LoopedStepConfig::new(1, 4, 0.5).with_primary_head_len(7);
-    let (rep_sub, allocs_sub) = watt_alloc_count::count(|| {
-        vp.step_looped(&obs, &mut st_sub, cfg_sub, &mut scratch_logits)
-    });
-    assert_eq!(allocs_sub, 0, "step_looped with primary_head_len must be 0-alloc");
+    let (rep_sub, allocs_sub) =
+        watt_alloc_count::count(|| vp.step_looped(&obs, &mut st_sub, cfg_sub, &mut scratch_logits));
+    assert_eq!(
+        allocs_sub, 0,
+        "step_looped with primary_head_len must be 0-alloc"
+    );
     assert!(
         rep_sub.initial_margin > rep_full.initial_margin + 0.3,
         "primary_head_len(7) margin ({}) should be much sharper than diluted 27-logit margin ({})",
         rep_sub.initial_margin,
         rep_full.initial_margin
     );
-    assert_eq!(rep_sub.loops_used, 1, "sharp primary head should early-exit at 1 loop");
-    assert_eq!(rep_full.loops_used, 4, "diluted full-27 margin should run all 4 loops");
+    assert_eq!(
+        rep_sub.loops_used, 1,
+        "sharp primary head should early-exit at 1 loop"
+    );
+    assert_eq!(
+        rep_full.loops_used, 4,
+        "diluted full-27 margin should run all 4 loops"
+    );
 
     // 2. best_of_k_lookahead_with: combine heads[0] + heads[1] (qa) + candidate prior with 0 allocs!
     let critic = build_test_multihead(8, 32, 2, 2027);
     let base_state = critic.new_state();
     let hidden_before = base_state.hidden.clone();
     let mut la_scratch = LookaheadScratch::for_policy(&critic);
-    let obs_pool: [[f32; 8]; 6] = [
-        [0.1; 8],
-        [0.5; 8],
-        [-0.3; 8],
-        [0.9; 8],
-        [-0.7; 8],
-        [0.2; 8],
-    ];
+    let obs_pool: [[f32; 8]; 6] = [[0.1; 8], [0.5; 8], [-0.3; 8], [0.9; 8], [-0.7; 8], [0.2; 8]];
     let priors = [0.1f32, 0.2, 0.05, 0.9, 0.0, 0.3];
     let cands: Vec<LookaheadCandidate<'_>> = obs_pool
         .iter()
@@ -708,7 +719,10 @@ fn v082_primary_head_len_and_best_of_k_lookahead_with() {
         )
     });
     assert_eq!(la_allocs, 0, "best_of_k_lookahead_with must be 0-alloc");
-    assert_eq!(base_state.hidden, hidden_before, "prod MinGruState must not be mutated");
+    assert_eq!(
+        base_state.hidden, hidden_before,
+        "prod MinGruState must not be mutated"
+    );
     assert_eq!(res.total_evaluated, 6);
     assert!(res.best_index.is_some());
 }
@@ -747,8 +761,22 @@ fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
     //    Global peak at x = (0.65, -0.55) with low cost (~10s),
     //    local distractor at (-0.6, 0.6) with high cost (~80s).
     let space = ProteinSpace::new(vec![
-        ParamSpec::new("x", ParamDist::Uniform { min: -1.0, max: 1.0 }).with_baseline(0.0),
-        ParamSpec::new("y", ParamDist::Uniform { min: -1.0, max: 1.0 }).with_baseline(0.0),
+        ParamSpec::new(
+            "x",
+            ParamDist::Uniform {
+                min: -1.0,
+                max: 1.0,
+            },
+        )
+        .with_baseline(0.0),
+        ParamSpec::new(
+            "y",
+            ParamDist::Uniform {
+                min: -1.0,
+                max: 1.0,
+            },
+        )
+        .with_baseline(0.0),
         ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 32, max: 256 }).with_baseline(64.0),
     ]);
     let eval_synthetic = |cfg: &watt_rl_sdk::TrialConfig| -> (f64, f64) {
@@ -856,9 +884,8 @@ fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
     );
     let sft_some_json = sft_some.to_json();
     assert!(sft_some_json.contains("\"max_steps\":250"));
-    assert!(sft_some_json.contains(
-        "\"init_adapter_url\":\"r2://rust-evolve/adapters/sft-gen1.safetensors\""
-    ));
+    assert!(sft_some_json
+        .contains("\"init_adapter_url\":\"r2://rust-evolve/adapters/sft-gen1.safetensors\""));
 
     // GRPO None -> omitted; Some(...) -> serialized for SFT -> GRPO or Gen-N -> Gen-N+1 chaining
     let grpo_none = TrainJobSpec::grpo(
@@ -888,7 +915,6 @@ fn v083_init_adapter_url_serialization_on_lora_sft_and_grpo() {
     );
     let grpo_some_json = grpo_some.to_json();
     assert!(grpo_some_json.contains("\"max_steps\":100"));
-    assert!(grpo_some_json.contains(
-        "\"init_adapter_url\":\"https://cdn.area21.io/adapters/gen1.safetensors\""
-    ));
+    assert!(grpo_some_json
+        .contains("\"init_adapter_url\":\"https://cdn.area21.io/adapters/gen1.safetensors\""));
 }

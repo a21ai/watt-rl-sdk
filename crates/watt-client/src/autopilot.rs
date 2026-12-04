@@ -385,9 +385,11 @@ mod tests {
             .with_fleet_learnings(&learnings_path)
             .with_lineage_dir(&dir);
 
-        let snap = AutopilotSnapshot::collect(&cfg, None, || {
-            serde_json::json!({ "db_rows": 4200, "healthy": true })
-        });
+        let snap = AutopilotSnapshot::collect(
+            &cfg,
+            None,
+            || serde_json::json!({ "db_rows": 4200, "healthy": true }),
+        );
         assert_eq!(snap.project, "demo-vertical");
         assert!(snap.champion_meta.is_some());
         assert_eq!(snap.last_lineage_verdict.as_deref(), Some("promoted"));

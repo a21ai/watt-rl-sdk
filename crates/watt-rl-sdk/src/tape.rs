@@ -608,8 +608,8 @@ pub fn encode_record_slices_with_logits(
     };
     let has_schema = schema_hash != 0;
     let has_logits = !logits.is_empty();
-    let mut flags =
-        flags & !(record_flags::HAS_SCHEMA_HASH | record_flags::HAS_EMB_I8 | record_flags::HAS_LOGITS);
+    let mut flags = flags
+        & !(record_flags::HAS_SCHEMA_HASH | record_flags::HAS_EMB_I8 | record_flags::HAS_LOGITS);
     if has_schema {
         flags |= record_flags::HAS_SCHEMA_HASH;
     }
@@ -866,7 +866,11 @@ impl<'a> TapeRecordBuilder<'a> {
             flags |= record_flags::HAS_CONT_TARGETS;
         }
         let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
-        let logits_bytes = if has_logits { 2 + self.logits.len() * 4 } else { 0 };
+        let logits_bytes = if has_logits {
+            2 + self.logits.len() * 4
+        } else {
+            0
+        };
         let cont_bytes = if has_cont {
             2 + self.cont_targets.len() * 4
         } else {
@@ -1676,7 +1680,9 @@ impl<W: Write> Wt02ShardWriter<W> {
     /// Flush buffered bytes and return the underlying writer.
     pub fn finish(mut self) -> io::Result<W> {
         self.writer.flush()?;
-        self.writer.into_inner().map_err(io::IntoInnerError::into_error)
+        self.writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)
     }
 }
 
@@ -1733,7 +1739,8 @@ impl<'a> Wt02ShardReader<'a> {
     /// Decode the next framed `WT02` record as a zero-copy [`TapeRecordRef`] (`0` allocs).
     #[inline]
     pub fn next_record(&mut self) -> Option<Result<TapeRecordRef<'a>, TapeError>> {
-        self.next_raw().map(|res| res.and_then(TapeRecordRef::decode))
+        self.next_raw()
+            .map(|res| res.and_then(TapeRecordRef::decode))
     }
 }
 

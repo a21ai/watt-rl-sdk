@@ -542,13 +542,9 @@ where
         if !champ_path.exists() {
             return Ok(false);
         }
-        let recs = read_recent_wt02_records_filtered(
-            wt02_dir,
-            max_records,
-            stream_filter,
-            obs_dim_filter,
-        )
-        .unwrap_or_default();
+        let recs =
+            read_recent_wt02_records_filtered(wt02_dir, max_records, stream_filter, obs_dim_filter)
+                .unwrap_or_default();
         let mut eng = VerifiedEngine::load_from_store_and_warmup(
             &self.store,
             self.codec.clone(),
@@ -1022,7 +1018,9 @@ where
         overrides: &[(usize, f32)],
     ) -> Result<DecisionTrace, PolicyError> {
         let eng = self.engine.as_ref().ok_or_else(|| {
-            PolicyError::InvalidShape("ManagedEngine has no loaded policy for simulate_what_if".into())
+            PolicyError::InvalidShape(
+                "ManagedEngine has no loaded policy for simulate_what_if".into(),
+            )
         })?;
         let policy = eng.policy();
         let obs_dim = policy.obs_dim();
@@ -1071,7 +1069,9 @@ where
         obs_steps: &[&[f32]],
     ) -> Result<Vec<DecisionTrace>, PolicyError> {
         let eng = self.engine.as_ref().ok_or_else(|| {
-            PolicyError::InvalidShape("ManagedEngine has no loaded policy for project_forward".into())
+            PolicyError::InvalidShape(
+                "ManagedEngine has no loaded policy for project_forward".into(),
+            )
         })?;
         let policy = eng.policy();
         let obs_dim = policy.obs_dim();
@@ -1098,7 +1098,9 @@ where
             let top_drivers = self
                 .obs_monitor
                 .as_ref()
-                .map_or([(u16::MAX, 0.0, 0.0); 5], |m| m.top_drivers(&obs[..obs_dim]));
+                .map_or([(u16::MAX, 0.0, 0.0); 5], |m| {
+                    m.top_drivers(&obs[..obs_dim])
+                });
             out.push(DecisionTrace {
                 ts_ms: 0,
                 decision_seq: step_idx as u64,

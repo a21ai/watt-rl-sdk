@@ -106,7 +106,8 @@ impl Wt02Row {
         if let Some(seq) = self.decision_seq {
             b = b.decision_seq(seq);
         }
-        b.encode_into(buf).map_err(|e| format!("encode WT02 record: {e}"))
+        b.encode_into(buf)
+            .map_err(|e| format!("encode WT02 record: {e}"))
     }
 }
 
@@ -238,8 +239,7 @@ pub fn pack_wt02_zst_shards_with_level(
     let out_dir = out_dir.as_ref();
 
     let mut inputs: Vec<(String, PathBuf, u64, bool)> = Vec::new();
-    let rd = fs::read_dir(in_dir)
-        .map_err(|e| format!("read_dir {}: {e}", in_dir.display()))?;
+    let rd = fs::read_dir(in_dir).map_err(|e| format!("read_dir {}: {e}", in_dir.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", in_dir.display()))?;
         let path = entry.path();
@@ -314,8 +314,7 @@ pub fn pack_wt02_zst_shards_with_level(
             let mut uncompressed_bytes = WT02_SHARD_HEADER_BYTES as u64;
 
             for (_, path, _, is_zst) in group {
-                let f = File::open(path)
-                    .map_err(|e| format!("open {}: {e}", path.display()))?;
+                let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
                 let br = BufReader::with_capacity(128 * 1024, f);
                 if *is_zst {
                     let mut dec = zstd::stream::read::Decoder::new(br)
@@ -539,8 +538,8 @@ impl Wt02DatasetBuilder {
 
         // 1. Collect and sort all input files chronologically by filename.
         let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
-        for entry in fs::read_dir(in_dir)
-            .map_err(|e| format!("read_dir {}: {e}", in_dir.display()))?
+        for entry in
+            fs::read_dir(in_dir).map_err(|e| format!("read_dir {}: {e}", in_dir.display()))?
         {
             let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
             let path = entry.path();
@@ -572,8 +571,7 @@ impl Wt02DatasetBuilder {
         let mut row_index = 0usize;
 
         for (_, path, is_zst) in &files {
-            let file_bytes = fs::read(path)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let file_bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
             if file_bytes.is_empty() {
                 continue;
             }
@@ -599,8 +597,8 @@ impl Wt02DatasetBuilder {
                 let idx = row_index;
                 row_index += 1;
                 if needs_owned {
-                    let mut row = Wt02Row::decode(frame)
-                        .map_err(|e| format!("{e} in {}", path.display()))?;
+                    let mut row =
+                        Wt02Row::decode(frame).map_err(|e| format!("{e} in {}", path.display()))?;
                     if let Some(ref mut f) = opts.row_transform {
                         let ctx = RowContext {
                             day: row.day(),
@@ -674,7 +672,8 @@ impl Wt02DatasetBuilder {
             let train_pct = (self.train_frac.clamp(0.0, 1.0) * 100.0).round() as usize;
             let val_pct = (self.val_frac.clamp(0.0, 1.0) * 100.0)
                 .round()
-                .min((100usize.saturating_sub(train_pct)) as f64) as usize;
+                .min((100usize.saturating_sub(train_pct)) as f64)
+                as usize;
             let split = TapeSplit::new(train_pct, val_pct);
             (
                 split.bounds(total, SplitKind::Train),
@@ -741,11 +740,8 @@ impl Wt02DatasetBuilder {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest_json)
             .map_err(|e| format!("serialize manifest.json: {e}"))?;
         let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_manifest = out_dir.join(format!(
-            ".manifest.json.tmp.{}.{}",
-            std::process::id(),
-            seq
-        ));
+        let tmp_manifest =
+            out_dir.join(format!(".manifest.json.tmp.{}.{}", std::process::id(), seq));
         fs::write(&tmp_manifest, &manifest_bytes)
             .map_err(|e| format!("write {}: {e}", tmp_manifest.display()))?;
         fs::rename(&tmp_manifest, &manifest_path)
@@ -771,19 +767,15 @@ fn write_zst_shard_atomic(
 ) -> Result<(u64, u64, String), String> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".wt02_build.tmp.{}.{}",
-        std::process::id(),
-        seq
-    ));
+    let tmp_path = parent.join(format!(".wt02_build.tmp.{}.{}", std::process::id(), seq));
 
     let uncomp = (|| -> Result<u64, String> {
-        let f = File::create(&tmp_path)
-            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
-        let enc = zstd::stream::write::Encoder::new(BufWriter::with_capacity(64 * 1024, f), zstd_level)
-            .map_err(|e| format!("zstd encoder: {e}"))?;
-        let mut sw = Wt02ShardWriter::new(enc)
-            .map_err(|e| format!("Wt02ShardWriter: {e}"))?;
+        let f =
+            File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let enc =
+            zstd::stream::write::Encoder::new(BufWriter::with_capacity(64 * 1024, f), zstd_level)
+                .map_err(|e| format!("zstd encoder: {e}"))?;
+        let mut sw = Wt02ShardWriter::new(enc).map_err(|e| format!("Wt02ShardWriter: {e}"))?;
         for r in records {
             sw.write_raw_record(r)
                 .map_err(|e| format!("write_raw_record: {e}"))?;
@@ -798,13 +790,17 @@ fn write_zst_shard_atomic(
         let _ = fs::remove_file(&tmp_path);
     })?;
 
-    let compressed_bytes = fs::read(&tmp_path)
-        .map_err(|e| format!("read {}: {e}", tmp_path.display()))?;
+    let compressed_bytes =
+        fs::read(&tmp_path).map_err(|e| format!("read {}: {e}", tmp_path.display()))?;
     let comp_len = compressed_bytes.len() as u64;
     let sha = hex::encode(Sha256::digest(&compressed_bytes));
     fs::rename(&tmp_path, final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("rename {} -> {}: {e}", tmp_path.display(), final_path.display())
+        format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            final_path.display()
+        )
     })?;
     Ok((uncomp, comp_len, sha))
 }
@@ -874,7 +870,10 @@ mod tests {
                 seen_seqs.push(rec.decision_seq().unwrap());
             }
         }
-        assert_eq!(seen_seqs, vec![0, 1, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51]);
+        assert_eq!(
+            seen_seqs,
+            vec![0, 1, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51]
+        );
 
         // Also verify Wt02DatasetBuilder: chronological train/val/lockbox split + causal residualizer + manifest.json
         let built_out = base.join("built_out");
@@ -886,7 +885,10 @@ mod tests {
             .build(&in_dir, &built_out, &built_lb)
             .unwrap();
         assert_eq!(built.total_records, 12);
-        assert_eq!(built.train_records + built.val_records + built.lockbox_records, 12);
+        assert_eq!(
+            built.train_records + built.val_records + built.lockbox_records,
+            12
+        );
         assert!(built.lockbox_records > 0);
         assert!(built.lockbox_shard.as_ref().is_some_and(|p| p.exists()));
         assert!(built.manifest_path.exists());

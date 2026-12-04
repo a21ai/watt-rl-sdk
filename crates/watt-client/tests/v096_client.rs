@@ -83,7 +83,8 @@ fn handle(mut s: TcpStream, route: &Route, base: &str) {
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
         })
         .unwrap_or(0);
     while raw.len() < hdr_end + clen {
@@ -96,7 +97,10 @@ fn handle(mut s: TcpStream, route: &Route, base: &str) {
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("");
     let (status, headers, body) = route(method, path, &raw[hdr_end..], base);
-    let mut resp = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    let mut resp = format!(
+        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -137,19 +141,27 @@ fn artifact_download_retries_transient_redirect_failures() {
             if n < 2 {
                 return json(503, r#"{"error":"busy"}"#);
             }
-            return (302, vec![("Location".into(), format!("{base}/r2/obj"))], Vec::new());
+            return (
+                302,
+                vec![("Location".into(), format!("{base}/r2/obj"))],
+                Vec::new(),
+            );
         }
         if path == "/r2/obj" {
             return (200, vec![], vec![7u8; 2_170_000]);
         }
         json(404, "{}")
     }));
-    let bytes = client(&mock.base).download_train_artifact("j1", "candidate.wrl6").unwrap();
+    let bytes = client(&mock.base)
+        .download_train_artifact("j1", "candidate.wrl6")
+        .unwrap();
     assert_eq!(bytes.len(), 2_170_000);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
     // Non-transient 404 fails immediately.
-    let err = client(&mock.base).download_train_artifact("nope", "x").unwrap_err();
+    let err = client(&mock.base)
+        .download_train_artifact("nope", "x")
+        .unwrap_err();
     assert!(err.contains("404"), "{err}");
 }
 
@@ -158,9 +170,10 @@ fn list_active_falls_back_to_post_list_on_405_and_never_posts_submit() {
     let posted_submit = Arc::new(AtomicBool::new(false));
     let ps = Arc::clone(&posted_submit);
     let mock = Mock::start(Arc::new(move |m, path, body, _| match (m, path) {
-        ("GET", p) if p.starts_with("/v1/train/jobs?") => {
-            json(405, r#"{"ok":false,"error":"method not allowed; use POST"}"#)
-        }
+        ("GET", p) if p.starts_with("/v1/train/jobs?") => json(
+            405,
+            r#"{"ok":false,"error":"method not allowed; use POST"}"#,
+        ),
         ("POST", "/v1/train/jobs/list") => {
             assert_eq!(body, br#"{"status":"active"}"#);
             json(
@@ -197,7 +210,12 @@ fn submit_and_wait_error_carries_stderr_tail_and_all_streams_serializes_null() {
     }));
     let spec = TrainJobSpec::wt02_for_stream("asg", None);
     let err = client(&mock.base)
-        .submit_and_wait(&spec, Duration::from_millis(5), Duration::from_secs(5), |_| {})
+        .submit_and_wait(
+            &spec,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            |_| {},
+        )
         .unwrap_err();
     assert!(err.contains("CUDA OOM at batch 3"), "{err}");
     assert!(err.contains("[dataset] prep 4/4"), "{err}");
@@ -226,7 +244,10 @@ fn sweep_mock() -> Mock {
                     r#"{"id":"g1","status":"failed","exit_code":1,"stderr_tail":"boom"}"#,
                 );
             }
-            return json(200, &format!(r#"{{"id":"{id}","status":"succeeded","exit_code":0}}"#));
+            return json(
+                200,
+                &format!(r#"{{"id":"{id}","status":"succeeded","exit_code":0}}"#),
+            );
         }
         json(404, "{}")
     }))
@@ -291,14 +312,34 @@ fn run_grid(dir: &Path, predicate: bool) -> Vec<String> {
 fn sweep_lineage_defaults_to_held_records_failures_and_promotes_only_via_predicate() {
     let dir = tmp("grid");
     let lines = run_grid(&dir, false);
-    assert_eq!(lines.len(), 3, "failed trials must be written too: {lines:#?}");
-    assert!(lines[0].contains("\"verdict\":\"rejected\"") && lines[0].contains("\"job_id\":\"g1\"") && lines[0].contains("boom"));
-    assert!(lines[1].contains("\"verdict\":\"rejected\"") && lines[1].contains("lockbox file missing"));
-    assert!(lines[2].contains("\"verdict\":\"held\"") && lines[2].contains("\"job_id\":\"g3\"") && lines[2].contains("\"arch\":\"wrl7_multihead\""));
-    assert!(lines.iter().all(|l| !l.contains("\"verdict\":\"promoted\"")));
+    assert_eq!(
+        lines.len(),
+        3,
+        "failed trials must be written too: {lines:#?}"
+    );
+    assert!(
+        lines[0].contains("\"verdict\":\"rejected\"")
+            && lines[0].contains("\"job_id\":\"g1\"")
+            && lines[0].contains("boom")
+    );
+    assert!(
+        lines[1].contains("\"verdict\":\"rejected\"") && lines[1].contains("lockbox file missing")
+    );
+    assert!(
+        lines[2].contains("\"verdict\":\"held\"")
+            && lines[2].contains("\"job_id\":\"g3\"")
+            && lines[2].contains("\"arch\":\"wrl7_multihead\"")
+    );
+    assert!(lines
+        .iter()
+        .all(|l| !l.contains("\"verdict\":\"promoted\"")));
 
     let lines = run_grid(&dir, true);
-    assert!(lines[2].contains("\"verdict\":\"promoted\""), "{}", lines[2]);
+    assert!(
+        lines[2].contains("\"verdict\":\"promoted\""),
+        "{}",
+        lines[2]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -366,7 +407,9 @@ fn dataset_builder_last_n_days_lockbox_row_transform_and_lossless_tails() {
     assert_eq!(days.len(), 5);
 
     let lock_raw = zstd::stream::decode_all(
-        std::fs::read(built.lockbox_shard.unwrap()).unwrap().as_slice(),
+        std::fs::read(built.lockbox_shard.unwrap())
+            .unwrap()
+            .as_slice(),
     )
     .unwrap();
     let mut seqs = Vec::new();
@@ -377,7 +420,10 @@ fn dataset_builder_last_n_days_lockbox_row_transform_and_lossless_tails() {
         assert_eq!(rec.schema_hash(), 0xBEEF);
         assert_eq!(rec.num_logits(), 2);
         assert_ne!(rec.tenant_id, 99);
-        seqs.push(rec.decision_seq().expect("decision_seq survives the re-encode"));
+        seqs.push(
+            rec.decision_seq()
+                .expect("decision_seq survives the re-encode"),
+        );
     }
     assert_eq!(seqs, vec![31, 32, 33, 41, 42, 43]);
     let manifest = std::fs::read_to_string(&built.manifest_path).unwrap();
@@ -391,13 +437,29 @@ fn dataset_builder_last_n_days_lockbox_row_transform_and_lossless_tails() {
 fn autopilot_extension_checks_report_worst_status_and_skip_corrections() {
     let dir = tmp("autopilot");
     let rec = ExperimentRecord::new(
-        "ap", "m", "c", "r1", ExperimentVerdict::Held, "mingru", 1.0, 1.0, None,
-        MetricDirection::HigherIsBetter, "x",
+        "ap",
+        "m",
+        "c",
+        "r1",
+        ExperimentVerdict::Held,
+        "mingru",
+        1.0,
+        1.0,
+        None,
+        MetricDirection::HigherIsBetter,
+        "x",
     );
     let w = append_fleet_experiment_to(&dir, &rec).unwrap();
     append_fleet_correction_to(
         &dir,
-        &FleetCorrection::new("ap", "m", "c", w.experiment_seq, ExperimentVerdict::Rejected, "audit"),
+        &FleetCorrection::new(
+            "ap",
+            "m",
+            "c",
+            w.experiment_seq,
+            ExperimentVerdict::Rejected,
+            "audit",
+        ),
     )
     .unwrap();
 
@@ -409,16 +471,17 @@ fn autopilot_extension_checks_report_worst_status_and_skip_corrections() {
         DomainCheckResult::new("warn_check", CheckStatus::Warn, "stale")
             .with_data(serde_json::json!({ "verdict": s.last_lineage_verdict }))
     });
-    let report = AutopilotSnapshot::collect_with_checks(
-        &cfg,
-        None,
-        || serde_json::json!({}),
-        &[&ok, &warn],
-    );
+    let report =
+        AutopilotSnapshot::collect_with_checks(&cfg, None, || serde_json::json!({}), &[&ok, &warn]);
     assert_eq!(report.overall, CheckStatus::Warn);
     assert!(report.step1_monitor_required);
     assert_eq!(report.checks.len(), 2);
-    assert_eq!(report.snapshot.last_lineage_verdict.as_deref(), Some("held"));
-    assert!(report.to_json_pretty().contains("\"step1_monitor_required\": true"));
+    assert_eq!(
+        report.snapshot.last_lineage_verdict.as_deref(),
+        Some("held")
+    );
+    assert!(report
+        .to_json_pretty()
+        .contains("\"step1_monitor_required\": true"));
     let _ = std::fs::remove_dir_all(&dir);
 }

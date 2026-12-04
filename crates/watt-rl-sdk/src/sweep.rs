@@ -61,12 +61,8 @@ impl ParamDist {
                 let mid_exp = 0.5 * (lo.log2() + hi.log2());
                 2.0f64.powf(mid_exp.round()).clamp(lo, hi)
             }
-            Self::LogNormal {
-                min, max, mean, ..
-            } => mean.clamp(*min, *max),
-            Self::LogitNormal {
-                min, max, mean, ..
-            } => mean.clamp(*min, *max),
+            Self::LogNormal { min, max, mean, .. } => mean.clamp(*min, *max),
+            Self::LogitNormal { min, max, mean, .. } => mean.clamp(*min, *max),
             Self::Choice(vals) => vals.first().copied().unwrap_or(0.0),
         }
     }
@@ -119,9 +115,9 @@ impl ParamDist {
         let u = u.clamp(-1.0, 1.0);
         match self {
             Self::Uniform { min, max } => norm_to_linear(u, *min, *max),
-            Self::IntUniform { min, max } => {
-                norm_to_linear(u, *min as f64, *max as f64).round().clamp(*min as f64, *max as f64)
-            }
+            Self::IntUniform { min, max } => norm_to_linear(u, *min as f64, *max as f64)
+                .round()
+                .clamp(*min as f64, *max as f64),
             Self::UniformPow2 { min, max } => {
                 let lo = (*min).max(1) as f64;
                 let hi = (*max).max((*min).max(1)) as f64;
@@ -211,8 +207,9 @@ impl TrialConfig {
     #[inline]
     #[must_use]
     pub fn get_u16(&self, name: &str, default: u16) -> u16 {
-        self.get(name)
-            .map_or(default, |v| v.round().clamp(0.0, f64::from(u16::MAX)) as u16)
+        self.get(name).map_or(default, |v| {
+            v.round().clamp(0.0, f64::from(u16::MAX)) as u16
+        })
     }
 
     #[inline]
@@ -333,8 +330,7 @@ impl ProteinSpace {
             ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 32, max: 256 })
                 .with_baseline(64.0),
             ParamSpec::new("layers", ParamDist::IntUniform { min: 1, max: 3 }).with_baseline(2.0),
-            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0]))
-                .with_baseline(1.0),
+            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0])).with_baseline(1.0),
             ParamSpec::new(
                 "lr",
                 ParamDist::LogNormal {
@@ -345,11 +341,8 @@ impl ProteinSpace {
                 },
             ),
             ParamSpec::new("epochs", ParamDist::IntUniform { min: 4, max: 24 }).with_baseline(12.0),
-            ParamSpec::new(
-                "batch_size",
-                ParamDist::UniformPow2 { min: 64, max: 512 },
-            )
-            .with_baseline(256.0),
+            ParamSpec::new("batch_size", ParamDist::UniformPow2 { min: 64, max: 512 })
+                .with_baseline(256.0),
         ])
     }
 
@@ -391,8 +384,7 @@ impl ProteinSpace {
             ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 64, max: 384 })
                 .with_baseline(128.0),
             ParamSpec::new("layers", ParamDist::IntUniform { min: 1, max: 3 }).with_baseline(2.0),
-            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0]))
-                .with_baseline(1.0),
+            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0])).with_baseline(1.0),
             ParamSpec::new(
                 "lr",
                 ParamDist::LogNormal {
@@ -707,10 +699,7 @@ impl Protein {
 
         let mut xs: Vec<Vec<f64>> = gp_slice.iter().map(|o| o.x_norm.clone()).collect();
         let mut ys: Vec<f64> = gp_slice.iter().map(|o| o.score).collect();
-        let mut log_costs: Vec<f64> = gp_slice
-            .iter()
-            .map(|o| o.wall_secs.max(0.1).ln())
-            .collect();
+        let mut log_costs: Vec<f64> = gp_slice.iter().map(|o| o.wall_secs.max(0.1).ln()).collect();
 
         let pareto_idx = self.pareto_indices();
         let pareto_xs: Vec<Vec<f64>> = pareto_idx
@@ -753,10 +742,7 @@ impl Protein {
                 self.config.lengthscale,
                 self.config.noise_var,
             );
-            let best_y = ys
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
+            let best_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
             self.sample_candidate_into(&pareto_xs, &mut best_cand);
             self.space.snap_norm_in_place(&mut best_cand);
@@ -1029,16 +1015,12 @@ impl DualGpSurrogate {
         let k_star = &mut scratch.k_star[..n];
         let mut mu_y_norm = 0.0f64;
         let mut mu_c_norm = 0.0f64;
-        for (xi, ((&ay, &ac), ks)) in self
-            .xs_flat
-            .chunks_exact(d)
-            .zip(
-                self.alpha_y
-                    .iter()
-                    .zip(self.alpha_c.iter())
-                    .zip(k_star.iter_mut()),
-            )
-        {
+        for (xi, ((&ay, &ac), ks)) in self.xs_flat.chunks_exact(d).zip(
+            self.alpha_y
+                .iter()
+                .zip(self.alpha_c.iter())
+                .zip(k_star.iter_mut()),
+        ) {
             let k_val = matern52_inv_ls_sq(x, xi, self.inv_ls_sq);
             *ks = k_val;
             mu_y_norm = k_val.mul_add(ay, mu_y_norm);

@@ -128,8 +128,16 @@ pub fn summarize_episodes_in_place(returns: &mut [f32], trim_top_k: usize) -> Ev
         let z_len = z_hi - z_lo;
         let mid_lo = (active - 1) / 2;
         let mid_hi = active / 2;
-        let idx_lo = if mid_lo < z_lo { mid_lo } else { mid_lo + z_len };
-        let idx_hi = if mid_hi < z_lo { mid_hi } else { mid_hi + z_len };
+        let idx_lo = if mid_lo < z_lo {
+            mid_lo
+        } else {
+            mid_lo + z_len
+        };
+        let idx_hi = if mid_hi < z_lo {
+            mid_hi
+        } else {
+            mid_hi + z_len
+        };
         0.5 * (returns[idx_lo] + returns[idx_hi])
     };
 
@@ -344,11 +352,13 @@ pub struct PolicyTapeEvaluator {
     returns: Vec<f32>,
 }
 
-
 impl PolicyTapeEvaluator {
     /// Wrap an already-loaded policy.
     #[must_use]
-    pub fn new(policy: crate::runtime::RuntimePolicy, budget: crate::runtime::ComputeBudget) -> Self {
+    pub fn new(
+        policy: crate::runtime::RuntimePolicy,
+        budget: crate::runtime::ComputeBudget,
+    ) -> Self {
         let in_dim = policy.input_dim();
         let out_dim = (0..policy.num_heads())
             .filter_map(|h| policy.head_output_dim(h))

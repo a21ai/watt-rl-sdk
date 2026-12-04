@@ -169,7 +169,11 @@ fn append_trial_record(
         run_id,
         verdict,
         &fl.arch,
-        if score.is_finite() { score } else { fl.baseline },
+        if score.is_finite() {
+            score
+        } else {
+            fl.baseline
+        },
         fl.baseline,
         fl.ceiling,
         fl.direction,
@@ -346,7 +350,11 @@ impl SweepRunner {
                         let submitted = match train_ref.submit_train_job(&spec) {
                             Ok(s) => s,
                             Err(e) => {
-                                return (tid, cfg, Err((None, None, t0.elapsed().as_secs_f64(), e)));
+                                return (
+                                    tid,
+                                    cfg,
+                                    Err((None, None, t0.elapsed().as_secs_f64(), e)),
+                                );
                             }
                         };
                         let done = match train_ref.wait_train_job_until_done(
@@ -398,8 +406,13 @@ impl SweepRunner {
                 handles
                     .into_iter()
                     .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| (0, TrialConfig::default(), Err((None, None, 0.1, "worker panicked".into()))))
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                0,
+                                TrialConfig::default(),
+                                Err((None, None, 0.1, "worker panicked".into())),
+                            )
+                        })
                     })
                     .collect()
             });
@@ -412,9 +425,8 @@ impl SweepRunner {
                         Ok(eval) => {
                             self.protein
                                 .observe(&cfg, eval.score, artifact.wall_secs, false);
-                            let is_new_best = best_record
-                                .as_ref()
-                                .is_none_or(|b| eval.score > b.score);
+                            let is_new_best =
+                                best_record.as_ref().is_none_or(|b| eval.score > b.score);
                             let rec = TrialRecord {
                                 trial_id: tid,
                                 job_id: Some(artifact.job_id.clone()),
@@ -590,9 +602,7 @@ impl SweepRunner {
                 };
                 match eval_fn(&art, cfg) {
                     Ok(eval) => {
-                        let is_new_best = best_record
-                            .as_ref()
-                            .is_none_or(|b| eval.score > b.score);
+                        let is_new_best = best_record.as_ref().is_none_or(|b| eval.score > b.score);
                         if let Some(ref fl) = self.fleet_lineage {
                             let verdict = classify_trial(
                                 Some(&eval),
@@ -1106,8 +1116,7 @@ mod tests {
         let space = ProteinSpace::new(vec![
             ParamSpec::new("hidden", ParamDist::UniformPow2 { min: 32, max: 128 })
                 .with_baseline(64.0),
-            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0]))
-                .with_baseline(1.0),
+            ParamSpec::new("loops", ParamDist::Choice(vec![1.0, 2.0, 3.0, 4.0])).with_baseline(1.0),
         ]);
         let protein = Protein::new(space.clone(), ProteinConfig::default());
         let client = WattTrainClient::new(WattConfig::new(&base, "watt_test"));
@@ -1140,7 +1149,10 @@ mod tests {
         assert_eq!(submitted.load(Ordering::SeqCst), 4);
         assert_eq!(report.trials.len(), 4);
         assert!(report.best.is_some());
-        assert_eq!(report.best_artifact.as_deref(), Some(b"WRL6-SWEEP-CANDIDATE".as_slice()));
+        assert_eq!(
+            report.best_artifact.as_deref(),
+            Some(b"WRL6-SWEEP-CANDIDATE".as_slice())
+        );
         assert!(!report.pareto_indices.is_empty());
 
         // Verify JSONL resume loads all 4 observations cleanly
@@ -1267,7 +1279,10 @@ mod tests {
         assert_eq!(ok_count, 2);
         assert_eq!(err_count, 1);
         for o in outcomes.iter().filter(|o| o.is_ok()) {
-            assert_eq!(o.artifact_bytes.as_deref(), Some(b"WRL6-BATCH-ARTIFACT".as_slice()));
+            assert_eq!(
+                o.artifact_bytes.as_deref(),
+                Some(b"WRL6-BATCH-ARTIFACT".as_slice())
+            );
             let p = o.artifact_path.as_ref().expect("saved artifact path");
             assert!(p.exists());
             assert_eq!(std::fs::read(p).unwrap(), b"WRL6-BATCH-ARTIFACT");

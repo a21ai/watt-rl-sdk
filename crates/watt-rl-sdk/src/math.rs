@@ -73,7 +73,10 @@ pub fn fast_exp_neg_f32(x: f32) -> f32 {
     let f = z - k;
     // 2^(-f) on [0, 1) via degree-3 FMA polynomial
     let pow2_neg_f = f.mul_add(
-        f.mul_add(f.mul_add(-0.055_504_1, 0.240_226_5), -core::f32::consts::LN_2),
+        f.mul_add(
+            f.mul_add(-0.055_504_1, 0.240_226_5),
+            -core::f32::consts::LN_2,
+        ),
         1.0,
     );
     let ki = k as i32;

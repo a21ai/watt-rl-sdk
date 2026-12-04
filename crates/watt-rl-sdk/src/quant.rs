@@ -73,13 +73,7 @@ impl Q8Matrix {
 
     /// Batched 4-entity × 4-row `int8` GEMM `out[i, r] = dequant(W_q8[r] · X_q8[i])` (`0` allocs).
     #[inline]
-    pub fn gemm_nt_q8(
-        &self,
-        x_q: &[i8],
-        x_scales: &[f32],
-        n_entities: usize,
-        out: &mut [f32],
-    ) {
+    pub fn gemm_nt_q8(&self, x_q: &[i8], x_scales: &[f32], n_entities: usize, out: &mut [f32]) {
         let rows = self.rows;
         let cols = self.cols;
         let mut i = 0usize;
@@ -88,7 +82,12 @@ impl Q8Matrix {
             let x1 = &x_q[(i + 1) * cols..(i + 2) * cols];
             let x2 = &x_q[(i + 2) * cols..(i + 3) * cols];
             let x3 = &x_q[(i + 3) * cols..(i + 4) * cols];
-            let xs = [x_scales[i], x_scales[i + 1], x_scales[i + 2], x_scales[i + 3]];
+            let xs = [
+                x_scales[i],
+                x_scales[i + 1],
+                x_scales[i + 2],
+                x_scales[i + 3],
+            ];
             let mut r = 0usize;
             while r + 4 <= rows {
                 let b0 = r * cols;
@@ -138,13 +137,7 @@ impl Q8Matrix {
 
     /// Batched 4-entity × 4-row `int8` GEMM accumulate `out[i, r] += dequant(W_q8[r] · X_q8[i])` (`0` allocs).
     #[inline]
-    pub fn gemm_nt_q8_add(
-        &self,
-        x_q: &[i8],
-        x_scales: &[f32],
-        n_entities: usize,
-        out: &mut [f32],
-    ) {
+    pub fn gemm_nt_q8_add(&self, x_q: &[i8], x_scales: &[f32], n_entities: usize, out: &mut [f32]) {
         let rows = self.rows;
         let cols = self.cols;
         let mut i = 0usize;
@@ -153,7 +146,12 @@ impl Q8Matrix {
             let x1 = &x_q[(i + 1) * cols..(i + 2) * cols];
             let x2 = &x_q[(i + 2) * cols..(i + 3) * cols];
             let x3 = &x_q[(i + 3) * cols..(i + 4) * cols];
-            let xs = [x_scales[i], x_scales[i + 1], x_scales[i + 2], x_scales[i + 3]];
+            let xs = [
+                x_scales[i],
+                x_scales[i + 1],
+                x_scales[i + 2],
+                x_scales[i + 3],
+            ];
             let mut r = 0usize;
             while r + 4 <= rows {
                 let b0 = r * cols;
@@ -227,7 +225,12 @@ impl Q8Matrix {
             let x1 = &x_q[(i + 1) * cols..(i + 2) * cols];
             let x2 = &x_q[(i + 2) * cols..(i + 3) * cols];
             let x3 = &x_q[(i + 3) * cols..(i + 4) * cols];
-            let xs = [x_scales[i], x_scales[i + 1], x_scales[i + 2], x_scales[i + 3]];
+            let xs = [
+                x_scales[i],
+                x_scales[i + 1],
+                x_scales[i + 2],
+                x_scales[i + 3],
+            ];
             for head in 0..n_heads {
                 let r_base = head * head_dim;
                 let o_head = head * head_stride;
@@ -280,8 +283,8 @@ impl Q8Matrix {
             let xs = x_scales[i];
             for head in 0..n_heads {
                 let r_base = head * head_dim;
-                let oi = &mut out[head * head_stride + i * head_dim
-                    ..head * head_stride + (i + 1) * head_dim];
+                let oi = &mut out
+                    [head * head_stride + i * head_dim..head * head_stride + (i + 1) * head_dim];
                 for (hd, dst) in oi.iter_mut().enumerate() {
                     let r = r_base + hd;
                     let wr = &self.data[r * cols..(r + 1) * cols];
@@ -659,9 +662,12 @@ impl QuantizedSetTransformer {
                         &mut scratch.act_q[i * d..(i + 1) * d],
                     );
                 }
-                layer
-                    .w_q
-                    .gemm_nt_q8(&scratch.act_q, &scratch.act_scales, n_entities, &mut scratch.q);
+                layer.w_q.gemm_nt_q8(
+                    &scratch.act_q,
+                    &scratch.act_scales,
+                    n_entities,
+                    &mut scratch.q,
+                );
                 layer.w_k.gemm_nt_q8_head_major(
                     &scratch.act_q,
                     &scratch.act_scales,
@@ -753,7 +759,10 @@ impl QuantizedSetTransformer {
                                 .zip(v2.iter())
                                 .zip(v3.iter())
                             {
-                                *o = w0.mul_add(x0, w1.mul_add(x1, w2.mul_add(x2, w3.mul_add(x3, *o))));
+                                *o = w0.mul_add(
+                                    x0,
+                                    w1.mul_add(x1, w2.mul_add(x2, w3.mul_add(x3, *o))),
+                                );
                             }
                             j += 4;
                         }

@@ -195,11 +195,7 @@ impl AutoLoopRunner {
     /// Construct a runner that auto-selects keyless `POST /v1/datasets/presign` whenever
     /// `WATT_R2_ACCESS_KEY_ID` is unset, or direct R2 if explicitly configured in env.
     #[must_use]
-    pub fn new_auto(
-        config: AutoLoopRunConfig,
-        watt_cfg: WattConfig,
-        store: ChampionStore,
-    ) -> Self {
+    pub fn new_auto(config: AutoLoopRunConfig, watt_cfg: WattConfig, store: ChampionStore) -> Self {
         let publisher = R2Publisher::auto(&watt_cfg.base_url, &watt_cfg.api_key);
         let train = WattTrainClient::new(watt_cfg.clone());
         let sandbox = WattSandboxClient::new(watt_cfg);
@@ -216,10 +212,7 @@ impl AutoLoopRunner {
 
     /// Attach a progress callback invoked on job submission and whenever `status` or `node` changes.
     #[must_use]
-    pub fn with_on_status(
-        mut self,
-        f: impl Fn(&SandboxJobStatus) + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_on_status(mut self, f: impl Fn(&SandboxJobStatus) + Send + Sync + 'static) -> Self {
         self.on_status = Some(Box::new(f));
         self
     }
@@ -326,9 +319,9 @@ impl AutoLoopRunner {
             .iter()
             .map(|s| (s.name.as_str(), s.bytes.as_slice()))
             .collect();
-        let publish =
-            self.publisher
-                .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
+        let publish = self
+            .publisher
+            .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
         let dataset_hash_prefix = publish.dataset_hash_prefix;
         let manifest_url = publish.manifest_url;
         let shard_count = u32::try_from(dataset.shards.len()).ok();
@@ -535,9 +528,9 @@ impl AutoLoopRunner {
             .iter()
             .map(|s| (s.name.as_str(), s.bytes.as_slice()))
             .collect();
-        let publish =
-            self.publisher
-                .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
+        let publish = self
+            .publisher
+            .publish_shards(project, &dataset.scrub_policy, &shard_refs)?;
         self.finish_from_manifest(
             publish.manifest_url,
             publish.dataset_hash_prefix,
@@ -620,12 +613,11 @@ impl AutoLoopRunner {
             return;
         };
         let existing = log.read_recent(1024).unwrap_or_default();
-        let generation = existing.last().map_or(1, |e| e.generation.saturating_add(1));
+        let generation = existing
+            .last()
+            .map_or(1, |e| e.generation.saturating_add(1));
         let lift_vs_gen0_pct = existing.first().and_then(|gen0| {
-            if val_score.is_finite()
-                && gen0.val_score.is_finite()
-                && gen0.val_score.abs() > 1e-6
-            {
+            if val_score.is_finite() && gen0.val_score.is_finite() && gen0.val_score.abs() > 1e-6 {
                 Some(((val_score - gen0.val_score) / gen0.val_score.abs()) * 100.0)
             } else {
                 None
@@ -682,7 +674,11 @@ impl AutoLoopRunner {
             ts_ms,
             schema_hash,
             verdict: verdict.to_string(),
-            val_score: if val_score.is_finite() { val_score } else { 0.0 },
+            val_score: if val_score.is_finite() {
+                val_score
+            } else {
+                0.0
+            },
             lift_vs_gen0_pct,
             lift_vs_incumbent_pct,
             metrics,
@@ -892,9 +888,8 @@ impl AutoLoopRunner {
         // `config.incumbent_eval` only if no champion file exists on disk yet.
         let champ_path = self.store.champion_path();
         let fresh_incumbent = if champ_path.exists() {
-            let inc_bytes = std::fs::read(&champ_path).map_err(|e| {
-                format!("read incumbent champion {}: {e}", champ_path.display())
-            })?;
+            let inc_bytes = std::fs::read(&champ_path)
+                .map_err(|e| format!("read incumbent champion {}: {e}", champ_path.display()))?;
             Some(
                 lockbox_eval_fn(EvalRole::Incumbent, &inc_bytes)
                     .map_err(|e| format!("incumbent lockbox eval failed: {e}"))?,
@@ -909,12 +904,7 @@ impl AutoLoopRunner {
         // Step 5: Atomically promote into ChampionStore (triggers VerifiedEngine hot-reload + warmup).
         let promote = self
             .store
-            .promote_if_better(
-                &self.config.retrain,
-                &candidate_bytes,
-                &eval,
-                incumbent_ref,
-            )
+            .promote_if_better(&self.config.retrain, &candidate_bytes, &eval, incumbent_ref)
             .map_err(|e| format!("ChampionStore promote failed: {e}"))?;
 
         let verdict = match &promote {
@@ -1008,11 +998,10 @@ impl AutoLoopRunner {
                 })
                 .to_string()
             }
-            AutoLoopCommand::EvalCandidate(path) => {
-                self.eval_candidate_readonly(&path, |bytes| {
+            AutoLoopCommand::EvalCandidate(path) => self
+                .eval_candidate_readonly(&path, |bytes| {
                     lockbox_eval_fn(EvalRole::Candidate, bytes)
-                })?
-            }
+                })?,
             AutoLoopCommand::Status => self.status_summary(None),
         };
         println!("{out}");
@@ -1094,11 +1083,10 @@ impl AutoLoopRunner {
                 })
                 .to_string()
             }
-            AutoLoopCommand::EvalCandidate(path) => {
-                self.eval_candidate_readonly(&path, |bytes| {
+            AutoLoopCommand::EvalCandidate(path) => self
+                .eval_candidate_readonly(&path, |bytes| {
                     lockbox_eval_fn(EvalRole::Candidate, bytes)
-                })?
-            }
+                })?,
             AutoLoopCommand::Status => self.status_summary(Some(ledger_ref)),
         };
         println!("{out}");
@@ -1161,22 +1149,17 @@ impl AutoLoopRunner {
                 })
                 .to_string()
             }
-            AutoLoopCommand::EvalCandidate(path) => {
-                self.eval_candidate_readonly(&path, |bytes| {
+            AutoLoopCommand::EvalCandidate(path) => self
+                .eval_candidate_readonly(&path, |bytes| {
                     lockbox_eval_fn(EvalRole::Candidate, bytes)
-                })?
-            }
+                })?,
             AutoLoopCommand::Status => self.status_summary(Some(ledger_ref)),
         };
         println!("{out}");
         Ok(out)
     }
 
-    fn eval_candidate_readonly<L>(
-        &self,
-        path: &Path,
-        lockbox_eval_fn: L,
-    ) -> Result<String, String>
+    fn eval_candidate_readonly<L>(&self, path: &Path, lockbox_eval_fn: L) -> Result<String, String>
     where
         L: FnOnce(&[u8]) -> Result<EvalSummary, String>,
     {
@@ -1493,10 +1476,7 @@ impl AutoLoopDaemon {
             timeout_secs,
             counts_fn,
             move |_spec| {
-                let outcome = runner.run_once_with_role(
-                    &mut export_fn,
-                    &mut lockbox_eval_fn,
-                )?;
+                let outcome = runner.run_once_with_role(&mut export_fn, &mut lockbox_eval_fn)?;
                 Ok(outcome.job_id)
             },
         )?;
@@ -1533,7 +1513,10 @@ impl AutoLoopDaemon {
 fn print_stderr_progress(st: &SandboxJobStatus) {
     match st.node.as_deref() {
         Some(node) if !node.is_empty() => {
-            eprintln!("[autoloop] job_id={} status={} node={node}", st.id, st.status);
+            eprintln!(
+                "[autoloop] job_id={} status={} node={node}",
+                st.id, st.status
+            );
         }
         _ => {
             if st.status.is_empty() || st.status == "queued" {
@@ -1603,8 +1586,15 @@ mod tests {
             vec![0.0; 4],
             vec![vec![0.05; 48]],
             vec![vec![0.0; 12]],
-            vec![DecisionHead::with_kind("a", HeadKind::Discrete, 2, 4, vec![0.1; 8], vec![0.0; 2])
-                .unwrap()],
+            vec![DecisionHead::with_kind(
+                "a",
+                HeadKind::Discrete,
+                2,
+                4,
+                vec![0.1; 8],
+                vec![0.0; 2],
+            )
+            .unwrap()],
             vec![],
             0.0,
         )
@@ -1890,8 +1880,11 @@ mod tests {
             AutoRetrainConfig::default_for("quant", "https://github.com/a21ai/quant"),
             schema_hash,
         );
-        let runner =
-            AutoLoopRunner::new_keyless(run_cfg, WattConfig::new("http://127.0.0.1:1", "k"), store.clone());
+        let runner = AutoLoopRunner::new_keyless(
+            run_cfg,
+            WattConfig::new("http://127.0.0.1:1", "k"),
+            store.clone(),
+        );
 
         let eval_out = runner
             .run_cli(
@@ -1917,15 +1910,14 @@ mod tests {
             )
             .expect("eval-only succeeds");
         assert!(eval_out.contains("\"verdict\":\"would_promote\""));
-        assert!(!store.champion_path().exists(), "eval-only must not mutate champion");
+        assert!(
+            !store.champion_path().exists(),
+            "eval-only must not mutate champion"
+        );
 
-        let status_out = AutoLoopCli::run(
-            &runner,
-            ["status"],
-            || unreachable!(),
-            |_| unreachable!(),
-        )
-        .expect("status succeeds");
+        let status_out =
+            AutoLoopCli::run(&runner, ["status"], || unreachable!(), |_| unreachable!())
+                .expect("status succeeds");
         assert!(status_out.contains("\"cmd\":\"status\""));
         assert!(status_out.contains("\"keyless\":true"));
         assert!(status_out.contains("\"champion_exists\":false"));

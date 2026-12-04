@@ -585,8 +585,7 @@ impl ObsMonitor {
                     let inv_std_i = tinv[i];
                     let drift_z = (new_m - mean_i).abs() * inv_std_i;
                     max_z = max_z.max(drift_z);
-                    let bad =
-                        (drift_z > sigma_th) | (new_nz <= nmin[i]) | (new_nz > nmax[i]);
+                    let bad = (drift_z > sigma_th) | (new_nz <= nmin[i]) | (new_nz > nmax[i]);
                     any_alarm |= u32::from(bad);
 
                     let z = (v - mean_i) * inv_std_i;

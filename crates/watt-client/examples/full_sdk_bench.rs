@@ -9,9 +9,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use watt_client::{DatasetCache, R2Config};
-use watt_rl_sdk::embed::{
-    cosine_i8_pre, dot_i8_simd16, inv_norm_i8, QuantizedVec,
-};
+use watt_rl_sdk::embed::{cosine_i8_pre, dot_i8_simd16, inv_norm_i8, QuantizedVec};
 use watt_rl_sdk::index::{Int8Index, TapeKvStore};
 use watt_rl_sdk::math::fast_ln_pos_4;
 use watt_rl_sdk::multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
@@ -109,7 +107,9 @@ fn rand_multihead(
                 kind,
                 8,
                 hidden,
-                (0..8 * hidden).map(|_| (rng.next_f32() - 0.5) * 0.1).collect(),
+                (0..8 * hidden)
+                    .map(|_| (rng.next_f32() - 0.5) * 0.1)
+                    .collect(),
                 vec![0.0; 8],
             )
             .unwrap()
@@ -294,10 +294,14 @@ fn main() {
     )
     .unwrap()
     .with_obs_monitor(ObsMonitor::new(fp48));
-    bench("VerifiedEngine::step + ObsMonitor (48->128x2)", 20_000, || {
-        ts_cursor += 1000;
-        black_box(v_eng_mon.step(black_box(&bctx), ts_cursor, Some(1)));
-    });
+    bench(
+        "VerifiedEngine::step + ObsMonitor (48->128x2)",
+        20_000,
+        || {
+            ts_cursor += 1000;
+            black_box(v_eng_mon.step(black_box(&bctx), ts_cursor, Some(1)));
+        },
+    );
 
     let mut fp_b152 = ObsFingerprintBuilder::new(152, 0xABCD);
     for _ in 0..64 {
@@ -406,7 +410,9 @@ fn main() {
         worst_episode: 1.0,
         best_episode: 1.0,
     };
-    store.promote_if_better(&cfg, &stamped128, &eval_ok, None).unwrap();
+    store
+        .promote_if_better(&cfg, &stamped128, &eval_ok, None)
+        .unwrap();
     let mut last_gen = store.champion_generation();
     bench("ChampionStore::poll_reload (unchanged)", 100_000, || {
         black_box(store.poll_reload(&mut last_gen));
@@ -419,9 +425,13 @@ fn main() {
     bench("MinGruPolicy::from_bin_bytes (172->384x2)", 200, || {
         black_box(MinGruPolicy::from_bin_bytes(black_box(&raw384), 172, 384, 2, 8).unwrap());
     });
-    bench("MultiHeadPolicy::from_bytes (.wrl6 152->256x2)", 200, || {
-        black_box(MultiHeadPolicy::from_bytes(black_box(&wrl6_256)).unwrap());
-    });
+    bench(
+        "MultiHeadPolicy::from_bytes (.wrl6 152->256x2)",
+        200,
+        || {
+            black_box(MultiHeadPolicy::from_bytes(black_box(&wrl6_256)).unwrap());
+        },
+    );
 
     // 10. Bulk WT02 shard write + read (1,000 records)
     let mut shard_buf = Vec::with_capacity(2 * 1024 * 1024);
@@ -459,23 +469,39 @@ fn main() {
     let mut dsink = DailyWt02Sink::open(&daily_dir).unwrap();
     dsink.append_raw(1_796_136_000_000, &wt_buf).unwrap();
     bench("v0.7.3 DailyWt02Sink::append_raw (1 rec)", 200_000, || {
-        dsink.append_raw(1_796_136_000_000, black_box(&wt_buf)).unwrap();
+        dsink
+            .append_raw(1_796_136_000_000, black_box(&wt_buf))
+            .unwrap();
     });
     let _ = std::fs::remove_dir_all(&daily_dir);
 
     // 11. EpisodeExporter + ShadowLogger bulk (1,000 steps)
     let exp_dir = std::env::temp_dir().join(format!("watt_bench_exp_{}", std::process::id()));
     let mut slog = ShadowLogger::new(1, 0, 1, 2048).with_schema_hash(0xABCD);
-    bench("ShadowLogger::log_decision (152f+4a, no sink IO)", 200_000, || {
-        let _ = slog.log_decision(1_796_136_000, &obs152, &acts4, &[], 0.5, false, false, |k, v| {
-            black_box((k, v.len()));
-            Ok::<(), ()>(())
-        });
-    });
+    bench(
+        "ShadowLogger::log_decision (152f+4a, no sink IO)",
+        200_000,
+        || {
+            let _ = slog.log_decision(
+                1_796_136_000,
+                &obs152,
+                &acts4,
+                &[],
+                0.5,
+                false,
+                false,
+                |k, v| {
+                    black_box((k, v.len()));
+                    Ok::<(), ()>(())
+                },
+            );
+        },
+    );
     bench("EpisodeExporter::push_step (1000x152f)", 50, || {
         let mut exp = EpisodeExporter::create(&exp_dir, 152, 4).unwrap();
         for _ in 0..1000 {
-            exp.push_step(20261201, &obs152, &acts4, 0.5, false).unwrap();
+            exp.push_step(20261201, &obs152, &acts4, 0.5, false)
+                .unwrap();
         }
         black_box(exp.finish().unwrap());
     });
@@ -492,9 +518,13 @@ fn main() {
     });
     let sha_file = std::env::temp_dir().join(format!("watt_bench_1m_{}.bin", std::process::id()));
     std::fs::write(&sha_file, vec![0x5Au8; 1024 * 1024]).unwrap();
-    bench("watt-client: DatasetCache::sha256_file (1 MiB)", 200, || {
-        black_box(DatasetCache::sha256_file(&sha_file).unwrap());
-    });
+    bench(
+        "watt-client: DatasetCache::sha256_file (1 MiB)",
+        200,
+        || {
+            black_box(DatasetCache::sha256_file(&sha_file).unwrap());
+        },
+    );
 
     // 13. watt-store: MemoryKvStore prefix scan (500 keys) + put
     let kv = MemoryKvStore::new();
@@ -503,20 +533,28 @@ fn main() {
         kv.put(k.as_bytes(), &wt_buf).unwrap();
     }
     let day_prefix = TapeKey::from_ts_ms(1_796_136_000_000, 0).day_prefix();
-    bench("watt-store: MemoryKvStore::scan_prefix (500 keys)", 2_000, || {
-        black_box(kv.scan_prefix(&day_prefix, 500).unwrap());
-    });
-    bench("watt-store: MemoryKvStore::scan_prefix_with (500)", 20_000, || {
-        let mut total_bytes = 0usize;
-        black_box(
-            kv.scan_prefix_with(&day_prefix, 500, |_k, v| {
-                total_bytes += v.len();
-                true
-            })
-            .unwrap(),
-        );
-        black_box(total_bytes);
-    });
+    bench(
+        "watt-store: MemoryKvStore::scan_prefix (500 keys)",
+        2_000,
+        || {
+            black_box(kv.scan_prefix(&day_prefix, 500).unwrap());
+        },
+    );
+    bench(
+        "watt-store: MemoryKvStore::scan_prefix_with (500)",
+        20_000,
+        || {
+            let mut total_bytes = 0usize;
+            black_box(
+                kv.scan_prefix_with(&day_prefix, 500, |_k, v| {
+                    total_bytes += v.len();
+                    true
+                })
+                .unwrap(),
+            );
+            black_box(total_bytes);
+        },
+    );
 
     let _ = std::fs::remove_dir_all(&champ_dir);
     let _ = std::fs::remove_dir_all(&exp_dir);

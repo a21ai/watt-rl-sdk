@@ -291,8 +291,8 @@ impl DecisionHead {
                 for k in 0..4 {
                     if mask[a + k] != 0 {
                         let idx = a + k;
-                        let v = dot_f32_fma8(&self.weight[idx * h..(idx + 1) * h], x)
-                            + self.bias[idx];
+                        let v =
+                            dot_f32_fma8(&self.weight[idx * h..(idx + 1) * h], x) + self.bias[idx];
                         if v > best_v {
                             best_v = v;
                             best_a = idx;
@@ -1099,12 +1099,8 @@ impl MultiHeadPolicy {
             if pos + 4 > bytes.len() {
                 return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
             }
-            let vb = f32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]);
+            let vb =
+                f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
             (vw, vb)
         } else {
             (Vec::new(), 0.0)

@@ -228,8 +228,11 @@ impl R2ChampionPublisher {
         }
 
         if final_manifest.artifact_key.is_empty() {
-            final_manifest.artifact_key =
-                champion_artifact_key_with_ext(final_manifest.generation, &final_manifest.sha256, ext);
+            final_manifest.artifact_key = champion_artifact_key_with_ext(
+                final_manifest.generation,
+                &final_manifest.sha256,
+                ext,
+            );
         }
         if final_manifest.published_at_ms == 0 {
             final_manifest.published_at_ms = now_ms();
@@ -409,11 +412,7 @@ impl R2ChampionWatcher {
 
     /// Construct a direct S3v4 watcher using local [`R2Config`] credentials.
     #[must_use]
-    pub fn from_r2_config(
-        r2: R2Config,
-        project: impl Into<String>,
-        store: ChampionStore,
-    ) -> Self {
+    pub fn from_r2_config(r2: R2Config, project: impl Into<String>, store: ChampionStore) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(60))
             .user_agent(crate::auth::USER_AGENT)
@@ -501,10 +500,7 @@ impl R2ChampionWatcher {
     /// Read current watcher telemetry snapshot.
     #[must_use]
     pub fn stats(&self) -> ChampionWatchStats {
-        self.state
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Last verified champion manifest (`v0.9.6`).
@@ -704,10 +700,8 @@ impl R2ChampionWatcher {
                 let mut first_poll = true;
                 loop {
                     let res = self.poll_once_tracked();
-                    let installed = matches!(
-                        res,
-                        Ok((ChampionSyncOutcome::Updated { .. }, Some(_)))
-                    );
+                    let installed =
+                        matches!(res, Ok((ChampionSyncOutcome::Updated { .. }, Some(_))));
                     if first_poll && !installed {
                         if let (Some(m), Ok(bytes)) =
                             (self.last_manifest(), std::fs::read(&champion_path))
@@ -883,10 +877,7 @@ impl ChampionWatchHandle {
     /// Snapshot current watcher telemetry.
     #[must_use]
     pub fn stats(&self) -> ChampionWatchStats {
-        self.stats
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.stats.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Last verified champion manifest (persisted across restarts, `v0.9.6`).
@@ -1029,7 +1020,12 @@ mod tests {
     use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
 
     /// Build a real WRL6 checkpoint stamped with a `WMD1` footer carrying `schema_hash`.
-    fn make_stamped_wrl6(obs_dim: usize, hidden: usize, schema_hash: u64, seed_val: f32) -> Vec<u8> {
+    fn make_stamped_wrl6(
+        obs_dim: usize,
+        hidden: usize,
+        schema_hash: u64,
+        seed_val: f32,
+    ) -> Vec<u8> {
         let mut enc_w = vec![0.0f32; hidden * obs_dim];
         enc_w[0] = seed_val;
         let head = DecisionHead {
@@ -1184,7 +1180,10 @@ mod tests {
                     let _ = stream.write_all(resp.as_bytes());
                 } else if method == "PUT" && path.starts_with("/r2/") {
                     let full = &path[4..];
-                    store.lock().unwrap().insert(full.to_string(), body.to_vec());
+                    store
+                        .lock()
+                        .unwrap()
+                        .insert(full.to_string(), body.to_vec());
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
@@ -1229,8 +1228,11 @@ mod tests {
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (base_url, srv) =
-            spawn_mock_r2_server(Arc::clone(&r2_db), Arc::clone(&corrupt_key), Arc::clone(&stop));
+        let (base_url, srv) = spawn_mock_r2_server(
+            Arc::clone(&r2_db),
+            Arc::clone(&corrupt_key),
+            Arc::clone(&stop),
+        );
 
         let dir = std::env::temp_dir().join(format!("watt_v084_champ_sync_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1343,7 +1345,9 @@ mod tests {
             source: "autopilot".to_string(),
             ..ChampionManifest::default()
         };
-        let _ = publisher.publish("shreddys", &wrl6_bad_schema, &m3).unwrap();
+        let _ = publisher
+            .publish("shreddys", &wrl6_bad_schema, &m3)
+            .unwrap();
         let schema_err = watcher
             .poll_once()
             .expect_err("wrong schema_hash must be rejected");
@@ -1363,7 +1367,8 @@ mod tests {
         let lora_watcher =
             R2ChampionWatcher::from_watt_config(&cfg, "rust-evolve", lora_store.clone());
 
-        let fake_safetensors = b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}rawweights";
+        let fake_safetensors =
+            b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}rawweights";
         let lora_m1 = ChampionManifest {
             generation: 1,
             schema_hash: 0,
@@ -1393,7 +1398,8 @@ mod tests {
         assert_eq!(std::fs::read(&lora_path).unwrap(), fake_safetensors);
 
         // Corrupt gen-2 safetensors must still be rejected by sha256!
-        let fake_safetensors_v2 = b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}gen2weight";
+        let fake_safetensors_v2 =
+            b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}gen2weight";
         let lora_m2 = ChampionManifest {
             generation: 2,
             schema_hash: 0,
@@ -1411,7 +1417,10 @@ mod tests {
             .expect_err("corrupt safetensors must be rejected")
             .contains("sha256 mismatch"));
         assert_eq!(lora_store.champion_generation(), 1);
-        assert_eq!(std::fs::read(lora_store.champion_path()).unwrap(), fake_safetensors);
+        assert_eq!(
+            std::fs::read(lora_store.champion_path()).unwrap(),
+            fake_safetensors
+        );
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
@@ -1424,8 +1433,11 @@ mod tests {
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (base_url, srv) =
-            spawn_mock_r2_server(Arc::clone(&r2_db), Arc::clone(&corrupt_key), Arc::clone(&stop));
+        let (base_url, srv) = spawn_mock_r2_server(
+            Arc::clone(&r2_db),
+            Arc::clone(&corrupt_key),
+            Arc::clone(&stop),
+        );
 
         let dir = std::env::temp_dir().join(format!("watt_v085_bytes_cb_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1444,7 +1456,9 @@ mod tests {
         };
         publisher.publish("asg", &wrl6_gen1, &m1).unwrap();
 
-        let received = Arc::new(Mutex::new(Option::<(u64, std::path::PathBuf, Vec<u8>)>::None));
+        let received = Arc::new(Mutex::new(
+            Option::<(u64, std::path::PathBuf, Vec<u8>)>::None,
+        ));
         let received_cb = Arc::clone(&received);
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let errors_cb = Arc::clone(&errors);
@@ -1506,8 +1520,11 @@ mod tests {
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (base_url, srv) =
-            spawn_mock_r2_server(Arc::clone(&r2_db), Arc::clone(&corrupt_key), Arc::clone(&stop));
+        let (base_url, srv) = spawn_mock_r2_server(
+            Arc::clone(&r2_db),
+            Arc::clone(&corrupt_key),
+            Arc::clone(&stop),
+        );
 
         let dir = std::env::temp_dir().join(format!("watt_v096_restart_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1534,7 +1551,10 @@ mod tests {
             w1.poll_once().unwrap(),
             ChampionSyncOutcome::Updated { .. }
         ));
-        assert_eq!(w1.last_manifest().unwrap().notes.as_deref(), Some("loops=2"));
+        assert_eq!(
+            w1.last_manifest().unwrap().notes.as_deref(),
+            Some("loops=2")
+        );
         assert!(w1.local_manifest_path().exists());
 
         // 2. Restarted pod: manifest is known before any network call...

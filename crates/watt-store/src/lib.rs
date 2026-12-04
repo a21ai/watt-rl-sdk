@@ -165,7 +165,12 @@ impl MemoryKvStore {
 
     /// Zero-allocation prefix scan visitor (`0` heap allocs): invokes `visit(key, val)` for up to
     /// `limit` matching entries (stop early by returning `false`).
-    pub fn scan_prefix_with<F>(&self, prefix: &[u8], limit: usize, mut visit: F) -> Result<usize, String>
+    pub fn scan_prefix_with<F>(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        mut visit: F,
+    ) -> Result<usize, String>
     where
         F: FnMut(&[u8], &[u8]) -> bool,
     {
@@ -629,7 +634,11 @@ mod tests {
                     .then(|| std::sync::Arc::new(CfHandle(name.to_string())))
             }
 
-            pub fn get_cf(&self, cf: &CfHandle, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, Error> {
+            pub fn get_cf(
+                &self,
+                cf: &CfHandle,
+                key: impl AsRef<[u8]>,
+            ) -> Result<Option<Vec<u8>>, Error> {
                 let g = self.cfs.read().unwrap();
                 Ok(g.get(&cf.0).and_then(|m| m.get(key.as_ref()).cloned()))
             }
@@ -655,11 +664,7 @@ mod tests {
                 Ok(())
             }
 
-            pub fn iterator_cf(
-                &self,
-                cf: &CfHandle,
-                mode: IteratorMode<'_>,
-            ) -> Vec<IterItem> {
+            pub fn iterator_cf(&self, cf: &CfHandle, mode: IteratorMode<'_>) -> Vec<IterItem> {
                 let g = self.cfs.read().unwrap();
                 let Some(m) = g.get(&cf.0) else {
                     return Vec::new();
@@ -667,11 +672,15 @@ mod tests {
                 match mode {
                     IteratorMode::Start => m
                         .iter()
-                        .map(|(k, v)| Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice())))
+                        .map(|(k, v)| {
+                            Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice()))
+                        })
                         .collect(),
                     IteratorMode::From(start, Direction::Forward) => m
                         .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
-                        .map(|(k, v)| Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice())))
+                        .map(|(k, v)| {
+                            Ok((k.clone().into_boxed_slice(), v.clone().into_boxed_slice()))
+                        })
                         .collect(),
                 }
             }

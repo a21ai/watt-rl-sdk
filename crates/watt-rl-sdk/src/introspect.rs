@@ -396,7 +396,11 @@ pub struct HeadSummary {
 
 impl HeadSummary {
     pub fn push_json(&self, out: &mut String) {
-        let _ = write!(out, "{{\"chosen_action\":{},\"continuous_value\":", self.chosen_action);
+        let _ = write!(
+            out,
+            "{{\"chosen_action\":{},\"continuous_value\":",
+            self.chosen_action
+        );
         push_f32_json(out, self.continuous_value);
         out.push_str(",\"confidence\":");
         push_f32_json(out, self.confidence);

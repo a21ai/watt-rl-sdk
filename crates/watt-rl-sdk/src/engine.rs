@@ -324,19 +324,20 @@ where
 
     /// Reset `MinGruState` and replay `(stream_id, obs)` steps filtered to `self.stream_id`
     /// (`0` heap allocations).
-    pub fn warmup_from_tape<'a, I>(&mut self, tape_steps: I, min_warmup_steps: usize) -> WarmupReport
+    pub fn warmup_from_tape<'a, I>(
+        &mut self,
+        tape_steps: I,
+        min_warmup_steps: usize,
+    ) -> WarmupReport
     where
         I: IntoIterator<Item = (u8, &'a [f32])>,
     {
         self.state.reset();
         self.steps_in_episode = 0;
         let mask = self.stream_mask();
-        let rep = self.policy.warmup_from_tape(
-            &mut self.state,
-            tape_steps,
-            mask,
-            min_warmup_steps,
-        );
+        let rep = self
+            .policy
+            .warmup_from_tape(&mut self.state, tape_steps, mask, min_warmup_steps);
         self.last_warmup = rep;
         rep
     }
@@ -749,14 +750,13 @@ where
 
     /// Guarded continuous regression outputs using this engine's `OutputBound`s (`0` allocs).
     #[inline]
-    pub fn head_continuous_guarded(
-        &self,
-        head_idx: usize,
-        out: &mut [f32],
-    ) -> Option<GuardReport> {
-        self.policy
-            .as_multihead()?
-            .head_continuous_guarded(head_idx, &self.state, &self.bounds, out)
+    pub fn head_continuous_guarded(&self, head_idx: usize, out: &mut [f32]) -> Option<GuardReport> {
+        self.policy.as_multihead()?.head_continuous_guarded(
+            head_idx,
+            &self.state,
+            &self.bounds,
+            out,
+        )
     }
 
     #[inline]
