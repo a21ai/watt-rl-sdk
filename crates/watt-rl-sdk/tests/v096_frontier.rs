@@ -14,9 +14,13 @@ use watt_rl_sdk::{
 static ALLOC: Counting<System> = Counting(System);
 
 fn wm_policy(obs: usize, actions: usize, hidden: usize) -> RuntimePolicy {
+    wm_policy_seeded(obs, actions, hidden, 1.0)
+}
+
+fn wm_policy_seeded(obs: usize, actions: usize, hidden: usize, seed: f32) -> RuntimePolicy {
     let w = |n: usize, k: f32| -> Vec<f32> {
         (0..n)
-            .map(|i| ((((i * 7919) % 97) as f32) / 97.0 - 0.5) * k)
+            .map(|i| ((((i * 7919) % 97) as f32) / 97.0 - 0.5) * k * seed)
             .collect()
     };
     let s = 1.0 / (hidden as f32).sqrt();
@@ -226,4 +230,119 @@ fn world_model_env_steps_in_imagination_truncates_and_is_zero_alloc() {
     venv.reset_all();
     venv.step_all(&[0, 1, 2, 0]);
     assert!(venv.rewards.iter().all(|r| r.is_finite()));
+}
+
+#[test]
+fn guide_structures_warmup_surprise_gate_vq_ensemble_and_planning() {
+    use watt_rl_sdk::{
+        plan_rollouts, EnsembleValueSummary, SurpriseGate, VqCodebook, WorldModelEnsembleEnv,
+    };
+    assert_installed();
+    let (obs, actions) = (4usize, 3usize);
+
+    // Fast-weight / recurrent TTA: replay recent history into a fresh state.
+    let pol = wm_policy(obs, actions, 8);
+    let mut warm = pol.new_state(1);
+    let hist: Vec<Vec<f32>> = (0..20)
+        .map(|i| vec![i as f32 / 20.0; obs + actions])
+        .collect();
+    let ((), allocs) = count_allocs(|| {
+        assert_eq!(pol.warmup(&mut warm, hist.iter().map(Vec::as_slice)), 20);
+    });
+    assert_eq!(allocs, 0);
+    let wrong = [vec![0.0f32; 2]];
+    assert_eq!(pol.warmup(&mut warm, wrong.iter().map(Vec::as_slice)), 0);
+
+    // Two-speed gate: wakes on disagreement / low LCB, within a budget.
+    let mut gate = SurpriseGate::new(0.3, -1.0, 2, 60_000);
+    let calm = EnsembleValueSummary {
+        mean_value: 1.0,
+        std_value: 0.05,
+        lcb_value: 0.9,
+    };
+    let spike = EnsembleValueSummary {
+        mean_value: 1.0,
+        std_value: 0.8,
+        lcb_value: -0.6,
+    };
+    assert!(!gate.should_wake(&calm, 0));
+    assert!(gate.should_wake(&spike, 1));
+    assert!(gate.should_wake(&spike, 2));
+    assert!(!gate.should_wake(&spike, 3), "budget of 2 per window");
+    assert!(gate.should_wake(&spike, 70_000), "new window");
+
+    // VQ codebook: two clusters -> two codes; snapping lands on a code.
+    let mut rng = Rng::from_seed(3);
+    let data: Vec<f32> = (0..200)
+        .flat_map(|i| if i % 2 == 0 { [0.0f32; 4] } else { [1.0f32; 4] })
+        .collect();
+    let cb = VqCodebook::fit_kmeans(&data, obs, 2, 5, &mut rng).unwrap();
+    assert_eq!(cb.len(), 2);
+    let mut x = [0.9f32, 1.1, 0.95, 1.0];
+    cb.snap(&mut x);
+    assert_eq!(x, [1.0; 4]);
+
+    // Discrete-latent world model: every imagined obs is a code.
+    let starts: Vec<f32> = (0..obs * 4).map(|i| (i % 2) as f32).collect();
+    let heads = WorldModelHeads {
+        next_obs: 0,
+        reward: 1,
+        done: Some(2),
+    };
+    let mut env = WorldModelEnv::new(
+        wm_policy(obs, actions, 8),
+        heads,
+        obs,
+        actions,
+        8,
+        starts.clone(),
+    )
+    .unwrap()
+    .with_codebook(cb.clone())
+    .unwrap();
+    let mut o = vec![0.0f32; obs];
+    env.reset(&mut rng, &mut o);
+    for t in 0..5 {
+        env.step(t % 3, &mut rng, &mut o);
+        assert!(o == [0.0; 4] || o == [1.0; 4], "{o:?}");
+    }
+
+    // Ensemble env: identical members -> std 0 -> reward = mean; diverse members don't allocate.
+    let mk = |seed: f32| {
+        WorldModelEnv::new(
+            wm_policy_seeded(obs, actions, 8, seed),
+            heads,
+            obs,
+            actions,
+            8,
+            starts.clone(),
+        )
+        .unwrap()
+    };
+    let mut same = WorldModelEnsembleEnv::new(vec![mk(1.0), mk(1.0), mk(1.0)], 1.0).unwrap();
+    let mut single = mk(1.0);
+    let start = [0.5f32; 4];
+    same.reset_to(&start);
+    single.reset_to(&start);
+    let (r_ens, _, _) = same.step(1, &mut rng, &mut o);
+    let (r_one, _, _) = single.step(1, &mut rng, &mut o);
+    assert!((r_ens - r_one).abs() < 1e-5);
+    let mut diverse = WorldModelEnsembleEnv::new(vec![mk(1.0), mk(-1.0), mk(0.5)], 1.0).unwrap();
+    diverse.reset_to(&start);
+    let ((), allocs) = count_allocs(|| {
+        let _ = diverse.step(1, &mut rng, &mut o);
+    });
+    assert_eq!(allocs, 0, "ensemble imagination step must not allocate");
+
+    // Rollout planning picks the candidate with the best summed LCB return.
+    let cands: [&[i32]; 3] = [&[0, 0, 0], &[1, 1, 1], &[2, 2, 2]];
+    let (best, ret) = plan_rollouts(&mut diverse, &start, &cands, &mut rng).unwrap();
+    let mut rets = Vec::new();
+    for c in cands {
+        let (_, r) = plan_rollouts(&mut diverse, &start, &[c], &mut rng).unwrap();
+        rets.push(r);
+    }
+    assert!((ret - rets.iter().copied().fold(f32::NEG_INFINITY, f32::max)).abs() < 1e-5);
+    assert!((rets[best] - ret).abs() < 1e-5);
+    assert!(plan_rollouts(&mut diverse, &start, &[], &mut rng).is_none());
 }

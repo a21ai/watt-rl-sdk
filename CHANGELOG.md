@@ -520,3 +520,19 @@ when it is derived from the registry. `promote_generation` promotes only when th
 strictly beats its bar** (the better of the re-scored incumbent and the live decision path) **and
 no other capability regresses** against its own bar. An unknown primary is an `InvalidInput`
 error. **Breaking.**
+
+### Architecture-guide gaps (docs/GUIDE_GAP_LIST.md)
+
+- `RuntimePolicy::warmup(&mut state, recent)`: fast-weight / recurrent test-time adaptation by
+  replay, for DeltaNet, MinGRU and multi-head; 0 allocations. Warmup was MinGRU-only.
+- `SurpriseGate`: the System 1 → System 2 wake decision from an `EnsembleValueSummary` (std or
+  LCB trigger, wake budget per window).
+- `WorldModelEnsembleEnv`: K frozen world models as one `Env`, with reward = ensemble LCB,
+  consensus next obs, and majority `done`. 0 allocations per step.
+- `plan_rollouts`: rollout/beam search over candidate action sequences, scored by summed
+  ensemble-LCB return.
+- `VqCodebook` (k-means++ fit, `nearest`, `snap`) and `WorldModelEnv::with_codebook`: a
+  discrete-latent world model whose imagined observations stay on codes.
+- `WorldModelEnv::reset_to(obs)` for planning.
+- The guide is tracked in `docs/`; the gap list with watt-train end-to-end training status per
+  structure is `docs/GUIDE_GAP_LIST.md`.

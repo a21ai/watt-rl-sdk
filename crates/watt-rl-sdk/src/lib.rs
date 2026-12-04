@@ -124,8 +124,8 @@ pub use fleet::{
     ProjectScorecard, ScorecardRow,
 };
 pub use frontier::{
-    elo_expected, EntityStates, OpponentPool, PfspWeighting, PoolMember, WorldModelEnv,
-    WorldModelHeads,
+    elo_expected, plan_rollouts, EntityStates, OpponentPool, PfspWeighting, PoolMember,
+    SurpriseGate, VqCodebook, WorldModelEnsembleEnv, WorldModelEnv, WorldModelHeads,
 };
 pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, TapeKvStore};
 pub use introspect::{

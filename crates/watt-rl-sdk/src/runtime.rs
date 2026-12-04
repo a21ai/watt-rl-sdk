@@ -203,6 +203,33 @@ impl RuntimePolicy {
         Ok((policy, meta))
     }
 
+    /// Test-time adaptation by replay (`v0.9.6`): advance `state` through recent observations
+    /// so a fresh or restarted state carries recent context (DeltaNet fast weights `S`, MinGRU
+    /// `h`). Stateless set transformers are skipped. Observations whose width differs from
+    /// [`Self::input_dim`] are skipped. Returns the number of steps replayed (`0` allocations).
+    pub fn warmup<'a, I>(&self, state: &mut RuntimeState, recent: I) -> usize
+    where
+        I: IntoIterator<Item = &'a [f32]>,
+    {
+        let dim = self.input_dim();
+        let mut n = 0usize;
+        for obs in recent {
+            if obs.len() != dim {
+                continue;
+            }
+            match (self, &mut *state) {
+                (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_trunk(obs, st),
+                (Self::MinGru(p), RuntimeState::Recurrent(st)) => {
+                    let _ = p.forward_step(obs, st);
+                }
+                (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_trunk(obs, st),
+                _ => return n,
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// Architecture family label (`"wrl6_multihead"`, `"mingru"`, `"deltanet"`, `"wst1_f32"`, `"wst1_q8"`).
     #[inline]
     #[must_use]

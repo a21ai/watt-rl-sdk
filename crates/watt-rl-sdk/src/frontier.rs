@@ -302,6 +302,7 @@ pub struct WorldModelEnv {
     input: Vec<f32>,
     out: Vec<f32>,
     episode_return: f32,
+    codebook: Option<VqCodebook>,
 }
 
 impl WorldModelEnv {
@@ -363,7 +364,34 @@ impl WorldModelEnv {
             input: vec![0.0; obs_dim + num_actions],
             out: vec![0.0; width],
             episode_return: 0.0,
+            codebook: None,
         })
+    }
+
+    /// Snap every predicted next observation to its nearest code (discrete-latent world model):
+    /// multi-step imagined rollouts stay on observed states instead of blurring (`v0.9.6`).
+    ///
+    /// # Errors
+    /// When the codebook dimension differs from `obs_dim`.
+    pub fn with_codebook(mut self, codebook: VqCodebook) -> Result<Self, String> {
+        if codebook.dim != self.obs_dim {
+            return Err(format!(
+                "codebook dim {} != obs_dim {}",
+                codebook.dim, self.obs_dim
+            ));
+        }
+        self.codebook = Some(codebook);
+        Ok(self)
+    }
+
+    /// Start an imagined episode from a specific observation (for planning, `0` allocations).
+    pub fn reset_to(&mut self, start: &[f32]) {
+        let n = start.len().min(self.obs_dim);
+        self.obs[..n].copy_from_slice(&start[..n]);
+        self.obs[n..].fill(0.0);
+        self.state.reset();
+        self.t = 0;
+        self.episode_return = 0.0;
     }
 
     fn head(&mut self, h: usize) -> &[f32] {
@@ -432,9 +460,301 @@ impl Env for WorldModelEnv {
         let next = self.heads.next_obs;
         let nb = self.head(next).len().min(od);
         self.obs[..nb].copy_from_slice(&self.out[..nb]);
+        if let Some(cb) = &self.codebook {
+            cb.snap(&mut self.obs);
+        }
         obs[..od].copy_from_slice(&self.obs);
         self.t += 1;
         self.episode_return += reward;
         (reward, done, self.t >= self.max_steps)
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Discrete latent codebook (VQ)
+// -------------------------------------------------------------------------------------------
+
+/// Vector-quantization codebook over observations (`v0.9.6`): `k` codes of width `dim`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VqCodebook {
+    pub dim: usize,
+    /// Row-major `[k, dim]`.
+    pub codes: Vec<f32>,
+}
+
+impl VqCodebook {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.codes.len().checked_div(self.dim).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Index of the nearest code (squared L2, `0` allocations).
+    #[must_use]
+    pub fn nearest(&self, x: &[f32]) -> usize {
+        let mut best = (0usize, f32::INFINITY);
+        for (i, c) in self.codes.chunks_exact(self.dim).enumerate() {
+            let d: f32 = c.iter().zip(x).map(|(a, b)| (a - b) * (a - b)).sum();
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        best.0
+    }
+
+    /// Replace `x` with its nearest code (`0` allocations).
+    pub fn snap(&self, x: &mut [f32]) {
+        if self.is_empty() {
+            return;
+        }
+        let i = self.nearest(x);
+        let n = x.len().min(self.dim);
+        x[..n].copy_from_slice(&self.codes[i * self.dim..i * self.dim + n]);
+    }
+
+    /// Fit `k` codes to row-major `data` (`[n, dim]`) with k-means++ seeding and `iters` Lloyd
+    /// iterations.
+    ///
+    /// # Errors
+    /// When `data` is empty, not a multiple of `dim`, or has fewer rows than `k`.
+    pub fn fit_kmeans(
+        data: &[f32],
+        dim: usize,
+        k: usize,
+        iters: usize,
+        rng: &mut Rng,
+    ) -> Result<Self, String> {
+        if dim == 0 || data.is_empty() || !data.len().is_multiple_of(dim) {
+            return Err("data must be a non-empty multiple of dim".into());
+        }
+        let n = data.len() / dim;
+        if k == 0 || n < k {
+            return Err(format!("need at least k={k} rows, got {n}"));
+        }
+        let row = |i: usize| &data[i * dim..(i + 1) * dim];
+        let dist =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
+        let mut codes = Vec::with_capacity(k * dim);
+        codes.extend_from_slice(row((rng.next_u64() as usize) % n));
+        let mut d2 = vec![f32::INFINITY; n];
+        while codes.len() < k * dim {
+            let last = &codes[codes.len() - dim..];
+            let mut total = 0.0f64;
+            for (i, d) in d2.iter_mut().enumerate() {
+                *d = d.min(dist(row(i), last));
+                total += f64::from(*d);
+            }
+            let mut target = f64::from(rng.next_f32()) * total;
+            let mut pick = n - 1;
+            for (i, &d) in d2.iter().enumerate() {
+                target -= f64::from(d);
+                if target <= 0.0 {
+                    pick = i;
+                    break;
+                }
+            }
+            codes.extend_from_slice(row(pick));
+        }
+        let mut cb = Self { dim, codes };
+        let mut sums = vec![0.0f64; k * dim];
+        let mut counts = vec![0usize; k];
+        for _ in 0..iters {
+            sums.fill(0.0);
+            counts.fill(0);
+            for i in 0..n {
+                let c = cb.nearest(row(i));
+                counts[c] += 1;
+                for (s, &v) in sums[c * dim..(c + 1) * dim].iter_mut().zip(row(i)) {
+                    *s += f64::from(v);
+                }
+            }
+            for c in 0..k {
+                if counts[c] > 0 {
+                    for j in 0..dim {
+                        cb.codes[c * dim + j] = (sums[c * dim + j] / counts[c] as f64) as f32;
+                    }
+                }
+            }
+        }
+        Ok(cb)
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// World-model ensemble (LCB reward) + rollout planning
+// -------------------------------------------------------------------------------------------
+
+/// `K` frozen world models served as one [`Env`] (`v0.9.6`). Reward is the ensemble LCB
+/// `mean - beta * std` (so PPO cannot exploit one model's hallucination); the next observation
+/// is the members' mean; the episode ends when a majority predicts `done`.
+#[derive(Debug, Clone)]
+pub struct WorldModelEnsembleEnv {
+    members: Vec<WorldModelEnv>,
+    beta: f32,
+    obs_dim: usize,
+    scratch: Vec<f32>,
+    mean_obs: Vec<f32>,
+}
+
+impl WorldModelEnsembleEnv {
+    /// # Errors
+    /// When `members` is empty or their shapes differ.
+    pub fn new(members: Vec<WorldModelEnv>, beta: f32) -> Result<Self, String> {
+        let first = members
+            .first()
+            .ok_or("ensemble needs at least one member")?;
+        let spec = first.spec();
+        if members
+            .iter()
+            .any(|m| m.spec().obs_dim != spec.obs_dim || m.spec().num_actions != spec.num_actions)
+        {
+            return Err("ensemble members must share obs_dim and num_actions".into());
+        }
+        Ok(Self {
+            beta,
+            obs_dim: spec.obs_dim,
+            scratch: vec![0.0; spec.obs_dim],
+            mean_obs: vec![0.0; spec.obs_dim],
+            members,
+        })
+    }
+
+    /// Start every member from `start` (planning).
+    pub fn reset_to(&mut self, start: &[f32]) {
+        for m in &mut self.members {
+            m.reset_to(start);
+        }
+    }
+}
+
+impl Env for WorldModelEnsembleEnv {
+    fn spec(&self) -> EnvSpec {
+        self.members[0].spec()
+    }
+
+    fn reset(&mut self, rng: &mut Rng, obs: &mut [f32]) {
+        self.members[0].reset(rng, &mut self.scratch);
+        let start = &self.scratch;
+        for m in &mut self.members {
+            m.reset_to(start);
+        }
+        obs[..self.obs_dim].copy_from_slice(&self.scratch);
+    }
+
+    fn step(&mut self, action: i32, rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
+        let k = self.members.len() as f32;
+        let (mut sum, mut sum_sq, mut dones, mut trunc) = (0.0f32, 0.0f32, 0usize, false);
+        self.mean_obs.fill(0.0);
+        for m in &mut self.members {
+            let (r, d, t) = m.step(action, rng, &mut self.scratch);
+            sum += r;
+            sum_sq += r * r;
+            dones += usize::from(d);
+            trunc |= t;
+            for (acc, &v) in self.mean_obs.iter_mut().zip(&self.scratch) {
+                *acc += v / k;
+            }
+        }
+        let mean = sum / k;
+        let std = (sum_sq / k - mean * mean).max(0.0).sqrt();
+        // Keep members on the consensus trajectory.
+        let mean_obs = &self.mean_obs;
+        for m in &mut self.members {
+            m.obs.copy_from_slice(mean_obs);
+        }
+        obs[..self.obs_dim].copy_from_slice(&self.mean_obs);
+        (
+            self.beta.mul_add(-std, mean),
+            2 * dones > self.members.len(),
+            trunc,
+        )
+    }
+}
+
+/// Rollout search inside a world-model ensemble (System 2 planning, `v0.9.6`): score each
+/// candidate action sequence from `start` by its summed ensemble-LCB reward and return
+/// `(best_candidate_index, best_return)`. Returns `None` for no candidates.
+pub fn plan_rollouts(
+    env: &mut WorldModelEnsembleEnv,
+    start: &[f32],
+    candidates: &[&[i32]],
+    rng: &mut Rng,
+) -> Option<(usize, f32)> {
+    let mut obs = vec![0.0f32; env.obs_dim];
+    let mut best: Option<(usize, f32)> = None;
+    for (i, seq) in candidates.iter().enumerate() {
+        env.reset_to(start);
+        let mut ret = 0.0f32;
+        for &a in *seq {
+            let (r, done, trunc) = env.step(a, rng, &mut obs);
+            ret += r;
+            if done || trunc {
+                break;
+            }
+        }
+        if best.is_none_or(|(_, b)| ret > b) {
+            best = Some((i, ret));
+        }
+    }
+    best
+}
+
+// -------------------------------------------------------------------------------------------
+// Two-speed System 1 -> System 2 gate
+// -------------------------------------------------------------------------------------------
+
+/// Decides when the fast model (System 1) should wake slow deliberation (System 2: rollout
+/// search, an LLM/T3 agent, or a human) (`v0.9.6`).
+///
+/// Wakes when the ensemble disagrees (`std >= std_threshold`) or the conservative value is low
+/// (`lcb <= lcb_floor`), at most `max_wakes` per `window_ms` (a budget, so a noisy stream cannot
+/// flood System 2). `0` allocations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurpriseGate {
+    pub std_threshold: f32,
+    pub lcb_floor: f32,
+    pub max_wakes: u32,
+    pub window_ms: i64,
+    window_start_ms: i64,
+    wakes_in_window: u32,
+}
+
+impl SurpriseGate {
+    #[must_use]
+    pub const fn new(std_threshold: f32, lcb_floor: f32, max_wakes: u32, window_ms: i64) -> Self {
+        Self {
+            std_threshold,
+            lcb_floor,
+            max_wakes,
+            window_ms,
+            window_start_ms: 0,
+            wakes_in_window: 0,
+        }
+    }
+
+    /// `true` when System 2 should run for this event (and records the wake).
+    pub fn should_wake(
+        &mut self,
+        summary: &crate::runtime::EnsembleValueSummary,
+        now_ms: i64,
+    ) -> bool {
+        let surprising =
+            summary.std_value >= self.std_threshold || summary.lcb_value <= self.lcb_floor;
+        if !surprising {
+            return false;
+        }
+        if now_ms.saturating_sub(self.window_start_ms) >= self.window_ms {
+            self.window_start_ms = now_ms;
+            self.wakes_in_window = 0;
+        }
+        if self.wakes_in_window >= self.max_wakes {
+            return false;
+        }
+        self.wakes_in_window += 1;
+        true
     }
 }
