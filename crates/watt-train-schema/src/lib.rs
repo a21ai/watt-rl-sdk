@@ -226,13 +226,14 @@ impl GrpoTrainConfig {
 }
 
 impl TrainMode {
-    /// Parse the wire name (`"wt02"`, `"ppo-cabi"`, `"lora-sft"`, `"grpo"`).
+    /// Parse the wire name (`"wt02"`, `"ppo-cabi"`, `"lora-sft"`, `"grpo"`; Mission Control
+    /// also accepts `"ppo_cabi"` and `"lora_sft"`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "wt02" => Some(Self::Wt02),
-            "ppo-cabi" => Some(Self::PpoCabi),
-            "lora-sft" => Some(Self::LoraSft),
+            "ppo-cabi" | "ppo_cabi" => Some(Self::PpoCabi),
+            "lora-sft" | "lora_sft" => Some(Self::LoraSft),
             "grpo" => Some(Self::Grpo),
             _ => None,
         }

@@ -129,6 +129,8 @@ fn mission_control_aliases_and_value_shapes_parse() {
     assert_eq!(c.head_names.as_deref(), Some("buy,price"));
     assert_eq!(c.continuous_head, ContinuousHeadSpec::All);
     assert_eq!(c.pos_weight.as_deref(), Some(&[2.0, 1.5][..]));
+    let lora = TrainJobSpec::from_json(r#"{"mode":"lora_sft","lora_sft":{"base_model":"q"}}"#);
+    assert_eq!(lora.unwrap().mode, TrainMode::LoraSft);
 }
 
 #[test]
