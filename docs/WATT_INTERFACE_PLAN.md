@@ -134,7 +134,7 @@ job's lockbox eval (strict beat on every judged outcome; outcomes with fewer tha
 **bootstrap**: a project with no champion seeds Gen 1 via `spec::bootstrap` (the eval'd
 candidate with the highest primary-head (first outcome) lockbox score that passed the leak
 guard), ledgered as promoted with reason `bootstrap: first champion (no incumbent)`.
-Capabilities stay shadow; from Gen 2 on, strict beat as before. MC calls these functions; it
+Capabilities stay shadow; from Gen 2 on, strict beat as before. **One promotion per sweep:** once every job (or packed candidate) of a sweep is decided, `spec::one_promotion_per_sweep` keeps only the best `Promote` (primary-head lockbox score) and holds the rest ("a better candidate of the same sweep promoted"), since each was decided against the champion of its own hash time. MC calls these functions; it
 does not reimplement them.
 
 **C7. Packed sweep** (watt-train + MC; `meta::pack`, `Wt02TrainConfig::candidates`): for a

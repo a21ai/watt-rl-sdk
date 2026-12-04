@@ -133,7 +133,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     out: Skip, Some("--out"), Trainer;
     eval_out: Skip, Some("--eval-out"), Trainer;
     extra_args: Skip, None, Trainer;
-    candidates: Skip, None, NotYet;
+    candidates: Skip, None, Trainer;
 });
 
 field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {

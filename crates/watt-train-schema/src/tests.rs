@@ -1626,13 +1626,9 @@ mod packed {
         );
 
         job.check_candidates(w).unwrap();
-        // Gated until watt-train implements `--candidates`.
-        let e = job.validate().unwrap_err();
-        assert_eq!((e.context, e.field.as_str()), ("wt02", "candidates"), "{e}");
-        assert!(
-            e.message.contains("not implemented by watt-train yet"),
-            "{e}"
-        );
+        // watt-train implements `--candidates` (a256d44c): packed jobs validate.
+        job.validate().unwrap();
+        assert!(wt02_supports("candidates"));
 
         let cs = job.candidate_jobs();
         assert_eq!(cs.len(), 2);
