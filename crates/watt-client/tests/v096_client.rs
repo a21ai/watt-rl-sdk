@@ -686,3 +686,61 @@ fn list_jobs_passes_project_and_status_filters() {
     assert_eq!(c.list_jobs(None, None).unwrap().len(), 3);
     assert_eq!(*seen.lock().unwrap(), "/v1/train/jobs");
 }
+
+#[test]
+fn dataset_builder_leakage_guard_fails_the_build_on_the_agentd_leak() {
+    let base = tmp("leakbuild");
+    let in_dir = base.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let mut raw = Vec::new();
+    {
+        let mut w = Wt02ShardWriter::new(&mut raw).unwrap();
+        let mut buf = Vec::new();
+        for i in 0..400usize {
+            let mut f: Vec<f32> = (0..36)
+                .map(|j| ((i * 31 + j * 17) % 29) as f32 / 29.0)
+                .collect();
+            f[28] = if (i * 7919) % 5 < 2 { 1.0 } else { 0.0 };
+            TapeRecordBuilder::new(RecordKind::Decision, 1_764_806_400_000 + i as i64)
+                .features(&f)
+                .cont_targets(&[1.0 - f[28]])
+                .encode_into(&mut buf)
+                .unwrap();
+            w.write_raw_record(&buf).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    std::fs::write(in_dir.join("20251204.wt02"), raw).unwrap();
+    let guard = |cfg: watt_rl_sdk::LeakageConfig| {
+        Wt02BuildOptions::new().with_leakage_guard(
+            36,
+            vec![(
+                "immediate_success".into(),
+                watt_rl_sdk::TargetRef::ContTarget(0),
+            )],
+            cfg,
+        )
+    };
+    let err = Wt02DatasetBuilder::new("area21-os")
+        .build_with_options(
+            &in_dir,
+            base.join("out"),
+            base.join("lb"),
+            guard(watt_rl_sdk::LeakageConfig::default()),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("immediate_success") && err.contains("feature: 28"),
+        "{err}"
+    );
+    // An audited allow lets the build through.
+    Wt02DatasetBuilder::new("area21-os")
+        .build_with_options(
+            &in_dir,
+            base.join("out"),
+            base.join("lb"),
+            guard(watt_rl_sdk::LeakageConfig::default().allowing("immediate_success")),
+        )
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}

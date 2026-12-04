@@ -131,6 +131,13 @@ pub enum RowAction {
     Drop,
 }
 
+/// `(obs_dim, [(capability, target)], config)` for [`Wt02BuildOptions::leakage_guard`].
+pub type LeakageGuard = (
+    usize,
+    Vec<(String, watt_rl_sdk::TargetRef)>,
+    watt_rl_sdk::LeakageConfig,
+);
+
 type RowTransform<'f> = Box<dyn FnMut(&mut Wt02Row, &RowContext<'_>) -> RowAction + 'f>;
 
 /// Extra options for [`Wt02DatasetBuilder::build_with_options`] (`v0.9.6`).
@@ -146,6 +153,9 @@ pub struct Wt02BuildOptions<'f> {
     /// Baseline used by the causal residualizer when
     /// [`Wt02DatasetBuilder::with_causal_residual_window`] is set (default rolling mean).
     pub residual_baseline: CausalBaseline,
+    /// Leakage guard over the train+val rows: `(obs_dim, [(capability, target)], config)`.
+    /// The build fails loudly on any finding (`v0.9.6`).
+    pub leakage_guard: Option<LeakageGuard>,
 }
 
 impl<'f> Wt02BuildOptions<'f> {
@@ -169,6 +179,19 @@ impl<'f> Wt02BuildOptions<'f> {
         self
     }
 
+    /// Fail the build if any capability's target is a (near-)exact function of one same-row
+    /// feature (`v0.9.6`, see [`watt_rl_sdk::scan_tape_targets`]).
+    #[must_use]
+    pub fn with_leakage_guard(
+        mut self,
+        obs_dim: usize,
+        targets: Vec<(String, watt_rl_sdk::TargetRef)>,
+        cfg: watt_rl_sdk::LeakageConfig,
+    ) -> Self {
+        self.leakage_guard = Some((obs_dim, targets, cfg));
+        self
+    }
+
     #[must_use]
     pub fn with_residual_baseline(mut self, baseline: CausalBaseline) -> Self {
         self.residual_baseline = baseline;
@@ -182,6 +205,7 @@ impl std::fmt::Debug for Wt02BuildOptions<'_> {
             .field("lockbox_last_days", &self.lockbox_last_days)
             .field("row_transform", &self.row_transform.is_some())
             .field("residual_baseline", &self.residual_baseline)
+            .field("leakage_guard", &self.leakage_guard.is_some())
             .finish()
     }
 }
@@ -682,6 +706,10 @@ impl Wt02DatasetBuilder {
             )
         };
         let tv_end = val_r.end;
+        if let Some((obs_dim, ref targets, ref cfg)) = opts.leakage_guard {
+            let refs: Vec<&[u8]> = raw_records[..tv_end].iter().map(Vec::as_slice).collect();
+            watt_rl_sdk::scan_tape_targets(&refs, obs_dim, targets, cfg).into_result()?;
+        }
         let train_records = train_r.len();
         let val_records = val_r.len();
         let lockbox_records = lockbox_r.len();

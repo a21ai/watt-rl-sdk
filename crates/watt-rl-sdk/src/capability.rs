@@ -795,6 +795,60 @@ pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
     /// Purely evaluate a borrowed `ctx` (`&F::Ctx<'a>`) and optionally emit a deduplicatable
     /// [`ProposedAction`] with zero context cloning.
     fn propose<'a>(&self, ctx: &F::Ctx<'a>) -> Option<ProposedAction<P>>;
+
+    /// Which head of the project's one model backs this capability (`None` = not model-backed
+    /// yet, `v0.9.6`).
+    fn head(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Lockbox metric label for this capability's head (e.g. `"turn_roc_auc"`, `v0.9.6`).
+    fn metric(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Direction of [`Self::metric`] (`v0.9.6`).
+    fn direction(&self) -> crate::lineage::MetricDirection {
+        crate::lineage::MetricDirection::HigherIsBetter
+    }
+
+    /// Fixed Elo anchor / reference baseline for the metric (e.g. `0.5` for AUC, `v0.9.6`).
+    fn anchor(&self) -> f64 {
+        0.0
+    }
+
+    /// Optional theoretical ceiling of the metric (`v0.9.6`).
+    fn ceiling(&self) -> Option<f64> {
+        None
+    }
+
+    /// What actually decides this capability live today when it is not the armed model head
+    /// (e.g. `"parser OR old 6-head"`, `v0.9.6`). Audits treat it as a heuristic decider.
+    fn decided_by(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Project-level fields of a [`CapabilityRegistry::write_snapshot`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotHeader<'a> {
+    /// Display name (e.g. `"ASG Glass"`).
+    pub project_display: &'a str,
+    /// The one named project model (e.g. `ModelId::new("asg-glass", "Squeegee")`).
+    pub model: &'a crate::fleet::ModelId,
+    /// Champion generation (shared by every capability).
+    pub generation: u64,
+}
+
+/// Measured scores for one capability in a [`CapabilityRegistry::write_snapshot`] (`v0.9.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CapabilityScores {
+    /// This head on the current sealed lockbox.
+    pub lockbox_score: Option<f64>,
+    /// Static / reference baseline.
+    pub baseline: Option<f64>,
+    /// The shipping decision path scored on the same lockbox.
+    pub live_path_baseline: Option<f64>,
 }
 
 /// Outcome of evaluating one registered [`OpsCapability`] during [`CapabilityRegistry::run_shadow_pass`].
@@ -1060,6 +1114,210 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
             });
         }
         views
+    }
+}
+
+impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
+    /// The project's one model, derived from every **model-backed** registered capability
+    /// (`head().is_some()`), keyed by `OpsCapability::id()` (`v0.9.6`). Live status: armed →
+    /// `Live`, otherwise `Shadow`.
+    #[must_use]
+    pub fn project_model(
+        &self,
+        model: crate::fleet::ModelId,
+        state: &State,
+    ) -> crate::fleet::ProjectModel {
+        let caps = self
+            .caps
+            .iter()
+            .filter(|c| c.head().is_some())
+            .map(|c| {
+                let mut spec = crate::fleet::CapabilitySpec::new(
+                    c.id(),
+                    c.metric().unwrap_or("lockbox"),
+                    c.direction(),
+                    if c.is_armed(state) {
+                        crate::lineage::LiveStatus::Live
+                    } else {
+                        crate::lineage::LiveStatus::Shadow
+                    },
+                    c.anchor(),
+                );
+                spec.ceiling = c.ceiling();
+                spec
+            })
+            .collect();
+        crate::fleet::ProjectModel::new(model, caps)
+    }
+
+    /// Live-decision registry derived from the same capabilities (`v0.9.6`): an armed,
+    /// model-backed capability is decided by the model head; every other capability is recorded
+    /// with its [`OpsCapability::decided_by`] as a heuristic decider until its head goes live.
+    #[must_use]
+    pub fn live_decision_registry(
+        &self,
+        model: &crate::fleet::ModelId,
+        state: &State,
+    ) -> crate::decision::LiveDecisionRegistry {
+        let mut reg = crate::decision::LiveDecisionRegistry::new(model.project.clone());
+        for c in &self.caps {
+            reg = if c.head().is_some() && c.is_armed(state) {
+                reg.register_live_decision_model(c.id(), model, c.id())
+            } else {
+                reg.register_decision(
+                    c.id(),
+                    crate::decision::Decider::RuleParser {
+                        description: c.decided_by().unwrap_or("unspecified").to_string(),
+                    },
+                )
+            };
+        }
+        reg
+    }
+
+    /// Write the Grafana capability snapshot (`~/.area21/capabilities/SCHEMA.md`) atomically:
+    /// one entry per registered capability, always seeded (`v0.9.6`).
+    pub fn write_snapshot(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        header: &SnapshotHeader<'_>,
+        state: &State,
+        mut telemetry_fn: impl FnMut(&'static str) -> CapabilityTelemetry,
+        mut scores_fn: impl FnMut(&'static str) -> CapabilityScores,
+    ) -> std::io::Result<()> {
+        let SnapshotHeader {
+            project_display,
+            model,
+            generation,
+        } = *header;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let num = |out: &mut String, v: Option<f64>| match v.filter(|x| x.is_finite()) {
+            Some(x) => {
+                let _ = write!(out, "{x}");
+            }
+            None => out.push_str("null"),
+        };
+        let mut out = String::with_capacity(256 + 512 * self.caps.len());
+        out.push_str("{\"project\":\"");
+        push_json_esc(&mut out, project_display);
+        out.push_str("\",\"model\":\"");
+        push_json_esc(&mut out, &model.name);
+        let _ = write!(
+            out,
+            "\",\"generation\":{generation},\"updated_ms\":{now},\"capabilities\":["
+        );
+        for (i, c) in self.caps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let armed = c.is_armed(state);
+            let t = telemetry_fn(c.id());
+            let sc = scores_fn(c.id());
+            out.push_str("{\"id\":\"");
+            push_json_esc(&mut out, c.id());
+            out.push_str("\",\"kind\":\"");
+            push_json_esc(&mut out, c.kind());
+            out.push_str("\",\"write_flag\":\"");
+            push_json_esc(&mut out, c.write_flag());
+            let _ = write!(
+                out,
+                "\",\"mode\":\"{}\",\"armed\":{armed},\"head\":",
+                if armed { "live" } else { "shadow" }
+            );
+            match c.head() {
+                Some(h) => {
+                    out.push('"');
+                    push_json_esc(&mut out, h);
+                    out.push('"');
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"decided_by\":\"");
+            let decided = match (c.head(), armed, c.decided_by()) {
+                (Some(_), true, _) => model.display(generation),
+                (_, _, Some(d)) => d.to_string(),
+                _ => "unspecified".to_string(),
+            };
+            push_json_esc(&mut out, &decided);
+            out.push_str("\",\"metric\":");
+            match c.metric() {
+                Some(m) => {
+                    out.push('"');
+                    push_json_esc(&mut out, m);
+                    out.push('"');
+                }
+                None => out.push_str("null"),
+            }
+            let _ = write!(
+                out,
+                ",\"direction\":\"{}\",\"lockbox_score\":",
+                c.direction().as_str()
+            );
+            num(&mut out, sc.lockbox_score);
+            out.push_str(",\"baseline\":");
+            num(&mut out, sc.baseline);
+            out.push_str(",\"live_path_baseline\":");
+            num(&mut out, sc.live_path_baseline);
+            let _ = write!(
+                out,
+                ",\"outcome_count\":{},\"mean_reward\":",
+                t.outcome_count
+            );
+            num(&mut out, t.mean_reward.map(f64::from));
+            out.push_str(",\"reward_lcb\":");
+            num(&mut out, t.reward_lcb.map(f64::from));
+            let _ = write!(out, ",\"arm_ready\":{}}}", t.arm_ready);
+        }
+        out.push_str("]}\n");
+        crate::autoloop::atomic_write_bytes(path, out.as_bytes())
+    }
+
+    /// [`Self::write_snapshot`] with scores and generation read from the project ledger in
+    /// `lineage_dir` (each capability's current incumbent, corrections applied, `v0.9.6`).
+    pub fn write_snapshot_from_ledger(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        project_display: &str,
+        model: &crate::fleet::ModelId,
+        lineage_dir: &std::path::Path,
+        state: &State,
+        telemetry_fn: impl FnMut(&'static str) -> CapabilityTelemetry,
+    ) -> std::io::Result<()> {
+        let incumbents: Vec<(&'static str, crate::lineage::ExperimentRecord)> = self
+            .caps
+            .iter()
+            .filter_map(|c| {
+                crate::lineage::read_fleet_incumbent_from(
+                    lineage_dir,
+                    &model.project,
+                    &model.name,
+                    c.id(),
+                )
+                .map(|r| (c.id(), r))
+            })
+            .collect();
+        let generation = incumbents
+            .iter()
+            .map(|(_, r)| r.generation)
+            .max()
+            .unwrap_or(0);
+        let header = SnapshotHeader {
+            project_display,
+            model,
+            generation,
+        };
+        self.write_snapshot(path, &header, state, telemetry_fn, |id| {
+            incumbents.iter().find(|(i, _)| *i == id).map_or_else(
+                CapabilityScores::default,
+                |(_, r)| CapabilityScores {
+                    lockbox_score: Some(r.score),
+                    baseline: Some(r.baseline),
+                    live_path_baseline: r.live_baseline,
+                },
+            )
+        })
     }
 }
 

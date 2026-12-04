@@ -237,9 +237,19 @@ pub struct CapabilityEval {
     /// Optional paired per-sample returns for the LCB gate.
     pub candidate_returns: Vec<f32>,
     pub incumbent_returns: Vec<f32>,
+    /// Set by the leakage guard for implausibly perfect scores; `promote_generation` refuses
+    /// the generation while any eval carries it (`v0.9.6`).
+    pub leak_suspected: bool,
 }
 
 impl CapabilityEval {
+    /// Audited explicit allow for a flagged-but-genuine score (`v0.9.6`).
+    #[must_use]
+    pub fn with_leak_allowed(mut self) -> Self {
+        self.leak_suspected = false;
+        self
+    }
+
     #[must_use]
     pub fn new(capability: impl Into<String>, candidate: f64) -> Self {
         Self {
@@ -366,6 +376,21 @@ impl ChampionStore {
             }
         }
 
+        let flagged: Vec<&str> = cand
+            .evals
+            .iter()
+            .filter(|e| e.leak_suspected)
+            .map(|e| e.capability.as_str())
+            .collect();
+        if !flagged.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "label leakage guard: implausibly perfect lockbox score for {flagged:?}; fix the \
+                     feature/label or allow explicitly with CapabilityEval::with_leak_allowed()"
+                ),
+            ));
+        }
         let arch = cand.arch.map_or_else(
             || crate::meta::detect_arch_label(cand.bytes).to_string(),
             str::to_string,

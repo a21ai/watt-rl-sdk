@@ -693,8 +693,10 @@ pub struct CapabilityLockboxScore {
     pub candidate: f64,
     /// `(baseline name, score)` of the live decision path on the same rows.
     pub live_baseline: Option<(String, f64)>,
-    /// `true` when the candidate is implausibly perfect (AUC/accuracy `>= 0.999` or error
-    /// `<= 1e-6` on `>= 100` rows): check for label leakage before trusting it.
+    /// `true` when the candidate is implausibly perfect (AUC/accuracy/Spearman `>= 0.995` or
+    /// error `<= 1e-6` on `>= 50` rows, [`crate::leakage::LeakageConfig`] defaults): check for
+    /// label leakage before trusting it. [`crate::autoloop::ChampionStore::promote_generation`]
+    /// refuses flagged evals unless explicitly allowed.
     pub leak_suspected: bool,
 }
 
@@ -707,6 +709,7 @@ impl CapabilityLockboxScore {
         if let Some((name, score)) = &self.live_baseline {
             ev = ev.with_live_baseline(name, *score);
         }
+        ev.leak_suspected = self.leak_suspected;
         ev
     }
 }
@@ -760,12 +763,13 @@ pub fn score_capabilities(
         .map(|(i, b)| {
             let candidate = b.metric.compute(&preds[i], &labels[i]);
             let rows = labels[i].len();
-            let leak_suspected = rows >= 100
+            let lc = crate::leakage::LeakageConfig::default();
+            let leak_suspected = rows >= lc.min_rows
                 && match b.metric {
                     EvalMetric::RocAuc | EvalMetric::Accuracy | EvalMetric::Spearman => {
-                        candidate >= 0.999
+                        candidate >= lc.suspicious_score
                     }
-                    EvalMetric::Mae | EvalMetric::Rmse => candidate <= 1e-6,
+                    EvalMetric::Mae | EvalMetric::Rmse => candidate <= lc.suspicious_error,
                 };
             CapabilityLockboxScore {
                 capability: b.capability.clone(),

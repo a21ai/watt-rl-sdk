@@ -1142,7 +1142,7 @@ impl TrainJobSpec {
             let tok = tokens[idx];
             let next = tokens.get(idx + 1).copied();
             match (tok, next) {
-                ("--datasets-dir" | "--data-dir", Some(v)) => {
+                ("--datasets-dir" | "--datasets" | "--data-dir", Some(v)) => {
                     wt02.datasets_dir = Some(v.to_string());
                     idx += 2;
                 }

@@ -44,6 +44,7 @@ pub mod guard;
 pub mod index;
 pub mod introspect;
 mod json;
+pub mod leakage;
 pub mod lineage;
 pub mod managed;
 pub mod math;
@@ -79,8 +80,8 @@ pub use autoloop::{
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
     CapabilityMode, CapabilityOutcomeLedger, CapabilityOutcomeTracker, CapabilityRegistry,
-    CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint, ObservationFrame,
-    OpsCapability, OwnedCtx, ProposalOutcome, ProposedAction,
+    CapabilityScores, CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint,
+    ObservationFrame, OpsCapability, OwnedCtx, ProposalOutcome, ProposedAction, SnapshotHeader,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
@@ -130,6 +131,11 @@ pub use index::{CentroidBank, DelayedRewardJoiner, Int8Index, PendingDecision, T
 pub use introspect::{
     DecisionRing, DecisionTrace, FeatureMeta, HeadMeta, HeadSummary, LineageEntry, LineageLog,
     LiveMindSnapshot, MetricDirection, MetricSpec, ModelCard, DEFAULT_DECISION_RING_CAPACITY,
+};
+pub use leakage::{
+    check_lockbox_scores, scan_tape_leakage, scan_tape_targets, scan_target_leakage,
+    validate_codec_timing, FieldTiming, LeakFinding, LeakKind, LeakageConfig, LeakageReport,
+    TargetRef,
 };
 pub use lineage::{
     append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,

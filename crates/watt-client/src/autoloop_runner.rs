@@ -949,9 +949,17 @@ impl AutoLoopRunner {
             .promote_if_better(&self.config.retrain, &candidate_bytes, &eval, incumbent_ref)
             .map_err(|e| format!("ChampionStore promote failed: {e}"))?;
 
+        // v0.9.6: one mapping for local lineage and the fleet ledger. Lost to the incumbent or
+        // failed the lockbox gate -> rejected; a winner held back (live guard, inconclusive LCB,
+        // unseeded store) -> held.
         let verdict = match &promote {
             PromoteOutcome::Promoted { .. } => "promoted",
-            _ => "held",
+            PromoteOutcome::RejectedDidNotBeatChampion | PromoteOutcome::RejectedLockboxGate => {
+                "rejected"
+            }
+            PromoteOutcome::RejectedLiveGuard | PromoteOutcome::Held | PromoteOutcome::Unseeded => {
+                "held"
+            }
         };
         self.record_lineage_outcome(
             verdict,

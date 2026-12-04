@@ -461,3 +461,53 @@ before, which is noise, so it was reverted. Further CPU gains need explicit NEON
 which `#![forbid(unsafe_code)]` rules out. **Not added, by design:** gradient-based test-time
 adaptation. DeltaNet's delta-rule fast weights already adapt at test time; gradient TTA belongs
 in watt-train (GPU), not the CPU SDK.
+
+### Leakage guard (Area21 OS head-0 AUC 1.0000: `immediate_success = 1 - obs[28] is_error_flag`)
+
+New module `watt_rl_sdk::leakage`; it fails loudly in builds and evals.
+- (a) `scan_target_leakage` / `scan_tape_leakage(records, obs_dim, &[HeadBinding], cfg)` /
+  `scan_tape_targets(records, obs_dim, &[(cap, TargetRef)], cfg)` flag a target that is an
+  (anti-)correlate of one same-row feature (`|pearson| >= 0.999`) or that one feature separates
+  as a decision stump (ROC-AUC `>= 0.99`, binary targets).
+  `Wt02BuildOptions::with_leakage_guard(obs_dim, targets, cfg)` makes `build_with_options`
+  return `Err` on any finding. A test reproduces the agentd case exactly (feature 28,
+  corr = -1).
+- (b) `check_lockbox_scores` flags AUC / accuracy / Spearman `>= 0.995` or MAE / RMSE
+  `<= 1e-6` (`LeakageConfig` defaults). `score_capabilities` sets `leak_suspected` with the same
+  thresholds, and `promote_generation` refuses any flagged `CapabilityEval` (`InvalidData`)
+  unless it is explicitly allowed with `.with_leak_allowed()`. Audited exceptions go in
+  `LeakageConfig::allowing(cap)`.
+- (c) `FeatureCodec::SLOT_TIMING: &[FieldTiming::{DecisionTime, OutcomeTime}]` (and
+  `SLOT_NAMES`) are optional associated consts. `validate_codec_timing::<C, Ctx>()` rejects
+  any outcome-time slot used as an input.
+
+### OpsCapability is the capability (one registry, one id space)
+
+- `OpsCapability` gains `head()`, `metric()`, `direction()`, `anchor()`, `ceiling()` and
+  `decided_by()`, all defaulted, so existing impls compile.
+- `CapabilityRegistry::project_model(ModelId, &state)` derives the `ProjectModel` from every
+  model-backed capability (`CapabilitySpec` is only the derived value now).
+  `live_decision_registry(&model, &state)` derives the audit registry: armed head = model
+  decider, anything else = its `decided_by` as a heuristic decider. Ledger rows are keyed by
+  `OpsCapability::id()` under the named model and shared generation.
+- `CapabilityRegistry::write_snapshot(path, &SnapshotHeader { project_display, model,
+  generation }, &state, telemetry_fn, scores_fn)` and `write_snapshot_from_ledger(..)` emit
+  exactly `~/.area21/capabilities/SCHEMA.md`, with every capability seeded, including
+  `decided_by` and `live_path_baseline`. Projects can delete their hand-written writers.
+
+### Clip (2)
+
+- AutoLoopRunner's local lineage and the fleet ledger now share one verdict mapping:
+  - did-not-beat and lockbox-gate failures → `rejected`;
+  - live guard, inconclusive LCB and unseeded → `held`.
+  - Previously every non-promotion was `held`.
+- `promote_if_better` strict / NaN: already fixed in this WIP (ties and NaN never promote).
+
+### Train job schema (dedup map finding, partial)
+
+- `--datasets` is accepted as an alias of `--datasets-dir`.
+- **Not fixed in the SDK alone:** MC (`bbdc6b7e`) and watt-train silently drop `loop_start`,
+  `loop_end`, `short_conv_k`, `ple_vocab`, `ple_dim` and `mm_patch_dim`, and the SDK and CLI
+  defaults disagree (hidden 64/128, lr 3e-4/3e-3, batch 256/64). The fix is one shared typed
+  TrainJob schema crate (SDK + MC + watt-train, `deny_unknown_fields`). That is queued for
+  Harrison's architecture pass.

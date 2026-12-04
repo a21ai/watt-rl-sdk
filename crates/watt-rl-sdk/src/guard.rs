@@ -72,6 +72,12 @@ pub trait FeatureCodec<Ctx> {
     fn schema_hash() -> u64;
     /// Encode `ctx` into `out[..Self::OBS_DIM]` (`0` allocations).
     fn encode(&self, ctx: &Ctx, out: &mut [f32]);
+    /// Optional per-slot names, for leakage reports (`v0.9.6`).
+    const SLOT_NAMES: &'static [&'static str] = &[];
+    /// Per-slot timing (`v0.9.6`). Any slot marked [`crate::leakage::FieldTiming::OutcomeTime`]
+    /// is known only after the outcome and is rejected as a model input by
+    /// [`crate::leakage::validate_codec_timing`].
+    const SLOT_TIMING: &'static [crate::leakage::FieldTiming] = &[];
 }
 
 /// Summary returned by `MultiHeadPolicy::warmup_from_tape`.
