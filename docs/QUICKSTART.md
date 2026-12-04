@@ -172,6 +172,7 @@ $ acme-alerts --local events.json ./tape      # no network, no credentials
 864 records, spec 5c1d185ae786f2ec
 $ acme-alerts                                  # sync (section 5)
 dataset <version>
+$ acme-alerts --watch                          # keep syncing: poll 15s, sync 60s after new events
 ```
 
 `--local <file> <dir>` writes the label-free `WT02` tape into `<dir>` (one `.wt02` shard per

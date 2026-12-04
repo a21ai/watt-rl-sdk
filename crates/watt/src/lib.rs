@@ -259,7 +259,7 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// A project's whole `main`: `<bin> [--local <events.json> <out_dir>]`. Without `--local` it
+/// A project's whole `main`: `<bin> [--local <events.json> <out_dir> | --watch]`. Without `--local` it
 /// syncs `project` over `fetch()`; with it, builds offline from `load(<events.json>)`.
 ///
 /// # Errors
@@ -270,9 +270,48 @@ pub fn main<E: Event>(
     load: fn(&str) -> Result<Vec<E>, String>,
 ) -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--watch") {
+        return watch(&project, fetch);
+    }
     println!("{}", cli(&args, project, fetch, load)?);
     Ok(())
 }
+
+/// `--watch`: poll the source every [`WATCH_POLL`] and sync once new events have waited
+/// [`WATCH_DEBOUNCE`] (a burst of ledger rows becomes one dataset). Errors are logged and
+/// retried; Watt ignores a re-posted dataset version, so a redundant sync is harmless.
+fn watch<E: Event>(
+    project: &impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
+    fetch: fn() -> Result<Vec<E>, String>,
+) -> Result<(), String> {
+    let mut synced: Option<usize> = None;
+    let mut pending: Option<std::time::Instant> = None;
+    loop {
+        match fetch() {
+            Ok(rows) if synced != Some(rows.len()) => {
+                let since = *pending.get_or_insert_with(std::time::Instant::now);
+                if synced.is_none() || since.elapsed() >= WATCH_DEBOUNCE {
+                    match project(&rows).sync() {
+                        Ok(s) => {
+                            println!("{} events: dataset {}", rows.len(), s.dataset.version_id);
+                            synced = Some(rows.len());
+                            pending = None;
+                        }
+                        Err(e) => eprintln!("sync: {e}"),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("fetch: {e}"),
+        }
+        std::thread::sleep(WATCH_POLL);
+    }
+}
+
+/// How often `--watch` polls the event source.
+pub const WATCH_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long new events wait before `--watch` syncs them.
+pub const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
 /// offline, then a `warning: <head>: ..` line per [`label_summary`] warning; `dataset
