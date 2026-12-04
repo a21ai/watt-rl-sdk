@@ -484,12 +484,10 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         let deltanet = c.arch.as_deref() == Some("deltanet");
         c.halting = (f.halting && deltanet).then(|| "pondernet".to_string());
         c.vod_head = f.halting && deltanet;
-        c.deltanet_heads = if c.arch.as_deref() == Some("deltanet") {
-            f.hidden
-                .map(|h| crate::recipe::heads_for(h as usize) as u32)
-        } else {
-            None
-        };
+        c.deltanet_heads = f
+            .hidden
+            .filter(|_| deltanet || c.arch.as_deref() == Some("auto"))
+            .map(|h| crate::recipe::heads_for(h as usize) as u32);
         if c.moe_experts.is_none() {
             c.moe_top_k = None;
         } else if c.moe_top_k.is_none() {
@@ -582,11 +580,10 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
         }
     }
     // Optional blocks on/off: the recipe's choices are prior centers, not rules.
-    let mut t = base.clone();
+    let mut t = moe_on(base);
     if base.moe_experts.is_some() {
+        t = base.clone();
         t.moe_experts = None;
-    } else {
-        t.moe_experts = Some(4);
     }
     push(t);
     let mut t = base.clone();
@@ -635,12 +632,70 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     out
 }
 
+/// `f` with sparse MoE on (4 experts unless set): MoE needs a DeltaNet backbone in
+/// `watt-train`, so any other arch (e.g. MinGRU) becomes `"auto"`.
+fn moe_on(f: &ConfigFeatures) -> ConfigFeatures {
+    let mut t = f.clone();
+    if !matches!(t.arch.as_deref(), Some("deltanet" | "auto")) {
+        t.arch = Some("auto".to_string());
+    }
+    t.moe_experts = Some(f.moe_experts.unwrap_or(4));
+    t
+}
+
 /// One ranked candidate job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedJob {
     pub job: TrainJobSpec,
     pub features: ConfigFeatures,
     pub score: CandidateScore,
+}
+
+/// A feature [`plan_with`] always emits a candidate for and [`select`] reserves a slot for, so
+/// it runs end to end in real jobs. Tagged on the wire by the job-name suffix `-{suffix}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// The latency-bound student distilled from the champion ([`student_of`]).
+    Distill,
+    /// Sparse MoE (4 experts, top-2) on a DeltaNet/`auto` backbone.
+    Moe,
+    /// `arch: "auto"` at twice the incumbent's hidden width.
+    Larger,
+}
+
+impl Feature {
+    pub const ALL: [Self; 3] = [Self::Distill, Self::Moe, Self::Larger];
+
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Distill => "distill",
+            Self::Moe => "moe",
+            Self::Larger => "larger",
+        }
+    }
+
+    /// The feature `job` exercises, from its name suffix.
+    #[must_use]
+    pub fn of(job: &TrainJobSpec) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| {
+            job.name
+                .strip_suffix(f.suffix())
+                .is_some_and(|n| n.ends_with('-'))
+        })
+    }
+}
+
+/// Optional [`plan_with`] inputs (all `None` by default).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanInputs<'a> {
+    /// Adds the size the fitted law predicts is best (a refit prior center).
+    pub law: Option<&'a ScalingLaw>,
+    /// The champion's checkpoint (`r2://...`): adds its distilled student ([`Feature::Distill`]).
+    pub teacher_checkpoint: Option<&'a str>,
+    /// The student's per-step latency budget; `None` = the base job's `latency_budget_us`. With
+    /// neither (or unknown `n_records`), no student is planned: [`student_of`] needs a budget.
+    pub latency_budget_us: Option<u32>,
 }
 
 /// Candidate jobs around `base` (the incumbent's job, or [`base_job`]), ranked best first.
@@ -651,7 +706,7 @@ pub fn plan(
     history: &[ExperimentOutcome],
     dataset: Option<&DatasetEvent>,
 ) -> Vec<PlannedJob> {
-    plan_with_law(base, history, dataset, None)
+    plan_with(base, history, dataset, PlanInputs::default())
 }
 
 /// [`plan`] plus the size a fitted [`ScalingLaw`] predicts is best (a refit prior center).
@@ -661,6 +716,23 @@ pub fn plan_with_law(
     history: &[ExperimentOutcome],
     dataset: Option<&DatasetEvent>,
     law: Option<&ScalingLaw>,
+) -> Vec<PlannedJob> {
+    let inputs = PlanInputs {
+        law,
+        ..PlanInputs::default()
+    };
+    plan_with(base, history, dataset, inputs)
+}
+
+/// [`plan`] with [`PlanInputs`], plus one candidate per [`Feature`] it can build, named
+/// `{base}-c{i}-{suffix}`: MoE always, larger when the base has a hidden width, distill for a
+/// `wt02` base given a teacher checkpoint, `n_records` and a latency budget.
+#[must_use]
+pub fn plan_with(
+    base: &TrainJobSpec,
+    history: &[ExperimentOutcome],
+    dataset: Option<&DatasetEvent>,
+    inputs: PlanInputs<'_>,
 ) -> Vec<PlannedJob> {
     let mut base = base.clone();
     if let Some(d) = dataset {
@@ -672,22 +744,57 @@ pub fn plan_with_law(
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);
-    if let (Some(law), Some(n), Some(l)) = (law, feats.n_records, feats.layers) {
-        if let Some(h) = law.best_hidden(n, l, latency) {
-            let mut c = feats.clone();
-            c.hidden = Some(h);
-            if !candidates.contains(&c) {
-                candidates.push(c);
-            }
-        }
+    let mut tags: Vec<Option<Feature>> = vec![None; candidates.len()];
+    let mut add = |c: ConfigFeatures, tag: Option<Feature>| {
+        let i = candidates.iter().position(|x| *x == c).unwrap_or_else(|| {
+            candidates.push(c);
+            tags.push(None);
+            candidates.len() - 1
+        });
+        tags[i] = tag.or(tags[i]);
+    };
+    let best = inputs.law.zip(feats.n_records.zip(feats.layers));
+    if let Some(h) = best.and_then(|(law, (n, l))| law.best_hidden(n, l, latency)) {
+        add(
+            ConfigFeatures {
+                hidden: Some(h),
+                ..feats.clone()
+            },
+            None,
+        );
     }
+    add(moe_on(&feats), Some(Feature::Moe));
+    if let Some(h) = feats.hidden {
+        let mut c = feats.clone();
+        c.arch = Some("auto".to_string());
+        c.hidden = Some(round32(f64::from(h) * 2.0));
+        add(c, Some(Feature::Larger));
+    }
+    let lat = inputs.latency_budget_us.or(latency);
+    let teacher = base.wt02.as_ref().and(inputs.teacher_checkpoint);
+    let student = match (teacher, feats.n_records, lat) {
+        (Some(ckpt), Some(n), Some(lat)) => {
+            let s = student_of(&base, ckpt, n, lat);
+            candidates.push(features_from_job(&s, Some(n)));
+            tags.push(Some(Feature::Distill));
+            Some((candidates.len() - 1, s))
+        }
+        _ => None,
+    };
     rank_candidates(history, &candidates)
         .into_iter()
         .filter_map(|score| {
-            let f = candidates.get(usize::try_from(score.index).ok()?)?.clone();
+            let i = usize::try_from(score.index).ok()?;
+            let f = candidates.get(i)?.clone();
             let mut job = base.clone();
-            apply_features(&mut job, &f);
-            job.name = format!("{}-c{}", base.name, score.index);
+            match &student {
+                Some((si, s)) if *si == i => job.clone_from(s),
+                _ => apply_features(&mut job, &f),
+            }
+            job.name = match tags[i] {
+                Some(t) => format!("{}-c{i}-{}", base.name, t.suffix()),
+                None => format!("{}-c{i}", base.name),
+            };
             Some(PlannedJob {
                 job,
                 features: f,
@@ -704,6 +811,8 @@ pub struct SweepBudget {
     pub gpu_minutes: f64,
     /// Skip candidates less likely than this to beat the champion.
     pub min_p_beat: f64,
+    /// Reserve a slot for the best candidate of each [`Feature`] (ignoring `min_p_beat`).
+    pub reserve_features: bool,
 }
 
 impl Default for SweepBudget {
@@ -712,34 +821,47 @@ impl Default for SweepBudget {
             max_jobs: 4,
             gpu_minutes: 240.0,
             min_p_beat: 0.05,
+            reserve_features: true,
         }
     }
 }
 
-/// The jobs one sweep runs: best first, within the budget. Always at least the top candidate.
-/// A candidate whose job trains the same bytes as one already picked (equal but for its name;
-/// e.g. features the arch ignores) is dropped.
+/// The jobs one sweep runs, best first, within the budget: the top candidate always, then (with
+/// `reserve_features`) the best of each [`Feature`], then the rest by score. A candidate whose
+/// job trains the same bytes as one already picked (equal but for its name; e.g. features the
+/// arch ignores) is dropped.
 #[must_use]
 pub fn select(planned: &[PlannedJob], budget: SweepBudget) -> Vec<&PlannedJob> {
-    let mut out: Vec<&PlannedJob> = Vec::new();
+    let mut out: Vec<usize> = Vec::new();
     let mut spent = 0.0;
-    for p in planned {
+    let reserved = Feature::ALL
+        .into_iter()
+        .filter(|_| budget.reserve_features)
+        .filter_map(|f| planned.iter().position(|p| Feature::of(&p.job) == Some(f)));
+    let order: Vec<(usize, bool)> = (0..planned.len().min(1))
+        .map(|i| (i, true))
+        .chain(reserved.map(|i| (i, true)))
+        .chain((1..planned.len()).map(|i| (i, false)))
+        .collect();
+    for (i, reserve) in order {
+        let p = &planned[i];
         if out.len() >= budget.max_jobs {
             break;
         }
-        if out.iter().any(|q| same_training(&q.job, &p.job)) {
+        if out.iter().any(|&q| same_training(&planned[q].job, &p.job)) {
             continue;
         }
         if !out.is_empty()
-            && (p.score.p_beat < budget.min_p_beat
+            && ((!reserve && p.score.p_beat < budget.min_p_beat)
                 || spent + p.score.gpu_minutes > budget.gpu_minutes)
         {
             continue;
         }
         spent += p.score.gpu_minutes;
-        out.push(p);
+        out.push(i);
     }
-    out
+    out.sort_unstable();
+    out.into_iter().map(|i| &planned[i]).collect()
 }
 
 /// `a` and `b` train identically: equal in every field but `name`.
