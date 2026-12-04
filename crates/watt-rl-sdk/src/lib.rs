@@ -37,6 +37,7 @@ pub mod embed;
 pub mod engine;
 pub mod env;
 pub mod eval;
+pub mod event;
 pub mod events;
 pub mod explore;
 pub mod export;
