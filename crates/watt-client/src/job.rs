@@ -108,6 +108,29 @@ pub struct SweepOutcome {
 pub struct Job;
 
 impl Job {
+    /// [`Self::train`], retrying once at half the learning rate when `watt-train` reports the
+    /// run diverged. Returns the diverged attempt (if any) alongside the final result, so both
+    /// end as ledger rows.
+    pub fn train_with_retry(
+        ctx: &JobContext,
+        spec: &TrainJobSpec,
+        sweep_id: Option<&str>,
+        dataset: Option<&DatasetEvent>,
+    ) -> (Option<JobFailure>, Result<Trained, JobFailure>) {
+        match Self::train(ctx, spec, sweep_id, dataset) {
+            Err(f) if f.message.contains("training diverged") => {
+                let mut retry = spec.clone();
+                let Some(c) = retry.wt02.as_mut().filter(|c| c.lr.is_some()) else {
+                    return (None, Err(f));
+                };
+                c.lr = c.lr.map(|lr| lr / 2.0);
+                retry.name = format!("{}-lr2", spec.name);
+                (Some(f), Self::train(ctx, &retry, sweep_id, dataset))
+            }
+            r => (None, r),
+        }
+    }
+
     /// Train one job end to end and report it (`RunEvent` started/finished/failed).
     ///
     /// # Errors
@@ -215,24 +238,32 @@ impl Job {
         let planned = Self::plan(ctx, dataset)?;
         let picked = planner::select(&planned, budget);
         let sweep_id = format!("{}-{}-{:x}", ctx.model, dataset.version_id, now_ms());
-        let results: Vec<Result<Trained, JobFailure>> = std::thread::scope(|s| {
-            let handles: Vec<_> = picked
-                .iter()
-                .map(|p| s.spawn(|| Self::train(ctx, &p.job, Some(&sweep_id), Some(dataset))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(JobFailure {
-                            run_id: format!("{sweep_id}-panic"),
-                            job_id: None,
-                            message: "train thread panicked".into(),
+        let results: Vec<(Option<JobFailure>, Result<Trained, JobFailure>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = picked
+                    .iter()
+                    .map(|p| {
+                        s.spawn(|| {
+                            Self::train_with_retry(ctx, &p.job, Some(&sweep_id), Some(dataset))
                         })
                     })
-                })
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                None,
+                                Err(JobFailure {
+                                    run_id: format!("{sweep_id}-panic"),
+                                    job_id: None,
+                                    message: "train thread panicked".into(),
+                                }),
+                            )
+                        })
+                    })
+                    .collect()
+            });
         let (_, shards) = ctx.store.fetch_lockbox(&dataset.lockbox_version_id)?;
         let blobs: Vec<Vec<u8>> = shards
             .iter()
@@ -262,7 +293,14 @@ impl Job {
         // Rows of failed and losing jobs; posted after the decision with its experiment_seq.
         let mut pending: Vec<(String, Vec<wire::LedgerRow>, Option<ArtifactRef>)> = Vec::new();
         let generation = ctx.champions.champion_generation();
-        for (p, r) in picked.iter().zip(results) {
+        for (p, (diverged, r)) in picked.iter().zip(results) {
+            if let Some(f) = diverged {
+                let mut row = failed_row(model, &f.run_id, generation, &f.message);
+                row.arch.clone_from(&p.features.arch);
+                row.job_id.clone_from(&f.job_id);
+                pending.push((f.run_id.clone(), vec![row], None));
+                failures.push(f.to_string());
+            }
             let scored = r.and_then(|t| match score(&t.bytes) {
                 Ok(s) => Ok((t, s)),
                 Err(message) => Err(JobFailure {

@@ -121,6 +121,8 @@ pub fn derive_backbone(
 
 /// Learning rate at the calibration point (ASG Gen 7 and the H sweep: `1.8e-3` up to H256).
 pub const BASE_LR: f64 = 1.8e-3;
+/// Largest derived learning rate (H224 diverged at 5e-3 in the ASG sweep).
+pub const MAX_LR: f64 = 2.5e-3;
 /// Epochs at the calibration point (90k records).
 pub const BASE_EPOCHS: f64 = 14.0;
 /// Records at the calibration point.
@@ -136,7 +138,8 @@ pub struct RecipeSpec {
 
 /// Derive the full recipe ([`derive_backbone`] plus optimizer settings).
 ///
-/// - `lr = BASE_LR · min(1, 256/H)`: flat where measured (H ≤ 256), `1/H` (µP-style) above.
+/// - `lr = BASE_LR` for H ≤ 256 (measured flat: every stable cell of the ASG lr × H sweep is
+///   within ±0.003 mean AUC), `× sqrt(256/H)` above; never above [`MAX_LR`].
 /// - `epochs = clamp(round(BASE_EPOCHS · sqrt(BASE_RECORDS / n)), 2, 40)`: fewer passes over
 ///   more data.
 ///
@@ -148,7 +151,7 @@ pub fn derive_recipe(
     cpu: CpuProfile,
 ) -> RecipeSpec {
     let backbone = derive_backbone(n_records, latency_budget_us, cpu);
-    let lr = BASE_LR * (256.0 / backbone.hidden as f64).min(1.0);
+    let lr = (BASE_LR * (256.0 / backbone.hidden as f64).min(1.0).sqrt()).min(MAX_LR);
     let n = (n_records as f64).max(1.0);
     let epochs = (BASE_EPOCHS * (BASE_RECORDS / n).sqrt())
         .round()
@@ -195,7 +198,10 @@ mod tests {
         assert_eq!((r.backbone, r.epochs), (asg, 14));
         assert!((r.lr - BASE_LR).abs() < 1e-12);
         let big = derive_recipe(5_000_000_000, None, cpu);
-        assert!((big.lr - BASE_LR / 2.0).abs() < 1e-12, "1/H above 256");
+        assert!(
+            (big.lr - BASE_LR / 2f64.sqrt()).abs() < 1e-12,
+            "sqrt(256/H) above 256"
+        );
         assert_eq!(big.epochs, 2);
     }
 }
