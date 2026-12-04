@@ -193,6 +193,7 @@ impl<'a> DatasetBuilder<'a> {
         let mut seen: HashSet<u64> = HashSet::new();
         let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
         let mut actions = vec![0i32; specs.len()];
+        let mut labels: Vec<Vec<Option<f32>>> = vec![Vec::new(); specs.len()];
         let mut key_buf: Vec<u8> = Vec::with_capacity(16 + obs_dim * 4);
         let (mut n_dup, mut n_ent) = (0u64, 0u64);
         let (mut first, mut last) = (i64::MAX, i64::MIN);
@@ -206,6 +207,11 @@ impl<'a> DatasetBuilder<'a> {
                 return;
             }
             n_ent += 1;
+            for (ls, h) in labels.iter_mut().zip(&specs) {
+                ls.clear();
+                ls.resize(events.len(), None);
+                h.labels(events, ls);
+            }
             for (i, ev) in events.iter().enumerate() {
                 if ev.obs.len() != obs_dim {
                     err = Some(format!(
@@ -226,8 +232,8 @@ impl<'a> DatasetBuilder<'a> {
                     n_dup += 1;
                     continue;
                 }
-                for (a, h) in actions.iter_mut().zip(&specs) {
-                    *a = label_to_action(h.label(events, i));
+                for (a, ls) in actions.iter_mut().zip(&labels) {
+                    *a = label_to_action(ls[i]);
                 }
                 let emb = ev.emb.as_ref().map(|(s, q)| (*s, q.as_slice()));
                 if let Err(e) = sink.append_record(
@@ -384,6 +390,7 @@ pub(crate) mod tests {
                         ts_ms: ts,
                         obs: vec![1.0, x, (h % 24) as f32],
                         emb: None,
+                        raw: None,
                     });
                 }
                 // An exact duplicate is dropped.

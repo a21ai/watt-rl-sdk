@@ -13,7 +13,7 @@ use crate::capability::{CapabilityRegistry, CtxFamily, OpsCapability};
 use crate::eval::EvalMetric;
 
 /// One event of an entity's stream: what the tape records and what the model reads.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, Default)]
 pub struct EventRecord {
     /// The recurrence unit (conversation, customer, account, ...).
     pub tenant_id: u32,
@@ -24,6 +24,41 @@ pub struct EventRecord {
     pub obs: Vec<f32>,
     /// Optional compact text embedding `(scale, q)`.
     pub emb: Option<(f32, Vec<i8>)>,
+    /// The project's own event, for its capabilities' outcomes
+    /// ([`OpsCapability::labels`]; downcast with [`Self::raw_as`]). Never trained on.
+    pub raw: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl EventRecord {
+    /// The project's raw event as `T`.
+    #[must_use]
+    pub fn raw_as<T: 'static>(&self) -> Option<&T> {
+        self.raw.as_deref().and_then(|r| r.downcast_ref::<T>())
+    }
+}
+
+impl PartialEq for EventRecord {
+    /// Equality of the model-visible fields (`raw` is ignored).
+    fn eq(&self, o: &Self) -> bool {
+        self.tenant_id == o.tenant_id
+            && self.stream_id == o.stream_id
+            && self.ts_ms == o.ts_ms
+            && self.obs == o.obs
+            && self.emb == o.emb
+    }
+}
+
+impl std::fmt::Debug for EventRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventRecord")
+            .field("tenant_id", &self.tenant_id)
+            .field("stream_id", &self.stream_id)
+            .field("ts_ms", &self.ts_ms)
+            .field("obs_len", &self.obs.len())
+            .field("emb", &self.emb.as_ref().map(|e| e.1.len()))
+            .field("raw", &self.raw.is_some())
+            .finish()
+    }
 }
 
 /// A project's event streams.
@@ -53,10 +88,9 @@ pub struct HeadSpec<'a> {
 }
 
 impl HeadSpec<'_> {
-    /// The outcome of event `i` of one entity's stream (`None` = undefined, masked).
-    #[must_use]
-    pub fn label(&self, events: &[EventRecord], i: usize) -> Option<f32> {
-        self.labeler.label(events, i)
+    /// The outcome of every event of one entity's stream (`None` = undefined, masked).
+    pub fn labels(&self, events: &[EventRecord], out: &mut [Option<f32>]) {
+        self.labeler.labels(events, out);
     }
 }
 
@@ -73,14 +107,14 @@ impl std::fmt::Debug for HeadSpec<'_> {
 
 /// Object-safe view of a capability's outcome.
 pub trait Labeler: Send + Sync {
-    fn label(&self, events: &[EventRecord], i: usize) -> Option<f32>;
+    fn labels(&self, events: &[EventRecord], out: &mut [Option<f32>]);
 }
 
 struct CapLabeler<'a, F: CtxFamily, State, P>(&'a dyn OpsCapability<F, State, P>);
 
 impl<F: CtxFamily, State, P> Labeler for CapLabeler<'_, F, State, P> {
-    fn label(&self, events: &[EventRecord], i: usize) -> Option<f32> {
-        self.0.label(events, i)
+    fn labels(&self, events: &[EventRecord], out: &mut [Option<f32>]) {
+        self.0.labels(events, out);
     }
 }
 
