@@ -86,17 +86,27 @@ champion without them serves exactly as before.
   before sigmoid / softmax (`Mind::p`, `Mind::probs`).
 - Hierarchical memory (champion-wide): metadata `memory = hier` (absent / `entity` = entity
   state only, byte-identical to before). A group tier and an optional global tier, each a
-  one-layer MinGRU with the trunk's cell: `group.enc.weight [obs_dim, Hg]` + `.bias [Hg]`,
+  one-layer MinGRU with the trunk's cell: `group.enc.weight [obs_aug, Hg]` + `.bias [Hg]`,
   `group.layers.0.mingru.weight [Hg, 3Hg]` + `.bias [3Hg]`, `fuse.group.weight [Hg, H]` (no
   bias); the same under `global.*` / `fuse.global.weight [Hb, H]`. Metadata `group.hidden` =
   Hg (> 0), `global.hidden` = Hb (0 = no global tier, no `global.*` / `fuse.global.*`),
-  `group.layers` = `global.layers` = `1`. Each tier caches its MinGRU **output**
+  `group.layers` = `global.layers` = `1`. A tier's input is the **augmented vector** (the
+  entity trunk's event-token inputs, concatenated raw) `x_aug = [features | onehot(stream_id)
+  [V_type] | onehot(entity_bucket) [V_ent] | dt9 [9] | deq(emb_i8) [E]]`, `obs_aug` = its
+  width (`obs_dim + V_type + V_ent + 9 + E`; `obs_dim` without event tokens). Entity record:
+  its tenant's bucket and `dt` since that tenant's previous non-global record (0 at its first);
+  global record: `entity_bucket(0)` and `dt` since the previous global record; global records
+  stay out of the tenants' `dt` chains. Each tier caches its MinGRU **output**
   `y = σ(a_p)·s + (1−σ(a_p))·x_t` (zeros before its first step; group states in a bounded CLOCK
   map sized by `max_entities`). Entity event with group g: `x_in = enc(x) + event terms +
   y_grp[g]·fuse.group + y_glb·fuse.global` (previous outputs; no group → no group term; added
   once per record, every loop tick reads the same `x_in`), step the trunk + heads, then
-  `y_grp[g] ← MinGRU_grp(enc_grp(x))`. Global event (`Event::global`, or
-  `Mind::observe_global`): `y_glb ← MinGRU_glb(enc_glb(x))` only. Every head reads the entity
+  `y_grp[g] ← MinGRU_grp(enc_grp(x_aug))`. Global event (`Event::global`, or
+  `Mind::observe_global`): `y_glb ← MinGRU_glb(enc_glb(x_aug))` only. With `loops > 1` the
+  same `x_in` is layer 0's input on every tick and the heads read the last tick. The
+  contract is `watt-train`'s own forward, exported as
+  `fixtures/golden/memory_hier_trainer/trainer_fixture.json` (2 layers, `loops = 2`, event
+  tokens with text, both tiers; checked by `tests/memory_hier_trainer.rs`). Every head reads the entity
   state. `ActDef.scope` names only the stream the reward query reads; the old per-head
   `scope.{k}` export key is retired and `Mind` rejects it.
 - Golden parity fixtures for every key above: `fixtures/golden/` (README for the trainer team);

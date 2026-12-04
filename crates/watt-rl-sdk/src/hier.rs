@@ -1,11 +1,12 @@
 //! Hierarchical memory ([`watt_train_schema::export`], `memory = "hier"`): a group tier and an
 //! optional global tier, each a one-layer `MinGRU` whose last output `y` is fused into the entity
 //! trunk's input (`y · fuse.{tier}.weight`). Read once at load; a champion without `memory`
-//! (or with `memory = "entity"`) has no tiers.
+//! (or with `memory = "entity"`) has no tiers. A tier steps on the augmented input [`Aug`].
 
 use watt_train_schema::export as key;
 
 use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
+use crate::events::{dt_features, entity_bucket, EVENT_DT_FEATURES};
 use crate::meta::PolicyMetadata;
 use crate::multihead::{DecisionHead, MultiHeadPolicy, POLICY_V6_MAGIC};
 use crate::policy::{MinGruState, PolicyError};
@@ -19,10 +20,10 @@ pub struct Tier {
 }
 
 impl Tier {
-    /// Step `state` on the record features `obs`; its output `y` is then [`Self::y`].
+    /// Step `state` on the augmented input `x` ([`Aug`]); its output `y` is then [`Self::y`].
     #[inline]
-    pub fn step(&self, obs: &[f32], state: &mut MinGruState) {
-        self.cell.step_trunk(obs, state);
+    pub fn step(&self, x: &[f32], state: &mut MinGruState) {
+        self.cell.step_trunk(x, state);
     }
 
     /// The tier output `y` cached in `state` (zeros before the first step).
@@ -50,25 +51,74 @@ impl Tier {
     }
 }
 
+/// The tier input `x = [features | onehot(stream) | onehot(entity_bucket) | dt9 | emb]`, the
+/// entity trunk's event-token inputs ([`crate::events`]) as one raw vector, `obs_aug` =
+/// [`Self::width`] wide (the features alone without event tokens). An entity record uses its
+/// tenant's bucket and the gap since that tenant's previous record; a global record uses
+/// `entity_bucket(0)` and the gap since the previous global record.
+#[derive(Debug, Clone, Copy)]
+pub struct Aug {
+    /// Features (`obs_dim`), stream vocabulary, entity buckets, `dt9` and text widths.
+    pub obs: usize,
+    v_type: usize,
+    v_ent: usize,
+    dt: usize,
+    txt: usize,
+}
+
+impl Aug {
+    /// `obs_aug`.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.obs + self.v_type + self.v_ent + self.dt + self.txt
+    }
+
+    /// Write `x[obs..width]` (the features `x[..obs]` are the caller's; `0` allocations).
+    pub fn write_tail(
+        &self,
+        x: &mut [f32],
+        stream: u16,
+        tenant: u32,
+        dt_s: f32,
+        text: Option<(f32, &[i8])>,
+    ) {
+        let (st, rest) = x[self.obs..self.width()].split_at_mut(self.v_type);
+        st.fill(0.0);
+        if let Some(v) = st.get_mut(usize::from(stream)) {
+            *v = 1.0;
+        }
+        let (en, rest) = rest.split_at_mut(self.v_ent);
+        en.fill(0.0);
+        if let Some(v) = en.get_mut(entity_bucket(tenant, self.v_ent)) {
+            *v = 1.0;
+        }
+        let (dt, txt) = rest.split_at_mut(self.dt);
+        if self.dt > 0 {
+            dt.copy_from_slice(&dt_features(dt_s));
+        }
+        txt.fill(0.0);
+        if let Some((scale, q)) = text {
+            for (v, &b) in txt.iter_mut().zip(q) {
+                *v = f32::from(b) * scale;
+            }
+        }
+    }
+}
+
 /// The tiers of a `memory = "hier"` champion.
 #[derive(Debug)]
 pub struct Hier {
+    pub aug: Aug,
     pub group: Tier,
     pub global: Option<Tier>,
 }
 
-/// Read the champion's memory layout (`obs_dim` / `hidden` = the entity trunk's `enc` input
-/// width and `H`; `mingru` = the champion is a `MinGRU` trunk).
+/// Read the champion's memory layout (`trunk` = the entity trunk when it is a `MinGRU`).
 ///
 /// # Errors
 /// A retired `scope.{k}` key, an unknown `memory` value, tier keys without `memory = "hier"`,
 /// a non-`MinGRU` champion, layers ≠ 1, or a missing / mis-shaped tier tensor.
-pub fn parse(
-    bytes: &[u8],
-    obs_dim: usize,
-    hidden: usize,
-    mingru: bool,
-) -> Result<Option<Hier>, PolicyError> {
+pub fn parse(bytes: &[u8], trunk: Option<&MultiHeadPolicy>) -> Result<Option<Hier>, PolicyError> {
     let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
     if payload.starts_with(&POLICY_V6_MAGIC) {
         return Ok(None);
@@ -95,10 +145,21 @@ pub fn parse(
                 None => Ok(None),
             };
         }
-        Some(key::MEMORY_HIER) if mingru => {}
-        Some(key::MEMORY_HIER) => return Err(bad("hier needs a mingru champion".into())),
+        Some(key::MEMORY_HIER) => {}
         Some(o) => return Err(bad(format!("unknown memory `{o}`"))),
     }
+    let Some(m) = trunk else {
+        return Err(bad("hier needs a mingru champion".into()));
+    };
+    let ev = m.event.as_ref();
+    let aug = Aug {
+        obs: m.obs_dim,
+        v_type: ev.map_or(0, |e| e.v_type),
+        v_ent: ev.map_or(0, |e| e.v_ent),
+        dt: ev.map_or(0, |_| EVENT_DT_FEATURES),
+        txt: ev.map_or(0, |e| e.txt_dim),
+    };
+    let (obs_dim, hidden) = (aug.width(), m.hidden);
     let width = |tier: &str| -> Result<usize, PolicyError> {
         meta.get(&key::tier_hidden(tier)).map_or(Ok(0), |v| {
             v.parse()
@@ -156,5 +217,5 @@ pub fn parse(
         }
         hb => Some(read(key::GLOBAL, hb)?),
     };
-    Ok(Some(Hier { group, global }))
+    Ok(Some(Hier { aug, group, global }))
 }

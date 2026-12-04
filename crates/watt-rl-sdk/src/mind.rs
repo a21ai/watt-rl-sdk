@@ -460,7 +460,7 @@ impl Shard {
             self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
             0.0
         } else {
-            ts_ms.saturating_sub(self.last_ts[s]).max(0) as f32 / 1000.0
+            gap_s(self.last_ts[s], ts_ms)
         };
         self.last_ts[s] = ts_ms;
         (s, dt)
@@ -473,14 +473,22 @@ impl Shard {
     }
 }
 
+/// Seconds from `prev_ms` to `ts_ms` (`≥ 0`).
+#[inline]
+fn gap_s(prev_ms: i64, ts_ms: i64) -> f32 {
+    ts_ms.saturating_sub(prev_ms).max(0) as f32 / 1000.0
+}
+
 /// Tier states of one champion: group states keyed by group id, or the one global state.
 struct TierShard {
     generation: u64,
     cap: usize,
     clock: Clock,
     states: Vec<MinGruState>,
-    /// The record features (global tier: [`Mind::observe_global`] encodes here).
-    obs: Vec<f32>,
+    /// The tier input `x` ([`hier::Aug`]) of the record being stepped.
+    x: Vec<f32>,
+    /// The global tier's previous record time (its `dt` chain).
+    last_ts: Option<i64>,
 }
 
 impl TierShard {
@@ -495,7 +503,8 @@ impl TierShard {
                 hand: 0,
             },
             states: Vec::new(),
-            obs: Vec::new(),
+            x: Vec::new(),
+            last_ts: None,
         }
     }
 
@@ -505,18 +514,19 @@ impl TierShard {
             self.generation = ch.generation;
             self.clock = Clock::new(self.cap);
             self.states = (0..self.cap).map(|_| tier.new_state()).collect();
-            self.obs = vec![0.0; ch.policy.input_dim()];
+            self.x = vec![0.0; tier.cell.obs_dim];
+            self.last_ts = None;
         }
     }
 
-    /// Step `key`'s tier state on `obs` (a fresh slot starts at zeros).
-    fn step(&mut self, tier: &Tier, key: u64, obs: &[f32]) {
+    /// Step `key`'s tier state on `self.x` (a fresh slot starts at zeros).
+    fn step(&mut self, tier: &Tier, key: u64) {
         let (s, fresh) = self.clock.slot(key);
         let st = &mut self.states[s];
         if fresh {
             st.reset();
         }
-        tier.step(obs, st);
+        tier.step(&self.x, st);
     }
 
     /// `out += y_key · fuse` when `key` has a state (else the term is zero).
@@ -641,8 +651,11 @@ impl Mind {
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
         let ext = head_ext::parse(bytes, policy.hidden(), &widths)?;
-        let mingru = matches!(policy, RuntimePolicy::MultiHead(_));
-        let hier = hier::parse(bytes, policy.input_dim(), policy.hidden(), mingru)?;
+        let trunk = match &policy {
+            RuntimePolicy::MultiHead(m) => Some(m),
+            RuntimePolicy::DeltaNet(_) => None,
+        };
+        let hier = hier::parse(bytes, trunk)?;
         let mut plans = Vec::with_capacity(heads.len());
         let mut off = 0usize;
         for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
@@ -787,7 +800,8 @@ impl Mind {
     }
 
     /// Step `key`'s state in `sh` (built for `ch`) with `e` as recurrence unit `tenant`, adding
-    /// `sh.fuse` to the trunk input, and cache every head; returns the slot (`0` allocations).
+    /// `sh.fuse` to the trunk input, and cache every head; returns the slot and `dt` (seconds
+    /// since `key`'s previous event; `0` allocations).
     fn step<E: Event>(
         &self,
         ch: &Arc<Champion>,
@@ -795,7 +809,7 @@ impl Mind {
         key: u64,
         tenant: u32,
         e: &E,
-    ) -> Result<usize, PolicyError> {
+    ) -> Result<(usize, f32), PolicyError> {
         let (s, dt_s) = sh.slot(key, e.ts_ms());
         let Shard {
             obs,
@@ -839,13 +853,14 @@ impl Mind {
                 }
             }
         }
-        Ok(s)
+        Ok((s, dt_s))
     }
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
     /// [`Self::choose`]. A global event ([`Event::global`]) goes to [`Self::observe_global`].
     /// With hierarchical memory the entity step reads the previous group / global tier
-    /// outputs, then the event's group tier steps. 0 allocations once the shards are built.
+    /// outputs, then the event's group tier steps on its [`hier::Aug`] input (the entity's
+    /// bucket and `dt`). 0 allocations once the shards are built.
     ///
     /// # Errors
     /// A policy step failure.
@@ -880,9 +895,13 @@ impl Mind {
                     gl.fuse_into(t, GLOBAL_KEY, &mut sh.fuse);
                 }
             }
-            let s = self.step(&ch, sh, entity, tenant_id(entity), e)?;
+            let tenant = tenant_id(entity);
+            let (s, dt) = self.step(&ch, sh, entity, tenant, e)?;
             if let Some((h, g, gs)) = &mut grp {
-                gs.step(&h.group, *g, &sh.obs);
+                let n = h.aug.obs;
+                gs.x[..n].copy_from_slice(&sh.obs[..n]);
+                h.aug.write_tail(&mut gs.x, e.kind(), tenant, dt, e.text());
+                gs.step(&h.group, *g);
             }
             let cache = sh.cache_of(s);
             match (self.heads.first(), ch.plans.first()) {
@@ -909,26 +928,25 @@ impl Mind {
         Ok(())
     }
 
-    /// Step the global tier with `e` (no entity, no heads); a no-op unless the champion has a
-    /// global tier (`memory = "hier"`, `global.hidden > 0`). 0 allocations once built.
+    /// Step the global tier with `e` (no entity, no heads) on its [`hier::Aug`] input
+    /// (`entity_bucket(0)`, `dt` since the previous global record); a no-op unless the
+    /// champion has a global tier (`global.hidden > 0`). 0 allocations once built.
     ///
     /// # Errors
     /// None today (kept for symmetry with [`Self::observe`]).
     pub fn observe_global<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let ch = self.current();
-        let Some(t) = ch.hier.as_ref().and_then(|h| h.global.as_ref()) else {
+        let Some((h, t)) = ch.hier.as_ref().and_then(|h| Some((h, h.global.as_ref()?))) else {
             return Ok(());
         };
-        let mut guard = lock(&self.global);
-        let gl = &mut *guard;
+        let mut gl = lock(&self.global);
         gl.ensure(&ch, t);
-        let n = E::OBS_DIM.min(gl.obs.len());
-        e.encode(&mut gl.obs[..n]);
-        let (s, fresh) = gl.clock.slot(GLOBAL_KEY);
-        if fresh {
-            gl.states[s].reset();
-        }
-        t.step(&gl.obs, &mut gl.states[s]);
+        let ts = e.ts_ms();
+        let dt = gl.last_ts.map_or(0.0, |p| gap_s(p, ts));
+        gl.last_ts = Some(ts);
+        e.encode(&mut gl.x[..E::OBS_DIM.min(h.aug.obs)]);
+        h.aug.write_tail(&mut gl.x, e.kind(), 0, dt, e.text());
+        gl.step(t, GLOBAL_KEY);
         Ok(())
     }
 
