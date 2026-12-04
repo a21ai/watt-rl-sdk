@@ -7,6 +7,3 @@ description = "Dogfood: the Watt meta-optimizer written as a Watt-RL project on 
 
 [dependencies]
 watt = { path = "../watt" }
-
-[dev-dependencies]
-watt-rl-sdk = { path = "../watt-rl-sdk" }

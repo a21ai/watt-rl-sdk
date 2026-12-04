@@ -153,3 +153,71 @@ pub fn from_file(path: &str) -> Result<Vec<Run>, String> {
         &watt_rl_sdk::wire::parse_ledger_rows(&text).map_err(|e| e.to_string())?,
     ))
 }
+
+/// A ledger project's whole `main` (`<bin> [--local <ledger.json> <out_dir>]`): see
+/// [`crate::main`], over [`fetch`] and [`from_file`].
+///
+/// # Errors
+/// See [`crate::cli`].
+pub fn main(
+    project: impl for<'a> Fn(&'a [Run]) -> crate::Project<&'a [Run]>,
+) -> Result<(), String> {
+    crate::main(project, fetch, from_file)
+}
+
+/// A synthetic ledger for examples, tests and `--local` dry runs: three models (one of them
+/// `deltanet`, one on `m3-max`), one run a day for 40 days, in reverse order. A run that grows
+/// the model is promoted, one that shrinks it is rejected, every 9th run fails (`oom`), the
+/// rest are held.
+#[must_use]
+pub fn synthetic() -> Vec<LedgerRow> {
+    use watt_rl_sdk::schema::TrainJobSpec;
+    use watt_rl_sdk::wire::{Direction, LedgerKind};
+    let mut rows = Vec::new();
+    for (m, (project, model)) in (0i64..).zip([("p-a", "Alpha"), ("p-b", "Beta"), ("p-c", "Gamma")])
+    {
+        let mut hidden = 64u32;
+        for d in 0..40i64 {
+            let step = (d + m) % 4;
+            let (next_hidden, verdict) = match step {
+                0 => (hidden * 2, Verdict::Promoted),
+                1 => (hidden / 2, Verdict::Rejected),
+                _ => (hidden, Verdict::Held),
+            };
+            let verdict = if d % 9 == 8 { Verdict::Failed } else { verdict };
+            hidden = next_hidden.clamp(32, 512);
+            let mut job = TrainJobSpec::wt02_default(project, 0);
+            if let Some(w) = job.wt02.as_mut() {
+                w.hidden = Some(hidden);
+                w.layers = Some(4);
+                w.epochs = u32::try_from(8 + step).ok();
+                w.lr = Some(1.8e-3);
+                w.arch = Some(if m == 1 { "deltanet" } else { "mingru" }.to_string());
+            }
+            let mut r = LedgerRow::new(LedgerKind::Experiment, project, model, "main");
+            r.ts_ms = 1_780_000_000_000 + d * 86_400_000 + m * 3_600_000;
+            r.generation = u64::try_from(d).ok();
+            r.experiment_seq = r.generation;
+            r.verdict = Some(verdict);
+            r.baseline = Some(0.70);
+            r.direction = Some(Direction::HigherIsBetter);
+            if verdict == Verdict::Failed {
+                r.reason = Some("oom".into());
+            } else {
+                r.score = Some(if verdict == Verdict::Promoted {
+                    0.72
+                } else {
+                    0.69
+                });
+                r.incumbent_score = Some(0.70);
+            }
+            r.job_spec = Some(job.to_json());
+            r.hardware = Some(if m == 2 { "m3-max" } else { "rtx4090" }.into());
+            r.gpu_minutes = Some(f64::from(hidden) / 16.0);
+            r.rows = Some(90_000);
+            rows.push(r);
+        }
+    }
+    rows.reverse(); // any order in, stream order out
+    rows
+}

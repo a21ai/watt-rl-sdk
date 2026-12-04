@@ -22,6 +22,7 @@
 //!     .sync()?;
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 extern crate self as watt;
@@ -32,7 +33,9 @@ pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event};
 pub use watt_rl_sdk::mind::{Head, Mind};
-pub use watt_rl_sdk::schema::spec::Scope;
+pub use watt_rl_sdk::schema::score::HeadLabels;
+use watt_rl_sdk::schema::score::SlotEvent;
+pub use watt_rl_sdk::schema::spec::{ProjectSpec, Scope};
 
 /// Paths the derives expand to. Not part of the API.
 #[doc(hidden)]
@@ -231,4 +234,102 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.query)
     }
+}
+
+/// A project's whole `main`: `<bin> [--local <events.json> <out_dir>]`. Without `--local` it
+/// syncs `project` over `fetch()`; with it, builds offline from `load(<events.json>)`.
+///
+/// # Errors
+/// See [`cli`].
+pub fn main<E: Event>(
+    project: impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
+    fetch: fn() -> Result<Vec<E>, String>,
+    load: fn(&str) -> Result<Vec<E>, String>,
+) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("{}", cli(&args, project, fetch, load)?);
+    Ok(())
+}
+
+/// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
+/// offline, `dataset <version>` after a sync).
+///
+/// # Errors
+/// Loading, fetching, building or syncing failed.
+pub fn cli<E: Event>(
+    args: &[String],
+    project: impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
+    fetch: fn() -> Result<Vec<E>, String>,
+    load: fn(&str) -> Result<Vec<E>, String>,
+) -> Result<String, String> {
+    if let [flag, file, dir] = args {
+        if flag == "--local" {
+            let (spec, tape) = project(&load(file)?).build_local(dir.as_ref())?;
+            return Ok(format!(
+                "{} records, spec {}",
+                tape.n_records(),
+                spec.version_id()
+            ));
+        }
+    }
+    let synced = project(&fetch()?).sync()?;
+    Ok(format!("dataset {}", synced.dataset.version_id))
+}
+
+/// Every head's labels per entity (entity id order, events in stream order), computed exactly
+/// as `watt-train` computes them from the tape; the window of the last event ends at `end_ms`.
+///
+/// # Errors
+/// An invalid spec.
+pub fn labels<E: Event>(
+    spec: &ProjectSpec,
+    rows: &[E],
+    end_ms: i64,
+) -> Result<Vec<(u64, Vec<HeadLabels>)>, String> {
+    let compiled = spec.compile().map_err(|e| e.to_string())?;
+    let mut by: BTreeMap<u64, Vec<(u16, i64, Vec<f32>)>> = BTreeMap::new();
+    for e in rows {
+        let mut slot = vec![0.0f32; E::OBS_DIM];
+        e.encode(&mut slot);
+        by.entry(e.entity())
+            .or_default()
+            .push((e.kind(), e.ts_ms(), slot));
+    }
+    Ok(by
+        .into_iter()
+        .map(|(entity, evs)| {
+            let slots: Vec<SlotEvent<'_>> = evs
+                .iter()
+                .map(|(kind, ts_ms, f)| SlotEvent {
+                    schema: &spec.events,
+                    kind: *kind,
+                    ts_ms: *ts_ms,
+                    features: f,
+                })
+                .collect();
+            (entity, compiled.labels(&slots, end_ms))
+        })
+        .collect())
+}
+
+/// How many events each head labels (over every entity of [`labels`]).
+///
+/// # Errors
+/// See [`labels`].
+pub fn label_counts<E: Event>(
+    spec: &ProjectSpec,
+    rows: &[E],
+    end_ms: i64,
+) -> Result<Vec<usize>, String> {
+    let mut counts = vec![0; spec.head_names().len()];
+    for (_, heads) in labels(spec, rows, end_ms)? {
+        for (n, h) in counts.iter_mut().zip(&heads) {
+            *n += match h {
+                HeadLabels::Outcome(l) | HeadLabels::Rank(l) => l.iter().flatten().count(),
+                HeadLabels::Act(l) => l.iter().flatten().count(),
+                HeadLabels::FactoredAct(l) => l.iter().flatten().count(),
+            };
+        }
+    }
+    Ok(counts)
 }
