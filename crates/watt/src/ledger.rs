@@ -64,6 +64,10 @@ pub struct Run {
     pub lr: Option<f64>,
     pub epochs: Option<u32>,
     pub gpu_minutes: Option<f64>,
+    /// On a `Promoted` event, the chained Intelligence-Elo the promotion gained: the row's
+    /// `intelligence_elo` minus the same capability's previous live promotion (0 for the first
+    /// and for corrected promotions), the units of `heuristic_elo` (one implementation:
+    /// [`watt_rl_sdk::planner::chained_elo_gains`]). `None` on every other event.
     pub elo_delta: Option<f64>,
     pub elo_per_gpu_min: Option<f64>,
     pub score: Option<f64>,
@@ -201,7 +205,7 @@ pub fn runs(rows: &[LedgerRow]) -> Vec<Run> {
                 .and_then(|v| Kind::from_name(v.as_str()))
                 .unwrap_or(Kind::Evaluated),
         };
-        let elo_delta = r.gain.filter(|_| kind == Kind::Promoted);
+        let elo_delta = (kind == Kind::Promoted).then_some(r.elo_gain);
         let per_min = elo_delta.map(|g| g / row.gpu_minutes.unwrap_or(1.0).max(1.0));
         let done = Run {
             ts_ms: row.ts_ms,
@@ -314,15 +318,18 @@ pub fn main(
 /// A synthetic ledger for examples, tests and `--local` dry runs: three models (one of them
 /// `deltanet`, one on `m3-max`), one run a day for 40 days, in reverse order. A run that grows
 /// the model is promoted, one that shrinks it is rejected, every 9th run fails (`oom`), the
-/// rest are held. Odd days log a planner propensity (an exploring sweep's draw).
+/// rest are held. Odd days log a planner propensity (an exploring sweep's draw). Scored rows
+/// carry Mission Control's chained `intelligence_elo` (the model's Elo at its last promotion
+/// plus the candidate's lockbox Elo gain over the incumbent); promotions score 0.71 to 0.73.
 #[must_use]
 pub fn synthetic() -> Vec<LedgerRow> {
     use watt_rl_sdk::schema::TrainJobSpec;
-    use watt_rl_sdk::wire::{Direction, LedgerKind};
+    use watt_rl_sdk::wire::{intelligence_elo, Direction, LedgerKind};
     let mut rows = Vec::new();
     for (m, (project, model)) in (0i64..).zip([("p-a", "Alpha"), ("p-b", "Beta"), ("p-c", "Gamma")])
     {
         let mut hidden = 64u32;
+        let mut chain = 1000.0;
         for d in 0..40i64 {
             let step = (d + m) % 4;
             let (next_hidden, verdict) = match step {
@@ -351,12 +358,19 @@ pub fn synthetic() -> Vec<LedgerRow> {
             if verdict == Verdict::Failed {
                 r.reason = Some("oom".into());
             } else {
-                r.score = Some(if verdict == Verdict::Promoted {
-                    0.72
+                let score = if verdict == Verdict::Promoted {
+                    0.71 + 0.01 * f64::from(u8::try_from(d % 3).unwrap_or(0))
                 } else {
                     0.69
-                });
+                };
+                let elo = |s| intelligence_elo(s, 0.70, None, Direction::HigherIsBetter);
+                let candidate = chain + elo(score) - elo(0.70);
+                if verdict == Verdict::Promoted {
+                    chain = candidate;
+                }
+                r.score = Some(score);
                 r.incumbent_score = Some(0.70);
+                r.intelligence_elo = Some(candidate);
             }
             r.job_spec = Some(job.to_json());
             r.hardware = Some(if m == 2 { "m3-max" } else { "rtx4090" }.into());

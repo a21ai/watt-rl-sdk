@@ -317,7 +317,9 @@ crate::field::wire_object! {
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct Wt02Overrides ("wt02.candidates") {
         /// Unique in the job, `[A-Za-z0-9_-]{1,64}`. Names the candidate's artifacts
-        /// (`candidate-<name>.wrl6`, `eval-<name>.json`) and its ledger rows (`<job>#<name>`).
+        /// (`candidate-<name>.wrl6`, `eval-<name>.json` = its training summary,
+        /// `job_eval-<name>.json` = its `JobEval`, `disagreements-<name>.json`) and its ledger
+        /// rows (`<job>#<name>`).
         name: String,
         arch: Option<String>,
         hidden: Option<u32>,

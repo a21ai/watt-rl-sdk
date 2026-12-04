@@ -953,6 +953,17 @@ mod cli {
             assert!(ok && one.lines().count() == 2, "{cmd} --help: {one}");
             assert!(one.starts_with(&format!("watt-rl {cmd} ")));
         }
+        let (ok, carts, _) = cli(&["cartridge", "--help"], &[]);
+        for sub in ["new", "check", "sim"] {
+            assert!(
+                ok && carts.contains(&format!("watt-rl cartridge {sub} ")),
+                "{carts}"
+            );
+            assert!(all.contains(&format!("watt-rl cartridge {sub} ")));
+        }
+        assert_eq!(carts.lines().count(), 6, "{carts}");
+        let (ok, _, err) = cli(&["cartridge", "build"], &[]);
+        assert!(!ok && err.contains("cartridge new|check|sim"), "{err}");
         let (ok, _, err) = cli(&[], &[]);
         assert!(!ok && err.contains("--help"));
         assert!(!all.contains("backtest"), "MC has no backtest route");
@@ -1659,6 +1670,291 @@ mod cli {
         assert!(
             n(get(&heads[0], "labelled")) > 0.0 && n(get(&heads[0], "positives")) > 0.0,
             "{out}"
+        );
+    }
+
+    /// `watt-rl cartridge new <name> --dir <d> --sdk-path <workspace crates/watt> --json`.
+    fn cartridge_new(name: &str, d: &std::path::Path) -> (bool, String, String) {
+        let sdk = concat!(env!("CARGO_MANIFEST_DIR"), "/../watt");
+        let dir = d.display().to_string();
+        cli(
+            &[
+                "cartridge",
+                "new",
+                name,
+                "--dir",
+                &dir,
+                "--sdk-path",
+                sdk,
+                "--json",
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn cartridge_new_scaffolds_a_cdylib_and_never_overwrites() {
+        let d = tmp("cart_new").join("walker");
+        let (ok, out, err) = cartridge_new("walker", &d);
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        let files: Vec<&str> = arr(get(&v, "files")).iter().map(s).collect();
+        assert_eq!(
+            files,
+            ["Cargo.toml", "src/lib.rs", "README.md", ".gitignore"]
+        );
+        let toml = std::fs::read_to_string(d.join("Cargo.toml")).unwrap();
+        assert!(toml.contains("crate-type = [\"cdylib\"]") && toml.contains("watt = { path = \""));
+        let lib = watt_client::init::cartridge_lib("walker");
+        assert!(arr(get(&v, "next"))
+            .iter()
+            .any(|c| s(c)
+                == format!("watt-rl cartridge check {lib} [--spec <project>/tape/spec.json]")));
+        let (ok, text, _) = cli(
+            &[
+                "cartridge",
+                "new",
+                "w2",
+                "--dir",
+                &tmp("cart_new2").join("w2").display().to_string(),
+                "--sdk-rev",
+                "wip/next",
+            ],
+            &[],
+        );
+        assert!(
+            ok && text.starts_with("created w2 in ") && text.contains("cargo build --release"),
+            "{text}"
+        );
+        let (ok, out, _) = cartridge_new("walker", &d);
+        assert!(!ok && out.contains("not empty"), "{out}");
+    }
+
+    #[test]
+    fn cartridge_check_reports_a_missing_library_as_a_failing_row() {
+        let d = tmp("cart_missing");
+        let lib = d.join("libnope.dylib").display().to_string();
+        let (ok, out, _) = cli(&["cartridge", "check", &lib, "--json"], &[]);
+        assert!(!ok, "a failed check exits non-zero: {out}");
+        let v = parse(out.trim()).unwrap();
+        assert!(matches!(get(&v, "pass"), Value::Bool(false)), "{out}");
+        let rows = arr(get(&v, "checks"));
+        let sym = rows
+            .iter()
+            .find(|r| s(get(r, "check")) == "symbols")
+            .unwrap();
+        assert!(s(get(sym, "detail")).contains("libnope.dylib"), "{out}");
+        let (ok, text, _) = cli(&["cartridge", "check", &lib, "--act-sizes", "2,x"], &[]);
+        assert!(!ok && text.is_empty(), "{text}");
+        let (_, text, _) = cli(&["cartridge", "check", &lib], &[]);
+        let sym = text.lines().find(|l| l.starts_with("symbols ")).unwrap();
+        assert!(sym.contains(" FAIL ") && text.ends_with("FAIL\n"), "{text}");
+    }
+
+    #[test]
+    fn check_flags_bad_widths_nans_and_nondeterminism() {
+        use watt_client::sim::{check, Check, CheckPlan};
+        use watt_rl_sdk::env::MultiActionEnv;
+        use watt_rl_sdk::rng::Rng;
+        /// Writes `width` slots; `nan_at` poisons a step; `drift` ignores the seed's rng.
+        struct Env {
+            width: usize,
+            nan_at: Option<u32>,
+            drift: u32,
+            t: u32,
+            seed: u64,
+        }
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        impl MultiActionEnv for Env {
+            fn obs_dim(&self) -> usize {
+                8
+            }
+            fn num_action_heads(&self) -> usize {
+                1
+            }
+            fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) {
+                self.t = 0;
+                obs[..self.width].fill(self.seed as f32);
+            }
+            fn step(&mut self, a: &[i32], rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
+                self.t += 1;
+                let noise = if self.drift > 0 {
+                    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f32
+                } else {
+                    rng.next_f32()
+                };
+                obs[..self.width].fill(noise);
+                let r = if self.nan_at == Some(self.t) {
+                    f32::NAN
+                } else {
+                    a[0] as f32
+                };
+                (r, self.t.is_multiple_of(10), false)
+            }
+        }
+        let plan = CheckPlan {
+            act_sizes: vec![2],
+            obs_dim: Some(3),
+            levels: vec![1, 2],
+            steps: 50,
+            seed: 4,
+        };
+        let run = |width, nan_at, drift| {
+            let mut rows: Vec<Check> = Vec::new();
+            check(
+                |seed, _| {
+                    Ok(Env {
+                        width,
+                        nan_at,
+                        drift,
+                        t: 0,
+                        seed,
+                    })
+                },
+                &plan,
+                |c| rows.push(c),
+            );
+            rows
+        };
+        let good = run(3, None, 0);
+        let names: Vec<&str> = good.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "reset",
+                "step",
+                "act sizes",
+                "reset",
+                "step",
+                "act sizes",
+                "determinism"
+            ]
+        );
+        assert!(good.iter().all(|c| c.ok), "{good:#?}");
+        let wide = run(4, None, 0);
+        assert!(
+            !wide[0].ok && wide[0].detail.contains("the spec's width is 3"),
+            "{wide:?}"
+        );
+        assert_eq!(wide.len(), 1, "a failed reset ends the check");
+        let nan = run(3, Some(7), 0);
+        assert!(
+            !nan[1].ok && nan[1].detail.contains("step 6: reward NaN"),
+            "{nan:?}"
+        );
+        let drift = run(3, None, 1);
+        let det = drift.last().unwrap();
+        assert!(
+            !det.ok && det.detail.contains("trajectories differ"),
+            "{det:?}"
+        );
+        let mut rows = Vec::new();
+        check(|_, _| Err::<Env, _>("boom".into()), &plan, |c| rows.push(c));
+        assert_eq!(
+            (rows.len(), rows[0].ok, rows[0].detail.as_str()),
+            (1, false, "param0 1: boom")
+        );
+    }
+
+    /// Builds a scaffolded cartridge with cargo and checks it through `watt-rl cartridge check`
+    /// (passing, against the fixture spec, and after a panic is put in its `step`) and
+    /// `cartridge sim`: `cargo test -p watt-client --test client -- --ignored cartridge_built`.
+    /// Shares `target/tmp/cartridge-target` across runs.
+    #[test]
+    #[ignore = "builds the generated cartridge with cargo (slow on a cold target dir)"]
+    fn cartridge_built_checks_and_sims() {
+        let d = tmp("cart_e2e").join("walker");
+        let (ok, _, err) = cartridge_new("walker", &d);
+        assert!(ok, "{err}");
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cartridge-target");
+        let cargo = |args: &[&str]| {
+            let o = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(args)
+                .current_dir(&d)
+                .env("CARGO_TARGET_DIR", &target)
+                .output()
+                .unwrap();
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert!(o.status.success(), "cargo {args:?}:\n{all}");
+            all
+        };
+        let test = cargo(&["test", "-j", "4"]);
+        assert!(
+            test.contains("test tests::episodes_end_and_repeat_per_seed ... ok"),
+            "{test}"
+        );
+        cargo(&["build", "--release", "-j", "4"]);
+        let lib = target
+            .join(watt_client::init::cartridge_lib("walker").trim_start_matches("target/"))
+            .display()
+            .to_string();
+        let (ok, text, err) = cli(
+            &[
+                "cartridge",
+                "check",
+                &lib,
+                "--obs-dim",
+                "3",
+                "--act-sizes",
+                "3",
+            ],
+            &[],
+        );
+        println!("$ watt-rl cartridge check {lib} --obs-dim 3 --act-sizes 3\n{text}{err}");
+        assert!(ok && text.ends_with("PASS\n"), "{text}{err}");
+        let f = fixture("cart_e2e");
+        let spec = f.join("spec.json").display().to_string();
+        let (ok, text, err) = cli(&["cartridge", "check", &lib, "--spec", &spec], &[]);
+        println!("$ watt-rl cartridge check {lib} --spec spec.json\n{text}{err}");
+        assert!(
+            ok && text.contains("param0 3: obs width 3, finite"),
+            "{text}{err}"
+        );
+        let (ok, text, err) = cli(
+            &[
+                "cartridge",
+                "sim",
+                "--spec",
+                &spec,
+                "--cartridge",
+                &lib,
+                "--episodes",
+                "20",
+            ],
+            &[],
+        );
+        println!(
+            "$ watt-rl cartridge sim --spec spec.json --cartridge {lib} --episodes 20\n{text}{err}"
+        );
+        assert!(ok && text.contains("uniform_random"), "{text}{err}");
+        // An env with fewer choices than declared panics; the check survives and says where.
+        let src = d.join("src/lib.rs");
+        let code = std::fs::read_to_string(&src).unwrap().replace(
+            "actions[0].clamp(0, 2) - 1",
+            "[-1, 0, 1][usize::try_from(actions[0]).unwrap()]",
+        );
+        std::fs::write(&src, code).unwrap();
+        cargo(&["build", "--release", "-j", "4"]);
+        let (ok, text, err) = cli(
+            &[
+                "cartridge",
+                "check",
+                &lib,
+                "--obs-dim",
+                "3",
+                "--act-sizes",
+                "5",
+            ],
+            &[],
+        );
+        println!("$ watt-rl cartridge check {lib} --obs-dim 3 --act-sizes 5   # after the panic edit\n{text}{err}");
+        assert!(
+            !ok && text.contains("aborted") && text.contains("index out of bounds"),
+            "{text}{err}"
         );
     }
 }

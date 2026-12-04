@@ -365,10 +365,25 @@ pub fn model_file(candidate: Option<&str>) -> String {
     )
 }
 
-/// The eval document: `eval.json`, or `eval-<name>.json` for a packed candidate.
+/// The trainer's `--eval-out` file: `eval.json`, or `eval-<name>.json` for a packed candidate,
+/// where it is that candidate's training summary (`{"ok":false,"candidate",..,"error"}` when
+/// it failed), not its `JobEval`: that is [`job_eval_file`].
 #[must_use]
 pub fn eval_file(candidate: Option<&str>) -> String {
     candidate.map_or_else(|| "eval.json".to_string(), |n| format!("eval-{n}.json"))
+}
+
+/// A packed candidate's `JobEval` (`JobEval.candidate = name`): `job_eval-<name>.json`, posted
+/// by sandboxd after that candidate's lockbox release; absent for a failed candidate.
+#[must_use]
+pub fn job_eval_file(candidate: &str) -> String {
+    format!("job_eval-{candidate}.json")
+}
+
+/// A packed candidate's `JobDisagreements`: `disagreements-<name>.json`.
+#[must_use]
+pub fn disagreements_file(candidate: &str) -> String {
+    format!("disagreements-{candidate}.json")
 }
 
 /// Default `timeout_secs` when a request omits it (matches Mission Control).
@@ -593,7 +608,8 @@ impl TrainJobSpec {
     }
 
     /// A packed job's candidates as single-model jobs: named `<job>#<candidate>`, overrides
-    /// applied, writing [`model_file`] and [`eval_file`] of the candidate. Empty when unpacked.
+    /// applied, writing [`model_file`] and [`eval_file`] (its training summary) of the
+    /// candidate. Empty when unpacked.
     #[must_use]
     pub fn candidate_jobs(&self) -> Vec<Self> {
         let Some(c) = &self.wt02 else {

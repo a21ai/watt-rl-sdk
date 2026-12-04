@@ -1667,6 +1667,10 @@ mod packed {
             (model_file(None), eval_file(None)),
             ("candidate.wrl6".into(), "eval.json".into())
         );
+        assert_eq!(
+            (job_eval_file("c0"), disagreements_file("c0")),
+            ("job_eval-c0.json".into(), "disagreements-c0.json".into())
+        );
     }
 
     #[test]

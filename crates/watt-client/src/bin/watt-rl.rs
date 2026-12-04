@@ -30,6 +30,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
     ("relabel", "--tape <dir> --spec <spec.json> [--strict]", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10)]", "N evenly spaced records, fields decoded, with feature_names for the slot"),
+    ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
+    ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
+    ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
     ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "--job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
@@ -46,7 +49,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 /// `watt-rl --help` (every command) or `watt-rl <command> --help` (one).
 fn help(cmd: Option<&str>) -> String {
     let mut out = String::new();
-    for (name, usage, what) in COMMANDS.iter().filter(|c| cmd.is_none_or(|n| n == c.0)) {
+    // `cartridge --help` prints every `cartridge ..` entry.
+    let of = |c: &str| c.split(' ').next().unwrap_or(c).to_string();
+    for (name, usage, what) in COMMANDS.iter().filter(|c| cmd.is_none_or(|n| n == of(c.0))) {
         let _ = writeln!(
             out,
             "{}\n    {what}",
@@ -65,10 +70,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let as_json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        let cmd = args
-            .first()
-            .map(String::as_str)
-            .filter(|c| !c.starts_with('-') && COMMANDS.iter().any(|x| x.0 == *c));
+        let cmd = args.first().map(String::as_str).filter(|c| {
+            !c.starts_with('-') && COMMANDS.iter().any(|x| x.0.split(' ').next() == Some(*c))
+        });
         emit(&help(cmd));
         return ExitCode::SUCCESS;
     }
@@ -80,9 +84,10 @@ fn main() -> ExitCode {
             } else {
                 render(cmd, &out)
             });
-            // `relabel --strict`: a gate for CI and scripts.
+            // `relabel --strict` and `cartridge check`: gates for CI and scripts.
             let strict = cmd == "relabel" && args.iter().any(|a| a == "--strict");
-            if strict && out.contains("\"warning\":") {
+            let failed_check = cmd == "cartridge" && out.contains("\"pass\":false");
+            if (strict && out.contains("\"warning\":")) || failed_check {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -117,6 +122,13 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("relabel") => relabel(rest),
         Some("export") => export(rest),
         Some("sim") => sim(rest),
+        Some("cartridge") => match rest.first().map(String::as_str) {
+            Some("new") => cartridge_new(&rest[1..]),
+            Some("check") if std::env::var_os(CHECK_CHILD).is_some() => check_child(&rest[1..]),
+            Some("check") => cartridge_check(&rest[1..]),
+            Some("sim") => sim(&rest[1..]),
+            _ => Err("usage: watt-rl cartridge new|check|sim ...; watt-rl cartridge --help".into()),
+        },
         Some("bench") => bench(rest),
         Some("audit") => audit(rest),
         Some("runs") => runs(rest),
@@ -134,10 +146,63 @@ fn run(args: &[String]) -> Result<String, String> {
 /// `init <project> [--dir D] [--sdk-path P | --sdk-rev R]`: scaffold a project; the files
 /// written and the commands to run next.
 fn init(args: &[String]) -> Result<String, String> {
-    use watt_client::init::{scaffold, SdkSource};
     let name = pos(args, 0)?;
     let dir = opt(args, "--dir").unwrap_or_else(|| name.to_string());
-    let sdk = match (opt(args, "--sdk-path"), opt(args, "--sdk-rev")) {
+    let sdk = sdk_source(args)?;
+    let files = watt_client::init::scaffold(name, std::path::Path::new(&dir), &sdk)?;
+    let next = [
+        format!("cd {dir}"),
+        "cargo test".to_string(),
+        "cargo run -- --local data/events.json tape".to_string(),
+        "watt-rl relabel --tape tape --spec tape/spec.json".to_string(),
+        format!(
+            "cargo run   # sync: key in ~/.config/watt/{name}.key, R2 in ~/.config/watt/r2.env"
+        ),
+    ];
+    Ok(scaffolded(name, &dir, &sdk, &files, &next))
+}
+
+/// `cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]`: scaffold a cartridge crate;
+/// the files written and the commands to run next.
+fn cartridge_new(args: &[String]) -> Result<String, String> {
+    let name = pos(args, 0)?;
+    let dir = opt(args, "--dir").unwrap_or_else(|| name.to_string());
+    let sdk = sdk_source(args)?;
+    let files = watt_client::init::scaffold_cartridge(name, std::path::Path::new(&dir), &sdk)?;
+    let lib = watt_client::init::cartridge_lib(name);
+    let next = [
+        format!("cd {dir}"),
+        "cargo test".to_string(),
+        "cargo build --release".to_string(),
+        format!("watt-rl cartridge check {lib} [--spec <project>/tape/spec.json]"),
+        format!("watt-rl cartridge sim --spec <project>/tape/spec.json --cartridge {lib}"),
+    ];
+    Ok(scaffolded(name, &dir, &sdk, &files, &next))
+}
+
+/// `init` / `cartridge new`'s reply.
+fn scaffolded(
+    name: &str,
+    dir: &str,
+    sdk: &watt_client::init::SdkSource,
+    files: &[&str],
+    next: &[String],
+) -> String {
+    let list = |xs: &mut dyn Iterator<Item = &str>| xs.map(js).collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"project\":{},\"dir\":{},\"watt\":{},\"files\":[{}],\"next\":[{}]}}",
+        js(name),
+        js(dir),
+        js(&sdk.dep()),
+        list(&mut files.iter().copied()),
+        list(&mut next.iter().map(String::as_str)),
+    )
+}
+
+/// `--sdk-path P` (a checkout's `crates/watt`) or `--sdk-rev R`, else this version's release.
+fn sdk_source(args: &[String]) -> Result<watt_client::init::SdkSource, String> {
+    use watt_client::init::SdkSource;
+    Ok(match (opt(args, "--sdk-path"), opt(args, "--sdk-rev")) {
         (Some(_), Some(_)) => return Err("give --sdk-path or --sdk-rev, not both".into()),
         (Some(p), None) => {
             let abs = std::fs::canonicalize(&p).map_err(|e| format!("--sdk-path {p}: {e}"))?;
@@ -150,26 +215,7 @@ fn init(args: &[String]) -> Result<String, String> {
         }
         (None, Some(r)) => SdkSource::Rev(r),
         (None, None) => SdkSource::release(),
-    };
-    let files = scaffold(name, std::path::Path::new(&dir), &sdk)?;
-    let next = [
-        format!("cd {dir}"),
-        "cargo test".to_string(),
-        "cargo run -- --local data/events.json tape".to_string(),
-        "watt-rl relabel --tape tape --spec tape/spec.json".to_string(),
-        format!(
-            "cargo run   # sync: key in ~/.config/watt/{name}.key, R2 in ~/.config/watt/r2.env"
-        ),
-    ];
-    let list = |xs: &[&str]| xs.iter().map(|x| js(x)).collect::<Vec<_>>().join(",");
-    Ok(format!(
-        "{{\"project\":{},\"dir\":{},\"watt\":{},\"files\":[{}],\"next\":[{}]}}",
-        js(name),
-        js(&dir),
-        js(&sdk.dep()),
-        list(&files),
-        list(&next.iter().map(String::as_str).collect::<Vec<_>>()),
-    ))
+    })
 }
 
 fn init_text(v: &Value, out: &mut String) {
@@ -291,8 +337,12 @@ fn render(cmd: &str, out: &str) -> String {
         return format!("{out}\n");
     };
     let mut s = String::new();
-    if cmd == "init" {
+    if cmd == "init" || (cmd == "cartridge" && field(&v, "files").is_some()) {
         init_text(&v, &mut s);
+        return s;
+    }
+    if cmd == "cartridge" && field(&v, "checks").is_some() {
+        check_text(&v, &mut s);
         return s;
     }
     if cmd == "runs" {
@@ -1747,18 +1797,7 @@ fn sim(args: &[String]) -> Result<String, String> {
     let max_steps: u32 = opt_num(args, "--max-steps", 10_000)?;
     let seed: u64 = opt_num(args, "--seed", 0)?;
     let obs_dim: usize = opt_num(args, "--obs-dim", spec.events.obs_dim as usize)?;
-    let act_sizes: Vec<i32> = spec
-        .acts
-        .iter()
-        .flat_map(|a| {
-            if a.factors.is_empty() {
-                vec![a.choices.len()]
-            } else {
-                a.factors.iter().map(|f| f.choices.len()).collect()
-            }
-        })
-        .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
-        .collect();
+    let act_sizes = act_sizes(&spec);
     let param = sim.curriculum.first();
     let (levels, warning) = match (opt(args, "--param0"), param) {
         (Some(p), _) => (
@@ -1769,8 +1808,9 @@ fn sim(args: &[String]) -> Result<String, String> {
         (None, None) => (vec![0], None),
     };
     let mut rows = Vec::new();
+    let cart = cabi::Lib::open(&lib, &prefix)?;
     for &p0 in &levels {
-        let mut env = cabi::Cartridge::open(&lib, &prefix, seed, p0, obs_dim, act_sizes.len())?;
+        let mut env = cart.create(seed, p0, obs_dim, act_sizes.len())?;
         let r = watt_client::sim::rollout(&mut env, &act_sizes, episodes, max_steps, seed);
         let s = r.stats();
         rows.push(format!(
@@ -1797,6 +1837,182 @@ fn sim(args: &[String]) -> Result<String, String> {
         warning.map_or(String::new(), |w| format!("\"warning\":{},", js(&w))),
         rows.join(",")
     ))
+}
+
+/// Action heads of a spec's acts: each act's choices (each factor's for a factored act), in
+/// spec order.
+fn act_sizes(spec: &ProjectSpec) -> Vec<i32> {
+    spec.acts
+        .iter()
+        .flat_map(|a| {
+            if a.factors.is_empty() {
+                vec![a.choices.len()]
+            } else {
+                a.factors.iter().map(|f| f.choices.len()).collect()
+            }
+        })
+        .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+        .collect()
+}
+
+// ------------------------------------------------------------------------------- cartridge check
+
+/// Set in the child `cartridge check` runs the probe in.
+const CHECK_CHILD: &str = "WATT_RL_CHECK_CHILD";
+
+/// `cartridge check <lib> ...`: run the probe ([`check_child`]) in a child process, so a
+/// cartridge that panics (an abort across `extern "C"`) or crashes becomes a failing row with
+/// its panic message instead of killing the command. `{"pass", "checks": [..]}`.
+fn cartridge_check(args: &[String]) -> Result<String, String> {
+    let lib = pos(args, 0)?;
+    let exe = std::env::current_exe().map_err(|e| format!("watt-rl: {e}"))?;
+    let o = std::process::Command::new(exe)
+        .args(["cartridge", "check"])
+        .args(args.iter().filter(|a| *a != "--json"))
+        .arg("--json")
+        .env(CHECK_CHILD, "1")
+        .output()
+        .map_err(|e| format!("cartridge check: {e}"))?;
+    let (mut rows, mut done, mut pass) = (Vec::new(), false, true);
+    let mut last = "load".to_string();
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let Ok(v) = json::parse(line) else { continue };
+        if let Some(e) = field(&v, "error").and_then(scalar) {
+            return Err(e);
+        }
+        if field(&v, "done").is_some() {
+            done = true;
+            continue;
+        }
+        pass &= matches!(field(&v, "ok"), Some(Value::Bool(true)));
+        last = field(&v, "check").and_then(scalar).unwrap_or_default();
+        rows.push(line.to_string());
+    }
+    if !done {
+        let err = String::from_utf8_lossy(&o.stderr);
+        // A Rust panic: `thread .. panicked at <file>:<line>:` then the message.
+        let mut lines = err.lines().skip_while(|l| !l.contains("panicked at"));
+        let why = match (lines.next(), lines.next()) {
+            (Some(at), Some(msg)) => format!("{msg} ({})", at.trim()),
+            _ => err
+                .lines()
+                .last()
+                .map_or_else(|| format!("{}", o.status), str::to_string),
+        };
+        rows.push(check_row(
+            "aborted",
+            false,
+            &format!("the cartridge aborted the process after `{last}`: {why}"),
+        ));
+        pass = false;
+    }
+    Ok(format!(
+        "{{\"cartridge\":{},\"pass\":{pass},\"checks\":[{}]}}",
+        js(lib),
+        rows.join(",")
+    ))
+}
+
+fn check_row(check: &str, ok: bool, detail: &str) -> String {
+    format!(
+        "{{\"check\":{},\"ok\":{ok},\"detail\":{}}}",
+        js(check),
+        js(detail)
+    )
+}
+
+/// The probe: one JSON row per check on stdout as soon as it is decided, then `{"done":true}`.
+fn check_child(args: &[String]) -> Result<String, String> {
+    let lib = pos(args, 0)?.to_string();
+    let prefix = opt(args, "--prefix").unwrap_or_else(|| "watt_env".into());
+    let row = |c: &str, ok: bool, d: &str| emit(&format!("{}\n", check_row(c, ok, d)));
+    let mut plan = watt_client::sim::CheckPlan {
+        steps: opt_num(args, "--steps", 200)?,
+        seed: opt_num(args, "--seed", 0)?,
+        ..Default::default()
+    };
+    if opt(args, "--spec").is_some() {
+        let spec = load_spec(args)?;
+        plan.act_sizes = act_sizes(&spec);
+        plan.obs_dim = Some(spec.events.obs_dim as usize);
+        match spec.simulator.as_ref().map(|s| s.curriculum.first()) {
+            None => row(
+                "simulator",
+                false,
+                "the spec declares no simulator (.simulator(..))",
+            ),
+            Some(None) => row("simulator", true, "no curriculum: param0 0"),
+            Some(Some(p)) => {
+                let (l, warning) = levels(p);
+                match &warning {
+                    Some(w) => row("curriculum", false, w),
+                    None => row("curriculum", true, &format!("`{}`: param0 {l:?}", p.name)),
+                }
+                plan.levels = l;
+            }
+        }
+    }
+    if let Some(sizes) = opt(args, "--act-sizes") {
+        plan.act_sizes = sizes
+            .split(',')
+            .map(|n| n.trim().parse().map_err(|_| format!("--act-sizes: `{n}`")))
+            .collect::<Result<_, _>>()?;
+    }
+    if let Some(d) = opt(args, "--obs-dim") {
+        plan.obs_dim = Some(d.parse().map_err(|_| "--obs-dim needs a number")?);
+    }
+    if let Some(p) = opt(args, "--param0") {
+        plan.levels = vec![p.parse().map_err(|_| "--param0 needs an integer")?];
+    }
+    match cabi::Lib::open(&lib, &prefix) {
+        Err(e) => row("symbols", false, &e),
+        Ok(cart) => {
+            row(
+                "symbols",
+                true,
+                &format!("{prefix}_create, _free, _reset, _step"),
+            );
+            if plan.act_sizes.is_empty() {
+                row(
+                    "act sizes",
+                    true,
+                    "unknown (no --spec or --act-sizes): one head, always action 0",
+                );
+            }
+            let (obs, heads) = (plan.obs_dim.unwrap_or(0), plan.act_sizes.len().max(1));
+            watt_client::sim::check(
+                |seed, p0| cart.create(seed, p0, obs, heads),
+                &plan,
+                |c| row(&c.name, c.ok, &c.detail),
+            );
+        }
+    }
+    Ok("{\"done\":true}".into())
+}
+
+/// `cartridge check` text: one row per check, then PASS or FAIL.
+fn check_text(v: &Value, out: &mut String) {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_default();
+    let header: Vec<String> = ["check", "result", "detail"].map(String::from).to_vec();
+    let rows = match field(v, "checks") {
+        Some(Value::Arr(a)) => a.as_slice(),
+        _ => &[],
+    };
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let ok = matches!(field(r, "ok"), Some(Value::Bool(true)));
+            vec![
+                s(r, "check"),
+                if ok { "pass" } else { "FAIL" }.into(),
+                s(r, "detail"),
+            ]
+        })
+        .collect();
+    let _ = writeln!(out, "cartridge {}", s(v, "cartridge"));
+    grid(&header, &cells, 0, out);
+    let pass = matches!(field(v, "pass"), Some(Value::Bool(true)));
+    out.push_str(if pass { "PASS\n" } else { "FAIL\n" });
 }
 
 /// The cartridge ABI passes one `i32 param0`: the levels are the parameter's `lo`, `center`
@@ -1837,12 +2053,25 @@ mod cabi {
     /// Extra observation room past the declared width: a cartridge writing a wider obs than
     /// declared must not write out of bounds.
     const OBS_SLACK: usize = 4096;
+    /// Action entries passed per step (zeros past the declared heads): a cartridge reading
+    /// more heads than declared must not read out of bounds.
+    const MAX_HEADS: usize = 256;
 
     type CreateFn = unsafe extern "C" fn(u64, i32) -> *mut c_void;
     type FreeFn = unsafe extern "C" fn(*mut c_void);
     type ResetFn = unsafe extern "C" fn(*mut c_void, *mut f32);
     type StepFn = unsafe extern "C" fn(*mut c_void, *const i32, *mut f32, *mut f32, *mut u8);
 
+    /// A loaded cartridge library: its four entry points (never unloaded).
+    pub struct Lib {
+        create: CreateFn,
+        free: FreeFn,
+        reset: ResetFn,
+        step: StepFn,
+        name: String,
+    }
+
+    /// One env instance of a [`Lib`].
     pub struct Cartridge {
         env: *mut c_void,
         free: FreeFn,
@@ -1850,6 +2079,7 @@ mod cabi {
         step: StepFn,
         obs_dim: usize,
         heads: usize,
+        actions: Vec<i32>,
     }
 
     // SAFETY: the env handle is owned by this value and only used through `&mut self`.
@@ -1867,15 +2097,10 @@ mod cabi {
         }
     }
 
-    impl Cartridge {
-        pub fn open(
-            lib: &str,
-            prefix: &str,
-            seed: u64,
-            param0: i32,
-            obs_dim: usize,
-            heads: usize,
-        ) -> Result<Self, String> {
+    impl Lib {
+        /// `dlopen` the library and resolve `{prefix}_create/_free/_reset/_step` (every
+        /// missing one is named).
+        pub fn open(lib: &str, prefix: &str) -> Result<Self, String> {
             let c = |s: &str| CString::new(s).map_err(|_| format!("`{s}` contains NUL"));
             let path = c(lib)?;
             // SAFETY: loading a project's own cartridge, as `watt-train ppo-cabi` does; the
@@ -1885,32 +2110,54 @@ mod cabi {
                 if h.is_null() {
                     return Err(format!("{lib}: {}", last_error()));
                 }
-                let sym = |name: &str| -> Result<*mut c_void, String> {
+                let mut syms = [std::ptr::null_mut::<c_void>(); 4];
+                let mut missing = Vec::new();
+                for (p, name) in syms.iter_mut().zip(["create", "free", "reset", "step"]) {
                     let full = c(&format!("{prefix}_{name}"))?;
-                    let p = dlsym(h, full.as_ptr());
+                    *p = dlsym(h, full.as_ptr());
                     if p.is_null() {
-                        Err(format!("{lib}: missing symbol {prefix}_{name}"))
-                    } else {
-                        Ok(p)
+                        missing.push(format!("{prefix}_{name}"));
                     }
-                };
-                let create = std::mem::transmute::<*mut c_void, CreateFn>(sym("create")?);
-                let free = std::mem::transmute::<*mut c_void, FreeFn>(sym("free")?);
-                let reset = std::mem::transmute::<*mut c_void, ResetFn>(sym("reset")?);
-                let step = std::mem::transmute::<*mut c_void, StepFn>(sym("step")?);
-                let env = create(seed, param0);
-                if env.is_null() {
-                    return Err(format!("{lib}: {prefix}_create returned NULL"));
+                }
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "{lib}: missing symbol {} (export_cabi_env! exports watt_env_*; \
+                         other prefixes need --prefix)",
+                        missing.join(", ")
+                    ));
                 }
                 Ok(Self {
-                    env,
-                    free,
-                    reset,
-                    step,
-                    obs_dim,
-                    heads,
+                    create: std::mem::transmute::<*mut c_void, CreateFn>(syms[0]),
+                    free: std::mem::transmute::<*mut c_void, FreeFn>(syms[1]),
+                    reset: std::mem::transmute::<*mut c_void, ResetFn>(syms[2]),
+                    step: std::mem::transmute::<*mut c_void, StepFn>(syms[3]),
+                    name: lib.to_string(),
                 })
             }
+        }
+
+        /// A new env (`create(seed, param0)`) observing `obs_dim` values over `heads` heads.
+        pub fn create(
+            &self,
+            seed: u64,
+            param0: i32,
+            obs_dim: usize,
+            heads: usize,
+        ) -> Result<Cartridge, String> {
+            // SAFETY: `create` is the library's documented constructor.
+            let env = unsafe { (self.create)(seed, param0) };
+            if env.is_null() {
+                return Err(format!("{}: create returned NULL", self.name));
+            }
+            Ok(Cartridge {
+                env,
+                free: self.free,
+                reset: self.reset,
+                step: self.step,
+                obs_dim,
+                heads: heads.min(MAX_HEADS),
+                actions: vec![0; MAX_HEADS],
+            })
         }
     }
 
@@ -1929,16 +2176,21 @@ mod cabi {
             self.heads
         }
         fn reset(&mut self, _rng: &mut Rng, obs: &mut [f32]) {
+            assert!(obs.len() >= self.obs_dim + OBS_SLACK);
             // SAFETY: `obs` holds `obs_dim + OBS_SLACK` floats.
             unsafe { (self.reset)(self.env, obs.as_mut_ptr()) }
         }
         fn step(&mut self, actions: &[i32], _rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
+            assert!(obs.len() >= self.obs_dim + OBS_SLACK);
+            let n = actions.len().min(MAX_HEADS);
+            self.actions[..n].copy_from_slice(&actions[..n]);
+            self.actions[n..].fill(0);
             let (mut reward, mut done) = (0.0f32, 0u8);
-            // SAFETY: as in `reset`; `actions` has one entry per head.
+            // SAFETY: as in `reset`; `self.actions` holds `MAX_HEADS` entries.
             unsafe {
                 (self.step)(
                     self.env,
-                    actions.as_ptr(),
+                    self.actions.as_ptr(),
                     obs.as_mut_ptr(),
                     &mut reward,
                     &mut done,
@@ -1951,6 +2203,7 @@ mod cabi {
 
 #[cfg(not(unix))]
 mod cabi {
+    pub struct Lib;
     pub struct Cartridge;
     impl watt_rl_sdk::env::MultiActionEnv for Cartridge {
         fn obs_dim(&self) -> usize {
@@ -1969,9 +2222,12 @@ mod cabi {
             (0.0, true, false)
         }
     }
-    impl Cartridge {
-        pub fn open(_: &str, _: &str, _: u64, _: i32, _: usize, _: usize) -> Result<Self, String> {
-            Err("watt-rl sim loads cartridges with dlopen (unix only)".into())
+    impl Lib {
+        pub fn open(_: &str, _: &str) -> Result<Self, String> {
+            Err("watt-rl loads cartridges with dlopen (unix only)".into())
+        }
+        pub fn create(&self, _: u64, _: i32, _: usize, _: usize) -> Result<Cartridge, String> {
+            Err("watt-rl loads cartridges with dlopen (unix only)".into())
         }
     }
 }

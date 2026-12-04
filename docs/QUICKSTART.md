@@ -301,6 +301,12 @@ watt-rl relabel --tape <dir> --spec <spec.json> [--strict]
     label counts per head under the current spec (no training); --strict: exit non-zero on any warning
 watt-rl export --tape <dir> --spec <spec.json> [--sample N (10)]
     N evenly spaced records, fields decoded, with feature_names for the slot
+watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
+    scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics
+watt-rl cartridge check <lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
+    load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
+watt-rl cartridge sim (same as sim)
+    an alias for sim
 watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
     run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
 watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
@@ -323,7 +329,6 @@ watt-rl version
     this binary's git sha and build date (also --version)
 watt-rl self-update
     point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases
-Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
 ```
 
 **`outcome try` grammar.** The query is the text form of an outcome: paste the Rust builder
@@ -370,31 +375,24 @@ the action it is choosing; `Mind` applies that mask for you when the champion sa
 | `audit --eval <eval.json>` | A job's eval document: `GET /v1/train/jobs/{id}/eval` with your API key. `audit --job <id>` fetches the disagreements directly. |
 | `sim --cartridge <lib>` | Your simulator compiled as a `cdylib` with `export_cabi_env!` (below); the spec names it with `.simulator(..)`. |
 
-A cartridge (`Cargo.toml`: `[lib] crate-type = ["cdylib"]`; the same `watt` dependency as the
-project, nothing else):
+**Cartridges** (a simulator for an act: Watt trains the act's policy on it, then promotes on
+real outcomes only). The CLI writes and checks everything but the dynamics:
 
-```rust
-use watt::{export_cabi_env, CartridgeEnv, Rng}; // also CartridgeMultiEnv, CartridgeStep
-
-pub struct Amm { t: u32 }
-
-impl CartridgeEnv for Amm {
-    fn create(_seed: u64, _param0: i32) -> Self { Self { t: 0 } } // param0: a curriculum level
-    fn obs_dim(&self) -> usize { 4 }
-    fn num_actions(&self) -> usize { 3 }                          // the act's choices
-    fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) { self.t = 0; obs.fill(0.0); }
-    fn step(&mut self, a: i32, _: &mut Rng, obs: &mut [f32]) -> (f32, bool) {
-        self.t += 1;
-        obs[0] = a as f32;
-        (if a == 0 { 1.0 } else { 0.0 }, self.t >= 100)           // (reward, done)
-    }
-}
-
-export_cabi_env!(Amm); // exports watt_env_create / _free / _reset / _step
+```sh
+watt-rl cartridge new acme-amm          # crate: cdylib, one CartridgeMultiEnv, export_cabi_env!, tests
+cd acme-amm && cargo test               # edit src/lib.rs: OBS_DIM, ACT_SIZES, create / reset / step_ext
+cargo build --release                   # target/release/libacme_amm.dylib (.so on Linux)
+watt-rl cartridge check target/release/libacme_amm.dylib --spec ../acme/tape/spec.json
+watt-rl cartridge sim --spec ../acme/tape/spec.json --cartridge target/release/libacme_amm.dylib
 ```
 
-`cargo build --release`, then `watt-rl sim --spec spec.json --cartridge
-target/release/libacme_amm.dylib` (`.so` on Linux).
+`cartridge check` prints a pass/fail table and exits 1 on a fail: the four `watt_env_*`
+symbols; per curriculum level (`param0` = the spec's first curriculum parameter's `lo`,
+`center`, `hi`, rounded) the observation width (equal to the spec's) and finite values after
+`reset` and 200 random steps; each act's largest choice stepping cleanly; the same seed
+replaying bit for bit. It runs the cartridge in a child process, so a panic in `step` is a
+failing `aborted` row with the panic message. The project declares the cartridge with
+`.act(..).simulator("acme-amm").reward_terms(&[..]).curriculum("level", center, lo, hi)`.
 
 **Try** (`try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']`, operator
 key) trains on an edited copy of the project's spec: it fetches the spec Watt has, replaces that
