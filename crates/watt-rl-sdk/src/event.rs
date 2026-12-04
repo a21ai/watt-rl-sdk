@@ -295,6 +295,7 @@ pub fn shard_json(shard: &[u8], schema: &EventSchema, limit: usize) -> Result<St
         for f in &schema.fields {
             let v = match f.ty {
                 FieldType::Number => ev.number(&f.name).map(|x| x.to_string()),
+                FieldType::Bool => ev.number(&f.name).map(|x| (x > 0.5).to_string()),
                 FieldType::Category => ev.category(&f.name).map(|c| {
                     let mut s = String::new();
                     watt_train_schema::json::push_str(&mut s, c);
