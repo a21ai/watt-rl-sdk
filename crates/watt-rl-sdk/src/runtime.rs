@@ -598,6 +598,78 @@ impl RuntimePolicy {
         }
     }
 
+    /// Zero-allocation adaptive-depth looped recurrence (`v0.9.4`, Early-Exit TTC).
+    ///
+    /// Runs between `min_loops` and `max_loops` (clamped `1..=8`) refinement passes on the same
+    /// observation and exits early once the max absolute output delta across consecutive passes
+    /// drops strictly below `delta_threshold`. Works on all existing `WRL6`/`WRL7` (`MultiHead`),
+    /// `MinGru`, `DeltaNet`, and `WST1` (`SetTransformer`/`QuantizedSetTransformer`) models with
+    /// zero trainer changes and **`0` heap allocations**.
+    pub fn step_adaptive(
+        &self,
+        obs: &[f32],
+        state: &mut RuntimeState,
+        min_loops: u8,
+        max_loops: u8,
+        delta_threshold: f32,
+        logits_out: &mut [f32],
+    ) -> Result<AdaptiveStepReport, PolicyError> {
+        let out_dim = self.output_dim();
+        if logits_out.len() < out_dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "logits_out len {} < output_dim {out_dim}",
+                logits_out.len()
+            )));
+        }
+        let min_l = min_loops.clamp(1, 8);
+        let max_l = max_loops.clamp(min_l, 8);
+        let thresh = delta_threshold.max(0.0);
+        let cmp_dim = out_dim.min(64);
+        let mut prev = [0.0f32; 64];
+        let mut value = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let mut loops_used = 0u8;
+
+        for tick in 1..=max_l {
+            let budget = match self {
+                Self::SetTransformer(_) | Self::QuantizedSetTransformer(_) => {
+                    ComputeBudget::looped(tick.min(4))
+                }
+                _ => ComputeBudget::fast(),
+            };
+            let (v, _rep) = self.step_vector(obs, state, budget, &mut logits_out[..out_dim])?;
+            value = v;
+            loops_used = tick;
+
+            if tick == 1 {
+                prev[..cmp_dim].copy_from_slice(&logits_out[..cmp_dim]);
+                if max_l == 1 {
+                    max_delta = 0.0;
+                    break;
+                }
+            } else {
+                let mut d_max = 0.0f32;
+                for (&cur, p) in logits_out[..cmp_dim].iter().zip(prev[..cmp_dim].iter_mut()) {
+                    let d = (cur - *p).abs();
+                    if d > d_max {
+                        d_max = d;
+                    }
+                    *p = cur;
+                }
+                max_delta = d_max;
+                if tick >= min_l && max_delta < thresh {
+                    break;
+                }
+            }
+        }
+
+        Ok(AdaptiveStepReport {
+            loops_used,
+            max_delta,
+            value,
+        })
+    }
+
     /// Zero-allocation Best-of-K candidate search (`budget.best_of_k` capped to `1..=16`) over
     /// `n_candidates` row-major `[n_candidates * input_dim]` feature vectors.
     ///
@@ -642,6 +714,290 @@ impl RuntimePolicy {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Telemetry returned by [`RuntimePolicy::step_adaptive`] (`v0.9.4`, `0` allocations).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AdaptiveStepReport {
+    /// Actual number of refinement passes executed (`min_loops..=max_loops`).
+    pub loops_used: u8,
+    /// Max absolute output delta between the last two passes (`0.0` when `loops_used == 1`).
+    pub max_delta: f32,
+    /// Critic value estimate from the final pass.
+    pub value: f32,
+}
+
+/// Ensemble value statistics returned by [`EnsemblePolicy::step_lcb`] / [`EnsemblePolicy::step_head_lcb`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EnsembleValueSummary {
+    pub mean_value: f32,
+    pub std_value: f32,
+    pub lcb_value: f32,
+}
+
+/// Zero-allocation World-Model / Policy Ensemble (`v0.9.4`) with conservative LCB (`mean - beta * std`).
+///
+/// Wraps `K` [`RuntimePolicy`] instances (which may even mix architectures such as `WRL6`,
+/// `DeltaNet`, and `WST1`) with preallocated per-member states and Welford scratch buffers so
+/// every live step computes per-output `mean`, `std`, and `lcb(beta)` with **`0` heap allocations**.
+#[derive(Debug, Clone)]
+pub struct EnsemblePolicy {
+    policies: Vec<RuntimePolicy>,
+    states: Vec<RuntimeState>,
+    scratch: Vec<f32>,
+    welford_mean: Vec<f32>,
+    welford_m2: Vec<f32>,
+    input_dim: usize,
+    output_dim: usize,
+    num_heads: usize,
+}
+
+impl EnsemblePolicy {
+    /// Build a validated [`EnsemblePolicy`] from `K >= 1` policies sharing `input_dim` and head shapes.
+    pub fn new(policies: Vec<RuntimePolicy>, max_entities: usize) -> Result<Self, PolicyError> {
+        if policies.is_empty() {
+            return Err(PolicyError::InvalidShape(
+                "EnsemblePolicy requires at least 1 policy".into(),
+            ));
+        }
+        let input_dim = policies[0].input_dim();
+        let output_dim = policies[0].output_dim();
+        let num_heads = policies[0].num_heads();
+        let mut max_head_dim = output_dim.max(1);
+        for h in 0..num_heads {
+            if let Some(d) = policies[0].head_output_dim(h) {
+                max_head_dim = max_head_dim.max(d);
+            }
+        }
+        for (idx, p) in policies.iter().enumerate().skip(1) {
+            if p.input_dim() != input_dim {
+                return Err(PolicyError::InvalidShape(format!(
+                    "EnsemblePolicy member {idx} input_dim {} != member 0 input_dim {input_dim}",
+                    p.input_dim()
+                )));
+            }
+            if p.output_dim() != output_dim {
+                return Err(PolicyError::InvalidShape(format!(
+                    "EnsemblePolicy member {idx} output_dim {} != member 0 output_dim {output_dim}",
+                    p.output_dim()
+                )));
+            }
+            if p.num_heads() != num_heads {
+                return Err(PolicyError::InvalidShape(format!(
+                    "EnsemblePolicy member {idx} num_heads {} != member 0 num_heads {num_heads}",
+                    p.num_heads()
+                )));
+            }
+            for h in 0..num_heads {
+                if p.head_output_dim(h) != policies[0].head_output_dim(h) {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "EnsemblePolicy member {idx} head {h} dim {:?} != member 0 dim {:?}",
+                        p.head_output_dim(h),
+                        policies[0].head_output_dim(h)
+                    )));
+                }
+            }
+        }
+        let states = policies.iter().map(|p| p.new_state(max_entities)).collect();
+        Ok(Self {
+            policies,
+            states,
+            scratch: vec![0.0f32; max_head_dim],
+            welford_mean: vec![0.0f32; max_head_dim],
+            welford_m2: vec![0.0f32; max_head_dim],
+            input_dim,
+            output_dim,
+            num_heads,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.policies.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn input_dim(&self) -> usize {
+        self.input_dim
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn output_dim(&self) -> usize {
+        self.output_dim
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
+        self.policies.first().and_then(|p| p.head_output_dim(head_idx))
+    }
+
+    /// Reset recurrent state across all `K` ensemble members (`0` heap allocations).
+    #[inline]
+    pub fn reset(&mut self) {
+        for st in &mut self.states {
+            st.reset();
+        }
+    }
+
+    /// Step all `K` ensemble members on primary head `0` and compute per-output `mean`, `std`,
+    /// and conservative `lcb = mean - beta * std` with **`0` heap allocations**.
+    pub fn step_lcb(
+        &mut self,
+        obs: &[f32],
+        budget: ComputeBudget,
+        beta: f32,
+        mean_out: &mut [f32],
+        std_out: &mut [f32],
+        lcb_out: &mut [f32],
+    ) -> Result<EnsembleValueSummary, PolicyError> {
+        self.step_head_lcb(0, obs, budget, beta, mean_out, std_out, lcb_out)
+    }
+
+    /// Step all `K` ensemble members on `head_idx` and compute per-output `mean`, `std`, and
+    /// conservative `lcb = mean - beta * std` with **`0` heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_head_lcb(
+        &mut self,
+        head_idx: usize,
+        obs: &[f32],
+        budget: ComputeBudget,
+        beta: f32,
+        mean_out: &mut [f32],
+        std_out: &mut [f32],
+        lcb_out: &mut [f32],
+    ) -> Result<EnsembleValueSummary, PolicyError> {
+        let Some(dim) = self.head_output_dim(head_idx) else {
+            return Err(PolicyError::InvalidShape(format!(
+                "EnsemblePolicy head_idx {head_idx} out of range (num_heads={})",
+                self.num_heads
+            )));
+        };
+        if mean_out.len() < dim || std_out.len() < dim || lcb_out.len() < dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "EnsemblePolicy output buffers too small for head {head_idx} dim {dim}"
+            )));
+        }
+        self.welford_mean[..dim].fill(0.0);
+        self.welford_m2[..dim].fill(0.0);
+        let mut v_mean = 0.0f32;
+        let mut v_m2 = 0.0f32;
+
+        let k = self.policies.len();
+        for (i, (pol, st)) in self.policies.iter().zip(self.states.iter_mut()).enumerate() {
+            let (v, _rep) =
+                pol.step_head(head_idx, obs, st, budget, &mut self.scratch[..dim])?;
+            let n = (i + 1) as f32;
+            let inv_n = 1.0 / n;
+            let dv = v - v_mean;
+            v_mean += dv * inv_n;
+            v_m2 += dv * (v - v_mean);
+
+            for ((&x, m), m2) in self.scratch[..dim]
+                .iter()
+                .zip(self.welford_mean[..dim].iter_mut())
+                .zip(self.welford_m2[..dim].iter_mut())
+            {
+                let d = x - *m;
+                *m += d * inv_n;
+                *m2 += d * (x - *m);
+            }
+        }
+
+        let inv_k = 1.0 / (k as f32);
+        let b = beta.max(0.0);
+        for ((((&m, &m2), mo), so), lo) in self.welford_mean[..dim]
+            .iter()
+            .zip(self.welford_m2[..dim].iter())
+            .zip(mean_out[..dim].iter_mut())
+            .zip(std_out[..dim].iter_mut())
+            .zip(lcb_out[..dim].iter_mut())
+        {
+            let sd = (m2 * inv_k).max(0.0).sqrt();
+            *mo = m;
+            *so = sd;
+            *lo = m - b * sd;
+        }
+        let std_value = (v_m2 * inv_k).max(0.0).sqrt();
+        Ok(EnsembleValueSummary {
+            mean_value: v_mean,
+            std_value,
+            lcb_value: v_mean - b * std_value,
+        })
+    }
+
+    /// Project a secondary head `head_idx` across all `K` members from their current states
+    /// without re-stepping the trunks (`0` heap allocations).
+    pub fn head_lcb(
+        &mut self,
+        head_idx: usize,
+        beta: f32,
+        mean_out: &mut [f32],
+        std_out: &mut [f32],
+        lcb_out: &mut [f32],
+    ) -> Result<usize, PolicyError> {
+        let Some(dim) = self.head_output_dim(head_idx) else {
+            return Err(PolicyError::InvalidShape(format!(
+                "EnsemblePolicy head_idx {head_idx} out of range (num_heads={})",
+                self.num_heads
+            )));
+        };
+        if mean_out.len() < dim || std_out.len() < dim || lcb_out.len() < dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "EnsemblePolicy output buffers too small for head {head_idx} dim {dim}"
+            )));
+        }
+        self.welford_mean[..dim].fill(0.0);
+        self.welford_m2[..dim].fill(0.0);
+
+        let k = self.policies.len();
+        for (i, (pol, st)) in self.policies.iter().zip(self.states.iter()).enumerate() {
+            pol.head_logits(head_idx, st, &mut self.scratch[..dim])?;
+            let inv_n = 1.0 / ((i + 1) as f32);
+            for ((&x, m), m2) in self.scratch[..dim]
+                .iter()
+                .zip(self.welford_mean[..dim].iter_mut())
+                .zip(self.welford_m2[..dim].iter_mut())
+            {
+                let d = x - *m;
+                *m += d * inv_n;
+                *m2 += d * (x - *m);
+            }
+        }
+
+        let inv_k = 1.0 / (k as f32);
+        let b = beta.max(0.0);
+        for ((((&m, &m2), mo), so), lo) in self.welford_mean[..dim]
+            .iter()
+            .zip(self.welford_m2[..dim].iter())
+            .zip(mean_out[..dim].iter_mut())
+            .zip(std_out[..dim].iter_mut())
+            .zip(lcb_out[..dim].iter_mut())
+        {
+            let sd = (m2 * inv_k).max(0.0).sqrt();
+            *mo = m;
+            *so = sd;
+            *lo = m - b * sd;
+        }
+        Ok(dim)
     }
 }
 
@@ -844,6 +1200,11 @@ mod tests {
             symlog_critic: false,
             critic_bins: 1,
             schema_hash: 0x55AA,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
             enc_w: vec![0.1; hidden * obs_dim],
             enc_b: vec![0.05; hidden],
             layers: vec![DeltaNetLayer {
@@ -852,6 +1213,8 @@ mod tests {
                 w_out: vec![0.05; hidden * hidden],
                 b_out: vec![0.0; hidden],
             }],
+            swa_layers: Vec::new(),
+            moe_layers: Vec::new(),
             heads: vec![
                 DecisionHead::with_kind("act0", HeadKind::Discrete, 3, hidden, vec![0.2; 3 * hidden], vec![0.1, -0.1, 0.2]).unwrap(),
                 DecisionHead::with_kind("reg1", HeadKind::Continuous, 2, hidden, vec![0.15; 2 * hidden], vec![1.0, -0.5]).unwrap(),
@@ -906,5 +1269,105 @@ mod tests {
             RuntimePolicy::from_bytes_verified(&stamped, 0x77BB, obs_dim, false).unwrap();
         assert_eq!(pol_wmd.arch_name(), "deltanet");
         assert_eq!(meta_wmd.schema_hash, 0x77BB);
+    }
+
+    #[test]
+    fn runtime_policy_step_adaptive_exits_early_when_converged() {
+        // Constant-bias head with zero recurrent weights converges immediately on tick 2 (delta == 0.0).
+        let mh = MultiHeadPolicy {
+            obs_dim: 4,
+            hidden: 8,
+            num_layers: 1,
+            enc_w: vec![0.0; 8 * 4],
+            enc_b: vec![0.0; 8],
+            layers_interleaved: vec![0.0; 3 * 8 * 8],
+            layers_bias: vec![0.0; 3 * 8],
+            heads: vec![DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                3,
+                8,
+                vec![0.0; 3 * 8],
+                vec![1.0, 2.0, 3.0],
+            )
+            .unwrap()],
+            value_w: vec![0.0; 8],
+            value_b: 0.75,
+        };
+        let pol = RuntimePolicy::MultiHead(mh);
+        let mut st = pol.new_state(1);
+        let mut out = [0.0f32; 3];
+        let rep = pol
+            .step_adaptive(&[0.5; 4], &mut st, 1, 6, 1e-3, &mut out)
+            .unwrap();
+        assert_eq!(rep.loops_used, 2, "should exit on tick 2 when delta == 0");
+        assert!(rep.max_delta < 1e-6);
+        assert!((rep.value - 0.75).abs() < 1e-6);
+        assert!((out[2] - 3.0).abs() < 1e-6);
+
+        // With min_loops=4, runs at least 4 passes even when converged.
+        let rep_min = pol
+            .step_adaptive(&[0.5; 4], &mut st, 4, 6, 1e-3, &mut out)
+            .unwrap();
+        assert_eq!(rep_min.loops_used, 4);
+    }
+
+    #[test]
+    fn ensemble_policy_computes_exact_mean_std_and_lcb() {
+        // Build 3 deterministic MultiHead policies with known constant outputs:
+        // member 0 -> [1.0, 10.0], value = 2.0
+        // member 1 -> [3.0, 10.0], value = 4.0
+        // member 2 -> [5.0, 10.0], value = 6.0
+        // Expected: mean = [3.0, 10.0], std = [sqrt(8/3), 0.0], lcb(beta=2.0) = [3 - 2*sqrt(8/3), 10.0]
+        let mk = |b0: f32, b1: f32, vb: f32| {
+            RuntimePolicy::MultiHead(MultiHeadPolicy {
+                obs_dim: 4,
+                hidden: 8,
+                num_layers: 1,
+                enc_w: vec![0.0; 8 * 4],
+                enc_b: vec![0.0; 8],
+                layers_interleaved: vec![0.0; 3 * 8 * 8],
+                layers_bias: vec![0.0; 3 * 8],
+                heads: vec![
+                    DecisionHead::with_kind("h0", HeadKind::Continuous, 2, 8, vec![0.0; 2 * 8], vec![b0, b1])
+                        .unwrap(),
+                    DecisionHead::with_kind("h1", HeadKind::Continuous, 1, 8, vec![0.0; 8], vec![b0 * 2.0])
+                        .unwrap(),
+                ],
+                value_w: vec![0.0; 8],
+                value_b: vb,
+            })
+        };
+        let mut ens = EnsemblePolicy::new(
+            vec![mk(1.0, 10.0, 2.0), mk(3.0, 10.0, 4.0), mk(5.0, 10.0, 6.0)],
+            1,
+        )
+        .unwrap();
+        assert_eq!(ens.len(), 3);
+        let mut mean = [0.0f32; 2];
+        let mut std = [0.0f32; 2];
+        let mut lcb = [0.0f32; 2];
+        let vs = ens
+            .step_lcb(&[0.0; 4], ComputeBudget::fast(), 2.0, &mut mean, &mut std, &mut lcb)
+            .unwrap();
+        let expected_sd = (8.0f32 / 3.0).sqrt();
+        assert!((mean[0] - 3.0).abs() < 1e-5);
+        assert!((mean[1] - 10.0).abs() < 1e-5);
+        assert!((std[0] - expected_sd).abs() < 1e-5);
+        assert!(std[1].abs() < 1e-6);
+        assert!((lcb[0] - (3.0 - 2.0 * expected_sd)).abs() < 1e-5);
+        assert!((lcb[1] - 10.0).abs() < 1e-5);
+        assert!((vs.mean_value - 4.0).abs() < 1e-5);
+        assert!((vs.std_value - expected_sd).abs() < 1e-5);
+        assert!((vs.lcb_value - (4.0 - 2.0 * expected_sd)).abs() < 1e-5);
+
+        // Secondary head projection without re-stepping
+        let mut m1 = [0.0f32; 1];
+        let mut s1 = [0.0f32; 1];
+        let mut l1 = [0.0f32; 1];
+        assert_eq!(ens.head_lcb(1, 1.0, &mut m1, &mut s1, &mut l1).unwrap(), 1);
+        assert!((m1[0] - 6.0).abs() < 1e-5);
+        assert!((s1[0] - 2.0 * expected_sd).abs() < 1e-5);
+        assert!((l1[0] - (6.0 - 2.0 * expected_sd)).abs() < 1e-5);
     }
 }

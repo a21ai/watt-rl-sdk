@@ -7,8 +7,9 @@ use watt_rl_sdk::{
     confusion_at_threshold, doubly_robust_estimate, expected_calibration_error, fit_temperature,
     ips_estimate, snips_estimate, softmax_sample_with_propensity, CapabilityMode,
     CapabilityRegistry, ComputeBudget, CtxFamily, DecisionHead, DeltaNetLayer, DeltaNetPolicy,
-    HeadKind, LcbGate, MultiHeadPolicy, ObservationFrame, OpsCapability, ProposedAction,
-    RecordKind, Rng, RuntimePolicy, SetTransformer, TapeRecordBuilder, TapeRecordRef,
+    EnsemblePolicy, HeadKind, LcbGate, MoeExpert, MoeFfn, MultiHeadPolicy, ObservationFrame,
+    OpsCapability, ProposedAction, RecordKind, Rng, RuntimePolicy, SetTransformer, SwaLayer,
+    TapeRecordBuilder, TapeRecordRef,
 };
 
 #[global_allocator]
@@ -54,22 +55,54 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let pol_q8 = RuntimePolicy::QuantizedSetTransformer(st_model.quantize_q8());
     let mut st_q8 = pol_q8.new_state(4);
     let dn_pd = 3 * 16 + 2 * 4;
+    let mk_moe = || MoeFfn {
+        router_w: vec![0.05; 4 * 16],
+        router_b: vec![0.0; 4],
+        experts: (0..4)
+            .map(|_| MoeExpert {
+                w1: vec![0.03; 16 * 16],
+                b1: vec![0.0; 16],
+                w2: vec![0.03; 16 * 16],
+                b2: vec![0.0; 16],
+            })
+            .collect(),
+        moe_ff: 16,
+        top_k: 2,
+    };
     let pol_dn = RuntimePolicy::DeltaNet(DeltaNetPolicy {
         obs_dim: 8,
         hidden: 16,
         n_heads: 4,
-        num_layers: 1,
+        num_layers: 2,
         symlog_critic: false,
         critic_bins: 1,
         schema_hash: 0,
+        attn_every: 2,
+        attn_window: 8,
+        moe_experts: 4,
+        moe_top_k: 2,
+        moe_ff: 16,
         enc_w: vec![0.05; 16 * 8],
         enc_b: vec![0.0; 16],
-        layers: vec![DeltaNetLayer {
-            w_in: vec![0.02; dn_pd * 16],
-            b_in: vec![0.0; dn_pd],
-            w_out: vec![0.02; 16 * 16],
-            b_out: vec![0.0; 16],
-        }],
+        layers: vec![
+            DeltaNetLayer {
+                w_in: vec![0.02; dn_pd * 16],
+                b_in: vec![0.0; dn_pd],
+                w_out: vec![0.02; 16 * 16],
+                b_out: vec![0.0; 16],
+            },
+            DeltaNetLayer::default(),
+        ],
+        swa_layers: vec![
+            None,
+            Some(SwaLayer {
+                qkv_w: vec![0.02; 3 * 16 * 16],
+                qkv_b: vec![0.0; 3 * 16],
+                w_out: vec![0.02; 16 * 16],
+                b_out: vec![0.0; 16],
+            }),
+        ],
+        moe_layers: vec![Some(mk_moe()), Some(mk_moe())],
         heads: vec![
             DecisionHead::with_kind("act", HeadKind::Discrete, 4, 16, vec![0.1; 4 * 16], vec![0.0; 4]).unwrap(),
             DecisionHead::with_kind("aux", HeadKind::Continuous, 2, 16, vec![0.2; 2 * 16], vec![0.5, -0.5]).unwrap(),
@@ -78,6 +111,10 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         critic_b: vec![0.1],
     });
     let mut st_dn = pol_dn.new_state(4);
+    let mut ensemble = EnsemblePolicy::new(vec![pol_wrl6.clone(), pol_dn.clone()], 4).unwrap();
+    let mut ens_mean = [0.0f32; 4];
+    let mut ens_std = [0.0f32; 4];
+    let mut ens_lcb = [0.0f32; 4];
 
     let obs = [0.5f32; 8];
     let cands = [0.25f32; 4 * 8];
@@ -87,6 +124,9 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let (_, allocs_runtime) = count_allocs(|| {
         pol_wrl6
             .step_vector(&obs, &mut st_wrl6, ComputeBudget::looped(2), &mut logits)
+            .unwrap();
+        pol_wrl6
+            .step_adaptive(&obs, &mut st_wrl6, 1, 4, 1e-3, &mut logits)
             .unwrap();
         pol_wrl6
             .head_logits(1, &st_wrl6, &mut aux_out)
@@ -100,6 +140,19 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         pol_dn.head_logits(1, &st_dn, &mut aux_out).unwrap();
         pol_dn
             .step_head(1, &obs, &mut st_dn, ComputeBudget::fast(), &mut aux_out)
+            .unwrap();
+        ensemble
+            .step_lcb(
+                &obs,
+                ComputeBudget::fast(),
+                1.96,
+                &mut ens_mean,
+                &mut ens_std,
+                &mut ens_lcb,
+            )
+            .unwrap();
+        ensemble
+            .head_lcb(1, 1.96, &mut aux_out, &mut ens_std[..2], &mut ens_lcb[..2])
             .unwrap();
         pol_q8
             .step_vector(&obs, &mut st_q8, ComputeBudget::looped(2), &mut logits)

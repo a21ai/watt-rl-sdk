@@ -28,6 +28,8 @@ pub enum ExperimentVerdict {
     Held,
     #[cfg_attr(feature = "serde", serde(rename = "rejected"))]
     Rejected,
+    #[cfg_attr(feature = "serde", serde(rename = "baseline"))]
+    Baseline,
 }
 
 impl ExperimentVerdict {
@@ -38,6 +40,7 @@ impl ExperimentVerdict {
             Self::Promoted => "promoted",
             Self::Held => "held",
             Self::Rejected => "rejected",
+            Self::Baseline => "baseline",
         }
     }
 }
@@ -304,7 +307,9 @@ pub fn append_fleet_experiment_to(
     if finalized.generation == 0 {
         finalized.generation = match finalized.verdict {
             ExperimentVerdict::Promoted => max_promoted_gen + 1,
-            ExperimentVerdict::Held | ExperimentVerdict::Rejected => max_promoted_gen,
+            ExperimentVerdict::Held | ExperimentVerdict::Rejected | ExperimentVerdict::Baseline => {
+                max_promoted_gen
+            }
         };
     }
     if !finalized.intelligence_elo.is_finite() || finalized.intelligence_elo == 0.0 {
@@ -525,6 +530,26 @@ mod tests {
         assert!(lines[0].contains("\"verdict\":\"promoted\"") && lines[0].contains("\"generation\":1") && lines[0].contains("\"experiment_seq\":1"));
         assert!(lines[1].contains("\"verdict\":\"rejected\"") && lines[1].contains("\"generation\":1") && lines[1].contains("\"experiment_seq\":2"));
         assert!(lines[3].contains("\"verdict\":\"promoted\"") && lines[3].contains("\"generation\":2") && lines[3].contains("\"experiment_seq\":4"));
+
+        // 5. Baseline verdict -> experiment_seq = 5, generation stays 2
+        let r5 = ExperimentRecord::new(
+            "Shreddy's Tacos",
+            "unified-110",
+            "revenue",
+            "run-000-baseline",
+            ExperimentVerdict::Baseline,
+            "heuristic",
+            0.80,
+            0.80,
+            Some(1.0),
+            MetricDirection::HigherIsBetter,
+            "lockbox_r2",
+        );
+        let w5 = append_fleet_experiment_to(&dir, &r5).unwrap();
+        assert_eq!(w5.experiment_seq, 5);
+        assert_eq!(w5.generation, 2);
+        assert_eq!(w5.verdict.as_str(), "baseline");
+        assert!(w5.to_json_line().contains("\"verdict\":\"baseline\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

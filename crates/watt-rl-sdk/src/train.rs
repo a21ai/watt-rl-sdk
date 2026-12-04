@@ -149,6 +149,42 @@ pub struct Wt02TrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub deltanet_heads: Option<u32>,
+    /// Group training sequences by `tenant_id` with per-tenant recurrent state resets (`--group-by-tenant`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub group_by_tenant: Option<bool>,
+    /// Optional positive-class loss weights for binary discrete heads (`--pos-weight`, per-head or scalar).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub pos_weight: Option<Vec<f32>>,
+    /// Optional Sparse MoE FFN expert count (`--moe-experts`, `2..=16`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_experts: Option<u32>,
+    /// Optional Sparse MoE FFN active top-K experts per token (`--moe-top-k`, `1..=moe_experts`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_top_k: Option<u32>,
+    /// Optional 3:1 Hybrid Sliding-Window Attention stride (`--attn-every`, e.g. `4`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub attn_every: Option<u32>,
+    /// Optional Sliding-Window Attention KV window length (`--attn-window`, `1..=256`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub attn_window: Option<u32>,
     /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
@@ -179,6 +215,12 @@ impl Default for Wt02TrainConfig {
             huber_delta: None,
             arch: None,
             deltanet_heads: None,
+            group_by_tenant: None,
+            pos_weight: None,
+            moe_experts: None,
+            moe_top_k: None,
+            attn_every: None,
+            attn_window: None,
             init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
@@ -295,6 +337,62 @@ impl Wt02TrainConfig {
         self.deltanet_heads = Some(heads);
         self
     }
+
+    /// Enable or disable per-tenant sequence grouping with recurrent state resets (`group_by_tenant`).
+    #[inline]
+    #[must_use]
+    pub const fn with_group_by_tenant(mut self, group_by_tenant: bool) -> Self {
+        self.group_by_tenant = Some(group_by_tenant);
+        self
+    }
+
+    /// Set per-head positive-class weights for binary discrete heads (`pos_weight`).
+    #[inline]
+    #[must_use]
+    pub fn with_pos_weight(mut self, weights: impl Into<Vec<f32>>) -> Self {
+        self.pos_weight = Some(weights.into());
+        self
+    }
+
+    /// Set a single scalar positive-class weight (`pos_weight: [weight]`).
+    #[inline]
+    #[must_use]
+    pub fn with_pos_weight_scalar(mut self, weight: f32) -> Self {
+        self.pos_weight = Some(vec![weight]);
+        self
+    }
+
+    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_experts(mut self, experts: u32) -> Self {
+        self.moe_experts = Some(experts);
+        self
+    }
+
+    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_top_k(mut self, top_k: u32) -> Self {
+        self.moe_top_k = Some(top_k);
+        self
+    }
+
+    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
+    #[inline]
+    #[must_use]
+    pub const fn with_attn_every(mut self, attn_every: u32) -> Self {
+        self.attn_every = Some(attn_every);
+        self
+    }
+
+    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
+    #[inline]
+    #[must_use]
+    pub const fn with_attn_window(mut self, attn_window: u32) -> Self {
+        self.attn_window = Some(attn_window);
+        self
+    }
 }
 
 /// Typed config for `mode: "ppo-cabi"`.
@@ -358,6 +456,30 @@ pub struct PpoCabiTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub deltanet_heads: Option<u32>,
+    /// Optional Sparse MoE FFN expert count (`--moe-experts`, `2..=16`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_experts: Option<u32>,
+    /// Optional Sparse MoE FFN top-K active experts (`--moe-top-k`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_top_k: Option<u32>,
+    /// Optional 3:1 Hybrid Sliding-Window Attention layer stride (`--attn-every`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub attn_every: Option<u32>,
+    /// Optional Sliding-Window Attention KV window length (`--attn-window`, `1..=256`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub attn_window: Option<u32>,
     /// Optional number of critic-only warmup updates before policy updates begin.
     #[cfg_attr(
         feature = "serde",
@@ -446,6 +568,38 @@ impl PpoCabiTrainConfig {
     #[must_use]
     pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
         self.deltanet_heads = Some(heads);
+        self
+    }
+
+    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_experts(mut self, experts: u32) -> Self {
+        self.moe_experts = Some(experts);
+        self
+    }
+
+    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_top_k(mut self, top_k: u32) -> Self {
+        self.moe_top_k = Some(top_k);
+        self
+    }
+
+    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
+    #[inline]
+    #[must_use]
+    pub const fn with_attn_every(mut self, attn_every: u32) -> Self {
+        self.attn_every = Some(attn_every);
+        self
+    }
+
+    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
+    #[inline]
+    #[must_use]
+    pub const fn with_attn_window(mut self, attn_window: u32) -> Self {
+        self.attn_window = Some(attn_window);
         self
     }
 
@@ -877,6 +1031,44 @@ impl TrainJobSpec {
                     }
                     idx += 2;
                 }
+                ("--group-by-tenant", _) => {
+                    wt02.group_by_tenant = Some(true);
+                    idx += 1;
+                }
+                ("--pos-weight", Some(v)) => {
+                    let parsed: Vec<f32> = v
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .collect();
+                    if !parsed.is_empty() {
+                        wt02.pos_weight = Some(parsed);
+                    }
+                    idx += 2;
+                }
+                ("--moe-experts", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.moe_experts = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--moe-top-k", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.moe_top_k = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--attn-every", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.attn_every = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--attn-window", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.attn_window = Some(n);
+                    }
+                    idx += 2;
+                }
                 ("--continuous-head", Some(v)) if !v.starts_with('-') => {
                     wt02.continuous_head = ContinuousHeadSpec::Csv(v.to_string());
                     idx += 2;
@@ -1004,6 +1196,31 @@ impl TrainJobSpec {
                 if let Some(heads) = w.deltanet_heads {
                     let _ = write!(out, ",\"deltanet_heads\":{heads}");
                 }
+                if let Some(gbt) = w.group_by_tenant {
+                    let _ = write!(out, ",\"group_by_tenant\":{gbt}");
+                }
+                if let Some(ref pw) = w.pos_weight {
+                    out.push_str(",\"pos_weight\":[");
+                    for (i, &val) in pw.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{}", if val.is_finite() { val } else { 1.0 });
+                    }
+                    out.push(']');
+                }
+                if let Some(me) = w.moe_experts.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"moe_experts\":{me}");
+                }
+                if let Some(mk) = w.moe_top_k.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"moe_top_k\":{mk}");
+                }
+                if let Some(ae) = w.attn_every.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"attn_every\":{ae}");
+                }
+                if let Some(aw) = w.attn_window.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"attn_window\":{aw}");
+                }
                 out.push_str(",\"init_from\":");
                 push_opt_str(&mut out, w.init_from.as_deref());
                 out.push_str(",\"out\":\"");
@@ -1076,6 +1293,18 @@ impl TrainJobSpec {
                 }
                 if let Some(heads) = p.deltanet_heads {
                     let _ = write!(out, ",\"deltanet_heads\":{heads}");
+                }
+                if let Some(me) = p.moe_experts.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"moe_experts\":{me}");
+                }
+                if let Some(mk) = p.moe_top_k.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"moe_top_k\":{mk}");
+                }
+                if let Some(ae) = p.attn_every.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"attn_every\":{ae}");
+                }
+                if let Some(aw) = p.attn_window.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"attn_window\":{aw}");
                 }
                 if let Some(cw) = p.critic_warmup_updates {
                     let _ = write!(out, ",\"critic_warmup_updates\":{cw}");
@@ -1287,6 +1516,12 @@ mod tests {
         assert!(!base_json.contains("\"huber_delta\""));
         assert!(!base_json.contains("\"arch\""));
         assert!(!base_json.contains("\"deltanet_heads\""));
+        assert!(!base_json.contains("\"group_by_tenant\""));
+        assert!(!base_json.contains("\"pos_weight\""));
+        assert!(!base_json.contains("\"moe_experts\""));
+        assert!(!base_json.contains("\"moe_top_k\""));
+        assert!(!base_json.contains("\"attn_every\""));
+        assert!(!base_json.contains("\"attn_window\""));
 
         // Multi-head joint train-wt02 fields via builders.
         let mut mh = TrainJobSpec::wt02_default("asg-glass", 0);
@@ -1302,7 +1537,13 @@ mod tests {
                 .with_anneal_lr(true)
                 .with_huber_delta(1.5)
                 .with_arch("deltanet")
-                .with_deltanet_heads(4),
+                .with_deltanet_heads(4)
+                .with_group_by_tenant(true)
+                .with_pos_weight(vec![2.5, 1.0])
+                .with_moe_experts(4)
+                .with_moe_top_k(2)
+                .with_attn_every(4)
+                .with_attn_window(64),
         );
         let mh_json = mh.to_json();
         assert!(mh_json.contains("\"obs_dim\":152"));
@@ -1316,10 +1557,16 @@ mod tests {
         assert!(mh_json.contains("\"huber_delta\":1.5"));
         assert!(mh_json.contains("\"arch\":\"deltanet\""));
         assert!(mh_json.contains("\"deltanet_heads\":4"));
+        assert!(mh_json.contains("\"group_by_tenant\":true"));
+        assert!(mh_json.contains("\"pos_weight\":[2.5,1]"));
+        assert!(mh_json.contains("\"moe_experts\":4"));
+        assert!(mh_json.contains("\"moe_top_k\":2"));
+        assert!(mh_json.contains("\"attn_every\":4"));
+        assert!(mh_json.contains("\"attn_window\":64"));
 
         // CLI flag translation via from_retrain_config.
         let mut retrain = AutoRetrainConfig::wt02_default("asg-glass", 0);
-        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5 --arch deltanet --deltanet-heads 8".to_string();
+        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5 --arch deltanet --deltanet-heads 8 --group-by-tenant --pos-weight 3.0,1.5 --moe-experts 8 --moe-top-k 2 --attn-every 4 --attn-window 32".to_string();
         let spec = TrainJobSpec::from_retrain_config(
             &retrain,
             "r2://asg-glass/manifest.json".to_string(),
@@ -1338,6 +1585,12 @@ mod tests {
         assert_eq!(w.huber_delta, Some(0.5));
         assert_eq!(w.arch.as_deref(), Some("deltanet"));
         assert_eq!(w.deltanet_heads, Some(8));
+        assert_eq!(w.group_by_tenant, Some(true));
+        assert_eq!(w.pos_weight.as_deref(), Some(&[3.0f32, 1.5][..]));
+        assert_eq!(w.moe_experts, Some(8));
+        assert_eq!(w.moe_top_k, Some(2));
+        assert_eq!(w.attn_every, Some(4));
+        assert_eq!(w.attn_window, Some(32));
     }
 
     #[test]
@@ -1364,6 +1617,10 @@ mod tests {
             .with_act_spec("d:4,c:1,c:1")
             .with_arch("deltanet")
             .with_deltanet_heads(4)
+            .with_moe_experts(4)
+            .with_moe_top_k(2)
+            .with_attn_every(4)
+            .with_attn_window(64)
             .with_critic_warmup_updates(8)
             .with_lib_signature("aabbcc", "ddeeff");
         let anchored_json = TrainJobSpec::ppo_cabi("asg-ppo", anchored_cfg).to_json();
@@ -1375,6 +1632,10 @@ mod tests {
         assert!(anchored_json.contains("\"act_spec\":\"d:4,c:1,c:1\""));
         assert!(anchored_json.contains("\"arch\":\"deltanet\""));
         assert!(anchored_json.contains("\"deltanet_heads\":4"));
+        assert!(anchored_json.contains("\"moe_experts\":4"));
+        assert!(anchored_json.contains("\"moe_top_k\":2"));
+        assert!(anchored_json.contains("\"attn_every\":4"));
+        assert!(anchored_json.contains("\"attn_window\":64"));
         assert!(anchored_json.contains("\"critic_warmup_updates\":8"));
         assert!(anchored_json.contains("\"lib_sig\":\"ddeeff\""));
         assert!(anchored_json.contains("\"lib_pubkey\":\"aabbcc\""));

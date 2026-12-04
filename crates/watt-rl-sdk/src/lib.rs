@@ -79,7 +79,10 @@ pub use capability::{
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
-pub use deltanet::{DeltaNetLayer, DeltaNetPolicy, DeltaNetState, DELTANET_MAX_HEAD_DIM};
+pub use deltanet::{
+    DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, SwaLayer,
+    DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_HEAD_DIM, DELTANET_MAX_MOE_EXPERTS,
+};
 pub use lineage::{
     append_fleet_experiment, append_fleet_experiment_to, compute_intelligence_elo,
     fleet_lineage_dir, fleet_lineage_path, ExperimentRecord, ExperimentVerdict,
@@ -141,7 +144,10 @@ pub use rlvr::{
     TOKEN_TRAJ_SHARD_MAGIC, TOKEN_TRAJ_VERSION,
 };
 pub use rng::{Rng, SplitMix64, Xoshiro256StarStar, GOLDEN_GAMMA};
-pub use runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
+pub use runtime::{
+    AdaptiveStepReport, ComputeBudget, EnsemblePolicy, EnsembleValueSummary, RuntimePolicy,
+    RuntimeState,
+};
 pub use shadow::{
     decode_state_checkpoint, encode_state_checkpoint, CheckpointMeta, LogError, ShadowLogger,
     STATE_CKPT_MAGIC,
