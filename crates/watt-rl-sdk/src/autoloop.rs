@@ -532,6 +532,143 @@ impl<'a> RescoredPromote<'a> {
     }
 }
 
+/// Typed scores stored in `champion_meta.json` (`v0.9.6`).
+///
+/// `lockbox_score` (sealed-lockbox metric at promotion) and `live_score` (rolling production
+/// metric) are separate fields so promote gates and incumbent reads never compare different
+/// metrics. `paired_delta_mean` is the mean paired candidate−incumbent delta from an
+/// [`crate::metrics::LcbGate`], which is not a score at all.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChampionScores {
+    pub lockbox_score: Option<f64>,
+    pub live_score: Option<f64>,
+    /// Metric label, e.g. `"daily_mape"`, `"roc_auc"` (same string as the ledger `metric_desc`).
+    pub metric: Option<String>,
+    pub direction: Option<crate::lineage::MetricDirection>,
+    pub paired_delta_mean: Option<f64>,
+}
+
+impl ChampionScores {
+    /// Lockbox score for `metric` in `direction`.
+    #[must_use]
+    pub fn lockbox(
+        score: f64,
+        metric: impl Into<String>,
+        direction: crate::lineage::MetricDirection,
+    ) -> Self {
+        Self {
+            lockbox_score: Some(score),
+            metric: Some(metric.into()),
+            direction: Some(direction),
+            ..Self::default()
+        }
+    }
+}
+
+/// Parsed `champion_meta.json` (`v0.9.6`, see [`ChampionStore::read_meta`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChampionMeta {
+    pub generation: u64,
+    pub filename: String,
+    pub bytes: u64,
+    pub scores: ChampionScores,
+    /// Untyped `score` from a pre-`v0.9.6` meta file (lockbox, live, or a paired delta:
+    /// unknown). Never used as a lockbox score.
+    pub legacy_score: Option<f64>,
+    pub live_score_ts_ms: Option<i64>,
+    pub rollback: bool,
+    pub seeded_from_ledger: bool,
+}
+
+impl ChampionMeta {
+    /// The stored lockbox score, but only when it was recorded for the same `metric` and
+    /// `direction`; otherwise `None` (re-score the incumbent instead).
+    #[must_use]
+    pub fn comparable_lockbox_score(
+        &self,
+        metric: &str,
+        direction: crate::lineage::MetricDirection,
+    ) -> Option<f64> {
+        (self.scores.metric.as_deref() == Some(metric) && self.scores.direction == Some(direction))
+            .then_some(self.scores.lockbox_score)
+            .flatten()
+    }
+
+    fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(256);
+        let _ = write!(out, "{{\"generation\":{},\"filename\":\"", self.generation);
+        push_json_escaped(&mut out, &self.filename);
+        let _ = write!(out, "\",\"bytes\":{}", self.bytes);
+        let num = |out: &mut String, k: &str, v: Option<f64>| match v.filter(|x| x.is_finite()) {
+            Some(x) => {
+                let _ = write!(out, ",\"{k}\":{x}");
+            }
+            None => {
+                let _ = write!(out, ",\"{k}\":null");
+            }
+        };
+        num(&mut out, "lockbox_score", self.scores.lockbox_score);
+        num(&mut out, "live_score", self.scores.live_score);
+        if let Some(ts) = self.live_score_ts_ms {
+            let _ = write!(out, ",\"live_score_ts_ms\":{ts}");
+        }
+        num(&mut out, "paired_delta_mean", self.scores.paired_delta_mean);
+        out.push_str(",\"metric\":");
+        match &self.scores.metric {
+            Some(m) => {
+                out.push('"');
+                push_json_escaped(&mut out, m);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"direction\":");
+        match self.scores.direction {
+            Some(d) => {
+                let _ = write!(out, "\"{}\"", d.as_str());
+            }
+            None => out.push_str("null"),
+        }
+        // Legacy readers: `score` only ever carries the lockbox score now.
+        if let Some(x) = self.scores.lockbox_score.filter(|x| x.is_finite()) {
+            let _ = write!(out, ",\"score\":{x}");
+        }
+        if self.rollback {
+            out.push_str(",\"rollback\":true");
+        }
+        if self.seeded_from_ledger {
+            out.push_str(",\"seeded_from_ledger\":true");
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    fn parse(src: &str) -> Self {
+        use crate::lineage::{
+            extract_f64_field as f, extract_str_field as st, extract_u64_field as u,
+        };
+        let typed = src.contains("\"lockbox_score\":") || src.contains("\"live_score\":");
+        Self {
+            generation: u(src, "\"generation\":").unwrap_or(0),
+            filename: st(src, "\"filename\":").unwrap_or_default(),
+            bytes: u(src, "\"bytes\":").unwrap_or(0),
+            scores: ChampionScores {
+                lockbox_score: f(src, "\"lockbox_score\":"),
+                live_score: f(src, "\"live_score\":"),
+                metric: st(src, "\"metric\":"),
+                direction: st(src, "\"direction\":")
+                    .map(|d| crate::lineage::MetricDirection::parse_str(&d)),
+                paired_delta_mean: f(src, "\"paired_delta_mean\":"),
+            },
+            legacy_score: if typed { None } else { f(src, "\"score\":") },
+            live_score_ts_ms: f(src, "\"live_score_ts_ms\":").map(|v| v as i64),
+            rollback: src.contains("\"rollback\":true"),
+            seeded_from_ledger: src.contains("\"seeded_from_ledger\":true"),
+        }
+    }
+}
+
 /// Arguments for [`ChampionStore::promote_if_better_with_lineage`] (`v0.9.6`).
 #[derive(Debug, Clone, Copy)]
 pub struct LineagePromote<'a> {
@@ -728,8 +865,15 @@ impl ChampionStore {
                 return Ok(PromoteOutcome::RejectedDidNotBeatChampion);
             }
         }
-        let gen =
-            self.atomic_write_champion(candidate_bytes, Some(candidate_eval.trimmed_mean_top_k))?;
+        let gen = self.atomic_write_champion(
+            candidate_bytes,
+            &ChampionScores {
+                lockbox_score: Some(f64::from(candidate_eval.trimmed_mean_top_k)),
+                metric: Some("trimmed_mean_top_k".to_string()),
+                direction: Some(crate::lineage::MetricDirection::HigherIsBetter),
+                ..ChampionScores::default()
+            },
+        )?;
         Ok(PromoteOutcome::Promoted { generation: gen })
     }
 
@@ -749,7 +893,13 @@ impl ChampionStore {
         if !domain_gate() {
             return Ok(PromoteOutcome::RejectedLockboxGate);
         }
-        let gen = self.atomic_write_champion(candidate_bytes, Some(score))?;
+        let gen = self.atomic_write_champion(
+            candidate_bytes,
+            &ChampionScores {
+                lockbox_score: Some(f64::from(score)),
+                ..ChampionScores::default()
+            },
+        )?;
         Ok(PromoteOutcome::Promoted { generation: gen })
     }
 
@@ -770,7 +920,13 @@ impl ChampionStore {
         if !verdict.passed {
             return Ok((PromoteOutcome::RejectedDidNotBeatChampion, verdict));
         }
-        let gen = self.atomic_write_champion(candidate_bytes, Some(verdict.mean))?;
+        let gen = self.atomic_write_champion(
+            candidate_bytes,
+            &ChampionScores {
+                paired_delta_mean: Some(f64::from(verdict.mean)),
+                ..ChampionScores::default()
+            },
+        )?;
         Ok((PromoteOutcome::Promoted { generation: gen }, verdict))
     }
 
@@ -826,9 +982,16 @@ impl ChampionStore {
         } else if !verdict.passed {
             PromoteOutcome::RejectedDidNotBeatChampion
         } else {
-            let generation = self.install_verified_champion(
+            let lockbox = experiment.score;
+            let generation = self.install_verified_champion_scored(
                 candidate_bytes,
-                Some(verdict.mean),
+                &ChampionScores {
+                    lockbox_score: lockbox.is_finite().then_some(lockbox),
+                    live_score: None,
+                    metric: Some(experiment.metric_desc.clone()),
+                    direction: Some(experiment.direction),
+                    paired_delta_mean: Some(f64::from(verdict.mean)),
+                },
                 Some(incumbent_gen + 1),
             )?;
             PromoteOutcome::Promoted { generation }
@@ -944,12 +1107,14 @@ impl ChampionStore {
         if ledger_gen <= cur {
             return Ok(cur);
         }
-        let bytes = fs::metadata(&self.champion_path).map_or(0, |m| m.len());
-        let meta = format!(
-            "{{\"generation\":{ledger_gen},\"filename\":\"{}\",\"bytes\":{bytes},\"score\":0.000000,\"seeded_from_ledger\":true}}\n",
-            self.filename
-        );
-        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
+        let meta = ChampionMeta {
+            generation: ledger_gen,
+            filename: self.filename.clone(),
+            bytes: fs::metadata(&self.champion_path).map_or(0, |m| m.len()),
+            seeded_from_ledger: true,
+            ..ChampionMeta::default()
+        };
+        atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())?;
         Ok(ledger_gen)
     }
 
@@ -1008,9 +1173,15 @@ impl ChampionStore {
         } else if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             (PromoteOutcome::RejectedLiveGuard, ExperimentVerdict::Held)
         } else {
-            let gen = self.install_verified_champion(
+            let gen = self.install_verified_champion_scored(
                 req.candidate_bytes,
-                Some(req.candidate_score as f32),
+                &ChampionScores {
+                    lockbox_score: Some(req.candidate_score),
+                    live_score: None,
+                    metric: Some(experiment.metric_desc.clone()),
+                    direction: Some(req.direction),
+                    paired_delta_mean: lcb.map(|v| f64::from(v.mean)),
+                },
                 Some(incumbent_gen + 1),
             )?;
             (
@@ -1055,7 +1226,21 @@ impl ChampionStore {
     pub fn install_verified_champion(
         &self,
         bytes: &[u8],
-        score: Option<f32>,
+        lockbox_score: Option<f32>,
+        remote_generation: Option<u64>,
+    ) -> io::Result<u64> {
+        let scores = ChampionScores {
+            lockbox_score: lockbox_score.map(f64::from),
+            ..ChampionScores::default()
+        };
+        self.install_verified_champion_scored(bytes, &scores, remote_generation)
+    }
+
+    /// [`Self::install_verified_champion`] with typed [`ChampionScores`] (`v0.9.6`).
+    pub fn install_verified_champion_scored(
+        &self,
+        bytes: &[u8],
+        scores: &ChampionScores,
         remote_generation: Option<u64>,
     ) -> io::Result<u64> {
         let champ = self.champion_path();
@@ -1068,21 +1253,46 @@ impl ChampionStore {
             .champion_generation()
             .saturating_add(1)
             .max(remote_generation.unwrap_or(0));
-        let meta = format!(
-            "{{\"generation\":{},\"filename\":\"{}\",\"bytes\":{},\"score\":{:.6}}}\n",
-            next_gen,
-            self.filename,
-            bytes.len(),
-            score.unwrap_or(0.0),
-        );
-        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
+        let meta = ChampionMeta {
+            generation: next_gen,
+            filename: self.filename.clone(),
+            bytes: bytes.len() as u64,
+            scores: scores.clone(),
+            ..ChampionMeta::default()
+        };
+        atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())?;
         Ok(next_gen)
+    }
+
+    /// Parse `champion_meta.json` (`None` if missing, `v0.9.6`).
+    #[must_use]
+    pub fn read_meta(&self) -> Option<ChampionMeta> {
+        fs::read_to_string(&self.meta_path)
+            .ok()
+            .map(|s| ChampionMeta::parse(&s))
+    }
+
+    /// Record the rolling **live** score for the current champion without touching its lockbox
+    /// score or generation (no hot-reload is triggered, `v0.9.6`).
+    pub fn record_live_score(&self, live_score: f64) -> io::Result<()> {
+        let mut meta = self.read_meta().unwrap_or_else(|| ChampionMeta {
+            filename: self.filename.clone(),
+            ..ChampionMeta::default()
+        });
+        meta.generation = meta.generation.max(self.champion_generation());
+        meta.scores.live_score = Some(live_score);
+        meta.live_score_ts_ms = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        );
+        atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())
     }
 
     /// Write weights (`tmp -> rename`) strictly BEFORE updating `champion_meta.json` so file-watch
     /// readers never observe a half-written checkpoint.
-    fn atomic_write_champion(&self, bytes: &[u8], score: Option<f32>) -> io::Result<u64> {
-        self.install_verified_champion(bytes, score, None)
+    fn atomic_write_champion(&self, bytes: &[u8], scores: &ChampionScores) -> io::Result<u64> {
+        self.install_verified_champion_scored(bytes, scores, None)
     }
 
     /// Instantly roll back champion to `prev_*` (`Ok(false)` if no backup exists).
@@ -1094,11 +1304,14 @@ impl ChampionStore {
         let prev_bytes = fs::read(&prev)?;
         atomic_write_bytes(self.champion_path(), &prev_bytes)?;
         let next_gen = self.champion_generation().saturating_add(1);
-        let meta = format!(
-            "{{\"generation\":{},\"filename\":\"{}\",\"rollback\":true}}\n",
-            next_gen, self.filename,
-        );
-        atomic_write_bytes(self.meta_path(), meta.as_bytes())?;
+        let meta = ChampionMeta {
+            generation: next_gen,
+            filename: self.filename.clone(),
+            bytes: prev_bytes.len() as u64,
+            rollback: true,
+            ..ChampionMeta::default()
+        };
+        atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())?;
         Ok(true)
     }
 }

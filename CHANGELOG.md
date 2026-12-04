@@ -223,3 +223,27 @@ ExperimentVerdict::Rejected, "regression vs incumbent: <metric> a -> b"))`. Then
 calls to `promote_over_ledger_incumbent` (pass the incumbent re-scored on today's lockbox when
 you have it), call `seed_from_ledger` on fresh stores, and add `Held` / `Unseeded` arms to any
 `match` on `PromoteOutcome`.
+
+### Shreddy's
+
+20. **Typed `champion_meta.json` scores**: `ChampionScores { lockbox_score, live_score, metric,
+    direction, paired_delta_mean }`, written by every promote path:
+    - `promote_if_better` writes the lockbox `trimmed_mean_top_k`.
+    - The strict and ledger paths write the candidate's lockbox score with the experiment's
+      `metric_desc` and direction.
+    - The LCB paths store the paired delta mean in `paired_delta_mean`, not as a score (before
+      v0.9.6 it was written into `score`).
+    - `ChampionStore::record_live_score(x)` sets `live_score` (+ timestamp) without touching the
+      lockbox score or generation; it never triggers a hot-reload.
+    - `ChampionStore::read_meta() -> ChampionMeta` parses the file;
+      `ChampionMeta::comparable_lockbox_score(metric, direction)` returns a score only for the
+      same metric and direction.
+    - A pre-v0.9.6 untyped `score` is exposed as `legacy_score` and never as a lockbox score.
+    - `install_verified_champion_scored(bytes, &ChampionScores, remote_gen)`; the legacy
+      `install_verified_champion`'s `score` argument is the lockbox score.
+    - For old readers, `score` is still written, but only from `lockbox_score`.
+
+    *Migration:* Shreddy's (and anyone writing a rolling live metric to the champion) calls
+    `record_live_score` instead of passing the live score into a promote/install call; gates
+    that read the incumbent from the meta file use `comparable_lockbox_score` and re-score the
+    incumbent when it returns `None`.

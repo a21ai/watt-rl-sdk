@@ -671,7 +671,7 @@ fn find_key(line: &str, key: &str) -> Option<usize> {
     None
 }
 
-fn extract_str_field(line: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_str_field(line: &str, key: &str) -> Option<String> {
     let start = find_key(line, key)?;
     let rest = line[start..].trim_start();
     let mut chars = rest.strip_prefix('"')?.chars();
@@ -696,7 +696,7 @@ fn extract_str_field(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_f64_field(line: &str, key: &str) -> Option<f64> {
+pub(crate) fn extract_f64_field(line: &str, key: &str) -> Option<f64> {
     let start = find_key(line, key)?;
     let rest = line[start..].trim_start();
     let end = rest
@@ -709,7 +709,7 @@ fn extract_f64_field(line: &str, key: &str) -> Option<f64> {
     rest[..end].parse::<f64>().ok()
 }
 
-fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
+pub(crate) fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
     let start = find_key(line, key)?;
     let rest = line[start..].trim_start();
     let end = rest

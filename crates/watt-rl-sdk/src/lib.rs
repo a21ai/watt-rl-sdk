@@ -68,8 +68,8 @@ pub use guard::{
 
 pub use autoloop::{
     atomic_write_bytes, AutoLoopScheduler, AutoLoopStats, AutoLoopTriggerHandle, AutoRetrainConfig,
-    ChampionStore, LineagePromote, PromoteDecision, PromoteOutcome, RescoredPromote, RetrainCounts,
-    RetrainTrigger, SandboxJobSpec, TargetStage,
+    ChampionMeta, ChampionScores, ChampionStore, LineagePromote, PromoteDecision, PromoteOutcome,
+    RescoredPromote, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
     status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,

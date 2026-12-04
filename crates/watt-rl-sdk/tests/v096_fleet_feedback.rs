@@ -856,3 +856,95 @@ fn bench_real_checkpoint_step() {
         );
     }
 }
+
+#[test]
+fn champion_meta_keeps_lockbox_and_live_scores_separate() {
+    use watt_rl_sdk::{ChampionScores, LcbGate, LineagePromote};
+    let dir = tmp_dir("meta");
+    let store = ChampionStore::open(dir.join("champ")).unwrap();
+    let cfg = AutoRetrainConfig::default_for("shreddys", "repo");
+    let cand = wrl7_bytes(8, 16, 1, 1.0);
+    let exp = ExperimentRecord::new(
+        "shreddys",
+        "daily",
+        "revenue",
+        "r1",
+        ExperimentVerdict::Held,
+        "",
+        0.829941,
+        0.8,
+        Some(1.0),
+        MetricDirection::HigherIsBetter,
+        "lockbox_r2",
+    );
+    let cand_r = vec![1.0f32; 64];
+    let inc_r = vec![0.0f32; 64];
+    let (out, _, _) = store
+        .promote_if_better_with_lineage(
+            &cfg,
+            &LineagePromote {
+                candidate_bytes: &cand,
+                candidate_returns: &cand_r,
+                incumbent_returns: &inc_r,
+                gate: &LcbGate::default(),
+                experiment: &exp,
+                lineage_dir: Some(&dir.join("lineage")),
+            },
+        )
+        .unwrap();
+    assert!(matches!(out, PromoteOutcome::Promoted { .. }));
+    let m = store.read_meta().unwrap();
+    assert_eq!(m.scores.lockbox_score, Some(0.829941));
+    assert_eq!(m.scores.paired_delta_mean, Some(1.0));
+    assert_eq!(m.scores.live_score, None);
+    assert_eq!(
+        m.comparable_lockbox_score("lockbox_r2", MetricDirection::HigherIsBetter),
+        Some(0.829941)
+    );
+    assert_eq!(
+        m.comparable_lockbox_score("rolling_live_r2", MetricDirection::HigherIsBetter),
+        None
+    );
+    assert_eq!(
+        m.comparable_lockbox_score("lockbox_r2", MetricDirection::LowerIsBetter),
+        None
+    );
+
+    // A rolling live score lands in its own field; lockbox score and generation are untouched.
+    let gen = store.champion_generation();
+    store.record_live_score(0.817673).unwrap();
+    let m2 = store.read_meta().unwrap();
+    assert_eq!(m2.scores.live_score, Some(0.817673));
+    assert_eq!(m2.scores.lockbox_score, Some(0.829941));
+    assert!(m2.live_score_ts_ms.is_some());
+    assert_eq!(store.champion_generation(), gen);
+    let mut seen = gen;
+    assert!(
+        store.poll_reload(&mut seen).is_none(),
+        "live-score updates must not hot-reload"
+    );
+
+    // Legacy meta: an untyped `score` is never treated as a lockbox score.
+    std::fs::write(
+        store.meta_path(),
+        r#"{"generation":3,"filename":"champion.wrl6","bytes":10,"score":0.817673}"#,
+    )
+    .unwrap();
+    let legacy = store.read_meta().unwrap();
+    assert_eq!(legacy.legacy_score, Some(0.817673));
+    assert_eq!(legacy.scores.lockbox_score, None);
+
+    // Typed install via ChampionScores::lockbox.
+    store
+        .install_verified_champion_scored(
+            &cand,
+            &ChampionScores::lockbox(0.9, "lockbox_r2", MetricDirection::HigherIsBetter),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_meta().unwrap().scores.metric.as_deref(),
+        Some("lockbox_r2")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
