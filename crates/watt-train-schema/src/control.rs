@@ -923,9 +923,10 @@ wire_object! {
         /// Experiment **ledger rows** (one per judged head per job, plus failed-job rows); not
         /// jobs, see `runs`. Wire name kept for compatibility.
         experiments: u64,
-        /// Distinct jobs (`job_id`, else `run_id`; a row with neither counts alone). `None`
-        /// from a Mission Control that predates it.
+        /// Distinct jobs ([`run_key`]; a row with no id counts alone). `None` from a Mission
+        /// Control that predates it.
         runs: Option<u64>,
+        /// Distinct live promotions: one per (generation, job), not one per judged head.
         promoted: u64,
         capabilities: Vec<CapabilityView>,
         /// From the latest live observation (eval report or champion install).
@@ -2070,26 +2071,53 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
         host: champion.and_then(|c| c.host.clone()),
         last_eval_ms: last_eval.map(|e| e.ts_ms),
         experiments: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
-        runs: Some({
-            // A row with neither id is a run of its own.
-            let mut ids: Vec<Option<&str>> = mine()
-                .filter(|r| r.kind == LedgerKind::Experiment)
-                .map(|r| r.job_id.as_deref().or(r.run_id.as_deref()))
+        runs: Some(distinct_runs(
+            mine().filter(|r| r.kind == LedgerKind::Experiment),
+        )),
+        promoted: {
+            let demoted = demoted_keys(&mine().collect::<Vec<_>>());
+            let mut gens: Vec<(Option<u64>, String)> = mine()
+                .filter(|r| is_live_promotion(r, &demoted))
+                .map(|r| (r.generation, run_key(r)))
                 .collect();
-            let anonymous = ids.iter().filter(|i| i.is_none()).count();
-            ids.retain(Option::is_some);
-            ids.sort_unstable();
-            ids.dedup();
-            (ids.len() + anonymous) as u64
-        }),
-        promoted: mine()
-            .filter(|r| r.kind == LedgerKind::Experiment && r.verdict == Some(Verdict::Promoted))
-            .count() as u64,
+            gens.sort_unstable();
+            gens.dedup();
+            gens.len() as u64
+        },
         capabilities: caps,
         runtime: observed.and_then(|o| o.runtime.clone()),
         metrics: observed.map(|o| o.metrics.clone()).unwrap_or_default(),
         checks: observed.map(|o| o.checks.clone()).unwrap_or_default(),
     }
+}
+
+/// One job's key across its ledger rows: `job_id`, else `run_id` without a `job-` prefix (failed
+/// rows carry `run_id: "job-<id>"`, eval rows `job_id: "<id>"`), else `""`.
+#[must_use]
+pub fn run_key(r: &LedgerRow) -> String {
+    r.job_id
+        .as_deref()
+        .or_else(|| {
+            r.run_id
+                .as_deref()
+                .map(|id| id.strip_prefix("job-").unwrap_or(id))
+        })
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Distinct jobs among `rows` by [`run_key`]; a row with no id counts alone.
+fn distinct_runs<'a>(rows: impl Iterator<Item = &'a LedgerRow>) -> u64 {
+    let mut keys: Vec<String> = Vec::new();
+    let mut anonymous = 0u64;
+    for k in rows.map(run_key) {
+        if k.is_empty() {
+            anonymous += 1;
+        } else if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys.len() as u64 + anonymous
 }
 
 // ---------------------------------------------------------------------------------------------
