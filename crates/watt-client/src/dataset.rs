@@ -158,7 +158,19 @@ impl R2Config {
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://");
-        let clean_key = object_key.map(|k| k.trim_start_matches('/'));
+        // S3v4 canonical URI: every key byte except unreserved characters and `/` is
+        // percent-encoded, in the signed path AND the request URL (e.g. `@` in lockbox ids).
+        let clean_key = object_key.map(|k| {
+            let mut e = String::with_capacity(k.len() + 8);
+            for seg in k.trim_start_matches('/').split('/').enumerate() {
+                if seg.0 > 0 {
+                    e.push('/');
+                }
+                push_pct_encoded(&mut e, seg.1);
+            }
+            e
+        });
+        let clean_key = clean_key.as_deref();
         let expires = expires_secs.clamp(60, 86_400);
 
         // Build canonical_qs once into a single pre-sized buffer.

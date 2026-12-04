@@ -7,7 +7,7 @@ use watt::{days, ms, occurs, value, Project};
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
-    Project::new("watt", "Meta")
+    Project::new("watt-meta", "Meta")
         .events(runs)
         .outcome(
             "promoted_7d",
