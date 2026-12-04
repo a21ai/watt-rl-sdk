@@ -6,6 +6,8 @@
 //!   [`MultiHeadPolicy`] and `DeltaNet` inference kernels.
 //! - [`env`](mod@env) + [`export_cabi_env!`]: simulators as native `watt-train ppo-cabi` cartridges
 //!   (the envs behind `ProjectSpec.simulator`).
+//! - [`meta_rank`]: the Watt ledger as run records and the Meta champion's shadow ranking of
+//!   planner candidates (Mission Control's `/plan`).
 //! - [`capability`]: fail-closed [`OpsCapability`] proposals.
 //! - [`embed`]: `int8` Matryoshka text/image embeddings.
 //! - [`schema`] (`watt-train-schema`): spec, outcomes, scoring, planner, wire types, lockbox.
@@ -26,6 +28,7 @@ mod head_ext;
 mod hier;
 mod math;
 mod meta;
+pub mod meta_rank;
 pub mod mind;
 mod multihead;
 mod policy;

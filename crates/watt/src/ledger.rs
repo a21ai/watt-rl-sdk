@@ -4,14 +4,16 @@
 //! `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
 //! Every `RunStarted` also carries the heuristic planner's prediction for its config
-//! (`heuristic_p_beat`, `heuristic_elo`: [`rank_candidates`] over the outcomes of strictly
+//! (`heuristic_p_beat`, `heuristic_elo`: `rank_candidates` over the outcomes of strictly
 //! earlier rows), the live path a Meta model must beat, and the planner's logged `propensity`.
+//!
+//! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
+//! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
 
-use crate::{Category, Event, Mind, ProjectSpec};
-use watt_rl_sdk::planner::{
-    ledger_runs, outcomes_from_rows, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome,
-};
-use watt_rl_sdk::wire::{LedgerRow, Verdict};
+use crate::{Category, Event};
+pub use watt_rl_sdk::meta_rank::{meta_scores, ranker};
+use watt_rl_sdk::meta_rank::{records, RunRecord};
+use watt_rl_sdk::wire::LedgerRow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Kind {
@@ -88,199 +90,44 @@ pub struct Run {
     pub next: Option<NextConfig>,
 }
 
-impl Run {
-    /// The config knobs a `Run` records, as [`ConfigFeatures`] (enough for the change from it).
-    fn features(&self) -> ConfigFeatures {
-        let mut f = ConfigFeatures::unknown("", None);
-        (f.hidden, f.layers, f.lr, f.epochs) = (self.hidden, self.layers, self.lr, self.epochs);
-        (f.moe_experts, f.attn_every) = (self.moe_experts, self.attn_every);
-        f
-    }
+/// The variant of `C` named `name` (a [`RunRecord`] category), else `other`.
+fn cat<C: Category>(name: &str, other: C) -> C {
+    C::from_name(name).unwrap_or(other)
+}
 
-    /// The `RunStarted` event of config `f` for `model` at `ts_ms` (no heuristic, propensity
-    /// or cost yet), with the change from `prev`.
-    fn started(model: &str, ts_ms: i64, f: &ConfigFeatures, prev: Option<&ConfigFeatures>) -> Self {
+impl From<&RunRecord> for Run {
+    fn from(r: &RunRecord) -> Self {
         Self {
-            model: model.to_string(),
-            ts_ms,
-            kind: Kind::RunStarted,
-            n_records: f.n_records,
-            hidden: f.hidden,
-            layers: f.layers,
-            lr: f.lr,
-            epochs: f.epochs,
-            gpu_minutes: None,
-            elo_delta: None,
-            elo_per_gpu_min: None,
-            score: None,
-            arch: f
-                .arch
-                .as_deref()
-                .and_then(Arch::from_name)
-                .unwrap_or(Arch::Other),
-            mode: Mode::from_name(&f.mode).unwrap_or(Mode::Other),
-            hardware: Hardware::Other,
-            moe_experts: f.moe_experts,
-            attn_every: f.attn_every,
-            heuristic_p_beat: None,
-            heuristic_elo: None,
-            propensity: None,
-            next: prev.and_then(|p| change(f, p)),
+            model: r.model.clone(),
+            ts_ms: r.ts_ms,
+            kind: cat(r.kind, Kind::Evaluated),
+            n_records: r.n_records,
+            hidden: r.hidden,
+            layers: r.layers,
+            lr: r.lr,
+            epochs: r.epochs,
+            gpu_minutes: r.gpu_minutes,
+            elo_delta: r.elo_delta,
+            elo_per_gpu_min: r.elo_per_gpu_min,
+            score: r.score,
+            arch: cat(r.arch, Arch::Other),
+            mode: cat(r.mode, Mode::Other),
+            hardware: cat(r.hardware, Hardware::Other),
+            moe_experts: r.moe_experts,
+            attn_every: r.attn_every,
+            heuristic_p_beat: r.heuristic_p_beat,
+            heuristic_elo: r.heuristic_elo,
+            propensity: r.propensity,
+            next: r.next.and_then(NextConfig::from_name),
         }
     }
 }
 
-fn change(f: &ConfigFeatures, p: &ConfigFeatures) -> Option<NextConfig> {
-    Some(match (params_of(f)?, params_of(p)?) {
-        _ if f.moe_experts.is_some() && p.moe_experts.is_none() => NextConfig::MoeOn,
-        _ if f.attn_every.is_none() && p.attn_every.is_some() => NextConfig::SwaOff,
-        (a, b) if a > b => NextConfig::Bigger,
-        (a, b) if a < b => NextConfig::Smaller,
-        _ if f.epochs? > p.epochs? => NextConfig::SameMoreEpochs,
-        _ => return None,
-    })
-}
-
-/// `(p_beat, p_beat · E[gain | beat])` of the heuristic for config `f`.
-fn heuristic(history: &[ExperimentOutcome], f: &ConfigFeatures) -> (f64, f64) {
-    rank_candidates(history, std::slice::from_ref(f))
-        .first()
-        .map_or((f64::NAN, f64::NAN), |s| {
-            (s.p_beat, s.p_beat * s.expected_elo_gain)
-        })
-}
-
-/// Ledger rows (any order) as events in stream order.
-///
-/// The heuristic fields are causal: each run's come from [`outcomes_from_rows`] over the rows
-/// strictly before it (all kinds, so corrections count only once they happened), minus rows
-/// of its own job. One pass over the history per distinct timestamp: O(n · history).
+/// Ledger rows (any order) as events in stream order ([`records`]: the heuristic fields are
+/// causal, from the rows strictly before each run).
 #[must_use]
 pub fn runs(rows: &[LedgerRow]) -> Vec<Run> {
-    let mut all = rows.to_vec();
-    all.sort_by_key(|r| r.ts_ms);
-    let mut out = Vec::with_capacity(rows.len() * 2);
-    let mut history: (usize, Vec<ExperimentOutcome>) = (0, outcomes_from_rows(&[]));
-    for r in ledger_runs(rows) {
-        let (f, row) = (&r.features, r.row);
-        let before = all.partition_point(|x| x.ts_ms < row.ts_ms);
-        if before != history.0 {
-            history = (before, outcomes_from_rows(&all[..before]));
-        }
-        let job = watt_rl_sdk::wire::run_key(row);
-        let mine: Vec<ExperimentOutcome>;
-        let hist = if !job.is_empty() && history.1.iter().any(|o| o.run_id == job) {
-            mine = history
-                .1
-                .iter()
-                .filter(|o| o.run_id != job)
-                .cloned()
-                .collect();
-            &mine
-        } else {
-            &history.1
-        };
-        // Score the config as the planner sees it: the job, else the backfilled arch label.
-        let label = f
-            .mode
-            .is_empty()
-            .then(|| ConfigFeatures::from_arch_label(row.arch.as_deref()?, row.rows))
-            .flatten();
-        let (p_beat, elo) = heuristic(hist, label.as_ref().unwrap_or(f));
-        let started = Run {
-            gpu_minutes: row.gpu_minutes,
-            hardware: row
-                .hardware
-                .as_deref()
-                .and_then(Hardware::from_name)
-                .unwrap_or(Hardware::Other),
-            heuristic_p_beat: Some(p_beat).filter(|v| v.is_finite()),
-            heuristic_elo: Some(elo).filter(|v| v.is_finite()),
-            propensity: row.propensity,
-            ..Run::started(&r.model, row.ts_ms - 1, f, r.prev.as_ref())
-        };
-        let kind = match row.verdict {
-            Some(Verdict::Failed) => Kind::RunFailed,
-            v => v
-                .and_then(|v| Kind::from_name(v.as_str()))
-                .unwrap_or(Kind::Evaluated),
-        };
-        let elo_delta = (kind == Kind::Promoted).then_some(r.elo_gain);
-        let per_min = elo_delta.map(|g| g / row.gpu_minutes.unwrap_or(1.0).max(1.0));
-        let done = Run {
-            ts_ms: row.ts_ms,
-            kind,
-            elo_delta,
-            elo_per_gpu_min: per_min,
-            score: row.score,
-            next: None,
-            ..started.clone()
-        };
-        out.extend([started, done]);
-    }
-    out
-}
-
-/// The Meta champion's score per candidate config for `/plan` in shadow (and, after the
-/// handover, as [`watt_rl_sdk::planner::Ranker`]): its expected `elo_gain` for a run of that
-/// config next. The `elo_gain` label is unconditional (0 unless promoted), so this is already
-/// `P(promoted) · E[gain | promoted]`; `promoted`'s P is used when the champion has no
-/// `elo_gain` head. NaN when it cannot score (empty history, no such heads), which a
-/// [`watt_rl_sdk::planner::Ranker`] ranks last (the heuristic order stays).
-///
-/// `history`: the planned model's runs ([`runs`], stream order); the candidate events use its
-/// model, hardware and the change from its last run. `outcomes`: the heuristic's history
-/// ([`outcomes_from_rows`] over the ledger), since the candidate events carry the heuristic
-/// fields the model reads as inputs.
-///
-/// State isolation: a `Mind` cannot rewind an entity, so this builds its own from `spec` and
-/// the champion bytes (never the serving one) and replays the history once per candidate on
-/// that candidate's own entity (`<model>#shadow<k>`), one at a time: candidates never see each
-/// other, repeated calls agree, and serving state is untouched. O(candidates · history) steps.
-///
-/// # Errors
-/// A champion that does not load for `spec`.
-pub fn meta_scores(
-    spec: &ProjectSpec,
-    champion: &[u8],
-    history: &[Run],
-    outcomes: &[ExperimentOutcome],
-    candidates: &[ConfigFeatures],
-) -> Result<Vec<f64>, String> {
-    // One entity at a time: a slot per shard is enough.
-    let mind = Mind::new(spec, champion, watt_rl_sdk::mind::SHARDS).map_err(|e| e.to_string())?;
-    let head = mind.head("elo_gain").or_else(|| mind.head("promoted"));
-    let last = history.iter().rev().find(|r| r.kind == Kind::RunStarted);
-    let (Some(head), Some(last)) = (head, last) else {
-        return Ok(vec![f64::NAN; candidates.len()]);
-    };
-    let prev = last.features();
-    let ts = history.iter().map(|r| r.ts_ms).max().unwrap_or(last.ts_ms) + 1;
-    let scored = rank_candidates(outcomes, candidates);
-    Ok(candidates
-        .iter()
-        .enumerate()
-        .map(|(k, c)| {
-            let entity = format!("{}#shadow{k}", last.model);
-            for e in history {
-                let mut e = e.clone();
-                e.model.clone_from(&entity);
-                if mind.observe(&e).is_err() {
-                    return f64::NAN;
-                }
-            }
-            let s = scored.iter().find(|s| s.index == k as u64);
-            let mut e = Run::started(&entity, ts, c, Some(&prev));
-            e.hardware = last.hardware;
-            e.gpu_minutes = s.map(|s| s.gpu_minutes);
-            e.heuristic_p_beat = s.map(|s| s.p_beat);
-            e.heuristic_elo = s.map(|s| s.p_beat * s.expected_elo_gain);
-            if mind.observe(&e).is_err() {
-                return f64::NAN;
-            }
-            mind.p(head, e.entity()).map_or(f64::NAN, f64::from)
-        })
-        .collect())
+    records(rows).iter().map(Run::from).collect()
 }
 
 /// Every model's runs from Watt (`GET /v1/projects`, then each ledger).
@@ -324,7 +171,7 @@ pub fn main(
 #[must_use]
 pub fn synthetic() -> Vec<LedgerRow> {
     use watt_rl_sdk::schema::TrainJobSpec;
-    use watt_rl_sdk::wire::{intelligence_elo, Direction, LedgerKind};
+    use watt_rl_sdk::wire::{intelligence_elo, Direction, LedgerKind, Verdict};
     let mut rows = Vec::new();
     for (m, (project, model)) in (0i64..).zip([("p-a", "Alpha"), ("p-b", "Beta"), ("p-c", "Gamma")])
     {
