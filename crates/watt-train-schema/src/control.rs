@@ -920,10 +920,12 @@ wire_object! {
         champion_installed_ms: Option<i64>,
         host: Option<String>,
         last_eval_ms: Option<i64>,
-        /// Experiment ledger rows (one per judged head per job, plus failed-job rows).
-        ledger_rows: u64,
-        /// Distinct jobs (`job_id`, else `run_id`; a row with neither counts alone).
-        runs: u64,
+        /// Experiment **ledger rows** (one per judged head per job, plus failed-job rows); not
+        /// jobs, see `runs`. Wire name kept for compatibility.
+        experiments: u64,
+        /// Distinct jobs (`job_id`, else `run_id`; a row with neither counts alone). `None`
+        /// from a Mission Control that predates it.
+        runs: Option<u64>,
         promoted: u64,
         capabilities: Vec<CapabilityView>,
         /// From the latest live observation (eval report or champion install).
@@ -2067,8 +2069,8 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
         champion_installed_ms: champion.map(|c| c.ts_ms),
         host: champion.and_then(|c| c.host.clone()),
         last_eval_ms: last_eval.map(|e| e.ts_ms),
-        ledger_rows: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
-        runs: {
+        experiments: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
+        runs: Some({
             // A row with neither id is a run of its own.
             let mut ids: Vec<Option<&str>> = mine()
                 .filter(|r| r.kind == LedgerKind::Experiment)
@@ -2079,7 +2081,7 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
             ids.sort_unstable();
             ids.dedup();
             (ids.len() + anonymous) as u64
-        },
+        }),
         promoted: mine()
             .filter(|r| r.kind == LedgerKind::Experiment && r.verdict == Some(Verdict::Promoted))
             .count() as u64,
@@ -2302,9 +2304,11 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             &mut out,
             "watt_rl_ledger_rows_total",
             &pm,
-            v.ledger_rows as f64,
+            v.experiments as f64,
         );
-        sample(&mut out, "watt_rl_runs_total", &pm, v.runs as f64);
+        if let Some(n) = v.runs {
+            sample(&mut out, "watt_rl_runs_total", &pm, n as f64);
+        }
         sample(&mut out, "watt_rl_promotions_total", &pm, v.promoted as f64);
         if let Some(g) = v.serving_generation {
             sample(&mut out, "watt_rl_serving_generation", &pm, g as f64);

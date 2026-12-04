@@ -683,7 +683,7 @@ mod control_plane {
             },
         );
         assert_eq!(v.serving_generation, Some(1));
-        assert_eq!((v.ledger_rows, v.runs), (1, 1));
+        assert_eq!((v.experiments, v.runs), (1, Some(1)));
         let mut first = rows[0].clone();
         first.job_id = Some("job-1".into());
         let mut same_job = first.clone();
@@ -700,8 +700,8 @@ mod control_plane {
             },
         );
         assert_eq!(
-            (counted.ledger_rows, counted.runs),
-            (3, 2),
+            (counted.experiments, counted.runs),
+            (3, Some(2)),
             "rows per head, runs per job"
         );
         assert_eq!(
