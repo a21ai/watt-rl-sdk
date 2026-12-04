@@ -118,113 +118,6 @@ fn write_i32_le_slice(dst: &mut [u8], src: &[i32]) {
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn write_wt02_body(
-    dst: &mut [u8],
-    kind: RecordKind,
-    flags: u16,
-    ts_ms: i64,
-    tenant_id: u32,
-    stream_id: u16,
-    nf: u16,
-    na: u16,
-    nh: u16,
-    reward: f32,
-    features: &[f32],
-    actions: &[i32],
-    hidden: &[f32],
-) -> usize {
-    dst[0] = TAPE_ENVELOPE_VERSION;
-    dst[1] = kind as u8;
-    dst[2..4].copy_from_slice(&flags.to_le_bytes());
-    dst[4..12].copy_from_slice(&ts_ms.to_le_bytes());
-    dst[12..16].copy_from_slice(&tenant_id.to_le_bytes());
-    dst[16..18].copy_from_slice(&stream_id.to_le_bytes());
-    dst[18..20].copy_from_slice(&nf.to_le_bytes());
-    dst[20..22].copy_from_slice(&na.to_le_bytes());
-    dst[22..24].copy_from_slice(&nh.to_le_bytes());
-    dst[24..28].copy_from_slice(&reward.to_le_bytes());
-    let f_end = TAPE_HEADER_BYTES + features.len() * 4;
-    let a_end = f_end + actions.len() * 4;
-    let h_end = a_end + hidden.len() * 4;
-    write_f32_le_slice(&mut dst[TAPE_HEADER_BYTES..f_end], features);
-    write_i32_le_slice(&mut dst[f_end..a_end], actions);
-    write_f32_le_slice(&mut dst[a_end..h_end], hidden);
-    h_end
-}
-
-/// Encode a canonical `WT02` record carrying `(stream_id, schema_hash)` + `obs` + optional
-/// compact `int8` embedding `(scale, q)` + `actions` + `hidden` + `reward` (`0` heap allocs
-/// once `buf` has capacity).
-#[allow(clippy::too_many_arguments)]
-pub fn encode_record_slices_full(
-    kind: RecordKind,
-    flags: u16,
-    ts_ms: i64,
-    tenant_id: u32,
-    stream_id: u16,
-    schema_hash: u64,
-    features: &[f32],
-    emb_i8: Option<(f32, &[i8])>,
-    actions: &[i32],
-    hidden: &[f32],
-    reward: f32,
-    buf: &mut Vec<u8>,
-) -> Result<(), TapeError> {
-    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
-    let na = u16::try_from(actions.len()).map_err(|_| TapeError::LengthOverflow)?;
-    let nh = u16::try_from(hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
-    let emb_len = match emb_i8 {
-        Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
-        None => None,
-    };
-    let has_schema = schema_hash != 0;
-    let mut flags = flags & !(record_flags::HAS_SCHEMA_HASH | record_flags::HAS_EMB_I8);
-    if has_schema {
-        flags |= record_flags::HAS_SCHEMA_HASH;
-    }
-    if emb_len.is_some() {
-        flags |= record_flags::HAS_EMB_I8;
-    }
-    let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
-    let total = 4
-        + TAPE_HEADER_BYTES
-        + (features.len() + actions.len() + hidden.len()) * 4
-        + if has_schema { 8 } else { 0 }
-        + emb_bytes;
-    buf.resize(total, 0);
-    buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
-    let mut pos = 4 + write_wt02_body(
-        &mut buf[4..total],
-        kind,
-        flags,
-        ts_ms,
-        tenant_id,
-        stream_id,
-        nf,
-        na,
-        nh,
-        reward,
-        features,
-        actions,
-        hidden,
-    );
-    if has_schema {
-        buf[pos..pos + 8].copy_from_slice(&schema_hash.to_le_bytes());
-        pos += 8;
-    }
-    if let (Some((scale, q)), Some(qlen)) = (emb_i8, emb_len) {
-        buf[pos..pos + 4].copy_from_slice(&scale.to_le_bytes());
-        buf[pos + 4..pos + 6].copy_from_slice(&qlen.to_le_bytes());
-        pos += 6;
-        for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q.iter()) {
-            *dst = b as u8;
-        }
-    }
-    Ok(())
-}
-
 /// Zero-allocation canonical `WT02` record builder (`v0.9.0`), unifying all optional trailing
 /// fields (`schema_hash`, `emb_i8`, `logits`, `decision_seq`) behind one stack-allocated struct.
 #[derive(Debug, Clone, Copy)]
@@ -426,21 +319,23 @@ impl<'a> TapeRecordBuilder<'a> {
             + if self.group_id.is_some() { 8 } else { 0 };
         buf.resize(total, 0);
         buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
-        let mut pos = 4 + write_wt02_body(
-            &mut buf[4..total],
-            self.kind,
-            flags,
-            self.ts_ms,
-            self.tenant_id,
-            self.stream_id,
-            nf,
-            na,
-            nh,
-            self.reward,
-            self.features,
-            self.actions,
-            self.hidden,
-        );
+        buf[4] = TAPE_ENVELOPE_VERSION;
+        buf[5] = self.kind as u8;
+        buf[6..8].copy_from_slice(&flags.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.ts_ms.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.tenant_id.to_le_bytes());
+        buf[20..22].copy_from_slice(&self.stream_id.to_le_bytes());
+        buf[22..24].copy_from_slice(&nf.to_le_bytes());
+        buf[24..26].copy_from_slice(&na.to_le_bytes());
+        buf[26..28].copy_from_slice(&nh.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.reward.to_le_bytes());
+        let mut pos = 4 + TAPE_HEADER_BYTES;
+        write_f32_le_slice(&mut buf[pos..], self.features);
+        pos += self.features.len() * 4;
+        write_i32_le_slice(&mut buf[pos..], self.actions);
+        pos += self.actions.len() * 4;
+        write_f32_le_slice(&mut buf[pos..], self.hidden);
+        pos += self.hidden.len() * 4;
         if has_schema {
             buf[pos..pos + 8].copy_from_slice(&self.schema_hash.to_le_bytes());
             pos += 8;

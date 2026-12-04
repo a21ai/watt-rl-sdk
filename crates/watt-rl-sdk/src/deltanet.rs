@@ -927,262 +927,6 @@ impl DeltaNetPolicy {
         })
     }
 
-    /// Serialize this [`DeltaNetPolicy`] back to canonical `watt-train` `deltanet-safetensors` bytes.
-    #[must_use]
-    pub fn to_safetensors_bytes(&self) -> Vec<u8> {
-        let pd = self.proj_dim();
-        let tab_dim = self.obs_dim.saturating_sub(self.mm_dim);
-        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
-        tensors.push((
-            "enc.weight".into(),
-            vec![tab_dim, self.hidden],
-            transpose_2d(&self.enc_w, self.hidden, tab_dim),
-        ));
-        tensors.push(("enc.bias".into(), vec![self.hidden], self.enc_b.clone()));
-        if let Some(ref mm) = self.mm_proj {
-            tensors.push((
-                "mm.w1.weight".into(),
-                vec![mm.mm_dim, mm.mm_hidden],
-                transpose_2d(&mm.w1, mm.mm_hidden, mm.mm_dim),
-            ));
-            tensors.push(("mm.w1.bias".into(), vec![mm.mm_hidden], mm.b1.clone()));
-            tensors.push((
-                "mm.w2.weight".into(),
-                vec![mm.mm_hidden, self.hidden],
-                transpose_2d(&mm.w2, self.hidden, mm.mm_hidden),
-            ));
-            tensors.push(("mm.w2.bias".into(), vec![self.hidden], mm.b2.clone()));
-        }
-        for l in 0..self.num_layers {
-            if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.attn.qkv.weight"),
-                    vec![self.hidden, 3 * self.hidden],
-                    transpose_2d(&swa.qkv_w, 3 * self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.qkv.bias"),
-                    vec![3 * self.hidden],
-                    swa.qkv_b.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.out_proj.weight"),
-                    vec![self.hidden, self.hidden],
-                    transpose_2d(&swa.w_out, self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.out_proj.bias"),
-                    vec![self.hidden],
-                    swa.b_out.clone(),
-                ));
-            } else {
-                let blk = &self.layers[l];
-                tensors.push((
-                    format!("layers.{l}.in_proj.weight"),
-                    vec![self.hidden, pd],
-                    transpose_2d(&blk.w_in, pd, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.in_proj.bias"),
-                    vec![pd],
-                    blk.b_in.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.out_proj.weight"),
-                    vec![self.hidden, self.hidden],
-                    transpose_2d(&blk.w_out, self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.out_proj.bias"),
-                    vec![self.hidden],
-                    blk.b_out.clone(),
-                ));
-            }
-            if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
-                let e_cnt = moe.experts.len();
-                tensors.push((
-                    format!("layers.{l}.moe.router.weight"),
-                    vec![self.hidden, e_cnt],
-                    transpose_2d(&moe.router_w, e_cnt, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.moe.router.bias"),
-                    vec![e_cnt],
-                    moe.router_b.clone(),
-                ));
-                for (e, exp) in moe.experts.iter().enumerate() {
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w1.weight"),
-                        vec![self.hidden, moe.moe_ff],
-                        transpose_2d(&exp.w1, moe.moe_ff, self.hidden),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w1.bias"),
-                        vec![moe.moe_ff],
-                        exp.b1.clone(),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w2.weight"),
-                        vec![moe.moe_ff, self.hidden],
-                        transpose_2d(&exp.w2, self.hidden, moe.moe_ff),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w2.bias"),
-                        vec![self.hidden],
-                        exp.b2.clone(),
-                    ));
-                }
-                if let Some(ref sh) = moe.shared {
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w1.weight"),
-                        vec![self.hidden, moe.moe_ff],
-                        transpose_2d(&sh.w1, moe.moe_ff, self.hidden),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w1.bias"),
-                        vec![moe.moe_ff],
-                        sh.b1.clone(),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w2.weight"),
-                        vec![moe.moe_ff, self.hidden],
-                        transpose_2d(&sh.w2, self.hidden, moe.moe_ff),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w2.bias"),
-                        vec![self.hidden],
-                        sh.b2.clone(),
-                    ));
-                }
-            }
-            if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.conv.weight"),
-                    vec![conv.kernel, self.hidden],
-                    conv.weight.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.conv.bias"),
-                    vec![self.hidden],
-                    conv.bias.clone(),
-                ));
-            }
-            if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.ple.table"),
-                    vec![ple.vocab, ple.dim],
-                    ple.table.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.ple.proj.weight"),
-                    vec![ple.dim, self.hidden],
-                    transpose_2d(&ple.proj_w, self.hidden, ple.dim),
-                ));
-                tensors.push((
-                    format!("layers.{l}.ple.proj.bias"),
-                    vec![self.hidden],
-                    ple.proj_b.clone(),
-                ));
-            }
-        }
-        push_actor_tensors(&mut tensors, &self.heads, self.hidden);
-        if !self.critic_w.is_empty() {
-            tensors.push((
-                "critic.weight".into(),
-                vec![self.hidden, self.critic_bins],
-                transpose_2d(&self.critic_w, self.critic_bins, self.hidden),
-            ));
-            tensors.push((
-                "critic.bias".into(),
-                vec![self.critic_bins],
-                self.critic_b.clone(),
-            ));
-        }
-
-        if let Some(h) = &self.halting {
-            tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
-            tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
-        }
-        if let Some(v) = &self.vod {
-            tensors.push(("vod.weight".into(), vec![self.hidden, 1], v.w.clone()));
-            tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
-        }
-        if let Some(ev) = &self.event {
-            push_event_tensors(&mut tensors, ev);
-        }
-
-        let mut hdr = String::with_capacity(512);
-        let _ = write!(
-            hdr,
-            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{}\",\"n_heads\":\"{}\",\"layers\":\"{}\",\"symlog_critic\":\"{}\",\"critic_bins\":\"{}\"",
-            self.obs_dim,
-            self.hidden,
-            self.n_heads,
-            self.num_layers,
-            self.symlog_critic,
-            self.critic_bins
-        );
-        if self.schema_hash != 0 {
-            let _ = write!(hdr, ",\"schema_hash\":\"0x{:016x}\"", self.schema_hash);
-        }
-        if self.moe_experts > 0 {
-            let _ = write!(
-                hdr,
-                ",\"moe_experts\":\"{}\",\"moe_top_k\":\"{}\",\"moe_ff\":\"{}\"",
-                self.moe_experts, self.moe_top_k, self.moe_ff
-            );
-            if self.moe_shared_expert {
-                hdr.push_str(",\"moe_shared_expert\":\"true\"");
-            }
-        }
-        if self.attn_every > 0 {
-            let _ = write!(
-                hdr,
-                ",\"attn_every\":\"{}\",\"attn_window\":\"{}\"",
-                self.attn_every, self.attn_window
-            );
-        }
-        if self.loop_count > 1 {
-            let _ = write!(
-                hdr,
-                ",\"loop_start\":\"{}\",\"loop_end\":\"{}\",\"loop_count\":\"{}\"",
-                self.loop_start, self.loop_end, self.loop_count
-            );
-        }
-        if self.conv_kernel >= 2 {
-            let _ = write!(hdr, ",\"conv_kernel\":\"{}\"", self.conv_kernel);
-        }
-        if self.ple_vocab > 0 {
-            let _ = write!(
-                hdr,
-                ",\"ple_vocab\":\"{}\",\"ple_dim\":\"{}\"",
-                self.ple_vocab, self.ple_dim
-            );
-        }
-        if self.mm_dim > 0 {
-            let _ = write!(
-                hdr,
-                ",\"mm_dim\":\"{}\",\"mm_hidden\":\"{}\"",
-                self.mm_dim, self.mm_hidden
-            );
-        }
-        if let Some(h) = &self.halting {
-            let _ = write!(
-                hdr,
-                ",\"halting\":\"pondernet\",\"halt_max_steps\":\"{}\",\"halt_threshold\":\"{}\"",
-                h.max_steps, h.head.threshold
-            );
-        }
-        if let Some(v) = &self.vod {
-            let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
-        }
-        push_head_meta(&mut hdr, &self.heads);
-        if let Some(ev) = &self.event {
-            push_event_meta(&mut hdr, ev);
-        }
-        serialize_safetensors(hdr, &tensors)
-    }
-
     /// Advance the shared Gated DeltaNet trunk by ONE step (`ple_id = 0`, `0` heap allocations).
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut DeltaNetState) {
@@ -2228,6 +1972,266 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
         );
     }
     Ok(ParsedHeader { meta, tensors })
+}
+
+/// Test-only writer: `watt-train` produces these files; the SDK only reads them.
+#[cfg(test)]
+impl DeltaNetPolicy {
+    /// Serialize this [`DeltaNetPolicy`] back to canonical `watt-train` `deltanet-safetensors` bytes.
+    #[must_use]
+    pub fn to_safetensors_bytes(&self) -> Vec<u8> {
+        let pd = self.proj_dim();
+        let tab_dim = self.obs_dim.saturating_sub(self.mm_dim);
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        tensors.push((
+            "enc.weight".into(),
+            vec![tab_dim, self.hidden],
+            transpose_2d(&self.enc_w, self.hidden, tab_dim),
+        ));
+        tensors.push(("enc.bias".into(), vec![self.hidden], self.enc_b.clone()));
+        if let Some(ref mm) = self.mm_proj {
+            tensors.push((
+                "mm.w1.weight".into(),
+                vec![mm.mm_dim, mm.mm_hidden],
+                transpose_2d(&mm.w1, mm.mm_hidden, mm.mm_dim),
+            ));
+            tensors.push(("mm.w1.bias".into(), vec![mm.mm_hidden], mm.b1.clone()));
+            tensors.push((
+                "mm.w2.weight".into(),
+                vec![mm.mm_hidden, self.hidden],
+                transpose_2d(&mm.w2, self.hidden, mm.mm_hidden),
+            ));
+            tensors.push(("mm.w2.bias".into(), vec![self.hidden], mm.b2.clone()));
+        }
+        for l in 0..self.num_layers {
+            if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
+                tensors.push((
+                    format!("layers.{l}.attn.qkv.weight"),
+                    vec![self.hidden, 3 * self.hidden],
+                    transpose_2d(&swa.qkv_w, 3 * self.hidden, self.hidden),
+                ));
+                tensors.push((
+                    format!("layers.{l}.attn.qkv.bias"),
+                    vec![3 * self.hidden],
+                    swa.qkv_b.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.attn.out_proj.weight"),
+                    vec![self.hidden, self.hidden],
+                    transpose_2d(&swa.w_out, self.hidden, self.hidden),
+                ));
+                tensors.push((
+                    format!("layers.{l}.attn.out_proj.bias"),
+                    vec![self.hidden],
+                    swa.b_out.clone(),
+                ));
+            } else {
+                let blk = &self.layers[l];
+                tensors.push((
+                    format!("layers.{l}.in_proj.weight"),
+                    vec![self.hidden, pd],
+                    transpose_2d(&blk.w_in, pd, self.hidden),
+                ));
+                tensors.push((
+                    format!("layers.{l}.in_proj.bias"),
+                    vec![pd],
+                    blk.b_in.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.out_proj.weight"),
+                    vec![self.hidden, self.hidden],
+                    transpose_2d(&blk.w_out, self.hidden, self.hidden),
+                ));
+                tensors.push((
+                    format!("layers.{l}.out_proj.bias"),
+                    vec![self.hidden],
+                    blk.b_out.clone(),
+                ));
+            }
+            if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
+                let e_cnt = moe.experts.len();
+                tensors.push((
+                    format!("layers.{l}.moe.router.weight"),
+                    vec![self.hidden, e_cnt],
+                    transpose_2d(&moe.router_w, e_cnt, self.hidden),
+                ));
+                tensors.push((
+                    format!("layers.{l}.moe.router.bias"),
+                    vec![e_cnt],
+                    moe.router_b.clone(),
+                ));
+                for (e, exp) in moe.experts.iter().enumerate() {
+                    tensors.push((
+                        format!("layers.{l}.moe.experts.{e}.w1.weight"),
+                        vec![self.hidden, moe.moe_ff],
+                        transpose_2d(&exp.w1, moe.moe_ff, self.hidden),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.experts.{e}.w1.bias"),
+                        vec![moe.moe_ff],
+                        exp.b1.clone(),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.experts.{e}.w2.weight"),
+                        vec![moe.moe_ff, self.hidden],
+                        transpose_2d(&exp.w2, self.hidden, moe.moe_ff),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.experts.{e}.w2.bias"),
+                        vec![self.hidden],
+                        exp.b2.clone(),
+                    ));
+                }
+                if let Some(ref sh) = moe.shared {
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w1.weight"),
+                        vec![self.hidden, moe.moe_ff],
+                        transpose_2d(&sh.w1, moe.moe_ff, self.hidden),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w1.bias"),
+                        vec![moe.moe_ff],
+                        sh.b1.clone(),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w2.weight"),
+                        vec![moe.moe_ff, self.hidden],
+                        transpose_2d(&sh.w2, self.hidden, moe.moe_ff),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w2.bias"),
+                        vec![self.hidden],
+                        sh.b2.clone(),
+                    ));
+                }
+            }
+            if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
+                tensors.push((
+                    format!("layers.{l}.conv.weight"),
+                    vec![conv.kernel, self.hidden],
+                    conv.weight.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.conv.bias"),
+                    vec![self.hidden],
+                    conv.bias.clone(),
+                ));
+            }
+            if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
+                tensors.push((
+                    format!("layers.{l}.ple.table"),
+                    vec![ple.vocab, ple.dim],
+                    ple.table.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.ple.proj.weight"),
+                    vec![ple.dim, self.hidden],
+                    transpose_2d(&ple.proj_w, self.hidden, ple.dim),
+                ));
+                tensors.push((
+                    format!("layers.{l}.ple.proj.bias"),
+                    vec![self.hidden],
+                    ple.proj_b.clone(),
+                ));
+            }
+        }
+        push_actor_tensors(&mut tensors, &self.heads, self.hidden);
+        if !self.critic_w.is_empty() {
+            tensors.push((
+                "critic.weight".into(),
+                vec![self.hidden, self.critic_bins],
+                transpose_2d(&self.critic_w, self.critic_bins, self.hidden),
+            ));
+            tensors.push((
+                "critic.bias".into(),
+                vec![self.critic_bins],
+                self.critic_b.clone(),
+            ));
+        }
+
+        if let Some(h) = &self.halting {
+            tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
+            tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
+        }
+        if let Some(v) = &self.vod {
+            tensors.push(("vod.weight".into(), vec![self.hidden, 1], v.w.clone()));
+            tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
+        }
+        if let Some(ev) = &self.event {
+            push_event_tensors(&mut tensors, ev);
+        }
+
+        let mut hdr = String::with_capacity(512);
+        let _ = write!(
+            hdr,
+            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{}\",\"n_heads\":\"{}\",\"layers\":\"{}\",\"symlog_critic\":\"{}\",\"critic_bins\":\"{}\"",
+            self.obs_dim,
+            self.hidden,
+            self.n_heads,
+            self.num_layers,
+            self.symlog_critic,
+            self.critic_bins
+        );
+        if self.schema_hash != 0 {
+            let _ = write!(hdr, ",\"schema_hash\":\"0x{:016x}\"", self.schema_hash);
+        }
+        if self.moe_experts > 0 {
+            let _ = write!(
+                hdr,
+                ",\"moe_experts\":\"{}\",\"moe_top_k\":\"{}\",\"moe_ff\":\"{}\"",
+                self.moe_experts, self.moe_top_k, self.moe_ff
+            );
+            if self.moe_shared_expert {
+                hdr.push_str(",\"moe_shared_expert\":\"true\"");
+            }
+        }
+        if self.attn_every > 0 {
+            let _ = write!(
+                hdr,
+                ",\"attn_every\":\"{}\",\"attn_window\":\"{}\"",
+                self.attn_every, self.attn_window
+            );
+        }
+        if self.loop_count > 1 {
+            let _ = write!(
+                hdr,
+                ",\"loop_start\":\"{}\",\"loop_end\":\"{}\",\"loop_count\":\"{}\"",
+                self.loop_start, self.loop_end, self.loop_count
+            );
+        }
+        if self.conv_kernel >= 2 {
+            let _ = write!(hdr, ",\"conv_kernel\":\"{}\"", self.conv_kernel);
+        }
+        if self.ple_vocab > 0 {
+            let _ = write!(
+                hdr,
+                ",\"ple_vocab\":\"{}\",\"ple_dim\":\"{}\"",
+                self.ple_vocab, self.ple_dim
+            );
+        }
+        if self.mm_dim > 0 {
+            let _ = write!(
+                hdr,
+                ",\"mm_dim\":\"{}\",\"mm_hidden\":\"{}\"",
+                self.mm_dim, self.mm_hidden
+            );
+        }
+        if let Some(h) = &self.halting {
+            let _ = write!(
+                hdr,
+                ",\"halting\":\"pondernet\",\"halt_max_steps\":\"{}\",\"halt_threshold\":\"{}\"",
+                h.max_steps, h.head.threshold
+            );
+        }
+        if let Some(v) = &self.vod {
+            let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
+        }
+        push_head_meta(&mut hdr, &self.heads);
+        if let Some(ev) = &self.event {
+            push_event_meta(&mut hdr, ev);
+        }
+        serialize_safetensors(hdr, &tensors)
+    }
 }
 
 #[cfg(test)]
