@@ -1058,6 +1058,49 @@ mod plan {
     }
 
     #[test]
+    fn outcomes_from_rows_folds_mc_ledger_rows_per_job() {
+        use crate::control::{Direction, LedgerKind, LedgerRow, Verdict};
+        use crate::meta::outcomes_from_rows;
+        let job = base_job(&dataset(), None).to_json();
+        let row = |job_id: &str, cap: &str, ts: i64, v: Verdict, elo: Option<f64>| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "watt-meta", "Meta", cap);
+            r.ts_ms = ts;
+            r.job_id = Some(job_id.into());
+            r.generation = Some(1);
+            r.experiment_seq = Some(ts as u64);
+            r.verdict = Some(v);
+            r.score = Some(0.6);
+            r.baseline = Some(0.5);
+            r.direction = Some(Direction::HigherIsBetter);
+            r.intelligence_elo = elo;
+            r.gpu_minutes = Some(3.0);
+            r.rows = Some(40);
+            r.job_spec = Some(job.clone());
+            r
+        };
+        let mut no_job = row("x", "promoted", 1, Verdict::Rejected, None);
+        no_job.job_spec = None;
+        let rows = vec![
+            no_job,
+            row("a", "promoted", 10, Verdict::Promoted, Some(1067.0)),
+            row("a", "elo_gain", 11, Verdict::Rejected, None),
+            row("b", "promoted", 20, Verdict::Promoted, Some(1080.5)),
+            row("c", "promoted", 30, Verdict::Rejected, None),
+        ];
+        let o = outcomes_from_rows(&rows);
+        let got: Vec<(&str, bool, f64)> = o
+            .iter()
+            .map(|x| (x.run_id.as_str(), x.beat, x.elo_delta))
+            .collect();
+        assert_eq!(
+            got,
+            [("a", true, 0.0), ("b", true, 13.5), ("c", false, 0.0)]
+        );
+        assert_eq!(o[0].gpu_minutes, 3.0);
+        assert_eq!(o[0].features.n_records, Some(40));
+    }
+
+    #[test]
     fn dataset_event_roundtrips_and_checks_counts() {
         let d = dataset();
         d.validate().unwrap();

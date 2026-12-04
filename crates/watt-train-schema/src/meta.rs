@@ -240,6 +240,67 @@ pub fn outcomes_from_events(
         .collect()
 }
 
+/// [`ExperimentOutcome`]s from Mission Control's own ledger rows (experiment rows with a
+/// `job_spec`), one per job: `beat` when any of the job's rows is a live (uncorrected)
+/// promotion, `elo_delta` the sum over those rows of `intelligence_elo` minus the same
+/// capability's previous live promotion (0 for the first), `gpu_minutes` from the rows.
+/// Rows without a parseable `job_spec` are skipped. Order: the job's first row in time.
+#[must_use]
+pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
+    let demoted = crate::control::demoted_keys(&rows.iter().collect::<Vec<_>>());
+    let mut sorted: Vec<&LedgerRow> = rows
+        .iter()
+        .filter(|r| r.kind == LedgerKind::Experiment)
+        .collect();
+    sorted.sort_by_key(|r| r.ts_ms);
+    let mut last_elo: Vec<(String, f64)> = Vec::new();
+    let mut out: Vec<ExperimentOutcome> = Vec::new();
+    for r in sorted {
+        let live = crate::control::is_live_promotion(r, &demoted);
+        let key = format!("{}/{}/{}", r.project, r.model, r.capability);
+        let delta = match (live, r.intelligence_elo) {
+            (true, Some(e)) => {
+                let prev = last_elo.iter_mut().find(|(k, _)| *k == key);
+                let d = prev.as_ref().map_or(0.0, |(_, p)| e - *p);
+                match prev {
+                    Some(slot) => slot.1 = e,
+                    None => last_elo.push((key, e)),
+                }
+                d
+            }
+            _ => 0.0,
+        };
+        let Some(job) = r
+            .job_spec
+            .as_deref()
+            .and_then(|j| TrainJobSpec::from_json(j).ok())
+        else {
+            continue;
+        };
+        let id = r
+            .job_id
+            .clone()
+            .or_else(|| r.run_id.clone())
+            .unwrap_or_default();
+        let gpu = r.gpu_minutes.unwrap_or(0.0);
+        match out.iter_mut().find(|o| o.run_id == id) {
+            Some(o) => {
+                o.beat |= live;
+                o.elo_delta += delta;
+                o.gpu_minutes = o.gpu_minutes.max(gpu);
+            }
+            None => out.push(ExperimentOutcome {
+                run_id: id,
+                features: features_from_job(&job, r.rows),
+                beat: live,
+                elo_delta: delta,
+                gpu_minutes: gpu,
+            }),
+        }
+    }
+    out
+}
+
 fn lg(v: Option<f64>) -> Option<f64> {
     v.filter(|x| *x > 0.0).map(f64::log2)
 }
