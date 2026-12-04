@@ -1291,7 +1291,7 @@ mod plan {
             SweepBudget {
                 max_jobs: 4,
                 gpu_minutes: 0.0,
-                min_p_beat: 0.0,
+                ..SweepBudget::default()
             },
         );
         assert_eq!(one.len(), 1, "always the top candidate");
@@ -1303,6 +1303,7 @@ mod plan {
             max_jobs: 4,
             gpu_minutes: f64::INFINITY,
             min_p_beat: 0.0,
+            reserve_features: false,
         };
         let picked = select(&dup, free);
         assert_eq!(picked.len(), 2, "a byte-identical job runs once");
@@ -1314,5 +1315,78 @@ mod plan {
                 assert_ne!(x, b.job);
             }
         }
+    }
+
+    /// watt-meta-like: 250 records, 50 ms budget, a MinGRU champion with a checkpoint. The sweep
+    /// runs the top candidate plus one job each for distill, MoE and larger, all valid.
+    #[test]
+    fn select_reserves_distill_moe_and_larger() {
+        let mut d = dataset();
+        d.project = "watt-meta".into();
+        (d.n_records, d.n_train, d.n_val, d.n_lockbox) = (250, 200, 25, 25);
+        d.validate().unwrap();
+        let mut inc = base_job(&d, Some(50_000));
+        inc.name = "watt-meta-g3".into();
+        let c = inc.wt02.as_mut().unwrap();
+        c.arch = Some("mingru".into());
+        (c.hidden, c.layers, c.loops) = (Some(128), Some(2), Some(2));
+        (c.deltanet_heads, c.attn_every, c.attn_window) = (None, None, None);
+        (c.moe_experts, c.moe_top_k) = (None, None);
+        inc.validate().unwrap();
+        let ckpt = "r2://watt-meta/runs/g3/candidate.wrl6";
+        let inputs = PlanInputs {
+            teacher_checkpoint: Some(ckpt),
+            ..PlanInputs::default()
+        };
+        let planned = plan_with(&inc, &[], Some(&d), inputs);
+        let picked = select(&planned, SweepBudget::default());
+        assert_eq!(picked.len(), 4);
+        assert_eq!(picked[0], &planned[0], "the top candidate");
+        for p in &picked {
+            p.job.validate().unwrap();
+            let c = p.job.wt02.as_ref().unwrap();
+            println!(
+                "{} arch={:?} hidden={:?} moe={:?}/{:?} distill_from={:?}",
+                p.job.name, c.arch, c.hidden, c.moe_experts, c.moe_top_k, c.distill_from
+            );
+        }
+        let get = |f: Feature| {
+            let p = picked.iter().find(|p| Feature::of(&p.job) == Some(f));
+            let p = p.unwrap_or_else(|| panic!("{f:?} selected"));
+            assert!(p.job.name.ends_with(&format!("-{}", f.suffix())));
+            p.job.wt02.clone().unwrap()
+        };
+        let m = get(Feature::Moe);
+        assert_eq!(
+            (
+                m.arch.as_deref(),
+                m.moe_experts,
+                m.moe_top_k,
+                m.deltanet_heads
+            ),
+            (Some("auto"), Some(4), Some(2), Some(2))
+        );
+        let l = get(Feature::Larger);
+        assert_eq!(
+            (l.arch.as_deref(), l.hidden, l.loops),
+            (Some("auto"), Some(256), Some(2))
+        );
+        let s = get(Feature::Distill);
+        assert_eq!(
+            (s.distill_from.as_deref(), s.latency_budget_us),
+            (Some(ckpt), Some(50_000))
+        );
+        // Off: plain score order; without a checkpoint or budget, no student.
+        let off = SweepBudget {
+            reserve_features: false,
+            ..SweepBudget::default()
+        };
+        let plain: Vec<_> = planned.iter().take(4).collect();
+        assert_eq!(select(&planned, off), plain);
+        inc.wt02.as_mut().unwrap().latency_budget_us = None;
+        let none = plan_with(&inc, &[], Some(&d), inputs);
+        assert!(none
+            .iter()
+            .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
     }
 }
