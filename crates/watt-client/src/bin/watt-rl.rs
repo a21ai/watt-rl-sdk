@@ -10,6 +10,7 @@
 //! watt-rl compare   <project> <run_a> <run_b> [--model M]
 //! watt-rl status    <project>
 //! watt-rl try       <project> --outcome 'name=<query>' [--reward 'act=<query>']
+//! watt-rl train     <project> --model M [--jobs N]   (until Watt auto-trains on sync)
 //! watt-rl backtest  <project> <outcome>
 //! watt-rl sim       <project> [--episodes N]
 //! watt-rl audit     <project> <outcome>
@@ -28,7 +29,7 @@ use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent};
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
 
-const USAGE: &str = "usage: watt-rl data|timeline|outcome try|runs|compare|status|try|backtest|sim|audit|relabel|rollback|export ... (see the module docs)";
+const USAGE: &str = "usage: watt-rl data|timeline|outcome try|runs|compare|status|try|train|backtest|sim|audit|relabel|rollback|export ... (see the module docs)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,6 +57,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("compare") => compare(rest),
         Some("status") => get(&format!("/v1/projects/{}", pos(rest, 0)?)),
         Some("try") => try_spec(rest),
+        Some("train") => train(rest),
         Some("backtest") => post(
             &format!("/v1/projects/{}/backtest", pos(rest, 0)?),
             &format!("{{\"outcome\":{}}}", js(pos(rest, 1)?)),
@@ -208,6 +210,43 @@ fn compare(args: &[String]) -> Result<String, String> {
     }
     out.push(']');
     Ok(out)
+}
+
+/// Submit the planner's best jobs for the model's latest dataset (`/plan`, or planned locally
+/// from the latest `DatasetEvent` when Watt has no plan yet). Prints the job ids.
+fn train(args: &[String]) -> Result<String, String> {
+    use watt_rl_sdk::planner;
+    let p = pos(args, 0)?;
+    let model = opt(args, "--model").ok_or("--model is required")?;
+    let jobs: usize = opt(args, "--jobs").map_or(Ok(1), |n| n.parse().map_err(|_| "--jobs N"))?;
+    let cfg = WattConfig::from_env(Some("watt-rl"))?;
+    let control = watt_client::WattControlClient::new(&cfg);
+    let mut planned = control.fetch_plan(p, &model)?;
+    if planned.is_empty() {
+        let d = control
+            .latest_dataset(p, &model)?
+            .ok_or("no dataset yet: run the project's sync first")?;
+        let spec = get(&format!("/v1/projects/{p}/spec"))?;
+        let latency = ProjectSpec::from_json(&spec)
+            .map_err(|e| e.to_string())?
+            .latency_us;
+        planned = planner::plan(&planner::base_job(&d, latency), &[], Some(&d));
+    }
+    let budget = planner::SweepBudget {
+        max_jobs: jobs.max(1),
+        ..planner::SweepBudget::default()
+    };
+    let train = watt_client::train::WattTrainClient::new(cfg);
+    let mut ids = Vec::new();
+    for pj in planner::select(&planned, budget) {
+        let r = train.submit_train_job(&pj.job)?;
+        ids.push(format!(
+            "{{\"job_id\":{},\"name\":{}}}",
+            js(r.key()),
+            js(&pj.job.name)
+        ));
+    }
+    Ok(format!("[{}]", ids.join(",")))
 }
 
 fn try_spec(args: &[String]) -> Result<String, String> {

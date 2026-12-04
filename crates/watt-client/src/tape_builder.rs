@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use watt_rl_sdk::event::Event;
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::ProjectSpec;
-use watt_rl_sdk::tape::{record_flags, DailyWt02Sink, RecordKind, TapeRecordBuilder};
+use watt_rl_sdk::tape::{record_flags, RecordKind, TapeRecordBuilder, Wt02ShardWriter};
 use watt_rl_sdk::text::fnv1a_64;
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, LockboxManifest, WIRE_SCHEMA_VERSION};
 
@@ -35,6 +35,8 @@ pub const VAL_FRACTION: f64 = 0.15;
 /// Scrub policy recorded in the dataset manifest: derived numeric slots and embeddings.
 pub const SCRUB_POLICY: &str = "wt02-event-slot-tape-no-pii-v1";
 
+/// Fewest shards the time split aims for.
+const MIN_SHARDS: i64 = 12;
 const DAY_MS: i64 = 86_400_000;
 
 /// A built (local) tape.
@@ -173,8 +175,23 @@ impl BuiltTape {
         let mut order: Vec<usize> = (0..b.ts.len()).collect();
         order.sort_by_key(|&i| b.ts[i]);
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let mut sink =
-            DailyWt02Sink::open_fresh(dir).map_err(|e| format!("open {}: {e}", dir.display()))?;
+        for e in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.extension().is_some_and(|x| x == "wt02") {
+                fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            }
+        }
+        // Shard width: a day, or an hour / minute when the tape spans too little time for the
+        // split (at least MIN_SHARDS shards); names sort in time order.
+        let span =
+            b.ts.iter().max().copied().unwrap_or(0) - b.ts.iter().min().copied().unwrap_or(0);
+        let shard_ms = [DAY_MS, 3_600_000, 60_000]
+            .into_iter()
+            .find(|w| span / w >= MIN_SHARDS)
+            .unwrap_or(60_000);
+        let path_of =
+            |bucket: i64| -> PathBuf { dir.join(format!("{:015}.wt02", bucket * shard_ms)) };
+        let mut writer: Option<(i64, Wt02ShardWriter<fs::File>)> = None;
         let schema_hash =
             u64::from_str_radix(&watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash, 16)
                 .unwrap_or(0);
@@ -201,30 +218,39 @@ impl BuiltTape {
             }
             r.encode_into(&mut rec)
                 .map_err(|e| format!("encode record: {e}"))?;
-            sink.append_raw(ts, &rec)
-                .map_err(|e| format!("append record: {e}"))?;
-            *per_day.entry(ts.div_euclid(DAY_MS)).or_default() += 1;
+            let bucket = ts.div_euclid(shard_ms);
+            if writer.as_ref().is_none_or(|w| w.0 != bucket) {
+                if let Some((_, mut w)) = writer.take() {
+                    w.flush().map_err(|e| format!("flush: {e}"))?;
+                }
+                let f =
+                    fs::File::create(path_of(bucket)).map_err(|e| format!("create shard: {e}"))?;
+                writer = Some((
+                    bucket,
+                    Wt02ShardWriter::with_header(f, true).map_err(|e| e.to_string())?,
+                ));
+            }
+            if let Some((_, w)) = writer.as_mut() {
+                w.write_raw_record(&rec)
+                    .map_err(|e| format!("append record: {e}"))?;
+            }
+            *per_day.entry(bucket).or_default() += 1;
             first = first.min(ts);
             last = last.max(ts);
         }
-        sink.flush().map_err(|e| format!("flush: {e}"))?;
+        if let Some((_, mut w)) = writer.take() {
+            w.flush().map_err(|e| format!("flush: {e}"))?;
+        }
         let days: Vec<(i64, u64)> = per_day.into_iter().collect();
         let (lockbox_days, n_lockbox) = newest_days_holding(&days, LOCKBOX_FRACTION);
         let rest = &days[..days.len() - lockbox_days];
         let (val_days, n_val) = newest_days_holding(rest, VAL_FRACTION);
         if rest.len() <= val_days || n_lockbox == 0 {
             return Err(format!(
-                "{} day(s) of events: need at least 3 (train, val, lockbox)",
+                "{} shard(s) of events: need at least 3 (train, val, lockbox)",
                 days.len()
             ));
         }
-        let path_of = |day: i64| -> PathBuf {
-            let b = watt_rl_sdk::tape::yyyymmdd_from_ts_ms(day * DAY_MS);
-            dir.join(format!(
-                "{}.wt02",
-                std::str::from_utf8(&b).unwrap_or("19700101")
-            ))
-        };
         let train_days = &rest[..rest.len() - val_days];
         let val = &rest[rest.len() - val_days..];
         Ok(Self {
@@ -240,7 +266,7 @@ impl BuiltTape {
             n_train: train_days.iter().map(|d| d.1).sum(),
             n_val,
             n_lockbox,
-            val_from_ms: val[0].0 * DAY_MS,
+            val_from_ms: val[0].0 * shard_ms,
             n_duplicates: n_dup,
             n_entities: entities.len() as u64,
             obs_dim,
