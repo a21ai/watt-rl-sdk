@@ -689,6 +689,11 @@ wire_object! {
         corrects_run_id: Option<String>,
         corrected_verdict: Option<Verdict>,
         reason: Option<String>,
+        /// Reproducibility (invariant 12): dataset, spec, seed and model of the job.
+        dataset_version: Option<String>,
+        spec_version: Option<String>,
+        seed: Option<u64>,
+        model_sha256: Option<String>,
     }
 }
 
@@ -948,6 +953,10 @@ impl LedgerRow {
             corrects_run_id: None,
             corrected_verdict: None,
             reason: None,
+            dataset_version: None,
+            spec_version: None,
+            seed: None,
+            model_sha256: None,
         }
     }
 

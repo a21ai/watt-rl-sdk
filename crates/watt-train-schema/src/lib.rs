@@ -17,7 +17,10 @@ pub mod control;
 pub mod field;
 pub mod json;
 pub mod meta;
+pub mod outcome;
 pub mod recipe;
+pub mod score;
+pub mod spec;
 pub mod timeline;
 mod types;
 
