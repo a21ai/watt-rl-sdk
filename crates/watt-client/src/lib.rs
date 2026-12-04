@@ -34,4 +34,4 @@ pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use llm::{ChatMessage, WattLlmClient};
 pub use project::{factor, Global, GlobalEvents, NoGlobal, OutcomeQuery, Project, Synced};
 pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
-pub use tape_builder::BuiltTape;
+pub use tape_builder::{BuiltTape, DupeKey};

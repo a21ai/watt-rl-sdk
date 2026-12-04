@@ -105,6 +105,17 @@ impl EventSchema {
         self.check_preds(&p.preds)
     }
 
+    /// Parse an event pattern (`Kind` or `Kind.where(field==v,amount>4)`, the outcome query
+    /// grammar's) and check it as [`Self::check_query`] checks the patterns in a query.
+    ///
+    /// # Errors
+    /// A malformed pattern, or an unknown kind or field, or a filter that does not fit its field.
+    pub fn check_pattern_text(&self, s: &str) -> Result<crate::outcome::Pattern, String> {
+        let p = crate::outcome::Pattern::parse(s.trim())?;
+        self.check_pattern(&p)?;
+        Ok(p)
+    }
+
     /// Parse `q` and check it against this schema, as spec validation does: every kind and
     /// field is declared, filters fit their field's type, `value(..)` reads a number field.
     ///

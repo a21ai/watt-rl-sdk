@@ -1257,7 +1257,7 @@ mod cli {
                 "try",
                 "toy",
                 "--reward",
-                "reply=occurs(JobBooked).within(2d)",
+                "reply=occurs(JobBooked).within(2h)",
             ],
             &env,
         );
@@ -1556,6 +1556,367 @@ mod cli {
             ok && amounts.all(|r| r[..r.find(',').unwrap()].parse::<u8>().is_ok()),
             "{out}"
         );
+    }
+
+    /// `tape filter --json` on the fixture tape (plus a second shard repeating its first 10
+    /// records): the result, and the output's `data`.
+    fn filter(tape: &str, spec: &str, out: &str, ops: &[&str]) -> (Value, Value) {
+        let mut a = vec![
+            "tape", "filter", "--tape", tape, "--spec", spec, "--out", out,
+        ];
+        a.extend_from_slice(ops);
+        a.push("--json");
+        let (ok, res, err) = cli(&a, &[]);
+        assert!(ok, "{ops:?}: {err}{res}");
+        let spec_out = format!("{out}/spec.json");
+        let (ok, data, err) = cli(&["data", "--tape", out, "--spec", &spec_out, "--json"], &[]);
+        assert!(ok, "{err}");
+        (parse(&res).unwrap(), parse(&data).unwrap())
+    }
+
+    /// The one step of a filter result: `(in, kept, dropped)`.
+    fn step(v: &Value, name: &str) -> (f64, f64, f64) {
+        let st = arr(get(v, "steps"));
+        let st = st.iter().find(|x| s(get(x, "step")) == name).unwrap();
+        (n(get(st, "in")), n(get(st, "kept")), n(get(st, "dropped")))
+    }
+
+    #[test]
+    fn tape_filter_round_trips_each_step_and_relabels() {
+        let d = fixture("tape_filter");
+        let (tape, spec) = paths(&d);
+        // A second shard: the first 10 records again (exact duplicates, as a re-ingest makes).
+        let bytes = std::fs::read(d.join("tape/2026-12-01.wt02")).unwrap();
+        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
+        let f = std::fs::File::create(d.join("tape/2026-12-02.wt02")).unwrap();
+        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
+        for _ in 0..10 {
+            w.write_raw_record(r.next_raw().unwrap().unwrap()).unwrap();
+        }
+        w.finish().unwrap();
+        let out = |tag: &str| d.join(tag).display().to_string();
+
+        // --dedupe: the builder's key drops the 10 copies; the output relabels like the source.
+        let o = out("dedupe");
+        let (v, data) = filter(&tape, &spec, &o, &["--dedupe"]);
+        assert_eq!(step(&v, "dedupe"), (330.0, 320.0, 10.0));
+        assert_eq!(n(get(&v, "records_out")), 320.0);
+        assert_eq!(n(get(&data, "events")), 320.0);
+        assert!(std::path::Path::new(&o).join("2026-12-01.wt02").exists());
+        assert!(!std::path::Path::new(&o).join("2026-12-02.wt02").exists());
+        let relabel = |tape: &str, spec: &str| {
+            let (ok, out, err) = cli(&["relabel", "--tape", tape, "--spec", spec, "--json"], &[]);
+            assert!(ok, "{err}");
+            let v = parse(&out).unwrap();
+            get(&v, "heads").clone()
+        };
+        let source_without_copies = {
+            std::fs::remove_file(d.join("tape/2026-12-02.wt02")).unwrap();
+            let h = relabel(&tape, &spec);
+            std::fs::copy(
+                format!("{o}/2026-12-01.wt02"),
+                d.join("tape/2026-12-02.wt02"),
+            )
+            .unwrap();
+            h
+        };
+        assert_eq!(
+            relabel(&o, &format!("{o}/spec.json")),
+            source_without_copies
+        );
+        // The facade's shard reader decodes the output.
+        let shard = std::fs::read(format!("{o}/2026-12-01.wt02")).unwrap();
+        let ev = watt_rl_sdk::event::shard_json(&shard, &super::cli::spec().events, 3).unwrap();
+        assert!(ev.starts_with("[{\"tenant_id\":"), "{ev}");
+        // Restore the 10-copy second shard for the steps below.
+        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
+        let f = std::fs::File::create(d.join("tape/2026-12-02.wt02")).unwrap();
+        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
+        for _ in 0..10 {
+            w.write_raw_record(r.next_raw().unwrap().unwrap()).unwrap();
+        }
+        w.finish().unwrap();
+
+        // --where: the outcome grammar's pattern. Inbound is every other 6h slot (i/4 % 4 in
+        // {0, 2}), amount = i % 7.
+        let want = (0..320)
+            .filter(|i: &i64| [0, 2].contains(&((i / 4) % 4)) && i % 7 >= 5)
+            .count() as f64;
+        let o = out("where");
+        let (v, data) = filter(
+            &tape,
+            &spec,
+            &o,
+            &["--dedupe", "--where", "Inbound.where(amount>4.5)"],
+        );
+        assert_eq!(step(&v, "where").1, want);
+        let per_kind = get(&data, "per_kind");
+        assert_eq!(n(get(per_kind, "Inbound")), want);
+        assert_eq!(
+            n(get(per_kind, "Outbound")) + n(get(per_kind, "JobBooked")),
+            0.0
+        );
+        // --kind: a list of bare patterns; a record matching any stays.
+        let (_, data) = filter(
+            &tape,
+            &spec,
+            &out("kind"),
+            &["--dedupe", "--kind", "Inbound,JobBooked"],
+        );
+        let per_kind = get(&data, "per_kind");
+        assert_eq!(n(get(per_kind, "Outbound")), 0.0);
+        assert_eq!(
+            n(get(per_kind, "Inbound")) + n(get(per_kind, "JobBooked")),
+            240.0
+        );
+
+        // --drop-entity, --since / --until (dates; the fixture starts 2025-12-01, 16 a day).
+        let (v, data) = filter(
+            &tape,
+            &spec,
+            &out("ent"),
+            &["--dedupe", "--drop-entity", "1,2"],
+        );
+        assert_eq!(step(&v, "drop_entity"), (320.0, 160.0, 160.0));
+        assert_eq!(n(get(&data, "entities")), 2.0);
+        let (v, data) = filter(
+            &tape,
+            &spec,
+            &out("time"),
+            &["--since", "2025-12-05", "--until", "2025-12-10T00:00:00Z"],
+        );
+        assert_eq!(n(get(&data, "events")), 80.0);
+        assert_eq!(step(&v, "until").1, 80.0);
+        assert_eq!(n(get(&data, "days")), 5.0);
+
+        // --sample N / --fraction F: whole entities, the same ones for the same seed.
+        let (v, data) = filter(
+            &tape,
+            &spec,
+            &out("s1"),
+            &["--dedupe", "--sample", "2", "--seed", "7"],
+        );
+        assert_eq!(n(get(&data, "entities")), 2.0);
+        assert_eq!(step(&v, "sample"), (320.0, 160.0, 160.0));
+        filter(
+            &tape,
+            &spec,
+            &out("s2"),
+            &["--dedupe", "--sample", "2", "--seed", "7"],
+        );
+        assert_eq!(
+            std::fs::read(format!("{}/2026-12-01.wt02", out("s1"))).unwrap(),
+            std::fs::read(format!("{}/2026-12-01.wt02", out("s2"))).unwrap()
+        );
+        let (_, data) = filter(
+            &tape,
+            &spec,
+            &out("frac"),
+            &["--fraction", "0.5", "--seed", "3"],
+        );
+        assert_eq!(n(get(&data, "entities")), 2.0);
+
+        // relabel, timeline and export read the output.
+        let o = out("s1");
+        let so = format!("{o}/spec.json");
+        for cmd in [
+            vec!["relabel", "--tape", &o, "--spec", &so],
+            vec!["timeline", "--tape", &o, "--spec", &so, "--list"],
+            vec!["export", "--tape", &o, "--spec", &so, "--sample", "3"],
+        ] {
+            let (ok, _, err) = cli(&cmd, &[]);
+            assert!(ok, "{cmd:?}: {err}");
+        }
+
+        // Text: counts per step.
+        let (ok, text, err) = cli(
+            &[
+                "tape",
+                "filter",
+                "--tape",
+                &tape,
+                "--spec",
+                &spec,
+                "--out",
+                &out("txt"),
+                "--dedupe",
+            ],
+            &[],
+        );
+        assert!(
+            ok && text.contains("records_out: 320") && text.contains("dedupe"),
+            "{text}{err}"
+        );
+        // Errors: the schema checks --where, the source is never overwritten, nothing left.
+        let bad = |ops: &[&str], want: &str| {
+            let mut a = vec!["tape", "filter", "--tape", &tape, "--spec", &spec];
+            a.extend_from_slice(ops);
+            let (ok, _, err) = cli(&a, &[]);
+            assert!(!ok && err.contains(want), "{ops:?}: {err}");
+        };
+        let o = out("bad");
+        bad(
+            &["--out", &o, "--where", "Nope"],
+            "unknown event kind `Nope`",
+        );
+        bad(
+            &["--out", &o, "--where", "Inbound.where(channel>2)"],
+            "category field",
+        );
+        bad(&["--out", &tape, "--dedupe"], "different directory");
+        bad(&["--out", &o, "--until", "2020-01-01"], "nothing written");
+        bad(&["--out", &o, "--since", "yesterday"], "--since needs ms");
+        bad(
+            &["--out", &o, "--sample", "1", "--fraction", "0.5"],
+            "not both",
+        );
+        let (ok, help, _) = cli(&["tape", "--help"], &[]);
+        assert!(ok && help.starts_with("watt-rl tape filter ") && help.lines().count() == 2);
+    }
+
+    #[test]
+    fn relabel_and_timeline_preview_outcome_and_reward_edits() {
+        let d = fixture("edits");
+        let (tape, spec) = paths(&d);
+        let outcome = "alert=occurs(JobBooked).within(7h).at(Inbound)";
+        let reward = "reply=occurs(JobBooked).within(2h)";
+        let run = |a: &[&str]| {
+            let (ok, out, err) = cli(a, &[]);
+            assert!(ok, "{a:?}: {err}");
+            out
+        };
+        let edited = run(&[
+            "relabel",
+            "--tape",
+            &tape,
+            "--spec",
+            &spec,
+            "--outcome",
+            outcome,
+            "--reward",
+            reward,
+            "--json",
+        ]);
+        let v = parse(&edited).unwrap();
+        let edits = arr(get(&v, "edits"));
+        assert_eq!(edits.len(), 2);
+        assert_eq!(s(get(&edits[0], "head")), "alert");
+        assert_eq!(s(get(&edits[0], "kind")), "outcome");
+        assert_eq!(
+            s(get(&edits[0], "old")),
+            "occurs(JobBooked).within(7d).at(Inbound)"
+        );
+        assert_eq!(
+            s(get(&edits[0], "new")),
+            "occurs(JobBooked).within(7h).at(Inbound)"
+        );
+        assert_eq!(s(get(&edits[1], "kind")), "reward");
+        // The same labels as a hand-edited spec.json.
+        let mut sp = super::cli::spec();
+        sp.outcomes[0].query = "occurs(JobBooked).within(7h).at(Inbound)".into();
+        sp.acts[0].reward = "occurs(JobBooked).within(2h)".into();
+        let hand = d.join("hand.json");
+        std::fs::write(&hand, sp.to_json()).unwrap();
+        let by_hand = run(&[
+            "relabel",
+            "--tape",
+            &tape,
+            "--spec",
+            &hand.display().to_string(),
+            "--json",
+        ]);
+        let h = parse(&by_hand).unwrap();
+        assert_eq!(get(&v, "heads"), get(&h, "heads"));
+        assert_eq!(get(&v, "spec_version"), get(&h, "spec_version"));
+        let plain = parse(&run(&[
+            "relabel", "--tape", &tape, "--spec", &spec, "--json",
+        ]))
+        .unwrap();
+        assert_ne!(
+            get(&plain, "heads"),
+            get(&v, "heads"),
+            "a 7h window labels fewer positives"
+        );
+        // Text: a one-line diff header, then the usual table.
+        let text = run(&[
+            "relabel",
+            "--tape",
+            &tape,
+            "--spec",
+            &spec,
+            "--outcome",
+            outcome,
+        ]);
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "edited: alert (outcome): occurs(JobBooked).within(7d).at(Inbound) -> occurs(JobBooked).within(7h).at(Inbound)"
+        );
+        assert!(text.contains("heads:"), "{text}");
+
+        // timeline: {edits, events}, each event labelled under the edit.
+        let out = run(&[
+            "timeline", "--tape", &tape, "--spec", &spec, "2", "--reward", reward, "--json",
+        ]);
+        let v = parse(&out).unwrap();
+        assert_eq!(arr(get(&v, "edits")).len(), 1);
+        let events = arr(get(&v, "events"));
+        let by_hand = parse(&run(&[
+            "timeline",
+            "--tape",
+            &tape,
+            "--spec",
+            &hand.display().to_string(),
+            "2",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(events.len(), arr(&by_hand).len());
+        assert_eq!(
+            events.iter().map(|e| get(e, "reply")).collect::<Vec<_>>(),
+            arr(&by_hand)
+                .iter()
+                .map(|e| get(e, "reply"))
+                .collect::<Vec<_>>()
+        );
+        let text = run(&[
+            "timeline", "--tape", &tape, "--spec", &spec, "2", "--reward", reward,
+        ]);
+        assert!(
+            text.starts_with("edited: reply (reward): occurs(JobBooked).within(1d) -> "),
+            "{text}"
+        );
+        assert!(text.contains("ts_ms"), "{text}");
+
+        // The spec-time checks of `try`.
+        for (edit, want) in [
+            (
+                "nope=occurs(JobBooked).within(1d)",
+                "no outcome `nope` in the spec (outcomes: alert)",
+            ),
+            ("alert=occurs(Nope).within(1d)", "unknown event kind `Nope`"),
+            (
+                "alert=occurs(JobBooked).within(7d).at(Inbound)",
+                "the query is unchanged",
+            ),
+            ("alert", "write the edit as name=<query>"),
+        ] {
+            for cmd in ["relabel", "timeline"] {
+                let (ok, _, err) = cli(
+                    &[
+                        cmd,
+                        "--tape",
+                        &tape,
+                        "--spec",
+                        &spec,
+                        "2",
+                        "--outcome",
+                        edit,
+                    ],
+                    &[],
+                );
+                assert!(!ok && err.contains(want), "{cmd} {edit}: {err}");
+            }
+        }
     }
 
     fn s(v: &Value) -> &str {
