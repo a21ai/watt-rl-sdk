@@ -289,6 +289,12 @@ pub struct Wt02TrainConfig {
     /// Teacher checkpoint (`r2://...`) to distill this (latency-bound) student from.
     #[cfg_attr(feature = "serde", serde(default))]
     pub distill_from: Option<String>,
+    /// Teacher share of the soft targets (`None` = watt-train's 0.5).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub distill_alpha: Option<f32>,
+    /// Softmax temperature of the teacher's targets (`None` = 1).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub distill_temp: Option<f32>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -350,6 +356,8 @@ impl Default for Wt02TrainConfig {
             val_from_ms: None,
             spec: None,
             distill_from: None,
+            distill_alpha: None,
+            distill_temp: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),

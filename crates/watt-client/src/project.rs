@@ -386,9 +386,15 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
         .map_err(|e| e.to_string())?;
         let dir = self.work_dir.join("tape");
         let (spec, tape) = self.build_local(&dir)?;
-        store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
+        let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
         control.post_spec(&spec)?;
-        let dataset = tape.publish(&store, &publisher, Some(&control), &spec)?;
+        let dataset = tape.publish(
+            &store,
+            &publisher,
+            Some(&control),
+            &spec,
+            Some(format!("r2://{}", spec_blob.key)),
+        )?;
         Ok(Synced {
             spec,
             tape,

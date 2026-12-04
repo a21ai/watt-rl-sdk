@@ -501,6 +501,8 @@ wire_object! {
         capability_manifest: Option<CapabilityManifest>,
         /// [`crate::spec::ProjectSpec::version_id`] the tape was built for (labels, heads).
         spec_version: Option<String>,
+        /// The spec JSON in R2 (`r2://blobs/sha256/<sha>`), staged for `watt-train --spec`.
+        spec_ref: Option<String>,
     }
 }
 

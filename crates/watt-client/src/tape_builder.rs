@@ -261,6 +261,7 @@ impl BuiltTape {
         publisher: &IncrementalDataset,
         control: Option<&WattControlClient>,
         spec: &ProjectSpec,
+        spec_ref: Option<String>,
     ) -> Result<DatasetEvent, String> {
         let spec_version = spec.version_id();
         let split_def =
@@ -308,6 +309,7 @@ impl BuiltTape {
             last_ts_ms: self.last_ts_ms,
             capability_manifest: None,
             spec_version: Some(spec_version),
+            spec_ref,
         };
         ev.validate().map_err(|e| e.to_string())?;
         if let Some(c) = control {

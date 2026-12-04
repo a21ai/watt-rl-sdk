@@ -1011,6 +1011,7 @@ mod plan {
             last_ts_ms: 9,
             capability_manifest: None,
             spec_version: None,
+            spec_ref: Some("r2://blobs/sha256/spec".into()),
         }
     }
 
@@ -1141,10 +1142,7 @@ mod plan {
             Some("r2://asg-glass/teacher.safetensors")
         );
         assert!(c.hidden.unwrap() < base.wt02.as_ref().unwrap().hidden.unwrap());
-        assert!(
-            s.validate().unwrap_err().message.contains("distill_from"),
-            "NotYet until watt-train lands it"
-        );
+        s.validate().unwrap();
     }
 
     #[test]

@@ -392,6 +392,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         c.group_by_tenant = Some(true);
         c.latency_budget_us = latency_budget_us;
         c.val_from_ms = Some(dataset.val_from_ms);
+        c.spec.clone_from(&dataset.spec_ref);
         c.event_tokens = wt02_supports("event_tokens");
         c.ssl_next_event = wt02_supports("ssl_next_event");
         if wt02_supports("loss_weighting") {
