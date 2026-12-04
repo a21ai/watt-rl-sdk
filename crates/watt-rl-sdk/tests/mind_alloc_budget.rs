@@ -1,5 +1,6 @@
 //! Allocation budget per `Mind` inference op (docs: Area21 Rust perf standard): after warm-up,
-//! `observe`, `p` (bool and number heads) and `choose` each allocate 0 times.
+//! `observe`, `p` (bool and number heads) and `choose` each allocate 0 times, with and without
+//! hierarchical memory.
 
 use std::alloc::System;
 
@@ -77,5 +78,26 @@ fn eviction_churn_is_zero_alloc() {
         let (res, n) = count(|| w.mind.observe(&r));
         res.unwrap();
         within_budget("observe(new entity)", n, BUDGET);
+    }
+}
+
+#[test]
+fn hier_observe_and_group_churn_are_zero_alloc() {
+    // Hierarchical memory: fused tiers, global ticks, then 7168 new threads, each in a new group,
+    // through 4096-slot entity and group maps (CLOCK reuses slots).
+    assert_installed();
+    let mut w = fixture::warm_hier();
+    for k in 0..8 * OPS {
+        let mut r = fixture::row(w.next);
+        if k >= OPS {
+            r.thread = 4_000_000 + 4 * k as u64;
+        }
+        w.next += 1;
+        let (res, n) = count(|| w.mind.observe(&r));
+        res.unwrap();
+        within_budget("observe(hier)", n, BUDGET);
+        let (res, n) = count(|| w.mind.observe_global(&r));
+        res.unwrap();
+        within_budget("observe_global", n, BUDGET);
     }
 }

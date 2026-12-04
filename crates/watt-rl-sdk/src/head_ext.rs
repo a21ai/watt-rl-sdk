@@ -1,9 +1,8 @@
 //! Optional head extensions of a champion export ([`watt_train_schema::export`]): quantile
-//! levels, action-conditioned Q + V, calibration temperature and memory scope. Read once at
+//! levels, action-conditioned Q + V, and calibration temperature. Read once at
 //! load; a checkpoint without them (or a `WRL6` one) yields all-`None` extensions.
 
 use watt_train_schema::export as key;
-use watt_train_schema::spec::Scope;
 
 use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
 use crate::meta::PolicyMetadata;
@@ -53,7 +52,6 @@ pub struct HeadExt {
     pub quantiles: Option<(Vec<f64>, Monotone)>,
     pub q: Option<DecisionHead>,
     pub v: Option<DecisionHead>,
-    pub scope: Option<Scope>,
 }
 
 /// Read every head's extensions from `bytes` (`widths[k]` = head `k`'s actor width).
@@ -112,9 +110,6 @@ pub fn parse(bytes: &[u8], hidden: usize, widths: &[usize]) -> Result<Vec<HeadEx
         }
         if t.contains_key(&key::v_weight(k)) {
             e.v = Some(linear(k, &key::v_weight(k), &key::v_bias(k), 1)?);
-        }
-        if let Some(s) = parsed.meta.get(&key::scope(k)) {
-            e.scope = Some(Scope::parse(s).ok_or_else(|| bad(k, format!("unknown scope `{s}`")))?);
         }
     }
     Ok(out)

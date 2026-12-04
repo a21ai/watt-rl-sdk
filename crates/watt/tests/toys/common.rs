@@ -244,3 +244,107 @@ fn quantile(v: &[f32], q: f64) -> f32 {
     s.sort_by(f32::total_cmp);
     s[((s.len() - 1) as f64 * q).round() as usize]
 }
+
+/// A synthetic `watt-train` MinGRU safetensors champion for `spec` (the `mind_heads.rs` shape):
+/// obs dim from the spec's slot, one `actor.{k}` per head in spec order (bool 2, number
+/// `max(1, quantiles)`, act its width, rank 1) and, with `hier = Some((Hg, Hb))`, the
+/// `memory = hier` group tier (and global tier when `Hb > 0`).
+pub fn champion(spec: &ProjectSpec, hier: Option<(usize, usize)>) -> Vec<u8> {
+    use std::fmt::Write as _;
+    use watt_rl_sdk::schema::export as key;
+    use watt_rl_sdk::schema::outcome::ValueType;
+    const HID: usize = 8;
+    let obs = spec.events.obs_dim as usize;
+    let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)
+            .collect()
+    };
+    let heads = spec
+        .outcomes
+        .iter()
+        .map(|o| match Query::parse(&o.query).unwrap().value_type() {
+            ValueType::Bool => (2, "binary"),
+            ValueType::Number => (o.quantiles.len().max(1), "continuous"),
+        });
+    let heads: Vec<(usize, &str)> = heads
+        .chain(spec.acts.iter().map(|a| (a.width(), "discrete")))
+        .chain(spec.ranks.iter().map(|_| (1, "continuous")))
+        .collect();
+    let mut tensors = vec![
+        (
+            "enc.weight".to_string(),
+            vec![obs, HID],
+            w(obs * HID, 0.8, 1),
+        ),
+        ("enc.bias".into(), vec![HID], w(HID, 0.2, 2)),
+        (
+            "layers.0.mingru.weight".into(),
+            vec![HID, 3 * HID],
+            w(3 * HID * HID, 0.5, 3),
+        ),
+        (
+            "layers.0.mingru.bias".into(),
+            vec![3 * HID],
+            w(3 * HID, 0.1, 4),
+        ),
+    ];
+    for (k, (width, _)) in heads.iter().enumerate() {
+        tensors.push((
+            key::actor_weight(k),
+            vec![HID, *width],
+            w(HID * width, 1.5, 5 + k),
+        ));
+        tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
+    }
+    let mut extra = Vec::new();
+    if let Some((hg, hb)) = hier {
+        extra.push((key::MEMORY.to_string(), key::MEMORY_HIER.to_string()));
+        for (t, n, seed) in [(key::GROUP, hg, 30), (key::GLOBAL, hb, 40)] {
+            extra.push((key::tier_hidden(t), n.to_string()));
+            if n == 0 {
+                continue;
+            }
+            extra.push((key::tier_layers(t), "1".into()));
+            tensors.push((key::tier_enc_weight(t), vec![obs, n], w(obs * n, 0.8, seed)));
+            tensors.push((key::tier_enc_bias(t), vec![n], w(n, 0.2, seed + 1)));
+            let mw = w(3 * n * n, 0.5, seed + 2);
+            tensors.push((key::tier_mingru_weight(t), vec![n, 3 * n], mw));
+            tensors.push((
+                key::tier_mingru_bias(t),
+                vec![3 * n],
+                w(3 * n, 0.1, seed + 3),
+            ));
+            tensors.push((key::fuse_weight(t), vec![n, HID], w(n * HID, 1.5, seed + 4)));
+        }
+    }
+    let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
+    let mut hdr = format!(
+        "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs}\",\"hidden\":\"{HID}\",\
+         \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"{}\",\"head_kinds\":\"{}\"",
+        spec.head_names().join(","),
+        kinds.join(",")
+    );
+    for (k, v) in &extra {
+        let _ = write!(hdr, ",\"{k}\":\"{v}\"");
+    }
+    hdr.push('}');
+    let mut offset = 0usize;
+    for (name, shape, data) in &tensors {
+        let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+        let end = offset + data.len() * 4;
+        let _ = write!(
+            hdr,
+            ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
+            dims.join(",")
+        );
+        offset = end;
+    }
+    hdr.push('}');
+    let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(hdr.as_bytes());
+    for v in tensors.iter().flat_map(|t| &t.2) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}

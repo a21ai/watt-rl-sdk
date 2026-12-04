@@ -2767,6 +2767,7 @@ mod tests {
             tenant_id: 42,
             dt_s: 61.0,
             emb_i8: None,
+            fuse: &[],
         };
         let mut a = pol.new_state();
         let mut b = pol.new_state();

@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- **Hierarchical memory** (breaking for the per-head scoped memory): `memory = hier` champions
+  carry a group tier and an optional global tier (one-layer MinGRUs) whose last outputs are
+  fused into the entity trunk input (`fuse.group.weight`, `fuse.global.weight`); every head
+  reads the entity state. Keys in `watt_train_schema::export` (§C6). The per-head `scope.{k}`
+  key is retired and rejected; `ActDef.scope` names only the reward query's stream.
+  `Event::global()` routes `Mind::observe` to `observe_global`. Golden cases `scope_group` /
+  `scope_global` are replaced by `memory_hier_group` / `memory_hier_group_global`.
 - **Golden parity fixtures** (`fixtures/golden/`, shared with watt-train): baseline, quantile
-  (sort / cumsoftplus), Q + V, Q only, temperature, group and global scope. Each case has the
+  (sort / cumsoftplus), Q + V, Q only, temperature, hierarchical memory. Each case has the
   spec, a deterministic champion, events and the expected outputs of an independent `f64`
   reference; `crates/watt-rl-sdk/tests/golden.rs` regenerates them (`WATT_GOLDEN_REGEN=1`),
   fails CI on byte drift and checks `Mind` within 1e-5.

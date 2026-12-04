@@ -22,24 +22,25 @@
 //!   [`Mind::advantage`];
 //! - calibration temperature: logits / `T` before sigmoid ([`Mind::p`]) or softmax
 //!   ([`Mind::probs`]);
-//! - group / global memory: a group-scoped act reads the state of the entity's group (stepped
-//!   by every event carrying that group id), a global-scoped act the state stepped by
-//!   [`Mind::observe_global`].
+//! - hierarchical memory (`memory = "hier"`): a group tier per group id and an optional global
+//!   tier ([`Mind::observe_global`]) whose last outputs are fused into the entity trunk's input;
+//!   every head still reads the entity state.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::{ProjectSpec, Scope};
+use watt_train_schema::spec::ProjectSpec;
 
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, Monotone};
+use crate::hier::{self, Hier, Tier};
 use crate::math::binary_prob;
 use crate::math::symexp;
 use crate::multihead::DecisionHead;
-use crate::policy::PolicyError;
+use crate::policy::{MinGruState, PolicyError};
 use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 
 /// Number of state shards.
@@ -143,8 +144,6 @@ struct HeadMeta {
     out: Out,
     /// Number outcomes: the spec's quantile levels (empty = median only).
     levels: Vec<f64>,
-    /// Acts: the spec's reward scope.
-    scope: Scope,
 }
 
 /// A head as one champion serves it: where it sits in an entity's cache and which export
@@ -160,8 +159,6 @@ struct Plan {
     quant: Option<Monotone>,
     q: Option<DecisionHead>,
     v: Option<DecisionHead>,
-    /// The state this head reads (the export's scope; `Entity` when absent).
-    scope: Scope,
 }
 
 impl Plan {
@@ -313,9 +310,8 @@ struct Champion {
     cache_width: usize,
     /// Any head carries Q (step the Q/V projections).
     qv: bool,
-    /// Any head reads group / global state.
-    group: bool,
-    global: bool,
+    /// `memory = "hier"`: the group / global tiers.
+    hier: Option<Hier>,
 }
 
 /// FNV-style hasher for `u64` keys (no SipHash on the hot path).
@@ -338,89 +334,41 @@ impl Hasher for U64Hasher {
 
 type Slots = HashMap<u64, usize, BuildHasherDefault<U64Hasher>>;
 
-/// A bounded slab of recurrent states keyed by `u64` (entities, groups, or the one global
-/// stream).
-struct Shard {
-    generation: u64,
-    /// The champion the slab was built for (its plans give the cache layout).
-    ch: Option<Arc<Champion>>,
-    cap: usize,
-    cw: usize,
+/// A bounded `u64 → slot` map with CLOCK eviction (preallocated, `0` allocations per lookup).
+struct Clock {
     slots: Slots,
     keys: Vec<u64>,
-    states: Vec<RuntimeState>,
-    last_ts: Vec<i64>,
     referenced: Vec<bool>,
-    /// The entity's last seen group id (entity slabs).
-    group: Vec<Option<u64>>,
-    /// `cap × cw` head outputs.
-    cache: Vec<f32>,
     hand: usize,
-    obs: Vec<f32>,
-    emb: Vec<u8>,
-    scratch: Vec<f32>,
 }
 
-impl Shard {
-    fn empty(cap: usize) -> Self {
+impl Clock {
+    fn new(cap: usize) -> Self {
         Self {
-            generation: u64::MAX,
-            ch: None,
-            cap,
-            cw: 1,
-            slots: Slots::default(),
-            keys: Vec::new(),
-            states: Vec::new(),
-            last_ts: Vec::new(),
-            referenced: Vec::new(),
-            group: Vec::new(),
-            cache: Vec::new(),
+            // 2× so eviction tombstones are always rehashed in place, never by a resize.
+            slots: Slots::with_capacity_and_hasher(2 * cap, BuildHasherDefault::default()),
+            keys: vec![0; cap],
+            referenced: vec![false; cap],
             hand: 0,
-            obs: Vec::new(),
-            emb: Vec::new(),
-            scratch: Vec::new(),
         }
     }
 
-    /// (Re)build for a champion: preallocate every slot so the hot path never allocates.
-    fn reset(&mut self, ch: &Arc<Champion>, emb_dim: usize) {
-        let p = &ch.policy;
-        let cap = self.cap;
-        let width = (0..p.num_heads())
-            .filter_map(|h| p.head_output_dim(h))
-            .max()
-            .unwrap_or(1)
-            .max(p.output_dim())
-            .max(1);
-        self.generation = ch.generation;
-        self.ch = Some(Arc::clone(ch));
-        self.cw = ch.cache_width;
-        self.slots = Slots::with_capacity_and_hasher(cap, BuildHasherDefault::default());
-        self.keys = vec![0; cap];
-        self.states = (0..cap).map(|_| p.new_state(1)).collect();
-        self.last_ts = vec![0; cap];
-        self.referenced = vec![false; cap];
-        self.group = vec![None; cap];
-        self.cache = vec![f32::NAN; cap * self.cw];
-        self.hand = 0;
-        self.obs = vec![0.0; p.input_dim()];
-        self.emb = Vec::with_capacity(emb_dim);
-        self.scratch = vec![0.0; width];
+    #[inline]
+    fn get(&self, key: u64) -> Option<usize> {
+        self.slots.get(&key).copied()
     }
 
-    /// Slot of `key` and the seconds since its previous event (`0` when new).
-    fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
+    /// Slot of `key`, taking one (CLOCK: skip recently referenced slots once) when absent;
+    /// `true` when the slot is fresh.
+    fn slot(&mut self, key: u64) -> (usize, bool) {
         if let Some(&s) = self.slots.get(&key) {
-            let dt = ts_ms.saturating_sub(self.last_ts[s]).max(0) as f32 / 1000.0;
-            self.last_ts[s] = ts_ms;
             self.referenced[s] = true;
-            return (s, dt);
+            return (s, false);
         }
         let cap = self.keys.len();
         let s = if self.slots.len() < cap {
             self.slots.len()
         } else {
-            // CLOCK: skip recently referenced slots once.
             loop {
                 let h = self.hand;
                 self.hand = (self.hand + 1) % cap;
@@ -434,19 +382,148 @@ impl Shard {
         };
         self.slots.insert(key, s);
         self.keys[s] = key;
-        self.states[s].reset();
-        self.last_ts[s] = ts_ms;
         self.referenced[s] = true;
-        self.group[s] = None;
-        let cw = self.cw;
-        self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
-        (s, 0.0)
+        (s, true)
+    }
+}
+
+/// A bounded slab of entity states keyed by `u64`.
+struct Shard {
+    generation: u64,
+    /// The champion the slab was built for (its plans give the cache layout).
+    ch: Option<Arc<Champion>>,
+    cap: usize,
+    cw: usize,
+    clock: Clock,
+    states: Vec<RuntimeState>,
+    last_ts: Vec<i64>,
+    /// `cap × cw` head outputs.
+    cache: Vec<f32>,
+    obs: Vec<f32>,
+    emb: Vec<u8>,
+    scratch: Vec<f32>,
+    /// The hierarchical-memory term added to the trunk input (`[H]`; empty without tiers).
+    fuse: Vec<f32>,
+}
+
+impl Shard {
+    fn empty(cap: usize) -> Self {
+        Self {
+            generation: u64::MAX,
+            ch: None,
+            cap,
+            cw: 1,
+            clock: Clock::new(0),
+            states: Vec::new(),
+            last_ts: Vec::new(),
+            cache: Vec::new(),
+            obs: Vec::new(),
+            emb: Vec::new(),
+            scratch: Vec::new(),
+            fuse: Vec::new(),
+        }
+    }
+
+    /// (Re)build for a champion unless built for it: preallocate every slot so the hot path
+    /// never allocates.
+    fn ensure(&mut self, ch: &Arc<Champion>, emb_dim: usize) {
+        if self.generation == ch.generation {
+            return;
+        }
+        let p = &ch.policy;
+        let cap = self.cap;
+        let width = (0..p.num_heads())
+            .filter_map(|h| p.head_output_dim(h))
+            .max()
+            .unwrap_or(1)
+            .max(p.output_dim())
+            .max(1);
+        self.generation = ch.generation;
+        self.ch = Some(Arc::clone(ch));
+        self.cw = ch.cache_width;
+        self.clock = Clock::new(cap);
+        self.states = (0..cap).map(|_| p.new_state(1)).collect();
+        self.last_ts = vec![0; cap];
+        self.cache = vec![f32::NAN; cap * self.cw];
+        self.obs = vec![0.0; p.input_dim()];
+        self.emb = Vec::with_capacity(emb_dim);
+        self.scratch = vec![0.0; width];
+        self.fuse = vec![0.0; if ch.hier.is_some() { p.hidden() } else { 0 }];
+    }
+
+    /// Slot of `key` and the seconds since its previous event (`0` when new).
+    fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
+        let (s, fresh) = self.clock.slot(key);
+        let dt = if fresh {
+            self.states[s].reset();
+            let cw = self.cw;
+            self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
+            0.0
+        } else {
+            ts_ms.saturating_sub(self.last_ts[s]).max(0) as f32 / 1000.0
+        };
+        self.last_ts[s] = ts_ms;
+        (s, dt)
     }
 
     /// The cache of slot `s`.
     #[inline]
     fn cache_of(&self, s: usize) -> &[f32] {
         &self.cache[s * self.cw..(s + 1) * self.cw]
+    }
+}
+
+/// Tier states of one champion: group states keyed by group id, or the one global state.
+struct TierShard {
+    generation: u64,
+    cap: usize,
+    clock: Clock,
+    states: Vec<MinGruState>,
+    /// The record features (global tier: [`Mind::observe_global`] encodes here).
+    obs: Vec<f32>,
+}
+
+impl TierShard {
+    const fn empty(cap: usize) -> Self {
+        Self {
+            generation: u64::MAX,
+            cap,
+            clock: Clock {
+                slots: HashMap::with_hasher(BuildHasherDefault::new()),
+                keys: Vec::new(),
+                referenced: Vec::new(),
+                hand: 0,
+            },
+            states: Vec::new(),
+            obs: Vec::new(),
+        }
+    }
+
+    /// (Re)build for `tier` of champion `ch` (every state restarts at zeros).
+    fn ensure(&mut self, ch: &Champion, tier: &Tier) {
+        if self.generation != ch.generation {
+            self.generation = ch.generation;
+            self.clock = Clock::new(self.cap);
+            self.states = (0..self.cap).map(|_| tier.new_state()).collect();
+            self.obs = vec![0.0; ch.policy.input_dim()];
+        }
+    }
+
+    /// Step `key`'s tier state on `obs` (a fresh slot starts at zeros).
+    fn step(&mut self, tier: &Tier, key: u64, obs: &[f32]) {
+        let (s, fresh) = self.clock.slot(key);
+        let st = &mut self.states[s];
+        if fresh {
+            st.reset();
+        }
+        tier.step(obs, st);
+    }
+
+    /// `out += y_key · fuse` when `key` has a state (else the term is zero).
+    fn fuse_into(&self, tier: &Tier, key: u64, out: &mut [f32]) {
+        if let Some(s) = self.clock.get(key) {
+            tier.fuse_into(&self.states[s], out);
+        }
     }
 }
 
@@ -457,11 +534,11 @@ struct Ring {
 }
 
 #[inline]
-fn lock(m: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The global stream's key in its one-slot slab.
+/// The global tier's key in its one-slot slab.
 const GLOBAL_KEY: u64 = 0;
 
 /// The one runtime (see the module docs).
@@ -472,16 +549,16 @@ pub struct Mind {
     budget: ComputeBudget,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
-    /// Group states (built only for a champion with a group-scoped head).
-    groups: Vec<Mutex<Shard>>,
-    /// The global stream's state (built only for a champion with a global-scoped head).
-    global: Mutex<Shard>,
+    /// Group tier states (built only for a `memory = "hier"` champion).
+    groups: Vec<Mutex<TierShard>>,
+    /// The global tier state (built only for a champion with a global tier).
+    global: Mutex<TierShard>,
     ring: Mutex<Ring>,
 }
 
 impl Mind {
     /// A runtime for `spec` serving `champion` (SDK safetensors or WRL6), holding at most
-    /// `max_entities` entity states (and as many group states).
+    /// `max_entities` entity states (and as many group tier states).
     ///
     /// # Errors
     /// A bad checkpoint or one whose heads/input do not match the spec.
@@ -502,7 +579,6 @@ impl Mind {
                 name: o.name.clone(),
                 out,
                 levels: o.quantiles.clone(),
-                scope: Scope::Entity,
             });
         }
         for a in &spec.acts {
@@ -512,7 +588,6 @@ impl Mind {
                 name: a.name.clone(),
                 out: Out::Choices(n),
                 levels: Vec::new(),
-                scope: a.scope,
             });
         }
         for r in &spec.ranks {
@@ -520,7 +595,6 @@ impl Mind {
                 name: r.name.clone(),
                 out: Out::Score,
                 levels: Vec::new(),
-                scope: Scope::Entity,
             });
         }
         let obs_dim = spec.events.obs_dim as usize;
@@ -534,8 +608,10 @@ impl Mind {
             budget: ComputeBudget::default(),
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            groups: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            global: Mutex::new(Shard::empty(1)),
+            groups: (0..SHARDS)
+                .map(|_| Mutex::new(TierShard::empty(cap)))
+                .collect(),
+            global: Mutex::new(TierShard::empty(1)),
             ring: Mutex::new(Ring {
                 buf: Vec::with_capacity(RING),
                 next: 0,
@@ -565,6 +641,8 @@ impl Mind {
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
         let ext = head_ext::parse(bytes, policy.hidden(), &widths)?;
+        let mingru = matches!(policy, RuntimePolicy::MultiHead(_));
+        let hier = hier::parse(bytes, policy.input_dim(), policy.hidden(), mingru)?;
         let mut plans = Vec::with_capacity(heads.len());
         let mut off = 0usize;
         for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
@@ -598,11 +676,6 @@ impl Mind {
                     Some(mono)
                 }
             };
-            let scope = match e.scope {
-                None => Scope::Entity,
-                Some(s) if s == m.scope => s,
-                Some(_) => return Err(bad("exported scope does not match the spec's")),
-            };
             let width = match m.out {
                 Out::Bool | Out::Score => 1,
                 Out::Number => quant.map_or(1, |_| m.levels.len()),
@@ -621,14 +694,12 @@ impl Mind {
                 quant,
                 q: e.q,
                 v: e.v,
-                scope,
             });
             off += width;
         }
         Ok(Champion {
             qv: plans.iter().any(|p| p.q.is_some()),
-            group: plans.iter().any(|p| p.scope == Scope::Group),
-            global: plans.iter().any(|p| p.scope == Scope::Global),
+            hier,
             policy,
             generation: 0,
             plans,
@@ -715,8 +786,8 @@ impl Mind {
         ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
     }
 
-    /// Step `key`'s state in `sh` with `e` as recurrence unit `tenant` and cache every head;
-    /// returns the slot (`0` allocations once `sh` is built).
+    /// Step `key`'s state in `sh` (built for `ch`) with `e` as recurrence unit `tenant`, adding
+    /// `sh.fuse` to the trunk input, and cache every head; returns the slot (`0` allocations).
     fn step<E: Event>(
         &self,
         ch: &Arc<Champion>,
@@ -725,9 +796,6 @@ impl Mind {
         tenant: u32,
         e: &E,
     ) -> Result<usize, PolicyError> {
-        if sh.generation != ch.generation {
-            sh.reset(ch, self.emb_dim);
-        }
         let (s, dt_s) = sh.slot(key, e.ts_ms());
         let Shard {
             obs,
@@ -736,6 +804,7 @@ impl Mind {
             cache,
             scratch,
             cw,
+            fuse,
             ..
         } = sh;
         let n = E::OBS_DIM.min(obs.len());
@@ -750,6 +819,7 @@ impl Mind {
             tenant_id: tenant,
             dt_s,
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
+            fuse,
         };
         let cw = *cw;
         let cache = &mut cache[s * cw..(s + 1) * cw];
@@ -773,22 +843,46 @@ impl Mind {
     }
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
-    /// [`Self::choose`]. With a group-scoped head in the champion, the event's group state
-    /// steps too. 0 allocations once the entity's (and group's) shard is built.
+    /// [`Self::choose`]. A global event ([`Event::global`]) goes to [`Self::observe_global`].
+    /// With hierarchical memory the entity step reads the previous group / global tier
+    /// outputs, then the event's group tier steps. 0 allocations once the shards are built.
     ///
     /// # Errors
     /// A policy step failure.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
+        if e.global() {
+            return self.observe_global(e);
+        }
         let ch = self.current();
         let entity = e.entity();
         let ts = e.ts_ms();
-        let group = e.group();
         let first = {
+            // Lock order everywhere: entity shard, group shard, global.
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
+            sh.ensure(&ch, self.emb_dim);
+            let mut grp = match (&ch.hier, e.group()) {
+                (Some(h), Some(g)) => {
+                    let mut gs = lock(&self.groups[Self::shard_of(g)]);
+                    gs.ensure(&ch, &h.group);
+                    Some((h, g, gs))
+                }
+                _ => None,
+            };
+            if let Some(h) = &ch.hier {
+                sh.fuse.fill(0.0);
+                if let Some((_, g, gs)) = &grp {
+                    gs.fuse_into(&h.group, *g, &mut sh.fuse);
+                }
+                if let Some(t) = &h.global {
+                    let mut gl = lock(&self.global);
+                    gl.ensure(&ch, t);
+                    gl.fuse_into(t, GLOBAL_KEY, &mut sh.fuse);
+                }
+            }
             let s = self.step(&ch, sh, entity, tenant_id(entity), e)?;
-            if group.is_some() {
-                sh.group[s] = group;
+            if let Some((h, g, gs)) = &mut grp {
+                gs.step(&h.group, *g, &sh.obs);
             }
             let cache = sh.cache_of(s);
             match (self.heads.first(), ch.plans.first()) {
@@ -796,10 +890,6 @@ impl Mind {
                 _ => cache[0],
             }
         };
-        if let (true, Some(g)) = (ch.group, group) {
-            let mut guard = lock(&self.groups[Self::shard_of(g)]);
-            self.step(&ch, &mut guard, g, tenant_id(g), e)?;
-        }
         if let Ok(mut r) = self.ring.try_lock() {
             let sample = Sample {
                 entity,
@@ -819,18 +909,27 @@ impl Mind {
         Ok(())
     }
 
-    /// Step the project-wide global stream (`tenant_id` 0) with `e`; a no-op unless the
-    /// champion has a global-scoped head. 0 allocations once built.
+    /// Step the global tier with `e` (no entity, no heads); a no-op unless the champion has a
+    /// global tier (`memory = "hier"`, `global.hidden > 0`). 0 allocations once built.
     ///
     /// # Errors
-    /// A policy step failure.
+    /// None today (kept for symmetry with [`Self::observe`]).
     pub fn observe_global<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let ch = self.current();
-        if !ch.global {
+        let Some(t) = ch.hier.as_ref().and_then(|h| h.global.as_ref()) else {
             return Ok(());
-        }
+        };
         let mut guard = lock(&self.global);
-        self.step(&ch, &mut guard, GLOBAL_KEY, 0, e).map(|_| ())
+        let gl = &mut *guard;
+        gl.ensure(&ch, t);
+        let n = E::OBS_DIM.min(gl.obs.len());
+        e.encode(&mut gl.obs[..n]);
+        let (s, fresh) = gl.clock.slot(GLOBAL_KEY);
+        if fresh {
+            gl.states[s].reset();
+        }
+        t.step(&gl.obs, &mut gl.states[s]);
+        Ok(())
     }
 
     /// Replay events (e.g. after [`Self::install`]); failures are skipped and counted.
@@ -841,9 +940,8 @@ impl Mind {
             .count()
     }
 
-    /// Run `f` on the cache `head` reads for `entity` (the entity's own state, its group's or
-    /// the global one, per the champion's scope), with the plan of the champion that cache
-    /// was built for. `None` before the entity's first event.
+    /// Run `f` on `entity`'s cache with the plan of the champion that cache was built for.
+    /// `None` before the entity's first event.
     #[inline]
     fn read<R>(
         &self,
@@ -852,24 +950,8 @@ impl Mind {
         f: impl FnOnce(&HeadMeta, &Plan, &[f32]) -> Option<R>,
     ) -> Option<R> {
         let m = self.heads.get(head)?;
-        let (scope, group) = {
-            let sh = lock(&self.shards[Self::shard_of(entity)]);
-            let s = *sh.slots.get(&entity)?;
-            let p = sh.ch.as_ref()?.plans.get(head)?;
-            if p.scope == Scope::Entity {
-                return f(m, p, sh.cache_of(s));
-            }
-            (p.scope, sh.group[s])
-        };
-        let (shard, key) = match scope {
-            Scope::Group => {
-                let g = group?;
-                (&self.groups[Self::shard_of(g)], g)
-            }
-            _ => (&self.global, GLOBAL_KEY),
-        };
-        let sh = lock(shard);
-        let s = *sh.slots.get(&key)?;
+        let sh = lock(&self.shards[Self::shard_of(entity)]);
+        let s = sh.clock.get(entity)?;
         let p = sh.ch.as_ref()?.plans.get(head)?;
         f(m, p, sh.cache_of(s))
     }

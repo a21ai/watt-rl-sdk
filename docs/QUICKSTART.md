@@ -423,7 +423,9 @@ index in spec order: outcomes, then acts, then ranks; contract C6 in
 `docs/WATT_INTERFACE_PLAN.md`); a champion without them serves exactly as before:
 `quantiles.{k}` + `actor.{k}` (quantile heads, `quantile_monotone.{k}` = `sort` |
 `cumsoftplus`), `q.{k}.*` / `v.{k}.*` (act Q + V), `temperature.{k}` (calibration, bool and
-act heads), `scope.{k}` = `group` | `global` (group / global memory).
+act heads). Champion-wide: `memory = hier` adds a group tier (one state per group id) and an
+optional global tier (`observe_global`, or `observe` on an event whose `global()` is true),
+fused into the trunk input; every head still reads the entity state.
 
 **Measured** (`cargo bench -p watt-rl-sdk --bench mind`, H=64 2-layer MinGRU, Apple Silicon,
 release; CI fails if any op's p99 reaches 50 µs):

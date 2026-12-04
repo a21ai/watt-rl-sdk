@@ -1,5 +1,6 @@
 //! `Mind` inference benches: criterion for `observe`, `p` (bool + number heads) and `choose`
-//! on the shared synthetic champion, then a p50/p99 pass against the latency budgets.
+//! on the shared synthetic champion, `observe` / `observe_global` with hierarchical memory
+//! (`*_hier`), then a p50/p99 pass against the latency budgets.
 //!
 //! ```text
 //! cargo bench -p watt-rl-sdk --bench mind                  # full criterion run + percentiles
@@ -58,6 +59,21 @@ fn benches(c: &mut Criterion) {
             black_box(w.mind.choose(reply, black_box(e), &mut scores))
         });
     });
+    let mut hw = fixture::warm_hier();
+    g.bench_function("observe_hier", |b| {
+        b.iter(|| {
+            let r = fixture::row(hw.next);
+            hw.next += 1;
+            hw.mind.observe(black_box(&r)).unwrap();
+        });
+    });
+    g.bench_function("observe_global_hier", |b| {
+        b.iter(|| {
+            hw.mind
+                .observe_global(black_box(&fixture::row(hw.next)))
+                .unwrap()
+        });
+    });
     g.finish();
 }
 
@@ -89,12 +105,29 @@ fn percentiles() -> bool {
     let mut e = 0u64;
     let mut scores = [0.0f32; 2];
     let mut next = w.next;
+    let hw = fixture::warm_hier();
+    let mut hnext = hw.next;
     let rows = [
         (
             "observe",
             measure(1, || {
                 w.mind.observe(black_box(&fixture::row(next))).unwrap();
                 next += 1;
+            }),
+        ),
+        (
+            "observe_hier",
+            measure(1, || {
+                hw.mind.observe(black_box(&fixture::row(hnext))).unwrap();
+                hnext += 1;
+            }),
+        ),
+        (
+            "observe_global_hier",
+            measure(1, || {
+                hw.mind
+                    .observe_global(black_box(&fixture::row(hnext)))
+                    .unwrap();
             }),
         ),
         (
@@ -125,7 +158,7 @@ fn percentiles() -> bool {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_micros);
     println!(
-        "\nmind H{} percentiles (per op)\n{:<10} {:>10} {:>10} {:>12} {:>12}",
+        "\nmind H{} percentiles (per op)\n{:<20} {:>10} {:>10} {:>12} {:>12}",
         fixture::HIDDEN,
         "op",
         "p50",
@@ -137,7 +170,7 @@ fn percentiles() -> bool {
     for (name, (p50, p99)) in rows {
         let mark = |b: Duration| if p99 < b { "ok" } else { "OVER" };
         println!(
-            "{name:<10} {:>10} {:>10} {:>12} {:>12}",
+            "{name:<20} {:>10} {:>10} {:>12} {:>12}",
             format!("{p50:.2?}"),
             format!("{p99:.2?}"),
             mark(PROJECT_BUDGET),
