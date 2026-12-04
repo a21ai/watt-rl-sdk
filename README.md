@@ -6,6 +6,14 @@ promotes. You serve the champion with `Mind`. There are no hyperparameters on th
 
 **Full walkthrough: [docs/QUICKSTART.md](docs/QUICKSTART.md).**
 
+## Start from zero: `watt-rl init`
+
+```sh
+watt-rl init my-project && cd my-project   # crate, events, one outcome, sample data, a label test
+cargo test                                 # every head labels, offline
+cargo run -- --local data/events.json tape && watt-rl relabel --tape tape --spec tape/spec.json
+```
+
 ## 1. Depend on the facade
 
 ```toml

@@ -1,0 +1,9 @@
+# {{name}}
+
+A Watt project: events and outcomes in `src/lib.rs`, a synthetic sample in `data/events.json`.
+
+1. `cargo test`: builds offline and checks every head gets labels.
+2. `cargo run -- --local data/events.json tape`: writes the tape and `tape/spec.json`.
+3. `watt-rl relabel --tape tape --spec tape/spec.json`: label counts per head.
+4. Keys: put the API key in `~/.config/watt/{{name}}.key` and R2 settings in `~/.config/watt/r2.env`.
+5. Wire `fetch()` in `src/lib.rs` to your event store, then `cargo run` to sync to Watt.

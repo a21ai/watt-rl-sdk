@@ -14,6 +14,7 @@ mod champion_sync;
 mod control_client;
 mod dataset;
 mod embed;
+pub mod init;
 mod llm;
 pub mod mind_sync;
 mod project;

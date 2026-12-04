@@ -3,6 +3,7 @@
 //! happen in Watt jobs; nothing here trains or promotes.
 //!
 //! ```text
+//! watt-rl init      <project> [--dir D] [--sdk-path P | --sdk-rev R]   (scaffold a new project)
 //! watt-rl data      --tape <dir> --spec <spec.json>
 //! watt-rl timeline  --tape <dir> --spec <spec.json> <entity>
 //! watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
@@ -40,6 +41,7 @@ use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
 
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
+    ("init", "<project> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a new project: events, one outcome, a sample, a label test"),
     ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
     ("timeline", "--tape <dir> --spec <spec.json> <entity>", "one entity's events with every head's label"),
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
@@ -105,6 +107,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<String, String> {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
+        Some("init") => init(rest),
         Some("data") => data(rest),
         Some("timeline") => timeline(rest),
         Some("outcome") if rest.first().map(String::as_str) == Some("try") => {
@@ -126,6 +129,69 @@ fn run(args: &[String]) -> Result<String, String> {
         ),
         Some("rollback") => rollback(rest),
         _ => Err(USAGE.to_string()),
+    }
+}
+
+/// `init <project> [--dir D] [--sdk-path P | --sdk-rev R]`: scaffold a project; the files
+/// written and the commands to run next.
+fn init(args: &[String]) -> Result<String, String> {
+    use watt_client::init::{scaffold, SdkSource};
+    let name = pos(args, 0)?;
+    let dir = opt(args, "--dir").unwrap_or_else(|| name.to_string());
+    let sdk = match (opt(args, "--sdk-path"), opt(args, "--sdk-rev")) {
+        (Some(_), Some(_)) => return Err("give --sdk-path or --sdk-rev, not both".into()),
+        (Some(p), None) => {
+            let abs = std::fs::canonicalize(&p).map_err(|e| format!("--sdk-path {p}: {e}"))?;
+            if !abs.join("Cargo.toml").is_file() {
+                return Err(format!(
+                    "--sdk-path {p}: no Cargo.toml (point it at crates/watt)"
+                ));
+            }
+            SdkSource::Path(abs.display().to_string())
+        }
+        (None, Some(r)) => SdkSource::Rev(r),
+        (None, None) => SdkSource::release(),
+    };
+    let files = scaffold(name, std::path::Path::new(&dir), &sdk)?;
+    let next = [
+        format!("cd {dir}"),
+        "cargo test".to_string(),
+        "cargo run -- --local data/events.json tape".to_string(),
+        "watt-rl relabel --tape tape --spec tape/spec.json".to_string(),
+        format!(
+            "cargo run   # sync: key in ~/.config/watt/{name}.key, R2 in ~/.config/watt/r2.env"
+        ),
+    ];
+    let list = |xs: &[&str]| xs.iter().map(|x| js(x)).collect::<Vec<_>>().join(",");
+    Ok(format!(
+        "{{\"project\":{},\"dir\":{},\"watt\":{},\"files\":[{}],\"next\":[{}]}}",
+        js(name),
+        js(&dir),
+        js(&sdk.dep()),
+        list(&files),
+        list(&next.iter().map(String::as_str).collect::<Vec<_>>()),
+    ))
+}
+
+fn init_text(v: &Value, out: &mut String) {
+    let str_of = |k: &str| field(v, k).and_then(scalar).unwrap_or_default();
+    let items = |k: &str| match field(v, k) {
+        Some(Value::Arr(a)) => a.iter().filter_map(scalar).collect(),
+        _ => Vec::new(),
+    };
+    let _ = writeln!(
+        out,
+        "created {} in {} (watt: {})",
+        str_of("project"),
+        str_of("dir"),
+        str_of("watt")
+    );
+    for f in items("files") {
+        let _ = writeln!(out, "  {f}");
+    }
+    out.push_str("next:\n");
+    for c in items("next") {
+        let _ = writeln!(out, "  {c}");
     }
 }
 
@@ -188,6 +254,10 @@ fn render(cmd: &str, out: &str) -> String {
         return format!("{out}\n");
     };
     let mut s = String::new();
+    if cmd == "init" {
+        init_text(&v, &mut s);
+        return s;
+    }
     if cmd == "runs" {
         if let Ok(rows) = parse_ledger_rows(out) {
             runs_table(&rows, &mut s);
