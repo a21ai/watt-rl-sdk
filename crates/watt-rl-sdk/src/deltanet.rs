@@ -992,12 +992,16 @@ impl DeltaNetPolicy {
                     "event.type_emb",
                     &[v_type, hidden],
                 )?,
-                ent_emb: read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    "event.ent_emb",
-                    &[v_ent, hidden],
-                )?,
+                ent_emb: if v_ent > 0 {
+                    read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        "event.ent_emb",
+                        &[v_ent, hidden],
+                    )?
+                } else {
+                    Vec::new()
+                },
                 dt_w: read_f32_tensor(
                     &parsed.tensors,
                     data_blob,
@@ -1258,11 +1262,13 @@ impl DeltaNetPolicy {
                 vec![ev.v_type, ev.hidden],
                 ev.type_emb.clone(),
             ));
-            tensors.push((
-                "event.ent_emb".into(),
-                vec![ev.v_ent, ev.hidden],
-                ev.ent_emb.clone(),
-            ));
+            if ev.v_ent > 0 {
+                tensors.push((
+                    "event.ent_emb".into(),
+                    vec![ev.v_ent, ev.hidden],
+                    ev.ent_emb.clone(),
+                ));
+            }
             tensors.push((
                 "event.dt.weight".into(),
                 vec![crate::events::EVENT_DT_FEATURES, ev.hidden],

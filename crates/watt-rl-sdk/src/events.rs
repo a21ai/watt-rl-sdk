@@ -14,7 +14,7 @@
 //! - A `stream_id ≥ V_type` contributes nothing.
 //!
 //! Safetensors keys (`[in, out]` like `enc.weight`): `event.type_emb [V_type,H]`,
-//! `event.ent_emb [V_ent,H]`, `event.dt.weight [9,H]`, `event.dt.bias [H]`, and optionally
+//! `event.ent_emb [V_ent,H]` (absent when `V_ent = 0`, the entity term off), `event.dt.weight [9,H]`, `event.dt.bias [H]`, and optionally
 //! `event.txt.weight [E,H]`. Metadata: `event_tokens="1"`, `event_v_type`, `event_v_ent`,
 //! `event_txt_dim`, `event_dt_scales="4"`.
 
@@ -78,6 +78,9 @@ pub struct EventInput<'a> {
 pub struct EventEmbeddings {
     pub hidden: usize,
     pub v_type: usize,
+    /// Entity vocabulary; `0` turns the entity term off. That is the default at depth 1, where
+    /// the tenant (e.g. a conversation) is already the recurrence unit and per-tenant
+    /// embeddings memorize. Entities pay off for higher Phase B levels that recur.
     pub v_ent: usize,
     /// Text embedding width (`0` = no text term).
     pub txt_dim: usize,
@@ -111,8 +114,8 @@ impl EventEmbeddings {
                 return Err(format!("{name}: {got} values, expected {want}"));
             }
         }
-        if self.v_type == 0 || self.v_ent == 0 {
-            return Err("event vocabularies must be non-empty".into());
+        if self.v_type == 0 {
+            return Err("event type vocabulary must be non-empty".into());
         }
         Ok(())
     }
@@ -128,9 +131,11 @@ impl EventEmbeddings {
                 *xi += *e;
             }
         }
-        let b = entity_bucket(ev.tenant_id, self.v_ent);
-        for (xi, e) in x.iter_mut().zip(&self.ent_emb[b * h..(b + 1) * h]) {
-            *xi += *e;
+        if self.v_ent > 0 {
+            let b = entity_bucket(ev.tenant_id, self.v_ent);
+            for (xi, e) in x.iter_mut().zip(&self.ent_emb[b * h..(b + 1) * h]) {
+                *xi += *e;
+            }
         }
         let dt = dt_features(ev.dt_s);
         for (xi, bias) in x.iter_mut().zip(&self.dt_b) {

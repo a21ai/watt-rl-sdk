@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- watt-train `747ccea3` trains `event_tokens`, `latency_budget_us` and the derived backbone
+  (`--arch auto`) on train-wt02. They are now `Trainer` in the schema, and `arch` accepts
+  `"auto"`. **Breaking:** the separate `recipe` field (it was NotYet and unused) is removed;
+  use `arch: "auto"`. `event_tokens` and `mm_patch_dim` together are refused, as in the
+  trainer.
+- Event tokens: `V_ent = 0` turns the entity term off (no `event.ent_emb` tensor). That is
+  the recommended default at depth 1, where per-conversation embeddings memorize (ASG
+  finding). Entities return with the Phase B hierarchy.
+
 ## v0.10.0 — 2026-12-04 (Bitter-Lesson pilot on ASG)
 
 One coherent release (Harrison: no interim tags). Active stack: ASG + SDK + watt-train + Watt

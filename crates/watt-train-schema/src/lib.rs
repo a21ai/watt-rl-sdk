@@ -89,7 +89,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     recency_decay: SkipZero, Some("--recency-decay"), Trainer;
     quantiles: Skip, Some("--quantiles"), Trainer;
     ssl_weight: SkipZero, Some("--ssl-weight"), Trainer;
-    event_tokens: Skip, Some("--event-tokens"), NotYet;
+    event_tokens: Skip, Some("--event-tokens"), Trainer;
     event_v_ent: Skip, Some("--event-v-ent"), NotYet;
     ssl_next_event: Skip, Some("--ssl-next-event"), NotYet;
     loss_weighting: Skip, Some("--loss-weighting"), NotYet;
@@ -97,8 +97,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     halt_max_steps: Skip, Some("--halt-max-steps"), NotYet;
     halt_beta: Skip, Some("--halt-beta"), NotYet;
     vod_head: Skip, Some("--vod-head"), NotYet;
-    recipe: Skip, Some("--recipe"), NotYet;
-    latency_budget_us: Skip, Some("--latency-budget-us"), NotYet;
+    latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
     project_reward: Skip, Some("--project-reward"), NotYet;
     arch: Skip, Some("--arch"), Trainer;
     deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
@@ -149,7 +148,6 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
     halt_max_steps: Skip, Some("--halt-max-steps"), NotYet;
     halt_beta: Skip, Some("--halt-beta"), NotYet;
     vod_head: Skip, Some("--vod-head"), NotYet;
-    recipe: Skip, Some("--recipe"), NotYet;
     latency_budget_us: Skip, Some("--latency-budget-us"), NotYet;
     project_reward: Skip, Some("--project-reward"), NotYet;
     selfplay_pool: Skip, Some("--selfplay-pool"), NotYet;
@@ -569,13 +567,23 @@ impl TrainJobSpec {
                     check_non_negative("wt02", "recency_decay", c.recency_decay)?;
                     check_non_negative("wt02", "ssl_weight", c.ssl_weight)?;
                     if let Some(arch) = c.arch.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-                        if !matches!(arch.to_ascii_lowercase().as_str(), "mingru" | "deltanet") {
+                        if !matches!(
+                            arch.to_ascii_lowercase().as_str(),
+                            "mingru" | "deltanet" | "auto"
+                        ) {
                             return Err(SchemaError::new(
                                 "wt02",
                                 "arch",
-                                "must be 'mingru' or 'deltanet'",
+                                "must be 'mingru', 'deltanet' or 'auto' (derived backbone)",
                             ));
                         }
+                    }
+                    if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
+                        return Err(SchemaError::new(
+                            "wt02",
+                            "event_tokens",
+                            "cannot be combined with mm_patch_dim yet (both claim the observation tail)",
+                        ));
                     }
                     if c.deltanet_heads == Some(0) {
                         return Err(SchemaError::new("wt02", "deltanet_heads", "must be >= 1"));

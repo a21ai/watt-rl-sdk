@@ -761,18 +761,30 @@ mod r2_truth {
 }
 
 #[test]
-fn bitter_lesson_fields_are_refused_until_watt_train_lands_them() {
+fn bitter_lesson_fields_follow_what_watt_train_trains() {
     let mut job = wt02_job();
-    job.wt02.as_mut().unwrap().event_tokens = true;
-    job.wt02.as_mut().unwrap().recipe = Some("auto".into());
+    // watt-train 747ccea3 trains event tokens and the derived backbone (`--arch auto`).
+    let c = job.wt02.as_mut().unwrap();
+    c.event_tokens = true;
+    c.arch = Some("auto".into());
+    c.latency_budget_us = Some(500);
+    let args = job.to_cli_args().unwrap().join(" ");
+    for flag in ["--event-tokens", "--arch auto", "--latency-budget-us 500"] {
+        assert!(args.contains(flag), "missing `{flag}` in `{args}`");
+    }
+    // Still refused: SSL next-event and halting are not in watt-train yet.
+    job.wt02.as_mut().unwrap().ssl_next_event = true;
+    job.wt02.as_mut().unwrap().halting = Some("pondernet".into());
     let e = job.validate().unwrap_err();
     assert!(
-        e.message.contains("event_tokens") && e.message.contains("recipe"),
+        e.message.contains("halting") && e.message.contains("ssl_next_event"),
         "{e}"
     );
-    // Parsing still works (so Mission Control can report a precise error).
-    let back = TrainJobSpec::from_json(&job.to_json()).unwrap();
-    assert!(back.wt02.unwrap().event_tokens);
+    // Event tokens and the multimodal tail are exclusive.
+    let mut mm = wt02_job();
+    mm.wt02.as_mut().unwrap().event_tokens = true;
+    mm.wt02.as_mut().unwrap().mm_patch_dim = Some(32);
+    assert_eq!(mm.validate().unwrap_err().field, "event_tokens");
 }
 
 mod meta_optimizer {

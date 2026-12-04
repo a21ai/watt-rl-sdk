@@ -270,10 +270,7 @@ pub struct Wt02TrainConfig {
     /// Train a value-of-deliberation head.
     #[cfg_attr(feature = "serde", serde(default))]
     pub vod_head: bool,
-    /// `"auto"` = derive the backbone from data size and latency budget (`recipe::derive_backbone`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub recipe: Option<String>,
-    /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
+    /// Per-step CPU latency budget in microseconds for `arch: "auto"` (derived backbone).
     #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
     /// Train toward the project's declared business outcome (`OutcomeSpec.name`), with
@@ -336,7 +333,6 @@ impl Default for Wt02TrainConfig {
             halt_max_steps: None,
             halt_beta: None,
             vod_head: false,
-            recipe: None,
             latency_budget_us: None,
             project_reward: None,
             init_from: None,
@@ -725,10 +721,7 @@ pub struct PpoCabiTrainConfig {
     /// Train a value-of-deliberation head.
     #[cfg_attr(feature = "serde", serde(default))]
     pub vod_head: bool,
-    /// `"auto"` = derive the backbone from data size and latency budget (`recipe::derive_backbone`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub recipe: Option<String>,
-    /// Per-step CPU latency budget in microseconds for `recipe: "auto"`.
+    /// Per-step CPU latency budget in microseconds for `arch: "auto"` (derived backbone).
     #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
     /// Train toward the project's declared business outcome (`OutcomeSpec.name`), with
