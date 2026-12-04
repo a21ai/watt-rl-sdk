@@ -2101,14 +2101,20 @@ fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, PolicyError> {
                         .iter()
                         .map(usize_of)
                         .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| err(format!("tensor `{key}` shape is not unsigned integers")))?;
+                        .ok_or_else(|| {
+                            err(format!("tensor `{key}` shape is not unsigned integers"))
+                        })?;
                 }
                 ("data_offsets", Value::Arr(items)) => {
                     let o: Vec<usize> = items
                         .iter()
                         .map(usize_of)
                         .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| err(format!("tensor `{key}` data_offsets are not unsigned integers")))?;
+                        .ok_or_else(|| {
+                            err(format!(
+                                "tensor `{key}` data_offsets are not unsigned integers"
+                            ))
+                        })?;
                     if o.len() != 2 {
                         return Err(err("data_offsets must have 2 elements".into()));
                     }
