@@ -381,38 +381,6 @@ impl Wt02TrainConfig {
         self
     }
 
-    /// Set explicit observation dimension (`obs_dim`).
-    #[inline]
-    #[must_use]
-    pub const fn with_obs_dim(mut self, obs_dim: u32) -> Self {
-        self.obs_dim = Some(obs_dim);
-        self
-    }
-
-    /// Set multi-head action dimensions CSV (e.g. `"2,2,2,2"`).
-    #[inline]
-    #[must_use]
-    pub fn with_act_dim(mut self, act_dim: impl Into<String>) -> Self {
-        self.act_dim = Some(act_dim.into());
-        self
-    }
-
-    /// Set multi-head names CSV (e.g. `"intro,missed_call,alert,spam"`).
-    #[inline]
-    #[must_use]
-    pub fn with_head_names(mut self, head_names: impl Into<String>) -> Self {
-        self.head_names = Some(head_names.into());
-        self
-    }
-
-    /// Set multi-head loss weights CSV (e.g. `"1.0,1.2,1.5,1.0"`).
-    #[inline]
-    #[must_use]
-    pub fn with_head_weights(mut self, head_weights: impl Into<String>) -> Self {
-        self.head_weights = Some(head_weights.into());
-        self
-    }
-
     /// Set single-head boolean `continuous_head` mode.
     #[inline]
     #[must_use]
@@ -433,43 +401,11 @@ impl Wt02TrainConfig {
         self
     }
 
-    /// Set explicit hex schema hash string (e.g. `"0x..."`).
-    #[inline]
-    #[must_use]
-    pub fn with_schema_hash(mut self, schema_hash: impl Into<String>) -> Self {
-        self.schema_hash = Some(schema_hash.into());
-        self
-    }
-
-    /// Set `schema_hash` directly from a `u64` (formatted as `"0x{:016x}"`).
-    #[inline]
-    #[must_use]
-    pub fn with_schema_hash_u64(mut self, hash: u64) -> Self {
-        self.schema_hash = Some(format!("0x{hash:016x}"));
-        self
-    }
-
-    /// Set AdamW weight decay coefficient (`weight_decay`).
-    #[inline]
-    #[must_use]
-    pub const fn with_weight_decay(mut self, weight_decay: f32) -> Self {
-        self.weight_decay = Some(weight_decay);
-        self
-    }
-
     /// Enable or disable learning-rate annealing (`anneal_lr`).
     #[inline]
     #[must_use]
     pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
         self.anneal_lr = anneal_lr;
-        self
-    }
-
-    /// Set Huber loss delta for continuous regression heads (`huber_delta`).
-    #[inline]
-    #[must_use]
-    pub const fn with_huber_delta(mut self, huber_delta: f32) -> Self {
-        self.huber_delta = Some(huber_delta);
         self
     }
 
@@ -486,30 +422,6 @@ impl Wt02TrainConfig {
     #[must_use]
     pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
         self.deltanet_heads = Some(heads);
-        self
-    }
-
-    /// Enable or disable per-tenant sequence grouping with recurrent state resets (`group_by_tenant`).
-    #[inline]
-    #[must_use]
-    pub const fn with_group_by_tenant(mut self, group_by_tenant: bool) -> Self {
-        self.group_by_tenant = Some(group_by_tenant);
-        self
-    }
-
-    /// Set per-head positive-class weights for binary discrete heads (`pos_weight`).
-    #[inline]
-    #[must_use]
-    pub fn with_pos_weight(mut self, weights: impl Into<Vec<f32>>) -> Self {
-        self.pos_weight = Some(weights.into());
-        self
-    }
-
-    /// Set a single scalar positive-class weight (`pos_weight: [weight]`).
-    #[inline]
-    #[must_use]
-    pub fn with_pos_weight_scalar(mut self, weight: f32) -> Self {
-        self.pos_weight = Some(vec![weight]);
         self
     }
 
@@ -771,51 +683,11 @@ pub struct PpoCabiTrainConfig {
 }
 
 impl PpoCabiTrainConfig {
-    /// Set KL divergence penalty coefficient (`kl_coef`) for anchored Stage-2 PPO.
-    #[inline]
-    #[must_use]
-    pub const fn with_kl_coef(mut self, kl_coef: f32) -> Self {
-        self.kl_coef = Some(kl_coef);
-        self
-    }
-
-    /// Set warm-start checkpoint path/URL (`init_from`) for Stage-2 PPO.
-    #[inline]
-    #[must_use]
-    pub fn with_init_from(mut self, init_from: impl Into<String>) -> Self {
-        self.init_from = Some(init_from.into());
-        self
-    }
-
     /// Enable or disable learning-rate annealing (`anneal_lr`).
     #[inline]
     #[must_use]
     pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
         self.anneal_lr = anneal_lr;
-        self
-    }
-
-    /// Enable or disable entropy-coefficient annealing (`anneal_ent_coef`).
-    #[inline]
-    #[must_use]
-    pub const fn with_anneal_ent_coef(mut self, anneal_ent_coef: bool) -> Self {
-        self.anneal_ent_coef = anneal_ent_coef;
-        self
-    }
-
-    /// Enable or disable DreamerV3 41-bin Symlog TwoHot distributional critic (`symlog_critic`).
-    #[inline]
-    #[must_use]
-    pub const fn with_symlog_critic(mut self, symlog_critic: bool) -> Self {
-        self.symlog_critic = symlog_critic;
-        self
-    }
-
-    /// Set hybrid discrete + continuous Gaussian action head spec (`act_spec`, e.g. `"d:4,c:1,c:1"`).
-    #[inline]
-    #[must_use]
-    pub fn with_act_spec(mut self, act_spec: impl Into<String>) -> Self {
-        self.act_spec = Some(act_spec.into());
         self
     }
 
@@ -906,14 +778,6 @@ impl PpoCabiTrainConfig {
     #[must_use]
     pub const fn with_mm_patch_dim(mut self, dim: u32) -> Self {
         self.mm_patch_dim = Some(dim);
-        self
-    }
-
-    /// Set critic-only warmup updates (`critic_warmup_updates`) before actor updates start.
-    #[inline]
-    #[must_use]
-    pub const fn with_critic_warmup_updates(mut self, updates: u32) -> Self {
-        self.critic_warmup_updates = Some(updates);
         self
     }
 
