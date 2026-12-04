@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 
-use watt::{minutes, ms, value, Category, Event, Global, Project, Scope};
+use watt::{minutes, ms, value, Category, Event, Global, Mind, Project, Scope};
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::outcome::Query;
 use watt_rl_sdk::schema::score::{act_value, HeadLabels, SlotEvent};
 
-use crate::common::{counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
+use crate::common::{champion, counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
 
 // ---- project code
 #[derive(Clone, Copy, Debug, PartialEq, Category)]
@@ -216,4 +216,83 @@ fn toy_act_sim_global() {
     );
     assert!(fit > base + 0.5, "value {fit} vs {base}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The toy's global path through `Mind`: ticks step the global stream (`observe_global`),
+/// trades step their trader (`observe`), and the global-scoped act reads the global state.
+#[test]
+fn toy_act_sim_global_mind_observe_global() {
+    let (trades, ticks) = rows();
+    let dir = tmp("act_mind");
+    let (spec, _) = trader_project(&trades, &ticks).build_local(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let k = spec.head_names().iter().position(|h| *h == "side").unwrap();
+    let global = [(format!("scope.{k}"), "global".to_string())];
+    // Rows in time order; a tick at a decision's millisecond comes after it.
+    let mut tape: Vec<(&Mkt, bool)> = trades.iter().map(|t| (t, false)).collect();
+    tape.extend(ticks.iter().map(|t| (t, true)));
+    tape.sort_by_key(|(r, g)| (r.ts_ms, *g));
+    let side = |mind: &Mind, trader: u64| {
+        let mut out = [0.0f32; 3];
+        mind.choose(mind.act("side").unwrap(), trader, &mut out)
+            .map(|_| out)
+    };
+
+    let mind = Mind::new(&spec, &champion(&spec, &global), 16).unwrap();
+    assert_eq!(side(&mind, 1), None, "no global state yet");
+    let (mut first, mut moves, mut checks) = (None, 0usize, 0usize);
+    for (i, (r, g)) in tape.iter().enumerate() {
+        if *g {
+            mind.observe_global(*r).unwrap();
+        } else {
+            mind.observe(*r).unwrap();
+        }
+        if i < 200 || i % 97 != 0 {
+            continue;
+        }
+        // (a) Every trader reads the same global state.
+        let (a, b) = (side(&mind, 1).unwrap(), side(&mind, 2).unwrap());
+        assert_eq!(a, b, "traders 1 and 2 at row {i}");
+        checks += 1;
+        // (b) More ticks move it.
+        let first = *first.get_or_insert(a);
+        moves += usize::from(a != first);
+    }
+    assert!(
+        checks > 50 && moves + 1 == checks,
+        "moved {moves} of {checks}"
+    );
+    let last = side(&mind, 1).unwrap();
+
+    // (c) Trades alone never step the global state: the act stays at its initial value.
+    let entity_only = Mind::new(&spec, &champion(&spec, &global), 16).unwrap();
+    for (r, _) in tape.iter().filter(|(_, g)| !g) {
+        entity_only.observe(*r).unwrap();
+    }
+    assert_eq!(side(&entity_only, 1), None);
+    assert_eq!(side(&entity_only, 2), None);
+
+    // (d) Without `scope.{k}` (an entity-scoped act) `observe_global` is a no-op: the same
+    // replay with and without the ticks gives identical scores.
+    let mut plain_spec = spec.clone();
+    plain_spec.acts[0].scope = Scope::Entity;
+    let plain = Mind::new(&plain_spec, &champion(&plain_spec, &[]), 16).unwrap();
+    let no_ticks = Mind::new(&plain_spec, &champion(&plain_spec, &[]), 16).unwrap();
+    for (r, g) in &tape {
+        if *g {
+            plain.observe_global(*r).unwrap();
+        } else {
+            plain.observe(*r).unwrap();
+            no_ticks.observe(*r).unwrap();
+        }
+    }
+    for t in 1..=3 {
+        assert!(side(&plain, t).is_some());
+        assert_eq!(side(&plain, t), side(&no_ticks, t), "trader {t}");
+    }
+    assert_eq!(side(&plain, 0), None, "ticks never created an entity state");
+    println!(
+        "toy_act_sim_global_mind: {checks} checks, traders agree, {moves} moved; side scores \
+         {first:?} -> {last:?}"
+    );
 }
