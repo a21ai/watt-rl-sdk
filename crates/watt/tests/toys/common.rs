@@ -1,0 +1,246 @@
+//! What every toy shares: read the tape back the way `watt-train` does, label it, compare
+//! with labels from the raw rows, and a lookup-table "fit" over the tape's features (trained on
+//! train + val shards, scored on the lockbox) to show the signal is learnable.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use watt::Event;
+use watt_rl_sdk::mind::tenant_id;
+use watt_rl_sdk::schema::outcome::{EventAccess, Query};
+use watt_rl_sdk::schema::score::{HeadLabels, SlotEvent, TapeEvent};
+use watt_rl_sdk::schema::spec::ProjectSpec;
+use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
+
+pub const MIN: i64 = 60_000;
+pub const H: i64 = 60 * MIN;
+/// The ASG-size budget for a toy's project code (non-blank lines).
+pub const PROJECT_LOC_BUDGET: usize = 40;
+
+/// Non-blank lines between `// ---- project code` and `// ---- end project code` in `src`,
+/// printed and checked against [`PROJECT_LOC_BUDGET`].
+pub fn project_loc(toy: &str, src: &str) -> usize {
+    let n = src
+        .lines()
+        .skip_while(|l| !l.starts_with("// ---- project code"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("// ---- end project code"))
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    println!("{toy}: project code {n} lines");
+    assert!(n > 0 && n <= PROJECT_LOC_BUDGET, "{toy}: {n} project LOC");
+    n
+}
+
+/// Deterministic `SplitMix64` for synthetic data.
+pub struct Rng(u64);
+impl Rng {
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    pub fn word(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.word() % n
+    }
+    /// Uniform in `[0, 1)`.
+    pub fn unit(&mut self) -> f32 {
+        (self.word() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+pub fn tmp(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("watt_toy_{name}_{}", std::process::id()))
+}
+
+/// One decoded tape record.
+pub struct Rec {
+    pub tenant: u32,
+    pub group: Option<u64>,
+    pub global: bool,
+    pub kind: u16,
+    pub ts: i64,
+    pub feats: Vec<f32>,
+    /// From a lockbox shard (held out from the fit).
+    pub lockbox: bool,
+}
+
+/// What `watt-train` does: read every shard in tape order. Checks the record counts.
+pub fn read_tape(spec: &ProjectSpec, tape: &watt::BuiltTape) -> Vec<Rec> {
+    let mut files: Vec<(PathBuf, bool)> = tape
+        .train
+        .iter()
+        .chain(&tape.val)
+        .map(|f| (f.clone(), false))
+        .chain(tape.lockbox.iter().map(|f| (f.clone(), true)))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for (f, lockbox) in files {
+        let bytes = std::fs::read(&f).unwrap();
+        let mut r = Wt02ShardReader::new(&bytes).unwrap();
+        while let Some(Ok(raw)) = r.next_raw() {
+            let rec = TapeRecordRef::decode(raw).unwrap();
+            let mut feats = vec![0.0f32; spec.events.obs_dim as usize];
+            rec.copy_features_into(&mut feats);
+            assert_eq!(rec.action(0), None, "the tape carries no labels");
+            out.push(Rec {
+                tenant: rec.tenant_id,
+                group: rec.group_id(),
+                global: rec.is_global(),
+                kind: rec.stream_id,
+                ts: rec.ts_ms,
+                feats,
+                lockbox,
+            });
+        }
+    }
+    assert_eq!(out.len() as u64, tape.n_train + tape.n_val + tape.n_lockbox);
+    assert!(tape.n_lockbox > 0 && out.iter().any(|r| r.lockbox));
+    out
+}
+
+pub fn tape_events<'a>(spec: &'a ProjectSpec, recs: &'a [Rec]) -> Vec<TapeEvent<'a>> {
+    recs.iter()
+        .map(|r| TapeEvent {
+            tenant: r.tenant,
+            group: r.group,
+            global: r.global,
+            event: SlotEvent {
+                schema: &spec.events,
+                kind: r.kind,
+                ts_ms: r.ts,
+                features: &r.feats,
+            },
+        })
+        .collect()
+}
+
+/// Per-head labels of the tape, per record (`CompiledSpec::tape_labels`, what `watt-train` does).
+pub fn tape_labels(spec: &ProjectSpec, recs: &[Rec], end: i64) -> Vec<HeadLabels> {
+    spec.compile()
+        .unwrap()
+        .tape_labels(&tape_events(spec, recs), end)
+}
+
+pub fn outcome(h: &HeadLabels) -> &[Option<f32>] {
+    match h {
+        HeadLabels::Outcome(l) | HeadLabels::Rank(l) => l,
+        other => panic!("not an outcome/rank head: {other:?}"),
+    }
+}
+
+/// Raw-row view for the reference labels.
+struct Raw<'a, E: Event>(&'a E);
+impl<E: Event> EventAccess for Raw<'_, E> {
+    fn kind(&self) -> &str {
+        E::KINDS[usize::from(self.0.kind())]
+    }
+    fn ts_ms(&self) -> i64 {
+        self.0.ts_ms()
+    }
+    fn category(&self, _f: &str) -> Option<&str> {
+        None
+    }
+    fn number(&self, f: &str) -> Option<f64> {
+        let mut slot = vec![0.0f32; E::OBS_DIM];
+        self.0.encode(&mut slot);
+        let mut off = 0usize;
+        for d in E::FIELDS {
+            if d.name == f {
+                let y = f64::from(slot[off]);
+                return Some(y.signum() * (y.abs().exp() - 1.0));
+            }
+            off += d.width;
+        }
+        None
+    }
+}
+
+/// `(tenant, ts, kind)`: unique per record in every toy.
+pub type Key = (u32, i64, u16);
+
+/// Reference labels of `q` from the raw rows (each entity's rows in time order).
+pub fn reference<E: Event>(rows: &[E], q: &str, end: i64) -> HashMap<Key, Option<f32>> {
+    let q = Query::parse(q).unwrap();
+    let mut by: HashMap<u64, Vec<&E>> = HashMap::new();
+    for r in rows {
+        by.entry(r.entity()).or_default().push(r);
+    }
+    let mut out = HashMap::new();
+    for (e, rs) in by {
+        let evs: Vec<Raw<'_, E>> = rs.iter().map(|r| Raw(*r)).collect();
+        let mut l = vec![None; evs.len()];
+        q.evaluate(&evs, end, &mut l);
+        for (r, l) in rs.iter().zip(l) {
+            let dup = out.insert((tenant_id(e), r.ts_ms(), r.kind()), l);
+            assert!(dup.is_none(), "toy keys are unique");
+        }
+    }
+    out
+}
+
+/// Tape labels equal the reference labels (relative tolerance for number outcomes).
+pub fn assert_labels_match(got: &[Option<f32>], recs: &[Rec], want: &HashMap<Key, Option<f32>>) {
+    assert_eq!(got.len(), recs.len());
+    for (g, r) in got.iter().zip(recs) {
+        let w = want[&(r.tenant, r.ts, r.kind)];
+        match (*g, w) {
+            (Some(a), Some(b)) => assert!((a - b).abs() < 1e-2 * b.abs().max(1.0), "{a} {b}"),
+            (None, None) => {}
+            other => panic!("record at {}: {other:?}", r.ts),
+        }
+    }
+}
+
+/// `(labelled, unlabelled)` counts.
+pub fn counts<T>(l: &[Option<T>]) -> (usize, usize) {
+    let n = l.iter().filter(|x| x.is_some()).count();
+    (n, l.len() - n)
+}
+
+/// The simplest local fit: a lookup table from the event's (rounded) features to the labels
+/// seen there in training; unseen cells fall back to all training labels.
+#[derive(Default)]
+pub struct Table {
+    cells: HashMap<Vec<i32>, Vec<f32>>,
+    all: Vec<f32>,
+}
+impl Table {
+    pub fn key(f: &[f32]) -> Vec<i32> {
+        f.iter().map(|x| (x * 1000.0).round() as i32).collect()
+    }
+    pub fn add(&mut self, f: &[f32], y: f32) {
+        self.cells.entry(Self::key(f)).or_default().push(y);
+        self.all.push(y);
+    }
+    fn cell(&self, f: &[f32]) -> &[f32] {
+        self.cells.get(&Self::key(f)).map_or(&self.all, |c| c)
+    }
+    pub fn mean(&self, f: &[f32]) -> f32 {
+        mean(self.cell(f))
+    }
+    /// Empirical `q`-quantile of the cell.
+    pub fn quantile(&self, f: &[f32], q: f64) -> f32 {
+        quantile(self.cell(f), q)
+    }
+    /// The constant baseline: the `q`-quantile of all training labels.
+    pub fn global_quantile(&self, q: f64) -> f32 {
+        quantile(&self.all, q)
+    }
+}
+
+pub fn mean(v: &[f32]) -> f32 {
+    v.iter().sum::<f32>() / v.len().max(1) as f32
+}
+
+fn quantile(v: &[f32], q: f64) -> f32 {
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    s[((s.len() - 1) as f64 * q).round() as usize]
+}
