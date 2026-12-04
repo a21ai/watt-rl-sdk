@@ -1,0 +1,12 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+watt = { {{watt}} }
+serde = { version = "1", features = ["derive"] }   # only for the JSON loader
+serde_json = "1"
+
+[workspace]

@@ -9,6 +9,23 @@ ranks). Watt does everything else: labels the tape, plans and trains jobs, score
 sealed lockbox, promotes, and publishes the champion. You serve the champion with `Mind`.
 There are no hyperparameters, labels, eval or promotion code in a project.
 
+## Start from zero: `watt-rl init`
+
+```sh
+cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin watt-rl
+watt-rl init my-project            # [--dir D] [--sdk-path <checkout>/crates/watt | --sdk-rev R]
+cd my-project
+cargo test                                         # builds offline; every head labels
+cargo run -- --local data/events.json tape         # tape + tape/spec.json
+watt-rl relabel --tape tape --spec tape/spec.json  # label counts per head
+```
+
+It writes a crate named after the project (lowercase `[a-z0-9-]`; it refuses a non-empty
+directory): one event type (entity, ts, kind, a number, a bool, a category), one bool outcome,
+a JSON loader, ~280 synthetic events over 10 days and `tests/local.rs`. `watt` is pinned to
+this release's tag (`watt-rl-sdk-v<version>`) unless you pass `--sdk-path` or `--sdk-rev`.
+Then replace the events with yours, wire `fetch()`, add keys (section 4) and `cargo run` to sync.
+
 ## 1. Set up the crate
 
 ```toml
@@ -237,13 +254,13 @@ cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin w
 ```
 
 `watt-rl` reads your spec and tape (local) or calls Watt (remote). It never trains or
-promotes by itself. There is no per-command `--help`; with no arguments it prints the usage
-line. **Every command takes `--json`**: the result as JSON on stdout (errors as
+promotes by itself. `watt-rl --help` lists every command, `watt-rl <command> --help` one. **Every command takes `--json`**: the result as JSON on stdout (errors as
 `{"error":"..."}`, non-zero exit); without it, the same result as text.
 
 Local (need `--tape <dir>` with `.wt02` shards and `--spec <spec.json>`, see section 3):
 
 ```text
+watt-rl init      <project> [--dir D] [--sdk-path P | --sdk-rev R]   scaffold a new project (see "Start from zero")
 watt-rl data      --tape <dir> --spec <spec.json>              events, entities, days, dupes, per-kind counts, schema_hash
 watt-rl timeline  --tape <dir> --spec <spec.json> <entity>     one entity's events with every head's label
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'  label coverage/mean of a query, e.g. 'occurs(JobBooked).within(1h).at(Inbound)'

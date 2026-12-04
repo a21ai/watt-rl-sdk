@@ -958,4 +958,119 @@ mod cli {
         assert!(ok, "{err}");
         assert!(n(get(&parse(&out).unwrap(), "labelled")) > 0.0);
     }
+
+    fn s(v: &Value) -> &str {
+        match v {
+            Value::Str(x) => x,
+            _ => panic!("not a string: {v:?}"),
+        }
+    }
+
+    /// `watt-rl init <name> --dir <d> --sdk-path <workspace crates/watt> --json`.
+    fn init(name: &str, d: &std::path::Path) -> (bool, String, String) {
+        let sdk = concat!(env!("CARGO_MANIFEST_DIR"), "/../watt");
+        let dir = d.display().to_string();
+        cli(
+            &["init", name, "--dir", &dir, "--sdk-path", sdk, "--json"],
+            &[],
+        )
+    }
+
+    #[test]
+    fn init_scaffolds_a_project_and_never_overwrites() {
+        let d = tmp("init").join("demo");
+        let (ok, out, err) = init("demo", &d);
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        let files: Vec<String> = arr(get(&v, "files"))
+            .iter()
+            .map(|x| s(x).to_string())
+            .collect();
+        for f in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/main.rs",
+            "tests/local.rs",
+            "data/events.json",
+            "README.md",
+        ] {
+            assert!(
+                files.iter().any(|x| x == f) && d.join(f).is_file(),
+                "{f}: {files:?}"
+            );
+        }
+        let toml = std::fs::read_to_string(d.join("Cargo.toml")).unwrap();
+        assert!(
+            toml.contains("name = \"demo\"") && toml.contains("watt = { path = \""),
+            "{toml}"
+        );
+        assert!(arr(get(&v, "next"))
+            .iter()
+            .any(|c| s(c).contains("--local data/events.json tape")));
+        let (ok, text, _) = cli(&["init", "--help"], &[]);
+        assert!(ok && text.contains("watt-rl init <project>"), "{text}");
+
+        let (ok, out, _) = init("demo", &d);
+        assert!(!ok && out.contains("not empty"), "{out}");
+        let (ok, out, _) = init("Demo_1", &tmp("init_bad").join("x"));
+        assert!(!ok && out.contains("project name"), "{out}");
+    }
+
+    /// Runs cargo on the generated project (a full `watt` build): `cargo test -p watt-client
+    /// --test client -- --ignored init_project`. Shares `target/tmp/init-target` across runs.
+    #[test]
+    #[ignore = "builds the generated project with cargo (slow on a cold target dir)"]
+    fn init_project_tests_builds_locally_and_relabels() {
+        let d = tmp("init_e2e").join("demo");
+        let (ok, _, err) = init("demo", &d);
+        assert!(ok, "{err}");
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("init-target");
+        let cargo = |args: &[&str]| {
+            let o = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(args)
+                .current_dir(&d)
+                .env("CARGO_TARGET_DIR", &target)
+                .output()
+                .unwrap();
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert!(o.status.success(), "cargo {args:?}:\n{all}");
+            all
+        };
+        let test = cargo(&["test", "-j", "4"]);
+        assert!(test.contains("test every_head_labels ... ok"), "{test}");
+        let local = cargo(&[
+            "run",
+            "-q",
+            "-j",
+            "4",
+            "--",
+            "--local",
+            "data/events.json",
+            "tape",
+        ]);
+        assert!(local.contains("records, spec "), "{local}");
+        let spec = d.join("tape/spec.json");
+        assert!(spec.is_file());
+        let tape = d.join("tape").display().to_string();
+        let spec = spec.display().to_string();
+        let (ok, out, err) = cli(
+            &["relabel", "--tape", &tape, "--spec", &spec, "--json"],
+            &[],
+        );
+        assert!(ok, "{err}");
+        let heads = parse(&out).unwrap();
+        let heads = arr(get(&heads, "heads"));
+        assert!(
+            heads.len() == 1 && s(get(&heads[0], "head")) == "purchase_6h",
+            "{out}"
+        );
+        assert!(
+            n(get(&heads[0], "labelled")) > 0.0 && n(get(&heads[0], "positives")) > 0.0,
+            "{out}"
+        );
+    }
 }

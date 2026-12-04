@@ -1,0 +1,60 @@
+//! `{{name}}`: a Watt project. Declare events and what to learn; Watt labels, trains,
+//! evaluates and promotes. See the Watt-RL quickstart.
+
+use serde::Deserialize;
+use watt::{hours, ms, occurs, Category, Event, Project};
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Category)]
+pub enum Kind {
+    Visit,
+    Purchase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Category)]
+pub enum Plan {
+    Free,
+    Pro,
+}
+
+/// One event. Unmarked fields are model input: a number, a bool and a category.
+#[derive(Debug, Deserialize, Event)]
+pub struct Activity {
+    #[watt(entity)]
+    pub user: u64,
+    #[watt(ts)]
+    pub ts_ms: i64,
+    #[watt(kind)]
+    pub kind: Kind,
+    pub amount: f32,
+    pub returning: bool,
+    pub plan: Plan,
+}
+
+/// At every visit: does the user purchase within 6 hours?
+#[must_use]
+pub fn project(rows: &[Activity]) -> Project<&[Activity]> {
+    Project::new("{{name}}", "Model")
+        .events(rows)
+        .outcome(
+            "purchase_6h",
+            occurs(Kind::Purchase).within(hours(6)).at(Kind::Visit),
+        )
+        .latency(ms(5))
+}
+
+/// Production events (your DB, API, logs), in stream order per entity.
+///
+/// # Errors
+/// Not wired yet.
+pub fn fetch() -> Result<Vec<Activity>, String> {
+    Err("wire fetch() in src/lib.rs to your event store".into())
+}
+
+/// Offline events for `--local`: a JSON array of `Activity`.
+///
+/// # Errors
+/// The file is missing or is not a JSON array of `Activity`.
+pub fn load(path: &str) -> Result<Vec<Activity>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))
+}
