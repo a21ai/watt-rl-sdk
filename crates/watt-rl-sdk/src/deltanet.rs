@@ -2054,264 +2054,80 @@ fn read_f32_tensor(
     Ok(out)
 }
 
-struct StParser<'a> {
-    src: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> StParser<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            src: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn err(&self, msg: impl Into<String>) -> PolicyError {
-        PolicyError::Parse(format!(
-            "safetensors json: {} (byte {})",
-            msg.into(),
-            self.pos
-        ))
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.src.len()
-            && matches!(self.src[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.src.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, b: u8) -> Result<(), PolicyError> {
-        self.skip_ws();
-        match self.src.get(self.pos) {
-            Some(&c) if c == b => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(&c) => Err(self.err(format!("expected '{}', got '{}'", b as char, c as char))),
-            None => Err(self.err(format!("unexpected EOF expecting '{}'", b as char))),
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, PolicyError> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .src
-                        .get(self.pos)
-                        .ok_or_else(|| self.err("unterminated escape"))?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        _ => out.push(esc as char),
-                    }
-                }
-                _ => out.push(b as char),
-            }
-        }
-        Err(self.err("unterminated string"))
-    }
-
-    fn parse_usize(&mut self) -> Result<usize, PolicyError> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err(self.err("expected unsigned integer"));
-        }
-        let s = std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| self.err("invalid integer utf8"))?;
-        s.parse::<usize>()
-            .map_err(|e| self.err(format!("int parse: {e}")))
-    }
-
-    fn parse_usize_array(&mut self) -> Result<Vec<usize>, PolicyError> {
-        self.expect(b'[')?;
-        let mut out = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(out);
-        }
-        loop {
-            out.push(self.parse_usize()?);
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                _ => return Err(self.err("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn skip_value(&mut self) -> Result<(), PolicyError> {
-        match self.peek() {
-            Some(b'"') => {
-                let _ = self.parse_string()?;
-                Ok(())
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    let _ = self.parse_string()?;
-                    self.expect(b':')?;
-                    self.skip_value()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(self.err("expected ',' or '}'")),
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(self.err("expected ',' or ']'")),
-                    }
-                }
-            }
-            Some(_) => {
-                while self.pos < self.src.len()
-                    && !matches!(
-                        self.src[self.pos],
-                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                    )
-                {
-                    self.pos += 1;
-                }
-                Ok(())
-            }
-            None => Err(self.err("unexpected EOF")),
-        }
-    }
-
-    fn parse_string_map(&mut self) -> Result<HashMap<String, String>, PolicyError> {
-        self.expect(b'{')?;
-        let mut map = HashMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(map);
-        }
-        loop {
-            let k = self.parse_string()?;
-            self.expect(b':')?;
-            let v = self.parse_string()?;
-            map.insert(k, v);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(map);
-                }
-                _ => return Err(self.err("expected ',' or '}' in __metadata__")),
-            }
-        }
-    }
-
-    fn parse_tensor_info(&mut self) -> Result<TensorInfo, PolicyError> {
-        self.expect(b'{')?;
-        let mut dtype = String::new();
-        let mut shape = Vec::new();
-        let mut offsets = None;
-        if self.peek() != Some(b'}') {
-            loop {
-                let k = self.parse_string()?;
-                self.expect(b':')?;
-                match k.as_str() {
-                    "dtype" => dtype = self.parse_string()?,
-                    "shape" => shape = self.parse_usize_array()?,
-                    "data_offsets" => {
-                        let arr = self.parse_usize_array()?;
-                        if arr.len() != 2 {
-                            return Err(self.err("data_offsets must have 2 elements"));
-                        }
-                        offsets = Some((arr[0], arr[1]));
-                    }
-                    _ => self.skip_value()?,
-                }
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => break,
-                    _ => return Err(self.err("expected ',' or '}' in tensor entry")),
-                }
-            }
-        }
-        self.expect(b'}')?;
-        let offsets = offsets.ok_or_else(|| self.err("tensor missing data_offsets"))?;
-        Ok(TensorInfo {
-            dtype,
-            shape,
-            offsets,
-        })
-    }
-}
-
+/// Parse a safetensors JSON header with the shared strict JSON parser (`watt_train_schema::json`,
+/// the one JSON parser of the stack). Unknown tensor fields are ignored; metadata values may be
+/// strings, numbers or booleans.
 fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, PolicyError> {
-    let mut p = StParser::new(hdr);
-    p.expect(b'{')?;
+    use watt_train_schema::json::{parse, Value};
+    let err = |m: String| PolicyError::Parse(format!("safetensors header: {m}"));
+    let root = parse(hdr).map_err(|e| err(e.to_string()))?;
+    let Value::Obj(entries) = root else {
+        return Err(err("root is not an object".into()));
+    };
     let mut meta = HashMap::new();
     let mut tensors = HashMap::new();
-    if p.peek() == Some(b'}') {
-        return Ok(ParsedHeader { meta, tensors });
-    }
-    loop {
-        let key = p.parse_string()?;
-        p.expect(b':')?;
+    let usize_of = |v: &Value| -> Option<usize> {
+        match v {
+            Value::Num(n) => n.parse().ok(),
+            _ => None,
+        }
+    };
+    for (key, val) in entries {
         if key == "__metadata__" {
-            meta = p.parse_string_map()?;
-        } else {
-            let info = p.parse_tensor_info()?;
-            tensors.insert(key, info);
-        }
-        match p.peek() {
-            Some(b',') => p.pos += 1,
-            Some(b'}') => {
-                return Ok(ParsedHeader { meta, tensors });
+            let Value::Obj(m) = val else {
+                return Err(err("__metadata__ is not an object".into()));
+            };
+            for (k, v) in m {
+                let text = match v {
+                    Value::Str(s) => s,
+                    Value::Num(n) => n,
+                    Value::Bool(b) => b.to_string(),
+                    Value::Null => continue,
+                    other => return Err(err(format!("__metadata__.{k} is a {}", other.kind()))),
+                };
+                meta.insert(k, text);
             }
-            _ => return Err(p.err("expected ',' or '}' in header root")),
+            continue;
         }
+        let Value::Obj(fields) = val else {
+            return Err(err(format!("tensor `{key}` is not an object")));
+        };
+        let (mut dtype, mut shape, mut offsets) = (String::new(), Vec::new(), None);
+        for (k, v) in fields {
+            match (k.as_str(), v) {
+                ("dtype", Value::Str(d)) => dtype = d,
+                ("shape", Value::Arr(items)) => {
+                    shape = items
+                        .iter()
+                        .map(usize_of)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| err(format!("tensor `{key}` shape is not unsigned integers")))?;
+                }
+                ("data_offsets", Value::Arr(items)) => {
+                    let o: Vec<usize> = items
+                        .iter()
+                        .map(usize_of)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| err(format!("tensor `{key}` data_offsets are not unsigned integers")))?;
+                    if o.len() != 2 {
+                        return Err(err("data_offsets must have 2 elements".into()));
+                    }
+                    offsets = Some((o[0], o[1]));
+                }
+                _ => {}
+            }
+        }
+        let offsets = offsets.ok_or_else(|| err(format!("tensor `{key}` missing data_offsets")))?;
+        tensors.insert(
+            key,
+            TensorInfo {
+                dtype,
+                shape,
+                offsets,
+            },
+        );
     }
+    Ok(ParsedHeader { meta, tensors })
 }
 
 #[cfg(test)]

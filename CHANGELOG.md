@@ -48,6 +48,14 @@ Mission Control. Other projects are on hold.
   `promote_generation` from a JSON spec and posts the `EvalReport` + `PromotionEvent`),
   `flush`.
 
+### Dedup (on ASG's path)
+
+- The DeltaNet safetensors header is parsed by the shared strict JSON parser
+  (`watt_train_schema::json`). The private header parser (~230 lines) is deleted.
+- `json.rs` (MinGRU / multi-head weight JSON) stays as the streaming numeric parser on
+  purpose. The shared value parser keeps numbers as strings, which would allocate once per
+  weight on multi-megabyte files.
+
 ### Fixes and friction (Quant)
 
 - **Behavior change:** `strictly_beats(x, Some(NaN))` is now `false`; a NaN incumbent fails
