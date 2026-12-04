@@ -793,6 +793,26 @@ mod cli {
     }
 
     #[test]
+    fn every_subcommand_has_help() {
+        let (ok, all, _) = cli(&["--help"], &[]);
+        assert!(ok);
+        for cmd in [
+            "data", "timeline", "outcome", "relabel", "export", "sim", "bench", "audit", "runs",
+            "compare", "status", "try", "train", "backtest", "rollback",
+        ] {
+            assert!(
+                all.contains(&format!("watt-rl {cmd} ")),
+                "{cmd} missing from --help"
+            );
+            let (ok, one, _) = cli(&[cmd, "--help"], &[]);
+            assert!(ok && one.lines().count() == 2, "{cmd} --help: {one}");
+            assert!(one.starts_with(&format!("watt-rl {cmd} ")));
+        }
+        let (ok, _, err) = cli(&[], &[]);
+        assert!(!ok && err.contains("--help"));
+    }
+
+    #[test]
     fn rollback_posts_a_validated_request() {
         use watt_rl_sdk::wire::RollbackRequest;
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();

@@ -38,11 +38,50 @@ use watt_rl_sdk::schema::spec::{
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
 use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
 
-const USAGE: &str = "usage: watt-rl data|timeline|outcome try|relabel|export|sim|bench|audit|runs|compare|status|try|train|backtest|rollback ... [--json] (see the module docs)";
+/// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
+    ("timeline", "--tape <dir> --spec <spec.json> <entity>", "one entity's events with every head's label"),
+    ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
+    ("relabel", "--tape <dir> --spec <spec.json>", "label counts per head under the current spec (no training)"),
+    ("export", "--tape <dir> --spec <spec.json> --sample N", "N evenly spaced records, fields decoded"),
+    ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S] [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]", "run the simulator cartridge per curriculum level; reward stats"),
+    ("bench", "--spec <spec.json> --champion <file|dir> [--tape <dir>] [--events N]", "Mind latency p50/p99 vs the spec's budget"),
+    ("audit", "--job <id> | --eval <eval.json> [--top K] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
+    ("runs", "<project> [--model M]", "ledger rows, with why failed jobs failed"),
+    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs"),
+    ("status", "<project>", "the project view from Mission Control"),
+    ("try", "<project> --outcome 'name=<query>' [--reward 'act=<query>']", "preview an outcome/reward edit on Watt"),
+    ("train", "<project> --model M [--jobs N]", "submit the planner's best jobs (until Watt auto-trains on sync)"),
+    ("backtest", "<project> <outcome>", "backtest an outcome on Watt"),
+    ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator key; ledgered)"),
+];
+
+/// `watt-rl --help` (every command) or `watt-rl <command> --help` (one).
+fn help(cmd: Option<&str>) -> String {
+    let mut out = String::new();
+    for (name, usage, what) in COMMANDS.iter().filter(|c| cmd.is_none_or(|n| n == c.0)) {
+        let _ = writeln!(out, "watt-rl {name} {usage}\n    {what}");
+    }
+    if cmd.is_none() {
+        out.push_str("Every command takes --json (errors too: {\"error\":...}, non-zero exit).\n");
+    }
+    out
+}
+
+const USAGE: &str = "usage: watt-rl <command> ... [--json]; watt-rl --help lists the commands";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let as_json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let cmd = args
+            .first()
+            .map(String::as_str)
+            .filter(|c| !c.starts_with('-') && COMMANDS.iter().any(|x| x.0 == *c));
+        print!("{}", help(cmd));
+        return ExitCode::SUCCESS;
+    }
     match run(&args) {
         Ok(out) if as_json => {
             println!("{out}");
