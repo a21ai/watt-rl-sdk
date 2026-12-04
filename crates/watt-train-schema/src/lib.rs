@@ -606,6 +606,18 @@ impl TrainJobSpec {
                     if c.deltanet_heads == Some(0) {
                         return Err(SchemaError::new("wt02", "deltanet_heads", "must be >= 1"));
                     }
+                    if c.arch.as_deref() == Some("auto")
+                        && (c.moe_experts.is_some()
+                            || c.moe_top_k.is_some()
+                            || c.attn_every.is_some()
+                            || c.attn_window.is_some())
+                    {
+                        return Err(SchemaError::new(
+                            "wt02",
+                            "arch",
+                            "\"auto\" sizes MoE and SWA itself: drop moe_*/attn_*, or set arch \"deltanet\"",
+                        ));
+                    }
                 }
             }
             TrainMode::PpoCabi => {
