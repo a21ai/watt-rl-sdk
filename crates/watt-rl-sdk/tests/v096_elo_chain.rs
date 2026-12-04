@@ -154,10 +154,12 @@ fn harder_lockbox_causes_no_fake_dip() {
     );
     assert!(rb[0].contains("\"incumbent_score_new\":0.7"));
     assert_eq!(d.records[0].lockbox.as_deref(), Some("p/alert@bbbbbbbb"));
-    assert!(h.annotations.iter().any(|a| matches!(
-        &a.kind,
-        EloAnnotationKind::LockboxUpgraded { linked: true, new_lockbox, .. } if new_lockbox == "p/alert@bbbbbbbb"
-    )));
+    assert!(h
+        .annotations
+        .iter()
+        .any(|a| a.kind == EloAnnotationKind::LockboxUpgraded
+            && a.linked == Some(true)
+            && a.new_lockbox.as_deref() == Some("p/alert@bbbbbbbb")));
     assert_eq!(
         h.chain("alert").unwrap().lockbox.as_deref(),
         Some("p/alert@bbbbbbbb")
@@ -226,10 +228,12 @@ fn capability_added_mid_history_enters_at_the_project_level() {
     let h = project_elo_history_from(&rig.lineage(), "p", "Line");
     assert_close(h.chain("revenue").unwrap().chained_elo, level);
     assert!(h.points[2].elo > h.points[1].elo);
-    assert!(h.annotations.iter().any(|a| matches!(
-        &a.kind,
-        EloAnnotationKind::CapabilityAdded { capability, entry_elo } if capability == "revenue" && (entry_elo - level).abs() < 1e-9
-    )));
+    assert!(h
+        .annotations
+        .iter()
+        .any(|a| a.kind == EloAnnotationKind::CapabilityAdded
+            && a.capability.as_deref() == Some("revenue")
+            && a.entry_elo.is_some_and(|e| (e - level).abs() < 1e-9)));
 
     // Gen 4: only revenue improves; the line moves because it improved.
     let two = two.with_primary("revenue");
@@ -261,10 +265,12 @@ fn arch_change_keeps_the_same_line() {
     assert_eq!(h.points.len(), 2);
     assert_close(h.points[1].elo, e(0.82));
     assert_eq!(h.points[1].arch, "deltanet");
-    assert!(h.annotations.iter().any(|a| matches!(
-        &a.kind,
-        EloAnnotationKind::ArchChanged { from, to } if from == "mingru" && to == "deltanet"
-    )));
+    assert!(h
+        .annotations
+        .iter()
+        .any(|a| a.kind == EloAnnotationKind::ArchChanged
+            && a.from.as_deref() == Some("mingru")
+            && a.to.as_deref() == Some("deltanet")));
     let json = h.to_json();
     assert!(json.contains("\"kind\":\"arch_changed\""), "{json}");
     assert!(json.contains("\"display_name\":\"Line Gen 2\""), "{json}");
@@ -327,12 +333,7 @@ fn backfilled_rebaseline_chains_asg_gen6_to_gen7() {
     let upgrade = after
         .annotations
         .iter()
-        .find(|a| {
-            matches!(
-                &a.kind,
-                EloAnnotationKind::LockboxUpgraded { linked: true, .. }
-            )
-        })
+        .find(|a| a.kind == EloAnnotationKind::LockboxUpgraded && a.linked == Some(true))
         .expect("lockbox annotation");
     assert_eq!(
         upgrade.ts_ms, after.points[1].ts_ms,

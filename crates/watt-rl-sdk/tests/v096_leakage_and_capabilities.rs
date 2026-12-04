@@ -353,3 +353,65 @@ fn ops_capability_registry_derives_model_ledger_registry_and_grafana_snapshot() 
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn registry_writes_the_watt_manifest_heartbeat_and_ledger_rows() {
+    use watt_rl_sdk::{heartbeat_from_views, read_ledger_rows_from, wire, ExperimentRecord};
+    let reg: CapabilityRegistry<Fam, Armed> = CapabilityRegistry::new()
+        .with_capability(MeasureAlert)
+        .with_capability(QuoteFollowup);
+    let squeegee = ModelId::new("asg-glass", "Squeegee");
+
+    let m = reg.manifest(&squeegee, Some("ASG Glass"), &Armed(true));
+    m.validate().unwrap();
+    assert_eq!(
+        (m.project.as_str(), m.model.as_str()),
+        ("asg-glass", "Squeegee")
+    );
+    let alert = &m.capabilities[0];
+    assert!(alert.primary, "first model-backed capability is primary");
+    assert_eq!(alert.mode, wire::CapabilityMode::Armed);
+    assert_eq!(alert.live_status, Some(wire::LiveStatus::Live));
+    let quote = &m.capabilities[1];
+    assert!(!quote.primary && quote.head.is_none() && quote.live_status.is_none());
+    assert_eq!(quote.decided_by.as_deref(), Some("rule: 48h no reply"));
+    assert_eq!(
+        wire::CapabilityManifest::from_json(&m.to_json()).unwrap(),
+        m
+    );
+
+    let views = reg.status_views(&Armed(false), |_| 3);
+    let hb = heartbeat_from_views(&squeegee, &views, Some(7), Some("ab12"), Some("aspen-006"));
+    hb.validate().unwrap();
+    assert_eq!(hb.capabilities.len(), 2);
+    assert_eq!(hb.champion_generation, Some(7));
+    assert_eq!(
+        wire::CapabilityHeartbeat::from_json(&hb.to_json()).unwrap(),
+        hb
+    );
+
+    // Local ledger rows convert losslessly to wire rows and back.
+    let dir = tmp("wire_rows");
+    let rec = ExperimentRecord::new(
+        "asg-glass",
+        "Squeegee",
+        "measure_alert",
+        "gen1",
+        watt_rl_sdk::ExperimentVerdict::Promoted,
+        "mingru",
+        0.9606,
+        0.5,
+        Some(1.0),
+        watt_rl_sdk::MetricDirection::HigherIsBetter,
+        "turn_roc_auc",
+    )
+    .with_lockbox(Some("asg-glass/measure_alert@aaaaaaaa".into()));
+    let written = watt_rl_sdk::append_fleet_experiment_to(&dir, &rec).unwrap();
+    let rows = read_ledger_rows_from(&dir, "asg-glass");
+    assert_eq!(rows.len(), 1);
+    rows[0].validate().unwrap();
+    assert_eq!(
+        ExperimentRecord::from_ledger_row(&rows[0]).unwrap(),
+        written
+    );
+}

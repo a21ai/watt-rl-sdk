@@ -1165,6 +1165,64 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
         }
     }
 
+    /// The project's capability manifest for Watt (`POST /v1/rl/manifest`, and attached by
+    /// watt-client to every train job). Same primary rule as [`Self::project_model`]: the
+    /// model-backed capability marked [`OpsCapability::is_primary`], else the first model-backed
+    /// one.
+    pub fn manifest(
+        &self,
+        model: &crate::fleet::ModelId,
+        display_name: Option<&str>,
+        state: &State,
+    ) -> watt_train_schema::control::CapabilityManifest {
+        use watt_train_schema::control as wire;
+        let primary = self
+            .caps
+            .iter()
+            .find(|c| c.head().is_some() && c.is_primary())
+            .or_else(|| self.caps.iter().find(|c| c.head().is_some()))
+            .map(|c| c.id());
+        let capabilities = self
+            .caps
+            .iter()
+            .map(|c| {
+                let armed = c.is_armed(state);
+                wire::CapabilityEntry {
+                    id: c.id().to_string(),
+                    kind: c.kind().to_string(),
+                    write_flag: c.write_flag().to_string(),
+                    head: c.head().map(str::to_string),
+                    metric: c.metric().map(str::to_string),
+                    direction: c.direction().into(),
+                    anchor: c.anchor(),
+                    ceiling: c.ceiling(),
+                    primary: primary == Some(c.id()),
+                    decided_by: c.decided_by().map(str::to_string),
+                    mode: if armed {
+                        wire::CapabilityMode::Armed
+                    } else {
+                        wire::CapabilityMode::Shadow
+                    },
+                    live_status: c.head().map(|_| {
+                        if armed {
+                            wire::LiveStatus::Live
+                        } else {
+                            wire::LiveStatus::Shadow
+                        }
+                    }),
+                }
+            })
+            .collect();
+        wire::CapabilityManifest {
+            schema: wire::WIRE_SCHEMA_VERSION,
+            project: model.project.clone(),
+            model: model.name.clone(),
+            display_name: display_name.map(str::to_string),
+            sdk_version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities,
+        }
+    }
+
     /// Live-decision registry derived from the same capabilities (`v0.9.6`): an armed,
     /// model-backed capability is decided by the model head; every other capability is recorded
     /// with its [`OpsCapability::decided_by`] as a heuristic decider until its head goes live.
@@ -1349,6 +1407,48 @@ fn push_json_esc(out: &mut String, s: &str) {
             }
             c => out.push(c),
         }
+    }
+}
+
+/// Runtime heartbeat for Watt (`POST /v1/rl/heartbeat`) from the registry's status views and
+/// the loaded champion. Replaces `/api/v1/capabilities`, `/rl/mind` scraping and
+/// `~/.area21/capabilities/*.json`.
+#[must_use]
+pub fn heartbeat_from_views(
+    model: &crate::fleet::ModelId,
+    views: &[CapabilityStatusView],
+    champion_generation: Option<u64>,
+    champion_sha256: Option<&str>,
+    host: Option<&str>,
+) -> watt_train_schema::control::CapabilityHeartbeat {
+    use watt_train_schema::control as wire;
+    let f = |v: Option<f32>| v.map(f64::from).filter(|x| x.is_finite());
+    wire::CapabilityHeartbeat {
+        schema: wire::WIRE_SCHEMA_VERSION,
+        project: model.project.clone(),
+        model: model.name.clone(),
+        ts_ms: crate::lineage::now_ms(),
+        host: host.map(str::to_string),
+        champion_generation,
+        champion_sha256: champion_sha256.map(str::to_string),
+        capabilities: views
+            .iter()
+            .map(|v| wire::CapabilityPulse {
+                id: v.id.clone(),
+                mode: match v.mode {
+                    CapabilityMode::Armed => wire::CapabilityMode::Armed,
+                    CapabilityMode::ShadowOnly => wire::CapabilityMode::Shadow,
+                },
+                armed: v.armed,
+                recent_proposals: v.recent_proposals_count as u64,
+                outcome_count: v.outcome_count,
+                mean_reward: f(v.mean_reward),
+                reward_lcb: f(v.reward_lcb),
+                arm_ready: v.arm_ready,
+                last_proposed_ms: v.last_proposed_ms,
+                last_proposal: None,
+            })
+            .collect(),
     }
 }
 

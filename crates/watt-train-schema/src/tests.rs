@@ -312,3 +312,209 @@ fn init_adapter_urls_follow_mission_controls_url_rule() {
         .validate()
         .is_err());
 }
+
+mod control_plane {
+    use crate::control::*;
+
+    fn manifest() -> CapabilityManifest {
+        CapabilityManifest {
+            schema: WIRE_SCHEMA_VERSION,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            display_name: Some("ASG Glass".into()),
+            sdk_version: "0.9.7".into(),
+            capabilities: vec![CapabilityEntry {
+                id: "measure_alert".into(),
+                kind: "ops".into(),
+                write_flag: "ENABLE_MEASURE_ALERT_SMS".into(),
+                head: Some("alert".into()),
+                metric: Some("turn_roc_auc".into()),
+                direction: Direction::HigherIsBetter,
+                anchor: 0.5,
+                ceiling: Some(1.0),
+                primary: true,
+                decided_by: Some("parser OR old 6-head".into()),
+                mode: CapabilityMode::Shadow,
+                live_status: Some(LiveStatus::Shadow),
+            }],
+        }
+    }
+
+    fn promoted(gen: u64, seq: u64, score: f64, lockbox: &str) -> LedgerRow {
+        let mut r = LedgerRow::new(
+            LedgerKind::Experiment,
+            "asg-glass",
+            "Squeegee",
+            "measure_alert",
+        );
+        r.ts_ms = 1_000 * seq as i64;
+        r.generation = Some(gen);
+        r.experiment_seq = Some(seq);
+        r.verdict = Some(Verdict::Promoted);
+        r.arch = Some("mingru".into());
+        r.score = Some(score);
+        r.baseline = Some(0.5);
+        r.ceiling = Some(1.0);
+        r.direction = Some(Direction::HigherIsBetter);
+        r.lockbox = Some(lockbox.into());
+        r
+    }
+
+    #[test]
+    fn manifest_is_strict_and_round_trips() {
+        let m = manifest();
+        let back = CapabilityManifest::from_json(&m.to_json()).unwrap();
+        assert_eq!(back, m);
+        m.validate().unwrap();
+
+        let unknown = m.to_json().replacen("\"anchor\"", "\"anchr\"", 1);
+        let e = CapabilityManifest::from_json(&unknown).unwrap_err();
+        assert_eq!(e.field, "capabilities");
+        assert!(
+            e.to_string().contains("capability.anchr: unknown field"),
+            "{e}"
+        );
+        let missing = m.to_json().replacen(",\"sdk_version\":\"0.9.7\"", "", 1);
+        let e = CapabilityManifest::from_json(&missing).unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.message.as_str()),
+            ("sdk_version", "missing")
+        );
+        let bad_enum = m.to_json().replacen("\"shadow\"", "\"live\"", 1);
+        assert!(CapabilityManifest::from_json(&bad_enum)
+            .unwrap_err()
+            .message
+            .contains("expected one of"));
+
+        let mut dup = m.clone();
+        dup.capabilities.push(dup.capabilities[0].clone());
+        assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn ledger_rows_validate_per_kind_and_have_stable_ids() {
+        let r = promoted(1, 1, 0.8, "asg-glass/measure_alert@aaaaaaaa").with_row_id();
+        let id = r.row_id.clone().unwrap();
+        assert_eq!(id.len(), 16);
+        assert_eq!(r.clone().with_row_id().row_id.unwrap(), id);
+        assert_eq!(r.compute_row_id(), id, "row_id itself is excluded");
+
+        let body = format!("[{},{}]", r.to_json(), promoted(2, 2, 0.9, "x").to_json());
+        assert_eq!(parse_ledger_rows(&body).unwrap().len(), 2);
+        assert_eq!(parse_ledger_rows(&r.to_json()).unwrap()[0], r);
+
+        let mut bad = r.clone();
+        bad.score = None;
+        assert_eq!(
+            parse_ledger_rows(&bad.to_json()).unwrap_err().field,
+            "score"
+        );
+        let rb = LedgerRow::new(LedgerKind::Rebaseline, "p", "m", "c");
+        assert_eq!(rb.validate().unwrap_err().field, "new_lockbox");
+        let mut c = LedgerRow::new(LedgerKind::Correction, "p", "m", "c");
+        c.corrects_experiment_seq = Some(3);
+        assert_eq!(c.validate().unwrap_err().field, "corrected_verdict");
+    }
+
+    #[test]
+    fn elo_replay_runs_on_in_memory_rows() {
+        let e = |s: f64| intelligence_elo(s, 0.5, Some(1.0), Direction::HigherIsBetter);
+        let mut rb = LedgerRow::new(
+            LedgerKind::Rebaseline,
+            "asg-glass",
+            "Squeegee",
+            "measure_alert",
+        );
+        rb.ts_ms = 1_500;
+        rb.new_lockbox = Some("asg-glass/measure_alert@bbbbbbbb".into());
+        rb.incumbent_score_new = Some(0.70);
+        let rows = vec![
+            promoted(1, 1, 0.80, "asg-glass/measure_alert@aaaaaaaa"),
+            rb,
+            promoted(2, 2, 0.74, "asg-glass/measure_alert@bbbbbbbb"),
+        ];
+        let h = elo_history("asg-glass", "Squeegee", &rows);
+        assert_eq!(h.points.len(), 2);
+        assert!((h.points[1].elo - (e(0.80) + e(0.74) - e(0.70))).abs() < 1e-9);
+        assert!(
+            h.points[1].elo > h.points[0].elo,
+            "harder lockbox: no fake dip"
+        );
+        assert_eq!(h.annotations[0].kind, AnnotationKind::LockboxUpgraded);
+        assert_eq!(EloHistory::from_json(&h.to_json()).unwrap(), h);
+
+        // A correction demotes gen 2; the line ends at gen 1.
+        let mut c = LedgerRow::new(
+            LedgerKind::Correction,
+            "asg-glass",
+            "Squeegee",
+            "measure_alert",
+        );
+        c.corrects_experiment_seq = Some(2);
+        c.corrected_verdict = Some(Verdict::Rejected);
+        let mut rows2 = rows.clone();
+        rows2.push(c);
+        assert_eq!(elo_history("asg-glass", "Squeegee", &rows2).points.len(), 1);
+        assert!(elo_history("other", "Squeegee", &rows).points.is_empty());
+    }
+
+    #[test]
+    fn project_view_and_metrics_fold_manifest_heartbeat_and_ledger() {
+        let mut row = promoted(1, 1, 0.9606, "asg-glass/measure_alert@aaaaaaaa");
+        row.live_baseline = Some(0.71);
+        let hb = CapabilityHeartbeat {
+            schema: WIRE_SCHEMA_VERSION,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            ts_ms: 1_800_000_000_000,
+            host: Some("aspen-006".into()),
+            champion_generation: Some(1),
+            champion_sha256: Some("ab12".into()),
+            capabilities: vec![CapabilityPulse {
+                id: "measure_alert".into(),
+                mode: CapabilityMode::Shadow,
+                armed: false,
+                recent_proposals: 3,
+                outcome_count: 40,
+                mean_reward: Some(0.2),
+                reward_lcb: Some(0.05),
+                arm_ready: false,
+                last_proposed_ms: 1_799_999_000_000,
+                last_proposal: Some("text customer".into()),
+            }],
+        };
+        hb.validate().unwrap();
+        let m = manifest();
+        let v = project_view("asg-glass", "Squeegee", Some(&m), Some(&hb), &[row]);
+        assert_eq!(
+            (v.generation, v.generation_name.as_str()),
+            (1, "Squeegee Gen 1")
+        );
+        let c = &v.capabilities[0];
+        assert_eq!(c.beats_live_path, Some(true));
+        assert_eq!(c.outcome_count, 40);
+        assert!(c.primary);
+        assert_eq!(ProjectView::from_json(&v.to_json()).unwrap(), v);
+
+        let text = render_metrics(&[v]);
+        assert!(text.contains("# TYPE watt_rl_project_elo gauge"));
+        assert!(text.contains(
+            "watt_rl_capability_lockbox_score{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 0.9606"
+        ));
+        assert!(text.contains("watt_rl_capability_beats_live_path{"));
+        assert!(text.contains("watt_rl_heartbeat_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
+    }
+
+    #[test]
+    fn train_jobs_carry_a_validated_capability_manifest() {
+        let mut job = crate::TrainJobSpec::wt02_default("asg-glass", 1);
+        job.capability_manifest = Some(manifest());
+        let back = crate::TrainJobSpec::from_json(&job.to_json()).unwrap();
+        assert_eq!(back.capability_manifest, job.capability_manifest);
+        let mut bad = manifest();
+        bad.schema = 9;
+        job.capability_manifest = Some(bad);
+        let e = crate::TrainJobSpec::from_json(&job.to_json()).unwrap_err();
+        assert_eq!((e.context, e.field.as_str()), ("manifest", "schema"));
+    }
+}

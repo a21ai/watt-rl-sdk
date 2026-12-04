@@ -79,10 +79,11 @@ pub use autoloop::{
     RescoredPromote, RetrainCounts, RetrainTrigger, SandboxJobSpec, TargetStage,
 };
 pub use capability::{
-    status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig, CapabilityEvalResult,
-    CapabilityMode, CapabilityOutcomeLedger, CapabilityOutcomeTracker, CapabilityRegistry,
-    CapabilityScores, CapabilityStatusView, CapabilityTelemetry, CtxFamily, KnobSpec, MetricPoint,
-    ObservationFrame, OpsCapability, OwnedCtx, ProposalOutcome, ProposedAction, SnapshotHeader,
+    heartbeat_from_views, status_views_to_json, ActionKnob, ArmReadiness, ArmReadinessConfig,
+    CapabilityEvalResult, CapabilityMode, CapabilityOutcomeLedger, CapabilityOutcomeTracker,
+    CapabilityRegistry, CapabilityScores, CapabilityStatusView, CapabilityTelemetry, CtxFamily,
+    KnobSpec, MetricPoint, ObservationFrame, OpsCapability, OwnedCtx, ProposalOutcome,
+    ProposedAction, SnapshotHeader,
 };
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
@@ -97,10 +98,11 @@ pub use deltanet::{
     DELTANET_MAX_MOE_EXPERTS,
 };
 pub use elo::{
-    append_rebaseline_to, backfill_rebaseline, lockbox_hash_records, lockbox_hash_shards,
-    lockbox_version_id, project_elo_history, project_elo_history_from,
-    record_rebaseline_if_changed, CapabilityChain, EloAnnotation, EloAnnotationKind, EloHistory,
-    EloPoint, LockboxHasher, RebaselineBackfill, RebaselineRecord,
+    append_rebaseline_to, backfill_rebaseline, elo_history, ledger_row_from_line,
+    lockbox_hash_records, lockbox_hash_shards, lockbox_version_id, project_elo_history,
+    project_elo_history_from, read_ledger_rows_from, record_rebaseline_if_changed, CapabilityChain,
+    CapabilityElo, EloAnnotation, EloAnnotationKind, EloHistory, EloPoint, LedgerKind, LedgerRow,
+    LockboxHasher, RebaselineBackfill, RebaselineRecord,
 };
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
@@ -227,6 +229,8 @@ pub use ttc::{
     softmax_top2_margin, CriticVerdict, LookaheadCandidate, LookaheadResult, LookaheadScore,
     LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
+/// The Watt control-plane wire contract (shared with Mission Control).
+pub use watt_train_schema::control as wire;
 
 /// Export the 4 legacy PufferLib Watt RL C-ABI v1 symbols (`{prefix}_create`, `{prefix}_free`,
 /// `{prefix}_reset`, `{prefix}_step`) for a discrete-action [`Env`] implementation.

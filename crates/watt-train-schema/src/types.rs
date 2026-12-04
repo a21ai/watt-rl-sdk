@@ -1014,6 +1014,10 @@ pub struct TrainJobSpec {
     /// GPU placement (`None` = no GPU requirement: Mission Control adds no `--device`).
     pub gpu: Option<TrainGpuPreference>,
     pub timeout_secs: u64,
+    /// The project's capability manifest; watt-client attaches it to every submission so
+    /// Mission Control upserts the project's model and capabilities.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub capability_manifest: Option<crate::control::CapabilityManifest>,
 }
 
 impl TrainJobSpec {
@@ -1049,6 +1053,7 @@ impl TrainJobSpec {
             artifact_paths: vec!["candidate.wrl6".to_string(), "eval.json".to_string()],
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
+            capability_manifest: None,
         }
     }
 
@@ -1076,6 +1081,7 @@ impl TrainJobSpec {
             artifact_paths,
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
+            capability_manifest: None,
         }
     }
 
@@ -1105,6 +1111,7 @@ impl TrainJobSpec {
                 os: None,
             }),
             timeout_secs: 3600,
+            capability_manifest: None,
         }
     }
 
@@ -1134,6 +1141,7 @@ impl TrainJobSpec {
                 os: None,
             }),
             timeout_secs: 3600,
+            capability_manifest: None,
         }
     }
 }

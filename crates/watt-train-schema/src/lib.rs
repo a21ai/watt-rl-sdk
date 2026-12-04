@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control;
 pub mod field;
 pub mod json;
 mod types;
@@ -403,6 +404,10 @@ impl TrainJobSpec {
             push_key(&mut out, "grpo", &mut first);
             c.write_json(&mut out);
         }
+        if let Some(m) = &self.capability_manifest {
+            push_key(&mut out, "capability_manifest", &mut first);
+            crate::field::WireObject::write_json(m, &mut out);
+        }
         push_key(&mut out, "artifact_paths", &mut first);
         self.artifact_paths.write(Emit::Plain, &mut out);
         if let Some(gpu) = &self.gpu {
@@ -445,6 +450,7 @@ impl TrainJobSpec {
             artifact_paths: Vec::new(),
             gpu: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            capability_manifest: None,
         };
         let mut saw_mode = false;
         for (key, val) in fields {
@@ -487,6 +493,15 @@ impl TrainJobSpec {
                     out.gpu = Some(TrainGpuPreference::from_json_value(val)?)
                 }
                 "gpu" => {}
+                "capability_manifest" if *val != Value::Null => {
+                    let m =
+                        <control::CapabilityManifest as crate::field::WireObject>::from_json_value(
+                            val,
+                        )?;
+                    m.validate()?;
+                    out.capability_manifest = Some(m);
+                }
+                "capability_manifest" => {}
                 "timeout_secs" => {
                     out.timeout_secs = Option::<u64>::parse(val)
                         .map_err(err)?

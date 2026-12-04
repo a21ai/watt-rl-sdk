@@ -87,6 +87,7 @@ pub fn train_job_from_retrain_config(
         artifact_paths,
         gpu: Some(TrainGpuPreference::default()),
         timeout_secs,
+        capability_manifest: None,
     }
 }
 

@@ -327,44 +327,7 @@ pub fn compute_intelligence_elo(
     ceiling: Option<f64>,
     direction: MetricDirection,
 ) -> f64 {
-    if !score.is_finite() || !baseline.is_finite() {
-        return 1000.0;
-    }
-    if (score - baseline).abs() <= 1e-12 {
-        return 1000.0;
-    }
-    const EPS: f64 = 1e-9;
-    if let Some(ceil) = ceiling {
-        if ceil.is_finite() {
-            let (base_gap, score_gap) = match direction {
-                MetricDirection::HigherIsBetter => (ceil - baseline, ceil - score),
-                MetricDirection::LowerIsBetter => (baseline - ceil, score - ceil),
-            };
-            if base_gap > EPS {
-                let ratio = base_gap / score_gap.max(EPS);
-                return (1000.0 + 200.0 * ratio.log2()).clamp(0.0, 4000.0);
-            }
-        }
-    }
-    let ratio = match direction {
-        MetricDirection::HigherIsBetter => {
-            if baseline > EPS && score > EPS {
-                score / baseline
-            } else {
-                return (1000.0 + 200.0 * ((score - baseline) / baseline.abs().max(1.0)))
-                    .clamp(0.0, 4000.0);
-            }
-        }
-        MetricDirection::LowerIsBetter => {
-            if baseline > EPS && score > EPS {
-                baseline / score
-            } else {
-                return (1000.0 + 200.0 * ((baseline - score) / baseline.abs().max(1.0)))
-                    .clamp(0.0, 4000.0);
-            }
-        }
-    };
-    (1000.0 + 200.0 * ratio.max(EPS).log2()).clamp(0.0, 4000.0)
+    watt_train_schema::control::intelligence_elo(score, baseline, ceiling, direction.into())
 }
 
 /// Resolve the fleet lineage directory (`AREA21_LINEAGE_DIR` if set, else `~/.area21/lineage`).
@@ -951,6 +914,179 @@ pub(crate) fn push_json_esc(out: &mut String, s: &str) {
             }
             c => out.push(c),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ledger v2 wire rows (`watt_train_schema::control`)
+// ---------------------------------------------------------------------------------------------
+
+use watt_train_schema::control as wire;
+
+impl From<MetricDirection> for wire::Direction {
+    fn from(d: MetricDirection) -> Self {
+        match d {
+            MetricDirection::HigherIsBetter => Self::HigherIsBetter,
+            MetricDirection::LowerIsBetter => Self::LowerIsBetter,
+        }
+    }
+}
+
+impl From<wire::Direction> for MetricDirection {
+    fn from(d: wire::Direction) -> Self {
+        match d {
+            wire::Direction::HigherIsBetter => Self::HigherIsBetter,
+            wire::Direction::LowerIsBetter => Self::LowerIsBetter,
+        }
+    }
+}
+
+impl From<ExperimentVerdict> for wire::Verdict {
+    fn from(v: ExperimentVerdict) -> Self {
+        match v {
+            ExperimentVerdict::Promoted => Self::Promoted,
+            ExperimentVerdict::Held => Self::Held,
+            ExperimentVerdict::Rejected => Self::Rejected,
+            ExperimentVerdict::Baseline => Self::Baseline,
+        }
+    }
+}
+
+impl From<wire::Verdict> for ExperimentVerdict {
+    fn from(v: wire::Verdict) -> Self {
+        match v {
+            wire::Verdict::Promoted => Self::Promoted,
+            wire::Verdict::Held => Self::Held,
+            wire::Verdict::Rejected => Self::Rejected,
+            wire::Verdict::Baseline => Self::Baseline,
+        }
+    }
+}
+
+impl From<LiveStatus> for wire::LiveStatus {
+    fn from(v: LiveStatus) -> Self {
+        match v {
+            LiveStatus::Live => Self::Live,
+            LiveStatus::Shadow => Self::Shadow,
+            LiveStatus::LoggedOnly => Self::LoggedOnly,
+        }
+    }
+}
+
+impl From<wire::LiveStatus> for LiveStatus {
+    fn from(v: wire::LiveStatus) -> Self {
+        match v {
+            wire::LiveStatus::Live => Self::Live,
+            wire::LiveStatus::Shadow => Self::Shadow,
+            wire::LiveStatus::LoggedOnly => Self::LoggedOnly,
+        }
+    }
+}
+
+impl ExperimentRecord {
+    /// As a ledger v2 wire row (`kind: experiment`).
+    #[must_use]
+    pub fn to_ledger_row(&self) -> wire::LedgerRow {
+        let mut r = wire::LedgerRow::new(
+            wire::LedgerKind::Experiment,
+            &self.project,
+            &self.model,
+            &self.capability,
+        );
+        r.ts_ms = self.ts_ms;
+        r.run_id = Some(self.run_id.clone());
+        r.generation = Some(self.generation);
+        r.experiment_seq = Some(self.experiment_seq);
+        r.verdict = Some(self.verdict.into());
+        r.arch = Some(self.arch.clone());
+        r.score = Some(self.score);
+        r.baseline = Some(self.baseline);
+        r.ceiling = self.ceiling;
+        r.direction = Some(self.direction.into());
+        r.metric_desc = Some(self.metric_desc.clone());
+        r.job_id.clone_from(&self.job_id);
+        r.live_baseline = self.live_baseline;
+        r.live_status = self.live_status.map(Into::into);
+        r.notes.clone_from(&self.notes);
+        r.lockbox.clone_from(&self.lockbox);
+        r.intelligence_elo = Some(self.intelligence_elo);
+        r
+    }
+
+    /// From a ledger v2 wire row (`None` unless it is a complete experiment row).
+    #[must_use]
+    pub fn from_ledger_row(r: &wire::LedgerRow) -> Option<Self> {
+        if r.kind != wire::LedgerKind::Experiment {
+            return None;
+        }
+        let direction: MetricDirection = r.direction?.into();
+        let (score, baseline) = (r.score?, r.baseline?);
+        Some(Self {
+            ts_ms: r.ts_ms,
+            project: r.project.clone(),
+            model: r.model.clone(),
+            capability: r.capability.clone(),
+            run_id: r.run_id.clone().unwrap_or_default(),
+            generation: r.generation?,
+            experiment_seq: r.experiment_seq?,
+            verdict: r.verdict?.into(),
+            arch: r.arch.clone().unwrap_or_default(),
+            score,
+            baseline,
+            ceiling: r.ceiling,
+            direction,
+            metric_desc: r.metric_desc.clone().unwrap_or_default(),
+            job_id: r.job_id.clone(),
+            live_baseline: r.live_baseline,
+            live_status: r.live_status.map(Into::into),
+            notes: r.notes.clone(),
+            lockbox: r.lockbox.clone(),
+            intelligence_elo: r
+                .intelligence_elo
+                .unwrap_or_else(|| compute_intelligence_elo(score, baseline, r.ceiling, direction)),
+        })
+    }
+}
+
+impl FleetCorrection {
+    /// As a ledger v2 wire row (`kind: correction`).
+    #[must_use]
+    pub fn to_ledger_row(&self) -> wire::LedgerRow {
+        let mut r = wire::LedgerRow::new(
+            wire::LedgerKind::Correction,
+            &self.project,
+            &self.model,
+            &self.capability,
+        );
+        r.ts_ms = self.ts_ms;
+        r.corrects_experiment_seq = Some(self.corrects_experiment_seq);
+        r.corrected_verdict = Some(self.corrected_verdict.into());
+        r.reason = Some(self.reason.clone());
+        r
+    }
+
+    /// Parse a line written by [`Self::to_json_line`].
+    #[must_use]
+    pub fn parse_line(line: &str) -> Option<Self> {
+        if !line.contains(CORRECTION_KIND_NEEDLE) {
+            return None;
+        }
+        let verdict = match extract_str_field(line, "\"corrected_verdict\":")?.as_str() {
+            "promoted" => ExperimentVerdict::Promoted,
+            "held" => ExperimentVerdict::Held,
+            "rejected" => ExperimentVerdict::Rejected,
+            "baseline" => ExperimentVerdict::Baseline,
+            _ => return None,
+        };
+        Some(Self {
+            ts_ms: extract_f64_field(line, "\"ts_ms\":").map_or(0, |v| v as i64),
+            project: extract_str_field(line, "\"project\":")?,
+            model: extract_str_field(line, "\"model\":")?,
+            capability: extract_str_field(line, "\"capability\":").unwrap_or_default(),
+            corrects_experiment_seq: extract_u64_field(line, "\"corrects_experiment_seq\":")?,
+            corrected_verdict: verdict,
+            reason: extract_str_field(line, "\"reason\":").unwrap_or_default(),
+        })
     }
 }
 

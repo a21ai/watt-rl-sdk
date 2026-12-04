@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.9.7 — 2026-12-04
+
+Watt training control plane, wire contract v1 (Harrison via Dagny). See
+`docs/WATT_CONTROL_PLANE.md`.
+
+- `watt_train_schema::control` (re-exported as `watt_rl_sdk::wire`), all strict:
+  `CapabilityManifest`, `CapabilityHeartbeat`, `LedgerRow` v2 (experiment, rebaseline and
+  correction in one kind-tagged row, with `validate()` and an idempotent `row_id`), and
+  `PromotionEvent`. Read models `ProjectView` and `EloHistory`.
+- Pure functions for Mission Control, so there is one implementation of each rule:
+  `elo_history(project, model, &rows)` (the chain-linked replay, now on in-memory rows),
+  `incumbents`, `project_view`, `render_metrics` (Prometheus), `parse_ledger_rows` and
+  `intelligence_elo`.
+- `wire_object!` / `wire_enum!` generate the struct, a strict parser (unknown keys, missing
+  required keys and unknown enum values are errors) and the JSON writer.
+- SDK:
+  - `CapabilityRegistry::manifest(model, display_name, state)` and `heartbeat_from_views`.
+  - `ExperimentRecord::{to,from}_ledger_row`, `RebaselineRecord::to_ledger_row`,
+    `FleetCorrection::{to_ledger_row, parse_line}`, `read_ledger_rows_from`,
+    `ledger_row_from_line`.
+  - `compute_intelligence_elo` delegates to the shared formula.
+- `TrainJobSpec::capability_manifest` (optional, validated on parse).
+- **Breaking:**
+  - The `elo` history types are now the wire types. `EloAnnotationKind` is a plain enum;
+    annotation details are fields on `EloAnnotation` (`capability`, `old_lockbox`,
+    `new_lockbox`, `linked`, `entry_elo`, `from`, `to`).
+  - `EloHistory::to_json` lists per-capability Elo as `[{"capability","elo"}]`.
+
 ## v0.9.6 — 2026-12-04
 
 Fleet-feedback batch (Dagny, approved by Harrison). No new external dependencies;
