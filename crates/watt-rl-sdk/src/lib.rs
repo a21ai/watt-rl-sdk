@@ -52,6 +52,7 @@ pub mod lineage;
 pub mod managed;
 pub mod math;
 pub mod meta;
+pub mod meta_rank;
 pub mod metrics;
 pub mod mind;
 pub mod monitor;
