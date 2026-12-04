@@ -4,7 +4,7 @@
 //!
 //! The commands are [`COMMANDS`] (`watt-rl --help`; docs/QUICKSTART.md section 7 is its output).
 //! Every command prints a human-readable summary, or JSON with `--json` (errors too:
-//! `{"error":"..."}` on stdout, non-zero exit).
+//! `{"error":"..."}` on stdout only, non-zero exit).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -28,16 +28,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
     ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list", "one entity's events with every head's label; --list: entity ids and event counts"),
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
-    ("relabel", "--tape <dir> --spec <spec.json>", "label counts per head under the current spec (no training)"),
-    ("export", "--tape <dir> --spec <spec.json> --sample N", "N evenly spaced records, fields decoded"),
-    ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S] [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]", "run the simulator cartridge per curriculum level; reward stats"),
-    ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
-    ("audit", "--job <id> | --eval <eval.json> [--top K] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
+    ("relabel", "--tape <dir> --spec <spec.json> [--strict]", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning"),
+    ("export", "--tape <dir> --spec <spec.json> [--sample N (10)]", "N evenly spaced records, fields decoded, with feature_names for the slot"),
+    ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
+    ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
+    ("audit", "--job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
-    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids)"),
-    ("status", "<project>", "the project view from Mission Control"),
+    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
+    ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
     ("try", "<project> --outcome 'name=<query>' [--reward 'act=<query>']", "preview an outcome/reward edit on Watt"),
-    ("train", "<project> --model M [--jobs N]", "submit the planner's best jobs (until Watt auto-trains on sync)"),
+    ("train", "<project> --model M [--jobs N (1)]", "submit the planner's best jobs (until Watt auto-trains on sync)"),
     ("backtest", "<project> <outcome>", "backtest an outcome on Watt"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator key; ledgered)"),
 ];
@@ -49,7 +49,7 @@ fn help(cmd: Option<&str>) -> String {
         let _ = writeln!(out, "watt-rl {name} {usage}\n    {what}");
     }
     if cmd.is_none() {
-        out.push_str("Every command takes --json (errors too: {\"error\":...}, non-zero exit).\n");
+        out.push_str("Every command takes --json (errors too: {\"error\":...} on stdout only, non-zero exit).\n");
     }
     out
 }
@@ -68,19 +68,27 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match run(&args) {
-        Ok(out) if as_json => {
-            emit(&format!("{out}\n"));
-            ExitCode::SUCCESS
-        }
         Ok(out) => {
-            emit(&render(args.first().map_or("", String::as_str), &out));
-            ExitCode::SUCCESS
+            let cmd = args.first().map_or("", String::as_str);
+            emit(&if as_json {
+                format!("{out}\n")
+            } else {
+                render(cmd, &out)
+            });
+            // `relabel --strict`: a gate for CI and scripts.
+            let strict = cmd == "relabel" && args.iter().any(|a| a == "--strict");
+            if strict && out.contains("\"warning\":") {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             if as_json {
                 emit(&format!("{{\"error\":{}}}\n", js(&e)));
+            } else {
+                eprintln!("watt-rl: {e}");
             }
-            eprintln!("watt-rl: {e}");
             ExitCode::FAILURE
         }
     }
@@ -203,7 +211,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = !matches!(a.as_str(), "--json" | "--list" | "--random");
+            skip = !matches!(a.as_str(), "--json" | "--list" | "--random" | "--strict");
         } else {
             out.push(a.as_str());
         }
@@ -227,10 +235,15 @@ fn js(s: &str) -> String {
 /// A JSON number to 6 significant digits (tape values are f32 through `symlog`: `12`, not
 /// `11.999999`; integer parts are never rounded), `null` when not finite.
 fn num(v: f64) -> String {
+    sig(v, 6)
+}
+
+/// `v` to `digits` significant digits (integer parts are never rounded), never `-0`.
+fn sig(v: f64, digits: i32) -> String {
     if !v.is_finite() {
         return "null".into();
     }
-    let d = usize::try_from(5 - v.abs().max(1e-12).log10().floor() as i32).unwrap_or(0);
+    let d = usize::try_from(digits - 1 - v.abs().max(1e-12).log10().floor() as i32).unwrap_or(0);
     let s = format!("{v:.d$}");
     let s = if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.')
@@ -242,6 +255,28 @@ fn num(v: f64) -> String {
     } else {
         s.into()
     }
+}
+
+/// `ms` since the epoch as UTC ISO 8601 (`2026-01-01T00:00:00.000Z`), shown next to `ts_ms`.
+fn iso(ms: i64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, mi, s, milli) = (
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000,
+    );
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z")
 }
 
 // ------------------------------------------------------------------------------- text output
@@ -263,8 +298,50 @@ fn render(cmd: &str, out: &str) -> String {
             return s;
         }
     }
+    if cmd == "status" {
+        if let Some(Value::Arr(caps)) = field(&v, "capabilities") {
+            status_text(&v, caps, &mut s);
+            return s;
+        }
+    }
     text(&v, 0, &mut s);
     s
+}
+
+/// `status` text: one summary line, one row per capability (`--json` has every field).
+fn status_text(v: &Value, caps: &[Value], out: &mut String) {
+    let s = |x: &Value, k: &str| field(x, k).and_then(scalar).unwrap_or_else(|| "-".into());
+    let n = |x: &Value, k: &str, d| s(x, k).parse().map_or_else(|_| "-".into(), |f| sig(f, d));
+    // Mission Control counts `experiments` per ledger row (one per capability per job).
+    let _ = writeln!(
+        out,
+        "{} / {}: {} (generation {}), elo {}; {} promoted, {} experiment rows (one per capability per job; `runs` lists them)",
+        s(v, "project"),
+        s(v, "model"),
+        s(v, "generation_name"),
+        s(v, "generation"),
+        n(v, "elo", 5),
+        s(v, "promoted"),
+        s(v, "experiments"),
+    );
+    let header: Vec<String> = ["capability", "kind", "metric", "lockbox", "mode", "armed"]
+        .map(String::from)
+        .to_vec();
+    let cells: Vec<Vec<String>> = caps
+        .iter()
+        .map(|c| {
+            let primary = if s(c, "primary") == "true" { " *" } else { "" };
+            vec![
+                format!("{}{primary}", s(c, "id")),
+                s(c, "kind"),
+                s(c, "metric"),
+                n(c, "lockbox_score", 4),
+                s(c, "mode"),
+                s(c, "armed"),
+            ]
+        })
+        .collect();
+    grid(&header, &cells, 0, out);
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -406,10 +483,18 @@ fn http(method: &str, path: &str, body: Option<&str>) -> Result<String, String> 
     };
     match resp {
         Ok(r) => r.into_string().map_err(|e| format!("{method} {url}: {e}")),
-        Err(ureq::Error::Status(code, r)) => Err(format!(
-            "{method} {url}: HTTP {code}: {}",
-            r.into_string().unwrap_or_default()
-        )),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            // An R2/S3 XML error passed through: its `<Code>` only.
+            let body = match body
+                .split_once("<Code>")
+                .and_then(|(_, c)| c.split_once('<'))
+            {
+                Some((c, _)) if body.starts_with("<?xml") => c.to_string(),
+                _ => body,
+            };
+            Err(format!("{method} {url}: HTTP {code}: {body}"))
+        }
         Err(e) => Err(format!("{method} {url}: {e}")),
     }
 }
@@ -434,6 +519,22 @@ fn runs(args: &[String]) -> Result<String, String> {
         model_q(args)
     ))?)
     .map_err(|e| e.to_string())?;
+    if let (true, Some(m)) = (rows.is_empty(), opt(args, "--model")) {
+        let p = pos(args, 0)?;
+        let all = parse_ledger_rows(&get(&format!("/v1/projects/{p}/experiments"))?)
+            .map_err(|e| e.to_string())?;
+        let mut models: Vec<&str> = all.iter().map(|r| r.model.as_str()).collect();
+        models.sort_unstable();
+        models.dedup();
+        return Err(format!(
+            "no runs for model {m} in {p} (models: {})",
+            if models.is_empty() {
+                "none yet".into()
+            } else {
+                models.join(", ")
+            }
+        ));
+    }
     let mut out = String::from("[");
     for (i, r) in rows.iter().enumerate() {
         if i > 0 {
@@ -494,7 +595,9 @@ fn compare(args: &[String]) -> Result<String, String> {
         model_q(args)
     ))?)
     .map_err(|e| e.to_string())?;
-    let score = |run: &str| -> Result<BTreeMap<String, f64>, String> {
+    use watt_rl_sdk::wire::Direction;
+    type Scores = BTreeMap<String, (f64, Option<Direction>)>;
+    let score = |run: &str| -> Result<Scores, String> {
         let mine: Vec<_> = rows
             .iter()
             .filter(|r| {
@@ -508,23 +611,49 @@ fn compare(args: &[String]) -> Result<String, String> {
                 "run {run} not found in {p} (run or job id; see watt-rl runs {p})"
             ));
         }
-        Ok(mine
+        let s: Scores = mine
             .iter()
-            .filter_map(|r| Some((r.capability.clone(), r.score?)))
-            .collect())
+            .filter_map(|r| Some((r.capability.clone(), (r.score?, r.direction))))
+            .collect();
+        if s.is_empty() {
+            let why = mine.iter().find_map(|r| {
+                r.reason
+                    .as_deref()
+                    .or(r.notes.as_deref())
+                    .filter(|x| !x.is_empty())
+            });
+            let verdict = mine[0].verdict.map_or("no verdict", Verdict::as_str);
+            let why = why.unwrap_or("no reason recorded");
+            let why = if why.starts_with(verdict) {
+                why.to_string()
+            } else {
+                format!("{verdict}: {why}")
+            };
+            return Err(format!(
+                "run {run} has no scores ({why}); nothing to compare"
+            ));
+        }
+        Ok(s)
     };
     let (sa, sb) = (score(a)?, score(b)?);
     let mut out = String::from("[");
-    for (i, (cap, va)) in sa.iter().enumerate() {
-        let vb = sb.get(cap).copied();
+    for (i, (cap, (va, dir))) in sa.iter().enumerate() {
+        let vb = sb.get(cap).map(|x| x.0);
         if i > 0 {
             out.push(',');
         }
+        let lower = dir.or(sb.get(cap).and_then(|x| x.1)) == Some(Direction::LowerIsBetter);
+        let better = vb.map_or("null", |vb| match (vb - va).partial_cmp(&0.0) {
+            Some(std::cmp::Ordering::Equal) | None => "\"=\"",
+            Some(o) if (o == std::cmp::Ordering::Greater) != lower => "\"b\"",
+            _ => "\"a\"",
+        });
         out.push_str(&format!(
-            "{{\"outcome\":{},\"a\":{va},\"b\":{},\"delta\":{}}}",
+            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better}}}",
             js(cap),
-            vb.map_or("null".into(), |v| v.to_string()),
-            vb.map_or("null".into(), |v| (v - va).to_string())
+            num(*va),
+            vb.map_or("null".into(), num),
+            vb.map_or("null".into(), |v| sig(v - va, 4)),
         ));
     }
     out.push(']');
@@ -617,7 +746,18 @@ fn audit(args: &[String]) -> Result<String, String> {
     let top: usize = opt_num(args, "--top", 20)?;
     let outcome = opt(args, "--outcome");
     let body = if let Some(job) = opt(args, "--job") {
-        get(&format!("/v1/train/jobs/{job}/disagreements"))?
+        // `runs` shows run ids as `job-<id>`.
+        let job = job.strip_prefix("job-").unwrap_or(&job);
+        get(&format!("/v1/train/jobs/{job}/disagreements")).map_err(|e| {
+            if e.contains(": HTTP 404") {
+                format!(
+                    "job {job} has no disagreements artifact (jobs before 2026-12-04 predate it) \
+                     or does not exist (see watt-rl runs <project>)"
+                )
+            } else {
+                e
+            }
+        })?
     } else {
         let path = opt(args, "--eval").ok_or("--job <id> or --eval <eval.json> is required")?;
         let eval = JobEval::from_json(
@@ -830,7 +970,10 @@ fn timeline(args: &[String]) -> Result<String, String> {
         return Ok(format!("[{}]", rows.join(",")));
     }
     // `customer=7` reads as `7`.
-    let raw = pos(args, 0)?;
+    let raw = positional(args)
+        .first()
+        .copied()
+        .ok_or("timeline needs an <entity> id or --list (watt-rl timeline --help)")?;
     let entity: u64 = raw.rsplit('=').next().unwrap_or(raw).parse().map_err(|_| {
         format!("entity must be the numeric entity id, not `{raw}` (watt-rl timeline --list)")
     })?;
@@ -845,8 +988,9 @@ fn timeline(args: &[String]) -> Result<String, String> {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"ts_ms\":{},\"kind\":{}",
+            "{{\"ts_ms\":{},\"ts\":\"{}\",\"kind\":{}",
             e.ts_ms,
+            iso(e.ts_ms),
             js(e.kind())
         ));
         for (k, (h, l)) in names.iter().zip(&labels).enumerate() {
@@ -877,7 +1021,13 @@ fn timeline(args: &[String]) -> Result<String, String> {
 fn outcome_try(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
     let text = pos(args, 0)?;
-    let q = Query::parse(text)?;
+    // The same check as the spec build: unknown kinds and fields, mistyped filters.
+    let q = t.spec.spec.events.check_query(text)?;
+    let note = if text.contains(".quantiles(") {
+        ",\"note\":\"`.quantiles(..)` ignored: a head option, not part of the labels\""
+    } else {
+        ""
+    };
     let (mut defined, mut total, mut sum, mut pos) = (0usize, 0usize, 0.0f64, 0usize);
     let mut samples: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -912,7 +1062,7 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
     let warning = label_warning(Some(&q), defined, positives, span(&t))
         .map_or_else(String::new, |w| format!(",\"warning\":{}", js(&w)));
     Ok(format!(
-        "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{}{warning},\"samples\":[{}]}}",
+        "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{}{warning}{note},\"samples\":[{}]}}",
         js(text.trim()),
         q.value_type(),
         defined as f64 / total.max(1) as f64,
@@ -949,7 +1099,11 @@ fn relabel(args: &[String]) -> Result<String, String> {
             HeadLabels::Outcome(v) => {
                 let vals: Vec<f32> = v.iter().flatten().copied().collect();
                 if is_bool {
-                    h.push_str(&format!(",\"type\":\"bool\",\"positives\":{pos}"));
+                    // The mean of a bool head is its positive rate.
+                    h.push_str(&format!(
+                        ",\"type\":\"bool\",\"positives\":{pos},\"mean\":{}",
+                        num(pos as f64 / vals.len().max(1) as f64)
+                    ));
                 } else {
                     let mean =
                         vals.iter().map(|x| f64::from(*x)).sum::<f64>() / vals.len().max(1) as f64;
@@ -1021,13 +1175,32 @@ fn relabel(args: &[String]) -> Result<String, String> {
 }
 
 /// `--sample N` records spread evenly over the tape, with every field decoded by the spec
-/// (numbers un-`symlog`ged, categories as variant names) and the raw slot.
+/// (numbers un-`symlog`ged, categories as variant names) and the raw slot (`features`, one name
+/// per slot in `feature_names`: `f(symlog)`, a bool `f`, `f=Variant` per category variant). An
+/// act's own choice field is an input feature like any other.
 fn export(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
     let n: usize = opt_num(args, "--sample", 10)?;
     let total = t.recs.len();
     let k = n.min(total);
-    let mut out = String::from("[");
+    let schema = &t.spec.spec.events;
+    let mut names = vec![js("?"); schema.obs_dim as usize];
+    for f in &schema.fields {
+        let slot_names = match f.ty {
+            FieldType::Number => vec![format!("{}(symlog)", f.name)],
+            FieldType::Bool => vec![f.name.clone()],
+            FieldType::Category => f
+                .variants
+                .iter()
+                .map(|v| format!("{}={v}", f.name))
+                .collect(),
+            FieldType::Text => Vec::new(),
+        };
+        for (n, name) in names.iter_mut().skip(f.slot as usize).zip(slot_names) {
+            *n = js(&name);
+        }
+    }
+    let mut out = format!("{{\"feature_names\":[{}],\"records\":[", names.join(","));
     for j in 0..k {
         let r = &t.recs[j * total / k];
         let e = slot(&t, r);
@@ -1035,9 +1208,10 @@ fn export(args: &[String]) -> Result<String, String> {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"entity\":{},\"ts_ms\":{},\"kind\":{},\"global\":{}",
+            "{{\"entity\":{},\"ts_ms\":{},\"ts\":\"{}\",\"kind\":{},\"global\":{}",
             r.tenant,
             r.ts,
+            iso(r.ts),
             js(e.kind()),
             r.global
         ));
@@ -1063,7 +1237,7 @@ fn export(args: &[String]) -> Result<String, String> {
         out.push_str(&feats.join(","));
         out.push_str("]}");
     }
-    out.push(']');
+    out.push_str("]}");
     Ok(out)
 }
 
@@ -1222,15 +1396,14 @@ fn sim(args: &[String]) -> Result<String, String> {
         .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
         .collect();
     let param = sim.curriculum.first();
-    let mut levels: Vec<i32> = match (opt(args, "--param0"), param) {
-        (Some(p), _) => vec![p.parse().map_err(|_| "--param0 needs an integer")?],
-        (None, Some(p)) => [p.lo, p.center, p.hi]
-            .iter()
-            .map(|v| v.round() as i32)
-            .collect(),
-        (None, None) => vec![0],
+    let (levels, warning) = match (opt(args, "--param0"), param) {
+        (Some(p), _) => (
+            vec![p.parse().map_err(|_| "--param0 needs an integer")?],
+            None,
+        ),
+        (None, Some(p)) => levels(p),
+        (None, None) => (vec![0], None),
     };
-    levels.dedup();
     let mut rows = Vec::new();
     for &p0 in &levels {
         let mut env = cabi::Cartridge::open(&lib, &prefix, seed, p0, obs_dim, act_sizes.len())?;
@@ -1251,14 +1424,33 @@ fn sim(args: &[String]) -> Result<String, String> {
     let terms: Vec<String> = sim.reward_terms.iter().map(|t| js(t)).collect();
     let sizes: Vec<String> = act_sizes.iter().map(i32::to_string).collect();
     Ok(format!(
-        "{{\"simulator\":{},\"cartridge\":{},\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},\"levels\":[{}]}}",
+        "{{\"simulator\":{},\"cartridge\":{},\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},{}\"levels\":[{}]}}",
         js(&sim.name),
         js(&lib),
         sizes.join(","),
         terms.join(","),
         param.map_or("null".into(), |p| js(&p.name)),
+        warning.map_or(String::new(), |w| format!("\"warning\":{},", js(&w))),
         rows.join(",")
     ))
+}
+
+/// The cartridge ABI passes one `i32 param0`: the levels are the parameter's `lo`, `center`
+/// and `hi`, each rounded to the nearest integer, duplicates dropped. A warning when rounding
+/// merges distinct values (`0.005, 0.02, 0.08` all become `0`).
+fn levels(p: &watt_rl_sdk::schema::spec::ParamPrior) -> (Vec<i32>, Option<String>) {
+    let vals = [p.lo, p.center, p.hi];
+    let mut levels: Vec<i32> = vals.iter().map(|v| v.round() as i32).collect();
+    levels.dedup();
+    let distinct = 1 + usize::from(p.lo < p.center) + usize::from(p.center < p.hi);
+    let warning = (levels.len() < distinct).then(|| {
+        format!(
+            "curriculum `{}` (lo {}, center {}, hi {}) rounds to param0 {levels:?}: the cartridge \
+             gets an i32, so scale the parameter to distinct integers (e.g. per mille)",
+            p.name, p.lo, p.center, p.hi
+        )
+    });
+    (levels, warning)
 }
 
 /// The `watt-train ppo-cabi` cartridge ABI, loaded with `dlopen`:
@@ -1417,5 +1609,35 @@ mod cabi {
         pub fn open(_: &str, _: &str, _: u64, _: i32, _: usize, _: usize) -> Result<Self, String> {
             Err("watt-rl sim loads cartridges with dlopen (unix only)".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use watt_rl_sdk::schema::spec::ParamPrior;
+
+    #[test]
+    fn curriculum_levels_round_to_i32_and_warn_when_they_collapse() {
+        let p = |center, lo, hi| ParamPrior {
+            name: "vol".into(),
+            center,
+            lo,
+            hi,
+        };
+        let (l, w) = super::levels(&p(0.02, 0.005, 0.08));
+        assert_eq!(l, [0]);
+        assert!(w.unwrap().contains("rounds to param0 [0]"));
+        assert_eq!(super::levels(&p(20.0, 5.0, 80.0)), (vec![5, 20, 80], None));
+        assert_eq!(super::levels(&p(1.0, 1.0, 2.0)), (vec![1, 2], None));
+        assert_eq!(super::levels(&p(1.0, 0.6, 1.4)).0, [1]);
+    }
+
+    #[test]
+    fn iso_and_significant_digits() {
+        assert_eq!(super::iso(1_767_225_600_000), "2026-01-01T00:00:00.000Z");
+        assert_eq!(super::iso(951_827_696_789), "2000-02-29T12:34:56.789Z");
+        assert_eq!(super::sig(-0.000_000_1, 4), "-0.0000001");
+        assert_eq!(super::sig(0.012_345_678, 4), "0.01235");
+        assert_eq!(super::sig(-0.0, 4), "0");
     }
 }
