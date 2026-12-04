@@ -648,6 +648,38 @@ pub fn decide(eval: &JobEval) -> Decision {
     Decision { kind, reasons }
 }
 
+/// The reason a sweep's runner-up carries ([`one_promotion_per_sweep`]).
+pub const SWEEP_RUNNER_UP_REASON: &str = "a better candidate of the same sweep promoted";
+
+/// One promotion per sweep. Every job (or packed candidate) of a sweep is decided against the
+/// champion released at its own hash time, so two can both pass [`decide`] without ever being
+/// compared. Apply this once every job of the sweep has a decision: of the `Promote`s, only the
+/// one with the highest primary-head (the spec's first outcome) lockbox score promotes (ties:
+/// the smaller `job_id`, then `candidate`); every other `Promote` becomes `Hold` with
+/// [`SWEEP_RUNNER_UP_REASON`]. Returns the winner's index. `evals[i]` pairs with `decisions[i]`.
+pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
+    let primary = |e: &JobEval| {
+        e.outcomes
+            .first()
+            .map_or(f64::NEG_INFINITY, |o| o.candidate)
+    };
+    let winner = (0..evals.len().min(decisions.len()))
+        .filter(|&i| decisions[i].kind == DecisionKind::Promote)
+        .max_by(|&i, &j| {
+            primary(&evals[i])
+                .total_cmp(&primary(&evals[j]))
+                .then_with(|| evals[j].job_id.cmp(&evals[i].job_id))
+                .then_with(|| evals[j].candidate.cmp(&evals[i].candidate))
+        })?;
+    for (i, d) in decisions.iter_mut().enumerate() {
+        if i != winner && d.kind == DecisionKind::Promote {
+            d.kind = DecisionKind::Hold;
+            d.reasons.push(SWEEP_RUNNER_UP_REASON.to_string());
+        }
+    }
+    Some(winner)
+}
+
 /// [`bootstrap`]'s reason on the promoted ledger row.
 pub const BOOTSTRAP_REASON: &str = "bootstrap: first champion (no incumbent)";
 
@@ -1026,6 +1058,31 @@ pub(crate) mod tests {
             top_disagreements("alert", many, 10_000).rows.len(),
             MAX_DISAGREEMENTS
         );
+
+        // One promotion per sweep: the runner-up holds.
+        let sweep = [
+            ev(vec![o("a", 0.91, Some(0.8), None)]),
+            {
+                let mut e = ev(vec![o("a", 0.95, Some(0.8), None)]);
+                e.job_id = "k".into();
+                e
+            },
+            ev(vec![o("a", 0.5, Some(0.8), None)]),
+        ];
+        let mut ds: Vec<Decision> = sweep.iter().map(decide).collect();
+        assert_eq!(one_promotion_per_sweep(&sweep, &mut ds), Some(1));
+        let kinds: Vec<DecisionKind> = ds.iter().map(|d| d.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DecisionKind::Hold,
+                DecisionKind::Promote,
+                DecisionKind::Reject
+            ]
+        );
+        assert!(ds[0].reasons.iter().any(|r| r == SWEEP_RUNNER_UP_REASON));
+        let mut none: Vec<Decision> = sweep[2..].iter().map(decide).collect();
+        assert_eq!(one_promotion_per_sweep(&sweep[2..], &mut none), None);
 
         // Bootstrap: no incumbent → the best primary-head score is Gen 1 (watt-meta's sweep).
         let job = |id: &str, auc: f64, nmae: f64| {
