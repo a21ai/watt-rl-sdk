@@ -736,3 +736,113 @@ fn bitter_lesson_fields_are_refused_until_watt_train_lands_them() {
     let back = TrainJobSpec::from_json(&job.to_json()).unwrap();
     assert!(back.wt02.unwrap().event_tokens);
 }
+
+mod meta_optimizer {
+    use crate::control::*;
+    use crate::meta::*;
+
+    fn run(id: &str, hidden: u32, minutes: u64) -> RunEvent {
+        let mut job = crate::TrainJobSpec::wt02_default("asg-glass", 1);
+        job.wt02.as_mut().unwrap().hidden = Some(hidden);
+        let mut r = RunEvent::new("asg-glass", "Squeegee", id, RunPhase::Finished, "train", 1);
+        r.config = Some(job.to_json());
+        r.duration_secs = Some(minutes * 60);
+        r
+    }
+
+    fn promo(id: &str, ts: i64, outcome: PromotionOutcome, elo: f64) -> PromotionEvent {
+        PromotionEvent {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: ts,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            run_id: id.into(),
+            job_id: None,
+            outcome,
+            verdict: Verdict::Held,
+            generation: 1,
+            display_name: "Squeegee Gen 1".into(),
+            arch: "deltanet".into(),
+            project_elo: elo,
+            champion: None,
+            capabilities: Vec::new(),
+            capability_elos: Vec::new(),
+            manifest: None,
+        }
+    }
+
+    #[test]
+    fn ledger_history_ranks_configs_like_past_wins_first() {
+        // Wide models won twice; narrow ones never did.
+        let runs = vec![
+            run("a", 384, 30),
+            run("b", 384, 30),
+            run("c", 64, 30),
+            run("d", 64, 30),
+            run("e", 384, 30),
+        ];
+        let proms = vec![
+            promo("a", 1, PromotionOutcome::Promoted, 1100.0),
+            promo("c", 2, PromotionOutcome::RejectedDidNotBeatChampion, 1100.0),
+            promo("b", 3, PromotionOutcome::Promoted, 1140.0),
+            promo("d", 4, PromotionOutcome::RejectedDidNotBeatChampion, 1140.0),
+        ];
+        let hist = outcomes_from_events(&runs, &proms);
+        assert_eq!(hist.len(), 5);
+        let b = hist.iter().find(|h| h.run_id == "b").unwrap();
+        assert!(
+            b.beat && (b.elo_delta - 40.0).abs() < 1e-9,
+            "Elo delta vs the previous promotion"
+        );
+        assert!(
+            !hist.iter().find(|h| h.run_id == "e").unwrap().beat,
+            "unmatched run = no win"
+        );
+
+        let wide = features_from_job(
+            &{
+                let mut j = crate::TrainJobSpec::wt02_default("asg-glass", 1);
+                j.wt02.as_mut().unwrap().hidden = Some(384);
+                j
+            },
+            None,
+        );
+        let mut narrow = wide.clone();
+        narrow.hidden = Some(64);
+        let ranked = rank_candidates(&hist, &[narrow, wide]);
+        assert_eq!(ranked[0].index, 1, "the config like past wins ranks first");
+        assert!(ranked[0].p_beat > ranked[1].p_beat);
+        assert!(ranked.iter().all(|c| c.p_beat > 0.0 && c.p_beat < 1.0));
+        // At equal odds, the cheaper config wins per GPU-minute.
+        let cheap = ExperimentOutcome {
+            gpu_minutes: 5.0,
+            ..hist[0].clone()
+        };
+        let pricey = ExperimentOutcome {
+            gpu_minutes: 50.0,
+            ..hist[0].clone()
+        };
+        let one = rank_candidates(
+            std::slice::from_ref(&cheap),
+            std::slice::from_ref(&cheap.features),
+        );
+        let two = rank_candidates(
+            std::slice::from_ref(&pricey),
+            std::slice::from_ref(&pricey.features),
+        );
+        assert!(one[0].score > two[0].score);
+        assert_eq!(
+            CandidateScore::from_json(&ranked[0].to_json()).unwrap(),
+            ranked[0]
+        );
+        let cold = rank_candidates(&[], &[ranked_feature()]);
+        assert!(
+            (cold[0].p_beat - 0.25).abs() < 1e-9,
+            "Beta(1,3) prior with no evidence"
+        );
+    }
+
+    fn ranked_feature() -> ConfigFeatures {
+        features_from_job(&crate::TrainJobSpec::wt02_default("p", 1), Some(1_000_000))
+    }
+}

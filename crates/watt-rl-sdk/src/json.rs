@@ -476,6 +476,7 @@ pub(crate) fn parse_multihead_json(
                                                 "continuous" | "regression" | "Continuous" => {
                                                     HeadKind::Continuous
                                                 }
+                                                "listwise" | "Listwise" => HeadKind::Listwise,
                                                 _ => {
                                                     return Err(PolicyError::Parse(format!(
                                                         "unknown head kind '{ks}'"

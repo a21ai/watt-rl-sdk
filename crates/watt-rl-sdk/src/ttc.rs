@@ -535,6 +535,10 @@ fn extract_approve_and_margin(head_kind: HeadKind, logits: &[f32]) -> (f32, f32)
             let p = sigmoid(logits[0]);
             (p, (2.0 * p - 1.0).abs())
         }
+        HeadKind::Listwise => {
+            let (_, top_p, margin) = softmax_top2_margin(logits);
+            (top_p, margin)
+        }
     }
 }
 

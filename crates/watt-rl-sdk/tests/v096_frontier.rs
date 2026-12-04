@@ -390,3 +390,13 @@ fn cartridge_needs_only_step_ext_and_no_create_with_a_ctor() {
     adapted.reset(&mut rng, &mut obs);
     assert_eq!(adapted.step(1, &mut rng, &mut obs), (1.0, false, false));
 }
+
+#[test]
+fn listwise_head_softmaxes_only_valid_candidates() {
+    use watt_rl_sdk::{listwise_probs_into, HeadKind};
+    assert_eq!(HeadKind::from_u8(3), Some(HeadKind::Listwise));
+    let mut p = [9.0f32; 4];
+    listwise_probs_into(&[1.0, 1.0, 50.0, 50.0], 2, &mut p);
+    assert!((p[0] - 0.5).abs() < 1e-6 && (p[1] - 0.5).abs() < 1e-6);
+    assert_eq!(&p[2..], &[0.0, 0.0], "slots past n_valid get 0");
+}

@@ -182,7 +182,8 @@ pub use monitor::{
     RewardJoinReport, SlotStats, OBS_FINGERPRINT_MAGIC,
 };
 pub use multihead::{
-    clamped_continuous, ConstraintMask, DecisionHead, HeadKind, MultiHeadPolicy, POLICY_V6_MAGIC,
+    clamped_continuous, listwise_probs_into, ConstraintMask, DecisionHead, HeadKind,
+    MultiHeadPolicy, POLICY_V6_MAGIC,
 };
 pub use policy::{
     expected_bin_bytes, expected_bin_f32_count, MinGruPolicy, MinGruState, MultiDiscrete,

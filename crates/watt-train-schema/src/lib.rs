@@ -16,6 +16,7 @@
 pub mod control;
 pub mod field;
 pub mod json;
+pub mod meta;
 mod types;
 
 use std::fmt::Write as _;

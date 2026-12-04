@@ -100,6 +100,36 @@ pub enum HeadKind {
     BinarySigmoid = 1,
     /// Continuous scalar/vector regression head (e.g. Kelly sizing, demand, reorder qty).
     Continuous = 2,
+    /// Listwise ranking head (`v0.10.0`): one score per candidate slot, softmax within the
+    /// valid candidates of a decision (trained with ListNet cross-entropy). Use
+    /// [`listwise_probs_into`] at inference.
+    Listwise = 3,
+}
+
+/// Softmax over the first `n_valid` listwise scores into `out` (`0` allocations); slots past
+/// `n_valid` get probability 0.
+pub fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
+    let n = n_valid.min(scores.len()).min(out.len());
+    for o in out.iter_mut() {
+        *o = 0.0;
+    }
+    if n == 0 {
+        return;
+    }
+    let max = scores[..n]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for (o, &v) in out[..n].iter_mut().zip(&scores[..n]) {
+        *o = (v - max).exp();
+        sum += *o;
+    }
+    if sum > 0.0 && sum.is_finite() {
+        for o in &mut out[..n] {
+            *o /= sum;
+        }
+    }
 }
 
 impl HeadKind {
@@ -110,6 +140,7 @@ impl HeadKind {
             0 => Some(Self::Discrete),
             1 => Some(Self::BinarySigmoid),
             2 => Some(Self::Continuous),
+            3 => Some(Self::Listwise),
             _ => None,
         }
     }
