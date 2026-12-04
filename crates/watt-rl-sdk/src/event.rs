@@ -35,14 +35,21 @@ pub trait Category: Copy {
     /// The variant whose name matches `name` ignoring case and non-alphanumerics
     /// (`"ppo-cabi"` is `PpoCabi`), for mapping external strings onto a category.
     fn from_name(name: &str) -> Option<Self> {
-        fn norm(s: &str) -> impl Iterator<Item = u8> + '_ {
-            s.bytes()
-                .filter(u8::is_ascii_alphanumeric)
-                .map(|b| b.to_ascii_lowercase())
-        }
-        let i = Self::VARIANTS.iter().position(|v| norm(v).eq(norm(name)))?;
-        Self::from_index(u16::try_from(i).ok()?)
+        Self::from_index(variant_index(Self::VARIANTS, name)?)
     }
+}
+
+/// The position of the variant in `variants` whose name matches `name` ignoring case and
+/// non-alphanumerics ([`Category::from_name`]'s rule, for name lists known only at run time).
+#[must_use]
+pub fn variant_index(variants: &[&str], name: &str) -> Option<u16> {
+    fn norm(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|b| b.to_ascii_lowercase())
+    }
+    let i = variants.iter().position(|v| norm(v).eq(norm(name)))?;
+    u16::try_from(i).ok()
 }
 
 /// A value `occurs(..).where_(field, v)` compares a field with: a [`Category`] variant, or
@@ -283,6 +290,139 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
     }
 }
 
+/// One field value of a [`DynEvent`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Value<'a> {
+    /// A number field: `symlog(x)` in its slot.
+    Number(f64),
+    /// A bool field: raw `0`/`1`.
+    Bool(bool),
+    /// A category field: one-hot of the variant with this exact name.
+    Category(&'a str),
+    /// No value (an `Option` field's `None`): the field's slots stay `0`.
+    Missing,
+}
+
+/// An event whose layout comes from a spec's [`EventSchema`] at run time instead of a derive,
+/// for callers that hold a spec but not the project's event type (Mission Control scoring a
+/// Watt-RL champion). The encoding is the derive's, field by field: numbers `symlog(x)`, bools
+/// raw `0`/`1`, categories one-hot over the spec's variants, missing values `0`; `text` fields
+/// are not supported (their slots stay `0`, no embedding). The slot is encoded once, at
+/// [`DynEvent::new`].
+///
+/// As an [`Event`] it has no static layout (`FIELDS`/`KINDS` empty, `OBS_DIM = usize::MAX`:
+/// the `Mind` clamps to the spec's slot), so it is never a `schema_of` source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynEvent {
+    /// The recurrence unit ([`EventEntity::entity_id`] of the derive's `#[watt(entity)]`).
+    pub entity: u64,
+    pub ts_ms: i64,
+    /// Position of the event's kind in the schema's `kinds`.
+    pub kind: u16,
+    /// The `#[watt(group)]` id.
+    pub group: Option<u64>,
+    /// A project-wide record ([`Event::global`]).
+    pub global: bool,
+    features: Vec<f32>,
+}
+
+impl DynEvent {
+    /// Encode an event of kind `kind` (a name in `schema.kinds`) with field `values` by name.
+    /// Schema fields absent from `values` encode as [`Value::Missing`]; names the schema does
+    /// not have are ignored (the spec decides what the model reads).
+    ///
+    /// # Errors
+    /// An unknown kind, a value whose type does not match its field, a category name that is
+    /// not one of the field's variants, or a field outside the schema's slot.
+    pub fn new(
+        schema: &EventSchema,
+        entity: u64,
+        ts_ms: i64,
+        kind: &str,
+        values: &[(&str, Value<'_>)],
+    ) -> Result<Self, String> {
+        let k = schema
+            .kinds
+            .iter()
+            .position(|x| x == kind)
+            .and_then(|i| u16::try_from(i).ok())
+            .ok_or_else(|| format!("kind `{kind}` is not in the schema"))?;
+        let mut features = vec![0.0f32; schema.obs_dim as usize];
+        for f in &schema.fields {
+            if f.ty == FieldType::Text {
+                continue;
+            }
+            let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
+            let out = features
+                .get_mut(lo..hi)
+                .ok_or_else(|| format!("field `{}` is outside the slot", f.name))?;
+            let v = values
+                .iter()
+                .find(|(n, _)| *n == f.name)
+                .map_or(Value::Missing, |(_, v)| *v);
+            match (f.ty, v) {
+                (_, Value::Missing) => {}
+                (FieldType::Number, Value::Number(x)) => x.write(out),
+                (FieldType::Bool, Value::Bool(b)) => b.write(out),
+                (FieldType::Category, Value::Category(c)) => {
+                    let i =
+                        f.variants.iter().position(|x| x == c).ok_or_else(|| {
+                            format!("`{c}` is not a variant of field `{}`", f.name)
+                        })?;
+                    *out.get_mut(i).ok_or_else(|| {
+                        format!("field `{}` is narrower than its variants", f.name)
+                    })? = 1.0;
+                }
+                (ty, v) => return Err(format!("field `{}` is {}, got {v:?}", f.name, ty.as_str())),
+            }
+        }
+        Ok(Self {
+            entity,
+            ts_ms,
+            kind: k,
+            group: None,
+            global: false,
+            features,
+        })
+    }
+
+    /// The encoded slot (`schema.obs_dim` values).
+    #[must_use]
+    pub fn features(&self) -> &[f32] {
+        &self.features
+    }
+}
+
+impl Event for DynEvent {
+    const FIELDS: &'static [FieldDesc] = &[];
+    const KINDS: &'static [&'static str] = &[];
+    // The Mind clamps to the spec's slot width.
+    const OBS_DIM: usize = usize::MAX;
+    fn entity(&self) -> u64 {
+        self.entity
+    }
+    fn ts_ms(&self) -> i64 {
+        self.ts_ms
+    }
+    fn kind(&self) -> u16 {
+        self.kind
+    }
+    fn encode(&self, slot: &mut [f32]) {
+        let n = self.features.len().min(slot.len());
+        slot[..n].copy_from_slice(&self.features[..n]);
+        slot[n..].fill(0.0);
+    }
+    fn text(&self) -> Option<(f32, &[i8])> {
+        None
+    }
+    fn group(&self) -> Option<u64> {
+        self.group
+    }
+    fn global(&self) -> bool {
+        self.global
+    }
+}
+
 /// Decode up to `limit` records of one `WT02` train/val shard into a JSON array of named
 /// events (`watt-rl export`; Mission Control calls this, never on lockbox shards):
 /// `{"tenant_id","ts_ms","kind", <field>: value | variant, ...}`.
@@ -409,6 +549,42 @@ pub(crate) mod tests {
         fn text(&self) -> Option<(f32, &[i8])> {
             self.emb.text()
         }
+    }
+
+    #[test]
+    fn a_dyn_event_encodes_like_the_derive_from_the_schema() {
+        let s = schema_of::<Row<'_>>(2);
+        let r = Row {
+            thread: 9,
+            ts: 5,
+            kind: Kind::JobBooked,
+            amount: -3.5,
+            channel: Channel::Call,
+            emb: &[],
+        };
+        let mut want = [9.0f32; 3];
+        r.encode(&mut want);
+        let vals = [
+            ("amount", Value::Number(-3.5)),
+            ("channel", Value::Category("Call")),
+            ("not_in_spec", Value::Bool(true)),
+        ];
+        let d = DynEvent::new(&s, 9u64.entity_id(), 5, "JobBooked", &vals).unwrap();
+        let mut got = [9.0f32; 3];
+        d.encode(&mut got);
+        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+        assert_eq!((d.entity(), d.ts_ms(), d.kind()), (r.entity(), 5, r.kind()));
+        // Missing fields stay 0; a wider caller slot is zero-filled past the spec's.
+        let d = DynEvent::new(&s, 1, 0, "Inbound", &[]).unwrap();
+        let mut wide = [9.0f32; 5];
+        d.encode(&mut wide);
+        assert_eq!(wide, [0.0; 5]);
+        // Errors: unknown kind, wrong type, unknown variant.
+        let bad = |k: &str, v: &[(&str, Value<'_>)]| DynEvent::new(&s, 1, 0, k, v).is_err();
+        assert!(bad("Nope", &[]));
+        assert!(bad("Inbound", &[("amount", Value::Bool(true))]));
+        assert!(bad("Inbound", &[("channel", Value::Category("Fax"))]));
+        assert_eq!(variant_index(Channel::VARIANTS, "call"), Some(1));
     }
 
     #[test]

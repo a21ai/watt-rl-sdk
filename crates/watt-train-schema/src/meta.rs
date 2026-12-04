@@ -768,8 +768,8 @@ pub struct PlanInputs<'a> {
 }
 
 /// An external candidate scorer for [`PlanInputs::ranker`] (e.g. the Meta model through
-/// `watt::ledger::meta_scores`): one score per candidate, in the candidates' order, higher is
-/// better. A missing or non-finite score ranks last.
+/// `watt_rl_sdk::meta_rank::ranker`): one score per candidate, in the candidates' order,
+/// higher is better. A missing or non-finite score ranks last.
 #[derive(Clone, Copy)]
 pub struct Ranker<'a>(pub &'a dyn Fn(&[ConfigFeatures]) -> Vec<f64>);
 

@@ -232,14 +232,21 @@ same gate that promotes any model.
   `watt::ledger` reads `LedgerRow.propensity` into `Run.propensity`; watt-meta's `next_config`
   act has `.propensity("propensity")`, so `score::act_value` is defined on explored runs (rows
   without a propensity add nothing to it).
-- **Shadow ranking.** `watt::ledger::meta_scores(spec, champion, history, outcomes,
-  candidates)` scores each candidate config by the Meta champion's expected `elo_gain` for a run
-  of it next (the label is 0 unless promoted, so this is `P(promoted) · E[gain | promoted]`).
-  It builds its own `Mind` (no entity rewind exists) and replays the model's history once per
-  candidate on that candidate's own entity, so candidates never see each other. `PlanInputs
-  .ranker = Some(Ranker(&f))` makes `plan_with` order by `f`; `p_beat` and `gpu_minutes` stay the
-  heuristic's (so `select`'s budget and `min_p_beat` are unchanged). The heuristic stays the
-  default; a NaN score ranks last.
+- **Shadow ranking.** `watt_rl_sdk::meta_rank::meta_scores(spec, champion, ledger, model,
+  candidates)` (re-exported as `watt::ledger::meta_scores`; no facade needed) scores each
+  candidate config by the Meta champion's expected `elo_gain` for a run of it next by `model`
+  (`<project>/<model>`); the label is 0 unless promoted, so this is `P(promoted) · E[gain |
+  promoted]`. `ledger` is the rows the heuristic plans from: `model`'s runs are the history
+  and the candidate events carry `rank_candidates(outcomes_from_rows(ledger), candidates)`'s
+  fields. It builds its own `Mind` (no entity rewind exists) and replays the model's history
+  once per candidate on that candidate's own entity, so candidates never see each other.
+  `meta_rank::ranker(spec, champion, ledger, model)` returns the same scorer as a closure for
+  `PlanInputs.ranker = Some(Ranker(&f))`, which makes `plan_with` order by it; `p_beat` and
+  `gpu_minutes` stay the heuristic's (so `select`'s budget and `min_p_beat` are unchanged). The
+  heuristic stays the default; a NaN score ranks last.
+  The ledger→event conversion is `meta_rank::records` (plain `RunRecord`s) and the encoding is
+  spec-driven (`event::DynEvent` over `spec.events`), bit-identical to the derived
+  `watt::ledger::Run` (which is built from `RunRecord`): one implementation for both.
 - **Status.** `watt-rl status <p>` prints, per model, `Meta vs heuristic: promoted 0.81 vs 0.74
   (+0.07), elo_gain -0.21 vs -0.30 (+0.09)` from the latest judged ledger row of each head
   (`score` vs `live_baseline`; the name is `live_baseline_name`, else "heuristic"); `--json`
@@ -258,10 +265,25 @@ What each side does:
   leaves `live` unset (note it). `decide` is unchanged.
 - **Mission Control**: run sweeps with `explore` on (vary and log `seed` per sweep), submit
   `select_logged`'s jobs, and write `propensity` (the job's) and `candidate_set`
-  (`candidate_set_json`) on each of the job's ledger rows. On `/plan`, also compute
-  `meta_scores` with the current watt-meta champion and log the Meta pick next to the heuristic
+  (`candidate_set_json`) on each of the job's ledger rows. On `/plan`, also score the
+  candidates with the current watt-meta champion and log the Meta pick next to the heuristic
   pick (shadow); write `live_baseline` (= `OutcomeEval.live`) and `live_baseline_name =
   "heuristic"` on watt-meta's rows. Apply the handover rule, then plan with `PlanInputs.ranker`.
+  The exact calls (`spec`: watt-meta's `ProjectSpec`; `champion`: its champion bytes; `rows`:
+  the ledger rows `/plan` already passes to `outcomes_from_rows`; `model`: `"<project>/<model>"`):
+
+  ```rust
+  use watt_rl_sdk::meta_rank;
+  use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
+  let history = outcomes_from_rows(&rows);
+  // Shadow: the heuristic plans; the Meta scores of the same candidates are logged.
+  let heuristic = plan_with(&base, &history, dataset, inputs);
+  let feats: Vec<_> = heuristic.iter().map(|j| j.features.clone()).collect();
+  let meta = meta_rank::meta_scores(&spec, &champion, &rows, &model, &feats)?; // NaN = no score
+  // Handover: the Meta champion orders the plan.
+  let f = meta_rank::ranker(&spec, &champion, &rows, &model)?;
+  let planned = plan_with(&base, &history, dataset, PlanInputs { ranker: Some(Ranker(&f)), ..inputs });
+  ```
 - Caveat: watt-meta's `elo_gain` label is the lockbox score gain on promotion (`score -
   incumbent`), while the heuristic's `E[gain]` is chained `intelligence_elo` from
   `outcomes_from_rows`. Until those units agree, the `elo_gain` comparison is not meaningful;

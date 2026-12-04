@@ -249,19 +249,9 @@ fn ledger_rows_carry_propensity_and_candidate_set() {
     assert_eq!(with.len(), logged.len());
 }
 
-#[test]
-fn meta_scores_rank_candidates_with_a_champion() {
-    use watt_rl_sdk::planner::{outcomes_from_rows, plan_grid, ConfigFeatures};
-    let rows = synthetic();
-    let ev = runs(&rows);
-    let dir = tmp("meta_scores");
-    let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
-    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
-    let history: Vec<Run> = ev
-        .iter()
-        .filter(|e| e.model == "p-a/Alpha")
-        .cloned()
-        .collect();
+/// The planner grid around a mid-size `mingru` base (the shadow-ranking tests' candidates).
+fn grid() -> Vec<watt_rl_sdk::planner::ConfigFeatures> {
+    use watt_rl_sdk::planner::{plan_grid, ConfigFeatures};
     let mut base = ConfigFeatures::unknown("wt02", Some(90_000));
     (base.arch, base.hidden, base.layers, base.lr, base.epochs) = (
         Some("mingru".into()),
@@ -270,9 +260,25 @@ fn meta_scores_rank_candidates_with_a_champion() {
         Some(1.8e-3),
         Some(8),
     );
-    let candidates = plan_grid(&base, None);
-    let outcomes = outcomes_from_rows(&rows);
-    let s = watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates).unwrap();
+    plan_grid(&base, None)
+}
+
+fn fnv_bits(h: u64, bits: impl IntoIterator<Item = u64>) -> u64 {
+    bits.into_iter()
+        .fold(h, |h, b| (h ^ b).wrapping_mul(0x0100_0000_01b3))
+}
+const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[test]
+fn meta_scores_rank_candidates_with_a_champion() {
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = tmp("meta_scores");
+    let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let candidates = grid();
+    let alpha = "p-a/Alpha";
+    let s = watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates).unwrap();
     assert_eq!(s.len(), candidates.len());
     assert!(s.iter().all(|v| v.is_finite()), "{s:?}");
     assert!(
@@ -280,14 +286,138 @@ fn meta_scores_rank_candidates_with_a_champion() {
         "candidates score differently: {s:?}"
     );
     // Isolated and repeatable: same answer again, and one candidate alone scores the same.
-    let again =
-        watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates).unwrap();
+    let again = watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates).unwrap();
     assert_eq!(again, s);
-    let alone = watt::ledger::meta_scores(&spec, &champion, &history, &outcomes, &candidates[3..4])
-        .unwrap();
+    let alone =
+        watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates[3..4]).unwrap();
     assert!((alone[0] - s[3]).abs() < 1e-6, "{} vs {}", alone[0], s[3]);
-    // No history: NaN (a Ranker ranks it last; the heuristic order stays).
-    let none = watt::ledger::meta_scores(&spec, &champion, &[], &outcomes, &candidates).unwrap();
-    assert!(none.iter().all(|v| v.is_nan()));
+    // No history (an unknown model, or no rows): NaN (a Ranker ranks it last).
+    for (rows, model) in [(&rows[..], "p-x/None"), (&[][..], alpha)] {
+        let none = watt::ledger::meta_scores(&spec, &champion, rows, model, &candidates).unwrap();
+        assert!(none.iter().all(|v| v.is_nan()));
+    }
+    // A champion that does not load is an error, not NaN.
+    assert!(watt::ledger::meta_scores(&spec, b"junk", &rows, alpha, &candidates).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Score identity with the facade implementation this replaced (`meta_scores` over derived
+/// `Run`s, `history` = the model's runs, `outcomes` = `outcomes_from_rows(rows)`): pinned bits
+/// of all 42 scores (3 models x 14 candidates) captured from it on the synthetic ledger with
+/// `synthetic_champion`. The ranker gives the same scores and plugs into `plan_with`.
+#[test]
+fn meta_scores_are_bit_identical_to_the_facade_ones() {
+    use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = tmp("meta_scores_identity");
+    let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let candidates = grid();
+    let mut bits = Vec::new();
+    for m in ["p-a/Alpha", "p-b/Beta", "p-c/Gamma"] {
+        let s = watt::ledger::meta_scores(&spec, &champion, &rows, m, &candidates).unwrap();
+        let f = watt::ledger::ranker(&spec, &champion, &rows, m).unwrap();
+        assert_eq!(f(&candidates), s, "{m}: ranker == meta_scores");
+        bits.extend(s.iter().map(|v| v.to_bits()));
+    }
+    assert_eq!(bits.len(), 42);
+    assert_eq!(
+        &bits[..4],
+        [
+            13_846_099_199_650_693_120,
+            13_846_207_613_752_049_664,
+            13_846_499_743_468_879_872,
+            13_846_085_444_481_056_768
+        ]
+    );
+    assert_eq!(fnv_bits(FNV, bits), 0xb564_4206_23cf_f60d);
+    // Plugged into the planner: the order is the Meta champion's.
+    let f = watt::ledger::ranker(&spec, &champion, &rows, "p-a/Alpha").unwrap();
+    let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
+    if let Some(w) = base.wt02.as_mut() {
+        (w.hidden, w.layers) = (Some(128), Some(4));
+    }
+    let inputs = PlanInputs {
+        ranker: Some(Ranker(&f)),
+        ..PlanInputs::default()
+    };
+    let planned = plan_with(&base, &outcomes_from_rows(&rows), None, inputs);
+    assert!(planned.len() > 1);
+    assert!(planned
+        .windows(2)
+        .all(|w| w[0].score.score >= w[1].score.score));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `RunRecord::event` (a spec-driven `DynEvent`) encodes bit-identically to the derived `Run`
+/// built from the same record: every event of the synthetic ledger (every kind, every field,
+/// `None`s included) and every candidate event; `runs()` itself is pinned to the slots of the
+/// facade conversion this replaced.
+#[test]
+fn dyn_events_encode_bit_identically_to_the_derived_run() {
+    use watt::Event as _;
+    use watt_rl_sdk::meta_rank::{self, records, RunRecord};
+    let rows = synthetic();
+    let recs = records(&rows);
+    let ev = runs(&rows);
+    let dir = tmp("dyn_events");
+    let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
+    assert_eq!(spec.events, watt_rl_sdk::event::schema_of::<Run>(0));
+    // The category lists are the derived enums'.
+    use watt::Category;
+    assert_eq!(Kind::VARIANTS, meta_rank::KINDS);
+    assert_eq!(Arch::VARIANTS, meta_rank::ARCHS);
+    assert_eq!(watt::ledger::Mode::VARIANTS, meta_rank::MODES);
+    assert_eq!(Hardware::VARIANTS, meta_rank::HARDWARE);
+    assert_eq!(NextConfig::VARIANTS, meta_rank::NEXT_CONFIGS);
+    // Candidate records (no history fields, every change kind) on top of the ledger's.
+    let mut all: Vec<RunRecord> = recs.clone();
+    let prev = recs[0].features();
+    for c in grid() {
+        let mut r = RunRecord::started("p-a/Alpha#shadow0", 1, &c, Some(&prev));
+        r.heuristic_p_beat = Some(0.25);
+        all.push(r);
+    }
+    let mut seen_kinds = vec![false; Kind::VARIANTS.len()];
+    let mut seen_next = vec![false; NextConfig::VARIANTS.len()];
+    for r in &all {
+        let d = r.event(&spec.events).unwrap();
+        let run = Run::from(r);
+        let mut slot = vec![f32::NAN; Run::OBS_DIM];
+        run.encode(&mut slot);
+        let mut dyn_slot = vec![f32::NAN; Run::OBS_DIM];
+        d.encode(&mut dyn_slot);
+        let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(b(&dyn_slot), b(&slot), "{r:?}");
+        assert_eq!(
+            (d.entity, d.ts_ms, d.kind),
+            (run.entity(), run.ts_ms(), run.kind())
+        );
+        seen_kinds[usize::from(run.kind())] = true;
+        if let Some(n) = run.next {
+            seen_next[usize::from(n.index())] = true;
+        }
+    }
+    let kinds: Vec<_> = Kind::VARIANTS.iter().zip(&seen_kinds).collect();
+    // The synthetic ledger has no RunFinished/Evaluated rows; every other kind is covered.
+    assert!(
+        kinds
+            .iter()
+            .all(|(k, s)| **s || ["RunFinished", "Evaluated"].contains(*k)),
+        "{kinds:?}"
+    );
+    assert!(
+        seen_next.iter().filter(|s| **s).count() >= 2,
+        "{seen_next:?}"
+    );
+    // runs() is the conversion it replaced: pinned slots, entities, timestamps and kinds.
+    let h = ev.iter().fold(FNV, |h, e| {
+        let mut s = vec![0f32; Run::OBS_DIM];
+        e.encode(&mut s);
+        let tail = [e.entity(), e.ts_ms().cast_unsigned(), u64::from(e.kind())];
+        fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
+    });
+    assert_eq!((ev.len(), h), (240, 0xe10a_f7e2_fafa_4029));
     let _ = std::fs::remove_dir_all(&dir);
 }
