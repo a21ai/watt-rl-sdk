@@ -99,10 +99,10 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     event_entity: Skip, Some("--event-entity"), Trainer;
     ssl_next_event: Skip, Some("--ssl-next-event"), Trainer;
     loss_weighting: Skip, Some("--loss-weighting"), Trainer;
-    halting: Skip, Some("--halting"), NotYet;
-    halt_max_steps: Skip, Some("--halt-max-steps"), NotYet;
-    halt_beta: Skip, Some("--halt-beta"), NotYet;
-    vod_head: Skip, Some("--vod-head"), NotYet;
+    halting: Skip, Some("--halting"), Trainer;
+    halt_max_steps: Skip, Some("--halt-max-steps"), Trainer;
+    halt_beta: Skip, Some("--halt-beta"), Trainer;
+    vod_head: Skip, Some("--vod-head"), Trainer;
     latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
     val_from_ms: Skip, Some("--val-from-ms"), Trainer;
     spec: Skip, Some("--spec"), NotYet;
@@ -590,6 +590,15 @@ impl TrainJobSpec {
                             "wt02",
                             "event_tokens",
                             "cannot be combined with mm_patch_dim yet (both claim the observation tail)",
+                        ));
+                    }
+                    if (c.halting.is_some() || c.vod_head)
+                        && c.arch.as_deref().is_some_and(|a| a != "deltanet")
+                    {
+                        return Err(SchemaError::new(
+                            "wt02",
+                            "halting",
+                            "PonderNet halting and the VoD head need arch \"deltanet\"",
                         ));
                     }
                     if c.deltanet_heads == Some(0) {

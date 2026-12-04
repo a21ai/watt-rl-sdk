@@ -242,6 +242,10 @@ wire_object! {
         outcomes: Vec<OutcomeEval>,
         /// Top confident-disagreement rows (`watt-rl audit`), an R2 artifact.
         disagreements: Option<crate::control::ArtifactRef>,
+        /// For the meta-optimizer's ledger rows.
+        hardware: Option<String>,
+        gpu_minutes: Option<f64>,
+        curve: Vec<crate::control::CurvePoint>,
     }
 }
 
@@ -402,6 +406,9 @@ pub(crate) mod tests {
             lockbox_version_id: "asg-glass/Squeegee@0000".into(),
             outcomes,
             disagreements: None,
+            hardware: Some("rtx4090".into()),
+            gpu_minutes: Some(12.5),
+            curve: Vec::new(),
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(

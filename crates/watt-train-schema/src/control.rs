@@ -370,6 +370,32 @@ wire_object! {
     }
 }
 
+/// Most points a ledger row's training curve keeps.
+pub const MAX_CURVE_POINTS: usize = 40;
+
+wire_object! {
+    /// One epoch of a training curve.
+    pub struct CurvePoint ("curve.point") {
+        epoch: u32,
+        train_loss: f64,
+        /// Mean derived val metric over heads (higher is better).
+        val_metric: Option<f64>,
+        wall_secs: Option<f64>,
+    }
+}
+
+/// Keep at most [`MAX_CURVE_POINTS`] evenly spaced points (always the first and last).
+#[must_use]
+pub fn thin_curve(points: &[CurvePoint]) -> Vec<CurvePoint> {
+    let n = points.len();
+    if n <= MAX_CURVE_POINTS {
+        return points.to_vec();
+    }
+    (0..MAX_CURVE_POINTS)
+        .map(|i| points[i * (n - 1) / (MAX_CURVE_POINTS - 1)].clone())
+        .collect()
+}
+
 /// Content-addressed R2 key for an object with this SHA-256: `blobs/sha256/<sha256>`.
 #[must_use]
 pub fn blob_key(sha256: &str) -> String {
@@ -696,6 +722,13 @@ wire_object! {
         spec_version: Option<String>,
         seed: Option<u64>,
         model_sha256: Option<String>,
+        /// The planner-built job (canonical `TrainJobSpec` JSON), for the meta-optimizer.
+        job_spec: Option<String>,
+        /// Hardware the job ran on (e.g. `rtx4090`, `m3-max`).
+        hardware: Option<String>,
+        gpu_minutes: Option<f64>,
+        /// Per-epoch train/val curve, at most [`MAX_CURVE_POINTS`].
+        curve: Vec<CurvePoint>,
     }
 }
 
@@ -959,6 +992,10 @@ impl LedgerRow {
             spec_version: None,
             seed: None,
             model_sha256: None,
+            job_spec: None,
+            hardware: None,
+            gpu_minutes: None,
+            curve: Vec::new(),
         }
     }
 
@@ -971,6 +1008,13 @@ impl LedgerRow {
         check_schema(C, self.schema)?;
         non_empty(C, "project", &self.project)?;
         non_empty(C, "model", &self.model)?;
+        if self.curve.len() > MAX_CURVE_POINTS {
+            return Err(crate::SchemaError::new(
+                C,
+                "curve",
+                format!("at most {MAX_CURVE_POINTS} points (thin_curve)"),
+            ));
+        }
         match self.kind {
             LedgerKind::Experiment => {
                 need(self.generation.as_ref(), C, "generation")?;

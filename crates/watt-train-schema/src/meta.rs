@@ -34,6 +34,8 @@ wire_object! {
         attn_every: Option<u32>,
         seq_len: Option<u32>,
         event_tokens: bool,
+        /// PonderNet halting + VoD head (DeltaNet).
+        halting: bool,
         /// Training records (dataset size), when known.
         n_records: Option<u64>,
     }
@@ -83,6 +85,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         attn_every: None,
         seq_len: None,
         event_tokens: false,
+        halting: false,
         n_records,
     };
     if let Some(c) = &job.wt02 {
@@ -97,6 +100,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.attn_every = c.attn_every;
         f.seq_len = c.seq_len;
         f.event_tokens = c.event_tokens;
+        f.halting = c.halting.is_some();
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         f.hidden = c.hidden;
@@ -282,7 +286,8 @@ pub fn wt02_supports(key: &str) -> bool {
 /// ([`crate::recipe::derive_recipe`]) and the latency budget. No per-project knobs.
 ///
 /// Turns on every Bitter-Lesson training feature `watt-train` implements: event tokens (entity
-/// term off), SSL next-event, uncertainty loss weighting, PonderNet halting, the VoD head.
+/// term off), SSL next-event, uncertainty loss weighting. Optional blocks (halting, MoE, SWA) are
+/// planner on/off candidates.
 #[must_use]
 pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> TrainJobSpec {
     let r = crate::recipe::derive_recipe(
@@ -320,10 +325,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         if wt02_supports("loss_weighting") {
             c.loss_weighting = Some("uncertainty".to_string());
         }
-        if wt02_supports("halting") {
-            c.halting = Some("pondernet".to_string());
-        }
-        c.vod_head = wt02_supports("vod_head");
+        // PonderNet + VoD start off (no gain on ASG); the planner tries them on.
     }
     job
 }
@@ -342,6 +344,9 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.attn_every = f.attn_every;
         c.seq_len = f.seq_len;
         c.event_tokens = f.event_tokens;
+        let deltanet = c.arch.as_deref() == Some("deltanet");
+        c.halting = (f.halting && deltanet).then(|| "pondernet".to_string());
+        c.vod_head = f.halting && deltanet;
         c.deltanet_heads = if c.arch.as_deref() == Some("deltanet") {
             f.hidden
                 .map(|h| crate::recipe::heads_for(h as usize) as u32)
@@ -457,6 +462,11 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     let mut t = base.clone();
     t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
     push(t);
+    if base.arch.as_deref() == Some("deltanet") {
+        let mut t = base.clone();
+        t.halting = !base.halting;
+        push(t);
+    }
     if let Some(n) = base.n_records {
         let r = crate::recipe::derive_recipe(
             n,

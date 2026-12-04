@@ -778,7 +778,7 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-    // SSL next-event trains (watt-train 01ec3ab2); halting is still refused.
+    // SSL next-event trains (watt-train 01ec3ab2); halting needs DeltaNet.
     job.wt02.as_mut().unwrap().ssl_next_event = true;
     job.wt02.as_mut().unwrap().halting = Some("pondernet".into());
     let e = job.validate().unwrap_err();
@@ -1078,6 +1078,32 @@ mod plan {
             planned.iter().any(|p| p.features.hidden > f0.hidden),
             "a larger candidate"
         );
+        assert!(!f0.halting, "halting starts off");
+        let halt = planned
+            .iter()
+            .find(|p| p.features.halting)
+            .expect("halting on");
+        let hc = halt.job.wt02.as_ref().unwrap();
+        assert_eq!(
+            (hc.halting.as_deref(), hc.vod_head),
+            (Some("pondernet"), true)
+        );
+        let mut bad = base.clone();
+        let bc = bad.wt02.as_mut().unwrap();
+        bc.arch = Some("mingru".into());
+        bc.halting = Some("pondernet".into());
+        assert_eq!(bad.validate().unwrap_err().field, "halting");
+        let curve: Vec<CurvePoint> = (0..100)
+            .map(|e| CurvePoint {
+                epoch: e,
+                train_loss: 1.0,
+                val_metric: None,
+                wall_secs: None,
+            })
+            .collect();
+        let thin = thin_curve(&curve);
+        assert_eq!(thin.len(), MAX_CURVE_POINTS);
+        assert_eq!((thin[0].epoch, thin[MAX_CURVE_POINTS - 1].epoch), (0, 99));
         for p in &planned {
             p.job.validate().unwrap();
         }
