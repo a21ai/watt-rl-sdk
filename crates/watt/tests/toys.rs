@@ -230,7 +230,7 @@ fn bool_outcome_project_end_to_end() {
         .into_iter()
         .map(|mut h| match h.remove(0) {
             HeadLabels::Outcome(l) => l,
-            HeadLabels::Act(_) => panic!("outcome head"),
+            _ => panic!("outcome head"),
         })
         .collect();
     assert_eq!(got, want);

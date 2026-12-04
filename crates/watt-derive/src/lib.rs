@@ -11,6 +11,7 @@
 //!     amount: f32,                       // number → symlog slot
 //!     channel: Channel,                  // category → one-hot
 //!     #[watt(text)]   emb: &'a [i8],     // precomputed embedding
+//!     #[watt(group)]  channel_id: u64,   // parent unit: shared memory, candidate sets
 //!     #[watt(skip)]   note: String,      // not part of the model input
 //! }
 //! ```
@@ -198,7 +199,7 @@ pub fn derive_event(input: TokenStream) -> TokenStream {
 
 fn event(input: TokenStream) -> Result<TokenStream, String> {
     let h = header(input, "struct")?;
-    let (mut entity, mut ts, mut kind, mut text) = (None, None, None, None);
+    let (mut entity, mut ts, mut kind, mut text, mut group) = (None, None, None, None, None);
     let mut slot: Vec<(String, String)> = Vec::new();
     for field in split_commas(&h.body) {
         let mut i = 0usize;
@@ -227,9 +228,10 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
             Some("ts") => &mut ts,
             Some("kind") => &mut kind,
             Some("text") => &mut text,
+            Some("group") => &mut group,
             Some(other) => {
                 return Err(format!(
-                    "field `{name}`: unknown #[watt({other})] (entity, ts, kind, text, skip)"
+                    "field `{name}`: unknown #[watt({other})] (entity, ts, kind, text, group, skip)"
                 ))
             }
         };
@@ -282,6 +284,12 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
         Some((n, _)) => format!("{P}::EventText::text(&self.{n})"),
         None => "::core::option::Option::None".to_string(),
     };
+    let group_fn = match group {
+        Some((n, _)) => format!(
+            "fn group(&self) -> ::core::option::Option<u64> {{ {P}::EventGroup::group_id(&self.{n}) }}"
+        ),
+        None => String::new(),
+    };
     let Header {
         name,
         impl_generics,
@@ -302,6 +310,7 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
             fn kind(&self) -> u16 {{ {P}::Category::index(self.{kn}) }}
             fn encode(&self, slot: &mut [f32]) {{ {encode} }}
             fn text(&self) -> ::core::option::Option<(f32, &[i8])> {{ {text_fn} }}
+            {group_fn}
         }}"
     );
     code.parse().map_err(|e| format!("generated code: {e:?}"))

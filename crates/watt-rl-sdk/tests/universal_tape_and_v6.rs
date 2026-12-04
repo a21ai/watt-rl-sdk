@@ -78,6 +78,7 @@ fn tape_key_ordering_and_zero_alloc_codec_roundtrip() {
         actions: vec![2, 0, 3, 1],
         hidden: vec![0.1, 0.2, 0.3, 0.4],
         cont_targets: Vec::new(),
+        group_id: None,
         reward: 1.75,
     };
 

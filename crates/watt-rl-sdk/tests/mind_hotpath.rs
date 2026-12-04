@@ -8,7 +8,7 @@ use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{write_category, Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::Mind;
 use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
-use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec};
+use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
 #[global_allocator]
 static ALLOC: Counting<System> = Counting(System);
@@ -90,15 +90,20 @@ fn spec() -> ProjectSpec {
         outcomes: vec![OutcomeDef {
             name: "alert".into(),
             query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
+            quantiles: Vec::new(),
         }],
         acts: vec![ActDef {
             name: "reply".into(),
             kind: "Outbound".into(),
             field: "channel".into(),
             choices: vec!["Sms".into(), "Call".into()],
+            factors: Vec::new(),
             reward: "occurs(JobBooked).within(1d)".into(),
+            scope: Scope::Entity,
             propensity: None,
         }],
+        ranks: Vec::new(),
+        simulator: None,
         latency_us: Some(1000),
     }
 }

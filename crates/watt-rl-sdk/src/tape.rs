@@ -227,6 +227,11 @@ pub mod record_flags {
     /// Bit 8: Record carries trailing native `f32` continuous targets (`len:u16 | targets:[f32; len]`)
     /// for multi-head `HeadKind::Continuous` GPU MSE training in `watt-train` (`v0.9.0`).
     pub const HAS_CONT_TARGETS: u16 = 1 << 8;
+    /// Bit 10: Record carries a trailing 8-byte little-endian `group_id: u64` (the event's
+    /// `#[watt(group)]`: hierarchical memory + candidate sets), after every other trailer.
+    pub const HAS_GROUP: u16 = 1 << 10;
+    /// Bit 11: Record belongs to the project-wide global stream (`tenant_id` is ignored).
+    pub const GLOBAL: u16 = 1 << 11;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -264,16 +269,18 @@ pub struct TapeRecord {
     pub hidden: Vec<f32>,
     /// Optional native `f32` continuous regression targets (`HAS_CONT_TARGETS`, `v0.9.0`).
     pub cont_targets: Vec<f32>,
+    /// The event's group id (`HAS_GROUP`).
+    pub group_id: Option<u64>,
     pub reward: f32,
 }
 
 impl TapeRecord {
     /// Encode directly into a caller-owned `Vec<u8>` (`0` heap allocations once `buf` has capacity).
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), TapeError> {
-        if self.cont_targets.is_empty() {
+        if self.cont_targets.is_empty() && self.group_id.is_none() {
             encode_record_slices(
                 self.kind,
-                self.flags,
+                self.flags & !record_flags::HAS_GROUP,
                 self.ts_ms,
                 self.tenant_id,
                 self.stream_id,
@@ -284,7 +291,7 @@ impl TapeRecord {
                 buf,
             )
         } else {
-            TapeRecordBuilder::new(self.kind, self.ts_ms)
+            let mut b = TapeRecordBuilder::new(self.kind, self.ts_ms)
                 .flags(self.flags)
                 .tenant(self.tenant_id)
                 .stream(self.stream_id)
@@ -292,8 +299,9 @@ impl TapeRecord {
                 .actions(&self.actions)
                 .hidden(&self.hidden)
                 .cont_targets(&self.cont_targets)
-                .reward(self.reward)
-                .encode_into(buf)
+                .reward(self.reward);
+            b.group_id = self.group_id;
+            b.encode_into(buf)
         }
     }
 
@@ -318,6 +326,7 @@ impl TapeRecord {
             actions,
             hidden,
             cont_targets,
+            group_id: view.group_id(),
             reward: view.reward,
         })
     }
@@ -718,6 +727,8 @@ pub struct TapeRecordBuilder<'a> {
     pub logits: &'a [f32],
     pub decision_seq: Option<u64>,
     pub cont_targets: &'a [f32],
+    /// `#[watt(group)]` id (`HAS_GROUP`).
+    pub group_id: Option<u64>,
     pub reward: f32,
 }
 
@@ -739,6 +750,7 @@ impl<'a> TapeRecordBuilder<'a> {
             logits: &[],
             decision_seq: None,
             cont_targets: &[],
+            group_id: None,
             reward: 0.0,
         }
     }
@@ -821,6 +833,14 @@ impl<'a> TapeRecordBuilder<'a> {
         self
     }
 
+    /// Attach the event's group id (`HAS_GROUP`).
+    #[inline]
+    #[must_use]
+    pub const fn group(mut self, group_id: u64) -> Self {
+        self.group_id = Some(group_id);
+        self
+    }
+
     #[inline]
     #[must_use]
     pub const fn reward(mut self, reward: f32) -> Self {
@@ -849,7 +869,8 @@ impl<'a> TapeRecordBuilder<'a> {
                 | record_flags::HAS_EMB_I8
                 | record_flags::HAS_LOGITS
                 | record_flags::HAS_DECISION_SEQ
-                | record_flags::HAS_CONT_TARGETS);
+                | record_flags::HAS_CONT_TARGETS
+                | record_flags::HAS_GROUP);
         if has_schema {
             flags |= record_flags::HAS_SCHEMA_HASH;
         }
@@ -864,6 +885,9 @@ impl<'a> TapeRecordBuilder<'a> {
         }
         if has_cont {
             flags |= record_flags::HAS_CONT_TARGETS;
+        }
+        if self.group_id.is_some() {
+            flags |= record_flags::HAS_GROUP;
         }
         let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
         let logits_bytes = if has_logits {
@@ -883,7 +907,8 @@ impl<'a> TapeRecordBuilder<'a> {
             + emb_bytes
             + logits_bytes
             + if has_seq { 8 } else { 0 }
-            + cont_bytes;
+            + cont_bytes
+            + if self.group_id.is_some() { 8 } else { 0 };
         buf.resize(total, 0);
         buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
         let mut pos = 4 + write_wt02_body(
@@ -931,6 +956,10 @@ impl<'a> TapeRecordBuilder<'a> {
                 &mut buf[pos..pos + self.cont_targets.len() * 4],
                 self.cont_targets,
             );
+            pos += self.cont_targets.len() * 4;
+        }
+        if let Some(g) = self.group_id {
+            buf[pos..pos + 8].copy_from_slice(&g.to_le_bytes());
         }
         Ok(())
     }
@@ -951,6 +980,7 @@ pub struct TapeRecordRef<'a> {
     logits_bytes: &'a [u8],
     decision_seq: Option<u64>,
     cont_targets_bytes: &'a [u8],
+    group_id: Option<u64>,
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -1090,9 +1120,20 @@ impl<'a> TapeRecordRef<'a> {
             if bytes.len() < cursor + cbytes {
                 return Err(TapeError::Truncated);
             }
-            &bytes[cursor..cursor + cbytes]
+            let slice = &bytes[cursor..cursor + cbytes];
+            cursor += cbytes;
+            slice
         } else {
             &bytes[0..0]
+        };
+        let group_id = if (flags & record_flags::HAS_GROUP) != 0 {
+            let b: [u8; 8] = bytes
+                .get(cursor..cursor + 8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(TapeError::Truncated)?;
+            Some(u64::from_le_bytes(b))
+        } else {
+            None
         };
 
         Ok(Self {
@@ -1108,6 +1149,7 @@ impl<'a> TapeRecordRef<'a> {
             logits_bytes,
             decision_seq,
             cont_targets_bytes,
+            group_id,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
@@ -1119,6 +1161,21 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn decision_seq(&self) -> Option<u64> {
         self.decision_seq
+    }
+
+    /// The event's `#[watt(group)]` id (`Some` when `HAS_GROUP` is set).
+    #[inline]
+    #[must_use]
+    pub const fn group_id(&self) -> Option<u64> {
+        self.group_id
+    }
+
+    /// `true` when the record is in the project-wide global stream (`GLOBAL`; ignore
+    /// `tenant_id`).
+    #[inline]
+    #[must_use]
+    pub const fn is_global(&self) -> bool {
+        (self.flags & record_flags::GLOBAL) != 0
     }
 
     /// Number of native `f32` continuous regression targets carried in this `WT02` record (`0` if absent).
@@ -2131,4 +2188,59 @@ pub fn export_train_val_only(
 ) -> io::Result<Vec<PathBuf>> {
     let (train_val, _lockbox) = split_train_val_and_lockbox_shards(dir, lockbox_days)?;
     Ok(train_val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_and_global_round_trip_and_old_records_stay_readable() {
+        let mut buf = Vec::new();
+        let emb = [1i8, -2, 3];
+        TapeRecordBuilder::new(RecordKind::Event, 42)
+            .flags(record_flags::GLOBAL)
+            .tenant(7)
+            .stream(3)
+            .schema_hash(0xabcd)
+            .features(&[1.0, 2.0])
+            .emb_i8(0.5, &emb)
+            .cont_targets(&[9.0])
+            .group(0xdead_beef_0000_0001)
+            .encode_into(&mut buf)
+            .unwrap();
+        let r = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(r.group_id(), Some(0xdead_beef_0000_0001));
+        assert!(r.is_global());
+        assert_eq!((r.schema_hash(), r.num_cont_targets()), (0xabcd, 1));
+        assert_eq!(r.emb_i8_raw().map(|e| e.1.len()), Some(3));
+        assert_eq!(r.feature(1), Some(2.0));
+        assert_eq!(
+            TapeRecordRef::decode(&buf[..buf.len() - 1]).err(),
+            Some(TapeError::Truncated)
+        );
+        // Owned round trip keeps the group.
+        let owned = TapeRecord::decode(&buf).unwrap();
+        let mut again = Vec::new();
+        owned.encode_into(&mut again).unwrap();
+        let back = TapeRecord::decode(&again).unwrap();
+        assert_eq!(
+            (back.group_id, back.cont_targets),
+            (Some(0xdead_beef_0000_0001), vec![9.0])
+        );
+        // A record written before bits 10/11 existed: no group, not global.
+        TapeRecordBuilder::new(RecordKind::Event, 42)
+            .tenant(7)
+            .features(&[1.0])
+            .encode_into(&mut buf)
+            .unwrap();
+        let old = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!((old.group_id(), old.is_global()), (None, false));
+        // A stray HAS_GROUP flag without a group is cleared by the builder.
+        TapeRecordBuilder::new(RecordKind::Event, 42)
+            .flags(record_flags::HAS_GROUP)
+            .encode_into(&mut buf)
+            .unwrap();
+        assert_eq!(TapeRecordRef::decode(&buf).unwrap().group_id(), None);
+    }
 }

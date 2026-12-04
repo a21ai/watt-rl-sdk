@@ -24,10 +24,11 @@
 
 use std::fmt;
 
-pub use watt_client::{BuiltTape, Project, Synced};
+pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event};
 pub use watt_rl_sdk::mind::{Head, Mind};
+pub use watt_rl_sdk::schema::spec::Scope;
 
 /// Paths the derives expand to. Not part of the API.
 #[doc(hidden)]
@@ -85,7 +86,7 @@ pub fn occurs<K: Category>(k: K) -> Occurs {
 /// A numeric field of future events (then `.sum()`/`.mean()`/... and a window).
 #[must_use]
 pub fn value(field: &str) -> Outcome {
-    Outcome(format!("value({field})"))
+    Outcome::new(format!("value({field})"))
 }
 
 impl Occurs {
@@ -115,7 +116,7 @@ impl Occurs {
         }
     }
     fn outcome(&self) -> Outcome {
-        Outcome(format!("occurs({})", self.pattern()))
+        Outcome::new(format!("occurs({})", self.pattern()))
     }
     /// Within `d` ms after the event.
     #[must_use]
@@ -134,13 +135,38 @@ impl Occurs {
     }
 }
 
-/// A declared outcome query (the text `watt-train` parses).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome(String);
+/// A declared outcome query (the text `watt-train` parses) and its quantile levels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    query: String,
+    quantiles: Vec<f64>,
+}
+
+impl From<Outcome> for OutcomeQuery {
+    fn from(o: Outcome) -> Self {
+        Self {
+            query: o.query,
+            quantiles: o.quantiles,
+        }
+    }
+}
 
 impl Outcome {
+    const fn new(query: String) -> Self {
+        Self {
+            query,
+            quantiles: Vec::new(),
+        }
+    }
     fn push(mut self, s: &str) -> Self {
-        self.0.push_str(s);
+        self.query.push_str(s);
+        self
+    }
+    /// Number outcomes: predict these calibrated quantile levels (each in `(0, 1)`, strictly
+    /// increasing), e.g. `.quantiles(&[0.1, 0.5, 0.9])`. Checked at spec time.
+    #[must_use]
+    pub fn quantiles(mut self, levels: &[f64]) -> Self {
+        self.quantiles = levels.to_vec();
         self
     }
     #[must_use]
@@ -199,6 +225,6 @@ impl Outcome {
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.query)
     }
 }

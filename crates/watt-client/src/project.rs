@@ -19,7 +19,9 @@
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::event::{schema_of, Category, Event};
-use watt_rl_sdk::schema::spec::{ActDef, OutcomeDef, ProjectSpec};
+use watt_rl_sdk::schema::spec::{
+    ActDef, FactorDef, OutcomeDef, ParamPrior, ProjectSpec, RankDef, Scope, SimulatorDef,
+};
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent};
 
 use crate::auth::WattConfig;
@@ -28,15 +30,81 @@ use crate::dataset::{IncrementalDataset, R2Config, R2Publisher};
 use crate::r2_store::ContentStore;
 use crate::tape_builder::BuiltTape;
 
-/// A project: events + outcomes/acts + latency budget. `I` is the event iterator.
-pub struct Project<I = ()> {
+/// A project: events + outcomes/acts/ranks + latency budget. `I` is the event iterator, `G`
+/// the global event source ([`Project::global`]).
+pub struct Project<I = (), G = NoGlobal> {
     project: String,
     model: String,
     events: I,
+    global: G,
     outcomes: Vec<OutcomeDef>,
     acts: Vec<ActDef>,
+    ranks: Vec<RankDef>,
+    simulator: Option<SimulatorDef>,
     latency_us: Option<u32>,
     work_dir: PathBuf,
+}
+
+/// What [`Project::outcome`] takes: a query (text, or the `watt` builder) and, for number
+/// outcomes, the quantile levels to predict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutcomeQuery {
+    pub query: String,
+    pub quantiles: Vec<f64>,
+}
+
+impl From<&str> for OutcomeQuery {
+    fn from(q: &str) -> Self {
+        Self {
+            query: q.to_string(),
+            quantiles: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for OutcomeQuery {
+    fn from(query: String) -> Self {
+        Self {
+            query,
+            quantiles: Vec::new(),
+        }
+    }
+}
+
+/// One factor of a factored act: `field` (a category) holds the choice, one of `choices`.
+#[must_use]
+pub fn factor<C: Category>(field: &str, choices: &[C]) -> FactorDef {
+    FactorDef {
+        field: field.to_string(),
+        choices: choices.iter().map(|c| variant(*c).to_string()).collect(),
+    }
+}
+
+fn variant<C: Category>(c: C) -> &'static str {
+    C::VARIANTS[usize::from(c.index())]
+}
+
+/// No global stream (the default).
+pub struct NoGlobal;
+
+/// A global event source (see [`Project::global`]).
+pub struct Global<J>(J);
+
+/// A source of global events of type `E`: [`NoGlobal`] or [`Global`].
+pub trait GlobalEvents<'a, E: 'a> {
+    fn into_events(self) -> Vec<&'a E>;
+}
+
+impl<'a, E: 'a> GlobalEvents<'a, E> for NoGlobal {
+    fn into_events(self) -> Vec<&'a E> {
+        Vec::new()
+    }
+}
+
+impl<'a, E: 'a, J: IntoIterator<Item = &'a E>> GlobalEvents<'a, E> for Global<J> {
+    fn into_events(self) -> Vec<&'a E> {
+        self.0.into_iter().collect()
+    }
 }
 
 /// The result of [`Project::sync`].
@@ -47,7 +115,7 @@ pub struct Synced {
     pub dataset: DatasetEvent,
 }
 
-impl Project<()> {
+impl Project<(), NoGlobal> {
     #[must_use]
     pub fn new(project: impl Into<String>, model: impl Into<String>) -> Self {
         let project = project.into();
@@ -64,35 +132,63 @@ impl Project<()> {
             project,
             model: model.into(),
             events: (),
+            global: NoGlobal,
             outcomes: Vec::new(),
             acts: Vec::new(),
+            ranks: Vec::new(),
+            simulator: None,
             latency_us: None,
             work_dir,
         }
     }
 }
 
-impl<I> Project<I> {
-    /// The project's events in stream order (`&E` items, `E: Event`).
+impl<I, G> Project<I, G> {
+    /// The project's events in stream order (`&E` items, `E: Event`), time-ordered per entity.
     #[must_use]
-    pub fn events<J>(self, events: J) -> Project<J> {
+    pub fn events<J>(self, events: J) -> Project<J, G> {
         Project {
             project: self.project,
             model: self.model,
             events,
+            global: self.global,
             outcomes: self.outcomes,
             acts: self.acts,
+            ranks: self.ranks,
+            simulator: self.simulator,
             latency_us: self.latency_us,
             work_dir: self.work_dir,
         }
     }
 
-    /// Declare an outcome (one model head): `name` and a query over future events.
+    /// Global events (same `Event` type): the project-wide stream every entity's memory reads
+    /// (market ticks, fleet state). Interleaved with the events by time on the tape (flag
+    /// `GLOBAL`); act rewards read it with `.scope(Scope::Global)`.
     #[must_use]
-    pub fn outcome(mut self, name: impl Into<String>, query: impl ToString) -> Self {
+    pub fn global<J>(self, global: J) -> Project<I, Global<J>> {
+        Project {
+            project: self.project,
+            model: self.model,
+            events: self.events,
+            global: Global(global),
+            outcomes: self.outcomes,
+            acts: self.acts,
+            ranks: self.ranks,
+            simulator: self.simulator,
+            latency_us: self.latency_us,
+            work_dir: self.work_dir,
+        }
+    }
+
+    /// Declare an outcome (one model head): `name` and a query over future events (with
+    /// `.quantiles([..])` from the `watt` builder for calibrated number outcomes).
+    #[must_use]
+    pub fn outcome(mut self, name: impl Into<String>, query: impl Into<OutcomeQuery>) -> Self {
+        let q = query.into();
         self.outcomes.push(OutcomeDef {
             name: name.into(),
-            query: query.to_string(),
+            query: q.query,
+            quantiles: q.quantiles,
         });
         self
     }
@@ -110,16 +206,105 @@ impl<I> Project<I> {
     ) -> Self {
         self.acts.push(ActDef {
             name: name.into(),
-            kind: K::VARIANTS[usize::from(decision.index())].to_string(),
+            kind: variant(decision).to_string(),
             field: field.to_string(),
-            choices: choices
-                .iter()
-                .map(|c| C::VARIANTS[usize::from(c.index())].to_string())
-                .collect(),
+            choices: choices.iter().map(|c| variant(*c).to_string()).collect(),
+            factors: Vec::new(),
             reward: reward.to_string(),
+            scope: Scope::Entity,
             propensity: None,
         });
         self
+    }
+
+    /// Declare a factored (multi-discrete) action: one choice per [`factor`], taken jointly at
+    /// events of `decision`; `reward` is a query evaluated at the decision.
+    #[must_use]
+    pub fn factored_act<K: Category>(
+        mut self,
+        name: impl Into<String>,
+        decision: K,
+        factors: &[FactorDef],
+        reward: impl ToString,
+    ) -> Self {
+        self.acts.push(ActDef {
+            name: name.into(),
+            kind: variant(decision).to_string(),
+            field: String::new(),
+            choices: Vec::new(),
+            factors: factors.to_vec(),
+            reward: reward.to_string(),
+            scope: Scope::Entity,
+            propensity: None,
+        });
+        self
+    }
+
+    /// The stream the last declared act's reward reads: the entity's (default), its group's
+    /// or the global stream.
+    #[must_use]
+    pub fn scope(mut self, scope: Scope) -> Self {
+        if let Some(a) = self.acts.last_mut() {
+            a.scope = scope;
+        }
+        self
+    }
+
+    /// Declare a ranking: at `decision` events the model scores the `candidate` events that
+    /// share the decision's `#[watt(group)]` id; a candidate's label is `relevance` evaluated
+    /// at the candidate.
+    #[must_use]
+    pub fn rank<D: Category, C: Category>(
+        mut self,
+        name: impl Into<String>,
+        decision: D,
+        candidate: C,
+        relevance: impl ToString,
+    ) -> Self {
+        self.ranks.push(RankDef {
+            name: name.into(),
+            decision: variant(decision).to_string(),
+            candidate: variant(candidate).to_string(),
+            relevance: relevance.to_string(),
+        });
+        self
+    }
+
+    /// Simulator mode: the CABI cartridge `name` is an environment for the acts.
+    #[must_use]
+    pub fn simulator(mut self, name: &str) -> Self {
+        self.sim().name = name.to_string();
+        self
+    }
+
+    /// The simulator's per-step reward terms (reported per term).
+    #[must_use]
+    pub fn reward_terms(mut self, terms: &[&str]) -> Self {
+        self.sim()
+            .reward_terms
+            .extend(terms.iter().map(|t| (*t).to_string()));
+        self
+    }
+
+    /// A planner-sweepable simulator parameter with its prior (`lo <= center <= hi`).
+    #[must_use]
+    pub fn curriculum(mut self, name: &str, center: f64, lo: f64, hi: f64) -> Self {
+        self.sim().curriculum.push(ParamPrior {
+            name: name.to_string(),
+            center,
+            lo,
+            hi,
+        });
+        self
+    }
+
+    /// The simulator being declared (an unnamed one fails validation).
+    fn sim(&mut self) -> &mut SimulatorDef {
+        self.simulator.get_or_insert_with(|| SimulatorDef {
+            name: String::new(),
+            reward_terms: Vec::new(),
+            curriculum: Vec::new(),
+        })
     }
 
     /// Per-event CPU latency budget (milliseconds); sizes the backbone.
@@ -139,7 +324,7 @@ impl<I> Project<I> {
     /// The spec for event type `E` (text width `emb_dim`), validated.
     ///
     /// # Errors
-    /// An invalid outcome, act or name.
+    /// An invalid outcome, act, rank, simulator or name.
     pub fn spec<E: Event>(&self, emb_dim: usize) -> Result<ProjectSpec, String> {
         let spec = ProjectSpec {
             schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
@@ -148,6 +333,8 @@ impl<I> Project<I> {
             events: schema_of::<E>(emb_dim),
             outcomes: self.outcomes.clone(),
             acts: self.acts.clone(),
+            ranks: self.ranks.clone(),
+            simulator: self.simulator.clone(),
             latency_us: self.latency_us,
         };
         spec.validate().map_err(|e| e.to_string())?;
@@ -155,32 +342,32 @@ impl<I> Project<I> {
     }
 }
 
-impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>> Project<I> {
+impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> Project<I, G> {
     /// Build the tape under `dir` and its spec, with no network.
     ///
     /// # Errors
-    /// See [`BuiltTape::build`] and [`Self::spec`].
+    /// See [`BuiltTape::build_with_global`] and [`Self::spec`].
     pub fn build_local(self, dir: &Path) -> Result<(ProjectSpec, BuiltTape), String> {
-        let Self {
-            project,
-            model,
-            events,
-            outcomes,
-            acts,
-            latency_us,
-            work_dir,
-        } = self;
-        let tape = BuiltTape::build(&project, &model, events, dir)?;
-        let spec = Project {
-            project,
-            model,
+        let rest = Project {
+            project: self.project,
+            model: self.model,
             events: (),
-            outcomes,
-            acts,
-            latency_us,
-            work_dir,
-        }
-        .spec::<E>(tape.emb_dim)?;
+            global: NoGlobal,
+            outcomes: self.outcomes,
+            acts: self.acts,
+            ranks: self.ranks,
+            simulator: self.simulator,
+            latency_us: self.latency_us,
+            work_dir: self.work_dir,
+        };
+        let tape = BuiltTape::build_with_global(
+            &rest.project,
+            &rest.model,
+            self.events,
+            self.global.into_events(),
+            dir,
+        )?;
+        let spec = rest.spec::<E>(tape.emb_dim)?;
         Ok((spec, tape))
     }
 

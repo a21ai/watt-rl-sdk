@@ -57,6 +57,8 @@ enum Out {
     Number,
     /// Per-choice scores.
     Choices(u16),
+    /// A raw score (rank heads: a candidate's relevance score).
+    Score,
 }
 
 #[derive(Debug, Clone)]
@@ -237,13 +239,22 @@ impl Mind {
             off += 1;
         }
         for a in &spec.acts {
-            let n = u16::try_from(a.choices.len()).map_err(|_| bad("too many choices".into()))?;
+            // Factored acts: every factor's choices, concatenated.
+            let n = u16::try_from(a.width()).map_err(|_| bad("too many choices".into()))?;
             heads.push(HeadMeta {
                 name: a.name.clone(),
                 out: Out::Choices(n),
                 off,
             });
             off += usize::from(n);
+        }
+        for r in &spec.ranks {
+            heads.push(HeadMeta {
+                name: r.name.clone(),
+                out: Out::Score,
+                off,
+            });
+            off += 1;
         }
         let shards = SHARDS;
         let cap = max_entities.div_ceil(shards).max(1);
@@ -405,6 +416,7 @@ impl Mind {
                             let mid = out.get(out.len() / 2).copied().unwrap_or(f32::NAN);
                             cache[m.off] = symexp(mid);
                         }
+                        Out::Score => cache[m.off] = out.first().copied().unwrap_or(f32::NAN),
                         Out::Choices(n) => {
                             let n = usize::from(n).min(out.len());
                             cache[m.off..m.off + n].copy_from_slice(&out[..n]);
