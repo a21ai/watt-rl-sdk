@@ -21,6 +21,7 @@ pub mod embed;
 pub mod env;
 pub mod event;
 pub mod events;
+mod head_ext;
 pub mod math;
 pub mod meta;
 pub mod mind;

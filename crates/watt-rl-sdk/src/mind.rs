@@ -13,18 +13,32 @@
 //! preallocated bounded slab with CLOCK eviction; the champion sits behind an
 //! `RwLock<Arc<_>>` that readers clone (no allocation) and [`Mind::install`] swaps. Decision
 //! samples go to a bounded ring that [`Mind::drain`] empties off the hot path.
+//!
+//! Head extensions switch on when the champion export carries them
+//! ([`watt_train_schema::export`]); a champion without them behaves exactly as before:
+//! - quantile heads: [`Mind::quantile`], [`Mind::interval`], [`Mind::quantiles`] (`p` = the
+//!   median);
+//! - action-conditioned Q + V: [`Mind::choose`] takes `argmax Q`, [`Mind::value`],
+//!   [`Mind::advantage`];
+//! - calibration temperature: logits / `T` before sigmoid ([`Mind::p`]) or softmax
+//!   ([`Mind::probs`]);
+//! - group / global memory: a group-scoped act reads the state of the entity's group (stepped
+//!   by every event carrying that group id), a global-scoped act the state stepped by
+//!   [`Mind::observe_global`].
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::ProjectSpec;
+use watt_train_schema::spec::{ProjectSpec, Scope};
 
 use crate::event::Event;
 use crate::events::EventInput;
+use crate::head_ext::{self, Monotone};
 use crate::math::binary_prob;
 use crate::math::symexp;
+use crate::multihead::DecisionHead;
 use crate::policy::PolicyError;
 use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 
@@ -61,12 +75,164 @@ enum Out {
     Score,
 }
 
+/// A head as the spec declares it.
 #[derive(Debug, Clone)]
 struct HeadMeta {
     name: String,
     out: Out,
-    /// Offset into an entity's cache.
+    /// Number outcomes: the spec's quantile levels (empty = median only).
+    levels: Vec<f64>,
+    /// Acts: the spec's reward scope.
+    scope: Scope,
+}
+
+/// A head as one champion serves it: where it sits in an entity's cache and which export
+/// extensions it carries.
+#[derive(Debug)]
+struct Plan {
+    /// Offset into a slot's cache. Layout: bool / score / plain number `[v]`; quantile number
+    /// `[q_0..q_n]`; act `[logits/T ..n]`, then with Q `[Q ..n][V]`.
     off: usize,
+    /// Calibration temperature (logits are divided by it).
+    temp: Option<f32>,
+    /// Quantile head: the monotone transform (levels from the spec).
+    quant: Option<Monotone>,
+    q: Option<DecisionHead>,
+    v: Option<DecisionHead>,
+    /// The state this head reads (the export's scope; `Entity` when absent).
+    scope: Scope,
+}
+
+impl Plan {
+    /// Cache the head's outputs from its raw `out` (`0` allocations).
+    #[inline]
+    fn write(&self, m: &HeadMeta, out: &[f32], cache: &mut [f32]) {
+        let o = self.off;
+        match m.out {
+            Out::Bool => {
+                cache[o] = match self.temp {
+                    None => binary_prob(out),
+                    Some(t) => binary_prob_t(out, t),
+                };
+            }
+            Out::Number => match self.quant {
+                None => {
+                    let mid = out.get(out.len() / 2).copied().unwrap_or(f32::NAN);
+                    cache[o] = symexp(mid);
+                }
+                Some(mono) => {
+                    let n = m.levels.len().min(out.len());
+                    let dst = &mut cache[o..o + n];
+                    mono.apply(&out[..n], dst);
+                    for v in dst {
+                        *v = symexp(*v);
+                    }
+                }
+            },
+            Out::Score => cache[o] = out.first().copied().unwrap_or(f32::NAN),
+            Out::Choices(n) => {
+                let n = usize::from(n).min(out.len());
+                let dst = &mut cache[o..o + n];
+                match self.temp {
+                    None => dst.copy_from_slice(&out[..n]),
+                    Some(t) => {
+                        for (d, &v) in dst.iter_mut().zip(&out[..n]) {
+                            *d = v / t;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cache Q(s, ·) and V(s) from the trunk features `x` (act heads with Q; `0` allocations).
+    #[inline]
+    fn write_qv(&self, m: &HeadMeta, x: &[f32], cache: &mut [f32]) {
+        let (Out::Choices(n), Some(q)) = (m.out, &self.q) else {
+            return;
+        };
+        let n = usize::from(n);
+        let (logits, rest) = cache[self.off..self.off + 2 * n + 1].split_at_mut(n);
+        let (qs, v) = rest.split_at_mut(n);
+        q.project(x, qs);
+        v[0] = match &self.v {
+            Some(vh) => {
+                let mut o = [0.0f32];
+                vh.project(x, &mut o);
+                o[0]
+            }
+            None => policy_mean(logits, qs),
+        };
+    }
+
+    /// The head's cached value behind [`Mind::p`] (the median for quantile heads).
+    #[inline]
+    fn primary(&self, m: &HeadMeta, cache: &[f32]) -> f32 {
+        match (m.out, self.quant) {
+            (Out::Number, Some(_)) => interp(&m.levels, self.quantile_values(m, cache), 0.5),
+            _ => cache[self.off],
+        }
+    }
+
+    #[inline]
+    fn quantile_values<'a>(&self, m: &HeadMeta, cache: &'a [f32]) -> &'a [f32] {
+        &cache[self.off..self.off + m.levels.len()]
+    }
+}
+
+/// [`binary_prob`] of `out / t`.
+#[inline]
+fn binary_prob_t(out: &[f32], t: f32) -> f32 {
+    match out {
+        [z] => binary_prob(&[z / t]),
+        [a, b, ..] => binary_prob(&[a / t, b / t]),
+        [] => f32::NAN,
+    }
+}
+
+/// `Σ softmax(logits) · q` (`0` allocations).
+#[inline]
+fn policy_mean(logits: &[f32], q: &[f32]) -> f32 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let (mut num, mut den) = (0.0f32, 0.0f32);
+    for (&l, &qv) in logits.iter().zip(q) {
+        let w = (l - max).exp();
+        num += w * qv;
+        den += w;
+    }
+    num / den
+}
+
+/// Linear interpolation of quantile values `vals` at level `q` (clamped to the end levels).
+/// Levels compare in `f32`, so `q = 0.9` hits the level `0.9` exactly.
+#[inline]
+fn interp(levels: &[f64], vals: &[f32], q: f32) -> f32 {
+    let n = levels.len().min(vals.len());
+    if n == 0 {
+        return f32::NAN;
+    }
+    let lv = |i: usize| levels[i] as f32;
+    if q <= lv(0) {
+        return vals[0];
+    }
+    if q >= lv(n - 1) {
+        return vals[n - 1];
+    }
+    let i = (1..n).find(|&i| lv(i) > q).unwrap_or(n - 1);
+    let w = (q - lv(i - 1)) / (lv(i) - lv(i - 1));
+    vals[i - 1] + w * (vals[i] - vals[i - 1])
+}
+
+/// Index of the largest finite value.
+#[inline]
+fn argmax(scores: &[f32]) -> Option<u16> {
+    let best = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(b.1))?
+        .0;
+    u16::try_from(best).ok()
 }
 
 /// One decision sample for reporting.
@@ -82,6 +248,13 @@ pub struct Sample {
 struct Champion {
     policy: RuntimePolicy,
     generation: u64,
+    plans: Vec<Plan>,
+    cache_width: usize,
+    /// Any head carries Q (step the Q/V projections).
+    qv: bool,
+    /// Any head reads group / global state.
+    group: bool,
+    global: bool,
 }
 
 /// FNV-style hasher for `u64` keys (no SipHash on the hot path).
@@ -104,14 +277,22 @@ impl Hasher for U64Hasher {
 
 type Slots = HashMap<u64, usize, BuildHasherDefault<U64Hasher>>;
 
+/// A bounded slab of recurrent states keyed by `u64` (entities, groups, or the one global
+/// stream).
 struct Shard {
     generation: u64,
+    /// The champion the slab was built for (its plans give the cache layout).
+    ch: Option<Arc<Champion>>,
+    cap: usize,
+    cw: usize,
     slots: Slots,
     keys: Vec<u64>,
     states: Vec<RuntimeState>,
     last_ts: Vec<i64>,
     referenced: Vec<bool>,
-    /// `cap × cache_width` head outputs.
+    /// The entity's last seen group id (entity slabs).
+    group: Vec<Option<u64>>,
+    /// `cap × cw` head outputs.
     cache: Vec<f32>,
     hand: usize,
     obs: Vec<f32>,
@@ -120,14 +301,18 @@ struct Shard {
 }
 
 impl Shard {
-    fn empty() -> Self {
+    fn empty(cap: usize) -> Self {
         Self {
             generation: u64::MAX,
+            ch: None,
+            cap,
+            cw: 1,
             slots: Slots::default(),
             keys: Vec::new(),
             states: Vec::new(),
             last_ts: Vec::new(),
             referenced: Vec::new(),
+            group: Vec::new(),
             cache: Vec::new(),
             hand: 0,
             obs: Vec::new(),
@@ -137,8 +322,9 @@ impl Shard {
     }
 
     /// (Re)build for a champion: preallocate every slot so the hot path never allocates.
-    fn reset(&mut self, ch: &Champion, cap: usize, cache_width: usize, emb_dim: usize) {
+    fn reset(&mut self, ch: &Arc<Champion>, emb_dim: usize) {
         let p = &ch.policy;
+        let cap = self.cap;
         let width = (0..p.num_heads())
             .filter_map(|h| p.head_output_dim(h))
             .max()
@@ -146,21 +332,24 @@ impl Shard {
             .max(p.output_dim())
             .max(1);
         self.generation = ch.generation;
+        self.ch = Some(Arc::clone(ch));
+        self.cw = ch.cache_width;
         self.slots = Slots::with_capacity_and_hasher(cap, BuildHasherDefault::default());
         self.keys = vec![0; cap];
         self.states = (0..cap).map(|_| p.new_state(1)).collect();
         self.last_ts = vec![0; cap];
         self.referenced = vec![false; cap];
-        self.cache = vec![f32::NAN; cap * cache_width];
+        self.group = vec![None; cap];
+        self.cache = vec![f32::NAN; cap * self.cw];
         self.hand = 0;
         self.obs = vec![0.0; p.input_dim()];
         self.emb = Vec::with_capacity(emb_dim);
         self.scratch = vec![0.0; width];
     }
 
-    /// Slot of `entity` and the seconds since its previous event (`0` when new).
-    fn slot(&mut self, entity: u64, ts_ms: i64, cache_width: usize) -> (usize, f32) {
-        if let Some(&s) = self.slots.get(&entity) {
+    /// Slot of `key` and the seconds since its previous event (`0` when new).
+    fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
+        if let Some(&s) = self.slots.get(&key) {
             let dt = ts_ms.saturating_sub(self.last_ts[s]).max(0) as f32 / 1000.0;
             self.last_ts[s] = ts_ms;
             self.referenced[s] = true;
@@ -182,13 +371,21 @@ impl Shard {
                 }
             }
         };
-        self.slots.insert(entity, s);
-        self.keys[s] = entity;
+        self.slots.insert(key, s);
+        self.keys[s] = key;
         self.states[s].reset();
         self.last_ts[s] = ts_ms;
         self.referenced[s] = true;
-        self.cache[s * cache_width..(s + 1) * cache_width].fill(f32::NAN);
+        self.group[s] = None;
+        let cw = self.cw;
+        self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
         (s, 0.0)
+    }
+
+    /// The cache of slot `s`.
+    #[inline]
+    fn cache_of(&self, s: usize) -> &[f32] {
+        &self.cache[s * self.cw..(s + 1) * self.cw]
     }
 }
 
@@ -198,22 +395,32 @@ struct Ring {
     len: usize,
 }
 
+#[inline]
+fn lock(m: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The global stream's key in its one-slot slab.
+const GLOBAL_KEY: u64 = 0;
+
 /// The one runtime (see the module docs).
 pub struct Mind {
     heads: Vec<HeadMeta>,
-    cache_width: usize,
     obs_dim: usize,
     emb_dim: usize,
-    cap: usize,
     budget: ComputeBudget,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
+    /// Group states (built only for a champion with a group-scoped head).
+    groups: Vec<Mutex<Shard>>,
+    /// The global stream's state (built only for a champion with a global-scoped head).
+    global: Mutex<Shard>,
     ring: Mutex<Ring>,
 }
 
 impl Mind {
     /// A runtime for `spec` serving `champion` (SDK safetensors or WRL6), holding at most
-    /// `max_entities` entity states.
+    /// `max_entities` entity states (and as many group states).
     ///
     /// # Errors
     /// A bad checkpoint or one whose heads/input do not match the spec.
@@ -224,7 +431,6 @@ impl Mind {
     ) -> Result<Self, PolicyError> {
         let bad = |m: String| PolicyError::InvalidShape(m);
         let mut heads = Vec::new();
-        let mut off = 0usize;
         for o in &spec.outcomes {
             let t = Query::parse(&o.query).map_err(bad)?.value_type();
             let out = match t {
@@ -234,9 +440,9 @@ impl Mind {
             heads.push(HeadMeta {
                 name: o.name.clone(),
                 out,
-                off,
+                levels: o.quantiles.clone(),
+                scope: Scope::Entity,
             });
-            off += 1;
         }
         for a in &spec.acts {
             // Factored acts: every factor's choices, concatenated.
@@ -244,40 +450,37 @@ impl Mind {
             heads.push(HeadMeta {
                 name: a.name.clone(),
                 out: Out::Choices(n),
-                off,
+                levels: Vec::new(),
+                scope: a.scope,
             });
-            off += usize::from(n);
         }
         for r in &spec.ranks {
             heads.push(HeadMeta {
                 name: r.name.clone(),
                 out: Out::Score,
-                off,
+                levels: Vec::new(),
+                scope: Scope::Entity,
             });
-            off += 1;
         }
-        let shards = SHARDS;
-        let cap = max_entities.div_ceil(shards).max(1);
-        let mind = Self {
+        let obs_dim = spec.events.obs_dim as usize;
+        let mut first = Self::build(&heads, champion, obs_dim, None)?;
+        first.generation = 1;
+        let cap = max_entities.div_ceil(SHARDS).max(1);
+        Ok(Self {
             heads,
-            cache_width: off.max(1),
-            obs_dim: spec.events.obs_dim as usize,
+            obs_dim,
             emb_dim: spec.events.emb_dim as usize,
-            cap,
             budget: ComputeBudget::default(),
-            champion: RwLock::new(Arc::new(Champion {
-                policy: Self::load(champion, spec.events.obs_dim as usize, None)?,
-                generation: 1,
-            })),
-            shards: (0..shards).map(|_| Mutex::new(Shard::empty())).collect(),
+            champion: RwLock::new(Arc::new(first)),
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
+            groups: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
+            global: Mutex::new(Shard::empty(1)),
             ring: Mutex::new(Ring {
                 buf: Vec::with_capacity(RING),
                 next: 0,
                 len: 0,
             }),
-        };
-        mind.check(&mind.current().policy)?;
-        Ok(mind)
+        })
     }
 
     fn load(bytes: &[u8], obs_dim: usize, loops: Option<u8>) -> Result<RuntimePolicy, PolicyError> {
@@ -288,15 +491,99 @@ impl Mind {
         Ok(p)
     }
 
-    fn check(&self, p: &RuntimePolicy) -> Result<(), PolicyError> {
-        if p.num_heads() != self.heads.len() {
+    /// Load, check against the spec heads and plan a champion (generation `0`).
+    fn build(
+        heads: &[HeadMeta],
+        bytes: &[u8],
+        obs_dim: usize,
+        loops: Option<u8>,
+    ) -> Result<Champion, PolicyError> {
+        let policy = Self::load(bytes, obs_dim, loops)?;
+        Self::check(heads, &policy)?;
+        let widths: Vec<usize> = (0..heads.len())
+            .map(|h| policy.head_output_dim(h).unwrap_or(0))
+            .collect();
+        let ext = head_ext::parse(bytes, policy.hidden(), &widths)?;
+        let mut plans = Vec::with_capacity(heads.len());
+        let mut off = 0usize;
+        for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
+            let bad = |what: &str| {
+                PolicyError::InvalidShape(format!("champion head {k} (`{}`): {what}", m.name))
+            };
+            let act = matches!(m.out, Out::Choices(_));
+            if e.temperature.is_some() && !(act || m.out == Out::Bool) {
+                return Err(bad("temperature needs a bool or act head"));
+            }
+            if (e.q.is_some() || e.v.is_some()) && !act {
+                return Err(bad("q/v need an act head"));
+            }
+            if e.v.is_some() && e.q.is_none() {
+                return Err(bad("v without q"));
+            }
+            let quant = match e.quantiles {
+                None => None,
+                Some((levels, mono)) => {
+                    let same = levels.len() == m.levels.len()
+                        && levels
+                            .iter()
+                            .zip(&m.levels)
+                            .all(|(a, b)| (a - b).abs() < 1e-9);
+                    if m.out != Out::Number || !same {
+                        return Err(bad("exported quantiles do not match the spec's"));
+                    }
+                    if widths[k] != levels.len() {
+                        return Err(bad("quantile head width != number of levels"));
+                    }
+                    Some(mono)
+                }
+            };
+            let scope = match e.scope {
+                None => Scope::Entity,
+                Some(s) if s == m.scope => s,
+                Some(_) => return Err(bad("exported scope does not match the spec's")),
+            };
+            let width = match m.out {
+                Out::Bool | Out::Score => 1,
+                Out::Number => quant.map_or(1, |_| m.levels.len()),
+                Out::Choices(n) => {
+                    let n = usize::from(n);
+                    if e.q.is_some() {
+                        2 * n + 1
+                    } else {
+                        n
+                    }
+                }
+            };
+            plans.push(Plan {
+                off,
+                temp: e.temperature,
+                quant,
+                q: e.q,
+                v: e.v,
+                scope,
+            });
+            off += width;
+        }
+        Ok(Champion {
+            qv: plans.iter().any(|p| p.q.is_some()),
+            group: plans.iter().any(|p| p.scope == Scope::Group),
+            global: plans.iter().any(|p| p.scope == Scope::Global),
+            policy,
+            generation: 0,
+            plans,
+            cache_width: off.max(1),
+        })
+    }
+
+    fn check(heads: &[HeadMeta], p: &RuntimePolicy) -> Result<(), PolicyError> {
+        if p.num_heads() != heads.len() {
             return Err(PolicyError::InvalidShape(format!(
                 "champion has {} heads, spec declares {}",
                 p.num_heads(),
-                self.heads.len()
+                heads.len()
             )));
         }
-        for (i, h) in self.heads.iter().enumerate() {
+        for (i, h) in heads.iter().enumerate() {
             if let Out::Choices(n) = h.out {
                 if p.head_output_dim(i) != Some(usize::from(n)) {
                     return Err(PolicyError::InvalidShape(format!(
@@ -325,14 +612,14 @@ impl Mind {
     /// # Errors
     /// A bad checkpoint or one that does not match the spec.
     pub fn install(&self, bytes: &[u8], loops: Option<u8>) -> Result<u64, PolicyError> {
-        let policy = Self::load(bytes, self.obs_dim, loops)?;
-        self.check(&policy)?;
+        let mut ch = Self::build(&self.heads, bytes, self.obs_dim, loops)?;
         let mut w = self
             .champion
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = w.generation + 1;
-        *w = Arc::new(Champion { policy, generation });
+        ch.generation = w.generation + 1;
+        let generation = ch.generation;
+        *w = Arc::new(ch);
         Ok(generation)
     }
 
@@ -363,12 +650,70 @@ impl Mind {
     }
 
     #[inline]
-    fn shard_of(entity: u64) -> usize {
-        ((entity.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
+    fn shard_of(key: u64) -> usize {
+        ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
+    }
+
+    /// Step `key`'s state in `sh` with `e` as recurrence unit `tenant` and cache every head;
+    /// returns the slot (`0` allocations once `sh` is built).
+    fn step<E: Event>(
+        &self,
+        ch: &Arc<Champion>,
+        sh: &mut Shard,
+        key: u64,
+        tenant: u32,
+        e: &E,
+    ) -> Result<usize, PolicyError> {
+        if sh.generation != ch.generation {
+            sh.reset(ch, self.emb_dim);
+        }
+        let (s, dt_s) = sh.slot(key, e.ts_ms());
+        let Shard {
+            obs,
+            emb,
+            states,
+            cache,
+            scratch,
+            cw,
+            ..
+        } = sh;
+        let n = E::OBS_DIM.min(obs.len());
+        e.encode(&mut obs[..n]);
+        emb.clear();
+        let scale = e.text().map(|(scale, q)| {
+            emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
+            scale
+        });
+        let ev = EventInput {
+            stream_id: e.kind(),
+            tenant_id: tenant,
+            dt_s,
+            emb_i8: scale.map(|sc| (sc, emb.as_slice())),
+        };
+        let cw = *cw;
+        let cache = &mut cache[s * cw..(s + 1) * cw];
+        let state = &mut states[s];
+        let heads = &self.heads;
+        let plans = &ch.plans;
+        ch.policy
+            .step_event(obs, &ev, state, self.budget, scratch, |h, out| {
+                if let (Some(m), Some(p)) = (heads.get(h), plans.get(h)) {
+                    p.write(m, out, cache);
+                }
+            })?;
+        if ch.qv {
+            if let Some(x) = ch.policy.features(state) {
+                for (m, p) in heads.iter().zip(plans) {
+                    p.write_qv(m, x, cache);
+                }
+            }
+        }
+        Ok(s)
     }
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
-    /// [`Self::choose`]. 0 allocations once the entity's shard is built.
+    /// [`Self::choose`]. With a group-scoped head in the champion, the event's group state
+    /// steps too. 0 allocations once the entity's (and group's) shard is built.
     ///
     /// # Errors
     /// A policy step failure.
@@ -376,55 +721,23 @@ impl Mind {
         let ch = self.current();
         let entity = e.entity();
         let ts = e.ts_ms();
-        let first;
-        {
-            let mut guard = self.shards[Self::shard_of(entity)]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = e.group();
+        let first = {
+            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
-            if sh.generation != ch.generation {
-                sh.reset(&ch, self.cap, self.cache_width, self.emb_dim);
+            let s = self.step(&ch, sh, entity, tenant_id(entity), e)?;
+            if group.is_some() {
+                sh.group[s] = group;
             }
-            let (s, dt_s) = sh.slot(entity, ts, self.cache_width);
-            let n = E::OBS_DIM.min(sh.obs.len());
-            e.encode(&mut sh.obs[..n]);
-            sh.emb.clear();
-            let scale = e.text().map(|(scale, q)| {
-                sh.emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
-                scale
-            });
-            let ev = EventInput {
-                stream_id: e.kind(),
-                tenant_id: tenant_id(entity),
-                dt_s,
-                emb_i8: scale.map(|sc| (sc, sh.emb.as_slice())),
-            };
-            let cw = self.cache_width;
-            let cache = &mut sh.cache[s * cw..(s + 1) * cw];
-            let heads = &self.heads;
-            ch.policy.step_event(
-                &sh.obs,
-                &ev,
-                &mut sh.states[s],
-                self.budget,
-                &mut sh.scratch,
-                |h, out| {
-                    let Some(m) = heads.get(h) else { return };
-                    match m.out {
-                        Out::Bool => cache[m.off] = binary_prob(out),
-                        Out::Number => {
-                            let mid = out.get(out.len() / 2).copied().unwrap_or(f32::NAN);
-                            cache[m.off] = symexp(mid);
-                        }
-                        Out::Score => cache[m.off] = out.first().copied().unwrap_or(f32::NAN),
-                        Out::Choices(n) => {
-                            let n = usize::from(n).min(out.len());
-                            cache[m.off..m.off + n].copy_from_slice(&out[..n]);
-                        }
-                    }
-                },
-            )?;
-            first = cache[0];
+            let cache = sh.cache_of(s);
+            match (self.heads.first(), ch.plans.first()) {
+                (Some(m), Some(p)) => p.primary(m, cache),
+                _ => cache[0],
+            }
+        };
+        if let (true, Some(g)) = (ch.group, group) {
+            let mut guard = lock(&self.groups[Self::shard_of(g)]);
+            self.step(&ch, &mut guard, g, tenant_id(g), e)?;
         }
         if let Ok(mut r) = self.ring.try_lock() {
             let sample = Sample {
@@ -445,6 +758,20 @@ impl Mind {
         Ok(())
     }
 
+    /// Step the project-wide global stream (`tenant_id` 0) with `e`; a no-op unless the
+    /// champion has a global-scoped head. 0 allocations once built.
+    ///
+    /// # Errors
+    /// A policy step failure.
+    pub fn observe_global<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
+        let ch = self.current();
+        if !ch.global {
+            return Ok(());
+        }
+        let mut guard = lock(&self.global);
+        self.step(&ch, &mut guard, GLOBAL_KEY, 0, e).map(|_| ())
+    }
+
     /// Replay events (e.g. after [`Self::install`]); failures are skipped and counted.
     pub fn warm<'a, E: Event + 'a>(&self, events: impl IntoIterator<Item = &'a E>) -> usize {
         events
@@ -453,39 +780,138 @@ impl Mind {
             .count()
     }
 
-    /// The cached value of an outcome head for `entity` (P(true) for bool outcomes, the
-    /// prediction for numbers); `None` before the entity's first event.
-    #[must_use]
-    pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
-        let m = self.heads.get(usize::from(head.0))?;
-        let sh = self.shards[Self::shard_of(entity)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let s = *sh.slots.get(&entity)?;
-        let v = sh.cache[s * self.cache_width + m.off];
-        v.is_finite().then_some(v)
+    /// Run `f` on the cache `head` reads for `entity` (the entity's own state, its group's or
+    /// the global one, per the champion's scope), with the plan of the champion that cache
+    /// was built for. `None` before the entity's first event.
+    #[inline]
+    fn read<R>(
+        &self,
+        head: usize,
+        entity: u64,
+        f: impl FnOnce(&HeadMeta, &Plan, &[f32]) -> Option<R>,
+    ) -> Option<R> {
+        let m = self.heads.get(head)?;
+        let (scope, group) = {
+            let sh = lock(&self.shards[Self::shard_of(entity)]);
+            let s = *sh.slots.get(&entity)?;
+            let p = sh.ch.as_ref()?.plans.get(head)?;
+            if p.scope == Scope::Entity {
+                return f(m, p, sh.cache_of(s));
+            }
+            (p.scope, sh.group[s])
+        };
+        let (shard, key) = match scope {
+            Scope::Group => {
+                let g = group?;
+                (&self.groups[Self::shard_of(g)], g)
+            }
+            _ => (&self.global, GLOBAL_KEY),
+        };
+        let sh = lock(shard);
+        let s = *sh.slots.get(&key)?;
+        let p = sh.ch.as_ref()?.plans.get(head)?;
+        f(m, p, sh.cache_of(s))
     }
 
-    /// Score every choice of `act` for `entity` into `out` and return the best index.
+    /// The cached value of an outcome head for `entity` (P(true) for bool outcomes, the
+    /// prediction for numbers: the median of a quantile head); `None` before the entity's
+    /// first event.
+    #[must_use]
+    pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
+        self.read(usize::from(head.0), entity, |m, p, c| {
+            let v = p.primary(m, c);
+            v.is_finite().then_some(v)
+        })
+    }
+
+    /// The level-`q` quantile of a quantile head (linear between the exported levels, clamped
+    /// to the outer ones); `None` unless the champion exports the head's quantiles.
+    #[must_use]
+    pub fn quantile(&self, head: Head, entity: u64, q: f32) -> Option<f32> {
+        self.read(usize::from(head.0), entity, |m, p, c| {
+            p.quant?;
+            let v = interp(&m.levels, p.quantile_values(m, c), q);
+            v.is_finite().then_some(v)
+        })
+    }
+
+    /// The `[lo, hi]` quantile interval of a quantile head (see [`Self::quantile`]).
+    #[must_use]
+    pub fn interval(&self, head: Head, entity: u64, lo: f32, hi: f32) -> Option<(f32, f32)> {
+        self.read(usize::from(head.0), entity, |m, p, c| {
+            p.quant?;
+            let vals = p.quantile_values(m, c);
+            let (a, b) = (interp(&m.levels, vals, lo), interp(&m.levels, vals, hi));
+            (a.is_finite() && b.is_finite()).then_some((a, b))
+        })
+    }
+
+    /// Copy a quantile head's values (one per spec level, non-decreasing) into `out`; returns
+    /// how many levels the head has.
+    #[must_use]
+    pub fn quantiles(&self, head: Head, entity: u64, out: &mut [f32]) -> Option<usize> {
+        self.read(usize::from(head.0), entity, |m, p, c| {
+            p.quant?;
+            let vals = p.quantile_values(m, c);
+            let k = vals.len().min(out.len());
+            out[..k].copy_from_slice(&vals[..k]);
+            Some(vals.len())
+        })
+    }
+
+    /// Score every choice of `act` for `entity` into `out` and return the best index: Q(s, a)
+    /// when the champion exports Q for the act, else the policy logits.
     #[must_use]
     pub fn choose(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<u16> {
-        let m = self.heads.get(usize::from(act.0))?;
-        let Out::Choices(n) = m.out else { return None };
-        let n = usize::from(n);
-        let sh = self.shards[Self::shard_of(entity)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let s = *sh.slots.get(&entity)?;
-        let scores = &sh.cache[s * self.cache_width + m.off..][..n];
-        let k = n.min(out.len());
-        out[..k].copy_from_slice(&scores[..k]);
-        let best = scores
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .max_by(|a, b| a.1.total_cmp(b.1))?
-            .0;
-        u16::try_from(best).ok()
+        self.read(usize::from(act.0), entity, |m, p, c| {
+            let Out::Choices(n) = m.out else { return None };
+            let n = usize::from(n);
+            let base = if p.q.is_some() { p.off + n } else { p.off };
+            let scores = &c[base..base + n];
+            let k = n.min(out.len());
+            out[..k].copy_from_slice(&scores[..k]);
+            argmax(scores)
+        })
+    }
+
+    /// The policy `softmax(logits / T)` of `act` for `entity` into `out`; returns the number
+    /// of choices.
+    #[must_use]
+    pub fn probs(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
+        self.read(usize::from(act.0), entity, |m, p, c| {
+            let Out::Choices(n) = m.out else { return None };
+            let n = usize::from(n);
+            let logits = &c[p.off..p.off + n];
+            crate::multihead::listwise_probs_into(logits, n, out);
+            Some(n)
+        })
+    }
+
+    /// V(s) of `act` for `entity`; `None` unless the champion exports Q for the act.
+    #[must_use]
+    pub fn value(&self, act: Act, entity: u64) -> Option<f32> {
+        self.read(usize::from(act.0), entity, |m, p, c| {
+            let Out::Choices(n) = m.out else { return None };
+            p.q.as_ref()?;
+            let v = c[p.off + 2 * usize::from(n)];
+            v.is_finite().then_some(v)
+        })
+    }
+
+    /// The advantage `Q(s, a) - V(s)` of every choice of `act` into `out`; returns V(s).
+    /// `None` unless the champion exports Q for the act.
+    #[must_use]
+    pub fn advantage(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<f32> {
+        self.read(usize::from(act.0), entity, |m, p, c| {
+            let Out::Choices(n) = m.out else { return None };
+            p.q.as_ref()?;
+            let n = usize::from(n);
+            let (qs, v) = (&c[p.off + n..p.off + 2 * n], c[p.off + 2 * n]);
+            for (o, &q) in out.iter_mut().zip(qs) {
+                *o = q - v;
+            }
+            v.is_finite().then_some(v)
+        })
     }
 
     /// Take the buffered decision samples (oldest first) for reporting.

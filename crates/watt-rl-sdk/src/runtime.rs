@@ -292,6 +292,28 @@ impl RuntimePolicy {
         }
     }
 
+    /// Trunk feature width `H` (the input width of every head).
+    #[inline]
+    #[must_use]
+    pub const fn hidden(&self) -> usize {
+        match self {
+            Self::MultiHead(p) => p.hidden,
+            Self::DeltaNet(p) => p.hidden,
+        }
+    }
+
+    /// The trunk features every head projects from after a step (`[H]`), `None` for a state
+    /// of the other architecture (`0` allocations).
+    #[inline]
+    #[must_use]
+    pub fn features<'a>(&self, state: &'a RuntimeState) -> Option<&'a [f32]> {
+        match (self, state) {
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => st.x.get(..p.hidden),
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => st.x.get(..p.hidden),
+            _ => None,
+        }
+    }
+
     /// Project logits/outputs for `head_idx` from the current recurrent `state` without advancing
     /// the trunk (`0` heap allocations).
     ///
