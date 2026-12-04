@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — v0.9.6 (WIP, not tagged)
+## v0.9.6 — 2026-12-04
 
 Fleet-feedback batch (Dagny, approved by Harrison). No new external dependencies;
 `watt-rl-sdk` still has 0 normal dependencies and `#![forbid(unsafe_code)]`. Deliberate
