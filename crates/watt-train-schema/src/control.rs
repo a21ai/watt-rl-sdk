@@ -39,6 +39,8 @@ wire_enum! {
         Held = "held",
         Rejected = "rejected",
         Baseline = "baseline",
+        /// An eval-only run (`watt-eval run`): scored, no promotion attempted.
+        Evaluated = "evaluated",
     }
 }
 
@@ -127,6 +129,145 @@ wire_object! {
     }
 }
 
+wire_enum! {
+    /// Health of one check.
+    pub enum HealthStatus {
+        Ok = "ok",
+        Warn = "warn",
+        Fail = "fail",
+        Skip = "skip",
+    }
+}
+
+wire_object! {
+    /// Observation drift of the live feature stream (was `/rl/mind` `last_drift`).
+    pub struct DriftPulse ("heartbeat.runtime.drift") {
+        samples_observed: u64,
+        nan_or_inf_slots: u32,
+        dropout_slots: u32,
+        unexpected_active_slots: u32,
+        sigma_drift_slots: u32,
+        max_z_score: f64,
+        worst_slot: u32,
+        /// Bitmask of tripped slots (low 64).
+        tripped_mask: u64,
+    }
+}
+
+wire_object! {
+    /// Decision/reward join health (was `/rl/mind` `reward_join`).
+    pub struct RewardJoinPulse ("heartbeat.runtime.reward_join") {
+        decisions_logged: u64,
+        rewards_joined: u64,
+        joined_rate: f64,
+    }
+}
+
+wire_object! {
+    /// Serving runtime telemetry (was `/rl/mind` `telemetry`).
+    pub struct RuntimeReport ("heartbeat.runtime") {
+        sdk_version: String,
+        loaded: bool,
+        champion_generation: u64,
+        /// Feature schema hash, `0x`-prefixed hex.
+        schema_hash: String,
+        obs_dim: u64,
+        total_steps: u64,
+        active_entities: u64,
+        reloads: u64,
+        val_score: Option<f64>,
+        drift: Option<DriftPulse>,
+        reward_join: Option<RewardJoinPulse>,
+    }
+}
+
+wire_object! {
+    pub struct HeadCard ("heartbeat.model_card.head") {
+        index: u64,
+        name: String,
+        continuous: bool,
+        unit: String,
+        action_labels: Vec<String>,
+    }
+}
+
+wire_object! {
+    pub struct FeatureCard ("heartbeat.model_card.feature") {
+        slot: u64,
+        name: String,
+        label: String,
+        unit: String,
+        min: Option<f64>,
+        max: Option<f64>,
+    }
+}
+
+wire_object! {
+    /// What the model reads and decides (was `/rl/mind` `model_card`).
+    pub struct ModelCardReport ("heartbeat.model_card") {
+        title: String,
+        description: String,
+        heads: Vec<HeadCard>,
+        features: Vec<FeatureCard>,
+    }
+}
+
+wire_object! {
+    pub struct HeadChoice ("heartbeat.decision.head") {
+        head: u64,
+        chosen_action: i64,
+        continuous_value: Option<f64>,
+        confidence: Option<f64>,
+        margin: Option<f64>,
+        runner_up: Option<i64>,
+    }
+}
+
+wire_object! {
+    pub struct DriverAttribution ("heartbeat.decision.driver") {
+        slot: u64,
+        value: f64,
+        attribution: f64,
+    }
+}
+
+wire_object! {
+    /// One recent live decision (was `/rl/mind` `recent_traces`).
+    pub struct DecisionSample ("heartbeat.decision") {
+        ts_ms: i64,
+        decision_seq: u64,
+        entity_id: Option<u64>,
+        heads: Vec<HeadChoice>,
+        top_drivers: Vec<DriverAttribution>,
+        state_delta: Option<f64>,
+        outcome: Option<f64>,
+    }
+}
+
+wire_object! {
+    /// A project metric worth watching: KPIs, monitoring forecasts (was scorecard and
+    /// `/rl/mind` metric cards).
+    pub struct RuntimeMetric ("heartbeat.metric") {
+        key: String,
+        label: String,
+        value: f64,
+        prev_value: Option<f64>,
+        unit: String,
+        direction: Direction,
+        primary: bool,
+        regime: Option<String>,
+    }
+}
+
+wire_object! {
+    /// One health check: drift alarms, autopilot domain checks, process and endpoint probes.
+    pub struct HealthCheck ("heartbeat.check") {
+        name: String,
+        status: HealthStatus,
+        detail: String,
+    }
+}
+
 wire_object! {
     /// Runtime state of one capability.
     pub struct CapabilityPulse ("heartbeat.capability") {
@@ -157,8 +298,23 @@ wire_object! {
         champion_generation: Option<u64>,
         champion_sha256: Option<String>,
         capabilities: Vec<CapabilityPulse>,
+        runtime: Option<RuntimeReport>,
+        model_card: Option<ModelCardReport>,
+        /// At most [`MAX_RECENT_DECISIONS`].
+        recent_decisions: Vec<DecisionSample>,
+        /// At most [`MAX_METRICS`].
+        metrics: Vec<RuntimeMetric>,
+        /// At most [`MAX_CHECKS`].
+        checks: Vec<HealthCheck>,
     }
 }
+
+/// Bound on [`CapabilityHeartbeat::recent_decisions`].
+pub const MAX_RECENT_DECISIONS: usize = 64;
+/// Bound on [`CapabilityHeartbeat::metrics`].
+pub const MAX_METRICS: usize = 256;
+/// Bound on [`CapabilityHeartbeat::checks`].
+pub const MAX_CHECKS: usize = 128;
 
 wire_object! {
     /// One append-only ledger v2 row. Which fields are required depends on `kind`
@@ -190,6 +346,18 @@ wire_object! {
         /// `<project>/<capability>@<hash8>`.
         lockbox: Option<String>,
         intelligence_elo: Option<f64>,
+        /// Lockbox metric label (e.g. `turn_roc_auc`).
+        metric: Option<String>,
+        /// Labelled lockbox rows scored.
+        rows: Option<u64>,
+        /// The leak guard flagged an implausibly perfect score.
+        leak_suspected: Option<bool>,
+        /// What the live decision path is (e.g. `parser OR old 6-head`).
+        live_baseline_name: Option<String>,
+        /// The incumbent re-scored on the same lockbox in this eval.
+        incumbent_score: Option<f64>,
+        /// Paired lower confidence bound vs the incumbent, when a gate ran.
+        lcb: Option<f64>,
         // rebaseline
         old_lockbox: Option<String>,
         new_lockbox: Option<String>,
@@ -351,6 +519,10 @@ wire_object! {
         experiments: u64,
         promoted: u64,
         capabilities: Vec<CapabilityView>,
+        /// From the latest heartbeat.
+        runtime: Option<RuntimeReport>,
+        metrics: Vec<RuntimeMetric>,
+        checks: Vec<HealthCheck>,
     }
 }
 
@@ -432,6 +604,12 @@ impl LedgerRow {
             notes: None,
             lockbox: None,
             intelligence_elo: None,
+            metric: None,
+            rows: None,
+            leak_suspected: None,
+            live_baseline_name: None,
+            incumbent_score: None,
+            lcb: None,
             old_lockbox: None,
             new_lockbox: None,
             incumbent_generation: None,
@@ -541,12 +719,51 @@ impl CapabilityManifest {
 }
 
 impl CapabilityHeartbeat {
+    /// An empty heartbeat for `(project, model)` at `ts_ms`.
+    #[must_use]
+    pub fn new(project: &str, model: &str, ts_ms: i64) -> Self {
+        Self {
+            schema: WIRE_SCHEMA_VERSION,
+            project: project.to_string(),
+            model: model.to_string(),
+            ts_ms,
+            host: None,
+            champion_generation: None,
+            champion_sha256: None,
+            capabilities: Vec::new(),
+            runtime: None,
+            model_card: None,
+            recent_decisions: Vec::new(),
+            metrics: Vec::new(),
+            checks: Vec::new(),
+        }
+    }
+
     /// # Errors
-    /// Wrong schema version or empty project/model.
+    /// Wrong schema version, empty project/model, or a list over its bound.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
-        check_schema("heartbeat", self.schema)?;
-        non_empty("heartbeat", "project", &self.project)?;
-        non_empty("heartbeat", "model", &self.model)
+        const C: &str = "heartbeat";
+        check_schema(C, self.schema)?;
+        non_empty(C, "project", &self.project)?;
+        non_empty(C, "model", &self.model)?;
+        for (field, len, max) in [
+            (
+                "recent_decisions",
+                self.recent_decisions.len(),
+                MAX_RECENT_DECISIONS,
+            ),
+            ("metrics", self.metrics.len(), MAX_METRICS),
+            ("checks", self.checks.len(), MAX_CHECKS),
+        ] {
+            if len > max {
+                return Err(crate::SchemaError::new(
+                    C,
+                    field,
+                    format!("{len} entries, at most {max}"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -971,6 +1188,9 @@ pub fn project_view(
             .filter(|r| r.kind == LedgerKind::Experiment && r.verdict == Some(Verdict::Promoted))
             .count() as u64,
         capabilities: caps,
+        runtime: heartbeat.and_then(|h| h.runtime.clone()),
+        metrics: heartbeat.map(|h| h.metrics.clone()).unwrap_or_default(),
+        checks: heartbeat.map(|h| h.checks.clone()).unwrap_or_default(),
     }
 }
 
@@ -1096,6 +1316,56 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             "gauge",
             "Unix time of the last proposal.",
         ),
+        (
+            "watt_rl_runtime_loaded",
+            "gauge",
+            "1 when the serving runtime has a champion loaded.",
+        ),
+        (
+            "watt_rl_runtime_total_steps",
+            "counter",
+            "Decisions stepped by the serving runtime.",
+        ),
+        (
+            "watt_rl_runtime_active_entities",
+            "gauge",
+            "Entities with live recurrent state.",
+        ),
+        (
+            "watt_rl_runtime_reloads",
+            "counter",
+            "Champion hot reloads.",
+        ),
+        (
+            "watt_rl_runtime_val_score",
+            "gauge",
+            "Validation score of the loaded champion.",
+        ),
+        (
+            "watt_rl_drift_max_z",
+            "gauge",
+            "Largest feature z-score drift.",
+        ),
+        (
+            "watt_rl_drift_tripped_slots",
+            "gauge",
+            "Feature slots past the drift threshold.",
+        ),
+        (
+            "watt_rl_reward_join_rate",
+            "gauge",
+            "Share of logged decisions with a joined reward.",
+        ),
+        (
+            "watt_rl_metric",
+            "gauge",
+            "Project metric from the runtime heartbeat (label key).",
+        ),
+        (
+            "watt_rl_check_status",
+            "gauge",
+            "Health check: 0 ok, 1 warn, 2 fail, -1 skip (label check).",
+        ),
     ];
     for (name, ty, text) in help {
         let _ = writeln!(out, "# HELP {name} {text}\n# TYPE {name} {ty}");
@@ -1125,6 +1395,64 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
                 &pm,
                 ts as f64 / 1000.0,
             );
+        }
+        if let Some(rt) = &v.runtime {
+            sample(
+                &mut out,
+                "watt_rl_runtime_loaded",
+                &pm,
+                if rt.loaded { 1.0 } else { 0.0 },
+            );
+            sample(
+                &mut out,
+                "watt_rl_runtime_total_steps",
+                &pm,
+                rt.total_steps as f64,
+            );
+            sample(
+                &mut out,
+                "watt_rl_runtime_active_entities",
+                &pm,
+                rt.active_entities as f64,
+            );
+            sample(&mut out, "watt_rl_runtime_reloads", &pm, rt.reloads as f64);
+            if let Some(s) = rt.val_score {
+                sample(&mut out, "watt_rl_runtime_val_score", &pm, s);
+            }
+            if let Some(d) = &rt.drift {
+                sample(&mut out, "watt_rl_drift_max_z", &pm, d.max_z_score);
+                sample(
+                    &mut out,
+                    "watt_rl_drift_tripped_slots",
+                    &pm,
+                    f64::from(d.tripped_mask.count_ones()),
+                );
+            }
+            if let Some(j) = &rt.reward_join {
+                sample(&mut out, "watt_rl_reward_join_rate", &pm, j.joined_rate);
+            }
+        }
+        for m in &v.metrics {
+            let l = [
+                ("project", v.project.as_str()),
+                ("model", v.model.as_str()),
+                ("key", m.key.as_str()),
+            ];
+            sample(&mut out, "watt_rl_metric", &l, m.value);
+        }
+        for c in &v.checks {
+            let l = [
+                ("project", v.project.as_str()),
+                ("model", v.model.as_str()),
+                ("check", c.name.as_str()),
+            ];
+            let code = match c.status {
+                HealthStatus::Ok => 0.0,
+                HealthStatus::Warn => 1.0,
+                HealthStatus::Fail => 2.0,
+                HealthStatus::Skip => -1.0,
+            };
+            sample(&mut out, "watt_rl_check_status", &l, code);
         }
         for c in &v.capabilities {
             let l = [

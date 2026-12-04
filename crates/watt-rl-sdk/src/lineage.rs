@@ -30,6 +30,9 @@ pub enum ExperimentVerdict {
     Rejected,
     #[cfg_attr(feature = "serde", serde(rename = "baseline"))]
     Baseline,
+    /// An eval-only run: scored, no promotion attempted (`v0.9.8`).
+    #[cfg_attr(feature = "serde", serde(rename = "evaluated"))]
+    Evaluated,
 }
 
 impl ExperimentVerdict {
@@ -41,6 +44,7 @@ impl ExperimentVerdict {
             Self::Held => "held",
             Self::Rejected => "rejected",
             Self::Baseline => "baseline",
+            Self::Evaluated => "evaluated",
         }
     }
 }
@@ -418,9 +422,10 @@ pub fn append_fleet_experiment_scoped_to(
     if finalized.generation == 0 {
         finalized.generation = match finalized.verdict {
             ExperimentVerdict::Promoted => max_promoted_gen + 1,
-            ExperimentVerdict::Held | ExperimentVerdict::Rejected | ExperimentVerdict::Baseline => {
-                max_promoted_gen
-            }
+            ExperimentVerdict::Held
+            | ExperimentVerdict::Rejected
+            | ExperimentVerdict::Baseline
+            | ExperimentVerdict::Evaluated => max_promoted_gen,
         };
     }
     if !finalized.intelligence_elo.is_finite() || finalized.intelligence_elo == 0.0 {
@@ -691,6 +696,7 @@ pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
         "held" => ExperimentVerdict::Held,
         "rejected" => ExperimentVerdict::Rejected,
         "baseline" => ExperimentVerdict::Baseline,
+        "evaluated" => ExperimentVerdict::Evaluated,
         _ => return None,
     };
     Some(ExperimentRecord {
@@ -948,6 +954,7 @@ impl From<ExperimentVerdict> for wire::Verdict {
             ExperimentVerdict::Held => Self::Held,
             ExperimentVerdict::Rejected => Self::Rejected,
             ExperimentVerdict::Baseline => Self::Baseline,
+            ExperimentVerdict::Evaluated => Self::Evaluated,
         }
     }
 }
@@ -959,6 +966,7 @@ impl From<wire::Verdict> for ExperimentVerdict {
             wire::Verdict::Held => Self::Held,
             wire::Verdict::Rejected => Self::Rejected,
             wire::Verdict::Baseline => Self::Baseline,
+            wire::Verdict::Evaluated => Self::Evaluated,
         }
     }
 }
@@ -1076,6 +1084,7 @@ impl FleetCorrection {
             "held" => ExperimentVerdict::Held,
             "rejected" => ExperimentVerdict::Rejected,
             "baseline" => ExperimentVerdict::Baseline,
+            "evaluated" => ExperimentVerdict::Evaluated,
             _ => return None,
         };
         Some(Self {

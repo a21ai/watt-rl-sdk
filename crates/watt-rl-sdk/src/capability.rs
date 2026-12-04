@@ -1423,33 +1423,30 @@ pub fn heartbeat_from_views(
 ) -> watt_train_schema::control::CapabilityHeartbeat {
     use watt_train_schema::control as wire;
     let f = |v: Option<f32>| v.map(f64::from).filter(|x| x.is_finite());
-    wire::CapabilityHeartbeat {
-        schema: wire::WIRE_SCHEMA_VERSION,
-        project: model.project.clone(),
-        model: model.name.clone(),
-        ts_ms: crate::lineage::now_ms(),
-        host: host.map(str::to_string),
-        champion_generation,
-        champion_sha256: champion_sha256.map(str::to_string),
-        capabilities: views
-            .iter()
-            .map(|v| wire::CapabilityPulse {
-                id: v.id.clone(),
-                mode: match v.mode {
-                    CapabilityMode::Armed => wire::CapabilityMode::Armed,
-                    CapabilityMode::ShadowOnly => wire::CapabilityMode::Shadow,
-                },
-                armed: v.armed,
-                recent_proposals: v.recent_proposals_count as u64,
-                outcome_count: v.outcome_count,
-                mean_reward: f(v.mean_reward),
-                reward_lcb: f(v.reward_lcb),
-                arm_ready: v.arm_ready,
-                last_proposed_ms: v.last_proposed_ms,
-                last_proposal: None,
-            })
-            .collect(),
-    }
+    let mut hb =
+        wire::CapabilityHeartbeat::new(&model.project, &model.name, crate::lineage::now_ms());
+    hb.host = host.map(str::to_string);
+    hb.champion_generation = champion_generation;
+    hb.champion_sha256 = champion_sha256.map(str::to_string);
+    hb.capabilities = views
+        .iter()
+        .map(|v| wire::CapabilityPulse {
+            id: v.id.clone(),
+            mode: match v.mode {
+                CapabilityMode::Armed => wire::CapabilityMode::Armed,
+                CapabilityMode::ShadowOnly => wire::CapabilityMode::Shadow,
+            },
+            armed: v.armed,
+            recent_proposals: v.recent_proposals_count as u64,
+            outcome_count: v.outcome_count,
+            mean_reward: f(v.mean_reward),
+            reward_lcb: f(v.reward_lcb),
+            arm_ready: v.arm_ready,
+            last_proposed_ms: v.last_proposed_ms,
+            last_proposal: None,
+        })
+        .collect();
+    hb
 }
 
 #[cfg(test)]

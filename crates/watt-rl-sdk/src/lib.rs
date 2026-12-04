@@ -55,6 +55,7 @@ pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod quant;
+pub mod report;
 pub mod rlvr;
 pub mod rng;
 pub mod runtime;
@@ -184,6 +185,10 @@ pub use policy::{
 pub use quant::{
     dot_i8_simd16, quantize_vec_i8, Q8Matrix, QuantizedSetLayer, QuantizedSetTransformer,
     QuantizedSetTransformerScratch,
+};
+pub use report::{
+    attach_live_mind, decision_samples, drift_check, drift_pulse, model_card_report,
+    runtime_metrics, runtime_report,
 };
 pub use rlvr::{
     grpo_clipped_surrogate, grpo_group_advantages, grpo_group_advantages_into, grpo_token_loss,

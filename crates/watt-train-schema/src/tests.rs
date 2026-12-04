@@ -462,28 +462,68 @@ mod control_plane {
     fn project_view_and_metrics_fold_manifest_heartbeat_and_ledger() {
         let mut row = promoted(1, 1, 0.9606, "asg-glass/measure_alert@aaaaaaaa");
         row.live_baseline = Some(0.71);
-        let hb = CapabilityHeartbeat {
-            schema: WIRE_SCHEMA_VERSION,
-            project: "asg-glass".into(),
-            model: "Squeegee".into(),
-            ts_ms: 1_800_000_000_000,
-            host: Some("aspen-006".into()),
-            champion_generation: Some(1),
-            champion_sha256: Some("ab12".into()),
-            capabilities: vec![CapabilityPulse {
-                id: "measure_alert".into(),
-                mode: CapabilityMode::Shadow,
-                armed: false,
-                recent_proposals: 3,
-                outcome_count: 40,
-                mean_reward: Some(0.2),
-                reward_lcb: Some(0.05),
-                arm_ready: false,
-                last_proposed_ms: 1_799_999_000_000,
-                last_proposal: Some("text customer".into()),
-            }],
-        };
+        let mut hb = CapabilityHeartbeat::new("asg-glass", "Squeegee", 1_800_000_000_000);
+        hb.host = Some("aspen-006".into());
+        hb.champion_generation = Some(1);
+        hb.champion_sha256 = Some("ab12".into());
+        hb.runtime = Some(RuntimeReport {
+            sdk_version: "0.9.8".into(),
+            loaded: true,
+            champion_generation: 1,
+            schema_hash: "0x0000000000000051".into(),
+            obs_dim: 204,
+            total_steps: 1234,
+            active_entities: 17,
+            reloads: 2,
+            val_score: Some(0.96),
+            drift: Some(DriftPulse {
+                samples_observed: 500,
+                nan_or_inf_slots: 0,
+                dropout_slots: 0,
+                unexpected_active_slots: 0,
+                sigma_drift_slots: 1,
+                max_z_score: 6.5,
+                worst_slot: 28,
+                tripped_mask: 1 << 28,
+            }),
+            reward_join: Some(RewardJoinPulse {
+                decisions_logged: 100,
+                rewards_joined: 80,
+                joined_rate: 0.8,
+            }),
+        });
+        hb.metrics = vec![RuntimeMetric {
+            key: "forecast_mape".into(),
+            label: "Revenue forecast MAPE".into(),
+            value: 0.12,
+            prev_value: Some(0.14),
+            unit: "ratio".into(),
+            direction: Direction::LowerIsBetter,
+            primary: false,
+            regime: None,
+        }];
+        hb.checks = vec![HealthCheck {
+            name: "feature_drift".into(),
+            status: HealthStatus::Fail,
+            detail: "1 slot tripped".into(),
+        }];
+        hb.capabilities = vec![CapabilityPulse {
+            id: "measure_alert".into(),
+            mode: CapabilityMode::Shadow,
+            armed: false,
+            recent_proposals: 3,
+            outcome_count: 40,
+            mean_reward: Some(0.2),
+            reward_lcb: Some(0.05),
+            arm_ready: false,
+            last_proposed_ms: 1_799_999_000_000,
+            last_proposal: Some("text customer".into()),
+        }];
         hb.validate().unwrap();
+        assert_eq!(CapabilityHeartbeat::from_json(&hb.to_json()).unwrap(), hb);
+        let mut over = hb.clone();
+        over.checks = vec![hb.checks[0].clone(); MAX_CHECKS + 1];
+        assert_eq!(over.validate().unwrap_err().field, "checks");
         let m = manifest();
         let v = project_view("asg-glass", "Squeegee", Some(&m), Some(&hb), &[row]);
         assert_eq!(
@@ -502,6 +542,12 @@ mod control_plane {
             "watt_rl_capability_lockbox_score{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 0.9606"
         ));
         assert!(text.contains("watt_rl_capability_beats_live_path{"));
+        assert!(text
+            .contains("watt_rl_drift_tripped_slots{project=\"asg-glass\",model=\"Squeegee\"} 1"));
+        assert!(text.contains(
+            "watt_rl_metric{project=\"asg-glass\",model=\"Squeegee\",key=\"forecast_mape\"} 0.12"
+        ));
+        assert!(text.contains("watt_rl_check_status{project=\"asg-glass\",model=\"Squeegee\",check=\"feature_drift\"} 2"));
         assert!(text.contains("watt_rl_heartbeat_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
     }
 

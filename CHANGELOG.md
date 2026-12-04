@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.9.8 — 2026-12-04
+
+Control-plane refinements (Harrison via Dagny): projects serve no observability or ML
+endpoints, and evals stay with the projects.
+
+- The heartbeat now carries everything `/rl/mind`, scorecards, drift alarms and autopilot JSON
+  served:
+  - `runtime` (`RuntimeReport` with `DriftPulse` and `RewardJoinPulse`);
+  - `model_card`;
+  - `recent_decisions` (at most 64);
+  - `metrics` (`RuntimeMetric`, at most 256);
+  - `checks` (`HealthCheck`, at most 128).
+
+  `ProjectView` and `render_metrics` expose runtime, metrics and checks. New series:
+  `watt_rl_runtime_*`, `watt_rl_drift_*`, `watt_rl_reward_join_rate`, `watt_rl_metric{key}`,
+  `watt_rl_check_status{check}`.
+- SDK `report` module: `attach_live_mind(&mut heartbeat, &LiveMindSnapshot)`,
+  `runtime_report`, `model_card_report`, `decision_samples`, `runtime_metrics`, `drift_check`
+  and `drift_pulse`. watt-client: `AutopilotReport::health_checks()`.
+- Eval reporting: verdict `evaluated` for eval-only runs (`ExperimentVerdict::Evaluated` and
+  the wire `Verdict::Evaluated`; it never bumps a generation). Ledger rows can carry eval
+  detail: `metric`, `rows`, `leak_suspected`, `live_baseline_name`, `incumbent_score`, `lcb`.
+- `CapabilityHeartbeat::new`. Heartbeat `validate()` enforces the list bounds.
+- Dropped from the plan: eval/promote as Watt job stages.
+
 ## v0.9.7 — 2026-12-04
 
 Watt training control plane, wire contract v1 (Harrison via Dagny). See

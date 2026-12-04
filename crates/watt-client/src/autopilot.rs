@@ -293,6 +293,26 @@ pub struct AutopilotReport {
 }
 
 impl AutopilotReport {
+    /// Domain checks as Watt heartbeat health checks (replaces serving autopilot JSON from the
+    /// project). Bounded by `wire::MAX_CHECKS`.
+    #[must_use]
+    pub fn health_checks(&self) -> Vec<watt_rl_sdk::wire::HealthCheck> {
+        use watt_rl_sdk::wire::{HealthCheck, HealthStatus, MAX_CHECKS};
+        self.checks
+            .iter()
+            .take(MAX_CHECKS)
+            .map(|c| HealthCheck {
+                name: c.name.clone(),
+                status: match c.status {
+                    CheckStatus::Ok => HealthStatus::Ok,
+                    CheckStatus::Warn => HealthStatus::Warn,
+                    CheckStatus::Fail => HealthStatus::Fail,
+                },
+                detail: c.detail.clone(),
+            })
+            .collect()
+    }
+
     /// Serialize this report to pretty-printed JSON.
     #[must_use]
     pub fn to_json_pretty(&self) -> String {
