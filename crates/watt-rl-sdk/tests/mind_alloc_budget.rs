@@ -16,6 +16,12 @@ const BUDGET: u64 = 0;
 /// Ops measured per check (any one allocating fails the budget).
 const OPS: i64 = 1024;
 
+/// `n <= budget` allocations for `op`.
+#[track_caller]
+fn within_budget(op: &str, n: u64, budget: u64) {
+    assert!(n <= budget, "{op}: {n} allocs > budget {budget}");
+}
+
 #[test]
 fn observe_is_zero_alloc() {
     assert_installed();
@@ -25,7 +31,7 @@ fn observe_is_zero_alloc() {
         w.next += 1;
         let (res, n) = count(|| w.mind.observe(&r));
         res.unwrap();
-        assert!(n <= BUDGET, "observe: {n} allocs > {BUDGET}");
+        within_budget("observe", n, BUDGET);
     }
 }
 
@@ -36,15 +42,15 @@ fn p_bool_and_number_are_zero_alloc() {
     for e in 0..fixture::ENTITIES {
         let (v, n) = count(|| w.mind.p(w.booked, e));
         assert!(v.is_some_and(|p| (0.0..=1.0).contains(&p)), "{v:?}");
-        assert!(n <= BUDGET, "p(bool): {n} allocs > {BUDGET}");
+        within_budget("p(bool)", n, BUDGET);
         let (v, n) = count(|| w.mind.p(w.spend, e));
         assert!(v.is_some_and(f32::is_finite), "{v:?}");
-        assert!(n <= BUDGET, "p(number): {n} allocs > {BUDGET}");
+        within_budget("p(number)", n, BUDGET);
     }
     // A miss is a cache read too.
     let (v, n) = count(|| w.mind.p(w.booked, u64::MAX));
     assert!(v.is_none());
-    assert!(n <= BUDGET, "p(miss): {n} allocs > {BUDGET}");
+    within_budget("p(miss)", n, BUDGET);
 }
 
 #[test]
@@ -55,7 +61,7 @@ fn choose_is_zero_alloc() {
     for e in 0..fixture::ENTITIES {
         let (best, n) = count(|| w.mind.choose(w.reply, e, &mut scores));
         assert!(best.is_some_and(|b| b < 2), "{best:?}");
-        assert!(n <= BUDGET, "choose: {n} allocs > {BUDGET}");
+        within_budget("choose", n, BUDGET);
     }
 }
 
@@ -70,6 +76,6 @@ fn eviction_churn_is_zero_alloc() {
         w.next += 1;
         let (res, n) = count(|| w.mind.observe(&r));
         res.unwrap();
-        assert!(n <= BUDGET, "observe(new entity): {n} allocs > {BUDGET}");
+        within_budget("observe(new entity)", n, BUDGET);
     }
 }
