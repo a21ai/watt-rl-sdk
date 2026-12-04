@@ -358,3 +358,135 @@ mod tests {
         assert!(paired_lcb(&groups, |rows| mean(&noise, rows)) < 0.0);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Label corrections (researcher tooling): latest wins
+// ---------------------------------------------------------------------------------------------
+
+crate::field::wire_object! {
+    /// Points at one tape event: the `n`-th event of `kind` at `ts_ms` of an entity.
+    pub struct EventRef ("event_ref") {
+        tenant_id: u32,
+        ts_ms: i64,
+        kind: String,
+        n: u32,
+    }
+}
+
+crate::field::wire_object! {
+    /// A human relabel (`watt-rl relabel`): Mission Control appends it to
+    /// `<project>/corrections/<YYYY-MM-DD>/<seq>.jsonl.zst`; labelling applies it latest-wins.
+    pub struct LabelCorrection ("label_correction") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        target: EventRef,
+        /// Outcome (head) name.
+        outcome: String,
+        value: f64,
+        reason: String,
+        author: String,
+    }
+}
+
+impl EventRef {
+    /// The ref of event `i` of one entity's events (`tenant_id` given by the caller).
+    #[must_use]
+    pub fn of<E: EventAccess>(tenant_id: u32, events: &[E], i: usize) -> Self {
+        let e = &events[i];
+        let n = events[..i]
+            .iter()
+            .filter(|x| x.ts_ms() == e.ts_ms() && x.kind() == e.kind())
+            .count();
+        Self {
+            tenant_id,
+            ts_ms: e.ts_ms(),
+            kind: e.kind().to_string(),
+            n: u32::try_from(n).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Apply corrections to one entity's labels (`labels[h]` in [`ProjectSpec::head_names`]
+/// order, outcome heads only); corrections are applied in `ts_ms` order, so the latest wins.
+pub fn apply_corrections<E: EventAccess>(
+    spec: &ProjectSpec,
+    tenant_id: u32,
+    events: &[E],
+    labels: &mut [HeadLabels],
+    corrections: &[LabelCorrection],
+) {
+    let mut mine: Vec<&LabelCorrection> = corrections
+        .iter()
+        .filter(|c| c.target.tenant_id == tenant_id)
+        .collect();
+    if mine.is_empty() {
+        return;
+    }
+    mine.sort_by_key(|c| c.ts_ms);
+    let names = spec.head_names();
+    for c in mine {
+        let Some(h) = names.iter().position(|n| *n == c.outcome) else {
+            continue;
+        };
+        let Some(HeadLabels::Outcome(l)) = labels.get_mut(h) else {
+            continue;
+        };
+        if let Some(i) = (0..events.len()).find(|&i| EventRef::of(tenant_id, events, i) == c.target)
+        {
+            l[i] = Some(c.value as f32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    use super::*;
+    use crate::spec::tests::asg_spec;
+
+    #[test]
+    fn a_relabel_overrides_the_derived_label_latest_wins() {
+        let spec = asg_spec().compile().unwrap();
+        let schema = &spec.spec.events;
+        static F: [f32; 3] = [1.0, 0.0, 0.0];
+        let ev = |kind, ts| SlotEvent {
+            schema,
+            kind,
+            ts_ms: ts,
+            features: &F,
+        };
+        let events = [ev(0, 0), ev(2, 1_000)];
+        let mut labels = spec.labels(&events, 30 * 86_400_000);
+        assert_eq!(labels[0], HeadLabels::Outcome(vec![Some(1.0), None]));
+        let target = EventRef::of(7, &events, 0);
+        assert_eq!(target.kind, "Inbound");
+        let c = |ts, v: f64| LabelCorrection {
+            schema: 1,
+            ts_ms: ts,
+            project: "p".into(),
+            model: "m".into(),
+            target: target.clone(),
+            outcome: "measure_alert".into(),
+            value: v,
+            reason: "operator".into(),
+            author: "ops@example".into(),
+        };
+        apply_corrections(
+            &spec.spec,
+            7,
+            &events,
+            &mut labels,
+            &[c(20, 1.0), c(10, 0.0)],
+        );
+        assert_eq!(
+            labels[0],
+            HeadLabels::Outcome(vec![Some(1.0), None]),
+            "latest (ts 20) wins"
+        );
+        apply_corrections(&spec.spec, 7, &events, &mut labels, &[c(30, 0.0)]);
+        assert_eq!(labels[0], HeadLabels::Outcome(vec![Some(0.0), None]));
+        let w = c(1, 0.0);
+        assert_eq!(LabelCorrection::from_json(&w.to_json()).unwrap(), w);
+    }
+}
