@@ -208,7 +208,7 @@ computed exactly as `watt-train` computes them from the tape.
 
 | Setting | Lookup order |
 |---|---|
-| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback` need operator rights on it. Keys are minted by ops: ask ops. |
+| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback` need `ml_operator` on it (ops set it via `/v1/keys/ml-operator`; `WATT_OPERATOR_KEY` optionally overrides the key for those three). Keys are minted by ops: ask ops. |
 | Watt URL | `WATT_BASE_URL` (or `WATT_MISSION_CONTROL_URL`; a trailing `/v1` is stripped), default `https://watt.area21.io` |
 | R2 store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY`, each from the env or else from `~/.config/watt/r2.env` (`KEY=value` lines) |
 | Work dir | `WATT_WORK_DIR`, default `~/.area21/watt/<project>` (tape shards, upload ledger, spool) |

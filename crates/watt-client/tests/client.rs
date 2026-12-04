@@ -1123,8 +1123,7 @@ mod cli {
         // A key without operator rights: Mission Control answers 403.
         let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &read);
         assert!(
-            !ok && err.contains("train needs operator rights on your key")
-                && err.contains("ask ops"),
+            !ok && err.contains("train: this key lacks ml_operator") && err.contains("ask ops"),
             "{err}"
         );
         // Any refused key: the same message.
@@ -1133,7 +1132,19 @@ mod cli {
             ("WATT_API_KEY", "nope"),
         ];
         let (ok, _, err) = cli(&["train", "toy", "--model", "Gen"], &wrong);
-        assert!(!ok && err.contains("train needs operator rights"), "{err}");
+        assert!(
+            !ok && err.contains("train: this key lacks ml_operator"),
+            "{err}"
+        );
+        // WATT_OPERATOR_KEY overrides the key for the action commands only.
+        let over = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+            ("WATT_OPERATOR_KEY", "op"),
+        ];
+        let (ok, _, err) = cli(&["train", "toy", "--model", "Gen", "--json"], &over);
+        assert!(ok, "{err}");
+        busy.store(false, Ordering::SeqCst);
         // WATT_API_KEY_FILE; --json prints the reply as is.
         let key = tmp("operator_key").join("operator.key");
         std::fs::write(&key, "op\n").unwrap();
@@ -1275,7 +1286,10 @@ mod cli {
                 ("WATT_API_KEY", "tok"),
             ],
         );
-        assert!(!ok && err.contains("try needs operator rights"), "{err}");
+        assert!(
+            !ok && err.contains("try: this key lacks ml_operator"),
+            "{err}"
+        );
     }
 
     #[test]

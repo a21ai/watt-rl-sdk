@@ -575,14 +575,22 @@ fn grid(header: &[String], cells: &[Vec<String>], indent: usize, out: &mut Strin
 // ------------------------------------------------------------------------------- Watt APIs
 
 /// One key for every command (`WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`);
-/// `train`, `try` and `rollback` (`operator: Some(command)`) need operator rights on it.
+/// `train`, `try` and `rollback` (`operator: Some(command)`) need `ml_operator` on it
+/// (`WATT_OPERATOR_KEY` optionally overrides the key for those three).
 fn http(
     method: &str,
     path: &str,
     body: Option<&str>,
     operator: Option<&str>,
 ) -> Result<String, String> {
-    let cfg = WattConfig::from_env(Some("watt-rl"))?;
+    let mut cfg = WattConfig::from_env(Some("watt-rl"))?;
+    // Optional override for the action commands only.
+    if let Some(k) = operator
+        .and(std::env::var("WATT_OPERATOR_KEY").ok())
+        .filter(|k| !k.trim().is_empty())
+    {
+        cfg.api_key = k.trim().to_string();
+    }
     let url = format!("{}{path}", cfg.base_url.trim_end_matches('/'));
     let req = cfg
         .agent()
@@ -655,8 +663,8 @@ fn self_update() -> Result<String, String> {
 
 fn operator_key(cmd: &str) -> String {
     format!(
-        "{cmd} needs operator rights on your key (~/.config/watt/watt-rl.key); \
-         keys are minted by ops — ask ops"
+        "{cmd}: this key lacks ml_operator (~/.config/watt/watt-rl.key) — ask ops to set it via \
+         /v1/keys/ml-operator"
     )
 }
 
