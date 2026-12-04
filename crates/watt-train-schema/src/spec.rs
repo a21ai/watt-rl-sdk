@@ -134,7 +134,7 @@ impl ProjectSpec {
             if let crate::outcome::Window::Until(p) = &q.window {
                 check_pattern(p)?;
             }
-            if let Some(p) = &q.at {
+            for p in q.at.iter().chain(&q.unless) {
                 check_pattern(p)?;
             }
             Ok(q)

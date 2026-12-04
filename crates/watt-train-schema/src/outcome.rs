@@ -10,6 +10,7 @@
 //! value(amount).sum().until(Close)                     window ends at the next Close
 //! occurs(Reply).between(1h,1d)                         window [t+1h, t+1d]
 //! ... .at(Inbound)                                     label only Inbound events
+//! occurs(JobBooked).within(7d).unless(Declined)        0 if a Declined is in the window
 //! ```
 //!
 //! "Future" is a later **stream position** of the same entity: event `j > i`, never
@@ -108,6 +109,8 @@ pub struct Query {
     pub window: Window,
     /// Only events of this pattern get a label (decision points); `None` = every event.
     pub at: Option<Pattern>,
+    /// Bool outcomes: `0` when a matching event is in the window (a human decline wins).
+    pub unless: Option<Pattern>,
 }
 
 /// Value type of an outcome; it derives the head, the loss and the lockbox metric.
@@ -149,7 +152,7 @@ impl Query {
                 ))
             }
         };
-        let (mut window, mut at) = (None, None);
+        let (mut window, mut at, mut unless) = (None, None, None);
         for (name, arg) in it {
             match (name.as_str(), &mut measure) {
                 ("within" | "over", _) => window = Some(Window::Within(parse_dur(&arg)?)),
@@ -159,6 +162,9 @@ impl Query {
                 }
                 ("until", _) => window = Some(Window::Until(Pattern::parse(&arg)?)),
                 ("at", _) => at = Some(Pattern::parse(&arg)?),
+                ("unless", Measure::Occurs { count: false, .. }) => {
+                    unless = Some(Pattern::parse(&arg)?);
+                }
                 ("count", Measure::Occurs { count, .. }) => *count = true,
                 (a @ ("sum" | "mean" | "max" | "min" | "last"), Measure::Value { agg, .. }) => {
                     *agg = match a {
@@ -178,6 +184,7 @@ impl Query {
                 "an outcome needs a window: .within(d), .over(d), .between(o,d) or .until(Kind)",
             )?,
             at,
+            unless,
         })
     }
 }
@@ -332,6 +339,9 @@ impl fmt::Display for Query {
         if let Some(p) = &self.at {
             write!(f, ".at({p})")?;
         }
+        if let Some(p) = &self.unless {
+            write!(f, ".unless({p})")?;
+        }
         Ok(())
     }
 }
@@ -421,7 +431,7 @@ impl Query {
             Window::Until(p) => Some(p),
             _ => None,
         };
-        let mut window = ev[i + 1..]
+        let window = ev[i + 1..]
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(*x)))
             .take_while(|x| x.ts_ms() <= hi)
@@ -431,10 +441,18 @@ impl Query {
                 pattern,
                 count: false,
             } => {
-                if window.any(|x| pattern.matches(x)) {
+                let (mut hit, mut vetoed) = (false, false);
+                for x in window {
+                    vetoed |= self.unless.as_ref().is_some_and(|u| u.matches(x));
+                    hit |= pattern.matches(x);
+                }
+                if vetoed {
+                    Some(0.0)
+                } else if hit && self.unless.is_none() {
                     Some(1.0)
                 } else {
-                    complete.then_some(0.0)
+                    // With a veto pattern a hit is final only once the window is complete.
+                    complete.then_some(f32::from(u8::from(hit)))
                 }
             }
             Measure::Occurs {
@@ -521,6 +539,7 @@ mod tests {
             "value(amount).sum().within(1d)",
             "value(amount).mean().until(Close)",
             "occurs(Reply).between(1h,1d).at(Inbound)",
+            "occurs(JobBooked).within(7d).at(Inbound).unless(Declined)",
         ] {
             let q = Query::parse(s).unwrap();
             assert_eq!(q.to_string(), s, "{q:?}");
@@ -562,6 +581,21 @@ mod tests {
         // Already decided even when the window is incomplete.
         let l = labels("occurs(JobBooked).within(7d)", &ev[..2], 0);
         assert_eq!(l[0], Some(1.0));
+    }
+
+    #[test]
+    fn a_decline_in_the_window_wins() {
+        let ev = [
+            e("Inbound", 0),
+            e("JobBooked", H),
+            e("Declined", 2 * H),
+            e("Inbound", 3 * D),
+        ];
+        let q = "occurs(JobBooked).within(7d).at(Inbound).unless(Declined)";
+        assert_eq!(labels(q, &ev, 30 * D)[0], Some(0.0));
+        let ev = [e("Inbound", 0), e("JobBooked", H)];
+        assert_eq!(labels(q, &ev, 30 * D)[0], Some(1.0));
+        assert_eq!(labels(q, &ev, D)[0], None, "a veto may still come");
     }
 
     #[test]
