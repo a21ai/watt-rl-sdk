@@ -179,6 +179,10 @@ fn cli_args_match_mission_control_mapping() {
         joined.starts_with("--datasets /datasets/quant --base-model qwen"),
         "{joined}"
     );
+    assert!(
+        joined.ends_with("--out adapter.safetensors --eval-out eval.json"),
+        "{joined}"
+    );
 }
 
 #[test]

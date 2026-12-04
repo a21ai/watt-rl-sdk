@@ -632,6 +632,11 @@ impl TrainJobSpec {
             args.push("--out".to_string());
             args.push(default_out.to_string());
         }
+        if matches!(self.mode, TrainMode::LoraSft | TrainMode::Grpo) {
+            // Mission Control always asks the LLM trainers for an eval report.
+            args.push("--eval-out".to_string());
+            args.push("eval.json".to_string());
+        }
         args.extend(extra.iter().cloned());
         for a in &args {
             if !a.starts_with("--") || extra.contains(a) {
