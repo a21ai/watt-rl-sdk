@@ -705,6 +705,10 @@ pub struct PlannedJob {
     pub job: TrainJobSpec,
     pub features: ConfigFeatures,
     pub score: CandidateScore,
+    /// The probability the sweep picked this job for its slot ([`select_logged`] with
+    /// [`SweepBudget::explore`]; `1` for a deterministic slot). `None` from [`plan_with`] and
+    /// without exploration. Mission Control writes it to the job's `LedgerRow::propensity`.
+    pub propensity: Option<f64>,
 }
 
 /// A feature [`plan_with`] always emits a candidate for and [`select`] reserves a slot for, so
@@ -757,6 +761,22 @@ pub struct PlanInputs<'a> {
     /// The student's per-step latency budget; `None` = the base job's `latency_budget_us`. With
     /// neither (or unknown `n_records`), no student is planned: [`student_of`] needs a budget.
     pub latency_budget_us: Option<u32>,
+    /// Rank with this scorer instead of [`rank_candidates`]' score (the heuristic stays the
+    /// default). `p_beat`, `expected_elo_gain` and `gpu_minutes` stay the heuristic's, so
+    /// [`select`]'s budget and `min_p_beat` work unchanged; only the order changes.
+    pub ranker: Option<Ranker<'a>>,
+}
+
+/// An external candidate scorer for [`PlanInputs::ranker`] (e.g. the Meta model through
+/// `watt::ledger::meta_scores`): one score per candidate, in the candidates' order, higher is
+/// better. A missing or non-finite score ranks last.
+#[derive(Clone, Copy)]
+pub struct Ranker<'a>(pub &'a dyn Fn(&[ConfigFeatures]) -> Vec<f64>);
+
+impl std::fmt::Debug for Ranker<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ranker(..)")
+    }
 }
 
 /// Candidate jobs around `base` (the incumbent's job, or [`base_job`]), ranked best first.
@@ -842,7 +862,20 @@ pub fn plan_with(
         }
         _ => None,
     };
-    rank_candidates(history, &candidates)
+    let mut ranked = rank_candidates(history, &candidates);
+    if let Some(Ranker(score_of)) = inputs.ranker {
+        let ext = score_of(&candidates);
+        for s in &mut ranked {
+            s.score = usize::try_from(s.index)
+                .ok()
+                .and_then(|i| ext.get(i))
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::NEG_INFINITY);
+        }
+        ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+    ranked
         .into_iter()
         .filter_map(|score| {
             let i = usize::try_from(score.index).ok()?;
@@ -860,6 +893,7 @@ pub fn plan_with(
                 job,
                 features: f,
                 score,
+                propensity: None,
             })
         })
         .collect()
@@ -874,6 +908,8 @@ pub struct SweepBudget {
     pub min_p_beat: f64,
     /// Reserve a slot for the best candidate of each [`Feature`] (ignoring `min_p_beat`).
     pub reserve_features: bool,
+    /// Sample the non-reserved slots instead of taking them by score (`None` = greedy).
+    pub explore: Option<Explore>,
 }
 
 impl Default for SweepBudget {
@@ -883,46 +919,201 @@ impl Default for SweepBudget {
             gpu_minutes: 240.0,
             min_p_beat: 0.05,
             reserve_features: true,
+            explore: None,
         }
     }
+}
+
+/// Exploration for [`select`]: each non-reserved slot draws from the eligible candidates `E`
+/// with probability `eps / |E| + (1 - eps) · softmax(score / temperature)` (so it sums to 1
+/// over `E`), deterministically per `seed`. The draw's probability is the job's logged
+/// propensity, which makes off-policy (IPS) value of another policy defined on the ledger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Explore {
+    /// Uniform mixing weight in `[0, 1]`.
+    pub eps: f64,
+    /// Softmax temperature in score units (`> 0`; smaller is greedier).
+    pub temperature: f64,
+    /// Vary per sweep (and log it): the same seed and candidates give the same picks.
+    pub seed: u64,
+}
+
+impl Explore {
+    /// The draw distribution over `eligible` (indices into `planned`), summing to 1.
+    fn probs(&self, planned: &[PlannedJob], eligible: &[usize]) -> Vec<f64> {
+        let t = self.temperature.max(1e-12);
+        let eps = self.eps.clamp(0.0, 1.0);
+        let z: Vec<f64> = eligible
+            .iter()
+            .map(|&i| planned[i].score.score / t)
+            .map(|z| if z.is_finite() { z } else { f64::MIN })
+            .collect();
+        let top = z.iter().copied().fold(f64::MIN, f64::max);
+        let w: Vec<f64> = z.iter().map(|z| (z - top).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        let n = eligible.len() as f64;
+        w.iter().map(|w| eps / n + (1.0 - eps) * w / sum).collect()
+    }
+}
+
+/// splitmix64 (the deterministic generator [`crate::score::paired_lcb`] uses too).
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// The jobs one sweep runs, best first, within the budget: the top candidate always, then (with
 /// `reserve_features`) the best of each [`Feature`], then the rest by score. A candidate whose
 /// job trains the same bytes as one already picked (equal but for its name; e.g. features the
 /// arch ignores) is dropped.
+///
+/// With [`SweepBudget::explore`] the top candidate and reserved slots stay deterministic and
+/// every other slot is drawn ([`Explore`]) from the candidates still eligible (not picked, not
+/// the same training, `p_beat >= min_p_beat`, within the GPU budget).
 #[must_use]
 pub fn select(planned: &[PlannedJob], budget: SweepBudget) -> Vec<&PlannedJob> {
-    let mut out: Vec<usize> = Vec::new();
+    pick(planned, budget)
+        .picks
+        .into_iter()
+        .map(|(i, _)| &planned[i])
+        .collect()
+}
+
+/// [`select`]'s jobs with [`PlannedJob::propensity`] set when exploring: the draw's
+/// probability for a sampled slot, `1` for a deterministic one.
+#[must_use]
+pub fn select_logged(planned: &[PlannedJob], budget: SweepBudget) -> Vec<PlannedJob> {
+    pick(planned, budget)
+        .picks
+        .into_iter()
+        .map(|(i, p)| PlannedJob {
+            propensity: p,
+            ..planned[i].clone()
+        })
+        .collect()
+}
+
+/// The sweep's whole candidate set for `LedgerRow::candidate_set`, in `planned` order:
+/// `[{"name","features","score","selected","propensity"?}, ..]`. `propensity` is the first
+/// sampled slot's draw distribution (it sums to 1 over the candidates that carry it; ineligible
+/// ones carry 0); it is omitted for deterministic slots and when not exploring. Each job's own
+/// propensity for the slot it filled is [`select_logged`]'s.
+#[must_use]
+pub fn candidate_set_json(planned: &[PlannedJob], budget: SweepBudget) -> String {
+    use crate::field::WireObject;
+    let picked = pick(planned, budget);
+    let mut out = String::from("[");
+    for (i, p) in planned.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        crate::json::push_str(&mut out, &p.job.name);
+        out.push_str(",\"features\":");
+        p.features.write_json(&mut out);
+        out.push_str(",\"score\":");
+        p.score.write_json(&mut out);
+        out.push_str(",\"selected\":");
+        out.push_str(if picked.picks.iter().any(|(q, _)| *q == i) {
+            "true"
+        } else {
+            "false"
+        });
+        if let Some(first) = &picked.first_draw {
+            if !picked.fixed.contains(&i) {
+                let q = first.iter().find(|(j, _)| *j == i).map_or(0.0, |(_, q)| *q);
+                out.push_str(&format!(",\"propensity\":{q}"));
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// What [`pick`] chose.
+struct Picked {
+    /// `(index, propensity)` in index order.
+    picks: Vec<(usize, Option<f64>)>,
+    /// The deterministic slots (top candidate and reserved features).
+    fixed: Vec<usize>,
+    /// The first sampled slot's draw distribution (exploring only).
+    first_draw: Option<Vec<(usize, f64)>>,
+}
+
+fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
+    let mut out: Vec<(usize, Option<f64>)> = Vec::new();
     let mut spent = 0.0;
+    let fixed_p = budget.explore.map(|_| 1.0);
     let reserved = Feature::ALL
         .into_iter()
         .filter(|_| budget.reserve_features)
         .filter_map(|f| planned.iter().position(|p| Feature::of(&p.job) == Some(f)));
-    let order: Vec<(usize, bool)> = (0..planned.len().min(1))
-        .map(|i| (i, true))
-        .chain(reserved.map(|i| (i, true)))
-        .chain((1..planned.len()).map(|i| (i, false)))
+    let fixed: Vec<usize> = (0..planned.len().min(1)).chain(reserved).collect();
+    let rest = (1..planned.len()).filter(|_| budget.explore.is_none());
+    let order: Vec<(usize, bool)> = fixed
+        .iter()
+        .map(|&i| (i, true))
+        .chain(rest.map(|i| (i, false)))
         .collect();
-    for (i, reserve) in order {
+    let fits = |out: &[(usize, Option<f64>)], spent: f64, i: usize, reserve: bool| {
         let p = &planned[i];
+        if out
+            .iter()
+            .any(|&(q, _)| same_training(&planned[q].job, &p.job))
+        {
+            return false;
+        }
+        out.is_empty()
+            || !((!reserve && p.score.p_beat < budget.min_p_beat)
+                || spent + p.score.gpu_minutes > budget.gpu_minutes)
+    };
+    for (i, reserve) in order {
         if out.len() >= budget.max_jobs {
             break;
         }
-        if out.iter().any(|&q| same_training(&planned[q].job, &p.job)) {
-            continue;
+        if fits(&out, spent, i, reserve) {
+            spent += planned[i].score.gpu_minutes;
+            out.push((i, fixed_p));
         }
-        if !out.is_empty()
-            && ((!reserve && p.score.p_beat < budget.min_p_beat)
-                || spent + p.score.gpu_minutes > budget.gpu_minutes)
-        {
-            continue;
-        }
-        spent += p.score.gpu_minutes;
-        out.push(i);
     }
-    out.sort_unstable();
-    out.into_iter().map(|i| &planned[i]).collect()
+    let mut first_draw = None;
+    if let Some(ex) = budget.explore {
+        let mut state = ex.seed;
+        while out.len() < budget.max_jobs {
+            let eligible: Vec<usize> = (0..planned.len())
+                .filter(|i| !fixed.contains(i) && !out.iter().any(|(q, _)| q == i))
+                .filter(|&i| fits(&out, spent, i, false))
+                .collect();
+            if eligible.is_empty() {
+                break;
+            }
+            let probs = ex.probs(planned, &eligible);
+            let u = (splitmix(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            let mut acc = 0.0;
+            let mut k = eligible.len() - 1;
+            for (j, q) in probs.iter().enumerate() {
+                acc += q;
+                if u < acc {
+                    k = j;
+                    break;
+                }
+            }
+            first_draw.get_or_insert_with(|| eligible.iter().copied().zip(probs.clone()).collect());
+            spent += planned[eligible[k]].score.gpu_minutes;
+            out.push((eligible[k], Some(probs[k])));
+        }
+        first_draw.get_or_insert_with(Vec::new);
+    }
+    out.sort_unstable_by_key(|(i, _)| *i);
+    Picked {
+        picks: out,
+        fixed,
+        first_draw,
+    }
 }
 
 /// `a` and `b` train identically: equal in every field but `name`.
@@ -1042,6 +1233,9 @@ pub fn plan_to_json(planned: &[PlannedJob]) -> String {
         p.features.write_json(&mut out);
         out.push_str(",\"score\":");
         p.score.write_json(&mut out);
+        if let Some(q) = p.propensity {
+            out.push_str(&format!(",\"propensity\":{q}"));
+        }
         out.push('}');
     }
     out.push(']');
@@ -1066,12 +1260,18 @@ pub fn parse_plan(text: &str) -> Result<Vec<PlannedJob>, crate::SchemaError> {
             let Value::Obj(fields) = it else {
                 return Err(err("expected an object"));
             };
-            let (mut job, mut features, mut score) = (None, None, None);
+            let (mut job, mut features, mut score, mut propensity) = (None, None, None, None);
             for (k, v) in fields {
                 match k.as_str() {
                     "job" => job = Some(TrainJobSpec::from_json_value(v)?),
                     "features" => features = Some(ConfigFeatures::from_json_value(v)?),
                     "score" => score = Some(CandidateScore::from_json_value(v)?),
+                    "propensity" => {
+                        propensity = Some(
+                            <f64 as crate::field::FieldValue>::parse(v)
+                                .map_err(|m| err(&format!("propensity: {m}")))?,
+                        );
+                    }
                     other => return Err(crate::SchemaError::unknown("plan", other)),
                 }
             }
@@ -1080,6 +1280,7 @@ pub fn parse_plan(text: &str) -> Result<Vec<PlannedJob>, crate::SchemaError> {
                     job,
                     features,
                     score,
+                    propensity,
                 }),
                 _ => Err(err("job, features and score are required")),
             }

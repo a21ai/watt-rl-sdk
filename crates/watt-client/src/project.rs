@@ -189,6 +189,7 @@ impl<I, G> Project<I, G> {
             name: name.into(),
             query: q.query,
             quantiles: q.quantiles,
+            live: None,
         });
         self
     }

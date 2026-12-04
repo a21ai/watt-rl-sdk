@@ -55,6 +55,12 @@ wire_object! {
         /// Number outcomes only: calibrated quantile levels the head predicts (each in `(0, 1)`,
         /// strictly increasing). Empty = the derived default (median). Scored by pinball loss.
         quantiles: Vec<f64>,
+        /// Number field on each scored event holding the live decision path's prediction of
+        /// this outcome (a heuristic baseline: a probability for bool outcomes, a value for
+        /// number outcomes). `watt-train` scores it with [`crate::score::live_score`] into
+        /// [`OutcomeEval::live`], so [`decide`] needs a strict beat over it. `None` = no live
+        /// path.
+        live: Option<String>,
     }
 }
 
@@ -327,6 +333,14 @@ impl ProjectSpec {
                         o.name
                     ),
                 ));
+            }
+            if let Some(l) = &o.live {
+                if !field(l).is_some_and(|f| f.ty == FieldType::Number) {
+                    return Err(err(
+                        "outcomes",
+                        format!("`{}`: live field `{l}` must be a number field", o.name),
+                    ));
+                }
             }
             names.push(&o.name);
         }
@@ -709,6 +723,7 @@ pub(crate) mod tests {
                 name: "measure_alert".into(),
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
                 quantiles: Vec::new(),
+                live: None,
             }],
             acts: vec![ActDef {
                 name: "missed_call_reply".into(),
@@ -796,6 +811,7 @@ pub(crate) mod tests {
             name: "spend".into(),
             query: "value(amount).sum().within(1d)".into(),
             quantiles: vec![0.1, 0.5, 0.9],
+            live: None,
         });
         s.acts[0].scope = Scope::Global;
         s.acts.push(ActDef {

@@ -737,6 +737,13 @@ wire_object! {
         /// The packed candidate the row scores ([`crate::spec::JobEval::candidate`]); omitted
         /// for a single-model job.
         candidate: Option<String>,
+        /// The planner's probability of picking this job's config for its slot
+        /// (`PlannedJob::propensity`, an exploring [`crate::meta::select_logged`]); `1` for a
+        /// deterministic slot. Omitted when the sweep did not explore.
+        propensity: Option<f64>,
+        /// The sweep's full candidate set ([`crate::meta::candidate_set_json`]) the job was
+        /// picked from; omitted when not logged.
+        candidate_set: Option<String>,
     }
 }
 
@@ -1044,6 +1051,8 @@ impl LedgerRow {
             gpu_minutes: None,
             curve: Vec::new(),
             candidate: None,
+            propensity: None,
+            candidate_set: None,
         }
     }
 
