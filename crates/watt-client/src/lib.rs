@@ -23,6 +23,7 @@ pub mod embed;
 pub mod hot;
 pub mod job;
 pub mod llm;
+pub mod mind_sync;
 pub mod pack;
 pub mod project;
 pub mod r2_store;
