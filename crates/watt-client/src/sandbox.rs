@@ -1,7 +1,7 @@
 //! Canonical `/sandbox` job client for Watt Mission Control.
 //!
 //! Replaces per-repo `watt_sandbox.rs` submit/poll/artifact boilerplate across
-//! ASG Glass, Shreddy's Tacos, Twetch, Clip RL, Quant, and Ordinals Wallet.
+//! every project repo.
 
 use std::io::Read;
 use std::time::{Duration, Instant};

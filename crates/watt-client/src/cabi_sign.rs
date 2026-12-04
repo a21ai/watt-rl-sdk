@@ -1,7 +1,7 @@
 //! Pure-Rust Ed25519 signing & verification for `watt-train ppo-cabi` `.so`/`.dylib`/`.dll`
 //! cartridges (`v0.9.0`, `#![forbid(unsafe_code)]`, zero `openssl` subprocesses).
 //!
-//! Replaces duplicated signing shell-outs across `Quant`, `Clip RL`, and `ASG Glass`.
+//! Replaces duplicated signing shell-outs across project repos.
 
 use std::fs;
 use std::path::{Path, PathBuf};

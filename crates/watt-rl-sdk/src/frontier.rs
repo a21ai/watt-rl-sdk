@@ -21,7 +21,7 @@ use crate::runtime::{ComputeBudget, RuntimePolicy, RuntimeState};
 /// Bounded per-entity recurrent state for live serving (`v0.9.6`).
 ///
 /// - A state is reset when its entity has been idle longer than `inactivity_reset_ms`
-///   (e.g. Quant's 300 s dormancy reset).
+///   (e.g. a 300 s dormancy reset).
 /// - At `capacity`, the least recently used entity's state is reused (reset) for the new one.
 /// - After `capacity` entities have been seen, lookups perform **0 heap allocations**.
 #[derive(Debug, Clone)]

@@ -1,11 +1,11 @@
 //! Native Watt Multimodal Embeddings (`qwen3-vl-embedding-2b`) + tiny `int8` Matryoshka
 //! representation (`132 bytes` for `128-dim` — 32× smaller than full `2048-dim` `f32`).
 //!
-//! Shared across all Watt verticals (ASG Glass SMS + shower photos, Shreddy's reviews/cameras,
-//! Clip-RL transcripts/thumbnails, Quant news/social) with **zero external dependencies** and
+//! Shared across all Watt projects (SMS + photos, reviews/cameras,
+//! transcripts/thumbnails, news/social) with **zero external dependencies** and
 //! **`0` heap allocations** on all quantization, dequantization, and cosine-similarity hot paths.
 //!
-//! Contract mirrors Twetch & Watt Mission Control's `POST https://watt.area21.io/v1/embeddings`
+//! Contract mirrors Watt Mission Control's `POST https://watt.area21.io/v1/embeddings`
 //! (`qwen3-vl-embedding-2b`, multimodal text + image URLs in one 2048-dim Matryoshka space).
 
 use std::fmt;
@@ -95,7 +95,7 @@ impl<'a> EmbedInput<'a> {
 
 /// Owned tiny symmetric `int8` quantized Matryoshka vector (`scale * q[i] ≈ v[i]`).
 ///
-/// Binary layout (`4 + D` bytes, identical to ASG Glass & Twetch):
+/// Binary layout (`4 + D` bytes, identical across projects):
 /// `[scale: f32 LE (4B) | q[0..D]: i8 (D bytes)]` (`132 bytes` for `D = 128`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuantizedVec {
@@ -538,7 +538,7 @@ pub fn cosine_i8_pre(a: &[i8], inv_a: f32, b: &[i8], inv_b: f32) -> f32 {
 }
 
 /// Zero-allocation 4-way batched flat-bank top-`k` cosine scan over a contiguous `[N * dim]`
-/// `i8` slab with precomputed `inv_norms[N]` (ideal for Twetch, Worth, and OW API's 4K–175K catalogs).
+/// `i8` slab with precomputed `inv_norms[N]` (ideal for 4K–175K item catalogs).
 ///
 /// Writes descending `(index, score)` pairs into `out` and returns the count written (`<= out.len()`).
 pub fn top_k_cosine_i8_pre_flat(

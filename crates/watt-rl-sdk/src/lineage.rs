@@ -112,7 +112,7 @@ impl LiveStatus {
 pub struct ExperimentRecord {
     /// UTC epoch milliseconds (auto-populated if `0` in [`append_fleet_experiment`]).
     pub ts_ms: i64,
-    /// Project slug (e.g. `"shreddys-tacos"`, `"asg-glass"`, `"quant"`).
+    /// Project slug (e.g. `"acme-glass"`, `"tacos"`).
     pub project: String,
     /// Model identifier within the project (e.g. `"unified-110"`, `"daily-152"`).
     pub model: String,
@@ -787,7 +787,7 @@ pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
 pub struct ProjectEloRecord {
     pub ts_ms: i64,
     pub project: String,
-    /// Generic project model name (e.g. `"Roswell"`).
+    /// Generic project model name (e.g. `"Glassy"`).
     pub model: String,
     pub generation: u64,
     /// Architecture metadata only (e.g. `"deltanet"`).

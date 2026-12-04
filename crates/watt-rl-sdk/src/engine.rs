@@ -1,7 +1,7 @@
 //! Pit-of-Success Verified Inference Container (`VerifiedEngine<C, Ctx>`).
 //!
 //! Makes train-serve feature drift, missing `MinGruState` warm-up on boot or hot-reload,
-//! missing episode resets (Quant's 300s dormancy / Worth's 8-scan horizon), and mixed-schema
+//! missing episode resets (a 300s dormancy / an 8-scan horizon), and mixed-schema
 //! `WT02` tape collisions structurally impossible — with **zero external dependencies** and
 //! **zero heap allocations** on `VerifiedEngine::step(...)`.
 
@@ -25,9 +25,9 @@ pub enum EpisodeReset {
     /// Reset `MinGruState` whenever `entity_id` changes from the previous step.
     PerEntity,
     /// Reset `MinGruState` when `ts_ms - last_ts_ms >= secs * 1000`
-    /// (e.g. Quant's 300s dormancy reset).
+    /// (e.g. a 300s dormancy reset).
     InactivitySecs(u64),
-    /// Reset `MinGruState` after every `N` steps (e.g. Worth's 8-scan episode horizon).
+    /// Reset `MinGruState` after every `N` steps (e.g. an 8-scan episode horizon).
     FixedSteps(usize),
     /// Never auto-reset hidden state (continuous streaming carrier).
     #[default]

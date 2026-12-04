@@ -3,9 +3,9 @@
 //! named decision heads in a single zero-allocation pass.
 //!
 //! Examples across Watt verticals:
-//! - **Shreddy's Tacos:** `["staffing", "reorder", "promo", "shrinkage"]`
-//! - **ASG Glass:** `["dispatch", "pricing", "followup"]`
-//! - **Clip-RL:** `["cut_start", "cut_end", "style", "caption", "audio", "hook"]`
+//! - **Restaurant ops:** `["staffing", "reorder", "promo", "shrinkage"]`
+//! - **Field services:** `["dispatch", "pricing", "followup"]`
+//! - **Video editing:** `["cut_start", "cut_end", "style", "caption", "audio", "hook"]`
 //!
 //! Uses the exact same interleaved 8-wide FMA kernels (`dot_f32_fma8`, `dot3_f32_fma8`,
 //! `sigmoid`, `lerp`) as [`crate::MinGruPolicy`], running the shared trunk **ONCE** per
@@ -32,7 +32,7 @@ pub fn clamped_continuous(raw: f32, min: f32, max: f32) -> (f32, bool) {
 }
 
 /// Fixed-capacity stack-allocated action mask (`0` allocations) for operational constraints
-/// (e.g. Shreddy's minimum staffing floor / OT cap, ASG crew caps, Quant spot no-short mask).
+/// (e.g. a minimum staffing floor / OT cap, crew caps, a spot no-short mask).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstraintMask<const MAX_ACTIONS: usize> {
     bits: [u8; MAX_ACTIONS],
@@ -409,7 +409,7 @@ impl DecisionHead {
 
     /// Elementwise calibrated sigmoid probabilities (`0` allocations).
     ///
-    /// Ideal for multi-label classification and binary AUC heads (e.g. ASG Stefan-Voice / Spam).
+    /// Ideal for multi-label classification and binary AUC heads (e.g. voice / spam).
     #[inline]
     pub fn sigmoid_probs(&self, x: &[f32], probs_out: &mut [f32]) {
         self.project(x, probs_out);

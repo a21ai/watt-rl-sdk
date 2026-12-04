@@ -226,8 +226,8 @@ impl ShadowLogger {
     /// Log a delayed realized reward correlated back to an earlier decision's `TapeKey::seq()`
     /// (`0` allocations).
     ///
-    /// Used for multi-horizon credit assignment (e.g. Clip-RL YouTube APV% 24–72h later,
-    /// ASG Glass closed job revenue days later, Shreddy's shrinkage/stockout hours later).
+    /// Used for multi-horizon credit assignment (e.g. video APV% 24–72h later,
+    /// closed job revenue days later, shrinkage/stockout hours later).
     /// [`crate::export::EpisodeExporter`] with `join_delayed_rewards: true` automatically
     /// folds these delayed rewards onto the exact target step in `rew.bin`.
     pub fn log_correlated_reward<E>(

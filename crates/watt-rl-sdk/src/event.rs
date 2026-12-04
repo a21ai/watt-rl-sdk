@@ -25,6 +25,22 @@ pub trait Category: Copy {
     const VARIANTS: &'static [&'static str];
     /// Position in [`Self::VARIANTS`].
     fn index(self) -> u16;
+    /// The variant at position `i` (the derive implements it; `None` by default).
+    fn from_index(i: u16) -> Option<Self> {
+        let _ = i;
+        None
+    }
+    /// The variant whose name matches `name` ignoring case and non-alphanumerics
+    /// (`"ppo-cabi"` is `PpoCabi`), for mapping external strings onto a category.
+    fn from_name(name: &str) -> Option<Self> {
+        fn norm(s: &str) -> impl Iterator<Item = u8> + '_ {
+            s.bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|b| b.to_ascii_lowercase())
+        }
+        let i = Self::VARIANTS.iter().position(|v| norm(v).eq(norm(name)))?;
+        Self::from_index(u16::try_from(i).ok()?)
+    }
 }
 
 /// How one field encodes into the slot.

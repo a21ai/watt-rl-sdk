@@ -73,7 +73,7 @@ pub struct RetrainCounts {
 /// Configuration for a business's autonomous self-improving training loop.
 #[derive(Debug, Clone)]
 pub struct AutoRetrainConfig {
-    /// Stable business / vertical identifier (e.g. `"shreddys"`, `"asg-glass"`, `"quant"`).
+    /// Stable business / vertical identifier (e.g. `"acme-glass"`, `"tacos"`).
     pub vertical_id: String,
     /// Deployment stage (`TargetStage::Live` requires `allow_live_auto_promote = true`).
     pub target_stage: TargetStage,
@@ -170,7 +170,7 @@ impl AutoRetrainConfig {
         cfg
     }
 
-    /// Preset for event-heavy verticals (e.g. Shreddy's Tacos, ASG Glass, OW API)
+    /// Preset for event-heavy verticals (e.g. ops and messaging projects)
     /// that log thousands of SSL events/day with fewer discrete decisions.
     #[must_use]
     pub fn event_driven(
@@ -600,7 +600,7 @@ pub struct ChampionMeta {
     pub filename: String,
     /// Project slug (`v0.9.6` one-model-per-project).
     pub project: Option<String>,
-    /// Generic project model name (e.g. `"Roswell"`); generations read `"<Name> Gen N"`.
+    /// Generic project model name (e.g. `"Glassy"`); generations read `"<Name> Gen N"`.
     pub model_name: Option<String>,
     /// Architecture metadata (e.g. `"deltanet"`).
     pub arch: Option<String>,
@@ -869,7 +869,7 @@ impl ChampionStore {
 
     /// Write `promoted` ledger rows for the champion currently on disk if the ledger has no
     /// promotion for its generation (backfill for champions installed outside the ledger,
-    /// e.g. Shreddy's Intraday Gen 2, `v0.9.6`). Returns the rows written.
+    /// e.g. a hand-installed Gen 2, `v0.9.6`). Returns the rows written.
     pub fn backfill_ledger(
         &self,
         run_id: &str,
@@ -1041,8 +1041,8 @@ impl ChampionStore {
         Ok(PromoteOutcome::Promoted { generation: gen })
     }
 
-    /// Atomically promote `candidate_bytes` gated by a custom domain predicate (e.g. ASG multi-head
-    /// AUC delta, Clip-RL Publish Gate, Quant dual-friction gate).
+    /// Atomically promote `candidate_bytes` gated by a custom domain predicate (e.g. a multi-head
+    /// AUC delta, a publish gate, a dual-friction gate).
     ///
     /// `v0.9.6`: the candidate must also **strictly beat** `incumbent_score` (the incumbent
     /// re-scored on the current lockbox) in `direction`; ties and `NaN` lose. `None` is only valid

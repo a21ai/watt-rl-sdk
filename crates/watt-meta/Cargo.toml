@@ -1,0 +1,11 @@
+[package]
+name = "watt-meta"
+version = "0.10.0"
+edition = "2021"
+publish = false
+description = "Dogfood: the Watt meta-optimizer written as a Watt-RL project on the facade"
+
+[dependencies]
+watt = { path = "../watt" }
+watt-client = { path = "../watt-client" }
+watt-rl-sdk = { path = "../watt-rl-sdk" }

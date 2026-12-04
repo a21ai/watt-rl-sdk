@@ -1,6 +1,6 @@
 //! Canonical Watt RL storage presets (`v0.7.0`):
 //! - Standard column family names (`CF_TAPE`, `CF_RL_STATE`, `CF_SHADOW`) shared
-//!   across ASG, Shreddy's, Twetch, Worth, Clip RL, Quant, and OW API.
+//!   across every project service and OW API.
 //! - Zero-dependency in-memory / file-backed `TapeKvStore` implementation for tests
 //!   and lightweight tools.
 //! - Optional `rocksdb-backend` feature with canonical 10-bit Bloom filter, LRU block
@@ -113,7 +113,7 @@ impl PersistedTapeSeq {
     }
 }
 
-/// Canonical RocksDB tuning profile (matches Twetch, ASG, Shreddy's, Worth, Quant).
+/// Canonical RocksDB tuning profile (shared by every project service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RocksTuning {
     pub block_cache_mib: usize,
@@ -300,7 +300,7 @@ macro_rules! rocksdb_cf_options {
 }
 
 /// Define a prefix-scoped [`watt_rl_sdk::TapeKvStore`] wrapper over a shared `Arc<rocksdb::DB>`
-/// (eliminates second RocksDB `LOCK` files on pods like `ow-api` / `worth` / `twetch`).
+/// (eliminates second RocksDB `LOCK` files on service pods like `ow-api`).
 ///
 /// ```ignore
 /// watt_store::define_rocks_tape_store!(SharedRocksTapeStore, rocksdb);

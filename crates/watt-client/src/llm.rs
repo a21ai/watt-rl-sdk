@@ -1,6 +1,6 @@
 //! Minimal OpenAI-compatible `/v1/chat/completions` helper for Watt Mission Control.
 //!
-//! Replaces per-repo `watt_llm.rs` boilerplate (e.g. Clip RL's judge/labeler calls).
+//! Replaces per-repo `watt_llm.rs` boilerplate (e.g. judge/labeler calls).
 //! Note: Uses synchronous `ureq`; wrap calls in `tokio::task::spawn_blocking` inside
 //! async Tokio servers.
 

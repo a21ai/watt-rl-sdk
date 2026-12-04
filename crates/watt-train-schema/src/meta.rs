@@ -15,7 +15,10 @@
 //!
 //!   `score = P(beat) · E[gain | beat] / max(GPU minutes, 1)`.
 
-use crate::control::{DatasetEvent, PromotionEvent, PromotionOutcome, RunEvent, RunPhase};
+use crate::control::{
+    DatasetEvent, Direction, LedgerKind, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent,
+    RunPhase,
+};
 use crate::field::wire_object;
 use crate::TrainJobSpec;
 
@@ -69,25 +72,33 @@ wire_object! {
     }
 }
 
+impl ConfigFeatures {
+    /// Only the mode (and dataset size) known: every knob absent.
+    #[must_use]
+    pub fn unknown(mode: &str, n_records: Option<u64>) -> Self {
+        Self {
+            mode: mode.to_string(),
+            arch: None,
+            hidden: None,
+            layers: None,
+            lr: None,
+            batch_size: None,
+            epochs: None,
+            loops: None,
+            moe_experts: None,
+            attn_every: None,
+            seq_len: None,
+            event_tokens: false,
+            halting: false,
+            n_records,
+        }
+    }
+}
+
 /// Features of a train job (`n_records` from the dataset manifest when known).
 #[must_use]
 pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFeatures {
-    let mut f = ConfigFeatures {
-        mode: job.mode.as_str().to_string(),
-        arch: None,
-        hidden: None,
-        layers: None,
-        lr: None,
-        batch_size: None,
-        epochs: None,
-        loops: None,
-        moe_experts: None,
-        attn_every: None,
-        seq_len: None,
-        event_tokens: false,
-        halting: false,
-        n_records,
-    };
+    let mut f = ConfigFeatures::unknown(job.mode.as_str(), n_records);
     if let Some(c) = &job.wt02 {
         f.arch.clone_from(&c.arch);
         f.hidden = c.hidden;
@@ -118,6 +129,67 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.epochs = c.epochs;
     }
     f
+}
+
+/// One experiment row of the Watt ledger, flattened for meta-learning ([`ledger_runs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerRun<'a> {
+    pub row: &'a LedgerRow,
+    /// `<project>/<model>`.
+    pub model: String,
+    /// From the row's `job_spec` (`n_records` = labelled lockbox `rows`);
+    /// [`ConfigFeatures::unknown`] with an empty mode when the row has no parseable job.
+    pub features: ConfigFeatures,
+    /// Features of the same model's previous run that had a job.
+    pub prev: Option<ConfigFeatures>,
+    /// `score` minus the re-scored incumbent (else `baseline`), positive = better.
+    pub gain: Option<f64>,
+}
+
+/// Experiment rows (any order) as [`LedgerRun`]s in time order; rebaselines and corrections
+/// are skipped.
+#[must_use]
+pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
+    let mut rows: Vec<&LedgerRow> = rows
+        .iter()
+        .filter(|r| r.kind == LedgerKind::Experiment)
+        .collect();
+    rows.sort_by_key(|r| r.ts_ms);
+    let mut last: Vec<(String, ConfigFeatures)> = Vec::new();
+    rows.into_iter()
+        .map(|row| {
+            let model = format!("{}/{}", row.project, row.model);
+            let features = row
+                .job_spec
+                .as_deref()
+                .and_then(|j| TrainJobSpec::from_json(j).ok())
+                .map(|j| features_from_job(&j, row.rows));
+            let slot = last.iter().position(|(m, _)| *m == model);
+            let prev = slot.map(|i| last[i].1.clone());
+            match (slot, &features) {
+                (Some(i), Some(f)) => last[i].1 = f.clone(),
+                (None, Some(f)) => last.push((model.clone(), f.clone())),
+                _ => {}
+            }
+            let features = features.unwrap_or_else(|| ConfigFeatures::unknown("", row.rows));
+            let sign = if row.direction == Some(Direction::LowerIsBetter) {
+                -1.0
+            } else {
+                1.0
+            };
+            let gain = row
+                .score
+                .zip(row.incumbent_score.or(row.baseline))
+                .map(|(s, b)| sign * (s - b));
+            LedgerRun {
+                row,
+                model,
+                features,
+                prev,
+                gain,
+            }
+        })
+        .collect()
 }
 
 /// Join finished train runs (with a parseable `config`) to promotions by `run_id`. The Elo
@@ -325,7 +397,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         if wt02_supports("loss_weighting") {
             c.loss_weighting = Some("uncertainty".to_string());
         }
-        // PonderNet + VoD start off (no gain on ASG); the planner tries them on.
+        // PonderNet + VoD start off (no gain on the pilot); the planner tries them on.
     }
     job
 }
@@ -485,7 +557,7 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
         c.epochs = Some(r.epochs);
         push(c.clone());
         // The recurrent alternative at about the same parameter count: MinGRU, 2 layers,
-        // looped twice, hidden ×√3 (at ASG's 90k records: H384 L2 ×2, the Gen 7 backbone).
+        // looped twice, hidden ×√3 (at the pilot's 90k records: H384 L2 ×2, the Gen 7 backbone).
         let mut m = c;
         m.arch = Some("mingru".to_string());
         m.hidden = Some(round32(r.backbone.hidden as f64 * 3f64.sqrt()));

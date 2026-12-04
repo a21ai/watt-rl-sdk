@@ -1,7 +1,7 @@
 //! Fail-Closed, Bitter-Lesson Autonomous Ops Capability Framework (`v0.8.5`, `0` external deps,
 //! `#![forbid(unsafe_code)]`).
 //!
-//! Generalizes the ASG Glass + Shreddy's Tacos fail-closed `OpsCapability` pattern AND aligns
+//! Generalizes the fail-closed `OpsCapability` pattern AND aligns
 //! with Watt Mission Control's universal `Knob` / `Fact` / `Series` architecture so every
 //! vertical — and the fleet control plane itself — runs autonomous actions through one uniform,
 //! shadow-first, closed-loop RL contract:
@@ -207,7 +207,7 @@ impl KnobSpec {
 
 /// Universal self-describing observation snapshot (`entity_id`, `ts_ms`, `facts`, `knobs`)
 /// shared between Watt Mission Control (`Node`/`Workload`/`Sink`) and business verticals
-/// (ASG Glass, Shreddy's Tacos, etc.).
+/// (every ops project).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ObservationFrame {
@@ -840,9 +840,9 @@ pub trait OpsCapability<F: CtxFamily, State, P = String>: Send + Sync {
 /// Project-level fields of a [`CapabilityRegistry::write_snapshot`] (`v0.9.6`).
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotHeader<'a> {
-    /// Display name (e.g. `"ASG Glass"`).
+    /// Display name (e.g. `"Acme Glass"`).
     pub project_display: &'a str,
-    /// The one named project model (e.g. `ModelId::new("asg-glass", "Squeegee")`).
+    /// The one named project model (e.g. `ModelId::new("acme-glass", "Glassy")`).
     pub model: &'a crate::fleet::ModelId,
     /// Champion generation (shared by every capability).
     pub generation: u64,

@@ -2,8 +2,8 @@
 //!
 //! - **One model per project.** Every capability is a head/task on that model; the lineage
 //!   (generation counter, Elo) belongs to the project, not the architecture.
-//! - **Named models.** [`ModelId`] is `(project, name)` with a fun generic name (`"Roswell"`,
-//!   `"Hookshot"`, `"Ribbit"`); generations are `"<Name> Gen N"`; the architecture is metadata.
+//! - **Named models.** [`ModelId`] is `(project, name)` with a fun generic name (`"Glassy"`,
+//!   `"Frog"`, `"Hawk"`); generations are `"<Name> Gen N"`; the architecture is metadata.
 //! - **Live-path baseline.** Every capability eval carries the score of whatever decides in
 //!   production today ([`LiveBaselineScore`]); promotion must not lose to it.
 //! - **Project Elo + scorecard.** [`ProjectScorecard`] ("what the current gen can do") and
@@ -21,7 +21,7 @@ use crate::lineage::{
 };
 use crate::metrics::{LcbGate, LcbGateVerdict};
 
-/// Decision-gate thresholds that ship **with the champion** (`v0.9.6`, Quant).
+/// Decision-gate thresholds that ship **with the champion** (`v0.9.6`).
 ///
 /// The same thresholds the lockbox eval used (e.g. `min_prob = 0.50`, `min_value = 0.0`) are
 /// stored in the champion manifest and `champion_meta.json`, so serving can never fall back to
@@ -112,7 +112,7 @@ impl DecisionGates {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelId {
     pub project: String,
-    /// Generic model name, never an architecture (e.g. `"Roswell"`).
+    /// Generic model name, never an architecture (e.g. `"Glassy"`).
     pub name: String,
 }
 

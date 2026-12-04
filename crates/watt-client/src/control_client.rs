@@ -243,6 +243,42 @@ impl WattControlClient {
         watt_rl_sdk::wire::parse_ledger_rows(&body).map_err(|e| e.to_string())
     }
 
+    /// Every project model Watt knows (`GET /v1/projects`, one [`ProjectView`] each).
+    ///
+    /// # Errors
+    /// Transport/HTTP errors or views that fail the strict contract.
+    ///
+    /// [`ProjectView`]: watt_rl_sdk::wire::ProjectView
+    pub fn fetch_projects(&self) -> Result<Vec<watt_rl_sdk::wire::ProjectView>, String> {
+        use watt_rl_sdk::schema::field::WireObject as _;
+        use watt_rl_sdk::schema::json::{parse, Value};
+        let body = self
+            .get("/v1/projects", None)?
+            .unwrap_or_else(|| "[]".to_string());
+        let v = parse(&body).map_err(|e| format!("GET /v1/projects: {e}"))?;
+        let Value::Arr(items) = &v else {
+            return Err("GET /v1/projects: expected a JSON array".into());
+        };
+        items
+            .iter()
+            .map(watt_rl_sdk::wire::ProjectView::from_json_value)
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// The ledgers of every project model ([`Self::fetch_projects`] then
+    /// [`Self::fetch_ledger`] each), for fleet-wide meta-learning.
+    ///
+    /// # Errors
+    /// See [`Self::fetch_projects`] and [`Self::fetch_ledger`].
+    pub fn fetch_all_ledgers(&self) -> Result<Vec<LedgerRow>, String> {
+        let mut rows = Vec::new();
+        for p in self.fetch_projects()? {
+            rows.extend(self.fetch_ledger(&p.project, Some(&p.model))?);
+        }
+        Ok(rows)
+    }
+
     /// `GET {path}?model=`: `Ok(None)` on 404.
     fn get(&self, path: &str, model: Option<&str>) -> Result<Option<String>, String> {
         let mut url = format!("{}{path}", self.base_url);

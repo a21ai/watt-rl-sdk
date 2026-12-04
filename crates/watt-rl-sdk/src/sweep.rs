@@ -377,7 +377,7 @@ impl ProteinSpace {
         ])
     }
 
-    /// Built-in preset for Stage-2 native `ppo-cabi` sweeps (`Quant`, `Clip RL`, `ASG Glass`).
+    /// Built-in preset for Stage-2 native `ppo-cabi` sweeps (simulator projects).
     #[must_use]
     pub fn ppo_cabi_default() -> Self {
         Self::new(vec![

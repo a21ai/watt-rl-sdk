@@ -293,3 +293,12 @@ fn bad_outcomes_fail_at_spec_time() {
         .unwrap_err()
         .contains("not a number field"));
 }
+
+#[test]
+fn categories_map_from_external_names() {
+    assert_eq!(Kind::from_name("job-booked"), Some(Kind::JobBooked));
+    assert_eq!(Kind::from_name("INBOUND"), Some(Kind::Inbound));
+    assert_eq!(Kind::from_name("nope"), None);
+    assert_eq!(Channel::from_index(1), Some(Channel::Call));
+    assert_eq!(Channel::from_index(2), None);
+}

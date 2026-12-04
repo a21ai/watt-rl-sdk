@@ -127,7 +127,7 @@ wire_object! {
 wire_object! {
     /// The project's one business outcome (Bitter-Lesson pilot): the reward the model is
     /// trained to move, learned from joined future outcomes with no hand shaping. Capability
-    /// heads are auxiliaries. Example for ASG: `booked_measures`, revenue per lead.
+    /// heads are auxiliaries. Example for a field-services project: `booked_measures`, revenue per lead.
     pub struct OutcomeSpec ("manifest.outcome") {
         name: String,
         metric: String,
@@ -144,7 +144,7 @@ wire_object! {
     pub struct CapabilityManifest ("manifest") {
         schema: u32,
         project: String,
-        /// The one named model (e.g. `Squeegee`).
+        /// The one named model (e.g. `Glassy`).
         model: String,
         display_name: Option<String>,
         sdk_version: String,

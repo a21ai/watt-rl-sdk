@@ -78,7 +78,7 @@ pub struct ChampionManifest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub notes: Option<String>,
-    /// Generic project model name (e.g. `"Roswell"`, `v0.9.6`).
+    /// Generic project model name (e.g. `"Glassy"`, `v0.9.6`).
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

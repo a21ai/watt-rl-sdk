@@ -1,6 +1,6 @@
 //! `watt-rl-sdk` — Canonical zero-dependency Watt RL C-ABI v1 SDK & PufferLib 4.0 `MinGRU` runtime.
 //!
-//! Shared across all Watt RL verticals (Quant, Clip RL, Client Ops / ASG / Shreddy's,
+//! Shared across all Watt RL projects (trading, media, client ops,
 //! Frog Fighter 2, Watt Fleet Scheduler):
 //!
 //! - [`Env`], [`MultiActionEnv`], [`EnvSpec`], [`EpisodeStats`], [`WattLog`], and [`VecEnv`]

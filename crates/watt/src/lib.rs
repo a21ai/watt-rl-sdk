@@ -15,7 +15,7 @@
 //!     #[watt(text)]   emb: &'a [i8],
 //! }
 //!
-//! Project::new("asg-glass", "Squeegee")
+//! Project::new("acme-glass", "Glassy")
 //!     .events(&rows)
 //!     .outcome("measure_alert", occurs(Kind::JobBooked).within(days(7)).at(Kind::Inbound))
 //!     .latency(ms(5))
