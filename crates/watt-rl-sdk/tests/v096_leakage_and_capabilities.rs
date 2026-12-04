@@ -355,8 +355,8 @@ fn ops_capability_registry_derives_model_ledger_registry_and_grafana_snapshot() 
 }
 
 #[test]
-fn registry_writes_the_watt_manifest_heartbeat_and_ledger_rows() {
-    use watt_rl_sdk::{heartbeat_from_views, read_ledger_rows_from, wire, ExperimentRecord};
+fn registry_writes_the_watt_manifest_events_and_ledger_rows() {
+    use watt_rl_sdk::{outcome_pulses, read_ledger_rows_from, wire, ExperimentRecord};
     let reg: CapabilityRegistry<Fam, Armed> = CapabilityRegistry::new()
         .with_capability(MeasureAlert)
         .with_capability(QuoteFollowup);
@@ -381,14 +381,33 @@ fn registry_writes_the_watt_manifest_heartbeat_and_ledger_rows() {
     );
 
     let views = reg.status_views(&Armed(false), |_| 3);
-    let hb = heartbeat_from_views(&squeegee, &views, Some(7), Some("ab12"), Some("aspen-006"));
-    hb.validate().unwrap();
-    assert_eq!(hb.capabilities.len(), 2);
-    assert_eq!(hb.champion_generation, Some(7));
-    assert_eq!(
-        wire::CapabilityHeartbeat::from_json(&hb.to_json()).unwrap(),
-        hb
+    let mut obs = wire::LiveObservation::new(None);
+    obs.capabilities = outcome_pulses(&views);
+    assert_eq!(obs.capabilities.len(), 2);
+    assert_eq!(obs.capabilities[0].recent_proposals, 3);
+    let mut eval = wire::EvalReport::new(
+        "asg-glass",
+        "Squeegee",
+        "eval-1",
+        wire::EvalKind::Lockbox,
+        1,
     );
+    eval.observed = Some(obs);
+    eval.validate().unwrap();
+
+    // Flipping a write flag yields one mode-change event; no flip, no event.
+    let flips = reg.mode_changes(&squeegee, &Armed(false), &Armed(true), Some("operator"));
+    assert_eq!(
+        flips.len(),
+        1,
+        "only the capability whose armed state changed"
+    );
+    assert_eq!(flips[0].capability, "measure_alert");
+    assert_eq!(flips[0].to_mode, wire::CapabilityMode::Armed);
+    flips[0].validate().unwrap();
+    assert!(reg
+        .mode_changes(&squeegee, &Armed(true), &Armed(true), None)
+        .is_empty());
 
     // Local ledger rows convert losslessly to wire rows and back.
     let dir = tmp("wire_rows");

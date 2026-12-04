@@ -995,8 +995,31 @@ fn clip_feedback_freeze_flag_strict_gate_scores_accessor_and_notes() {
     assert!(training_freeze_from(Some(" TRUE "), None));
     assert!(!training_freeze_from(Some("0"), Some(&home)));
     std::fs::create_dir_all(home.join(".area21")).unwrap();
+    // Per-project freeze (v0.9.9): env list or ~/.area21/training_freeze.d/<slug>.
+    use watt_rl_sdk::training_freeze_for;
+    assert!(training_freeze_for(
+        Some("asg-glass"),
+        Some("quant, asg-glass"),
+        Some(&home)
+    ));
+    assert!(!training_freeze_for(
+        Some("clip-rl"),
+        Some("quant, asg-glass"),
+        Some(&home)
+    ));
+    assert!(
+        !training_freeze_from(Some("quant"), Some(&home)),
+        "a project list is not fleet-wide"
+    );
+    std::fs::create_dir_all(home.join(".area21/training_freeze.d")).unwrap();
+    std::fs::write(home.join(".area21/training_freeze.d/quant"), b"").unwrap();
+    assert!(training_freeze_for(Some("Quant"), None, Some(&home)));
+    assert!(!training_freeze_for(Some("asg-glass"), None, Some(&home)));
+    assert!(!training_freeze_from(None, Some(&home)));
+    // The fleet marker freezes everything, notes and all.
     std::fs::write(home.join(".area21/TRAINING_FREEZE"), b"harrison 2026-12-04").unwrap();
     assert!(training_freeze_from(None, Some(&home)));
+    assert!(training_freeze_for(Some("asg-glass"), None, Some(&home)));
 
     // try_promote_with_gate now requires a strict beat over the re-scored incumbent.
     let dir = tmp_dir("gate_strict");

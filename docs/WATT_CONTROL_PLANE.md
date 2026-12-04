@@ -1,4 +1,4 @@
-# Watt training control plane: wire contract v1
+# Watt training control plane: wire contract v1 (event-driven)
 
 Watt (Mission Control) does three jobs: training compute, the ledger and registry store, and
 the observability APIs and metrics. Grafana reads only Watt APIs, and VictoriaMetrics scrapes
@@ -17,76 +17,100 @@ The contract is the `control` module of the shared `watt-train-schema` crate
 - Every message is strict. Unknown keys are errors, required keys must be present, and enums
   are closed.
 - Every message carries `"schema": 1`.
+- **Event-driven only, with no heartbeat.** A message is posted when something happens: a run
+  starts or ends, an eval or rebaseline completes, a promotion is decided, production loads a
+  champion, or a write flag flips. Nothing is posted on a timer.
 - Rules are implemented once, as pure functions in the same crate. Mission Control stores rows
   and calls them.
 
 ## Messages
 
-| Type | Sender | Endpoint |
+| Type | Posted when | Endpoint |
 |---|---|---|
-| `CapabilityManifest` | SDK (`CapabilityRegistry::manifest`) | `POST /v1/rl/manifest`; also inline on every train job as `capability_manifest` |
-| `CapabilityHeartbeat` | SDK runtime (`heartbeat_from_views` + `attach_live_mind`, plus watt-client `AutopilotReport::health_checks`) | `POST /v1/rl/heartbeat` |
-| `LedgerRow` (`experiment` / `rebaseline` / `correction`) | SDK ledger writers and project evals | `POST /v1/rl/ledger`, with one row or an array; idempotent on `row_id` |
-| `PromotionEvent` | `promote_generation` | `POST /v1/rl/promotions` |
+| `CapabilityManifest` | the registry changes; also inline on every train job as `capability_manifest` | `POST /v1/rl/manifest` |
+| `RunEvent` | a run starts, finishes, fails or is canceled (train job, sweep trial, local eval run) | `POST /v1/rl/runs` |
+| `EvalReport` | a project's lockbox eval or rebaseline completes. Carries its ledger rows plus `observed`, the live observations since the last report | `POST /v1/rl/evals` |
+| `PromotionEvent` | `promote_generation` decides | `POST /v1/rl/promotions` |
+| `ChampionInstalled` | the champion watcher sees production actually load a gen/sha (optional `observed`) | `POST /v1/rl/champions` |
+| `CapabilityModeChanged` | a write flag flips or a mode changes (`CapabilityRegistry::mode_changes(before, after)`) | `POST /v1/rl/capability-modes` |
+| `LedgerRow` | corrections and backfill (one row or an array; idempotent on `row_id`) | `POST /v1/rl/ledger` |
+
+`LiveObservation` is the `/rl/mind` payload. It contains:
+- `capabilities`: per-capability outcome stats (`outcome_pulses`);
+- `runtime`;
+- `model_card`;
+- `recent_decisions`;
+- `metrics`;
+- `checks`.
+
+The SDK fills it with `attach_live_mind(&mut obs, &LiveMindSnapshot)` and watt-client's
+`AutopilotReport::health_checks()`. It rides on the next `EvalReport` or `ChampionInstalled`.
 
 ### What replaces the project endpoints
 
 | Project endpoint today | Now carried by |
 |---|---|
-| `/rl/mind` telemetry (champion gen, schema hash, steps, entities, reloads, val score) | heartbeat `runtime` (`RuntimeReport`), plus `champion_generation` and `champion_sha256` |
-| `/rl/mind` drift (`last_drift`) and drift alarms | `runtime.drift` (`DriftPulse`), plus check `feature_drift` |
-| `/rl/mind` reward join | `runtime.reward_join` |
-| `/rl/mind` model card | heartbeat `model_card` |
-| `/rl/mind` recent traces | heartbeat `recent_decisions` (newest 64) |
-| `/capabilities`, `/api/v1/capabilities`, `~/.area21/capabilities/*.json` | manifest, plus heartbeat `capabilities` |
-| `/scorecard`, metric cards, forecasts for monitoring | heartbeat `metrics` (`RuntimeMetric`), plus the ledger (lockbox score, live baseline, Elo) via `ProjectView` |
-| Autopilot JSON, process and endpoint probes | heartbeat `checks` (`HealthCheck`: ok, warn, fail, skip) |
-| Lineage | ledger rows |
+| `/rl/mind` champion gen/sha | `ChampionInstalled` (what prod actually loaded), plus `observed.runtime.champion_generation` |
+| `/rl/mind` telemetry (schema hash, steps, entities, reloads, val score) | `observed.runtime` (`RuntimeReport`) on the next eval report or champion install |
+| `/rl/mind` drift (`last_drift`) and drift alarms | `observed.runtime.drift` (`DriftPulse`), plus check `feature_drift` |
+| `/rl/mind` reward join | `observed.runtime.reward_join` |
+| `/rl/mind` model card | `observed.model_card` (also on `ChampionInstalled`) |
+| `/rl/mind` recent traces | `observed.recent_decisions` (newest 64) |
+| `/capabilities`, `/api/v1/capabilities`, `~/.area21/capabilities/*.json` | manifest, plus `CapabilityModeChanged`, plus `observed.capabilities` (outcome stats) |
+| `/scorecard`, metric cards, forecasts for monitoring | `observed.metrics` (`RuntimeMetric`), plus the ledger (lockbox score, live baseline, Elo) via `ProjectView` |
+| Autopilot JSON, process and endpoint probes | `observed.checks` (`HealthCheck`: ok, warn, fail, skip) |
+| Lineage | ledger rows (from `EvalReport.rows` and `/v1/rl/ledger`) |
 
-Heartbeat lists are bounded: 64 decisions, 256 metrics, 128 checks. `validate()` enforces the
+Observation lists are bounded: 64 decisions, 256 metrics, 128 checks. `validate()` enforces the
 bounds.
 
 ### Eval results
 
-Every eval a project runs is a ledger `experiment` row:
-- `verdict: evaluated` for an eval-only run.
-- `held`, `rejected` or `promoted` when a promotion was decided. The project also posts the
-  `PromotionEvent`.
+Every eval a project runs is an `EvalReport`:
+- `kind: lockbox`: one `experiment` row per capability scored. The verdict is `evaluated` for
+  an eval-only run, or `held`, `rejected` or `promoted` when a promotion was decided; the
+  project then also posts the `PromotionEvent`.
+- `kind: rebaseline`: the `rebaseline` row, when the lockbox version changes.
 
-Each row can carry eval detail:
+Each experiment row can carry eval detail:
 - what was scored: `metric`, `rows`, `lockbox`;
 - the comparison: `live_baseline` and `live_baseline_name`, `incumbent_score` (the incumbent
   re-scored on the same lockbox), and `lcb`;
 - `leak_suspected`.
 
-When the lockbox version changes, a `rebaseline` row comes first.
+Mission Control appends `EvalReport.rows` to the ledger, idempotent on `row_id`.
+`EvalReport.validate()` rejects rows for another project or model, and corrections; those go to
+`/v1/rl/ledger`.
 
 ### Ingest rules
 
-- Parse with `CapabilityManifest::from_json`, `CapabilityHeartbeat::from_json`,
-  `PromotionEvent::from_json`, or `control::parse_ledger_rows` for the ledger.
+- Parse with `X::from_json` for `CapabilityManifest`, `RunEvent`, `EvalReport`,
+  `PromotionEvent`, `ChampionInstalled` and `CapabilityModeChanged`, or with
+  `control::parse_ledger_rows` for `/v1/rl/ledger`.
 - Then call `validate()`. `parse_ledger_rows` already validates each row.
 - A parse or validate error is a 400 carrying the `SchemaError` text.
 - `row_id`: if the client omits it, fill it with `LedgerRow::compute_row_id()`. A repeated
   `row_id` is a no-op success, so spooled replays are safe.
-- Store manifests and heartbeats as "latest per `(project, model)`". Ledger rows are
-  append-only, in arrival order per project.
+- Store every event append-only per `(project, model)`. Ledger rows, including those from
+  `EvalReport.rows`, are append-only in arrival order per project.
 
 ## Reads
 
 | Endpoint | Body | Built with |
 |---|---|---|
-| `GET /v1/projects` | `[ProjectView]` | `control::project_view(project, model, latest_manifest, latest_heartbeat, rows)` |
+| `GET /v1/projects` | `[ProjectView]` | `control::project_view(project, model, &ProjectInputs { manifest, last_eval, champion, mode_changes, rows })` |
 | `GET /v1/projects/{p}` | `ProjectView` | the same |
 | `GET /v1/projects/{p}/elo?model=` | `EloHistory` | `control::elo_history(project, model, rows)`, the same chain-linked replay the SDK uses |
 | `GET /v1/projects/{p}/experiments?model=&since_ms=` | `[LedgerRow]` | stored rows |
-| `GET /v1/projects/{p}/runtime?model=` | `CapabilityHeartbeat` | the latest heartbeat as stored: model card, recent decisions, checks |
+| `GET /v1/projects/{p}/live?model=` | `LiveObservation` | the newest `observed` from the last eval report or champion install (the old `/rl/mind` panels) |
+| `GET /v1/projects/{p}/events?model=&kind=&since_ms=` | events as stored | runs, evals, promotions, champions, capability modes |
 | `GET /metrics` | Prometheus text | `control::render_metrics(&views)` |
 
 `render_metrics` series:
 - Labels `project` and `model`, plus `capability` on the per-capability series.
 - Project: `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_experiments_total`,
-  `watt_rl_promotions_total`, `watt_rl_heartbeat_timestamp_seconds`.
+  `watt_rl_promotions_total`, `watt_rl_serving_generation`,
+  `watt_rl_champion_installed_timestamp_seconds`, `watt_rl_last_eval_timestamp_seconds`.
 - Per capability: `watt_rl_capability_elo`, `watt_rl_capability_lockbox_score`,
   `watt_rl_capability_live_baseline`, `watt_rl_capability_beats_live_path`,
   `watt_rl_capability_armed`, `watt_rl_capability_arm_ready`, `watt_rl_capability_outcomes`,
@@ -107,11 +131,12 @@ order. ASG's gen 6→7 lockbox rebaseline is already in the file.
 
 ## Rollout order
 
-1. Contract: this crate, released in `watt-rl-sdk` v0.9.8.
+1. Contract: this crate, released in `watt-rl-sdk` v0.9.9.
 2. Mission Control ledger store, read APIs and `/metrics`, backfilled from `~/.area21/lineage`.
-3. SDK: auto-manifest on every submission, the runtime heartbeat, ledger writes to Watt with a
-   local spool fallback, and the `watt-eval` CLI (`run`, `compare`, `promote`) for project
-   evals.
+3. SDK: posting events (manifest on submission, `RunEvent`s from watt-client, `EvalReport`s
+   and `PromotionEvent`s from evals, `ChampionInstalled` from the champion watcher,
+   `CapabilityModeChanged` on flips) with a local spool fallback, and the `watt-eval` CLI
+   (`run`, `compare`, `promote`) for project evals.
 4. Per project: delete `/rl/mind`, `/scorecard`, `/capabilities`, autopilot JSON and the other
    ML endpoints once Watt shows the same data.
 

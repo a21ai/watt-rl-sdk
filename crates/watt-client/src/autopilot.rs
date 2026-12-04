@@ -293,7 +293,7 @@ pub struct AutopilotReport {
 }
 
 impl AutopilotReport {
-    /// Domain checks as Watt heartbeat health checks (replaces serving autopilot JSON from the
+    /// Domain checks as Watt health checks for a `LiveObservation` (replaces serving autopilot JSON from the
     /// project). Bounded by `wire::MAX_CHECKS`.
     #[must_use]
     pub fn health_checks(&self) -> Vec<watt_rl_sdk::wire::HealthCheck> {

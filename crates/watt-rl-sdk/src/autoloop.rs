@@ -18,11 +18,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::embed::push_json_escaped;
 use crate::eval::EvalSummary;
 
-/// `true` when the fleet training freeze is on (`v0.9.6`): `WATT_TRAINING_FREEZE` is `1`,
-/// `true` or `yes`, or the file `~/.area21/TRAINING_FREEZE` exists. Every SDK job-submission
-/// path refuses to submit while it is on.
+/// `true` when the fleet-wide training freeze is on (`v0.9.6`). See
+/// [`training_freeze_active_for`] for the per-project form every submission path uses.
 #[must_use]
 pub fn training_freeze_active() -> bool {
+    freeze_with_override(None)
+}
+
+/// `true` when training is frozen for `project` (`v0.9.9`): the fleet-wide freeze, or a
+/// freeze naming this project.
+///
+/// - `WATT_TRAINING_FREEZE`: `1`, `true`, `yes`, `on`, `all` or `*` freezes everything; any
+///   other value is a comma/space-separated list of project slugs.
+/// - `~/.area21/TRAINING_FREEZE` existing freezes everything, whatever it contains (operators
+///   write notes in it).
+/// - `~/.area21/training_freeze.d/<project-slug>` existing freezes that project (a distinct
+///   name: macOS filesystems are case-insensitive, so `training_freeze/` would be the fleet
+///   marker).
+#[must_use]
+pub fn training_freeze_active_for(project: &str) -> bool {
+    freeze_with_override(Some(project))
+}
+
+fn freeze_with_override(project: Option<&str>) -> bool {
     match FREEZE_OVERRIDE.load(Ordering::Relaxed) {
         1 => return false,
         2 => return true,
@@ -30,13 +48,17 @@ pub fn training_freeze_active() -> bool {
     }
     let env = std::env::var_os("WATT_TRAINING_FREEZE");
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    training_freeze_from(env.as_deref().and_then(|v| v.to_str()), home.as_deref())
+    training_freeze_for(
+        project,
+        env.as_deref().and_then(|v| v.to_str()),
+        home.as_deref(),
+    )
 }
 
 static FREEZE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-/// Process-wide override for [`training_freeze_active`]: `Some(false)` lets mock-server tests
-/// submit while a real freeze marker exists on the host, `Some(true)` forces the freeze, `None`
+/// Process-wide override for the freeze checks: `Some(false)` lets mock-server tests submit
+/// while a real freeze marker exists on the host, `Some(true)` forces the freeze, `None`
 /// restores env/file detection (`v0.9.6`).
 pub fn set_training_freeze_override(value: Option<bool>) {
     let v = match value {
@@ -47,18 +69,43 @@ pub fn set_training_freeze_override(value: Option<bool>) {
     FREEZE_OVERRIDE.store(v, Ordering::Relaxed);
 }
 
-/// Pure form of [`training_freeze_active`] for tests and custom launchers.
+/// Pure form of [`training_freeze_active`] (fleet-wide only).
 #[must_use]
 pub fn training_freeze_from(env_value: Option<&str>, home: Option<&Path>) -> bool {
-    if let Some(v) = env_value {
-        if matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ) {
+    training_freeze_for(None, env_value, home)
+}
+
+/// Pure form of [`training_freeze_active_for`]; `project: None` checks only the fleet-wide
+/// freeze.
+#[must_use]
+pub fn training_freeze_for(
+    project: Option<&str>,
+    env_value: Option<&str>,
+    home: Option<&Path>,
+) -> bool {
+    let slug = project.map(crate::lineage::sanitize_slug);
+    let names = |list: &str, slug: &str| {
+        list.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .any(|t| crate::lineage::sanitize_slug(t) == slug)
+    };
+    if let Some(v) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        let lower = v.to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on" | "all" | "*") {
+            return true;
+        }
+        if slug.as_deref().is_some_and(|s| names(v, s)) {
             return true;
         }
     }
-    home.is_some_and(|h| h.join(".area21").join("TRAINING_FREEZE").exists())
+    let Some(home) = home else {
+        return false;
+    };
+    let area = home.join(".area21");
+    if area.join("TRAINING_FREEZE").exists() {
+        return true;
+    }
+    slug.is_some_and(|s| area.join("training_freeze.d").join(s).exists())
 }
 
 /// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename`
@@ -1623,8 +1670,8 @@ impl AutoLoopScheduler {
                 let forced = trigger_bg.swap(false, Ordering::AcqRel);
                 if forced || now_ms >= next_allowed_ms {
                     let counts = counts_fn();
-                    if training_freeze_active() {
-                        // v0.9.6: fleet training freeze; check again later.
+                    if training_freeze_active_for(&cfg.vertical_id) {
+                        // Training freeze for this project (v0.9.9); check again later.
                         next_allowed_ms = now_ms + 60_000;
                     } else if forced || trigger.should_trigger(&cfg, counts, now_ms) {
                         let spec = SandboxJobSpec::from_config(&cfg, job_timeout_secs);

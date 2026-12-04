@@ -1223,6 +1223,45 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
         }
     }
 
+    /// `CapabilityModeChanged` events for every capability whose armed state differs between
+    /// `before` and `after` (post them when a write flag flips; empty when nothing changed).
+    pub fn mode_changes(
+        &self,
+        model: &crate::fleet::ModelId,
+        before: &State,
+        after: &State,
+        actor: Option<&str>,
+    ) -> Vec<watt_train_schema::control::CapabilityModeChanged> {
+        use watt_train_schema::control as wire;
+        let mode = |armed: bool| {
+            if armed {
+                wire::CapabilityMode::Armed
+            } else {
+                wire::CapabilityMode::Shadow
+            }
+        };
+        let ts_ms = crate::lineage::now_ms();
+        self.caps
+            .iter()
+            .filter_map(|c| {
+                let (was, now) = (c.is_armed(before), c.is_armed(after));
+                (was != now).then(|| wire::CapabilityModeChanged {
+                    schema: wire::WIRE_SCHEMA_VERSION,
+                    ts_ms,
+                    project: model.project.clone(),
+                    model: model.name.clone(),
+                    capability: c.id().to_string(),
+                    write_flag: Some(c.write_flag().to_string()),
+                    from_mode: Some(mode(was)),
+                    to_mode: mode(now),
+                    armed: now,
+                    actor: actor.map(str::to_string),
+                    reason: None,
+                })
+            })
+            .collect()
+    }
+
     /// Live-decision registry derived from the same capabilities (`v0.9.6`): an armed,
     /// model-backed capability is decided by the model head; every other capability is recorded
     /// with its [`OpsCapability::decided_by`] as a heuristic decider until its head goes live.
@@ -1410,25 +1449,15 @@ fn push_json_esc(out: &mut String, s: &str) {
     }
 }
 
-/// Runtime heartbeat for Watt (`POST /v1/rl/heartbeat`) from the registry's status views and
-/// the loaded champion. Replaces `/api/v1/capabilities`, `/rl/mind` scraping and
-/// `~/.area21/capabilities/*.json`.
+/// Per-capability live outcome stats for a [`watt_train_schema::control::LiveObservation`]
+/// (rides on the next eval report or champion install; nothing is posted on a timer).
 #[must_use]
-pub fn heartbeat_from_views(
-    model: &crate::fleet::ModelId,
+pub fn outcome_pulses(
     views: &[CapabilityStatusView],
-    champion_generation: Option<u64>,
-    champion_sha256: Option<&str>,
-    host: Option<&str>,
-) -> watt_train_schema::control::CapabilityHeartbeat {
+) -> Vec<watt_train_schema::control::CapabilityPulse> {
     use watt_train_schema::control as wire;
     let f = |v: Option<f32>| v.map(f64::from).filter(|x| x.is_finite());
-    let mut hb =
-        wire::CapabilityHeartbeat::new(&model.project, &model.name, crate::lineage::now_ms());
-    hb.host = host.map(str::to_string);
-    hb.champion_generation = champion_generation;
-    hb.champion_sha256 = champion_sha256.map(str::to_string);
-    hb.capabilities = views
+    views
         .iter()
         .map(|v| wire::CapabilityPulse {
             id: v.id.clone(),
@@ -1445,8 +1474,7 @@ pub fn heartbeat_from_views(
             last_proposed_ms: v.last_proposed_ms,
             last_proposal: None,
         })
-        .collect();
-    hb
+        .collect()
 }
 
 #[cfg(test)]

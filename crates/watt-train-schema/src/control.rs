@@ -8,9 +8,15 @@
 //! | Message | Direction | Endpoint (Mission Control) |
 //! |---|---|---|
 //! | [`CapabilityManifest`] | SDK → MC | `POST /v1/rl/manifest`, and inline on every train job as `capability_manifest` |
-//! | [`CapabilityHeartbeat`] | SDK runtime → MC | `POST /v1/rl/heartbeat` |
-//! | [`LedgerRow`] (experiment, rebaseline, correction) | SDK → MC | `POST /v1/rl/ledger` (one row or an array; idempotent on `row_id`) |
+//! | [`RunEvent`] | SDK → MC | `POST /v1/rl/runs` |
+//! | [`EvalReport`] (lockbox eval or rebaseline, plus live observations since the last report) | SDK → MC | `POST /v1/rl/evals` |
 //! | [`PromotionEvent`] | SDK → MC | `POST /v1/rl/promotions` |
+//! | [`ChampionInstalled`] | SDK champion watcher → MC | `POST /v1/rl/champions` |
+//! | [`CapabilityModeChanged`] | SDK → MC | `POST /v1/rl/capability-modes` |
+//! | [`LedgerRow`] (corrections, backfill) | SDK → MC | `POST /v1/rl/ledger` (one row or an array; idempotent on `row_id`) |
+//!
+//! Event-driven only: every message is posted when something happens. Nothing is posted on a
+//! timer.
 //! | [`ProjectView`] | MC → Grafana / SDK | `GET /v1/projects`, `GET /v1/projects/{p}` |
 //! | [`EloHistory`] | MC → Grafana / SDK | `GET /v1/projects/{p}/elo?model=` |
 //! | [`LedgerRow`] list | MC → SDK | `GET /v1/projects/{p}/experiments?model=&since_ms=` |
@@ -141,7 +147,7 @@ wire_enum! {
 
 wire_object! {
     /// Observation drift of the live feature stream (was `/rl/mind` `last_drift`).
-    pub struct DriftPulse ("heartbeat.runtime.drift") {
+    pub struct DriftPulse ("observation.runtime.drift") {
         samples_observed: u64,
         nan_or_inf_slots: u32,
         dropout_slots: u32,
@@ -156,7 +162,7 @@ wire_object! {
 
 wire_object! {
     /// Decision/reward join health (was `/rl/mind` `reward_join`).
-    pub struct RewardJoinPulse ("heartbeat.runtime.reward_join") {
+    pub struct RewardJoinPulse ("observation.runtime.reward_join") {
         decisions_logged: u64,
         rewards_joined: u64,
         joined_rate: f64,
@@ -165,7 +171,7 @@ wire_object! {
 
 wire_object! {
     /// Serving runtime telemetry (was `/rl/mind` `telemetry`).
-    pub struct RuntimeReport ("heartbeat.runtime") {
+    pub struct RuntimeReport ("observation.runtime") {
         sdk_version: String,
         loaded: bool,
         champion_generation: u64,
@@ -182,7 +188,7 @@ wire_object! {
 }
 
 wire_object! {
-    pub struct HeadCard ("heartbeat.model_card.head") {
+    pub struct HeadCard ("observation.model_card.head") {
         index: u64,
         name: String,
         continuous: bool,
@@ -192,7 +198,7 @@ wire_object! {
 }
 
 wire_object! {
-    pub struct FeatureCard ("heartbeat.model_card.feature") {
+    pub struct FeatureCard ("observation.model_card.feature") {
         slot: u64,
         name: String,
         label: String,
@@ -204,7 +210,7 @@ wire_object! {
 
 wire_object! {
     /// What the model reads and decides (was `/rl/mind` `model_card`).
-    pub struct ModelCardReport ("heartbeat.model_card") {
+    pub struct ModelCardReport ("observation.model_card") {
         title: String,
         description: String,
         heads: Vec<HeadCard>,
@@ -213,7 +219,7 @@ wire_object! {
 }
 
 wire_object! {
-    pub struct HeadChoice ("heartbeat.decision.head") {
+    pub struct HeadChoice ("observation.decision.head") {
         head: u64,
         chosen_action: i64,
         continuous_value: Option<f64>,
@@ -224,7 +230,7 @@ wire_object! {
 }
 
 wire_object! {
-    pub struct DriverAttribution ("heartbeat.decision.driver") {
+    pub struct DriverAttribution ("observation.decision.driver") {
         slot: u64,
         value: f64,
         attribution: f64,
@@ -233,7 +239,7 @@ wire_object! {
 
 wire_object! {
     /// One recent live decision (was `/rl/mind` `recent_traces`).
-    pub struct DecisionSample ("heartbeat.decision") {
+    pub struct DecisionSample ("observation.decision") {
         ts_ms: i64,
         decision_seq: u64,
         entity_id: Option<u64>,
@@ -247,7 +253,7 @@ wire_object! {
 wire_object! {
     /// A project metric worth watching: KPIs, monitoring forecasts (was scorecard and
     /// `/rl/mind` metric cards).
-    pub struct RuntimeMetric ("heartbeat.metric") {
+    pub struct RuntimeMetric ("observation.metric") {
         key: String,
         label: String,
         value: f64,
@@ -261,7 +267,7 @@ wire_object! {
 
 wire_object! {
     /// One health check: drift alarms, autopilot domain checks, process and endpoint probes.
-    pub struct HealthCheck ("heartbeat.check") {
+    pub struct HealthCheck ("observation.check") {
         name: String,
         status: HealthStatus,
         detail: String,
@@ -270,7 +276,7 @@ wire_object! {
 
 wire_object! {
     /// Runtime state of one capability.
-    pub struct CapabilityPulse ("heartbeat.capability") {
+    pub struct CapabilityPulse ("observation.capability") {
         id: String,
         mode: CapabilityMode,
         armed: bool,
@@ -286,17 +292,53 @@ wire_object! {
     }
 }
 
+wire_enum! {
+    /// Phase of a training/sweep/eval run.
+    pub enum RunPhase {
+        Started = "started",
+        Finished = "finished",
+        Failed = "failed",
+        Canceled = "canceled",
+    }
+}
+
+wire_enum! {
+    /// What an [`EvalReport`] reports.
+    pub enum EvalKind {
+        /// A lockbox eval (candidate and/or re-scored incumbent).
+        Lockbox = "lockbox",
+        /// The incumbent re-scored on a new lockbox version.
+        Rebaseline = "rebaseline",
+    }
+}
+
 wire_object! {
-    /// Periodic runtime heartbeat (replaces `/api/v1/capabilities`, `/rl/mind` scraping and
-    /// `~/.area21/capabilities/*.json`).
-    pub struct CapabilityHeartbeat ("heartbeat") {
+    /// A run started or ended (training job, sweep trial, local eval run).
+    pub struct RunEvent ("run") {
         schema: u32,
+        ts_ms: i64,
         project: String,
         model: String,
-        ts_ms: i64,
-        host: Option<String>,
-        champion_generation: Option<u64>,
-        champion_sha256: Option<String>,
+        run_id: String,
+        phase: RunPhase,
+        /// `train`, `sweep`, `eval`, ...
+        kind: String,
+        job_id: Option<String>,
+        /// Training mode for train runs (`wt02`, `ppo-cabi`, ...).
+        mode: Option<String>,
+        duration_secs: Option<u64>,
+        artifacts: Vec<String>,
+        detail: Option<String>,
+    }
+}
+
+wire_object! {
+    /// Live behaviour observed since the previous report: what `/rl/mind`, scorecards, drift
+    /// alarms and autopilot JSON used to serve. Rides on [`EvalReport`] and
+    /// [`ChampionInstalled`].
+    pub struct LiveObservation ("observation") {
+        /// Start of the observed window (`None` = since process start).
+        since_ms: Option<i64>,
         capabilities: Vec<CapabilityPulse>,
         runtime: Option<RuntimeReport>,
         model_card: Option<ModelCardReport>,
@@ -309,12 +351,66 @@ wire_object! {
     }
 }
 
-/// Bound on [`CapabilityHeartbeat::recent_decisions`].
+/// Bound on [`LiveObservation::recent_decisions`].
 pub const MAX_RECENT_DECISIONS: usize = 64;
-/// Bound on [`CapabilityHeartbeat::metrics`].
+/// Bound on [`LiveObservation::metrics`].
 pub const MAX_METRICS: usize = 256;
-/// Bound on [`CapabilityHeartbeat::checks`].
+/// Bound on [`LiveObservation::checks`].
 pub const MAX_CHECKS: usize = 128;
+
+wire_object! {
+    /// A project-run lockbox eval or rebaseline: its ledger rows, plus live observations since
+    /// the last report.
+    pub struct EvalReport ("eval") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        run_id: String,
+        kind: EvalKind,
+        /// Experiment rows (one per capability scored) and/or rebaseline rows. Mission Control
+        /// appends them to the ledger (idempotent on `row_id`).
+        rows: Vec<LedgerRow>,
+        observed: Option<LiveObservation>,
+    }
+}
+
+wire_object! {
+    /// Production actually loaded a champion (posted by the champion watcher).
+    pub struct ChampionInstalled ("champion") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        generation: u64,
+        sha256: String,
+        arch: Option<String>,
+        host: Option<String>,
+        previous_generation: Option<u64>,
+        previous_sha256: Option<String>,
+        /// Where it came from (champion manifest URL, `local`, ...).
+        source: Option<String>,
+        observed: Option<LiveObservation>,
+    }
+}
+
+wire_object! {
+    /// A capability's write flag flipped or its mode changed.
+    pub struct CapabilityModeChanged ("capability_mode") {
+        schema: u32,
+        ts_ms: i64,
+        project: String,
+        model: String,
+        capability: String,
+        write_flag: Option<String>,
+        from_mode: Option<CapabilityMode>,
+        to_mode: CapabilityMode,
+        armed: bool,
+        /// Who or what flipped it (operator, deploy, autopilot).
+        actor: Option<String>,
+        reason: Option<String>,
+    }
+}
 
 wire_object! {
     /// One append-only ledger v2 row. Which fields are required depends on `kind`
@@ -513,13 +609,16 @@ wire_object! {
         generation_name: String,
         arch: Option<String>,
         elo: Option<f64>,
+        /// Generation production actually loaded (latest [`ChampionInstalled`]).
+        serving_generation: Option<u64>,
         champion_sha256: Option<String>,
-        last_heartbeat_ms: Option<i64>,
+        champion_installed_ms: Option<i64>,
         host: Option<String>,
+        last_eval_ms: Option<i64>,
         experiments: u64,
         promoted: u64,
         capabilities: Vec<CapabilityView>,
-        /// From the latest heartbeat.
+        /// From the latest live observation (eval report or champion install).
         runtime: Option<RuntimeReport>,
         metrics: Vec<RuntimeMetric>,
         checks: Vec<HealthCheck>,
@@ -718,18 +817,12 @@ impl CapabilityManifest {
     }
 }
 
-impl CapabilityHeartbeat {
-    /// An empty heartbeat for `(project, model)` at `ts_ms`.
+impl LiveObservation {
+    /// An empty observation window starting at `since_ms`.
     #[must_use]
-    pub fn new(project: &str, model: &str, ts_ms: i64) -> Self {
+    pub const fn new(since_ms: Option<i64>) -> Self {
         Self {
-            schema: WIRE_SCHEMA_VERSION,
-            project: project.to_string(),
-            model: model.to_string(),
-            ts_ms,
-            host: None,
-            champion_generation: None,
-            champion_sha256: None,
+            since_ms,
             capabilities: Vec::new(),
             runtime: None,
             model_card: None,
@@ -740,12 +833,8 @@ impl CapabilityHeartbeat {
     }
 
     /// # Errors
-    /// Wrong schema version, empty project/model, or a list over its bound.
+    /// A list over its bound.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
-        const C: &str = "heartbeat";
-        check_schema(C, self.schema)?;
-        non_empty(C, "project", &self.project)?;
-        non_empty(C, "model", &self.model)?;
         for (field, len, max) in [
             (
                 "recent_decisions",
@@ -757,13 +846,140 @@ impl CapabilityHeartbeat {
         ] {
             if len > max {
                 return Err(crate::SchemaError::new(
-                    C,
+                    "observation",
                     field,
                     format!("{len} entries, at most {max}"),
                 ));
             }
         }
         Ok(())
+    }
+}
+
+fn header(
+    ctx: &'static str,
+    schema: u32,
+    project: &str,
+    model: &str,
+) -> Result<(), crate::SchemaError> {
+    check_schema(ctx, schema)?;
+    non_empty(ctx, "project", project)?;
+    non_empty(ctx, "model", model)
+}
+
+impl RunEvent {
+    #[must_use]
+    pub fn new(
+        project: &str,
+        model: &str,
+        run_id: &str,
+        phase: RunPhase,
+        kind: &str,
+        ts_ms: i64,
+    ) -> Self {
+        Self {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms,
+            project: project.to_string(),
+            model: model.to_string(),
+            run_id: run_id.to_string(),
+            phase,
+            kind: kind.to_string(),
+            job_id: None,
+            mode: None,
+            duration_secs: None,
+            artifacts: Vec::new(),
+            detail: None,
+        }
+    }
+
+    /// # Errors
+    /// Wrong schema version or empty project/model/run_id.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("run", self.schema, &self.project, &self.model)?;
+        non_empty("run", "run_id", &self.run_id)
+    }
+}
+
+impl EvalReport {
+    #[must_use]
+    pub fn new(project: &str, model: &str, run_id: &str, kind: EvalKind, ts_ms: i64) -> Self {
+        Self {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms,
+            project: project.to_string(),
+            model: model.to_string(),
+            run_id: run_id.to_string(),
+            kind,
+            rows: Vec::new(),
+            observed: None,
+        }
+    }
+
+    /// # Errors
+    /// Wrong header, a row for another project/model, an invalid row, a row of the wrong kind
+    /// (corrections go to `/v1/rl/ledger`), or an observation over its bounds.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("eval", self.schema, &self.project, &self.model)?;
+        for r in &self.rows {
+            if r.project != self.project || r.model != self.model {
+                return Err(crate::SchemaError::new(
+                    "eval",
+                    "rows",
+                    "row for another project/model",
+                ));
+            }
+            if r.kind == LedgerKind::Correction {
+                return Err(crate::SchemaError::new(
+                    "eval",
+                    "rows",
+                    "corrections go to /v1/rl/ledger",
+                ));
+            }
+            r.validate()?;
+        }
+        self.observed
+            .as_ref()
+            .map_or(Ok(()), LiveObservation::validate)
+    }
+}
+
+impl ChampionInstalled {
+    #[must_use]
+    pub fn new(project: &str, model: &str, generation: u64, sha256: &str, ts_ms: i64) -> Self {
+        Self {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms,
+            project: project.to_string(),
+            model: model.to_string(),
+            generation,
+            sha256: sha256.to_string(),
+            arch: None,
+            host: None,
+            previous_generation: None,
+            previous_sha256: None,
+            source: None,
+            observed: None,
+        }
+    }
+
+    /// # Errors
+    /// Wrong header, empty sha256, or an observation over its bounds.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("champion", self.schema, &self.project, &self.model)?;
+        non_empty("champion", "sha256", &self.sha256)?;
+        self.observed
+            .as_ref()
+            .map_or(Ok(()), LiveObservation::validate)
+    }
+}
+
+impl CapabilityModeChanged {
+    /// # Errors
+    /// Wrong header or empty capability.
+    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+        header("capability_mode", self.schema, &self.project, &self.model)?;
+        non_empty("capability_mode", "capability", &self.capability)
     }
 }
 
@@ -1085,16 +1301,38 @@ fn better_than(a: f64, b: f64, d: Direction) -> bool {
     }
 }
 
-/// Fold the latest manifest, latest heartbeat and the ledger rows into the project view.
-/// Capabilities come from the manifest; ones only seen in the ledger are listed after them.
+/// Inputs to [`project_view`]: the latest stored event of each kind plus the ledger.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectInputs<'a> {
+    pub manifest: Option<&'a CapabilityManifest>,
+    /// Latest eval report (its `observed` window feeds runtime, metrics and checks).
+    pub last_eval: Option<&'a EvalReport>,
+    /// Latest champion install.
+    pub champion: Option<&'a ChampionInstalled>,
+    /// Mode changes in arrival order (the latest per capability wins).
+    pub mode_changes: &'a [CapabilityModeChanged],
+    pub rows: &'a [LedgerRow],
+}
+
+/// Fold the latest manifest, eval report, champion install, mode changes and the ledger rows
+/// into the project view. Capabilities come from the manifest; ones only seen in the ledger are
+/// listed after them. Live observations come from whichever of the last eval report and the
+/// last champion install is newer.
 #[must_use]
-pub fn project_view(
-    project: &str,
-    model: &str,
-    manifest: Option<&CapabilityManifest>,
-    heartbeat: Option<&CapabilityHeartbeat>,
-    rows: &[LedgerRow],
-) -> ProjectView {
+pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> ProjectView {
+    let ProjectInputs {
+        manifest,
+        last_eval,
+        champion,
+        mode_changes,
+        rows,
+    } = *inputs;
+    let observed: Option<&LiveObservation> = match (last_eval, champion) {
+        (Some(e), Some(c)) if c.ts_ms > e.ts_ms && c.observed.is_some() => c.observed.as_ref(),
+        (Some(e), _) if e.observed.is_some() => e.observed.as_ref(),
+        (_, Some(c)) => c.observed.as_ref(),
+        _ => None,
+    };
     let hist = elo_history(project, model, rows);
     let inc = incumbents(project, model, rows);
     let generation = inc.iter().filter_map(|r| r.generation).max().unwrap_or(0);
@@ -1109,7 +1347,11 @@ pub fn project_view(
     let mut caps: Vec<CapabilityView> = Vec::new();
     let mut add = |id: &str, entry: Option<&CapabilityEntry>| {
         let row = inc.iter().find(|r| r.capability == id);
-        let pulse = heartbeat.and_then(|hb| hb.capabilities.iter().find(|p| p.id == id));
+        let pulse = observed.and_then(|o| o.capabilities.iter().find(|p| p.id == id));
+        let flip = mode_changes
+            .iter()
+            .filter(|m| m.project == project && m.model == model && m.capability == id)
+            .max_by_key(|m| m.ts_ms);
         let direction = entry
             .map(|e| e.direction)
             .or_else(|| row.and_then(|r| r.direction))
@@ -1128,11 +1370,24 @@ pub fn project_view(
             live_status: entry
                 .and_then(|e| e.live_status)
                 .or_else(|| row.and_then(|r| r.live_status)),
-            mode: pulse.map_or_else(
-                || entry.map_or(CapabilityMode::Shadow, |e| e.mode),
-                |p| p.mode,
+            mode: flip.map_or_else(
+                || {
+                    pulse.map_or_else(
+                        || entry.map_or(CapabilityMode::Shadow, |e| e.mode),
+                        |p| p.mode,
+                    )
+                },
+                |m| m.to_mode,
             ),
-            armed: pulse.is_some_and(|p| p.armed),
+            armed: flip.map_or_else(
+                || {
+                    pulse.map_or_else(
+                        || entry.is_some_and(|e| e.mode == CapabilityMode::Armed),
+                        |p| p.armed,
+                    )
+                },
+                |m| m.armed,
+            ),
             lockbox_score,
             lockbox: hist
                 .chains
@@ -1180,17 +1435,19 @@ pub fn project_view(
         generation_name: format!("{model} Gen {generation}"),
         arch,
         elo: hist.points.last().map(|p| p.elo),
-        champion_sha256: heartbeat.and_then(|h| h.champion_sha256.clone()),
-        last_heartbeat_ms: heartbeat.map(|h| h.ts_ms),
-        host: heartbeat.and_then(|h| h.host.clone()),
+        serving_generation: champion.map(|c| c.generation),
+        champion_sha256: champion.map(|c| c.sha256.clone()),
+        champion_installed_ms: champion.map(|c| c.ts_ms),
+        host: champion.and_then(|c| c.host.clone()),
+        last_eval_ms: last_eval.map(|e| e.ts_ms),
         experiments: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
         promoted: mine()
             .filter(|r| r.kind == LedgerKind::Experiment && r.verdict == Some(Verdict::Promoted))
             .count() as u64,
         capabilities: caps,
-        runtime: heartbeat.and_then(|h| h.runtime.clone()),
-        metrics: heartbeat.map(|h| h.metrics.clone()).unwrap_or_default(),
-        checks: heartbeat.map(|h| h.checks.clone()).unwrap_or_default(),
+        runtime: observed.and_then(|o| o.runtime.clone()),
+        metrics: observed.map(|o| o.metrics.clone()).unwrap_or_default(),
+        checks: observed.map(|o| o.checks.clone()).unwrap_or_default(),
     }
 }
 
@@ -1231,7 +1488,8 @@ fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: f64) {
 ///
 /// Series (labels `project`, `model`, and `capability` where per-capability):
 /// `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_experiments_total`,
-/// `watt_rl_promotions_total`, `watt_rl_heartbeat_timestamp_seconds`,
+/// `watt_rl_promotions_total`, `watt_rl_serving_generation`,
+/// `watt_rl_champion_installed_timestamp_seconds`, `watt_rl_last_eval_timestamp_seconds`,
 /// `watt_rl_capability_elo`, `watt_rl_capability_lockbox_score`,
 /// `watt_rl_capability_live_baseline`, `watt_rl_capability_beats_live_path`,
 /// `watt_rl_capability_armed`, `watt_rl_capability_arm_ready`, `watt_rl_capability_outcomes`,
@@ -1262,9 +1520,19 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             "Promoted experiment rows in the ledger.",
         ),
         (
-            "watt_rl_heartbeat_timestamp_seconds",
+            "watt_rl_serving_generation",
             "gauge",
-            "Unix time of the last runtime heartbeat.",
+            "Generation production actually loaded.",
+        ),
+        (
+            "watt_rl_champion_installed_timestamp_seconds",
+            "gauge",
+            "Unix time production last loaded a champion.",
+        ),
+        (
+            "watt_rl_last_eval_timestamp_seconds",
+            "gauge",
+            "Unix time of the last eval report.",
         ),
         (
             "watt_rl_capability_elo",
@@ -1359,7 +1627,7 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
         (
             "watt_rl_metric",
             "gauge",
-            "Project metric from the runtime heartbeat (label key).",
+            "Project metric from the latest live observation (label key).",
         ),
         (
             "watt_rl_check_status",
@@ -1388,10 +1656,21 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             v.experiments as f64,
         );
         sample(&mut out, "watt_rl_promotions_total", &pm, v.promoted as f64);
-        if let Some(ts) = v.last_heartbeat_ms {
+        if let Some(g) = v.serving_generation {
+            sample(&mut out, "watt_rl_serving_generation", &pm, g as f64);
+        }
+        if let Some(ts) = v.champion_installed_ms {
             sample(
                 &mut out,
-                "watt_rl_heartbeat_timestamp_seconds",
+                "watt_rl_champion_installed_timestamp_seconds",
+                &pm,
+                ts as f64 / 1000.0,
+            );
+        }
+        if let Some(ts) = v.last_eval_ms {
+            sample(
+                &mut out,
+                "watt_rl_last_eval_timestamp_seconds",
                 &pm,
                 ts as f64 / 1000.0,
             );

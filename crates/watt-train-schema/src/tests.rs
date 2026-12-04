@@ -459,13 +459,10 @@ mod control_plane {
     }
 
     #[test]
-    fn project_view_and_metrics_fold_manifest_heartbeat_and_ledger() {
+    fn project_view_and_metrics_fold_events_and_ledger() {
         let mut row = promoted(1, 1, 0.9606, "asg-glass/measure_alert@aaaaaaaa");
         row.live_baseline = Some(0.71);
-        let mut hb = CapabilityHeartbeat::new("asg-glass", "Squeegee", 1_800_000_000_000);
-        hb.host = Some("aspen-006".into());
-        hb.champion_generation = Some(1);
-        hb.champion_sha256 = Some("ab12".into());
+        let mut hb = LiveObservation::new(Some(1_799_000_000_000));
         hb.runtime = Some(RuntimeReport {
             sdk_version: "0.9.8".into(),
             loaded: true,
@@ -519,13 +516,80 @@ mod control_plane {
             last_proposed_ms: 1_799_999_000_000,
             last_proposal: Some("text customer".into()),
         }];
-        hb.validate().unwrap();
-        assert_eq!(CapabilityHeartbeat::from_json(&hb.to_json()).unwrap(), hb);
-        let mut over = hb.clone();
-        over.checks = vec![hb.checks[0].clone(); MAX_CHECKS + 1];
+        let mut eval = EvalReport::new(
+            "asg-glass",
+            "Squeegee",
+            "gen1-eval",
+            EvalKind::Lockbox,
+            1_800_000_000_000,
+        );
+        eval.rows = vec![row.clone()];
+        eval.observed = Some(hb.clone());
+        eval.validate().unwrap();
+        assert_eq!(EvalReport::from_json(&eval.to_json()).unwrap(), eval);
+        let mut over = eval.clone();
+        over.observed.as_mut().unwrap().checks = vec![hb.checks[0].clone(); MAX_CHECKS + 1];
         assert_eq!(over.validate().unwrap_err().field, "checks");
+        let mut foreign = eval.clone();
+        foreign.rows[0].project = "quant".into();
+        assert_eq!(foreign.validate().unwrap_err().field, "rows");
+
+        let mut champ =
+            ChampionInstalled::new("asg-glass", "Squeegee", 1, "ab12", 1_800_000_100_000);
+        champ.host = Some("aspen-006".into());
+        champ.validate().unwrap();
+        assert_eq!(
+            ChampionInstalled::from_json(&champ.to_json()).unwrap(),
+            champ
+        );
+
+        let flip = CapabilityModeChanged {
+            schema: WIRE_SCHEMA_VERSION,
+            ts_ms: 1_800_000_200_000,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            capability: "measure_alert".into(),
+            write_flag: Some("ENABLE_MEASURE_ALERT_SMS".into()),
+            from_mode: Some(CapabilityMode::Shadow),
+            to_mode: CapabilityMode::Armed,
+            armed: true,
+            actor: Some("harrison".into()),
+            reason: None,
+        };
+        flip.validate().unwrap();
+        let run = RunEvent::new(
+            "asg-glass",
+            "Squeegee",
+            "job-7",
+            RunPhase::Finished,
+            "train",
+            1_799_999_000_000,
+        );
+        run.validate().unwrap();
+        assert_eq!(RunEvent::from_json(&run.to_json()).unwrap(), run);
+
         let m = manifest();
-        let v = project_view("asg-glass", "Squeegee", Some(&m), Some(&hb), &[row]);
+        let rows = [row];
+        let flips = [flip];
+        let v = project_view(
+            "asg-glass",
+            "Squeegee",
+            &ProjectInputs {
+                manifest: Some(&m),
+                last_eval: Some(&eval),
+                champion: Some(&champ),
+                mode_changes: &flips,
+                rows: &rows,
+            },
+        );
+        assert_eq!(v.serving_generation, Some(1));
+        assert_eq!(v.champion_sha256.as_deref(), Some("ab12"));
+        assert_eq!(
+            v.capabilities[0].mode,
+            CapabilityMode::Armed,
+            "latest flip wins"
+        );
+        assert!(v.capabilities[0].armed);
         assert_eq!(
             (v.generation, v.generation_name.as_str()),
             (1, "Squeegee Gen 1")
@@ -548,7 +612,11 @@ mod control_plane {
             "watt_rl_metric{project=\"asg-glass\",model=\"Squeegee\",key=\"forecast_mape\"} 0.12"
         ));
         assert!(text.contains("watt_rl_check_status{project=\"asg-glass\",model=\"Squeegee\",check=\"feature_drift\"} 2"));
-        assert!(text.contains("watt_rl_heartbeat_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
+        assert!(text.contains("watt_rl_last_eval_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
+        assert!(
+            text.contains("watt_rl_serving_generation{project=\"asg-glass\",model=\"Squeegee\"} 1")
+        );
+        assert!(!text.contains("heartbeat"));
     }
 
     #[test]

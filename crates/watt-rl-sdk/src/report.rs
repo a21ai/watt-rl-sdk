@@ -1,6 +1,7 @@
-//! Runtime reports for Watt: everything a project used to serve on `/rl/mind`, scorecards and
-//! drift/autopilot JSON goes into the [`wire::CapabilityHeartbeat`] instead, so projects serve
-//! only their product.
+//! Live observations for Watt: everything a project used to serve on `/rl/mind`, scorecards and
+//! drift/autopilot JSON goes into a [`wire::LiveObservation`] that rides on the next
+//! [`wire::EvalReport`] or [`wire::ChampionInstalled`]. Nothing is posted on a timer, and
+//! projects serve only their product.
 
 use watt_train_schema::control as wire;
 
@@ -182,21 +183,18 @@ pub fn drift_check(d: &DriftReport) -> wire::HealthCheck {
     }
 }
 
-/// Fill the heartbeat with everything `/rl/mind` served: runtime telemetry, model card, the
-/// newest decision traces, the latest generation's metric cards, and the drift check.
-pub fn attach_live_mind(hb: &mut wire::CapabilityHeartbeat, mind: &LiveMindSnapshot) {
-    hb.runtime = Some(runtime_report(&mind.telemetry));
-    if hb.champion_generation.is_none() && mind.telemetry.loaded {
-        hb.champion_generation = Some(mind.telemetry.champion_generation);
-    }
-    hb.model_card = mind.model_card.as_ref().map(model_card_report);
-    hb.recent_decisions = decision_samples(&mind.recent_traces, wire::MAX_RECENT_DECISIONS);
+/// Fill an observation window with everything `/rl/mind` served: runtime telemetry, model
+/// card, the newest decision traces, the latest generation's metric cards, and the drift check.
+pub fn attach_live_mind(obs: &mut wire::LiveObservation, mind: &LiveMindSnapshot) {
+    obs.runtime = Some(runtime_report(&mind.telemetry));
+    obs.model_card = mind.model_card.as_ref().map(model_card_report);
+    obs.recent_decisions = decision_samples(&mind.recent_traces, wire::MAX_RECENT_DECISIONS);
     if let Some(latest) = mind.lineage.iter().max_by_key(|e| (e.generation, e.ts_ms)) {
-        hb.metrics = runtime_metrics(&latest.metrics);
+        obs.metrics = runtime_metrics(&latest.metrics);
     }
-    hb.checks.retain(|c| c.name != "feature_drift");
-    if hb.checks.len() < wire::MAX_CHECKS {
-        hb.checks.push(drift_check(&mind.telemetry.last_drift));
+    obs.checks.retain(|c| c.name != "feature_drift");
+    if obs.checks.len() < wire::MAX_CHECKS {
+        obs.checks.push(drift_check(&mind.telemetry.last_drift));
     }
 }
 

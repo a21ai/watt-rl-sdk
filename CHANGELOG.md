@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.9.9 — 2026-12-04
+
+No heartbeat (Harrison): the control plane is event-driven. Nothing is posted on a timer.
+
+- **Breaking:** `CapabilityHeartbeat` and `heartbeat_from_views` are removed. New events in
+  `watt_train_schema::control`:
+  - `RunEvent` (`started`, `finished`, `failed`, `canceled`);
+  - `EvalReport` (`lockbox` or `rebaseline`: its ledger rows plus `observed`, the live
+    observations since the last report);
+  - `ChampionInstalled` (posted by the champion watcher when production loads a gen/sha);
+  - `CapabilityModeChanged` (write flag flips);
+  - `PromotionEvent`, unchanged.
+- `LiveObservation` carries the `/rl/mind` payload: outcome stats, runtime, model card, recent
+  decisions, metrics, checks. It is bounded and rides on `EvalReport` or `ChampionInstalled`.
+  `attach_live_mind` now fills a `LiveObservation`. `outcome_pulses(views)` replaces
+  `heartbeat_from_views`. `CapabilityRegistry::mode_changes(model, before, after, actor)`
+  returns one event per capability whose armed state flipped.
+- `project_view(project, model, &ProjectInputs { manifest, last_eval, champion, mode_changes,
+  rows })`. `ProjectView` gains `serving_generation`, `champion_installed_ms` and
+  `last_eval_ms`. Metrics: `watt_rl_serving_generation`,
+  `watt_rl_champion_installed_timestamp_seconds` and `watt_rl_last_eval_timestamp_seconds`
+  replace the heartbeat timestamp.
+- **Project-scoped training freeze:** `training_freeze_active_for(project)` /
+  `training_freeze_for(project, env, home)`.
+  - `WATT_TRAINING_FREEZE` = `1`/`true`/`yes`/`on`/`all`/`*` freezes every project; any other
+    value is a project list.
+  - `~/.area21/TRAINING_FREEZE` still freezes everything, whatever it contains.
+  - `~/.area21/training_freeze.d/<slug>` freezes one project. The `.d` is deliberate: macOS
+    filesystems are case-insensitive, so `training_freeze/` would be the fleet marker.
+  - Train, sandbox and autoloop submissions check their own project.
+
 ## v0.9.8 — 2026-12-04
 
 Control-plane refinements (Harrison via Dagny): projects serve no observability or ML
