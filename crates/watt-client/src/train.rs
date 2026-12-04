@@ -569,6 +569,58 @@ impl WattTrainClient {
         }
     }
 
+    /// List training jobs, optionally filtered by `project` and `status` (e.g. `"active"`,
+    /// `"failed"`), via `GET /v1/train/jobs?project=..&status=..` (`v0.9.6`). Use it to find
+    /// orphaned jobs after an agent dies. Filters the server does not apply are ignored by it;
+    /// `status` is also applied client-side (`"active"` = non-terminal).
+    pub fn list_jobs(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<TrainJobStatus>, String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum JobsListResp {
+            Vec(Vec<TrainJobStatus>),
+            Wrapped { jobs: Vec<TrainJobStatus> },
+        }
+        let mut url = self.jobs_url.clone();
+        let mut sep = '?';
+        for (k, v) in [("project", project), ("status", status)] {
+            if let Some(v) = v {
+                url.push(sep);
+                url.push_str(k);
+                url.push('=');
+                for b in v.bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        url.push(b as char);
+                    } else {
+                        url.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                sep = '&';
+            }
+        }
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &self.auth_header)
+            .call()
+            .map_err(|e| crate::auth::format_ureq_error("list train jobs failed", e))?;
+        let parsed: JobsListResp = resp
+            .into_json()
+            .map_err(|e| format!("list train jobs json decode failed: {e}"))?;
+        let jobs = match parsed {
+            JobsListResp::Vec(v) => v,
+            JobsListResp::Wrapped { jobs } => jobs,
+        };
+        Ok(match status {
+            Some("active") => jobs.into_iter().filter(|j| !j.is_terminal()).collect(),
+            Some(st) => jobs.into_iter().filter(|j| j.status == st).collect(),
+            None => jobs,
+        })
+    }
+
     /// List all non-terminal (queued/running) training jobs on Watt Mission Control.
     ///
     /// Tries `GET /v1/train/jobs?status=active`; on `405 Method Not Allowed` (older MC builds)

@@ -653,3 +653,33 @@ fn ledger_completeness_check_fails_on_unledgered_or_heuristic_deciders() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn list_jobs_passes_project_and_status_filters() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s2 = Arc::clone(&seen);
+    let mock = Mock::start(Arc::new(move |m, path, _b, _| {
+        if m == "GET" && path.starts_with("/v1/train/jobs") {
+            *s2.lock().unwrap() = path.to_string();
+            return json(
+                200,
+                r#"{"jobs":[{"id":"a","status":"running"},{"id":"b","status":"failed"},{"id":"c","status":"queued"}]}"#,
+            );
+        }
+        json(404, "{}")
+    }));
+    let c = client(&mock.base);
+    let active = c.list_jobs(Some("shreddys tacos"), Some("active")).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        "/v1/train/jobs?project=shreddys%20tacos&status=active"
+    );
+    assert_eq!(
+        active.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    let failed = c.list_jobs(None, Some("failed")).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(c.list_jobs(None, None).unwrap().len(), 3);
+    assert_eq!(*seen.lock().unwrap(), "/v1/train/jobs");
+}

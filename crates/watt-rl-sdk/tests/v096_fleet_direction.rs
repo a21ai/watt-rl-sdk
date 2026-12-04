@@ -453,3 +453,101 @@ fn decision_gates_ship_with_the_champion_and_fail_closed() {
         .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn every_install_path_writes_the_project_ledger_once_and_backfill_covers_old_champions() {
+    use watt_rl_sdk::{ChampionScores, LedgerBinding, LineagePromote};
+    let dir = tmp_dir("bind");
+    let lineage = dir.join("lineage");
+    let binding = LedgerBinding {
+        lineage_dir: lineage.clone(),
+        model: ModelId::new("shreddys", "Shredder"),
+        capabilities: vec!["tomorrow".into(), "next_7d".into()],
+        metric: "lockbox_r2".into(),
+        direction: MetricDirection::HigherIsBetter,
+    };
+    let bytes = policy_bytes(8, 16, 1.0);
+
+    // Backfill: a champion installed before the binding (Intraday Gen 2 case).
+    let raw = ChampionStore::open(dir.join("intraday")).unwrap();
+    raw.install_verified_champion_scored(
+        &bytes,
+        &ChampionScores::lockbox(0.888321, "lockbox_r2", MetricDirection::HigherIsBetter),
+        Some(2),
+    )
+    .unwrap();
+    let bound = raw.clone().with_ledger(binding.clone());
+    let rows = bound.backfill_ledger("backfill-intraday-gen2").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r.verdict == ExperimentVerdict::Promoted && r.generation == 2));
+    assert!(rows[0].metric_desc.contains("backfill"));
+    assert!(
+        bound.backfill_ledger("again").unwrap().is_empty(),
+        "idempotent"
+    );
+
+    // A manual / watcher install appends gen 3 automatically, exactly once.
+    let g = bound
+        .install_verified_champion_scored(
+            &bytes,
+            &ChampionScores::lockbox(0.9, "lockbox_r2", MetricDirection::HigherIsBetter),
+            None,
+        )
+        .unwrap();
+    assert_eq!(g, 3);
+    let hist = read_fleet_history_from(&lineage, "shreddys", "Shredder");
+    assert_eq!(hist.iter().filter(|r| r.generation == 3).count(), 2);
+
+    // A second pod's watcher installing the same remote gen 3 does not duplicate rows.
+    let pod2 = ChampionStore::open(dir.join("pod2"))
+        .unwrap()
+        .with_ledger(binding);
+    pod2.install_verified_champion(&bytes, Some(0.9), Some(3))
+        .unwrap();
+    let hist = read_fleet_history_from(&lineage, "shreddys", "Shredder");
+    assert_eq!(hist.iter().filter(|r| r.generation == 3).count(), 2);
+    assert_eq!(
+        pod2.read_meta().unwrap().model_name.as_deref(),
+        Some("Shredder")
+    );
+
+    // Paths that write their own rows (lineage promote) don't get a second automatic row.
+    let cfg = AutoRetrainConfig::default_for("shreddys", "repo");
+    let exp = watt_rl_sdk::ExperimentRecord::new(
+        "shreddys",
+        "Shredder",
+        "tomorrow",
+        "u8_10",
+        ExperimentVerdict::Held,
+        "",
+        0.858590,
+        0.8,
+        None,
+        MetricDirection::HigherIsBetter,
+        "lockbox_r2",
+    );
+    // Shreddy's u8_10: +0.00017 on average but the paired LCB is inconclusive -> Held.
+    let cand_r: Vec<f32> = (0..40)
+        .map(|i| if i % 2 == 0 { 0.01 } else { -0.0093 })
+        .collect();
+    let inc_r = vec![0.0f32; 40];
+    let (out, v, rec) = bound
+        .promote_if_better_with_lineage(
+            &cfg,
+            &LineagePromote {
+                candidate_bytes: &bytes,
+                candidate_returns: &cand_r,
+                incumbent_returns: &inc_r,
+                gate: &watt_rl_sdk::LcbGate::default(),
+                experiment: &exp,
+                lineage_dir: Some(&lineage),
+            },
+        )
+        .unwrap();
+    assert!(!v.passed && v.mean > 0.0);
+    assert_eq!(out, PromoteOutcome::Held);
+    assert_eq!(rec.verdict, ExperimentVerdict::Held);
+    let _ = std::fs::remove_dir_all(&dir);
+}

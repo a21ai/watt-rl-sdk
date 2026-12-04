@@ -782,6 +782,20 @@ pub struct ChampionStore {
     champion_path: PathBuf,
     meta_path: PathBuf,
     poll_cache: Arc<PollCache>,
+    ledger: Option<Arc<LedgerBinding>>,
+}
+
+/// Binds a [`ChampionStore`] to its project ledger so **every** install path (AutoLoop
+/// promotion, manual install, `R2ChampionWatcher`) appends a `promoted` row (`v0.9.6`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerBinding {
+    pub lineage_dir: PathBuf,
+    pub model: crate::fleet::ModelId,
+    /// Capabilities (heads) of the model; one row is written per capability.
+    pub capabilities: Vec<String>,
+    /// Lockbox metric label recorded with installs that carry no typed metric.
+    pub metric: String,
+    pub direction: crate::lineage::MetricDirection,
 }
 
 impl ChampionStore {
@@ -806,7 +820,101 @@ impl ChampionStore {
             champion_path,
             meta_path,
             poll_cache: Arc::new(PollCache::default()),
+            ledger: None,
         })
+    }
+
+    /// Append a `promoted` ledger row (per capability) on every install through this store,
+    /// unless the ledger already has a promotion for that generation (e.g. written by the
+    /// producer before an `R2ChampionWatcher` install) (`v0.9.6`).
+    #[must_use]
+    pub fn with_ledger(mut self, binding: LedgerBinding) -> Self {
+        self.ledger = Some(Arc::new(binding));
+        self
+    }
+
+    /// The bound ledger, if any.
+    #[must_use]
+    pub fn ledger(&self) -> Option<&LedgerBinding> {
+        self.ledger.as_deref()
+    }
+
+    /// Write `promoted` ledger rows for the champion currently on disk if the ledger has no
+    /// promotion for its generation (backfill for champions installed outside the ledger,
+    /// e.g. Shreddy's Intraday Gen 2, `v0.9.6`). Returns the rows written.
+    pub fn backfill_ledger(
+        &self,
+        run_id: &str,
+    ) -> io::Result<Vec<crate::lineage::ExperimentRecord>> {
+        if !self.champion_path.exists() {
+            return Ok(Vec::new());
+        }
+        let meta = self.read_meta().unwrap_or_default();
+        let generation = self.champion_generation().max(meta.generation).max(1);
+        let bytes = fs::read(&self.champion_path)?;
+        self.append_install_rows(&bytes, &meta, generation, run_id, true)
+    }
+
+    fn append_install_rows(
+        &self,
+        bytes: &[u8],
+        meta: &ChampionMeta,
+        generation: u64,
+        run_id: &str,
+        backfill: bool,
+    ) -> io::Result<Vec<crate::lineage::ExperimentRecord>> {
+        use crate::lineage::{ExperimentRecord, ExperimentVerdict};
+        let Some(b) = self.ledger.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let (_, ledger_gen) = crate::lineage::fleet_counters_in(
+            &b.lineage_dir,
+            &b.model.project,
+            &b.model.name,
+            None,
+        );
+        if ledger_gen >= generation {
+            return Ok(Vec::new());
+        }
+        let arch = meta
+            .arch
+            .clone()
+            .unwrap_or_else(|| crate::meta::detect_arch_label(bytes).to_string());
+        let metric = meta
+            .scores
+            .metric
+            .clone()
+            .unwrap_or_else(|| b.metric.clone());
+        let desc = match (meta.scores.lockbox_score.is_some(), backfill) {
+            (_, true) => format!("{metric} (backfill)"),
+            (false, false) => format!("{metric} (unscored install)"),
+            (true, false) => metric,
+        };
+        let score = meta.scores.lockbox_score.unwrap_or(f64::NAN);
+        let mut out = Vec::with_capacity(b.capabilities.len());
+        for cap in &b.capabilities {
+            let mut rec = ExperimentRecord::new(
+                &b.model.project,
+                &b.model.name,
+                cap,
+                run_id,
+                ExperimentVerdict::Promoted,
+                &arch,
+                score,
+                score,
+                None,
+                meta.scores.direction.unwrap_or(b.direction),
+                &desc,
+            );
+            rec.generation = generation;
+            rec.live_baseline = None;
+            out.push(crate::lineage::append_fleet_experiment_scoped_to(
+                &b.lineage_dir,
+                &rec,
+                crate::lineage::CounterScope::Model,
+            )?);
+        }
+        Ok(out)
     }
 
     #[inline]
@@ -1007,11 +1115,14 @@ impl ChampionStore {
         let verdict = gate.evaluate_paired(candidate_returns, incumbent_returns);
         let outcome = if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             PromoteOutcome::RejectedLiveGuard
+        } else if !verdict.passed && verdict.mean > 0.0 {
+            // Better on average but the paired evidence is inconclusive: a contender, not a loss.
+            PromoteOutcome::Held
         } else if !verdict.passed {
             PromoteOutcome::RejectedDidNotBeatChampion
         } else {
             let lockbox = experiment.score;
-            let generation = self.install_verified_champion_scored(
+            let generation = self.install_scored_quiet(
                 candidate_bytes,
                 &ChampionScores {
                     lockbox_score: lockbox.is_finite().then_some(lockbox),
@@ -1030,7 +1141,7 @@ impl ChampionStore {
                 rec.verdict = crate::lineage::ExperimentVerdict::Promoted;
                 rec.generation = generation;
             }
-            PromoteOutcome::RejectedLiveGuard => {
+            PromoteOutcome::RejectedLiveGuard | PromoteOutcome::Held => {
                 rec.verdict = crate::lineage::ExperimentVerdict::Held;
                 rec.generation = incumbent_gen;
             }
@@ -1201,7 +1312,7 @@ impl ChampionStore {
         } else if cfg.target_stage == TargetStage::Live && !cfg.allow_live_auto_promote {
             (PromoteOutcome::RejectedLiveGuard, ExperimentVerdict::Held)
         } else {
-            let gen = self.install_verified_champion_scored(
+            let gen = self.install_scored_quiet(
                 req.candidate_bytes,
                 &ChampionScores {
                     lockbox_score: Some(req.candidate_score),
@@ -1275,15 +1386,40 @@ impl ChampionStore {
             scores: scores.clone(),
             ..ChampionMeta::default()
         };
-        self.install_with_meta(bytes, meta, remote_generation)
+        self.install_inner(bytes, meta, remote_generation, true)
     }
 
-    /// Install `bytes` and write `meta` (generation, filename and size are filled in).
+    /// Install without the automatic ledger row (callers that write their own rows).
+    fn install_scored_quiet(
+        &self,
+        bytes: &[u8],
+        scores: &ChampionScores,
+        remote_generation: Option<u64>,
+    ) -> io::Result<u64> {
+        let meta = ChampionMeta {
+            scores: scores.clone(),
+            ..ChampionMeta::default()
+        };
+        self.install_inner(bytes, meta, remote_generation, false)
+    }
+
+    /// Install `bytes` and write `meta` without the automatic ledger row (generation, filename
+    /// and size are filled in); used by paths that write their own ledger rows.
     pub(crate) fn install_with_meta(
+        &self,
+        bytes: &[u8],
+        meta: ChampionMeta,
+        remote_generation: Option<u64>,
+    ) -> io::Result<u64> {
+        self.install_inner(bytes, meta, remote_generation, false)
+    }
+
+    fn install_inner(
         &self,
         bytes: &[u8],
         mut meta: ChampionMeta,
         remote_generation: Option<u64>,
+        auto_ledger: bool,
     ) -> io::Result<u64> {
         let champ = self.champion_path();
         if champ.exists() {
@@ -1298,7 +1434,14 @@ impl ChampionStore {
         meta.generation = next_gen;
         meta.filename.clone_from(&self.filename);
         meta.bytes = bytes.len() as u64;
+        if let Some(b) = self.ledger.as_deref() {
+            meta.project.get_or_insert_with(|| b.model.project.clone());
+            meta.model_name.get_or_insert_with(|| b.model.name.clone());
+        }
         atomic_write_bytes(self.meta_path(), meta.to_json().as_bytes())?;
+        if auto_ledger {
+            self.append_install_rows(bytes, &meta, next_gen, "store_install", false)?;
+        }
         Ok(next_gen)
     }
 

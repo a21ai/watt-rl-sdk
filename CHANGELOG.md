@@ -333,3 +333,28 @@ fields (`live_baseline`, `live_status`) and `ChampionMeta`/`ChampionManifest` fi
   `require("min_value")?` at startup, and refuse to arm if either is missing; delete the
   `trader.env` defaults. Correct the Gen 10 seed row (score = baseline 0.0008) with
   `append_fleet_correction(..., ExperimentVerdict::Baseline, "seed row, not a promotion")`.
+
+### Shreddy's (audit + feedback)
+
+- **Every install path writes the project ledger:** `ChampionStore::with_ledger(LedgerBinding {
+  lineage_dir, model, capabilities, metric, direction })`. AutoLoop promotes, manual installs
+  and `R2ChampionWatcher` installs then append one `promoted` row per capability. A row is
+  skipped when the ledger already has that generation, so producer and consumer pods don't
+  duplicate it. Paths that write their own rows (`promote_generation`, the lineage and strict
+  promotes) are not doubled. `ChampionStore::backfill_ledger(run_id)` records a champion that
+  was installed outside the ledger (e.g. Intraday Gen 2), and is idempotent.
+- **LCB-inconclusive is `Held`, not `Rejected`:** in `promote_if_better_with_lineage`, a
+  candidate with a positive paired mean delta that fails the LCB is `PromoteOutcome::Held` and
+  ledger verdict `held` (Shreddy's `u8_10`, +0.00017). `promote_generation` already did this.
+- **`WattTrainClient::list_jobs(project, status)`:** `GET /v1/train/jobs?project=&status=`, with
+  `status` also applied client-side (`"active"` = non-terminal). Use it to find orphaned jobs.
+- **Typed meta scores** (`lockbox_score` / `live_score` / `metric` / `direction`) were
+  delivered in item 20. **Project probes** go through `AutopilotCheck` (items 9/14);
+  `AutopilotReport.step1_monitor_required` is always true, so the project's Step-1 script
+  stays.
+- **docs/AGENT_BUILDS.md:** a shared `CARGO_TARGET_DIR` per repo, the sccache check, and an
+  optional prebuilt RocksDB (`ROCKSDB_LIB_DIR`), with a caveat to check the version first.
+
+*Migration (Shreddy's):* open the daily and intraday stores `with_ledger(..)` for model
+"Shredder", run `backfill_ledger` once on the live Intraday Gen 2 champion, write the rolling
+live score with `record_live_score`, and point the pod's AutoLoop at the project ledger.
