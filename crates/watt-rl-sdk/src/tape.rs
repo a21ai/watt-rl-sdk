@@ -492,7 +492,6 @@ pub struct TapeRecordRef<'a> {
     schema_hash: u64,
     emb_scale: f32,
     emb_bytes: &'a [u8],
-    logits_bytes: &'a [u8],
     decision_seq: Option<u64>,
     cont_targets_bytes: &'a [u8],
     group_id: Option<u64>,
@@ -580,22 +579,16 @@ impl<'a> TapeRecordRef<'a> {
         } else {
             (0.0, &bytes[0..0])
         };
-        let logits_bytes = if (flags & record_flags::HAS_LOGITS) != 0 {
+        if (flags & record_flags::HAS_LOGITS) != 0 {
+            // Legacy logits trailer: skipped.
             if bytes.len() < cursor + 2 {
                 return Err(TapeError::Truncated);
             }
-            let nlog = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
-            cursor += 2;
-            let lbytes = nlog * 4;
-            if bytes.len() < cursor + lbytes {
+            cursor += 2 + u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize * 4;
+            if bytes.len() < cursor {
                 return Err(TapeError::Truncated);
             }
-            let slice = &bytes[cursor..cursor + lbytes];
-            cursor += lbytes;
-            slice
-        } else {
-            &bytes[0..0]
-        };
+        }
         let decision_seq = if (flags & record_flags::HAS_DECISION_SEQ) != 0 {
             if bytes.len() < cursor + 8 {
                 return Err(TapeError::Truncated);
@@ -651,7 +644,6 @@ impl<'a> TapeRecordRef<'a> {
             schema_hash,
             emb_scale,
             emb_bytes,
-            logits_bytes,
             decision_seq,
             cont_targets_bytes,
             group_id,
@@ -689,13 +681,6 @@ impl<'a> TapeRecordRef<'a> {
         self.cont_targets_bytes.len() / 4
     }
 
-    /// Number of logged live policy logits carried in this `WT02` record (`0` if absent).
-    #[inline]
-    #[must_use]
-    pub const fn num_logits(&self) -> usize {
-        self.logits_bytes.len() / 4
-    }
-
     /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged/legacy).
     #[inline]
     #[must_use]
@@ -718,24 +703,6 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn num_actions(&self) -> usize {
         self.act_bytes.len() / 4
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_done(&self) -> bool {
-        (self.flags & record_flags::DONE) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_shadow(&self) -> bool {
-        (self.flags & record_flags::SHADOW) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_clamped(&self) -> bool {
-        (self.flags & record_flags::CLAMPED) != 0
     }
 
     /// Read feature `idx` with `0` allocations.

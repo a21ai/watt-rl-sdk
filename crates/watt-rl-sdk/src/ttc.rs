@@ -18,12 +18,6 @@ pub struct LoopedStepConfig {
     pub max_loops: u8,
     /// Early-exit confidence margin (`top1_prob - top2_prob`, default `0.15`).
     pub margin_threshold: f32,
-    /// Optional slice length for the primary discrete head on flat `MultiDiscrete` `MinGru`
-    /// policies (e.g. `Some(7)` on a `7+4+3+3+4+6 = 27` flat logit vector so early-exit margin
-    /// is computed over `&logits[..7]` rather than diluted across all 27 logits).
-    /// `None` (default) uses the full primary head logits.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub primary_head_len: Option<usize>,
 }
 
 impl Default for LoopedStepConfig {
@@ -33,23 +27,11 @@ impl Default for LoopedStepConfig {
             min_loops: 1,
             max_loops: 4,
             margin_threshold: 0.15,
-            primary_head_len: None,
         }
     }
 }
 
 impl LoopedStepConfig {
-    #[inline]
-    #[must_use]
-    pub const fn new(min_loops: u8, max_loops: u8, margin_threshold: f32) -> Self {
-        Self {
-            min_loops,
-            max_loops,
-            margin_threshold,
-            primary_head_len: None,
-        }
-    }
-
     /// Fixed-depth looped configuration running exactly `loops` (`1..=8`) recurrent ticks per step
     /// with no early exit (matches `watt-train --loops <N>` bit-for-bit).
     #[inline]
@@ -66,7 +48,6 @@ impl LoopedStepConfig {
             min_loops: n,
             max_loops: n,
             margin_threshold: 2.0,
-            primary_head_len: None,
         }
     }
 }
