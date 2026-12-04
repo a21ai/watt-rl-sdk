@@ -89,6 +89,7 @@ impl ComputeBudget {
 
 /// Architecture-agnostic reusable inference state (`0` heap allocations after creation).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RuntimeState {
     Recurrent(MinGruState),
     DeltaNet(DeltaNetState),
@@ -111,6 +112,7 @@ impl RuntimeState {
 /// Architecture-agnostic verified policy runtime supporting recurrent (`WRL6`, `.bin`, `deltanet-safetensors`)
 /// and relational (`WST1` `f32` & `Q8` `SetTransformer`) champions behind one uniform interface.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RuntimePolicy {
     MultiHead(MultiHeadPolicy),
     MinGru(MinGruPolicy),
@@ -329,6 +331,33 @@ impl RuntimePolicy {
                 self.arch_name()
             ))),
         }
+    }
+
+    /// Architecture-agnostic single-vector step with an explicit Per-Layer Lookup Embedding ID
+    /// (`ple_id`, e.g. `tenant_id`) for `DeltaNet` policies (`0` heap allocations).
+    ///
+    /// For non-`DeltaNet` architectures, ignores `ple_id` and delegates directly to
+    /// [`Self::step_vector`].
+    pub fn step_vector_with_ple(
+        &self,
+        obs: &[f32],
+        ple_id: usize,
+        state: &mut RuntimeState,
+        budget: ComputeBudget,
+        logits_out: &mut [f32],
+    ) -> Result<(f32, LoopedStepReport), PolicyError> {
+        let out_dim = self.output_dim();
+        if logits_out.len() < out_dim {
+            return Err(PolicyError::InvalidShape(format!(
+                "logits_out len {} < output_dim {out_dim}",
+                logits_out.len()
+            )));
+        }
+        if let (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) = (self, &mut *state) {
+            let rep = p.step_looped_with_ple(obs, ple_id, st, budget.loops, &mut logits_out[..out_dim]);
+            return Ok((p.value(st), rep));
+        }
+        self.step_vector(obs, state, budget, logits_out)
     }
 
     /// Architecture-agnostic single-vector step (`0` heap allocations).
@@ -1205,8 +1234,18 @@ mod tests {
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
             enc_w: vec![0.1; hidden * obs_dim],
             enc_b: vec![0.05; hidden],
+            mm_proj: None,
             layers: vec![DeltaNetLayer {
                 w_in: vec![0.05; pd * hidden],
                 b_in: vec![0.0; pd],
@@ -1215,6 +1254,8 @@ mod tests {
             }],
             swa_layers: Vec::new(),
             moe_layers: Vec::new(),
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
             heads: vec![
                 DecisionHead::with_kind("act0", HeadKind::Discrete, 3, hidden, vec![0.2; 3 * hidden], vec![0.1, -0.1, 0.2]).unwrap(),
                 DecisionHead::with_kind("reg1", HeadKind::Continuous, 2, hidden, vec![0.15; 2 * hidden], vec![1.0, -0.5]).unwrap(),

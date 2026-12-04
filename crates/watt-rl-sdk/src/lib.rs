@@ -80,8 +80,9 @@ pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
 pub use deltanet::{
-    DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, SwaLayer,
-    DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_HEAD_DIM, DELTANET_MAX_MOE_EXPERTS,
+    Conv1dLayer, DeltaNetLayer, DeltaNetPolicy, DeltaNetState, MoeExpert, MoeFfn, MultimodalProj,
+    PleLayer, SwaLayer, DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_CONV_K, DELTANET_MAX_HEAD_DIM,
+    DELTANET_MAX_MOE_EXPERTS,
 };
 pub use lineage::{
     append_fleet_experiment, append_fleet_experiment_to, compute_intelligence_elo,

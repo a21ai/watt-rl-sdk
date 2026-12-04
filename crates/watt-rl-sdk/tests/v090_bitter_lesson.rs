@@ -6,10 +6,10 @@ use watt_alloc_count::{count as count_allocs, Counting};
 use watt_rl_sdk::{
     confusion_at_threshold, doubly_robust_estimate, expected_calibration_error, fit_temperature,
     ips_estimate, snips_estimate, softmax_sample_with_propensity, CapabilityMode,
-    CapabilityRegistry, ComputeBudget, CtxFamily, DecisionHead, DeltaNetLayer, DeltaNetPolicy,
-    EnsemblePolicy, HeadKind, LcbGate, MoeExpert, MoeFfn, MultiHeadPolicy, ObservationFrame,
-    OpsCapability, ProposedAction, RecordKind, Rng, RuntimePolicy, SetTransformer, SwaLayer,
-    TapeRecordBuilder, TapeRecordRef,
+    CapabilityRegistry, ComputeBudget, Conv1dLayer, CtxFamily, DecisionHead, DeltaNetLayer,
+    DeltaNetPolicy, EnsemblePolicy, HeadKind, LcbGate, MoeExpert, MoeFfn, MultiHeadPolicy,
+    MultimodalProj, ObservationFrame, OpsCapability, PleLayer, ProposedAction, RecordKind, Rng,
+    RuntimePolicy, SetTransformer, SwaLayer, TapeRecordBuilder, TapeRecordRef,
 };
 
 #[global_allocator]
@@ -55,19 +55,31 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
     let pol_q8 = RuntimePolicy::QuantizedSetTransformer(st_model.quantize_q8());
     let mut st_q8 = pol_q8.new_state(4);
     let dn_pd = 3 * 16 + 2 * 4;
+    let mk_exp = || MoeExpert {
+        w1: vec![0.03; 16 * 16],
+        b1: vec![0.0; 16],
+        w2: vec![0.03; 16 * 16],
+        b2: vec![0.0; 16],
+    };
     let mk_moe = || MoeFfn {
         router_w: vec![0.05; 4 * 16],
         router_b: vec![0.0; 4],
-        experts: (0..4)
-            .map(|_| MoeExpert {
-                w1: vec![0.03; 16 * 16],
-                b1: vec![0.0; 16],
-                w2: vec![0.03; 16 * 16],
-                b2: vec![0.0; 16],
-            })
-            .collect(),
+        experts: (0..4).map(|_| mk_exp()).collect(),
+        shared: Some(mk_exp()),
         moe_ff: 16,
         top_k: 2,
+    };
+    let mk_conv = || Conv1dLayer {
+        weight: vec![0.05; 3 * 16],
+        bias: vec![0.0; 16],
+        kernel: 3,
+    };
+    let mk_ple = || PleLayer {
+        table: vec![0.1; 8 * 4],
+        proj_w: vec![0.05; 16 * 4],
+        proj_b: vec![0.0; 16],
+        vocab: 8,
+        dim: 4,
     };
     let pol_dn = RuntimePolicy::DeltaNet(DeltaNetPolicy {
         obs_dim: 8,
@@ -82,8 +94,25 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
         moe_experts: 4,
         moe_top_k: 2,
         moe_ff: 16,
-        enc_w: vec![0.05; 16 * 8],
+        moe_shared_expert: true,
+        loop_start: 0,
+        loop_end: 2,
+        loop_count: 2,
+        conv_kernel: 3,
+        ple_vocab: 8,
+        ple_dim: 4,
+        mm_dim: 2,
+        mm_hidden: 16,
+        enc_w: vec![0.05; 16 * 6],
         enc_b: vec![0.0; 16],
+        mm_proj: Some(MultimodalProj {
+            mm_dim: 2,
+            mm_hidden: 16,
+            w1: vec![0.05; 16 * 2],
+            b1: vec![0.0; 16],
+            w2: vec![0.05; 16 * 16],
+            b2: vec![0.0; 16],
+        }),
         layers: vec![
             DeltaNetLayer {
                 w_in: vec![0.02; dn_pd * 16],
@@ -103,6 +132,8 @@ fn v090_bitter_lesson_hot_paths_are_strictly_zero_alloc() {
             }),
         ],
         moe_layers: vec![Some(mk_moe()), Some(mk_moe())],
+        conv_layers: vec![Some(mk_conv()), Some(mk_conv())],
+        ple_layers: vec![Some(mk_ple()), Some(mk_ple())],
         heads: vec![
             DecisionHead::with_kind("act", HeadKind::Discrete, 4, 16, vec![0.1; 4 * 16], vec![0.0; 4]).unwrap(),
             DecisionHead::with_kind("aux", HeadKind::Continuous, 2, 16, vec![0.2; 2 * 16], vec![0.5, -0.5]).unwrap(),

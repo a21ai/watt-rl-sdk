@@ -17,6 +17,8 @@ pub const DELTANET_MAX_HEAD_DIM: usize = 64;
 pub const DELTANET_MAX_MOE_EXPERTS: usize = 16;
 /// Maximum Sliding-Window Attention KV ring-buffer length (`1..=256`).
 pub const DELTANET_MAX_ATTN_WINDOW: usize = 256;
+/// Maximum Short Causal Conv1D kernel width (`2..=8`).
+pub const DELTANET_MAX_CONV_K: usize = 8;
 
 #[inline]
 fn sigmoid_exact(x: f32) -> f32 {
@@ -79,7 +81,7 @@ pub struct MoeExpert {
     pub b2: Vec<f32>,
 }
 
-/// Sparse MoE FFN block (`router` + `E` experts, top-K routing with renorm, `v0.9.4`).
+/// Sparse MoE FFN block (`router` + `E` routed experts + optional always-on shared expert, `v0.9.4+`).
 #[derive(Debug, Clone)]
 pub struct MoeFfn {
     /// `[n_experts, hidden]` row-major.
@@ -87,11 +89,51 @@ pub struct MoeFfn {
     /// `[n_experts]`.
     pub router_b: Vec<f32>,
     pub experts: Vec<MoeExpert>,
+    /// Optional always-on shared expert (`v0.9.5`: `y_shared + sum_k g_k * y_k`).
+    pub shared: Option<MoeExpert>,
     pub moe_ff: usize,
     pub top_k: usize,
 }
 
-/// Reusable zero-allocation recurrent state + SWA KV ring buffers + MoE scratch for [`DeltaNetPolicy`].
+/// Depthwise Short Causal Conv1D layer (`k=2..=8`, pre-mixer residual with SiLU, `v0.9.5`).
+#[derive(Debug, Clone)]
+pub struct Conv1dLayer {
+    /// `[kernel, hidden]` row-major (`w[0]` = oldest tap `t-(k-1)`, `w[k-1]` = current tap `t`).
+    pub weight: Vec<f32>,
+    /// `[hidden]`.
+    pub bias: Vec<f32>,
+    pub kernel: usize,
+}
+
+/// Per-Layer Lookup Embedding (`PLE`) table + projection (`v0.9.5`).
+#[derive(Debug, Clone)]
+pub struct PleLayer {
+    /// `[vocab, dim]` row-major embedding table.
+    pub table: Vec<f32>,
+    /// `[hidden, dim]` row-major (transposed from `[dim, hidden]` at load).
+    pub proj_w: Vec<f32>,
+    /// `[hidden]`.
+    pub proj_b: Vec<f32>,
+    pub vocab: usize,
+    pub dim: usize,
+}
+
+/// Encoder-Free Tiny Multimodal Projection (`hMLP` input branch, `v0.9.5`).
+#[derive(Debug, Clone)]
+pub struct MultimodalProj {
+    pub mm_dim: usize,
+    pub mm_hidden: usize,
+    /// `[mm_hidden, mm_dim]` row-major.
+    pub w1: Vec<f32>,
+    /// `[mm_hidden]`.
+    pub b1: Vec<f32>,
+    /// `[hidden, mm_hidden]` row-major.
+    pub w2: Vec<f32>,
+    /// `[hidden]`.
+    pub b2: Vec<f32>,
+}
+
+/// Reusable zero-allocation recurrent state + SWA KV ring buffers + Conv1D shift buffer + MoE/MM scratch.
 #[derive(Debug, Clone)]
 pub struct DeltaNetState {
     /// Associative key-value matrix memory `[num_layers * n_heads * head_dim * head_dim]`.
@@ -110,14 +152,24 @@ pub struct DeltaNetState {
     pub swa_pos: Vec<usize>,
     /// Current valid entries per SWA layer (`0..=attn_window`).
     pub swa_len: Vec<usize>,
+    /// Layer index -> SWA slot mapping (`usize::MAX` for non-SWA layers).
+    pub swa_slot_map: Vec<usize>,
     /// Configured sliding-window length (`0` when no SWA layers).
     pub swa_window: usize,
+    /// Per-layer causal Conv1D shift buffer `[num_layers * (conv_k - 1) * hidden]`.
+    pub conv_buf: Vec<f32>,
+    /// Preallocated Conv1D output scratch `[hidden]`.
+    pub conv_tmp: Vec<f32>,
+    /// Configured Conv1D kernel width (`0` when disabled).
+    pub conv_kernel: usize,
     /// Preallocated MoE expert hidden scratch `[moe_ff]`.
     pub moe_hidden: Vec<f32>,
     /// Preallocated MoE expert output scratch `[hidden]`.
     pub moe_out: Vec<f32>,
     /// Preallocated MoE weighted residual accumulator `[hidden]`.
     pub moe_acc: Vec<f32>,
+    /// Preallocated Multimodal hMLP hidden scratch `[mm_hidden]`.
+    pub mm_buf: Vec<f32>,
     pub num_layers: usize,
     pub hidden: usize,
     pub n_heads: usize,
@@ -125,7 +177,7 @@ pub struct DeltaNetState {
 
 impl DeltaNetState {
     /// Allocate a zero-initialized [`DeltaNetState`] sized for `(num_layers, hidden, n_heads)`
-    /// (pure DeltaNet without SWA/MoE scratch).
+    /// (pure DeltaNet without SWA/Conv/MoE/MM scratch).
     #[must_use]
     pub fn with_dims(num_layers: usize, hidden: usize, n_heads: usize) -> Self {
         let head_dim = hidden.checked_div(n_heads).unwrap_or(0);
@@ -139,10 +191,15 @@ impl DeltaNetState {
             swa_v: Vec::new(),
             swa_pos: Vec::new(),
             swa_len: Vec::new(),
+            swa_slot_map: vec![usize::MAX; num_layers],
             swa_window: 0,
+            conv_buf: Vec::new(),
+            conv_tmp: Vec::new(),
+            conv_kernel: 0,
             moe_hidden: Vec::new(),
             moe_out: Vec::new(),
             moe_acc: Vec::new(),
+            mm_buf: Vec::new(),
             num_layers,
             hidden,
             n_heads,
@@ -150,11 +207,20 @@ impl DeltaNetState {
     }
 
     /// Allocate a zero-initialized [`DeltaNetState`] sized for `policy` (including SWA KV ring
-    /// buffers and Sparse MoE scratch buffers so live `step()` performs `0` heap allocations).
+    /// buffers, Conv1D shift buffers, Sparse MoE, and Multimodal scratch so live `step()` performs
+    /// `0` heap allocations).
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
         let mut st = Self::with_dims(policy.num_layers, policy.hidden, policy.n_heads);
-        let num_swa = policy.swa_layers.iter().filter(|l| l.is_some()).count();
+        let mut num_swa = 0usize;
+        for (l, swa) in policy.swa_layers.iter().enumerate() {
+            if swa.is_some() {
+                if l < st.swa_slot_map.len() {
+                    st.swa_slot_map[l] = num_swa;
+                }
+                num_swa += 1;
+            }
+        }
         if num_swa > 0 && policy.attn_window > 0 {
             let cap = num_swa * policy.attn_window * policy.hidden;
             st.swa_k = vec![0.0f32; cap];
@@ -163,26 +229,38 @@ impl DeltaNetState {
             st.swa_len = vec![0usize; num_swa];
             st.swa_window = policy.attn_window;
         }
+        if policy.conv_kernel >= 2 {
+            let taps = policy.conv_kernel - 1;
+            st.conv_buf = vec![0.0f32; policy.num_layers * taps * policy.hidden];
+            st.conv_tmp = vec![0.0f32; policy.hidden];
+            st.conv_kernel = policy.conv_kernel;
+        }
         if policy.moe_experts > 0 && policy.moe_ff > 0 {
             st.moe_hidden = vec![0.0f32; policy.moe_ff];
             st.moe_out = vec![0.0f32; policy.hidden];
             st.moe_acc = vec![0.0f32; policy.hidden];
         }
+        if let Some(ref mm) = policy.mm_proj {
+            st.mm_buf = vec![0.0f32; mm.mm_hidden];
+        }
         st
     }
 
-    /// Reset all recurrent matrix states, hidden activations, and SWA KV ring buffers to empty (`0` allocs).
+    /// Reset all recurrent matrix states, hidden activations, SWA KV ring buffers, and Conv1D
+    /// shift buffers to empty (`0` allocs).
     #[inline]
     pub fn reset(&mut self) {
         self.s.fill(0.0);
         self.x.fill(0.0);
         self.swa_pos.fill(0);
         self.swa_len.fill(0);
+        self.conv_buf.fill(0.0);
     }
 }
 
-/// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA + optional Sparse MoE FFN) multi-head
-/// actor-critic policy (`0` external deps, `0` allocs on step).
+/// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA, Shared+Routed Sparse MoE FFN, Middle-Only
+/// Looped Recurrence, Short Causal Conv1D, Per-Layer Lookup Embeddings, and Multimodal hMLP branch)
+/// multi-head actor-critic policy (`0` external deps, `0` allocs on step).
 #[derive(Debug, Clone)]
 pub struct DeltaNetPolicy {
     pub obs_dim: usize,
@@ -203,15 +281,39 @@ pub struct DeltaNetPolicy {
     pub moe_top_k: usize,
     /// Sparse MoE FFN inner dimension (`0` when disabled).
     pub moe_ff: usize,
-    /// `[hidden, obs_dim]` row-major.
+    /// Whether each MoE layer also includes an always-on shared expert (`v0.9.5`).
+    pub moe_shared_expert: bool,
+    /// Middle-only looped recurrence start layer (inclusive, `v0.9.5`).
+    pub loop_start: usize,
+    /// Middle-only looped recurrence end layer (exclusive, `v0.9.5`).
+    pub loop_end: usize,
+    /// Middle-only looped recurrence pass count (`<= 1` = disabled, `v0.9.5`).
+    pub loop_count: usize,
+    /// Short Causal Conv1D kernel width (`0` = disabled, else `2..=8`, `v0.9.5`).
+    pub conv_kernel: usize,
+    /// Per-Layer Lookup Embedding vocabulary size (`0` = disabled, `v0.9.5`).
+    pub ple_vocab: usize,
+    /// Per-Layer Lookup Embedding dimension (`0` = disabled, `v0.9.5`).
+    pub ple_dim: usize,
+    /// Multimodal hMLP input slice width (`0` = disabled; splits `obs[obs_dim - mm_dim..obs_dim]`, `v0.9.5`).
+    pub mm_dim: usize,
+    /// Multimodal hMLP inner dimension (`0` = disabled, `v0.9.5`).
+    pub mm_hidden: usize,
+    /// `[hidden, obs_dim - mm_dim]` row-major.
     pub enc_w: Vec<f32>,
     /// `[hidden]`.
     pub enc_b: Vec<f32>,
+    /// Optional Encoder-Free Tiny Multimodal hMLP branch (`v0.9.5`).
+    pub mm_proj: Option<MultimodalProj>,
     pub layers: Vec<DeltaNetLayer>,
     /// Optional per-layer Sliding-Window Attention weights (`Some` on SWA layers, `None` on DeltaNet layers).
     pub swa_layers: Vec<Option<SwaLayer>>,
     /// Optional per-layer Sparse MoE FFN weights (`Some` on every layer when `moe_experts > 0`).
     pub moe_layers: Vec<Option<MoeFfn>>,
+    /// Optional per-layer Short Causal Conv1D weights (`Some` on every layer when `conv_kernel >= 2`).
+    pub conv_layers: Vec<Option<Conv1dLayer>>,
+    /// Optional per-layer Lookup Embeddings (`Some` on every layer when `ple_vocab > 0`).
+    pub ple_layers: Vec<Option<PleLayer>>,
     /// Multi-head actor projections (`[num_actions, hidden]` row-major).
     pub heads: Vec<DecisionHead>,
     /// `[critic_bins, hidden]` row-major.
@@ -381,12 +483,105 @@ impl DeltaNetPolicy {
         } else {
             (0, 0)
         };
+        let moe_shared_expert = moe_experts > 0
+            && parsed
+                .meta
+                .get("moe_shared_expert")
+                .is_some_and(|v| v == "true" || v == "1");
+        let loop_count = parsed
+            .meta
+            .get("loop_count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let (loop_start, loop_end) = if loop_count > 1 {
+            let ls = parsed
+                .meta
+                .get("loop_start")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let le = parsed
+                .meta
+                .get("loop_end")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(num_layers);
+            if ls >= le || le > num_layers {
+                return Err(PolicyError::InvalidShape(format!(
+                    "deltanet invalid loop range {ls}..{le} for layers={num_layers}"
+                )));
+            }
+            (ls, le)
+        } else {
+            (0, 0)
+        };
+        let conv_kernel = parsed
+            .meta
+            .get("conv_kernel")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        if conv_kernel > 0 && !(2..=DELTANET_MAX_CONV_K).contains(&conv_kernel) {
+            return Err(PolicyError::InvalidShape(format!(
+                "deltanet conv_kernel ({conv_kernel}) must be 0 or in 2..={DELTANET_MAX_CONV_K}"
+            )));
+        }
+        let ple_vocab = parsed
+            .meta
+            .get("ple_vocab")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let ple_dim = if ple_vocab > 0 {
+            let d = parsed
+                .meta
+                .get("ple_dim")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(16);
+            if d == 0 {
+                return Err(PolicyError::InvalidShape("deltanet ple_dim must be > 0".into()));
+            }
+            d
+        } else {
+            0
+        };
+        let mm_dim = parsed
+            .meta
+            .get("mm_dim")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let (mm_hidden, mm_proj) = if mm_dim > 0 {
+            if mm_dim >= obs_dim {
+                return Err(PolicyError::InvalidShape(format!(
+                    "deltanet mm_dim ({mm_dim}) must be < obs_dim ({obs_dim})"
+                )));
+            }
+            let mh = parsed
+                .meta
+                .get("mm_hidden")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or_else(|| (hidden / 2).max(32));
+            let w1_raw = read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.weight", &[mm_dim, mh])?;
+            let b1 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.bias", &[mh])?;
+            let w2_raw = read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.weight", &[mh, hidden])?;
+            let b2 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.bias", &[hidden])?;
+            (
+                mh,
+                Some(MultimodalProj {
+                    mm_dim,
+                    mm_hidden: mh,
+                    w1: transpose_2d(&w1_raw, mm_dim, mh),
+                    b1,
+                    w2: transpose_2d(&w2_raw, mh, hidden),
+                    b2,
+                }),
+            )
+        } else {
+            (0, None)
+        };
 
         let proj_dim = 3 * hidden + 2 * n_heads;
+        let tab_dim = obs_dim - mm_dim;
 
-        let enc_w_raw = read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[obs_dim, hidden])?;
+        let enc_w_raw = read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[tab_dim, hidden])?;
         let enc_b = read_f32_tensor(&parsed.tensors, data_blob, "enc.bias", &[hidden])?;
-        let enc_w = transpose_2d(&enc_w_raw, obs_dim, hidden);
+        let enc_w = transpose_2d(&enc_w_raw, tab_dim, hidden);
 
         let mut layers = Vec::with_capacity(num_layers);
         let mut swa_layers = if attn_every > 0 {
@@ -395,6 +590,16 @@ impl DeltaNetPolicy {
             Vec::new()
         };
         let mut moe_layers = if moe_experts > 0 {
+            Vec::with_capacity(num_layers)
+        } else {
+            Vec::new()
+        };
+        let mut conv_layers = if conv_kernel >= 2 {
+            Vec::with_capacity(num_layers)
+        } else {
+            Vec::new()
+        };
+        let mut ple_layers = if ple_vocab > 0 {
             Vec::with_capacity(num_layers)
         } else {
             Vec::new()
@@ -516,12 +721,95 @@ impl DeltaNetPolicy {
                         b2,
                     });
                 }
+                let shared = if moe_shared_expert {
+                    let sw1_raw = read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        &format!("layers.{l}.moe.shared.w1.weight"),
+                        &[hidden, moe_ff],
+                    )?;
+                    let sb1 = read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        &format!("layers.{l}.moe.shared.w1.bias"),
+                        &[moe_ff],
+                    )?;
+                    let sw2_raw = read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        &format!("layers.{l}.moe.shared.w2.weight"),
+                        &[moe_ff, hidden],
+                    )?;
+                    let sb2 = read_f32_tensor(
+                        &parsed.tensors,
+                        data_blob,
+                        &format!("layers.{l}.moe.shared.w2.bias"),
+                        &[hidden],
+                    )?;
+                    Some(MoeExpert {
+                        w1: transpose_2d(&sw1_raw, hidden, moe_ff),
+                        b1: sb1,
+                        w2: transpose_2d(&sw2_raw, moe_ff, hidden),
+                        b2: sb2,
+                    })
+                } else {
+                    None
+                };
                 moe_layers.push(Some(MoeFfn {
                     router_w: transpose_2d(&router_w_raw, hidden, moe_experts),
                     router_b,
                     experts,
+                    shared,
                     moe_ff,
                     top_k: moe_top_k,
+                }));
+            }
+
+            if conv_kernel >= 2 {
+                let weight = read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    &format!("layers.{l}.conv.weight"),
+                    &[conv_kernel, hidden],
+                )?;
+                let bias = read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    &format!("layers.{l}.conv.bias"),
+                    &[hidden],
+                )?;
+                conv_layers.push(Some(Conv1dLayer {
+                    weight,
+                    bias,
+                    kernel: conv_kernel,
+                }));
+            }
+
+            if ple_vocab > 0 {
+                let table = read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    &format!("layers.{l}.ple.table"),
+                    &[ple_vocab, ple_dim],
+                )?;
+                let proj_w_raw = read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    &format!("layers.{l}.ple.proj.weight"),
+                    &[ple_dim, hidden],
+                )?;
+                let proj_b = read_f32_tensor(
+                    &parsed.tensors,
+                    data_blob,
+                    &format!("layers.{l}.ple.proj.bias"),
+                    &[hidden],
+                )?;
+                ple_layers.push(Some(PleLayer {
+                    table,
+                    proj_w: transpose_2d(&proj_w_raw, ple_dim, hidden),
+                    proj_b,
+                    vocab: ple_vocab,
+                    dim: ple_dim,
                 }));
             }
         }
@@ -610,11 +898,23 @@ impl DeltaNetPolicy {
             moe_experts,
             moe_top_k,
             moe_ff,
+            moe_shared_expert,
+            loop_start,
+            loop_end,
+            loop_count,
+            conv_kernel,
+            ple_vocab,
+            ple_dim,
+            mm_dim,
+            mm_hidden,
             enc_w,
             enc_b,
+            mm_proj,
             layers,
             swa_layers,
             moe_layers,
+            conv_layers,
+            ple_layers,
             heads,
             critic_w,
             critic_b,
@@ -625,13 +925,28 @@ impl DeltaNetPolicy {
     #[must_use]
     pub fn to_safetensors_bytes(&self) -> Vec<u8> {
         let pd = self.proj_dim();
+        let tab_dim = self.obs_dim.saturating_sub(self.mm_dim);
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         tensors.push((
             "enc.weight".into(),
-            vec![self.obs_dim, self.hidden],
-            transpose_2d(&self.enc_w, self.hidden, self.obs_dim),
+            vec![tab_dim, self.hidden],
+            transpose_2d(&self.enc_w, self.hidden, tab_dim),
         ));
         tensors.push(("enc.bias".into(), vec![self.hidden], self.enc_b.clone()));
+        if let Some(ref mm) = self.mm_proj {
+            tensors.push((
+                "mm.w1.weight".into(),
+                vec![mm.mm_dim, mm.mm_hidden],
+                transpose_2d(&mm.w1, mm.mm_hidden, mm.mm_dim),
+            ));
+            tensors.push(("mm.w1.bias".into(), vec![mm.mm_hidden], mm.b1.clone()));
+            tensors.push((
+                "mm.w2.weight".into(),
+                vec![mm.mm_hidden, self.hidden],
+                transpose_2d(&mm.w2, self.hidden, mm.mm_hidden),
+            ));
+            tensors.push(("mm.w2.bias".into(), vec![self.hidden], mm.b2.clone()));
+        }
         for l in 0..self.num_layers {
             if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
                 tensors.push((
@@ -707,6 +1022,57 @@ impl DeltaNetPolicy {
                         exp.b2.clone(),
                     ));
                 }
+                if let Some(ref sh) = moe.shared {
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w1.weight"),
+                        vec![self.hidden, moe.moe_ff],
+                        transpose_2d(&sh.w1, moe.moe_ff, self.hidden),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w1.bias"),
+                        vec![moe.moe_ff],
+                        sh.b1.clone(),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w2.weight"),
+                        vec![moe.moe_ff, self.hidden],
+                        transpose_2d(&sh.w2, self.hidden, moe.moe_ff),
+                    ));
+                    tensors.push((
+                        format!("layers.{l}.moe.shared.w2.bias"),
+                        vec![self.hidden],
+                        sh.b2.clone(),
+                    ));
+                }
+            }
+            if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
+                tensors.push((
+                    format!("layers.{l}.conv.weight"),
+                    vec![conv.kernel, self.hidden],
+                    conv.weight.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.conv.bias"),
+                    vec![self.hidden],
+                    conv.bias.clone(),
+                ));
+            }
+            if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
+                tensors.push((
+                    format!("layers.{l}.ple.table"),
+                    vec![ple.vocab, ple.dim],
+                    ple.table.clone(),
+                ));
+                tensors.push((
+                    format!("layers.{l}.ple.proj.weight"),
+                    vec![ple.dim, self.hidden],
+                    transpose_2d(&ple.proj_w, self.hidden, ple.dim),
+                ));
+                tensors.push((
+                    format!("layers.{l}.ple.proj.bias"),
+                    vec![self.hidden],
+                    ple.proj_b.clone(),
+                ));
             }
         }
         for (h, head) in self.heads.iter().enumerate() {
@@ -750,12 +1116,39 @@ impl DeltaNetPolicy {
                 ",\"moe_experts\":\"{}\",\"moe_top_k\":\"{}\",\"moe_ff\":\"{}\"",
                 self.moe_experts, self.moe_top_k, self.moe_ff
             );
+            if self.moe_shared_expert {
+                hdr.push_str(",\"moe_shared_expert\":\"true\"");
+            }
         }
         if self.attn_every > 0 {
             let _ = write!(
                 hdr,
                 ",\"attn_every\":\"{}\",\"attn_window\":\"{}\"",
                 self.attn_every, self.attn_window
+            );
+        }
+        if self.loop_count > 1 {
+            let _ = write!(
+                hdr,
+                ",\"loop_start\":\"{}\",\"loop_end\":\"{}\",\"loop_count\":\"{}\"",
+                self.loop_start, self.loop_end, self.loop_count
+            );
+        }
+        if self.conv_kernel >= 2 {
+            let _ = write!(hdr, ",\"conv_kernel\":\"{}\"", self.conv_kernel);
+        }
+        if self.ple_vocab > 0 {
+            let _ = write!(
+                hdr,
+                ",\"ple_vocab\":\"{}\",\"ple_dim\":\"{}\"",
+                self.ple_vocab, self.ple_dim
+            );
+        }
+        if self.mm_dim > 0 {
+            let _ = write!(
+                hdr,
+                ",\"mm_dim\":\"{}\",\"mm_hidden\":\"{}\"",
+                self.mm_dim, self.mm_hidden
             );
         }
         hdr.push('}');
@@ -787,15 +1180,23 @@ impl DeltaNetPolicy {
         out
     }
 
-    /// Advance the shared Gated DeltaNet trunk by ONE step (`0` heap allocations).
+    /// Advance the shared Gated DeltaNet trunk by ONE step (`ple_id = 0`, `0` heap allocations).
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut DeltaNetState) {
+        self.step_trunk_with_ple(obs, 0, state);
+    }
+
+    /// Advance the shared trunk by ONE step with an explicit Per-Layer Lookup Embedding ID
+    /// (`ple_id`, e.g. `tenant_id`), honoring optional Multimodal hMLP input branch, Middle-Only
+    /// Looped Recurrence (`loop_start..loop_end` × `loop_count`), Short Causal Conv1D, 3:1 Hybrid
+    /// SWA, and Shared+Routed Sparse MoE FFN (`0` heap allocations).
+    #[inline]
+    pub fn step_trunk_with_ple(&self, obs: &[f32], ple_id: usize, state: &mut DeltaNetState) {
         let h_dim = self.hidden;
         let o_dim = self.obs_dim;
         let n_heads = self.n_heads;
         let d = h_dim / n_heads;
         let pd = self.proj_dim();
-        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
 
         assert!(
             obs.len() >= o_dim,
@@ -811,11 +1212,70 @@ impl DeltaNetPolicy {
         );
         let obs = &obs[..o_dim];
 
-        // 1. Linear encoder: x = obs @ W_enc + b_enc (4-row 8-wide FMA).
-        matvec_fma4(&self.enc_w, &self.enc_b, obs, h_dim, o_dim, &mut state.x[..h_dim]);
+        // 1. Linear encoder (+ optional Multimodal hMLP branch on obs[obs_dim - mm_dim..obs_dim]).
+        let tab_dim = o_dim.saturating_sub(self.mm_dim);
+        matvec_fma4(
+            &self.enc_w,
+            &self.enc_b,
+            &obs[..tab_dim],
+            h_dim,
+            tab_dim,
+            &mut state.x[..h_dim],
+        );
+        if let Some(ref mm) = self.mm_proj {
+            let mm_obs = &obs[tab_dim..o_dim];
+            let mh = mm.mm_hidden;
+            matvec_fma4(
+                &mm.w1,
+                &mm.b1,
+                mm_obs,
+                mh,
+                mm.mm_dim,
+                &mut state.mm_buf[..mh],
+            );
+            for v in &mut state.mm_buf[..mh] {
+                *v = silu_exact(*v);
+            }
+            matvec_fma4_add(
+                &mm.w2,
+                &mm.b2,
+                &state.mm_buf[..mh],
+                h_dim,
+                mh,
+                &mut state.x[..h_dim],
+            );
+        }
 
-        // 2. Stacked Gated DeltaNet / Hybrid SWA blocks (+ optional Sparse MoE FFN per layer).
+        // 2. Execute layer schedule (supports Middle-Only Looped Recurrence `loop_start..loop_end`).
+        if self.loop_count > 1 && self.loop_start < self.loop_end && self.loop_end <= self.num_layers
+        {
+            for l in 0..self.loop_start {
+                self.run_layer(l, ple_id, state);
+            }
+            for _ in 0..self.loop_count {
+                for l in self.loop_start..self.loop_end {
+                    self.run_layer(l, ple_id, state);
+                }
+            }
+            for l in self.loop_end..self.num_layers {
+                self.run_layer(l, ple_id, state);
+            }
+        } else {
+            for l in 0..self.num_layers {
+                self.run_layer(l, ple_id, state);
+            }
+        }
+    }
+
+    #[inline]
+    fn run_layer(&self, l: usize, ple_id: usize, state: &mut DeltaNetState) {
+        let h_dim = self.hidden;
+        let n_heads = self.n_heads;
+        let d = h_dim / n_heads;
+        let pd = self.proj_dim();
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         let s_stride = d * d;
+
         let mut q_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
         let mut k_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
         let mut sk_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
@@ -824,236 +1284,300 @@ impl DeltaNetPolicy {
         let mut router_logits = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
         let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
         let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
-        let mut swa_idx = 0usize;
 
-        for l in 0..self.num_layers {
-            if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-                // 3:1 Hybrid Sliding-Window Attention layer (causal KV ring buffer, 0 allocs).
-                let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
-                let qkv_dim = 3 * h_dim;
-                matvec_fma4(
-                    &swa.qkv_w,
-                    &swa.qkv_b,
-                    &state.x[..h_dim],
-                    qkv_dim,
-                    h_dim,
-                    &mut state.proj[..qkv_dim],
-                );
-                let q_all = &state.proj[..h_dim];
-                let k_all = &state.proj[h_dim..2 * h_dim];
-                let v_all = &state.proj[2 * h_dim..3 * h_dim];
+        // A. Optional Per-Layer Lookup Embedding (PLE): x_in += table[ple_id % V] @ proj_w + proj_b
+        if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
+            let id = ple_id % ple.vocab;
+            let emb = &ple.table[id * ple.dim..(id + 1) * ple.dim];
+            matvec_fma4_add(
+                &ple.proj_w,
+                &ple.proj_b,
+                emb,
+                h_dim,
+                ple.dim,
+                &mut state.x[..h_dim],
+            );
+        }
 
-                let ring_base = swa_idx * w_cap * h_dim;
-                let slot = state.swa_pos[swa_idx];
-                state.swa_k[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
-                    .copy_from_slice(k_all);
-                state.swa_v[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
-                    .copy_from_slice(v_all);
-                state.swa_pos[swa_idx] = (slot + 1) % w_cap;
-                let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
-                state.swa_len[swa_idx] = cur_len;
-                swa_idx += 1;
+        // B. Optional Short Causal Conv1D (depthwise k=2..=8, pre-mixer residual with SiLU)
+        if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
+            let k = conv.kernel;
+            let taps = k - 1;
+            let buf_base = l * taps * h_dim;
+            let layer_buf = &mut state.conv_buf[buf_base..buf_base + taps * h_dim];
+            for ch in 0..h_dim {
+                let mut c = conv.bias[ch];
+                for j in 0..taps {
+                    c = conv.weight[j * h_dim + ch].mul_add(layer_buf[j * h_dim + ch], c);
+                }
+                let x_cur = state.x[ch];
+                c = conv.weight[taps * h_dim + ch].mul_add(x_cur, c);
+                state.conv_tmp[ch] = x_cur + silu_exact(c);
+            }
+            // Shift causal history left by 1 and push pre-conv x_in into newest history slot.
+            if taps > 1 {
+                layer_buf.copy_within(h_dim..taps * h_dim, 0);
+            }
+            layer_buf[(taps - 1) * h_dim..taps * h_dim].copy_from_slice(&state.x[..h_dim]);
+            state.x[..h_dim].copy_from_slice(&state.conv_tmp[..h_dim]);
+        }
 
-                let k_ring = &state.swa_k[ring_base..ring_base + cur_len * h_dim];
-                let v_ring = &state.swa_v[ring_base..ring_base + cur_len * h_dim];
+        // C. Sequence Mixer: 3:1 Hybrid Sliding-Window Attention OR Gated DeltaNet
+        if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
+            let swa_idx = state.swa_slot_map[l];
+            let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
+            let qkv_dim = 3 * h_dim;
+            matvec_fma4(
+                &swa.qkv_w,
+                &swa.qkv_b,
+                &state.x[..h_dim],
+                qkv_dim,
+                h_dim,
+                &mut state.proj[..qkv_dim],
+            );
+            let q_all = &state.proj[..h_dim];
+            let k_all = &state.proj[h_dim..2 * h_dim];
+            let v_all = &state.proj[2 * h_dim..3 * h_dim];
 
-                for head in 0..n_heads {
-                    let h_off = head * d;
-                    let q_h = &q_all[h_off..h_off + d];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
-                        let k_t = &k_ring[t * h_dim + h_off..t * h_dim + h_off + d];
-                        let s = dot_f32_fma8(q_h, k_t) * inv_sqrt_d;
-                        *sc = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-                    let mut sum_e = 0.0f32;
-                    for sc in &mut swa_scores[..cur_len] {
-                        let e = (*sc - max_s).exp();
-                        *sc = e;
-                        sum_e += e;
-                    }
-                    let inv_sum = 1.0 / sum_e.max(1e-30);
-                    let o_h = &mut state.o[h_off..h_off + d];
-                    o_h.fill(0.0);
-                    for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
-                        let w = e * inv_sum;
-                        let v_t = &v_ring[t * h_dim + h_off..t * h_dim + h_off + d];
-                        for (oj, &vj) in o_h.iter_mut().zip(v_t.iter()) {
-                            *oj = w.mul_add(vj, *oj);
-                        }
+            let ring_base = swa_idx * w_cap * h_dim;
+            let slot = state.swa_pos[swa_idx];
+            state.swa_k[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
+                .copy_from_slice(k_all);
+            state.swa_v[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
+                .copy_from_slice(v_all);
+            state.swa_pos[swa_idx] = (slot + 1) % w_cap;
+            let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
+            state.swa_len[swa_idx] = cur_len;
+
+            let k_ring = &state.swa_k[ring_base..ring_base + cur_len * h_dim];
+            let v_ring = &state.swa_v[ring_base..ring_base + cur_len * h_dim];
+
+            for head in 0..n_heads {
+                let h_off = head * d;
+                let q_h = &q_all[h_off..h_off + d];
+                let mut max_s = f32::NEG_INFINITY;
+                for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
+                    let k_t = &k_ring[t * h_dim + h_off..t * h_dim + h_off + d];
+                    let s = dot_f32_fma8(q_h, k_t) * inv_sqrt_d;
+                    *sc = s;
+                    if s > max_s {
+                        max_s = s;
                     }
                 }
-
-                // Residual output projection: x_mid = x_in + o @ out_proj.weight + out_proj.bias
-                matvec_fma4_add(
-                    &swa.w_out,
-                    &swa.b_out,
-                    &state.o[..h_dim],
-                    h_dim,
-                    h_dim,
-                    &mut state.x[..h_dim],
-                );
-            } else {
-                let layer = &self.layers[l];
-                matvec_fma4(
-                    &layer.w_in,
-                    &layer.b_in,
-                    &state.x[..h_dim],
-                    pd,
-                    h_dim,
-                    &mut state.proj[..pd],
-                );
-
-                for head in 0..n_heads {
-                    let q_raw = &state.proj[head * d..(head + 1) * d];
-                    let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
-                    let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
-                    let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
-                    let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
-
-                    for i in 0..d {
-                        q_buf[i] = q_raw[i] * inv_sqrt_d;
-                        k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
-                        sk_buf[i] = 0.0;
-                    }
-
-                    let s_base = (l * n_heads + head) * s_stride;
-                    let s_mat = &mut state.s[s_base..s_base + s_stride];
-
-                    // Pass 1: sk[j] = sum_i (g * S[i, j]) * k[i]
-                    for (i, &ki) in k_buf[..d].iter().enumerate() {
-                        let kg = ki * g;
-                        let s_row = &s_mat[i * d..(i + 1) * d];
-                        for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(s_row.iter()) {
-                            *sk_j = s_ij.mul_add(kg, *sk_j);
-                        }
-                    }
-
-                    // Pass 2: delta[j] = beta * (v[j] - sk[j])
-                    for ((dj, &vj), &skj) in delta_buf[..d]
-                        .iter_mut()
-                        .zip(v.iter())
-                        .zip(sk_buf[..d].iter())
-                    {
-                        *dj = beta * (vj - skj);
-                    }
-
-                    // Pass 3: S_new[i, j] = g * S[i, j] + k[i] * delta[j], o[j] = sum_i S_new[i, j] * q[i]
-                    let o_h = &mut state.o[head * d..(head + 1) * d];
-                    o_h.fill(0.0);
-                    for i in 0..d {
-                        let ki = k_buf[i];
-                        let qi = q_buf[i];
-                        let s_row = &mut s_mat[i * d..(i + 1) * d];
-                        for ((s_ij, &dj), oj) in s_row
-                            .iter_mut()
-                            .zip(delta_buf[..d].iter())
-                            .zip(o_h.iter_mut())
-                        {
-                            let s_new = (*s_ij).mul_add(g, ki * dj);
-                            *s_ij = s_new;
-                            *oj = s_new.mul_add(qi, *oj);
-                        }
+                let mut sum_e = 0.0f32;
+                for sc in &mut swa_scores[..cur_len] {
+                    let e = (*sc - max_s).exp();
+                    *sc = e;
+                    sum_e += e;
+                }
+                let inv_sum = 1.0 / sum_e.max(1e-30);
+                let o_h = &mut state.o[h_off..h_off + d];
+                o_h.fill(0.0);
+                for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
+                    let w = e * inv_sum;
+                    let v_t = &v_ring[t * h_dim + h_off..t * h_dim + h_off + d];
+                    for (oj, &vj) in o_h.iter_mut().zip(v_t.iter()) {
+                        *oj = w.mul_add(vj, *oj);
                     }
                 }
-
-                // Residual output projection: x_mid = x_in + o @ W_out + b_out
-                matvec_fma4_add(
-                    &layer.w_out,
-                    &layer.b_out,
-                    &state.o[..h_dim],
-                    h_dim,
-                    h_dim,
-                    &mut state.x[..h_dim],
-                );
             }
 
-            // Optional Sparse MoE FFN residual block: x_out = x_mid + sum_{k in top_k} g_k * y_k
-            if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
-                let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
-                let top_k = moe.top_k.clamp(1, e_cnt);
-                let ff = moe.moe_ff;
-                matvec_fma4(
-                    &moe.router_w,
-                    &moe.router_b,
-                    &state.x[..h_dim],
-                    e_cnt,
-                    h_dim,
-                    &mut router_logits[..e_cnt],
-                );
-                let max_l = router_logits[..e_cnt]
-                    .iter()
-                    .copied()
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let mut sum_e = 0.0f32;
-                for (dst, &lg) in router_probs[..e_cnt].iter_mut().zip(router_logits[..e_cnt].iter())
-                {
-                    let p = (lg - max_l).exp();
-                    *dst = p;
-                    sum_e += p;
-                }
-                let inv_z = 1.0 / sum_e.max(1e-30);
-                for p in &mut router_probs[..e_cnt] {
-                    *p *= inv_z;
+            // Residual output projection: x_mid = x_in + o @ out_proj.weight + out_proj.bias
+            matvec_fma4_add(
+                &swa.w_out,
+                &swa.b_out,
+                &state.o[..h_dim],
+                h_dim,
+                h_dim,
+                &mut state.x[..h_dim],
+            );
+        } else {
+            let layer = &self.layers[l];
+            matvec_fma4(
+                &layer.w_in,
+                &layer.b_in,
+                &state.x[..h_dim],
+                pd,
+                h_dim,
+                &mut state.proj[..pd],
+            );
+
+            for head in 0..n_heads {
+                let q_raw = &state.proj[head * d..(head + 1) * d];
+                let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
+                let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
+                let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
+                let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
+
+                for i in 0..d {
+                    q_buf[i] = q_raw[i] * inv_sqrt_d;
+                    k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
+                    sk_buf[i] = 0.0;
                 }
 
-                // Select Top-K indices (ties broken strictly by lowest expert index).
-                let mut used = [false; DELTANET_MAX_MOE_EXPERTS];
-                let mut topk_sum = 0.0f32;
-                for slot in &mut topk_idx[..top_k] {
-                    let mut best_e = 0usize;
-                    let mut best_p = f32::NEG_INFINITY;
-                    for e in 0..e_cnt {
-                        if !used[e] && router_probs[e] > best_p {
-                            best_p = router_probs[e];
-                            best_e = e;
-                        }
-                    }
-                    used[best_e] = true;
-                    *slot = best_e;
-                    topk_sum += router_probs[best_e];
-                }
-                let inv_topk = 1.0 / topk_sum.max(1e-12);
+                let s_base = (l * n_heads + head) * s_stride;
+                let s_mat = &mut state.s[s_base..s_base + s_stride];
 
-                state.moe_acc[..h_dim].fill(0.0);
-                for &e in &topk_idx[..top_k] {
-                    let gate = router_probs[e] * inv_topk;
-                    let exp = &moe.experts[e];
-                    matvec_fma4(
-                        &exp.w1,
-                        &exp.b1,
-                        &state.x[..h_dim],
-                        ff,
-                        h_dim,
-                        &mut state.moe_hidden[..ff],
-                    );
-                    for v in &mut state.moe_hidden[..ff] {
-                        *v = silu_exact(*v);
-                    }
-                    matvec_fma4(
-                        &exp.w2,
-                        &exp.b2,
-                        &state.moe_hidden[..ff],
-                        h_dim,
-                        ff,
-                        &mut state.moe_out[..h_dim],
-                    );
-                    for (acc, &y) in state.moe_acc[..h_dim]
-                        .iter_mut()
-                        .zip(state.moe_out[..h_dim].iter())
-                    {
-                        *acc = gate.mul_add(y, *acc);
+                for (i, &ki) in k_buf[..d].iter().enumerate() {
+                    let kg = ki * g;
+                    let s_row = &s_mat[i * d..(i + 1) * d];
+                    for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(s_row.iter()) {
+                        *sk_j = s_ij.mul_add(kg, *sk_j);
                     }
                 }
-                for (xi, &ai) in state.x[..h_dim]
+
+                for ((dj, &vj), &skj) in delta_buf[..d]
                     .iter_mut()
-                    .zip(state.moe_acc[..h_dim].iter())
+                    .zip(v.iter())
+                    .zip(sk_buf[..d].iter())
                 {
-                    *xi += ai;
+                    *dj = beta * (vj - skj);
                 }
+
+                let o_h = &mut state.o[head * d..(head + 1) * d];
+                o_h.fill(0.0);
+                for i in 0..d {
+                    let ki = k_buf[i];
+                    let qi = q_buf[i];
+                    let s_row = &mut s_mat[i * d..(i + 1) * d];
+                    for ((s_ij, &dj), oj) in s_row
+                        .iter_mut()
+                        .zip(delta_buf[..d].iter())
+                        .zip(o_h.iter_mut())
+                    {
+                        let s_new = (*s_ij).mul_add(g, ki * dj);
+                        *s_ij = s_new;
+                        *oj = s_new.mul_add(qi, *oj);
+                    }
+                }
+            }
+
+            // Residual output projection: x_mid = x_in + o @ W_out + b_out
+            matvec_fma4_add(
+                &layer.w_out,
+                &layer.b_out,
+                &state.o[..h_dim],
+                h_dim,
+                h_dim,
+                &mut state.x[..h_dim],
+            );
+        }
+
+        // D. Optional Sparse MoE FFN (+ optional always-on Shared Expert):
+        //    x_out = x_mid + y_shared + sum_{k in top_k} g_k * y_k
+        if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
+            let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
+            let top_k = moe.top_k.clamp(1, e_cnt);
+            let ff = moe.moe_ff;
+            matvec_fma4(
+                &moe.router_w,
+                &moe.router_b,
+                &state.x[..h_dim],
+                e_cnt,
+                h_dim,
+                &mut router_logits[..e_cnt],
+            );
+            let max_l = router_logits[..e_cnt]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_e = 0.0f32;
+            for (dst, &lg) in router_probs[..e_cnt]
+                .iter_mut()
+                .zip(router_logits[..e_cnt].iter())
+            {
+                let p = (lg - max_l).exp();
+                *dst = p;
+                sum_e += p;
+            }
+            let inv_z = 1.0 / sum_e.max(1e-30);
+            for p in &mut router_probs[..e_cnt] {
+                *p *= inv_z;
+            }
+
+            // Select Top-K indices (ties broken strictly by lowest expert index).
+            let mut used = [false; DELTANET_MAX_MOE_EXPERTS];
+            let mut topk_sum = 0.0f32;
+            for slot in &mut topk_idx[..top_k] {
+                let mut best_e = 0usize;
+                let mut best_p = f32::NEG_INFINITY;
+                for e in 0..e_cnt {
+                    if !used[e] && router_probs[e] > best_p {
+                        best_p = router_probs[e];
+                        best_e = e;
+                    }
+                }
+                used[best_e] = true;
+                *slot = best_e;
+                topk_sum += router_probs[best_e];
+            }
+            let inv_topk = 1.0 / topk_sum.max(1e-12);
+
+            state.moe_acc[..h_dim].fill(0.0);
+
+            // Always-on shared expert (if enabled)
+            if let Some(ref sh) = moe.shared {
+                matvec_fma4(
+                    &sh.w1,
+                    &sh.b1,
+                    &state.x[..h_dim],
+                    ff,
+                    h_dim,
+                    &mut state.moe_hidden[..ff],
+                );
+                for v in &mut state.moe_hidden[..ff] {
+                    *v = silu_exact(*v);
+                }
+                matvec_fma4(
+                    &sh.w2,
+                    &sh.b2,
+                    &state.moe_hidden[..ff],
+                    h_dim,
+                    ff,
+                    &mut state.moe_out[..h_dim],
+                );
+                for (acc, &y) in state.moe_acc[..h_dim]
+                    .iter_mut()
+                    .zip(state.moe_out[..h_dim].iter())
+                {
+                    *acc += y;
+                }
+            }
+
+            for &e in &topk_idx[..top_k] {
+                let gate = router_probs[e] * inv_topk;
+                let exp = &moe.experts[e];
+                matvec_fma4(
+                    &exp.w1,
+                    &exp.b1,
+                    &state.x[..h_dim],
+                    ff,
+                    h_dim,
+                    &mut state.moe_hidden[..ff],
+                );
+                for v in &mut state.moe_hidden[..ff] {
+                    *v = silu_exact(*v);
+                }
+                matvec_fma4(
+                    &exp.w2,
+                    &exp.b2,
+                    &state.moe_hidden[..ff],
+                    h_dim,
+                    ff,
+                    &mut state.moe_out[..h_dim],
+                );
+                for (acc, &y) in state.moe_acc[..h_dim]
+                    .iter_mut()
+                    .zip(state.moe_out[..h_dim].iter())
+                {
+                    *acc = gate.mul_add(y, *acc);
+                }
+            }
+            for (xi, &ai) in state.x[..h_dim]
+                .iter_mut()
+                .zip(state.moe_acc[..h_dim].iter())
+            {
+                *xi += ai;
             }
         }
     }
@@ -1113,12 +1637,25 @@ impl DeltaNetPolicy {
         symexp(ey)
     }
 
-    /// Advance the DeltaNet trunk with optional adaptive looped refinement (`0` heap allocations),
-    /// always projecting head `0` into `logits_out`.
+    /// Advance the DeltaNet trunk with optional adaptive looped refinement (`ple_id = 0`, `0` heap
+    /// allocations), always projecting head `0` into `logits_out`.
     #[inline]
     pub fn step_looped(
         &self,
         obs: &[f32],
+        state: &mut DeltaNetState,
+        cfg: LoopedStepConfig,
+        logits_out: &mut [f32],
+    ) -> LoopedStepReport {
+        self.step_looped_with_ple(obs, 0, state, cfg, logits_out)
+    }
+
+    /// Same as [`Self::step_looped`] with an explicit Per-Layer Lookup Embedding ID (`ple_id`, `0` allocs).
+    #[inline]
+    pub fn step_looped_with_ple(
+        &self,
+        obs: &[f32],
+        ple_id: usize,
         state: &mut DeltaNetState,
         cfg: LoopedStepConfig,
         logits_out: &mut [f32],
@@ -1136,7 +1673,7 @@ impl DeltaNetPolicy {
         let mut loops_used = 0u8;
 
         for tick in 1..=max_loops {
-            self.step_trunk(obs, state);
+            self.step_trunk_with_ple(obs, ple_id, state);
             if out_dim > 0 && logits_out.len() >= out_dim {
                 self.heads[0].project(&state.x[..self.hidden], &mut logits_out[..out_dim]);
                 let margin = if eff_n >= 2 {
@@ -1684,8 +2221,18 @@ mod tests {
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
+            mm_proj: None,
             layers: vec![DeltaNetLayer {
                 w_in: transpose_2d(&w_in, hidden, pd),
                 b_in: b_in.clone(),
@@ -1694,6 +2241,8 @@ mod tests {
             }],
             swa_layers: Vec::new(),
             moe_layers: Vec::new(),
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
             heads: vec![DecisionHead::with_kind(
                 "act0",
                 HeadKind::Discrete,
@@ -1776,6 +2325,7 @@ mod tests {
                     b2: (0..hidden).map(|_| next_f()).collect(),
                 })
                 .collect(),
+            shared: None,
             moe_ff,
             top_k: moe_top_k,
         };
@@ -1793,8 +2343,18 @@ mod tests {
             moe_experts,
             moe_top_k,
             moe_ff,
+            moe_shared_expert: false,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            conv_kernel: 0,
+            ple_vocab: 0,
+            ple_dim: 0,
+            mm_dim: 0,
+            mm_hidden: 0,
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
+            mm_proj: None,
             layers: vec![
                 DeltaNetLayer {
                     w_in: (0..pd * hidden).map(|_| next_f()).collect(),
@@ -1814,6 +2374,8 @@ mod tests {
                 }),
             ],
             moe_layers: vec![Some(mk_moe(&mut next_f)), Some(mk_moe(&mut next_f))],
+            conv_layers: Vec::new(),
+            ple_layers: Vec::new(),
             heads: vec![DecisionHead::with_kind(
                 "act0",
                 HeadKind::Discrete,
@@ -1875,5 +2437,166 @@ mod tests {
         for (a, b) in l1.iter().zip(l2.iter()) {
             assert!((a - b).abs() < 1e-6, "post-reset mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn deltanet_v095_all_four_frontier_tricks_roundtrip_and_reset() {
+        let obs_dim = 8;
+        let mm_dim = 3;
+        let tab_dim = obs_dim - mm_dim;
+        let mm_hidden = 16;
+        let hidden = 8;
+        let n_heads = 2;
+        let pd = 3 * hidden + 2 * n_heads;
+        let num_layers = 4; // 3:1 hybrid (layer 3 = SWA), middle-only loop 1..3 x 2
+        let moe_experts = 4;
+        let moe_top_k = 2;
+        let moe_ff = 16;
+        let conv_k = 3;
+        let ple_vocab = 8;
+        let ple_dim = 4;
+
+        let mut seed = 0x1122_3344_5566_7788u64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.25
+        };
+
+        let mk_exp = |next_f: &mut dyn FnMut() -> f32| MoeExpert {
+            w1: (0..moe_ff * hidden).map(|_| next_f()).collect(),
+            b1: (0..moe_ff).map(|_| next_f()).collect(),
+            w2: (0..hidden * moe_ff).map(|_| next_f()).collect(),
+            b2: (0..hidden).map(|_| next_f()).collect(),
+        };
+
+        let mut layers = Vec::new();
+        let mut swa_layers = Vec::new();
+        let mut moe_layers = Vec::new();
+        let mut conv_layers = Vec::new();
+        let mut ple_layers = Vec::new();
+
+        for l in 0..num_layers {
+            if l == 3 {
+                layers.push(DeltaNetLayer::default());
+                swa_layers.push(Some(SwaLayer {
+                    qkv_w: (0..3 * hidden * hidden).map(|_| next_f()).collect(),
+                    qkv_b: (0..3 * hidden).map(|_| next_f()).collect(),
+                    w_out: (0..hidden * hidden).map(|_| next_f()).collect(),
+                    b_out: (0..hidden).map(|_| next_f()).collect(),
+                }));
+            } else {
+                layers.push(DeltaNetLayer {
+                    w_in: (0..pd * hidden).map(|_| next_f()).collect(),
+                    b_in: (0..pd).map(|_| next_f()).collect(),
+                    w_out: (0..hidden * hidden).map(|_| next_f()).collect(),
+                    b_out: (0..hidden).map(|_| next_f()).collect(),
+                });
+                swa_layers.push(None);
+            }
+            moe_layers.push(Some(MoeFfn {
+                router_w: (0..moe_experts * hidden).map(|_| next_f()).collect(),
+                router_b: (0..moe_experts).map(|_| next_f()).collect(),
+                experts: (0..moe_experts).map(|_| mk_exp(&mut next_f)).collect(),
+                shared: Some(mk_exp(&mut next_f)),
+                moe_ff,
+                top_k: moe_top_k,
+            }));
+            conv_layers.push(Some(Conv1dLayer {
+                weight: (0..conv_k * hidden).map(|_| next_f()).collect(),
+                bias: (0..hidden).map(|_| next_f()).collect(),
+                kernel: conv_k,
+            }));
+            ple_layers.push(Some(PleLayer {
+                table: (0..ple_vocab * ple_dim).map(|_| next_f()).collect(),
+                proj_w: (0..hidden * ple_dim).map(|_| next_f()).collect(),
+                proj_b: (0..hidden).map(|_| next_f()).collect(),
+                vocab: ple_vocab,
+                dim: ple_dim,
+            }));
+        }
+
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers,
+            symlog_critic: false,
+            critic_bins: 1,
+            schema_hash: 0xABCD_EF01,
+            attn_every: 4,
+            attn_window: 4,
+            moe_experts,
+            moe_top_k,
+            moe_ff,
+            moe_shared_expert: true,
+            loop_start: 1,
+            loop_end: 3,
+            loop_count: 2,
+            conv_kernel: conv_k,
+            ple_vocab,
+            ple_dim,
+            mm_dim,
+            mm_hidden,
+            enc_w: (0..hidden * tab_dim).map(|_| next_f()).collect(),
+            enc_b: (0..hidden).map(|_| next_f()).collect(),
+            mm_proj: Some(MultimodalProj {
+                mm_dim,
+                mm_hidden,
+                w1: (0..mm_hidden * mm_dim).map(|_| next_f()).collect(),
+                b1: (0..mm_hidden).map(|_| next_f()).collect(),
+                w2: (0..hidden * mm_hidden).map(|_| next_f()).collect(),
+                b2: (0..hidden).map(|_| next_f()).collect(),
+            }),
+            layers,
+            swa_layers,
+            moe_layers,
+            conv_layers,
+            ple_layers,
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                3,
+                hidden,
+                (0..3 * hidden).map(|_| next_f()).collect(),
+                (0..3).map(|_| next_f()).collect(),
+            )
+            .unwrap()],
+            critic_w: (0..hidden).map(|_| next_f()).collect(),
+            critic_b: vec![0.1],
+        };
+
+        let bytes = pol.to_safetensors_bytes();
+        let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
+        assert!(loaded.moe_shared_expert);
+        assert_eq!((loaded.loop_start, loaded.loop_end, loaded.loop_count), (1, 3, 2));
+        assert_eq!(loaded.conv_kernel, 3);
+        assert_eq!((loaded.ple_vocab, loaded.ple_dim), (8, 4));
+        assert_eq!((loaded.mm_dim, loaded.mm_hidden), (3, 16));
+
+        let mut st1 = pol.new_state();
+        let mut st2 = loaded.new_state();
+        let mut l1 = [0.0f32; 3];
+        let mut l2 = [0.0f32; 3];
+        for step in 0..5 {
+            let obs = [0.1 * step as f32, -0.2, 0.3, 0.4, -0.1, 0.5, -0.6, 0.2];
+            pol.step_trunk_with_ple(&obs, step + 3, &mut st1);
+            loaded.step_trunk_with_ple(&obs, step + 3, &mut st2);
+            pol.head_logits(0, &st1, &mut l1);
+            loaded.head_logits(0, &st2, &mut l2);
+            for (a, b) in l1.iter().zip(l2.iter()) {
+                assert!((a - b).abs() < 1e-6, "v0.9.5 roundtrip mismatch at step {step}: {a} vs {b}");
+            }
+        }
+
+        // Distinct PLE IDs produce distinct outputs after identical reset
+        st2.reset();
+        let mut st_b = loaded.new_state();
+        let obs = [0.2; 8];
+        loaded.step_trunk_with_ple(&obs, 1, &mut st2);
+        loaded.step_trunk_with_ple(&obs, 5, &mut st_b);
+        loaded.head_logits(0, &st2, &mut l1);
+        loaded.head_logits(0, &st_b, &mut l2);
+        assert!(l1.iter().zip(l2.iter()).any(|(a, b)| (a - b).abs() > 1e-5));
     }
 }

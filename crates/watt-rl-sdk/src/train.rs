@@ -185,6 +185,48 @@ pub struct Wt02TrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub attn_window: Option<u32>,
+    /// Enable an always-on shared expert alongside routed Sparse MoE experts (`--moe-shared-expert`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_shared_expert: Option<bool>,
+    /// Middle-only looped recurrence start layer inclusive (`--loop-start`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub loop_start: Option<u32>,
+    /// Middle-only looped recurrence end layer exclusive (`--loop-end`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub loop_end: Option<u32>,
+    /// Short Causal Conv1D kernel width (`--short-conv-k`, `2..=8`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub short_conv_k: Option<u32>,
+    /// Per-Layer Lookup Embedding vocabulary size (`--ple-vocab`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ple_vocab: Option<u32>,
+    /// Per-Layer Lookup Embedding inner dimension (`--ple-dim`, default `16`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ple_dim: Option<u32>,
+    /// Encoder-Free Tiny Multimodal hMLP input slice width (`--mm-patch-dim`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mm_patch_dim: Option<u32>,
     /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
@@ -221,6 +263,13 @@ impl Default for Wt02TrainConfig {
             moe_top_k: None,
             attn_every: None,
             attn_window: None,
+            moe_shared_expert: None,
+            loop_start: None,
+            loop_end: None,
+            short_conv_k: None,
+            ple_vocab: None,
+            ple_dim: None,
+            mm_patch_dim: None,
             init_from: None,
             out: "candidate.wrl6".to_string(),
             eval_out: Some("eval.json".to_string()),
@@ -393,6 +442,48 @@ impl Wt02TrainConfig {
         self.attn_window = Some(attn_window);
         self
     }
+
+    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_shared_expert(mut self, enabled: bool) -> Self {
+        self.moe_shared_expert = Some(enabled);
+        self
+    }
+
+    /// Set middle-only looped recurrence range `loop_start..loop_end`.
+    #[inline]
+    #[must_use]
+    pub const fn with_loop_range(mut self, start: u32, end: u32) -> Self {
+        self.loop_start = Some(start);
+        self.loop_end = Some(end);
+        self
+    }
+
+    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
+    #[inline]
+    #[must_use]
+    pub const fn with_short_conv_k(mut self, k: u32) -> Self {
+        self.short_conv_k = Some(k);
+        self
+    }
+
+    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ple(mut self, vocab: u32, dim: u32) -> Self {
+        self.ple_vocab = Some(vocab);
+        self.ple_dim = Some(dim);
+        self
+    }
+
+    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
+    #[inline]
+    #[must_use]
+    pub const fn with_mm_patch_dim(mut self, dim: u32) -> Self {
+        self.mm_patch_dim = Some(dim);
+        self
+    }
 }
 
 /// Typed config for `mode: "ppo-cabi"`.
@@ -480,6 +571,48 @@ pub struct PpoCabiTrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub attn_window: Option<u32>,
+    /// Enable an always-on shared expert alongside routed Sparse MoE experts (`--moe-shared-expert`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub moe_shared_expert: Option<bool>,
+    /// Middle-only looped recurrence start layer inclusive (`--loop-start`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub loop_start: Option<u32>,
+    /// Middle-only looped recurrence end layer exclusive (`--loop-end`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub loop_end: Option<u32>,
+    /// Short Causal Conv1D kernel width (`--short-conv-k`, `2..=8`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub short_conv_k: Option<u32>,
+    /// Per-Layer Lookup Embedding vocabulary size (`--ple-vocab`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ple_vocab: Option<u32>,
+    /// Per-Layer Lookup Embedding inner dimension (`--ple-dim`, default `16`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ple_dim: Option<u32>,
+    /// Encoder-Free Tiny Multimodal hMLP input slice width (`--mm-patch-dim`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mm_patch_dim: Option<u32>,
     /// Optional number of critic-only warmup updates before policy updates begin.
     #[cfg_attr(
         feature = "serde",
@@ -600,6 +733,48 @@ impl PpoCabiTrainConfig {
     #[must_use]
     pub const fn with_attn_window(mut self, attn_window: u32) -> Self {
         self.attn_window = Some(attn_window);
+        self
+    }
+
+    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
+    #[inline]
+    #[must_use]
+    pub const fn with_moe_shared_expert(mut self, enabled: bool) -> Self {
+        self.moe_shared_expert = Some(enabled);
+        self
+    }
+
+    /// Set middle-only looped recurrence range `loop_start..loop_end`.
+    #[inline]
+    #[must_use]
+    pub const fn with_loop_range(mut self, start: u32, end: u32) -> Self {
+        self.loop_start = Some(start);
+        self.loop_end = Some(end);
+        self
+    }
+
+    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
+    #[inline]
+    #[must_use]
+    pub const fn with_short_conv_k(mut self, k: u32) -> Self {
+        self.short_conv_k = Some(k);
+        self
+    }
+
+    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ple(mut self, vocab: u32, dim: u32) -> Self {
+        self.ple_vocab = Some(vocab);
+        self.ple_dim = Some(dim);
+        self
+    }
+
+    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
+    #[inline]
+    #[must_use]
+    pub const fn with_mm_patch_dim(mut self, dim: u32) -> Self {
+        self.mm_patch_dim = Some(dim);
         self
     }
 
@@ -1069,6 +1244,46 @@ impl TrainJobSpec {
                     }
                     idx += 2;
                 }
+                ("--moe-shared-expert", _) => {
+                    wt02.moe_shared_expert = Some(true);
+                    idx += 1;
+                }
+                ("--loop-start", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.loop_start = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--loop-end", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.loop_end = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--short-conv-k", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.short_conv_k = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--ple-vocab", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.ple_vocab = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--ple-dim", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.ple_dim = Some(n);
+                    }
+                    idx += 2;
+                }
+                ("--mm-patch-dim", Some(v)) => {
+                    if let Ok(n) = v.parse() {
+                        wt02.mm_patch_dim = Some(n);
+                    }
+                    idx += 2;
+                }
                 ("--continuous-head", Some(v)) if !v.starts_with('-') => {
                     wt02.continuous_head = ContinuousHeadSpec::Csv(v.to_string());
                     idx += 2;
@@ -1221,6 +1436,27 @@ impl TrainJobSpec {
                 if let Some(aw) = w.attn_window.filter(|&v| v > 0) {
                     let _ = write!(out, ",\"attn_window\":{aw}");
                 }
+                if let Some(mse) = w.moe_shared_expert {
+                    let _ = write!(out, ",\"moe_shared_expert\":{mse}");
+                }
+                if let Some(ls) = w.loop_start {
+                    let _ = write!(out, ",\"loop_start\":{ls}");
+                }
+                if let Some(le) = w.loop_end {
+                    let _ = write!(out, ",\"loop_end\":{le}");
+                }
+                if let Some(ck) = w.short_conv_k.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"short_conv_k\":{ck}");
+                }
+                if let Some(pv) = w.ple_vocab.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"ple_vocab\":{pv}");
+                }
+                if let Some(pd) = w.ple_dim.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"ple_dim\":{pd}");
+                }
+                if let Some(md) = w.mm_patch_dim.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"mm_patch_dim\":{md}");
+                }
                 out.push_str(",\"init_from\":");
                 push_opt_str(&mut out, w.init_from.as_deref());
                 out.push_str(",\"out\":\"");
@@ -1305,6 +1541,27 @@ impl TrainJobSpec {
                 }
                 if let Some(aw) = p.attn_window.filter(|&v| v > 0) {
                     let _ = write!(out, ",\"attn_window\":{aw}");
+                }
+                if let Some(mse) = p.moe_shared_expert {
+                    let _ = write!(out, ",\"moe_shared_expert\":{mse}");
+                }
+                if let Some(ls) = p.loop_start {
+                    let _ = write!(out, ",\"loop_start\":{ls}");
+                }
+                if let Some(le) = p.loop_end {
+                    let _ = write!(out, ",\"loop_end\":{le}");
+                }
+                if let Some(ck) = p.short_conv_k.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"short_conv_k\":{ck}");
+                }
+                if let Some(pv) = p.ple_vocab.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"ple_vocab\":{pv}");
+                }
+                if let Some(pd) = p.ple_dim.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"ple_dim\":{pd}");
+                }
+                if let Some(md) = p.mm_patch_dim.filter(|&v| v > 0) {
+                    let _ = write!(out, ",\"mm_patch_dim\":{md}");
                 }
                 if let Some(cw) = p.critic_warmup_updates {
                     let _ = write!(out, ",\"critic_warmup_updates\":{cw}");
@@ -1543,7 +1800,12 @@ mod tests {
                 .with_moe_experts(4)
                 .with_moe_top_k(2)
                 .with_attn_every(4)
-                .with_attn_window(64),
+                .with_attn_window(64)
+                .with_moe_shared_expert(true)
+                .with_loop_range(1, 3)
+                .with_short_conv_k(4)
+                .with_ple(64, 16)
+                .with_mm_patch_dim(32),
         );
         let mh_json = mh.to_json();
         assert!(mh_json.contains("\"obs_dim\":152"));
@@ -1563,10 +1825,17 @@ mod tests {
         assert!(mh_json.contains("\"moe_top_k\":2"));
         assert!(mh_json.contains("\"attn_every\":4"));
         assert!(mh_json.contains("\"attn_window\":64"));
+        assert!(mh_json.contains("\"moe_shared_expert\":true"));
+        assert!(mh_json.contains("\"loop_start\":1"));
+        assert!(mh_json.contains("\"loop_end\":3"));
+        assert!(mh_json.contains("\"short_conv_k\":4"));
+        assert!(mh_json.contains("\"ple_vocab\":64"));
+        assert!(mh_json.contains("\"ple_dim\":16"));
+        assert!(mh_json.contains("\"mm_patch_dim\":32"));
 
         // CLI flag translation via from_retrain_config.
         let mut retrain = AutoRetrainConfig::wt02_default("asg-glass", 0);
-        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5 --arch deltanet --deltanet-heads 8 --group-by-tenant --pos-weight 3.0,1.5 --moe-experts 8 --moe-top-k 2 --attn-every 4 --attn-window 32".to_string();
+        retrain.train_cmd = "watt-train train-wt02 --obs-dim 152 --act-dim 2,2,2,2 --head-names intro,missed_call,alert,spam --head-weights 1.0,1.2,1.5,1.0 --continuous-head 0,0,1,0 --schema-hash 0x1234 --weight-decay 0.02 --anneal-lr --huber-delta 0.5 --arch deltanet --deltanet-heads 8 --group-by-tenant --pos-weight 3.0,1.5 --moe-experts 8 --moe-top-k 2 --attn-every 4 --attn-window 32 --moe-shared-expert --loop-start 1 --loop-end 3 --short-conv-k 3 --ple-vocab 32 --ple-dim 8 --mm-patch-dim 16".to_string();
         let spec = TrainJobSpec::from_retrain_config(
             &retrain,
             "r2://asg-glass/manifest.json".to_string(),
@@ -1591,6 +1860,13 @@ mod tests {
         assert_eq!(w.moe_top_k, Some(2));
         assert_eq!(w.attn_every, Some(4));
         assert_eq!(w.attn_window, Some(32));
+        assert_eq!(w.moe_shared_expert, Some(true));
+        assert_eq!(w.loop_start, Some(1));
+        assert_eq!(w.loop_end, Some(3));
+        assert_eq!(w.short_conv_k, Some(3));
+        assert_eq!(w.ple_vocab, Some(32));
+        assert_eq!(w.ple_dim, Some(8));
+        assert_eq!(w.mm_patch_dim, Some(16));
     }
 
     #[test]
