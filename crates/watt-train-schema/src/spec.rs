@@ -405,7 +405,17 @@ impl ProjectSpec {
                     Ok(ValueType::Number) => (derived_metric(ValueType::Number), 0.0),
                     _ => (derived_metric(ValueType::Bool), 0.5),
                 },
-                None => ("act_value", 0.0),
+                None if self.acts.iter().any(|a| a.name == name) => ("act_value", 0.0),
+                None => ("ndcg", 0.0),
+            }
+        };
+        let kind_of = |name: &str| {
+            if self.outcomes.iter().any(|o| o.name == name) {
+                "outcome"
+            } else if self.acts.iter().any(|a| a.name == name) {
+                "act"
+            } else {
+                "rank"
             }
         };
         let capabilities = self
@@ -416,7 +426,7 @@ impl ProjectSpec {
                 let (metric, anchor) = metric_of(name);
                 CapabilityEntry {
                     id: name.to_string(),
-                    kind: "outcome".into(),
+                    kind: kind_of(name).into(),
                     write_flag: format!("ARM_{}", name.to_ascii_uppercase()),
                     head: Some(name.to_string()),
                     metric: Some(metric.to_string()),
@@ -794,6 +804,13 @@ pub(crate) mod tests {
         m.validate().unwrap();
         assert_eq!(m.capabilities.len(), s.head_names().len());
         assert!(m.capabilities[0].primary);
+        let kinds: Vec<&str> = m.capabilities.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["outcome", "act"],
+            "the manifest carries each head's kind"
+        );
+        assert_eq!(m.capabilities[1].metric.as_deref(), Some("act_value"));
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
         assert_eq!(s.head_names(), vec!["measure_alert", "missed_call_reply"]);
         assert_eq!(s.version_id(), asg_spec().version_id());
