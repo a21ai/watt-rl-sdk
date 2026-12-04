@@ -381,6 +381,27 @@ fn promote_if_better_rejects_ties_with_default_delta() {
         .promote_if_better(&cfg, b"WRL6-tie", &ev, Some(&ev))
         .unwrap();
     assert_eq!(out, PromoteOutcome::RejectedDidNotBeatChampion);
+    // NaN candidate never promotes either.
+    let mut nan = ev;
+    nan.trimmed_mean_top_k = f32::NAN;
+    let out = store
+        .promote_if_better(&cfg, b"WRL6-nan", &nan, Some(&ev))
+        .unwrap();
+    assert!(!matches!(out, PromoteOutcome::Promoted { .. }), "{out:?}");
+    // NaN incumbent comparison is also rejected by the strict beat itself.
+    let mut nan_inc = ev;
+    nan_inc.trimmed_mean_top_k = f32::NAN;
+    let out = store
+        .promote_if_better(&cfg, b"WRL6-nan-inc", &ev, Some(&nan_inc))
+        .unwrap();
+    assert_eq!(out, PromoteOutcome::RejectedDidNotBeatChampion);
+    // A strict beat still promotes.
+    let mut better = ev;
+    better.trimmed_mean_top_k = 11.6;
+    let out = store
+        .promote_if_better(&cfg, b"WRL6-better", &better, Some(&ev))
+        .unwrap();
+    assert!(matches!(out, PromoteOutcome::Promoted { .. }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

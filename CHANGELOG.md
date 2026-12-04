@@ -247,3 +247,15 @@ you have it), call `seed_from_ledger` on fresh stores, and add `Held` / `Unseede
     `record_live_score` instead of passing the live score into a promote/install call; gates
     that read the incumbent from the meta file use `comparable_lockbox_score` and re-score the
     incumbent when it returns `None`.
+
+### ASG
+
+21. **Ties and NaN never promote** with the default `min_improvement_delta = 0.0`:
+    `promote_if_better` and the AutoLoop eval-only verdict require `candidate >
+    incumbent + delta` (strict, via `partial_cmp`), matching items 1 and 17. A `NaN` candidate is
+    rejected (by the lockbox gate or the strict beat), and so is a comparison against a `NaN`
+    incumbent. Tests reproduce ASG `unified_brain` gens 1/3/4 (11.59377 vs 11.59377 → rejected),
+    the NaN cases, and a strict beat (11.6 → promoted). **Behavior change.**
+
+    *Migration:* none; tie-promotions stop. ASG can append `FleetCorrection`s for the gens
+    1/3/4 tie rows during the lineage audit.
