@@ -520,11 +520,15 @@ pub struct Decision {
     pub reasons: Vec<String>,
 }
 
+/// Fewest labelled lockbox rows an outcome needs before [`decide`] judges it.
+pub const MIN_JUDGED_ROWS: u64 = 20;
+
 /// Promotion rule (invariant 5): **Promote** on a strict beat on every outcome over the better
 /// of the rescored champion and the live path, with a positive LCB where computed; **Hold**
 /// when every outcome beats but some LCB is not positive; otherwise **Reject**. A suspected
 /// leak or a non-finite score rejects. With no champion and no live path (first model), any
-/// finite score promotes.
+/// finite score promotes. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox rows are
+/// noted and skipped; if every outcome is skipped the job rejects.
 #[must_use]
 pub fn decide(eval: &JobEval) -> Decision {
     let mut reasons = Vec::new();
@@ -535,9 +539,12 @@ pub fn decide(eval: &JobEval) -> Decision {
     let mut scored = 0usize;
     let mut skipped = Vec::new();
     for o in &eval.outcomes {
-        // A head with no labelled lockbox rows can't be judged: noted, never failing the job.
-        if o.rows == 0 {
-            skipped.push(format!("{}: no labelled lockbox rows (not judged)", o.name));
+        // Too few labelled lockbox rows to judge: noted, never failing the job.
+        if o.rows < MIN_JUDGED_ROWS {
+            skipped.push(format!(
+                "{}: {} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)",
+                o.name, o.rows
+            ));
             continue;
         }
         scored += 1;
@@ -567,7 +574,9 @@ pub fn decide(eval: &JobEval) -> Decision {
         }
     }
     if scored == 0 && !eval.outcomes.is_empty() {
-        reasons.push("no outcome has labelled lockbox rows".to_string());
+        reasons.push(format!(
+            "no outcome has {MIN_JUDGED_ROWS}+ labelled lockbox rows"
+        ));
     }
     let kind = if reasons.is_empty() {
         DecisionKind::Promote
@@ -819,6 +828,16 @@ pub(crate) mod tests {
         );
         assert!(d.reasons[0].contains("not judged"));
         assert_eq!(k(vec![empty]), DecisionKind::Reject);
+        let mut thin = o("act", 0.0, None, Some(0.0));
+        thin.rows = MIN_JUDGED_ROWS - 1;
+        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), thin.clone()]));
+        assert_eq!(d.kind, DecisionKind::Promote, "a 2-row act head can't veto");
+        thin.rows = MIN_JUDGED_ROWS;
+        assert_eq!(
+            k(vec![o("a", 0.9, Some(0.8), None), thin]),
+            DecisionKind::Reject,
+            "judged at the minimum: a tie loses"
+        );
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
     }
