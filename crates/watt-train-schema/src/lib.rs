@@ -105,6 +105,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     vod_head: Skip, Some("--vod-head"), NotYet;
     latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
     val_from_ms: Skip, Some("--val-from-ms"), Trainer;
+    spec: Skip, Some("--spec"), NotYet;
     arch: Skip, Some("--arch"), Trainer;
     deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
     moe_experts: SkipZero, Some("--moe-experts"), Trainer;
