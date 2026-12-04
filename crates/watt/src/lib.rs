@@ -265,6 +265,9 @@ pub fn cli<E: Event>(
     if let [flag, file, dir] = args {
         if flag == "--local" {
             let (spec, tape) = project(&load(file)?).build_local(dir.as_ref())?;
+            let spec_path = std::path::Path::new(dir).join("spec.json");
+            std::fs::write(&spec_path, spec.to_json())
+                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
             return Ok(format!(
                 "{} records, spec {}",
                 tape.n_records(),

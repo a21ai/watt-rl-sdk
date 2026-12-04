@@ -145,6 +145,12 @@ fn cli_local_builds_from_a_ledger_file() {
         .build_local(&dir.join("tape2"))
         .unwrap();
     assert_eq!(out, format!("240 records, spec {}", spec.version_id()));
+    let written = std::fs::read_to_string(dir.join("tape").join("spec.json")).unwrap();
+    assert_eq!(
+        written,
+        spec.to_json(),
+        "--local writes the spec for watt-rl"
+    );
     // Anything else syncs (here: the fetch fails offline).
     assert_eq!(
         watt::cli(&[], per_run, no_fetch, watt::ledger::from_file),
