@@ -179,7 +179,7 @@ impl EventEngine {
     }
 
     /// Step a project event (`#[derive(watt::Event)]`): its derived slot, kind, text and
-    /// entity ([`crate::event::tenant_of`]).
+    /// entity ([`crate::mind::tenant_id`]).
     ///
     /// # Errors
     /// See [`Self::step`].
@@ -197,7 +197,7 @@ impl EventEngine {
         });
         let r = self
             .step_loaded(
-                crate::event::tenant_of(ev.entity()),
+                crate::mind::tenant_id(ev.entity()),
                 ev.kind(),
                 ev.ts_ms(),
                 scale.map(|s| (s, emb.as_slice())),

@@ -44,7 +44,10 @@ fn alert_project<'a>(rows: &'a [Msg<'a>]) -> Project<&'a [Msg<'a>]> {
         .events(rows)
         .outcome(
             "alert",
-            occurs(Kind::JobBooked).within(hours(4)).at(Kind::Inbound),
+            occurs(Kind::JobBooked)
+                .within(hours(4))
+                .at(Kind::Inbound)
+                .unless(Kind::Outbound),
         )
         .latency(ms(5))
 }

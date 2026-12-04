@@ -140,13 +140,6 @@ impl EventEntity for String {
     }
 }
 
-/// The tape's 32-bit `tenant_id` of an entity (`low ^ high`).
-#[inline]
-#[must_use]
-pub const fn tenant_of(entity: u64) -> u32 {
-    (entity as u32) ^ ((entity >> 32) as u32)
-}
-
 /// A project event (`#[derive(watt::Event)]`).
 pub trait Event {
     /// Field descriptors in slot order: `(name, type, width, variants)`.

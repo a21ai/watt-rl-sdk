@@ -4,7 +4,7 @@
 //!
 //! 1. Events are grouped by entity in input (stream) order and written as `WT02` records, one
 //!    daily shard per UTC day: `features` = the derived slot ([`Event::encode`]), `emb` = the
-//!    text embedding, `stream_id` = kind, `tenant_id` = [`tenant_of`] the entity, no actions.
+//!    text embedding, `stream_id` = kind, `tenant_id` = `mind::tenant_id` of the entity (the runtime's fold), no actions.
 //!    Exact duplicate events are dropped.
 //! 2. Split by day, newest last (derived, no knobs): the newest days holding at least
 //!    [`LOCKBOX_FRACTION`] of records are the lockbox; the newest remaining days holding at least
@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use watt_rl_sdk::event::{tenant_of, Event};
+use watt_rl_sdk::event::Event;
+use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::tape::{DailyWt02Sink, RecordKind};
 use watt_rl_sdk::text::fnv1a_64;
@@ -162,7 +163,7 @@ impl BuiltTape {
                     RecordKind::Event,
                     0,
                     st.ts[i],
-                    tenant_of(*entity),
+                    tenant_id(*entity),
                     st.kind[i],
                     schema_hash,
                     &st.slots[i * obs_dim..(i + 1) * obs_dim],

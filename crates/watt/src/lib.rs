@@ -27,7 +27,7 @@ use std::fmt;
 pub use watt_client::{BuiltTape, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event};
-// TODO(merge): `pub use watt_rl_sdk::mind::{Head, Mind};` once the Mind runtime lands.
+pub use watt_rl_sdk::mind::{Head, Mind};
 
 /// Paths the derives expand to. Not part of the API.
 #[doc(hidden)]
@@ -159,6 +159,11 @@ impl Outcome {
     #[must_use]
     pub fn until<K: Category>(self, k: K) -> Self {
         self.push(&format!(".until({})", name(k)))
+    }
+    /// The outcome is 0 when an event of kind `k` occurs in the window (a veto, e.g. a decline).
+    #[must_use]
+    pub fn unless<K: Category>(self, k: K) -> Self {
+        self.push(&format!(".unless({})", name(k)))
     }
     /// How many (a number outcome).
     #[must_use]
