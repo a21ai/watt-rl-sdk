@@ -53,6 +53,7 @@ pub mod managed;
 pub mod math;
 pub mod meta;
 pub mod metrics;
+pub mod mind;
 pub mod monitor;
 pub mod multihead;
 pub mod policy;
