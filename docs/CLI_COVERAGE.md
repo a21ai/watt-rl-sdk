@@ -26,7 +26,7 @@ takes `--json`.
 | Inspect one entity, with every head's label per event | `watt-rl timeline --tape tape --spec tape/spec.json 42` (`--list`: ids and counts) | CLI |
 | Inspect decoded records and the feature slot | `watt-rl export --tape tape --spec tape/spec.json --sample 50` | CLI |
 | Sample | `export --sample N` (evenly spaced records, JSON); a sampled tape: `watt-rl tape filter --tape tape --spec tape/spec.json --out small --sample 50 --seed 1` (or `--fraction 0.1`; whole entities) | CLI |
-| Export the whole tape (JSONL/CSV) | none. `export` caps at `--sample N` and has no CSV | **needs code** |
+| Export the whole tape (JSONL/CSV) | `watt-rl export --tape tape --spec tape/spec.json --all --format jsonl\|csv [--out F]` (streamed shard by shard; CSV: one column per field and feature slot) | CLI |
 | Clean: drop bad rows | `watt-rl tape filter ... --out clean --where 'Purchase.where(amount<1000000)'` (records matching a pattern stay) | CLI |
 | Clean: clamp outliers, fix units | none: `tape filter` keeps or drops records, it never rewrites a value | **needs code**: a `map` in `load()` / `fetch()`, then rebuild |
 | Dedupe | `data` counts `dupes` (same entity, kind, ts and slot, back to back); `watt-rl tape filter ... --out clean --dedupe` drops exact duplicates by the tape builder's key | CLI |
@@ -87,8 +87,8 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Latency against the spec's budget | `watt-rl bench --spec tape/spec.json --champion <file\|dir> \| --random [--tape tape]` | CLI |
-| Get the current champion to a local file | none. `bench --champion` needs a `ChampionStore` directory, which only `mind_sync::watch_champion` fills, from code | **needs code**: no `watt-rl champion pull` |
-| A champion's scores on local events, next to the labels | none. `timeline` shows labels, not predictions | **needs code**: no `watt-rl predict` / `timeline --champion` |
+| Get the current champion to a local file | `watt-rl champion pull acme [--model M] [--out DIR]`: the spec from Mission Control and the champion from R2 (`<project>-<model>/champion/manifest.json`), sha256-verified into a `ChampionStore` directory with `spec.json`. Read-only | CLI |
+| A champion's scores on local events, next to the labels | `watt-rl predict --tape tape --champion DIR [--entity ID] [--limit N]`; `--summary`: per-head AUC / neg-MAE / act_value / NDCG with the training scorers | CLI |
 | Serve in production | `Mind::new` + `observe` / `p` in the service (QUICKSTART section 8) | code (by design): serving runs inside the product, not the CLI |
 
 ## Missing CLI features, in priority order
@@ -106,19 +106,20 @@ Ranked by how often a research loop hits the gap, and whether the workaround is 
 3. ~~**More edits on `try`**~~ **done**: `--curriculum 'name=center,lo,hi'`, `--latency-us N`,
    `--add-outcome 'name=<query>' [--quantiles ..]` and `--drop-head NAME`; one edit
    implementation (`spec_edits` + `apply_edits`) serves `try`, `relabel` and `timeline`.
-4. **`watt-rl champion pull <project> [--model M] [--dir D]`**: download and verify the
+4. Done: **`watt-rl champion pull <project> [--model M] [--dir D]`**: download and verify the
    current champion into a `ChampionStore` directory. `bench --champion` and any local
    scoring need one; today that takes `mind_sync` code.
-5. **`watt-rl predict`** (or `timeline --champion <file|dir>`): a champion's per-event head
+5. Done: **`watt-rl predict`** (or `timeline --champion <file|dir>`): a champion's per-event head
    values on a local tape, next to the labels. This is the local version of `audit` for
    questions the lockbox sample does not cover.
 6. ~~**`watt-rl plan <project> [--model M]`**~~: done.
-7. **Full export**: `export --all [--format jsonl|csv]`, the whole tape, decoded, for
+7. Done: **Full export**: `export --all [--format jsonl|csv]`, the whole tape, decoded, for
    analysis outside Watt.
 8. ~~**`watt-rl elo <project>`** and **`watt-rl live <project>`**~~: done. `elo` falls back to
    `control::elo_history` over `/experiments` (the replay Mission Control runs) when `/elo`
    answers 404.
 
-Closed by this change: `cartridge new`, `cartridge check` and `cartridge sim`. Writing a
+Closed: 4 (`champion pull`), 5 (`predict`) and 7 (`export --all --format jsonl|csv`). Earlier:
+`cartridge new`, `cartridge check` and `cartridge sim`. Writing a
 cartridge used to start from a hand-copied example, and nothing checked it beyond `sim`'s
 reward statistics.

@@ -617,6 +617,260 @@ mod cli {
     }
 
     #[test]
+    fn predict_prints_champion_outputs_next_to_labels() {
+        let d = fixture("predict");
+        let champ = d.join("champion.wrl6");
+        std::fs::write(&champ, watt_rl_sdk::mind::synthetic_champion(&spec(), &[])).unwrap();
+        let (tape, spec) = paths(&d);
+        let c = champ.display().to_string();
+        let base = [
+            "predict",
+            "--tape",
+            &tape,
+            "--spec",
+            &spec,
+            "--champion",
+            &c,
+            "--json",
+        ];
+        let run = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend(extra);
+            let (ok, out, err) = cli(&a, &[]);
+            assert!(ok, "{err}");
+            parse(&out).unwrap()
+        };
+        let v = run(&["--limit", "6"]);
+        assert_eq!(n(get(&v, "events")), 320.0, "the whole tape is replayed");
+        let rows = arr(get(&v, "rows"));
+        assert_eq!(rows.len(), 6);
+        for r in rows {
+            let p = n(get(r, "alert"));
+            assert!((0.0..=1.0).contains(&p), "bool head: P(true)");
+            let reply = get(r, "reply");
+            assert!(matches!(get(reply, "choice"), Value::Str(c) if c == "Sms" || c == "Call"));
+            let probs = get(reply, "probs");
+            assert!((n(get(probs, "Sms")) + n(get(probs, "Call")) - 1.0).abs() < 1e-3);
+        }
+        // Inbound rows carry the alert label; Outbound rows the reply label.
+        let kinds: Vec<&str> = rows.iter().map(|r| s(get(r, "kind"))).collect();
+        let inbound = kinds.iter().position(|k| *k == "Inbound").unwrap();
+        assert!(matches!(get(&rows[inbound], "alert.label"), Value::Num(_)));
+        let outbound = kinds.iter().position(|k| *k == "Outbound").unwrap();
+        assert!(matches!(
+            get(get(&rows[outbound], "reply.label"), "choice"),
+            Value::Str(_)
+        ));
+        // --entity keeps one entity; --limit 0 shows every row.
+        let v = run(&["--entity", "2", "--limit", "0"]);
+        let rows = arr(get(&v, "rows"));
+        assert_eq!(rows.len(), 80);
+        let t2 = f64::from(watt_rl_sdk::mind::tenant_id(2));
+        assert!(rows.iter().all(|r| n(get(r, "entity")) == t2));
+        // --summary: the shared scorers per head, on the labelled rows.
+        let v = run(&["--summary"]);
+        let heads = arr(get(&v, "heads"));
+        assert_eq!(heads.len(), 2);
+        assert_eq!(s(get(&heads[0], "metric")), "auc");
+        assert_eq!(n(get(&heads[0], "labelled")), 160.0);
+        assert!((0.0..=1.0).contains(&n(get(&heads[0], "value"))));
+        assert_eq!(s(get(&heads[1], "metric")), "act_value");
+        assert_eq!(n(get(&heads[1], "labelled")), 80.0);
+        assert!(n(get(&heads[1], "value")).is_finite());
+        // A champion directory with its spec.json needs no --spec; text output is a table.
+        let dir = d.join("champ");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&champ, dir.join("champion.wrl6")).unwrap();
+        std::fs::copy(&spec, dir.join("spec.json")).unwrap();
+        let dir = dir.display().to_string();
+        let (ok, text, err) = cli(
+            &[
+                "predict",
+                "--tape",
+                &tape,
+                "--champion",
+                &dir,
+                "--limit",
+                "3",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        assert!(
+            text.contains("alert.label") && text.contains("shown: 3"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn export_all_streams_jsonl_and_csv() {
+        let d = fixture("export_all");
+        let (tape, spec) = paths(&d);
+        let run = |extra: &[&str]| {
+            let mut a = vec!["export", "--tape", &tape, "--spec", &spec];
+            a.extend(extra);
+            let (ok, out, err) = cli(&a, &[]);
+            assert!(ok, "{err}");
+            out
+        };
+        let jsonl = run(&["--all", "--format", "jsonl"]);
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 321, "a feature_names line, then every record");
+        let head = parse(lines[0]).unwrap();
+        let names: Vec<&str> = arr(get(&head, "feature_names")).iter().map(s).collect();
+        assert_eq!(names, ["amount(symlog)", "channel=Sms", "channel=Call"]);
+        let r = parse(lines[1]).unwrap();
+        assert!(s(get(&r, "ts")).starts_with("2025-12-01T00:00:00"));
+        assert!(matches!(get(get(&r, "fields"), "channel"), Value::Str(_)));
+        let csv = run(&["--all", "--format", "csv"]);
+        let mut rows = csv.lines();
+        assert_eq!(
+            rows.next().unwrap(),
+            "entity,ts_ms,ts,kind,global,group,amount,channel,amount(symlog),channel=Sms,channel=Call"
+        );
+        let first: Vec<&str> = rows.next().unwrap().split(',').collect();
+        assert_eq!(first.len(), 11);
+        assert_eq!(first[3], "Inbound");
+        assert!(first[7] == "Sms" || first[7] == "Call");
+        assert_eq!(rows.count(), 319);
+        // json --all: export's object with every record; --out writes a file and a summary.
+        let v = parse(&run(&["--all", "--json"])).unwrap();
+        assert_eq!(arr(get(&v, "records")).len(), 320);
+        let f = d.join("all.csv").display().to_string();
+        let v = parse(&run(&["--all", "--format", "csv", "--out", &f, "--json"])).unwrap();
+        assert_eq!(n(get(&v, "records")), 320.0);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), csv);
+        // --format without --all keeps --sample's spacing.
+        assert_eq!(
+            run(&["--sample", "5", "--format", "csv"]).lines().count(),
+            6
+        );
+        let (ok, _, err) = cli(
+            &[
+                "export", "--tape", &tape, "--spec", &spec, "--all", "--format", "xml",
+            ],
+            &[],
+        );
+        assert!(!ok && err.contains("json, jsonl or csv"), "{err}");
+    }
+
+    #[test]
+    fn champion_pull_verifies_and_installs_from_r2_read_only() {
+        use sha2::{Digest, Sha256};
+        let d = tmp("cli_champion_pull");
+        // A raw safetensors checkpoint: its schema hash is in `__metadata__`, no WMD1 footer.
+        let hash = spec().events.schema_hash;
+        let bytes = watt_rl_sdk::mind::synthetic_champion(&spec(), &[("schema_hash".into(), hash)]);
+        let sha: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let manifest = |claimed: &str| watt_rl_sdk::ChampionManifest {
+            generation: 3,
+            sha256: claimed.into(),
+            schema_hash: 0xaa,
+            artifact_key: "champion/gen-3.wrl6".into(),
+            size_bytes: bytes.len() as u64,
+            lockbox_score: 0.71,
+            source: "watt".into(),
+            published_at_ms: 1_764_547_200_000,
+            blob_key: Some(format!("blobs/sha256/{sha}")),
+            ..Default::default()
+        };
+        let objects: Objects = Arc::default();
+        {
+            let mut o = objects.lock().unwrap();
+            // The R2 prefix is `<project>-<model>` lowercased.
+            o.insert(
+                "toy-gen/champion/manifest.json".into(),
+                manifest(&sha).to_json().into_bytes(),
+            );
+            o.insert(format!("blobs/sha256/{sha}"), bytes.clone());
+        }
+        let r2 = r2_mock(Arc::clone(&objects));
+        let spec_json = spec().to_json();
+        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path.starts_with("/v1/projects/toy/spec") {
+                json(200, &spec_json)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mc.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+            ("WATT_R2_ENDPOINT", r2.base.as_str()),
+            ("WATT_R2_BUCKET", "bucket"),
+            ("WATT_R2_ACCESS_KEY_ID", "AK"),
+            ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+        ];
+        let (ok, help, _) = cli(&["champion", "--help"], &[]);
+        assert!(
+            ok && help.starts_with("watt-rl champion pull <project>"),
+            "{help}"
+        );
+        let out_dir = d.join("champ").display().to_string();
+        let pull = || {
+            cli(
+                &["champion", "pull", "toy", "--out", &out_dir, "--json"],
+                &env,
+            )
+        };
+        let (ok, out, err) = pull();
+        assert!(ok, "{err} {out}");
+        let v = parse(&out).unwrap();
+        assert_eq!(n(get(&v, "generation")), 3.0);
+        assert_eq!(s(get(&v, "sha256")), sha);
+        assert_eq!(s(get(&v, "model")), "Gen");
+        assert_eq!(get(&v, "downloaded"), &Value::Bool(true));
+        assert_eq!(get(&v, "loads"), &Value::Bool(true));
+        assert_eq!(
+            s(get(&v, "from")),
+            format!("r2://bucket/blobs/sha256/{sha}")
+        );
+        assert_eq!(std::fs::read(s(get(&v, "path"))).unwrap(), bytes);
+        let spec_path = d.join("champ/spec.json");
+        assert_eq!(
+            std::fs::read_to_string(&spec_path).unwrap(),
+            spec().to_json()
+        );
+        // Up to date: nothing downloaded. Nothing was ever written to R2.
+        let (ok, out, _) = pull();
+        assert!(ok);
+        assert_eq!(
+            get(&parse(&out).unwrap(), "downloaded"),
+            &Value::Bool(false)
+        );
+        assert_eq!(objects.lock().unwrap().len(), 2, "pull never writes to R2");
+        // The pulled directory is a --champion for bench (spec from the directory).
+        let (ok, out, err) = cli(
+            &["bench", "--champion", &out_dir, "--events", "10", "--json"],
+            &[],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(n(get(&parse(&out).unwrap(), "events")), 10.0);
+        // A checkpoint that does not match the manifest's sha256 is rejected, not installed.
+        objects.lock().unwrap().insert(
+            "toy-gen/champion/manifest.json".into(),
+            manifest(&"ab".repeat(32)).to_json().into_bytes(),
+        );
+        let fresh = d.join("fresh").display().to_string();
+        let (ok, _, err) = cli(
+            &["champion", "pull", "toy", "--out", &fresh, "--model", "gen"],
+            &env,
+        );
+        assert!(!ok && err.contains("sha256 mismatch"), "{err}");
+        assert!(!d.join("fresh/champion.wrl6").exists());
+        // No champion yet: a clear error.
+        objects.lock().unwrap().clear();
+        let (ok, out, _) = pull();
+        assert!(
+            !ok && out.contains("no champion at r2://bucket/toy-gen"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn audit_fetches_top_disagreements_from_r2() {
         use watt_client::{ContentStore, R2Config};
         use watt_rl_sdk::schema::spec::{

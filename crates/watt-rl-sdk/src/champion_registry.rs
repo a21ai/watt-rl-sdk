@@ -171,7 +171,9 @@ impl ChampionManifest {
     }
 
     /// Verify `wrl6_bytes` against `self.size_bytes`, `self.schema_hash`, and an optional
-    /// runtime `expected_schema_hash` using the trailing `WMD1` [`PolicyMetadata`] footer.
+    /// runtime `expected_schema_hash` using the trailing `WMD1` [`PolicyMetadata`] footer, or,
+    /// for a raw `watt-train` safetensors checkpoint (no footer), its
+    /// `__metadata__.schema_hash`.
     ///
     /// Returns the parsed [`PolicyMetadata`] if a `WMD1` footer was present.
     pub fn verify_wmd1_schema(
@@ -201,9 +203,15 @@ impl ChampionManifest {
         };
         if required_hash != 0 {
             let Some(meta) = parsed else {
-                return Err(format!(
-                    "champion checkpoint missing WMD1 footer required to verify schema_hash 0x{required_hash:016x}"
-                ));
+                return match crate::MultiHeadPolicy::safetensors_schema_hash(wrl6_bytes) {
+                    h if h == required_hash => Ok(None),
+                    0 => Err(format!(
+                        "champion checkpoint has neither a WMD1 footer nor a safetensors schema_hash to verify schema_hash 0x{required_hash:016x}"
+                    )),
+                    h => Err(format!(
+                        "champion safetensors schema_hash mismatch: checkpoint=0x{h:016x}, expected=0x{required_hash:016x}"
+                    )),
+                };
             };
             if meta.schema_hash != required_hash {
                 return Err(format!(

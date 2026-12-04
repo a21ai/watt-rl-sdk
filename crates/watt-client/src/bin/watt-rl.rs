@@ -30,11 +30,13 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
     ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)"),
     ("tape filter", "--tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]", "write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step"),
-    ("export", "--tape <dir> --spec <spec.json> [--sample N (10)]", "N evenly spaced records, fields decoded, with feature_names for the slot"),
+    ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
     ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
+    ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
+    ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion and its spec into DIR, for bench and predict --champion DIR (read-only)"),
     ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "--job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
@@ -127,7 +129,14 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("tape") if rest.first().map(String::as_str) == Some("filter") => {
             tape_filter(&rest[1..])
         }
+        Some("export") if rest.iter().any(|a| a == "--all" || a == "--format") => {
+            export_stream(rest)
+        }
         Some("export") => export(rest),
+        Some("predict") => predict(rest),
+        Some("champion") if rest.first().map(String::as_str) == Some("pull") => {
+            champion_pull(&rest[1..])
+        }
         Some("sim") => sim(rest),
         Some("cartridge") => match rest.first().map(String::as_str) {
             Some("new") => cartridge_new(&rest[1..]),
@@ -2193,8 +2202,24 @@ fn export(args: &[String]) -> Result<String, String> {
     let n: usize = opt_num(args, "--sample", 10)?;
     let total = t.recs.len();
     let k = n.min(total);
-    let schema = &t.spec.spec.events;
-    let mut names = vec![js("?"); schema.obs_dim as usize];
+    let names: Vec<String> = feature_names(&t.spec.spec.events)
+        .iter()
+        .map(|n| js(n))
+        .collect();
+    let mut out = format!("{{\"feature_names\":[{}],\"records\":[", names.join(","));
+    for j in 0..k {
+        if j > 0 {
+            out.push(',');
+        }
+        record_json(&t.spec.spec, &t.recs[j * total / k], &mut out);
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+/// One name per feature slot (`?` for a slot no field claims).
+fn feature_names(schema: &watt_rl_sdk::schema::spec::EventSchema) -> Vec<String> {
+    let mut names = vec!["?".to_string(); schema.obs_dim as usize];
     for f in &schema.fields {
         let slot_names = match f.ty {
             FieldType::Number => vec![format!("{}(symlog)", f.name)],
@@ -2207,45 +2232,705 @@ fn export(args: &[String]) -> Result<String, String> {
             FieldType::Text => Vec::new(),
         };
         for (n, name) in names.iter_mut().skip(f.slot as usize).zip(slot_names) {
-            *n = js(&name);
+            *n = name;
         }
     }
-    let mut out = format!("{{\"feature_names\":[{}],\"records\":[", names.join(","));
-    for j in 0..k {
-        let r = &t.recs[j * total / k];
-        let e = slot(&t, r);
-        if j > 0 {
+    names
+}
+
+/// A record's fields decoded by the spec, in field order (`None` = not set): numbers, bools
+/// (`true`/`false`) and category variant names, unquoted. Text fields are left out.
+fn decoded_fields<'a>(
+    spec: &'a ProjectSpec,
+    r: &'a Rec,
+) -> impl Iterator<Item = (&'a str, Option<(String, bool)>)> + 'a {
+    let e = SlotEvent {
+        schema: &spec.events,
+        kind: r.kind,
+        ts_ms: r.ts,
+        features: &r.features,
+    };
+    spec.events
+        .fields
+        .iter()
+        .filter(|f| f.ty != FieldType::Text)
+        .map(move |f| {
+            // `(value, is a string)`.
+            let v = match f.ty {
+                FieldType::Number => e.number(&f.name).map(|x| (num(x), false)),
+                FieldType::Bool => e.number(&f.name).map(|x| ((x > 0.5).to_string(), false)),
+                _ => e.category(&f.name).map(|c| (c.to_string(), true)),
+            };
+            (f.name.as_str(), v.filter(|(s, str)| *str || s != "null"))
+        })
+}
+
+/// The kind name of a record.
+fn kind_name(spec: &ProjectSpec, kind: u16) -> &str {
+    spec.events
+        .kinds
+        .get(usize::from(kind))
+        .map_or("?", String::as_str)
+}
+
+/// One `export` record as JSON: entity, time, kind, group, decoded `fields`, raw `features`.
+fn record_json(spec: &ProjectSpec, r: &Rec, out: &mut String) {
+    let _ = write!(
+        out,
+        "{{\"entity\":{},\"ts_ms\":{},\"ts\":\"{}\",\"kind\":{},\"global\":{}",
+        r.tenant,
+        r.ts,
+        iso(r.ts),
+        js(kind_name(spec, r.kind)),
+        r.global
+    );
+    if let Some(g) = r.group {
+        let _ = write!(out, ",\"group\":{g}");
+    }
+    out.push_str(",\"fields\":{");
+    let mut first = true;
+    for (name, v) in decoded_fields(spec, r) {
+        json::push_key(out, name, &mut first);
+        match v {
+            Some((s, true)) => json::push_str(out, &s),
+            Some((s, false)) => out.push_str(&s),
+            None => out.push_str("null"),
+        }
+    }
+    out.push_str("},\"features\":[");
+    for (i, x) in r.features.iter().enumerate() {
+        if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"entity\":{},\"ts_ms\":{},\"ts\":\"{}\",\"kind\":{},\"global\":{}",
+        out.push_str(&num(f64::from(*x)));
+    }
+    out.push_str("]}");
+}
+
+/// A CSV cell, quoted when it holds a comma, a quote or a line break.
+fn csv_cell(s: &str, out: &mut String) {
+    if s.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        out.push_str(&s.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(s);
+    }
+}
+
+/// One `export --format csv` row: entity, ts_ms, ts, kind, global, group, one column per field
+/// (empty when not set), one per feature slot.
+fn record_csv(spec: &ProjectSpec, r: &Rec, out: &mut String) {
+    let _ = write!(out, "{},{},{},", r.tenant, r.ts, iso(r.ts));
+    csv_cell(kind_name(spec, r.kind), out);
+    let _ = write!(out, ",{},", r.global);
+    if let Some(g) = r.group {
+        let _ = write!(out, "{g}");
+    }
+    for (_, v) in decoded_fields(spec, r) {
+        out.push(',');
+        if let Some((s, _)) = v {
+            csv_cell(&s, out);
+        }
+    }
+    for x in &r.features {
+        out.push(',');
+        out.push_str(&num(f64::from(*x)));
+    }
+    out.push('\n');
+}
+
+/// Call `f` on every record of the tape in `dir`, shard by shard in name order, without
+/// holding more than one shard; `f` returns `false` to stop.
+fn each_record(
+    dir: &str,
+    obs_dim: usize,
+    mut f: impl FnMut(&Rec) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
+        .collect();
+    files.sort();
+    let mut r = Rec {
+        tenant: 0,
+        group: None,
+        global: false,
+        kind: 0,
+        ts: 0,
+        features: vec![0.0; obs_dim],
+    };
+    for path in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut shard = Wt02ShardReader::new(&bytes).map_err(|e| e.to_string())?;
+        while let Some(raw) = shard.next_raw() {
+            let rec = TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            r.features.fill(0.0);
+            rec.copy_features_into(&mut r.features);
+            r.tenant = rec.tenant_id;
+            r.group = rec.group_id();
+            r.global = rec.is_global();
+            r.kind = rec.stream_id;
+            r.ts = rec.ts_ms;
+            if !f(&r)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `export --all` / `--format json|jsonl|csv`: every record (or `--sample N`, evenly spaced),
+/// streamed shard by shard to `--out FILE` or stdout. `json` is `export`'s object; `jsonl` is
+/// a `{"feature_names":[..]}` line, then one record per line; `csv` is a header row, then one
+/// row per record. With `--out`, prints a summary; on stdout the records are the output.
+fn export_stream(args: &[String]) -> Result<String, String> {
+    let spec = load_spec(args)?;
+    let dir = opt(args, "--tape").ok_or("--tape <dir> is required")?;
+    let format = opt(args, "--format").unwrap_or_else(|| "json".into());
+    if !matches!(format.as_str(), "json" | "jsonl" | "csv") {
+        return Err(format!("--format is json, jsonl or csv, not `{format}`"));
+    }
+    let obs_dim = spec.events.obs_dim as usize;
+    // `(total, k)`: `--sample` keeps record `j * total / k` for `j < k`, so count first.
+    let sample = if args.iter().any(|a| a == "--all") {
+        None
+    } else {
+        let mut total = 0usize;
+        each_record(&dir, obs_dim, |_| {
+            total += 1;
+            Ok(true)
+        })?;
+        Some((total, opt_num(args, "--sample", 10usize)?.min(total)))
+    };
+    let out_path = opt(args, "--out");
+    let mut sink: Box<dyn std::io::Write> = match &out_path {
+        Some(p) => Box::new(std::fs::File::create(p).map_err(|e| format!("{p}: {e}"))?),
+        None => Box::new(std::io::stdout().lock()),
+    };
+    let mut sink_w = |s: &str| -> Result<(), String> {
+        match sink.write_all(s.as_bytes()) {
+            Ok(()) => Ok(()),
+            // A closed stdout (`| head`) just ends the output.
+            Err(_) if out_path.is_none() => std::process::exit(0),
+            Err(e) => Err(format!("{}: {e}", out_path.as_deref().unwrap_or("-"))),
+        }
+    };
+    let names = feature_names(&spec.events);
+    let mut buf = String::with_capacity(1024);
+    match format.as_str() {
+        "csv" => {
+            buf.push_str("entity,ts_ms,ts,kind,global,group");
+            for f in spec
+                .events
+                .fields
+                .iter()
+                .filter(|f| f.ty != FieldType::Text)
+            {
+                buf.push(',');
+                csv_cell(&f.name, &mut buf);
+            }
+            for n in &names {
+                buf.push(',');
+                csv_cell(n, &mut buf);
+            }
+            buf.push('\n');
+        }
+        _ => {
+            let quoted: Vec<String> = names.iter().map(|n| js(n)).collect();
+            let _ = write!(buf, "{{\"feature_names\":[{}]", quoted.join(","));
+            buf.push_str(if format == "json" {
+                ",\"records\":["
+            } else {
+                "}\n"
+            });
+        }
+    }
+    // Small writes go through `buf`, flushed every 64 KiB.
+    let mut written = 0usize;
+    let mut i = 0usize;
+    each_record(&dir, obs_dim, |r| {
+        let keep = sample.is_none_or(|(total, k)| written < k && i == written * total / k);
+        i += 1;
+        if keep {
+            match format.as_str() {
+                "csv" => record_csv(&spec, r, &mut buf),
+                "jsonl" => {
+                    record_json(&spec, r, &mut buf);
+                    buf.push('\n');
+                }
+                _ => {
+                    if written > 0 {
+                        buf.push(',');
+                    }
+                    record_json(&spec, r, &mut buf);
+                }
+            }
+            written += 1;
+            if buf.len() > 1 << 16 {
+                sink_w(&buf)?;
+                buf.clear();
+            }
+        }
+        Ok(sample.is_none_or(|(_, k)| written < k))
+    })?;
+    if format == "json" {
+        buf.push_str("]}\n");
+    }
+    sink_w(&buf)?;
+    if sink.flush().is_err() && out_path.is_none() {
+        std::process::exit(0);
+    }
+    drop(sink);
+    match out_path {
+        Some(p) => Ok(format!(
+            "{{\"out\":{},\"format\":{},\"records\":{written}}}",
+            js(&p),
+            js(&format)
+        )),
+        // The records were the output.
+        None => std::process::exit(0),
+    }
+}
+
+// ------------------------------------------------------------------------------- champion
+
+/// `--champion <file|dir>`: the checkpoint file and its bytes (a `ChampionStore` directory,
+/// such as `champion pull` writes, resolves to its checkpoint).
+fn read_champion(path: &str) -> Result<(String, Vec<u8>), String> {
+    let file = if std::path::Path::new(path).is_dir() {
+        watt_client::ChampionStore::open(path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .champion_path()
+    } else {
+        path.into()
+    };
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((file.display().to_string(), bytes))
+}
+
+/// `args` plus `--spec <dir>/spec.json` when `--spec` is not given and `--champion` is a
+/// directory holding one (what `champion pull` writes).
+fn with_champion_spec(args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    if opt(args, "--spec").is_none() {
+        if let Some(dir) = opt(args, "--champion") {
+            let spec = std::path::Path::new(&dir).join("spec.json");
+            if spec.is_file() {
+                out.extend(["--spec".into(), spec.display().to_string()]);
+            }
+        }
+    }
+    out
+}
+
+/// `champion pull <project> [--model M] [--out DIR]`: the project's spec from Mission Control
+/// (`GET /v1/projects/{p}/spec`) and its current champion from R2
+/// (`<project>-<model>/champion/manifest.json`, lowercased, then the checkpoint it names),
+/// sha256-verified and installed into a `ChampionStore` at `DIR` (default
+/// `champions/<project>-<model>`) with the spec as `DIR/spec.json`. Read-only on R2: an
+/// up-to-date `DIR` downloads nothing. R2 credentials: `WATT_R2_*` / `~/.config/watt/r2.env`,
+/// else Watt's presigned reads with the API key.
+fn champion_pull(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let spec_text = get(&format!("/v1/projects/{p}/spec{}", model_q(args)))?;
+    let spec = ProjectSpec::from_json(&spec_text).map_err(|e| format!("{p} spec: {e}"))?;
+    let model = opt(args, "--model").unwrap_or_else(|| spec.model.clone());
+    if !spec.model.eq_ignore_ascii_case(&model) {
+        return Err(format!(
+            "Mission Control returned the spec of model `{}`, not `{model}`",
+            spec.model
+        ));
+    }
+    let prefix = format!("{p}-{model}").to_ascii_lowercase();
+    let dir = opt(args, "--out").unwrap_or_else(|| format!("champions/{prefix}"));
+    let store = watt_client::ChampionStore::open(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    let path = store.champion_path();
+    // `root`: where absolute keys (`blob_key`) live; `via`: the project's prefix under it.
+    let (watcher, root) = match watt_client::R2Config::from_env() {
+        Ok(r2) => {
+            let root = format!("r2://{}", r2.bucket);
+            (
+                watt_client::R2ChampionWatcher::from_r2_config(r2, &prefix, store),
+                root,
+            )
+        }
+        Err(_) => (
+            watt_client::R2ChampionWatcher::from_watt_config(
+                &WattConfig::from_env(Some("watt-rl"))?,
+                &prefix,
+                store,
+            ),
+            "watt presign".to_string(),
+        ),
+    };
+    let via = format!("{root}/{prefix}");
+    let downloaded = match watcher.poll_once()? {
+        watt_client::ChampionSyncOutcome::NoRemoteManifest => {
+            return Err(format!("no champion at {via}/champion/manifest.json"))
+        }
+        watt_client::ChampionSyncOutcome::UpToDate { .. } => false,
+        watt_client::ChampionSyncOutcome::Updated { .. } => true,
+    };
+    let m = watcher
+        .last_manifest()
+        .ok_or("champion manifest missing after the pull")?;
+    let spec_path = std::path::Path::new(&dir).join("spec.json");
+    std::fs::write(&spec_path, spec.to_json())
+        .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+    // The checkpoint must serve this spec (`bench` / `predict` load it the same way).
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let loads = watt_rl_sdk::mind::Mind::new(&spec, &bytes, 1).map(|_| ());
+    let mut out = format!(
+        "{{\"project\":{},\"model\":{},\"generation\":{},\"sha256\":{},\"bytes\":{},\"path\":{},\"spec\":{},\"dir\":{},\"source\":{},\"from\":{},\"published\":\"{}\",\"lockbox_score\":{},\"downloaded\":{downloaded},\"loads\":{}",
+        js(p),
+        js(&spec.model),
+        m.generation,
+        js(&m.sha256),
+        bytes.len(),
+        js(&path.display().to_string()),
+        js(&spec_path.display().to_string()),
+        js(&dir),
+        js(&m.source),
+        js(&m.blob_key.as_ref().map_or_else(
+            || format!("{via}/{}", m.artifact_key),
+            |b| format!("{root}/{b}")
+        )),
+        iso(i64::try_from(m.published_at_ms).unwrap_or(0)),
+        num(m.lockbox_score),
+        loads.is_ok()
+    );
+    if let Err(e) = loads {
+        let _ = write!(out, ",\"load_error\":{}", js(&e.to_string()));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------- predict
+
+/// A head of the champion, resolved once.
+enum PredHead {
+    Outcome(watt_rl_sdk::mind::Head, ValueType, usize),
+    Act(watt_rl_sdk::mind::Act, usize),
+    Rank(watt_rl_sdk::mind::Head),
+}
+
+/// Per-head `(predictions, labels)` for `predict --summary`.
+#[derive(Default)]
+struct HeadRows {
+    preds: Vec<f32>,
+    ys: Vec<f32>,
+    choices: Vec<u16>,
+    logged: Vec<watt_rl_sdk::schema::score::ActLabel>,
+    groups: Vec<u64>,
+}
+
+/// An act's best choice per factor (one for a flat act) from `choose`'s scores, and the
+/// policy probabilities, renormalised within each factor.
+fn act_pred(spec: &ProjectSpec, a: usize, scores: &[f32], probs: &mut [f32]) -> Vec<u16> {
+    let def = &spec.acts[a];
+    let widths: Vec<usize> = if def.factors.is_empty() {
+        vec![def.choices.len()]
+    } else {
+        def.factors.iter().map(|f| f.choices.len()).collect()
+    };
+    let mut at = 0usize;
+    let mut best = Vec::with_capacity(widths.len());
+    for w in widths {
+        let (s, p) = (&scores[at..at + w], &mut probs[at..at + w]);
+        let arg = (0..w).fold(0, |b, i| if s[i] > s[b] { i } else { b });
+        best.push(u16::try_from(arg).unwrap_or(0));
+        let z: f32 = p.iter().sum();
+        if z > 0.0 {
+            p.iter_mut().for_each(|x| *x /= z);
+        }
+        at += w;
+    }
+    best
+}
+
+/// `predict --tape <dir> --spec <spec.json> --champion <file|dir>`: replay the whole tape
+/// through `Mind` (tape order, global events into the global tier) and print, per entity
+/// event, every head's champion output after that event next to the event's label under the
+/// spec (`CompiledSpec::tape_labels`). `--entity ID` keeps one entity's rows, `--limit N`
+/// (100; 0 = all) caps them. `--summary`: per-head metrics instead, the training scorers on the
+/// labelled rows (AUC for bool outcomes, negative MAE for numbers, the IPS `act_value` of the
+/// champion's choices for acts, NDCG for ranks).
+fn predict(args: &[String]) -> Result<String, String> {
+    let args = with_champion_spec(args);
+    let t = load(&args)?;
+    let (file, bytes) =
+        read_champion(&opt(&args, "--champion").ok_or("--champion <file|dir> is required")?)?;
+    let spec = &t.spec.spec;
+    let mind = watt_rl_sdk::mind::Mind::new(spec, &bytes, t.entities.len().max(1))
+        .map_err(|e| e.to_string())?;
+    let only = opt(&args, "--entity")
+        .map(|raw| {
+            raw.rsplit('=')
+                .next()
+                .unwrap_or(&raw)
+                .parse::<u64>()
+                .map(watt_rl_sdk::mind::tenant_id)
+                .map_err(|_| format!("--entity is the numeric entity id, not `{raw}`"))
+        })
+        .transpose()?;
+    let summary = args.iter().any(|a| a == "--summary");
+    let limit: usize = opt_num(&args, "--limit", 100)?;
+    let names = spec.head_names();
+    let types = t.spec.outcome_types();
+    let mut heads = Vec::with_capacity(names.len());
+    for (k, name) in names.iter().enumerate() {
+        let missing = || format!("the champion has no head `{name}`");
+        heads.push(if k < spec.outcomes.len() {
+            PredHead::Outcome(
+                mind.head(name).ok_or_else(missing)?,
+                types[k],
+                spec.outcomes[k].quantiles.len(),
+            )
+        } else if k < spec.outcomes.len() + spec.acts.len() {
+            PredHead::Act(mind.act(name).ok_or_else(missing)?, k - spec.outcomes.len())
+        } else {
+            PredHead::Rank(mind.head(name).ok_or_else(missing)?)
+        });
+    }
+    let tev: Vec<TapeEvent<'_>> = t
+        .recs
+        .iter()
+        .map(|r| TapeEvent {
+            tenant: r.tenant,
+            group: r.group,
+            global: r.global,
+            event: slot(&t, r),
+        })
+        .collect();
+    let labels = t.spec.tape_labels(&tev, t.end_ms);
+    let sets: Vec<Vec<Option<usize>>> = (0..spec.ranks.len())
+        .map(|i| t.spec.rank_sets(i, &tev))
+        .collect();
+    let width = spec.acts.iter().map(|a| a.width()).max().unwrap_or(0);
+    let qmax = spec
+        .outcomes
+        .iter()
+        .map(|o| o.quantiles.len())
+        .max()
+        .unwrap_or(0);
+    let (mut scores, mut probs, mut qs) =
+        (vec![0.0f32; width], vec![0.0f32; width], vec![0.0f32; qmax]);
+    let mut acc: Vec<HeadRows> = names.iter().map(|_| HeadRows::default()).collect();
+    let (mut rows, mut shown, mut replayed) = (String::new(), 0usize, 0usize);
+    for (i, r) in t.recs.iter().enumerate() {
+        let ev = SlotRow {
+            entity: u64::from(r.tenant),
+            group: r.group,
+            global: r.global,
+            ts: r.ts,
+            kind: r.kind,
+            features: &r.features,
+        };
+        mind.observe(&ev).map_err(|e| e.to_string())?;
+        replayed += 1;
+        if r.global || only.is_some_and(|e| e != r.tenant) {
+            continue;
+        }
+        let entity = ev.entity;
+        if summary {
+            for (k, (h, l)) in heads.iter().zip(&labels).enumerate() {
+                let a = &mut acc[k];
+                match (h, l) {
+                    (PredHead::Outcome(hd, ..), HeadLabels::Outcome(v)) => {
+                        if let (Some(y), Some(p)) = (v[i], mind.p(*hd, entity)) {
+                            a.preds.push(p);
+                            a.ys.push(y);
+                        }
+                    }
+                    (PredHead::Rank(hd), HeadLabels::Rank(v)) => {
+                        let set = sets[k - spec.outcomes.len() - spec.acts.len()][i];
+                        if let (Some(y), Some(g), Some(p)) = (v[i], set, mind.p(*hd, entity)) {
+                            a.preds.push(p);
+                            a.ys.push(y);
+                            a.groups.push(g as u64);
+                        }
+                    }
+                    (PredHead::Act(act, ai), HeadLabels::Act(v)) => {
+                        if let (Some(y), Some(_)) = (v[i], mind.choose(*act, entity, &mut scores)) {
+                            let _ = mind.probs(*act, entity, &mut probs);
+                            a.choices.push(act_pred(spec, *ai, &scores, &mut probs)[0]);
+                            a.logged.push(y);
+                        }
+                    }
+                    (PredHead::Act(act, ai), HeadLabels::FactoredAct(v)) => {
+                        let Some(y) = &v[i] else { continue };
+                        if mind.choose(*act, entity, &mut scores).is_none() {
+                            continue;
+                        }
+                        let _ = mind.probs(*act, entity, &mut probs);
+                        let best = act_pred(spec, *ai, &scores, &mut probs);
+                        // The joint choice as one mixed-radix index, for `act_value`.
+                        let joint = |c: &[u16]| {
+                            spec.acts[*ai]
+                                .factors
+                                .iter()
+                                .zip(c)
+                                .fold(0usize, |j, (f, x)| j * f.choices.len() + usize::from(*x))
+                        };
+                        if let (Ok(c), Ok(l)) = (
+                            u16::try_from(joint(&best)),
+                            u16::try_from(joint(&y.choices)),
+                        ) {
+                            a.choices.push(c);
+                            a.logged.push(watt_rl_sdk::schema::score::ActLabel {
+                                choice: l,
+                                reward: y.reward,
+                                propensity: y.propensity,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if limit > 0 && shown >= limit {
+            continue;
+        }
+        if shown > 0 {
+            rows.push(',');
+        }
+        shown += 1;
+        let _ = write!(
+            rows,
+            "{{\"entity\":{},\"ts_ms\":{},\"ts\":\"{}\",\"kind\":{}",
             r.tenant,
             r.ts,
             iso(r.ts),
-            js(e.kind()),
-            r.global
-        ));
-        if let Some(g) = r.group {
-            out.push_str(&format!(",\"group\":{g}"));
-        }
-        out.push_str(",\"fields\":{");
-        let mut first = true;
-        for f in &t.spec.spec.events.fields {
-            let v = match f.ty {
-                FieldType::Number => e.number(&f.name).map_or("null".into(), num),
-                FieldType::Bool => e
-                    .number(&f.name)
-                    .map_or("null".into(), |x| (x > 0.5).to_string()),
-                FieldType::Category => e.category(&f.name).map_or("null".into(), js),
-                FieldType::Text => continue,
+            js(kind_name(spec, r.kind))
+        );
+        for (k, (h, l)) in heads.iter().zip(&labels).enumerate() {
+            let pred = match h {
+                PredHead::Outcome(hd, _, nq) => mind.p(*hd, entity).map(|p| {
+                    match mind.quantiles(*hd, entity, &mut qs).filter(|_| *nq > 0) {
+                        Some(n) => {
+                            let q: Vec<String> = qs[..n.min(qs.len())]
+                                .iter()
+                                .map(|x| num(f64::from(*x)))
+                                .collect();
+                            format!(
+                                "{{\"value\":{},\"quantiles\":[{}]}}",
+                                num(f64::from(p)),
+                                q.join(",")
+                            )
+                        }
+                        None => num(f64::from(p)),
+                    }
+                }),
+                PredHead::Rank(hd) => mind.p(*hd, entity).map(|p| num(f64::from(p))),
+                PredHead::Act(act, ai) => mind.choose(*act, entity, &mut scores).map(|_| {
+                    let _ = mind.probs(*act, entity, &mut probs);
+                    let best = act_pred(spec, *ai, &scores, &mut probs);
+                    let def = &spec.acts[*ai];
+                    let all: Vec<&String> = if def.factors.is_empty() {
+                        def.choices.iter().collect()
+                    } else {
+                        def.factors.iter().flat_map(|f| &f.choices).collect()
+                    };
+                    let p: Vec<String> = all
+                        .iter()
+                        .zip(&probs)
+                        .map(|(c, x)| format!("{}:{}", js(c), num(f64::from(*x))))
+                        .collect();
+                    let key = if def.factors.is_empty() {
+                        "choice"
+                    } else {
+                        "choices"
+                    };
+                    format!(
+                        "{{\"{key}\":{},\"probs\":{{{}}}}}",
+                        choice_names(spec, *ai, &best),
+                        p.join(",")
+                    )
+                }),
             };
-            json::push_key(&mut out, &f.name, &mut first);
-            out.push_str(&v);
+            let label = match l {
+                HeadLabels::Outcome(v) | HeadLabels::Rank(v) => v[i].map(|x| num(x.into())),
+                HeadLabels::Act(v) => v[i].map(|a| {
+                    format!(
+                        "{{\"choice\":{},\"reward\":{}}}",
+                        choice_names(spec, k - spec.outcomes.len(), &[a.choice]),
+                        num(a.reward.into())
+                    )
+                }),
+                HeadLabels::FactoredAct(v) => v[i].as_ref().map(|a| {
+                    format!(
+                        "{{\"choices\":{},\"reward\":{}}}",
+                        choice_names(spec, k - spec.outcomes.len(), &a.choices),
+                        num(a.reward.into())
+                    )
+                }),
+            };
+            let _ = write!(
+                rows,
+                ",{}:{},{}:{}",
+                js(names[k]),
+                pred.unwrap_or_else(|| "null".into()),
+                js(&format!("{}.label", names[k])),
+                label.unwrap_or_else(|| "null".into())
+            );
         }
-        out.push_str("},\"features\":[");
-        let feats: Vec<String> = r.features.iter().map(|x| num(f64::from(*x))).collect();
-        out.push_str(&feats.join(","));
-        out.push_str("]}");
+        rows.push('}');
+    }
+    if !summary {
+        return Ok(format!(
+            "{{\"champion\":{},\"events\":{replayed},\"shown\":{shown},\"rows\":[{rows}]}}",
+            js(&file)
+        ));
+    }
+    let mut out = format!(
+        "{{\"champion\":{},\"events\":{replayed},\"heads\":[",
+        js(&file)
+    );
+    for (k, (h, a)) in heads.iter().zip(&acc).enumerate() {
+        let (metric, labelled, value) = match h {
+            PredHead::Outcome(_, ValueType::Bool, _) => (
+                "auc",
+                a.ys.len(),
+                watt_rl_sdk::schema::score::outcome_metric(ValueType::Bool, &a.preds, &a.ys),
+            ),
+            PredHead::Outcome(_, ValueType::Number, _) => (
+                "neg_mae",
+                a.ys.len(),
+                watt_rl_sdk::schema::score::outcome_metric(ValueType::Number, &a.preds, &a.ys),
+            ),
+            PredHead::Act(..) => (
+                "act_value",
+                a.logged.len(),
+                watt_rl_sdk::schema::score::act_value(&a.choices, &a.logged),
+            ),
+            PredHead::Rank(_) => (
+                "ndcg",
+                a.ys.len(),
+                watt_rl_sdk::schema::score::ndcg(&a.preds, &a.ys, &a.groups, 0),
+            ),
+        };
+        if k > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"head\":{},\"metric\":\"{metric}\",\"labelled\":{labelled},\"value\":{}",
+            js(names[k]),
+            num(value)
+        );
+        if let PredHead::Act(..) = h {
+            // The logged policy's mean reward, for scale.
+            let mean = a.logged.iter().map(|l| f64::from(l.reward)).sum::<f64>()
+                / a.logged.len().max(1) as f64;
+            let _ = write!(out, ",\"logged_mean_reward\":{}", num(mean));
+        }
+        out.push('}');
     }
     out.push_str("]}");
     Ok(out)
@@ -2583,6 +3268,7 @@ impl watt_rl_sdk::event::Event for SlotRow<'_> {
 /// `observe` + reading every outcome head, per event, over `--events N` events (the tape's,
 /// cycled, or synthetic zero slots over 64 entities). p50/p99 against the spec's `latency_us`.
 fn bench(args: &[String]) -> Result<String, String> {
+    let args = &with_champion_spec(args);
     let (file, bytes) = if args.iter().any(|a| a == "--random") {
         let spec = load_spec(args)?;
         (
@@ -2590,17 +3276,9 @@ fn bench(args: &[String]) -> Result<String, String> {
             watt_rl_sdk::mind::synthetic_champion(&spec, &[]),
         )
     } else {
-        let path =
-            opt(args, "--champion").ok_or("--champion <file|dir> or --random is required")?;
-        let file = if std::path::Path::new(&path).is_dir() {
-            watt_client::ChampionStore::open(&path)
-                .map_err(|e| format!("{path}: {e}"))?
-                .champion_path()
-        } else {
-            path.into()
-        };
-        let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        (file.display().to_string(), bytes)
+        read_champion(
+            &opt(args, "--champion").ok_or("--champion <file|dir> or --random is required")?,
+        )?
     };
     let n: usize = opt_num(args, "--events", 10_000)?;
     let (spec, recs) = if opt(args, "--tape").is_some() {
