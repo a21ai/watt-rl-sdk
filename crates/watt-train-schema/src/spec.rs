@@ -46,6 +46,101 @@ wire_object! {
     }
 }
 
+/// `` `a`, `b` ``: the valid names an error lists.
+fn names<'a>(xs: impl Iterator<Item = &'a str>) -> String {
+    xs.map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ")
+}
+
+impl EventSchema {
+    /// `k` is a declared kind.
+    ///
+    /// # Errors
+    /// An unknown kind, with the valid ones.
+    pub fn check_kind(&self, k: &str) -> Result<(), String> {
+        if self.kinds.iter().any(|x| x == k) {
+            return Ok(());
+        }
+        let valid = names(self.kinds.iter().map(String::as_str));
+        Err(format!("unknown event kind `{k}` (kinds: {valid})"))
+    }
+
+    fn check_preds(&self, preds: &[crate::outcome::Pred]) -> Result<(), String> {
+        use crate::outcome::{bool_value, Cmp};
+        for p in preds {
+            let Some(f) = self.fields.iter().find(|f| f.name == p.field) else {
+                let valid = names(self.fields.iter().map(|f| f.name.as_str()));
+                return Err(format!("unknown field `{}` (fields: {valid})", p.field));
+            };
+            let order = matches!(p.cmp, Cmp::Gt | Cmp::Lt);
+            let n = &f.name;
+            match f.ty {
+                FieldType::Category if order || !f.variants.contains(&p.value) => {
+                    let valid = names(f.variants.iter().map(String::as_str));
+                    return Err(format!(
+                        "`{n}` is a category field: filter with `.where_(\"{n}\", V)` for a \
+                         variant V ({valid}), not `{p}`"
+                    ));
+                }
+                FieldType::Bool if order || bool_value(&p.value).is_none() => {
+                    return Err(format!(
+                        "`{n}` is a bool field: filter with `.where_(\"{n}\", true)` or \
+                         `false` (query text `{n}==true`), not `{p}`"
+                    ));
+                }
+                FieldType::Number if p.value.parse::<f64>().is_err() => {
+                    return Err(format!(
+                        "`{n}` is a number field: filter with `.where_gt(\"{n}\", x)` / \
+                         `.where_lt(\"{n}\", x)` (query text `{n}>x`), not `{p}`"
+                    ));
+                }
+                FieldType::Text => return Err(format!("`{n}` is a text field: not filterable")),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pattern(&self, p: &crate::outcome::Pattern) -> Result<(), String> {
+        self.check_kind(&p.kind)?;
+        self.check_preds(&p.preds)
+    }
+
+    /// Parse `q` and check it against this schema, as spec validation does: every kind and
+    /// field is declared, filters fit their field's type, `value(..)` reads a number field.
+    ///
+    /// # Errors
+    /// A malformed query, or the first mismatch (listing the valid kinds, fields or variants).
+    pub fn check_query(&self, q: &str) -> Result<Query, String> {
+        use crate::outcome::{Measure, Window};
+        let q = Query::parse(q)?;
+        match &q.measure {
+            Measure::Occurs { pattern, .. } => self.check_pattern(pattern)?,
+            Measure::Value {
+                field, on, preds, ..
+            } => {
+                let numeric = |f: &&FieldSpec| matches!(f.ty, FieldType::Number | FieldType::Bool);
+                if !self.fields.iter().filter(numeric).any(|f| f.name == *field) {
+                    let valid = names(self.fields.iter().filter(numeric).map(|f| f.name.as_str()));
+                    return Err(format!(
+                        "`{field}` is not a number field (number fields: {valid})"
+                    ));
+                }
+                if let Some(k) = on {
+                    self.check_kind(k)?;
+                }
+                self.check_preds(preds)?;
+            }
+        }
+        if let Window::Until(p) = &q.window {
+            self.check_pattern(p)?;
+        }
+        for p in q.at.iter().chain(&q.unless) {
+            self.check_pattern(p)?;
+        }
+        Ok(q)
+    }
+}
+
 wire_object! {
     /// A declared outcome: one model head.
     pub struct OutcomeDef ("spec.outcome") {
@@ -246,57 +341,11 @@ impl ProjectSpec {
             ));
         }
         let field = |name: &str| self.events.fields.iter().find(|f| f.name == name);
-        let check_kind = |ctx: &str, k: &str| {
-            if self.events.kinds.iter().any(|x| x == k) {
-                Ok(())
-            } else {
-                Err(err(ctx, format!("unknown event kind `{k}`")))
-            }
-        };
-        let check_pattern = |p: &crate::outcome::Pattern| -> Result<(), crate::SchemaError> {
-            check_kind("outcomes", &p.kind)?;
-            for pr in &p.preds {
-                let Some(f) = field(&pr.field) else {
-                    return Err(err("outcomes", format!("unknown field `{}`", pr.field)));
-                };
-                if f.ty == FieldType::Category && !f.variants.contains(&pr.value) {
-                    return Err(err(
-                        "outcomes",
-                        format!("`{}` has no variant `{}`", f.name, pr.value),
-                    ));
-                }
-                if f.ty == FieldType::Bool && crate::outcome::bool_value(&pr.value).is_none() {
-                    return Err(err(
-                        "outcomes",
-                        format!(
-                            "`{0}` is a bool field: filter with `.where_(\"{0}\", true)` or \
-                             `false` (query text `{0}==true`), not `{1}`",
-                            f.name, pr
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        };
-        let check_query = |q: &str| -> Result<Query, crate::SchemaError> {
-            let q = Query::parse(q).map_err(|m| err("outcomes", m))?;
-            match &q.measure {
-                crate::outcome::Measure::Occurs { pattern, .. } => check_pattern(pattern)?,
-                crate::outcome::Measure::Value { field: name, .. } => {
-                    if !field(name)
-                        .is_some_and(|f| matches!(f.ty, FieldType::Number | FieldType::Bool))
-                    {
-                        return Err(err("outcomes", format!("`{name}` is not a number field")));
-                    }
-                }
-            }
-            if let crate::outcome::Window::Until(p) = &q.window {
-                check_pattern(p)?;
-            }
-            for p in q.at.iter().chain(&q.unless) {
-                check_pattern(p)?;
-            }
-            Ok(q)
+        let check_kind = |ctx: &str, k: &str| self.events.check_kind(k).map_err(|m| err(ctx, m));
+        let check_query = |ctx: &str, name: &str, q: &str| {
+            self.events
+                .check_query(q)
+                .map_err(|m| err(&format!("{ctx}[{name}]"), m))
         };
         // Non-empty choices that are variants of a category field.
         let check_choices = |act: &str, f: &str, choices: &[String]| {
@@ -315,27 +364,19 @@ impl ProjectSpec {
         };
         let mut names: Vec<&str> = Vec::new();
         for o in &self.outcomes {
-            let q = check_query(&o.query)?;
+            let q = check_query("outcomes", &o.name, &o.query)?;
             let qs = &o.quantiles;
+            let bad = |m: &str| err(&format!("outcomes[{}]", o.name), m.into());
             if !qs.is_empty() && q.value_type() != ValueType::Number {
-                return Err(err(
-                    "outcomes",
-                    format!("`{}`: quantiles need a number outcome", o.name),
-                ));
+                return Err(bad("quantiles need a number outcome"));
             }
             if qs.iter().any(|q| !(*q > 0.0 && *q < 1.0)) || qs.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(err(
-                    "outcomes",
-                    format!(
-                        "`{}`: quantiles must be in (0, 1) and strictly increasing",
-                        o.name
-                    ),
-                ));
+                return Err(bad("quantiles must be in (0, 1) and strictly increasing"));
             }
             names.push(&o.name);
         }
         for a in &self.acts {
-            check_query(&a.reward)?;
+            check_query("acts", &a.name, &a.reward)?;
             check_kind("acts", &a.kind)?;
             if a.factors.is_empty() {
                 check_choices(&a.name, &a.field, &a.choices)?;
@@ -357,7 +398,7 @@ impl ProjectSpec {
         for r in &self.ranks {
             check_kind("ranks", &r.decision)?;
             check_kind("ranks", &r.candidate)?;
-            check_query(&r.relevance)?;
+            check_query("ranks", &r.name, &r.relevance)?;
             names.push(&r.name);
         }
         if let Some(sim) = &self.simulator {
@@ -781,6 +822,15 @@ pub(crate) mod tests {
         s.validate().unwrap();
         s.outcomes[0].query = "occurs(JobBooked).within(7d).at(Inbound.where(urgent==yes))".into();
         assert!(s.validate().is_err());
+        let q = "occurs(Inbound).where_gt(urgent, 0).within(1d)";
+        assert!(s
+            .events
+            .check_query(q)
+            .unwrap_err()
+            .contains("`urgent` is a bool field"));
+        let q =
+            "value(amount).on(Inbound).where_(urgent, true).where_gt(amount, 2).mean().over(1d)";
+        s.events.check_query(q).unwrap();
         // The slot view reads the raw 0/1 (no symexp) and matches `==true`.
         let feats = [1.0, 0.0, 0.0, 1.0];
         let ev = crate::score::SlotEvent {
@@ -794,6 +844,42 @@ pub(crate) mod tests {
         assert!(p.matches(&ev));
         let p = crate::outcome::Pattern::parse("Inbound.where(urgent==false)").unwrap();
         assert!(!p.matches(&ev));
+    }
+
+    /// One check for the build and `watt-rl outcome try`; errors name the head and list the
+    /// valid names.
+    #[test]
+    fn bad_queries_fail_at_spec_time_naming_the_head_and_the_valid_names() {
+        let msg = |q: &str| {
+            let mut s = asg_spec();
+            s.outcomes[0].query = q.into();
+            let e = s.validate().unwrap_err().to_string();
+            assert_eq!(
+                s.events.check_query(q).unwrap_err(),
+                e.split_once(": ").unwrap().1
+            );
+            e
+        };
+        for (q, want) in [
+            ("occurs(Bokked).within(7d)", "spec.outcomes[measure_alert]: unknown event kind `Bokked` (kinds: `Inbound`, `Outbound`"),
+            ("occurs(Inbound).where_gt(nope, 1).within(1d)", "unknown field `nope` (fields: `channel`, `amount`, `body`)"),
+            ("occurs(Inbound.where(channel==Fax)).within(7d)", "`channel` is a category field: filter with `.where_(\"channel\", V)` for a variant V (`Sms`, `Call`), not `channel==Fax`"),
+            ("occurs(Inbound).where_gt(channel, 1).within(1d)", "not `channel>1`"),
+            ("occurs(Inbound).where_(amount, true).within(1d)", "`amount` is a number field"),
+            ("occurs(Inbound).where_(body, x).within(1d)", "`body` is a text field"),
+            ("value(channel).sum().over(1d)", "`channel` is not a number field (number fields: `amount`)"),
+            ("value(amount).on(Nope).sum().over(1d)", "unknown event kind `Nope`"),
+            ("value(amount).where_(channel, Fax).sum().over(1d)", "not `channel==Fax`"),
+        ] {
+            assert!(msg(q).contains(want), "{q}: {}", msg(q));
+        }
+        let mut s = asg_spec();
+        s.acts[0].reward = "occurs(Nope).within(1d)".into();
+        assert!(s
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .starts_with("spec.acts[missed_call_reply]: "));
     }
 
     #[test]
@@ -814,16 +900,6 @@ pub(crate) mod tests {
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
         assert_eq!(s.head_names(), vec!["measure_alert", "missed_call_reply"]);
         assert_eq!(s.version_id(), asg_spec().version_id());
-        let mut bad = asg_spec();
-        bad.outcomes[0].query = "occurs(Booked).within(7d)".into();
-        assert!(bad
-            .validate()
-            .unwrap_err()
-            .message
-            .contains("unknown event kind"));
-        let mut bad = asg_spec();
-        bad.outcomes[0].query = "occurs(Inbound.where(channel==Fax)).within(7d)".into();
-        assert!(bad.validate().unwrap_err().message.contains("no variant"));
         let mut bad = asg_spec();
         bad.acts[0].name = "measure_alert".into();
         assert!(bad.validate().is_err());

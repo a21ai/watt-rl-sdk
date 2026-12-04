@@ -1,10 +1,11 @@
-//! Builds the project offline from `data/events.json` and checks that every head labels.
+//! Builds the project offline from `data/events.json` and checks that every head gets labels,
+//! and every bool head both classes (a head that trains on a constant looks healthy otherwise).
 
 #[test]
 fn every_head_labels() {
     let rows = {{krate}}::load("data/events.json").unwrap();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("tape");
     let (spec, tape) = {{krate}}::project(&rows).build_local(&dir).unwrap();
-    let counts = watt::label_counts(&spec, &rows, tape.last_ts_ms).unwrap();
-    assert!(counts.iter().all(|n| *n > 0), "labelled per head: {counts:?}");
+    let heads = watt::label_summary(&spec, &rows, tape.last_ts_ms).unwrap();
+    assert!(heads.iter().all(|h| h.warning.is_none()), "{heads:#?}");
 }

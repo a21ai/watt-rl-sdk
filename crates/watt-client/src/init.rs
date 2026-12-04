@@ -226,6 +226,11 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         let files = scaffold("my-proj", &empty, &SdkSource::Path("/x/\"y".into())).unwrap();
         assert!(files.contains(&"tests/local.rs"));
+        let local = std::fs::read_to_string(empty.join("tests/local.rs")).unwrap();
+        assert!(
+            local.contains("label_summary") && local.contains("warning.is_none()"),
+            "{local}"
+        );
         let toml = std::fs::read_to_string(empty.join("Cargo.toml")).unwrap();
         assert!(toml.contains("name = \"my-proj\""), "{toml}");
         assert!(toml.contains(r#"watt = { path = "/x/\"y" }"#), "{toml}");

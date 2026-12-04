@@ -36,6 +36,11 @@ pub use watt_rl_sdk::mind::{Head, Mind};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, Scope};
+/// A simulator cartridge needs only `watt`: `use watt::{export_cabi_env, CartridgeEnv, Rng};`.
+pub use watt_rl_sdk::{
+    export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, CartridgeEnv,
+    CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep, Rng,
+};
 
 /// Paths the derives expand to. Not part of the API.
 #[doc(hidden)]
@@ -86,7 +91,9 @@ pub fn occurs<K: Category>(k: K) -> Occurs {
     }
 }
 
-/// A numeric field of future events (then `.sum()`/`.mean()`/... and a window).
+/// A numeric field of future events (then `.sum()`/`.mean()`/... and a window). It reads every
+/// event in the window; narrow it with `.on(Kind::X)` and `.where_(..)` / `.where_gt(..)` /
+/// `.where_lt(..)`, as for [`occurs`].
 #[must_use]
 pub fn value(field: &str) -> Outcome {
     Outcome::new(format!("value({field})"))
@@ -194,6 +201,26 @@ impl Outcome {
     pub fn unless<K: Category>(self, k: K) -> Self {
         self.push(&format!(".unless({})", k.query_text()))
     }
+    /// [`value`] outcomes: aggregate only events of kind `k`.
+    #[must_use]
+    pub fn on<K: Category>(self, k: K) -> Self {
+        self.push(&format!(".on({})", k.query_text()))
+    }
+    /// [`value`] outcomes: only events whose category / bool `field` is `v`.
+    #[must_use]
+    pub fn where_(self, field: &str, v: impl FilterValue) -> Self {
+        self.push(&format!(".where({field}=={})", v.query_text()))
+    }
+    /// [`value`] outcomes: only events whose number `field` is above `v`.
+    #[must_use]
+    pub fn where_gt(self, field: &str, v: f64) -> Self {
+        self.push(&format!(".where({field}>{v})"))
+    }
+    /// [`value`] outcomes: only events whose number `field` is below `v`.
+    #[must_use]
+    pub fn where_lt(self, field: &str, v: f64) -> Self {
+        self.push(&format!(".where({field}<{v})"))
+    }
     /// How many (a number outcome).
     #[must_use]
     pub fn count(self) -> Self {
@@ -248,7 +275,8 @@ pub fn main<E: Event>(
 }
 
 /// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
-/// offline, `dataset <version>` after a sync).
+/// offline, then a `warning: <head>: ..` line per [`label_summary`] warning; `dataset
+/// <version>` after a sync).
 ///
 /// # Errors
 /// Loading, fetching, building or syncing failed.
@@ -260,15 +288,18 @@ pub fn cli<E: Event>(
 ) -> Result<String, String> {
     if let [flag, file, dir] = args {
         if flag == "--local" {
-            let (spec, tape) = project(&load(file)?).build_local(dir.as_ref())?;
+            let rows = load(file)?;
+            let (spec, tape) = project(&rows).build_local(dir.as_ref())?;
             let spec_path = std::path::Path::new(dir).join("spec.json");
             std::fs::write(&spec_path, spec.to_json())
                 .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-            return Ok(format!(
-                "{} records, spec {}",
-                tape.n_records(),
-                spec.version_id()
-            ));
+            let mut out = format!("{} records, spec {}", tape.n_records(), spec.version_id());
+            for h in label_summary(&spec, &rows, tape.last_ts_ms)? {
+                if let Some(w) = h.warning {
+                    out.push_str(&format!("\nwarning: {}: {w}", h.head));
+                }
+            }
+            return Ok(out);
         }
     }
     let synced = project(&fetch()?).sync()?;
