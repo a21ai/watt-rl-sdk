@@ -1570,7 +1570,7 @@ pub fn intelligence_elo(
     (1000.0 + 200.0 * ratio.max(EPS).log2()).clamp(0.0, 4000.0)
 }
 
-fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
+pub(crate) fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
     intelligence_elo(
         score,
         anchor.baseline.unwrap_or(0.0),
@@ -1579,10 +1579,10 @@ fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
     )
 }
 
-type DemotedKey = (String, u64, Option<String>);
+pub(crate) type DemotedKey = (String, u64, Option<String>);
 
 /// Corrections in force: `(capability, seq, optional run_id)`.
-fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
+pub(crate) fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
     let mut demoted: Vec<DemotedKey> = Vec::new();
     for r in rows.iter().filter(|r| r.kind == LedgerKind::Correction) {
         let Some(seq) = r.corrects_experiment_seq else {
@@ -1598,7 +1598,7 @@ fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
     demoted
 }
 
-fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
+pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
     r.kind == LedgerKind::Experiment
         && r.verdict == Some(Verdict::Promoted)
         && r.score.is_some()
@@ -1666,7 +1666,7 @@ pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory
     h
 }
 
-fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
+pub(crate) fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
     let (Some(new), Some(score)) = (&r.new_lockbox, r.incumbent_score_new) else {
         return;
     };
@@ -1689,7 +1689,7 @@ fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
     st.lockbox = Some(new.clone());
 }
 
-fn promote(h: &mut EloHistory, r: &LedgerRow) {
+pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow) {
     let score = r.score.unwrap_or(0.0);
     let gen = r.generation.unwrap_or(0);
     let cand = row_elo(score, r);
@@ -1745,7 +1745,7 @@ fn promote(h: &mut EloHistory, r: &LedgerRow) {
     });
 }
 
-fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>) {
+pub(crate) fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>) {
     let Some((generation, ts_ms, arch)) = group else {
         return;
     };
@@ -2313,3 +2313,7 @@ pub fn push_json_str(out: &mut String, s: &str) {
     push_esc(out, s);
     out.push('"');
 }
+
+pub use crate::timeline::{
+    elo_timeline, ChampionStep, EloTimeline, LockboxUpgrade, TimelineExperiment,
+};
