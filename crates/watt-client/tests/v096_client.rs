@@ -878,6 +878,9 @@ fn control_client_posts_events_spools_offline_and_flushes_the_ledger() {
             return json(503, r#"{"ok":false}"#);
         }
         let text = String::from_utf8_lossy(body).to_string();
+        if text.contains("\"run_id\":\"newer\"") {
+            return json(400, r#"{"ok":false,"error":"run.detail: unknown field"}"#);
+        }
         if text.contains("\"run_id\":\"bad\"") {
             return json(400, r#"{"ok":false,"error":"run.run_id: nope"}"#);
         }
@@ -917,6 +920,24 @@ fn control_client_posts_events_spools_offline_and_flushes_the_ledger() {
         1,
     );
     assert!(client.post_run(&bad).unwrap_err().contains("HTTP 400"));
+    // Watt behind the client (unknown field) is version skew: spooled, not dropped.
+    let newer = RunEvent::new(
+        "asg-glass",
+        "Squeegee",
+        "newer",
+        RunPhase::Started,
+        "train",
+        1,
+    );
+    assert!(matches!(
+        client.post_run(&newer).unwrap(),
+        PostOutcome::Spooled(_)
+    ));
+    assert_eq!(
+        client.flush_spool().unwrap(),
+        0,
+        "kept until Watt accepts it"
+    );
 
     // The local lineage JSONL is an offline spool flushed to Watt, idempotently.
     let lineage = dir.join("lineage");

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `WattControlClient`: a 400 for an "unknown field" (Watt runs an older contract than the
+  client) is spooled and replayed later instead of dropped. Found when ASG's v0.10.0 events
+  met a Watt still on v0.9.12.
 - watt-train `747ccea3` trains `event_tokens`, `latency_budget_us` and the derived backbone
   (`--arch auto`) on train-wt02. They are now `Trainer` in the schema, and `arch` accepts
   `"auto"`. **Breaking:** the separate `recipe` field (it was NotYet and unused) is removed;

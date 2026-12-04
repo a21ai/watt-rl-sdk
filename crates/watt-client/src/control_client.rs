@@ -2,8 +2,9 @@
 //! offline spool.
 //!
 //! - Every `post_*` validates the event first. A 4xx means the event is wrong and returns an
-//!   error. A transport failure, 429 or 5xx spools the event to `<spool_dir>/events.jsonl` and
-//!   returns [`PostOutcome::Spooled`].
+//!   error. A transport failure, 429, 5xx, or a 400 for an "unknown field" (Watt runs an older
+//!   contract than this client) spools the event to `<spool_dir>/events.jsonl` and returns
+//!   [`PostOutcome::Spooled`].
 //! - [`WattControlClient::flush_spool`] replays spooled events in order.
 //! - [`WattControlClient::flush_ledger`] sends the local lineage JSONL (now only an offline
 //!   spool) to `/v1/rl/ledger`, idempotent on `row_id`, remembering how far it got.
@@ -82,7 +83,9 @@ impl WattControlClient {
             Err(ureq::Error::Status(code, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
                 let msg = format!("POST {endpoint}: HTTP {code}: {text}");
-                if code == 429 || code >= 500 {
+                // A 400 naming an unknown field means Watt runs an older contract than this
+                // client: keep the event and replay it once Watt is upgraded (version skew).
+                if code == 429 || code >= 500 || (code == 400 && text.contains("unknown field")) {
                     Err(Failure::Transient(msg))
                 } else {
                     Err(Failure::Rejected(msg))
