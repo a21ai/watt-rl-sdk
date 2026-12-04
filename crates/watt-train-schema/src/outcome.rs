@@ -360,6 +360,21 @@ pub trait EventAccess {
     fn number(&self, field: &str) -> Option<f64>;
 }
 
+/// A bool predicate value: `true`/`false` (bool fields read as `1.0`/`0.0`).
+#[must_use]
+pub fn bool_value(s: &str) -> Option<f64> {
+    match s {
+        "true" | "1" => Some(1.0),
+        "false" | "0" => Some(0.0),
+        _ => None,
+    }
+}
+
+/// A numeric predicate value (`true`/`false` read as `1`/`0`).
+fn pred_number(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().or_else(|| bool_value(s))
+}
+
 impl Pattern {
     /// Does `e` match?
     #[must_use]
@@ -372,7 +387,7 @@ impl Pattern {
                         Cmp::Ne => c != p.value,
                         _ => false,
                     }
-                } else if let (Some(x), Ok(v)) = (e.number(&p.field), p.value.parse::<f64>()) {
+                } else if let (Some(x), Some(v)) = (e.number(&p.field), pred_number(&p.value)) {
                     match p.cmp {
                         Cmp::Eq => (x - v).abs() < 1e-9,
                         Cmp::Ne => (x - v).abs() >= 1e-9,

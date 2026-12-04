@@ -20,7 +20,8 @@ Baseline: `watt-rl-sdk` + `watt-client` src = **52,138 LOC** (wip/next `dc9f1d1`
 
 **C1. Event tape.** One WT02 record per event, written by `sync` in stream order:
 - `tenant_id` = entity (fnv of the `#[watt(entity)]` value), `stream_id` = kind id, `ts_ms`;
-- `features` = the derived slot: numbers as `symlog(x)`, enums one-hot (width = variant count);
+- `features` = the derived slot: numbers as `symlog(x)`, bools as exactly `0.0`/`1.0` (no
+  symlog), enums one-hot (width = variant count);
 - `emb` = the `#[watt(text)]` embedding;
 - **no labels, no actions**: labels are computed from the tape by the outcome evaluator, so an
   outcome edit (`watt try`) needs no client rebuild.
@@ -30,6 +31,11 @@ Baseline: `watt-rl-sdk` + `watt-client` src = **52,138 LOC** (wip/next `dc9f1d1`
 event schema (kinds, fields with type and slot, obs/emb width, schema hash), outcomes
 (name + query), acts (name, choices, reward query), latency budget. Watt accepts only
 planner-built jobs referencing a spec version.
+Field types (`FieldSpec.ty`): `"number"` (width 1, `symlog(x)`), `"bool"` (width 1, raw
+`0.0`/`1.0`; read back as `0`/`1`, predicates take `true`/`false`, `value(f)` over it is a
+rate), `"category"` (one-hot, width = variant count), `"text"` (the `emb` width; not in the
+slot). `"bool"` changes no tape bytes (the slot was always raw 0/1) and no spec id of a project
+without bool fields; consumers with a strict type parser must accept it.
 
 **C3. Outcome semantics** (`outcome::evaluate`, the only label path): for event `i` of an
 entity, a query looks only at events `j > i` of that entity:
