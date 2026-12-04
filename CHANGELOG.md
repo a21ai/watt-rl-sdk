@@ -546,6 +546,45 @@ Adding a struct field without a table row does not compile.
 - Phase 2 (separate watt branch for review): Mission Control parses requests with this crate
   and builds argv with `to_cli_args`; `watt-train` flags come from the same table.
 
+### Ledger v2: lockbox versions, auto re-baseline, chain-linked Elo (Harrison via Dagny)
+
+New module `watt_rl_sdk::elo`. Projects do not track any of this themselves.
+
+- **Lockbox identity.** `score_capabilities` hashes the lockbox records it scored (FNV-1a,
+  length-prefixed, plus `capability|head|metric` as the split definition) into
+  `CapabilityLockboxScore::lockbox_hash`; `to_capability_eval` carries it as
+  `CapabilityEval::lockbox_hash`. `promote_generation` writes
+  `"lockbox":"<project>/<capability>@<hash8>"` on every row. Helpers: `lockbox_hash_records`,
+  `lockbox_hash_shards` (sealed shard files, streamed), `lockbox_version_id`, `LockboxHasher`.
+- **Auto re-baseline.** When a capability is evaluated on a lockbox other than the
+  incumbent's last recorded one, `promote_generation` appends a `"kind":"rebaseline"` row
+  (`RebaselineRecord`: old/new lockbox, incumbent generation, old and re-scored score) before
+  the experiment rows. No generation bump, no Elo change. A lockbox change without a re-scored
+  `CapabilityEval::incumbent` is refused (`InvalidInput`). Other eval paths can call
+  `record_rebaseline_if_changed`.
+- **Chain-linked Elo.** `project_elo_history(_from)(project, model) -> EloHistory` replays the
+  append-only ledger: a capability's new Elo = the incumbent's chained Elo + `Elo(candidate) -
+  Elo(incumbent)` on the same lockbox (both against the candidate row's anchor). Project Elo =
+  mean of capability chains. A capability promoted for the first time after the project has a
+  line enters at the current project level. Demoted rows (`FleetCorrection`) are skipped. Past
+  points never change except through an explicit backfill.
+- **Reader for Grafana.** `EloHistory { points, annotations, chains }`: one `EloPoint` per
+  generation (`display_name`, `arch`, `elo`, per-capability chained Elo) and annotations
+  `LockboxUpgraded { linked }`, `CapabilityAdded { entry_elo }`, `ArchChanged`.
+  `EloHistory::to_json()`; new binary `watt-elo-history <project> <model>` prints it.
+- **Backfill.** `backfill_rebaseline` (and `watt-elo-history backfill ...`) seeds a historical
+  lockbox change as a re-baseline that applies just before the first promoted row on the new
+  lockbox (`applies_before_seq`), idempotently. Applied to `asg-glass.jsonl`: gen 6 re-scored
+  0.649 → 0.6363 on v5c, so Squeegee gen 7 (0.6459) chains to 1140.6 (from 1132.9) instead of
+  a fake dip to 1130.3.
+- **Breaking:** `lineage::project_elo_history_from` (returned `Vec<ProjectEloRecord>`) is
+  replaced by `elo::project_elo_history_from` returning `EloHistory`;
+  `ProjectScorecard::elo_history` is an `EloHistory`. `GenerationDecision::project_elo` and the
+  `ProjectEloRecord` row are now the chained value. `ExperimentRecord` gains `lockbox`;
+  `CapabilityLockboxScore` gains `lockbox_hash`.
+- Not backfilled (no re-scored incumbent known): ASG gen 1 → 2 (0.4828 → 0.4376,
+  `12m_jobber`), Twetch `nft_true_value` and `treasure_box_operator` drops (Twetch snoozed).
+
 ### Promotion rule (Harrison's decision)
 
 `PromotionRule` is removed. A `ProjectModel` now has one `primary` capability: the first

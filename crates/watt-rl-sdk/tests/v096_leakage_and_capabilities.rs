@@ -94,6 +94,7 @@ fn implausible_lockbox_scores_need_an_explicit_allow_and_block_promotion() {
         candidate: v,
         live_baseline: None,
         leak_suspected: false,
+        lockbox_hash: 0,
     };
     let scores = [
         s("immediate_success", EvalMetric::RocAuc, 1.0),

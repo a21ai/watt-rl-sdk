@@ -32,6 +32,7 @@ pub mod capability;
 pub mod champion_registry;
 pub mod decision;
 pub mod deltanet;
+pub mod elo;
 pub mod embed;
 pub mod engine;
 pub mod env;
@@ -95,6 +96,12 @@ pub use deltanet::{
     PleLayer, SwaLayer, DELTANET_MAX_ATTN_WINDOW, DELTANET_MAX_CONV_K, DELTANET_MAX_HEAD_DIM,
     DELTANET_MAX_MOE_EXPERTS,
 };
+pub use elo::{
+    append_rebaseline_to, backfill_rebaseline, lockbox_hash_records, lockbox_hash_shards,
+    lockbox_version_id, project_elo_history, project_elo_history_from,
+    record_rebaseline_if_changed, CapabilityChain, EloAnnotation, EloAnnotationKind, EloHistory,
+    EloPoint, LockboxHasher, RebaselineBackfill, RebaselineRecord,
+};
 pub use embed::{
     build_embed_request_json, cosine_i8, cosine_i8_unit, dequantize_into, max_and_mean_cosine_i8,
     parse_embed_response_quantized, quantize_matryoshka_into, top_k_cosine_i8, Detection,
@@ -141,9 +148,9 @@ pub use lineage::{
     append_fleet_correction, append_fleet_correction_to, append_fleet_experiment,
     append_fleet_experiment_scoped_to, append_fleet_experiment_to, append_project_elo_to,
     compute_intelligence_elo, fleet_counters_in, fleet_lineage_dir, fleet_lineage_path, incumbent,
-    parse_record_line, project_elo_history_from, read_fleet_history_from, read_fleet_incumbent,
-    read_fleet_incumbent_from, strictly_beats, CounterScope, ExperimentRecord, ExperimentVerdict,
-    FleetCorrection, LiveStatus, ProjectEloRecord,
+    parse_record_line, read_fleet_history_from, read_fleet_incumbent, read_fleet_incumbent_from,
+    strictly_beats, CounterScope, ExperimentRecord, ExperimentVerdict, FleetCorrection, LiveStatus,
+    ProjectEloRecord,
 };
 pub use managed::{ManagedEngine, ManagedStepResult, RlTelemetrySnapshot};
 pub use math::{

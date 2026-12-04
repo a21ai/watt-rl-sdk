@@ -121,6 +121,9 @@ pub struct ExperimentRecord {
     pub live_status: Option<LiveStatus>,
     /// Free-text note (e.g. `"invalid: eval zero-fill + loops ignored"`, `v0.9.6`).
     pub notes: Option<String>,
+    /// Lockbox version the score was measured on (`"<project>/<capability>@<hash8>"`, ledger
+    /// v2). Computed by the SDK from the lockbox content; see [`crate::elo::lockbox_version_id`].
+    pub lockbox: Option<String>,
     /// Standardized Intelligence Elo (`1000.0` = baseline; auto-computed if `0.0` or non-finite).
     pub intelligence_elo: f64,
 }
@@ -164,6 +167,7 @@ impl ExperimentRecord {
             live_baseline: None,
             live_status: None,
             notes: None,
+            lockbox: None,
             intelligence_elo,
         }
     }
@@ -196,6 +200,14 @@ impl ExperimentRecord {
     #[must_use]
     pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
         self.notes = Some(notes.into());
+        self
+    }
+
+    /// Set the lockbox version id (ledger v2).
+    #[inline]
+    #[must_use]
+    pub fn with_lockbox(mut self, lockbox: Option<String>) -> Self {
+        self.lockbox = lockbox;
         self
     }
 
@@ -276,6 +288,11 @@ impl ExperimentRecord {
         if let Some(ref n) = self.notes {
             out.push_str(",\"notes\":\"");
             push_json_esc(&mut out, n);
+            out.push('"');
+        }
+        if let Some(ref lb) = self.lockbox {
+            out.push_str(",\"lockbox\":\"");
+            push_json_esc(&mut out, lb);
             out.push('"');
         }
         out.push_str(",\"job_id\":");
@@ -512,9 +529,9 @@ fn scan_counters(path: &Path, project: &str, model: &str, capability: Option<&st
     (max_seq, max_promoted_gen)
 }
 
-const CORRECTION_KIND_NEEDLE: &str = "\"kind\":\"correction\"";
+pub(crate) const CORRECTION_KIND_NEEDLE: &str = "\"kind\":\"correction\"";
 /// Any non-experiment ledger line (corrections, project Elo rows) carries a `"kind"` key.
-const AUX_KIND_NEEDLE: &str = "\"kind\":\"";
+pub(crate) const AUX_KIND_NEEDLE: &str = "\"kind\":\"";
 
 /// Strict scalar beat in the metric's direction (`v0.9.6`).
 ///
@@ -733,6 +750,7 @@ pub fn parse_record_line(line: &str) -> Option<ExperimentRecord> {
         job_id: extract_str_field(line, "\"job_id\":"),
         live_baseline: extract_f64_field(line, "\"live_baseline\":"),
         notes: extract_str_field(line, "\"notes\":"),
+        lockbox: extract_str_field(line, "\"lockbox\":"),
         live_status: extract_str_field(line, "\"live_status\":")
             .as_deref()
             .and_then(LiveStatus::parse_str),
@@ -753,7 +771,7 @@ pub struct ProjectEloRecord {
     pub generation: u64,
     /// Architecture metadata only (e.g. `"deltanet"`).
     pub arch: String,
-    /// Mean per-capability Elo against each capability's fixed anchor.
+    /// Chained project Elo at this generation (ledger v2; see [`crate::elo`]).
     pub elo: f64,
     /// `"<Name> Gen N"`.
     pub display_name: String,
@@ -799,36 +817,6 @@ pub fn append_project_elo_to(dir: &Path, rec: &ProjectEloRecord) -> io::Result<(
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(line.as_bytes())?;
     file.flush()
-}
-
-/// Project Elo history (one point per generation, oldest first) for `(project, model)`
-/// (`v0.9.6`).
-#[must_use]
-pub fn project_elo_history_from(dir: &Path, project: &str, model: &str) -> Vec<ProjectEloRecord> {
-    let path = dir.join(format!("{}.jsonl", sanitize_slug(project)));
-    let Ok(contents) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<ProjectEloRecord> = contents
-        .lines()
-        .filter(|l| {
-            l.contains("\"kind\":\"project_elo\"")
-                && extract_str_field(l, "\"project\":").as_deref() == Some(project)
-                && extract_str_field(l, "\"model\":").as_deref() == Some(model)
-        })
-        .map(|l| ProjectEloRecord {
-            ts_ms: extract_f64_field(l, "\"ts_ms\":").map_or(0, |v| v as i64),
-            project: project.to_string(),
-            model: model.to_string(),
-            generation: extract_u64_field(l, "\"generation\":").unwrap_or(0),
-            arch: extract_str_field(l, "\"arch\":").unwrap_or_default(),
-            elo: extract_f64_field(l, "\"elo\":").unwrap_or(1000.0),
-            display_name: extract_str_field(l, "\"display_name\":").unwrap_or_default(),
-            capabilities: extract_u64_field(l, "\"capabilities\":").unwrap_or(0) as u32,
-        })
-        .collect();
-    out.sort_by_key(|r| (r.generation, r.ts_ms));
-    out
 }
 
 /// Every record (all verdicts, corrections not applied) for `(project, model)` from the ledger
@@ -912,7 +900,7 @@ pub(crate) fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
     rest[..end].parse::<u64>().ok()
 }
 
-fn sanitize_slug(s: &str) -> String {
+pub(crate) fn sanitize_slug(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -928,7 +916,7 @@ fn sanitize_slug(s: &str) -> String {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -950,7 +938,7 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-fn push_json_esc(out: &mut String, s: &str) {
+pub(crate) fn push_json_esc(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),

@@ -698,6 +698,8 @@ pub struct CapabilityLockboxScore {
     /// label leakage before trusting it. [`crate::autoloop::ChampionStore::promote_generation`]
     /// refuses flagged evals unless explicitly allowed.
     pub leak_suspected: bool,
+    /// Content hash of the lockbox records scored (ledger v2; see [`crate::elo`]).
+    pub lockbox_hash: u64,
 }
 
 impl CapabilityLockboxScore {
@@ -710,6 +712,7 @@ impl CapabilityLockboxScore {
             ev = ev.with_live_baseline(name, *score);
         }
         ev.leak_suspected = self.leak_suspected;
+        ev.lockbox_hash = Some(self.lockbox_hash);
         ev
     }
 }
@@ -757,6 +760,10 @@ pub fn score_capabilities(
         }
     }
     let base_name = live_baseline.as_ref().map(|lb| lb.name().to_string());
+    let mut content = crate::elo::LockboxHasher::new();
+    for raw in records {
+        content.record(raw);
+    }
     heads
         .iter()
         .enumerate()
@@ -780,6 +787,14 @@ pub fn score_capabilities(
                     .as_ref()
                     .map(|n| (n.clone(), b.metric.compute(&base[i], &labels[i]))),
                 leak_suspected,
+                lockbox_hash: {
+                    let mut h = content;
+                    h.split_def(&format!(
+                        "{}|head={}|{:?}",
+                        b.capability, b.head_idx, b.metric
+                    ));
+                    h.finish()
+                },
             }
         })
         .collect()

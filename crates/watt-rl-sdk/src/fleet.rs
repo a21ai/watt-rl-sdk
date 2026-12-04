@@ -238,9 +238,20 @@ pub struct CapabilityEval {
     /// Set by the leakage guard for implausibly perfect scores; `promote_generation` refuses
     /// the generation while any eval carries it (`v0.9.6`).
     pub leak_suspected: bool,
+    /// Content hash of the lockbox this eval ran on (ledger v2). `score_capabilities` sets it;
+    /// `promote_generation` turns it into the row's lockbox version id and writes a
+    /// re-baseline when the incumbent was last scored on another lockbox.
+    pub lockbox_hash: Option<u64>,
 }
 
 impl CapabilityEval {
+    /// Set the lockbox content hash (see [`crate::elo::lockbox_hash_records`]).
+    #[must_use]
+    pub const fn with_lockbox_hash(mut self, hash: u64) -> Self {
+        self.lockbox_hash = Some(hash);
+        self
+    }
+
     /// Audited explicit allow for a flagged-but-genuine score (`v0.9.6`).
     #[must_use]
     pub fn with_leak_allowed(mut self) -> Self {
@@ -320,7 +331,8 @@ pub struct GenerationDecision {
     /// `"<Name> Gen N"` for `generation`.
     pub display_name: String,
     pub arch: String,
-    /// Mean per-capability Elo against each capability's fixed anchor.
+    /// Chain-linked project Elo after this decision (the incumbent's when not promoted;
+    /// see [`crate::elo`]). `1000.0` when the project has no promoted generation yet.
     pub project_elo: f64,
     pub capabilities: Vec<CapabilityDecision>,
     /// Ledger rows written (one per capability).
@@ -389,6 +401,54 @@ impl ChampionStore {
                 ),
             ));
         }
+        // Ledger v2: lockbox version per capability, and re-baselines for lockbox changes.
+        let hist = crate::elo::project_elo_history_from(cand.lineage_dir, &id.project, &id.name);
+        let mut lockboxes: Vec<Option<String>> = Vec::with_capacity(model.capabilities.len());
+        let mut rebaselines: Vec<crate::elo::RebaselineRecord> = Vec::new();
+        for spec in &model.capabilities {
+            let ev = cand
+                .evals
+                .iter()
+                .find(|e| e.capability == spec.name)
+                .expect("validated above");
+            let lb = ev
+                .lockbox_hash
+                .map(|h| crate::elo::lockbox_version_id(&id.project, &spec.name, h));
+            if let (Some(new), Some(chain)) = (&lb, hist.chain(&spec.name)) {
+                if chain.lockbox.as_deref() != Some(new.as_str()) {
+                    let rescored = ev.incumbent.filter(|v| v.is_finite());
+                    match (rescored, &chain.lockbox) {
+                        (None, Some(old)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "capability `{}`: lockbox changed ({old} -> {new}); re-score \
+                                     the incumbent on the new lockbox as CapabilityEval::incumbent",
+                                    spec.name
+                                ),
+                            ));
+                        }
+                        (None, None) => {}
+                        (Some(score_new), _) => rebaselines.push(crate::elo::RebaselineRecord {
+                            ts_ms: 0,
+                            project: id.project.clone(),
+                            model: id.name.clone(),
+                            capability: spec.name.clone(),
+                            old_lockbox: chain.lockbox.clone(),
+                            new_lockbox: new.clone(),
+                            incumbent_generation: chain.generation,
+                            incumbent_score_old: Some(chain.incumbent_score),
+                            incumbent_score_new: score_new,
+                            applies_before_seq: None,
+                            source: "auto".to_string(),
+                            notes: None,
+                        }),
+                    }
+                }
+            }
+            lockboxes.push(lb);
+        }
+
         let arch = cand.arch.map_or_else(
             || crate::meta::detect_arch_label(cand.bytes).to_string(),
             str::to_string,
@@ -462,11 +522,6 @@ impl ChampionStore {
             && decisions
                 .iter()
                 .all(|d| d.capability == model.primary || !d.regressed);
-        let project_elo = if decisions.is_empty() {
-            1000.0
-        } else {
-            decisions.iter().map(|d| d.elo).sum::<f64>() / decisions.len() as f64
-        };
 
         let (max_seq, ledger_gen) =
             crate::lineage::fleet_counters_in(cand.lineage_dir, &id.project, &id.name, None);
@@ -508,9 +563,12 @@ impl ChampionStore {
             _ => incumbent_gen,
         };
 
+        for r in &rebaselines {
+            crate::elo::append_rebaseline_to(cand.lineage_dir, r)?;
+        }
         let seq = max_seq + 1;
         let mut records = Vec::with_capacity(decisions.len());
-        for (spec, d) in model.capabilities.iter().zip(&decisions) {
+        for ((spec, d), lockbox) in model.capabilities.iter().zip(&decisions).zip(&lockboxes) {
             let ev = cand.evals.iter().find(|e| e.capability == spec.name);
             let mut rec = ExperimentRecord::new(
                 &id.project,
@@ -526,7 +584,8 @@ impl ChampionStore {
                 &spec.metric,
             )
             .with_job_id_opt(cand.job_id)
-            .with_experiment_seq(seq);
+            .with_experiment_seq(seq)
+            .with_lockbox(lockbox.clone());
             rec.generation = generation;
             rec.live_status = Some(spec.status);
             rec.live_baseline = ev.and_then(|e| e.live_baseline.as_ref()).map(|b| b.score);
@@ -536,6 +595,10 @@ impl ChampionStore {
                 crate::lineage::CounterScope::Model,
             )?);
         }
+        let project_elo =
+            crate::elo::project_elo_history_from(cand.lineage_dir, &id.project, &id.name)
+                .latest()
+                .map_or(1000.0, |p| p.elo);
         if verdict == ExperimentVerdict::Promoted {
             crate::lineage::append_project_elo_to(
                 cand.lineage_dir,
@@ -589,8 +652,9 @@ pub struct ProjectScorecard {
     pub arch: String,
     pub elo: Option<f64>,
     pub rows: Vec<ScorecardRow>,
-    /// Full project Elo history (one point per promoted generation).
-    pub elo_history: Vec<ProjectEloRecord>,
+    /// Chain-linked project Elo history (one point per promoted generation, plus
+    /// annotations).
+    pub elo_history: crate::elo::EloHistory,
 }
 
 /// Build the [`ProjectScorecard`] for `model` from the ledger in `lineage_dir`.
@@ -632,8 +696,9 @@ pub fn project_scorecard_from(lineage_dir: &Path, model: &ProjectModel) -> Proje
             }
         })
         .collect();
-    let elo_history = crate::lineage::project_elo_history_from(lineage_dir, &id.project, &id.name);
+    let elo_history = crate::elo::project_elo_history_from(lineage_dir, &id.project, &id.name);
     let elo = elo_history
+        .points
         .iter()
         .rev()
         .find(|e| e.generation == generation)

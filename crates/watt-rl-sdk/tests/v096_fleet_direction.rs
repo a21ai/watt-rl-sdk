@@ -246,8 +246,8 @@ fn one_named_model_generations_survive_arch_changes_and_must_beat_the_live_path(
     let card = project_scorecard_from(&lineage, &model);
     assert_eq!(card.display_name, "Glass Gen 2");
     assert_eq!(card.arch, "deltanet");
-    assert_eq!(card.elo_history.len(), 2);
-    assert_eq!(card.elo_history[0].arch, "mingru");
+    assert_eq!(card.elo_history.points.len(), 2);
+    assert_eq!(card.elo_history.points[0].arch, "mingru");
     assert_eq!(card.elo, Some(d2.project_elo));
     let alert = &card.rows[0];
     assert_eq!(
