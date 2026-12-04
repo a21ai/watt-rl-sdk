@@ -219,6 +219,8 @@ impl WattTrainClient {
                     .to_string(),
             );
         }
+        spec.validate()
+            .map_err(|e| format!("train job spec rejected before submit: {e}"))?;
         let body = spec.to_json();
         let resp = self
             .agent

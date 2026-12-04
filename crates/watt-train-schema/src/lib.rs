@@ -1,0 +1,655 @@
+//! Shared typed `POST /v1/train/jobs` schema for the Watt SDK, Mission Control and `watt-train`.
+//!
+//! One field table per training mode (`wt02`, `ppo-cabi`, `lora-sft`, `grpo`) generates:
+//!
+//! - the JSON writer ([`TrainJobSpec::to_json`]),
+//! - a strict parser that rejects unknown keys ([`TrainJobSpec::from_json`]),
+//! - the `watt-train` command line ([`TrainJobSpec::to_cli_args`]) and its reverse
+//!   ([`Wt02TrainConfig::apply_cli_flag`]),
+//! - validation that refuses fields `watt-train` does not implement yet
+//!   ([`TrainJobSpec::validate`]).
+//!
+//! `None` on an optional field means "use the `watt-train` default". Zero external dependencies.
+
+#![forbid(unsafe_code)]
+
+pub mod field;
+pub mod json;
+mod types;
+
+use std::fmt::Write as _;
+
+pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue, Support};
+pub use types::{
+    ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
+    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig, WT02_ALL_STREAMS,
+};
+
+use field::field_table;
+use json::{push_key, push_str, Value};
+
+/// A schema violation: wrong type, unknown key, bad value or a field `watt-train` lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaError {
+    /// Config object (`"job"`, `"wt02"`, `"ppo_cabi"`, `"lora_sft"`, `"grpo"`, `"gpu"`).
+    pub context: &'static str,
+    /// Field key (empty for whole-object errors).
+    pub field: String,
+    pub message: String,
+}
+
+impl SchemaError {
+    #[must_use]
+    pub fn new(context: &'static str, field: &str, message: impl Into<String>) -> Self {
+        Self {
+            context,
+            field: field.to_string(),
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unknown(context: &'static str, key: &str) -> Self {
+        Self::new(context, key, "unknown field")
+    }
+}
+
+impl std::fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.field.is_empty() {
+            write!(f, "{}: {}", self.context, self.message)
+        } else {
+            write!(f, "{}.{}: {}", self.context, self.field, self.message)
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
+field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
+    datasets_dir: Skip, Some("--datasets"), Trainer;
+    stream: SkipZero, Some("--stream"), Trainer;
+    obs_dim: Skip, Some("--obs-dim"), Trainer;
+    act_dim: Skip, Some("--act-dim"), Trainer;
+    head_names: Skip, Some("--head-names"), Trainer;
+    head_weights: Skip, Some("--head-weights"), Trainer;
+    schema_hash: Skip, Some("--schema-hash"), Trainer;
+    hidden: Skip, Some("--hidden"), Trainer;
+    layers: Skip, Some("--layers"), Trainer;
+    epochs: Skip, Some("--epochs"), Trainer;
+    lr: Skip, Some("--lr"), Trainer;
+    weight_decay: Skip, Some("--weight-decay"), Trainer;
+    anneal_lr: Skip, Some("--anneal-lr"), Trainer;
+    huber_delta: SkipZero, Some("--huber-delta"), Trainer;
+    batch_size: Skip, Some("--batch-size"), Trainer;
+    seq_len: Skip, Some("--seq-len"), Trainer;
+    stateful: Skip, Some("--stateful"), Trainer;
+    recency_decay: SkipZero, Some("--recency-decay"), Trainer;
+    quantiles: Skip, Some("--quantiles"), Trainer;
+    ssl_weight: SkipZero, Some("--ssl-weight"), Trainer;
+    arch: Skip, Some("--arch"), Trainer;
+    deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
+    moe_experts: SkipZero, Some("--moe-experts"), Trainer;
+    moe_top_k: SkipZero, Some("--moe-top-k"), Trainer;
+    attn_every: SkipZero, Some("--attn-every"), Trainer;
+    attn_window: SkipZero, Some("--attn-window"), Trainer;
+    group_by_tenant: Skip, Some("--group-by-tenant"), Trainer;
+    pos_weight: Skip, Some("--pos-weight"), Trainer;
+    loops: Loops, Some("--loops"), Trainer;
+    continuous_head: Skip, Some("--continuous-head"), Trainer;
+    moe_shared_expert: Skip, Some("--moe-shared-expert"), NotYet;
+    loop_start: Skip, Some("--loop-start"), NotYet;
+    loop_end: Skip, Some("--loop-end"), NotYet;
+    short_conv_k: SkipZero, Some("--short-conv-k"), NotYet;
+    ple_vocab: SkipZero, Some("--ple-vocab"), NotYet;
+    ple_dim: SkipZero, Some("--ple-dim"), NotYet;
+    mm_patch_dim: SkipZero, Some("--mm-patch-dim"), NotYet;
+    init_from: Skip, Some("--init-from"), Trainer;
+    out: Skip, Some("--out"), Trainer;
+    eval_out: Skip, Some("--eval-out"), Trainer;
+    extra_args: Skip, None, Trainer;
+});
+
+field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
+    lib: Plain, Some("--lib"), Trainer;
+    prefix: Plain, Some("--prefix"), Trainer;
+    rounds: Skip, Some("--rounds"), Trainer;
+    steps_per_round: Skip, Some("--steps-per-round"), Trainer;
+    num_envs: Skip, Some("--num-envs"), Trainer;
+    horizon: Skip, Some("--horizon"), Trainer;
+    hidden: Skip, Some("--hidden"), Trainer;
+    layers: Skip, Some("--layers"), Trainer;
+    loops: Loops, Some("--loops"), Trainer;
+    lr: Skip, Some("--lr"), Trainer;
+    init_from: Skip, Some("--init-from"), Trainer;
+    kl_coef: SkipZero, Some("--kl-coef"), Trainer;
+    anneal_lr: Skip, Some("--anneal-lr"), Trainer;
+    anneal_ent_coef: Skip, Some("--anneal-ent-coef"), Trainer;
+    symlog_critic: Skip, Some("--symlog-critic"), Trainer;
+    act_spec: Skip, Some("--act-spec"), Trainer;
+    critic_warmup_updates: SkipZero, Some("--critic-warmup-updates"), Trainer;
+    lib_sig: Skip, Some("--lib-sig"), Trainer;
+    lib_pubkey: Skip, Some("--pubkey"), Trainer;
+    arch: Skip, Some("--arch"), Trainer;
+    deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
+    moe_experts: SkipZero, Some("--moe-experts"), Trainer;
+    moe_top_k: SkipZero, Some("--moe-top-k"), Trainer;
+    attn_every: SkipZero, Some("--attn-every"), Trainer;
+    attn_window: SkipZero, Some("--attn-window"), Trainer;
+    moe_shared_expert: Skip, Some("--moe-shared-expert"), NotYet;
+    loop_start: Skip, Some("--loop-start"), NotYet;
+    loop_end: Skip, Some("--loop-end"), NotYet;
+    short_conv_k: SkipZero, Some("--short-conv-k"), NotYet;
+    ple_vocab: SkipZero, Some("--ple-vocab"), NotYet;
+    ple_dim: SkipZero, Some("--ple-dim"), NotYet;
+    mm_patch_dim: SkipZero, Some("--mm-patch-dim"), NotYet;
+    out: Skip, Some("--out"), Trainer;
+    eval_out: Skip, Some("--eval-out"), Trainer;
+    extra_args: Skip, None, Trainer;
+});
+
+field_table!(LoraSftTrainConfig, "lora_sft", aliases [] {
+    base_model: Plain, Some("--base-model"), Trainer;
+    rank: Skip, Some("--rank"), Trainer;
+    alpha: Skip, Some("--alpha"), Trainer;
+    epochs: Skip, Some("--epochs"), Trainer;
+    lr: Skip, Some("--lr"), Trainer;
+    max_seq_len: SkipZero, Some("--max-seq-len"), Trainer;
+    max_steps: Skip, Some("--max-steps"), Trainer;
+    grad_accum: SkipZero, Some("--grad-accum"), Trainer;
+    shuffle_seed: Skip, Some("--shuffle-seed"), Trainer;
+    skip_samples: SkipZero, Some("--skip-samples"), Trainer;
+    init_adapter_url: Skip, Some("--init-adapter"), Trainer;
+    out: Skip, Some("--out"), Trainer;
+    extra_args: Skip, None, Trainer;
+});
+
+field_table!(GrpoTrainConfig, "grpo", aliases [] {
+    base_model: Plain, Some("--base-model"), Trainer;
+    rank: Skip, Some("--rank"), Trainer;
+    alpha: Skip, Some("--alpha"), Trainer;
+    epochs: Skip, Some("--epochs"), Trainer;
+    lr: Skip, Some("--lr"), Trainer;
+    group_size: Skip, Some("--group-size"), Trainer;
+    max_seq_len: SkipZero, Some("--max-seq-len"), Trainer;
+    max_steps: Skip, Some("--max-steps"), Trainer;
+    grad_accum: SkipZero, Some("--grad-accum"), Trainer;
+    shuffle_seed: Skip, Some("--shuffle-seed"), Trainer;
+    skip_samples: SkipZero, Some("--skip-samples"), Trainer;
+    init_adapter_url: Skip, Some("--init-adapter"), Trainer;
+    out: Skip, Some("--out"), Trainer;
+    extra_args: Skip, None, Trainer;
+});
+
+impl Wt02TrainConfig {
+    /// A config with every field unset: `watt-train` defaults everywhere. Strict parsing
+    /// starts from this, so absent JSON keys stay absent.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            stream: None,
+            hidden: None,
+            layers: None,
+            epochs: None,
+            lr: None,
+            batch_size: None,
+            loops: None,
+            out: None,
+            eval_out: None,
+            ..Self::default()
+        }
+    }
+}
+
+impl PpoCabiTrainConfig {
+    /// A config with every field unset.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+impl LoraSftTrainConfig {
+    /// A config with every field unset.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+impl GrpoTrainConfig {
+    /// A config with every field unset.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+impl TrainMode {
+    /// Parse the wire name (`"wt02"`, `"ppo-cabi"`, `"lora-sft"`, `"grpo"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wt02" => Some(Self::Wt02),
+            "ppo-cabi" => Some(Self::PpoCabi),
+            "lora-sft" => Some(Self::LoraSft),
+            "grpo" => Some(Self::Grpo),
+            _ => None,
+        }
+    }
+}
+
+impl TrainGpuPreference {
+    fn write_json(&self, out: &mut String) {
+        out.push_str("{\"backend\":");
+        push_str(out, &self.backend);
+        let _ = write!(out, ",\"min_vram_gb\":{}", self.min_vram_gb);
+        if let Some(os) = &self.os {
+            out.push_str(",\"os\":");
+            push_str(out, os);
+        }
+        out.push('}');
+    }
+
+    fn from_json_value(v: &Value) -> Result<Self, SchemaError> {
+        let Value::Obj(fields) = v else {
+            return Err(SchemaError::new(
+                "gpu",
+                "",
+                format!("expected object, got {}", v.kind()),
+            ));
+        };
+        let mut out = Self::default();
+        for (key, val) in fields {
+            let err = |m: String| SchemaError::new("gpu", key, m);
+            match key.as_str() {
+                "backend" => {
+                    if let Some(b) = Option::<String>::parse(val).map_err(err)? {
+                        out.backend = b;
+                    }
+                }
+                "min_vram_gb" => {
+                    if let Some(g) = Option::<u8>::parse(val).map_err(err)? {
+                        out.min_vram_gb = g;
+                    }
+                }
+                "os" => out.os = Option::<String>::parse(val).map_err(err)?,
+                _ => return Err(SchemaError::unknown("gpu", key)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Default `timeout_secs` when a request omits it (matches Mission Control).
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+
+/// Safe shell-free argument check, identical to Mission Control's `safe_train_arg`.
+///
+/// # Errors
+/// Returns a message for empty, overlong, `..`, control or shell-metacharacter arguments.
+pub fn safe_train_arg(arg: &str) -> Result<(), String> {
+    if arg.is_empty()
+        || arg.len() > 256
+        || arg.contains("..")
+        || arg.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || [';', '&', '|', '`', '$', '(', ')', '<', '>']
+            .into_iter()
+            .any(|c| arg.contains(c))
+    {
+        return Err(format!("unsafe training argument `{arg}`"));
+    }
+    Ok(())
+}
+
+/// `r2://<project>/manifest.json` → `/datasets/<project>` (Mission Control's derivation).
+#[must_use]
+pub fn derive_datasets_dir(manifest_url: Option<&str>) -> Option<String> {
+    let rest = manifest_url?.trim().strip_prefix("r2://")?;
+    let project = rest.split('/').next()?.trim();
+    if project.is_empty() || project.contains("..") {
+        return None;
+    }
+    Some(format!("/datasets/{project}"))
+}
+
+fn check_non_negative(ctx: &'static str, field: &str, v: Option<f32>) -> Result<(), SchemaError> {
+    match v {
+        Some(x) if !x.is_finite() || x < 0.0 => {
+            Err(SchemaError::new(ctx, field, "must be finite and >= 0.0"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_loops(ctx: &'static str, v: Option<u8>) -> Result<(), SchemaError> {
+    match v {
+        Some(l) if !(1..=4).contains(&l) => Err(SchemaError::new(ctx, "loops", "must be in 1..=4")),
+        _ => Ok(()),
+    }
+}
+
+fn check_supported(ctx: &'static str, unsupported: &[&'static str]) -> Result<(), SchemaError> {
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    Err(SchemaError::new(
+        ctx,
+        unsupported[0],
+        format!(
+            "not implemented by watt-train yet: {}; unset it or land the trainer flag first",
+            unsupported.join(", ")
+        ),
+    ))
+}
+
+impl TrainJobSpec {
+    /// Serialize as the `POST /v1/train/jobs` request body. Unset fields are omitted.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        let mut first = true;
+        out.push('{');
+        push_key(&mut out, "name", &mut first);
+        push_str(&mut out, &self.name);
+        push_key(&mut out, "mode", &mut first);
+        push_str(&mut out, self.mode.as_str());
+        if let Some(url) = &self.dataset_manifest_url {
+            push_key(&mut out, "dataset_manifest_url", &mut first);
+            push_str(&mut out, url);
+        }
+        if let Some(c) = &self.wt02 {
+            push_key(&mut out, "wt02", &mut first);
+            c.write_json(&mut out);
+        }
+        if let Some(c) = &self.ppo_cabi {
+            push_key(&mut out, "ppo_cabi", &mut first);
+            c.write_json(&mut out);
+        }
+        if let Some(c) = &self.lora_sft {
+            push_key(&mut out, "lora_sft", &mut first);
+            c.write_json(&mut out);
+        }
+        if let Some(c) = &self.grpo {
+            push_key(&mut out, "grpo", &mut first);
+            c.write_json(&mut out);
+        }
+        push_key(&mut out, "artifact_paths", &mut first);
+        self.artifact_paths.write(Emit::Plain, &mut out);
+        push_key(&mut out, "gpu", &mut first);
+        self.gpu.write_json(&mut out);
+        let _ = write!(out, ",\"timeout_secs\":{}}}", self.timeout_secs);
+        out
+    }
+
+    /// Strict parse of a `POST /v1/train/jobs` body. Unknown keys at any level are errors.
+    ///
+    /// # Errors
+    /// [`SchemaError`] on syntax errors, wrong types, unknown keys or a missing `mode`.
+    pub fn from_json(text: &str) -> Result<Self, SchemaError> {
+        let v = json::parse(text).map_err(|e| SchemaError::new("job", "", e.to_string()))?;
+        Self::from_json_value(&v)
+    }
+
+    /// Strict parse from an already-parsed JSON value.
+    ///
+    /// # Errors
+    /// See [`Self::from_json`].
+    pub fn from_json_value(v: &Value) -> Result<Self, SchemaError> {
+        let Value::Obj(fields) = v else {
+            return Err(SchemaError::new(
+                "job",
+                "",
+                format!("expected object, got {}", v.kind()),
+            ));
+        };
+        let mut out = Self {
+            name: String::new(),
+            mode: TrainMode::Wt02,
+            dataset_manifest_url: None,
+            wt02: None,
+            ppo_cabi: None,
+            lora_sft: None,
+            grpo: None,
+            artifact_paths: Vec::new(),
+            gpu: TrainGpuPreference::default(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+        };
+        let mut saw_mode = false;
+        for (key, val) in fields {
+            let err = |m: String| SchemaError::new("job", key, m);
+            match key.as_str() {
+                "name" | "vertical_id" => {
+                    out.name = Option::<String>::parse(val)
+                        .map_err(err)?
+                        .unwrap_or_default();
+                }
+                "mode" => {
+                    let s = String::parse(val).map_err(err)?;
+                    out.mode = TrainMode::parse(&s).ok_or_else(|| {
+                        SchemaError::new("job", "mode", format!("unknown mode `{s}`"))
+                    })?;
+                    saw_mode = true;
+                }
+                "dataset_manifest_url" => {
+                    out.dataset_manifest_url = Option::<String>::parse(val).map_err(err)?;
+                }
+                "wt02" if *val != Value::Null => {
+                    out.wt02 = Some(Wt02TrainConfig::from_json_value(val)?);
+                }
+                "ppo_cabi" if *val != Value::Null => {
+                    out.ppo_cabi = Some(PpoCabiTrainConfig::from_json_value(val)?);
+                }
+                "lora_sft" if *val != Value::Null => {
+                    out.lora_sft = Some(LoraSftTrainConfig::from_json_value(val)?);
+                }
+                "grpo" if *val != Value::Null => {
+                    out.grpo = Some(GrpoTrainConfig::from_json_value(val)?);
+                }
+                "wt02" | "ppo_cabi" | "lora_sft" | "grpo" => {}
+                "artifact_paths" => {
+                    out.artifact_paths = Option::<Vec<String>>::parse(val)
+                        .map_err(err)?
+                        .unwrap_or_default();
+                }
+                "gpu" if *val != Value::Null => out.gpu = TrainGpuPreference::from_json_value(val)?,
+                "gpu" => {}
+                "timeout_secs" => {
+                    out.timeout_secs = Option::<u64>::parse(val)
+                        .map_err(err)?
+                        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+                }
+                _ => return Err(SchemaError::unknown("job", key)),
+            }
+        }
+        if !saw_mode {
+            return Err(SchemaError::new("job", "mode", "missing"));
+        }
+        Ok(out)
+    }
+
+    fn check_fields(&self) -> Result<(), SchemaError> {
+        if self.timeout_secs == 0 {
+            return Err(SchemaError::new("job", "timeout_secs", "must be > 0"));
+        }
+        let mismatched = [
+            ("wt02", self.wt02.is_some(), TrainMode::Wt02),
+            ("ppo_cabi", self.ppo_cabi.is_some(), TrainMode::PpoCabi),
+            ("lora_sft", self.lora_sft.is_some(), TrainMode::LoraSft),
+            ("grpo", self.grpo.is_some(), TrainMode::Grpo),
+        ]
+        .into_iter()
+        .find(|&(_, set, mode)| set && mode != self.mode);
+        if let Some((key, _, _)) = mismatched {
+            return Err(SchemaError::new(
+                "job",
+                key,
+                format!("config given but mode is `{}`", self.mode.as_str()),
+            ));
+        }
+        match self.mode {
+            TrainMode::Wt02 => {
+                if let Some(c) = &self.wt02 {
+                    check_supported("wt02", &c.not_yet_supported())?;
+                    check_loops("wt02", c.loops)?;
+                    check_non_negative("wt02", "weight_decay", c.weight_decay)?;
+                    check_non_negative("wt02", "huber_delta", c.huber_delta)?;
+                    check_non_negative("wt02", "recency_decay", c.recency_decay)?;
+                    check_non_negative("wt02", "ssl_weight", c.ssl_weight)?;
+                    if let Some(arch) = c.arch.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                        if !matches!(arch.to_ascii_lowercase().as_str(), "mingru" | "deltanet") {
+                            return Err(SchemaError::new(
+                                "wt02",
+                                "arch",
+                                "must be 'mingru' or 'deltanet'",
+                            ));
+                        }
+                    }
+                    if c.deltanet_heads == Some(0) {
+                        return Err(SchemaError::new("wt02", "deltanet_heads", "must be >= 1"));
+                    }
+                }
+            }
+            TrainMode::PpoCabi => {
+                let Some(c) = &self.ppo_cabi else {
+                    return Err(SchemaError::new(
+                        "job",
+                        "ppo_cabi",
+                        "required for mode ppo-cabi",
+                    ));
+                };
+                check_supported("ppo_cabi", &c.not_yet_supported())?;
+                check_loops("ppo_cabi", c.loops)?;
+                check_non_negative("ppo_cabi", "kl_coef", c.kl_coef)?;
+                if c.lib.trim().is_empty() || c.prefix.trim().is_empty() {
+                    return Err(SchemaError::new(
+                        "ppo_cabi",
+                        "lib",
+                        "lib and prefix are required",
+                    ));
+                }
+            }
+            TrainMode::LoraSft => {
+                let Some(c) = &self.lora_sft else {
+                    return Err(SchemaError::new(
+                        "job",
+                        "lora_sft",
+                        "required for mode lora-sft",
+                    ));
+                };
+                if c.base_model.trim().is_empty() {
+                    return Err(SchemaError::new("lora_sft", "base_model", "required"));
+                }
+            }
+            TrainMode::Grpo => {
+                let Some(c) = &self.grpo else {
+                    return Err(SchemaError::new("job", "grpo", "required for mode grpo"));
+                };
+                if c.base_model.trim().is_empty() {
+                    return Err(SchemaError::new("grpo", "base_model", "required"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `watt-train <mode>` arguments Mission Control runs for this job, after
+    /// [`Self::validate`]-equivalent checks. Every value passes [`safe_train_arg`].
+    ///
+    /// `init_adapter_url` is passed through as given; Mission Control presigns `r2://` URLs.
+    ///
+    /// # Errors
+    /// [`SchemaError`] when the job is invalid or an argument is unsafe.
+    pub fn to_cli_args(&self) -> Result<Vec<String>, SchemaError> {
+        self.check_fields()?;
+        let mut args = Vec::with_capacity(32);
+        let (extra, default_out): (&[String], &str) = match self.mode {
+            TrainMode::Wt02 => {
+                let empty;
+                let c = match &self.wt02 {
+                    Some(c) => c,
+                    None => {
+                        empty = Wt02TrainConfig::empty();
+                        &empty
+                    }
+                };
+                if c.datasets_dir.is_none() {
+                    let dir = derive_datasets_dir(self.dataset_manifest_url.as_deref())
+                        .ok_or_else(|| {
+                            SchemaError::new(
+                                "wt02",
+                                "datasets_dir",
+                                "required (or dataset_manifest_url = r2://<project>/manifest.json)",
+                            )
+                        })?;
+                    args.push("--datasets".to_string());
+                    args.push(dir);
+                }
+                c.push_cli_args(&mut args);
+                let extra: &[String] = self.wt02.as_ref().map_or(&[], |c| c.extra_args.as_slice());
+                (
+                    extra,
+                    if c.out.is_some() {
+                        ""
+                    } else {
+                        "candidate.wrl6"
+                    },
+                )
+            }
+            TrainMode::PpoCabi => {
+                let c = self
+                    .ppo_cabi
+                    .as_ref()
+                    .ok_or_else(|| SchemaError::new("job", "ppo_cabi", "missing"))?;
+                c.push_cli_args(&mut args);
+                (
+                    c.extra_args.as_slice(),
+                    if c.out.is_some() {
+                        ""
+                    } else {
+                        "candidate.wrl6"
+                    },
+                )
+            }
+            TrainMode::LoraSft | TrainMode::Grpo => {
+                if let Some(dir) = derive_datasets_dir(self.dataset_manifest_url.as_deref()) {
+                    args.push("--datasets".to_string());
+                    args.push(dir);
+                }
+                let (extra, has_out) = if let Some(c) = &self.lora_sft {
+                    c.push_cli_args(&mut args);
+                    (c.extra_args.as_slice(), c.out.is_some())
+                } else if let Some(c) = &self.grpo {
+                    c.push_cli_args(&mut args);
+                    (c.extra_args.as_slice(), c.out.is_some())
+                } else {
+                    (&[][..], false)
+                };
+                (extra, if has_out { "" } else { "adapter.safetensors" })
+            }
+        };
+        if !default_out.is_empty() {
+            args.push("--out".to_string());
+            args.push(default_out.to_string());
+        }
+        args.extend(extra.iter().cloned());
+        for a in &args {
+            if !a.starts_with("--") || extra.contains(a) {
+                safe_train_arg(a).map_err(|m| SchemaError::new("job", "args", m))?;
+            }
+        }
+        Ok(args)
+    }
+
+    /// Check the job the way Mission Control will before running it: mode/config match,
+    /// required fields, value ranges, safe arguments, and no fields `watt-train` lacks.
+    ///
+    /// # Errors
+    /// The first [`SchemaError`] found.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        self.to_cli_args().map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests;

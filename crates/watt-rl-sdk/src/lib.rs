@@ -207,8 +207,9 @@ pub use tape::{
 };
 pub use text::{fnv1a_64, hash_bag_into, hash_bag_unsigned_into};
 pub use train::{
-    ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
-    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig, WT02_ALL_STREAMS,
+    train_job_from_retrain_config, ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig,
+    PpoCabiTrainConfig, SchemaError, TrainGpuPreference, TrainJobSpec, TrainMode, Wt02TrainConfig,
+    WT02_ALL_STREAMS,
 };
 pub use transformer::{
     SetTransformer, SetTransformerLayer, SetTransformerScratch, MAX_SET_ENTITIES, MAX_SET_LAYERS,

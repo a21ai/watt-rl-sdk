@@ -223,22 +223,22 @@ impl TrialConfig {
     /// `weight_decay`, `awr_beta`) directly onto a [`Wt02TrainConfig`].
     pub fn apply_to_wt02(&self, cfg: &mut Wt02TrainConfig) {
         if let Some(v) = self.get("hidden") {
-            cfg.hidden = v.round().max(8.0) as u32;
+            cfg.hidden = Some(v.round().max(8.0) as u32);
         }
         if let Some(v) = self.get("layers") {
-            cfg.layers = v.round().clamp(1.0, 8.0) as u32;
+            cfg.layers = Some(v.round().clamp(1.0, 8.0) as u32);
         }
         if let Some(v) = self.get("loops") {
-            cfg.loops = v.round().clamp(1.0, 4.0) as u8;
+            cfg.loops = Some(v.round().clamp(1.0, 4.0) as u8);
         }
         if let Some(v) = self.get("lr") {
-            cfg.lr = v as f32;
+            cfg.lr = Some(v as f32);
         }
         if let Some(v) = self.get("epochs") {
-            cfg.epochs = v.round().max(1.0) as u32;
+            cfg.epochs = Some(v.round().max(1.0) as u32);
         }
         if let Some(v) = self.get("batch_size") {
-            cfg.batch_size = v.round().max(1.0) as u32;
+            cfg.batch_size = Some(v.round().max(1.0) as u32);
         }
         if let Some(v) = self.get("weight_decay") {
             cfg.extra_args.push("--weight-decay".to_string());

@@ -222,7 +222,9 @@ fn submit_and_wait_error_carries_stderr_tail_and_all_streams_serializes_null() {
     assert!(err.contains("CUDA OOM at batch 3"), "{err}");
     assert!(err.contains("[dataset] prep 4/4"), "{err}");
     assert!(err.contains("aspen-006"), "{err}");
-    assert!(spec_body.lock().unwrap().contains("\"stream\":null"));
+    // All streams = no stream key (Mission Control then omits `--stream`).
+    let body = spec_body.lock().unwrap().clone();
+    assert!(!body.contains("\"stream\""), "{body}");
 }
 
 // ---------------------------------------------------------------------------------------------

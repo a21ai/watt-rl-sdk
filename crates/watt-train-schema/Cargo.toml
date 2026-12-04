@@ -1,0 +1,13 @@
+[package]
+name = "watt-train-schema"
+version = "0.9.5"
+edition = "2021"
+publish = false
+description = "Shared typed POST /v1/train/jobs schema (SDK, Mission Control, watt-train): one field table drives JSON, strict parsing, CLI args and validation"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }

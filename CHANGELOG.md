@@ -503,14 +503,48 @@ New module `watt_rl_sdk::leakage`; it fails loudly in builds and evals.
   - Previously every non-promotion was `held`.
 - `promote_if_better` strict / NaN: already fixed in this WIP (ties and NaN never promote).
 
-### Train job schema (dedup map finding, partial)
+### Train job schema: shared `watt-train-schema` crate (Harrison's decision #1)
 
-- `--datasets` is accepted as an alias of `--datasets-dir`.
-- **Not fixed in the SDK alone:** MC (`bbdc6b7e`) and watt-train silently drop `loop_start`,
-  `loop_end`, `short_conv_k`, `ple_vocab`, `ple_dim` and `mm_patch_dim`, and the SDK and CLI
-  defaults disagree (hidden 64/128, lr 3e-4/3e-3, batch 256/64). The fix is one shared typed
-  TrainJob schema crate (SDK + MC + watt-train, `deny_unknown_fields`). That is queued for
-  Harrison's architecture pass.
+New workspace crate `crates/watt-train-schema` (0 external deps, optional `serde`). It is the
+one definition of the `POST /v1/train/jobs` body for the SDK, Mission Control and
+`watt-train`. One field table per mode (`field_table!` in `field.rs`) generates the JSON
+writer, a strict parser, the `watt-train` CLI args, the reverse CLI parser and validation.
+Adding a struct field without a table row does not compile.
+
+- `TrainJobSpec::from_json` / `Wt02TrainConfig::from_json` (etc.): strict parse. Unknown keys
+  at any level are errors (`SchemaError { context, field, message }`). Mission Control's
+  aliases (`vertical_id`, `act_dims`, `continuous_heads`) and value shapes (CSV strings or
+  arrays, `continuous_head` bool/string/array) are accepted. Absent keys stay unset.
+- `TrainJobSpec::to_cli_args()`: the exact `watt-train` argv Mission Control builds today
+  (`datasets_dir` → `--datasets`, derived from `r2://<project>/manifest.json` when unset;
+  `lib_pubkey` → `--pubkey`; `init_adapter_url` → `--init-adapter`; zero means off for
+  `huber_delta`, `kl_coef`, `moe_*`, `attn_*`, `recency_decay`, `ssl_weight`, ...; default
+  `--out`; `extra_args` last). Every value passes `safe_train_arg` (same rule as MC).
+- `TrainJobSpec::validate()`: mode/config match, required fields, ranges (`loops` 1..=4,
+  non-negative finite weights, wt02 `arch` ∈ {mingru, deltanet}, `deltanet_heads` ≥ 1), safe
+  args, and **refuses fields `watt-train` does not implement yet** (`moe_shared_expert`,
+  `loop_start`, `loop_end`, `short_conv_k`, `ple_vocab`, `ple_dim`, `mm_patch_dim`) instead
+  of MC dropping them silently. `WattTrainClient::submit_train_job` now calls it before
+  POSTing. **Behavior change.**
+- New wt02 fields MC and `watt-train` already support: `seq_len`, `stateful`,
+  `recency_decay`, `quantiles`, `ssl_weight`. New `TrainGpuPreference::os`.
+- **Breaking:** `Wt02TrainConfig::{stream, hidden, layers, epochs, lr, batch_size, loops, out}`
+  are now `Option` (`None` = `watt-train` default). `Default` keeps the SDK's previous values
+  (`Some(64)`, `Some(3e-4)`, ...) so existing jobs send the same numbers; `empty()` gives an
+  all-unset config. `stream: None` means every stream (`WT02_ALL_STREAMS` still works in
+  `wt02_default`). Migration: wrap assignments in `Some(..)`.
+- **Breaking:** JSON omits unset optional fields instead of writing `null` (`"stream":null`,
+  `"continuous_head":false`, `"wt02":null`, ...). Mission Control treats both the same.
+- **Breaking:** `TrainJobSpec::from_retrain_config` → free function
+  `watt_rl_sdk::train_job_from_retrain_config` (the schema crate cannot depend on
+  `AutoRetrainConfig`). It now parses `train_cmd` through the shared table.
+- **Fix:** `AutoRetrainConfig::wt02_default`'s `--datasets ${WATT_DATASETS_DIR:-/datasets}/<vid>`
+  was copied into `datasets_dir`, which MC's `safe_train_arg` rejects (`$`), so the autoloop
+  runner's fallback job could never run. Shell placeholders now keep `/datasets/<vid>`.
+- Still open: SDK and CLI defaults disagree (hidden 64/128, lr 3e-4/3e-3, batch 256/64). The
+  SDK keeps sending its values; switching `Default` to `empty()` is Harrison's call.
+- Phase 2 (separate watt branch for review): Mission Control parses requests with this crate
+  and builds argv with `to_cli_args`; `watt-train` flags come from the same table.
 
 ### Promotion rule (Harrison's decision)
 

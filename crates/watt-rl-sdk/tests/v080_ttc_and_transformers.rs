@@ -738,10 +738,10 @@ fn v082_protein_convergence_beats_random_batch_diversity_and_jsonl_resume() {
     let wt02_space = ProteinSpace::wt02_default();
     let mut wt02_cfg = Wt02TrainConfig::default();
     wt02_space.baseline_config().apply_to_wt02(&mut wt02_cfg);
-    assert_eq!(wt02_cfg.hidden, 64);
-    assert_eq!(wt02_cfg.layers, 2);
-    assert_eq!(wt02_cfg.loops, 1);
-    assert_eq!(wt02_cfg.batch_size, 256);
+    assert_eq!(wt02_cfg.hidden, Some(64));
+    assert_eq!(wt02_cfg.layers, Some(2));
+    assert_eq!(wt02_cfg.loops, Some(1));
+    assert_eq!(wt02_cfg.batch_size, Some(256));
     assert!(
         wt02_cfg.extra_args.is_empty(),
         "wt02_default() must only emit first-class watt-train flags, got extra_args={:?}",

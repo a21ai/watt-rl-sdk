@@ -7,9 +7,10 @@ description = "Canonical zero-dependency Watt RL C-ABI v1 SDK, zero-alloc Puffer
 
 [features]
 default = []
-serde = ["dep:serde"]
+serde = ["dep:serde", "watt-train-schema/serde"]
 
 [dependencies]
+watt-train-schema = { path = "../watt-train-schema" }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]

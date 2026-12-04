@@ -80,7 +80,7 @@ pub struct AutoLoopRunConfig {
     pub incumbent_eval: Option<EvalSummary>,
     /// Optional explicit first-class [`TrainJobSpec`] for `POST /v1/train/jobs`.
     /// When `None`, zero-clone `wt02_default` configs (`repo_url.is_empty()`) are automatically
-    /// translated to [`TrainJobSpec::from_retrain_config`] and submitted to `/v1/train/jobs`.
+    /// translated to [`watt_rl_sdk::train_job_from_retrain_config`] and submitted to `/v1/train/jobs`.
     pub train_spec: Option<TrainJobSpec>,
 }
 
@@ -756,7 +756,7 @@ impl AutoLoopRunner {
         let (job_id, mut candidate_bytes) = if use_train_api {
             let mut spec = match &self.config.train_spec {
                 Some(explicit) => explicit.clone(),
-                None => TrainJobSpec::from_retrain_config(
+                None => watt_rl_sdk::train_job_from_retrain_config(
                     &self.config.retrain,
                     manifest_url.clone(),
                     &self.config.artifact_name,
