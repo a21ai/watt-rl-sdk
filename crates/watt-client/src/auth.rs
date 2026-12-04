@@ -100,7 +100,8 @@ impl WattConfig {
         }
     }
 
-    pub(crate) fn agent(&self) -> ureq::Agent {
+    #[must_use]
+    pub fn agent(&self) -> ureq::Agent {
         let ua = match &self.service_name {
             Some(svc) if !svc.is_empty() => format!("watt-client/0.9.5 ({svc}; area21.io)"),
             _ => USER_AGENT.to_string(),

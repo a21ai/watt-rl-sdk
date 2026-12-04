@@ -255,6 +255,8 @@ pub use ttc::{
     LookaheadScratch, LoopedStepConfig, LoopedStepReport, SelfQaGate, MAX_LOOKAHEAD_CANDIDATES,
 };
 /// The Watt control-plane wire contract (shared with Mission Control).
+/// The shared schema crate (spec, outcomes, scoring, planner, wire types).
+pub use watt_train_schema as schema;
 pub use watt_train_schema::control as wire;
 /// The meta-optimizer and planner (`/plan`, `Job::sweep`), shared with Mission Control.
 pub use watt_train_schema::meta as planner;
