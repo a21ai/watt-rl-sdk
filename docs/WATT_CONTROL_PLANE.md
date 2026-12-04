@@ -163,7 +163,7 @@ Mission Control appends `EvalReport.rows` to the ledger, idempotent on `row_id`.
 
 `render_metrics` series:
 - Labels `project` and `model`, plus `capability` on the per-capability series.
-- Project: `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_experiments_total`,
+- Project: `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_ledger_rows_total`, `watt_rl_runs_total`,
   `watt_rl_promotions_total`, `watt_rl_serving_generation`,
   `watt_rl_champion_installed_timestamp_seconds`, `watt_rl_last_eval_timestamp_seconds`.
 - Per capability: `watt_rl_capability_elo`, `watt_rl_capability_lockbox_score`,

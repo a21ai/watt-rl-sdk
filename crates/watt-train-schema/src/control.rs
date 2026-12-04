@@ -921,7 +921,10 @@ wire_object! {
         champion_installed_ms: Option<i64>,
         host: Option<String>,
         last_eval_ms: Option<i64>,
-        experiments: u64,
+        /// Experiment ledger rows (one per judged head per job, plus failed-job rows).
+        ledger_rows: u64,
+        /// Distinct jobs (`job_id`, else `run_id`; a row with neither counts alone).
+        runs: u64,
         promoted: u64,
         capabilities: Vec<CapabilityView>,
         /// From the latest live observation (eval report or champion install).
@@ -2070,7 +2073,19 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
         champion_installed_ms: champion.map(|c| c.ts_ms),
         host: champion.and_then(|c| c.host.clone()),
         last_eval_ms: last_eval.map(|e| e.ts_ms),
-        experiments: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
+        ledger_rows: mine().filter(|r| r.kind == LedgerKind::Experiment).count() as u64,
+        runs: {
+            // A row with neither id is a run of its own.
+            let mut ids: Vec<Option<&str>> = mine()
+                .filter(|r| r.kind == LedgerKind::Experiment)
+                .map(|r| r.job_id.as_deref().or(r.run_id.as_deref()))
+                .collect();
+            let anonymous = ids.iter().filter(|i| i.is_none()).count();
+            ids.retain(Option::is_some);
+            ids.sort_unstable();
+            ids.dedup();
+            (ids.len() + anonymous) as u64
+        },
         promoted: mine()
             .filter(|r| r.kind == LedgerKind::Experiment && r.verdict == Some(Verdict::Promoted))
             .count() as u64,
@@ -2117,7 +2132,7 @@ fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: f64) {
 /// Prometheus text exposition for `GET /metrics` (VictoriaMetrics scrapes it).
 ///
 /// Series (labels `project`, `model`, and `capability` where per-capability):
-/// `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_experiments_total`,
+/// `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_ledger_rows_total`, `watt_rl_runs_total`,
 /// `watt_rl_promotions_total`, `watt_rl_serving_generation`,
 /// `watt_rl_champion_installed_timestamp_seconds`, `watt_rl_last_eval_timestamp_seconds`,
 /// `watt_rl_capability_elo`, `watt_rl_capability_lockbox_score`,
@@ -2140,9 +2155,14 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
             "Current champion generation.",
         ),
         (
-            "watt_rl_experiments_total",
+            "watt_rl_ledger_rows_total",
             "counter",
-            "Experiment rows in the ledger.",
+            "Experiment ledger rows (one per judged head per job).",
+        ),
+        (
+            "watt_rl_runs_total",
+            "counter",
+            "Distinct training jobs in the ledger.",
         ),
         (
             "watt_rl_promotions_total",
@@ -2286,10 +2306,11 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
         );
         sample(
             &mut out,
-            "watt_rl_experiments_total",
+            "watt_rl_ledger_rows_total",
             &pm,
-            v.experiments as f64,
+            v.ledger_rows as f64,
         );
+        sample(&mut out, "watt_rl_runs_total", &pm, v.runs as f64);
         sample(&mut out, "watt_rl_promotions_total", &pm, v.promoted as f64);
         if let Some(g) = v.serving_generation {
             sample(&mut out, "watt_rl_serving_generation", &pm, g as f64);

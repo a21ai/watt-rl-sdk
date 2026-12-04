@@ -683,6 +683,27 @@ mod control_plane {
             },
         );
         assert_eq!(v.serving_generation, Some(1));
+        assert_eq!((v.ledger_rows, v.runs), (1, 1));
+        let mut first = rows[0].clone();
+        first.job_id = Some("job-1".into());
+        let mut same_job = first.clone();
+        same_job.capability = "other_head".into();
+        let mut other_job = first.clone();
+        other_job.job_id = Some("job-2".into());
+        let three = [first, same_job, other_job];
+        let counted = project_view(
+            "asg-glass",
+            "Squeegee",
+            &ProjectInputs {
+                rows: &three,
+                ..ProjectInputs::default()
+            },
+        );
+        assert_eq!(
+            (counted.ledger_rows, counted.runs),
+            (3, 2),
+            "rows per head, runs per job"
+        );
         assert_eq!(
             v.champion_sha256.as_deref(),
             Some("abababababababababababababababababababababababababababababababab")
