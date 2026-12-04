@@ -542,8 +542,14 @@ mod cli {
         );
         assert!(ok, "{err}");
         let v = parse(&out).unwrap();
-        let rows = arr(&v);
+        let names: Vec<&str> = arr(get(&v, "feature_names")).iter().map(s).collect();
+        assert_eq!(names, ["amount(symlog)", "channel=Sms", "channel=Call"]);
+        let rows = arr(get(&v, "records"));
         assert_eq!(rows.len(), 5);
+        assert!(
+            s(get(&rows[0], "ts")).starts_with("2025-12-01T00:00:00"),
+            "{out}"
+        );
         for r in rows {
             let f = get(r, "fields");
             assert!(matches!(get(f, "channel"), Value::Str(c) if c == "Sms" || c == "Call"));
@@ -714,10 +720,13 @@ mod cli {
         // From Mission Control by job id.
         let served = doc.to_json();
         let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
-            if path == "/v1/train/jobs/job-7/disagreements" {
+            if path == "/v1/train/jobs/7/disagreements" {
                 json(200, &served)
             } else {
-                json(404, "{}")
+                json(
+                    404,
+                    "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code></Error>",
+                )
             }
         }));
         let mc_env = [("WATT_BASE_URL", mc.base.as_str()), ("WATT_API_KEY", "tok")];
@@ -730,6 +739,12 @@ mod cli {
         let heads = arr(get(&v, "heads"));
         assert_eq!(heads.len(), 2);
         assert_eq!(arr(get(&heads[1], "rows")).len(), 1);
+        // `job-` (the `runs` run id form) is stripped; a 404 says why, never the raw XML.
+        let (ok, _, err) = cli(&["audit", "--job", "99"], &mc_env);
+        assert!(
+            !ok && err.contains("job 99 has no disagreements artifact") && !err.contains("xml"),
+            "{err}"
+        );
         // A tampered artifact fails verification.
         let key = eval.disagreements.as_ref().unwrap().key.clone();
         objects.lock().unwrap().insert(key, b"tampered".to_vec());
@@ -765,17 +780,31 @@ mod cli {
         for r in [&good, &failed] {
             r.validate().unwrap();
         }
+        let mut later = good.clone();
+        later.experiment_seq = Some(4);
+        later.run_id = Some("run-4".into());
+        later.job_id = Some("job-4".into());
+        later.score = Some(0.69);
         let body = format!(
-            "[{},{},{}]",
+            "[{},{},{},{}]",
             good.to_json(),
             failed.to_json(),
-            noted.to_json()
+            noted.to_json(),
+            later.to_json()
         );
+        let status = r#"{"project":"toy","model":"Gen","generation":1,"generation_name":"Gen 1","elo":1067.1674,"experiments":18,"promoted":2,"capabilities":[{"id":"alert","kind":"outcome","metric":"roc_auc","primary":true,"mode":"shadow","armed":false,"lockbox_score":0.68611111}]}"#;
         let mock = Mock::start(Arc::new(move |_m, path, _b, _base| {
-            if path.starts_with("/v1/projects/toy/experiments") {
+            if path.ends_with("model=Nope") {
+                json(200, "[]")
+            } else if path.starts_with("/v1/projects/toy/experiments") {
                 json(200, &body)
+            } else if path == "/v1/projects/toy" {
+                json(200, status)
             } else {
-                json(404, "{}")
+                json(
+                    404,
+                    "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code></Error>",
+                )
             }
         }));
         let env = [
@@ -795,15 +824,64 @@ mod cli {
         let (ok, out, _) = cli(&["runs", "toy", "--json"], &env);
         assert!(ok);
         let rows = watt_rl_sdk::wire::parse_ledger_rows(&out).unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[1].reason.as_deref(), Some("cancelled: OOM on rtx4090"));
         // An empty reason falls back to the notes column.
         assert!(lines[3].contains("failed") && lines[3].ends_with("eval download failed"));
-        // compare: run or job ids; an unknown id is an error, not empty output.
-        let (ok, out, err) = cli(&["compare", "toy", "run-1", "job-2", "--json"], &env);
-        assert!(ok && out.contains("\"outcome\":\"alert\""), "{out} {err}");
+        // compare: run or job ids; deltas to 4 significant digits and the better run by the
+        // metric's direction. An unknown id, or a run with no scores, is an error.
+        let (ok, out, err) = cli(&["compare", "toy", "run-1", "job-4", "--json"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(
+            out.trim(),
+            r#"[{"outcome":"alert","a":0.71,"b":0.69,"delta":-0.02,"better":"a"}]"#
+        );
+        let (ok, text, _) = cli(&["compare", "toy", "run-4", "run-1"], &env);
+        assert!(
+            ok && text.lines().nth(1).unwrap().ends_with("0.02   b"),
+            "{text}"
+        );
+        let (ok, _, err) = cli(&["compare", "toy", "run-1", "job-2"], &env);
+        assert!(
+            !ok && err.contains("run job-2 has no scores (failed: cancelled: OOM on rtx4090)"),
+            "{err}"
+        );
         let (ok, _, err) = cli(&["compare", "toy", "run-1", "nope"], &env);
         assert!(!ok && err.contains("run nope not found in toy"), "{err}");
+        // runs: an unknown model lists the valid ones; an R2 XML error shows its code only.
+        let (ok, _, err) = cli(&["runs", "toy", "--model", "Nope"], &env);
+        assert!(
+            !ok && err.contains("no runs for model Nope in toy (models: Gen)"),
+            "{err}"
+        );
+        let (ok, _, err) = cli(&["runs", "gone"], &env);
+        assert!(!ok && err.ends_with("HTTP 404: NoSuchKey\n"), "{err}");
+        // --json errors go to stdout only.
+        let (ok, out, err) = cli(&["runs", "gone", "--json"], &env);
+        assert!(
+            !ok && out.starts_with("{\"error\":") && err.is_empty(),
+            "{err}"
+        );
+        // status: a summary and one row per capability; --json is Mission Control's view.
+        let (ok, text, err) = cli(&["status", "toy"], &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with(
+                "toy / Gen: Gen 1 (generation 1), elo 1067.2; 2 promoted, 18 experiment rows"
+            ),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("capability") && lines[2].starts_with("alert *"),
+            "{text}"
+        );
+        assert!(
+            lines[2].contains("roc_auc") && lines[2].contains("0.6861"),
+            "{text}"
+        );
+        let (ok, out, _) = cli(&["status", "toy", "--json"], &env);
+        assert!(ok && out.trim() == status);
     }
 
     #[test]
@@ -833,6 +911,37 @@ mod cli {
             assert!(
                 doc.contains(line),
                 "docs/QUICKSTART.md lacks `{line}`: paste `watt-rl --help`"
+            );
+        }
+    }
+
+    /// Every complete query in QUICKSTART's `outcome try` section (the `watt-rl outcome try`
+    /// lines and the table's whole-query examples) parses.
+    #[test]
+    fn quickstart_outcome_try_examples_parse() {
+        use watt_rl_sdk::schema::outcome::Query;
+        let doc = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/QUICKSTART.md"),
+        )
+        .unwrap();
+        let start = doc.find("**`outcome try` grammar.**").unwrap();
+        let section = &doc[start..start + doc[start..].find("**Offline inputs").unwrap()];
+        let mut queries: Vec<&str> = section
+            .lines()
+            .filter_map(|l| l.strip_prefix("watt-rl outcome try "))
+            .map(|l| &l[l.find('\'').unwrap() + 1..l.rfind('\'').unwrap()])
+            .collect();
+        let window = [".within(", ".over(", ".between(", ".until("];
+        queries.extend(section.split('`').skip(1).step_by(2).filter(|q| {
+            (q.starts_with("occurs(") || q.starts_with("value("))
+                && window.iter().any(|w| q.contains(w))
+        }));
+        assert!(queries.len() >= 5, "{queries:?}");
+        for q in queries {
+            assert!(
+                Query::parse(q).is_ok(),
+                "QUICKSTART: `{q}`: {:?}",
+                Query::parse(q)
             );
         }
     }
@@ -895,6 +1004,28 @@ mod cli {
             ok && text.contains("warning: vetoed: constant label: 0 positives"),
             "{text}"
         );
+        // --strict: the same output, exit non-zero on any warning (and zero without one).
+        let (ok, text, _) = cli(
+            &["relabel", "--tape", &tape, "--spec", &sp, "--strict"],
+            &[],
+        );
+        assert!(!ok && text.contains("warning: vetoed"), "{text}");
+        let mut mixed = spec();
+        mixed.outcomes[0].query = "occurs(JobBooked).within(6h).at(Inbound)".into();
+        let good = d.join("mixed.json").display().to_string();
+        std::fs::write(&good, mixed.to_json()).unwrap();
+        let (ok, out, _) = cli(
+            &[
+                "relabel", "--tape", &tape, "--spec", &good, "--strict", "--json",
+            ],
+            &[],
+        );
+        assert!(ok, "{out}");
+        // A bool head's mean is its positive rate.
+        let v = parse(&out).unwrap();
+        let alert = &arr(get(&v, "heads"))[0];
+        let rate = n(get(alert, "positives")) / n(get(alert, "labelled"));
+        assert!((n(get(alert, "mean")) - rate).abs() < 1e-5, "{out}");
         let (ok, text, _) = cli(
             &[
                 "outcome",
@@ -961,15 +1092,15 @@ mod cli {
     fn sim_needs_a_simulator_and_a_cartridge() {
         let d = fixture("sim");
         let (_, spec) = paths(&d);
-        let (ok, _, err) = cli(&["sim", "--spec", &spec, "--json"], &[]);
-        assert!(!ok && err.contains("--cartridge"), "{err}");
+        let (ok, out, _) = cli(&["sim", "--spec", &spec, "--json"], &[]);
+        assert!(!ok && out.contains("--cartridge"), "{out}");
         let missing = d.join("nope.dylib").display().to_string();
         let (ok, out, err) = cli(
             &["sim", "--spec", &spec, "--cartridge", &missing, "--json"],
             &[],
         );
         assert!(
-            !ok && err.contains("nope.dylib") && out.contains("\"error\""),
+            !ok && out.contains("nope.dylib") && out.contains("\"error\"") && err.is_empty(),
             "{err}"
         );
         let mut no_sim = super::cli::spec();
@@ -1042,7 +1173,9 @@ mod cli {
             &[],
         );
         assert!(ok, "{err}");
-        assert_eq!(arr(&parse(&out).unwrap()).len(), 80);
+        let rows = parse(&out).unwrap();
+        assert_eq!(arr(&rows).len(), 80);
+        assert_eq!(s(get(&arr(&rows)[0], "ts")), "2025-12-01T00:00:00.001Z");
         let (ok, out, err) = cli(
             &[
                 "outcome",
@@ -1082,7 +1215,47 @@ mod cli {
             ],
             &[],
         );
-        assert!(!ok && err.contains("write 1h"), "{err}");
+        assert!(ok, "builder durations paste as written: {err}");
+        // The spec-time check runs before labelling: typos and mistyped filters are errors
+        // that list what is valid, never a silent constant label.
+        let try_q = |q: &str| {
+            cli(
+                &["outcome", "try", "--tape", &tape, "--spec", &spec, q],
+                &[],
+            )
+        };
+        for (q, want) in [
+            (
+                "occurs(JobBokked).within(1d)",
+                "unknown event kind `JobBokked` (kinds: `Inbound`, `Outbound`, `JobBooked`)",
+            ),
+            (
+                "occurs(JobBooked).where_gt(nope, 1).within(1d)",
+                "unknown field `nope` (fields: `amount`, `channel`)",
+            ),
+            (
+                "occurs(JobBooked).where_gt(channel, 1).within(1d)",
+                "`channel` is a category field",
+            ),
+            (
+                "occurs(JobBooked).where_(amount, true).within(1d)",
+                "`amount` is a number field",
+            ),
+        ] {
+            let (ok, _, err) = try_q(q);
+            assert!(!ok && err.contains(want), "{q}: {err}");
+        }
+        let (ok, text, err) =
+            try_q("value(amount).on(JobBooked).sum().over(days(1)).quantiles(&[0.1, 0.9])");
+        assert!(
+            ok && text.contains("note: `.quantiles(..)` ignored"),
+            "{text} {err}"
+        );
+        let (ok, _, err) = cli(&["timeline", "--tape", &tape, "--spec", &spec], &[]);
+        assert!(
+            !ok && err.contains("timeline needs an <entity> id or --list"),
+            "{err}"
+        );
         // timeline: --list, `name=id`, act choices by name.
         let (ok, out, _) = cli(
             &[

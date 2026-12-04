@@ -450,21 +450,12 @@ pub(crate) mod tests {
         {
             let mut w = crate::tape::Wt02ShardWriter::with_header(&mut sink, true).unwrap();
             let mut buf = Vec::new();
-            crate::tape::encode_record_slices_full(
-                crate::tape::RecordKind::Event,
-                0,
-                5,
-                3,
-                r.kind(),
-                0,
-                &slot,
-                None,
-                &[],
-                &[],
-                0.0,
-                &mut buf,
-            )
-            .unwrap();
+            crate::tape::TapeRecordBuilder::new(crate::tape::RecordKind::Event, 5)
+                .tenant(3)
+                .stream(r.kind())
+                .features(&slot)
+                .encode_into(&mut buf)
+                .unwrap();
             w.write_raw_record(&buf).unwrap();
         }
         let js = shard_json(&sink, &s, 10).unwrap();

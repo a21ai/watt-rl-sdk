@@ -16,7 +16,7 @@ structure end to end today.
 | 7 | 3:1 hybrid DeltaNet + sliding-window attention (§5D), rung 3 | Built | Yes (`attn_every`, `attn_window`) | |
 | 8 | Sparse MoE FFN top-1/top-2 (§5C), rung 4 | Built (routed + shared expert) | **Partial**: `moe_experts` / `moe_top_k` yes, `moe_shared_expert` **missing** in MC + train | |
 | 9 | Fixed looped recurrence `T=2..4` (§5A) | Built | Yes (`--loops`) | |
-| 10 | Adaptive-depth early exit (§5A) | Built: `ComputeBudget::adaptive`, `step_adaptive` | n/a (inference) | |
+| 10 | Adaptive-depth early exit (§5A) | Removed (Mind always ran a fixed tick); DeltaNet PonderNet halting kept (`step_halting`) | n/a (inference) | |
 | 11 | `EnsemblePolicy` LCB (§5B) | Built | n/a | |
 | 12 | Two-speed System 1 → System 2 (§1 [5], §5B) | **New**: `SurpriseGate` (std / LCB trigger + wake budget) | n/a | Was app-layer only |
 | 13 | Beam / rollout search inside the WM ensemble (§2 stage 3b) | **New**: `WorldModelEnsembleEnv` + `plan_rollouts` (summed ensemble LCB) | n/a | `best_of_k_lookahead` (critic) already existed |

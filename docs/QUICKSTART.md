@@ -114,7 +114,8 @@ after an aggregate).
 | `occurs(K::X).between(off, d)` | bool: an `X` in `[t+off, t+off+d]` | |
 | `occurs(K::X).where_("field", C::V)` / `.where_("flag", true)` / `.where_gt("f", v)` / `.where_lt("f", v)` | filter the pattern: a category variant, a bool `true`/`false`, a number bound | |
 | `occurs(..).within(d).count()` | number: how many | |
-| `value("f").sum()` / `.mean()` / `.max()` / `.min()` / `.last()` then `.over(d)` / `.until(K::Y)` / `.between(..)` | number | `toys/quantile.rs` |
+| `value("f").sum()` / `.mean()` / `.max()` / `.min()` / `.last()` then `.over(d)` / `.until(K::Y)` / `.between(..)` | number: `f` over **every** event in the window, whatever its kind | `toys/quantile.rs` |
+| `value("f").on(K::X)` / `.where_("field", C::V)` / `.where_gt("f", v)` / `.where_lt("f", v)` | number: only `X` events, or only events matching the filter (e.g. revenue of purchases only) | `toys/declarations.rs` |
 | `... .quantiles(&[0.1, 0.5, 0.9])` | number as a calibrated band (levels in (0,1), increasing) | `toys/quantile.rs` |
 | `... .at(K::X)` | only `X` events are decision points (get a label) | |
 | `... .unless(K::Z)` | 0 if a `Z` occurs **anywhere** in the window, before or after the `X` (a veto). For "X unless Z happens first" use `occurs(K::X).until(K::Z)` | |
@@ -136,14 +137,21 @@ Project::new("acme-trader", "Trader")
     .scope(Scope::Global)                             // Entity (default) | Group | Global
     .simulator("acme-amm")                            // a ppo-cabi cartridge is the env
     .reward_terms(&["pnl", "fees"])
-    .curriculum("vol", 0.02, 0.005, 0.08)             // name, center, lo, hi
+    .curriculum("vol_bp", 200.0, 50.0, 800.0)         // name, center, lo, hi (integers: see below)
     .latency(ms(2))
 ```
+
+The cartridge ABI passes one `i32 param0`, so `.curriculum(name, center, lo, hi)` maps to
+the levels `lo`, `center` and `hi` of the **first** parameter, each rounded to the nearest
+integer (duplicates dropped): `(200.0, 50.0, 800.0)` runs `param0` 50, 200 and 800. Scale the
+parameter so the three values are distinct integers (basis points above, not `0.005..0.08`,
+which all round to 0); `watt-rl sim` warns when rounding merges levels.
 
 With `.global(..)` the project type is `Project<&[E], watt::Global<&[E]>>`. Factored
 (multi-discrete) acts: `.factored_act(name, K::X, &[watt::factor("side", &[..]), ..], reward)`.
 Bad declarations (unknown field, quantiles on a bool, decreasing levels, an unnamed
-simulator, a simulator with no act) fail at spec time with a message; see
+simulator, a simulator with no act) fail at spec time with a message that names the head
+and the valid names (``spec.outcomes[spend_2d]: unknown field `nope` (fields: ...)``); see
 `toys/declarations.rs`.
 
 ## 3. The binary and the offline build
@@ -265,7 +273,8 @@ cargo install --git https://github.com/a21ai/watt-rl-sdk.git watt-client --bin w
 `watt-rl` reads your spec and tape (local) or calls Watt (remote). It never trains or
 promotes by itself. `watt-rl --help` lists every command, `watt-rl <command> --help` one.
 **Every command takes `--json`**: the result as JSON on stdout (errors as
-`{"error":"..."}`, non-zero exit); without it, the same result as text. Local commands need
+`{"error":"..."}` on stdout only, non-zero exit); without it, the same result as text, errors
+on stderr. Timestamps show as `ts_ms` and, in `timeline` and `export`, also as UTC ISO `ts`. Local commands need
 `--tape <dir>` (the `.wt02` shards) and `--spec <spec.json>` (section 3); remote ones the API
 key and `WATT_BASE_URL`.
 
@@ -278,48 +287,68 @@ watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list
     one entity's events with every head's label; --list: entity ids and event counts
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
     label coverage and mean of an outcome query
-watt-rl relabel --tape <dir> --spec <spec.json>
-    label counts per head under the current spec (no training)
-watt-rl export --tape <dir> --spec <spec.json> --sample N
-    N evenly spaced records, fields decoded
-watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N] [--max-steps S] [--seed S] [--prefix watt_env] [--obs-dim D] [--param0 P]
-    run the simulator cartridge per curriculum level; reward stats
-watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N]
+watt-rl relabel --tape <dir> --spec <spec.json> [--strict]
+    label counts per head under the current spec (no training); --strict: exit non-zero on any warning
+watt-rl export --tape <dir> --spec <spec.json> [--sample N (10)]
+    N evenly spaced records, fields decoded, with feature_names for the slot
+watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
+    run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
+watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
-watt-rl audit --job <id> | --eval <eval.json> [--top K] [--outcome NAME]
+watt-rl audit --job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]
     a job's top lockbox disagreements, worst first
 watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]
-    per-capability score deltas of two runs (run or job ids)
+    per-capability score deltas of two runs (run or job ids), and which is better
 watt-rl status <project>
-    the project view from Mission Control
+    the project view from Mission Control (text: a summary; --json: all of it)
 watt-rl try <project> --outcome 'name=<query>' [--reward 'act=<query>']
     preview an outcome/reward edit on Watt
-watt-rl train <project> --model M [--jobs N]
+watt-rl train <project> --model M [--jobs N (1)]
     submit the planner's best jobs (until Watt auto-trains on sync)
 watt-rl backtest <project> <outcome>
     backtest an outcome on Watt
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator key; ledgered)
-Every command takes --json (errors too: {"error":...}, non-zero exit).
+Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
 ```
 
 **`outcome try` grammar.** The query is the text form of an outcome: paste the Rust builder
-call, or write it short.
+call as written (durations like `hours(24)` included; `.quantiles(..)` is ignored with a note),
+or write it short. It is checked against the spec exactly as the build checks it: an unknown
+kind or field, or a filter that does not fit its field's type, is an error listing the valid
+names, never a silent constant label.
 
 | Write | Same as (Rust) | Notes |
 |---|---|---|
 | `occurs(Booked)` / `occurs(Kind::Booked)` | `occurs(Kind::Booked)` | kinds and fields bare, quoted or as `Type::Name` |
-| `value(amount).sum()` / `.mean()` / `.max()` / `.min()` / `.last()` | `value("amount").sum()` | |
-| `.within(4h)`, `.over(1d)`, `.between(1h,1d)` | `.within(hours(4))`, `.over(days(1))` | durations `30s`, `15m`, `4h`, `7d`, `500ms`; `.over` = `.within` |
+| `value(amount).sum()` / `.mean()` / `.max()` / `.min()` / `.last()` | `value("amount").sum()` | every event in the window |
+| `value(amount).on(Purchase)`, `value(amount).where_(channel, Sms)` | `value("amount").on(Kind::Purchase)`, `.where_("channel", Channel::Sms)` | only `Purchase` events, or only matching ones (`.where_gt`, `.where_lt` too) |
+| `.within(4h)`, `.over(1d)`, `.between(1h,1d)` | `.within(hours(4))`, `.over(days(1))` | durations `30s`, `15m`, `4h`, `7d`, `500ms` or `secs(30)`, `minutes(15)`, `hours(4)`, `days(7)`, `ms(500)`; `.over` = `.within` |
 | `.until(Close)`, `.at(Inbound)`, `.unless(Declined)`, `.count()` | the same calls | |
-| `.where_(channel, Sms)`, `.where_(vip, true)`, `.where_gt(amount, 4)`, `.where_lt(amount, 4)` | the same calls | also `occurs(Msg.where(channel==Sms,amount>4))` |
-| *(no `.quantiles(..)`)* | `.quantiles(&[..])` | a head option, not part of the labels |
+| `.where_(channel, Sms)`, `.where_(vip, true)`, `.where_gt(amount, 4)`, `.where_lt(amount, 4)` | the same calls | also `occurs(Msg.where(channel==Sms,amount>4)).within(1d)` |
+| *(ignored)* | `.quantiles(&[..])` | a head option, not part of the labels |
 
 The echo prints the query as you typed it. A head whose labels cannot train it (0 labels, a
 bool head with one class) gets a `warning` in `outcome try` and `relabel`, with the likely
 cause, e.g. `window 20d > tape span 13.5d: every label is masked or incomplete`.
+`relabel --strict` exits non-zero on any warning (a CI gate); `--local` prints the same
+warnings after building.
+
+```sh
+watt-rl outcome try --tape tape --spec tape/spec.json 'occurs(Msg.where(channel==Sms,amount>4)).within(1d)'
+watt-rl outcome try --tape tape --spec tape/spec.json 'occurs(Kind::Booked).where_("vip", true).within(hours(24)).at(Kind::Inbound)'
+watt-rl outcome try --tape tape --spec tape/spec.json 'value(amount).on(Purchase).sum().over(2d).at(View)'
+watt-rl outcome try --tape tape --spec tape/spec.json 'value("amount").sum().over(days(2)).quantiles(&[0.1, 0.9])'
+```
+
+**`export` features.** `features` is the model's input slot for the event and
+`feature_names` names each position: `amount(symlog)` for a number, `vip` for a bool (0/1),
+`channel=Sms` per category variant. An act's own choice field (`coupon` at a `Checkout`) is
+an input like any other field today: the slot carries the choice taken. Checkpoints trained
+with `act_mask = "decision"` zero that field on decision events, so the policy does not read
+the action it is choosing; Mind will apply that mask for you (coming).
 
 **Offline inputs: where they come from.**
 
@@ -329,16 +358,16 @@ cause, e.g. `window 20d > tape span 13.5d: every label is masked or incomplete`.
 | `audit --eval <eval.json>` | A job's eval document: `GET /v1/train/jobs/{id}/eval` with your API key. `audit --job <id>` fetches the disagreements directly. |
 | `sim --cartridge <lib>` | Your simulator compiled as a `cdylib` with `export_cabi_env!` (below); the spec names it with `.simulator(..)`. |
 
-A cartridge (`Cargo.toml`: `[lib] crate-type = ["cdylib"]`, dependency
-`watt-rl-sdk = { git = "https://github.com/a21ai/watt-rl-sdk.git" }`):
+A cartridge (`Cargo.toml`: `[lib] crate-type = ["cdylib"]`; the same `watt` dependency as the
+project, nothing else):
 
 ```rust
-use watt_rl_sdk::{export_cabi_env, CartridgeEnv, Rng};
+use watt::{export_cabi_env, CartridgeEnv, Rng}; // also CartridgeMultiEnv, CartridgeStep
 
 pub struct Amm { t: u32 }
 
 impl CartridgeEnv for Amm {
-    fn create(_seed: u64, _param0: i32) -> Self { Self { t: 0 } } // param0: curriculum level
+    fn create(_seed: u64, _param0: i32) -> Self { Self { t: 0 } } // param0: a curriculum level
     fn obs_dim(&self) -> usize { 4 }
     fn num_actions(&self) -> usize { 3 }                          // the act's choices
     fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) { self.t = 0; obs.fill(0.0); }
