@@ -6,6 +6,7 @@
 //! Every `RunStarted` also carries the heuristic planner's prediction for its config
 //! (`heuristic_p_beat`, `heuristic_elo`: `rank_candidates` over the outcomes of strictly
 //! earlier rows), the live path a Meta model must beat, and the planner's logged `propensity`.
+//! A run whose job beat the incumbent also gets a [`Kind::Beat`] event right after its verdict.
 //!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
 //! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
@@ -24,6 +25,11 @@ pub enum Kind {
     Rejected,
     Held,
     Evaluated,
+    /// The run's job beat the incumbent on its lockbox (at its verdict, after it): every
+    /// judged (not failed, not tied) row's `score` minus the rescored incumbent (else the
+    /// baseline, for a first model), direction-signed, is positive. Appended last: the other
+    /// indices never move.
+    Beat,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Arch {
@@ -78,8 +84,8 @@ pub struct Run {
     pub hardware: Hardware,
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
-    /// The heuristic planner's P(promoted) for this run's config, from strictly earlier rows
-    /// (the `promoted` head's live path).
+    /// The heuristic planner's `p_beat` for this run's config, from strictly earlier rows
+    /// (the `beats_incumbent` head's live path).
     pub heuristic_p_beat: Option<f64>,
     /// The heuristic's expected gain `p_beat · E[gain | beat]` (the `elo_gain` head's live
     /// path), from strictly earlier rows.

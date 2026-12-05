@@ -7,10 +7,14 @@ fn builds_and_every_head_labels() {
     let ev = runs(&synthetic());
     let dir = std::env::temp_dir().join(format!("watt_meta_{}", std::process::id()));
     let (spec, tape) = watt_meta::project(&ev).build_local(&dir).unwrap();
-    assert_eq!(spec.head_names(), ["promoted", "elo_gain", "next_config"]);
+    assert_eq!(
+        spec.head_names(),
+        ["beats_incumbent", "elo_gain", "next_config"]
+    );
     // Pinned: grammar additions must not move existing specs. Moved from b052b2f40c42c4e7 by
-    // the heuristic live fields, `propensity` and the re-added `next_config` act.
-    assert_eq!(spec.version_id(), "bca2e5af17d33873");
+    // the heuristic live fields, `propensity` and the re-added `next_config` act; then from
+    // bca2e5af17d33873 by `beats_incumbent` (replacing `promoted`) and the `Beat` event kind.
+    assert_eq!(spec.version_id(), "9c9283c202dfe0bd");
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
     assert_eq!(live, [Some("heuristic_p_beat"), Some("heuristic_elo")]);
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));

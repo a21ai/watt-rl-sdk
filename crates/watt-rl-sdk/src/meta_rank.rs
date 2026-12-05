@@ -8,6 +8,10 @@
 //! [`rank_candidates`] over the outcomes of strictly earlier rows), the live path a Meta model
 //! must beat, and the planner's logged `propensity`.
 //!
+//! A run whose job beat the incumbent on its lockbox (every judged, non-tied row's margin
+//! over the rescored incumbent, else the baseline, is positive) also gets a `Beat` record
+//! at its verdict's timestamp, right after the verdict: the `beats_incumbent` head's event.
+//!
 //! [`RunRecord`] is plain data: categories are names from [`KINDS`], [`ARCHS`], [`MODES`],
 //! [`HARDWARE`] and [`NEXT_CONFIGS`]. The facade's `watt::ledger::Run` (a derived event with
 //! those variants, in that order) is built from it, and [`RunRecord::event`] encodes it through
@@ -15,9 +19,11 @@
 
 use crate::event::{variant_index, DynEvent, Event, EventEntity, Value};
 use crate::mind::{Mind, SHARDS};
+use std::collections::HashMap;
 use watt_train_schema::control::{run_key, LedgerRow, Verdict};
 use watt_train_schema::meta::{
     ledger_runs, outcomes_from_rows, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome,
+    LedgerRun,
 };
 use watt_train_schema::spec::{EventSchema, ProjectSpec};
 
@@ -30,6 +36,8 @@ pub const KINDS: &[&str] = &[
     "Rejected",
     "Held",
     "Evaluated",
+    // Appended: the indices of the kinds above never move.
+    "Beat",
 ];
 /// Model architectures.
 pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
@@ -74,8 +82,8 @@ pub struct RunRecord {
     pub hardware: &'static str,
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
-    /// The heuristic planner's P(promoted) for this run's config, from strictly earlier rows
-    /// (the `promoted` head's live path).
+    /// The heuristic planner's `p_beat` for this run's config, from strictly earlier rows
+    /// (the `beats_incumbent` head's live path).
     pub heuristic_p_beat: Option<f64>,
     /// The heuristic's expected gain `p_beat · E[gain | beat]` (the `elo_gain` head's live
     /// path), from strictly earlier rows.
@@ -199,6 +207,47 @@ fn heuristic(history: &[ExperimentOutcome], f: &ConfigFeatures) -> (f64, f64) {
         })
 }
 
+/// Which jobs (by [`run_key`]: a packed job's candidates are separate) beat the incumbent.
+///
+/// A row's margin is [`LedgerRun::gain`]: `score − incumbent_score` (the champion rescored on
+/// the same lockbox), else `score − baseline` (a first model), sign-flipped when lower is
+/// better. A row is judged when it did not fail and has a finite, non-zero margin: an exact
+/// tie (a constant or one-class head scoring the incumbent's value, e.g. `0 vs 0`) says
+/// nothing either way, and counting it as a loss would veto every beat of a job carrying one.
+/// A job beats when it has at least one judged row and every judged row (one per capability)
+/// has a margin `> 0`: a candidate that wins one head and loses another did not beat the
+/// incumbent. A row without a job key is its own job.
+fn job_beats(runs: &[LedgerRun<'_>]) -> HashMap<String, bool> {
+    let mut jobs: HashMap<String, bool> = HashMap::with_capacity(runs.len());
+    for r in runs {
+        let Some(gain) = margin(r) else {
+            continue;
+        };
+        let key = run_key(r.row);
+        if key.is_empty() {
+            continue;
+        }
+        let beat = jobs.entry(key).or_insert(true);
+        *beat &= gain > 0.0;
+    }
+    jobs
+}
+
+/// A judged row's margin ([`job_beats`]).
+fn margin(r: &LedgerRun<'_>) -> Option<f64> {
+    let judged = r.row.verdict != Some(Verdict::Failed);
+    r.gain.filter(|g| judged && g.is_finite() && *g != 0.0)
+}
+
+/// Whether `r`'s job beat the incumbent ([`job_beats`]).
+fn beats(jobs: &HashMap<String, bool>, r: &LedgerRun<'_>) -> bool {
+    let key = run_key(r.row);
+    if key.is_empty() {
+        return margin(r).is_some_and(|g| g > 0.0);
+    }
+    jobs.get(&key).copied().unwrap_or(false)
+}
+
 /// Ledger rows (any order) as records in stream order.
 ///
 /// The heuristic fields are causal: each run's come from [`outcomes_from_rows`] over the rows
@@ -215,7 +264,9 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
     all.sort_by_key(|r| r.ts_ms);
     let mut out = Vec::with_capacity(rows.len() * 2);
     let mut history: (usize, Vec<ExperimentOutcome>) = (0, outcomes_from_rows(&[]));
-    for r in ledger_runs(rows) {
+    let runs = ledger_runs(rows);
+    let jobs = job_beats(&runs);
+    for r in &runs {
         if model.is_some_and(|m| m != r.model) {
             continue;
         }
@@ -273,7 +324,16 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             next: None,
             ..started.clone()
         };
+        // The margin is only known once the job is scored: at the verdict, never earlier. It
+        // adds no Elo (`elo_gain` sums `elo_delta` over the window).
+        let beat = beats(&jobs, r).then(|| RunRecord {
+            kind: "Beat",
+            elo_delta: None,
+            elo_per_gpu_min: None,
+            ..done.clone()
+        });
         out.extend([started, done]);
+        out.extend(beat);
     }
     out
 }

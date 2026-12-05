@@ -1493,6 +1493,52 @@ mod cli {
         );
     }
 
+    /// A packed job (`candidates` on its entry): each candidate an indented row under it, its
+    /// feature from its name.
+    #[test]
+    fn train_lists_a_packed_jobs_candidates() {
+        const PACKED: &str = r#"{"ok":true,"jobs":[{"job_id":"2001","name":"toy-pack3","feature":"top","arch":"mingru","hidden":128,"candidates":[{"name":"toy-c0","feature":"top","arch":"mingru","hidden":128},{"name":"toy-c13-moe","feature":"moe","arch":"mingru","hidden":128},{"name":"toy-c17-larger","feature":"larger","arch":"deltanet","hidden":256}]},{"job_id":"2002","name":"toy-c1-moe","feature":"top","arch":"deltanet","hidden":256}],"refused":[],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
+        let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
+            if path == "/v1/projects/toy/train?model=Gen" && m == "op:POST" {
+                json(200, PACKED)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let (ok, text, err) = cli(&["train", "toy", "--model", "Gen"], &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        let cols = |i: usize| lines[i].split_whitespace().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("job_id"), "{text}");
+        assert_eq!(
+            cols(1),
+            ["2001", "top", "mingru", "128", "toy-pack3"],
+            "{text}"
+        );
+        assert!(lines[2].starts_with("  -"), "indented: {text}");
+        assert_eq!(cols(2), ["-", "top", "mingru", "128", "toy-c0"], "{text}");
+        assert_eq!(
+            cols(3),
+            ["-", "moe", "mingru", "128", "toy-c13-moe"],
+            "{text}"
+        );
+        assert_eq!(
+            cols(4),
+            ["-", "larger", "deltanet", "256", "toy-c17-larger"],
+            "{text}"
+        );
+        assert_eq!(
+            cols(5),
+            ["2002", "moe", "deltanet", "256", "toy-c1-moe"],
+            "{text}"
+        );
+        assert_eq!(lines[6], "follow: watt-rl runs toy --model Gen");
+    }
+
     #[test]
     fn try_trains_on_an_edited_spec_that_never_promotes() {
         let base = spec();

@@ -1117,15 +1117,24 @@ fn train_text(v: &Value, out: &mut String) {
             .and_then(|n| watt_rl_sdk::planner::Feature::of_name(&n))
             .map_or_else(|| "top".to_string(), |f| f.suffix().to_string())
     };
-    let cells: Vec<Vec<String>> = jobs
-        .iter()
-        .map(|j| {
-            header
-                .iter()
-                .map(|k| if k == "feature" { feature(j) } else { s(j, k) })
-                .collect()
-        })
-        .collect();
+    let row = |j: &Value, job_id: Option<&str>| -> Vec<String> {
+        header
+            .iter()
+            .map(|k| match (k.as_str(), job_id) {
+                ("feature", _) => feature(j),
+                ("job_id", Some(id)) => id.to_string(),
+                _ => s(j, k),
+            })
+            .collect()
+    };
+    // A packed job trains several candidates in one run: each is an indented row under it.
+    let mut cells: Vec<Vec<String>> = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        cells.push(row(j, None));
+        if let Some(Value::Arr(candidates)) = field(j, "candidates") {
+            cells.extend(candidates.iter().map(|c| row(c, Some("  -"))));
+        }
+    }
     if cells.is_empty() {
         out.push_str("no jobs started\n");
     } else {

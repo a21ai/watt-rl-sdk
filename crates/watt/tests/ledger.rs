@@ -13,8 +13,8 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
     Project::new("runs-test", "Runs")
         .events(runs)
         .outcome(
-            "promoted",
-            occurs(Kind::Promoted)
+            "beats_incumbent",
+            occurs(Kind::Beat)
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
                 .live("heuristic_p_beat"),
@@ -52,8 +52,19 @@ fn ledger_to_events() {
     use NextConfig::{Bigger, SameMoreEpochs, Smaller};
     let rows = parse_ledger_rows(&ledger_json(&synthetic())).unwrap();
     let ev = runs(&rows);
-    assert_eq!(ev.len(), 2 * 120);
+    // In the synthetic ledger exactly the promoted runs score above the incumbent.
+    let beats = ev.iter().filter(|e| e.kind == Kind::Beat).count();
+    assert_eq!(
+        beats,
+        ev.iter().filter(|e| e.kind == Kind::Promoted).count()
+    );
+    assert_eq!(ev.len(), 2 * 120 + beats);
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
+    // Each Beat right after its verdict, at the same timestamp, adding no Elo.
+    for (i, e) in ev.iter().enumerate().filter(|(_, e)| e.kind == Kind::Beat) {
+        assert_eq!((ev[i - 1].kind, ev[i - 1].ts_ms), (Kind::Promoted, e.ts_ms));
+        assert_eq!((e.elo_delta, e.elo_per_gpu_min), (None, None));
+    }
     let started: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::RunStarted).collect();
     assert_eq!(started.len(), 120);
     assert!(started.iter().all(|e| e.hidden.is_some() && e.lr.is_some()));
@@ -89,7 +100,10 @@ fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
     let rows = synthetic();
     let ev = runs(&rows);
     let outcomes = outcomes_from_rows(&rows);
-    let done: Vec<&Run> = ev.iter().filter(|e| e.kind != Kind::RunStarted).collect();
+    let done: Vec<&Run> = ev
+        .iter()
+        .filter(|e| !matches!(e.kind, Kind::RunStarted | Kind::Beat))
+        .collect();
     assert_eq!(done.len(), outcomes.len(), "one job per row");
     let mut by_ts: Vec<&LedgerRow> = rows.iter().collect();
     by_ts.sort_by_key(|r| r.ts_ms);
@@ -111,9 +125,13 @@ fn build_local_spec_and_labels() {
     let (spec, tape) = per_run(&ev).build_local(&dir).unwrap();
     spec.validate().unwrap();
     assert_eq!(spec.latency_us, Some(50_000));
-    assert_eq!(spec.head_names(), ["promoted", "elo_gain", "next_config"]);
+    assert_eq!(
+        spec.head_names(),
+        ["beats_incumbent", "elo_gain", "next_config"]
+    );
     assert_eq!(tape.n_entities, 3);
-    assert_eq!(tape.n_records(), 240);
+    let beats = ev.iter().filter(|e| e.kind == Kind::Beat).count();
+    assert_eq!(tape.n_records(), 240 + beats as u64);
 
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     assert_eq!(labels.len(), 3);
@@ -124,17 +142,17 @@ fn build_local_spec_and_labels() {
             .filter(|e| watt::Event::entity(*e) == *entity)
             .map(|e| &e.kind)
             .collect();
-        let HeadLabels::Outcome(promoted) = &heads[0] else {
+        let HeadLabels::Outcome(beat) = &heads[0] else {
             panic!("outcome head")
         };
-        assert_eq!(promoted.len(), kinds.len());
-        for (k, l) in kinds.iter().zip(promoted) {
+        assert_eq!(beat.len(), kinds.len());
+        for (k, l) in kinds.iter().zip(beat) {
             if **k != Kind::RunStarted {
                 assert_eq!(*l, None, "only RunStarted is a decision point");
             }
         }
-        pos += promoted.iter().filter(|l| **l == Some(1.0)).count();
-        neg += promoted.iter().filter(|l| **l == Some(0.0)).count();
+        pos += beat.iter().filter(|l| **l == Some(1.0)).count();
+        neg += beat.iter().filter(|l| **l == Some(0.0)).count();
         let HeadLabels::Outcome(gain) = &heads[1] else {
             panic!("outcome head")
         };
@@ -147,13 +165,9 @@ fn build_local_spec_and_labels() {
     }
     assert!(
         pos > 0 && neg > 0,
-        "promoted positives {pos}, negatives {neg}"
+        "beats_incumbent positives {pos}, negatives {neg}"
     );
-    let promotions = ev.iter().filter(|e| e.kind == Kind::Promoted).count();
-    assert_eq!(
-        pos, promotions,
-        "each promotion is in exactly one run's window"
-    );
+    assert_eq!(pos, beats, "each Beat is in exactly one run's window");
     assert!(elo > 0, "Elo gained before the next run");
     assert!(
         acts > 0,
@@ -189,7 +203,14 @@ fn cli_local_builds_from_a_ledger_file() {
     let (spec, _) = per_run(&runs(&synthetic()))
         .build_local(&dir.join("tape2"))
         .unwrap();
-    assert_eq!(out, format!("240 records, spec {}", spec.version_id()));
+    let beats = runs(&synthetic())
+        .iter()
+        .filter(|e| e.kind == Kind::Beat)
+        .count();
+    assert_eq!(
+        out,
+        format!("{} records, spec {}", 240 + beats, spec.version_id())
+    );
     let written = std::fs::read_to_string(dir.join("tape").join("spec.json")).unwrap();
     assert_eq!(
         written,
@@ -202,6 +223,83 @@ fn cli_local_builds_from_a_ledger_file() {
         Err("offline".into())
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `Beat` margin: `score − incumbent_score`, else `− baseline` (a first model), signed by
+/// `direction`; a job beats only when every judged (scored, not failed, not tied) row of it
+/// beats, and a packed job's candidates are judged apart.
+#[test]
+fn beat_is_every_judged_row_over_the_incumbent() {
+    use watt_rl_sdk::wire::{Direction, LedgerKind, Verdict};
+    let row = |job: &str, cap: &str, t: i64, score: Option<f64>, inc: Option<f64>| {
+        let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", cap);
+        (r.ts_ms, r.job_id) = (1_000 + t, Some(job.to_string()));
+        (r.score, r.incumbent_score, r.baseline) = (score, inc, Some(0.5));
+        r.direction = Some(Direction::HigherIsBetter);
+        r.verdict = Some(Verdict::Held);
+        r
+    };
+    let mut lower = row("lower", "main", 6, Some(0.4), Some(0.45));
+    lower.direction = Some(Direction::LowerIsBetter);
+    let mut lower_worse = row("lower-worse", "main", 7, Some(0.5), Some(0.45));
+    lower_worse.direction = Some(Direction::LowerIsBetter);
+    let mut failed = row("failed", "main", 8, Some(0.9), Some(0.1));
+    failed.verdict = Some(Verdict::Failed);
+    let mut packed_a = row("packed", "main", 9, Some(0.8), Some(0.7));
+    packed_a.candidate = Some("a".into());
+    let mut packed_b = row("packed", "main", 9, Some(0.6), Some(0.7));
+    packed_b.candidate = Some("b".into());
+    let rows = vec![
+        // First model: no incumbent, judged against the baseline (0.5).
+        row("first", "main", 0, Some(0.6), None),
+        // Held, not promoted, but above the rescored incumbent.
+        row("held", "main", 1, Some(0.75), Some(0.7)),
+        // Above the baseline, below the incumbent.
+        row("below", "main", 2, Some(0.6), Some(0.7)),
+        // Two heads: one wins, one loses.
+        row("mixed", "a", 3, Some(0.8), Some(0.7)),
+        row("mixed", "b", 3, Some(0.6), Some(0.7)),
+        // Two heads, both win; an unscored row and an exact tie are not judged.
+        row("both", "a", 4, Some(0.8), Some(0.7)),
+        row("both", "b", 4, Some(0.75), Some(0.7)),
+        row("both", "c", 4, None, Some(0.7)),
+        row("both", "d", 4, Some(0.0), Some(0.0)),
+        // Only ties: nothing judged, no beat.
+        row("tie", "a", 5, Some(0.5), Some(0.5)),
+        row("unscored", "main", 5, None, None),
+        lower,
+        lower_worse,
+        failed,
+        packed_a,
+        packed_b,
+    ];
+    let ev = runs(&rows);
+    let beat_after = |i: usize| ev.get(i + 1).is_some_and(|e| e.kind == Kind::Beat);
+    let verdicts: Vec<(i64, Option<f64>, bool)> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !matches!(e.kind, Kind::RunStarted | Kind::Beat))
+        .map(|(i, e)| (e.ts_ms - 1_000, e.score, beat_after(i)))
+        .collect();
+    let beat: Vec<(i64, Option<f64>)> = verdicts
+        .iter()
+        .filter(|v| v.2)
+        .map(|v| (v.0, v.1))
+        .collect();
+    assert_eq!(
+        beat,
+        [
+            (0, Some(0.6)),
+            (1, Some(0.75)),
+            (4, Some(0.8)),
+            (4, Some(0.75)),
+            (4, None),
+            (4, Some(0.0)),
+            (6, Some(0.4)),
+            (9, Some(0.8)),
+        ],
+        "{verdicts:?}"
+    );
 }
 
 #[test]
@@ -339,6 +437,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// `Run`s, `history` = the model's runs, `outcomes` = `outcomes_from_rows(rows)`): pinned bits
 /// of all 42 scores (3 models x 14 candidates) captured from it on the synthetic ledger with
 /// `synthetic_champion`. The ranker gives the same scores and plugs into `plan_with`.
+/// Re-pinned when the history gained `Beat` events (the champion replays them): with them
+/// suppressed the old pin (first bits 13_844_148_736_889_978_880.., fnv 0xbc2a_3a04_a3cf_f60d)
+/// still holds, so the new `Kind` variant and head name move no score by themselves.
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -359,13 +460,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_844_148_736_889_978_880,
-            13_844_160_654_887_354_368,
-            13_844_449_780_274_561_024,
-            13_844_140_852_940_636_160
+            13_844_149_792_915_062_784,
+            13_844_161_724_334_211_072,
+            13_844_450_882_470_543_360,
+            13_844_141_909_502_590_976
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xbc2a_3a04_a3cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x992c_59c3_83cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -446,13 +547,14 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         "{seen_next:?}"
     );
     // runs() pinned: slots, entities, timestamps and kinds (re-pinned when elo_delta moved to
-    // chained intelligence-Elo units, the heuristic's units).
+    // chained intelligence-Elo units, the heuristic's units; then for the 27 appended `Beat`
+    // events: the 240 others still hash to 0x7b26_0660_7bd9_e61c).
     let h = ev.iter().fold(FNV, |h, e| {
         let mut s = vec![0f32; Run::OBS_DIM];
         e.encode(&mut s);
         let tail = [e.entity(), e.ts_ms().cast_unsigned(), u64::from(e.kind())];
         fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
     });
-    assert_eq!((ev.len(), h), (240, 0x7b26_0660_7bd9_e61c));
+    assert_eq!((ev.len(), h), (267, 0x7491_6952_fb21_2342));
     let _ = std::fs::remove_dir_all(&dir);
 }
