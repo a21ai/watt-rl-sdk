@@ -70,6 +70,7 @@ default, live names) from the ledger + spec; MC, CLI and Grafana render it, none
 | Teacher stopgaps 1f8fa5d2 drop-on-mismatch, 4dec97c0 leading-slot fallback | name-keyed inputs (§1) | in watt-train, ~80 |
 | Per-candidate even-share deadline (keep process isolation) | no hand budget: candidates run to the job deadline, a candidate's cost enters the planner's cost model | in watt-train/MC, ~40 |
 | Fixed ε: 0.3 (watt-meta), 0.05 (Volta/Ampere); `Explore{eps,temperature}` | Thompson sampling: draw each candidate's value from the planner's posterior, take top-K | in MC ~20; SDK `meta.rs:1102-1145` ~45 → ~15 |
+| Reserved `-sim` candidate per sweep (`Feature::Sim`, `46f9c62`): a fixed allocation | `sim` as one knob of the factored `next_config`, chosen by Meta with its logged propensity (the learned policy decides how often to use the simulator) | SDK `meta.rs` Feature::Sim reservation ~15 |
 | ≥30/class floor + 35% cap | rolling-origin + lineage cutoffs (§2) | SDK ~150 (counted in §2) |
 
 ## 5. SDK-side hand rules found
