@@ -477,7 +477,7 @@ impl DeltaNetPolicy {
                 let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
                 let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
                 for i in 0..d {
-                    q_buf[i] = q_raw[i] * inv_sqrt_d;
+                    q_buf[i] = q_raw[i].tanh() * inv_sqrt_d;
                     k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
                     sk_buf[i] = 0.0;
                 }
@@ -1221,7 +1221,7 @@ mod tests {
                 let mut o_j = 0.0f32;
                 for i in 0..d {
                     let k_i = proj[hidden + h * d + i].tanh() * inv_sqrt_d;
-                    let q_i = proj[h * d + i] * inv_sqrt_d;
+                    let q_i = proj[h * d + i].tanh() * inv_sqrt_d;
                     let s_new = s_state[s_base + i * d + j] * g + k_i * delta_j;
                     s_state[s_base + i * d + j] = s_new;
                     o_j += s_new * q_i;
