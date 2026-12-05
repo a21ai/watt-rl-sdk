@@ -294,11 +294,12 @@ fn toy_head_changes() {
     );
     assert_eq!(decide(&same.eval).kind, DecisionKind::Promote);
 
-    // (a) `spend` dropped: the old failure was loading the champion with this spec.
+    // (a) `spend` dropped: self-describing Mind loads the 3-head champion directly on the
+    // serving spec `a` without needing the champion's old spec.
     let mut a = gen1();
     a.outcomes.remove(1);
-    let err = Mind::new(&a, &a, &champ, 64).err().unwrap().to_string();
-    assert!(err.contains("champion has 3 heads"), "{err}");
+    let m = Mind::new(&a, &champ, 64).unwrap();
+    assert!(m.head("booked").is_some() && m.act("reply_channel").is_some());
     let ev = eval_in_job(&champ_spec, &champ, &a);
     assert_eq!(ev.champion.len(), 2);
     assert!(ev.champion.iter().all(Option::is_some));

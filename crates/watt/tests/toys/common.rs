@@ -268,7 +268,7 @@ pub fn champion(spec: &ProjectSpec) -> Vec<u8> {
         });
     let heads: Vec<(usize, &str)> = heads
         .chain(spec.acts.iter().map(|a| (a.width(), "discrete")))
-        .chain(spec.ranks.iter().map(|_| (1, "continuous")))
+        .chain(spec.ranks.iter().map(|_| (1, "rank")))
         .collect();
     let mut tensors = vec![
         (

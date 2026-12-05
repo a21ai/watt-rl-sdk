@@ -17,7 +17,8 @@
 //! (`Project::sync`) and the runtime (`Mind::observe`).
 
 use watt_train_schema::hash::{fnv1a_64, fnv1a_extend, FNV_OFFSET};
-use watt_train_schema::spec::{EventSchema, FieldSpec, FieldType};
+use watt_train_schema::json::{self, Value as Json};
+use watt_train_schema::spec::{EventSchema, FieldSpec, FieldType, RowFormat};
 
 /// `sign(x) · ln(1 + |x|)`.
 #[inline]
@@ -241,8 +242,7 @@ pub trait Event {
     fn group(&self) -> Option<u64> {
         None
     }
-    /// A project-wide record (tape flag `GLOBAL`): `Mind::observe` routes it to
-    /// `Mind::observe_global`.
+    /// A project-wide record (tape flag `GLOBAL`).
     fn global(&self) -> bool {
         false
     }
@@ -462,6 +462,103 @@ impl Event for DynEvent {
     }
     fn global(&self) -> bool {
         self.global
+    }
+}
+
+/// One JSONL row encoded by `schema` and `fmt`: `kind`, `ts_ms`, entity key from `fmt.entities`
+/// (hashed as `"<key>:<id>"`; none = global), optional group key `fmt.group`, and every schema
+/// field by name. Shared by [`crate::mind::Mind::observe_json`] and `watt::rows::parse_row`.
+///
+/// # Errors
+/// Not a JSON object, a missing or unknown `kind`, a missing or non-integer `ts_ms`, several
+/// entity keys, a bad id, or a field value of the wrong type or variant.
+pub fn parse_row(schema: &EventSchema, fmt: &RowFormat, line: &str) -> Result<DynEvent, String> {
+    let Json::Obj(row) = json::parse(line).map_err(|e| e.to_string())? else {
+        return Err("not a JSON object".into());
+    };
+    let get = |k: &str| row.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let kind = match get("kind") {
+        Some(Json::Str(k)) => k.as_str(),
+        Some(v) => return Err(format!("`kind` must be a kind name, got {}", v.kind())),
+        None => return Err("missing `kind`".into()),
+    };
+    let ts_ms = match get("ts_ms") {
+        Some(Json::Num(n)) => n
+            .parse::<i64>()
+            .map_err(|_| format!("`ts_ms` must be integer milliseconds, got {n}"))?,
+        Some(v) => return Err(format!("`ts_ms` must be a number, got {}", v.kind())),
+        None => return Err("missing `ts_ms`".into()),
+    };
+    let mut entity = None;
+    for key in &fmt.entities {
+        if let Some(id) = json_id(get(key), key)? {
+            if entity.is_some() {
+                let keys: Vec<_> = fmt.entities.iter().map(|k| format!("`{k}`")).collect();
+                return Err(format!("give one of {}, not several", keys.join(", ")));
+            }
+            entity = Some(fnv1a_64(format!("{key}:{id}").as_bytes()));
+        }
+    }
+    let mut values: Vec<(&str, Value<'_>)> = Vec::with_capacity(schema.fields.len());
+    let mut text = None;
+    for f in &schema.fields {
+        let Some(v) = get(&f.name) else { continue };
+        let bad = || format!("field `{}` is {}, got {}", f.name, f.ty.as_str(), v.kind());
+        let value = match (f.ty, v) {
+            (_, Json::Null) => continue,
+            // Read as f32 like the derive's `f32` field (serde's f64-then-cast).
+            (FieldType::Number, Json::Num(n)) => {
+                let x: f64 = n.parse().map_err(|_| bad())?;
+                Value::Number(f64::from(x as f32))
+            }
+            (FieldType::Bool, Json::Bool(b)) => Value::Bool(*b),
+            (FieldType::Category, Json::Str(s)) => Value::Category(s),
+            (FieldType::Text, Json::Arr(q)) => {
+                let q: Result<Vec<i8>, _> = q
+                    .iter()
+                    .map(|x| match x {
+                        Json::Num(n) => n.parse::<i8>().map_err(|_| bad()),
+                        _ => Err(bad()),
+                    })
+                    .collect();
+                let q = q?;
+                if q.len() != f.width as usize {
+                    return Err(format!(
+                        "field `{}` is {} i8 values wide, got {}",
+                        f.name,
+                        f.width,
+                        q.len()
+                    ));
+                }
+                text = Some(q);
+                continue;
+            }
+            _ => return Err(bad()),
+        };
+        values.push((&f.name, value));
+    }
+    let mut ev = DynEvent::new(schema, entity.unwrap_or(0), ts_ms, kind, &values)?;
+    ev.global = entity.is_none();
+    ev.group = match &fmt.group {
+        Some(g) => json_id(get(g), g)?.map(|id| fnv1a_64(id.as_bytes())),
+        None => None,
+    };
+    if let Some(q) = text {
+        ev = ev.with_text(1.0 / 127.0, &q);
+    }
+    Ok(ev)
+}
+
+/// A string id (a number is its decimal text), or absent.
+fn json_id<'a>(v: Option<&'a Json>, key: &str) -> Result<Option<&'a str>, String> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) if !s.is_empty() => Ok(Some(s)),
+        Some(Json::Num(n)) => Ok(Some(n)),
+        Some(v) => Err(format!(
+            "`{key}` must be a non-empty string id, got {}",
+            v.kind()
+        )),
     }
 }
 

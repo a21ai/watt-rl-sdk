@@ -315,7 +315,7 @@ fn node_role_never_reads_the_logged_choice_or_propensity() {
     let entity = rows[at].entity();
     let outputs = |ev: &[FleetEvent], extra: &[(String, String)]| {
         let champion = synthetic_champion(&spec, extra);
-        let mind = Mind::new(&spec, &spec, &champion, 64).unwrap();
+        let mind = Mind::new(&spec, &champion, 64).unwrap();
         let mut ticks = ticks.iter().peekable();
         for e in &ev[..=at] {
             while let Some(t) = ticks.next_if(|t| t.ts_ms <= e.ts_ms) {

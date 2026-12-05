@@ -1,13 +1,4 @@
-//! Small zero-allocation math helpers: branchless clamp, binary head probability,
-//! and symlog/symexp.
-
-/// Branchless clamp (`x.max(lo).min(hi)`) compiling to 2 single-cycle NEON/SSE
-/// min/max instructions without `f32::clamp`'s NaN panic/branch checks.
-#[inline(always)]
-#[must_use]
-pub fn fclamp(x: f32, lo: f32, hi: f32) -> f32 {
-    x.max(lo).min(hi)
-}
+//! Small zero-allocation math helpers: binary head probability and symlog/symexp.
 
 /// Probability of class 1 from a head's raw output: softmax over 2 logits, sigmoid of 1.
 #[inline]

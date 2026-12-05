@@ -276,7 +276,7 @@ fn toy_rank_ips_targets_are_not_inputs() {
     // Served: identical with the targets filled or zeroed, different with an input zeroed.
     let bytes = champion(&spec);
     let run = |edit: &dyn Fn(&Ev) -> Ev| -> Vec<u32> {
-        let mind = Mind::new(&spec, &spec, &bytes, 1024).unwrap();
+        let mind = Mind::new(&spec, &bytes, 1024).unwrap();
         let head = mind.head("take").unwrap();
         rows.iter()
             .take(2000)

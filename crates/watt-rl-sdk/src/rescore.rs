@@ -155,11 +155,10 @@ pub fn champion_rescore(
     // unevenly, so room for all of them in every shard (a lockbox is small).
     let mind = Mind::new(
         candidate_spec,
-        champion_spec,
         champion,
         (tenants.len() + 1) * crate::mind::SHARDS,
     )
-    .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
+    .map_err(|e| format!("champion does not load: {e}"))?;
 
     let names = candidate_spec.head_names();
     let n_out = candidate_spec.outcomes.len();

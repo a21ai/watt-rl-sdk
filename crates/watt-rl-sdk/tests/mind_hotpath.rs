@@ -7,7 +7,7 @@ use std::time::Instant;
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{write_category, Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::Mind;
-use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
+use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy, Rng};
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
 #[global_allocator]
@@ -114,16 +114,12 @@ fn spec() -> ProjectSpec {
     }
 }
 
-fn champion(hidden: usize, scale: f32) -> Vec<u8> {
+fn champion_with_heads(hidden: usize, heads: Vec<DecisionHead>) -> Vec<u8> {
     let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
         (0..n)
             .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
             .collect()
     };
-    let heads = vec![
-        DecisionHead::new("alert", 2, hidden, w(2 * hidden, scale, 1), vec![0.0, 0.1]).unwrap(),
-        DecisionHead::new("reply", 2, hidden, w(2 * hidden, 0.5, 2), vec![0.0, 0.0]).unwrap(),
-    ];
     MultiHeadPolicy::new(
         3,
         hidden,
@@ -141,6 +137,35 @@ fn champion(hidden: usize, scale: f32) -> Vec<u8> {
     )
     .unwrap()
     .to_safetensors_bytes(&spec().input_schema())
+}
+
+fn champion(hidden: usize, scale: f32) -> Vec<u8> {
+    let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
+            .collect()
+    };
+    let heads = vec![
+        DecisionHead::with_kind(
+            "alert",
+            HeadKind::BinarySigmoid,
+            2,
+            hidden,
+            w(2 * hidden, scale, 1),
+            vec![0.0, 0.1],
+        )
+        .unwrap(),
+        DecisionHead::with_kind(
+            "reply",
+            HeadKind::Discrete,
+            2,
+            hidden,
+            w(2 * hidden, 0.5, 2),
+            vec![0.0, 0.0],
+        )
+        .unwrap(),
+    ];
+    champion_with_heads(hidden, heads)
 }
 
 fn row(i: i64, entities: u64) -> Row {
@@ -162,8 +187,8 @@ fn row(i: i64, entities: u64) -> Row {
 }
 
 #[test]
-fn handles_heads_hot_swap_and_ring() {
-    let mind = Mind::new(&spec(), &spec(), &champion(8, 0.8), 64).unwrap();
+fn handles_heads_hot_swap_and_stats() {
+    let mind = Mind::new(&spec(), &champion(8, 0.8), 64).unwrap();
     let alert = mind.head("alert").unwrap();
     let reply = mind.act("reply").unwrap();
     assert!(mind.head("reply").is_none() && mind.act("alert").is_none());
@@ -179,27 +204,93 @@ fn handles_heads_hot_swap_and_ring() {
     mind.observe(&r).unwrap();
     assert!((mind.p(alert, 1).unwrap() - p1).abs() > 1e-7);
     // Hot swap restarts state.
-    let g = mind.install(&spec(), &champion(8, -0.8)).unwrap();
+    let g = mind.install(&champion(8, -0.8)).unwrap();
     assert_eq!(mind.generation(), g);
     mind.observe(&row(1, 10)).unwrap();
     assert!(mind.p(alert, 2).is_none(), "states restart on install");
-    // A champion whose heads do not match the spec is refused.
-    let mut bad = spec();
-    bad.acts.clear();
-    assert!(Mind::new(&bad, &bad, &champion(8, 0.8), 64).is_err());
-    let mut samples = Vec::new();
-    mind.drain(&mut samples);
-    assert_eq!(samples.len(), 3);
-    assert_eq!(samples[2].generation, g);
-    samples.clear();
-    mind.drain(&mut samples);
-    assert!(samples.is_empty());
+    // Bad checkpoint is refused and increments install_err.
+    assert!(mind.install(b"junk").is_err());
+    assert!(Mind::new(&spec(), b"junk", 64).is_err());
+    let stats = mind.stats();
+    assert_eq!(stats.generation, g);
+    assert_eq!(stats.events_observed, 3);
+    assert_eq!(stats.install_ok, 1);
+    assert_eq!(stats.install_err, 1);
+    assert!(stats.last_install_ms > 0);
+}
+
+#[test]
+fn hot_reload_adds_removes_and_reorders_heads_with_zero_downtime() {
+    let h = 8;
+    let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
+            .collect()
+    };
+    let head_alert = |scale: f32| {
+        DecisionHead::with_kind(
+            "alert",
+            HeadKind::BinarySigmoid,
+            2,
+            h,
+            w(2 * h, scale, 1),
+            vec![0.0, 0.1],
+        )
+        .unwrap()
+    };
+    let head_reply = || {
+        DecisionHead::with_kind(
+            "reply",
+            HeadKind::Discrete,
+            2,
+            h,
+            w(2 * h, 0.5, 2),
+            vec![0.0, 0.0],
+        )
+        .unwrap()
+    };
+    let head_rank = || {
+        DecisionHead::with_kind("score", HeadKind::Rank, 1, h, w(h, 0.9, 7), vec![0.25]).unwrap()
+    };
+
+    // Gen 1: [alert, reply]
+    let mind = Mind::open(&spec().events, &champion(h, 0.8), 64).unwrap();
+    let alert = mind.head("alert").unwrap();
+    let reply = mind.act("reply").unwrap();
+    assert!(mind.head("score").is_none());
+    mind.observe(&row(1, 10)).unwrap();
+    assert!(mind.p(alert, 1).is_some());
+
+    // Gen 2: reordered + added head [reply, score, alert] via install_with_warmup
+    let gen2_bytes = champion_with_heads(h, vec![head_reply(), head_rank(), head_alert(-0.8)]);
+    let recent = [row(1, 10), row(2, 10)];
+    let g2 = mind.install_with_warmup(&gen2_bytes, &recent).unwrap();
+    assert_eq!(g2, 2);
+    // Pre-warmed: immediately readable without observing another live event!
+    let score = mind.head("score").unwrap();
+    assert_eq!(mind.head("alert"), Some(alert), "stable handle index");
+    assert_eq!(mind.act("reply"), Some(reply), "stable handle index");
+    assert!(mind.p(alert, 1).is_some());
+    assert!(mind.p(score, 1).is_some());
+    assert!(mind.choose(reply, 2, &mut [0.0; 2]).is_some());
+
+    // Gen 3: drop `alert`, keep [score, reply]
+    let gen3_bytes = champion_with_heads(h, vec![head_rank(), head_reply()]);
+    let g3 = mind.install(&gen3_bytes).unwrap();
+    assert_eq!(g3, 3);
+    assert!(mind.head("alert").is_none());
+    assert_eq!(mind.head("score"), Some(score));
+    assert_eq!(mind.act("reply"), Some(reply));
+    mind.observe(&row(1, 10)).unwrap();
+    assert!(mind.p(alert, 1).is_none(), "dropped head reads None");
+    assert!(mind.p(score, 1).is_some());
+    assert!(mind.choose(reply, 1, &mut [0.0; 2]).is_some());
 }
 
 #[test]
 fn bounded_slab_evicts() {
     // 16 shards × 1 slot.
-    let mind = Mind::new(&spec(), &spec(), &champion(8, 0.8), 16).unwrap();
+    let mind = Mind::new(&spec(), &champion(8, 0.8), 16).unwrap();
     let alert = mind.head("alert").unwrap();
     for i in 0..1000 {
         mind.observe(&row(i, 1000)).unwrap();
@@ -212,7 +303,7 @@ fn bounded_slab_evicts() {
 fn zero_allocations_and_latency_after_warmup() {
     assert_installed();
     let hidden = 64;
-    let mind = Mind::new(&spec(), &spec(), &champion(hidden, 0.8), 4096).unwrap();
+    let mind = Mind::new(&spec(), &champion(hidden, 0.8), 4096).unwrap();
     let alert = mind.head("alert").unwrap();
     let reply = mind.act("reply").unwrap();
     let entities = 256u64;
@@ -220,6 +311,8 @@ fn zero_allocations_and_latency_after_warmup() {
         mind.observe(&row(i, entities)).unwrap();
     }
     let mut scores = [0.0f32; 2];
+    let mut probs = [0.0f32; 2];
+    let mut rng = Rng::from_seed(42);
     let cands: Vec<Row> = (0..8).map(|k| row(k, entities)).collect();
     let mut cand_scores = [0.0f32; 8];
     let mut i = 4 * entities as i64;
@@ -229,6 +322,7 @@ fn zero_allocations_and_latency_after_warmup() {
             mind.observe(&r).unwrap();
             let _ = mind.p(alert, r.thread);
             let _ = mind.choose(reply, r.thread, &mut scores);
+            let _ = mind.decide(reply, r.thread, 0.1, &mut rng, &mut probs);
             let n = mind.score_candidates(r.thread, &cands, alert, &mut cand_scores);
             assert_eq!(n.ok(), Some(8));
             i += 1;

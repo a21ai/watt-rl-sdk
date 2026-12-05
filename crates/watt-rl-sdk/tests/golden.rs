@@ -5,7 +5,7 @@
 //!   independent `f64` reference forward pass written here from the export contract) and
 //!   byte-compares them with the committed files. `WATT_GOLDEN_REGEN=1` rewrites them instead.
 //! - [`mind_matches_golden`] loads every committed case through the public API (`Mind::new`,
-//!   `observe`, which routes global events to `observe_global`, the accessors) and compares
+//!   `observe`, the accessors) and compares
 //!   with `expected.json` within [`TOL`], plus the `rank` case's per-group orderings.
 
 use std::collections::HashMap;
@@ -73,7 +73,7 @@ impl Category for Channel {
 struct Ev {
     entity: u64,
     group: Option<u64>,
-    /// `true`: a global record (`Mind::observe` routes it to `Mind::observe_global`).
+    /// `true`: a global record (`Mind::observe` treats it as a no-op).
     global: bool,
     ts: i64,
     kind: u16,
@@ -258,7 +258,7 @@ fn cases() -> Vec<Case> {
                 "rank",
                 "A rank head `pick` (decision `A`, candidate `B`, head 3 = after the 2 outcomes \
                  and 1 act): `actor.3.weight [H,1]`, `actor.3.bias [1]`, `head_kinds` \
-                 `continuous`; its raw output is the candidate's score (`reads[].pick.score`, \
+                 `rank`; its raw output is the candidate's score (`reads[].pick.score`, \
                  `Mind::p`). Entities 1..6; groups 10 and 11 carry candidate sets (no memory \
                  tiers: the group does not enter the trunk). `expected.json` `rankings`: per \
                  decision event, the candidate events of its group up to that group's next \
@@ -442,20 +442,20 @@ fn metadata(c: &Case) -> Vec<(String, String)> {
         ),
         (
             "head_kinds",
-            format!(
-                "binary,continuous,discrete{}",
-                rank_suffix(c, ",continuous")
-            ),
+            format!("binary,continuous,discrete{}", rank_suffix(c, ",rank")),
         ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    let sp = spec(c);
+    let input = sp.input_schema();
     let mut schema = String::new();
-    json::push_esc(&mut schema, &spec(c).input_schema().to_json());
+    json::push_esc(&mut schema, &input.to_json());
     m.push((key::INPUT_SCHEMA.into(), schema));
     if c.mask {
         m.push((key::ACT_MASK.into(), key::ACT_MASK_DECISION.into()));
+        m.push((key::OBS_MASK.into(), sp.obs_mask(&input).to_json()));
     }
     if let Some(mono) = c.mono {
         let csv: Vec<String> = c.levels.iter().map(ToString::to_string).collect();
@@ -1009,7 +1009,7 @@ fn check_case(dir: &Path) -> f32 {
     let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
     let utf8 = |f: &str| String::from_utf8(read(f)).unwrap();
     let spec = ProjectSpec::from_json(&utf8("spec.json")).unwrap();
-    let mind = Mind::new(&spec, &spec, &read("champion.safetensors"), 64).unwrap();
+    let mind = Mind::new(&spec, &read("champion.safetensors"), 64).unwrap();
     let events: Vec<Ev> = items(&json::parse(&utf8("events.json")).unwrap())
         .iter()
         .map(parse_event)

@@ -1,67 +1,79 @@
 //! `Mind`: the one runtime. A project resolves handles once, then per event:
 //!
 //! ```ignore
-//! let mind = Mind::new(&spec, &champion_spec, &champion_bytes, 65_536)?;
+//! let mind = Mind::open(&schema, &champion_bytes, 65_536)?;
 //! let alert = mind.head("measure_alert").unwrap();
-//! mind.observe(&row)?;                         // one step, every head cached
-//! let p = mind.p(alert, row.entity());         // cache read
-//! let a = mind.choose(reply, entity, &mut buf); // argmax of cached per-choice scores
+//! mind.observe(&row)?;                                         // one step, every head cached
+//! let p = mind.p(alert, row.entity());                         // cache read
+//! let d = mind.decide(reply, entity, eps, &mut rng, &mut p);   // action + probs + propensity
 //! ```
 //!
-//! Hot path (`observe` / `p` / `choose`): 0 heap allocations once the entity slab is warm, no
-//! string hashing (entities are `u64`), O(1) per event. State lives in 16 shards, each a
-//! preallocated bounded slab with CLOCK eviction; the champion sits behind an
-//! `RwLock<Arc<_>>` that readers clone (no allocation) and [`Mind::install`] swaps. Decision
-//! samples go to a bounded ring that [`Mind::drain`] empties off the hot path.
+//! Hot path (`observe` / `p` / `choose` / `decide` / `probs`): 0 heap allocations once the
+//! entity slab is warm, no string hashing (entities are `u64`), O(1) per event. State lives in
+//! 16 shards, each a preallocated bounded slab with CLOCK eviction; the champion sits behind an
+//! `RwLock<Arc<_>>` that readers clone (no allocation) and [`Mind::install`] /
+//! [`Mind::install_with_warmup`] swaps. Runtime counters are lock-free atomics ([`Mind::stats`]).
 //!
-//! Head extensions switch on when the champion export carries them
-//! ([`watt_train_schema::export`]); a champion without them behaves exactly as before:
-//! - quantile heads: [`Mind::quantile`], [`Mind::interval`], [`Mind::quantiles`] (`p` = the
-//!   median);
-//! - action-conditioned Q + V: [`Mind::choose`] takes `argmax Q`, [`Mind::value`],
-//!   [`Mind::advantage`];
-//! - calibration temperature: logits / `T` before sigmoid ([`Mind::p`]) or softmax
-//!   ([`Mind::probs`]);
-//! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
-//!   act's own choice columns are zeroed before anything reads the input.
+//! Every checkpoint is self-describing: `Mind` reads `input_schema`, `head_names`, `head_kinds`
+//! (`binary`, `continuous`, `discrete`, `rank`), head widths, head extensions (`quantiles.*`,
+//! `q.*`, `v.*`, `temperature.*`), and `act_mask` + `obs_mask` directly from the safetensors
+//! header. Heads can be added, removed, or reordered across hot reloads with zero downtime:
+//! [`Head`] / [`Act`] handles stay pinned to head names and map O(1) to the serving champion.
 //!
 //! Tape layout vs model input (docs/INPUT_LAYOUT.md): events are encoded in the *serving*
-//! spec's tape layout, then gathered by field name into the champion's input layout
-//! ([`ColumnMap`], built once per champion from the spec the champion trained on), so a
-//! champion keeps serving while later specs add, drop or reorder fields. Target-only fields
-//! (`#[watt(target)]`) have no input column.
+//! [`EventSchema`] tape layout, then gathered by field name into the champion's input layout
+//! ([`ColumnMap`]), so a champion keeps serving while later specs add, drop or reorder fields.
+//! Target-only fields (`#[watt(target)]`) have no input column.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use watt_train_schema::export as key;
 use watt_train_schema::input::{ColumnMap, ObsMask};
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::{EventSchema, ProjectSpec};
+use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 
-use crate::deltanet::split_safetensors;
+use crate::deltanet::{split_safetensors, ParsedHeader};
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, Monotone};
-use crate::math::binary_prob;
-use crate::math::symexp;
-use crate::multihead::DecisionHead;
+use crate::math::{binary_prob, symexp};
+use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::PolicyError;
+use crate::rng::Rng;
 use crate::runtime::{RuntimePolicy, RuntimeState};
 
 /// Number of state shards.
 pub const SHARDS: usize = 16;
-/// Decision samples kept for reporting.
-pub const RING: usize = 4096;
 
-/// An outcome head (from [`Mind::head`]).
+/// An outcome or rank head handle (from [`Mind::head`]), stably keyed by head name across
+/// hot reloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head(pub u16);
 
-/// An act head (from [`Mind::act`]).
+/// An act head handle (from [`Mind::act`]), stably keyed by head name across hot reloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Act(pub u16);
+
+/// One act decision from [`Mind::decide`]: the chosen index and its exact logging propensity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decision {
+    pub index: usize,
+    pub propensity: f64,
+}
+
+/// Lock-free runtime counters returned by [`Mind::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MindStats {
+    pub generation: u64,
+    pub events_observed: u64,
+    pub install_ok: u64,
+    pub install_err: u64,
+    pub last_install_ms: u64,
+}
 
 /// The recurrence unit id the tape and the model use for an entity.
 #[inline]
@@ -70,18 +82,26 @@ pub const fn tenant_id(entity: u64) -> u32 {
     (entity ^ (entity >> 32)) as u32
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// A synthetic `watt-train` MinGRU champion for `spec` (deterministic weights, hidden 8): obs
-/// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in spec order (bool 2, number
-/// `max(1, quantiles)`, act its width, rank 1), its input schema
-/// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata. `event_tokens = 1` in
-/// `extra` adds event tokens (`event.*`: type, `dt` and, for a spec with a text field, text
-/// terms; no entity term).
+/// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in
+/// spec order (bool 2 `"binary"`, number `max(1, quantiles)` `"continuous"`, act its width
+/// `"discrete"`, rank 1 `"rank"`), its input schema ([`watt_train_schema::export::INPUT_SCHEMA`]),
+/// `obs_mask` whenever `act_mask = "decision"` is in `extra`, plus `extra` metadata.
+/// `event_tokens = 1` in `extra` adds event tokens (`event.*`: type, `dt` and, for a spec with a
+/// text field, text terms; no entity term).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
     use std::fmt::Write as _;
     const HID: usize = 8;
-    let obs = spec.input_schema().dim as usize;
+    let input = spec.input_schema();
+    let obs = input.dim as usize;
     let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
         (0..n)
             .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)
@@ -96,7 +116,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
             });
     let heads: Vec<(usize, &str)> = outcomes
         .chain(spec.acts.iter().map(|a| (a.width(), "discrete")))
-        .chain(spec.ranks.iter().map(|_| (1, "continuous")))
+        .chain(spec.ranks.iter().map(|_| (1, "rank")))
         .collect();
     // A tensor of `shape` with `w`'s weights.
     let t = |name: String, shape: Vec<usize>, scale: f32, seed: usize| {
@@ -138,7 +158,15 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         spec.head_names().join(","),
         kinds.join(",")
     );
-    crate::deltanet::push_input_schema(&mut hdr, &spec.input_schema());
+    crate::deltanet::push_input_schema(&mut hdr, &input);
+    let has_act_mask = extra
+        .iter()
+        .any(|(k, v)| k == key::ACT_MASK && v == key::ACT_MASK_DECISION);
+    let has_obs_mask = extra.iter().any(|(k, _)| k == key::OBS_MASK);
+    if has_act_mask && !has_obs_mask {
+        let mask = spec.obs_mask(&input).to_json();
+        let _ = write!(hdr, ",\"{}\":\"{mask}\"", key::OBS_MASK);
+    }
     for (k, v) in extra {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
@@ -159,25 +187,19 @@ enum Out {
     Score,
 }
 
-/// A head as the spec declares it.
-#[derive(Debug, Clone, PartialEq)]
-struct HeadMeta {
-    name: String,
-    out: Out,
-    /// Number outcomes: the spec's quantile levels (empty = median only).
-    levels: Vec<f64>,
-}
-
-/// A head as one champion serves it: where it sits in an entity's cache and which export
-/// extensions it carries.
+/// A head as one champion serves it: its semantics, where it sits in an entity's cache, and
+/// which export extensions it carries.
 #[derive(Debug)]
 struct Plan {
+    out: Out,
+    /// Number outcomes: the exported quantile levels (empty = median only).
+    levels: Vec<f64>,
     /// Offset into a slot's cache. Layout: bool / score / plain number `[v]`; quantile number
     /// `[q_0..q_n]`; act `[logits/T ..n]`, then with Q `[Q ..n][V]`.
     off: usize,
     /// Calibration temperature (logits are divided by it).
     temp: Option<f32>,
-    /// Quantile head: the monotone transform (levels from the spec).
+    /// Quantile head: the monotone transform.
     quant: Option<Monotone>,
     q: Option<DecisionHead>,
     v: Option<DecisionHead>,
@@ -186,9 +208,9 @@ struct Plan {
 impl Plan {
     /// Cache the head's outputs from its raw `out` (`0` allocations).
     #[inline]
-    fn write(&self, m: &HeadMeta, out: &[f32], cache: &mut [f32]) {
+    fn write(&self, out: &[f32], cache: &mut [f32]) {
         let o = self.off;
-        match m.out {
+        match self.out {
             Out::Bool => {
                 cache[o] = match self.temp {
                     None => binary_prob(out),
@@ -201,7 +223,7 @@ impl Plan {
                     cache[o] = symexp(mid);
                 }
                 Some(mono) => {
-                    let n = m.levels.len().min(out.len());
+                    let n = self.levels.len().min(out.len());
                     let dst = &mut cache[o..o + n];
                     mono.apply(&out[..n], dst);
                     for v in dst {
@@ -227,8 +249,8 @@ impl Plan {
 
     /// Cache Q(s, ·) and V(s) from the trunk features `x` (act heads with Q; `0` allocations).
     #[inline]
-    fn write_qv(&self, m: &HeadMeta, x: &[f32], cache: &mut [f32]) {
-        let (Out::Choices(n), Some(q)) = (m.out, &self.q) else {
+    fn write_qv(&self, x: &[f32], cache: &mut [f32]) {
+        let (Out::Choices(n), Some(q)) = (self.out, &self.q) else {
             return;
         };
         let n = usize::from(n);
@@ -247,16 +269,16 @@ impl Plan {
 
     /// The head's cached value behind [`Mind::p`] (the median for quantile heads).
     #[inline]
-    fn primary(&self, m: &HeadMeta, cache: &[f32]) -> f32 {
-        match (m.out, self.quant) {
-            (Out::Number, Some(_)) => interp(&m.levels, self.quantile_values(m, cache), 0.5),
+    fn primary(&self, cache: &[f32]) -> f32 {
+        match (self.out, self.quant) {
+            (Out::Number, Some(_)) => interp(&self.levels, self.quantile_values(cache), 0.5),
             _ => cache[self.off],
         }
     }
 
     #[inline]
-    fn quantile_values<'a>(&self, m: &HeadMeta, cache: &'a [f32]) -> &'a [f32] {
-        &cache[self.off..self.off + m.levels.len()]
+    fn quantile_values<'a>(&self, cache: &'a [f32]) -> &'a [f32] {
+        &cache[self.off..self.off + self.levels.len()]
     }
 }
 
@@ -315,20 +337,12 @@ fn argmax(scores: &[f32]) -> Option<u16> {
     u16::try_from(best).ok()
 }
 
-/// One decision sample for reporting.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sample {
-    pub entity: u64,
-    pub ts_ms: i64,
-    /// The first head's cached value after the event.
-    pub value: f32,
-    pub generation: u64,
-}
-
 struct Champion {
     policy: RuntimePolicy,
     generation: u64,
     plans: Vec<Plan>,
+    /// Stable `handle_idx -> plan_idx` lookup (O(1), 0 allocs on the hot path).
+    handle_map: Vec<Option<usize>>,
     cache_width: usize,
     /// Any head carries Q (step the Q/V projections).
     qv: bool,
@@ -379,13 +393,48 @@ impl Champion {
         self.mask.apply(obs, kind, global, self.act_mask);
         Ok(kind)
     }
+
+    /// Look up the serving [`Plan`] for a stable handle index (`0` allocations).
+    #[inline]
+    fn plan(&self, handle: usize) -> Option<&Plan> {
+        let idx = (*self.handle_map.get(handle)?)?;
+        self.plans.get(idx)
+    }
 }
 
-/// The champion's `act_mask` metadata: `true` for `"decision"`, `false` when absent.
-fn act_mask(h: &crate::deltanet::ParsedHeader) -> Result<bool, PolicyError> {
+/// Validate `head_kinds` metadata when present so unknown strings fail closed.
+fn check_head_kinds(h: &ParsedHeader) -> Result<(), PolicyError> {
+    let Some(csv) = h.meta.get("head_kinds") else {
+        return Ok(());
+    };
+    for raw in csv.split(',').filter(|s| !s.trim().is_empty()) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "binary" | "sigmoid" | "b" | "continuous" | "cont" | "c" | "discrete" | "d"
+            | "listwise" | "l" | "rank" | "r" => {}
+            other => {
+                return Err(PolicyError::InvalidShape(format!(
+                    "unknown head kind `{other}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse `act_mask` + mandatory `obs_mask` (fail closed if `act_mask = "decision"` without a
+/// valid `obs_mask`).
+fn parse_mask(h: &ParsedHeader) -> Result<(bool, ObsMask), PolicyError> {
     match h.meta.get(key::ACT_MASK).map(String::as_str) {
-        None => Ok(false),
-        Some(key::ACT_MASK_DECISION) => Ok(true),
+        None => Ok((false, ObsMask::default())),
+        Some(key::ACT_MASK_DECISION) => {
+            let raw = h.meta.get(key::OBS_MASK).ok_or_else(|| {
+                PolicyError::InvalidShape(
+                    "act_mask `decision` requires embedded obs_mask metadata".into(),
+                )
+            })?;
+            let mask = ObsMask::from_json(raw).map_err(PolicyError::InvalidShape)?;
+            Ok((true, mask))
+        }
         Some(o) => Err(PolicyError::InvalidShape(format!("unknown act_mask `{o}`"))),
     }
 }
@@ -489,7 +538,7 @@ struct Shard {
 impl Shard {
     fn empty(cap: usize) -> Self {
         Self {
-            generation: u64::MAX,
+            generation: 0,
             ch: None,
             cap,
             cw: 1,
@@ -573,12 +622,6 @@ fn gap_s(prev_ms: i64, ts_ms: i64) -> f32 {
     ts_ms.saturating_sub(prev_ms).max(0) as f32 / 1000.0
 }
 
-struct Ring {
-    buf: Vec<Sample>,
-    next: usize,
-    len: usize,
-}
-
 #[inline]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -586,110 +629,104 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The one runtime (see the module docs).
 pub struct Mind {
-    heads: Vec<HeadMeta>,
     /// The serving spec's event schema: the tape layout events are encoded in.
     tape: EventSchema,
     emb_dim: usize,
+    shard_cap: usize,
+    /// Stable handle index → head name (append-only across installs).
+    registry: RwLock<Vec<String>>,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
-    ring: Mutex<Ring>,
+    install_lock: Mutex<()>,
+    generation: AtomicU64,
+    events_observed: AtomicU64,
+    install_ok: AtomicU64,
+    install_err: AtomicU64,
+    last_install_ms: AtomicU64,
 }
 
 impl Mind {
-    /// A runtime fed events of `serving` (the spec whose tape layout events are encoded in:
-    /// the project's current one) serving `champion` (SDK safetensors) trained on
-    /// `champion_spec` (the spec of its `spec_version`; the heads come from it), holding at
-    /// most `max_entities` entity states. Each event is gathered into the champion's input by
-    /// field name ([`ColumnMap`]); an event of a kind the champion does not know is refused by
+    /// Open a runtime fed events encoded in `serving` (the serving tape [`EventSchema`]) serving
+    /// self-describing safetensors `champion`, holding at most `max_entities` entity states. Each
+    /// event is gathered into the champion's embedded `input_schema` by field name
+    /// ([`ColumnMap`]); an event of a kind the champion does not know is refused by
     /// [`Self::observe`].
     ///
     /// # Errors
-    /// A bad checkpoint, or one whose heads or input width do not match `champion_spec`.
-    pub fn new(
-        serving: &ProjectSpec,
-        champion_spec: &ProjectSpec,
+    /// A bad or non-self-describing checkpoint.
+    pub fn open(
+        serving: &EventSchema,
         champion: &[u8],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
-        let heads = Self::heads_of(champion_spec)?;
-        let tape = serving.events.clone();
-        let mut first = Self::build(&heads, champion_spec, &tape, champion)?;
+        let tape = serving.clone();
+        let mut first = Self::build(&tape, champion)?;
+        let mut reg = Vec::with_capacity(first.policy.num_heads());
+        for h in first.policy.heads() {
+            if !reg.iter().any(|n| n == &h.name) {
+                reg.push(h.name.clone());
+            }
+        }
+        first.handle_map = build_handle_map(&reg, first.policy.heads());
         first.generation = 1;
         let cap = max_entities.div_ceil(SHARDS).max(1);
         Ok(Self {
-            heads,
             emb_dim: tape.emb_dim as usize,
             tape,
+            shard_cap: cap,
+            registry: RwLock::new(reg),
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            ring: Mutex::new(Ring {
-                buf: Vec::with_capacity(RING),
-                next: 0,
-                len: 0,
-            }),
+            install_lock: Mutex::new(()),
+            generation: AtomicU64::new(1),
+            events_observed: AtomicU64::new(0),
+            install_ok: AtomicU64::new(0),
+            install_err: AtomicU64::new(0),
+            last_install_ms: AtomicU64::new(0),
         })
     }
 
-    /// The heads `spec` declares, in model order.
-    fn heads_of(spec: &ProjectSpec) -> Result<Vec<HeadMeta>, PolicyError> {
-        let bad = |m: String| PolicyError::InvalidShape(m);
-        let mut heads = Vec::new();
-        for o in &spec.outcomes {
-            let t = Query::parse(&o.query).map_err(bad)?.value_type();
-            let out = match t {
-                ValueType::Bool => Out::Bool,
-                ValueType::Number => Out::Number,
-            };
-            heads.push(HeadMeta {
-                name: o.name.clone(),
-                out,
-                levels: o.quantiles.clone(),
-            });
-        }
-        for a in &spec.acts {
-            // Factored acts: every factor's choices, concatenated.
-            let n = u16::try_from(a.width()).map_err(|_| bad("too many choices".into()))?;
-            heads.push(HeadMeta {
-                name: a.name.clone(),
-                out: Out::Choices(n),
-                levels: Vec::new(),
-            });
-        }
-        for r in &spec.ranks {
-            heads.push(HeadMeta {
-                name: r.name.clone(),
-                out: Out::Score,
-                levels: Vec::new(),
-            });
-        }
-        Ok(heads)
+    /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`].
+    ///
+    /// # Errors
+    /// See [`Self::open`].
+    pub fn new(
+        serving: &ProjectSpec,
+        champion: &[u8],
+        max_entities: usize,
+    ) -> Result<Self, PolicyError> {
+        Self::open(&serving.events, champion, max_entities)
     }
 
-    /// Load, check against the heads and input layout of `spec` (the champion's own), map the
-    /// serving `tape` onto its input and plan a champion (generation `0`).
-    fn build(
-        heads: &[HeadMeta],
-        spec: &ProjectSpec,
-        tape: &EventSchema,
-        bytes: &[u8],
-    ) -> Result<Champion, PolicyError> {
+    /// Load a self-describing safetensors checkpoint, map the serving `tape` onto its embedded
+    /// `input_schema`, and plan every head directly from its metadata and tensors (generation `0`).
+    fn build(tape: &EventSchema, bytes: &[u8]) -> Result<Champion, PolicyError> {
         let (parsed, blob) = split_safetensors(bytes).map_err(|_| {
             PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
         })?;
+        check_head_kinds(&parsed)?;
+        let (act_mask, mask) = parse_mask(&parsed)?;
         let (policy, input) = RuntimePolicy::from_parsed(&parsed, blob, 0)?;
-        Self::check(heads, &policy)?;
-        let widths: Vec<usize> = (0..heads.len())
-            .map(|h| policy.head_output_dim(h).unwrap_or(0))
-            .collect();
+        let heads = policy.heads();
+        let widths: Vec<usize> = heads.iter().map(|h| h.num_actions).collect();
         let ext = head_ext::parse(&parsed, blob, policy.hidden(), &widths)?;
         let mut plans = Vec::with_capacity(heads.len());
         let mut off = 0usize;
-        for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
+        for (k, (h, e)) in heads.iter().zip(ext).enumerate() {
             let bad = |what: &str| {
-                PolicyError::InvalidShape(format!("champion head {k} (`{}`): {what}", m.name))
+                PolicyError::InvalidShape(format!("champion head {k} (`{}`): {what}", h.name))
             };
-            let act = matches!(m.out, Out::Choices(_));
-            if e.temperature.is_some() && !(act || m.out == Out::Bool) {
+            let out = match h.kind {
+                HeadKind::BinarySigmoid => Out::Bool,
+                HeadKind::Continuous => Out::Number,
+                HeadKind::Rank => Out::Score,
+                HeadKind::Discrete | HeadKind::Listwise => {
+                    let n = u16::try_from(h.num_actions).map_err(|_| bad("too many choices"))?;
+                    Out::Choices(n)
+                }
+            };
+            let act = matches!(out, Out::Choices(_));
+            if e.temperature.is_some() && !(act || out == Out::Bool) {
                 return Err(bad("temperature needs a bool or act head"));
             }
             if (e.q.is_some() || e.v.is_some()) && !act {
@@ -698,26 +735,28 @@ impl Mind {
             if e.v.is_some() && e.q.is_none() {
                 return Err(bad("v without q"));
             }
+            let mut levels = Vec::new();
             let quant = match e.quantiles {
                 None => None,
-                Some((levels, mono)) => {
-                    let same = levels.len() == m.levels.len()
-                        && levels
-                            .iter()
-                            .zip(&m.levels)
-                            .all(|(a, b)| (a - b).abs() < 1e-9);
-                    if m.out != Out::Number || !same {
-                        return Err(bad("exported quantiles do not match the spec's"));
+                Some((lv, mono)) => {
+                    if out != Out::Number {
+                        return Err(bad("quantiles need a continuous head"));
                     }
-                    if widths[k] != levels.len() {
+                    if lv.is_empty() || widths[k] != lv.len() {
                         return Err(bad("quantile head width != number of levels"));
                     }
+                    if !lv.iter().all(|q| q.is_finite() && *q > 0.0 && *q < 1.0)
+                        || !lv.windows(2).all(|w| w[0] < w[1])
+                    {
+                        return Err(bad("quantile levels must be strictly increasing in (0, 1)"));
+                    }
+                    levels = lv;
                     Some(mono)
                 }
             };
-            let width = match m.out {
+            let width = match out {
                 Out::Bool | Out::Score => 1,
-                Out::Number => quant.map_or(1, |_| m.levels.len()),
+                Out::Number => quant.map_or(1, |_| levels.len()),
                 Out::Choices(n) => {
                     let n = usize::from(n);
                     if e.q.is_some() {
@@ -728,6 +767,8 @@ impl Mind {
                 }
             };
             plans.push(Plan {
+                out,
+                levels,
                 off,
                 temp: e.temperature,
                 quant,
@@ -738,37 +779,16 @@ impl Mind {
         }
         Ok(Champion {
             map: ColumnMap::new(&input, tape),
-            mask: spec.obs_mask(&input),
+            mask,
             tape_dim: tape.obs_dim as usize,
-            act_mask: act_mask(&parsed)?,
+            act_mask,
             qv: plans.iter().any(|p| p.q.is_some()),
             policy,
             generation: 0,
             plans,
+            handle_map: Vec::new(),
             cache_width: off.max(1),
         })
-    }
-
-    fn check(heads: &[HeadMeta], p: &RuntimePolicy) -> Result<(), PolicyError> {
-        if p.num_heads() != heads.len() {
-            return Err(PolicyError::InvalidShape(format!(
-                "champion has {} heads, spec declares {}",
-                p.num_heads(),
-                heads.len()
-            )));
-        }
-        for (i, h) in heads.iter().enumerate() {
-            if let Out::Choices(n) = h.out {
-                if p.head_output_dim(i) != Some(usize::from(n)) {
-                    return Err(PolicyError::InvalidShape(format!(
-                        "act `{}` needs {n} outputs, champion head {i} has {:?}",
-                        h.name,
-                        p.head_output_dim(i)
-                    )));
-                }
-            }
-        }
-        Ok(())
     }
 
     fn current(&self) -> Arc<Champion> {
@@ -780,54 +800,157 @@ impl Mind {
         )
     }
 
-    /// Swap in a new champion trained on `champion_spec` (every entity state restarts; replay
-    /// recent events with [`Self::warm`]). Its input layout may differ from the serving
-    /// champion's (it is gathered by name); its heads must be the same.
-    ///
-    /// # Errors
-    /// A bad checkpoint, one that does not match `champion_spec`, or a changed head set (build
-    /// a new `Mind` for that).
-    pub fn install(&self, champion_spec: &ProjectSpec, bytes: &[u8]) -> Result<u64, PolicyError> {
-        if Self::heads_of(champion_spec)? != self.heads {
-            return Err(PolicyError::InvalidShape(
-                "the new champion's heads differ from the serving ones: build a new Mind".into(),
-            ));
-        }
-        let mut ch = Self::build(&self.heads, champion_spec, &self.tape, bytes)?;
-        let mut w = self
-            .champion
+    /// Finalize `ch`'s handle map against the registry and assign the next generation.
+    fn prepare_install(&self, mut ch: Champion) -> Arc<Champion> {
+        let mut reg = self
+            .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ch.generation = w.generation + 1;
-        let generation = ch.generation;
-        *w = Arc::new(ch);
+        for h in ch.policy.heads() {
+            if !reg.iter().any(|n| n == &h.name) {
+                reg.push(h.name.clone());
+            }
+        }
+        ch.handle_map = build_handle_map(&reg, ch.policy.heads());
+        let next = self.generation.load(Ordering::Relaxed) + 1;
+        ch.generation = next;
+        Arc::new(ch)
+    }
+
+    /// Hot-reload a new self-describing champion (every entity state restarts; replay recent
+    /// events with [`Self::warm`] or use [`Self::install_with_warmup`]). Input layout and head
+    /// set may add, remove, or reorder fields and heads with zero downtime: existing [`Head`] /
+    /// [`Act`] handles continue resolving by name.
+    ///
+    /// # Errors
+    /// A bad checkpoint; the currently serving champion stays live and [`MindStats::install_err`]
+    /// increments.
+    pub fn install(&self, champion: &[u8]) -> Result<u64, PolicyError> {
+        let ch = match Self::build(&self.tape, champion) {
+            Ok(c) => c,
+            Err(e) => {
+                self.install_err.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        let _guard = lock(&self.install_lock);
+        let arc_ch = self.prepare_install(ch);
+        let generation = arc_ch.generation;
+        {
+            let mut w = self
+                .champion
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *w = arc_ch;
+        }
+        self.generation.store(generation, Ordering::Relaxed);
+        self.install_ok.fetch_add(1, Ordering::Relaxed);
+        self.last_install_ms.store(now_ms(), Ordering::Relaxed);
         Ok(generation)
     }
 
-    /// Generation serving now (bumps on every [`Self::install`]).
+    /// Hot-reload `champion` with pre-warmed shard state: replays `recent` into staged shards
+    /// off the hot path (live traffic keeps reading the current champion without blocking), then
+    /// atomically swaps the champion and all shards so live traffic immediately reads warmed
+    /// predictions.
+    ///
+    /// # Errors
+    /// A bad checkpoint; the currently serving champion stays live and [`MindStats::install_err`]
+    /// increments.
+    pub fn install_with_warmup<E: Event>(
+        &self,
+        champion: &[u8],
+        recent: &[E],
+    ) -> Result<u64, PolicyError> {
+        let ch = match Self::build(&self.tape, champion) {
+            Ok(c) => c,
+            Err(e) => {
+                self.install_err.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        let _guard = lock(&self.install_lock);
+        let arc_ch = self.prepare_install(ch);
+        let generation = arc_ch.generation;
+        let mut staged: Vec<Shard> = (0..SHARDS)
+            .map(|_| {
+                let mut sh = Shard::empty(self.shard_cap);
+                sh.ensure(&arc_ch, self.emb_dim);
+                sh
+            })
+            .collect();
+        for e in recent {
+            if e.global() || arc_ch.kind(e.kind()).is_err() {
+                continue;
+            }
+            let entity = e.entity();
+            let sh = &mut staged[Self::shard_of(entity)];
+            let _ = Self::step(&arc_ch, sh, entity, tenant_id(entity), e);
+        }
+        {
+            let mut w = self
+                .champion
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *w = arc_ch;
+            for (dst, src) in self.shards.iter().zip(staged) {
+                *lock(dst) = src;
+            }
+        }
+        self.generation.store(generation, Ordering::Relaxed);
+        self.install_ok.fetch_add(1, Ordering::Relaxed);
+        self.last_install_ms.store(now_ms(), Ordering::Relaxed);
+        Ok(generation)
+    }
+
+    /// Generation serving now (bumps on every [`Self::install`] / [`Self::install_with_warmup`]).
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.current().generation
+        self.generation.load(Ordering::Relaxed)
     }
 
-    /// Resolve an outcome head by name (once, at startup).
+    /// Lock-free runtime statistics snapshot.
+    #[must_use]
+    pub fn stats(&self) -> MindStats {
+        MindStats {
+            generation: self.generation.load(Ordering::Relaxed),
+            events_observed: self.events_observed.load(Ordering::Relaxed),
+            install_ok: self.install_ok.load(Ordering::Relaxed),
+            install_err: self.install_err.load(Ordering::Relaxed),
+            last_install_ms: self.last_install_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Resolve an outcome or rank head by name (stable across hot reloads).
     #[must_use]
     pub fn head(&self, name: &str) -> Option<Head> {
-        self.heads
-            .iter()
-            .position(|h| h.name == name && !matches!(h.out, Out::Choices(_)))
-            .and_then(|i| u16::try_from(i).ok())
-            .map(Head)
+        let ch = self.current();
+        let plan_idx = ch.policy.heads().iter().position(|h| h.name == name)?;
+        if matches!(ch.plans.get(plan_idx)?.out, Out::Choices(_)) {
+            return None;
+        }
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = reg.iter().position(|n| n == name)?;
+        u16::try_from(idx).ok().map(Head)
     }
 
-    /// Resolve an act by name (once, at startup).
+    /// Resolve an act head by name (stable across hot reloads).
     #[must_use]
     pub fn act(&self, name: &str) -> Option<Act> {
-        self.heads
-            .iter()
-            .position(|h| h.name == name && matches!(h.out, Out::Choices(_)))
-            .and_then(|i| u16::try_from(i).ok())
-            .map(Act)
+        let ch = self.current();
+        let plan_idx = ch.policy.heads().iter().position(|h| h.name == name)?;
+        if !matches!(ch.plans.get(plan_idx)?.out, Out::Choices(_)) {
+            return None;
+        }
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = reg.iter().position(|n| n == name)?;
+        u16::try_from(idx).ok().map(Act)
     }
 
     #[inline]
@@ -839,7 +962,6 @@ impl Mind {
     /// cache every head; returns the slot and `dt` (seconds since `key`'s previous event; `0`
     /// allocations).
     fn step<E: Event>(
-        &self,
         ch: &Arc<Champion>,
         sh: &mut Shard,
         key: u64,
@@ -866,14 +988,13 @@ impl Mind {
             tenant,
             dt_s,
         };
-        self.step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+        Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
         Ok((s, dt_s))
     }
 
     /// Step `state` with `e` (as recurrence unit `io.tenant`, `io.dt_s` seconds after its
     /// previous event), and cache every head into `cache` (`0` allocations).
     fn step_state<E: Event>(
-        &self,
         ch: &Champion,
         io: StepIo<'_>,
         state: &mut RuntimeState,
@@ -900,17 +1021,16 @@ impl Mind {
             dt_s,
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
         };
-        let heads = &self.heads;
         let plans = &ch.plans;
         ch.policy.step_event(obs, &ev, state, scratch, |h, out| {
-            if let (Some(m), Some(p)) = (heads.get(h), plans.get(h)) {
-                p.write(m, out, cache);
+            if let Some(p) = plans.get(h) {
+                p.write(out, cache);
             }
         })?;
         if ch.qv {
             if let Some(x) = ch.policy.features(state) {
-                for (m, p) in heads.iter().zip(plans) {
-                    p.write_qv(m, x, cache);
+                for p in plans {
+                    p.write_qv(x, cache);
                 }
             }
         }
@@ -918,70 +1038,50 @@ impl Mind {
     }
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
-    /// [`Self::choose`]. A global event ([`Event::global`]) goes to [`Self::observe_global`].
+    /// [`Self::choose`] / [`Self::decide`]. A global event ([`Event::global`]) is a clean no-op.
     /// With `act_mask = "decision"` the features it reads have the event kind's act choice slots
     /// zeroed. 0 allocations once built.
     ///
     /// # Errors
-    /// A policy step failure.
+    /// A policy step failure or an event kind the champion does not know.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         if e.global() {
-            return self.observe_global(e);
+            return Ok(());
         }
         let ch = self.current();
         // Refuse an unknown kind before any state moves.
         ch.kind(e.kind())?;
         let entity = e.entity();
-        let ts = e.ts_ms();
-        let first = {
+        {
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
             sh.ensure(&ch, self.emb_dim);
             let tenant = tenant_id(entity);
-            let (s, _) = self.step(&ch, sh, entity, tenant, e)?;
-            let cache = sh.cache_of(s);
-            match (self.heads.first(), ch.plans.first()) {
-                (Some(m), Some(p)) => p.primary(m, cache),
-                _ => cache[0],
-            }
-        };
-        if let Ok(mut r) = self.ring.try_lock() {
-            let sample = Sample {
-                entity,
-                ts_ms: ts,
-                value: first,
-                generation: ch.generation,
-            };
-            let next = r.next;
-            if r.buf.len() < RING {
-                r.buf.push(sample);
-            } else {
-                r.buf[next] = sample;
-            }
-            r.next = (next + 1) % RING;
-            r.len = (r.len + 1).min(RING);
+            Self::step(&ch, sh, entity, tenant, e)?;
         }
+        self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Global-event hook (no-op; retained for signature compatibility with callers that route
-    /// global events separately).
+    /// Parse one JSONL row in `fmt` against this runtime's serving [`EventSchema`] and observe
+    /// it ([`crate::event::parse_row`] + [`Self::observe`]).
     ///
     /// # Errors
-    /// Never fails.
-    pub fn observe_global<E: Event>(&self, _e: &E) -> Result<(), PolicyError> {
-        Ok(())
+    /// A bad row, unknown kind/variant, wrong field type, or a policy step failure.
+    pub fn observe_json(&self, fmt: &RowFormat, line: &str) -> Result<(), String> {
+        let ev = crate::event::parse_row(&self.tape, fmt, line)?;
+        self.observe(&ev).map_err(|e| e.to_string())
     }
 
     /// Score `candidates` for `entity` without advancing its state: each candidate is stepped
     /// from the entity's current state (a fresh one before its first event) on a scratch copy,
     /// as the entity's next event, and `head`'s value as [`Self::p`] reads it goes to `out[k]`
-    /// (NaN when not finite). The entity's state and cache and the sample ring are untouched.
+    /// (NaN when not finite). The entity's state and cache are untouched.
     /// A candidate's own `entity()` and `global()` are ignored. Returns how many were
     /// scored, `min(candidates.len(), out.len())`. 0 allocations once built.
     ///
     /// # Errors
-    /// `head` is not an outcome or rank head, or a policy step fails.
+    /// `head` is not an outcome or rank head in the serving champion, or a policy step fails.
     pub fn score_candidates<E: Event>(
         &self,
         entity: u64,
@@ -990,18 +1090,11 @@ impl Mind {
         out: &mut [f32],
     ) -> Result<usize, PolicyError> {
         let h = usize::from(head.0);
-        let Some(m) = self
-            .heads
-            .get(h)
-            .filter(|m| !matches!(m.out, Out::Choices(_)))
-        else {
+        let ch = self.current();
+        let Some(plan) = ch.plan(h).filter(|p| !matches!(p.out, Out::Choices(_))) else {
             return Err(PolicyError::InvalidShape(format!(
                 "head {h} is not an outcome or rank head"
             )));
-        };
-        let ch = self.current();
-        let Some(plan) = ch.plans.get(h) else {
-            return Err(PolicyError::InvalidShape(format!("no plan for head {h}")));
         };
         let mut guard = lock(&self.shards[Self::shard_of(entity)]);
         let sh = &mut *guard;
@@ -1047,8 +1140,8 @@ impl Mind {
                 tenant,
                 dt_s,
             };
-            self.step_state(&ch, io, state, cand_cache, c)?;
-            let v = plan.primary(m, cand_cache);
+            Self::step_state(&ch, io, state, cand_cache, c)?;
+            let v = plan.primary(cand_cache);
             *o = if v.is_finite() { v } else { f32::NAN };
         }
         Ok(k)
@@ -1063,49 +1156,50 @@ impl Mind {
     }
 
     /// Run `f` on `entity`'s cache with the plan of the champion that cache was built for.
-    /// `None` before the entity's first event.
+    /// `None` before the entity's first event, or when the handle is absent from that champion.
     #[inline]
     fn read<R>(
         &self,
-        head: usize,
+        handle: usize,
         entity: u64,
-        f: impl FnOnce(&HeadMeta, &Plan, &[f32]) -> Option<R>,
+        f: impl FnOnce(&Plan, &[f32]) -> Option<R>,
     ) -> Option<R> {
-        let m = self.heads.get(head)?;
         let sh = lock(&self.shards[Self::shard_of(entity)]);
         let s = sh.clock.get(entity)?;
-        let p = sh.ch.as_ref()?.plans.get(head)?;
-        f(m, p, sh.cache_of(s))
+        let p = sh.ch.as_ref()?.plan(handle)?;
+        f(p, sh.cache_of(s))
     }
 
-    /// The cached value of an outcome head for `entity` (P(true) for bool outcomes, the
-    /// prediction for numbers: the median of a quantile head); `None` before the entity's
-    /// first event.
+    /// The cached value of an outcome or rank head for `entity` (P(true) for bool outcomes, the
+    /// prediction for numbers: the median of a quantile head, raw score for rank heads); `None`
+    /// before the entity's first event or if the head is absent from the serving champion.
     #[must_use]
     pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
-        self.read(usize::from(head.0), entity, |m, p, c| {
-            let v = p.primary(m, c);
+        self.read(usize::from(head.0), entity, |p, c| {
+            if matches!(p.out, Out::Choices(_)) {
+                return None;
+            }
+            let v = p.primary(c);
             v.is_finite().then_some(v)
         })
     }
 
-    /// The quantile levels the current champion exports for `head` (equal to the spec's,
-    /// checked at load); `None` when it exports none.
+    /// The quantile levels the current champion exports for `head`; `None` when it exports none.
     #[must_use]
     pub fn levels(&self, head: Head) -> Option<Vec<f64>> {
-        let m = self.heads.get(usize::from(head.0))?;
         let ch = self.current();
-        ch.plans.get(usize::from(head.0))?.quant?;
-        Some(m.levels.clone())
+        let p = ch.plan(usize::from(head.0))?;
+        p.quant?;
+        Some(p.levels.clone())
     }
 
     /// The level-`q` quantile of a quantile head (linear between the exported levels, clamped
     /// to the outer ones); `None` unless the champion exports the head's quantiles.
     #[must_use]
     pub fn quantile(&self, head: Head, entity: u64, q: f32) -> Option<f32> {
-        self.read(usize::from(head.0), entity, |m, p, c| {
+        self.read(usize::from(head.0), entity, |p, c| {
             p.quant?;
-            let v = interp(&m.levels, p.quantile_values(m, c), q);
+            let v = interp(&p.levels, p.quantile_values(c), q);
             v.is_finite().then_some(v)
         })
     }
@@ -1113,21 +1207,21 @@ impl Mind {
     /// The `[lo, hi]` quantile interval of a quantile head (see [`Self::quantile`]).
     #[must_use]
     pub fn interval(&self, head: Head, entity: u64, lo: f32, hi: f32) -> Option<(f32, f32)> {
-        self.read(usize::from(head.0), entity, |m, p, c| {
+        self.read(usize::from(head.0), entity, |p, c| {
             p.quant?;
-            let vals = p.quantile_values(m, c);
-            let (a, b) = (interp(&m.levels, vals, lo), interp(&m.levels, vals, hi));
+            let vals = p.quantile_values(c);
+            let (a, b) = (interp(&p.levels, vals, lo), interp(&p.levels, vals, hi));
             (a.is_finite() && b.is_finite()).then_some((a, b))
         })
     }
 
-    /// Copy a quantile head's values (one per spec level, non-decreasing) into `out`; returns
-    /// how many levels the head has.
+    /// Copy a quantile head's values (one per exported level, non-decreasing) into `out`;
+    /// returns how many levels the head has.
     #[must_use]
     pub fn quantiles(&self, head: Head, entity: u64, out: &mut [f32]) -> Option<usize> {
-        self.read(usize::from(head.0), entity, |m, p, c| {
+        self.read(usize::from(head.0), entity, |p, c| {
             p.quant?;
-            let vals = p.quantile_values(m, c);
+            let vals = p.quantile_values(c);
             let k = vals.len().min(out.len());
             out[..k].copy_from_slice(&vals[..k]);
             Some(vals.len())
@@ -1138,8 +1232,8 @@ impl Mind {
     /// when the champion exports Q for the act, else the policy logits.
     #[must_use]
     pub fn choose(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<u16> {
-        self.read(usize::from(act.0), entity, |m, p, c| {
-            let Out::Choices(n) = m.out else { return None };
+        self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
             let n = usize::from(n);
             let base = if p.q.is_some() { p.off + n } else { p.off };
             let scores = &c[base..base + n];
@@ -1149,13 +1243,58 @@ impl Mind {
         })
     }
 
+    /// Pick a choice of `act` for `entity` in one shard lock with 0 heap allocations: when
+    /// `probs_out` is non-empty, writes the policy `softmax(logits / T)` into `probs_out`; takes
+    /// the best choice (Q-argmax if Q is exported, else logit-argmax), applies
+    /// [`crate::rank::epsilon_greedy`] at `eps`, and returns [`Decision`].
+    #[must_use]
+    pub fn decide(
+        &self,
+        act: Act,
+        entity: u64,
+        eps: f64,
+        rng: &mut Rng,
+        probs_out: &mut [f32],
+    ) -> Option<Decision> {
+        let (best, n) = self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
+            let n = usize::from(n);
+            if !probs_out.is_empty() {
+                let logits = &c[p.off..p.off + n];
+                crate::multihead::listwise_probs_into(logits, n, probs_out);
+            }
+            let base = if p.q.is_some() { p.off + n } else { p.off };
+            let scores = &c[base..base + n];
+            let best = usize::from(argmax(scores)?);
+            Some((best, n))
+        })?;
+        let (index, propensity) = crate::rank::epsilon_greedy(best, n, eps, rng)?;
+        Some(Decision { index, propensity })
+    }
+
+    /// Propose one of `offers` with rank `head` at exploration rate `eps` (delegates to
+    /// [`crate::rank::rank_propose`]).
+    ///
+    /// # Errors
+    /// `head` is not an outcome or rank head, or a policy step fails.
+    pub fn rank<E: Event>(
+        &self,
+        head: Head,
+        want: Option<&E>,
+        offers: &[E],
+        eps: f64,
+        rng: &mut Rng,
+    ) -> Result<Option<(usize, f64)>, PolicyError> {
+        crate::rank::rank_propose(self, want, offers, head, eps, rng)
+    }
+
     /// The policy logits `/ T` of `act` for `entity` into `out` (with or without Q); returns
     /// the number of choices. A factored act's are every factor's, concatenated: each factor's
     /// policy is the softmax of its own slice.
     #[must_use]
     pub fn logits(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
-        self.read(usize::from(act.0), entity, |m, p, c| {
-            let Out::Choices(n) = m.out else { return None };
+        self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
             let n = usize::from(n);
             let k = n.min(out.len());
             out[..k].copy_from_slice(&c[p.off..p.off + k]);
@@ -1167,8 +1306,8 @@ impl Mind {
     /// of choices.
     #[must_use]
     pub fn probs(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
-        self.read(usize::from(act.0), entity, |m, p, c| {
-            let Out::Choices(n) = m.out else { return None };
+        self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
             let n = usize::from(n);
             let logits = &c[p.off..p.off + n];
             crate::multihead::listwise_probs_into(logits, n, out);
@@ -1179,8 +1318,8 @@ impl Mind {
     /// V(s) of `act` for `entity`; `None` unless the champion exports Q for the act.
     #[must_use]
     pub fn value(&self, act: Act, entity: u64) -> Option<f32> {
-        self.read(usize::from(act.0), entity, |m, p, c| {
-            let Out::Choices(n) = m.out else { return None };
+        self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
             p.q.as_ref()?;
             let v = c[p.off + 2 * usize::from(n)];
             v.is_finite().then_some(v)
@@ -1191,8 +1330,8 @@ impl Mind {
     /// `None` unless the champion exports Q for the act.
     #[must_use]
     pub fn advantage(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<f32> {
-        self.read(usize::from(act.0), entity, |m, p, c| {
-            let Out::Choices(n) = m.out else { return None };
+        self.read(usize::from(act.0), entity, |p, c| {
+            let Out::Choices(n) = p.out else { return None };
             p.q.as_ref()?;
             let n = usize::from(n);
             let (qs, v) = (&c[p.off + n..p.off + 2 * n], c[p.off + 2 * n]);
@@ -1202,21 +1341,10 @@ impl Mind {
             v.is_finite().then_some(v)
         })
     }
+}
 
-    /// Take the buffered decision samples (oldest first) for reporting.
-    pub fn drain(&self, out: &mut Vec<Sample>) {
-        let mut r = self
-            .ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let len = r.len;
-        let start = (r.next + RING - len) % RING;
-        for i in 0..len {
-            let idx = (start + i) % RING;
-            if let Some(s) = r.buf.get(idx) {
-                out.push(*s);
-            }
-        }
-        r.len = 0;
-    }
+fn build_handle_map(reg: &[String], heads: &[DecisionHead]) -> Vec<Option<usize>> {
+    reg.iter()
+        .map(|name| heads.iter().position(|h| &h.name == name))
+        .collect()
 }

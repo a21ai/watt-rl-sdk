@@ -8,7 +8,6 @@
 //!   (the envs behind `ProjectSpec.simulator`).
 //! - [`meta_rank`]: the Watt ledger as run records and the Meta champion's shadow ranking of
 //!   planner candidates (Mission Control's `/plan`).
-//! - [`embed`]: `int8` Matryoshka text/image embeddings.
 //! - [`schema`] (`watt-train-schema`): spec, outcomes, scoring, planner, wire types, lockbox.
 //!
 //! Training, evaluation, promotion and planning run once, in Watt (`watt-train` + Mission
@@ -18,7 +17,6 @@
 
 mod champion_registry;
 pub mod deltanet;
-mod embed;
 pub mod env;
 pub mod event;
 mod events;
@@ -37,13 +35,13 @@ pub mod tape;
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
-pub use embed::{Detection, QuantizedVec, WATT_EMBED_MODEL};
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, MultiActionEnv, WattLog,
 };
 pub use events::{dt_features, entity_bucket, EventEmbeddings, EventInput, EVENT_DT_FEATURES};
 pub use math::{binary_prob, symexp};
+pub use mind::{Act, Decision, Head, Mind, MindStats};
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};

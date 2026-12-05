@@ -881,6 +881,7 @@ pub(crate) fn push_head_meta(hdr: &mut String, heads: &[DecisionHead]) {
             HeadKind::BinarySigmoid => "binary",
             HeadKind::Continuous => "continuous",
             HeadKind::Listwise => "listwise",
+            HeadKind::Rank => "rank",
         });
     }
     hdr.push('"');
@@ -901,6 +902,7 @@ pub(crate) fn read_actor_heads(
                     "continuous" | "cont" | "c" => HeadKind::Continuous,
                     "binary" | "sigmoid" | "b" => HeadKind::BinarySigmoid,
                     "listwise" | "l" => HeadKind::Listwise,
+                    "rank" | "r" => HeadKind::Rank,
                     _ => HeadKind::Discrete,
                 })
                 .collect()

@@ -364,8 +364,8 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         }
         Some((u16::try_from(k).unwrap(), y))
     };
-    let old = Mind::new(&gen2, &gen2, &champion, 64).unwrap();
-    let new = Mind::new(&now, &gen2, &champion, 64).unwrap();
+    let old = Mind::new(&gen2, &champion, 64).unwrap();
+    let new = Mind::new(&now, &champion, 64).unwrap();
     let heads = ["promoted", "elo_gain"].map(|h| (old.head(h).unwrap(), new.head(h).unwrap()));
     let acts = (
         old.act("next_config").unwrap(),
@@ -688,14 +688,14 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Per-factor IPS over the factored act is unbiased and has rows: logged by `sample_factored`
+/// Per-factor IPS over the factored act is unbiased and has rows: logged by `sample_factored_from`
 /// (per-factor ε-greedy around a logging greedy, with the per-factor propensities it reports)
 /// on watt-meta's factor sizes, the per-factor value of a target that changes one factor
 /// matches its true value, every factor matches thousands of decisions where the joint IPS
 /// matches a handful, and the target ranks above the logger.
 #[test]
 fn per_factor_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
-    use watt_rl_sdk::meta_rank::sample_factored;
+    use watt_rl_sdk::meta_rank::sample_factored_from;
     use watt_rl_sdk::rng::Rng;
     use watt_rl_sdk::schema::score::{
         factored_live_value, factored_rows, factored_value, FactoredActLabel,
@@ -709,12 +709,15 @@ fn per_factor_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
         .map(|f| f.choices.len())
         .collect();
     let eps = 0.5;
-    // Logging scores: argmax at choice 0 of every factor.
-    let logging: Vec<Vec<f32>> = sizes
+    // Logging distribution: ε-greedy around choice 0 of every factor.
+    let dists: Vec<Vec<f64>> = sizes
         .iter()
-        .map(|&n| (0..n).map(|c| if c == 0 { 1.0 } else { 0.0 }).collect())
+        .map(|&n| {
+            (0..n)
+                .map(|c| (1.0 - eps) * f64::from(u8::from(c == 0)) + eps / n as f64)
+                .collect()
+        })
         .collect();
-    let scores: Vec<&[f32]> = logging.iter().map(Vec::as_slice).collect();
     // Reward: additive over factors, and hidden choice 2 pays 1.
     let reward = |c: &[usize]| -> f64 {
         let add: f64 = c.iter().map(|&x| 0.1 * x as f64).sum();
@@ -744,7 +747,7 @@ fn per_factor_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
     let n = 20_000;
     let mut ls = Vec::with_capacity(n);
     for _ in 0..n {
-        let d = sample_factored(&scores, eps, &mut rng, |_, c, _| c);
+        let d = sample_factored_from(&dists, &mut rng, |_, c, _| c);
         let prod: f64 = d.propensities.iter().product();
         assert!((prod - d.propensity).abs() < 1e-12);
         ls.push(FactoredActLabel {
@@ -1042,7 +1045,7 @@ fn next_config_never_reads_its_own_choice() {
 
     let entity = a[at].entity();
     let step = |ev: &[Run], upto: usize| {
-        let mind = Mind::new(&spec, &spec, &champion, 64).unwrap();
+        let mind = Mind::new(&spec, &champion, 64).unwrap();
         for e in &ev[..=upto] {
             mind.observe(e).unwrap();
         }
@@ -1343,8 +1346,12 @@ fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
         for (i, p) in sweep.picks.iter().enumerate() {
             let rho = p.job.propensity.unwrap();
             assert!(rho > 0.0 && rho <= 1.0, "{rho}");
-            let prod: f64 = p.propensities.as_ref().unwrap().iter().product();
-            assert!((prod - rho).abs() <= 1e-9, "{prod} vs {rho}");
+            if p.chooser == Chooser::Meta {
+                let prod: f64 = p.propensities.as_ref().unwrap().iter().product();
+                assert!((prod - rho).abs() <= 1e-9, "{prod} vs {rho}");
+            } else {
+                assert_eq!(p.propensities, None);
+            }
             for q in &sweep.picks[..i] {
                 assert_ne!(
                     q.job.features.to_json(),

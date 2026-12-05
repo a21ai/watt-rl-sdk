@@ -1,10 +1,8 @@
-//! `watt::serve::Server` on a checked-in project spec and the fleet row fixture: its picks are
-//! exactly `Mind` + `parse_row` + `epsilon_greedy` / `rank_propose` / `sample_factored` called by
-//! hand, and its propensities are the sampling probabilities.
+//! `Mind` serving JSONL rows directly (`Mind::open`, `observe_json`, `decide`, `rank`, `install`,
+//! `stats`) on a checked-in project spec and the fleet row fixture, plus `#[watt(global)]` derive
+//! verification.
 use watt::rows::parse_row;
-use watt::serve::{Server, DEFAULT_MAX_ENTITIES};
-use watt::{Mind, ProjectSpec, Rng};
-use watt_rl_sdk::meta_rank::sample_factored;
+use watt::{Category, Event, Mind, ProjectSpec, Rng};
 use watt_rl_sdk::mind::synthetic_champion;
 use watt_rl_sdk::{epsilon_greedy, rank_propose};
 
@@ -17,13 +15,13 @@ fn is(line: &str, kind: &str) -> bool {
     line.contains(&format!("\"kind\":\"{kind}\""))
 }
 
-/// The server and a hand-built `Mind` over the same spec and champion, both fed every row
-/// except the placement decision and its offers.
-fn setup(spec_json: &str) -> (ProjectSpec, Server, Mind, u64) {
+/// Two `Mind`s over the same spec and champion: one fed via `observe_json`, one via `parse_row` +
+/// `observe`.
+fn setup(spec_json: &str) -> (ProjectSpec, Mind, Mind, u64) {
     let spec = ProjectSpec::from_json(spec_json).unwrap();
     let champion = synthetic_champion(&spec, &[]);
-    let server = Server::new(spec_json, &champion).unwrap();
-    let mind = Mind::new(&spec, &spec, &champion, DEFAULT_MAX_ENTITIES).unwrap();
+    let json_mind = Mind::open(&spec.events, &champion, 1 << 16).unwrap();
+    let typed_mind = Mind::new(&spec, &champion, 1 << 16).unwrap();
     let fmt = spec.rows.clone().unwrap();
     let mut node = 0;
     for line in ROWS
@@ -35,51 +33,50 @@ fn setup(spec_json: &str) -> (ProjectSpec, Server, Mind, u64) {
             node = ev.entity;
         }
         assert_eq!(
-            server.observe_row(line).is_ok(),
-            if ev.global {
-                mind.observe_global(&ev)
-            } else {
-                mind.observe(&ev)
-            }
-            .is_ok(),
+            json_mind.observe_json(&fmt, line).is_ok(),
+            typed_mind.observe(&ev).is_ok(),
             "{line}"
         );
     }
-    (spec, server, mind, node)
+    (spec, json_mind, typed_mind, node)
 }
 
 #[test]
-fn choose_and_rank_match_the_mind_called_by_hand() {
-    let (spec, server, mind, node) = setup(SPEC);
+fn decide_and_rank_match_manual_calls() {
+    let (spec, json_mind, typed_mind, node) = setup(SPEC);
     let eps = spec.explore_eps.unwrap();
     let width = spec.acts.iter().find(|a| a.name == ACT).unwrap().width();
-    let act = mind.act(ACT).unwrap();
+    let act_j = json_mind.act(ACT).unwrap();
+    let act_t = typed_mind.act(ACT).unwrap();
     let (mut a, mut b) = (Rng::from_seed(3), Rng::from_seed(3));
-    for _ in 0..1000 {
-        let c = server.choose(ACT, node, &mut a).unwrap();
-        let best = usize::from(mind.choose(act, node, &mut []).unwrap());
-        let (k, p) = epsilon_greedy(best, width, eps, &mut b).unwrap();
-        assert_eq!((c.index, c.propensity.to_bits()), (k, p.to_bits()));
-    }
     let (mut ps, mut pm) = (vec![0.0; width], vec![0.0; width]);
-    assert_eq!(server.probs(ACT, node, &mut ps), Some(width));
-    assert_eq!(mind.probs(act, node, &mut pm), Some(width));
+    for _ in 0..1000 {
+        let d = json_mind.decide(act_j, node, eps, &mut a, &mut ps).unwrap();
+        let best = usize::from(typed_mind.choose(act_t, node, &mut []).unwrap());
+        let (k, p) = epsilon_greedy(best, width, eps, &mut b).unwrap();
+        assert_eq!((d.index, d.propensity.to_bits()), (k, p.to_bits()));
+    }
+    assert_eq!(typed_mind.probs(act_t, node, &mut pm), Some(width));
     assert_eq!(ps, pm);
 
     let fmt = spec.rows.clone().unwrap();
-    let want = ROWS.lines().find(|l| is(l, "JobWanted")).unwrap();
-    let offers: Vec<&str> = ROWS.lines().filter(|l| is(l, "JobOffer")).collect();
-    let evs: Vec<_> = offers
-        .iter()
+    let want = parse_row(
+        &spec,
+        &fmt,
+        ROWS.lines().find(|l| is(l, "JobWanted")).unwrap(),
+    )
+    .unwrap();
+    let offers: Vec<_> = ROWS
+        .lines()
+        .filter(|l| is(l, "JobOffer"))
         .map(|l| parse_row(&spec, &fmt, l).unwrap())
         .collect();
-    let w = parse_row(&spec, &fmt, want).unwrap();
-    let head = mind.head(RANK).unwrap();
+    let head_j = json_mind.head(RANK).unwrap();
+    let head_t = typed_mind.head(RANK).unwrap();
     for i in 0..200 {
-        let want = (i == 0).then_some(want);
-        let got = server.rank(RANK, want, &offers, &mut a).unwrap();
-        let w = (i == 0).then_some(&w);
-        let exp = rank_propose(&mind, w, &evs, head, eps, &mut b).unwrap();
+        let w = (i == 0).then_some(&want);
+        let got = json_mind.rank(head_j, w, &offers, eps, &mut a).unwrap();
+        let exp = rank_propose(&typed_mind, w, &offers, head_t, eps, &mut b).unwrap();
         assert_eq!(got, exp);
         assert!(got.is_some());
     }
@@ -87,17 +84,28 @@ fn choose_and_rank_match_the_mind_called_by_hand() {
 
 #[test]
 fn propensities_are_the_empirical_frequencies() {
-    let (_, server, _, node) = setup(SPEC);
-    let offers: Vec<&str> = ROWS.lines().filter(|l| is(l, "JobOffer")).collect();
+    let (spec, mind, _, node) = setup(SPEC);
+    let eps = spec.explore_eps.unwrap();
+    let fmt = spec.rows.clone().unwrap();
+    let offers: Vec<_> = ROWS
+        .lines()
+        .filter(|l| is(l, "JobOffer"))
+        .map(|l| parse_row(&spec, &fmt, l).unwrap())
+        .collect();
+    let act = mind.act(ACT).unwrap();
+    let rank = mind.head(RANK).unwrap();
     let mut rng = Rng::from_seed(11);
     let draws = 200_000u32;
     let (mut hits, mut prop) = ([0u32; 8], [0.0f64; 8]);
     let (mut rhits, mut rprop) = ([0u32; 2], [0.0f64; 2]);
     for _ in 0..draws {
-        let c = server.choose(ACT, node, &mut rng).unwrap();
-        hits[c.index] += 1;
-        prop[c.index] = c.propensity;
-        let (k, p) = server.rank(RANK, None, &offers, &mut rng).unwrap().unwrap();
+        let d = mind.decide(act, node, eps, &mut rng, &mut []).unwrap();
+        hits[d.index] += 1;
+        prop[d.index] = d.propensity;
+        let (k, p) = mind
+            .rank(rank, None, &offers, eps, &mut rng)
+            .unwrap()
+            .unwrap();
         rhits[k] += 1;
         rprop[k] = p;
     }
@@ -108,65 +116,101 @@ fn propensities_are_the_empirical_frequencies() {
 }
 
 #[test]
-fn unknown_names_and_hot_reload() {
-    let (spec, server, _, node) = setup(SPEC);
+fn unknown_names_hot_reload_and_stats() {
+    let (spec, mind, _, node) = setup(SPEC);
     let mut rng = Rng::from_seed(1);
-    assert!(server.choose("no_such_act", node, &mut rng).is_none());
-    assert!(server.choose(RANK, node, &mut rng).is_none());
-    assert!(server.choose_factored(ACT, node, &mut rng).is_none());
-    assert!(server.probs("no_such_act", node, &mut [0.0; 8]).is_none());
-    assert_eq!(server.rank("no_such_head", None, &[], &mut rng), Ok(None));
-    assert_eq!(server.rank(RANK, None, &[], &mut rng), Ok(None));
-    assert_eq!(server.install(&synthetic_champion(&spec, &[])), Ok(2));
-    assert!(server.install(b"junk").is_err());
-    assert!(Server::new(SPEC, b"junk").is_err());
-}
-
-/// The same act declared as two factors: per-factor picks are `sample_factored` over the
-/// champion's per-factor scores, and each factor's propensity matches its frequency.
-#[test]
-fn factored_acts_sample_per_factor() {
-    let single = ProjectSpec::from_json(SPEC).unwrap();
-    let def = single.acts.iter().find(|a| a.name == ACT).unwrap();
-    let choices = json_list(&def.choices);
-    let factored = SPEC.replacen(
-        &format!("\"field\":\"role\",\"choices\":{choices},"),
-        &format!(
-            "\"field\":\"\",\"choices\":[],\"factors\":[{{\"field\":\"role\",\"choices\":{choices}}},\
-             {{\"field\":\"live_role\",\"choices\":{choices}}}],"
-        ),
-        1,
+    assert!(mind.act("no_such_act").is_none());
+    assert!(mind.act(RANK).is_none());
+    assert!(mind.head("no_such_head").is_none());
+    assert!(mind.head(ACT).is_none());
+    let rank = mind.head(RANK).unwrap();
+    assert_eq!(
+        mind.rank::<watt_rl_sdk::event::DynEvent>(rank, None, &[], 0.1, &mut rng)
+            .unwrap(),
+        None
     );
-    assert!(factored != SPEC, "the act's JSON shape changed");
-    let (spec, server, mind, node) = setup(&factored);
-    let eps = spec.explore_eps.unwrap();
-    let n = def.choices.len();
-    let mut scores = vec![0.0; 2 * n];
-    mind.choose(mind.act(ACT).unwrap(), node, &mut scores)
-        .unwrap();
-    let (mut a, mut b) = (Rng::from_seed(5), Rng::from_seed(5));
-    assert!(server.choose(ACT, node, &mut a).is_none());
-    let draws = 100_000u32;
-    let mut hits = vec![[0u32; 2]; n];
-    let mut prop = vec![[0.0f64; 2]; n];
-    for _ in 0..draws {
-        let d = server.choose_factored(ACT, node, &mut a).unwrap();
-        let e = sample_factored(&[&scores[..n], &scores[n..]], eps, &mut b, |_, c, _| c);
-        assert_eq!(d, e);
-        for f in 0..2 {
-            hits[d.choices[f]][f] += 1;
-            prop[d.choices[f]][f] = d.propensities[f];
-        }
-    }
-    for (h, p) in hits.iter().zip(&prop) {
-        for f in 0..2 {
-            let freq = f64::from(h[f]) / f64::from(draws);
-            assert!((freq - p[f]).abs() < 0.005, "{freq} vs {}", p[f]);
-        }
-    }
+
+    let before = mind.stats();
+    assert_eq!(before.generation, 1);
+    assert!(before.events_observed > 0);
+    assert_eq!((before.install_ok, before.install_err), (0, 0));
+
+    assert_eq!(mind.install(&synthetic_champion(&spec, &[])).unwrap(), 2);
+    assert!(mind.install(b"junk").is_err());
+    assert!(Mind::open(&spec.events, b"junk", 64).is_err());
+    let after = mind.stats();
+    assert_eq!(after.generation, 2);
+    assert_eq!((after.install_ok, after.install_err), (1, 1));
+    assert!(after.last_install_ms > 0);
+
+    // Hot-reload with warmup pre-populates entity state immediately.
+    let fmt = spec.rows.clone().unwrap();
+    let recent: Vec<_> = ROWS
+        .lines()
+        .filter(|l| !is(l, "JobWanted") && !is(l, "JobOffer"))
+        .map(|l| parse_row(&spec, &fmt, l).unwrap())
+        .collect();
+    assert_eq!(
+        mind.install_with_warmup(&synthetic_champion(&spec, &[]), &recent)
+            .unwrap(),
+        3
+    );
+    let act = mind.act(ACT).unwrap();
+    let mut probs = [0.0f32; 8];
+    assert!(mind.decide(act, node, 0.0, &mut rng, &mut probs).is_some());
 }
 
-fn json_list(xs: &[String]) -> String {
-    let quoted: Vec<String> = xs.iter().map(|x| format!("\"{x}\"")).collect();
-    format!("[{}]", quoted.join(","))
+#[derive(Clone, Copy, Category)]
+enum TickKind {
+    Node,
+    Fleet,
+}
+
+#[derive(Event)]
+struct MixedEvent {
+    #[watt(entity)]
+    id: u64,
+    #[watt(ts)]
+    ts_ms: i64,
+    #[watt(kind)]
+    kind: TickKind,
+    #[watt(global)]
+    is_global: bool,
+    load: f32,
+}
+
+#[test]
+fn watt_global_derive_routes_global_events_without_consuming_slot() {
+    assert_eq!(MixedEvent::OBS_DIM, 1);
+    assert_eq!(MixedEvent::FIELDS.len(), 1);
+    assert_eq!(MixedEvent::FIELDS[0].name, "load");
+
+    let normal = MixedEvent {
+        id: 7,
+        ts_ms: 1000,
+        kind: TickKind::Node,
+        is_global: false,
+        load: 0.5,
+    };
+    let global = MixedEvent {
+        id: 7,
+        ts_ms: 2000,
+        kind: TickKind::Fleet,
+        is_global: true,
+        load: 9.0,
+    };
+    assert!(!normal.global());
+    assert!(global.global());
+
+    let spec = watt::Project::new("p", "m")
+        .outcome("ok", watt::occurs(TickKind::Node).within(1000))
+        .spec::<MixedEvent>(0)
+        .unwrap();
+    let mind = Mind::new(&spec, &synthetic_champion(&spec, &[]), 16).unwrap();
+    let ok = mind.head("ok").unwrap();
+    mind.observe(&normal).unwrap();
+    let p_before = mind.p(ok, 7).unwrap().to_bits();
+    mind.observe(&global).unwrap();
+    assert_eq!(mind.p(ok, 7).unwrap().to_bits(), p_before);
+    assert_eq!(mind.stats().events_observed, 1);
 }

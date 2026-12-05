@@ -132,13 +132,8 @@ fn encode(schema: &EventSchema, e: &Ev, drop: &[&str]) -> DynEvent {
 }
 
 /// Every output bit after every event: `closes`'s P and `pick`'s two scores.
-fn serve(
-    serving: &ProjectSpec,
-    champion: &ProjectSpec,
-    bytes: &[u8],
-    evs: &[DynEvent],
-) -> Vec<u32> {
-    let mind = Mind::new(serving, champion, bytes, 64).unwrap();
+fn serve(serving: &ProjectSpec, bytes: &[u8], evs: &[DynEvent]) -> Vec<u32> {
+    let mind = Mind::new(serving, bytes, 64).unwrap();
     let (head, act) = (mind.head("closes").unwrap(), mind.act("pick").unwrap());
     let mut out = Vec::new();
     let mut scores = [0.0f32; 2];
@@ -225,8 +220,8 @@ fn a_label_field_and_its_outcome_leave_the_champion_bit_identical() {
     );
     assert_ne!(b.events.obs_dim, a.events.obs_dim);
     let bytes = champion(&a);
-    let before = serve(&a, &a, &bytes, &events(&a, &[]));
-    let after = serve(&b, &a, &bytes, &events(&b, &[]));
+    let before = serve(&a, &bytes, &events(&a, &[]));
+    let after = serve(&b, &bytes, &events(&b, &[]));
     assert_eq!(before, after);
     let r = rescored(&a, &bytes, &b, &events(&b, &[]));
     assert_eq!(r, closes(&before));
@@ -242,8 +237,8 @@ fn a_new_input_is_ignored_by_the_old_champion_and_read_by_a_new_one() {
     let z = ("z", FieldType::Number, &[][..], false);
     let c = spec(&["Open", "New", "Close"], &[X, z, C, FLAG], &[O1]);
     let bytes = champion(&a);
-    let before = serve(&a, &a, &bytes, &events(&a, &[]));
-    assert_eq!(serve(&c, &a, &bytes, &events(&c, &[])), before);
+    let before = serve(&a, &bytes, &events(&a, &[]));
+    assert_eq!(serve(&c, &bytes, &events(&c, &[])), before);
     assert_eq!(rescored(&a, &bytes, &c, &events(&c, &[])), closes(&before));
     // Teacher input: the champion's input gathered from the new tape equals the old tape's.
     let input = RuntimePolicy::from_bytes(&bytes, 0).unwrap().1;
@@ -258,7 +253,7 @@ fn a_new_input_is_ignored_by_the_old_champion_and_read_by_a_new_one() {
         assert_eq!(x, y);
     }
     // An unknown kind is refused before any state moves.
-    let mind = Mind::new(&c, &a, &bytes, 64).unwrap();
+    let mind = Mind::new(&c, &bytes, 64).unwrap();
     let head = mind.head("closes").unwrap();
     let evs = events(&c, &[]);
     mind.observe(&evs[0]).unwrap();
@@ -272,8 +267,8 @@ fn a_new_input_is_ignored_by_the_old_champion_and_read_by_a_new_one() {
     let fresh = synthetic_champion(&c, &[]);
     let zeroed = events(&c, &["z"]);
     assert_ne!(
-        serve(&c, &c, &fresh, &events(&c, &[])),
-        serve(&c, &c, &fresh, &zeroed)
+        serve(&c, &fresh, &events(&c, &[])),
+        serve(&c, &fresh, &zeroed)
     );
 }
 
@@ -283,10 +278,10 @@ fn a_removed_field_reads_as_missing() {
     let a = base();
     let d = spec(&["Open", "Close"], &[C, FLAG], &[O1]);
     let bytes = champion(&a);
-    let missing = serve(&a, &a, &bytes, &events(&a, &["x"]));
-    assert_eq!(serve(&d, &a, &bytes, &events(&d, &[])), missing);
+    let missing = serve(&a, &bytes, &events(&a, &["x"]));
+    assert_eq!(serve(&d, &bytes, &events(&d, &[])), missing);
     assert_eq!(rescored(&a, &bytes, &d, &events(&d, &[])), closes(&missing));
-    assert_ne!(missing, serve(&a, &a, &bytes, &events(&a, &[])));
+    assert_ne!(missing, serve(&a, &bytes, &events(&a, &[])));
 }
 
 /// A checkpoint without an embedded input schema, or not safetensors, is refused.
@@ -297,7 +292,7 @@ fn a_checkpoint_without_its_schema_or_not_safetensors_is_refused() {
     let k = key::INPUT_SCHEMA.as_bytes();
     let at = bare.windows(k.len()).position(|w| w == k).unwrap();
     bare[at] = b'x';
-    let err = |b: &[u8]| Mind::new(&a, &a, b, 8).err().unwrap().to_string();
+    let err = |b: &[u8]| Mind::new(&a, b, 8).err().unwrap().to_string();
     assert!(
         err(&bare).contains("no embedded input_schema; re-export it through the trainer"),
         "{}",

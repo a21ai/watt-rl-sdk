@@ -2718,9 +2718,9 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     let spec_path = std::path::Path::new(&dir).join("spec.json");
     std::fs::write(&spec_path, spec.to_json())
         .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-    // The checkpoint must load against its own spec and serve the current tape layout.
+    // The self-describing checkpoint must load and serve the current tape layout.
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let loads = watt_rl_sdk::mind::Mind::new(&current, &spec, &bytes, 1).map(|_| ());
+    let loads = watt_rl_sdk::mind::Mind::new(&current, &bytes, 1).map(|_| ());
     let mut out = json!({
         "project": p,
         "model": spec.model,

@@ -29,6 +29,8 @@ pub enum HeadKind {
     /// valid candidates of a decision (trained with ListNet cross-entropy). Use
     /// [`listwise_probs_into`] at inference.
     Listwise = 3,
+    /// Candidate ranking head: one raw relevance score per candidate (`Mind::p` reads it as-is).
+    Rank = 4,
 }
 
 /// Softmax over the first `n_valid` scores into `out` (`0` allocations); slots past `n_valid`

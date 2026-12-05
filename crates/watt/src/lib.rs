@@ -22,9 +22,9 @@
 //!     .sync()?;
 //! ```
 //!
-//! Serving needs no project code either: [`serve::Server`] takes the spec JSON and a champion,
-//! eats the same JSONL rows the tape sync writes, and returns picks with the exact propensity
-//! to log (see the [`serve`] module for the snippet to paste).
+//! Serving needs no project code either: [`Mind::open`] takes the serving [`EventSchema`] and a
+//! self-describing champion, eats JSONL rows via [`Mind::observe_json`], and returns picks with
+//! their exact logging propensities via [`Mind::decide`] and [`Mind::rank`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,13 +33,12 @@ extern crate self as watt;
 
 pub mod ledger;
 pub mod rows;
-pub mod serve;
 pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
 pub use watt_client::{factor, BuiltTape, FactorPropensity, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
-pub use watt_rl_sdk::mind::{Head, Mind};
+pub use watt_rl_sdk::mind::{Act, Decision, Head, Mind, MindStats};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};

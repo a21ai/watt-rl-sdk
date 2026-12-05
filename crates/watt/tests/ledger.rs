@@ -1718,7 +1718,7 @@ fn a_siblings_outcome_never_reaches_a_candidates_decision() {
     // Every head and act output for B at event `upto` (its decision point), the tape replayed
     // in tape order.
     let state_at = |ev: &[Run], upto: usize| -> Vec<u32> {
-        let mind = Mind::new(&spec, &spec, &champion, 1024).unwrap();
+        let mind = Mind::new(&spec, &champion, 1024).unwrap();
         let mut tape: Vec<&Run> = ev[..=upto].iter().collect();
         tape.sort_by_key(|e| e.ts_ms);
         for e in tape {

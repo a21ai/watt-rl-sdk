@@ -174,9 +174,16 @@ impl RuntimePolicy {
     #[inline]
     #[must_use]
     pub fn num_heads(&self) -> usize {
+        self.heads().len()
+    }
+
+    /// Output heads exposed by this policy, in checkpoint order.
+    #[inline]
+    #[must_use]
+    pub fn heads(&self) -> &[crate::multihead::DecisionHead] {
         match self {
-            Self::MultiHead(p) => p.heads.len(),
-            Self::DeltaNet(p) => p.heads.len(),
+            Self::MultiHead(p) => &p.heads,
+            Self::DeltaNet(p) => &p.heads,
         }
     }
 
@@ -184,10 +191,7 @@ impl RuntimePolicy {
     #[inline]
     #[must_use]
     pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
-        match self {
-            Self::MultiHead(p) => p.heads.get(head_idx).map(|h| h.num_actions),
-            Self::DeltaNet(p) => p.heads.get(head_idx).map(|h| h.num_actions),
-        }
+        self.heads().get(head_idx).map(|h| h.num_actions)
     }
 
     /// Trunk feature width `H` (the input width of every head).

@@ -91,9 +91,8 @@ pub struct ChampionManifest {
     )]
     pub blob_key: Option<String>,
     /// `version_id` of the spec the champion trained on (its promoted ledger row's
-    /// `spec_version`): the champion's input layout is that spec's `input_schema()`
-    /// (docs/INPUT_LAYOUT.md). A loader fetches the spec by it
-    /// (`GET /v1/projects/{p}/spec?version=..`) and builds `Mind::new(serving, &it, ..)`.
+    /// `spec_version`). Self-describing checkpoints embed their own `input_schema` and head
+    /// metadata so `Mind::open(serving, &bytes, ..)` loads without fetching the old spec.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

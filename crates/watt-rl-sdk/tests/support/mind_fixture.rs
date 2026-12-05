@@ -4,7 +4,7 @@
 
 use watt_rl_sdk::event::{write_category, Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{Act, Head, Mind};
-use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
+use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
@@ -141,9 +141,26 @@ fn w(n: usize, s: f32, k: usize) -> Vec<f32> {
 pub fn champion() -> Vec<u8> {
     let h = HIDDEN;
     let heads = vec![
-        DecisionHead::new("booked", 2, h, w(2 * h, 0.8, 1), vec![0.0, 0.1]).unwrap(),
-        DecisionHead::new("spend", 1, h, w(h, 0.4, 4), vec![0.2]).unwrap(),
-        DecisionHead::new("reply", 2, h, w(2 * h, 0.5, 2), vec![0.0, 0.0]).unwrap(),
+        DecisionHead::with_kind(
+            "booked",
+            HeadKind::BinarySigmoid,
+            2,
+            h,
+            w(2 * h, 0.8, 1),
+            vec![0.0, 0.1],
+        )
+        .unwrap(),
+        DecisionHead::with_kind("spend", HeadKind::Continuous, 1, h, w(h, 0.4, 4), vec![0.2])
+            .unwrap(),
+        DecisionHead::with_kind(
+            "reply",
+            HeadKind::Discrete,
+            2,
+            h,
+            w(2 * h, 0.5, 2),
+            vec![0.0, 0.0],
+        )
+        .unwrap(),
     ];
     MultiHeadPolicy::new(
         3,
@@ -199,10 +216,17 @@ pub fn warm() -> Warm {
 /// [`warm`] on [`champion`] with `act_mask = "decision"` (`channel` zeroed on `Outbound`).
 #[must_use]
 pub fn warm_masked() -> Warm {
+    let sp = spec();
+    let mask = sp.obs_mask(&sp.input_schema()).to_json();
     let bytes = champion();
     let len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
     let hdr = std::str::from_utf8(&bytes[8..8 + len]).unwrap().trim_end();
-    let meta = format!("\"{}\":\"{}\",", key::ACT_MASK, key::ACT_MASK_DECISION);
+    let meta = format!(
+        "\"{}\":\"{}\",\"{}\":\"{mask}\",",
+        key::ACT_MASK,
+        key::ACT_MASK_DECISION,
+        key::OBS_MASK
+    );
     let hdr = hdr.replacen(
         "\"__metadata__\":{",
         &format!("\"__metadata__\":{{{meta}"),
@@ -215,7 +239,7 @@ pub fn warm_masked() -> Warm {
 }
 
 fn warm_with(bytes: &[u8]) -> Warm {
-    let mind = Mind::new(&spec(), &spec(), bytes, 4096).unwrap();
+    let mind = Mind::new(&spec(), bytes, 4096).unwrap();
     let booked = mind.head("booked").unwrap();
     let spend = mind.head("spend").unwrap();
     let reply = mind.act("reply").unwrap();

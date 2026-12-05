@@ -1,48 +1,23 @@
-//! A sweep whose slots two policies fill, and each trained config's exact propensity under
-//! that mixture ([`mixture_sweep`]).
+//! A sweep whose slots two policies fill, with conditional-on-chooser IPS propensities
+//! ([`mixture_sweep`]).
 //!
 //! The sweep has `K` slots ([`SweepBudget::max_jobs`]). Meta takes `k_m` iid draws from its
-//! act ([`Proposer::draw`]); a config drawn twice trains once, so Meta places the distinct set
-//! `M`. The heuristic fills the other `K − |M|` slots with its Thompson draw
-//! ([`thompson_draw`]), skipping the configs Meta placed, so no slot is wasted on a duplicate
-//! and every config trains at most once: the trained set is `S = M ∪ H`.
-//!
-//! A config's logged propensity is `ρ(c) = P(c ∈ S) / E|S|`: the probability that a uniformly
-//! chosen trained slot holds it, summing to 1 over configs (as [`select_logged`]'s). It reduces
-//! to each component alone: with no Meta slot it is [`select_logged`]'s slot probability
-//! (the same draws, seed for seed), and with one Meta slot and no heuristic it is the draw's
-//! own propensity. Its per-factor propensities, in the act's factor order, are the
-//! conditionals of the same mixture: `ρ(c_j | c_{<j}) = m(c_{≤j}) / m(c_{<j})`, `m(A)` the
-//! expected number of trained configs whose effective choices on factors `0..=j` equal `c`'s
-//! (the last level: `c` itself), so their product is `ρ(c)`; they reduce to the draw's own
-//! conditionals for a lone Meta slot.
-//!
-//! `m(A) = E[|M ∩ A|] + E[|H ∩ A|]`. Meta's term is Rao-Blackwellized: a config is placed
-//! unless all `k_m` draws miss it, so `E[|M ∩ A|] = Σ_{c∈A} (1 − (1 − q_c)^k_m)`, `q_c` the
-//! draw's exact probability of `c`: exact for a config itself, and `q(A)` (the exact product
-//! of the act's conditionals) times the mean dedupe factor over the replicates' draws in `A`
-//! for a wider prefix (exactly 1 for one Meta slot). The heuristic's term is averaged over
-//! posterior replicates of the whole sweep (Meta's draws and the heuristic's, the realized
-//! sweep the first, so a trained config's is `> 0`). The replicate count is [`draw_count`]
-//! over the sweep's own shape, as [`select_logged`]'s: `K` slots over the candidates the
-//! sweep draws from (the heuristic's classes plus Meta's `k_m` draws), fixed before any draw.
+//! act ([`Proposer::draw`]); duplicate configs train once, each Meta pick recording its own
+//! exact draw propensity and per-knob propensities. The heuristic fills the remaining
+//! `K − |M|` slots via [`select_logged`] over the planned candidates not already picked by Meta,
+//! each heuristic pick recording its exact [`select_logged`] propensity conditional on the
+//! remaining pool.
 //!
 //! When the planner is Meta but its act cannot be read ([`ProposeError`]), Meta's `k_m` slots
 //! come back as failed slots ([`MixtureSweep::failed`]), never filled by the heuristic: the
-//! heuristic draws its own `K − k_m` slots, and the mixture is the heuristic alone over them
-//! ([`select_logged`] with `K − k_m` jobs), so its propensities stay exact.
+//! heuristic draws its own `K − k_m` slots via [`select_logged`].
 
 #[cfg(doc)]
 use super::KNOBS;
-use super::{same_config, Located, ProposeError, Proposer};
+use super::{same_config, ProposeError, Proposer};
 use crate::rng::Rng;
 use watt_train_schema::control::ReasonClass;
-#[cfg(doc)]
-use watt_train_schema::meta::select_logged;
-use watt_train_schema::meta::{
-    draw_count, sweep_classes, thompson_draw, CandidateScore, ConfigFeatures, PlannedJob,
-    SweepBudget,
-};
+use watt_train_schema::meta::{select_logged, CandidateScore, PlannedJob, SweepBudget};
 
 /// Who placed a sweep's config (`LedgerRow::chooser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,14 +42,13 @@ impl Chooser {
 /// One trained config of a [`mixture_sweep`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixturePick {
-    /// The job; [`PlannedJob::propensity`] is the mixture propensity `ρ` (`LedgerRow::propensity`).
-    /// A Meta pick's job is the proposal decoded onto the base, named `<base>-m<i>`, with an
-    /// unscored [`CandidateScore`] (NaN: the heuristic's predictions do not apply).
+    /// The job; [`PlannedJob::propensity`] is the chooser's exact logging propensity
+    /// (`LedgerRow::propensity`). A Meta pick's job is the proposal decoded onto the base, named
+    /// `<base>-m<i>`, with an unscored [`CandidateScore`] (NaN: heuristic predictions do not apply).
     pub job: PlannedJob,
     pub chooser: Chooser,
-    /// Per knob in [`KNOBS`] order, the mixture's probability of this config's choice given
-    /// the factors before it (`1` for a knob the act does not choose): `LedgerRow::propensities`.
-    /// `None` without a Meta act to factor by (a heuristic-only sweep logs its candidate set).
+    /// Per knob in [`KNOBS`] order, Meta's conditional factor propensities (`LedgerRow::propensities`).
+    /// `None` for heuristic picks (which log their candidate set instead).
     pub propensities: Option<Vec<f64>>,
 }
 
@@ -91,300 +65,124 @@ pub struct FailedSlot {
     pub class: ReasonClass,
 }
 
-/// What [`mixture_sweep`] trains and the replicates its propensities come from.
-pub struct MixtureSweep<'a> {
+/// What [`mixture_sweep`] trains and any failed Meta slots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixtureSweep {
     /// Meta's distinct draws in draw order, then the heuristic's picks in `planned` order.
     pub picks: Vec<MixturePick>,
     /// Meta's slots when its act could not be read, in slot order; empty otherwise.
     pub failed: Vec<FailedSlot>,
-    source: Option<&'a Proposer<'a>>,
-    meta_slots: usize,
-    /// Per planned candidate, its config and (with a Meta act) where it sits in the act.
-    features: Vec<ConfigFeatures>,
-    located: Vec<Option<Located>>,
-    reps: Vec<Rep>,
 }
 
-/// One replicate sweep: Meta's draws (with repeats; effective choices and the draw's
-/// probability) and the heuristic's picks (class first members).
-struct Rep {
-    meta: Vec<(Vec<usize>, f64)>,
-    heuristic: Vec<usize>,
+fn heuristic_pick(job: PlannedJob) -> MixturePick {
+    MixturePick {
+        job,
+        chooser: Chooser::Heuristic,
+        propensities: None,
+    }
 }
 
-/// The sweep of `budget.max_jobs` slots. `meta = Some((Ok(proposer), k_m))` gives Meta `k_m`
-/// iid draws (at most `K`), the heuristic's Thompson draw over `planned` (`budget.seed`, as
-/// [`select_logged`]) fills the rest, skipping Meta's configs; each trained config carries its
-/// exact mixture propensity and per-knob propensities (module docs). `rng` drives Meta's draws
-/// (the realized ones first, then the replicates'). `meta = Some((Err(e), k_m))` ([`Proposer::new`]
-/// failed) returns Meta's `k_m` slots (at most `K`) as [`MixtureSweep::failed`] and the
-/// heuristic's draw of the other `K − k_m` with [`select_logged`]'s propensities for that many
-/// jobs. `meta = None` (or `k_m = 0`) is a heuristic-only sweep of `K` slots.
+fn unscored() -> CandidateScore {
+    CandidateScore {
+        index: 0,
+        p_beat: f64::NAN,
+        expected_elo_gain: f64::NAN,
+        gpu_minutes: f64::NAN,
+        score: f64::NAN,
+        evidence: 0.0,
+        prior_weight: None,
+    }
+}
+
+/// Plan a sweep of `budget.max_jobs` slots with conditional-on-chooser IPS propensities
+/// (see the module docs).
 #[must_use]
-pub fn mixture_sweep<'a>(
-    meta: Option<(Result<&'a Proposer<'a>, &ProposeError>, usize)>,
+pub fn mixture_sweep(
+    meta: Option<(Result<&Proposer<'_>, &ProposeError>, usize)>,
     planned: &[PlannedJob],
     budget: SweepBudget,
     rng: &mut Rng,
-) -> MixtureSweep<'a> {
-    match meta {
-        None => compose(None, planned, budget, rng),
-        Some((Ok(p), k_m)) => compose(Some((p, k_m)), planned, budget, rng),
-        Some((Err(e), k_m)) => failed_meta(e, k_m, planned, budget, rng),
-    }
-}
-
-/// [`mixture_sweep`] with Meta's act unreadable: `k_m` failed slots, the heuristic alone over
-/// the rest.
-fn failed_meta<'a>(
-    e: &ProposeError,
-    k_m: usize,
-    planned: &[PlannedJob],
-    budget: SweepBudget,
-    rng: &mut Rng,
-) -> MixtureSweep<'a> {
-    let k_m = k_m.min(budget.max_jobs);
-    let own = SweepBudget {
-        max_jobs: budget.max_jobs - k_m,
-        ..budget
-    };
-    let mut sweep = compose(None, planned, own, rng);
-    let (reason, class) = (e.to_string(), e.class());
-    sweep.failed = (0..k_m)
-        .map(|slot| FailedSlot {
-            slot,
-            reason: reason.clone(),
-            class,
-        })
-        .collect();
-    sweep
-}
-
-/// The distinct configs of `draws`, first occurrence kept, in order.
-fn distinct<T>(draws: &[(ConfigFeatures, T)]) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::with_capacity(draws.len());
-    for (i, (f, _)) in draws.iter().enumerate() {
-        if !out.iter().any(|&j| same_config(&draws[j].0, f)) {
-            out.push(i);
-        }
-    }
-    out
-}
-
-fn compose<'a>(
-    meta: Option<(&'a Proposer<'a>, usize)>,
-    planned: &[PlannedJob],
-    budget: SweepBudget,
-    rng: &mut Rng,
-) -> MixtureSweep<'a> {
+) -> MixtureSweep {
     let k = budget.max_jobs;
-    let source = meta.map(|(s, _)| s);
-    let k_m = meta.map_or(0, |(_, m)| m.min(k));
-    let class = sweep_classes(planned);
-    let firsts: Vec<usize> = (0..planned.len()).filter(|&i| class[i] == i).collect();
-    let features: Vec<ConfigFeatures> = planned.iter().map(|p| p.features.clone()).collect();
-    let located: Vec<Option<Located>> = features
-        .iter()
-        .map(|f| source.and_then(|s| s.locate(f)))
-        .collect();
-    let draw_meta = |rng: &mut Rng| -> Vec<(ConfigFeatures, Located)> {
-        source.map_or_else(Vec::new, |s| {
-            (0..k_m)
-                .map(|_| {
-                    let (p, l) = s.draw_located(rng);
-                    (p.features, l)
-                })
-                .collect()
-        })
-    };
-    let meta0 = draw_meta(rng);
-    // The realized sweep is replicate 0; Meta's picks keep their draws' own `Located`.
-    let realized_meta = meta0.clone();
-    // The sweep's shape, never its realization (a replicate count that depended on the
-    // realized draw would weight it unevenly): the heuristic's classes and Meta's draws.
-    let n = firsts.len() + k_m;
-    let k_eff = k.min(n);
-    let mut sweep = MixtureSweep {
-        picks: Vec::new(),
-        failed: Vec::new(),
-        source,
-        meta_slots: k_m,
-        features,
-        located,
-        reps: Vec::new(),
-    };
-    if k_eff == 0 {
-        return sweep;
-    }
-    let reps = draw_count(k_eff, n);
-    let mut state = budget.seed;
-    let mut first_meta = Some(meta0);
-    for _ in 0..reps {
-        let draws = first_meta.take().unwrap_or_else(|| draw_meta(rng));
-        let placed = distinct(&draws);
-        // A class is skipped when Meta placed its config.
-        let mut skip = vec![false; planned.len()];
-        for &i in &firsts {
-            skip[i] = placed
-                .iter()
-                .any(|&d| same_config(&sweep.features[i], &draws[d].0));
+    match meta {
+        Some((Err(e), k_m)) => {
+            let k_m = k_m.min(k);
+            let own = SweepBudget {
+                max_jobs: k - k_m,
+                ..budget
+            };
+            let (reason, class) = (e.to_string(), e.class());
+            MixtureSweep {
+                picks: select_logged(planned, own)
+                    .into_iter()
+                    .map(heuristic_pick)
+                    .collect(),
+                failed: (0..k_m)
+                    .map(|slot| FailedSlot {
+                        slot,
+                        reason: reason.clone(),
+                        class,
+                    })
+                    .collect(),
+            }
         }
-        let slots = k.saturating_sub(placed.len());
-        let heuristic = thompson_draw(planned, &class, slots, &|c| skip[c], &mut state)
-            .into_iter()
-            .map(|i| class[i])
-            .collect();
-        sweep.reps.push(Rep {
-            meta: draws
+        None | Some((Ok(_), 0)) => MixtureSweep {
+            picks: select_logged(planned, budget)
                 .into_iter()
-                .map(|(_, l)| (l.choices, l.full))
+                .map(heuristic_pick)
                 .collect(),
-            heuristic,
-        });
-    }
-    let mut picks = Vec::new();
-    for (i, &d) in distinct(&realized_meta).iter().enumerate() {
-        let Some(s) = source else { break };
-        let (f, l) = &realized_meta[d];
-        let (rho, per_factor) = sweep.estimate(f, Some(l));
-        let mut job = s.job(f);
-        job.name = format!("{}-m{i}", job.name);
-        picks.push(MixturePick {
-            job: PlannedJob {
-                job,
-                features: f.clone(),
-                score: CandidateScore {
-                    index: 0,
-                    p_beat: f64::NAN,
-                    expected_elo_gain: f64::NAN,
-                    gpu_minutes: f64::NAN,
-                    score: f64::NAN,
-                    evidence: 0.0,
-                    prior_weight: None,
-                },
-                propensity: Some(rho),
-            },
-            chooser: Chooser::Meta,
-            propensities: per_factor.map(|p| s.per_knob(&p)),
-        });
-    }
-    let mut heuristic = sweep.reps[0].heuristic.clone();
-    heuristic.sort_unstable();
-    for i in heuristic {
-        let (rho, per_factor) = sweep.estimate(&sweep.features[i], sweep.located[i].as_ref());
-        picks.push(MixturePick {
-            job: PlannedJob {
-                propensity: Some(rho),
-                ..planned[i].clone()
-            },
-            chooser: Chooser::Heuristic,
-            propensities: source.zip(per_factor).map(|(s, p)| s.per_knob(&p)),
-        });
-    }
-    sweep.picks = picks;
-    sweep
-}
-
-impl MixtureSweep<'_> {
-    /// `ρ(f)` and the per-factor conditionals (factor order) given where `f` sits.
-    fn estimate(&self, f: &ConfigFeatures, loc: Option<&Located>) -> (f64, Option<Vec<f64>>) {
-        let (levels, total) = self.masses(f, loc);
-        let rho = levels.last().copied().unwrap_or(0.0) / total;
-        let per_factor = (self.source.is_some() && loc.is_some() && levels.len() == self.factors())
-            .then(|| {
-                let mut prev = total;
-                levels
+            failed: Vec::new(),
+        },
+        Some((Ok(proposer), k_m)) => {
+            let k_m = k_m.min(k);
+            let mut picks: Vec<MixturePick> = Vec::with_capacity(k);
+            for _ in 0..k_m {
+                let prop = proposer.draw(rng);
+                if picks
                     .iter()
-                    .map(|&m| {
-                        let c = m / prev;
-                        prev = m;
-                        c
-                    })
-                    .collect()
-            });
-        (rho, per_factor)
-    }
-
-    fn factors(&self) -> usize {
-        self.source.map_or(0, Proposer::factors)
-    }
-
-    /// The expected number of trained configs per level (factor prefixes `0..=j` for `j`
-    /// below the last factor, then `f` itself) and of trained configs in all (`E|S|`).
-    ///
-    /// Meta's part of a level `A`: `E[distinct draws in A] = Σ_{c∈A} q_c·g(q_c)`, `g(q) = (1 −
-    /// (1 − q)^k_m) / q` (a config is placed unless all `k_m` draws miss it), so `q(A)·ḡ_A`
-    /// with `ḡ_A` the `q`-weighted mean of `g` over `A`: exactly `g(q_f)` for `f` itself and `1`
-    /// for one Meta slot; for a wider prefix, the mean of `g` over the replicates' draws in `A`
-    /// (each draw lands in `A` with its own probability, so they sample `A` by `q`), and its
-    /// least value `g(q(A))` when no draw landed there. Never negative, `≥ q(A)`. The
-    /// heuristic's part: the replicates' mean count of its picks in `A`.
-    fn masses(&self, f: &ConfigFeatures, loc: Option<&Located>) -> (Vec<f64>, f64) {
-        let reps = self.reps.len().max(1) as f64;
-        let k_m = self.meta_slots;
-        let g = |q: f64| -> f64 {
-            match k_m {
-                0 => 0.0,
-                1 => 1.0,
-                _ if q <= 0.0 => k_m as f64,
-                _ => (1.0 - (1.0 - q).powi(i32::try_from(k_m).unwrap_or(i32::MAX))) / q,
-            }
-        };
-        let levels = self.factors().max(1);
-        let mut out = Vec::with_capacity(levels);
-        for level in 0..levels {
-            let full = level + 1 == levels;
-            let prefix_eq = |ch: &[usize]| {
-                loc.is_some_and(|l| {
-                    ch.len() > level
-                        && l.choices.len() > level
-                        && ch[..=level] == l.choices[..=level]
-                })
-            };
-            let (mut g_sum, mut g_n, mut heuristic) = (0.0f64, 0usize, 0usize);
-            for r in &self.reps {
-                for (ch, q) in &r.meta {
-                    if !full && prefix_eq(ch) {
-                        g_sum += g(*q);
-                        g_n += 1;
-                    }
+                    .any(|p| same_config(&p.job.features, &prop.features))
+                {
+                    continue;
                 }
-                heuristic += r
-                    .heuristic
+                let mut job = proposer.job(&prop.features);
+                job.name = format!("{}-m{}", job.name, picks.len());
+                picks.push(MixturePick {
+                    job: PlannedJob {
+                        job,
+                        features: prop.features,
+                        score: unscored(),
+                        propensity: Some(prop.propensity),
+                    },
+                    chooser: Chooser::Meta,
+                    propensities: Some(prop.propensities),
+                });
+            }
+            let slots = k.saturating_sub(picks.len());
+            if slots > 0 {
+                let remaining: Vec<PlannedJob> = planned
                     .iter()
-                    .filter(|&&i| {
-                        if full {
-                            same_config(&self.features[i], f)
-                        } else {
-                            self.located[i]
-                                .as_ref()
-                                .is_some_and(|l| prefix_eq(&l.choices))
-                        }
+                    .filter(|j| {
+                        !picks
+                            .iter()
+                            .any(|m| same_config(&m.job.features, &j.features))
                     })
-                    .count();
+                    .cloned()
+                    .collect();
+                let own = SweepBudget {
+                    max_jobs: slots,
+                    ..budget
+                };
+                picks.extend(
+                    select_logged(&remaining, own)
+                        .into_iter()
+                        .map(heuristic_pick),
+                );
             }
-            let meta = match loc {
-                None => 0.0,
-                Some(l) if full => l.full * g(l.full),
-                Some(l) => {
-                    let q = l.prefix.get(level).copied().unwrap_or(0.0);
-                    let g_bar = if g_n > 0 { g_sum / g_n as f64 } else { g(q) };
-                    q * g_bar
-                }
-            };
-            out.push(if k_m == 0 { 0.0 } else { meta } + heuristic as f64 / reps);
-        }
-        // Every draw is in the whole space: `E|M| = E[g(q_x)]` over Meta's draws.
-        let (mut g_sum, mut g_n, mut placed) = (0.0f64, 0usize, 0usize);
-        for r in &self.reps {
-            for (_, q) in &r.meta {
-                g_sum += g(*q);
-                g_n += 1;
+            MixtureSweep {
+                picks,
+                failed: Vec::new(),
             }
-            placed += r.heuristic.len();
         }
-        let meta = if g_n > 0 { g_sum / g_n as f64 } else { 0.0 };
-        (out, meta + placed as f64 / reps)
     }
 }
 
@@ -396,24 +194,6 @@ mod tests {
     use watt_train_schema::spec::{ActDef, FactorDef, Scope};
     use watt_train_schema::TrainJobSpec;
 
-    impl MixtureSweep<'_> {
-        /// `P(f ∈ S)`: the probability that the sweep trains `f` (module docs).
-        fn inclusion(&self, f: &ConfigFeatures) -> f64 {
-            let loc = self.source.and_then(|s| s.locate(f));
-            let (levels, _) = self.masses(f, loc.as_ref());
-            levels.last().copied().unwrap_or(0.0)
-        }
-
-        fn lookup(&self, f: &ConfigFeatures) -> (f64, Option<Vec<f64>>) {
-            let loc = self.source.and_then(|s| s.locate(f));
-            let (rho, per_factor) = self.estimate(f, loc.as_ref());
-            let per_knob = self.source.zip(per_factor).map(|(s, p)| s.per_knob(&p));
-            (rho, per_knob)
-        }
-    }
-
-    /// A two-factor act: arch ∈ {MinGru, DeltaNet, Auto} then moe_experts ∈ {Moe0, Moe4};
-    /// MoE collapses to Moe0 under MinGru and Auto.
     fn act_def() -> ActDef {
         ActDef {
             name: "next_config".into(),
@@ -461,10 +241,6 @@ mod tests {
         j
     }
 
-    fn config(arch: &str, moe: Option<u32>, hidden: Option<u32>) -> ConfigFeatures {
-        features_from_job(&job_of(arch, moe, hidden), None)
-    }
-
     fn proposer<'a>(act: &'a ActDef, base: &'a TrainJobSpec) -> Proposer<'a> {
         Proposer::for_test(
             act,
@@ -474,8 +250,6 @@ mod tests {
         )
     }
 
-    /// Heuristic candidates: two that Meta can also draw, one it cannot (hidden 512) and one
-    /// duplicate of the first's job (one class).
     fn planned() -> Vec<PlannedJob> {
         let mk = |arch: &str, moe: Option<u32>, hidden: Option<u32>, p_beat: f64, score: f64| {
             let job = job_of(arch, moe, hidden);
@@ -516,6 +290,7 @@ mod tests {
                 assert_eq!(got.picks.len(), want.len());
                 for (g, w) in got.picks.iter().zip(&want) {
                     assert_eq!(g.chooser, Chooser::Heuristic);
+                    assert_eq!(g.propensities, None);
                     assert_eq!(g.job.job.name, w.job.name);
                     let (a, b) = (g.job.propensity.unwrap(), w.propensity.unwrap());
                     assert!((a - b).abs() < 1e-12, "seed {seed}: {a} vs {b}");
@@ -543,9 +318,6 @@ mod tests {
         }
     }
 
-    /// Meta's act unreadable: exactly `min(k_m, K)` failed slots carrying the error, and the
-    /// heuristic draws only its own `K − k_m` slots with [`select_logged`]'s picks and
-    /// propensities for that many jobs (the mixture with Meta absent), seed for seed.
     #[test]
     fn failed_meta_is_failed_slots_plus_the_heuristic_alone() {
         let planned = planned();
@@ -590,25 +362,11 @@ mod tests {
         }
     }
 
-    /// Over many sweeps, each config's estimated inclusion `P(c ∈ S)` matches how often the
-    /// sweep trains it (within 4σ), the per-factor conditionals multiply to `ρ`, and `ρ`
-    /// sums to 1 over the configs the sweep can place, in expectation (within 4σ).
     #[test]
-    fn mixture_inclusion_matches_the_simulated_frequency() {
+    fn mixed_sweep_deduplicates_and_logs_conditional_propensities() {
         let (act, base, planned) = (act_def(), base_job(), planned());
         let t = proposer(&act, &base);
-        let configs = [
-            config("mingru", None, None),
-            config("deltanet", None, None),
-            config("deltanet", Some(4), None),
-            config("auto", None, None),
-            config("mingru", None, Some(512)),
-        ];
-        let n = 3000u32;
-        // Per config: Σ (indicator − estimate), Σ of its square, Σ indicator.
-        let mut acc = vec![(0.0f64, 0.0f64, 0.0f64); configs.len()];
-        let (mut sum_dev, mut sum_dev2) = (0.0f64, 0.0f64);
-        for seed in 0..u64::from(n) {
+        for seed in 0..100u64 {
             let budget = SweepBudget { max_jobs: 3, seed };
             let s = mixture_sweep(
                 Some((Ok(&t), 2)),
@@ -616,52 +374,21 @@ mod tests {
                 budget,
                 &mut Rng::from_seed(seed ^ 0xA5),
             );
-            assert!(s.picks.len() <= 3);
-            let mut rho_sum = 0.0;
-            for (c, a) in configs.iter().zip(&mut acc) {
-                let hit = s
-                    .picks
-                    .iter()
-                    .filter(|p| same_config(&p.job.features, c))
-                    .count();
-                assert!(hit <= 1, "a config trains once");
-                let d = hit as f64 - s.inclusion(c);
-                (a.0, a.1, a.2) = (a.0 + d, a.1 + d * d, a.2 + hit as f64);
-                let (rho, per) = s.lookup(c);
-                rho_sum += rho;
-                let prod: f64 = per.unwrap().iter().product();
-                assert!((prod - rho).abs() < 1e-9, "{prod} vs {rho}");
+            assert!(s.failed.is_empty());
+            assert!(s.picks.len() <= 3 && !s.picks.is_empty());
+            for (i, p) in s.picks.iter().enumerate() {
+                let rho = p.job.propensity.unwrap();
+                assert!(rho > 0.0 && rho <= 1.0, "seed {seed}: {rho}");
+                if p.chooser == Chooser::Meta {
+                    let prod: f64 = p.propensities.as_ref().unwrap().iter().product();
+                    assert!((prod - rho).abs() < 1e-12, "{prod} vs {rho}");
+                } else {
+                    assert_eq!(p.propensities, None);
+                }
+                for q in &s.picks[..i] {
+                    assert!(!same_config(&q.job.features, &p.job.features));
+                }
             }
-            (sum_dev, sum_dev2) = (sum_dev + rho_sum - 1.0, sum_dev2 + (rho_sum - 1.0).powi(2));
-            for p in &s.picks {
-                assert!(
-                    p.job.propensity.unwrap() > 0.0,
-                    "a trained config is drawable: {:?} {:?} {:?} {:?}",
-                    p.chooser,
-                    p.job.features.arch,
-                    p.job.features.moe_experts,
-                    p.job.propensity
-                );
-            }
-        }
-        let nf = f64::from(n);
-        let mean = sum_dev / nf;
-        let sigma = ((sum_dev2 / nf - mean * mean) / nf).sqrt();
-        assert!(
-            mean.abs() <= 4.0 * sigma.max(1e-12),
-            "Σρ − 1: {mean} (σ {sigma})"
-        );
-        for (c, (sd, sd2, hits)) in configs.iter().zip(acc) {
-            let mean = sd / nf;
-            let sigma = ((sd2 / nf - mean * mean) / nf).sqrt();
-            assert!(
-                mean.abs() <= 4.0 * sigma.max(1e-12),
-                "{:?}/{:?}: freq {} vs estimate {} (σ {sigma})",
-                c.arch,
-                c.moe_experts,
-                hits / nf,
-                hits / nf - mean
-            );
         }
     }
 }

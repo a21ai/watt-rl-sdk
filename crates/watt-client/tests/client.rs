@@ -996,7 +996,7 @@ mod cli {
             "failed pull must not overwrite spec.json with current spec"
         );
         // No spec_version on the row, or no live promoted row: fall back to the current spec
-        // with a warning (here it does not load the checkpoint).
+        // with a warning (a self-describing checkpoint still loads cleanly).
         for (row, why) in [
             (ledger_row(None), "has no spec_version"),
             ("[]".to_string(), "no live promoted ledger row"),
@@ -1007,7 +1007,7 @@ mod cli {
             let v = parse(&out).unwrap();
             assert!(s(get(&v, "warning")).contains(why), "{out}");
             assert!(matches!(get(&v, "spec_version"), Value::Null));
-            assert_eq!(get(&v, "loads"), &Value::Bool(false));
+            assert_eq!(get(&v, "loads"), &Value::Bool(true));
             assert_eq!(std::fs::read_to_string(&spec_path).unwrap(), current);
         }
         // A checkpoint that does not match the manifest's sha256 is rejected, not installed.

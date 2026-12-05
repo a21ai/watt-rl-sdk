@@ -1,22 +1,16 @@
-//! Keep a [`Mind`] on the current champion: every verified champion the
-//! [`R2ChampionWatcher`] installs is swapped into the `Mind` (lock-free for readers) with the
-//! spec it trained on (its input layout, docs/INPUT_LAYOUT.md) and reported to Watt as
-//! `ChampionInstalled`.
+//! Keep a [`Mind`] on the current champion: every verified self-describing champion the
+//! [`R2ChampionWatcher`] downloads is swapped into the `Mind` (lock-free for readers) and
+//! reported to Watt as `ChampionInstalled`.
 
 use std::sync::{Arc, Mutex};
 
 use watt_rl_sdk::mind::Mind;
-use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::wire::ChampionInstalled;
-use watt_rl_sdk::ChampionManifest;
 
 use crate::champion_sync::{ChampionWatchHandle, R2ChampionWatcher};
 use crate::control_client::WattControlClient;
 
 /// Start watching; the returned handle stops the watcher when dropped or stopped.
-/// `champion_spec` resolves the spec a champion trained on (by its manifest's
-/// `spec_version`, e.g. `GET /v1/projects/{p}/spec?version=..`); a champion whose spec does not
-/// resolve is refused.
 #[must_use]
 pub fn watch_champion(
     mind: Arc<Mind>,
@@ -24,7 +18,6 @@ pub fn watch_champion(
     project: String,
     model: String,
     control: Option<Arc<WattControlClient>>,
-    champion_spec: impl Fn(&ChampionManifest) -> Result<ProjectSpec, String> + Send + Sync + 'static,
 ) -> ChampionWatchHandle {
     let last: Mutex<Option<(u64, String)>> = Mutex::new(None);
     watcher.spawn_with_bytes_callback(move |manifest, _path, bytes| {
@@ -37,9 +30,7 @@ pub fn watch_champion(
         {
             return;
         }
-        let installed = champion_spec(manifest)
-            .and_then(|spec| mind.install(&spec, bytes).map_err(|e| e.to_string()));
-        if let Err(e) = installed {
+        if let Err(e) = mind.install(bytes) {
             eprintln!(
                 "watt mind {project}: champion gen {} refused: {e}",
                 manifest.generation

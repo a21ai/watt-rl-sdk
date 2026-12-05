@@ -12,9 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-use watt_rl_sdk::event::{DynEvent, Value};
-use watt_rl_sdk::schema::json::{self, Value as Json};
-use watt_rl_sdk::schema::spec::{FieldType, ProjectSpec, RowFormat};
+use watt_rl_sdk::event::DynEvent;
+use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat};
 
 use crate::{BuiltTape, Project, Synced};
 
@@ -96,94 +95,7 @@ fn row_format(spec: &ProjectSpec) -> Result<&RowFormat, String> {
 /// Not a JSON object, a missing or unknown `kind`, a missing or non-integer `ts_ms`, several
 /// entity keys, a bad id, or a field value of the wrong type or variant.
 pub fn parse_row(spec: &ProjectSpec, fmt: &RowFormat, line: &str) -> Result<DynEvent, String> {
-    let Json::Obj(row) = json::parse(line).map_err(|e| e.to_string())? else {
-        return Err("not a JSON object".into());
-    };
-    let get = |k: &str| row.iter().find(|(n, _)| n == k).map(|(_, v)| v);
-    let kind = match get("kind") {
-        Some(Json::Str(k)) => k.as_str(),
-        Some(v) => return Err(format!("`kind` must be a kind name, got {}", v.kind())),
-        None => return Err("missing `kind`".into()),
-    };
-    let ts_ms = match get("ts_ms") {
-        Some(Json::Num(n)) => n
-            .parse::<i64>()
-            .map_err(|_| format!("`ts_ms` must be integer milliseconds, got {n}"))?,
-        Some(v) => return Err(format!("`ts_ms` must be a number, got {}", v.kind())),
-        None => return Err("missing `ts_ms`".into()),
-    };
-    let mut entity = None;
-    for key in &fmt.entities {
-        if let Some(id) = id(get(key), key)? {
-            if entity.is_some() {
-                let keys: Vec<_> = fmt.entities.iter().map(|k| format!("`{k}`")).collect();
-                return Err(format!("give one of {}, not several", keys.join(", ")));
-            }
-            entity = Some(watt_rl_sdk::fnv1a_64(format!("{key}:{id}").as_bytes()));
-        }
-    }
-    let mut values: Vec<(&str, Value<'_>)> = Vec::with_capacity(spec.events.fields.len());
-    let mut text = None;
-    for f in &spec.events.fields {
-        let Some(v) = get(&f.name) else { continue };
-        let bad = || format!("field `{}` is {}, got {}", f.name, f.ty.as_str(), v.kind());
-        let value = match (f.ty, v) {
-            (_, Json::Null) => continue,
-            // Read as f32 like the derive's `f32` field (serde's f64-then-cast).
-            (FieldType::Number, Json::Num(n)) => {
-                let x: f64 = n.parse().map_err(|_| bad())?;
-                Value::Number(f64::from(x as f32))
-            }
-            (FieldType::Bool, Json::Bool(b)) => Value::Bool(*b),
-            (FieldType::Category, Json::Str(s)) => Value::Category(s),
-            (FieldType::Text, Json::Arr(q)) => {
-                let q: Result<Vec<i8>, _> = q
-                    .iter()
-                    .map(|x| match x {
-                        Json::Num(n) => n.parse::<i8>().map_err(|_| bad()),
-                        _ => Err(bad()),
-                    })
-                    .collect();
-                let q = q?;
-                if q.len() != f.width as usize {
-                    return Err(format!(
-                        "field `{}` is {} i8 values wide (spec {}), got {}",
-                        f.name,
-                        f.width,
-                        spec.version_id(),
-                        q.len()
-                    ));
-                }
-                text = Some(q);
-                continue;
-            }
-            _ => return Err(bad()),
-        };
-        values.push((&f.name, value));
-    }
-    let mut ev = DynEvent::new(&spec.events, entity.unwrap_or(0), ts_ms, kind, &values)?;
-    ev.global = entity.is_none();
-    ev.group = match &fmt.group {
-        Some(g) => id(get(g), g)?.map(|id| watt_rl_sdk::fnv1a_64(id.as_bytes())),
-        None => None,
-    };
-    if let Some(q) = text {
-        ev = ev.with_text(1.0 / 127.0, &q);
-    }
-    Ok(ev)
-}
-
-/// A string id (a number is its decimal text), or absent.
-fn id<'a>(v: Option<&'a Json>, key: &str) -> Result<Option<&'a str>, String> {
-    match v {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::Str(s)) if !s.is_empty() => Ok(Some(s)),
-        Some(Json::Num(n)) => Ok(Some(n)),
-        Some(v) => Err(format!(
-            "`{key}` must be a non-empty string id, got {}",
-            v.kind()
-        )),
-    }
+    watt_rl_sdk::event::parse_row(&spec.events, fmt, line)
 }
 
 /// Build `spec`'s tape from `rows` under `dir`, offline (the `--local` of a spec as data).
@@ -244,6 +156,7 @@ pub fn sync_rows_with_stored_spec(
 mod tests {
     use super::*;
     use crate::Event as _;
+    use watt_rl_sdk::schema::spec::FieldType;
 
     #[derive(Clone, Copy, crate::Category)]
     enum K {
