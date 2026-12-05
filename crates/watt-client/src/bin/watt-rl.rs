@@ -913,7 +913,13 @@ fn http(
         None => req.call(),
     };
     match resp {
-        Ok(r) => r.into_string().map_err(|e| format!("{method} {url}: {e}")),
+        // Not `into_string`: it refuses bodies over 10 MB (a long ledger is bigger).
+        Ok(r) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut r.into_reader(), &mut text)
+                .map(|_| text)
+                .map_err(|e| format!("{method} {url}: {e}"))
+        }
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
             // An R2/S3 XML error passed through: its `<Code>` only.
