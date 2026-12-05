@@ -989,6 +989,152 @@ mod cli {
         assert!(!ok && err.contains("json, jsonl or csv"), "{err}");
     }
 
+    /// How the presigned-uploads mock misbehaves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        /// Read-back of the blob returns other bytes.
+        TamperBlob,
+        /// The uploads route returns a path escaping its prefix.
+        EscapePath,
+    }
+
+    /// Mission Control with presigned uploads and reads over an in-memory bucket: `(mock,
+    /// objects, log)`, the log listing each uploads request body and `PUT <key>` in order.
+    fn presigned_mc(fault: Fault) -> (Mock, Objects, Arc<Mutex<Vec<String>>>) {
+        let objects: Objects = Arc::default();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (objs, lg) = (Arc::clone(&objects), Arc::clone(&log));
+        let mock = Mock::start(Arc::new(move |method, path, body, base| {
+            let mut map = objs.lock().unwrap();
+            match (method, path) {
+                ("tok:POST", "/v1/cartridges/toy_sim/uploads") => {
+                    let text = String::from_utf8_lossy(body).to_string();
+                    lg.lock().unwrap().push(text.clone());
+                    let v = parse(&text).unwrap();
+                    let slots: Vec<String> = arr(get(&v, "files"))
+                        .iter()
+                        .map(|f| {
+                            let key = s(get(f, "path"));
+                            let path = if fault == Fault::EscapePath && key.ends_with(".json") {
+                                "cartridges/toy_sim/../../etc/manifest.json".to_string()
+                            } else {
+                                key.to_string()
+                            };
+                            format!(
+                                "{{\"path\":\"{path}\",\"url\":\"{base}/put/{key}\",\"headers\":{{\"x-amz-checksum-sha256\":\"c2hh\"}}}}"
+                            )
+                        })
+                        .collect();
+                    json(200, &format!("{{\"uploads\":[{}]}}", slots.join(",")))
+                }
+                ("tok:POST", "/v1/datasets/presign-get") => {
+                    let v = parse(&String::from_utf8_lossy(body)).unwrap();
+                    let key = s(&arr(get(&v, "keys"))[0]).to_string();
+                    json(
+                        200,
+                        &format!("{{\"objects\":[{{\"key\":\"{key}\",\"get_url\":\"{base}/get/{key}\"}}]}}"),
+                    )
+                }
+                ("PUT", p) if p.starts_with("/put/") => {
+                    let key = &p["/put/".len()..];
+                    lg.lock().unwrap().push(format!("PUT {key}"));
+                    map.insert(key.to_string(), body.to_vec());
+                    (200, vec![], vec![])
+                }
+                ("GET", p) if p.starts_with("/get/") => {
+                    let key = &p["/get/".len()..];
+                    match map.get(key) {
+                        Some(_) if fault == Fault::TamperBlob && key.starts_with("blobs/") => {
+                            (200, vec![], b"tampered".to_vec())
+                        }
+                        Some(b) => (200, vec![], b.clone()),
+                        None => (404, vec![], vec![]),
+                    }
+                }
+                _ => json(404, "{}"),
+            }
+        }));
+        (mock, objects, log)
+    }
+
+    #[test]
+    fn cartridge_publish_without_r2_uses_presigned_uploads() {
+        use sha2::Digest as _;
+        let d = tmp("cli_cartridge_presigned");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut bytes = if cfg!(target_os = "macos") {
+            vec![0xcf, 0xfa, 0xed, 0xfe]
+        } else {
+            vec![0x7f, b'E', b'L', b'F']
+        };
+        bytes.extend_from_slice(b"presigned stand-in");
+        let sha = hex::encode(sha2::Sha256::digest(&bytes));
+        let blob = format!("blobs/sha256/{sha}");
+        let manifest = "cartridges/toy_sim/manifest.json";
+        let lib = d.join("libtoy_sim.so");
+        std::fs::write(&lib, &bytes).unwrap();
+        let lib = lib.display().to_string();
+        let run = |mc: &Mock, project: Option<&str>| {
+            let mut a = vec!["cartridge", "publish", lib.as_str(), "--name", "toy_sim"];
+            a.extend(project.map(|p| ["--project", p]).into_iter().flatten());
+            a.extend(["--version", "2.0", "--json"]);
+            let env = [("WATT_BASE_URL", mc.base.as_str()), ("WATT_API_KEY", "tok")];
+            let (ok, out, err) = cli(&a, &env);
+            // Errors print as JSON on stdout under --json.
+            (ok, out.clone(), format!("{out}{err}"))
+        };
+
+        let (mc, objects, log) = presigned_mc(Fault::None);
+        let (ok, _, err) = run(&mc, None);
+        assert!(!ok && err.contains("--project"), "{err}");
+        let (ok, out, err) = run(&mc, Some("toy"));
+        assert!(ok, "{out} {err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(s(get(&v, "upload")), "presigned");
+        assert_eq!(s(get(&v, "key")), blob);
+        assert_eq!(s(get(&v, "sha256")), sha);
+        // One uploads request naming the blob (sha, size) then the manifest; PUT in that order.
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 3, "{log:?}");
+        let req = parse(&log[0]).unwrap();
+        let files = arr(get(&req, "files"));
+        assert_eq!(s(get(&files[0], "path")), blob);
+        assert_eq!(s(get(&files[0], "sha256")), sha);
+        assert_eq!(n(get(&files[0], "bytes")) as usize, bytes.len());
+        assert_eq!(s(get(&files[1], "path")), manifest);
+        let m = objects.lock().unwrap().get(manifest).cloned().unwrap();
+        assert_eq!(
+            s(get(&files[1], "sha256")),
+            hex::encode(sha2::Sha256::digest(&m))
+        );
+        assert_eq!(log[1..], [format!("PUT {blob}"), format!("PUT {manifest}")]);
+        assert_eq!(objects.lock().unwrap().get(&blob), Some(&bytes));
+        let m =
+            watt_client::cartridge::CartridgeManifest::from_json(std::str::from_utf8(&m).unwrap())
+                .unwrap();
+        assert_eq!(m.version, "2.0");
+        assert_eq!(
+            m.artifacts[&watt_client::cartridge::host_triple()].sha256,
+            sha
+        );
+
+        // The read-back's sha256 differs from the upload: the command fails.
+        let (mc, _, _) = presigned_mc(Fault::TamperBlob);
+        let (ok, out, err) = run(&mc, Some("toy"));
+        assert!(!ok, "{out}");
+        assert!(err.contains("read-back") && err.contains(&sha), "{err}");
+
+        // A returned path outside the two presignable shapes is refused before any PUT.
+        let (mc, objects, log) = presigned_mc(Fault::EscapePath);
+        let (ok, out, err) = run(&mc, Some("toy"));
+        assert!(!ok, "{out}");
+        assert!(err.contains("refusing upload path"), "{err}");
+        assert!(objects.lock().unwrap().is_empty());
+        assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("PUT")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn cartridge_publish_then_check_and_sim_resolve_by_name() {
         let d = tmp("cli_cartridge_publish");
@@ -1041,6 +1187,8 @@ mod cli {
         let (ok, out, err) = publish(&["--version", "1.0"]);
         assert!(ok, "{out} {err}");
         let v = parse(&out).unwrap();
+        // R2 credentials set: written to R2 directly, the uploads route untouched (MC 404s it).
+        assert_eq!(s(get(&v, "upload")), "r2");
         assert_eq!(s(get(&v, "triple")), host);
         assert_eq!(s(get(&v, "manifest")), "cartridges/toy_sim/manifest.json");
         assert!(objects

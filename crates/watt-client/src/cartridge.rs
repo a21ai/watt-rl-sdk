@@ -14,6 +14,13 @@
 //! Resolution ([`resolve`]): parse the spec's simulator name, read the manifest, pick the host
 //! triple's build, download it into [`cache_dir`]`/<sha256>/` and verify its size and SHA-256
 //! (a cached copy is re-hashed before reuse). The caller `dlopen`s the path with the prefix.
+//!
+//! Writes go to R2 directly when `WATT_R2_*` is set ([`ContentStore`]), else through Mission
+//! Control's presigned uploads with the API key ([`PresignedUploads`]); both upload the build,
+//! then the manifest last, then read both back and check every sha256 ([`publish`]).
+//!
+//! A cartridge reads the resolved spec with [`sim_spec`] (`WATT_SIM_SPEC`, set by
+//! `watt-rl cartridge check` / `sim` before `_create`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -205,8 +212,16 @@ pub trait CartridgeSource {
     /// Upload failures, or a read-only source.
     fn put_object(&self, key: &str, _bytes: &[u8]) -> Result<(), String> {
         Err(format!(
-            "cannot write `{key}`: publishing needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env)"
+            "cannot write `{key}`: publishing needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env) or presigned uploads"
         ))
+    }
+
+    /// Write `files` (`(key, bytes)`) in order, so the last one becomes visible last.
+    ///
+    /// # Errors
+    /// The first upload failure.
+    fn put_objects(&self, files: &[(&str, &[u8])]) -> Result<(), String> {
+        files.iter().try_for_each(|(k, b)| self.put_object(k, b))
     }
 }
 
@@ -252,6 +267,169 @@ impl CartridgeSource for WattSource {
             true,
         )
     }
+}
+
+// Mission Control's presigned cartridge uploads; the wire shape lives only here:
+//   POST {base}/v1/cartridges/{name}/uploads   Authorization: Bearer <api key>
+//   {"files":[{"path":"<key>","sha256":"<hex>","bytes":N}, ..]}
+//   -> {"uploads":[{"path":"<key>","url":"<presigned PUT>","headers":{..}?}, ..]}
+// `path` is the full bucket key: `blobs/sha256/<sha256>` or `cartridges/<name>/manifest.json`.
+
+#[derive(serde::Serialize)]
+struct UploadsReq<'a> {
+    files: Vec<UploadFile<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct UploadFile<'a> {
+    path: &'a str,
+    sha256: String,
+    bytes: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct UploadsResp {
+    uploads: Vec<UploadSlot>,
+}
+
+#[derive(serde::Deserialize)]
+struct UploadSlot {
+    path: String,
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+/// Whether `key` is one Mission Control may presign for library `name`: a sha256 blob key or
+/// the library's manifest key.
+fn uploadable_key(name: &str, key: &str) -> bool {
+    key == manifest_key(name)
+        || key.strip_prefix("blobs/sha256/").is_some_and(|h| {
+            h.len() == 64
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// Publishing without R2 credentials: writes through Mission Control's presigned uploads for
+/// one library, reads through Watt's presigned reads ([`WattSource`]).
+pub struct PresignedUploads {
+    agent: ureq::Agent,
+    uploads_url: String,
+    auth_header: String,
+    name: String,
+    reads: WattSource,
+}
+
+impl PresignedUploads {
+    /// Uploads for library `name` with the API key; read-back as `project`.
+    #[must_use]
+    pub fn new(cfg: &WattConfig, name: &str, project: &str) -> Self {
+        let mut uploads_url = format!("{}/v1/cartridges/", cfg.base_url.trim_end_matches('/'));
+        crate::dataset::push_pct_encoded(&mut uploads_url, name);
+        uploads_url.push_str("/uploads");
+        Self {
+            agent: cfg.agent(),
+            uploads_url,
+            auth_header: format!("Bearer {}", cfg.api_key),
+            name: name.to_string(),
+            reads: WattSource::new(cfg, project),
+        }
+    }
+}
+
+impl CartridgeSource for PresignedUploads {
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.reads.get_object(key)
+    }
+
+    fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put_objects(&[(key, bytes)])
+    }
+
+    fn put_objects(&self, files: &[(&str, &[u8])]) -> Result<(), String> {
+        let req = UploadsReq {
+            files: files
+                .iter()
+                .map(|(path, b)| UploadFile {
+                    path,
+                    sha256: sha256_hex(b),
+                    bytes: b.len() as u64,
+                })
+                .collect(),
+        };
+        let body = serde_json::to_string(&req).map_err(|e| format!("uploads request: {e}"))?;
+        let ctx = format!("POST {}", self.uploads_url);
+        let resp: UploadsResp = crate::dataset::with_retry(&ctx, &[200, 600, 1500], || {
+            Ok(self
+                .agent
+                .post(&self.uploads_url)
+                .set("Authorization", &self.auth_header)
+                .set("Content-Type", "application/json")
+                .send_string(&body))
+        })?
+        .into_json()
+        .map_err(|e| format!("{ctx}: reply: {e}"))?;
+        if let Some(bad) = resp
+            .uploads
+            .iter()
+            .find(|u| !uploadable_key(&self.name, &u.path))
+        {
+            return Err(format!(
+                "{ctx}: refusing upload path `{}` (only blobs/sha256/<sha256> or {})",
+                bad.path,
+                manifest_key(&self.name)
+            ));
+        }
+        for (key, bytes) in files {
+            let slot = resp
+                .uploads
+                .iter()
+                .find(|u| u.path == *key)
+                .ok_or_else(|| format!("{ctx}: no upload URL for `{key}`"))?;
+            let headers: Vec<(&str, &str)> = slot
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let ct = if key.ends_with(".json") {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            };
+            crate::dataset::put_bytes_with_retry(
+                &self.agent,
+                &slot.url,
+                &format!("presigned PUT {key}"),
+                ct,
+                &headers,
+                bytes,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The resolved spec of the simulator run this process hosts: `WATT_SIM_SPEC` (a spec JSON
+/// path `watt-rl cartridge check` / `sim` set before `_create`), read once and cached.
+///
+/// # Errors
+/// `WATT_SIM_SPEC` unset, unreadable, or not a spec (the same error on every call).
+pub fn sim_spec() -> Result<ProjectSpec, String> {
+    static SPEC: std::sync::OnceLock<Result<ProjectSpec, String>> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        let path = std::env::var_os("WATT_SIM_SPEC")
+            .filter(|v| !v.is_empty())
+            .ok_or("WATT_SIM_SPEC is not set (watt-rl cartridge check / sim set it to the resolved spec)")?;
+        load_sim_spec(Path::new(&path))
+    })
+    .clone()
+}
+
+fn load_sim_spec(path: &Path) -> Result<ProjectSpec, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", path.display()))?;
+    ProjectSpec::from_json(&text).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", path.display()))
 }
 
 /// A library's manifest.
@@ -438,7 +616,6 @@ pub fn publish(
         bytes: bytes.len() as u64,
         kind: ArtifactKind::Other,
     };
-    src.put_object(&artifact.key, bytes)?;
     let key = manifest_key(name);
     for attempt in 0..5u64 {
         let existing = match src.get_object(&key)? {
@@ -467,9 +644,17 @@ pub fn publish(
         };
         m.published_ms = now_ms();
         m.artifacts.insert(triple.to_string(), artifact.clone());
-        src.put_object(&key, m.to_json().as_bytes())?;
+        let json = m.to_json();
+        // The build first, the manifest last: readers never see a ref to a missing object.
+        let manifest = (key.as_str(), json.as_bytes());
+        if attempt == 0 {
+            src.put_objects(&[(artifact.key.as_str(), bytes), manifest])?;
+        } else {
+            src.put_objects(&[manifest])?;
+        }
         let back = fetch_manifest(src, name)?;
         if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) {
+            verify_object(src, &artifact)?;
             return Ok(Published {
                 manifest: back,
                 artifact,
@@ -482,6 +667,24 @@ pub fn publish(
     Err(format!(
         "{key} kept changing under concurrent publishes; run the publish again"
     ))
+}
+
+/// Read `art` back and check its size and sha256.
+fn verify_object(src: &dyn CartridgeSource, art: &ArtifactRef) -> Result<(), String> {
+    let back = src
+        .get_object(&art.key)?
+        .ok_or_else(|| format!("read-back: {} is missing after upload", art.key))?;
+    let sha = sha256_hex(&back);
+    if back.len() as u64 != art.bytes || sha != art.sha256 {
+        return Err(format!(
+            "read-back: {} has sha256 {sha} ({} bytes), uploaded {} ({} bytes)",
+            art.key,
+            back.len(),
+            art.sha256,
+            art.bytes
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -609,6 +812,44 @@ mod tests {
         assert!(err.contains("macos library"), "{err}");
         assert!(publish(&src, b"hello!!!", "lib", None, "linux-x86_64").is_err());
         assert!(publish(&src, &elf(1), "../x", None, "linux-x86_64").is_err());
+    }
+
+    #[test]
+    fn only_blob_and_manifest_keys_are_uploadable() {
+        let blob = format!("blobs/sha256/{}", "ab".repeat(32));
+        assert!(uploadable_key("lib", &blob));
+        assert!(uploadable_key("lib", "cartridges/lib/manifest.json"));
+        for bad in [
+            "cartridges/other/manifest.json",
+            "cartridges/lib/../../etc/manifest.json",
+            "blobs/sha256/../../x",
+            "blobs/sha256/ABAB",
+            &format!("/{blob}"),
+            &format!("{blob}/x"),
+        ] {
+            assert!(!uploadable_key("lib", bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sim_spec_reads_watt_sim_spec_once() {
+        let d = tmp("simspec");
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("spec.json");
+        fs::write(&path, spec("lib:p").to_json()).unwrap();
+        assert!(load_sim_spec(&d.join("missing.json"))
+            .unwrap_err()
+            .contains("WATT_SIM_SPEC"));
+        // The only test touching WATT_SIM_SPEC / the cache.
+        std::env::set_var("WATT_SIM_SPEC", &path);
+        assert_eq!(sim_spec().unwrap(), spec("lib:p"));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            sim_spec().unwrap().project,
+            "p",
+            "cached after the first read"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

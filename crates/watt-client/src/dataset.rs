@@ -172,6 +172,7 @@ impl R2Config {
             &url,
             &format!("R2 PUT {object_key}"),
             "application/octet-stream",
+            &[],
             bytes,
         )
     }
@@ -278,19 +279,20 @@ pub(crate) fn with_retry<T>(
 /// Backoff of an R2 `PUT`: 4 attempts.
 const PUT_BACKOFF_MS: [u64; 3] = [200, 600, 1500];
 
-fn put_bytes_with_retry(
+/// `PUT bytes` to a presigned `url` with transient retry; `headers` (e.g. ones the URL was
+/// signed with) are set after `Content-Type`, so they may override it.
+pub(crate) fn put_bytes_with_retry(
     agent: &ureq::Agent,
     url: &str,
     ctx: &str,
     content_type: &str,
+    headers: &[(&str, &str)],
     bytes: &[u8],
 ) -> Result<(), String> {
     with_retry(ctx, &PUT_BACKOFF_MS, || {
-        Ok(agent
-            .put(url)
-            .set("Content-Type", content_type)
-            .send_bytes(bytes)
-            .map(drop))
+        let req = agent.put(url).set("Content-Type", content_type);
+        let req = headers.iter().fold(req, |r, (k, v)| r.set(k, v));
+        Ok(req.send_bytes(bytes).map(drop))
     })
 }
 
@@ -491,7 +493,7 @@ impl R2Publisher {
         bytes: &[u8],
     ) -> Result<(), String> {
         let ctx = format!("R2 presigned PUT {key}");
-        put_bytes_with_retry(&self.agent, put_url, &ctx, content_type, bytes)
+        put_bytes_with_retry(&self.agent, put_url, &ctx, content_type, &[], bytes)
     }
 
     /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`

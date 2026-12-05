@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("tape map", "--tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']", "write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
-    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]", "upload a built cartridge for one target triple (R2 credentials: WATT_R2_* / ~/.config/watt/r2.env): content-addressed blob plus cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}}; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
+    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--project P (no R2 credentials: the API key's project)]", "upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "<project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
@@ -4885,14 +4885,20 @@ fn bench(args: &[String]) -> Result<String, String> {
 /// parameter's `lo`, `center` and `hi` (rounded), or `--param0`. Action heads: each act's
 /// choices (each factor's for factored acts), in spec order.
 fn sim(args: &[String]) -> Result<String, String> {
-    let (spec, resolved) = match opt(args, "--cartridge") {
-        Some(_) => (load_spec(args)?, None),
+    let (spec, spec_path, resolved) = match opt(args, "--cartridge") {
+        Some(_) => (
+            load_spec(args)?,
+            opt(args, "--spec").unwrap_or_default(),
+            None,
+        ),
         None => {
-            let (spec, _) = spec_for_resolve(args)?;
+            let (spec, path) = spec_for_resolve(args)?;
             let r = resolve_cartridge(&spec)?;
-            (spec, Some(r))
+            (spec, path, Some(r))
         }
     };
+    // Before `_create`: the cartridge reads the resolved spec (`cartridge::sim_spec`).
+    std::env::set_var(SIM_SPEC, sim_spec_path(&spec_path));
     let sim = spec
         .simulator
         .as_ref()
@@ -4983,6 +4989,14 @@ fn entity_tenant(raw: &str) -> Option<u32> {
 /// Set in the child `cartridge check` runs the probe in.
 const CHECK_CHILD: &str = "WATT_RL_CHECK_CHILD";
 
+/// The env var a cartridge reads the resolved spec's path from (`cartridge::sim_spec`).
+const SIM_SPEC: &str = "WATT_SIM_SPEC";
+
+/// `path` made absolute (the cartridge may run from another directory).
+fn sim_spec_path(path: &str) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
+}
+
 /// `cartridge check <lib> ...`: run the probe ([`check_child`]) in a child process, so a
 /// cartridge that panics (an abort across `extern "C"`) or crashes becomes a failing row with
 /// its panic message instead of killing the command. `{"pass", "checks": [..]}`.
@@ -4996,6 +5010,7 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         .args(args.iter().filter(|a| *a != "--json"))
         .arg("--json")
         .env(CHECK_CHILD, "1")
+        .envs(opt(args, "--spec").map(|p| (SIM_SPEC, sim_spec_path(&p))))
         .output()
         .map_err(|e| format!("cartridge check: {e}"))?;
     let (mut rows, mut done, mut pass) = (Vec::new(), false, true);
@@ -5165,22 +5180,27 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
     )?;
     let triple = opt(args, "--triple").unwrap_or_else(watt_client::cartridge::host_triple);
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let r2 = watt_client::R2Config::from_env().map_err(|e| {
-        format!(
-            "cartridge publish writes R2 directly: set WATT_R2_* or ~/.config/watt/r2.env ({e})"
-        )
-    })?;
-    let store = watt_client::ContentStore::new(r2);
-    let p = watt_client::cartridge::publish(
-        &store,
-        &bytes,
-        &name,
-        opt(args, "--version").as_deref(),
-        &triple,
-    )?;
+    let version = opt(args, "--version");
+    let publish = |src: &dyn watt_client::cartridge::CartridgeSource| {
+        watt_client::cartridge::publish(src, &bytes, &name, version.as_deref(), &triple)
+    };
+    // R2 credentials write R2 directly; without them, Mission Control presigns the uploads.
+    let (p, upload) = match watt_client::R2Config::from_env() {
+        Ok(r2) => (publish(&watt_client::ContentStore::new(r2))?, "r2"),
+        Err(r2_err) => {
+            let cfg = WattConfig::from_env(Some("watt-rl")).map_err(|e| {
+                format!("cartridge publish needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env: {r2_err}) or a Watt API key for presigned uploads ({e})")
+            })?;
+            let project = opt(args, "--project").ok_or(
+                "without R2 credentials (WATT_R2_*), --project <project> is required: the API key's project, for the read-back",
+            )?;
+            let src = watt_client::cartridge::PresignedUploads::new(&cfg, &name, &project);
+            (publish(&src)?, "presigned")
+        }
+    };
     let list = |v: Vec<&String>| v.iter().map(|t| js(t)).collect::<Vec<_>>().join(",");
     Ok(format!(
-        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}]}}",
+        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}],\"upload\":{}}}",
         js(&name),
         js(&p.manifest.version),
         js(&p.triple),
@@ -5189,43 +5209,48 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
         p.artifact.bytes,
         js(&watt_client::cartridge::manifest_key(&name)),
         list(p.manifest.artifacts.keys().collect()),
-        list(p.dropped.iter().collect())
+        list(p.dropped.iter().collect()),
+        js(upload)
     ))
 }
 
-/// Whether every outcome head names a live baseline (`OutcomeDef.live`). The Meta-vs-heuristic
-/// gate needs one per outcome: without it MC reports "no live baseline in the spec" and the
-/// gate stays blocked.
+/// Whether every outcome head that declares a live path (`OutcomeDef.live`) has its baseline: a
+/// number field in the event schema. A head with no live path is noted as not gated vs live
+/// (it is judged against the champion only), never a failure.
 fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
-    let missing: Vec<&str> = spec
-        .outcomes
-        .iter()
-        .filter(|o| o.live.is_none())
-        .map(|o| o.name.as_str())
-        .collect();
-    if missing.is_empty() {
-        let named: Vec<String> = spec
-            .outcomes
+    use watt_rl_sdk::schema::spec::FieldType;
+    let has_number = |f: &str| {
+        spec.events
+            .fields
             .iter()
-            .map(|o| format!("{} -> {}", o.name, o.live.as_deref().unwrap_or_default()))
-            .collect();
-        (
-            true,
-            if named.is_empty() {
-                "no outcome heads".into()
-            } else {
-                named.join(", ")
-            },
-        )
-    } else {
-        (
+            .any(|x| x.name == f && x.ty == FieldType::Number)
+    };
+    let (mut gated, mut ungated, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for o in &spec.outcomes {
+        match o.live.as_deref() {
+            None => ungated.push(o.name.as_str()),
+            Some(f) if has_number(f) => gated.push(format!("{} -> {f}", o.name)),
+            Some(f) => missing.push(format!("{} -> {f}", o.name)),
+        }
+    }
+    if !missing.is_empty() {
+        return (
             false,
             format!(
-                "no live baseline for {}: the gate stays blocked (set .live(..) on each outcome)",
+                "live path without a baseline (no number field of that name): {}",
                 missing.join(", ")
             ),
-        )
+        );
     }
+    if !ungated.is_empty() {
+        gated.push(format!("not gated vs live: {}", ungated.join(", ")));
+    }
+    let detail = if gated.is_empty() {
+        "no outcome heads".into()
+    } else {
+        gated.join("; ")
+    };
+    (true, detail)
 }
 
 fn check_row(check: &str, ok: bool, detail: &str) -> String {
@@ -5575,18 +5600,38 @@ mod tests {
     }
 
     #[test]
-    fn gate_baselines_flag_outcomes_without_live() {
+    fn gate_baselines_fail_only_a_live_path_without_its_field() {
+        use watt_rl_sdk::schema::spec::{FieldSpec, FieldType};
         let mut spec = watt_meta_spec();
+        let (ok, d) = super::gate_baselines(&spec);
+        assert!(!ok, "live paths naming no event field: {d}");
+        for (slot, name) in ["heuristic_p_beats", "heuristic_elo_gain"]
+            .iter()
+            .enumerate()
+        {
+            spec.events.fields.push(FieldSpec {
+                name: (*name).into(),
+                ty: FieldType::Number,
+                slot: u32::try_from(slot).unwrap(),
+                width: 1,
+                variants: Vec::new(),
+                target_only: Some(true),
+            });
+        }
         let (ok, d) = super::gate_baselines(&spec);
         assert!(ok, "{d}");
         assert!(d.contains("beats_incumbent -> heuristic_p_beats"), "{d}");
+        // No live path: noted, not a failure.
+        let name = spec.outcomes[0].name.clone();
         spec.outcomes[0].live = None;
         let (ok, d) = super::gate_baselines(&spec);
+        assert!(ok, "{d}");
+        assert!(d.contains(&format!("not gated vs live: {name}")), "{d}");
+        // A live path naming no number field: the gate cannot run, a failure.
+        spec.outcomes[0].live = Some("no_such_field".into());
+        let (ok, d) = super::gate_baselines(&spec);
         assert!(!ok);
-        assert!(
-            d.starts_with(&format!("no live baseline for {}", spec.outcomes[0].name)),
-            "{d}"
-        );
+        assert!(d.contains(&format!("{name} -> no_such_field")), "{d}");
     }
 
     #[test]
