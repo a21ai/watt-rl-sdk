@@ -425,6 +425,10 @@ struct Shard {
     scratch: Vec<f32>,
     /// The hierarchical-memory term added to the trunk input (`[H]`; empty without tiers).
     fuse: Vec<f32>,
+    /// [`Mind::score_candidates`]' scratch: a state copied from the entity's per candidate
+    /// (one element once built) and its head cache (`[cw]`).
+    cand: Vec<RuntimeState>,
+    cand_cache: Vec<f32>,
 }
 
 impl Shard {
@@ -442,6 +446,8 @@ impl Shard {
             emb: Vec::new(),
             scratch: Vec::new(),
             fuse: Vec::new(),
+            cand: Vec::new(),
+            cand_cache: Vec::new(),
         }
     }
 
@@ -470,6 +476,8 @@ impl Shard {
         self.emb = Vec::with_capacity(emb_dim);
         self.scratch = vec![0.0; width];
         self.fuse = vec![0.0; if ch.hier.is_some() { p.hidden() } else { 0 }];
+        self.cand = vec![p.new_state(1)];
+        self.cand_cache = vec![f32::NAN; self.cw];
     }
 
     /// Slot of `key` and the seconds since its previous event (`0` when new).
@@ -492,6 +500,16 @@ impl Shard {
     fn cache_of(&self, s: usize) -> &[f32] {
         &self.cache[s * self.cw..(s + 1) * self.cw]
     }
+}
+
+/// A shard's step buffers and the step's recurrence unit and gap ([`Mind::step_state`]).
+struct StepIo<'a> {
+    obs: &'a mut [f32],
+    emb: &'a mut Vec<u8>,
+    scratch: &'a mut [f32],
+    fuse: &'a [f32],
+    tenant: u32,
+    dt_s: f32,
 }
 
 /// Seconds from `prev_ms` to `ts_ms` (`≥ 0`).
@@ -858,6 +876,38 @@ impl Mind {
             fuse,
             ..
         } = sh;
+        let cw = *cw;
+        let io = StepIo {
+            obs,
+            emb,
+            scratch,
+            fuse,
+            tenant,
+            dt_s,
+        };
+        self.step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+        Ok((s, dt_s))
+    }
+
+    /// Step `state` with `e` (as recurrence unit `io.tenant`, `io.dt_s` seconds after its
+    /// previous event), adding `io.fuse` to the trunk input, and cache every head into `cache`
+    /// (`0` allocations).
+    fn step_state<E: Event>(
+        &self,
+        ch: &Champion,
+        io: StepIo<'_>,
+        state: &mut RuntimeState,
+        cache: &mut [f32],
+        e: &E,
+    ) -> Result<(), PolicyError> {
+        let StepIo {
+            obs,
+            emb,
+            scratch,
+            fuse,
+            tenant,
+            dt_s,
+        } = io;
         let n = E::OBS_DIM.min(obs.len());
         e.encode(&mut obs[..n]);
         if ch.act_mask {
@@ -877,9 +927,6 @@ impl Mind {
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
             fuse,
         };
-        let cw = *cw;
-        let cache = &mut cache[s * cw..(s + 1) * cw];
-        let state = &mut states[s];
         let heads = &self.heads;
         let plans = &ch.plans;
         ch.policy.step_event(obs, &ev, state, scratch, |h, out| {
@@ -894,7 +941,7 @@ impl Mind {
                 }
             }
         }
-        Ok((s, dt_s))
+        Ok(())
     }
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
@@ -990,6 +1037,99 @@ impl Mind {
         h.aug.write_tail(&mut gl.x, e.kind(), 0, dt, e.text());
         gl.step(t, GLOBAL_KEY);
         Ok(())
+    }
+
+    /// Score `candidates` for `entity` without advancing its state: each candidate is stepped
+    /// from the entity's current state (a fresh one before its first event) on a scratch copy,
+    /// as the entity's next event, and `head`'s value as [`Self::p`] reads it goes to `out[k]`
+    /// (NaN when not finite). The entity's state and cache, the sample ring and every tier
+    /// are untouched: with hierarchical memory each candidate reads its group's and the global
+    /// tier's current outputs (exactly what [`Self::observe`] of it would read) and no tier
+    /// steps. A candidate's own `entity()` and `global()` are ignored. Returns how many were
+    /// scored, `min(candidates.len(), out.len())`. 0 allocations once built.
+    ///
+    /// # Errors
+    /// `head` is not an outcome or rank head, or a policy step fails.
+    pub fn score_candidates<E: Event>(
+        &self,
+        entity: u64,
+        candidates: &[E],
+        head: Head,
+        out: &mut [f32],
+    ) -> Result<usize, PolicyError> {
+        let h = usize::from(head.0);
+        let Some(m) = self
+            .heads
+            .get(h)
+            .filter(|m| !matches!(m.out, Out::Choices(_)))
+        else {
+            return Err(PolicyError::InvalidShape(format!(
+                "head {h} is not an outcome or rank head"
+            )));
+        };
+        let ch = self.current();
+        let Some(plan) = ch.plans.get(h) else {
+            return Err(PolicyError::InvalidShape(format!("no plan for head {h}")));
+        };
+        let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+        let sh = &mut *guard;
+        sh.ensure(&ch, self.emb_dim);
+        let slot = sh.clock.get(entity);
+        let Shard {
+            obs,
+            emb,
+            states,
+            last_ts,
+            scratch,
+            fuse,
+            cand,
+            cand_cache,
+            ..
+        } = sh;
+        let Some(state) = cand.first_mut() else {
+            return Ok(0);
+        };
+        let tenant = tenant_id(entity);
+        let k = candidates.len().min(out.len());
+        for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
+            let dt_s = match slot {
+                Some(s) => {
+                    state.copy_from(&states[s]);
+                    gap_s(last_ts[s], c.ts_ms())
+                }
+                None => {
+                    state.reset();
+                    0.0
+                }
+            };
+            if let Some(hr) = &ch.hier {
+                // Lock order everywhere: entity shard, group shard, global.
+                fuse.fill(0.0);
+                if let Some(g) = c.group() {
+                    let mut gs = lock(&self.groups[Self::shard_of(g)]);
+                    gs.ensure(&ch, &hr.group);
+                    gs.fuse_into(&hr.group, g, fuse);
+                }
+                if let Some(t) = &hr.global {
+                    let mut gl = lock(&self.global);
+                    gl.ensure(&ch, t);
+                    gl.fuse_into(t, GLOBAL_KEY, fuse);
+                }
+            }
+            cand_cache.fill(f32::NAN);
+            let io = StepIo {
+                obs: &mut obs[..],
+                emb: &mut *emb,
+                scratch: &mut scratch[..],
+                fuse: &fuse[..],
+                tenant,
+                dt_s,
+            };
+            self.step_state(&ch, io, state, cand_cache, c)?;
+            let v = plan.primary(m, cand_cache);
+            *o = if v.is_finite() { v } else { f32::NAN };
+        }
+        Ok(k)
     }
 
     /// Replay events (e.g. after [`Self::install`]); failures are skipped and counted.

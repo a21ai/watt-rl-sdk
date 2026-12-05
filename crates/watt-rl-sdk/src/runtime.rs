@@ -31,6 +31,17 @@ impl RuntimeState {
             Self::DeltaNet(st) => st.reset(),
         }
     }
+
+    /// Copy `src`'s recurrent state into `self`, a state of the same policy (`0` allocs); a
+    /// variant mismatch resets `self` instead.
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::Recurrent(d), Self::Recurrent(s)) => d.copy_from(s),
+            (Self::DeltaNet(d), Self::DeltaNet(s)) => d.copy_from(s),
+            (d, _) => d.reset(),
+        }
+    }
 }
 
 /// Architecture-agnostic verified policy runtime (`WRL6`/`mingru` safetensors multi-head

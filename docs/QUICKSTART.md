@@ -127,6 +127,16 @@ Rank, act, simulator and global stream:
 // a candidate's relevance is the query evaluated at the candidate.
 .rank("next_clip", Feed::Slot, Feed::Shown, value("views").sum().over(hours(6)))
 
+// Rank with a logged choice (toys/rank_ips.rs): a node takes ONE of the jobs offered at each
+// Free event, so only the taken job's pay is ever seen. `.chosen` names the bool field marking
+// the logger's pick, `.propensity` the number field with its probability. Only the chosen
+// candidate is labelled (its relevance is the reward); the others are unlabelled, not
+// negatives, and the head is scored by the IPS value of picking the top-scored candidate
+// (`act_value`), so a model can't win by copying the logger as it can under NDCG.
+.rank("take", Node::Free, Node::Job, value("pay").sum().over(hours(6)))
+.chosen("taken")                                      // bool field on Job events
+.propensity("p")                                      // number field: P(logger took it)
+
 // Act (toys/act_sim_global.rs): at Trade events the `side` field holds the choice taken;
 // the reward reads the *global* stream (market ticks) for 5 minutes after the decision.
 Project::new("acme-trader", "Trader")
@@ -149,6 +159,10 @@ which all round to 0); `watt-rl sim` warns when rounding merges levels.
 
 With `.global(..)` the project type is `Project<&[E], watt::Global<&[E]>>`. Factored
 (multi-discrete) acts: `.factored_act(name, K::X, &[watt::factor("side", &[..]), ..], reward)`.
+To score K alternatives for one entity at serving time (the offers a node could take)
+without advancing its state, use `mind.score_candidates(entity, &offers, head, &mut scores)`:
+each offer is stepped on a scratch copy of the entity's state, 0 allocations.
+
 Bad declarations (unknown field, quantiles on a bool, decreasing levels, an unnamed
 simulator, a simulator with no act) fail at spec time with a message that names the head
 and the valid names (``spec.outcomes[spend_2d]: unknown field `nope` (fields: ...)``); see
@@ -257,7 +271,9 @@ Each job is scored on the lockbox, which is released to the job only after the t
 model's hash is recorded. Per outcome: the candidate, the rescored champion and the live
 decision path are scored on the same rows with the derived metric (higher is better: bool →
 `roc_auc`, number → `neg_mae`, quantiles → `neg_pinball`, rank → NDCG@10, act → `act_value`,
-the mean return of the policy's choices; `watt-rl status` shows these names),
+the mean return of the policy's choices, and a rank with `.chosen(..)` → `act_value` of its
+top-scored picks, judged on the sets where the pick is the logged one; `watt-rl status` shows
+these names),
 plus a paired lower confidence bound (LCB) of candidate − max(champion, live) and a leak guard.
 Then `spec::decide`:
 

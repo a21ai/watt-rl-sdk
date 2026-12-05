@@ -40,6 +40,8 @@ pub struct Project<I = (), G = NoGlobal> {
     outcomes: Vec<OutcomeDef>,
     acts: Vec<ActDef>,
     ranks: Vec<RankDef>,
+    /// The last declared head is a rank (`.propensity(..)` applies to it, not an act).
+    last_rank: bool,
     simulator: Option<SimulatorDef>,
     latency_us: Option<u32>,
     work_dir: PathBuf,
@@ -140,6 +142,7 @@ impl Project<(), NoGlobal> {
             outcomes: Vec::new(),
             acts: Vec::new(),
             ranks: Vec::new(),
+            last_rank: false,
             simulator: None,
             latency_us: None,
             work_dir,
@@ -159,6 +162,7 @@ impl<I, G> Project<I, G> {
             outcomes: self.outcomes,
             acts: self.acts,
             ranks: self.ranks,
+            last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
             work_dir: self.work_dir,
@@ -178,6 +182,7 @@ impl<I, G> Project<I, G> {
             outcomes: self.outcomes,
             acts: self.acts,
             ranks: self.ranks,
+            last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
             work_dir: self.work_dir,
@@ -219,6 +224,7 @@ impl<I, G> Project<I, G> {
             scope: Scope::Entity,
             propensity: None,
         });
+        self.last_rank = false;
         self
     }
 
@@ -242,15 +248,34 @@ impl<I, G> Project<I, G> {
             scope: Scope::Entity,
             propensity: None,
         });
+        self.last_rank = false;
         self
     }
 
-    /// The number field on the last declared act's decision events holding the logging
-    /// policy's probability of the choice taken (enables unbiased off-policy scoring).
+    /// The number field holding the logging policy's probability of its choice (enables
+    /// unbiased off-policy scoring): on the last declared act's decision events, or after
+    /// `.rank(..).chosen(..)` on the rank's chosen candidate.
     #[must_use]
     pub fn propensity(mut self, field: &str) -> Self {
-        if let Some(a) = self.acts.last_mut() {
-            a.propensity = Some(field.to_string());
+        let field = Some(field.to_string());
+        if self.last_rank {
+            if let Some(r) = self.ranks.last_mut() {
+                r.propensity = field;
+            }
+        } else if let Some(a) = self.acts.last_mut() {
+            a.propensity = field;
+        }
+        self
+    }
+
+    /// The bool field on the last declared rank's candidate events marking the one the
+    /// logging policy chose. Only that candidate is labelled (its relevance is the reward),
+    /// and the rank is scored by the IPS policy value of picking the top-scored candidate,
+    /// not NDCG: a model can't win by copying the logger. Pair with `.propensity(..)`.
+    #[must_use]
+    pub fn chosen(mut self, field: &str) -> Self {
+        if let Some(r) = self.ranks.last_mut() {
+            r.chosen = Some(field.to_string());
         }
         self
     }
@@ -281,7 +306,10 @@ impl<I, G> Project<I, G> {
             decision: variant(decision).to_string(),
             candidate: variant(candidate).to_string(),
             relevance: relevance.to_string(),
+            chosen: None,
+            propensity: None,
         });
+        self.last_rank = true;
         self
     }
 
@@ -371,6 +399,7 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
             outcomes: self.outcomes,
             acts: self.acts,
             ranks: self.ranks,
+            last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
             work_dir: self.work_dir,

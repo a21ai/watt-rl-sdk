@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Logged-choice ranks**: `.rank(..).chosen("taken").propensity("p")` (`RankDef.chosen` /
+  `RankDef.propensity`, additive optional wire fields, omitted when unset: existing specs keep
+  their `version_id`). Only the chosen candidate is labelled; the head is scored by the IPS
+  policy value of the argmax-score pick (`CompiledSpec::rank_value`, built on `act_value`;
+  judged rows `score::act_rows`; metric `act_value`). `head_map` treats a changed `chosen` as
+  a different head. Toy: `crates/watt/tests/toys/rank_ips.rs`.
+- **`Mind::score_candidates`**: score K candidate events for an entity on a scratch copy of
+  its state (entity, group and global tiers read, never written), 0 allocations.
+  `meta_rank::meta_scores` replays the history once and uses it (scores bit-identical).
 - **Hierarchical memory** (breaking for the per-head scoped memory): `memory = hier` champions
   carry a group tier and an optional global tier (one-layer MinGRUs) whose last outputs are
   fused into the entity trunk input (`fuse.group.weight`, `fuse.global.weight`); every head

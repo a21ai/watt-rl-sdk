@@ -477,10 +477,11 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
 /// ([`rank_candidates`] over [`outcomes_from_rows`]`(ledger)`), its hardware and the change from
 /// its last run.
 ///
-/// State isolation: a `Mind` cannot rewind an entity, so this builds its own from `spec` and
-/// the champion bytes (never the serving one) and replays the history once per candidate on
-/// that candidate's own entity (`<model>#shadow<k>`), one at a time: candidates never see each
-/// other, repeated calls agree, and serving state is untouched. O(candidates · history) steps.
+/// State isolation: this builds its own `Mind` from `spec` and the champion bytes (never the
+/// serving one), replays the history once on a shadow entity (`<model>#shadow0`) and scores
+/// every candidate from that state with [`Mind::score_candidates`] (a scratch copy per
+/// candidate): candidates never see each other, repeated calls agree, and serving state is
+/// untouched. O(history + candidates) steps.
 ///
 /// # Errors
 /// A champion that does not load for `spec`, or a spec whose event schema is not the ledger
@@ -556,7 +557,7 @@ impl<'a> Shadow<'a> {
     }
 
     fn scores(&self, candidates: &[ConfigFeatures]) -> Result<Vec<f64>, String> {
-        // One entity at a time: a slot per shard is enough.
+        // One entity: a slot per shard is enough.
         let mind = Mind::new(self.spec, self.champion, SHARDS).map_err(|e| e.to_string())?;
         let head = mind.head("elo_gain").or_else(|| mind.head("promoted"));
         let (Some(head), Some((last, last_ts))) = (head, &self.last) else {
@@ -564,17 +565,18 @@ impl<'a> Shadow<'a> {
         };
         let prev = last.features();
         let scored = rank_candidates(&self.outcomes, candidates);
-        Ok(candidates
+        // The history once on one shadow entity, then every candidate from its state.
+        let name = format!("{}#shadow0", last.model);
+        let entity = name.entity_id();
+        for e in &self.history {
+            if mind.observe(&Rekeyed(e, entity)).is_err() {
+                return Ok(vec![f64::NAN; candidates.len()]);
+            }
+        }
+        let events: Vec<Option<DynEvent>> = candidates
             .iter()
             .enumerate()
             .map(|(k, c)| {
-                let name = format!("{}#shadow{k}", last.model);
-                let entity = name.entity_id();
-                for e in &self.history {
-                    if mind.observe(&Rekeyed(e, entity)).is_err() {
-                        return f64::NAN;
-                    }
-                }
                 let s = scored.iter().find(|s| s.index == k as u64);
                 let mut r = RunRecord::started(&name, last_ts + 1, c, Some(&prev));
                 r.hardware = last.hardware;
@@ -583,11 +585,26 @@ impl<'a> Shadow<'a> {
                 r.heuristic_p_beat = Some(h.p_beat).filter(|v| v.is_finite());
                 r.heuristic_p_beats = Some(h.p_beats).filter(|v| v.is_finite());
                 r.heuristic_elo_gain = Some(h.elo).filter(|v| v.is_finite());
-                match r.event(&self.spec.events).map(|e| mind.observe(&e)) {
-                    Ok(Ok(())) => mind.p(head, entity).map_or(f64::NAN, f64::from),
-                    _ => f64::NAN,
-                }
+                r.event(&self.spec.events).ok()
             })
+            .collect();
+        // A candidate whose event does not encode scores NaN.
+        let refs: Vec<Rekeyed<'_>> = events
+            .iter()
+            .flatten()
+            .map(|e| Rekeyed(e, entity))
+            .collect();
+        let mut out = vec![f32::NAN; refs.len()];
+        if mind
+            .score_candidates(entity, &refs, head, &mut out)
+            .is_err()
+        {
+            return Ok(vec![f64::NAN; candidates.len()]);
+        }
+        let mut it = out.into_iter().map(f64::from);
+        Ok(events
+            .iter()
+            .map(|e| e.as_ref().and_then(|_| it.next()).unwrap_or(f64::NAN))
             .collect())
     }
 }

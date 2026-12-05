@@ -390,6 +390,8 @@ fn spec(c: &Case) -> ProjectSpec {
                 decision: "A".into(),
                 candidate: "B".into(),
                 relevance: "value(amount).sum().over(1d)".into(),
+                chosen: None,
+                propensity: None,
             }]
         } else {
             Vec::new()

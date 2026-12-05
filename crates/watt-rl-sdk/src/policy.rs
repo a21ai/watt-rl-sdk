@@ -223,4 +223,12 @@ impl MinGruState {
     pub fn reset(&mut self) {
         self.hidden.fill(0.0);
     }
+
+    /// Copy `src`'s hidden state and trunk features into `self`, a state of the same policy
+    /// (`0` allocs).
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        self.hidden.clone_from(&src.hidden);
+        self.x.clone_from(&src.x);
+    }
 }

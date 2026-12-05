@@ -87,7 +87,8 @@ pub enum HeadLabels {
     Act(Vec<Option<ActLabel>>),
     FactoredAct(Vec<Option<FactoredActLabel>>),
     /// Relevance of each candidate event (`None` at every other event). The candidate set of a
-    /// decision is the candidates sharing its group id (`TapeEvent::group`).
+    /// decision is the candidates sharing its group id (`TapeEvent::group`). With
+    /// `RankDef::chosen`, only the logged choice is labelled (its relevance is the reward).
     Rank(Vec<Option<f32>>),
 }
 
@@ -271,6 +272,72 @@ impl CompiledSpec {
             .collect()
     }
 
+    /// IPS policy value of logged-choice rank head `rank` (index into `spec.ranks`, a rank with
+    /// `RankDef::chosen`): per candidate set ([`Self::rank_sets`]) with a labelled chosen
+    /// candidate, the policy picks the candidate with the largest finite `scores[i]` (first on
+    /// ties); the value is [`act_value`] over those sets (`reward / propensity` where the pick
+    /// is the logged choice), the propensity read from the chosen candidate's
+    /// `RankDef::propensity` field (`1` when undeclared or missing, as for acts).
+    ///
+    /// `labels` is the head's [`HeadLabels::Rank`] and `scores` the policy's score per tape
+    /// position (both indexed like `tape`). Returns `(value, rows)`, `rows` = [`act_rows`]
+    /// (the matched sets: what the eval reports as judged rows). `(NaN, 0)` without a set.
+    #[must_use]
+    pub fn rank_value(
+        &self,
+        rank: usize,
+        tape: &[TapeEvent<'_>],
+        labels: &[Option<f32>],
+        scores: &[f32],
+    ) -> (f64, u64) {
+        /// One candidate set: its size, the policy's pick and the logged choice.
+        struct Set {
+            n: u16,
+            best: Option<(u16, f32)>,
+            logged: Option<ActLabel>,
+        }
+        let Some(r) = self.spec.ranks.get(rank) else {
+            return (f64::NAN, 0);
+        };
+        let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut sets: Vec<Set> = Vec::new();
+        for (i, d) in self.rank_sets(rank, tape).into_iter().enumerate() {
+            let Some(d) = d else { continue };
+            let j = *index.entry(d).or_insert(sets.len());
+            if j == sets.len() {
+                sets.push(Set {
+                    n: 0,
+                    best: None,
+                    logged: None,
+                });
+            }
+            let s = &mut sets[j];
+            let k = s.n;
+            s.n = s.n.saturating_add(1);
+            if let Some(&v) = scores.get(i).filter(|v| v.is_finite()) {
+                if s.best.is_none_or(|(_, b)| v > b) {
+                    s.best = Some((k, v));
+                }
+            }
+            if let Some(reward) = labels.get(i).copied().flatten() {
+                let p = r
+                    .propensity
+                    .as_deref()
+                    .and_then(|f| tape[i].event.number(f));
+                s.logged = Some(ActLabel {
+                    choice: k,
+                    reward,
+                    propensity: p.map_or(1.0, |p| p as f32),
+                });
+            }
+        }
+        let (choices, logged): (Vec<u16>, Vec<ActLabel>) = sets
+            .iter()
+            .filter_map(|s| Some((s.best.map_or(u16::MAX, |b| b.0), s.logged?)))
+            .unzip();
+        (act_value(&choices, &logged), act_rows(&choices, &logged))
+    }
+
     /// Every head's labels; `future(i, scope)` is what follows event `i` in `scope`'s stream.
     fn heads<'s, 'e: 's>(
         &self,
@@ -335,10 +402,13 @@ impl CompiledSpec {
             });
         }
         for (r, q) in self.spec.ranks.iter().zip(&self.relevance) {
+            // A logged-choice rank labels the chosen candidate only.
+            let chosen =
+                |e: &SlotEvent<'_>| r.chosen.as_deref().is_none_or(|c| e.number(c) == Some(1.0));
             out.push(HeadLabels::Rank(
                 (0..events.len())
                     .map(|i| {
-                        (events[i].kind() == r.candidate)
+                        (events[i].kind() == r.candidate && chosen(&events[i]))
                             .then(|| q.label_at(&events[i], own(i)?, end))
                             .flatten()
                     })
@@ -449,6 +519,17 @@ pub fn act_value(choices: &[u16], logged: &[ActLabel]) -> f64 {
         .map(|(_, l)| f64::from(l.reward) / f64::from(l.propensity))
         .sum();
     s / n as f64
+}
+
+/// Judged rows of an IPS estimate ([`act_value`]): the decisions where the policy's choice is
+/// the logged one with a positive propensity (the only ones that carry weight).
+#[must_use]
+pub fn act_rows(choices: &[u16], logged: &[ActLabel]) -> u64 {
+    choices
+        .iter()
+        .zip(logged)
+        .filter(|(c, l)| **c == l.choice && l.propensity > 0.0)
+        .count() as u64
 }
 
 /// Mean NDCG@`k` (`k == 0` = whole list) over candidate groups: rows sharing `groups[i]` form
@@ -637,6 +718,8 @@ mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         let spec = s.compile().unwrap();
         let schema = &spec.spec.events;
@@ -696,6 +779,93 @@ mod tests {
         // `labels` over one stream agrees with the Entity scope.
         let one: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
         assert_eq!(reward_at_0(&spec.labels(&one, 2 * day)[3]), Some((1, 1.0)));
+    }
+
+    #[test]
+    fn logged_choice_rank_labels_the_choice_and_scores_ips() {
+        use crate::spec::{FieldSpec, RankDef};
+        let mut s = asg_spec();
+        s.events.fields.push(FieldSpec {
+            name: "taken".into(),
+            ty: FieldType::Bool,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+        });
+        s.events.obs_dim = 4;
+        s.ranks.push(RankDef {
+            name: "r".into(),
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: Some("taken".into()),
+            propensity: Some("amount".into()),
+        });
+        let spec = s.compile().unwrap();
+        let schema = &spec.spec.events;
+        // Slots: channel [0,1], amount symlog [2] (the propensity), taken [3].
+        static NO: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        static HALF: [f32; 4] = [1.0, 0.0, 0.405_465_1, 1.0]; // symlog(0.5)
+        static QUARTER: [f32; 4] = [1.0, 0.0, 0.223_143_55, 1.0]; // symlog(0.25)
+        let t = |tenant, group, kind, ts, f: &'static [f32]| TapeEvent {
+            tenant,
+            group,
+            global: false,
+            event: SlotEvent {
+                schema,
+                kind,
+                ts_ms: ts,
+                features: f,
+            },
+        };
+        // Set 0 (group 7): three candidates, the logger took the middle one (p 0.5), which got
+        // a reply. Set 4 (group 8): two candidates, the logger took the first (p 0.25), reply.
+        let tape = [
+            t(1, Some(7), 0, 0, &NO),
+            t(11, Some(7), 1, 1, &NO),
+            t(12, Some(7), 1, 2, &HALF),
+            t(13, Some(7), 1, 3, &NO),
+            t(2, Some(8), 0, 100, &NO),
+            t(21, Some(8), 1, 101, &QUARTER),
+            t(22, Some(8), 1, 102, &NO),
+            t(12, None, 4, 10, &NO),
+            t(21, None, 4, 110, &NO),
+        ];
+        let l = spec.tape_labels(&tape, 2 * 86_400_000);
+        let HeadLabels::Rank(y) = &l[2] else {
+            panic!("rank head")
+        };
+        // Only the logged choices are labelled.
+        assert_eq!(
+            y,
+            &[
+                None,
+                None,
+                Some(1.0),
+                None,
+                None,
+                Some(1.0),
+                None,
+                None,
+                None
+            ]
+        );
+        let nan = f32::NAN;
+        let value = |scores: &[f32]| spec.rank_value(0, &tape, y, scores);
+        // Picks both logged choices: (1/0.5 + 1/0.25) / 2 sets.
+        let both = [nan, 0.1, 0.9, 0.2, nan, 0.7, 0.3, nan, nan];
+        let (v, rows) = value(&both);
+        assert!((v - 3.0).abs() < 1e-5 && rows == 2, "{v} {rows}");
+        // Ties go to the first candidate (set 4's logged choice).
+        let tie = [nan, 0.1, 0.9, 0.2, nan, 0.5, 0.5, nan, nan];
+        assert_eq!(value(&tie), value(&both));
+        // Picks set 0's logged choice only: 2 / 2 sets.
+        let other = [nan, 0.1, 0.9, 0.2, nan, 0.3, 0.5, nan, nan];
+        let (v, rows) = value(&other);
+        assert!((v - 1.0).abs() < 1e-5 && rows == 1, "{v} {rows}");
+        // No finite score: no pick (value 0 over the 2 labelled sets, 0 rows).
+        assert_eq!(value(&[nan; 9]), (0.0, 0));
+        assert!(spec.rank_value(1, &tape, y, &both).0.is_nan());
     }
 
     #[test]

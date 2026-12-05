@@ -243,6 +243,19 @@ impl DeltaNetState {
         self.swa_len.fill(0);
         self.conv_buf.fill(0.0);
     }
+
+    /// Copy `src`'s recurrent state (what [`Self::reset`] clears, plus the SWA KV rings) into
+    /// `self`, a state of the same policy; scratch buffers are not copied (`0` allocs).
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        self.s.clone_from(&src.s);
+        self.x.clone_from(&src.x);
+        self.swa_k.clone_from(&src.swa_k);
+        self.swa_v.clone_from(&src.swa_v);
+        self.swa_pos.clone_from(&src.swa_pos);
+        self.swa_len.clone_from(&src.swa_len);
+        self.conv_buf.clone_from(&src.conv_buf);
+    }
 }
 
 /// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA, Shared+Routed Sparse MoE FFN, Middle-Only

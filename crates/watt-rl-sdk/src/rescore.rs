@@ -273,7 +273,8 @@ fn argmax(s: &[f32]) -> u16 {
 /// writes to `OutcomeEval.champion`. Outcomes: `outcome_metric` (ROC-AUC / negative MAE) on the
 /// labelled rows; acts: `act_value` of the champion's choices on the labelled decisions (a
 /// factored act's joint choice as one mixed-radix index); ranks: `ndcg@NDCG_K` over
-/// `CompiledSpec::rank_sets`. `None` for a new head, or a score that is not finite (no
+/// `CompiledSpec::rank_sets`, or with a logged `chosen` field the IPS
+/// `CompiledSpec::rank_value` of the champion's argmax picks. `None` for a new head, or a score that is not finite (no
 /// labelled row the champion read).
 #[must_use]
 pub fn champion_scores(
@@ -313,6 +314,15 @@ pub fn champion_scores(
                         })
                         .sum();
                     total / l.max(1) as f64
+                }
+                (HeadPreds::Value(p), HeadLabels::Rank(y))
+                    if spec
+                        .ranks
+                        .get(k.checked_sub(n_out + n_act)?)?
+                        .chosen
+                        .is_some() =>
+                {
+                    candidate.rank_value(k - n_out - n_act, lockbox, y, p).0
                 }
                 (HeadPreds::Value(p), HeadLabels::Rank(y)) => {
                     let sets = candidate.rank_sets(k.checked_sub(n_out + n_act)?, lockbox);
