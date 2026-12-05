@@ -41,7 +41,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)"),
     ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
-    ("audit", "--job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
+    ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
     ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
@@ -590,7 +590,8 @@ fn with_fields(body: &str, extra: &[String]) -> String {
 /// names (`live_names`, [`META_PROJECT`]'s).
 fn status(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let v = get(&format!("/v1/projects/{p}"))?;
+    // The model's own view (`--model`; a project with several models answers its first).
+    let v = get(&format!("/v1/projects/{p}{}", model_q(args)))?;
     // Only rows judged under the current spec (older specs' rows are history).
     let spec = get(&format!("/v1/projects/{p}/spec"))
         .ok()
@@ -2225,14 +2226,27 @@ fn live_text(out_json: &str, out: &mut String) {
 fn audit(args: &[String]) -> Result<String, String> {
     let top: usize = opt_num(args, "--top", 20)?;
     let outcome = opt(args, "--outcome");
-    let body = if let Some(job) = opt(args, "--job") {
+    // `audit <project> <job>` / `audit <job>` (as `compare` takes runs) or `--job <id>`.
+    let job = opt(args, "--job").or_else(|| positional(args).last().map(|s| (*s).to_string()));
+    let body = if let Some(job) = job.filter(|_| opt(args, "--eval").is_none()) {
         // `runs` shows run ids as `job-<id>`.
         let job = job.strip_prefix("job-").unwrap_or(&job);
-        get(&format!("/v1/train/jobs/{job}/disagreements")).map_err(|e| {
+        // A packed job's candidate: a run id `<job>#<candidate>` or `--candidate NAME`.
+        let (job, cand) = match job.split_once('#') {
+            Some((j, c)) => (j, Some(c.to_string())),
+            None => (job, opt(args, "--candidate")),
+        };
+        let q = cand
+            .as_deref()
+            .map_or_else(String::new, |c| format!("?candidate={c}"));
+        get(&format!("/v1/train/jobs/{job}/disagreements{q}")).map_err(|e| {
             if e.contains(": HTTP 404") {
                 format!(
-                    "job {job} has no disagreements artifact (jobs before 2026-12-04 predate it) \
-                     or does not exist (see watt-rl runs <project>)"
+                    "job {job}{}: no disagreements artifact (jobs before 2026-12-04 predate it; \
+                     a packed job's are per candidate: pass its run id `<job>#<candidate>` or \
+                     --candidate NAME, see watt-rl runs <project>)",
+                    cand.as_deref()
+                        .map_or_else(String::new, |c| format!(" candidate {c}"))
                 )
             } else {
                 e

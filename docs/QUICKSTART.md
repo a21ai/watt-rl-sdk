@@ -338,8 +338,8 @@ watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<mod
     download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)
 watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
-watt-rl audit --job <id> | --eval <eval.json> [--top K (20)] [--outcome NAME]
-    a job's top lockbox disagreements, worst first
+watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]
+    a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)
 watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]

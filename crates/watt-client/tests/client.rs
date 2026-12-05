@@ -1083,7 +1083,13 @@ mod cli {
         // `job-` (the `runs` run id form) is stripped; a 404 says why, never the raw XML.
         let (ok, _, err) = cli(&["audit", "--job", "99"], &mc_env);
         assert!(
-            !ok && err.contains("job 99 has no disagreements artifact") && !err.contains("xml"),
+            !ok && err.contains("job 99: no disagreements artifact") && !err.contains("xml"),
+            "{err}"
+        );
+        // Positionally, as `compare` takes runs: `audit <project> <job>`.
+        let (ok, out, err) = cli(&["audit", "p", "job-7", "--top", "1", "--json"], &mc_env);
+        assert!(
+            ok && arr(get(&parse(&out).unwrap(), "heads")).len() == 2,
             "{err}"
         );
         // A tampered artifact fails verification.
