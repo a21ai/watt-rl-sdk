@@ -363,8 +363,8 @@ watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics
 watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
     load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
-watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
-    upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--spec <spec.json> ...]
+    upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}, obs_dims: {prefix: width}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>"). Each --spec (repeat it, one per prefix the library exports) loads the build as cartridge check does and records the observation width its prefix writes in obs_dims; this host's triple only, the width is assumed the same on every triple and kept by their publishes of the same version
 watt-rl cartridge sim (same as sim)
     an alias for sim
 watt-rl sim <project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
@@ -506,8 +506,8 @@ cd acme-amm && cargo test               # edit src/lib.rs: OBS_DIM, ACT_SIZES, c
 cargo build --release                   # target/release/libacme_amm.dylib (.so on Linux)
 watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
     load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
-watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
-    upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--spec <spec.json> ...]
+    upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}, obs_dims: {prefix: width}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>"). Each --spec (repeat it, one per prefix the library exports) loads the build as cartridge check does and records the observation width its prefix writes in obs_dims; this host's triple only, the width is assumed the same on every triple and kept by their publishes of the same version
 ```
 
 `cartridge check` prints a pass/fail table and exits 1 on a fail: the four `watt_env_*`
@@ -530,13 +530,23 @@ a Watt API key (Mission Control presigns the uploads, skips blobs already in R2,
 read-back as absolute keys, no project):
 
 ```sh
-watt-rl cartridge publish target/release/libacme_sim.so --name acme_sim --version 1.4.0
+watt-rl cartridge publish target/release/libacme_sim.so --name acme_sim --version 1.4.0 \
+  --spec node/spec.json --spec agent/spec.json   # one per prefix: acme_sim:node_cabi, acme_sim:agent_cabi
 ```
 
 That uploads the bytes content-addressed (`blobs/sha256/<sha256>`), then records them in
 `cartridges/acme_sim/manifest.json` (last, so a reader never sees a ref to a missing object),
 and reads both back to check the sha256:
-`{"schema":1,"name":"acme_sim","version":"1.4.0","published_ms":..,"artifacts":{"linux-x86_64":{"key":"blobs/sha256/..","sha256":"..","bytes":..,"kind":"other",..}}}`.
+`{"schema":1,"name":"acme_sim","version":"1.4.0","published_ms":..,"artifacts":{"linux-x86_64":{"key":"blobs/sha256/..","sha256":"..","bytes":..,"kind":"other",..}},"obs_dims":{"agent_cabi":24,"node_cabi":12}}`.
+Each `--spec` (repeat it, one per prefix the library exports; its simulator must name
+`<library>:<prefix>`) loads the build as `cartridge check` does, with `WATT_SIM_SPEC` set to
+that spec, and records the observation width the prefix writes in `obs_dims` (the check's
+`obs_width`). A reader (Mission Control) treats the simulator as available for a spec when
+`obs_dims[prefix] == spec.events.obs_dim`. The width is measured on this host's triple only
+and assumed not to vary by triple: `--spec` with another `--triple` is refused, and the other
+triples' publishes of the same version keep the widths (a new version starts without them).
+`obs_dims` is optional: manifests published before it parse, and it is omitted when nothing
+was measured.
 Publish every triple with the same `--version`; a new version drops the older builds of the
 other triples (`--triple T` publishes a build made for another host). Then anyone checks or
 simulates the project's simulator by project name:

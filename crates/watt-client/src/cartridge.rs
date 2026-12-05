@@ -8,8 +8,15 @@
 //!
 //! ```json
 //! {"schema":1,"name":"<library>","version":"<v>","published_ms":0,
-//!  "artifacts":{"linux-x86_64":{"bucket":null,"key":"blobs/sha256/..","sha256":"..","bytes":0,"kind":"other"}}}
+//!  "artifacts":{"linux-x86_64":{"bucket":null,"key":"blobs/sha256/..","sha256":"..","bytes":0,"kind":"other"}},
+//!  "obs_dims":{"<prefix>":0}}
 //! ```
+//!
+//! `obs_dims` (optional; absent in older manifests) is the observation width each C-ABI prefix
+//! writes for this version, measured at publish (`--spec`, one per prefix) by loading the host
+//! build the way `watt-rl cartridge check` does. It is measured on the host triple only and
+//! assumed not to vary by triple; other triples' publishes of the same version keep it. A
+//! reader compares `obs_dims[prefix]` with its spec's `events.obs_dim`.
 //!
 //! Resolution ([`resolve`]): parse the spec's simulator name, read the manifest, pick the host
 //! triple's build, download it into [`cache_dir`]`/<sha256>/` and verify its size and SHA-256
@@ -118,6 +125,9 @@ pub struct CartridgeManifest {
     pub published_ms: i64,
     /// One build per target triple ([`host_triple`]).
     pub artifacts: BTreeMap<String, ArtifactRef>,
+    /// The observation width each C-ABI prefix writes (measured on the host triple at publish,
+    /// assumed the same on every triple); empty when never measured (omitted from the JSON).
+    pub obs_dims: BTreeMap<String, u32>,
 }
 
 impl CartridgeManifest {
@@ -139,7 +149,19 @@ impl CartridgeManifest {
             out.push(':');
             out.push_str(&art.to_json());
         }
-        out.push_str("}}");
+        out.push('}');
+        if !self.obs_dims.is_empty() {
+            out.push_str(",\"obs_dims\":{");
+            for (i, (prefix, n)) in self.obs_dims.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                wjson::push_str(&mut out, prefix);
+                out.push_str(&format!(":{n}"));
+            }
+            out.push('}');
+        }
+        out.push('}');
         out
     }
 
@@ -189,11 +211,27 @@ impl CartridgeManifest {
             }
             artifacts.insert(triple.clone(), art);
         }
+        let mut obs_dims = BTreeMap::new();
+        match get("obs_dims") {
+            None | Some(Value::Null) => {}
+            Some(Value::Obj(dims)) => {
+                for (prefix, n) in dims {
+                    let n = match n {
+                        Value::Num(n) => n.parse().ok(),
+                        _ => None,
+                    }
+                    .ok_or_else(|| bad(&format!("obs_dims.{prefix} must be a whole number")))?;
+                    obs_dims.insert(prefix.clone(), n);
+                }
+            }
+            Some(_) => return Err(bad("`obs_dims` must be an object")),
+        }
         Ok(Self {
             name,
             version: s("version")?,
             published_ms,
             artifacts,
+            obs_dims,
         })
     }
 }
@@ -594,6 +632,8 @@ pub struct Published {
 /// manifest (other triples' builds of the old version are dropped: publish every triple with the
 /// same version); `None` keeps the manifest's version (`0` for a new one). The manifest is read
 /// back after writing and the merge retried, so concurrent per-triple CI jobs do not lose builds.
+/// `obs_dims` (prefix -> measured width) is merged into the version's widths; a new version
+/// starts with only these.
 ///
 /// # Errors
 /// An invalid name, bytes that are not a shared library for `triple`'s OS, upload failures, or a
@@ -604,6 +644,7 @@ pub fn publish(
     name: &str,
     version: Option<&str>,
     triple: &str,
+    obs_dims: &BTreeMap<String, u32>,
 ) -> Result<Published, String> {
     validate_library(name)?;
     let os = triple.split('-').next().unwrap_or_default();
@@ -642,6 +683,7 @@ pub fn publish(
                 dropped = m.artifacts.into_keys().filter(|t| t != triple).collect();
                 CartridgeManifest {
                     artifacts: BTreeMap::new(),
+                    obs_dims: BTreeMap::new(),
                     version: version.unwrap_or_default().to_string(),
                     ..m
                 }
@@ -651,10 +693,13 @@ pub fn publish(
                 version: version.unwrap_or("0").to_string(),
                 published_ms: 0,
                 artifacts: BTreeMap::new(),
+                obs_dims: BTreeMap::new(),
             },
         };
         m.published_ms = now_ms();
         m.artifacts.insert(triple.to_string(), artifact.clone());
+        m.obs_dims
+            .extend(obs_dims.iter().map(|(p, n)| (p.clone(), *n)));
         let json = m.to_json();
         // The build first, the manifest last: readers never see a ref to a missing object.
         let manifest = (key.as_str(), json.as_bytes());
@@ -664,7 +709,10 @@ pub fn publish(
             src.put_objects(&[manifest])?;
         }
         let back = fetch_manifest(src, name)?;
-        if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) {
+        let dims_kept = obs_dims
+            .iter()
+            .all(|(p, n)| back.obs_dims.get(p) == Some(n));
+        if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) && dims_kept {
             verify_object(src, &artifact)?;
             return Ok(Published {
                 manifest: back,
@@ -774,12 +822,26 @@ mod tests {
     #[test]
     fn publish_then_resolve_per_triple() {
         let src = Mem::default();
-        let p = publish(&src, &elf(1), "sim_lib", Some("1.0"), "linux-x86_64").unwrap();
+        let dims = BTreeMap::from([("agent_cabi".to_string(), 7), ("node_cabi".to_string(), 3)]);
+        let p = publish(&src, &elf(1), "sim_lib", Some("1.0"), "linux-x86_64", &dims).unwrap();
         assert!(p.dropped.is_empty());
-        publish(&src, &macho(1), "sim_lib", Some("1.0"), "macos-aarch64").unwrap();
+        // Another triple of the same version (not measurable here) keeps the widths.
+        publish(
+            &src,
+            &macho(1),
+            "sim_lib",
+            Some("1.0"),
+            "macos-aarch64",
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let m = fetch_manifest(&src, "sim_lib").unwrap();
         assert_eq!(m.version, "1.0");
         assert_eq!(m.artifacts.len(), 2);
+        assert_eq!(m.obs_dims, dims);
+        assert!(m
+            .to_json()
+            .contains(r#""obs_dims":{"agent_cabi":7,"node_cabi":3}"#));
         assert_eq!(CartridgeManifest::from_json(&m.to_json()).unwrap(), m);
 
         let cache = tmp("resolve");
@@ -796,8 +858,21 @@ mod tests {
         assert_eq!(fs::read(&fixed.path).unwrap(), elf(1));
 
         // A new version starts afresh.
-        let p2 = publish(&src, &elf(2), "sim_lib", Some("1.1"), "linux-x86_64").unwrap();
+        let p2 = publish(
+            &src,
+            &elf(2),
+            "sim_lib",
+            Some("1.1"),
+            "linux-x86_64",
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(p2.dropped, vec!["macos-aarch64".to_string()]);
+        assert!(
+            p2.manifest.obs_dims.is_empty(),
+            "a new version starts unmeasured"
+        );
+        assert!(!p2.manifest.to_json().contains("obs_dims"));
         let err = resolve_library(&src, "sim_lib", "p", "macos-aarch64", &cache).unwrap_err();
         assert!(err.contains("no build for macos-aarch64"), "{err}");
         assert!(err.contains("published: linux-x86_64"), "{err}");
@@ -812,17 +887,41 @@ mod tests {
         assert!(err.contains("cartridge publish"), "{err}");
 
         // Corrupt blob bytes are refused.
-        let p = publish(&src, &elf(3), "lib", None, "linux-x86_64").unwrap();
+        let p = publish(&src, &elf(3), "lib", None, "linux-x86_64", &BTreeMap::new()).unwrap();
         assert_eq!(p.manifest.version, "0");
         src.put_object(&p.artifact.key, b"tampered").unwrap();
         let err = resolve_library(&src, "lib", "p", "linux-x86_64", &tmp("c")).unwrap_err();
         assert!(err.contains("does not match"), "{err}");
 
         // Wrong OS for the triple, or not a library.
-        let err = publish(&src, &macho(1), "lib", None, "linux-x86_64").unwrap_err();
+        let err = publish(
+            &src,
+            &macho(1),
+            "lib",
+            None,
+            "linux-x86_64",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("macos library"), "{err}");
-        assert!(publish(&src, b"hello!!!", "lib", None, "linux-x86_64").is_err());
-        assert!(publish(&src, &elf(1), "../x", None, "linux-x86_64").is_err());
+        assert!(publish(
+            &src,
+            b"hello!!!",
+            "lib",
+            None,
+            "linux-x86_64",
+            &BTreeMap::new()
+        )
+        .is_err());
+        assert!(publish(
+            &src,
+            &elf(1),
+            "../x",
+            None,
+            "linux-x86_64",
+            &BTreeMap::new()
+        )
+        .is_err());
     }
 
     #[test]
@@ -871,5 +970,22 @@ mod tests {
         );
         assert!(CartridgeManifest::from_json(&m).is_err());
         assert!(CartridgeManifest::from_json("{\"schema\":2}").is_err());
+        let bad_dims =
+            r#"{"schema":1,"name":"l","version":"1","artifacts":{},"obs_dims":{"p":"x"}}"#;
+        assert!(CartridgeManifest::from_json(bad_dims).is_err());
+    }
+
+    #[test]
+    fn manifest_without_obs_dims_parses() {
+        // A manifest published before `obs_dims` existed.
+        let old = format!(
+            "{{\"schema\":1,\"name\":\"l\",\"version\":\"1\",\"published_ms\":5,\"artifacts\":{{\"linux-x86_64\":{{\"key\":\"{}\",\"sha256\":\"{}\",\"bytes\":1,\"kind\":\"other\"}}}}}}",
+            blob_key(&"a".repeat(64)),
+            "a".repeat(64)
+        );
+        let m = CartridgeManifest::from_json(&old).unwrap();
+        assert!(m.obs_dims.is_empty());
+        assert_eq!(m.artifacts.len(), 1);
+        assert_eq!(m.to_json(), old, "round-trips without the field");
     }
 }

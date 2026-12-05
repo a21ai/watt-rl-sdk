@@ -177,12 +177,13 @@ fn run<E: MultiActionEnv>(env: &mut E, plan: &CheckPlan, width: usize, seed: u64
 /// than the spec indexes out of range and aborts); then two fresh envs on the same seed must
 /// replay the same trajectory bit for bit. Each row goes to `report` as soon as it is decided,
 /// so a caller that isolates an aborting cartridge knows how far it got. A failed `open` or
-/// `reset` ends the check at that row.
+/// `reset` ends the check at that row. Returns the observation width the last reset wrote (0
+/// when no env was created): what `cartridge publish --spec` records as the prefix's width.
 pub fn check<E: MultiActionEnv>(
     mut open: impl FnMut(u64, i32) -> Result<E, String>,
     plan: &CheckPlan,
     mut report: impl FnMut(Check),
-) {
+) -> usize {
     let levels: &[i32] = if plan.levels.is_empty() {
         &[0]
     } else {
@@ -195,7 +196,7 @@ pub fn check<E: MultiActionEnv>(
             Ok(e) => e,
             Err(e) => {
                 report(Check::new("create", false, format!("{at}: {e}")));
-                return;
+                return width;
             }
         };
         let mut rng = Rng::from_seed(plan.seed);
@@ -220,7 +221,7 @@ pub fn check<E: MultiActionEnv>(
         let failed = !reset.ok;
         report(reset);
         if failed {
-            return;
+            return width;
         }
         let mut actions = vec![0i32; plan.act_sizes.len().max(1)];
         let (mut ends, mut bad) = (0u32, None);
@@ -280,7 +281,7 @@ pub fn check<E: MultiActionEnv>(
             Ok(mut e) => traces.push(run(&mut e, plan, width, seed)),
             Err(e) => {
                 report(Check::new("determinism", false, e));
-                return;
+                return width;
             }
         }
     }
@@ -305,4 +306,5 @@ pub fn check<E: MultiActionEnv>(
             )
         },
     ));
+    width
 }

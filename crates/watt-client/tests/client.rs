@@ -1251,9 +1251,44 @@ mod cli {
             a.push("--json");
             cli(&a, &env)
         };
+        // `--spec` loads the build to measure its width: a stand-in that cannot load, another
+        // triple, or a spec naming another library publishes nothing.
+        let spec_file = d.join("spec.json");
+        std::fs::write(&spec_file, sp.to_json()).unwrap();
+        let spec_file = spec_file.display().to_string();
+        let (ok, out, _) = publish(&["--spec", &spec_file]);
+        assert!(
+            !ok && out.contains("prefix toy_cabi wrote no observation"),
+            "{out}"
+        );
+        let (ok, out, _) = publish(&["--spec", &spec_file, "--triple", "linux-riscv64"]);
+        assert!(
+            !ok && out.contains("measures the build on this host"),
+            "{out}"
+        );
+        let (ok, out, _) = cli(
+            &[
+                "cartridge",
+                "publish",
+                &lib,
+                "--name",
+                "other",
+                "--spec",
+                &spec_file,
+                "--json",
+            ],
+            &env,
+        );
+        assert!(!ok && out.contains("not --name other"), "{out}");
+        assert!(objects.lock().unwrap().is_empty());
+
         let (ok, out, err) = publish(&["--version", "1.0"]);
         assert!(ok, "{out} {err}");
         let v = parse(&out).unwrap();
+        assert!(
+            out.contains("\"obs_dims\":{}"),
+            "no --spec, nothing measured: {out}"
+        );
         // R2 credentials set: written to R2 directly, the uploads route untouched (MC 404s it).
         assert_eq!(s(get(&v, "upload")), "r2");
         assert_eq!(s(get(&v, "triple")), host);
@@ -4328,6 +4363,47 @@ mod cli {
         assert!(
             ok && text.contains("param0 3: obs width 3, finite"),
             "{text}{err}"
+        );
+        // `publish --spec`: the manifest records the width `cartridge check` measures.
+        let (_, out, _) = cli(
+            &["cartridge", "check", &lib, "--spec", &spec, "--json"],
+            &[],
+        );
+        let width = n(get(&parse(out.trim()).unwrap(), "obs_width"));
+        assert_eq!(width, 3.0, "{out}");
+        let objects: Objects = Arc::default();
+        let r2 = r2_mock(Arc::clone(&objects));
+        let r2_env = [
+            ("WATT_R2_ENDPOINT", r2.base.as_str()),
+            ("WATT_R2_BUCKET", "bucket"),
+            ("WATT_R2_ACCESS_KEY_ID", "AK"),
+            ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+        ];
+        let publish = [
+            "cartridge",
+            "publish",
+            &lib,
+            "--name",
+            "toy-sim",
+            "--version",
+            "1.0",
+            "--spec",
+            &spec,
+            "--json",
+        ];
+        let (ok, out, err) = cli(&publish, &r2_env);
+        println!("$ watt-rl cartridge publish {lib} --name toy-sim --version 1.0 --spec spec.json\n{out}{err}");
+        assert!(
+            ok && out.contains("\"obs_dims\":{\"watt_env\":3}"),
+            "{out}{err}"
+        );
+        let m = objects.lock().unwrap()["cartridges/toy-sim/manifest.json"].clone();
+        let m =
+            watt_client::cartridge::CartridgeManifest::from_json(std::str::from_utf8(&m).unwrap())
+                .unwrap();
+        assert_eq!(
+            m.obs_dims,
+            std::collections::BTreeMap::from([("watt_env".to_string(), width as u32)])
         );
         let (ok, text, err) = cli(
             &[

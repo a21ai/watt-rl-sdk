@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("tape map", "--tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']", "write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
-    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]", "upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
+    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--spec <spec.json> ...]", "upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}, obs_dims: {prefix: width}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\"). Each --spec (repeat it, one per prefix the library exports) loads the build as cartridge check does and records the observation width its prefix writes in obs_dims; this host's triple only, the width is assumed the same on every triple and kept by their publishes of the same version"),
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "<project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
@@ -5029,7 +5029,7 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
             ),
         ));
     }
-    let mut last = "load".to_string();
+    let (mut last, mut obs_width) = ("load".to_string(), None::<u32>);
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         let Ok(v) = json::parse(line) else { continue };
         if let Some(e) = field(&v, "error").and_then(scalar) {
@@ -5037,6 +5037,10 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         }
         if field(&v, "done").is_some() {
             done = true;
+            continue;
+        }
+        if let Some(Value::Num(n)) = field(&v, "obs_width") {
+            obs_width = n.parse().ok();
             continue;
         }
         pass &= matches!(field(&v, "ok"), Some(Value::Bool(true)));
@@ -5062,12 +5066,13 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         pass = false;
     }
     Ok(format!(
-        "{{\"cartridge\":{},{}\"pass\":{pass},\"checks\":[{}]}}",
+        "{{\"cartridge\":{},{}{}\"pass\":{pass},\"checks\":[{}]}}",
         js(lib),
         resolved.as_ref().map_or(String::new(), |r| format!(
             "\"resolved\":{},",
             resolved_json(r)
         )),
+        obs_width.map_or(String::new(), |n| format!("\"obs_width\":{n},")),
         rows.join(",")
     ))
 }
@@ -5171,8 +5176,9 @@ fn check_args(
     Ok((out, Some(r)))
 }
 
-/// `cartridge publish <lib-path> --name <library> [--version V] [--triple T]`: upload one build
-/// and record it in the library's manifest (`watt_client::cartridge::publish`).
+/// `cartridge publish <lib-path> --name <library> [--version V] [--triple T] [--spec S ...]`:
+/// upload one build and record it in the library's manifest (`watt_client::cartridge::publish`),
+/// with the observation width each `--spec`'s prefix writes ([`publish_obs_dims`]).
 fn cartridge_publish(args: &[String]) -> Result<String, String> {
     let path = pos(args, 0)?;
     let name = opt(args, "--name").ok_or(
@@ -5181,8 +5187,9 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
     let triple = opt(args, "--triple").unwrap_or_else(watt_client::cartridge::host_triple);
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let version = opt(args, "--version");
+    let obs_dims = publish_obs_dims(args, path, &name, &triple)?;
     let publish = |src: &dyn watt_client::cartridge::CartridgeSource| {
-        watt_client::cartridge::publish(src, &bytes, &name, version.as_deref(), &triple)
+        watt_client::cartridge::publish(src, &bytes, &name, version.as_deref(), &triple, &obs_dims)
     };
     // R2 credentials write R2 directly; without them, Mission Control presigns the uploads.
     let (p, upload) = match watt_client::R2Config::from_env() {
@@ -5197,7 +5204,7 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
     };
     let list = |v: Vec<&String>| v.iter().map(|t| js(t)).collect::<Vec<_>>().join(",");
     Ok(format!(
-        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}],\"upload\":{}}}",
+        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}],\"upload\":{},\"obs_dims\":{{{}}}}}",
         js(&name),
         js(&p.manifest.version),
         js(&p.triple),
@@ -5207,8 +5214,64 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
         js(&watt_client::cartridge::manifest_key(&name)),
         list(p.manifest.artifacts.keys().collect()),
         list(p.dropped.iter().collect()),
-        js(upload)
+        js(upload),
+        p.manifest
+            .obs_dims
+            .iter()
+            .map(|(k, n)| format!("{}:{n}", js(k)))
+            .collect::<Vec<_>>()
+            .join(",")
     ))
+}
+
+/// Each `--spec <spec.json>` (one per prefix the library exports): its simulator must name
+/// `<name>:<prefix>`; the build at `lib` is loaded with that spec as `cartridge check` does and
+/// the observation width it writes is recorded for the prefix. Measured on this host's triple
+/// only (the width is assumed not to vary by triple).
+fn publish_obs_dims(
+    args: &[String],
+    lib: &str,
+    name: &str,
+    triple: &str,
+) -> Result<std::collections::BTreeMap<String, u32>, String> {
+    let mut dims = std::collections::BTreeMap::new();
+    let specs = args.windows(2).filter(|w| w[0] == "--spec").map(|w| &w[1]);
+    for path in specs {
+        let host = watt_client::cartridge::host_triple();
+        if triple != host {
+            return Err(format!(
+                "--spec measures the build on this host ({host}), not {triple}: publish the {host} \
+                 build with --spec; other triples of the same version keep its obs_dims"
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let spec = ProjectSpec::from_json(&text).map_err(|e| format!("{path}: {e}"))?;
+        let sim = spec.simulator.as_ref().ok_or_else(|| {
+            format!("{path}: the spec declares no simulator (.simulator(\"<library>:<prefix>\"))")
+        })?;
+        let (library, prefix) = watt_client::cartridge::parse_simulator(&sim.name)?;
+        if library != name {
+            return Err(format!(
+                "{path}: its simulator `{}` names library `{library}`, not --name {name}",
+                sim.name
+            ));
+        }
+        let check = [lib, "--spec", path, "--prefix", &prefix, "--json"].map(String::from);
+        let out = cartridge_check(&check)?;
+        let width = json::parse(&out)
+            .ok()
+            .and_then(|v| match field(&v, "obs_width") {
+                Some(Value::Num(n)) => n.parse::<u32>().ok().filter(|n| *n > 0),
+                _ => None,
+            });
+        let width = width.ok_or_else(|| {
+            format!("{path}: prefix {prefix} wrote no observation (cartridge check: {out})")
+        })?;
+        if dims.insert(prefix.clone(), width).is_some() {
+            return Err(format!("two --spec files name prefix {prefix}"));
+        }
+    }
+    Ok(dims)
 }
 
 /// Whether every outcome head that declares a live path (`OutcomeDef.live`) has its baseline: a
@@ -5327,11 +5390,12 @@ fn check_child(args: &[String]) -> Result<String, String> {
                 );
             }
             let (obs, heads) = (plan.obs_dim.unwrap_or(0), plan.act_sizes.len().max(1));
-            watt_client::sim::check(
+            let width = watt_client::sim::check(
                 |seed, p0| cart.create(seed, p0, obs, heads),
                 &plan,
                 |c| row(&c.name, c.ok, &c.detail),
             );
+            emit(&format!("{{\"obs_width\":{width}}}\n"));
         }
     }
     Ok("{\"done\":true}".into())
