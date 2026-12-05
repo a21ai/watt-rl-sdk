@@ -513,10 +513,11 @@ fn gate_ctx_json(p: &str) -> String {
             let key = format!("{}/{}", r.experiment_seq?, r.capability);
             seen.insert(key.clone()).then(|| {
                 format!(
-                    "{}:{{\"spec\":{},\"live\":{}}}",
+                    "{}:{{\"spec\":{},\"live\":{},\"power\":{}}}",
                     js(&key),
                     js(r.spec_version.as_deref().unwrap_or("")),
-                    js(r.live_baseline_name.as_deref().unwrap_or("heuristic"))
+                    js(r.live_baseline_name.as_deref().unwrap_or("heuristic")),
+                    row_power(r).map_or_else(|| "null".into(), |w| js(&w))
                 )
             })
         })
@@ -525,6 +526,18 @@ fn gate_ctx_json(p: &str) -> String {
         "\"gate_rows\":{{{}}},\"current_spec\":{}",
         items.join(","),
         js(current.as_deref().unwrap_or(""))
+    )
+}
+
+/// A judged row's low-power note ([`watt_rl_sdk::schema::score::low_power`]), when its
+/// lockbox is too thin to trust a win or a loss.
+fn row_power(r: &watt_rl_sdk::wire::LedgerRow) -> Option<String> {
+    watt_rl_sdk::schema::score::low_power(
+        r.metric.as_deref()?,
+        r.score?,
+        r.rows?,
+        r.positives,
+        r.off_mode,
     )
 }
 
@@ -671,9 +684,14 @@ fn gate_text(v: &Value, names: &[(String, String)], ctx: &Value, out: &mut Strin
                 .as_ref()
                 .and_then(|(_, r)| field(r, "live").and_then(scalar))
                 .unwrap_or_else(|| live_name(names, &head, "heuristic").to_string());
+            let power = row
+                .as_ref()
+                .and_then(|(_, r)| field(r, "power").and_then(scalar))
+                .filter(|p| p != "null" && p != "-")
+                .map_or_else(String::new, |p| format!(" [{p}]"));
             let _ = writeln!(
                 out,
-                "  {head}: meta {} vs {name} {}: {why}",
+                "  {head}: meta {} vs {name} {}: {why}{power}",
                 c("meta"),
                 c("heuristic")
             );
@@ -731,7 +749,8 @@ fn vs_live_lines(rows: &[watt_rl_sdk::wire::LedgerRow], names: &[(String, String
                         r.score.unwrap_or(f64::NAN),
                         r.live_baseline.unwrap_or(f64::NAN),
                     );
-                    format!("{c} {a:.2} vs {name} {b:.2} ({:+.2})", a - b)
+                    let power = row_power(r).map_or_else(String::new, |p| format!(" [{p}]"));
+                    format!("{c} {a:.2} vs {name} {b:.2} ({:+.2}){power}", a - b)
                 })
                 .collect();
             format!("{model} vs live: {}", parts.join(", "))
@@ -1100,7 +1119,11 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
                     });
                     format!("[{}] {why}", class.as_str())
                 }
-                _ => why,
+                _ => match row_power(r) {
+                    Some(p) if why.is_empty() => format!("[{p}]"),
+                    Some(p) => format!("[{p}] {why}"),
+                    None => why,
+                },
             };
             vec![
                 r.experiment_seq.map_or("-".into(), |s| s.to_string()),
@@ -1126,7 +1149,7 @@ fn compare(args: &[String]) -> Result<String, String> {
     ))?)
     .map_err(|e| e.to_string())?;
     use watt_rl_sdk::wire::Direction;
-    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>)>;
+    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>, Option<String>)>;
     let score = |run: &str| -> Result<Scores, String> {
         let mine: Vec<_> = rows
             .iter()
@@ -1145,7 +1168,10 @@ fn compare(args: &[String]) -> Result<String, String> {
             .iter()
             .filter_map(|r| {
                 let lockbox = r.lockbox.as_deref();
-                Some((r.capability.clone(), (r.score?, r.direction, lockbox)))
+                Some((
+                    r.capability.clone(),
+                    (r.score?, r.direction, lockbox, row_power(r)),
+                ))
             })
             .collect();
         if s.is_empty() {
@@ -1177,8 +1203,13 @@ fn compare(args: &[String]) -> Result<String, String> {
             .max()
     };
     let mut out = String::from("[");
-    for (i, (cap, (va, dir, la))) in sa.iter().enumerate() {
+    for (i, (cap, (va, dir, la, pa))) in sa.iter().enumerate() {
         let (vb, lb) = (sb.get(cap).map(|x| x.0), sb.get(cap).and_then(|x| x.2));
+        let pb = sb.get(cap).and_then(|x| x.3.as_deref());
+        // Omitted when the lockbox has power.
+        let power = |k: &str, p: Option<&str>| {
+            p.map_or_else(String::new, |w| format!(",\"{k}\":{}", js(w)))
+        };
         if i > 0 {
             out.push(',');
         }
@@ -1207,13 +1238,15 @@ fn compare(args: &[String]) -> Result<String, String> {
             _ => "\"a\"",
         });
         out.push_str(&format!(
-            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{},\"comparable\":{comparable}{warning}}}",
+            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{}{}{},\"comparable\":{comparable}{warning}}}",
             js(cap),
             num(*va),
             vb.map_or("null".into(), num),
             vb.map_or("null".into(), |v| sig(v - va, 4)),
             la.map_or("null".into(), js),
             lb.map_or("null".into(), js),
+            power("low_power_a", pa.as_deref()),
+            power("low_power_b", pb),
         ));
     }
     out.push(']');

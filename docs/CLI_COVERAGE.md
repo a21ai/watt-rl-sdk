@@ -68,6 +68,7 @@ takes `--json`.
 | See what a sweep would run, before starting it | `watt-rl plan acme [--model M]`: rank, feature, arch, size, p_beat, expected Elo gain, GPU minutes, score, propensity (`GET /v1/projects/{p}/plan`) | CLI |
 | Follow jobs, with failure reasons | `watt-rl runs acme [--model M]` | CLI |
 | Compare two runs, per capability | `watt-rl compare acme <run_a> <run_b>`; it warns when the runs used different lockboxes | CLI |
+| See which judged scores are too noisy to trust | `status`, `planner`, `runs` and `compare` mark a head whose lockbox has fewer than 30 of either class (number heads: 30 labels off the mode) with `low power (AUC ±x)` (95% Hanley–McNeil interval; `±≥` when the class balance is not recorded) | CLI (new) |
 | Audit a job's worst lockbox disagreements | `watt-rl audit --job <id> [--outcome NAME] [--top K]`, or `--eval eval.json` | CLI |
 | Project status, and Meta vs the live path | `watt-rl status acme` | CLI |
 | Elo history, live observations | `watt-rl elo acme [--model M]` (generation chain, per-capability Elo, annotations; from `GET /v1/projects/{p}/elo`, or computed with `control::elo_history` over `/experiments` when Mission Control lacks the route) and `watt-rl live acme [--model M]` (`GET /v1/projects/{p}/live`: serving generation, runtime, drift, capability modes, metrics, checks) | CLI |

@@ -953,6 +953,12 @@ wire_object! {
         /// The job's auxiliary training target ([`crate::spec::JobEval::teacher`], e.g.
         /// `live`). Omitted when unset.
         teacher: Option<String>,
+        /// Positive labels among `rows` (bool heads; [`crate::spec::OutcomeEval::positives`]).
+        /// Omitted when unset.
+        positives: Option<u64>,
+        /// Labels off the most common value (number heads;
+        /// [`crate::spec::OutcomeEval::off_mode`]). Omitted when unset.
+        off_mode: Option<u64>,
     }
 }
 
@@ -1265,6 +1271,8 @@ impl LedgerRow {
             head_set: None,
             reason_class: None,
             teacher: None,
+            positives: None,
+            off_mode: None,
         }
     }
 
