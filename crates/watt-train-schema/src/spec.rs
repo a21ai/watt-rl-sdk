@@ -1403,9 +1403,12 @@ pub(crate) mod tests {
         flat.off_mode = Some(0);
         let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), flat.clone()]));
         assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert!(d.reasons.iter().any(|r| r.contains("elo_gain: lockbox underpowered: 0 of 100")
-            && r.contains("differ from the most common value")
-            && r.contains("not judged")));
+        assert!(d
+            .reasons
+            .iter()
+            .any(|r| r.contains("elo_gain: lockbox underpowered: 0 of 100")
+                && r.contains("differ from the most common value")
+                && r.contains("not judged")));
         flat.off_mode = Some(MIN_CLASS_ROWS);
         flat.candidate = -6.0;
         assert_eq!(
