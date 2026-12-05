@@ -75,6 +75,8 @@ fn gen1() -> ProjectSpec {
         ranks: Vec::new(),
         simulator: None,
         latency_us: None,
+        rows: None,
+        explore_eps: None,
     }
 }
 

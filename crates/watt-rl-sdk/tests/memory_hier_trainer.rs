@@ -128,6 +128,8 @@ fn spec(meta: &[(String, String)]) -> ProjectSpec {
         ranks: Vec::new(),
         simulator: None,
         latency_us: None,
+        rows: None,
+        explore_eps: None,
     }
 }
 

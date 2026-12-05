@@ -109,6 +109,8 @@ fn spec() -> ProjectSpec {
         ranks: Vec::new(),
         simulator: None,
         latency_us: Some(1000),
+        rows: None,
+        explore_eps: None,
     }
 }
 

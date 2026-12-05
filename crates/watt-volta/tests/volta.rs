@@ -96,8 +96,10 @@ fn spec_is_pinned_and_spec_json_current() {
             "place_job"
         ]
     );
-    // Moved from aef76df4db64c758 by `target_only` on the live policy's logged fields.
-    assert_eq!(spec.version_id(), "c4660af2badd7372");
+    // Moved from aef76df4db64c758 by `target_only` on the live policy's logged fields; then
+    // from c4660af2badd7372 by `.rows(..)` (the fleet row format, so the spec alone syncs the
+    // rows) and `.explore(0.05)` (the act epsilon as data). Tape and heads unchanged.
+    assert_eq!(spec.version_id(), "db47affb3f1632ab");
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(

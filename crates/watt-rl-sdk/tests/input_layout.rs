@@ -76,6 +76,8 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
         ranks: Vec::new(),
         simulator: None,
         latency_us: None,
+        rows: None,
+        explore_eps: None,
     }
 }
 

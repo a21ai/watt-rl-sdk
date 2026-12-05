@@ -287,7 +287,8 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
     };
     let group_fn = match group {
         Some((n, _)) => format!(
-            "fn group(&self) -> ::core::option::Option<u64> {{ {P}::EventGroup::group_id(&self.{n}) }}"
+            "const GROUP: ::core::option::Option<&'static str> = ::core::option::Option::Some({n:?});
+            fn group(&self) -> ::core::option::Option<u64> {{ {P}::EventGroup::group_id(&self.{n}) }}"
         ),
         None => String::new(),
     };

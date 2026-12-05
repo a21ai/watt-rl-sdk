@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::event::{schema_of, Category, Event};
 use watt_rl_sdk::schema::spec::{
-    ActDef, FactorDef, OutcomeDef, ParamPrior, ProjectSpec, RankDef, Scope, SimulatorDef,
+    ActDef, FactorDef, OutcomeDef, ParamPrior, ProjectSpec, RankDef, RowFormat, Scope, SimulatorDef,
 };
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent};
 
@@ -45,6 +45,11 @@ pub struct Project<I = (), G = NoGlobal> {
     last_rank: bool,
     simulator: Option<SimulatorDef>,
     latency_us: Option<u32>,
+    /// `.rows(..)`: entity keys of the raw row format (`None` = no generic row format).
+    row_entities: Option<Vec<String>>,
+    explore_eps: Option<f64>,
+    /// [`Project::from_spec`]: the spec as stored, used instead of the event type's schema.
+    stored: Option<ProjectSpec>,
     work_dir: PathBuf,
 }
 
@@ -152,8 +157,24 @@ impl Project<(), NoGlobal> {
             last_rank: false,
             simulator: None,
             latency_us: None,
+            row_entities: None,
+            explore_eps: None,
+            stored: None,
             work_dir,
         }
+    }
+}
+
+impl Project<(), NoGlobal> {
+    /// A project whose spec is data (a stored or pushed `ProjectSpec`), not code: its events
+    /// are [`watt_rl_sdk::event::DynEvent`]s encoded from that spec (`watt::sync_rows`), and
+    /// [`Self::spec`] returns it unchanged, so the tape is the one the project's compiled event
+    /// type builds and the spec version does not move.
+    #[must_use]
+    pub fn from_spec(spec: ProjectSpec) -> Self {
+        let mut p = Self::new(spec.project.clone(), spec.model.clone());
+        p.stored = Some(spec);
+        p
     }
 }
 
@@ -172,6 +193,9 @@ impl<I, G> Project<I, G> {
             last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
+            row_entities: self.row_entities,
+            explore_eps: self.explore_eps,
+            stored: self.stored,
             work_dir: self.work_dir,
         }
     }
@@ -192,6 +216,9 @@ impl<I, G> Project<I, G> {
             last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
+            row_entities: self.row_entities,
+            explore_eps: self.explore_eps,
+            stored: self.stored,
             work_dir: self.work_dir,
         }
     }
@@ -366,6 +393,24 @@ impl<I, G> Project<I, G> {
         self
     }
 
+    /// The raw JSON Lines row format, so the spec alone turns rows into a tape
+    /// (`watt::sync_rows`, `RowFormat`): `entities` are the row's entity id keys (a row gives
+    /// one as `"<key>":"<id>"`, hashed as `"<key>:<id>"`; none = a global record); the group key
+    /// is the event type's `#[watt(group)]` field name.
+    #[must_use]
+    pub fn rows(mut self, entities: &[&str]) -> Self {
+        self.row_entities = Some(entities.iter().map(|k| (*k).to_string()).collect());
+        self
+    }
+
+    /// The exploration rate (`0..=1`) the serving loops and the planner read from the spec
+    /// (`ProjectSpec::explore_eps`) instead of constants.
+    #[must_use]
+    pub fn explore(mut self, eps: f64) -> Self {
+        self.explore_eps = Some(eps);
+        self
+    }
+
     /// Local working directory (tape shards, ledgers).
     #[must_use]
     pub fn work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -378,6 +423,17 @@ impl<I, G> Project<I, G> {
     /// # Errors
     /// An invalid outcome, act, rank, simulator or name.
     pub fn spec<E: Event>(&self, emb_dim: usize) -> Result<ProjectSpec, String> {
+        if let Some(spec) = &self.stored {
+            let want = spec.events.emb_dim as usize;
+            if emb_dim != 0 && emb_dim != want {
+                return Err(format!(
+                    "rows carry {emb_dim}-wide text embeddings; spec {} expects {want}",
+                    spec.version_id()
+                ));
+            }
+            spec.validate().map_err(|e| e.to_string())?;
+            return Ok(spec.clone());
+        }
         let spec = ProjectSpec {
             schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
             project: self.project.clone(),
@@ -388,6 +444,11 @@ impl<I, G> Project<I, G> {
             ranks: self.ranks.clone(),
             simulator: self.simulator.clone(),
             latency_us: self.latency_us,
+            rows: self.row_entities.as_ref().map(|entities| RowFormat {
+                entities: entities.clone(),
+                group: E::GROUP.map(str::to_string),
+            }),
+            explore_eps: self.explore_eps,
         };
         spec.validate().map_err(|e| e.to_string())?;
         Ok(spec)
@@ -411,6 +472,9 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
             last_rank: self.last_rank,
             simulator: self.simulator,
             latency_us: self.latency_us,
+            row_entities: self.row_entities,
+            explore_eps: self.explore_eps,
+            stored: self.stored,
             work_dir: self.work_dir,
         };
         // The split moves back for power on the spec's own labels (`BuiltTape::build_powered`).

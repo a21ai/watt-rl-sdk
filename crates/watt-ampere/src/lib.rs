@@ -3,6 +3,10 @@
 //! order). Live path: each `AgentStep` logs the applied `profile` with the live model's
 //! `propensity` (its pick and per-profile probabilities ride along as `live_profile`/`p_*`); no
 //! outcome has a live prediction to declare. Simulator: fleet-sim `AgentEnv` (`agent_cabi`).
+//!
+//! `.explore(0.05)`: the edge agent's act epsilon, read from the spec (`explore_eps`).
+//! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
+//! (`watt::sync_rows_with_stored_spec`) without linking this crate.
 use watt::{minutes, ms, occurs, value, Global, Project};
 use watt_fleet::{FleetEvent, Kind, PROFILES};
 
@@ -29,4 +33,6 @@ pub fn project<'a>(fleet: Fleet<'a>, ticks: Fleet<'a>) -> Project<Fleet<'a>, Glo
         .propensity("propensity")
         .simulator("watt_fleet_sim:agent_cabi")
         .latency(ms(1))
+        .rows(&["node", "job", "pair"])
+        .explore(0.05)
 }

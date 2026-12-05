@@ -53,6 +53,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("train", "<project> [--model M] [--candidates N] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
+    ("spec push", "<spec.json>", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build"),
+    ("spec build", "<project-crate-dir> [--out FILE] [--push]", "the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
 ];
@@ -167,6 +169,16 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
+        Some("spec") => match rest.first().map(String::as_str) {
+            Some("push") => spec_push(
+                &std::fs::read_to_string(pos(&rest[1..], 0)?)
+                    .map_err(|e| format!("{}: {e}", rest.get(1).map_or("", String::as_str)))?,
+            ),
+            Some("build") => spec_build(&rest[1..]),
+            _ => {
+                Err("usage: watt-rl spec push <spec.json> | spec build <project-crate-dir>".into())
+            }
+        },
         Some("planner") => planner(rest),
         Some("--version" | "version") => Ok(version()),
         Some("self-update") => self_update(),
@@ -293,7 +305,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         } else if a.starts_with("--") {
             skip = !matches!(
                 a.as_str(),
-                "--json" | "--list" | "--random" | "--strict" | "--loop" | "--no-sync"
+                "--json" | "--list" | "--random" | "--strict" | "--loop" | "--no-sync" | "--push"
             );
         } else {
             out.push(a.as_str());
@@ -388,6 +400,21 @@ fn render(cmd: &str, out: &str) -> String {
     match cmd {
         "planner" => {
             gate_text(&v, &live_names_of(&v), &v, &mut s);
+            return s;
+        }
+        // `spec build`: the spec itself, so `> spec.json` works without --json.
+        "spec" if field(&v, "schema").is_some() => return format!("{out}\n"),
+        "spec" => {
+            let g = |k: &str| field(&v, k).and_then(scalar).unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "pushed spec {} for {}/{} (row format: {}, explore_eps: {}); the next sync uses it",
+                g("pushed"),
+                g("project"),
+                g("model"),
+                g("rows"),
+                g("explore_eps")
+            );
             return s;
         }
         "train" => {
@@ -1347,6 +1374,62 @@ fn rollback(args: &[String]) -> Result<String, String> {
         Some(&req.to_json()),
         Some("rollback"),
     )
+}
+
+/// Store a project spec (`POST /v1/rl/specs`, operator rights), strictly parsed and validated
+/// first. Watt keeps every version; `GET /v1/projects/{p}/spec?model=M` serves the latest, which
+/// `watt::sync_rows_with_stored_spec` builds the next tape with.
+fn spec_push(text: &str) -> Result<String, String> {
+    let spec = ProjectSpec::from_json(text.trim()).map_err(|e| format!("spec: {e}"))?;
+    spec.validate().map_err(|e| format!("spec: {e}"))?;
+    http(
+        "POST",
+        "/v1/rl/specs",
+        Some(&spec.to_json()),
+        Some("spec push"),
+    )?;
+    let eps = spec
+        .explore_eps
+        .map_or_else(|| "null".to_string(), |e| e.to_string());
+    Ok(format!(
+        "{{\"pushed\":{},\"project\":{},\"model\":{},\"rows\":{},\"explore_eps\":{eps}}}",
+        js(&spec.version_id()),
+        js(&spec.project),
+        js(&spec.model),
+        spec.rows.is_some()
+    ))
+}
+
+/// The project file's spec: `cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec`
+/// (a `watt::rows_main` / `watt::main` binary), validated; `--out FILE` writes it, `--push`
+/// stores it ([`spec_push`]), otherwise it is printed.
+fn spec_build(args: &[String]) -> Result<String, String> {
+    let dir = pos(args, 0)?;
+    let manifest = std::path::Path::new(dir).join("Cargo.toml");
+    let out = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["run", "-q", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--", "--print-spec"])
+        .output()
+        .map_err(|e| format!("cargo run {}: {e}", manifest.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo run {} -- --print-spec: {}",
+            manifest.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
+    let spec = ProjectSpec::from_json(text.trim()).map_err(|e| format!("spec: {e}"))?;
+    spec.validate().map_err(|e| format!("spec: {e}"))?;
+    if let Some(file) = opt(args, "--out") {
+        std::fs::write(&file, format!("{}\n", spec.to_json()))
+            .map_err(|e| format!("{file}: {e}"))?;
+    }
+    if args.iter().any(|a| a == "--push") {
+        return spec_push(&spec.to_json());
+    }
+    Ok(spec.to_json())
 }
 
 /// Start a training sweep: `POST /v1/projects/{p}/train[?model=M]`. Mission Control plans it
@@ -5517,6 +5600,8 @@ mod tests {
             ranks: Vec::new(),
             simulator: None,
             latency_us: None,
+            rows: None,
+            explore_eps: None,
         }
     }
 

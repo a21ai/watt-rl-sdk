@@ -386,6 +386,8 @@ mod cli {
             }),
             // Generous: the test binary is a debug build.
             latency_us: Some(1_000_000),
+            rows: None,
+            explore_eps: None,
         }
     }
 

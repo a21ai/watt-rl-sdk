@@ -125,6 +125,8 @@ pub fn spec() -> ProjectSpec {
         ranks: Vec::new(),
         simulator: None,
         latency_us: Some(50),
+        rows: None,
+        explore_eps: None,
     }
 }
 

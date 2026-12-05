@@ -9,3 +9,8 @@ description = "The shared fleet tape: one raw #[derive(watt::Event)] FleetEvent 
 watt = { path = "../watt" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# Both fleet projects' compiled specs, for the rows-as-data equivalence test.
+watt-volta = { path = "../watt-volta" }
+watt-ampere = { path = "../watt-ampere" }

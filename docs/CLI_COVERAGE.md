@@ -87,6 +87,9 @@ takes `--json`.
 | Scaffold a project | `watt-rl init acme [--dir D] [--sdk-path P \| --sdk-rev R]` | CLI |
 | Build offline: tape and spec | `cargo run -- --local data/events.json tape` (the project binary) | CLI |
 | Sync to Watt: spec, dataset, lockbox | `cargo run` (`--watch` keeps syncing) | CLI |
+| Print or write the project file's spec | `watt-rl spec build crates/acme [--out spec.json]` (= `cargo run -q --manifest-path crates/acme/Cargo.toml -- --print-spec`, validated) | CLI (new) |
+| Store a spec as data (a host's next rows sync uses it, no host build) | `watt-rl spec push spec.json` or `watt-rl spec build crates/acme --push` (operator key; `POST /v1/rl/specs`); the host calls `watt::sync_rows_with_stored_spec(project, model, rows)` (`GET /v1/projects/{p}/spec?model=M`), which needs `.rows(..)` in the project file (QUICKSTART §5) | CLI (new) |
+| Exploration rate as data | `.explore(eps)` in `project()` → `ProjectSpec.explore_eps`; the planner and the serving loops read it from the spec | code (by design) |
 | Wire production events | `fetch()` in `src/lib.rs` | code (by design) |
 | Keys | `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`; R2 in `~/.config/watt/r2.env` | CLI (configuration) |
 | Same binary for every agent | `watt-rl self-update`, `watt-rl --version` | CLI |

@@ -403,6 +403,8 @@ fn spec(c: &Case) -> ProjectSpec {
         },
         simulator: None,
         latency_us: None,
+        rows: None,
+        explore_eps: None,
     }
 }
 

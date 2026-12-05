@@ -223,7 +223,7 @@ computed exactly as `watt-train` computes them from the tape.
 
 | Setting | Lookup order |
 |---|---|
-| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback` need `ml_operator` on it (ops set it via `/v1/keys/ml-operator`; `WATT_OPERATOR_KEY` optionally overrides the key for those three). Keys are minted by ops: ask ops. |
+| API key | One key for everything (sync and every `watt-rl` command): `WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`. `train`/`try`/`rollback`/`spec push` need `ml_operator` on it (ops set it via `/v1/keys/ml-operator`; `WATT_OPERATOR_KEY` optionally overrides the key for those). Keys are minted by ops: ask ops. |
 | Watt URL | `WATT_BASE_URL` (or `WATT_MISSION_CONTROL_URL`; a trailing `/v1` is stripped), default `https://watt.area21.io` |
 | R2 store | `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`, `WATT_R2_SECRET_ACCESS_KEY`, each from the env or else from `~/.config/watt/r2.env` (`KEY=value` lines) |
 | Work dir | `WATT_WORK_DIR` (default `~/.area21/watt`), per model `<project>-<model>` lowercased (tape shards, upload ledger, spool) |
@@ -265,6 +265,41 @@ spec and each job evaluates itself on the lockbox. One sweep per model at a time
 `train` while one runs is refused (`a sweep is already running`). `watt-rl try` (outcome, reward,
 curriculum, latency budget, an added or dropped head) also starts a sweep on the edited spec.
 `watt-rl elo` shows the generation chain and `watt-rl live` production's latest observation.
+
+### The spec as data: edit the project file, no host build
+
+A host that writes raw JSON Lines rows (Mission Control's fleet rows) does not have to link a
+project crate: with `.rows(&[..entity keys])` in the project file the spec alone turns rows into
+the tape, and the host syncs the latest stored spec:
+
+```rust
+// the host, once per sync (replaces the compiled project crate):
+watt::sync_rows_with_stored_spec("Watt", "Volta", &[rows_dir])?;
+```
+
+The loop for an agent editing the ~25-line project file:
+
+```sh
+$EDITOR crates/watt-volta/src/lib.rs               # an outcome, a reward, .explore(eps), ...
+cargo test -p watt-volta                           # pins and spec.json (re-pin the version)
+watt-rl spec build crates/watt-volta --out crates/watt-volta/spec.json
+watt-rl spec push crates/watt-volta/spec.json      # operator key; or `spec build <dir> --push`
+# the host's next sync builds with the pushed spec: no host build, no redeploy
+```
+
+The row format (`RowFormat`, `watt::rows`): `kind` (a kind name), `ts_ms` (integer ms), the
+entity as `"<key>":"<id>"` for one of the declared keys (hashed as `"<key>:<id>"`; no entity key
+= a global record), the group as `"<group field>":"<id>"`, every event field by name
+(categories as variant names, absent or `null` = missing, unknown keys ignored). Rows encode
+exactly as the `#[derive(watt::Event)]` type does (numbers read as `f32`): the tape is
+byte-identical to the compiled loader's, under the same spec version
+(`crates/watt-fleet/tests/rows_as_data.rs`). Only the project file's declarations travel as
+data; a new event field or kind still needs the exporter to write it.
+
+**`explore_eps`** (`.explore(eps)`, `0..=1`, omitted when unset so existing versions do not
+move): the exploration rate the serving loops (an act's epsilon: the edge agent, the placer)
+and the planner (a sweep's epsilon) read from the spec instead of constants (watt-meta 0.3,
+Volta and Ampere 0.05).
 
 ## 6. How a champion is chosen
 
@@ -362,6 +397,10 @@ watt-rl planner <project> [--model M] [--set meta|heuristic --reason TEXT] [--ca
     which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator rights; ledgered)
+watt-rl spec push <spec.json>
+    store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build
+watt-rl spec build <project-crate-dir> [--out FILE] [--push]
+    the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push
 watt-rl version
     this binary's git sha and build date (also --version)
 watt-rl self-update

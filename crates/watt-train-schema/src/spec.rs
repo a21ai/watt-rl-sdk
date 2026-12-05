@@ -388,6 +388,23 @@ pub const NDCG_K: usize = 10;
 pub const RANK_METRIC: &str = "ndcg";
 
 wire_object! {
+    /// How raw JSON Lines rows map onto the tape's recurrence units, so a spec alone turns rows
+    /// into a tape (`watt::sync_rows`, no compiled event type). A row is one JSON object with
+    /// `kind` (a kind name), `ts_ms` (integer Unix milliseconds), every schema field by name
+    /// (categories as variant names; absent or `null` = missing; unknown keys ignored), and:
+    ///
+    /// - the entity: at most one of `entities` as `"<key>":"<id>"`, hashed as the string
+    ///   `"<key>:<id>"` (a number id is its decimal text); no entity key = a global record;
+    /// - the group: `"<group>":"<id>"`, hashed as `"<id>"` (the derive's string group).
+    pub struct RowFormat ("spec.rows") {
+        /// Entity id keys (namespaces), e.g. `["node", "job", "pair"]`.
+        entities: Vec<String>,
+        /// The group id key (the event type's `#[watt(group)]` field name).
+        group: Option<String>,
+    }
+}
+
+wire_object! {
     pub struct ProjectSpec ("spec") {
         schema: u32,
         project: String,
@@ -399,6 +416,11 @@ wire_object! {
         simulator: Option<SimulatorDef>,
         /// Per-event CPU latency budget (microseconds); sizes the backbone.
         latency_us: Option<u32>,
+        /// The raw row format ([`RowFormat`]); `None` = rows need the project's compiled loader.
+        rows: Option<RowFormat>,
+        /// Exploration rate in `0..=1` of the serving loops (an act's epsilon) and the planner
+        /// (a sweep's epsilon); they read it here instead of constants. `None` = their default.
+        explore_eps: Option<f64>,
     }
 }
 
@@ -560,6 +582,25 @@ impl ProjectSpec {
                 "outcomes",
                 "outcome, act and rank names must be unique".into(),
             ));
+        }
+        if let Some(e) = self.explore_eps {
+            if !(0.0..=1.0).contains(&e) {
+                return Err(err("explore_eps", format!("{e} is not in 0..=1")));
+            }
+        }
+        if let Some(r) = &self.rows {
+            let mut keys: Vec<&str> = r.entities.iter().map(String::as_str).collect();
+            keys.extend(r.group.as_deref());
+            let reserved =
+                |k: &str| k.is_empty() || k == "kind" || k == "ts_ms" || field(k).is_some();
+            if r.entities.is_empty() || keys.iter().any(|k| reserved(k)) || has_dups(&keys) {
+                return Err(err(
+                    "rows",
+                    "entity and group keys: at least one entity, unique, non-empty, not `kind`, \
+                     `ts_ms` or a field name"
+                        .into(),
+                ));
+            }
         }
         if let Some(f) = self
             .events
@@ -1289,6 +1330,45 @@ pub(crate) mod tests {
             ranks: Vec::new(),
             simulator: None,
             latency_us: Some(5000),
+            rows: None,
+            explore_eps: None,
+        }
+    }
+
+    #[test]
+    fn explore_eps_and_rows_are_omitted_when_unset_and_validated() {
+        let mut s = asg_spec();
+        let (json, id) = (s.to_json(), s.version_id());
+        assert!(
+            !json.contains("explore_eps") && !json.contains("rows"),
+            "{json}"
+        );
+        s.explore_eps = Some(0.05);
+        s.rows = Some(RowFormat {
+            entities: vec!["thread".into()],
+            group: Some("channel_id".into()),
+        });
+        s.validate().unwrap();
+        assert_ne!(s.version_id(), id);
+        assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
+        for eps in [-0.1, 1.5, f64::NAN] {
+            s.explore_eps = Some(eps);
+            assert!(s.validate().is_err(), "{eps}");
+        }
+        s.explore_eps = Some(1.0);
+        s.validate().unwrap();
+        for (entities, group) in [
+            (vec![], None),
+            (vec!["kind"], None),
+            (vec!["amount"], None),
+            (vec!["a", "a"], None),
+            (vec!["a"], Some("a")),
+        ] {
+            s.rows = Some(RowFormat {
+                entities: entities.into_iter().map(String::from).collect(),
+                group: group.map(String::from),
+            });
+            assert!(s.validate().is_err(), "{:?}", s.rows);
         }
     }
 

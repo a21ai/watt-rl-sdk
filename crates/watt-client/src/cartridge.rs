@@ -530,6 +530,8 @@ mod tests {
                 curriculum: Vec::new(),
             }),
             latency_us: None,
+            rows: None,
+            explore_eps: None,
         }
     }
 

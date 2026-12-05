@@ -40,8 +40,11 @@ fn builds_and_every_head_labels() {
     // not in the spec (an entity / group id has no slot) and move nothing by themselves. Then
     // from 97a675df6d1b0ff3 by the `RunEnded` kind (appended last: the other kind indices never
     // move) and every window closing at it (`until(RunEnded)`, was `until(RunStarted)`: a
-    // candidate name that never recurred and a model's last run were never labelled).
-    assert_eq!(spec.version_id(), "fcee3764c6b03717");
+    // candidate name that never recurred and a model's last run were never labelled). Then
+    // from fcee3764c6b03717 by `.explore(0.3)`: the planner's sweep epsilon as data
+    // (`explore_eps`); tape and heads unchanged.
+    assert_eq!(spec.version_id(), "ca819e6f5a13fd4e");
+    assert_eq!(spec.explore_eps, Some(0.3));
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 26));
     assert!(
         spec.target_warnings().is_empty(),

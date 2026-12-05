@@ -303,6 +303,24 @@ impl WattControlClient {
         self.post("/v1/rl/datasets", e.to_json())
     }
 
+    /// The latest spec stored for `model` of `project` (`GET /v1/projects/{p}/spec?model=M`):
+    /// the one a `watt-rl spec push` or a sync posted last. `None` when Watt has none.
+    ///
+    /// # Errors
+    /// Transport/HTTP errors or a spec that fails the strict contract.
+    pub fn fetch_spec(
+        &self,
+        project: &str,
+        model: &str,
+    ) -> Result<Option<watt_rl_sdk::schema::spec::ProjectSpec>, String> {
+        self.get(&format!("/v1/projects/{project}/spec"), Some(model))?
+            .map(|body| {
+                watt_rl_sdk::schema::spec::ProjectSpec::from_json(&body)
+                    .map_err(|e| format!("{project}/{model} spec: {e}"))
+            })
+            .transpose()
+    }
+
     /// Post the project spec (`POST /v1/rl/specs`); Watt stores it by `version_id`.
     ///
     /// # Errors

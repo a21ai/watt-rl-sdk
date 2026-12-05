@@ -3,6 +3,10 @@
 //! propensity, and the live model's pick and probabilities (`live_role`, `p_*`) ride on the
 //! tape (acts take no `.live(..)`); `place_job` logs the hand rule's handed job (`chosen`). No
 //! outcome has a live prediction to declare.
+//!
+//! `.explore(0.05)`: the placer's act epsilon, read from the spec (`explore_eps`).
+//! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
+//! (`watt::sync_rows_with_stored_spec`) without linking this crate.
 use watt::{hours, minutes, ms, occurs, value, Global, Project, Scope};
 use watt_fleet::{End, FleetEvent as E, Kind as K, ROLES};
 
@@ -29,4 +33,6 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'
         .propensity("propensity")
         .simulator("watt_fleet_sim:node_cabi")
         .latency(ms(20))
+        .rows(&["node", "job", "pair"])
+        .explore(0.05)
 }

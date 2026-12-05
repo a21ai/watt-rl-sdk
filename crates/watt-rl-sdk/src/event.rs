@@ -224,10 +224,16 @@ pub trait Event {
     const KINDS: &'static [&'static str];
     /// Feature slot width.
     const OBS_DIM: usize;
+    /// The `#[watt(group)]` field's name: a raw row's group key (`RowFormat::group`).
+    const GROUP: Option<&'static str> = None;
     /// Embedding width of the `#[watt(text)]` field (`0` = none); set at runtime from data.
     fn entity(&self) -> u64;
     fn ts_ms(&self) -> i64;
     fn kind(&self) -> u16;
+    /// This event's slot width: [`Self::OBS_DIM`], or the spec's for a [`DynEvent`].
+    fn slot_width(&self) -> usize {
+        Self::OBS_DIM
+    }
     /// Write the derived slot (`OBS_DIM` values) with 0 allocations.
     fn encode(&self, slot: &mut [f32]);
     fn text(&self) -> Option<(f32, &[i8])>;
@@ -438,6 +444,9 @@ impl Event for DynEvent {
     }
     fn kind(&self) -> u16 {
         self.kind
+    }
+    fn slot_width(&self) -> usize {
+        self.features.len()
     }
     fn encode(&self, slot: &mut [f32]) {
         let n = self.features.len().min(slot.len());

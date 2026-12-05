@@ -28,6 +28,8 @@ use std::fmt;
 extern crate self as watt;
 
 pub mod ledger;
+pub mod rows;
+pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
 pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
@@ -35,7 +37,7 @@ pub use watt_rl_sdk::event::{Category, Event, FilterValue};
 pub use watt_rl_sdk::mind::{Head, Mind};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
-pub use watt_rl_sdk::schema::spec::{ProjectSpec, Scope};
+pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};
 /// A simulator cartridge needs only `watt`: `use watt::{export_cabi_env, CartridgeEnv, Rng};`.
 pub use watt_rl_sdk::{
     export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, CartridgeEnv,
@@ -476,7 +478,7 @@ pub fn labels<E: Event>(
     let compiled = spec.compile().map_err(|e| e.to_string())?;
     let mut by: BTreeMap<u64, Vec<(u16, i64, Vec<f32>)>> = BTreeMap::new();
     for e in rows {
-        let mut slot = vec![0.0f32; E::OBS_DIM];
+        let mut slot = vec![0.0f32; e.slot_width()];
         e.encode(&mut slot);
         by.entry(e.entity())
             .or_default()

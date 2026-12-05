@@ -173,16 +173,18 @@ impl BuiltTape {
         dir: &Path,
         spec_for: Option<F>,
     ) -> Result<(Self, Option<ProjectSpec>), String> {
-        let obs_dim = E::OBS_DIM;
+        let mut tagged = events
+            .into_iter()
+            .map(|e| (e, false))
+            .chain(global.into_iter().map(|e| (e, true)))
+            .peekable();
+        // A spec-encoded event (`DynEvent`) has no static width: its slot is the spec's.
+        let obs_dim = tagged.peek().map_or(E::OBS_DIM, |(e, _)| e.slot_width());
         let mut b = Buffered::default();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut key = DupeKey::with_capacity(obs_dim);
         let mut slot = vec![0.0f32; obs_dim];
         let (mut n_dup, mut emb_dim) = (0u64, 0usize);
-        let tagged = events
-            .into_iter()
-            .map(|e| (e, false))
-            .chain(global.into_iter().map(|e| (e, true)));
         for (ev, is_global) in tagged {
             slot.fill(0.0);
             ev.encode(&mut slot);
@@ -216,6 +218,10 @@ impl BuiltTape {
         if entities.is_empty() {
             return Err("no events".into());
         }
+        let spec = match spec_for {
+            Some(f) => Some(f(emb_dim)?),
+            None => None,
+        };
         // Tape order: time, stable (see above).
         let mut order: Vec<usize> = (0..b.ts.len()).collect();
         order.sort_by_key(|&i| b.ts[i]);
@@ -237,9 +243,13 @@ impl BuiltTape {
         let path_of =
             |bucket: i64| -> PathBuf { dir.join(format!("{:015}.wt02", bucket * shard_ms)) };
         let mut writer: Option<(i64, Wt02ShardWriter<fs::File>)> = None;
-        let schema_hash =
-            u64::from_str_radix(&watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash, 16)
-                .unwrap_or(0);
+        // The spec's (a spec-encoded event type has no derived schema); the derived one's
+        // otherwise. Equal for a derived type: the hash covers kinds and fields only.
+        let schema_hash = spec.as_ref().map_or_else(
+            || watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash,
+            |s| s.events.schema_hash.clone(),
+        );
+        let schema_hash = u64::from_str_radix(&schema_hash, 16).unwrap_or(0);
         let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
         // Each written event's bucket, in tape order.
         let mut bucket_of: Vec<i64> = Vec::with_capacity(order.len());
@@ -290,10 +300,6 @@ impl BuiltTape {
             w.flush().map_err(|e| format!("flush: {e}"))?;
         }
         let days: Vec<(i64, u64)> = per_day.into_iter().collect();
-        let spec = match spec_for {
-            Some(f) => Some(f(emb_dim)?),
-            None => None,
-        };
         let stats = match &spec {
             Some(sp) => Some(bucket_stats(sp, &b, &order, &bucket_of, &days, obs_dim)?),
             None => None,

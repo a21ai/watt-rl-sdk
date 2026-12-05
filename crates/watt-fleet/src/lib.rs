@@ -20,6 +20,9 @@
 //!   `"profile":"Balanced"`, `"role":"BothAi"`, `"end":"NoChange"`); absent or `null` = `None`.
 //!
 //! Unknown fields are ignored (an exporter may run ahead of the SDK); blank lines are skipped.
+//! This is the generic `watt::RowFormat` with entity keys `node`, `job`, `pair` and group
+//! `want`, so a project spec declaring `.rows(&["node", "job", "pair"])` syncs these rows as
+//! data (`watt::sync_rows`), bit-identically to [`load_jsonl`], without linking this crate.
 //! A directory means its `*.jsonl` files sorted by name, so name files by time
 //! (`2026-12-04T10.jsonl`). Rows load in file order; keep each entity's rows in time order.
 //! One example per kind:

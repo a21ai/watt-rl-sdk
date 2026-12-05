@@ -43,6 +43,8 @@ use watt::{ms, occurs, value, Project};
 /// point of its training curve, raw): whether early epochs predict the final beat is the
 /// model's to learn, with no stop rule or curve feature written here. Its live path is the
 /// curve-blind heuristic, copied onto each `EpochEnd`.
+///
+/// `explore(0.3)`: the planner's sweep epsilon, read from the spec (`explore_eps`).
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
@@ -79,4 +81,5 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         )
         .propensity("propensity")
         .latency(ms(1000))
+        .explore(0.3)
 }

@@ -125,6 +125,8 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
         ranks: Vec::new(),
         simulator: None,
         latency_us: None,
+        rows: None,
+        explore_eps: None,
     }
 }
 
