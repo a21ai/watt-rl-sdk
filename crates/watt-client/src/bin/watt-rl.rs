@@ -20,7 +20,9 @@ use watt_rl_sdk::schema::spec::{
     top_disagreements, FieldType, JobDisagreements, JobEval, ProjectSpec,
 };
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
-use watt_rl_sdk::wire::{classify_failure, parse_ledger_rows, RollbackRequest, Verdict};
+use watt_rl_sdk::wire::{
+    classify_failure, parse_ledger_rows, redact_reason, RollbackRequest, Verdict,
+};
 
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -1065,8 +1067,9 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
                 .filter(|s| !s.is_empty())
                 .or(r.notes.as_deref().filter(|s| !s.is_empty()))
                 .or((r.verdict == Some(Verdict::Failed)).then_some("(no reason recorded)"))
+                .map(redact_reason)
                 .unwrap_or_default()
-                .to_string();
+                .into_owned();
             // A failed row's class: recorded, else classified from its reason (older rows).
             let why = match r.verdict {
                 Some(Verdict::Failed) => {
@@ -1131,7 +1134,7 @@ fn compare(args: &[String]) -> Result<String, String> {
                     .filter(|x| !x.is_empty())
             });
             let verdict = mine[0].verdict.map_or("no verdict", Verdict::as_str);
-            let why = why.unwrap_or("no reason recorded");
+            let why = redact_reason(why.unwrap_or("no reason recorded"));
             let why = if why.starts_with(verdict) {
                 why.to_string()
             } else {
