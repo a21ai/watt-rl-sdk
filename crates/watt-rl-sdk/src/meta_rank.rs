@@ -1336,12 +1336,12 @@ pub fn ranker<'a>(
 /// ledger rows) and each knob's probability given the knobs before it (the `propensities` to
 /// log: the per-factor IPS of the config act needs them).
 ///
-/// A choice the job cannot train as collapses to the one it does, and its probability is
-/// summed over the raw choices that collapse together (so the logged propensity is exactly
-/// the probability of the config that runs, as the ledger will bin it): a knob the chosen
-/// backbone does not read is dropped by [`job_from_features`] (MoE and SWA under `mingru`, or
-/// under `auto`, which sizes them itself: `watt_train_schema::BACKBONES`), and `distill` is off
-/// without a teacher in `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
+/// Raw choices whose jobs are the same canonical config collapse to one, and its probability
+/// is summed over them (so the logged propensity is exactly the draw frequency of the config
+/// that runs): [`job_from_features`] drops every knob the chosen backbone does not read
+/// (`watt_train_schema::BACKBONES`: MoE and SWA under `mingru`; hidden, layers, MoE and SWA
+/// under `auto`, whose recipe sets them) or a `REQUIRES` rule disables, and turns `distill`
+/// off without a teacher in `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
 ///
 /// The decision point is the next [`RUN_PROPOSED`] of the entity the model's last job decided
 /// on (as [`meta_scores`]), exactly as the act decided in training: the model's last hardware,
@@ -1403,11 +1403,25 @@ pub fn propose(
         }
         features_from_job(&job_from_features(base, &f), start.n_records)
     };
+    // Raw choice `c` trains as the first choice whose job is the same canonical config (the
+    // job's backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
+    // (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one. Per
+    // factor, the configs are decoded once (the factors before `j` are fixed while it draws).
+    let mut classes: Option<(usize, Vec<usize>)> = None;
     let effective = |j: usize, c: usize, picked: &[usize]| {
-        let def = &act_def.factors[j];
-        def.field
-            .strip_prefix(PICK_PREFIX)
-            .and_then(|knob| bin_knob(&def.choices, &decode(picked, j, c), knob))
+        if classes.as_ref().is_none_or(|(k, _)| *k != j) {
+            let configs: Vec<String> = (0..act_def.factors[j].choices.len())
+                .map(|c| decode(picked, j, c).to_json())
+                .collect();
+            let first = configs
+                .iter()
+                .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
+                .collect();
+            classes = Some((j, first));
+        }
+        classes
+            .as_ref()
+            .and_then(|(_, first)| first.get(c).copied())
             .unwrap_or(c)
     };
     let draw = sample_factored(&scores, spec.explore_eps.unwrap_or(0.0), rng, effective);

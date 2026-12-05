@@ -68,6 +68,10 @@ pub trait FieldValue: Sized {
     fn is_zero(&self) -> bool {
         false
     }
+    /// The value as a whole number, for an integer field that is set (`None` otherwise).
+    fn count(&self) -> Option<i128> {
+        None
+    }
     /// Append the JSON value. Only called for values that are written.
     fn write(&self, emit: Emit, out: &mut String);
     /// Parse a JSON value.
@@ -121,6 +125,9 @@ macro_rules! impl_int {
             }
             fn is_zero(&self) -> bool {
                 *self == 0
+            }
+            fn count(&self) -> Option<i128> {
+                Some(i128::from(*self))
             }
             fn write(&self, emit: Emit, out: &mut String) {
                 let v = if emit == Emit::Loops { (*self).clamp(1, 4) } else { *self };
@@ -506,6 +513,9 @@ impl<T: FieldValue> FieldValue for Option<T> {
     fn is_zero(&self) -> bool {
         self.as_ref().is_some_and(T::is_zero)
     }
+    fn count(&self) -> Option<i128> {
+        self.as_ref().and_then(T::count)
+    }
     fn write(&self, emit: Emit, out: &mut String) {
         match self {
             Some(v) => v.write(emit, out),
@@ -695,6 +705,46 @@ macro_rules! field_table {
                         *$field = Default::default();
                     }
                 )*
+            }
+
+            /// The first [`$crate::REQUIRES`] rule this config breaks: its key is set and its
+            /// need is not met.
+            #[must_use]
+            pub fn unmet(&self) -> Option<&'static $crate::Requires> {
+                $crate::REQUIRES.iter().find(|r| self.breaks(r))
+            }
+
+            /// Reset the key of every [`$crate::REQUIRES`] rule this config breaks, and the
+            /// keys that go with it, to their unset values, so none is rendered.
+            pub fn drop_unmet(&mut self) {
+                for r in $crate::REQUIRES {
+                    if self.breaks(r) {
+                        for key in std::iter::once(r.key).chain(r.with.iter().copied()) {
+                            self.reset(key);
+                        }
+                    }
+                }
+            }
+
+            fn breaks(&self, r: &$crate::Requires) -> bool {
+                let Self { $($field),* } = self;
+                let set = |key: &str| match key {
+                    $(stringify!($field) => $crate::field::FieldValue::is_set($field),)*
+                    _ => false,
+                };
+                let count = |key: &str| match key {
+                    $(stringify!($field) => $crate::field::FieldValue::count($field),)*
+                    _ => None,
+                };
+                set(r.key) && !r.needs.met(set, count)
+            }
+
+            fn reset(&mut self, key: &str) {
+                let Self { $($field),* } = self;
+                match key {
+                    $(stringify!($field) => *$field = Default::default(),)*
+                    _ => {}
+                }
             }
         }
     };

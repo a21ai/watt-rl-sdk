@@ -1006,6 +1006,8 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     let c = job.wt02.as_mut().unwrap();
     c.event_tokens = true;
     c.arch = Some("auto".into());
+    // `auto`'s recipe sets its width and depth; `ssl_weight` is MinGRU-only (`BACKBONES`).
+    (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
     c.latency_budget_us = Some(500);
     c.event_entity = Some(true);
     let args = job.to_cli_args().unwrap().join(" ");
@@ -1017,7 +1019,7 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-    // SSL next-event trains (watt-train 01ec3ab2); halting needs DeltaNet.
+    // SSL next-event trains (watt-train 01ec3ab2); halting needs loops >= 2 (`REQUIRES`).
     job.wt02.as_mut().unwrap().ssl_next_event = true;
     job.wt02.as_mut().unwrap().halting = Some("pondernet".into());
     let e = job.validate().unwrap_err();
@@ -1025,6 +1027,8 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
         e.message.contains("halting") && !e.message.contains("ssl_next_event"),
         "{e}"
     );
+    job.wt02.as_mut().unwrap().loops = Some(2);
+    job.validate().unwrap();
     // Event tokens and the multimodal tail are exclusive.
     let mut mm = wt02_job();
     mm.wt02.as_mut().unwrap().event_tokens = true;
@@ -1770,7 +1774,13 @@ mod plan {
             "a larger candidate"
         );
         assert!(!f0.halting, "halting starts off");
-        let halt = planned
+        // Halting needs loops >= 2 (`REQUIRES`): at the base's loops it collapses to the base.
+        assert!(f0.loops.unwrap_or(1) < 2);
+        assert!(planned.iter().all(|p| !p.features.halting));
+        let mut looped = base.clone();
+        looped.wt02.as_mut().unwrap().loops = Some(2);
+        let planned_looped = plan(&looped, &[], Some(&d));
+        let halt = planned_looped
             .iter()
             .find(|p| p.features.halting)
             .expect("halting on");
@@ -1954,12 +1964,8 @@ mod plan {
         let l = get(Feature::Larger);
         assert_eq!(
             (l.arch.as_deref(), l.hidden, l.loops),
-            (Some("auto"), Some(256), Some(2))
-        );
-        assert_eq!(
-            (l.moe_experts, l.moe_top_k, l.attn_every, l.attn_window),
-            (None, None, None, None),
-            "auto sizes MoE and SWA itself"
+            (Some("deltanet"), Some(256), Some(2)),
+            "explicit: auto sets its own width"
         );
         let s = get(Feature::Distill);
         assert_eq!(
@@ -2286,6 +2292,8 @@ mod packed {
         let c = job.wt02.as_mut().unwrap();
         (c.out, c.eval_out) = (None, None);
         c.moe_experts = Some(4);
+        // `c13-moe`'s halting needs loops >= 2 (`REQUIRES`).
+        c.loops = Some(2);
         let a = Wt02Overrides {
             hidden: Some(128),
             ..named("c0")
@@ -2920,11 +2928,14 @@ mod canonical {
     use crate::meta::*;
     use crate::{backbone_reads, TrainJobSpec, Wt02TrainConfig, BACKBONES};
 
-    /// `job` sets no field, and passes no flag, its backbone does not read.
+    /// `job` sets no field, and passes no flag, its backbone does not read, and breaks no
+    /// `REQUIRES` rule (halting with loops < 2, VoD without halting): it validates.
     pub(super) fn assert_reads_only(job: &TrainJobSpec) {
         let c = job.wt02.as_ref().expect("a wt02 job");
         let arch = c.arch.as_deref();
         assert_eq!(c.unread(arch), Vec::<&str>::new(), "{}: {arch:?}", job.name);
+        assert_eq!(c.unmet(), None, "{}", job.name);
+        job.validate().unwrap();
         let args = job.to_cli_args().unwrap();
         for f in Wt02TrainConfig::FIELDS {
             if let (Some(flag), false) = (f.cli, backbone_reads(arch, f.key)) {
@@ -2937,23 +2948,230 @@ mod canonical {
         }
     }
 
-    /// Incumbents on every backbone (and an unset one), each with every DeltaNet-only block on
-    /// so a knob that leaks through shows.
+    /// Incumbents on every backbone (and an unset one) at every loops (unset is 1), each with
+    /// every arch-specific field on, so a knob that leaks through shows.
     fn incumbents() -> Vec<TrainJobSpec> {
         let d = dataset();
         let mut out = Vec::new();
         for arch in BACKBONES.iter().map(|b| Some(b.arch)).chain([None]) {
-            let mut j = base_job(&d, Some(50_000));
-            let c = j.wt02.as_mut().unwrap();
-            c.arch = arch.map(str::to_string);
-            (c.moe_experts, c.moe_top_k, c.attn_every, c.attn_window) =
-                (Some(4), Some(2), Some(2), Some(64));
-            c.halting = Some("pondernet".into());
-            c.vod_head = true;
-            c.loops = Some(2);
-            out.push(j);
+            for loops in [Some(2), Some(1), None] {
+                let mut j = base_job(&d, Some(50_000));
+                let c = j.wt02.as_mut().unwrap();
+                c.arch = arch.map(str::to_string);
+                (c.moe_experts, c.moe_top_k, c.attn_every, c.attn_window) =
+                    (Some(4), Some(2), Some(2), Some(64));
+                (c.hidden, c.layers, c.deltanet_heads) = (Some(128), Some(3), Some(2));
+                c.ssl_weight = Some(0.1);
+                c.halting = Some("pondernet".into());
+                c.vod_head = true;
+                c.loops = loops;
+                out.push(j);
+            }
         }
         out
+    }
+
+    /// train-wt02's dispatch, pinned: an unset arch is `mingru` (hidden, layers, `ssl_weight`;
+    /// no DeltaNet field); `auto` reads halting/VoD but not hidden, layers, heads, MoE or SWA;
+    /// `deltanet` refuses `ssl_weight`; `validate` refuses a stated arch with a field it does
+    /// not read.
+    #[test]
+    fn backbones_follow_train_wt02() {
+        let reads = |arch: Option<&str>, key| backbone_reads(arch, key);
+        for arch in [None, Some(""), Some(" "), Some("mingru"), Some("MinGRU")] {
+            for key in ["hidden", "layers", "ssl_weight"] {
+                assert!(reads(arch, key), "{arch:?} reads {key}");
+            }
+            for key in [
+                "deltanet_heads",
+                "moe_experts",
+                "attn_every",
+                "halting",
+                "vod_head",
+            ] {
+                assert!(!reads(arch, key), "{arch:?} drops {key}");
+            }
+        }
+        for key in [
+            "halting",
+            "halt_max_steps",
+            "halt_beta",
+            "vod_head",
+            "loop_start",
+        ] {
+            assert!(reads(Some("auto"), key), "auto reads {key}");
+        }
+        for key in [
+            "hidden",
+            "layers",
+            "deltanet_heads",
+            "moe_experts",
+            "moe_top_k",
+            "attn_every",
+            "attn_window",
+            "ssl_weight",
+        ] {
+            assert!(!reads(Some("auto"), key), "auto drops {key}");
+        }
+        for key in [
+            "hidden",
+            "layers",
+            "deltanet_heads",
+            "moe_experts",
+            "halting",
+        ] {
+            assert!(reads(Some("deltanet"), key), "deltanet reads {key}");
+        }
+        assert!(!reads(Some("deltanet"), "ssl_weight"));
+        // Fields no backbone lists are read by all.
+        assert!(reads(Some("auto"), "epochs") && reads(None, "lr"));
+
+        // The canonicaliser renders exactly that.
+        let base = || {
+            let mut j = TrainJobSpec::wt02_default("p", 0);
+            let c = j.wt02.as_mut().unwrap();
+            (c.hidden, c.layers, c.ssl_weight, c.deltanet_heads) =
+                (Some(128), Some(3), Some(0.1), Some(2));
+            (c.halting, c.vod_head, c.loops) = (Some("pondernet".into()), true, Some(2));
+            c.moe_experts = Some(4);
+            j
+        };
+        let canon = |arch: Option<&str>| {
+            let mut j = base();
+            j.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
+            drop_unread(&mut j);
+            assert_reads_only(&j);
+            j.wt02.unwrap()
+        };
+        let u = canon(None);
+        assert_eq!(
+            (u.hidden, u.layers, u.ssl_weight),
+            (Some(128), Some(3), Some(0.1))
+        );
+        assert_eq!(
+            (u.deltanet_heads, u.moe_experts, u.halting),
+            (None, None, None)
+        );
+        let a = canon(Some("auto"));
+        assert_eq!(
+            (a.halting.as_deref(), a.vod_head),
+            (Some("pondernet"), true)
+        );
+        assert_eq!((a.hidden, a.layers, a.deltanet_heads), (None, None, None));
+        assert_eq!(
+            (a.moe_experts, a.attn_every, a.ssl_weight),
+            (None, None, None)
+        );
+        let d = canon(Some("deltanet"));
+        assert_eq!(
+            (d.hidden, d.deltanet_heads, d.ssl_weight),
+            (Some(128), Some(2), None)
+        );
+
+        // A stated arch with a field it does not read is refused.
+        for (arch, key) in [
+            ("deltanet", "ssl_weight"),
+            ("auto", "hidden"),
+            ("auto", "layers"),
+        ] {
+            let mut j = TrainJobSpec::wt02_default("p", 0);
+            let c = j.wt02.as_mut().unwrap();
+            (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
+            c.arch = Some(arch.into());
+            match key {
+                "ssl_weight" => c.ssl_weight = Some(0.1),
+                "hidden" => c.hidden = Some(128),
+                _ => c.layers = Some(3),
+            }
+            let e = j.validate().unwrap_err();
+            assert_eq!(e.field, key, "{arch} + {key}: {e}");
+        }
+    }
+
+    /// train-wt02's refusals, pinned (`REQUIRES`): halting needs loops >= 2 (unset is 1), the
+    /// VoD head needs halting. `validate` refuses them; the canonicaliser drops them.
+    #[test]
+    fn halting_needs_loops_and_vod_needs_halting() {
+        let job = |loops: Option<u8>, halting: bool, vod: bool| {
+            let mut j = TrainJobSpec::wt02_default("p", 0);
+            let c = j.wt02.as_mut().unwrap();
+            (c.arch, c.loops, c.vod_head) = (Some("deltanet".into()), loops, vod);
+            c.halting = halting.then(|| "pondernet".to_string());
+            (c.halt_max_steps, c.halt_beta) = (Some(4), Some(0.01));
+            j
+        };
+        for loops in [None, Some(1)] {
+            assert_eq!(
+                job(loops, true, true).validate().unwrap_err().field,
+                "halting"
+            );
+            let mut j = job(loops, true, true);
+            drop_unread(&mut j);
+            let c = j.wt02.as_ref().unwrap();
+            assert_eq!(
+                (
+                    c.halting.as_deref(),
+                    c.halt_max_steps,
+                    c.halt_beta,
+                    c.vod_head
+                ),
+                (None, None, None, false),
+                "loops {loops:?}"
+            );
+            j.validate().unwrap();
+        }
+        job(Some(2), true, true).validate().unwrap();
+        assert_eq!(
+            job(Some(2), false, true).validate().unwrap_err().field,
+            "vod_head"
+        );
+        let mut j = job(Some(2), false, true);
+        drop_unread(&mut j);
+        assert!(!j.wt02.as_ref().unwrap().vod_head);
+        let mut kept = job(Some(2), true, true);
+        drop_unread(&mut kept);
+        assert_eq!(
+            kept.to_json(),
+            job(Some(2), true, true).to_json(),
+            "met: kept"
+        );
+    }
+
+    /// Under `auto` the planner never sweeps hidden or layers: candidates that differ only
+    /// there train one job, and no job sets them.
+    #[test]
+    fn auto_never_sweeps_hidden_or_layers() {
+        let d = dataset();
+        let mut inc = base_job(&d, Some(50_000));
+        let c = inc.wt02.as_mut().unwrap();
+        (c.arch, c.hidden, c.layers, c.ssl_weight) = (Some("auto".into()), None, None, None);
+        let a = features_from_job(&inc, Some(d.n_records));
+        let mut b = a.clone();
+        (b.hidden, b.layers) = (Some(512), Some(6));
+        assert_eq!(
+            job_from_features(&inc, &a).to_json(),
+            job_from_features(&inc, &b).to_json()
+        );
+        let mut seeded = inc.clone();
+        let c = seeded.wt02.as_mut().unwrap();
+        (c.hidden, c.layers) = (Some(256), Some(4));
+        for base in [&inc, &seeded] {
+            let plan = plan_with(base, &[], Some(&d), PlanInputs::default());
+            for (i, p) in plan.iter().enumerate() {
+                let c = p.job.wt02.as_ref().unwrap();
+                if c.arch.as_deref() == Some("auto") {
+                    assert_eq!((c.hidden, c.layers), (None, None), "{}", p.job.name);
+                }
+                for q in &plan[i + 1..] {
+                    assert!(
+                        !trains_as(&p.job, &q.job),
+                        "{} = {}",
+                        p.job.name,
+                        q.job.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

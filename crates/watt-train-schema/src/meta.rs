@@ -759,16 +759,19 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
     drop_unread(job);
 }
 
-/// Drop every config field `job`'s backbone does not read ([`crate::BACKBONES`]): the one
-/// canonicaliser every planner path ends in ([`apply_features`], [`student_of`]).
+/// Drop every config field `job`'s backbone does not read ([`crate::BACKBONES`]) and every
+/// field a [`crate::REQUIRES`] rule's unmet need disables: the one canonicaliser every planner
+/// path ends in ([`apply_features`], [`student_of`]).
 pub fn drop_unread(job: &mut TrainJobSpec) {
     if let Some(c) = job.wt02.as_mut() {
         let arch = c.arch.clone();
         c.drop_unread(arch.as_deref());
+        c.drop_unmet();
     }
     if let Some(c) = job.ppo_cabi.as_mut() {
         let arch = c.arch.clone();
         c.drop_unread(arch.as_deref());
+        c.drop_unmet();
     }
 }
 
@@ -860,7 +863,9 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     let mut t = base.clone();
     t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
     push(t);
-    if base.arch.as_deref() == Some("deltanet") {
+    // Halting on/off where the backbone reads it; with loops < 2 it collapses to the base
+    // ([`crate::REQUIRES`], [`drop_unread`]).
+    if crate::backbone_reads(base.arch.as_deref(), "halting") {
         let mut t = base.clone();
         t.halting = !base.halting;
         push(t);
@@ -927,7 +932,8 @@ pub enum Feature {
     Distill,
     /// Sparse MoE (4 experts, top-2) on a DeltaNet/`auto` backbone.
     Moe,
-    /// `arch: "auto"` at twice the incumbent's hidden width.
+    /// DeltaNet at twice the incumbent's hidden width (explicit: `auto`'s recipe sets its own
+    /// width and ignores `hidden`, [`crate::BACKBONES`]).
     Larger,
 }
 
@@ -1099,7 +1105,7 @@ pub fn plan_with(
     add(moe_on(&feats), Some(Feature::Moe));
     if let Some(h) = feats.hidden {
         let mut c = feats.clone();
-        c.arch = Some("auto".to_string());
+        c.arch = Some("deltanet".to_string());
         c.hidden = Some(round32(f64::from(h) * 2.0));
         add(c, Some(Feature::Larger));
     }

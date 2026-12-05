@@ -104,6 +104,8 @@ pub struct Backbone {
 /// The DeltaNet stack's own blocks: heads, Sparse MoE, hybrid SWA, middle-only loop range,
 /// short Conv1D, per-layer lookup embeddings, the multimodal branch, PonderNet + VoD.
 const DELTANET_FIELDS: &[&str] = &[
+    "hidden",
+    "layers",
     "deltanet_heads",
     "moe_experts",
     "moe_top_k",
@@ -123,14 +125,16 @@ const DELTANET_FIELDS: &[&str] = &[
 ];
 
 /// Every backbone and the arch-specific config fields it reads (wt02 and `ppo_cabi` share the
-/// keys). A field some backbone lists is arch-specific: only the backbones that list it read
-/// it, and none under an unset or unknown arch (the trainer's default is not assumed). Every
-/// other field is read by every backbone. `auto` is the derived DeltaNet backbone: it sizes
-/// MoE and SWA itself (and refuses the flags), and has no PonderNet head.
+/// keys), as train-wt02 dispatches them. A field some backbone lists is arch-specific: only the
+/// backbones that list it read it. An unset or empty arch is the trainer's default, `mingru`;
+/// an unknown arch reads none. Every other field is read by every backbone. `auto` is the
+/// derived DeltaNet backbone: its recipe sets `hidden`, `layers`, the heads, MoE and SWA
+/// itself (and refuses the MoE/SWA flags); it reads the halting/VoD fields. `ssl_weight` is
+/// MinGRU-only (DeltaNet and auto refuse it).
 pub const BACKBONES: &[Backbone] = &[
     Backbone {
         arch: "mingru",
-        reads: &[],
+        reads: &["hidden", "layers", "ssl_weight"],
     },
     Backbone {
         arch: "deltanet",
@@ -139,13 +143,16 @@ pub const BACKBONES: &[Backbone] = &[
     Backbone {
         arch: "auto",
         reads: &[
-            "deltanet_heads",
             "loop_start",
             "loop_end",
             "short_conv_k",
             "ple_vocab",
             "ple_dim",
             "mm_patch_dim",
+            "halting",
+            "halt_max_steps",
+            "halt_beta",
+            "vod_head",
         ],
     },
 ];
@@ -154,13 +161,72 @@ pub const BACKBONES: &[Backbone] = &[
 #[must_use]
 pub fn backbone_reads(arch: Option<&str>, key: &str) -> bool {
     let specific = BACKBONES.iter().any(|b| b.reads.contains(&key));
+    // Unset or empty is train-wt02's `--arch` default.
+    let arch = arch
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or("mingru");
     !specific
-        || arch.is_some_and(|a| {
-            BACKBONES
-                .iter()
-                .any(|b| b.arch.eq_ignore_ascii_case(a.trim()) && b.reads.contains(&key))
-        })
+        || BACKBONES
+            .iter()
+            .any(|b| b.arch.eq_ignore_ascii_case(arch) && b.reads.contains(&key))
 }
+
+/// What a [`Requires`] rule's key needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Another field set.
+    Set(&'static str),
+    /// An integer field at least `min`; `unset` is the trainer's default when it is not set.
+    AtLeast {
+        key: &'static str,
+        min: i128,
+        unset: i128,
+    },
+}
+
+impl Need {
+    /// Whether the need holds, given which keys are set and their integer values.
+    pub fn met(self, set: impl Fn(&str) -> bool, count: impl Fn(&str) -> Option<i128>) -> bool {
+        match self {
+            Self::Set(key) => set(key),
+            Self::AtLeast { key, min, unset } => count(key).unwrap_or(unset) >= min,
+        }
+    }
+}
+
+/// A config field the trainer refuses unless another field enables it, and the fields that go
+/// with it (unused once it is gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Requires {
+    pub key: &'static str,
+    pub needs: Need,
+    pub with: &'static [&'static str],
+    /// The trainer's refusal.
+    pub why: &'static str,
+}
+
+/// Every [`Requires`] rule, as train-wt02 refuses them (wt02 and `ppo_cabi` share the keys).
+/// `validate` refuses a config that breaks one; the planner's canonicaliser drops the key and
+/// its `with` fields instead (`meta::drop_unread`), so it never emits one.
+pub const REQUIRES: &[Requires] = &[
+    Requires {
+        key: "halting",
+        needs: Need::AtLeast {
+            key: "loops",
+            min: 2,
+            unset: 1,
+        },
+        with: &["halt_max_steps", "halt_beta", "vod_head"],
+        why: "PonderNet halting needs loops >= 2 (unset loops is the trainer's 1)",
+    },
+    Requires {
+        key: "vod_head",
+        needs: Need::Set("halting"),
+        with: &[],
+        why: "the VoD head needs halting",
+    },
+];
 
 field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
     datasets_dir: Skip, Some("--datasets"), Trainer;
@@ -774,6 +840,9 @@ impl TrainJobSpec {
                             );
                         }
                     }
+                    if let Some(r) = c.unmet() {
+                        return fail("wt02", r.key, r.why);
+                    }
                     if c.deltanet_heads == Some(0) {
                         return fail("wt02", "deltanet_heads", "must be >= 1");
                     }
@@ -785,6 +854,9 @@ impl TrainJobSpec {
                 };
                 check_supported("ppo_cabi", &c.not_yet_supported())?;
                 check_loops("ppo_cabi", c.loops)?;
+                if let Some(r) = c.unmet() {
+                    return fail("ppo_cabi", r.key, r.why);
+                }
                 check_non_negative("ppo_cabi", "kl_coef", c.kl_coef)?;
                 if c.lib.trim().is_empty() || c.prefix.trim().is_empty() {
                     return fail("ppo_cabi", "lib", "lib and prefix are required");

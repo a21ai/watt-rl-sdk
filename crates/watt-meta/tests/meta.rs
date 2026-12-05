@@ -785,9 +785,9 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
             propensity: None,
         }
     };
-    let draw = |spec: &watt::ProjectSpec, seed: u64| {
+    let draw_on = |spec: &watt::ProjectSpec, base: &TrainJobSpec, seed: u64| {
         let mut rng = Rng::from_seed(seed);
-        let p = propose(spec, spec, &champion, &rows, model, &base, &mut rng).expect("a proposal");
+        let p = propose(spec, spec, &champion, &rows, model, base, &mut rng).expect("a proposal");
         // One per-factor propensity per knob (`LedgerRow::propensities`), the joint their
         // product (every knob is a factor of watt-meta's act).
         assert_eq!(p.propensities.len(), watt_rl_sdk::meta_rank::KNOBS.len());
@@ -799,13 +799,16 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         );
         (p.features, p.propensity, p.propensities)
     };
+    let draw = |spec: &watt::ProjectSpec, seed: u64| draw_on(spec, &base, seed);
     let key = |f: &ConfigFeatures| f.to_json();
-    // #71: the proposal's job sets, and renders, only fields its backbone reads.
-    let reads_only = |f: &ConfigFeatures| {
-        let job = job_from_features(&base, f);
+    // #71: the proposal's job sets, and renders, only fields its backbone reads, and breaks no
+    // `REQUIRES` rule.
+    let reads_only_on = |base: &TrainJobSpec, f: &ConfigFeatures| {
+        let job = job_from_features(base, f);
         let c = job.wt02.as_ref().unwrap();
         let arch = c.arch.as_deref();
         assert_eq!(c.unread(arch), Vec::<&str>::new(), "{arch:?}");
+        assert_eq!(c.unmet(), None, "{arch:?}");
         let args = job.to_cli_args().unwrap();
         for field in watt_rl_sdk::schema::Wt02TrainConfig::FIELDS {
             if let (Some(flag), false) = (
@@ -817,6 +820,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         }
         arch.map(str::to_string)
     };
+    let reads_only = |f: &ConfigFeatures| reads_only_on(&base, f);
     let mut archs = std::collections::BTreeSet::new();
 
     // Greedy (ε = 0): deterministic, propensity 1.
@@ -828,8 +832,8 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     assert_eq!(key(&draw(&greedy, 2).0), key(&g));
 
     // Uniform (ε = 1): 1/n per factor, except factors that collapse: no teacher in the base, so
-    // `distill` is always off; MoE and SWA are off under a backbone that does not read them
-    // (`mingru`; `auto` sizes them itself): `BACKBONES`.
+    // `distill` is always off; a knob the backbone does not read is dropped (MoE and SWA under
+    // `mingru`; hidden, layers, MoE and SWA under `auto`, whose recipe sets them): `BACKBONES`.
     let mut uniform = spec.clone();
     uniform.explore_eps = Some(1.0);
     let sizes: HashMap<&str, f64> = spec.acts[0]
@@ -838,19 +842,28 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         .map(|f| (f.field.as_str(), f.choices.len() as f64))
         .collect();
     let mut teacher_arms = [false; 2];
-    for seed in 0..8 {
-        let (f, p, ps) = draw(&uniform, seed);
-        archs.insert(reads_only(&f));
-        let unread = |knob: &str| {
-            ["moe_experts", "attn_every"].contains(&knob)
-                && !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob)
-        };
+    // Also from a base with halting + VoD on and loops unset (the trainer's 1): halting needs
+    // loops >= 2 (`REQUIRES`), so every job drops them and no factor's probability moves.
+    let mut halting_base = base.clone();
+    if let Some(w) = halting_base.wt02.as_mut() {
+        (w.halting, w.vod_head, w.loops) = (Some("pondernet".into()), true, None);
+    }
+    let halting_base = &halting_base;
+    for (seed, base) in (0..8)
+        .map(|s| (s, &base))
+        .chain((0..6).map(|s| (s, halting_base)))
+    {
+        let (f, p, ps) = draw_on(&uniform, base, seed);
+        archs.insert(reads_only_on(base, &f));
+        let w = job_from_features(base, &f).wt02.unwrap();
+        assert_eq!((w.halting, w.vod_head), (None, false));
+        let unread = |knob: &str| !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob);
         // The act-teacher factor reaches the job: `On` trains with it, `Off` sets
         // `wt02.no_act_teacher`.
         let teacher = f.act_teacher.expect("a wt02 base has the knob");
         teacher_arms[usize::from(teacher)] = true;
         assert_eq!(
-            job_from_features(&base, &f).wt02.unwrap().no_act_teacher,
+            job_from_features(base, &f).wt02.unwrap().no_act_teacher,
             !teacher
         );
         // Per factor: 1/n, or 1 for a factor that collapses (distill, an unread MoE / SWA).
@@ -875,14 +888,18 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         if unread("moe_experts") {
             assert_eq!((f.moe_experts, f.attn_every), (None, None));
         }
+        if f.arch.as_deref() == Some("auto") {
+            assert_eq!((f.hidden, f.layers), (None, None), "auto sizes itself");
+        }
         // A valid job that packs with its base, and the ledger bins it back to the same config.
-        let job = job_from_features(&base, &f);
+        let job = job_from_features(base, &f);
         assert_eq!(features_from_job(&job, None).to_json(), {
             let mut g = f.clone();
             g.n_records = None;
             g.to_json()
         });
-        let (a, b) = (planned(base.clone()), planned(job));
+        let canon_base = job_from_features(base, &features_from_job(base, None));
+        let (a, b) = (planned(canon_base), planned(job));
         assert!(pack(&[&a, &b]).is_some(), "{f:?}");
     }
     assert_eq!(teacher_arms, [true; 2], "both act-teacher arms drawn");
