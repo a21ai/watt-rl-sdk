@@ -43,7 +43,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps, the gate (Meta vs heuristic per head, labelled from the Meta model's ProjectView, --json `gate_view`) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
-    ("sync", "<project>/<model> <rows.jsonl|dir>..", "fetch the stored ProjectSpec from Watt, load JSONL rows via the spec's row format, build the tape + lockbox, upload to R2, and post the DatasetEvent (zero project code)"),
+    ("sync", "<project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>]..", "fetch the stored ProjectSpec from Watt, load JSONL rows (plus optional additive --overlay files merged by (entity, ts_ms)), build the tape + lockbox, upload to R2, and post the DatasetEvent (zero project code)"),
     ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note"),
     ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push"),
@@ -866,11 +866,15 @@ fn transport(context: &str) -> Result<WattTransport, String> {
     WattTransport::from_env(Some("watt-rl")).map_err(|e| format!("{context} {e}"))
 }
 
-/// `sync <project>/<model> <rows.jsonl|dir>..`: zero-code JSONL tape sync using Watt's stored spec.
+/// `sync <project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>]..`:
+/// zero-code JSONL tape sync using Watt's stored spec, with optional additive overlay merges.
 fn sync_cmd(args: &[String]) -> Result<String, String> {
     let pos_args = positional(args);
     if pos_args.len() < 2 {
-        return Err("usage: watt-rl sync <project>/<model> <rows.jsonl|dir>..".into());
+        return Err(
+            "usage: watt-rl sync <project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>].."
+                .into(),
+        );
     }
     let Some((project, model)) = pos_args[0].split_once('/') else {
         return Err(format!("expected <project>/<model>, got `{}`", pos_args[0]));
@@ -878,10 +882,24 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
     if project.is_empty() || model.is_empty() {
         return Err(format!("expected <project>/<model>, got `{}`", pos_args[0]));
     }
+    let mut overlays = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--overlay" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "--overlay needs a path".to_string())?;
+            overlays.push(std::path::PathBuf::from(v));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
     let paths: Vec<std::path::PathBuf> =
         pos_args[1..].iter().map(std::path::PathBuf::from).collect();
-    let synced = watt_client::rows::sync_rows_with_stored_spec(project, model, &paths)?;
-    Ok(json!({
+    let (synced, ov) =
+        watt_client::rows::sync_rows_with_stored_spec_overlays(project, model, &paths, &overlays)?;
+    let mut out = json!({
         "project": synced.spec.project,
         "model": synced.spec.model,
         "spec_version": synced.spec.version_id(),
@@ -893,8 +911,13 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         "n_lockbox": synced.tape.n_lockbox,
         "n_entities": synced.tape.n_entities,
         "manifest_url": synced.dataset.manifest_url,
-    })
-    .to_string())
+    });
+    if ov.merged + ov.added + ov.unmatched > 0 {
+        out["overlays_merged"] = json!(ov.merged);
+        out["overlays_added"] = json!(ov.added);
+        out["overlays_unmatched"] = json!(ov.unmatched);
+    }
+    Ok(out.to_string())
 }
 
 fn version() -> String {

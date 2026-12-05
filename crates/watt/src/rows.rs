@@ -2,7 +2,9 @@
 //! Implementation lives in `watt_client::rows` so `watt-rl sync` shares the exact same path.
 
 pub use watt_client::rows::{
-    build_rows_local, load_rows, parse_row, row_files, sync_rows, sync_rows_with_stored_spec,
+    build_rows_local, build_rows_local_with_overlays, load_rows, load_rows_with_overlays,
+    parse_row, row_files, sync_rows, sync_rows_with_overlays, sync_rows_with_stored_spec,
+    sync_rows_with_stored_spec_overlays, OverlayStats,
 };
 
 #[cfg(test)]
@@ -247,5 +249,106 @@ mod tests {
         s.rows = None;
         let e = load_rows(&s, &[PathBuf::from("/nonexistent.jsonl")]).unwrap_err();
         assert!(e.contains(".rows(") && e.contains("spec push"), "{e}");
+    }
+
+    #[test]
+    fn additive_jsonl_overlays_merge_by_entity_and_ts_ms() {
+        let s = spec();
+        let dir = std::env::temp_dir().join(format!("watt_rows_overlay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.jsonl");
+        let labels = dir.join("agent_labels.jsonl");
+        let labels2 = dir.join("agent_labels_2.jsonl");
+        std::fs::write(
+            &base,
+            concat!(
+                r#"{"kind":"A","ts_ms":1000,"user":"u1","x":0.25}"#,
+                "\n",
+                r#"{"kind":"B","ts_ms":2000,"user":"u1","on":false}"#,
+                "\n",
+                r#"{"kind":"A","ts_ms":3000,"x":1.0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        // 1) kind-less soft-label patch on u1@1000 (preserves base x=0.25, adds on=true, c="B")
+        // 2) kind-matched patch on u1@2000 (overrides on=true, null x doesn't clobber)
+        // 3) standalone additive event with kind at u1@2500
+        // 4) global kind-less patch at (None, 3000)
+        // 5) unmatched kind-less overlay at u9@9999 (skipped in --overlay mode)
+        std::fs::write(
+            &labels,
+            concat!(
+                r#"{"ts_ms":1000,"user":"u1","on":true,"c":"A"}"#,
+                "\n",
+                r#"{"kind":"B","ts_ms":2000,"user":"u1","on":true,"x":null}"#,
+                "\n",
+                r#"{"kind":"B","ts_ms":2500,"user":"u1","x":0.95}"#,
+                "\n",
+                r#"{"ts_ms":3000,"on":true}"#,
+                "\n",
+                r#"{"ts_ms":9999,"user":"u9","on":true}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        // Later overlay overrides earlier overlay field (`c` becomes "B") without erasing `on`.
+        std::fs::write(&labels2, r#"{"ts_ms":1000,"user":"u1","c":"B","on":null}"#).unwrap();
+
+        let (evs, globals, stats) = load_rows_with_overlays(
+            &s,
+            std::slice::from_ref(&base),
+            &[labels.clone(), labels2.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            OverlayStats {
+                merged: 4,
+                added: 1,
+                unmatched: 1,
+            }
+        );
+        assert_eq!(evs.len(), 3);
+        assert_eq!(globals.len(), 1);
+        let fmt = s.rows.as_ref().unwrap();
+        let want0 = parse_row(
+            &s,
+            fmt,
+            r#"{"kind":"A","ts_ms":1000,"user":"u1","x":0.25,"on":true,"c":"B"}"#,
+        )
+        .unwrap();
+        let want1 = parse_row(
+            &s,
+            fmt,
+            r#"{"kind":"B","ts_ms":2000,"user":"u1","on":true}"#,
+        )
+        .unwrap();
+        let want2 =
+            parse_row(&s, fmt, r#"{"kind":"B","ts_ms":2500,"user":"u1","x":0.95}"#).unwrap();
+        let want_g = parse_row(&s, fmt, r#"{"kind":"A","ts_ms":3000,"x":1.0,"on":true}"#).unwrap();
+        assert_eq!(evs[0].features(), want0.features());
+        assert_eq!(evs[1].features(), want1.features());
+        assert_eq!(evs[2].features(), want2.features());
+        assert_eq!(globals[0].features(), want_g.features());
+
+        // Positional kind-less patch file works without `--overlay` when every patch matches...
+        let matched_patch = dir.join("matched.jsonl");
+        std::fs::write(
+            &matched_patch,
+            r#"{"ts_ms":1000,"user":"u1","on":true,"c":"B"}"#,
+        )
+        .unwrap();
+        let (evs_pos, _) = load_rows(&s, &[base.clone(), matched_patch]).unwrap();
+        assert_eq!(evs_pos[0].features(), want0.features());
+
+        // ...while an unmatched kind-less row in a base positional file still fails loudly.
+        let bad = dir.join("bad.jsonl");
+        std::fs::write(&bad, r#"{"ts_ms":9999,"user":"u9","on":true}"#).unwrap();
+        let err = load_rows(&s, &[base, bad]).unwrap_err();
+        assert!(err.contains("missing `kind`"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
