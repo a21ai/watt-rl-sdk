@@ -1159,9 +1159,10 @@ pub struct PlanInputs<'a> {
     /// default). `p_beat`, `evidence` and `gpu_minutes` stay the heuristic's, so [`select`]'s
     /// posterior draw keeps the heuristic's spread around the ranker's score.
     pub ranker: Option<Ranker<'a>>,
-    /// The spec's simulator cartridge can be trained against; without it `sim` is off on every
-    /// candidate ([`Available`], [`refresh_base`] strips it from the base). The planner never
-    /// proposes `sim` itself (Meta's `pick_sim` does).
+    /// The spec's simulator cartridge can be trained against: every sweep plans both arms, the
+    /// base with `sim` as it is and flipped, so the lockbox decides; neither arm is a default.
+    /// Without it `sim` is off on every candidate ([`Available`], [`refresh_base`] strips it
+    /// from the base).
     pub simulator_available: bool,
     /// The project spec has an act teacher ([`crate::spec::ProjectSpec::has_act_teacher`]):
     /// every sweep plans both arms, the base config with the teacher as it is and flipped
@@ -1280,6 +1281,18 @@ pub fn plan_with(
                 None,
             );
         }
+    }
+    // With a simulator every sweep plans both arms, the base with `sim` as it is and flipped,
+    // neither favoured. A sim arm trains with its prerequisites ([`job_from_arm`]: MinGRU on a
+    // DeltaNet base); one that conflicts with the base collapses to it and dedupes.
+    if inputs.simulator_available {
+        add(
+            ConfigFeatures {
+                sim: !feats.sim,
+                ..feats.clone()
+            },
+            None,
+        );
     }
     let lat = inputs.latency_budget_us.or(latency);
     let same_schema = match (inputs.teacher_schema_hash, dataset) {

@@ -1958,15 +1958,15 @@ mod plan {
             .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
     }
 
-    /// The reserved `-sim` candidate is gone: the planner never proposes `sim`, even with a
-    /// simulator; it is Meta's `pick_sim` knob (watt-meta's factored `next_config`), chosen with
-    /// its logged propensity. A sim job (Meta's) still trains, packs and keeps its root.
+    /// With a simulator every sweep plans both arms (the base with `sim` as it is and flipped),
+    /// neither favoured and no slot reserved: Thompson reaches the sim arm, the lockbox decides.
+    /// Without one no candidate has `sim` (an incumbent trained with `--sim` does not pass it
+    /// on). A sim job packs and keeps its root; old `-sim` names read no feature.
     #[test]
-    fn sim_is_never_planned_meta_chooses_it() {
+    fn sim_on_and_off_are_both_planned_and_reachable() {
         let (d, inc, without) = watt_meta();
         let sim = |p: &PlannedJob| p.job.wt02.as_ref().unwrap().sim.is_some() || p.features.sim;
         assert!(!without.iter().any(sim));
-        // An incumbent trained with `--sim` does not pass it on without a simulator.
         let mut sim_inc = inc.clone();
         sim_inc.wt02.as_mut().unwrap().sim = Some(true);
         let stripped = plan_with(&sim_inc, &[], Some(&d), PlanInputs::default());
@@ -1976,25 +1976,66 @@ mod plan {
             simulator_available: true,
             ..PlanInputs::default()
         };
+        let mut spec = crate::spec::tests::asg_spec();
+        spec.simulator = Some(crate::spec::SimulatorDef {
+            name: "sim".into(),
+            reward_terms: vec!["r".into()],
+            curriculum: vec![],
+        });
+        // A mingru base: the sim arm is the base with `--sim`, the off arm the base as it is.
         let planned = plan_with(&inc, &[], Some(&d), inputs);
-        assert!(!planned.iter().any(sim), "no reserved sim candidate");
-        // Meta's sim proposal on the base: `job_from_features` with `sim` on.
-        let c0 = &planned[0];
-        let mut f = c0.features.clone();
-        f.sim = true;
-        let mut s = c0.clone();
-        s.job = job_from_features(&c0.job, &f, Available { simulator: true });
-        s.job.name = format!("{}-c99", root_name(&c0.job.name));
-        s.features = f;
-        assert!(!trains_as(&s.job, &c0.job), "sim trains a different model");
-        s.job.validate().unwrap();
-        assert!(s.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
-        assert!(!c0.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
-        let back = crate::TrainJobSpec::from_json(&s.job.to_json()).unwrap();
-        assert_eq!(back.wt02.unwrap().sim, Some(true));
-        let packed = pack(&[c0, &s]).expect("packs");
+        let arms: Vec<&PlannedJob> = planned.iter().filter(|p| sim(p)).collect();
+        assert_eq!(arms.len(), 1, "exactly one sim arm");
+        let arm = arms[0];
+        assert!(arm.features.sim);
+        let off = planned
+            .iter()
+            .find(|p| {
+                p.features
+                    == ConfigFeatures {
+                        sim: false,
+                        ..arm.features.clone()
+                    }
+            })
+            .expect("the off arm");
+        assert!(
+            !trains_as(&arm.job, &off.job),
+            "sim trains a different model"
+        );
+        assert!(arm.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
+        assert!(!off.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
+        for p in &planned {
+            p.job.validate_for(&spec).unwrap();
+        }
+        // A sim incumbent: the flipped arm turns it off.
+        let flipped = plan_with(&sim_inc, &[], Some(&d), inputs);
+        assert!(flipped.iter().any(sim) && flipped.iter().any(|p| !sim(p)));
+        // Reachable: Thompson draws the sim arm with a positive propensity on some seed.
+        let drawn = (0..64).any(|seed| {
+            select_logged(&planned, SweepBudget { max_jobs: 4, seed })
+                .iter()
+                .any(|p| sim(p) && p.propensity > Some(0.0))
+        });
+        assert!(drawn, "Thompson reaches the sim arm");
+        // A deltanet base: the sim arm resolves to a MinGRU sim job (`REQUIRES`).
+        let mut dn = base_job(&d, Some(50_000));
+        dn.wt02.as_mut().unwrap().arch = Some("deltanet".into());
+        let dn_plan = plan_with(&dn, &[], Some(&d), inputs);
+        let dn_arms: Vec<&PlannedJob> = dn_plan.iter().filter(|p| sim(p)).collect();
+        assert!(!dn_arms.is_empty(), "a sim arm on a deltanet base");
+        for p in &dn_arms {
+            let c = p.job.wt02.as_ref().unwrap();
+            assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
+        }
+        for p in &dn_plan {
+            p.job.validate_for(&spec).unwrap();
+        }
+        // It packs: the override carries the knob.
+        let packed = pack(&[off, arm]).expect("packs");
         let o = &packed.wt02.as_ref().unwrap().candidates[1];
         assert_eq!(o.sim, Some(true));
+        let back = crate::TrainJobSpec::from_json(&arm.job.to_json()).unwrap();
+        assert_eq!(back.wt02.unwrap().sim, Some(true));
         // Old `-sim` names keep their root; no feature is read from them.
         assert_eq!(root_name("watt-meta-g3-c7-sim"), "watt-meta-g3");
         assert_eq!(Feature::of_name("job#c7-sim"), None);
