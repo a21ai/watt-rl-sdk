@@ -1998,7 +1998,7 @@ mod packed {
         c.candidates = (0..=MAX_PACKED_CANDIDATES)
             .map(|i| named(&format!("c{i}")))
             .collect();
-        assert!(err(&j).contains("2..=8"));
+        assert!(err(&j).contains("2..=16"));
         let mut j = two();
         j.wt02.as_mut().unwrap().candidates[1].name = "c0".into();
         assert!(err(&j).contains("duplicate"));
