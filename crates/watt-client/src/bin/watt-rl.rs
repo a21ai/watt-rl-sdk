@@ -50,7 +50,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
-    ("train", "<project> [--model M] [--candidates N] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
+    ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("spec push", "<spec.json>", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build"),
@@ -92,6 +92,10 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(out) => {
             let cmd = args.first().map_or("", String::as_str);
+            // A streaming command (`train --loop`, `train --follow`) printed as it went.
+            if out.is_empty() {
+                return ExitCode::SUCCESS;
+            }
             emit(&if as_json {
                 format!("{out}\n")
             } else {
@@ -1442,7 +1446,7 @@ fn train(args: &[String]) -> Result<String, String> {
     }
     let reply = start_sweep("train", pos(args, 0)?, &train_q(args)?)?;
     // The shadow gate's heads are named by their live paths ([`gate_text`]).
-    Ok(if reply.contains("\"meta_shadow\"") {
+    let reply = if reply.contains("\"meta_shadow\"") {
         with_fields(
             &reply,
             &[
@@ -1452,7 +1456,240 @@ fn train(args: &[String]) -> Result<String, String> {
         )
     } else {
         reply
-    })
+    };
+    if !args.iter().any(|a| a == "--follow") {
+        return Ok(reply);
+    }
+    let json = args.iter().any(|a| a == "--json");
+    emit(&if json {
+        format!("{reply}\n")
+    } else {
+        render("train", &reply)
+    });
+    let v = json::parse(&reply).map_err(|e| format!("train reply: {e}"))?;
+    follow_jobs(sweep_jobs(&v), follow_poll(args)?, json);
+    Ok(String::new())
+}
+
+/// `--follow`'s poll interval: `--pause S` when given (at least 1 s), else 5 s.
+fn follow_poll(args: &[String]) -> Result<u64, String> {
+    Ok(opt_num(args, "--pause", 5u64)?.max(1))
+}
+
+/// The jobs a sweep reply started: `(job_id, name, candidate names)`.
+fn sweep_jobs(v: &Value) -> Vec<FollowJob> {
+    let Some(Value::Arr(a)) = field(v, "jobs") else {
+        return Vec::new();
+    };
+    let name = |j: &Value| field(j, "name").and_then(scalar).unwrap_or_default();
+    a.iter()
+        .filter_map(|j| {
+            Some(FollowJob {
+                id: field(j, "job_id").and_then(scalar)?,
+                name: name(j),
+                candidates: match field(j, "candidates") {
+                    Some(Value::Arr(c)) => c.iter().map(name).filter(|n| !n.is_empty()).collect(),
+                    _ => Vec::new(),
+                },
+                ..FollowJob::default()
+            })
+        })
+        .collect()
+}
+
+/// One job `--follow` streams, and what it has printed of it so far.
+#[derive(Default)]
+struct FollowJob {
+    id: String,
+    name: String,
+    /// A packed job's candidates: an eval line naming one is prefixed with it.
+    candidates: Vec<String>,
+    stages: Vec<String>,
+    lines: std::collections::HashSet<String>,
+    node: bool,
+    done: bool,
+}
+
+/// One event `--follow` prints: `kind` is `node`, `stage`, `eval` or `status`; `t` the
+/// seconds since the job was submitted.
+struct FollowEvent {
+    label: String,
+    kind: &'static str,
+    text: String,
+    t: Option<i64>,
+}
+
+/// Mission Control's train-job statuses that end a job.
+const JOB_TERMINAL: [&str; 5] = ["succeeded", "failed", "cancelled", "canceled", "error"];
+/// Stage order for stages reached in the same millisecond (Mission Control's `STAGES`).
+const JOB_STAGES: [&str; 9] = [
+    "submitted",
+    "node_assigned",
+    "prep_started",
+    "data_ready",
+    "train_started",
+    "train_done",
+    "released",
+    "evaled",
+    "ended",
+];
+
+impl FollowJob {
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{} {}", self.id, self.name)
+        }
+    }
+
+    /// The events in `GET /v1/train/jobs/{id}`'s reply not printed before, in order: the
+    /// node, each stage reached (`stages`: name to epoch ms), each new eval line of
+    /// `stdout_tail`, then the final status once the job ended (which stops following it).
+    fn update(&mut self, v: &Value) -> Vec<FollowEvent> {
+        let mut out = Vec::new();
+        let ms_of = |x: &Value| scalar(x).and_then(|n| n.parse::<i64>().ok());
+        let mut stages: Vec<(String, i64)> = match field(v, "stages") {
+            Some(Value::Obj(f)) => f
+                .iter()
+                .filter_map(|(k, x)| Some((k.clone(), ms_of(x)?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let rank = |k: &str| {
+            JOB_STAGES
+                .iter()
+                .position(|s| *s == k)
+                .unwrap_or(JOB_STAGES.len())
+        };
+        stages.sort_by(|a, b| a.1.cmp(&b.1).then(rank(&a.0).cmp(&rank(&b.0))));
+        let t0 = stages
+            .iter()
+            .find(|(k, _)| k == "submitted")
+            .or(stages.first())
+            .map(|s| s.1);
+        let secs = |ms: i64| t0.map(|t| (ms - t + 500).div_euclid(1000));
+        let label = self.label();
+        let node = field(v, "node")
+            .and_then(scalar)
+            .filter(|n| n != "-" && !n.is_empty());
+        let status = field(v, "status").and_then(scalar).unwrap_or_default();
+        for (k, ms) in &stages {
+            if k == "submitted" || k == "ended" || self.stages.contains(k) {
+                continue;
+            }
+            self.stages.push(k.clone());
+            if k == "node_assigned" {
+                self.node = true;
+                let on = node.as_deref().unwrap_or("-");
+                out.push(FollowEvent {
+                    label: label.clone(),
+                    kind: "node",
+                    text: format!("node {on}"),
+                    t: secs(*ms),
+                });
+            } else {
+                out.push(FollowEvent {
+                    label: label.clone(),
+                    kind: "stage",
+                    text: k.clone(),
+                    t: secs(*ms),
+                });
+            }
+        }
+        // An older Mission Control has no stage times: the node alone.
+        if let (false, Some(n)) = (self.node, node.as_deref()) {
+            self.node = true;
+            out.push(FollowEvent {
+                label: label.clone(),
+                kind: "node",
+                text: format!("node {n}"),
+                t: None,
+            });
+        }
+        let tail = field(v, "stdout_tail").and_then(scalar).unwrap_or_default();
+        for line in tail.lines().map(str::trim) {
+            let eval = line.starts_with("[eval]") || line.starts_with("[watt-train eval]");
+            if !eval || !self.lines.insert(line.to_string()) {
+                continue;
+            }
+            let who = self
+                .candidates
+                .iter()
+                .filter(|c| line.contains(c.as_str()))
+                .max_by_key(|c| c.len())
+                .map_or_else(|| label.clone(), |c| format!("{} {c}", self.id));
+            out.push(FollowEvent {
+                label: who,
+                kind: "eval",
+                text: redact_reason(line).into_owned(),
+                t: None,
+            });
+        }
+        if JOB_TERMINAL.contains(&status.as_str()) {
+            self.done = true;
+            let ended = stages.iter().find(|(k, _)| k == "ended").map(|s| s.1);
+            let why = field(v, "error")
+                .and_then(scalar)
+                .filter(|e| e != "-" && !e.is_empty())
+                .map(|e| format!(": {}", redact_reason(&e)))
+                .unwrap_or_default();
+            out.push(FollowEvent {
+                label,
+                kind: "status",
+                text: format!("{status}{why}"),
+                t: ended.and_then(secs),
+            });
+        }
+        out
+    }
+}
+
+impl FollowEvent {
+    fn line(&self, json: bool) -> String {
+        if json {
+            let (id, name) = self.label.split_once(' ').unwrap_or((&self.label, ""));
+            format!(
+                "{{\"job\":{},\"name\":{},\"kind\":\"{}\",\"text\":{},\"t\":{}}}",
+                js(id),
+                js(name),
+                self.kind,
+                js(&self.text),
+                self.t.map_or_else(|| "null".into(), |t| t.to_string())
+            )
+        } else {
+            match self.t {
+                Some(t) => format!("{}: {} +{t}s", self.label, self.text),
+                None => format!("{}: {}", self.label, self.text),
+            }
+        }
+    }
+}
+
+/// `--follow`: poll `GET /v1/train/jobs/{id}` for every job every `poll` seconds and print
+/// each new event once (text, or one JSON object per line with `--json`), until every job
+/// ended (or six hours passed). A failed poll is retried on the next round.
+fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, json: bool) {
+    let started = Instant::now();
+    while jobs.iter().any(|j| !j.done) && started.elapsed().as_secs() <= 6 * 3600 {
+        for j in jobs.iter_mut().filter(|j| !j.done) {
+            let Some(v) = get(&format!("/v1/train/jobs/{}", j.id))
+                .ok()
+                .and_then(|t| json::parse(&t).ok())
+            else {
+                continue;
+            };
+            let mut out = String::new();
+            for e in j.update(&v) {
+                out.push_str(&e.line(json));
+                out.push('\n');
+            }
+            emit(&out);
+        }
+        if jobs.iter().any(|j| !j.done) {
+            std::thread::sleep(std::time::Duration::from_secs(poll));
+        }
+    }
 }
 
 /// `train --loop`: submit a sweep, wait until every job it started has ledger rows, print one
@@ -1465,6 +1702,8 @@ fn train_loop(args: &[String]) -> Result<String, String> {
     let max: u64 = opt_num(args, "--max", 0)?;
     let pause: u64 = opt_num(args, "--pause", 60)?.max(5);
     let json = args.iter().any(|a| a == "--json");
+    let follow = args.iter().any(|a| a == "--follow");
+    let follow_poll = pause.min(5);
     let say = |line: &str| emit(&format!("{line}\n"));
     let nap = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
     // The project's sync before each sweep: the dataset follows the source (watt-meta: the
@@ -1544,6 +1783,9 @@ fn train_loop(args: &[String]) -> Result<String, String> {
                 done + 1,
                 jobs.join(", ")
             ));
+        }
+        if follow {
+            follow_jobs(sweep_jobs(&v), follow_poll, json);
         }
         let started = std::time::Instant::now();
         let rows = loop {

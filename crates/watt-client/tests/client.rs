@@ -1664,6 +1664,90 @@ mod cli {
         assert_eq!(lines[6], "follow: watt-rl runs toy --model Gen");
     }
 
+    /// `train --follow`: each job's events streamed as its status grows over polls (node,
+    /// stages with +seconds since submit, eval lines, the final status), each printed once and
+    /// in order; a job stops being polled once it ended; presigned URLs are redacted.
+    #[test]
+    fn train_follow_streams_each_jobs_events_once() {
+        const PACKED: &str = r#"{"ok":true,"jobs":[{"job_id":"2001","name":"toy-pack3","candidates":[{"name":"toy-c0"},{"name":"toy-c13-moe"}]},{"job_id":"2002","name":"toy-c1-moe"}],"refused":[],"follow":"watt-rl runs toy --model Gen"}"#;
+        // Job 2001's status over successive polls (the last repeats); 2002 fails on poll 2.
+        const J1: [&str; 4] = [
+            r#"{"id":"2001","status":"queued","node":null,"stages":{"submitted":1000},"stdout_tail":""}"#,
+            r#"{"id":"2001","status":"running","node":"mini-2","stages":{"submitted":1000,"node_assigned":4000,"prep_started":6000},"stdout_tail":"[dataset] prep"}"#,
+            r#"{"id":"2001","status":"running","node":"mini-2","stages":{"submitted":1000,"node_assigned":4000,"prep_started":6000,"train_started":20000,"train_done":80000},"stdout_tail":"[dataset] prep\n[train] epoch 1\n[eval] toy-c0 auc=0.71\n[eval] toy-c13-moe auc=0.74"}"#,
+            r#"{"id":"2001","status":"succeeded","node":"mini-2","exit_code":0,"stages":{"submitted":1000,"node_assigned":4000,"prep_started":6000,"train_started":20000,"train_done":80000,"ended":91000},"stdout_tail":"[eval] toy-c0 auc=0.71\n[eval] toy-c13-moe auc=0.74"}"#,
+        ];
+        const J2: [&str; 2] = [
+            r#"{"id":"2002","status":"running","node":"mini-3","stages":{"submitted":1000,"node_assigned":2000},"stdout_tail":""}"#,
+            r#"{"id":"2002","status":"failed","node":"mini-3","exit_code":1,"error":"fetch https://r2.example/x?X-Amz-Signature=deadbeef failed","stages":{"submitted":1000,"node_assigned":2000,"ended":9000},"stdout_tail":""}"#,
+        ];
+        let polls: Arc<Mutex<std::collections::BTreeMap<String, usize>>> = Arc::default();
+        let seen = Arc::clone(&polls);
+        let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
+            if path == "/v1/projects/toy/train?model=Gen" && m == "op:POST" {
+                return json(200, PACKED);
+            }
+            let Some(id) = path.strip_prefix("/v1/train/jobs/") else {
+                return json(404, "{}");
+            };
+            let mut p = seen.lock().unwrap();
+            let n = p.entry(id.to_string()).or_default();
+            let at = *n;
+            *n += 1;
+            match id {
+                "2001" => json(200, J1[at.min(J1.len() - 1)]),
+                "2002" => json(200, J2[at.min(J2.len() - 1)]),
+                _ => json(404, "{}"),
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let args = ["train", "toy", "--model", "Gen", "--follow", "--pause", "1"];
+        let (ok, text, err) = cli(&args, &env);
+        assert!(ok, "{err}");
+        let events: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("follow: "))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "2002 toy-c1-moe: node mini-3 +1s",
+                "2001 toy-pack3: node mini-2 +3s",
+                "2001 toy-pack3: prep_started +5s",
+                "2002 toy-c1-moe: failed: fetch https://r2.example/x?<redacted> failed +8s",
+                "2001 toy-pack3: train_started +19s",
+                "2001 toy-pack3: train_done +79s",
+                "2001 toy-c0: [eval] toy-c0 auc=0.71",
+                "2001 toy-c13-moe: [eval] toy-c13-moe auc=0.74",
+                "2001 toy-pack3: succeeded +90s",
+            ],
+            "{text}"
+        );
+        // Each job stops being polled once it ended.
+        let p = polls.lock().unwrap().clone();
+        assert_eq!((p["2001"], p["2002"]), (4, 2), "{p:?}");
+        drop(p);
+        // --json: the reply, then one object per event.
+        polls.lock().unwrap().clear();
+        let mut jargs = args.to_vec();
+        jargs.push("--json");
+        let (ok, out, err) = cli(&jargs, &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], PACKED);
+        assert_eq!(lines.len(), 10, "{out}");
+        let last = parse(lines[9]).unwrap();
+        assert_eq!(s(get(&last, "job")), "2001");
+        assert_eq!(s(get(&last, "name")), "toy-pack3");
+        assert_eq!(s(get(&last, "kind")), "status");
+        assert_eq!(s(get(&last, "text")), "succeeded");
+        assert_eq!(n(get(&last, "t")), 90.0);
+    }
+
     #[test]
     fn try_trains_on_an_edited_spec_that_never_promotes() {
         let base = spec();
