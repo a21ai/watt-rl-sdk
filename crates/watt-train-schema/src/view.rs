@@ -458,6 +458,12 @@ pub(crate) struct Replay<'a> {
 /// the incumbent on the same lockbox (the incumbent rescored on that row, else the chain's
 /// score), only on heads the chain has, never above the line unless promoted. The ledger's
 /// decision is per run: a run's rows all sit at its worst judged head's lift.
+///
+/// A rollback row ([`LedgerKind::Rollback`], `generation` = the target) puts the chains back
+/// where they stood when the newest generation at or below the target last served, and adds a
+/// point for it at the rollback's time; a later rollback forward (a restore) puts back the
+/// state the rollback left, so the line, the chains and every later dot follow the serving
+/// generation. A rollback to the serving generation moves nothing.
 pub(crate) fn replay<'a>(
     project: &str,
     model: &str,
@@ -490,8 +496,33 @@ pub(crate) fn replay<'a>(
     // (generation, ts_ms, arch) of the open group.
     let mut group: Option<(u64, i64, String)> = None;
     let mut offset = 0.0f64;
+    // The serving generation, and the fold's state as each generation last served.
+    let mut serving: Option<u64> = None;
+    let mut served: Vec<Served> = Vec::new();
     for (&r, &t) in mine.iter().zip(ts) {
         match r.kind {
+            LedgerKind::Rollback => {
+                let (Some(to), Some(from)) = (r.generation, serving) else {
+                    continue;
+                };
+                if to == from {
+                    continue;
+                }
+                close_group(&mut h, group.take(), offset);
+                keep_served(&mut served, from, &h, offset);
+                let Some(s) = served
+                    .iter()
+                    .filter(|s| s.generation <= to)
+                    .max_by_key(|s| s.generation)
+                else {
+                    continue;
+                };
+                h.chains.clone_from(&s.chains);
+                offset = s.offset;
+                serving = Some(s.generation);
+                let arch = s.arch.clone();
+                push_point(&mut h, s.generation, t, arch, offset);
+            }
             LedgerKind::Rebaseline if r.head_set.is_some() => {
                 // The previous generation's point first: its chains are what this drops.
                 if group.as_ref().is_some_and(|g| Some(g.0) != r.generation) {
@@ -517,6 +548,12 @@ pub(crate) fn replay<'a>(
                     let gen = r.generation.unwrap_or(0);
                     if group.as_ref().is_some_and(|g| g.0 != gen) {
                         close_group(&mut h, group.take(), offset);
+                    }
+                    if serving != Some(gen) {
+                        if let Some(from) = serving {
+                            keep_served(&mut served, from, &h, offset);
+                        }
+                        serving = Some(gen);
                     }
                     let g =
                         group.get_or_insert_with(|| (gen, t, r.arch.clone().unwrap_or_default()));
@@ -854,6 +891,11 @@ fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>, offset: f6
             });
         }
     }
+    push_point(h, generation, ts_ms, arch, offset);
+}
+
+/// A point at the chains' current mean plus `offset`.
+fn push_point(h: &mut EloHistory, generation: u64, ts_ms: i64, arch: String, offset: f64) {
     let elo = chain_mean(h).unwrap_or(0.0) + offset;
     h.points.push(EloPoint {
         generation,
@@ -870,6 +912,28 @@ fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>, offset: f6
             })
             .collect(),
     });
+}
+
+/// The fold's state as one generation last served ([`replay`]'s rollbacks).
+struct Served {
+    generation: u64,
+    chains: Vec<CapabilityChain>,
+    offset: f64,
+    arch: String,
+}
+
+/// Keep the current state as `generation`'s (replacing an older one).
+fn keep_served(served: &mut Vec<Served>, generation: u64, h: &EloHistory, offset: f64) {
+    let s = Served {
+        generation,
+        chains: h.chains.clone(),
+        offset,
+        arch: h.points.last().map(|p| p.arch.clone()).unwrap_or_default(),
+    };
+    match served.iter_mut().find(|x| x.generation == generation) {
+        Some(x) => *x = s,
+        None => served.push(s),
+    }
 }
 
 /// Current incumbent row per capability (latest non-demoted promotion by generation, then seq).
@@ -921,6 +985,104 @@ mod tests {
         r.run_id = Some(run.into());
         r.lockbox = Some("acme/turn@00000001".into());
         r
+    }
+
+    /// Promotions to Gen 6 (`spend` new at 6), a rescore and a lockbox upgrade under Gen 6,
+    /// then a rollback to Gen 5 and a restore to Gen 6, rows shaped as Mission Control writes
+    /// them (#77).
+    #[test]
+    fn rollback_follows_the_serving_generation_and_a_restore_changes_nothing_but_the_history() {
+        let mut rows = Vec::new();
+        for gen in 1..=6u64 {
+            let mut r = exp(
+                gen,
+                "turn",
+                Verdict::Promoted,
+                Some(0.5 + 0.05 * gen as f64),
+                "j",
+            );
+            r.run_id = Some(format!("j{gen}"));
+            r.generation = Some(gen);
+            r.live_baseline = Some(0.55);
+            r.arch = Some(if gen < 6 { "mlp" } else { "moe" }.into());
+            rows.push(r);
+        }
+        let mut spend = exp(6, "spend", Verdict::Promoted, Some(0.4), "j6");
+        spend.generation = Some(6);
+        spend.live_baseline = Some(0.3);
+        rows.push(spend);
+        let mut rescore = exp(7, "turn", Verdict::Rejected, Some(0.7), "j7");
+        rescore.generation = Some(6);
+        rescore.incumbent_score = Some(0.78);
+        rescore.live_baseline = Some(0.6);
+        rows.push(rescore);
+        let mut up = LedgerRow::new(LedgerKind::Rebaseline, "acme", "Gen", "turn");
+        up.ts_ms = 750;
+        up.new_lockbox = Some("acme/turn@00000002".into());
+        up.incumbent_score_new = Some(0.77);
+        rows.push(up);
+        let rollback = |to: u64, ts_ms: i64| {
+            let mut r = LedgerRow::new(LedgerKind::Rollback, "acme", "Gen", "");
+            r.ts_ms = ts_ms;
+            r.generation = Some(to);
+            r.reason = Some("operator test".into());
+            r.validate().unwrap();
+            r
+        };
+        let before = project_view("acme", "Gen", &rows, None);
+        let gen5 = before
+            .history
+            .points
+            .iter()
+            .find(|p| p.generation == 5)
+            .unwrap()
+            .clone();
+        let gen6 = before.history.latest().unwrap().clone();
+        assert!(gen6.elo > gen5.elo, "{gen5:?} {gen6:?}");
+
+        rows.push(rollback(5, 800));
+        let during = project_view("acme", "Gen", &rows, None);
+        assert_eq!(during.generation, 5);
+        assert_eq!(during.elo, Some(gen5.elo), "the serving generation's Elo");
+        let p = during.history.latest().unwrap();
+        assert_eq!((p.generation, p.ts_ms, p.arch.as_str()), (5, 800, "mlp"));
+        assert_eq!(p.capabilities, gen5.capabilities);
+        let turn5 = gen5
+            .capabilities
+            .iter()
+            .find(|c| c.capability == "turn")
+            .unwrap();
+        assert_eq!(during.head("turn").unwrap().chained_elo, Some(turn5.elo));
+        assert_eq!(during.head("turn").unwrap().generation, Some(5));
+        assert_eq!(
+            during.head("spend").unwrap().chained_elo,
+            None,
+            "no chain at Gen 5"
+        );
+        assert_eq!(during.head("spend").unwrap().generation, None);
+
+        rows.push(rollback(6, 900));
+        let mut after = project_view("acme", "Gen", &rows, None);
+        let added: Vec<(u64, i64, f64)> = after.history.points[before.history.points.len()..]
+            .iter()
+            .map(|p| (p.generation, p.ts_ms, p.elo))
+            .collect();
+        assert_eq!(added, [(5, 800, gen5.elo), (6, 900, gen6.elo)]);
+        after.history.points.truncate(before.history.points.len());
+        assert_eq!(after, before, "the restore is the view before the rollback");
+        assert_eq!(
+            after.head("turn").unwrap().lockbox.as_deref(),
+            Some("acme/turn@00000002")
+        );
+        // A rollback to the serving generation moves nothing.
+        rows.push(rollback(6, 1000));
+        assert_eq!(
+            project_view("acme", "Gen", &rows, None)
+                .history
+                .points
+                .len(),
+            added.len() + before.history.points.len()
+        );
     }
 
     #[test]

@@ -2288,7 +2288,8 @@ fn elo(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// `elo` text: one row per promoted generation, the annotations, each chain.
+/// `elo` text: one row per point (a promoted generation, or a rollback or its restore,
+/// marked), the annotations, each chain.
 fn elo_text(out_json: &str, out: &mut String) {
     use watt_rl_sdk::wire::{AnnotationKind, EloHistory};
     let Ok(h) = EloHistory::from_json(out_json) else {
@@ -2306,12 +2307,26 @@ fn elo_text(out_json: &str, out: &mut String) {
     }
     let mut header = vec!["generation", "ts", "arch", "elo"];
     header.extend(&caps);
+    // A point below the one before it is a rollback; one back up to a generation already
+    // seen is its restore.
+    let mut seen: Option<u64> = None;
+    let mut prev: Option<u64> = None;
     let cells: Vec<Vec<String>> = h
         .points
         .iter()
         .map(|p| {
+            let g = p.generation;
+            let what = if prev.is_some_and(|x| g < x) {
+                " (rollback)"
+            } else if seen.is_some_and(|x| g <= x) {
+                " (restore)"
+            } else {
+                ""
+            };
+            prev = Some(g);
+            seen = seen.max(Some(g));
             let mut row = vec![
-                p.generation.to_string(),
+                format!("{g}{what}"),
                 when(p.ts_ms),
                 p.arch.clone(),
                 format!("{:.1}", p.elo),
@@ -5598,6 +5613,28 @@ mod tests {
         let (ok, d) = super::gate_baselines(&spec);
         assert!(!ok);
         assert!(d.contains(&format!("{name} -> no_such_field")), "{d}");
+    }
+
+    #[test]
+    fn elo_marks_a_rollback_and_its_restore() {
+        let pt = |g: u64, elo: f64| {
+            format!("{{\"generation\":{g},\"ts_ms\":{g},\"display_name\":\"M Gen {g}\",\"arch\":\"a\",\"elo\":{elo},\"capabilities\":[]}}")
+        };
+        let h = format!(
+            "{{\"project\":\"p\",\"model\":\"M\",\"points\":[{},{},{},{}],\"annotations\":[],\"chains\":[]}}",
+            pt(5, 1427.5),
+            pt(6, 1482.4),
+            pt(5, 1427.5),
+            pt(6, 1482.4)
+        );
+        let mut out = String::new();
+        crate::elo_text(&h, &mut out);
+        let gens: Vec<&str> = out
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.split("  ").next())
+            .collect();
+        assert_eq!(gens, ["5", "6", "5 (rollback)", "6 (restore)"], "{out}");
     }
 
     #[test]
