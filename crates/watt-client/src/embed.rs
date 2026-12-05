@@ -248,25 +248,13 @@ impl WattEmbedClient {
     }
 
     /// Execute `POST /v1/embeddings` with `Retry-After` / exponential backoff on transient
-    /// `429/502/503/504` errors, and automatic `detect=true -> false` fallback if detection fails.
+    /// `429/502/503/504` errors. A failed `detect=true` request is an error (never retried
+    /// without detection).
     pub fn embed(&self, req: &EmbedRequest) -> Result<Vec<EmbedItemResult>, String> {
-        match self.embed_inner(req, req.detect) {
-            Ok(ok) => Ok(ok),
-            Err(err) if req.detect => {
-                // Automatic fallback: retry without inline object detection so embeddings still succeed.
-                self.embed_inner(req, false).map_err(|e2| {
-                    format!("embed(detect=true) failed ({err}); fallback failed ({e2})")
-                })
-            }
-            Err(err) => Err(err),
-        }
+        self.embed_inner(req)
     }
 
-    fn embed_inner(
-        &self,
-        req: &EmbedRequest,
-        detect: bool,
-    ) -> Result<Vec<EmbedItemResult>, String> {
+    fn embed_inner(&self, req: &EmbedRequest) -> Result<Vec<EmbedItemResult>, String> {
         if self.is_circuit_open() {
             return Err(
                 "embed circuit breaker open (backing off after consecutive failures)".into(),
@@ -282,7 +270,7 @@ impl WattEmbedClient {
         if let Some(ref inst) = req.instruction {
             body["instruction"] = json!(inst);
         }
-        if detect {
+        if req.detect {
             body["detect"] = json!(true);
             if let Some(th) = req.detect_threshold {
                 body["detect_threshold"] = json!(th);

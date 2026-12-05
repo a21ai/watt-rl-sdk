@@ -22,9 +22,7 @@ use watt_rl_sdk::schema::spec::{
 };
 use watt_rl_sdk::schema::view::{project_view, AbReadout, ProjectView};
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
-use watt_rl_sdk::wire::{
-    classify_failure, parse_ledger_rows, redact_reason, RollbackRequest, Verdict,
-};
+use watt_rl_sdk::wire::{parse_ledger_rows, redact_reason, RollbackRequest, Verdict};
 
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -1141,14 +1139,9 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
                 .map(redact_reason)
                 .unwrap_or_default()
                 .into_owned();
-            // A failed row's class: recorded, else classified from its reason (older rows).
-            let why = match r.verdict {
-                Some(Verdict::Failed) => {
-                    let class = r.reason_class.unwrap_or_else(|| {
-                        classify_failure(r.reason.as_deref().unwrap_or_default())
-                    });
-                    format!("[{}] {why}", class.as_str())
-                }
+            // A failed row's class, as Mission Control recorded it.
+            let why = match (r.verdict, r.reason_class) {
+                (Some(Verdict::Failed), Some(class)) => format!("[{}] {why}", class.as_str()),
                 _ => why,
             };
             vec![
@@ -1438,20 +1431,17 @@ fn trainer_check_of(
     let Ok(v) = json::parse(&text) else {
         return unstamped("the stamp is not JSON");
     };
-    // The stamp nests the capabilities under `spec_schema`; a bare capabilities object is accepted.
-    let caps = match field(&v, "spec_schema") {
-        Some(c @ Value::Obj(_)) => c,
-        _ if matches!(field(&v, "spec"), Some(Value::Arr(_))) => &v,
-        _ => return unstamped("the stamp has no spec_schema"),
+    // The stamp nests the capabilities under `spec_schema`.
+    let Some(caps @ Value::Obj(_)) = field(&v, "spec_schema") else {
+        return unstamped("the stamp has no spec_schema");
+    };
+    let Some(build) = field(&v, "build").and_then(scalar) else {
+        return unstamped("the stamp has no build");
     };
     let mut caps_json = String::new();
     json::push_value(&mut caps_json, caps);
     let missing = watt_rl_sdk::schema::spec::unsupported_by(spec_json, &caps_json)
         .map_err(|e| format!("trainer capability stamp: {e}"))?;
-    let build = field(&v, "build")
-        .and_then(scalar)
-        .or_else(|| field(&v, "version").and_then(scalar))
-        .unwrap_or_else(|| "?".into());
     Ok(TrainerCheck::Stamped {
         platform,
         build,
@@ -1541,7 +1531,6 @@ struct FollowJob {
     candidates: Vec<String>,
     stages: Vec<String>,
     lines: std::collections::HashSet<String>,
-    node: bool,
     done: bool,
 }
 
@@ -1602,17 +1591,11 @@ impl FollowJob {
             }
             self.stages.push(k.clone());
             if k == "node_assigned" {
-                self.node = true;
                 let on = node.as_deref().unwrap_or("-");
                 out.push(ev(&label, "node", format!("node {on}"), secs(*ms)));
             } else {
                 out.push(ev(&label, "stage", k.clone(), secs(*ms)));
             }
-        }
-        // An older Mission Control has no stage times: the node alone.
-        if let (false, Some(n)) = (self.node, node.as_deref()) {
-            self.node = true;
-            out.push(ev(&label, "node", format!("node {n}"), None));
         }
         for line in sv(v, "stdout_tail", "").lines().map(str::trim) {
             let eval = line.starts_with("[eval]") || line.starts_with("[watt-train eval]");
@@ -5163,7 +5146,7 @@ fn check_args(
     args: &[String],
 ) -> Result<(Vec<String>, Option<watt_client::cartridge::Resolved>), String> {
     let at = positional_at(args).first().copied();
-    // A library file (the old form) rather than a project.
+    // A built library file rather than a project.
     let lib = |a: &str| {
         a.contains('/')
             || [std::env::consts::DLL_SUFFIX, ".so", ".dylib"]
@@ -5807,12 +5790,12 @@ mod tests {
                 "CUDA_ERROR_NO_DEVICE",
                 Some(ReasonClass::Infra),
             ),
-            // An older row without the field: classified from its reason.
             row(
                 Verdict::Failed,
                 "--spec obs_dim 28 != tape feature width 23",
-                None,
+                Some(ReasonClass::Data),
             ),
+            // No recorded class: none shown (never re-derived on read).
             row(Verdict::Failed, "watt-train exited with status 1", None),
             row(Verdict::Held, "no-change: same config", None),
         ];
@@ -5824,7 +5807,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("[unknown] watt-train exited with status 1"),
+            out.contains(" watt-train exited with status 1") && !out.contains("] watt-train"),
             "{out}"
         );
         assert!(
@@ -5915,12 +5898,11 @@ mod tests {
             }
             TrainerCheck::Unstamped { note, .. } => panic!("{note}"),
         }
-        // A bare capabilities object, from an older trainer lacking `spec.outcome.query`.
+        // A trainer lacking `spec.outcome.query`.
         let old = caps.replacen("\"query\",", "", 1);
         assert_ne!(old, caps);
-        match check(Ok(old)) {
-            TrainerCheck::Stamped { build, missing, .. } => {
-                assert_eq!(build, "?");
+        match check(Ok(format!("{{\"build\":\"b\",\"spec_schema\":{old}}}"))) {
+            TrainerCheck::Stamped { missing, .. } => {
                 assert!(
                     missing.iter().any(|m| m == "spec.outcome.query"),
                     "{missing:?}"
@@ -5952,9 +5934,16 @@ mod tests {
             watt_rl_sdk::schema::spec::WIDE_JOINT_INDEX,
         ]);
         assert_eq!(stamped(&wide_caps), Vec::<String>::new());
-        // No stamp yet (404), or a stamp without `spec_schema`: pushed unchecked.
+        // No stamp yet (404), a stamp without `spec_schema` (a bare capabilities object
+        // included) or without `build`: pushed unchecked.
         let gone = Err("GET x: HTTP 404: {\"ok\":false,\"error\":\"the current train/linux-x86_64 release has no capability stamp\"}".to_string());
-        for stamp in [gone, Ok("{\"build\":\"x\"}".into())] {
+        let unbuilt = format!("{{\"spec_schema\":{caps}}}");
+        for stamp in [
+            gone,
+            Ok("{\"build\":\"x\"}".into()),
+            Ok(caps.clone()),
+            Ok(unbuilt),
+        ] {
             let c = check(stamp);
             assert!(matches!(c, TrainerCheck::Unstamped { .. }));
             assert!(c.to_json().contains("\"stamped\":false"), "{}", c.to_json());

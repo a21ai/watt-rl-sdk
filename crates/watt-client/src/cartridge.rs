@@ -12,7 +12,7 @@
 //!  "obs_dims":{"<prefix>":0}}
 //! ```
 //!
-//! `obs_dims` (optional; absent in older manifests) is the observation width each C-ABI prefix
+//! `obs_dims` (absent when published without `--spec`) is the observation width each C-ABI prefix
 //! writes for this version, measured at publish (`--spec`, one per prefix) by loading the host
 //! build the way `watt-rl cartridge check` does. It is measured on the host triple only and
 //! assumed not to vary by triple; other triples' publishes of the same version keep it. A

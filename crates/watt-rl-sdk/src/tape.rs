@@ -12,8 +12,7 @@ use std::io::{self, BufWriter, Write};
 /// Wire version of the universal `CF_TAPE` binary envelope.
 pub const TAPE_ENVELOPE_VERSION: u8 = 1;
 
-/// Collision-free 4-byte magic prefix (`"WT02"`) for mixed `CF_TAPE` migrations
-/// (e.g. alongside legacy `postcard` records whose enum discriminant can also be `1`).
+/// 4-byte magic prefix (`"WT02"`) of every `CF_TAPE` record.
 pub const TAPE_ENVELOPE_MAGIC: [u8; 4] = *b"WT02";
 
 /// 4-byte file header magic for canonical framed `WT02` daily shards (`"WTS1"`).
@@ -86,6 +85,8 @@ pub mod record_flags {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeError {
     Truncated,
+    /// The record does not start with [`TAPE_ENVELOPE_MAGIC`].
+    BadMagic,
     UnsupportedVersion(u8),
     InvalidKind(u8),
     LengthOverflow,
@@ -95,6 +96,7 @@ impl fmt::Display for TapeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => write!(f, "tape record truncated"),
+            Self::BadMagic => write!(f, "tape record lacks the WT02 magic"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported tape record version {v}"),
             Self::InvalidKind(k) => write!(f, "invalid tape record kind {k}"),
             Self::LengthOverflow => write!(f, "tape record payload exceeds u16 element limit"),
@@ -396,13 +398,13 @@ pub struct TapeRecordRef<'a> {
 impl<'a> TapeRecordRef<'a> {
     /// Validate and decode a zero-copy borrowed view (`0` heap allocations).
     ///
-    /// Accepts both legacy v1 envelopes and 4-byte `WT02` magic-prefixed envelopes seamlessly.
+    /// The record starts with [`TAPE_ENVELOPE_MAGIC`] ([`TapeError::BadMagic`] otherwise).
     #[inline]
     pub fn decode(bytes: &'a [u8]) -> Result<Self, TapeError> {
-        let bytes = if bytes.len() >= 4 && bytes[..4] == TAPE_ENVELOPE_MAGIC {
-            &bytes[4..]
-        } else {
-            bytes
+        let bytes = match bytes.split_first_chunk::<4>() {
+            Some((m, rest)) if *m == TAPE_ENVELOPE_MAGIC => rest,
+            Some(_) => return Err(TapeError::BadMagic),
+            None => return Err(TapeError::Truncated),
         };
         if bytes.len() < TAPE_HEADER_BYTES {
             return Err(TapeError::Truncated);
@@ -438,7 +440,7 @@ impl<'a> TapeRecordRef<'a> {
             (0.0, &bytes[0..0])
         };
         if has(record_flags::HAS_LOGITS) {
-            // Legacy logits trailer: skipped.
+            // The logits trailer (replay audits): not read here, skipped.
             let n = u16::from_le_bytes(c.arr()?);
             c.take(usize::from(n) * 4)?;
         }
@@ -505,7 +507,7 @@ impl<'a> TapeRecordRef<'a> {
         self.cont_targets_bytes.len() / 4
     }
 
-    /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged/legacy).
+    /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged).
     #[inline]
     #[must_use]
     pub const fn schema_hash(&self) -> u64 {
@@ -561,8 +563,8 @@ impl<'a> TapeRecordRef<'a> {
 
 /// Re-encode the `WT02` record `raw` into `out` with a new `stream_id` and feature slot,
 /// everything else (flags, actions, hidden state, reward and every trailer) byte for byte;
-/// `features` may be longer or shorter than the record's (`n_feat` follows it). The `WT02`
-/// magic prefix is kept when `raw` has it.
+/// `features` may be longer or shorter than the record's (`n_feat` follows it), the `WT02`
+/// magic prefix kept.
 ///
 /// # Errors
 /// A malformed `raw`, or more than `u16::MAX` features.
@@ -573,11 +575,7 @@ pub fn rewrite_record(
     out: &mut Vec<u8>,
 ) -> Result<(), TapeError> {
     TapeRecordRef::decode(raw)?;
-    let pre = if raw.len() >= 4 && raw[..4] == TAPE_ENVELOPE_MAGIC {
-        4
-    } else {
-        0
-    };
+    let pre = TAPE_ENVELOPE_MAGIC.len();
     let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
     let old_nf = usize::from(u16::from_le_bytes([raw[pre + 18], raw[pre + 19]]));
     let end_feat = pre + TAPE_HEADER_BYTES + old_nf * 4;
@@ -728,10 +726,14 @@ mod tests {
             .encode_into(&mut buf)
             .unwrap();
         let mut out = Vec::new();
-        for (feats, magic) in [(&[8.0f32, 9.0, 10.0][..], true), (&[8.0][..], false)] {
-            let src = if magic { &buf[..] } else { &buf[4..] };
+        assert_eq!(
+            TapeRecordRef::decode(&buf[4..]).err(),
+            Some(TapeError::BadMagic)
+        );
+        for feats in [&[8.0f32, 9.0, 10.0][..], &[8.0][..]] {
+            let src = &buf[..];
             rewrite_record(src, 1, feats, &mut out).unwrap();
-            assert_eq!(out.starts_with(&TAPE_ENVELOPE_MAGIC), magic);
+            assert!(out.starts_with(&TAPE_ENVELOPE_MAGIC));
             let (a, b) = (
                 TapeRecordRef::decode(src).unwrap(),
                 TapeRecordRef::decode(&out).unwrap(),
