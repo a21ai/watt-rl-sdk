@@ -111,6 +111,7 @@ fn field(name: &str, ty: FieldType, slot: u32, width: u32, variants: &[&str]) ->
         slot,
         width,
         variants: variants.iter().map(|s| (*s).to_string()).collect(),
+        target_only: None,
     }
 }
 

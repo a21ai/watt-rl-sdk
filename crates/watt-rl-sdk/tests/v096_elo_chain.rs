@@ -304,9 +304,10 @@ fn backfilled_rebaseline_chains_asg_gen6_to_gen7() {
     let elo = |s: f64| compute_intelligence_elo(s, 0.3955, Some(1.0), HI);
 
     let before = project_elo_history_from(&dir, "asg-glass", "unified-4head");
+    // A promotion never lowers the chain (#26): no fake dip even before the backfill.
     assert!(
-        before.points[1].elo < before.points[0].elo,
-        "fake dip before backfill"
+        before.points[1].elo >= before.points[0].elo,
+        "no dip before backfill"
     );
 
     let b = RebaselineBackfill {

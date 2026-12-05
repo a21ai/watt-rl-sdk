@@ -847,6 +847,8 @@ mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         let spec = s.compile().unwrap();
         let schema = &spec.spec.events;

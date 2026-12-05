@@ -267,6 +267,8 @@ impl<I, G> Project<I, G> {
             decision: variant(decision).to_string(),
             candidate: variant(candidate).to_string(),
             relevance: relevance.to_string(),
+            chosen: None,
+            propensity: None,
         });
         self
     }

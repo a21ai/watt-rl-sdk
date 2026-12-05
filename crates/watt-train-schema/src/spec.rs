@@ -30,6 +30,9 @@ wire_object! {
         /// Text).
         width: u32,
         variants: Vec<String>,
+        /// `Some(true)`: a target, not a model input (`#[watt(target)]` on the newer line).
+        /// Accepted and hashed here so this line reads and versions newer specs.
+        target_only: Option<bool>,
     }
 }
 
@@ -182,6 +185,10 @@ wire_object! {
         decision: String,
         candidate: String,
         relevance: String,
+        /// Bool field on candidate events marking the logging policy's choice (newer specs).
+        chosen: Option<String>,
+        /// Number field holding the logging policy's probability of that choice.
+        propensity: Option<String>,
     }
 }
 
@@ -867,6 +874,7 @@ pub(crate) mod tests {
             slot,
             width,
             variants: variants.iter().map(|s| (*s).to_string()).collect(),
+            target_only: None,
         };
         ProjectSpec {
             schema: 1,
@@ -917,6 +925,7 @@ pub(crate) mod tests {
             slot: 3,
             width: 1,
             variants: Vec::new(),
+            target_only: None,
         });
         s.events.obs_dim = 4;
         s.outcomes[0].query = "occurs(JobBooked).within(7d).at(Inbound.where(urgent==true))".into();
@@ -998,6 +1007,8 @@ pub(crate) mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         s.simulator = Some(SimulatorDef {
             name: "reply-sim".into(),
@@ -1461,6 +1472,8 @@ pub(crate) mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         let m = head_map(&champ, &c);
         assert_eq!(m.shared, [Some(1), Some(2), None]);

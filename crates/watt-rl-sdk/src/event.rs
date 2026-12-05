@@ -244,6 +244,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
             slot,
             width: f.width as u32,
             variants: (f.variants)().iter().map(|s| (*s).to_string()).collect(),
+            target_only: None,
         });
         slot += f.width as u32;
     }
@@ -254,6 +255,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
             slot: 0,
             width: emb_dim as u32,
             variants: Vec::new(),
+            target_only: None,
         });
     }
     EventSchema {
