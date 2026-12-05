@@ -1292,12 +1292,11 @@ mod plan {
         let plan = plan_with(&base, &[], Some(&d), PlanInputs::default());
         for (i, a) in plan.iter().enumerate() {
             for b in &plan[i + 1..] {
-                let mut x = a.job.clone();
-                x.name.clone_from(&b.job.name);
-                assert_ne!(
-                    x, b.job,
-                    "{} and {} build the same job",
-                    a.job.name, b.job.name
+                assert!(
+                    !crate::meta::trains_as(&a.job, &b.job),
+                    "{} and {} train the same model",
+                    a.job.name,
+                    b.job.name
                 );
             }
         }

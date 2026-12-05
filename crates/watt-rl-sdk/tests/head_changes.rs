@@ -316,6 +316,7 @@ fn eval_in_job(champ_spec: &ProjectSpec, champ: &[u8], candidate: &ProjectSpec) 
         gpu_minutes: None,
         curve: Vec::new(),
         candidate: None,
+        teacher: None,
     };
     Eval {
         preds: r.heads,

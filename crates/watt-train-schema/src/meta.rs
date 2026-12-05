@@ -943,12 +943,7 @@ pub fn plan_with(
         .fold(Vec::<PlannedJob>::new(), |mut out, p| {
             // Two feature sets can build the same job (a knob the job does not carry, e.g.
             // under `--arch auto`): keep the better-ranked one, never spend a slot twice.
-            let same = |q: &PlannedJob| {
-                let mut a = q.job.clone();
-                a.name.clone_from(&p.job.name);
-                a == p.job
-            };
-            if !out.iter().any(same) {
+            if !out.iter().any(|q| trains_as(&q.job, &p.job)) {
                 out.push(p);
             }
             out
@@ -1238,7 +1233,7 @@ fn split_candidate(name: &str) -> (&str, Option<&str>) {
 }
 
 /// `a` and `b` train the same model: equal but for names, artifacts and timeout.
-fn trains_as(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
+pub(crate) fn trains_as(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
     let norm = |j: &TrainJobSpec| {
         let mut j = j.clone();
         j.name.clear();
