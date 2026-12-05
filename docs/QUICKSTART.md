@@ -337,8 +337,8 @@ watt-rl try <project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<que
     train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs
 watt-rl train <project> [--model M]
     start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs
-watt-rl planner <project> [--model M] [--use meta|heuristic --reason TEXT]
-    which planner ranks the model's sweeps; --use flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
+watt-rl planner <project> [--model M] [--set meta|heuristic --reason TEXT]
+    which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator rights; ledgered)
 watt-rl version

@@ -2075,7 +2075,7 @@ mod cli {
         assert!(ok, "{err}");
         assert!(text.contains("heuristic picks toy-c0, Meta picks toy-c13-moe (agree: false); Meta beats heuristic: false"), "{text}");
         assert!(
-            text.contains("promoted: meta 0.7 vs heuristic 0.74: no beat"),
+            text.contains("promoted: meta 0.7000 vs heuristic 0.7400: no beat"),
             "{text}"
         );
         assert!(

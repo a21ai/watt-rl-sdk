@@ -47,7 +47,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
     ("train", "<project> [--model M]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs"),
-    ("planner", "<project> [--model M] [--use meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps; --use flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
+    ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
@@ -373,6 +373,10 @@ fn render(cmd: &str, out: &str) -> String {
         }
     }
     match cmd {
+        "planner" => {
+            gate_text(&v, &mut s);
+            return s;
+        }
         "train" => {
             train_text(&v, &mut s);
             return s;
@@ -429,33 +433,88 @@ fn render(cmd: &str, out: &str) -> String {
 fn status(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let v = get(&format!("/v1/projects/{p}"))?;
-    // Only the heads the current spec still has (a dropped head's old rows are history).
-    let heads: Option<Vec<String>> = get(&format!("/v1/projects/{p}/spec"))
+    // Only rows judged under the current spec (older specs' rows are history).
+    let current = get(&format!("/v1/projects/{p}/spec"))
         .ok()
         .and_then(|t| ProjectSpec::from_json(&t).ok())
-        .map(|s| s.head_names().into_iter().map(str::to_string).collect());
+        .map(|s| s.version_id());
     let lines = get(&format!("/v1/projects/{p}/experiments"))
         .ok()
         .and_then(|t| parse_ledger_rows(&t).ok())
         .map(|mut rows| {
-            if let Some(h) = &heads {
-                rows.retain(|r| h.contains(&r.capability));
+            if let Some(v) = &current {
+                rows.retain(|r| r.spec_version.as_deref() == Some(v.as_str()));
             }
             vs_live_lines(&rows)
         })
         .unwrap_or_default();
+    // The planner gate (which ranker plans, and whether Meta beats the heuristic per head).
+    let planner = get(&format!("/v1/projects/{p}/planner{}", model_q(args)))
+        .ok()
+        .filter(|t| t.trim_start().starts_with('{'));
+    let mut extra = Vec::new();
+    if !lines.is_empty() {
+        let items: Vec<String> = lines.iter().map(|l| js(l)).collect();
+        extra.push(format!("\"vs_live\":[{}]", items.join(",")));
+    }
+    if let Some(pl) = planner {
+        extra.push(format!("\"planner\":{}", pl.trim()));
+    }
     let body = v.trim_end();
     match body.strip_suffix('}') {
-        Some(head) if !lines.is_empty() => {
-            let items: Vec<String> = lines.iter().map(|l| js(l)).collect();
+        Some(head) if !extra.is_empty() => {
             let sep = if head.trim_end().ends_with('{') {
                 ""
             } else {
                 ","
             };
-            Ok(format!("{head}{sep}\"vs_live\":[{}]}}", items.join(",")))
+            Ok(format!("{head}{sep}{}}}", extra.join(",")))
         }
         _ => Ok(v),
+    }
+}
+
+/// The planner gate: `ranker: R; Meta champion gen N; Meta beats heuristic: B` and one line per
+/// head (`head: meta X vs heuristic Y: beat | no beat | <reason>`), from `/planner` or
+/// `/train`'s `meta_shadow`.
+fn gate_text(v: &Value, out: &mut String) {
+    let g = |k: &str| field(v, k).and_then(scalar).unwrap_or_else(|| "-".into());
+    if field(v, "ranker").is_some() {
+        let _ = writeln!(
+            out,
+            "planner: {}; Meta champion gen {}; Meta beats heuristic: {}",
+            g("ranker"),
+            g("meta_champion_generation"),
+            g("meta_beats_heuristic")
+        );
+    }
+    if let Some(Value::Arr(gate)) = field(v, "gate") {
+        for h in gate {
+            let c = |k: &str| match field(h, k) {
+                Some(Value::Num(n)) => n
+                    .parse::<f64>()
+                    .map_or_else(|_| n.clone(), |x| format!("{x:.4}")),
+                Some(x) => scalar(x).unwrap_or_else(|| "-".into()),
+                None => "-".into(),
+            };
+            let why = field(h, "reason")
+                .and_then(scalar)
+                .filter(|r| r != "null" && r != "-")
+                .unwrap_or_else(|| {
+                    if c("beat") == "true" {
+                        "beat".into()
+                    } else {
+                        "no beat".into()
+                    }
+                });
+            let _ = writeln!(
+                out,
+                "  {}: meta {} vs heuristic {}: {why}",
+                c("head"),
+                c("meta"),
+                c("heuristic")
+            );
+        }
     }
 }
 
@@ -535,6 +594,9 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         for l in lines.iter().filter_map(scalar) {
             let _ = writeln!(out, "{l}");
         }
+    }
+    if let Some(pl) = field(v, "planner") {
+        gate_text(pl, out);
     }
     let header: Vec<String> = ["capability", "kind", "metric", "lockbox", "mode", "armed"]
         .map(String::from)
@@ -967,11 +1029,11 @@ fn compare(args: &[String]) -> Result<String, String> {
 /// `POST` the flip (operator rights; Mission Control logs it with the reason).
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let Some(ranker) = opt(args, "--use") else {
+    let Some(ranker) = opt(args, "--set").or_else(|| opt(args, "--use")) else {
         return get(&format!("/v1/projects/{p}/planner{}", model_q(args)));
     };
     if ranker != "meta" && ranker != "heuristic" {
-        return Err(format!("--use meta|heuristic, not `{ranker}`"));
+        return Err(format!("--set meta|heuristic, not `{ranker}`"));
     }
     let model = opt(args, "--model").ok_or("--model is required to flip the planner")?;
     let reason = opt(args, "--reason").ok_or("--reason is required (it is logged)")?;
@@ -1087,26 +1149,7 @@ fn train_text(v: &Value, out: &mut String) {
             g("agree"),
             g("meta_beats_heuristic")
         );
-        if let Some(Value::Arr(gate)) = field(m, "gate") {
-            for h in gate {
-                let c = |k: &str| field(h, k).and_then(scalar).unwrap_or_else(|| "-".into());
-                let _ = writeln!(
-                    out,
-                    "  {}: meta {} vs heuristic {}: {}",
-                    c("head"),
-                    c("meta"),
-                    c("heuristic"),
-                    field(h, "reason")
-                        .and_then(scalar)
-                        .filter(|r| r != "null" && r != "-")
-                        .unwrap_or_else(|| if c("beat") == "true" {
-                            "beat".into()
-                        } else {
-                            "no beat".into()
-                        })
-                );
-            }
-        }
+        gate_text(m, out);
     }
     if let Some(f) = field(v, "follow").and_then(scalar) {
         let _ = writeln!(out, "follow: {f}");
