@@ -8,14 +8,16 @@
 use std::alloc::System;
 use std::collections::HashMap;
 
+use super::events::EventInput;
+use super::math::{binary_prob, symexp};
+use super::runtime::{RuntimePolicy, RuntimeState};
+use super::{tenant_id, Act, Head, Mind};
+use crate::event::{Category, Event, EventField, FieldDesc};
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
-use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
-use watt_rl_sdk::mind::{tenant_id, Act, Head, Mind};
-use watt_rl_sdk::{binary_prob, symexp, EventInput, RuntimePolicy, RuntimeState};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
-#[path = "support/champion.rs"]
+#[path = "../../tests/support/champion.rs"]
 mod support;
 use support::{safetensors, Tensor};
 
@@ -88,7 +90,7 @@ impl Event for Row {
 
 /// Heads: 0 `alert` (bool, 2), 1 `amount` (number, 3 = quantile levels), 2 `reply` (act, 3).
 fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
-    let mut events = watt_rl_sdk::event::schema_of::<Row>(0);
+    let mut events = crate::event::schema_of::<Row>(0);
     events.kinds = Kind::VARIANTS.iter().map(|s| (*s).to_string()).collect();
     ProjectSpec {
         schema: 1,

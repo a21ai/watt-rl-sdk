@@ -8,7 +8,7 @@
 //! Contract mirrors Watt Mission Control's `POST https://watt.area21.io/v1/embeddings`
 //! (`qwen3-vl-embedding-2b`, multimodal text + image URLs in one 2048-dim Matryoshka space).
 
-use crate::policy::PolicyError;
+use crate::mind::policy::PolicyError;
 use watt_train_schema::json::push_esc;
 
 /// Inline object detection returned by Watt `POST /v1/embeddings` when `"detect": true`
@@ -104,12 +104,12 @@ impl QuantizedVec {
         if all_finite {
             q.extend(
                 src.iter()
-                    .map(|&v| crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8),
+                    .map(|&v| crate::mind::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8),
             );
         } else {
             q.extend(src.iter().map(|&v| {
                 if v.is_finite() {
-                    crate::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8
+                    crate::mind::math::fclamp((v * inv_s).round(), -127.0, 127.0) as i8
                 } else {
                     0i8
                 }

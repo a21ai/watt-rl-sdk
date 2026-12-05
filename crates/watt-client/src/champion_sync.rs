@@ -805,9 +805,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::net::TcpListener;
-    use watt_rl_sdk::{
-        champion_artifact_key_with_ext, DecisionHead, HeadKind, MultiHeadPolicy, PolicyMetadata,
-    };
+    use watt_rl_sdk::champion_artifact_key_with_ext;
 
     /// Stand-in for Mission Control's champion install: the artifact first, then the manifest.
     struct Publisher(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
@@ -849,45 +847,53 @@ mod tests {
         }
     }
 
-    /// Build a real WRL6 checkpoint stamped with a `WMD1` footer carrying `schema_hash`.
+    /// Build a real `watt-train` MinGRU safetensors checkpoint whose `__metadata__.schema_hash`
+    /// is `schema_hash` (`actor.0.bias[0] == seed_val` tells generations apart).
     fn make_stamped_wrl6(
         obs_dim: usize,
         hidden: usize,
         schema_hash: u64,
         seed_val: f32,
     ) -> Vec<u8> {
-        let mut enc_w = vec![0.0f32; hidden * obs_dim];
+        use std::fmt::Write as _;
+        let mut enc_w = vec![0.0f32; obs_dim * hidden];
         enc_w[0] = seed_val;
-        let head = DecisionHead {
-            name: "action".to_string(),
-            kind: HeadKind::Discrete,
-            num_actions: 2,
-            weight: vec![0.0f32; 2 * hidden],
-            bias: vec![seed_val, 0.0],
-        };
-        let p = MultiHeadPolicy::new(
-            obs_dim,
-            hidden,
-            1,
-            enc_w,
-            vec![0.0f32; hidden],
-            vec![vec![0.0f32; 3 * hidden * hidden]],
-            vec![vec![0.0f32; 3 * hidden]],
-            vec![head],
-            vec![],
-            seed_val,
-        )
-        .expect("build MultiHeadPolicy");
-        let mut bytes = p.to_bytes();
-        let meta = PolicyMetadata {
-            obs_dim: obs_dim as u32,
-            hidden_size: hidden as u32,
-            num_layers: 1,
-            num_actions: 2,
-            schema_hash,
-            ..PolicyMetadata::default()
-        };
-        meta.append_to(&mut bytes);
+        let tensors: [(&str, Vec<usize>, Vec<f32>); 6] = [
+            ("enc.weight", vec![obs_dim, hidden], enc_w),
+            ("enc.bias", vec![hidden], vec![0.0; hidden]),
+            (
+                "layers.0.mingru.weight",
+                vec![hidden, 3 * hidden],
+                vec![0.0; 3 * hidden * hidden],
+            ),
+            (
+                "layers.0.mingru.bias",
+                vec![3 * hidden],
+                vec![0.0; 3 * hidden],
+            ),
+            ("actor.0.weight", vec![hidden, 2], vec![0.0; 2 * hidden]),
+            ("actor.0.bias", vec![2], vec![seed_val, 0.0]),
+        ];
+        let mut hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs_dim}\",\"hidden\":\"{hidden}\",\"layers\":\"1\",\"loops\":\"1\",\"schema_hash\":\"0x{schema_hash:016x}\",\"head_names\":\"action\",\"head_kinds\":\"discrete\"}}"
+        );
+        let mut off = 0usize;
+        for (name, shape, data) in &tensors {
+            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+            let end = off + 4 * data.len();
+            let _ = write!(
+                hdr,
+                ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                dims.join(",")
+            );
+            off = end;
+        }
+        hdr.push('}');
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr.as_bytes());
+        for (_, _, data) in &tensors {
+            bytes.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+        }
         bytes
     }
 
@@ -1071,9 +1077,7 @@ mod tests {
             .poll_reload(&mut last_seen_gen)
             .expect("ChampionStore must hot-reload after watcher install");
         assert_eq!(last_seen_gen, 1);
-        let loaded = MultiHeadPolicy::from_bytes(&std::fs::read(&reloaded_path).unwrap())
-            .expect("valid WRL6");
-        assert!((loaded.heads[0].bias[0] - 1.25).abs() < 1e-6);
+        assert_eq!(std::fs::read(&reloaded_path).unwrap(), wrl6_gen1);
 
         // 3. Re-polling with no remote change -> UpToDate (zero download)
         assert!(matches!(
@@ -1104,9 +1108,7 @@ mod tests {
         );
         // Incumbent on disk is still Gen-1 (bias[0] == 1.25) and generation is still 1!
         assert_eq!(store.champion_generation(), 1);
-        let still_gen1 =
-            MultiHeadPolicy::from_bytes(&std::fs::read(store.champion_path()).unwrap()).unwrap();
-        assert!((still_gen1.heads[0].bias[0] - 1.25).abs() < 1e-6);
+        assert_eq!(std::fs::read(store.champion_path()).unwrap(), wrl6_gen1);
 
         // 5. Next poll (uncorrupted) succeeds and hot-reloads Gen-2!
         assert!(matches!(
@@ -1120,8 +1122,7 @@ mod tests {
             .poll_reload(&mut last_seen_gen)
             .expect("Gen-2 hot-reload");
         assert_eq!(last_seen_gen, 2);
-        let loaded2 = MultiHeadPolicy::from_bytes(&std::fs::read(&path2).unwrap()).unwrap();
-        assert!((loaded2.heads[0].bias[0] - 2.50).abs() < 1e-6);
+        assert_eq!(std::fs::read(&path2).unwrap(), wrl6_gen2);
 
         // 6. Publish Gen-3 with WRONG WMD1 schema_hash -> watcher MUST reject & keep Gen-2!
         let wrl6_bad_schema = make_stamped_wrl6(4, 8, 0x9999_8888_7777_6666, 9.99);

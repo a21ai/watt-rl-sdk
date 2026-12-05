@@ -5,11 +5,11 @@
 
 use watt_train_schema::export as key;
 
-use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
-use crate::events::{dt_features, entity_bucket, EVENT_DT_FEATURES};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, MultiHeadPolicy, POLICY_V6_MAGIC};
-use crate::policy::{MinGruState, PolicyError};
+use crate::mind::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
+use crate::mind::events::{dt_features, entity_bucket, EVENT_DT_FEATURES};
+use crate::mind::meta::PolicyMetadata;
+use crate::mind::multihead::{DecisionHead, MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::mind::policy::{MinGruState, PolicyError};
 
 /// One tier: a head-less one-layer `MinGRU` trunk (same cell as the entity trunk) and its
 /// fusion `[H_t, H]` (`[in, out]` row-major).
@@ -52,7 +52,7 @@ impl Tier {
 }
 
 /// The tier input `x = [features | onehot(stream) | onehot(entity_bucket) | dt9 | emb]`, the
-/// entity trunk's event-token inputs ([`crate::events`]) as one raw vector, `obs_aug` =
+/// entity trunk's event-token inputs ([`crate::mind::events`]) as one raw vector, `obs_aug` =
 /// [`Self::width`] wide (the features alone without event tokens). An entity record uses its
 /// tenant's bucket and the gap since that tenant's previous record; a global record uses
 /// `entity_bucket(0)` and the gap since the previous global record.

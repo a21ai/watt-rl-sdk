@@ -3,7 +3,7 @@
 //! - [`event`]: `#[derive(watt::Event)]` schema, tokenizer (one fixed slot per event) and the
 //!   WT02 tape writer ([`tape`]).
 //! - [`mind`]: the one runtime (`Mind`), serving every outcome head through the `MinGRU`
-//!   [`MultiHeadPolicy`] and `DeltaNet` inference kernels.
+//!   and `DeltaNet` kernels (private, under `mind/`).
 //! - [`env`](mod@env) + [`export_cabi_env!`]: simulators as native `watt-train ppo-cabi` cartridges
 //!   (the envs behind `ProjectSpec.simulator`).
 //! - [`meta_rank`]: the Watt ledger as run records and the Meta champion's shadow ranking of
@@ -19,22 +19,13 @@
 
 pub mod capability;
 mod champion_registry;
-pub mod deltanet;
 mod embed;
 pub mod env;
 pub mod event;
-mod events;
-mod head_ext;
-mod hier;
-mod math;
-mod meta;
 pub mod meta_rank;
 pub mod mind;
-mod multihead;
-mod policy;
 pub mod rescore;
 pub mod rng;
-mod runtime;
 pub mod tape;
 
 pub use capability::{
@@ -52,14 +43,9 @@ pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
-pub use events::EventInput;
-pub use math::{binary_prob, symexp};
-pub use meta::PolicyMetadata;
-pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
-pub use policy::PolicyError;
+pub use mind::PolicyError;
 pub use rescore::{champion_rescore, champion_scores, ChampionRescore, HeadPreds};
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
-pub use runtime::{RuntimePolicy, RuntimeState};
 pub use tape::{
     record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardWriter,
 };

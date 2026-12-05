@@ -73,7 +73,7 @@ impl Default for PolicyMetadata {
 impl PolicyMetadata {
     /// Encode into 56 little-endian bytes ending with `WMD1`.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; POLICY_FOOTER_BYTES] {
+    pub fn to_bytes(self) -> [u8; POLICY_FOOTER_BYTES] {
         let mut out = [0u8; POLICY_FOOTER_BYTES];
         out[0..4].copy_from_slice(&self.obs_dim.to_le_bytes());
         out[4..8].copy_from_slice(&self.hidden_size.to_le_bytes());

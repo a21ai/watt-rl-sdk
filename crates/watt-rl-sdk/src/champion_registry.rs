@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use crate::meta::PolicyMetadata;
+use crate::mind::meta::PolicyMetadata;
 
 /// Canonical object key under `r2://<project>/` for the active champion manifest.
 pub const CHAMPION_MANIFEST_KEY: &str = "champion/manifest.json";
@@ -203,7 +203,7 @@ impl ChampionManifest {
         };
         if required_hash != 0 {
             let Some(meta) = parsed else {
-                return match crate::MultiHeadPolicy::safetensors_schema_hash(wrl6_bytes) {
+                return match crate::mind::multihead::MultiHeadPolicy::safetensors_schema_hash(wrl6_bytes) {
                     h if h == required_hash => Ok(None),
                     0 => Err(format!(
                         "champion checkpoint has neither a WMD1 footer nor a safetensors schema_hash to verify schema_hash 0x{required_hash:016x}"

@@ -4,7 +4,6 @@
 
 use watt_rl_sdk::event::{write_category, Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{Act, Head, Mind};
-use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
@@ -132,29 +131,75 @@ fn w(n: usize, s: f32, k: usize) -> Vec<f32> {
         .collect()
 }
 
+/// A `watt-train` MinGRU safetensors champion (every weight `[in, out]`, no critic): `obs`
+/// inputs, trunk width `h`, one `layers.{l}` per entry of `layers` and one discrete
+/// `actor.{k}` per `(name, weight, bias)` head.
+fn mingru(
+    obs: usize,
+    h: usize,
+    enc: Vec<f32>,
+    layers: Vec<Vec<f32>>,
+    heads: Vec<(&str, Vec<f32>, Vec<f32>)>,
+) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        ("enc.weight".into(), vec![obs, h], enc),
+        ("enc.bias".into(), vec![h], vec![0.0; h]),
+    ];
+    let n_layers = layers.len();
+    for (l, lw) in layers.into_iter().enumerate() {
+        tensors.push((format!("layers.{l}.mingru.weight"), vec![h, 3 * h], lw));
+        tensors.push((
+            format!("layers.{l}.mingru.bias"),
+            vec![3 * h],
+            vec![0.0; 3 * h],
+        ));
+    }
+    let names: Vec<&str> = heads.iter().map(|x| x.0).collect();
+    let kinds = vec!["discrete"; heads.len()].join(",");
+    for (k, (_, wt, b)) in heads.into_iter().enumerate() {
+        tensors.push((format!("actor.{k}.weight"), vec![h, b.len()], wt));
+        tensors.push((format!("actor.{k}.bias"), vec![b.len()], b));
+    }
+    let mut hdr = format!(
+        "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs}\",\"hidden\":\"{h}\",\"layers\":\"{n_layers}\",\"loops\":\"1\",\"head_names\":\"{}\",\"head_kinds\":\"{kinds}\"}}",
+        names.join(",")
+    );
+    let mut off = 0usize;
+    for (name, shape, data) in &tensors {
+        let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+        let end = off + 4 * data.len();
+        let _ = write!(
+            hdr,
+            ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+            dims.join(",")
+        );
+        off = end;
+    }
+    hdr.push('}');
+    let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(hdr.as_bytes());
+    for (_, _, data) in &tensors {
+        out.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    out
+}
+
 /// Deterministic SDK safetensors champion matching [`spec`].
 #[must_use]
 pub fn champion() -> Vec<u8> {
     let h = HIDDEN;
-    let heads = vec![
-        DecisionHead::new("booked", 2, h, w(2 * h, 0.8, 1), vec![0.0, 0.1]).unwrap(),
-        DecisionHead::new("spend", 1, h, w(h, 0.4, 4), vec![0.2]).unwrap(),
-        DecisionHead::new("reply", 2, h, w(2 * h, 0.5, 2), vec![0.0, 0.0]).unwrap(),
-    ];
-    MultiHeadPolicy::new(
+    mingru(
         3,
         h,
-        2,
         w(h * 3, 0.6, 3),
-        vec![0.0; h],
         vec![w(3 * h * h, 0.2, 5), w(3 * h * h, 0.2, 6)],
-        vec![vec![0.0; 3 * h], vec![0.0; 3 * h]],
-        heads,
-        Vec::new(),
-        0.0,
+        vec![
+            ("booked", w(2 * h, 0.8, 1), vec![0.0, 0.1]),
+            ("spend", w(h, 0.4, 4), vec![0.2]),
+            ("reply", w(2 * h, 0.5, 2), vec![0.0, 0.0]),
+        ],
     )
-    .unwrap()
-    .to_safetensors_bytes(0)
 }
 
 /// [`champion`] with `memory = hier`: a group tier (`Hg = 32`) and a global tier (`Hb = 16`).

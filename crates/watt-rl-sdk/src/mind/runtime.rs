@@ -2,15 +2,15 @@
 //! interface the `Mind` serves through, so an architecture change is a champion swap with
 //! **0 heap allocations** on inference.
 
-use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
-use crate::policy::{MinGruState, PolicyError};
+use crate::mind::deltanet::{DeltaNetPolicy, DeltaNetState};
+use crate::mind::meta::PolicyMetadata;
+use crate::mind::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::mind::policy::{MinGruState, PolicyError};
 
 /// `true` for a `watt-train` safetensors payload with `__metadata__.arch == "mingru"`.
 fn is_mingru_safetensors(bytes: &[u8]) -> bool {
     bytes.get(8..).is_some_and(|b| b.first() == Some(&b'{'))
-        && crate::deltanet::split_safetensors(bytes)
+        && crate::mind::deltanet::split_safetensors(bytes)
             .is_ok_and(|(p, _)| p.meta.get("arch").map(String::as_str) == Some("mingru"))
 }
 
@@ -291,7 +291,7 @@ impl RuntimePolicy {
     pub fn step_event<F: FnMut(usize, &[f32])>(
         &self,
         obs: &[f32],
-        ev: &crate::events::EventInput<'_>,
+        ev: &crate::mind::events::EventInput<'_>,
         state: &mut RuntimeState,
         scratch: &mut [f32],
         mut f: F,
@@ -326,11 +326,11 @@ impl RuntimePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multihead::{DecisionHead, HeadKind};
+    use crate::mind::multihead::{DecisionHead, HeadKind};
 
     /// One plain step through [`RuntimePolicy::step_event`]; head 0's outputs into `out`.
     fn step(pol: &RuntimePolicy, obs: &[f32], st: &mut RuntimeState, out: &mut [f32]) {
-        let ev = crate::events::EventInput {
+        let ev = crate::mind::events::EventInput {
             stream_id: 0,
             tenant_id: 0,
             dt_s: 0.0,
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn runtime_policy_loads_deltanet_safetensors_raw_and_wmd1_multihead() {
-        use crate::deltanet::{DeltaNetLayer, DeltaNetPolicy};
+        use crate::mind::deltanet::{DeltaNetLayer, DeltaNetPolicy};
 
         let obs_dim = 6;
         let hidden = 16;
@@ -536,7 +536,6 @@ mod tests {
             critic_b: vec![0.25],
             event: None,
             halting: None,
-            vod: None,
         };
 
         // 1. Raw watt-train deltanet-safetensors (no WMD1 footer)

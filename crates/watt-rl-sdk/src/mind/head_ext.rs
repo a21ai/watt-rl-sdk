@@ -4,10 +4,10 @@
 
 use watt_train_schema::export as key;
 
-use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, POLICY_V6_MAGIC};
-use crate::policy::PolicyError;
+use crate::mind::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
+use crate::mind::meta::PolicyMetadata;
+use crate::mind::multihead::{DecisionHead, POLICY_V6_MAGIC};
+use crate::mind::policy::PolicyError;
 
 /// How raw quantile outputs become non-crossing quantiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

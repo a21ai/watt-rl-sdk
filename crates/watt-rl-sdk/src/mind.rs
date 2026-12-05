@@ -28,6 +28,18 @@
 //! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
 //!   act's own choice slots are zeroed before anything reads the features.
 
+pub(crate) mod deltanet;
+pub(crate) mod events;
+mod head_ext;
+mod hier;
+pub(crate) mod math;
+pub(crate) mod meta;
+pub(crate) mod multihead;
+pub(crate) mod policy;
+mod runtime;
+
+pub use policy::PolicyError;
+
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
@@ -37,17 +49,17 @@ use watt_train_schema::export as key;
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{FieldType, ProjectSpec};
 
-use crate::deltanet::split_safetensors;
 use crate::event::Event;
-use crate::events::EventInput;
-use crate::head_ext::{self, Monotone};
-use crate::hier::{self, Hier, Tier};
-use crate::math::binary_prob;
-use crate::math::symexp;
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, POLICY_V6_MAGIC};
-use crate::policy::{MinGruState, PolicyError};
-use crate::runtime::{RuntimePolicy, RuntimeState};
+use crate::mind::deltanet::split_safetensors;
+use crate::mind::events::EventInput;
+use crate::mind::math::binary_prob;
+use crate::mind::math::symexp;
+use crate::mind::meta::PolicyMetadata;
+use crate::mind::multihead::{DecisionHead, POLICY_V6_MAGIC};
+use crate::mind::runtime::{RuntimePolicy, RuntimeState};
+use head_ext::Monotone;
+use hier::{Hier, Tier};
+use policy::MinGruState;
 
 /// Number of state shards.
 pub const SHARDS: usize = 16;
@@ -126,7 +138,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
     for (k, v) in extra {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
-    crate::deltanet::serialize_safetensors(hdr, &tensors)
+    crate::mind::deltanet::serialize_safetensors(hdr, &tensors)
 }
 
 /// How a head's raw output becomes cached values.
@@ -1235,7 +1247,7 @@ impl Mind {
             let Out::Choices(n) = m.out else { return None };
             let n = usize::from(n);
             let logits = &c[p.off..p.off + n];
-            crate::multihead::listwise_probs_into(logits, n, out);
+            crate::mind::multihead::listwise_probs_into(logits, n, out);
             Some(n)
         })
     }
@@ -1284,3 +1296,6 @@ impl Mind {
         r.len = 0;
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -422,34 +422,7 @@ mod cli {
     }
 
     fn champion() -> Vec<u8> {
-        use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
-        let hidden = 8;
-        let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
-                .collect()
-        };
-        let heads = vec![
-            DecisionHead::new("alert", 2, hidden, w(2 * hidden, 0.8, 1), vec![0.0, 0.1]).unwrap(),
-            DecisionHead::new("reply", 2, hidden, w(2 * hidden, 0.5, 2), vec![0.0, 0.0]).unwrap(),
-        ];
-        MultiHeadPolicy::new(
-            3,
-            hidden,
-            2,
-            w(hidden * 3, 0.6, 3),
-            vec![0.0; hidden],
-            vec![
-                w(3 * hidden * hidden, 0.2, 5),
-                w(3 * hidden * hidden, 0.2, 6),
-            ],
-            vec![vec![0.0; 3 * hidden], vec![0.0; 3 * hidden]],
-            heads,
-            Vec::new(),
-            0.0,
-        )
-        .unwrap()
-        .to_safetensors_bytes(0)
+        watt_rl_sdk::mind::synthetic_champion(&spec(), &[])
     }
 
     /// Run the built `watt-rl` with only the given `WATT_*` env: `(success, stdout, stderr)`.

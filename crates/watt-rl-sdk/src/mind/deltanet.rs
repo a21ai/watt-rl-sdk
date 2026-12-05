@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{dot4_f32_fma8, dot_f32_fma8, PolicyError};
+use crate::mind::multihead::{DecisionHead, HeadKind};
+use crate::mind::policy::{dot4_f32_fma8, dot_f32_fma8, PolicyError};
 
 /// Maximum per-head dimension supported on the stack (`hidden / n_heads <= 64`, matching `watt-train`).
 pub const DELTANET_MAX_HEAD_DIM: usize = 64;
@@ -158,9 +158,6 @@ pub struct DeltaNetState {
     pub moe_acc: Vec<f32>,
     /// Preallocated Multimodal hMLP hidden scratch `[mm_hidden]`.
     pub mm_buf: Vec<f32>,
-    pub num_layers: usize,
-    pub hidden: usize,
-    pub n_heads: usize,
 }
 
 impl DeltaNetState {
@@ -188,9 +185,6 @@ impl DeltaNetState {
             moe_out: Vec::new(),
             moe_acc: Vec::new(),
             mm_buf: Vec::new(),
-            num_layers,
-            hidden,
-            n_heads,
         }
     }
 
@@ -267,21 +261,25 @@ pub struct DeltaNetPolicy {
     pub hidden: usize,
     pub n_heads: usize,
     pub num_layers: usize,
+    #[cfg(test)]
     pub symlog_critic: bool,
     pub critic_bins: usize,
     /// Optional schema hash from SafeTensors `__metadata__` (`0` if absent).
     pub schema_hash: u64,
     /// 3:1 Hybrid Sliding-Window Attention stride (`0` = pure DeltaNet; layer `l` is SWA iff `(l + 1) % attn_every == 0`).
+    #[cfg(test)]
     pub attn_every: usize,
     /// Sliding-Window Attention KV window length (`0` when disabled, else `1..=256`).
     pub attn_window: usize,
     /// Sparse MoE FFN expert count (`0` when disabled, else `2..=16`).
     pub moe_experts: usize,
     /// Sparse MoE FFN top-K active experts (`0` when disabled, else `1..=moe_experts`).
+    #[cfg(test)]
     pub moe_top_k: usize,
     /// Sparse MoE FFN inner dimension (`0` when disabled).
     pub moe_ff: usize,
     /// Whether each MoE layer also includes an always-on shared expert (`v0.9.5`).
+    #[cfg(test)]
     pub moe_shared_expert: bool,
     /// Middle-only looped recurrence start layer (inclusive, `v0.9.5`).
     pub loop_start: usize,
@@ -292,12 +290,15 @@ pub struct DeltaNetPolicy {
     /// Short Causal Conv1D kernel width (`0` = disabled, else `2..=8`, `v0.9.5`).
     pub conv_kernel: usize,
     /// Per-Layer Lookup Embedding vocabulary size (`0` = disabled, `v0.9.5`).
+    #[cfg(test)]
     pub ple_vocab: usize,
     /// Per-Layer Lookup Embedding dimension (`0` = disabled, `v0.9.5`).
+    #[cfg(test)]
     pub ple_dim: usize,
     /// Multimodal hMLP input slice width (`0` = disabled; splits `obs[obs_dim - mm_dim..obs_dim]`, `v0.9.5`).
     pub mm_dim: usize,
     /// Multimodal hMLP inner dimension (`0` = disabled, `v0.9.5`).
+    #[cfg(test)]
     pub mm_hidden: usize,
     /// `[hidden, obs_dim - mm_dim]` row-major.
     pub enc_w: Vec<f32>,
@@ -321,14 +322,11 @@ pub struct DeltaNetPolicy {
     /// `[critic_bins]`.
     pub critic_b: Vec<f32>,
     /// Universal event-token embeddings (`event_tokens="1"`, `v0.10.0`); see
-    /// [`crate::events`] and [`Self::step_event`].
-    pub event: Option<crate::events::EventEmbeddings>,
+    /// [`crate::mind::events`] and [`Self::step_event`].
+    pub event: Option<crate::mind::events::EventEmbeddings>,
     /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): the pass count of
     /// [`Self::step_halting`].
     pub halting: Option<HaltingHead>,
-    /// Value-of-deliberation head (`v0.10.0`): [`Self::should_deliberate`] replaces the hand
-    /// System-2 trigger.
-    pub vod: Option<ScalarHead>,
 }
 
 /// A learned scalar readout `w·x + b` over the trunk state.
@@ -358,22 +356,6 @@ pub struct HaltingHead {
 }
 
 impl DeltaNetPolicy {
-    /// `true` when the learned value of deliberation exceeds its cost (`vod_cost`). Without the
-    /// head this is `false`; callers keep their own trigger.
-    #[must_use]
-    pub fn should_deliberate(&self, state: &DeltaNetState) -> bool {
-        self.vod
-            .as_ref()
-            .is_some_and(|h| h.eval(&state.x[..self.hidden]) > h.threshold)
-    }
-
-    /// Per-head dimension (`hidden / n_heads`).
-    #[inline]
-    #[must_use]
-    pub fn head_dim(&self) -> usize {
-        self.hidden / self.n_heads
-    }
-
     /// Per-layer projection width (`3 * hidden + 2 * n_heads`).
     #[inline]
     #[must_use]
@@ -889,15 +871,8 @@ impl DeltaNetPolicy {
         } else {
             None
         };
-        let vod = if parsed.tensors.contains_key("vod.weight") {
-            Some(ScalarHead {
-                w: read_f32_tensor(&parsed.tensors, data_blob, "vod.weight", &[hidden, 1])?,
-                b: read_f32_tensor(&parsed.tensors, data_blob, "vod.bias", &[1])?[0],
-                threshold: meta_f32("vod_cost", 0.0),
-            })
-        } else {
-            None
-        };
+        #[cfg(not(test))]
+        let _ = mm_hidden;
         let event = read_event_tensors(&parsed, data_blob, hidden)?;
 
         Ok(Self {
@@ -905,22 +880,29 @@ impl DeltaNetPolicy {
             hidden,
             n_heads,
             num_layers,
+            #[cfg(test)]
             symlog_critic,
             critic_bins,
             schema_hash,
+            #[cfg(test)]
             attn_every,
             attn_window,
             moe_experts,
+            #[cfg(test)]
             moe_top_k,
             moe_ff,
+            #[cfg(test)]
             moe_shared_expert,
             loop_start,
             loop_end,
             loop_count,
             conv_kernel,
+            #[cfg(test)]
             ple_vocab,
+            #[cfg(test)]
             ple_dim,
             mm_dim,
+            #[cfg(test)]
             mm_hidden,
             enc_w,
             enc_b,
@@ -935,7 +917,6 @@ impl DeltaNetPolicy {
             critic_b,
             event,
             halting,
-            vod,
         })
     }
 
@@ -1014,13 +995,13 @@ impl DeltaNetPolicy {
     }
 
     /// Advance the trunk by one event (`v0.10.0`): the feature encoder plus the universal
-    /// event-token terms ([`crate::events`]), then the layer schedule. Without event
+    /// event-token terms ([`crate::mind::events`]), then the layer schedule. Without event
     /// embeddings this equals [`Self::step_trunk`] (`0` heap allocations).
     #[inline]
     pub fn step_event(
         &self,
         obs: &[f32],
-        ev: &crate::events::EventInput<'_>,
+        ev: &crate::mind::events::EventInput<'_>,
         state: &mut DeltaNetState,
     ) {
         self.encode(obs, state);
@@ -1439,7 +1420,7 @@ impl DeltaNetPolicy {
             self.hidden,
             &mut v_logits[..nb],
         );
-        crate::math::TwoHot { num_bins: nb }.decode_logits(&v_logits[..nb])
+        crate::mind::math::TwoHot { num_bins: nb }.decode_logits(&v_logits[..nb])
     }
 
     /// Advance the trunk one pass, or with a learned halting head (PonderNet) up to its
@@ -1512,50 +1493,6 @@ fn matvec_fma4_add(w: &[f32], b: &[f32], x: &[f32], rows: usize, cols: usize, ou
     }
 }
 
-/// `actor.{k}.weight [H, A_k]` + `.bias` for every head.
-pub(crate) fn push_actor_tensors(
-    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
-    heads: &[DecisionHead],
-    hidden: usize,
-) {
-    for (h, head) in heads.iter().enumerate() {
-        tensors.push((
-            format!("actor.{h}.weight"),
-            vec![hidden, head.num_actions],
-            transpose_2d(&head.weight, head.num_actions, hidden),
-        ));
-        tensors.push((
-            format!("actor.{h}.bias"),
-            vec![head.num_actions],
-            head.bias.clone(),
-        ));
-    }
-}
-
-/// `head_names` / `head_kinds` metadata.
-pub(crate) fn push_head_meta(hdr: &mut String, heads: &[DecisionHead]) {
-    hdr.push_str(",\"head_names\":\"");
-    for (i, h) in heads.iter().enumerate() {
-        if i > 0 {
-            hdr.push(',');
-        }
-        hdr.push_str(&h.name.replace(['"', ',', '\\'], "_"));
-    }
-    hdr.push_str("\",\"head_kinds\":\"");
-    for (i, h) in heads.iter().enumerate() {
-        if i > 0 {
-            hdr.push(',');
-        }
-        hdr.push_str(match h.kind {
-            HeadKind::Discrete => "discrete",
-            HeadKind::BinarySigmoid => "binary",
-            HeadKind::Continuous => "continuous",
-            HeadKind::Listwise => "listwise",
-        });
-    }
-    hdr.push('"');
-}
-
 /// Read `actor.0`, `actor.1`, ... (names and kinds from metadata).
 pub(crate) fn read_actor_heads(
     parsed: &ParsedHeader,
@@ -1622,53 +1559,12 @@ pub(crate) fn read_actor_heads(
     Ok(heads)
 }
 
-/// Write the `__metadata__` keys of universal event tokens (shared by every arch).
-pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::events::EventEmbeddings) {
-    let _ = write!(
-        hdr,
-        ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
-        ev.v_type, ev.v_ent, ev.txt_dim
-    );
-}
-
-/// Append the `event.*` tensors (`[in, out]`).
-pub(crate) fn push_event_tensors(
-    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
-    ev: &crate::events::EventEmbeddings,
-) {
-    tensors.push((
-        "event.type_emb".into(),
-        vec![ev.v_type, ev.hidden],
-        ev.type_emb.clone(),
-    ));
-    if ev.v_ent > 0 {
-        tensors.push((
-            "event.ent_emb".into(),
-            vec![ev.v_ent, ev.hidden],
-            ev.ent_emb.clone(),
-        ));
-    }
-    tensors.push((
-        "event.dt.weight".into(),
-        vec![crate::events::EVENT_DT_FEATURES, ev.hidden],
-        ev.dt_w.clone(),
-    ));
-    tensors.push(("event.dt.bias".into(), vec![ev.hidden], ev.dt_b.clone()));
-    if ev.txt_dim > 0 {
-        tensors.push((
-            "event.txt.weight".into(),
-            vec![ev.txt_dim, ev.hidden],
-            ev.txt_w.clone(),
-        ));
-    }
-}
-
 /// Read the `event.*` tensors when `__metadata__.event_tokens == "1"`.
 pub(crate) fn read_event_tensors(
     parsed: &ParsedHeader,
     data_blob: &[u8],
     hidden: usize,
-) -> Result<Option<crate::events::EventEmbeddings>, PolicyError> {
+) -> Result<Option<crate::mind::events::EventEmbeddings>, PolicyError> {
     if parsed.meta.get("event_tokens").map(String::as_str) != Some("1") {
         return Ok(None);
     }
@@ -1689,7 +1585,7 @@ pub(crate) fn read_event_tensors(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     let t = &parsed.tensors;
-    let ev = crate::events::EventEmbeddings {
+    let ev = crate::mind::events::EventEmbeddings {
         hidden,
         v_type,
         v_ent,
@@ -1704,7 +1600,7 @@ pub(crate) fn read_event_tensors(
             t,
             data_blob,
             "event.dt.weight",
-            &[crate::events::EVENT_DT_FEATURES, hidden],
+            &[crate::mind::events::EVENT_DT_FEATURES, hidden],
         )?,
         dt_b: read_f32_tensor(t, data_blob, "event.dt.bias", &[hidden])?,
         txt_w: if txt_dim > 0 {
@@ -2116,10 +2012,6 @@ impl DeltaNetPolicy {
             tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
             tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
         }
-        if let Some(v) = &self.vod {
-            tensors.push(("vod.weight".into(), vec![self.hidden, 1], v.w.clone()));
-            tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
-        }
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
@@ -2186,14 +2078,100 @@ impl DeltaNetPolicy {
                 h.max_steps, h.head.threshold
             );
         }
-        if let Some(v) = &self.vod {
-            let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
-        }
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
             push_event_meta(&mut hdr, ev);
         }
         serialize_safetensors(hdr, &tensors)
+    }
+}
+
+#[cfg(test)]
+/// `actor.{k}.weight [H, A_k]` + `.bias` for every head.
+pub(crate) fn push_actor_tensors(
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+    heads: &[DecisionHead],
+    hidden: usize,
+) {
+    for (h, head) in heads.iter().enumerate() {
+        tensors.push((
+            format!("actor.{h}.weight"),
+            vec![hidden, head.num_actions],
+            transpose_2d(&head.weight, head.num_actions, hidden),
+        ));
+        tensors.push((
+            format!("actor.{h}.bias"),
+            vec![head.num_actions],
+            head.bias.clone(),
+        ));
+    }
+}
+
+#[cfg(test)]
+/// `head_names` / `head_kinds` metadata.
+pub(crate) fn push_head_meta(hdr: &mut String, heads: &[DecisionHead]) {
+    hdr.push_str(",\"head_names\":\"");
+    for (i, h) in heads.iter().enumerate() {
+        if i > 0 {
+            hdr.push(',');
+        }
+        hdr.push_str(&h.name.replace(['"', ',', '\\'], "_"));
+    }
+    hdr.push_str("\",\"head_kinds\":\"");
+    for (i, h) in heads.iter().enumerate() {
+        if i > 0 {
+            hdr.push(',');
+        }
+        hdr.push_str(match h.kind {
+            HeadKind::Discrete => "discrete",
+            HeadKind::BinarySigmoid => "binary",
+            HeadKind::Continuous => "continuous",
+            HeadKind::Listwise => "listwise",
+        });
+    }
+    hdr.push('"');
+}
+
+#[cfg(test)]
+/// Write the `__metadata__` keys of universal event tokens (shared by every arch).
+pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::mind::events::EventEmbeddings) {
+    let _ = write!(
+        hdr,
+        ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
+        ev.v_type, ev.v_ent, ev.txt_dim
+    );
+}
+
+#[cfg(test)]
+/// Append the `event.*` tensors (`[in, out]`).
+pub(crate) fn push_event_tensors(
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+    ev: &crate::mind::events::EventEmbeddings,
+) {
+    tensors.push((
+        "event.type_emb".into(),
+        vec![ev.v_type, ev.hidden],
+        ev.type_emb.clone(),
+    ));
+    if ev.v_ent > 0 {
+        tensors.push((
+            "event.ent_emb".into(),
+            vec![ev.v_ent, ev.hidden],
+            ev.ent_emb.clone(),
+        ));
+    }
+    tensors.push((
+        "event.dt.weight".into(),
+        vec![crate::mind::events::EVENT_DT_FEATURES, ev.hidden],
+        ev.dt_w.clone(),
+    ));
+    tensors.push(("event.dt.bias".into(), vec![ev.hidden], ev.dt_b.clone()));
+    if ev.txt_dim > 0 {
+        tensors.push((
+            "event.txt.weight".into(),
+            vec![ev.txt_dim, ev.hidden],
+            ev.txt_w.clone(),
+        ));
     }
 }
 
@@ -2371,7 +2349,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
 
         let st_bytes = pol.to_safetensors_bytes();
@@ -2491,7 +2468,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
         let run = |p: &DeltaNetPolicy| p.step_halting(&obs, &mut p.new_state());
@@ -2514,20 +2490,6 @@ mod tests {
         let mut half = pol.clone();
         half.halting = Some(mk(0.0));
         assert_eq!(run(&half), 1);
-
-        let mut with_vod = sure.clone();
-        with_vod.vod = Some(ScalarHead {
-            w: vec![0.0; hidden],
-            b: 0.3,
-            threshold: 0.1,
-        });
-        let back =
-            DeltaNetPolicy::from_safetensors_bytes(&with_vod.to_safetensors_bytes()).unwrap();
-        assert_eq!(back.halting, with_vod.halting);
-        assert_eq!(back.vod, with_vod.vod);
-        let st = back.new_state();
-        assert!(back.should_deliberate(&st), "vod 0.3 > cost 0.1");
-        assert!(!pol.should_deliberate(&st), "no head, no learned trigger");
     }
 
     #[test]
@@ -2607,7 +2569,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         // A 1-layer policy looped twice == a plain 2-layer policy with the layer duplicated.
         let mut looped = pol.clone();
@@ -2714,11 +2675,10 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         // Without event embeddings, step_event == step_trunk.
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
-        let ev = crate::events::EventInput {
+        let ev = crate::mind::events::EventInput {
             stream_id: 1,
             tenant_id: 42,
             dt_s: 61.0,
@@ -2735,7 +2695,7 @@ mod tests {
         let mut with_ev = pol.clone();
         let v_type = 3;
         let v_ent = 16;
-        with_ev.event = Some(crate::events::EventEmbeddings {
+        with_ev.event = Some(crate::mind::events::EventEmbeddings {
             hidden,
             v_type,
             v_ent,
@@ -2744,7 +2704,7 @@ mod tests {
             ent_emb: (0..v_ent * hidden)
                 .map(|i| ((i % 7) as f32) * 0.02)
                 .collect(),
-            dt_w: (0..crate::events::EVENT_DT_FEATURES * hidden)
+            dt_w: (0..crate::mind::events::EVENT_DT_FEATURES * hidden)
                 .map(|i| ((i % 5) as f32) * 0.03)
                 .collect(),
             dt_b: vec![0.01; hidden],
@@ -2858,7 +2818,6 @@ mod tests {
             critic_b: vec![0.2],
             event: None,
             halting: None,
-            vod: None,
         };
 
         // Round-trip through SafeTensors binary format
@@ -3041,7 +3000,6 @@ mod tests {
             critic_b: vec![0.1],
             event: None,
             halting: None,
-            vod: None,
         };
 
         let bytes = pol.to_safetensors_bytes();
