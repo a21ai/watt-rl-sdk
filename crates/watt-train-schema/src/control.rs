@@ -951,6 +951,9 @@ wire_object! {
         /// `failed` rows only: the class of `reason` ([`classify_failure`]). Omitted when unset
         /// (every other row, and failed rows written before it existed).
         reason_class: Option<ReasonClass>,
+        /// The job's auxiliary training target ([`crate::spec::JobEval::teacher`], e.g.
+        /// `live`). Omitted when unset.
+        teacher: Option<String>,
     }
 }
 
@@ -1262,6 +1265,7 @@ impl LedgerRow {
             candidate_set: None,
             head_set: None,
             reason_class: None,
+            teacher: None,
         }
     }
 

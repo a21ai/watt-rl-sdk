@@ -575,6 +575,11 @@ wire_object! {
         /// The packed candidate this eval scores (`eval-<name>.json`); `None` (omitted) for a
         /// single-model job.
         candidate: Option<String>,
+        /// The auxiliary training target, if any: [`crate::score::TEACHER_LIVE`] when the
+        /// trainer imitated the outcomes' live baselines early in training
+        /// ([`crate::score::live_targets`]). A training target only: eval and [`decide`] are
+        /// unchanged. Omitted when unset.
+        teacher: Option<String>,
     }
 }
 
@@ -1079,6 +1084,7 @@ pub(crate) mod tests {
             gpu_minutes: Some(12.5),
             curve: Vec::new(),
             candidate: None,
+            teacher: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -1287,6 +1293,7 @@ pub(crate) mod tests {
             gpu_minutes: None,
             curve: Vec::new(),
             candidate: None,
+            teacher: None,
         }
     }
 
