@@ -53,6 +53,27 @@ pub enum RuntimePolicy {
     DeltaNet(DeltaNetPolicy),
 }
 
+/// The output width of head `head_idx` (`dim`, `None` = no such head among `heads`) when an
+/// `out_len` buffer holds it.
+fn head_dim(
+    dim: Option<usize>,
+    heads: usize,
+    head_idx: usize,
+    out_len: usize,
+) -> Result<usize, PolicyError> {
+    let dim = dim.ok_or_else(|| {
+        PolicyError::InvalidShape(format!(
+            "head_idx {head_idx} out of range (num_heads={heads})"
+        ))
+    })?;
+    if out_len < dim {
+        return Err(PolicyError::InvalidShape(format!(
+            "logits_out len {out_len} < head {head_idx} dim {dim}"
+        )));
+    }
+    Ok(dim)
+}
+
 impl RuntimePolicy {
     /// Auto-detect and strictly verify a binary champion (`WRL6`, `mingru` or `deltanet`
     /// safetensors).
@@ -242,36 +263,22 @@ impl RuntimePolicy {
     ) -> Result<usize, PolicyError> {
         match (self, state) {
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
-                let Some(head) = p.heads.get(head_idx) else {
-                    return Err(PolicyError::InvalidShape(format!(
-                        "head_idx {head_idx} out of range (num_heads={})",
-                        p.heads.len()
-                    )));
-                };
-                let dim = head.num_actions;
-                if logits_out.len() < dim {
-                    return Err(PolicyError::InvalidShape(format!(
-                        "logits_out len {} < head {head_idx} dim {dim}",
-                        logits_out.len()
-                    )));
-                }
+                let dim = head_dim(
+                    p.heads.get(head_idx).map(|h| h.num_actions),
+                    p.heads.len(),
+                    head_idx,
+                    logits_out.len(),
+                )?;
                 p.head_logits(head_idx, st, &mut logits_out[..dim]);
                 Ok(dim)
             }
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                let Some(head) = p.heads.get(head_idx) else {
-                    return Err(PolicyError::InvalidShape(format!(
-                        "head_idx {head_idx} out of range (num_heads={})",
-                        p.heads.len()
-                    )));
-                };
-                let dim = head.num_actions;
-                if logits_out.len() < dim {
-                    return Err(PolicyError::InvalidShape(format!(
-                        "logits_out len {} < head {head_idx} dim {dim}",
-                        logits_out.len()
-                    )));
-                }
+                let dim = head_dim(
+                    p.heads.get(head_idx).map(|h| h.num_actions),
+                    p.heads.len(),
+                    head_idx,
+                    logits_out.len(),
+                )?;
                 p.head_logits(head_idx, st, &mut logits_out[..dim]);
                 Ok(dim)
             }

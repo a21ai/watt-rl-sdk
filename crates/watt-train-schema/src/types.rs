@@ -485,6 +485,14 @@ impl Default for Wt02TrainConfig {
 }
 
 impl Wt02TrainConfig {
+    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
+    #[inline]
+    #[must_use]
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = Some(arch.into());
+        self
+    }
+
     /// Train on every stream (`"stream":null`, `v0.9.6`).
     #[must_use]
     pub const fn with_all_streams(mut self) -> Self {
@@ -518,105 +526,59 @@ impl Wt02TrainConfig {
         self.continuous_head = ContinuousHeadSpec::Csv(csv.into());
         self
     }
-
-    /// Enable or disable learning-rate annealing (`anneal_lr`).
-    #[inline]
-    #[must_use]
-    pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
-        self.anneal_lr = anneal_lr;
-        self
-    }
-
-    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
-    #[inline]
-    #[must_use]
-    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
-        self.arch = Some(arch.into());
-        self
-    }
-
-    /// Set DeltaNet attention head count (`deltanet_heads`).
-    #[inline]
-    #[must_use]
-    pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
-        self.deltanet_heads = Some(heads);
-        self
-    }
-
-    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_experts(mut self, experts: u32) -> Self {
-        self.moe_experts = Some(experts);
-        self
-    }
-
-    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_top_k(mut self, top_k: u32) -> Self {
-        self.moe_top_k = Some(top_k);
-        self
-    }
-
-    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
-    #[inline]
-    #[must_use]
-    pub const fn with_attn_every(mut self, attn_every: u32) -> Self {
-        self.attn_every = Some(attn_every);
-        self
-    }
-
-    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
-    #[inline]
-    #[must_use]
-    pub const fn with_attn_window(mut self, attn_window: u32) -> Self {
-        self.attn_window = Some(attn_window);
-        self
-    }
-
-    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_shared_expert(mut self, enabled: bool) -> Self {
-        self.moe_shared_expert = Some(enabled);
-        self
-    }
-
-    /// Set middle-only looped recurrence range `loop_start..loop_end`.
-    #[inline]
-    #[must_use]
-    pub const fn with_loop_range(mut self, start: u32, end: u32) -> Self {
-        self.loop_start = Some(start);
-        self.loop_end = Some(end);
-        self
-    }
-
-    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
-    #[inline]
-    #[must_use]
-    pub const fn with_short_conv_k(mut self, k: u32) -> Self {
-        self.short_conv_k = Some(k);
-        self
-    }
-
-    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
-    #[inline]
-    #[must_use]
-    pub const fn with_ple(mut self, vocab: u32, dim: u32) -> Self {
-        self.ple_vocab = Some(vocab);
-        self.ple_dim = Some(dim);
-        self
-    }
-
-    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
-    #[inline]
-    #[must_use]
-    pub const fn with_mm_patch_dim(mut self, dim: u32) -> Self {
-        self.mm_patch_dim = Some(dim);
-        self
-    }
 }
+
+/// `const` builder setters shared by config types: `name(args) { field = value, .. }`.
+macro_rules! setters {
+    ([$($ty:ty),+] $body:tt) => { $( setters!(@one $ty $body); )+ };
+    (@one $ty:ty {
+        $( $(#[$m:meta])* $name:ident($($arg:ident: $t:ty),+) { $($field:ident = $val:expr),+ } )*
+    }) => {
+        impl $ty {
+            $(
+                $(#[$m])*
+                #[inline]
+                #[must_use]
+                pub const fn $name(mut self, $($arg: $t),+) -> Self {
+                    $(self.$field = $val;)+
+                    self
+                }
+            )*
+        }
+    };
+}
+
+setters!([Wt02TrainConfig, PpoCabiTrainConfig] {
+    /// Enable or disable learning-rate annealing (`anneal_lr`).
+    with_anneal_lr(anneal_lr: bool) { anneal_lr = anneal_lr }
+    /// Set DeltaNet attention head count (`deltanet_heads`).
+    with_deltanet_heads(heads: u32) { deltanet_heads = Some(heads) }
+    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
+    with_moe_experts(experts: u32) { moe_experts = Some(experts) }
+    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
+    with_moe_top_k(top_k: u32) { moe_top_k = Some(top_k) }
+    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
+    with_attn_every(attn_every: u32) { attn_every = Some(attn_every) }
+    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
+    with_attn_window(attn_window: u32) { attn_window = Some(attn_window) }
+    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
+    with_moe_shared_expert(enabled: bool) { moe_shared_expert = Some(enabled) }
+    /// Set middle-only looped recurrence range `loop_start..loop_end`.
+    with_loop_range(start: u32, end: u32) { loop_start = Some(start), loop_end = Some(end) }
+    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
+    with_short_conv_k(k: u32) { short_conv_k = Some(k) }
+    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
+    with_ple(vocab: u32, dim: u32) { ple_vocab = Some(vocab), ple_dim = Some(dim) }
+    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
+    with_mm_patch_dim(dim: u32) { mm_patch_dim = Some(dim) }
+});
+
+setters!([LoraSftTrainConfig, GrpoTrainConfig] {
+    with_max_seq_len(max_seq_len: u32) { max_seq_len = Some(max_seq_len) }
+    with_grad_accum(grad_accum: u32) { grad_accum = Some(grad_accum) }
+    with_shuffle_seed(seed: u64) { shuffle_seed = Some(seed) }
+    with_skip_samples(skip: u64) { skip_samples = Some(skip) }
+});
 
 /// Typed config for `mode: "ppo-cabi"`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -801,101 +763,11 @@ pub struct PpoCabiTrainConfig {
 }
 
 impl PpoCabiTrainConfig {
-    /// Enable or disable learning-rate annealing (`anneal_lr`).
-    #[inline]
-    #[must_use]
-    pub const fn with_anneal_lr(mut self, anneal_lr: bool) -> Self {
-        self.anneal_lr = anneal_lr;
-        self
-    }
-
     /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
     #[inline]
     #[must_use]
     pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
         self.arch = Some(arch.into());
-        self
-    }
-
-    /// Set DeltaNet attention head count (`deltanet_heads`).
-    #[inline]
-    #[must_use]
-    pub const fn with_deltanet_heads(mut self, heads: u32) -> Self {
-        self.deltanet_heads = Some(heads);
-        self
-    }
-
-    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_experts(mut self, experts: u32) -> Self {
-        self.moe_experts = Some(experts);
-        self
-    }
-
-    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_top_k(mut self, top_k: u32) -> Self {
-        self.moe_top_k = Some(top_k);
-        self
-    }
-
-    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
-    #[inline]
-    #[must_use]
-    pub const fn with_attn_every(mut self, attn_every: u32) -> Self {
-        self.attn_every = Some(attn_every);
-        self
-    }
-
-    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
-    #[inline]
-    #[must_use]
-    pub const fn with_attn_window(mut self, attn_window: u32) -> Self {
-        self.attn_window = Some(attn_window);
-        self
-    }
-
-    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
-    #[inline]
-    #[must_use]
-    pub const fn with_moe_shared_expert(mut self, enabled: bool) -> Self {
-        self.moe_shared_expert = Some(enabled);
-        self
-    }
-
-    /// Set middle-only looped recurrence range `loop_start..loop_end`.
-    #[inline]
-    #[must_use]
-    pub const fn with_loop_range(mut self, start: u32, end: u32) -> Self {
-        self.loop_start = Some(start);
-        self.loop_end = Some(end);
-        self
-    }
-
-    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
-    #[inline]
-    #[must_use]
-    pub const fn with_short_conv_k(mut self, k: u32) -> Self {
-        self.short_conv_k = Some(k);
-        self
-    }
-
-    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
-    #[inline]
-    #[must_use]
-    pub const fn with_ple(mut self, vocab: u32, dim: u32) -> Self {
-        self.ple_vocab = Some(vocab);
-        self.ple_dim = Some(dim);
-        self
-    }
-
-    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
-    #[inline]
-    #[must_use]
-    pub const fn with_mm_patch_dim(mut self, dim: u32) -> Self {
-        self.mm_patch_dim = Some(dim);
         self
     }
 
@@ -962,36 +834,6 @@ pub struct LoraSftTrainConfig {
     pub extra_args: Vec<String>,
 }
 
-impl LoraSftTrainConfig {
-    #[inline]
-    #[must_use]
-    pub const fn with_max_seq_len(mut self, max_seq_len: u32) -> Self {
-        self.max_seq_len = Some(max_seq_len);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
-        self.grad_accum = Some(grad_accum);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_shuffle_seed(mut self, seed: u64) -> Self {
-        self.shuffle_seed = Some(seed);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_skip_samples(mut self, skip: u64) -> Self {
-        self.skip_samples = Some(skip);
-        self
-    }
-}
-
 /// Typed config for `mode: "grpo"`.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1041,36 +883,6 @@ pub struct GrpoTrainConfig {
     )]
     pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
-}
-
-impl GrpoTrainConfig {
-    #[inline]
-    #[must_use]
-    pub const fn with_max_seq_len(mut self, max_seq_len: u32) -> Self {
-        self.max_seq_len = Some(max_seq_len);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_grad_accum(mut self, grad_accum: u32) -> Self {
-        self.grad_accum = Some(grad_accum);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_shuffle_seed(mut self, seed: u64) -> Self {
-        self.shuffle_seed = Some(seed);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_skip_samples(mut self, skip: u64) -> Self {
-        self.skip_samples = Some(skip);
-        self
-    }
 }
 
 /// First-class `POST /v1/train/jobs` request payload (zero external deps, `#![forbid(unsafe_code)]`).

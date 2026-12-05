@@ -193,11 +193,17 @@ impl<I, G> Project<I, G> {
     /// The project's events in stream order (`&E` items, `E: Event`), time-ordered per entity.
     #[must_use]
     pub fn events<J>(self, events: J) -> Project<J, G> {
-        Project {
+        self.rebuild(|_, g| (events, g, ())).0
+    }
+
+    /// The same declarations over `f`'s new event sources, and what `f` hands back.
+    fn rebuild<J, H, R>(self, f: impl FnOnce(I, G) -> (J, H, R)) -> (Project<J, H>, R) {
+        let (events, global, rest) = f(self.events, self.global);
+        let p = Project {
             project: self.project,
             model: self.model,
             events,
-            global: self.global,
+            global,
             outcomes: self.outcomes,
             acts: self.acts,
             ranks: self.ranks,
@@ -208,7 +214,8 @@ impl<I, G> Project<I, G> {
             explore_eps: self.explore_eps,
             stored: self.stored,
             work_dir: self.work_dir,
-        }
+        };
+        (p, rest)
     }
 
     /// Global events (same `Event` type): the project-wide stream every entity's memory reads
@@ -216,22 +223,7 @@ impl<I, G> Project<I, G> {
     /// `GLOBAL`); act rewards read it with `.scope(Scope::Global)`, outcomes with `.global()`.
     #[must_use]
     pub fn global<J>(self, global: J) -> Project<I, Global<J>> {
-        Project {
-            project: self.project,
-            model: self.model,
-            events: self.events,
-            global: Global(global),
-            outcomes: self.outcomes,
-            acts: self.acts,
-            ranks: self.ranks,
-            last_rank: self.last_rank,
-            simulator: self.simulator,
-            latency_us: self.latency_us,
-            row_entities: self.row_entities,
-            explore_eps: self.explore_eps,
-            stored: self.stored,
-            work_dir: self.work_dir,
-        }
+        self.rebuild(|e, _| (e, Global(global), ())).0
     }
 
     /// Declare an outcome (one model head): `name` and a query over future events (with
@@ -462,28 +454,13 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
     /// # Errors
     /// See [`BuiltTape::build_powered`] and [`Self::spec`].
     pub fn build_local(self, dir: &Path) -> Result<(ProjectSpec, BuiltTape), String> {
-        let rest = Project {
-            project: self.project,
-            model: self.model,
-            events: (),
-            global: NoGlobal,
-            outcomes: self.outcomes,
-            acts: self.acts,
-            ranks: self.ranks,
-            last_rank: self.last_rank,
-            simulator: self.simulator,
-            latency_us: self.latency_us,
-            row_entities: self.row_entities,
-            explore_eps: self.explore_eps,
-            stored: self.stored,
-            work_dir: self.work_dir,
-        };
+        let (rest, (events, global)) = self.rebuild(|e, g| ((), NoGlobal, (e, g)));
         // The split moves back for power on the spec's own labels (`BuiltTape::build_powered`).
         BuiltTape::build_powered(
             &rest.project,
             &rest.model,
-            self.events,
-            self.global.into_events(),
+            events,
+            global.into_events(),
             dir,
             |emb_dim| rest.spec::<E>(emb_dim),
         )

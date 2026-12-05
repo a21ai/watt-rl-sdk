@@ -2819,3 +2819,62 @@ fn empty_configs_and_job_constructors_pin_their_json() {
         (None, None, 1800)
     );
 }
+
+#[test]
+fn shared_config_setters_set_their_fields_on_every_config() {
+    macro_rules! backbone {
+        ($c:expr) => {{
+            let c = $c
+                .with_anneal_lr(true)
+                .with_arch("deltanet")
+                .with_deltanet_heads(4)
+                .with_moe_experts(8)
+                .with_moe_top_k(2)
+                .with_attn_every(3)
+                .with_attn_window(64)
+                .with_moe_shared_expert(true)
+                .with_loop_range(1, 3)
+                .with_short_conv_k(4)
+                .with_ple(256, 16)
+                .with_mm_patch_dim(32);
+            assert!(c.anneal_lr);
+            assert_eq!(c.arch.as_deref(), Some("deltanet"));
+            assert_eq!(
+                (
+                    c.deltanet_heads,
+                    c.moe_experts,
+                    c.moe_top_k,
+                    c.attn_every,
+                    c.attn_window
+                ),
+                (Some(4), Some(8), Some(2), Some(3), Some(64))
+            );
+            assert_eq!(c.moe_shared_expert, Some(true));
+            assert_eq!(
+                (c.loop_start, c.loop_end, c.short_conv_k),
+                (Some(1), Some(3), Some(4))
+            );
+            assert_eq!(
+                (c.ple_vocab, c.ple_dim, c.mm_patch_dim),
+                (Some(256), Some(16), Some(32))
+            );
+        }};
+    }
+    backbone!(Wt02TrainConfig::default());
+    backbone!(ppo_cfg());
+    macro_rules! seq {
+        ($c:expr) => {{
+            let c = $c
+                .with_max_seq_len(512)
+                .with_grad_accum(4)
+                .with_shuffle_seed(7)
+                .with_skip_samples(9);
+            assert_eq!(
+                (c.max_seq_len, c.grad_accum, c.shuffle_seed, c.skip_samples),
+                (Some(512), Some(4), Some(7), Some(9))
+            );
+        }};
+    }
+    seq!(LoraSftTrainConfig::default());
+    seq!(GrpoTrainConfig::default());
+}
