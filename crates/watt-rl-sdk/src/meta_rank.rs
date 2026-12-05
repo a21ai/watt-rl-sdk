@@ -1490,16 +1490,6 @@ impl<'a> Proposer<'a> {
         }
     }
 
-    /// Per knob in [`KNOBS`] order, the factor that chooses it.
-    pub(crate) fn knob_factors(&self) -> [Option<usize>; KNOBS.len()] {
-        KNOBS.map(|knob| {
-            self.act_def
-                .factors
-                .iter()
-                .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(knob))
-        })
-    }
-
     /// The number of factors.
     pub(crate) fn factors(&self) -> usize {
         self.act_def.factors.len()
@@ -1513,9 +1503,13 @@ impl<'a> Proposer<'a> {
     /// Per knob in [`KNOBS`] order, factor `per_factor[j]` for the knob factor `j` chooses
     /// (`1` for a knob the act does not choose).
     pub(crate) fn per_knob(&self, per_factor: &[f64]) -> Vec<f64> {
-        self.knob_factors()
+        KNOBS
             .iter()
-            .map(|j| j.map_or(1.0, |j| per_factor[j]))
+            .map(|&knob| {
+                let mut f = self.act_def.factors.iter();
+                f.position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(knob))
+                    .map_or(1.0, |j| per_factor[j])
+            })
             .collect()
     }
 

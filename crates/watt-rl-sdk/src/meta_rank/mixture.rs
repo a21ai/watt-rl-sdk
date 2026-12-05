@@ -85,10 +85,10 @@ pub struct MixtureSweep<'a> {
     reps: Vec<Rep>,
 }
 
-/// One replicate sweep: Meta's draws (with repeats; config, effective choices and the draw's
+/// One replicate sweep: Meta's draws (with repeats; effective choices and the draw's
 /// probability) and the heuristic's picks (class first members).
 struct Rep {
-    meta: Vec<(ConfigFeatures, Vec<usize>, f64)>,
+    meta: Vec<(Vec<usize>, f64)>,
     heuristic: Vec<usize>,
 }
 
@@ -211,7 +211,7 @@ pub(crate) fn compose<'a>(
         sweep.reps.push(Rep {
             meta: draws
                 .into_iter()
-                .map(|(f, l)| (f, l.choices, l.full))
+                .map(|(_, l)| (l.choices, l.full))
                 .collect(),
             heuristic,
         });
@@ -260,14 +260,6 @@ pub(crate) fn compose<'a>(
 }
 
 impl MixtureSweep<'_> {
-    /// `P(f ∈ S)`: the probability that the sweep trains `f` (module docs).
-    #[must_use]
-    pub fn inclusion(&self, f: &ConfigFeatures) -> f64 {
-        let loc = self.source.map(|s| s.locate(f));
-        let (levels, _) = self.masses(f, loc.as_ref());
-        levels.last().copied().unwrap_or(0.0)
-    }
-
     /// `f`'s mixture propensity `ρ(f)` and, with a Meta act, its per-knob propensities in
     /// [`KNOBS`] order (module docs); any config, trained or not.
     #[must_use]
@@ -334,7 +326,7 @@ impl MixtureSweep<'_> {
             };
             let (mut g_sum, mut g_n, mut heuristic) = (0.0f64, 0usize, 0usize);
             for r in &self.reps {
-                for (_, ch, q) in &r.meta {
+                for (ch, q) in &r.meta {
                     if !full && prefix_eq(ch) {
                         g_sum += g(*q);
                         g_n += 1;
@@ -368,7 +360,7 @@ impl MixtureSweep<'_> {
         // Every draw is in the whole space: `E|M| = E[g(q_x)]` over Meta's draws.
         let (mut g_sum, mut g_n, mut placed) = (0.0f64, 0usize, 0usize);
         for r in &self.reps {
-            for (_, _, q) in &r.meta {
+            for (_, q) in &r.meta {
                 g_sum += g(*q);
                 g_n += 1;
             }
@@ -384,6 +376,15 @@ mod tests {
     use super::*;
     use crate::meta_rank::sample_factored_from;
     use watt_train_schema::meta::select_logged;
+
+    impl MixtureSweep<'_> {
+        /// `P(f ∈ S)`: the probability that the sweep trains `f` (module docs).
+        fn inclusion(&self, f: &ConfigFeatures) -> f64 {
+            let loc = self.source.map(|s| s.locate(f));
+            let (levels, _) = self.masses(f, loc.as_ref());
+            levels.last().copied().unwrap_or(0.0)
+        }
+    }
 
     /// A two-factor act: hidden ∈ {64, 128, 256} then layers ∈ {2, 4}; layers collapses to 2
     /// under hidden 256 (as MoE under `auto`).
