@@ -2155,6 +2155,102 @@ mod cli {
         assert_eq!(lines[6], "follow: watt-rl runs toy --model Gen");
     }
 
+    /// The `request_id` of a train POST's body (`{"request_id":"<hex>"}`).
+    fn rid_of(body: &[u8]) -> String {
+        let v = parse(std::str::from_utf8(body).unwrap()).unwrap();
+        let id = s(get(&v, "request_id")).to_string();
+        assert_eq!(id.len(), 32, "{id}");
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        id
+    }
+
+    /// Idempotent sweep submission (#73): each sweep sends a fresh `request_id`; a POST that
+    /// times out is retried with the same id and Mission Control's replay (the same sweep) is
+    /// taken; "this request_id is being submitted" (202, or a 409 naming it) is waited out.
+    #[test]
+    fn train_retries_a_sweep_with_the_same_request_id() {
+        #[derive(Default)]
+        struct State {
+            // Every POST's request_id, in order.
+            ids: Vec<String>,
+            // Sweeps Mission Control created: one per distinct request_id.
+            sweeps: Vec<String>,
+            // What the next POSTs answer, front first; empty: the sweep's reply.
+            script: Vec<&'static str>,
+        }
+        let state: Arc<Mutex<State>> = Arc::default();
+        let st = Arc::clone(&state);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| {
+            if path != "/v1/projects/toy/train?model=Gen" || m != "op:POST" {
+                return json(404, "{}");
+            }
+            let id = rid_of(body);
+            let mut s = st.lock().unwrap();
+            s.ids.push(id.clone());
+            if !s.sweeps.contains(&id) {
+                s.sweeps.push(id.clone());
+            }
+            let step = if s.script.is_empty() {
+                ""
+            } else {
+                s.script.remove(0)
+            };
+            drop(s);
+            match step {
+                // Planning outlasts the client's timeout (1 s): the reply never reaches it.
+                "slow" => {
+                    thread::sleep(Duration::from_millis(1500));
+                    json(200, TRAIN_REPLY)
+                }
+                "accepted" => json(
+                    202,
+                    &format!(r#"{{"request_id":"{id}","status":"submitting"}}"#),
+                ),
+                "busy" => json(
+                    409,
+                    &format!(r#"{{"error":"request_id {id} is being submitted"}}"#),
+                ),
+                _ => json(200, TRAIN_REPLY),
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+            ("WATT_TRAIN_TIMEOUT_SECS", "1"),
+        ];
+        let train = ["train", "toy", "--model", "Gen", "--json"];
+        // Two sweeps: two distinct ids.
+        for _ in 0..2 {
+            let (ok, out, err) = cli(&train, &env);
+            assert!(ok, "{err}");
+            assert_eq!(out.trim(), TRAIN_REPLY);
+        }
+        let mut s = std::mem::take(&mut *state.lock().unwrap());
+        assert_eq!(s.ids.len(), 2);
+        assert_ne!(s.ids[0], s.ids[1]);
+
+        // A timed-out POST: retried with the same id, the replay taken, one sweep.
+        state.lock().unwrap().script = vec!["slow"];
+        let (ok, out, err) = cli(&train, &env);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), TRAIN_REPLY);
+        assert!(err.contains("retrying request_id"), "{err}");
+        s = std::mem::take(&mut *state.lock().unwrap());
+        assert_eq!(s.ids.len(), 2, "{:?}", s.ids);
+        assert_eq!(s.ids[0], s.ids[1]);
+        assert_eq!(s.sweeps.len(), 1);
+
+        // Being submitted (202, then a 409 naming the id): waited out, then the reply.
+        state.lock().unwrap().script = vec!["accepted", "busy"];
+        let (ok, out, err) = cli(&train, &env);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), TRAIN_REPLY);
+        s = std::mem::take(&mut *state.lock().unwrap());
+        assert_eq!(s.ids.len(), 3, "{:?}", s.ids);
+        assert!(s.ids.iter().all(|i| *i == s.ids[0]));
+        assert_eq!(s.sweeps.len(), 1);
+    }
+
     /// `train --loop` on a two-model project (#66): the sweep for `--model B` is done once its
     /// job has a row in B's ledger (beside A's rows), even when the rows land after the job
     /// ended and `--pause` is long: the ledger is polled, `--pause` is the rest between sweeps.
@@ -2166,6 +2262,7 @@ mod cli {
         #[derive(Default)]
         struct State {
             posts: Vec<String>,
+            ids: Vec<String>,
             rows: Vec<LedgerRow>,
             // Jobs whose row lands on the next ledger read (after the job ended).
             landing: Vec<(String, String)>,
@@ -2193,11 +2290,12 @@ mod cli {
         let state: Arc<Mutex<State>> = Arc::default();
         state.lock().unwrap().rows.push(row("A", "1", false));
         let st = Arc::clone(&state);
-        let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
+        let mock = Mock::start(Arc::new(move |m, path, b, _base| {
             let mut s = st.lock().unwrap();
             let (route, model) = path.split_once("?model=").unwrap_or((path, ""));
             match (m, route) {
                 ("op:POST", "/v1/projects/acme/train") => {
+                    s.ids.push(rid_of(b));
                     let id = format!("{}", 3001 + s.posts.len());
                     s.posts.push(path.to_string());
                     // Every sweep for B also grows A's ledger (another loop runs on A).
@@ -2271,6 +2369,9 @@ mod cli {
         );
         let seen = state.lock().unwrap();
         assert_eq!(seen.posts, ["/v1/projects/acme/train?model=B"; 2]);
+        // `--max 2`: two sweeps, two distinct request_ids.
+        assert_eq!(seen.ids.len(), 2);
+        assert_ne!(seen.ids[0], seen.ids[1]);
         // B's ledger is read (twice per sweep: before and after the row landed).
         assert_eq!(seen.reads, ["/v1/projects/acme/experiments?model=B"; 4]);
         drop(seen);

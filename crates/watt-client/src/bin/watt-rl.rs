@@ -858,7 +858,21 @@ fn http(
     body: Option<&str>,
     operator: Option<&str>,
 ) -> Result<String, String> {
+    http_status(method, path, body, operator, None).map(|(_, text)| text)
+}
+
+/// [`http`] with the reply's status and an optional timeout (default: the config's).
+fn http_status(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    operator: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<(u16, String), String> {
     let mut cfg = WattConfig::from_env(Some("watt-rl"))?;
+    if let Some(t) = timeout {
+        cfg.timeout = t;
+    }
     if let Some(k) = operator
         .and(std::env::var("WATT_OPERATOR_KEY").ok())
         .filter(|k| !k.trim().is_empty())
@@ -877,9 +891,9 @@ fn http(
     match resp {
         // Not `into_string`: it refuses bodies over 10 MB (a long ledger is bigger).
         Ok(r) => {
-            let mut text = String::new();
+            let (code, mut text) = (r.status(), String::new());
             std::io::Read::read_to_string(&mut r.into_reader(), &mut text)
-                .map(|_| text)
+                .map(|_| (code, text))
                 .map_err(|e| format!("{method} {url}: {e}"))
         }
         Err(ureq::Error::Status(code, r)) => {
@@ -1363,7 +1377,7 @@ fn train(args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "--loop") {
         return train_loop(args);
     }
-    let reply = start_sweep("train", pos(args, 0)?, &train_q(args)?)?;
+    let reply = start_sweep("train", pos(args, 0)?, &train_q(args)?, &request_id())?;
     // The shadow gate's heads are named by their live paths ([`gate_text`]).
     let gate = reply
         .contains("\"meta_shadow\"")
@@ -1563,6 +1577,7 @@ fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, json: bool) {
 }
 
 /// `train --loop` (see [`COMMANDS`]): a 409 waits; other errors back off (at most 15 min).
+/// Each sweep has its own `request_id` ([`start_sweep`]).
 fn train_loop(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let query = train_q(args)?;
@@ -1580,6 +1595,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         opt(args, "--sync").or_else(|| (p == META_PROJECT).then(|| "watt-meta".to_string()))
     };
     let (mut done, mut errors, mut waiting) = (0u64, 0u32, false);
+    let mut pending_rid: Option<String> = None;
     // A job that never reports (lost) stops being waited for after this long.
     const MAX_WAIT_SECS: u64 = 6 * 3600;
     while max == 0 || done < max {
@@ -1604,8 +1620,14 @@ fn train_loop(args: &[String]) -> Result<String, String> {
                 )),
             }
         }
-        let reply = match start_sweep("train", p, &query) {
-            Ok(r) => r,
+        // One request_id per sweep: kept across retries until a reply arrives, so a submission
+        // that reached Mission Control but whose answer was lost is replayed, not doubled.
+        let rid = pending_rid.get_or_insert_with(request_id).clone();
+        let reply = match start_sweep("train", p, &query, &rid) {
+            Ok(r) => {
+                pending_rid = None;
+                r
+            }
             Err(e) if e.contains(": HTTP 409") => {
                 if !waiting && !json {
                     say(&format!("{p}: a sweep is running; waiting for it to end"));
@@ -1732,21 +1754,74 @@ fn sweep_summary(
     }
 }
 
-/// `POST /v1/projects/{p}/train{query}` with the operator key; a 409 is a sweep in flight.
-fn start_sweep(cmd: &str, p: &str, query: &str) -> Result<String, String> {
-    http(
-        "POST",
-        &format!("/v1/projects/{p}/train{query}"),
-        Some("{}"),
-        Some(cmd),
-    )
-    .map_err(|e| {
-        if e.contains(": HTTP 409") {
-            format!("a sweep is already running for {p}: follow it with `watt-rl runs {p}` ({e})")
-        } else {
-            e
+/// A fresh `request_id` per sweep attempt: 128 random bits as hex. `RandomState` is seeded
+/// per process by the OS; the clock and a counter make each id in a process distinct.
+fn request_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(t);
+        h.write_u64(n);
+        h.write_u64(salt);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
+}
+
+/// `POST /v1/projects/{p}/train{query}` with the operator key and body `{"request_id": rid}`:
+/// Mission Control answers a repeated `rid` with the first submission's reply, so a timeout,
+/// a transport error or a gateway 502/503/504/524 is retried with the same `rid` (3 times;
+/// the POST waits `WATT_TRAIN_TIMEOUT_SECS`, default 120 s). "This `rid` is being submitted"
+/// (HTTP 202, or a 409 naming `request_id` or "being submitted") is waited out, polling with
+/// the same `rid` until the reply arrives (at most 15 min). Any other 409 is a sweep in flight.
+fn start_sweep(cmd: &str, p: &str, query: &str, rid: &str) -> Result<String, String> {
+    let path = format!("/v1/projects/{p}/train{query}");
+    let body = format!("{{\"request_id\":{}}}", js(rid));
+    let timeout = std::env::var("WATT_TRAIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(120);
+    let timeout = std::time::Duration::from_secs(timeout);
+    let started = std::time::Instant::now();
+    let (mut lost, mut wait) = (0u32, 1u64);
+    loop {
+        let in_progress = match http_status("POST", &path, Some(&body), Some(cmd), Some(timeout)) {
+            Ok((202, _)) => true,
+            Ok((_, reply)) => return Ok(reply),
+            Err(e) if e.contains(": HTTP 409") => {
+                let low = e.to_ascii_lowercase();
+                if !(low.contains("request_id") || low.contains("being submitted")) {
+                    return Err(format!(
+                        "a sweep is already running for {p}: follow it with `watt-rl runs {p}` ({e})"
+                    ));
+                }
+                true
+            }
+            Err(e) => {
+                let gateway = [502, 503, 504, 524]
+                    .iter()
+                    .any(|c| e.contains(&format!(": HTTP {c}")));
+                if (e.contains(": HTTP ") && !gateway) || lost >= 3 {
+                    return Err(e);
+                }
+                lost += 1;
+                eprintln!("{cmd}: {} (retrying request_id {rid})", redact_reason(&e));
+                false
+            }
+        };
+        if in_progress && started.elapsed().as_secs() > 900 {
+            return Err(format!(
+                "{cmd}: request_id {rid} still being submitted after 15 min; see `watt-rl runs {p}`"
+            ));
         }
-    })
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        wait = (wait * 2).min(10);
+    }
 }
 
 /// `train`'s reply: one row per job, the refused candidates, the follow command.
@@ -1820,7 +1895,12 @@ fn try_spec(args: &[String]) -> Result<String, String> {
     let id = spec.version_id();
     http("POST", "/v1/rl/specs", Some(&spec.to_json()), Some("try"))?;
     let model = opt(args, "--model").unwrap_or_else(|| spec.model.clone());
-    let reply = start_sweep("try", p, &format!("?model={model}&spec={id}"))?;
+    let reply = start_sweep(
+        "try",
+        p,
+        &format!("?model={model}&spec={id}"),
+        &request_id(),
+    )?;
     Ok(format!(
         "{{\"spec\":{},\"diff\":[{}],\"reply\":{reply},\"note\":{}}}",
         js(&id),
