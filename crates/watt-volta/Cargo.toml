@@ -1,0 +1,10 @@
+[package]
+name = "watt-volta"
+version = "0.10.0"
+edition = "2021"
+publish = false
+description = "Volta: the fleet's Outer Loop (Mission Control node roles and job placement) as a Watt-RL project"
+
+[dependencies]
+watt = { path = "../watt" }
+watt-fleet = { path = "../watt-fleet" }

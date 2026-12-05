@@ -8,4 +8,6 @@ members = [
     "crates/watt-derive",
     "crates/watt",
     "crates/watt-meta",
+    "crates/watt-fleet",
+    "crates/watt-volta",
 ]
