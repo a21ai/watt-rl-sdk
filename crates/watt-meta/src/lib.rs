@@ -111,7 +111,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             "next_config",
             Kind::RunProposed,
             &factors,
-            value("elo_delta").sum().until(Kind::RunEnded),
+            value("margin").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
         .latency(ms(1000))

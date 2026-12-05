@@ -64,7 +64,10 @@ fn builds_and_every_head_labels() {
     // IPS matched 0 of 199 lockbox decisions: never judged): the 9 `pick_<knob>_p` per-factor
     // propensity fields (numbers appended last, targets: 70 to 79 slots, 61 columns unchanged)
     // and each factor's `propensity` naming its own.
-    assert_eq!(spec.version_id(), "fc6f99456acee2cf");
+    // Then from fc6f99456acee2cf by the next_config reward: `margin` (the dense form of Elo
+    // gain: the job's lockbox margin over the incumbent, closed at RunEnded; owner's reward,
+    // was elo_delta, zero except on promotions).
+    assert_eq!(spec.version_id(), "27fa61e57e5a8a0c");
     assert_eq!(spec.explore_eps, Some(0.3));
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (79, 61));
     for f in &spec.acts[0].factors {
@@ -440,7 +443,7 @@ impl watt::Event for Slots {
 /// `next_config` is factored over the raw knobs: each finished run's label is its own knobs'
 /// bins (one choice per factor, by name) and its Elo gain, with the planner's propensity.
 #[test]
-fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
+fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
     use watt::Category;
     let ev = runs(&synthetic());
     let dir = std::env::temp_dir().join(format!("watt_meta_factored_{}", std::process::id()));
@@ -511,15 +514,15 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
                 Some(l.choices[1]),
                 "the event's own pick"
             );
-            // The reward: the run's Elo gain up to its own RunEnded (its verdict's elo_delta).
+            // The reward: the run's lockbox margin up to its own RunEnded (its verdict's margin).
             let end = mine[i..]
                 .iter()
                 .position(|n| n.kind == Kind::RunEnded)
                 .unwrap();
-            let elo: f64 = mine[i..i + end].iter().filter_map(|n| n.elo_delta).sum();
+            let margin: f64 = mine[i..i + end].iter().filter_map(|n| n.margin).sum();
             assert!(
-                (f64::from(l.reward) - elo).abs() < 1e-3,
-                "{} vs {elo}",
+                (f64::from(l.reward) - margin).abs() < 1e-3,
+                "{} vs {margin}",
                 l.reward
             );
             // A run the planner logged no propensity for reads 0 (a missing number): IPS gives
