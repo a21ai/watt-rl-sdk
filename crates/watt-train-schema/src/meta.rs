@@ -901,16 +901,17 @@ fn moe_on(f: &ConfigFeatures) -> ConfigFeatures {
     t
 }
 
-/// One ranked candidate job.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlannedJob {
-    pub job: TrainJobSpec,
-    pub features: ConfigFeatures,
-    pub score: CandidateScore,
-    /// The probability that a slot of the sweep, chosen uniformly, holds this job
-    /// ([`select_logged`]). `None` from [`plan_with`]. Mission Control writes it to the job's
-    /// `LedgerRow::propensity`.
-    pub propensity: Option<f64>,
+wire_object! {
+    /// One ranked candidate job.
+    pub struct PlannedJob ("plan") {
+        job: TrainJobSpec,
+        features: ConfigFeatures,
+        score: CandidateScore,
+        /// The probability that a slot of the sweep, chosen uniformly, holds this job
+        /// ([`select_logged`]). `None` from [`plan_with`]. Mission Control writes it to the
+        /// job's `LedgerRow::propensity`.
+        propensity: Option<f64>,
+    }
 }
 
 /// A feature [`plan_with`] always emits a candidate for (it competes for a slot like any
@@ -1621,25 +1622,8 @@ pub fn pack(planned: &[&PlannedJob]) -> Option<TrainJobSpec> {
 /// `[{"job":{..},"features":{..},"score":{..}}, ..]`: the `/plan` response.
 #[must_use]
 pub fn plan_to_json(planned: &[PlannedJob]) -> String {
-    use crate::field::WireObject;
-    let mut out = String::from("[");
-    for (i, p) in planned.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"job\":");
-        out.push_str(&p.job.to_json());
-        out.push_str(",\"features\":");
-        p.features.write_json(&mut out);
-        out.push_str(",\"score\":");
-        p.score.write_json(&mut out);
-        if let Some(q) = p.propensity {
-            out.push_str(&format!(",\"propensity\":{q}"));
-        }
-        out.push('}');
-    }
-    out.push(']');
-    out
+    let items: Vec<String> = planned.iter().map(PlannedJob::to_json).collect();
+    format!("[{}]", items.join(","))
 }
 
 /// Strict parse of [`plan_to_json`] output.
@@ -1647,45 +1631,9 @@ pub fn plan_to_json(planned: &[PlannedJob]) -> String {
 /// # Errors
 /// Malformed JSON, unknown keys, or an invalid job.
 pub fn parse_plan(text: &str) -> Result<Vec<PlannedJob>, crate::SchemaError> {
-    use crate::field::WireObject;
-    use crate::json::Value;
-    let err = |m: &str| crate::SchemaError::new("plan", "", m.to_string());
-    let v = crate::json::parse(text).map_err(|e| err(&e.to_string()))?;
-    let Value::Arr(items) = v else {
-        return Err(err("expected an array"));
-    };
-    items
-        .iter()
-        .map(|it| {
-            let Value::Obj(fields) = it else {
-                return Err(err("expected an object"));
-            };
-            let (mut job, mut features, mut score, mut propensity) = (None, None, None, None);
-            for (k, v) in fields {
-                match k.as_str() {
-                    "job" => job = Some(TrainJobSpec::from_json_value(v)?),
-                    "features" => features = Some(ConfigFeatures::from_json_value(v)?),
-                    "score" => score = Some(CandidateScore::from_json_value(v)?),
-                    "propensity" => {
-                        propensity = Some(
-                            <f64 as crate::field::FieldValue>::parse(v)
-                                .map_err(|m| err(&format!("propensity: {m}")))?,
-                        );
-                    }
-                    other => return Err(crate::SchemaError::unknown("plan", other)),
-                }
-            }
-            match (job, features, score) {
-                (Some(job), Some(features), Some(score)) => Ok(PlannedJob {
-                    job,
-                    features,
-                    score,
-                    propensity,
-                }),
-                _ => Err(err("job, features and score are required")),
-            }
-        })
-        .collect()
+    let err = |m: String| crate::SchemaError::new("plan", "", m);
+    let v = crate::json::parse(text).map_err(|e| err(e.to_string()))?;
+    <Vec<PlannedJob> as crate::field::FieldValue>::parse(&v).map_err(err)
 }
 
 // ---------------------------------------------------------------------------------------------

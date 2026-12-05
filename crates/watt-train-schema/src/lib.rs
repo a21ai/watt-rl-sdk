@@ -438,6 +438,25 @@ fn check_supported(ctx: &'static str, unsupported: &[&'static str]) -> Result<()
     ))
 }
 
+/// A job nested in a wire object (`meta::PlannedJob::job`): its own JSON.
+impl field::FieldValue for TrainJobSpec {
+    fn is_set(&self) -> bool {
+        true
+    }
+    fn write(&self, _: field::Emit, out: &mut String) {
+        out.push_str(&self.to_json());
+    }
+    fn parse(v: &Value) -> Result<Self, String> {
+        Self::from_json_value(v).map_err(|e| e.to_string())
+    }
+    fn parse_cli(_: Option<&str>) -> Result<Self, String> {
+        Err("not a CLI value".to_string())
+    }
+    fn cli(&self, _: field::Emit) -> field::CliArg {
+        field::CliArg::Skip
+    }
+}
+
 impl TrainJobSpec {
     /// Serialize as the `POST /v1/train/jobs` request body. Unset fields are omitted.
     #[must_use]

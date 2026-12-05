@@ -195,16 +195,6 @@ impl R2Config {
     }
 }
 
-/// Summary returned by [`R2Publisher::publish_shards`].
-#[derive(Debug, Clone)]
-pub struct R2PublishReport {
-    pub manifest_url: String,
-    pub dataset_hash_prefix: u64,
-    pub shards_uploaded: usize,
-    pub shards_deduped: usize,
-    pub manifest: DatasetManifest,
-}
-
 /// Transport mode for [`R2Publisher`] and [`IncrementalDataset`].
 #[derive(Clone)]
 pub enum DatasetTransport {
@@ -458,13 +448,6 @@ impl R2Publisher {
         Ok(Self::new(R2Config::from_env()?))
     }
 
-    /// Returns `true` when using keyless `POST /v1/datasets/presign` transport.
-    #[inline]
-    #[must_use]
-    pub const fn is_keyless(&self) -> bool {
-        matches!(self.transport, DatasetTransport::WattPresign { .. })
-    }
-
     fn request_presign(
         &self,
         presign_url: &str,
@@ -509,15 +492,6 @@ impl R2Publisher {
     ) -> Result<(), String> {
         let ctx = format!("R2 presigned PUT {key}");
         put_bytes_with_retry(&self.agent, put_url, &ctx, content_type, bytes)
-    }
-
-    /// Execute a batch of `(put_url, key, content_type, payload)` PUTs on [`Self::run_pool`].
-    fn put_batch_concurrent(&self, jobs: &[(&str, &str, &str, &[u8])]) -> Result<(), String> {
-        let put = |i: usize| {
-            let (url, key, ct, bytes) = jobs[i];
-            self.put_presigned_url(url, key, ct, bytes)
-        };
-        self.run_pool(jobs.len(), put, |_| {}).1.map_or(Ok(()), Err)
     }
 
     /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`
@@ -591,175 +565,6 @@ impl R2Publisher {
         });
         let ok_indices = succeeded.into_inner().unwrap_or_default();
         (ok_indices, first_err.into_inner().ok().flatten())
-    }
-
-    /// Publish `(name, bytes)` shards to R2 in one call:
-    /// 1. Hard-rejects any `*lockbox*` / unsafe shard name and empty `scrub_policy` BEFORE any HTTP call.
-    /// 2. Computes SHA-256 and validates `DatasetManifest` (`pii_scrubbed: true`).
-    /// 3. Uploads via keyless `POST /v1/datasets/presign` (`status == "exists"` skipped, `status == "upload"` PUT)
-    ///    OR direct S3v4 `HEAD` dedup + `PUT`, and returns [`R2PublishReport`].
-    pub fn publish_shards(
-        &self,
-        project: &str,
-        scrub_policy: &str,
-        shards: &[(&str, &[u8])],
-    ) -> Result<R2PublishReport, String> {
-        if project.trim().is_empty() {
-            return Err("R2Publisher: project name must not be empty".into());
-        }
-        if scrub_policy.trim().is_empty() {
-            return Err(format!(
-                "refusing R2Publisher upload for `{project}`: scrub_policy must be non-empty"
-            ));
-        }
-        if shards.is_empty() {
-            return Err(format!(
-                "refusing R2Publisher upload for `{project}`: 0 shards provided"
-            ));
-        }
-        let now_ms = crate::auth::now_ms();
-
-        let mut manifest = DatasetManifest {
-            project: project.to_string(),
-            version: 1,
-            updated_ms: now_ms,
-            pii_scrubbed: true,
-            scrub_policy: scrub_policy.to_string(),
-            shards: Vec::with_capacity(shards.len()),
-        };
-
-        let mut digests: Vec<String> = Vec::with_capacity(shards.len());
-        for &(name, bytes) in shards {
-            DatasetCache::validate_shard_name(name)?;
-            let digest = crate::auth::sha256_hex(bytes);
-            let r2_key = format!("{project}/{name}");
-            manifest.append_shard(
-                DatasetShard {
-                    name: name.to_string(),
-                    sha256: digest.clone(),
-                    bytes: bytes.len() as u64,
-                    r2_key,
-                },
-                now_ms,
-            )?;
-            digests.push(digest);
-        }
-        manifest.validate_for_upload()?;
-
-        let manifest_bytes = serde_json::to_vec(&manifest)
-            .map_err(|e| format!("serialize dataset manifest: {e}"))?;
-        let (manifest_sha256, dataset_hash_prefix) = manifest_digest(&manifest_bytes);
-
-        let mut uploaded = 0usize;
-        let mut deduped = 0usize;
-        let manifest_url = match &self.transport {
-            DatasetTransport::Direct(r2) => {
-                let mut put_jobs: Vec<(String, &str, &[u8])> = Vec::new();
-                for &(name, bytes) in shards {
-                    let r2_key = format!("{project}/{name}");
-                    if r2.head_object_matches(&self.agent, &r2_key, bytes.len() as u64) {
-                        deduped += 1;
-                    } else {
-                        let url = r2.presign_url("PUT", &r2_key, 900);
-                        put_jobs.push((url, name, bytes));
-                    }
-                }
-                let job_refs: Vec<(&str, &str, &str, &[u8])> = put_jobs
-                    .iter()
-                    .map(|(url, name, bytes)| {
-                        (url.as_str(), *name, "application/octet-stream", *bytes)
-                    })
-                    .collect();
-                self.put_batch_concurrent(&job_refs)?;
-                uploaded += job_refs.len();
-                let manifest_key = format!("{project}/manifest.json");
-                r2.put_object(&self.agent, &manifest_key, &manifest_bytes)?;
-                format!("r2://{project}/manifest.json")
-            }
-            DatasetTransport::WattPresign {
-                presign_url,
-                auth_header,
-            } => {
-                let mut req_objs = Vec::with_capacity(shards.len() + 1);
-                for (i, &(name, bytes)) in shards.iter().enumerate() {
-                    req_objs.push(PresignObjectReq {
-                        key: name,
-                        sha256: &digests[i],
-                        bytes: bytes.len() as u64,
-                        content_type: "application/octet-stream",
-                        overwrite: false,
-                    });
-                }
-                req_objs.push(PresignObjectReq {
-                    key: "manifest.json",
-                    sha256: &manifest_sha256,
-                    bytes: manifest_bytes.len() as u64,
-                    content_type: "application/json",
-                    overwrite: true,
-                });
-
-                let resp = self.request_presign(presign_url, auth_header, project, &req_objs)?;
-                let mut manifest_put_url: Option<&str> = None;
-                let mut shard_jobs: Vec<(&str, &str, &str, &[u8])> = Vec::new();
-                for obj in &resp.objects {
-                    if obj.key == "manifest.json" {
-                        if obj.status == "upload" {
-                            let url = obj.put_url.as_deref().ok_or_else(|| {
-                                "presign returned status=upload for manifest.json without put_url"
-                                    .to_string()
-                            })?;
-                            manifest_put_url = Some(url);
-                        }
-                        continue;
-                    }
-                    if obj.status == "exists" {
-                        deduped += 1;
-                    } else if obj.status == "upload" {
-                        let url = obj.put_url.as_deref().ok_or_else(|| {
-                            format!(
-                                "presign returned status=upload for `{}` without put_url",
-                                obj.key
-                            )
-                        })?;
-                        let (_, payload) = shards
-                            .iter()
-                            .find(|&&(n, _)| n == obj.key)
-                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        shard_jobs.push((
-                            url,
-                            obj.key.as_str(),
-                            "application/octet-stream",
-                            *payload,
-                        ));
-                    } else {
-                        return Err(format!(
-                            "presign returned unexpected status `{}` for `{}`",
-                            obj.status, obj.key
-                        ));
-                    }
-                }
-                self.put_batch_concurrent(&shard_jobs)?;
-                uploaded += shard_jobs.len();
-                if let Some(murl) = manifest_put_url {
-                    self.put_presigned_url(
-                        murl,
-                        "manifest.json",
-                        "application/json",
-                        &manifest_bytes,
-                    )?;
-                }
-                resp.manifest_url
-                    .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
-            }
-        };
-
-        Ok(R2PublishReport {
-            manifest_url,
-            dataset_hash_prefix,
-            shards_uploaded: uploaded,
-            shards_deduped: deduped,
-            manifest,
-        })
     }
 }
 
@@ -1419,19 +1224,6 @@ pub struct DatasetManifest {
 }
 
 impl DatasetManifest {
-    /// Append or replace a shard by name (e.g. daily `20261201.wt02.zst` delta),
-    /// rejecting any sealed `*lockbox*` or unsafe path name.
-    pub fn append_shard(&mut self, shard: DatasetShard, now_ms: i64) -> Result<(), String> {
-        DatasetCache::validate_shard_name(&shard.name)?;
-        if let Some(existing) = self.shards.iter_mut().find(|s| s.name == shard.name) {
-            *existing = shard;
-        } else {
-            self.shards.push(shard);
-        }
-        self.updated_ms = now_ms;
-        Ok(())
-    }
-
     /// Enforce both PII-scrub attestation and sealed-lockbox exclusion before R2 upload.
     pub fn validate_for_upload(&self) -> Result<(), String> {
         if !self.pii_scrubbed {
@@ -1666,28 +1458,15 @@ mod tests {
         assert!(manifest.validate_for_upload().is_err());
         manifest.pii_scrubbed = true;
         manifest.scrub_policy = "no-pii-v1".into();
-        assert!(manifest
-            .append_shard(
-                DatasetShard {
-                    name: "lockbox.wt02.zst".into(),
-                    sha256: "abc".into(),
-                    bytes: 100,
-                    r2_key: "shreddys/lockbox.wt02.zst".into(),
-                },
-                1000
-            )
-            .is_err());
-        manifest
-            .append_shard(
-                DatasetShard {
-                    name: "20261201.wt02.zst".into(),
-                    sha256: "deadbeef".into(),
-                    bytes: 4096,
-                    r2_key: "shreddys/20261201.wt02.zst".into(),
-                },
-                1000,
-            )
-            .expect("daily delta shard accepted");
+        let shard = |name: &str| DatasetShard {
+            name: name.into(),
+            sha256: "deadbeef".into(),
+            bytes: 4096,
+            r2_key: format!("shreddys/{name}"),
+        };
+        manifest.shards.push(shard("lockbox.wt02.zst"));
+        assert!(manifest.validate_for_upload().is_err());
+        manifest.shards[0] = shard("20261201.wt02.zst");
         assert!(manifest.validate_for_upload().is_ok());
         assert_eq!(manifest.shards.len(), 1);
     }
@@ -1717,7 +1496,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            for stream in listener.incoming().take(1) {
                 let mut s = stream.unwrap();
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 2048];
@@ -1768,172 +1547,7 @@ mod tests {
             access_key_id: "AKIA".into(),
             secret_access_key: "SEC".into(),
         };
-        let pubr = R2Publisher::new(r2);
-        let rep = pubr
-            .publish_shards("worth", "no-pii-v1", &[("20261201.wt02", b"hello")])
-            .expect("publish deduped");
-        assert_eq!(rep.shards_deduped, 1);
-        assert_eq!(rep.shards_uploaded, 0);
-        assert_eq!(rep.manifest_url, "r2://worth/manifest.json");
-        let _ = srv.join();
-    }
-
-    #[test]
-    fn keyless_presign_publisher_and_incremental_dataset_honor_wire_contract() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let presign_calls = Arc::new(AtomicUsize::new(0));
-        let put_calls = Arc::new(AtomicUsize::new(0));
-        let ps_srv = Arc::clone(&presign_calls);
-        let put_srv = Arc::clone(&put_calls);
-        let base_srv = base.clone();
-
-        // Expected HTTP requests:
-        // Test A (publish_shards with 2 shards: s1=exists, s2=upload, manifest=upload):
-        //   1 POST /v1/datasets/presign + 1 PUT s2 + 1 PUT manifest.json = 3 reqs
-        // Test B (IncrementalDataset Run 1: day1 sealed=upload, day2 open=upload, manifest=upload):
-        //   1 POST /v1/datasets/presign + 3 PUTs = 4 reqs
-        // Test C (IncrementalDataset Run 2: day1 sealed=skipped locally, day2 open grown=upload, manifest=upload):
-        //   1 POST /v1/datasets/presign (ONLY day2 + manifest!) + 2 PUTs = 3 reqs
-        // Total = 10 reqs
-        let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(3) {
-                let mut s = stream.unwrap();
-                let mut req_bytes = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                loop {
-                    let n = s.read(&mut chunk).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req_bytes.extend_from_slice(&chunk[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
-                            for line in hdr.lines() {
-                                if let Some(v) = line
-                                    .strip_prefix("Content-Length:")
-                                    .or_else(|| line.strip_prefix("content-length:"))
-                                {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if req_bytes.len() >= he + content_len {
-                            break;
-                        }
-                    }
-                }
-                let he = header_end.unwrap_or(req_bytes.len());
-                let hdr_str = String::from_utf8_lossy(&req_bytes[..he]);
-                let first = hdr_str.lines().next().unwrap_or("");
-                let body_bytes = &req_bytes[he..];
-
-                if first.starts_with("POST /v1/datasets/presign") {
-                    assert!(
-                        hdr_str.contains("Bearer watt_test_key"),
-                        "missing Bearer auth header"
-                    );
-                    let call_idx = ps_srv.fetch_add(1, Ordering::Relaxed);
-                    let req_json: serde_json::Value =
-                        serde_json::from_slice(body_bytes).expect("valid presign JSON");
-                    let project = req_json["project"].as_str().unwrap();
-                    let objs = req_json["objects"].as_array().unwrap();
-
-                    // Verify manifest.json always has overwrite=true
-                    let man = objs
-                        .iter()
-                        .find(|o| o["key"] == "manifest.json")
-                        .expect("manifest.json in presign batch");
-                    assert_eq!(man["overwrite"], true);
-                    assert_eq!(man["content_type"], "application/json");
-
-                    // In Test C (call_idx == 2), sealed day1 MUST NOT be in the presign request!
-                    if call_idx == 2 {
-                        assert!(
-                            !objs.iter().any(|o| o["key"] == "20261130.wt02"),
-                            "sealed partition must not appear in presign request"
-                        );
-                    }
-
-                    let mut resp_objs = Vec::new();
-                    for o in objs {
-                        let key = o["key"].as_str().unwrap();
-                        if call_idx == 0 && key == "20261129.wt02" {
-                            resp_objs.push(serde_json::json!({
-                                "key": key,
-                                "status": "exists",
-                                "put_url": serde_json::Value::Null
-                            }));
-                        } else {
-                            resp_objs.push(serde_json::json!({
-                                "key": key,
-                                "status": "upload",
-                                "put_url": format!("{base_srv}/r2-put/{project}/{key}")
-                            }));
-                        }
-                    }
-                    let resp_body = serde_json::json!({
-                        "project": project,
-                        "manifest_url": format!("r2://{project}/manifest.json"),
-                        "expires_in_secs": 600,
-                        "objects": resp_objs
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                } else if first.starts_with("PUT /r2-put/") {
-                    put_srv.fetch_add(1, Ordering::Relaxed);
-                    let _ = s.write_all(
-                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                    );
-                }
-            }
-        });
-
-        let pubr = R2Publisher::from_watt(&base, "watt_test_key");
-        assert!(pubr.is_keyless());
-
-        // Guard: *lockbox* rejected locally BEFORE any HTTP call!
-        assert!(pubr
-            .publish_shards("shreddys", "no-pii-v1", &[("lockbox.wt02", b"secret")])
-            .is_err());
-        assert_eq!(presign_calls.load(Ordering::Relaxed), 0);
-
-        // Test A: keyless publish_shards (1 exists -> skipped, 1 upload -> PUT, manifest -> PUT)
-        let rep = pubr
-            .publish_shards(
-                "shreddys",
-                "no-pii-v1",
-                &[
-                    ("20261129.wt02", b"already-in-r2"),
-                    ("20261201.wt02", b"brand-new-shard"),
-                ],
-            )
-            .expect("keyless publish_shards");
-        assert_eq!(rep.shards_deduped, 1);
-        assert_eq!(rep.shards_uploaded, 1);
-        assert_eq!(rep.manifest_url, "r2://shreddys/manifest.json");
-        assert_eq!(presign_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(put_calls.load(Ordering::Relaxed), 2); // 1 shard + 1 manifest.json
-
+        assert!(r2.head_object_matches(&ureq::Agent::new(), "worth/20261201.wt02", 5));
         let _ = srv.join();
     }
 
@@ -1973,7 +1587,7 @@ mod tests {
         // 1 PUT for manifest.json, and 1 failing POST returning 400 with custom JSON error body.
         // Total = 6 requests.
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(6) {
+            for stream in listener.incoming().take(5) {
                 let mut s = stream.unwrap();
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -2078,29 +1692,49 @@ mod tests {
         });
 
         let pubr = R2Publisher::from_watt(&base, "watt_test_key").with_max_concurrency(4);
-        let owned: Vec<(String, Vec<u8>)> = (0..260)
-            .map(|i| {
-                (
-                    format!("shard_{i:03}.wt02"),
-                    format!("payload-{i}").into_bytes(),
-                )
-            })
-            .collect();
-        let refs: Vec<(&str, &[u8])> = owned
+        let DatasetTransport::WattPresign {
+            presign_url,
+            auth_header,
+        } = &pubr.transport
+        else {
+            unreachable!("from_watt is keyless")
+        };
+        let names: Vec<String> = (0..260).map(|i| format!("shard_{i:03}.wt02")).collect();
+        let obj = |key: &'static str| PresignObjectReq {
+            key,
+            sha256: "00",
+            bytes: 1,
+            content_type: "application/json",
+            overwrite: true,
+        };
+        let mut objs: Vec<PresignObjectReq<'_>> = names
             .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .map(|n| PresignObjectReq { key: n, ..obj("") })
             .collect();
-        let rep = pubr
-            .publish_shards("shreddys", "no-pii-v1", &refs)
-            .expect("chunked + retried publish succeeds");
+        objs.push(obj("manifest.json"));
+        let resp = pubr
+            .request_presign(presign_url, auth_header, "shreddys", &objs)
+            .expect("chunked presign succeeds");
         assert_eq!(presign_batches.load(Ordering::SeqCst), 2);
+        assert_eq!(resp.objects.len(), 261);
+        let url = resp
+            .objects
+            .iter()
+            .find(|o| o.key == "shard_000.wt02")
+            .and_then(|o| o.put_url.clone())
+            .expect("shard_000 uploads");
+        pubr.put_presigned_url(
+            &url,
+            "shard_000.wt02",
+            "application/octet-stream",
+            b"payload-0",
+        )
+        .expect("a transient 500 is retried");
         assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(rep.shards_uploaded, 1);
-        assert_eq!(rep.shards_deduped, 259);
 
         // Verify HTTP 400 response body is surfaced in error string!
         let err_400 = pubr
-            .publish_shards("bad-project", "no-pii-v1", &[("a.wt02", b"123")])
+            .request_presign(presign_url, auth_header, "bad-project", &objs[..1])
             .unwrap_err();
         assert!(
             err_400.contains("HTTP 400") && err_400.contains("quota exceeded"),
