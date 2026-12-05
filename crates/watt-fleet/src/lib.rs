@@ -4,12 +4,50 @@
 //!
 //! The entity is a namespaced id ([`node`], [`job`], [`pair`]), so node, job and (job, node)
 //! pair events coexist; global records (`FleetTick`) go on the project's `.global(..)` stream.
+//!
+//! # Rows (JSON Lines)
+//!
+//! The fleet never links this SDK: Mission Control writes raw rows, one JSON object per line,
+//! into `*.jsonl` files, and a project's sync binary ([`load_jsonl`], `watt::rows_main`) turns
+//! them into the tape. A row has:
+//!
+//! - `kind` (required): a [`Kind`] variant name, e.g. `"AgentStep"`;
+//! - `ts_ms` (required): integer Unix milliseconds;
+//! - the entity, exactly one of `"node":"<id>"`, `"job":"<id>"`, `"pair":"<job>@<node>"`
+//!   (hashed by [`node`], [`job`], [`pair`]); a `FleetTick` row has none (global stream);
+//! - `want` (optional): the string id of a `place_job` candidate set (the group);
+//! - any [`FleetEvent`] field by its name; enums as variant names (`"gpu":"Cuda"`,
+//!   `"profile":"Balanced"`, `"role":"BothAi"`, `"end":"NoChange"`); absent or `null` = `None`.
+//!
+//! Unknown fields are ignored (an exporter may run ahead of the SDK); blank lines are skipped.
+//! A directory means its `*.jsonl` files sorted by name, so name files by time
+//! (`2026-12-04T10.jsonl`). Rows load in file order; keep each entity's rows in time order.
+//! One example per kind:
+//!
+//! ```text
+//! {"kind":"NodeOnline","ts_ms":1780000000000,"node":"n1","gpu":"Cuda","vram_mb":24576,"mem_mb":65536}
+//! {"kind":"NodeSample","ts_ms":1780000001000,"node":"n1","gpu":"Cuda","gpu_temp_c":64.5,"gpu_util_pct":91,"vram_used_pct":70,"vram_mb":24576,"mem_mb":65536,"power_w":310,"owner_load":0.05,"hid":0,"jitter_ms":1.2,"on_ac":true,"usd_hr":0.42,"pearl_rate":1.1,"rx_rate":0,"embed_rate":120,"decide_rate":0,"chat_tok_s":0}
+//! {"kind":"AgentStep","ts_ms":1780000002000,"node":"n1","profile":"Balanced","applied":true,"propensity":0.62,"net_usd":0.0031,"live_profile":"Balanced","p_full_mine":0.1,"p_balanced":0.62,"p_serve_first":0.08,"p_efficiency70":0.05,"p_stealth35":0.05,"p_battery_eco":0.04,"p_autonomous_disconnect":0.03,"p_emergency_shed":0.03}
+//! {"kind":"RoleStep","ts_ms":1780000003000,"node":"n1","role":"Embed","applied":true,"propensity":0.7,"live_role":"Embed","p_mine":0.1,"p_embed":0.7,"p_decide":0.1,"p_both_ai":0.05,"p_sandbox":0.05}
+//! {"kind":"JobQueued","ts_ms":1780000004000,"job":"j1","ask_memory_mib":2048,"ask_disk_gib":10,"gpu_want":"Cuda","yields":true}
+//! {"kind":"JobWanted","ts_ms":1780000005000,"node":"n1","want":"n1#7"}
+//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j1@n1","want":"n1#7","chosen":true,"propensity":0.8,"dataset_warm":true}
+//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j2@n1","want":"n1#7","chosen":false,"propensity":0.2,"dataset_warm":false}
+//! {"kind":"JobHanded","ts_ms":1780000006000,"job":"j1","wait_ms":2000}
+//! {"kind":"JobRefused","ts_ms":1780000006500,"job":"j2"}
+//! {"kind":"ShieldFired","ts_ms":1780000007000,"node":"n1"}
+//! {"kind":"ThermalTrip","ts_ms":1780000008000,"node":"n1","gpu_temp_c":91}
+//! {"kind":"OwnerStop","ts_ms":1780000009000,"node":"n1","owner_load":0.8}
+//! {"kind":"JobEnded","ts_ms":1780000010000,"job":"j1","end":"Done","run_ms":4000,"wait_ms":2000,"job_usd":0.012}
+//! {"kind":"NodeOffline","ts_ms":1780000011000,"node":"n1"}
+//! {"kind":"FleetTick","ts_ms":1780000012000,"online_nodes":1,"embed_queue":3,"decide_queue":0,"embed_wait_ms":1500,"decide_wait_ms":0,"sandbox_gpu_queue":0,"net_usd":0.004,"some_future_field":"ignored"}
+//! ```
 
-use watt::__private::EventEntity;
-use watt::{Category, Event};
+mod jsonl;
+pub use jsonl::load_jsonl;
 
 /// What happened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Category)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, watt::Category, serde::Deserialize)]
 pub enum Kind {
     /// Raw node telemetry (`pod.*`, `work.*.rate`, `usd_hr`, hid, jitter, `on_ac`).
     #[default]
@@ -38,7 +76,7 @@ pub enum Kind {
 }
 
 /// A node's GPU backend (or a job's GPU ask).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
 pub enum Gpu {
     None,
     Cuda,
@@ -48,7 +86,7 @@ pub enum Gpu {
 
 /// A node's Outer Loop role, in the Gen 4 placer's action order (`node_role` head:
 /// mine, embed, decide, both_ai, sandbox).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
 pub enum Role {
     Mine,
     Embed,
@@ -67,7 +105,7 @@ pub const ROLES: [Role; 5] = [
 ];
 
 /// An edge agent's Inner Loop profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
 pub enum Profile {
     FullMine,
     Balanced,
@@ -92,7 +130,7 @@ pub const PROFILES: [Profile; 8] = [
 ];
 
 /// How a job ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
 pub enum End {
     Done,
     NoChange,
@@ -102,7 +140,7 @@ pub enum End {
 }
 
 /// One fleet tape row. Every field is optional: each kind sets the ones it carries.
-#[derive(Clone, Debug, Default, Event)]
+#[derive(Clone, Debug, Default, watt::Event, serde::Deserialize)]
 pub struct FleetEvent {
     #[watt(entity)]
     pub id: u64,
@@ -110,9 +148,9 @@ pub struct FleetEvent {
     pub ts_ms: i64,
     #[watt(kind)]
     pub kind: Kind,
-    /// The `want` id: the candidate set of one `place_job` decision.
+    /// The `want` id: the candidate set of one `place_job` decision (hashed by the derive).
     #[watt(group)]
-    pub want: Option<u64>,
+    pub want: Option<String>,
     // Node telemetry.
     pub gpu: Option<Gpu>,
     pub gpu_temp_c: Option<f32>,
@@ -181,17 +219,17 @@ pub struct FleetEvent {
 /// Entity id of node `id`.
 #[must_use]
 pub fn node(id: &str) -> u64 {
-    EventEntity::entity_id(&format!("node:{id}"))
+    watt::__private::EventEntity::entity_id(&format!("node:{id}"))
 }
 
 /// Entity id of job `id`.
 #[must_use]
 pub fn job(id: &str) -> u64 {
-    EventEntity::entity_id(&format!("job:{id}"))
+    watt::__private::EventEntity::entity_id(&format!("job:{id}"))
 }
 
 /// Entity id of the (job, node) pair of a `JobOffer`.
 #[must_use]
 pub fn pair(job: &str, node: &str) -> u64 {
-    EventEntity::entity_id(&format!("pair:{job}@{node}"))
+    watt::__private::EventEntity::entity_id(&format!("pair:{job}@{node}"))
 }

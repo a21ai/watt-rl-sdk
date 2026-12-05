@@ -75,6 +75,67 @@ fn committed_spec_json_is_current() {
     assert_eq!(
         committed.trim_end(),
         spec.to_json(),
-        "regenerate: cargo run -p watt-ampere > {path}"
+        "regenerate: cargo run -q -p watt-ampere -- --print-spec > {path}"
     );
+}
+
+fn local(rows: &[String], dir: &std::path::Path) -> Result<String, String> {
+    let mut args = vec!["--local".to_string()];
+    args.extend_from_slice(rows);
+    args.push(dir.display().to_string());
+    watt::rows_cli(
+        &args,
+        watt_ampere::project,
+        watt_fleet::load_jsonl,
+        "WATT_FLEET_ROWS",
+    )
+}
+
+/// The synthetic tape as Mission Control's JSON Lines rows builds through `--local` with every
+/// head labelled (no warning line) and Ampere's pinned spec.
+#[test]
+fn local_from_jsonl_rows_labels_every_head() {
+    let dir = std::env::temp_dir().join(format!("watt_ampere_rows_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = String::new();
+    for e in tape() {
+        let name = if e.id == node("a") { "a" } else { "b" };
+        text += &format!(
+            r#"{{"kind":"{:?}","ts_ms":{},"node":"{name}""#,
+            e.kind, e.ts_ms
+        );
+        let fields = [("usd_hr", e.usd_hr), ("gpu_temp_c", e.gpu_temp_c)];
+        for (k, v) in fields
+            .iter()
+            .chain(&[("propensity", e.propensity), ("net_usd", e.net_usd)])
+        {
+            if let Some(v) = v {
+                text += &format!(r#","{k}":{v}"#);
+            }
+        }
+        if let (Some(p), Some(a)) = (e.profile, e.applied) {
+            text += &format!(r#","profile":"{p:?}","applied":{a}"#);
+        }
+        text += "}\n";
+    }
+    let rows = dir.join("rows.jsonl");
+    std::fs::write(&rows, text).unwrap();
+    let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
+    assert_eq!(
+        out,
+        format!("{} records, spec d6f4a7c190317b72", tape().len())
+    );
+    assert!(dir.join("tape/spec.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The every-kind fixture (a directory argument) loads, and is refused with the reason: its 16
+/// rows are too few for a train/val/lockbox split.
+#[test]
+fn local_from_fixture_dir_says_why() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../watt-fleet/tests/fixtures");
+    let dir = std::env::temp_dir().join(format!("watt_ampere_fixture_{}", std::process::id()));
+    let e = local(&[fixtures.to_string()], &dir).unwrap_err();
+    assert!(e.contains("need at least 3 (train, val, lockbox)"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

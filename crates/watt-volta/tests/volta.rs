@@ -36,16 +36,16 @@ fn fleet() -> (Vec<FleetEvent>, Vec<FleetEvent>) {
             if (step + n) % 16 == 0 {
                 rows.push(ev(node(&nid), ts + 5 * MIN, Kind::NodeOffline));
             }
-            let want = Some(node(&nid) ^ step as u64);
+            let want = Some(format!("{nid}.{step}"));
             rows.push(FleetEvent {
-                want,
+                want: want.clone(),
                 ..ev(node(&nid), ts, Kind::JobWanted)
             });
             for k in 0..2 {
                 let jid = format!("j{step}.{n}.{k}");
                 let handed = k == 0;
                 rows.push(FleetEvent {
-                    want,
+                    want: want.clone(),
                     chosen: Some(handed),
                     propensity: Some(if handed { 0.7 } else { 0.3 }),
                     dataset_warm: Some(k == 1),
@@ -101,7 +101,7 @@ fn spec_is_pinned_and_spec_json_current() {
     assert_eq!(
         file.trim_end(),
         spec.to_json(),
-        "regenerate: cargo run -q -p watt-volta > crates/watt-volta/spec.json"
+        "regenerate: cargo run -q -p watt-volta -- --print-spec > crates/watt-volta/spec.json"
     );
 }
 

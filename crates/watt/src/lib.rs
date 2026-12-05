@@ -364,21 +364,103 @@ pub fn cli<E: Event>(
     if let [flag, file, dir] = args {
         if flag == "--local" {
             let rows = load(file)?;
-            let (spec, tape) = project(&rows).build_local(dir.as_ref())?;
-            let spec_path = std::path::Path::new(dir).join("spec.json");
-            std::fs::write(&spec_path, spec.to_json())
-                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-            let mut out = format!("{} records, spec {}", tape.n_records(), spec.version_id());
-            for h in label_summary(&spec, &rows, tape.last_ts_ms)? {
-                if let Some(w) = h.warning {
-                    out.push_str(&format!("\nwarning: {}: {w}", h.head));
-                }
-            }
-            return Ok(out);
+            let built = project(&rows).build_local(dir.as_ref())?;
+            return local_report(dir.as_ref(), &built, &rows);
         }
     }
     let synced = project(&fetch()?).sync()?;
     Ok(format!("dataset {}", synced.dataset.version_id))
+}
+
+/// Write `spec.json` next to a `--local` tape under `dir`; the `<n> records, spec <version>`
+/// line and a `warning: <head>: ..` line per [`label_summary`] warning over `rows`.
+fn local_report<E: Event>(
+    dir: &std::path::Path,
+    (spec, tape): &(ProjectSpec, BuiltTape),
+    rows: &[E],
+) -> Result<String, String> {
+    let spec_path = dir.join("spec.json");
+    std::fs::write(&spec_path, spec.to_json())
+        .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+    let mut out = format!("{} records, spec {}", tape.n_records(), spec.version_id());
+    for h in label_summary(spec, rows, tape.last_ts_ms)? {
+        if let Some(w) = h.warning {
+            out.push_str(&format!("\nwarning: {}: {w}", h.head));
+        }
+    }
+    Ok(out)
+}
+
+/// A project over row files, with a global stream: `(entity events, global events)`.
+pub type RowsProject<'a, E> = Project<&'a [E], Global<&'a [E]>>;
+
+/// Reads row paths (files or directories) into `(entity events, global events)`.
+pub type LoadRows<E> = fn(&[std::path::PathBuf]) -> Result<(Vec<E>, Vec<E>), String>;
+
+/// The whole `main` of a project fed by row files (an exporter writes them; nothing links
+/// this SDK): see [`rows_cli`]; prints its line.
+///
+/// # Errors
+/// See [`rows_cli`].
+pub fn rows_main<E: Event>(
+    project: impl for<'a> Fn(&'a [E], &'a [E]) -> RowsProject<'a, E>,
+    load: LoadRows<E>,
+    env: &str,
+) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("{}", rows_cli(&args, project, load, env)?);
+    Ok(())
+}
+
+/// [`rows_main`] over explicit arguments; `load` reads row paths (files or directories) into
+/// `(entity events, global events)`:
+///
+/// - `--local <paths..> <out_dir>`: build the tape and `spec.json` under `out_dir`, offline;
+///   returns [`cli`]'s `--local` lines (label warnings are over the entity events);
+/// - `--sync [<paths..>]`: build and sync (`WATT_*` / R2 configuration as [`Project::sync`]);
+///   no paths = the paths in `$env` (`:`-separated); no arguments at all = `--sync`;
+/// - `--print-spec`: the spec JSON (no rows read).
+///
+/// # Errors
+/// A bad flag, missing paths, or loading, building or syncing failed.
+pub fn rows_cli<E: Event>(
+    args: &[String],
+    project: impl for<'a> Fn(&'a [E], &'a [E]) -> RowsProject<'a, E>,
+    load: LoadRows<E>,
+    env: &str,
+) -> Result<String, String> {
+    let usage = || {
+        format!("usage: --local <rows.jsonl|dir>.. <out_dir> | --sync [<rows.jsonl|dir>..] (default ${env}) | --print-spec")
+    };
+    let paths = |a: &[String]| a.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+    match (
+        args.first().map(String::as_str),
+        args.get(1..).unwrap_or_default(),
+    ) {
+        (Some("--print-spec"), []) => Ok(project(&[], &[]).spec::<E>(0)?.to_json()),
+        (Some("--local"), [rows @ .., dir]) if !rows.is_empty() => {
+            let (events, global) = load(&paths(rows))?;
+            let built = project(&events, &global).build_local(dir.as_ref())?;
+            local_report(dir.as_ref(), &built, &events)
+        }
+        (None | Some("--sync"), rows) => {
+            let rows = if rows.is_empty() {
+                let list = std::env::var(env)
+                    .map_err(|_| format!("no rows: pass paths or set ${env}\n{}", usage()))?;
+                list.split(':')
+                    .filter(|p| !p.is_empty())
+                    .map(Into::into)
+                    .collect()
+            } else {
+                paths(rows)
+            };
+            let (events, global) = load(&rows)?;
+            let synced = project(&events, &global).sync()?;
+            let (n, g, v) = (events.len(), global.len(), synced.dataset.version_id);
+            Ok(format!("{n} events, {g} global: dataset {v}"))
+        }
+        _ => Err(usage()),
+    }
 }
 
 /// Every head's labels per entity (entity id order, events in stream order), computed exactly
