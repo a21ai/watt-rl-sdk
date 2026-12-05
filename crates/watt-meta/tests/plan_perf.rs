@@ -109,6 +109,9 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// gave before #73's speed-up (pinned: same seed, same bits). Re-pinned from
 /// (0xf57b_9b8f_d711_9d14, 0x330e_6f91_645a_2121) by removing `RunRecord::next` (the stream's
 /// `Debug` text loses the field; the spec loses its slots, so a new synthetic champion scores).
+/// Then from 3869b0fe43d2de58 the sweep moved only by Meta's draws: sampled from the
+/// champion's own policy (each factor by its softmax), was ε-greedy at the spec's
+/// `explore_eps` (0.3); the stream is unchanged.
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -119,7 +122,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0x62f3_c257_a693_7529, 0x3869_b0fe_43d2_de58),
+        (0x62f3_c257_a693_7529, 0x4ce4_789b_3e46_0714),
         "{got:x?}"
     );
 }

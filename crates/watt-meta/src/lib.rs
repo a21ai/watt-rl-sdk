@@ -60,7 +60,9 @@ use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 /// model's to learn, with no stop rule or curve feature written here. Its live path is the
 /// curve-blind heuristic, copied onto each `EpochEnd`.
 ///
-/// `explore(0.3)`: the planner's sweep epsilon, read from the spec (`explore_eps`).
+/// No `explore`: Meta's proposals are draws from its own policy (`Proposer`: each factor's
+/// choice with its probability under the act head), so the spec carries no exploration
+/// constant for them.
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     fn all<C: Category>() -> Vec<C> {
@@ -118,5 +120,4 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         )
         .propensity("propensity")
         .latency(ms(1000))
-        .explore(0.3)
 }

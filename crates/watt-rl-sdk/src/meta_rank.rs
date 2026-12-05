@@ -35,6 +35,9 @@
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
 use crate::rng::Rng;
+
+mod mixture;
+pub use mixture::{mixture_sweep, Chooser, MixturePick, MixtureSweep};
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
 pub use watt_train_schema::meta::Available;
@@ -595,39 +598,58 @@ pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
 /// Sample a factored act ε-greedily, one factor at a time, with its exact probability.
 ///
 /// Factor `j` takes its argmax with probability `1 − eps` and a uniform choice with probability
-/// `eps`: `p(c) = (1 − eps)·[c = argmax] + eps / n`. `effective(j, c, picked)` maps a raw choice
-/// to the one the job trains as, given the factors already picked; a factor's probability sums
-/// `p` over the raw choices with the same effective choice. Returns the effective choices, their
-/// joint probability and each factor's given those before it. `eps` is clamped to `0..=1`.
+/// `eps`: `p(c) = (1 − eps)·[c = argmax] + eps / n` ([`sample_factored_from`] with that
+/// distribution). `effective(j, c, picked)` maps a raw choice to the one the job trains as,
+/// given the factors already picked; a factor's probability sums `p` over the raw choices with
+/// the same effective choice. Returns the effective choices, their joint probability and each
+/// factor's given those before it. `eps` is clamped to `0..=1`.
 pub fn sample_factored(
     scores: &[&[f32]],
     eps: f64,
     rng: &mut Rng,
-    mut effective: impl FnMut(usize, usize, &[usize]) -> usize,
+    effective: impl FnMut(usize, usize, &[usize]) -> usize,
 ) -> FactoredDraw {
     let eps = if eps.is_finite() {
         eps.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let mut picked = Vec::with_capacity(scores.len());
-    let mut propensities = Vec::with_capacity(scores.len());
+    let dists: Vec<Vec<f64>> = scores
+        .iter()
+        .map(|s| {
+            let (n, greedy) = (s.len(), argmax(s));
+            (0..n)
+                .map(|c| (1.0 - eps) * f64::from(u8::from(c == greedy)) + eps / n as f64)
+                .collect()
+        })
+        .collect();
+    sample_factored_from(&dists, rng, effective)
+}
+
+/// Sample a factored act from per-factor distributions, one factor at a time, with its exact
+/// probability: factor `j` draws raw choice `c` with probability `dists[j][c]` (one uniform
+/// draw, inverse CDF), and `effective(j, c, picked)` maps it to the choice the job trains as
+/// given the factors already picked; the factor's probability sums `dists[j]` over the raw
+/// choices with the same effective choice. An empty factor picks 0 with probability 1.
+pub fn sample_factored_from<D: AsRef<[f64]>>(
+    dists: &[D],
+    rng: &mut Rng,
+    mut effective: impl FnMut(usize, usize, &[usize]) -> usize,
+) -> FactoredDraw {
+    let mut picked = Vec::with_capacity(dists.len());
+    let mut propensities = Vec::with_capacity(dists.len());
     let mut joint = 1.0;
-    for (j, s) in scores.iter().enumerate() {
-        let n = s.len();
-        if n == 0 {
+    for (j, d) in dists.iter().enumerate() {
+        let d = d.as_ref();
+        if d.is_empty() {
             picked.push(0);
             propensities.push(1.0);
             continue;
         }
-        let greedy = argmax(s);
-        let raw = crate::rank::epsilon_greedy(greedy, n, eps, rng).map_or(greedy, |(c, _)| c);
-        let p = |c: usize| (1.0 - eps) * f64::from(u8::from(c == greedy)) + eps / n as f64;
+        let raw = inverse_cdf(d, unit_f64(rng));
         let eff = effective(j, raw, &picked);
-        let pf = (0..n)
-            .filter(|&c| effective(j, c, &picked) == eff)
-            .map(p)
-            .sum::<f64>();
+        let classes: Vec<usize> = (0..d.len()).map(|c| effective(j, c, &picked)).collect();
+        let pf = class_mass(d, &classes, eff);
         joint *= pf;
         propensities.push(pf);
         picked.push(eff);
@@ -637,6 +659,68 @@ pub fn sample_factored(
         propensity: joint,
         propensities,
     }
+}
+
+/// The probability of effective choice `eff` under `d` (raw choice `c` trains as
+/// `classes[c]`): its raw choices' mass over the whole (exactly 1 when every choice collapses
+/// into it).
+fn class_mass(d: &[f64], classes: &[usize], eff: usize) -> f64 {
+    if classes.iter().all(|&c| c == eff) {
+        return 1.0;
+    }
+    let (mut hit, mut all) = (0.0, 0.0);
+    for (&p, &c) in d.iter().zip(classes) {
+        all += p;
+        if c == eff {
+            hit += p;
+        }
+    }
+    hit / all
+}
+
+/// A uniform draw in `[0, 1)` (53 bits).
+fn unit_f64(rng: &mut Rng) -> f64 {
+    (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The choice whose CDF interval holds `u`: the first `c` with `Σ_{i≤c} d[i] > u·Σ d`; the last
+/// choice with mass when rounding leaves `u` past the end.
+fn inverse_cdf(d: &[f64], u: f64) -> usize {
+    let total: f64 = d.iter().sum();
+    let target = u * total;
+    let mut acc = 0.0;
+    for (c, &p) in d.iter().enumerate() {
+        acc += p;
+        if p > 0.0 && acc > target {
+            return c;
+        }
+    }
+    d.iter().rposition(|&p| p > 0.0).unwrap_or(0)
+}
+
+/// A factor's policy: the softmax of its logits slice (`f64`). A non-finite logit has no mass;
+/// a factor with none finite has no preference (uniform).
+fn factor_policy(logits: &[f32]) -> Vec<f64> {
+    let max = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return vec![1.0 / logits.len() as f64; logits.len()];
+    }
+    let w: Vec<f64> = logits
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                (f64::from(v) - f64::from(max)).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let sum: f64 = w.iter().sum();
+    w.into_iter().map(|x| x / sum).collect()
 }
 
 /// [`sample_factored`]'s draw.
@@ -1217,10 +1301,18 @@ pub fn ranker<'a>(
 
 /// Proposals of the Meta champion's next config for `model` (`<project>/<model>`): its factored act head
 /// (the champion spec's first act with factors) at the model's next decision point, sampled
-/// ε-greedily per factor with `spec.explore_eps` (0 when unset: greedy; [`sample_factored`]),
-/// decoded onto `base`'s knobs ([`set_knob`]). The [`Proposal`] carries the config, the joint
-/// probability of its choices (`propensity`) and each knob's given the knobs before it
-/// (`propensities`, for the per-factor IPS).
+/// from the champion's own policy, factor by factor (Thompson / probability matching: each
+/// factor's choice drawn with its probability under the act head's `softmax(logits / T)` over
+/// that factor's slice, `T` the champion's calibration temperature; [`sample_factored_from`]),
+/// decoded onto `base`'s knobs ([`set_knob`]). No exploration constant: how much Meta explores
+/// is how unsure its policy is. The [`Proposal`] carries the config, the joint probability of
+/// its choices (`propensity`) and each knob's given the knobs before it (`propensities`, for
+/// the per-factor IPS).
+///
+/// The policy head, not the Q head: the softmax is the head's own predictive distribution over
+/// choices, so a draw from it is a posterior-matching draw with an exact propensity; Q values
+/// are point estimates with no spread of their own, and turning them into a distribution
+/// would need a temperature the model does not provide.
 ///
 /// Raw choices whose jobs are the same canonical config ([`job_from_features`]: knobs the
 /// backbone does not read or a `REQUIRES` rule disables are dropped, `distill` is off without a
@@ -1234,16 +1326,29 @@ pub fn ranker<'a>(
 ///
 /// [`Self::new`] replays the ledger and reads the champion's act once at the model's next
 /// decision point ([`ProposeError`] when it cannot); each [`Self::draw`] samples it.
+/// A sweep that mixes Meta's draws with the heuristic's logs [`mixture_sweep`]'s propensities.
 pub struct Proposer<'a> {
     act_def: &'a watt_train_schema::spec::ActDef,
     base: &'a TrainJobSpec,
     /// The base's config at the decision point: every knob no factor carries.
     start: ConfigFeatures,
-    /// The act's outputs, factor after factor.
-    out: Vec<f32>,
-    eps: f64,
+    /// Per factor, the act head's policy over its choices ([`factor_policy`]).
+    dists: Vec<Vec<f64>>,
     /// What the planned project can train against (Mission Control's [`Available`]).
     available: Available,
+    /// Per prefix of effective choices (factors `0..j`), factor `j`'s raw choice → effective
+    /// choice (decoded once per prefix).
+    classes: std::sync::Mutex<HashMap<Vec<usize>, std::sync::Arc<[usize]>>>,
+}
+
+/// Where a config sits in a [`Proposer`]'s act: its effective choice per factor and the
+/// probability of each prefix of them (factors `0..=j`) under the act's draw.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Located {
+    pub(crate) choices: Vec<usize>,
+    pub(crate) prefix: Vec<f64>,
+    /// The probability that a draw is this config (`0` when no choice decodes to it).
+    pub(crate) full: f64,
 }
 
 /// Why [`Proposer::new`] has no proposal. Never a silent fallback: Mission Control writes its
@@ -1282,6 +1387,7 @@ impl std::error::Error for ProposeError {}
 
 impl<'a> Proposer<'a> {
     /// The champion's act outputs for `model`'s next decision ([`Proposer`]).
+    /// `spec.explore_eps` is not read: the draw is the champion's own policy.
     ///
     /// # Errors
     /// [`ProposeError`]: why there is no proposal.
@@ -1311,92 +1417,194 @@ impl<'a> Proposer<'a> {
         let ev = r.event_with(&spec.events, false).map_err(E::Decision)?;
         mind.observe(&ev).map_err(|e| E::Decision(e.to_string()))?;
         let mut out = vec![f32::NAN; act_def.width()];
-        mind.choose(act, entity, &mut out).ok_or(E::NoOutput)?;
+        mind.logits(act, entity, &mut out).ok_or(E::NoOutput)?;
+        let mut at = 0;
+        let dists = act_def
+            .factors
+            .iter()
+            .map(|f| {
+                let s = out.get(at..at + f.choices.len()).unwrap_or(&[]);
+                at += f.choices.len();
+                factor_policy(s)
+            })
+            .collect();
         Ok(Self {
             act_def,
             base,
             start,
-            out,
-            eps: spec.explore_eps.unwrap_or(0.0),
+            dists,
             available,
+            classes: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
-    /// One proposal: the act sampled ε-greedily per factor ([`sample_factored`]), decoded onto
-    /// the base.
-    pub fn draw(&self, rng: &mut Rng) -> Proposal {
-        let (act_def, base, start) = (self.act_def, self.base, &self.start);
-        let mut at = 0;
-        let scores: Vec<&[f32]> = act_def
-            .factors
-            .iter()
-            .map(|f| {
-                let s = self.out.get(at..at + f.choices.len()).unwrap_or(&[]);
-                at += f.choices.len();
-                s
-            })
-            .collect();
-        // The config with factors `0..j` as picked and factor `j` as choice `c`, as it trains.
-        let decode = |picked: &[usize], j: usize, c: usize| {
-            let mut f = start.clone();
-            for (k, def) in act_def.factors.iter().enumerate().take(j + 1) {
-                let choice = if k == j { c } else { picked[k] };
-                if let (Some(knob), Some(name)) =
-                    (def.field.strip_prefix(PICK_PREFIX), def.choices.get(choice))
-                {
-                    set_knob(&mut f, knob, name);
-                }
+    /// The config with factors `0..j` as `picked` and factor `j` as choice `c`, as it trains.
+    fn decode(&self, picked: &[usize], j: usize, c: usize) -> ConfigFeatures {
+        let mut f = self.start.clone();
+        for (k, def) in self.act_def.factors.iter().enumerate().take(j + 1) {
+            let choice = if k == j { c } else { picked[k] };
+            if let (Some(knob), Some(name)) =
+                (def.field.strip_prefix(PICK_PREFIX), def.choices.get(choice))
+            {
+                set_knob(&mut f, knob, name);
             }
-            features_from_job(
-                &job_from_features(base, &f, self.available),
-                start.n_records,
-            )
-        };
-        // Raw choice `c` trains as the first choice whose job is the same canonical config (the
-        // job's backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
-        // (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one. Per
-        // factor, the configs are decoded once (the factors before `j` are fixed while it draws).
-        let mut classes: Option<(usize, Vec<usize>)> = None;
-        let effective = |j: usize, c: usize, picked: &[usize]| {
-            if classes.as_ref().is_none_or(|(k, _)| *k != j) {
-                let configs: Vec<String> = (0..act_def.factors[j].choices.len())
-                    .map(|c| decode(picked, j, c).to_json())
-                    .collect();
-                let first = configs
-                    .iter()
-                    .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
-                    .collect();
-                classes = Some((j, first));
-            }
-            classes
-                .as_ref()
-                .and_then(|(_, first)| first.get(c).copied())
-                .unwrap_or(c)
-        };
-        let draw = sample_factored(&scores, self.eps, rng, effective);
-        let picked = &draw.choices;
-        let n = act_def.factors.len();
-        let features = if n == 0 {
-            start.clone()
-        } else {
-            decode(picked, n - 1, picked[n - 1])
-        };
-        let propensities = KNOBS
-            .iter()
-            .map(|knob| {
-                act_def
-                    .factors
-                    .iter()
-                    .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(*knob))
-                    .map_or(1.0, |j| draw.propensities[j])
-            })
+        }
+        features_from_job(
+            &job_from_features(self.base, &f, self.available),
+            self.start.n_records,
+        )
+    }
+
+    /// Factor `j`'s raw choice → effective choice given the factors `picked` before it: raw
+    /// choice `c` trains as the first choice whose job is the same canonical config (the job's
+    /// backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
+    /// (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one.
+    fn classes(&self, picked: &[usize]) -> std::sync::Arc<[usize]> {
+        let j = picked.len();
+        if let Some(c) = self
+            .classes
+            .lock()
+            .ok()
+            .and_then(|m| m.get(picked).cloned())
+        {
+            return c;
+        }
+        let configs: Vec<String> = (0..self.act_def.factors[j].choices.len())
+            .map(|c| self.decode(picked, j, c).to_json())
             .collect();
-        Proposal {
-            features,
-            propensity: draw.propensity,
-            propensities,
+        let first: std::sync::Arc<[usize]> = configs
+            .iter()
+            .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
+            .collect();
+        if let Ok(mut m) = self.classes.lock() {
+            m.insert(picked.to_vec(), first.clone());
+        }
+        first
+    }
+
+    /// The decoded config of a full choice vector (`start` for an act without factors).
+    fn config(&self, picked: &[usize]) -> ConfigFeatures {
+        match picked.len() {
+            0 => self.start.clone(),
+            n => self.decode(picked, n - 1, picked[n - 1]),
         }
     }
+
+    /// Per knob in [`KNOBS`] order, the factor that chooses it.
+    pub(crate) fn knob_factors(&self) -> [Option<usize>; KNOBS.len()] {
+        KNOBS.map(|knob| {
+            self.act_def
+                .factors
+                .iter()
+                .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(knob))
+        })
+    }
+
+    /// The number of factors.
+    pub(crate) fn factors(&self) -> usize {
+        self.act_def.factors.len()
+    }
+
+    /// The job a proposed config trains as.
+    pub(crate) fn job(&self, f: &ConfigFeatures) -> TrainJobSpec {
+        job_from_features(self.base, f, self.available)
+    }
+
+    /// Per knob in [`KNOBS`] order, factor `per_factor[j]` for the knob factor `j` chooses
+    /// (`1` for a knob the act does not choose).
+    pub(crate) fn per_knob(&self, per_factor: &[f64]) -> Vec<f64> {
+        self.knob_factors()
+            .iter()
+            .map(|j| j.map_or(1.0, |j| per_factor[j]))
+            .collect()
+    }
+
+    /// One proposal: the act sampled from the champion's policy factor by factor
+    /// ([`Proposer`], [`sample_factored_from`]), decoded onto the base.
+    pub fn draw(&self, rng: &mut Rng) -> Proposal {
+        self.draw_located(rng).0
+    }
+
+    /// [`Self::draw`] and where the draw sits in the act.
+    pub(crate) fn draw_located(&self, rng: &mut Rng) -> (Proposal, Located) {
+        let effective = |j: usize, c: usize, picked: &[usize]| {
+            debug_assert_eq!(picked.len(), j);
+            self.classes(picked).get(c).copied().unwrap_or(c)
+        };
+        let draw = sample_factored_from(&self.dists, rng, effective);
+        let features = self.config(&draw.choices);
+        let prefix = draw
+            .propensities
+            .iter()
+            .scan(1.0, |acc, p| {
+                *acc *= p;
+                Some(*acc)
+            })
+            .collect();
+        let proposal = Proposal {
+            features,
+            propensity: draw.propensity,
+            propensities: self.per_knob(&draw.propensities),
+        };
+        let located = Located {
+            choices: draw.choices,
+            prefix,
+            full: draw.propensity,
+        };
+        (proposal, located)
+    }
+
+    /// Where `f` sits in the act ([`Located`]): per factor, the bin of `f`'s knob (else the
+    /// base's; else the first) taken through the same collapse as [`Self::draw`]. `full` is the
+    /// probability of drawing `f` itself: the prefix product when the choices decode to `f`
+    /// ([`same_config`]), else 0.
+    pub(crate) fn locate(&self, f: &ConfigFeatures) -> Located {
+        let mut picked = Vec::with_capacity(self.factors());
+        let mut prefix = Vec::with_capacity(self.factors());
+        let mut cum = 1.0;
+        for (j, def) in self.act_def.factors.iter().enumerate() {
+            let d = &self.dists[j];
+            if d.is_empty() {
+                picked.push(0);
+                prefix.push(cum);
+                continue;
+            }
+            let knob = def.field.strip_prefix(PICK_PREFIX);
+            let raw = knob
+                .and_then(|k| {
+                    bin_knob(&def.choices, f, k).or_else(|| bin_knob(&def.choices, &self.start, k))
+                })
+                .unwrap_or(0);
+            let classes = self.classes(&picked);
+            let eff = classes.get(raw).copied().unwrap_or(raw);
+            let classes: Vec<usize> = (0..d.len())
+                .map(|c| classes.get(c).copied().unwrap_or(c))
+                .collect();
+            cum *= class_mass(d, &classes, eff);
+            prefix.push(cum);
+            picked.push(eff);
+        }
+        let full = if same_config(&self.config(&picked), f) {
+            cum
+        } else {
+            0.0
+        };
+        Located {
+            choices: picked,
+            prefix,
+            full,
+        }
+    }
+}
+
+/// Whether two configs are the same job's config: equal but for the dataset size (Meta decodes
+/// onto the ledger's last size, the heuristic onto the dataset's).
+pub(crate) fn same_config(a: &ConfigFeatures, b: &ConfigFeatures) -> bool {
+    let strip = |f: &ConfigFeatures| ConfigFeatures {
+        n_records: None,
+        ..f.clone()
+    };
+    strip(a) == strip(b)
 }
 
 /// The `RunStarted` of config `c` at `ts_ms` on `last`'s entity, hardware and run context

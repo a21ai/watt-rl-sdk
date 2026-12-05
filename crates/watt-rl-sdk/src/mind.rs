@@ -1373,6 +1373,20 @@ impl Mind {
         })
     }
 
+    /// The policy logits `/ T` of `act` for `entity` into `out` (with or without Q); returns
+    /// the number of choices. A factored act's are every factor's, concatenated: each factor's
+    /// policy is the softmax of its own slice.
+    #[must_use]
+    pub fn logits(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
+        self.read(usize::from(act.0), entity, |m, p, c| {
+            let Out::Choices(n) = m.out else { return None };
+            let n = usize::from(n);
+            let k = n.min(out.len());
+            out[..k].copy_from_slice(&c[p.off..p.off + k]);
+            Some(n)
+        })
+    }
+
     /// The policy `softmax(logits / T)` of `act` for `entity` into `out`; returns the number
     /// of choices.
     #[must_use]

@@ -77,8 +77,11 @@ fn builds_and_every_head_labels() {
     // joint index, so the trainer must advertise `spec::WIDE_JOINT_INDEX`.
     // Then from d98033b1f9da75a7 by removing `next` (the hand-derived change from the model's
     // previous run, a 5-way category input: 82 to 77 slots, 63 to 58 columns). No head read it.
-    assert_eq!(spec.version_id(), "10edbdea836b1948");
-    assert_eq!(spec.explore_eps, Some(0.3));
+    // Then from 10edbdea836b1948 by dropping `.explore(0.3)`: Meta proposes by drawing from its
+    // own policy (`meta_rank::Proposer`), so the spec carries no `explore_eps`; tape and heads
+    // unchanged.
+    assert_eq!(spec.version_id(), "dde56a354961d325");
+    assert_eq!(spec.explore_eps, None);
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (77, 58));
     assert!(spec.events.fields.iter().all(|f| f.name != "next"));
     for f in &spec.acts[0].factors {
@@ -871,24 +874,18 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let reads_only = |f: &ConfigFeatures| reads_only_on(&base, f);
     let mut archs = std::collections::BTreeSet::new();
 
-    // Greedy (ε = 0): deterministic, propensity 1.
-    let mut greedy = spec.clone();
-    greedy.explore_eps = Some(0.0);
-    let (g, p, ps) = draw(&greedy, 1);
-    assert_eq!(p, 1.0);
-    assert!(ps.iter().all(|p| *p == 1.0));
-    assert_eq!(key(&draw(&greedy, 2).0), key(&g));
+    // A draw from the champion's own policy (no ε in the spec): the same seed draws the same
+    // config with the same propensities.
+    assert_eq!(spec.explore_eps, None);
+    let (g, p, ps) = draw(&spec, 1);
+    let again = draw(&spec, 1);
+    assert_eq!((key(&again.0), again.1, again.2), (key(&g), p, ps));
 
-    // Uniform (ε = 1): 1/n per factor, except factors that collapse: no teacher in the base, so
-    // `distill` is always off; a knob the backbone does not read is dropped (MoE and SWA under
-    // `mingru`; hidden, layers, MoE and SWA under `auto`, whose recipe sets them): `BACKBONES`.
-    let mut uniform = spec.clone();
-    uniform.explore_eps = Some(1.0);
-    let sizes: HashMap<&str, f64> = spec.acts[0]
-        .factors
-        .iter()
-        .map(|f| (f.field.as_str(), f.choices.len() as f64))
-        .collect();
+    // Per factor, the policy's probability of the drawn choice, except factors that collapse
+    // (probability 1): no teacher in the base, so `distill` is always off; a knob the backbone
+    // does not read is dropped (MoE and SWA under `mingru`; hidden, layers, MoE and SWA under
+    // `auto`, whose recipe sets them): `BACKBONES`. A finite softmax never puts all of a live
+    // factor's mass on one choice.
     let mut teacher_arms = [false; 2];
     // Also from a base with halting + VoD on and loops unset (the trainer's 1): under a drawn
     // DeltaNet arch halting keeps, with loops turned on at `REQUIRES`' minimum; the drawn arch
@@ -902,7 +899,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         .map(|s| (s, &base))
         .chain((0..6).map(|s| (s, halting_base)))
     {
-        let (f, p, ps) = draw_on(&uniform, base, seed);
+        let (f, p, ps) = draw_on(&spec, base, seed);
         archs.insert(reads_only_on(base, &f));
         let w = job_from_features(base, &f, SIM).wt02.unwrap();
         let deltanet = matches!(f.arch.as_deref(), Some("deltanet" | "auto"));
@@ -940,24 +937,16 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
                 .no_act_teacher,
             !teacher
         );
-        // Per factor: 1/n, or 1 for a factor that collapses (distill, an unread MoE / SWA).
+        // Per factor: in (0, 1), or 1 for a factor that collapses (distill, an unread MoE /
+        // SWA); the joint is their product (`draw_on`).
         for (knob, q) in watt_rl_sdk::meta_rank::KNOBS.iter().zip(&ps) {
-            let field = format!("pick_{knob}");
-            let collapsed = *knob == "distill" || unread(knob);
-            let want = if collapsed {
-                1.0
+            if *knob == "distill" || unread(knob) {
+                assert!((q - 1.0).abs() < 1e-12, "{knob}: {q} collapses");
             } else {
-                1.0 / sizes[field.as_str()]
-            };
-            assert!((q - want).abs() < 1e-12, "{knob}: {q} vs {want}");
+                assert!(*q > 0.0 && *q < 1.0, "{knob}: {q}");
+            }
         }
-        let want: f64 = sizes
-            .iter()
-            .filter(|(k, _)| **k != "pick_distill")
-            .filter(|(k, _)| !k.strip_prefix("pick_").is_some_and(unread))
-            .map(|(_, n)| 1.0 / n)
-            .product();
-        assert!((p - want).abs() < 1e-12 * want, "{p} vs {want}");
+        assert!(p > 0.0 && p < 1.0, "{p}");
         assert_eq!(f.distill, Some(false));
         if unread("moe_experts") {
             assert_eq!((f.moe_experts, f.attn_every), (None, None));
@@ -978,8 +967,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     }
     assert_eq!(teacher_arms, [true; 2], "both act-teacher arms drawn");
 
-    // The spec's ε (0.3): the logged propensity is each config's draw frequency.
-    assert_eq!(spec.explore_eps, Some(0.3));
+    // The logged propensity is each config's draw frequency.
     let n = 300;
     let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
     for seed in 0..n {
@@ -1000,7 +988,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         (count as f64 - expect).abs() < 4.0 * sd,
         "drawn {count} of {n}, propensity {p} (expected {expect:.1} ± {sd:.1})"
     );
-    // From the loops-1 halting base at the spec's ε: the halting config (a DeltaNet arch,
+    // From the loops-1 halting base: the halting config (a DeltaNet arch,
     // loops at the table minimum) is drawn, and its logged propensity is its canonical draw
     // frequency (every raw choice that trains it summed).
     let mut halting: HashMap<String, (usize, f64)> = HashMap::new();
@@ -1144,7 +1132,8 @@ fn next_config_never_reads_its_own_choice() {
 
 /// Serving matches training: a `Proposer` steps the champion to a `RunProposed` that carries no
 /// config, so the base job's knobs (only the defaults the choices decode onto) never reach the
-/// act: two bases differing in every factored knob draw the same greedy config.
+/// act: two bases differing in every factored knob draw the same config, seed for seed, with
+/// the same propensity (the act's policy is the same).
 #[test]
 fn propose_reads_no_base_knob() {
     use watt_rl_sdk::meta_rank::Proposer;
@@ -1153,8 +1142,7 @@ fn propose_reads_no_base_knob() {
     let rows = synthetic();
     let ev = runs(&rows);
     let dir = std::env::temp_dir().join(format!("watt_meta_propose_base_{}", std::process::id()));
-    let (mut spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
-    spec.explore_eps = Some(0.0);
+    let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let mask = [(
         watt_rl_sdk::schema::export::ACT_MASK.to_string(),
         watt_rl_sdk::schema::export::ACT_MASK_DECISION.to_string(),
@@ -1179,7 +1167,7 @@ fn propose_reads_no_base_knob() {
         draw(&base(512, 8, 20, 3.6e-3, "deltanet")),
     );
     let (f1, p1, f2, p2) = (a.features, a.propensity, b.features, b.propensity);
-    assert_eq!((p1, p2), (1.0, 1.0));
+    assert_eq!(p1, p2);
     assert_eq!(f1.to_json(), f2.to_json());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1241,12 +1229,10 @@ fn propose_never_draws_sim_without_a_simulator() {
     let model = "p-a/Alpha";
     let none = Available::default();
     let sim_at = KNOBS.iter().position(|k| *k == "sim").unwrap();
-    let mut uniform = spec.clone();
-    uniform.explore_eps = Some(1.0);
     let proposer = |s, available| {
         Proposer::new(s, s, &champion, &rows, model, &base, available).expect("a proposer")
     };
-    let (off, on) = (proposer(&uniform, none), proposer(&uniform, SIM));
+    let (off, on) = (proposer(&spec, none), proposer(&spec, SIM));
     let mut drawn_on = false;
     for seed in 0..64 {
         let p = off.draw(&mut Rng::from_seed(seed));
@@ -1257,11 +1243,13 @@ fn propose_never_draws_sim_without_a_simulator() {
             .sim
             .is_none());
         assert_eq!(p.propensities[sim_at], 1.0, "pick_sim collapsed");
-        drawn_on |= on.draw(&mut Rng::from_seed(seed)).features.sim;
+        // With a simulator `pick_sim` is live wherever the drawn arch can train it: drawn, or
+        // its off choice logged with probability below 1.
+        let q = on.draw(&mut Rng::from_seed(seed));
+        drawn_on |= q.features.sim || q.propensities[sim_at] < 1.0;
     }
-    assert!(drawn_on, "with a simulator, sim is drawn");
-    // The spec's ε: one canonical config, one propensity, and it is the draw frequency.
-    assert_eq!(spec.explore_eps, Some(0.3));
+    assert!(drawn_on, "with a simulator, sim is drawable");
+    // One canonical config, one propensity, and it is the draw frequency.
     let at_spec = proposer(&spec, none);
     let n = 300;
     let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
@@ -1320,5 +1308,106 @@ fn a_failed_proposal_is_a_typed_reason() {
         new(&menu, &menu_champion, "p-a/Alpha"),
         Err(ProposeError::NoFactoredAct)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sweep that mixes Meta's draws with the heuristic's (`meta_rank::mixture_sweep`) on the
+/// real act: a lone Meta slot logs exactly the draw's own propensities (and a config's
+/// propensity, looked up after the fact, is the one its draw logged); a mixed sweep trains
+/// each config once, every pick with a positive propensity whose per-knob factors multiply
+/// to it.
+#[test]
+fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
+    use watt_rl_sdk::meta_rank::{mixture_sweep, Chooser, Proposer};
+    use watt_rl_sdk::planner::{features_from_job, CandidateScore, PlannedJob, SweepBudget};
+    use watt_rl_sdk::rng::Rng;
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = std::env::temp_dir().join(format!("watt_meta_mixture_{}", std::process::id()));
+    let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let mut base = TrainJobSpec::wt02_default("p-a", 0);
+    base.name = "p-a-meta".into();
+    if let Some(w) = base.wt02.as_mut() {
+        (w.hidden, w.layers, w.epochs) = (Some(128), Some(4), Some(40));
+        (w.lr, w.arch) = (Some(1.8e-3), Some("mingru".into()));
+    }
+    let proposer =
+        Proposer::new(&spec, &spec, &champion, &rows, "p-a/Alpha", &base, SIM).expect("a proposer");
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(1.0);
+    for seed in 0..8 {
+        let budget = SweepBudget { max_jobs: 1, seed };
+        let sweep = mixture_sweep(Some((&proposer, 1)), &[], budget, &mut Rng::from_seed(seed));
+        let own = proposer.draw(&mut Rng::from_seed(seed));
+        assert_eq!(sweep.picks.len(), 1);
+        let pick = &sweep.picks[0];
+        assert_eq!(pick.chooser, Chooser::Meta);
+        assert_eq!(pick.job.features.to_json(), own.features.to_json());
+        assert!(close(pick.job.propensity.unwrap(), own.propensity));
+        let per = pick.propensities.as_ref().unwrap();
+        for (a, b) in per.iter().zip(&own.propensities) {
+            assert!(close(*a, *b), "{a} vs {b}");
+        }
+        let (rho, per) = sweep.propensity(&own.features);
+        assert!(close(rho, own.propensity), "{rho} vs {}", own.propensity);
+        for (a, b) in per.unwrap().iter().zip(&own.propensities) {
+            assert!(close(*a, *b), "{a} vs {b}");
+        }
+    }
+    // Heuristic candidates: the base and three variants of it.
+    let planned: Vec<PlannedJob> = [(128, 4), (256, 4), (128, 8), (64, 2)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(h, l))| {
+            let mut job = base.clone();
+            job.name = format!("p-a-c{i}");
+            if let Some(w) = job.wt02.as_mut() {
+                (w.hidden, w.layers) = (Some(h), Some(l));
+            }
+            let features = features_from_job(&job, None);
+            PlannedJob {
+                job,
+                features,
+                score: CandidateScore {
+                    index: i as u64,
+                    p_beat: 0.3,
+                    expected_elo_gain: 1.0,
+                    gpu_minutes: 1.0,
+                    score: 0.3,
+                    evidence: 2.0,
+                    prior_weight: Some(2.0),
+                },
+                propensity: None,
+            }
+        })
+        .collect();
+    for seed in 0..4 {
+        let budget = SweepBudget { max_jobs: 4, seed };
+        let sweep = mixture_sweep(
+            Some((&proposer, 2)),
+            &planned,
+            budget,
+            &mut Rng::from_seed(seed),
+        );
+        assert!(
+            sweep.picks.len() <= 4 && sweep.picks.len() >= 3,
+            "{}",
+            sweep.picks.len()
+        );
+        for (i, p) in sweep.picks.iter().enumerate() {
+            let rho = p.job.propensity.unwrap();
+            assert!(rho > 0.0 && rho <= 1.0, "{rho}");
+            let prod: f64 = p.propensities.as_ref().unwrap().iter().product();
+            assert!((prod - rho).abs() <= 1e-9, "{prod} vs {rho}");
+            for q in &sweep.picks[..i] {
+                assert_ne!(
+                    q.job.features.to_json(),
+                    p.job.features.to_json(),
+                    "trains once"
+                );
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

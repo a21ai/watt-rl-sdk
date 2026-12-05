@@ -1479,7 +1479,8 @@ fn draw_value(p: &PlannedJob, state: &mut u64) -> f64 {
 /// `sqrt((1 - p0) / (M · p0))` equals `p0`, so `M = ⌈(1 - p0) / p0³⌉`, `1` when every candidate
 /// runs (then exact). Derived from the sweep's own shape, not tuned: a sweep that leaves more
 /// out gets more draws (`K = 4`: `n = 20` → 100, `n = 40` → 900).
-fn draw_count(k: usize, n: usize) -> usize {
+#[must_use]
+pub fn draw_count(k: usize, n: usize) -> usize {
     if k >= n {
         return 1;
     }
@@ -1572,18 +1573,53 @@ struct Picked {
     slot: Vec<f64>,
 }
 
-fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
-    let n = planned.len();
-    // Candidates that train the same model share a class, one slot per class, named by its
-    // first member: whichever member's draw wins, the class's job runs, so the class's slot
-    // probability is the sum over its members and is credited to the first (the others log 0).
-    let class: Vec<usize> = (0..n)
+/// Per candidate, its class's first member: candidates whose jobs train the same model
+/// ([`trains_as`]) are one class, one slot per class ([`select`]).
+#[must_use]
+pub fn sweep_classes(planned: &[PlannedJob]) -> Vec<usize> {
+    (0..planned.len())
         .map(|i| {
             (0..i)
                 .find(|&j| trains_as(&planned[j].job, &planned[i].job))
                 .unwrap_or(i)
         })
-        .collect();
+        .collect()
+}
+
+/// One posterior draw of the heuristic's picks ([`select`]'s Thompson draw): every
+/// candidate's value drawn from `state` ([`draw_value`], in `planned` order), then the best
+/// `slots` distinct classes (`class` from [`sweep_classes`]) whose class `skip` does not name.
+/// Returns the winning members (index order of the draw, not sorted). [`select_logged`]'s
+/// draws are these with `skip` naming none; a mixture sweep skips the configs another
+/// component already placed.
+pub fn thompson_draw(
+    planned: &[PlannedJob],
+    class: &[usize],
+    slots: usize,
+    skip: &dyn Fn(usize) -> bool,
+    state: &mut u64,
+) -> Vec<usize> {
+    let values: Vec<f64> = planned.iter().map(|p| draw_value(p, state)).collect();
+    let mut order: Vec<usize> = (0..planned.len()).collect();
+    order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+    let mut chosen: Vec<usize> = Vec::with_capacity(slots);
+    for i in order {
+        if chosen.len() == slots {
+            break;
+        }
+        if !skip(class[i]) && !chosen.iter().any(|&q| class[q] == class[i]) {
+            chosen.push(i);
+        }
+    }
+    chosen
+}
+
+fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
+    let n = planned.len();
+    // Candidates that train the same model share a class, one slot per class, named by its
+    // first member: whichever member's draw wins, the class's job runs, so the class's slot
+    // probability is the sum over its members and is credited to the first (the others log 0).
+    let class = sweep_classes(planned);
     let classes = class.iter().enumerate().filter(|(i, c)| i == *c).count();
     let k = budget.max_jobs.min(classes);
     let mut slot = vec![0.0; n];
@@ -1595,24 +1631,9 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
     }
     let m = draw_count(k, classes);
     let mut state = budget.seed;
-    let mut values = vec![0.0; n];
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut chosen: Vec<usize> = Vec::with_capacity(k);
     let mut realized = Vec::new();
     for draw in 0..m {
-        for (v, p) in values.iter_mut().zip(planned) {
-            *v = draw_value(p, &mut state);
-        }
-        order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
-        chosen.clear();
-        for &i in &order {
-            if chosen.len() == k {
-                break;
-            }
-            if !chosen.iter().any(|&q| class[q] == class[i]) {
-                chosen.push(i);
-            }
-        }
+        let chosen = thompson_draw(planned, &class, k, &|_| false, &mut state);
         for &i in &chosen {
             slot[class[i]] += 1.0 / k as f64;
         }
