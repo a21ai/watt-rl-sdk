@@ -33,8 +33,8 @@
 //! {"kind":"AgentStep","ts_ms":1780000002000,"node":"n1","profile":"Balanced","applied":true,"propensity":0.62,"net_usd":0.0031,"live_profile":"Balanced","p_full_mine":0.1,"p_balanced":0.62,"p_serve_first":0.08,"p_efficiency70":0.05,"p_stealth35":0.05,"p_battery_eco":0.04,"p_autonomous_disconnect":0.03,"p_emergency_shed":0.03}
 //! {"kind":"RoleStep","ts_ms":1780000003000,"node":"n1","role":"Embed","applied":true,"propensity":0.7,"live_role":"Embed","p_mine":0.1,"p_embed":0.7,"p_decide":0.1,"p_both_ai":0.05,"p_sandbox":0.05}
 //! {"kind":"JobQueued","ts_ms":1780000004000,"job":"j1","ask_memory_mib":2048,"ask_disk_gib":10,"gpu_want":"Cuda","yields":true,"native":true,"arch":"MinGru"}
-//! {"kind":"JobWanted","ts_ms":1780000005000,"node":"n1","want":"n1#7"}
-//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j1@n1","want":"n1#7","chosen":true,"propensity":0.8,"dataset_warm":true,"native":true,"arch":"MinGru","ask_memory_mib":2048,"gpu_want":"Cuda","gpu":"Cuda","serving":false}
+//! {"kind":"JobWanted","ts_ms":1780000005000,"node":"n1","want":"n1#7","gpu_vram_mb":24576,"display":false,"unified_memory":false}
+//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j1@n1","want":"n1#7","chosen":true,"propensity":0.8,"dataset_warm":true,"native":true,"arch":"MinGru","hidden":224,"layers":4,"params":2408448,"ask_memory_mib":2048,"gpu_want":"Cuda","gpu":"Cuda","serving":false}
 //! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j2@n1","want":"n1#7","chosen":false,"propensity":0.2,"dataset_warm":false,"native":false,"gpu":"Cuda","serving":true}
 //! {"kind":"JobHanded","ts_ms":1780000006000,"pair":"j1@n1","wait_ms":2000}
 //! {"kind":"JobRefused","ts_ms":1780000006500,"job":"j2"}
@@ -52,7 +52,11 @@
 //! - `JobOffer` (entity = the pair, group = the want) carries the job's and the node's facts
 //!   as of the offer, so the rank head scores each pair from its own row: the job's
 //!   `ask_memory_mib`, `ask_disk_gib`, `gpu_want`, `yields`, `native` (a native training job),
-//!   `arch` ([`Arch`]), `dataset_warm`; the node's `gpu` and `serving` (it is serving traffic).
+//!   `arch` ([`Arch`]), `hidden`, `layers`, `params`, `dataset_warm`; the node's `gpu` and
+//!   `serving` (it is serving traffic).
+//! - `JobWanted` (entity = the node, group = the want) carries the wanting node's GPU board:
+//!   `gpu_vram_mb`, `display` (it drives a display), `unified_memory`. The want's group memory
+//!   hands them to every offer of the want.
 //!   `chosen` and `propensity` are the logging policy's facts (`(1-ε)·[its pick] + ε/n`), never
 //!   model inputs.
 //! - `JobHanded` goes on the pair handed (`"pair":"j1@n1"`, `wait_ms`).
@@ -227,6 +231,23 @@ pub struct FleetEvent {
     pub native: Option<bool>,
     /// A native training job's architecture.
     pub arch: Option<Arch>,
+    /// A native training job's hidden width (`wt02.hidden`).
+    pub hidden: Option<f32>,
+    /// A native training job's layer count (`wt02.layers`).
+    pub layers: Option<f32>,
+    /// A native training job's size: `watt_train_schema::meta::params_of(
+    /// &meta::features_from_job(job, None))` (`12·layers·hidden²`).
+    pub params: Option<f32>,
+    // The wanting node's GPU (on a `JobWanted`; the group's memory carries it to every offer of
+    // the want). Raw board facts, no model name: a free-text name would be a `#[watt(text)]`
+    // embedding (not a plain row value) and a model `Category` a hand-kept list whose unknown
+    // names refuse the row.
+    /// The GPU's total memory in MB (on unified memory, the memory it shares).
+    pub gpu_vram_mb: Option<f32>,
+    /// A display is attached to and driven by that GPU (its OS watchdog kills long kernels).
+    pub display: Option<bool>,
+    /// The GPU shares system memory (no dedicated VRAM).
+    pub unified_memory: Option<bool>,
     /// The node is serving traffic (on a `JobOffer`: the offered node's state).
     pub serving: Option<bool>,
     /// The class of the end reason (on a `JobEnded`).

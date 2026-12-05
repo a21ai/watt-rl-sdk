@@ -103,8 +103,9 @@ fn spec_is_pinned_and_spec_json_current() {
     // placement fields (`native`, `arch`, `serving`, `reason_class`) and `place_job`'s
     // relevance moving from `job_usd` to completion (`job_ok`: one unit for every job); then
     // from eabab99dd13a68d0 by the shared FleetEvent's dollar fields (`revenue_usd`,
-    // `energy_usd`, `serve_revenue_usd`).
-    assert_eq!(spec.version_id(), "9637b130efff3573");
+    // `energy_usd`, `serve_revenue_usd`); then from 9637b130efff3573 by its raw GPU and job
+    // size facts (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`).
+    assert_eq!(spec.version_id(), "91293652ed96e814");
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(

@@ -84,6 +84,15 @@ fn every_kind_round_trips() {
         )
     );
     assert_eq!((o2.native, o2.serving), (Some(false), Some(true)));
+    assert_eq!(
+        (o.hidden, o.layers, o.params),
+        (Some(224.0), Some(4.0), Some(2_408_448.0))
+    );
+    let w = &ev[5];
+    assert_eq!(
+        (w.gpu_vram_mb, w.display, w.unified_memory),
+        (Some(24576.0), Some(false), Some(false))
+    );
     // The job's end, mirrored on the pair that ran it.
     let (ej, ep) = (&ev[13], &ev[14]);
     assert_eq!(ej.reason_class, Some(ReasonClass::Unknown));

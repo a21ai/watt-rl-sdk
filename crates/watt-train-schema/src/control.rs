@@ -110,6 +110,11 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             // Mission Control's own watchdog and lifecycle texts (#72).
             "idle watchdog",
             "ended without an eval",
+            // The macOS GPU watchdog killing a command buffer that starves the display
+            // (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`): the node's, not the job's.
+            "impacting interactivity",
+            "command buffer failed",
+            "gpu watchdog",
             "cuda_error_no_device",
             "no cuda device",
             "no device",
