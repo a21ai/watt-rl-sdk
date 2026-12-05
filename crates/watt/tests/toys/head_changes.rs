@@ -196,6 +196,13 @@ fn eval_in_job(champ_spec: &ProjectSpec, champ: &[u8], candidate: &ProjectSpec) 
                 rows: rows as u64,
                 positives: (types.get(k) == Some(&watt_rl_sdk::schema::outcome::ValueType::Bool))
                     .then_some(pos as u64),
+                off_mode: match (&labels[k], types.get(k)) {
+                    (
+                        HeadLabels::Outcome(y),
+                        Some(&watt_rl_sdk::schema::outcome::ValueType::Number),
+                    ) => Some(watt_rl_sdk::schema::score::off_mode(y) as u64),
+                    _ => None,
+                },
                 candidate: bar + 0.01,
                 champion: scores[k],
                 live,
