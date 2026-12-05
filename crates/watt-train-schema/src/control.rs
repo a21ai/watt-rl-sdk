@@ -1033,6 +1033,12 @@ wire_object! {
         /// training target, e.g. `live`, not a model): a lineage parent for
         /// [`crate::rolling::lineage_cutoff_ms`]. Omitted when unset.
         teacher_model: Option<String>,
+        /// Why Meta could not propose for this row's sweep (`watt_rl_sdk::meta_rank::ProposeError`
+        /// as text, e.g. `model has no run in the ledger`): its slots went to the heuristic, so
+        /// set only with [`Self::chooser`] = `heuristic`, on every row of that sweep. A sweep
+        /// with no Meta row is then a recorded failure, not a silent fallback. Omitted when
+        /// Meta proposed or no Meta slot was planned.
+        meta_error: Option<String>,
     }
 }
 
@@ -1317,6 +1323,15 @@ impl LedgerRow {
                 C,
                 "reason_class",
                 "set only on failed experiment rows (or `not_judged` on a held one)",
+            );
+        }
+        if self.meta_error.is_some()
+            && (self.kind != LedgerKind::Experiment || self.chooser.as_deref() != Some("heuristic"))
+        {
+            return fail(
+                C,
+                "meta_error",
+                "set only on experiment rows whose chooser is `heuristic`",
             );
         }
         match self.kind {

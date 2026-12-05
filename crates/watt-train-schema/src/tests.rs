@@ -2911,6 +2911,33 @@ fn ledger_row_chooser_round_trips_and_is_omitted_when_unset() {
     );
 }
 
+/// A failed Meta proposal rides on the sweep's rows as `meta_error` (omitted when unset, so old
+/// rows keep their ids), only beside `chooser = heuristic`: the slot the heuristic filled.
+#[test]
+fn ledger_row_meta_error_round_trips_beside_a_heuristic_chooser_only() {
+    use crate::control::{Direction, LedgerKind, LedgerRow, Verdict};
+    let mut r = LedgerRow::new(LedgerKind::Experiment, "watt-meta", "Meta", "margin");
+    (r.generation, r.experiment_seq, r.verdict) = (Some(1), Some(1), Some(Verdict::Held));
+    (r.score, r.baseline, r.direction) = (Some(0.6), Some(0.5), Some(Direction::HigherIsBetter));
+    r.validate().unwrap();
+    let id = r.compute_row_id();
+    assert!(!r.to_json().contains("meta_error"));
+    r.chooser = Some("heuristic".into());
+    r.meta_error = Some("model has no run in the ledger".into());
+    r.validate().unwrap();
+    let back = LedgerRow::from_json(&r.to_json()).unwrap();
+    assert_eq!(back.meta_error, r.meta_error);
+    r.meta_error = None;
+    r.chooser = None;
+    assert_eq!(r.compute_row_id(), id);
+    for chooser in [None, Some("meta")] {
+        r.chooser = chooser.map(String::from);
+        r.meta_error = Some("x".into());
+        let e = r.validate().unwrap_err().to_string();
+        assert!(e.contains("meta_error"), "{e}");
+    }
+}
+
 /// `empty()` is generated from the field table: every field unset, and Wt02's `Default` and the
 /// `TrainJobSpec` constructors are built over it (wire output pinned).
 #[test]

@@ -1286,3 +1286,39 @@ fn propose_never_draws_sim_without_a_simulator() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Meta proposal that cannot be made says why (`ProposeError`, Mission Control's
+/// `LedgerRow::meta_error`), never a silent `None`: a champion that does not load, a model with
+/// no run, a champion spec without a factored act.
+#[test]
+fn a_failed_proposal_is_a_typed_reason() {
+    use watt_rl_sdk::meta_rank::{ProposeError, Proposer};
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = std::env::temp_dir().join(format!("watt_meta_propose_err_{}", std::process::id()));
+    let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let base = TrainJobSpec::wt02_default("p-a", 0);
+    let new = |s: &watt::ProjectSpec, c: &[u8], m: &str| {
+        Proposer::new(s, s, c, &rows, m, &base, SIM).map(|_| ())
+    };
+    assert_eq!(new(&spec, &champion, "p-a/Alpha"), Ok(()));
+    let junk = new(&spec, b"junk", "p-a/Alpha").unwrap_err();
+    assert!(matches!(junk, ProposeError::Replay(_)), "{junk:?}");
+    assert!(
+        junk.to_string().starts_with("ledger replay failed: "),
+        "{junk}"
+    );
+    let none = new(&spec, &champion, "p-x/None").unwrap_err();
+    assert_eq!(none, ProposeError::NoHistory);
+    assert_eq!(none.to_string(), "model has no run in the ledger");
+    let mut menu = spec.clone();
+    menu.acts.clear();
+    let menu_champion = watt_rl_sdk::mind::synthetic_champion(&menu, &[]);
+    assert_eq!(
+        new(&menu, &menu_champion, "p-a/Alpha"),
+        Err(ProposeError::NoFactoredAct)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

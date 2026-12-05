@@ -1233,8 +1233,7 @@ pub fn ranker<'a>(
 /// config knob, no heuristic field and no `pick_*` choice.
 ///
 /// [`Self::new`] replays the ledger and reads the champion's act once at the model's next
-/// decision point (`None` when the champion does not load, has no factored act, the model has
-/// no run in `ledger`, or the decision event does not encode); each [`Self::draw`] samples it.
+/// decision point ([`ProposeError`] when it cannot); each [`Self::draw`] samples it.
 pub struct Proposer<'a> {
     act_def: &'a watt_train_schema::spec::ActDef,
     base: &'a TrainJobSpec,
@@ -1247,10 +1246,45 @@ pub struct Proposer<'a> {
     available: Available,
 }
 
+/// Why [`Proposer::new`] has no proposal. Never a silent fallback: Mission Control writes its
+/// `Display` as `LedgerRow::meta_error` on each row of the sweep whose Meta slots the heuristic
+/// then filled (`chooser` = `heuristic`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposeError {
+    /// The champion does not load, or a ledger record does not encode in the serving spec.
+    Replay(String),
+    /// The champion spec has no factored act.
+    NoFactoredAct,
+    /// The champion has no head for the factored act (named).
+    NoActHead(String),
+    /// The model has no run in the ledger: no decision point to read.
+    NoHistory,
+    /// The decision event does not encode, or the champion refuses it.
+    Decision(String),
+    /// The champion's act gives no output at the decision.
+    NoOutput,
+}
+
+impl std::fmt::Display for ProposeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replay(e) => write!(f, "ledger replay failed: {e}"),
+            Self::NoFactoredAct => f.write_str("champion spec has no factored act"),
+            Self::NoActHead(a) => write!(f, "champion has no head for act `{a}`"),
+            Self::NoHistory => f.write_str("model has no run in the ledger"),
+            Self::Decision(e) => write!(f, "decision event refused: {e}"),
+            Self::NoOutput => f.write_str("champion gave no act output"),
+        }
+    }
+}
+
+impl std::error::Error for ProposeError {}
+
 impl<'a> Proposer<'a> {
-    /// The champion's act outputs for `model`'s next decision ([`Proposer`]); `None` as
-    /// it says.
-    #[must_use]
+    /// The champion's act outputs for `model`'s next decision ([`Proposer`]).
+    ///
+    /// # Errors
+    /// [`ProposeError`]: why there is no proposal.
     pub fn new(
         spec: &ProjectSpec,
         champion_spec: &'a ProjectSpec,
@@ -1259,20 +1293,26 @@ impl<'a> Proposer<'a> {
         model: &str,
         base: &'a TrainJobSpec,
         available: Available,
-    ) -> Option<Self> {
-        let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
-        let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
-        let (last, last_ts) = shadow.last.as_ref()?;
-        let mind = shadow.mind().ok()?;
-        let act = mind.act(&act_def.name)?;
+    ) -> Result<Self, ProposeError> {
+        use ProposeError as E;
+        let shadow =
+            Shadow::new(spec, champion_spec, champion, ledger, model).map_err(E::Replay)?;
+        let act_def = (champion_spec.acts.iter())
+            .find(|a| !a.factors.is_empty())
+            .ok_or(E::NoFactoredAct)?;
+        let (last, last_ts) = shadow.last.as_ref().ok_or(E::NoHistory)?;
+        let mind = shadow.mind().map_err(E::Replay)?;
+        let act = mind
+            .act(&act_def.name)
+            .ok_or_else(|| E::NoActHead(act_def.name.clone()))?;
         let start = features_from_job(base, last.n_records);
         let r = RunRecord::proposed(&next_run(last, last_ts + 1, &start));
         let entity = last.entity.entity_id();
-        mind.observe(&r.event_with(&spec.events, false).ok()?)
-            .ok()?;
+        let ev = r.event_with(&spec.events, false).map_err(E::Decision)?;
+        mind.observe(&ev).map_err(|e| E::Decision(e.to_string()))?;
         let mut out = vec![f32::NAN; act_def.width()];
-        mind.choose(act, entity, &mut out)?;
-        Some(Self {
+        mind.choose(act, entity, &mut out).ok_or(E::NoOutput)?;
+        Ok(Self {
             act_def,
             base,
             start,
