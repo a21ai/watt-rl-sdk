@@ -47,7 +47,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
-    ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 packed jobs with both choosers (paired per job, 95% t-interval; current spec only); text: a summary"),
+    ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only); text: a summary"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
@@ -593,7 +593,7 @@ fn ab_text(ab: &AbReadout, out: &mut String) {
     };
     let _ = writeln!(
         out,
-        "A/B (last {} jobs with both choosers): Meta \u{2212} heuristic on {} = {} (95% CI [{}, {}], n={})",
+        "A/B (last {} sweeps with both choosers): Meta \u{2212} heuristic on {} = {} (95% CI [{}, {}], n={})",
         ab.jobs,
         ab.head,
         f(ab.delta, true),
@@ -5796,7 +5796,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "A/B (last 3 jobs with both choosers): Meta \u{2212} heuristic on turn = +0.083 (95% CI [{:.3}, {:.3}], n=3)\n",
+                "A/B (last 3 sweeps with both choosers): Meta \u{2212} heuristic on turn = +0.083 (95% CI [{:.3}, {:.3}], n=3)\n",
                 ab.lo, ab.hi
             )
         );

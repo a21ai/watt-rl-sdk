@@ -94,10 +94,11 @@ wire_object! {
 }
 
 wire_object! {
-    /// Meta vs the heuristic inside packed jobs ([`LedgerRow::chooser`]): per job, the mean
-    /// `head` lockbox score of Meta's candidates minus the heuristic's, over the last
-    /// [`AB_JOBS`] jobs (by latest row) whose rows carry both choosers and a score; the mean of
-    /// those paired differences and its 95% t-interval (`lo`/`hi` null with one job).
+    /// Meta vs the heuristic inside one sweep ([`LedgerRow::chooser`]): per sweep
+    /// ([`ab_readout`]), the mean `head` lockbox score of Meta's picks minus the heuristic's,
+    /// over the last [`AB_JOBS`] sweeps (by latest row) whose rows carry both choosers and a
+    /// score; the mean of those paired differences and its 95% t-interval (`lo`/`hi` null with
+    /// one sweep). `jobs` counts paired sweeps.
     pub struct AbReadout ("view.ab") {
         head: String,
         delta: f64,
@@ -137,7 +138,7 @@ wire_object! {
     }
 }
 
-/// How many of the latest jobs with both choosers [`AbReadout`] pairs.
+/// How many of the latest sweeps with both choosers [`AbReadout`] pairs.
 pub const AB_JOBS: usize = 20;
 
 /// `(project, model)`'s rows in append order.
@@ -348,12 +349,20 @@ impl ProjectView {
 }
 
 /// [`AbReadout`] of `rows` on `head` (rows of other heads, kinds, or without a finite score or
-/// a `meta`/`heuristic` chooser are skipped; a job is its `job_id`, else its
-/// `experiment_seq`), over the last `last` jobs. `None` without a job carrying both choosers.
+/// a `meta`/`heuristic` chooser are skipped), over the last `last` sweeps. A sweep is its
+/// [`LedgerRow::candidate_set`] (every job planned in one sweep carries the same set, and an
+/// A/B sweep gives each pick its own `job_id`), else its `job_id`, else its `experiment_seq`.
+/// `None` without a sweep carrying both choosers.
 #[must_use]
 pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbReadout> {
-    // (job, latest ts, [meta sum, n], [heuristic sum, n]).
-    let mut jobs: Vec<(String, i64, [f64; 2], [f64; 2])> = Vec::new();
+    #[derive(PartialEq)]
+    enum Sweep<'a> {
+        Set(&'a str),
+        Job(&'a str),
+        Seq(u64),
+    }
+    // (sweep, latest ts, [meta sum, n], [heuristic sum, n]).
+    let mut jobs: Vec<(Sweep, i64, [f64; 2], [f64; 2])> = Vec::new();
     for r in rows {
         if r.kind != LedgerKind::Experiment || r.capability != head {
             continue;
@@ -367,9 +376,11 @@ pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbRead
             _ => continue,
         };
         let Some(job) = r
-            .job_id
-            .clone()
-            .or_else(|| r.experiment_seq.map(|q| format!("seq:{q}")))
+            .candidate_set
+            .as_deref()
+            .map(Sweep::Set)
+            .or_else(|| r.job_id.as_deref().map(Sweep::Job))
+            .or_else(|| r.experiment_seq.map(Sweep::Seq))
         else {
             continue;
         };
@@ -1016,6 +1027,54 @@ mod tests {
         let v = project_view("acme", "Gen", &[r], Some(&spec));
         assert!(v.heads[1].champion_vs_live.is_some());
         assert_eq!(v.ab, None, "no job with both choosers");
+    }
+
+    /// The row shape Mission Control writes for an A/B sweep: every pick is its own job
+    /// (`<sweep ms><k>` job ids, no `candidate`), all carrying the sweep's `candidate_set`;
+    /// failed picks have no chooser or score. Scores are a real sweep's primary head.
+    #[test]
+    fn ab_readout_pairs_the_choosers_of_one_sweep_across_its_jobs() {
+        let pick = |seq: u64, job: &str, set: &str, chooser: Option<&str>, score: Option<f64>| {
+            let mut r = exp(seq, "beats", Verdict::Rejected, score, job);
+            r.job_id = Some(job.into());
+            r.candidate_set = Some(set.into());
+            r.chooser = chooser.map(String::from);
+            r
+        };
+        let a = r#"[{"name":"m-c3","selected":true}]"#;
+        let b = r#"[{"name":"m-c4","selected":true}]"#;
+        let mut rows = vec![pick(642, "1001", a, None, None)];
+        for (i, x) in [0.3178, 0.6740, 0.0294, 0.3325, 0.6148]
+            .into_iter()
+            .enumerate()
+        {
+            rows.push(pick(
+                645 + i as u64,
+                &format!("100{}", i + 2),
+                a,
+                Some("meta"),
+                Some(x),
+            ));
+        }
+        rows.push(pick(650, "1009", a, Some("heuristic"), Some(0.4183)));
+        rows.push(pick(651, "1010", a, Some("heuristic"), Some(0.1895)));
+        let refs: Vec<&LedgerRow> = rows.iter().collect();
+        let one = ab_readout(&refs, "beats", AB_JOBS).expect("one sweep, both choosers");
+        let want = (0.3178 + 0.6740 + 0.0294 + 0.3325 + 0.6148) / 5.0 - (0.4183 + 0.1895) / 2.0;
+        assert_eq!(one.jobs, 1);
+        assert!((one.delta - want).abs() < 1e-12, "{one:?}");
+        assert!(one.lo.is_nan() && one.hi.is_nan(), "one sweep: no interval");
+        // A second sweep, same job-id shape: two paired sweeps and a 95% t-interval.
+        rows.push(pick(700, "2001", b, Some("meta"), Some(0.6)));
+        rows.push(pick(701, "2002", b, Some("heuristic"), Some(0.5)));
+        let refs: Vec<&LedgerRow> = rows.iter().collect();
+        let two = ab_readout(&refs, "beats", AB_JOBS).unwrap();
+        assert_eq!(two.jobs, 2);
+        let (d1, d2) = (want, 0.1);
+        let mean = f64::midpoint(d1, d2);
+        let half = 12.706 * ((d1 - mean).powi(2) + (d2 - mean).powi(2)).sqrt() / 2.0_f64.sqrt();
+        assert!((two.delta - mean).abs() < 1e-12, "{two:?}");
+        assert!((two.lo - (mean - half)).abs() < 1e-9 && (two.hi - (mean + half)).abs() < 1e-9);
     }
 
     #[test]

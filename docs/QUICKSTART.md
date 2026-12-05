@@ -382,7 +382,7 @@ watt-rl runs <project> [--model M]
 watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better
 watt-rl status <project> [--model M]
-    Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 packed jobs with both choosers (paired per job, 95% t-interval; current spec only); text: a summary
+    Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only); text: a summary
 watt-rl plan <project> [--model M]
     the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score
 watt-rl elo <project> [--model M]
