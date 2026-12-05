@@ -467,3 +467,139 @@ fn shadow_ledgers() {
         println!("{n:>4}  {o} -> {nk} | old: {wo} | new: {wn}");
     }
 }
+
+/// Real-origin evals (`GET /v1/train/jobs/<id>/eval?candidate=<c>`, one `JobEval` JSON per
+/// file in `WATT_SHADOW_EVALS`, named `<model>-<job>-<candidate>.json`), sweep by sweep (job id
+/// without its last three digits): `decide` (with `one_promotion_per_sweep`) against
+/// [`decide_posterior`] (with [`one_promotion_by_posterior`]) on the evals as recorded, and the
+/// recorded verdict from `WATT_SHADOW_LEDGERS` (`<project>-<model>.json`) when given. Evals
+/// without `lineage_cutoff_ms` are skipped.
+/// `cargo test -p watt-train-schema shadow_evals -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs WATT_SHADOW_EVALS (eval JSONs from Mission Control)"]
+fn shadow_evals() {
+    use crate::control::{parse_ledger_rows, LedgerKind, Verdict};
+    use crate::spec::{decide, one_promotion_per_sweep};
+    use std::collections::{BTreeMap, BTreeSet};
+    let dir = std::env::var("WATT_SHADOW_EVALS").expect("WATT_SHADOW_EVALS");
+    // (model, job, candidate) -> recorded verdict.
+    let mut recorded: BTreeMap<(String, String, String), Verdict> = BTreeMap::new();
+    if let Some(ld) = std::env::var_os("WATT_SHADOW_LEDGERS") {
+        for f in std::fs::read_dir(ld).unwrap() {
+            let rows =
+                parse_ledger_rows(&std::fs::read_to_string(f.unwrap().path()).unwrap()).unwrap();
+            for r in rows.iter().filter(|r| r.kind == LedgerKind::Experiment) {
+                if let (Some(j), Some(v)) = (r.job_id.clone(), r.verdict) {
+                    let c = r.candidate.clone().unwrap_or_default();
+                    recorded.insert((r.model.clone(), j, c), v);
+                }
+            }
+        }
+    }
+    // model -> sweep -> evals.
+    let mut models: BTreeMap<String, BTreeMap<String, Vec<JobEval>>> = BTreeMap::new();
+    let mut skipped = 0usize;
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let p = f.unwrap().path();
+        let Ok(e) = JobEval::from_json(&std::fs::read_to_string(&p).unwrap()) else {
+            skipped += 1;
+            continue;
+        };
+        if e.lineage_cutoff_ms.is_none() {
+            skipped += 1;
+            continue;
+        }
+        let sweep = e.job_id[..e.job_id.len().saturating_sub(3)].to_string();
+        models
+            .entry(e.model.clone())
+            .or_default()
+            .entry(sweep)
+            .or_default()
+            .push(e);
+    }
+    println!("skipped (unparseable or no lineage_cutoff_ms): {skipped}");
+    let mut diffs: BTreeSet<String> = BTreeSet::new();
+    for (model, sweeps) in &models {
+        // jobs, promote-agree, kind-agree, promotes: recorded, old, new; heads by origins.
+        let mut c = [0usize; 6];
+        let mut by_origins: BTreeMap<usize, usize> = BTreeMap::new();
+        // leak promotes, unscorable promotes (new), same-bar losses, of them not rejected (new),
+        // all-judged old wins, of them not promoted (new).
+        let mut must = [0usize; 6];
+        for evals in sweeps.values() {
+            let mut old: Vec<Decision> = evals.iter().map(decide).collect();
+            one_promotion_per_sweep(evals, &mut old);
+            let mut new: Vec<Decision> = evals.iter().map(decide_posterior).collect();
+            one_promotion_by_posterior(evals, &mut new);
+            for (i, e) in evals.iter().enumerate() {
+                for o in &e.outcomes {
+                    *by_origins.entry(o.origins.len()).or_default() += 1;
+                }
+                let (o, n) = (&old[i], &new[i]);
+                let rec = recorded.get(&(
+                    model.clone(),
+                    e.job_id.clone(),
+                    e.candidate.clone().unwrap_or_default(),
+                ));
+                c[0] += 1;
+                c[1] += usize::from(promotes(o.kind) == promotes(n.kind));
+                c[2] += usize::from(o.kind == n.kind);
+                c[3] += usize::from(rec == Some(&Verdict::Promoted));
+                c[4] += usize::from(promotes(o.kind));
+                c[5] += usize::from(promotes(n.kind));
+                // The must-agree cases, on the real evidence.
+                let leak = e.outcomes.iter().any(|h| h.leak_suspected);
+                must[0] += usize::from(leak && (promotes(o.kind) || promotes(n.kind)));
+                let unscorable = o
+                    .reasons
+                    .iter()
+                    .any(|r| r.starts_with(crate::spec::CHAMPION_UNSCORABLE));
+                must[1] += usize::from(unscorable && promotes(n.kind));
+                let same_bar_loss = e.outcomes.iter().any(|h| {
+                    h.champion.is_some()
+                        && o.reasons.iter().any(|r| {
+                            r.starts_with(&format!("{}: ", h.name)) && r.contains("does not beat")
+                        })
+                });
+                must[2] += usize::from(same_bar_loss);
+                must[3] += usize::from(same_bar_loss && n.kind != DecisionKind::Reject);
+                let all_judged_win = promotes(o.kind) && !old_skipped(o);
+                must[4] += usize::from(all_judged_win);
+                must[5] += usize::from(all_judged_win && !promotes(n.kind));
+                if promotes(o.kind) != promotes(n.kind) {
+                    diffs.insert(format!(
+                        "{model} {} {}: recorded {rec:?}, old {:?} [{}], new {:?} [{}]",
+                        e.job_id,
+                        e.candidate.as_deref().unwrap_or("-"),
+                        o.kind,
+                        o.reasons.join(" | "),
+                        n.kind,
+                        n.reasons.join(" | ")
+                    ));
+                }
+            }
+        }
+        println!(
+            "{model}: {} jobs | promote-agree {} | kind-agree {} | promotes: recorded {}, \
+             old {}, new {} | heads by origin count {by_origins:?}\n  must-agree: leak promotes \
+             {}, unscorable champion promotes {}, same-bar losses {} (new does not reject {}), \
+             all-judged old wins {} (new does not promote {})",
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+            must[0],
+            must[1],
+            must[2],
+            must[3],
+            must[4],
+            must[5]
+        );
+    }
+    println!("\npromote disagreements:");
+    for d in &diffs {
+        println!("{d}");
+    }
+}
