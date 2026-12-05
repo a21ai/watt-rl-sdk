@@ -113,6 +113,10 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "lost agent",
             "disk full",
             "no space left",
+            "cloudflarestorage",
+            "fetch champion",
+            "no such file or directory",
+            "os error 2)",
         ],
     ),
     (
@@ -129,6 +133,8 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "lockbox missing",
             "missing lockbox",
             "no lockbox",
+            // A trainer flag conflict (`--arch auto sizes SWA and MoE itself: drop --moe-..`).
+            "--arch",
         ],
     ),
     (

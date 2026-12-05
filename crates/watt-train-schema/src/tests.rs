@@ -2078,3 +2078,21 @@ mod packed {
     const GOLDEN_WT02_DEFAULT: &str = r#"{"name":"p","mode":"wt02","dataset_manifest_url":"r2://p/manifest.json","wt02":{"datasets_dir":"/datasets/p","stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
     const GOLDEN_BASE_JOB: &str = r#"{"name":"asg-glass-0123456789abcdef","mode":"wt02","dataset_manifest_url":"r2://asg-glass/datasets/0123456789abcdef/manifest.json","wt02":{"obs_dim":204,"act_dim":"2,2,2,2","head_names":"alert,intro,missed_call,spam","schema_hash":"255","hidden":224,"layers":4,"epochs":14,"lr":0.0018,"batch_size":256,"event_tokens":true,"ssl_next_event":true,"loss_weighting":"uncertainty","latency_budget_us":50000,"val_from_ms":5,"spec":"r2://blobs/sha256/spec","arch":"deltanet","deltanet_heads":7,"attn_every":4,"attn_window":64,"group_by_tenant":true,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
 }
+
+/// watt-meta's real failed reasons (2026-12-04) land in the class ops expects.
+#[test]
+fn classify_failure_on_watt_meta_reasons() {
+    use crate::control::{classify_failure, ReasonClass::*};
+    for (reason, class) in [
+        ("failed: --spec obs_dim 28 != tape feature width 23", Data),
+        ("failed: --arch auto sizes SWA and MoE itself: drop --moe-experts / --moe-top-k / --attn-every / --attn-window, or set them with --arch deltanet", Data),
+        ("failed: watt-train exited with status 1", Unknown),
+        ("failed: eval in job: watt-train eval exited 1: Error: champion has 3 heads, the spec 2", Model),
+        ("failed: read --candidates candidates.json (No such file or directory (os error 2))", Infra),
+        ("open watt-gpu device: no GPU found (adapters: ); and by CUDA: CUDA init: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")", Infra),
+        ("failed: eval in job: fetch champion: GET `https://acct.r2.cloudflarestorage.com/watt-rl-datasets/watt-meta-meta/?X-Amz-Expires=1`", Infra),
+        ("no-change: ", Unknown),
+    ] {
+        assert_eq!(classify_failure(reason), class, "{reason}");
+    }
+}
