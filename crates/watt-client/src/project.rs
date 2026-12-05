@@ -394,13 +394,16 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
         let cfg = WattConfig::from_env(Some("watt-rl"))?;
         let control = WattControlClient::new(&cfg).with_spool_dir(self.work_dir.join("spool"));
         let store = ContentStore::new(R2Config::from_env()?);
+        let dir = self.work_dir.join("tape");
+        let work_dir = self.work_dir.clone();
+        let (spec, tape) = self.build_local(&dir)?;
+        // The sealed-shard ledger is per event schema: shards sealed under another schema (a
+        // different slot width) must never be reused, or the dataset mixes widths.
         let publisher = IncrementalDataset::open(
-            self.work_dir.join("r2-ledger.json"),
+            work_dir.join(format!("r2-ledger-{}.json", spec.events.schema_hash)),
             R2Publisher::from_watt_config(&cfg),
         )
         .map_err(|e| e.to_string())?;
-        let dir = self.work_dir.join("tape");
-        let (spec, tape) = self.build_local(&dir)?;
         let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
         control.post_spec(&spec)?;
         control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
