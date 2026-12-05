@@ -116,24 +116,42 @@ fn cli_args_match_mission_control_mapping() {
     let joined = args.join(" ");
     for expect in [
         "--datasets /datasets/asg-glass",
-        "--stream 2",
         "--hidden 64",
+        "--layers 2",
+        "--epochs 12",
         "--lr 0.0003",
         "--anneal-lr",
+        "--batch-size 256",
         "--seq-len 64",
         "--stateful",
-        "--quantiles 0.1,0.5,0.9",
-        "--ssl-weight 0.1",
-        "--pos-weight 2,1",
         "--loops 1",
-        "--continuous-head 0,1",
-        "--head-names buy,price",
         "--out candidate.wrl6",
         "--eval-out eval.json",
     ] {
         assert!(joined.contains(expect), "missing `{expect}` in `{joined}`");
     }
-    assert!(!joined.contains("--huber-delta"), "zero means off");
+    for retired in [
+        "--stream",
+        "--obs-dim",
+        "--act-dim",
+        "--head-names",
+        "--head-weights",
+        "--schema-hash",
+        "--huber-delta",
+        "--recency-decay",
+        "--quantiles",
+        "--ssl-weight",
+        "--event-tokens",
+        "--ssl-next-event",
+        "--loss-weighting",
+        "--pos-weight",
+        "--continuous-head",
+    ] {
+        assert!(
+            !joined.contains(retired),
+            "retired flag `{retired}` leaked into `{joined}`"
+        );
+    }
     assert!(
         joined.ends_with("--seed 7 --device gpu"),
         "extra_args, then --device (MC order)"
@@ -158,7 +176,15 @@ fn cli_args_match_mission_control_mapping() {
 
 #[test]
 fn cli_flags_parse_back_through_the_same_table() {
-    let src = wt02_job();
+    let mut src = wt02_job();
+    let c = src.wt02.as_mut().unwrap();
+    // Clear retired non-CLI legacy fields so only active CLI flags are compared.
+    c.stream = None;
+    c.continuous_head = ContinuousHeadSpec::None;
+    c.head_names = None;
+    c.pos_weight = None;
+    c.quantiles = None;
+    c.ssl_weight = None;
     let c = src.wt02.as_ref().unwrap();
     let mut args = Vec::new();
     c.push_cli_args(&mut args);
@@ -172,15 +198,22 @@ fn cli_flags_parse_back_through_the_same_table() {
         i += used;
     }
     back.extra_args.clone_from(&c.extra_args);
-    back.huber_delta = c.huber_delta; // zero is not emitted
+    back.huber_delta = c.huber_delta; // retired non-CLI field
     assert_eq!(&back, c);
 }
 
 #[test]
-fn validate_refuses_fields_watt_train_lacks() {
-    // wt02 now trains the frontier tricks; their flags pass through.
+fn validate_omits_retired_flags_watt_train_removed() {
+    // Retired non-`--spec` and deleted frontier flags still parse in historical job_spec JSON,
+    // but `to_cli_args()` never emits them to `watt-train`.
     let mut job = wt02_job();
     let c = job.wt02.as_mut().unwrap();
+    c.arch = Some("deltanet".into());
+    c.ssl_weight = None;
+    c.obs_dim = Some(128);
+    c.act_dim = Some("4".into());
+    c.schema_hash = Some("0x1234".into());
+    c.head_weights = Some("1.0".into());
     c.short_conv_k = Some(4);
     c.moe_shared_expert = Some(true);
     c.loop_start = Some(1);
@@ -189,16 +222,55 @@ fn validate_refuses_fields_watt_train_lacks() {
     c.ple_dim = Some(16);
     c.mm_patch_dim = Some(32);
     let args = job.to_cli_args().unwrap().join(" ");
-    for flag in [
-        "--short-conv-k 4",
+    for retired in [
+        "--obs-dim",
+        "--act-dim",
+        "--schema-hash",
+        "--head-weights",
+        "--short-conv-k",
         "--moe-shared-expert",
-        "--loop-start 1",
-        "--loop-end 2",
-        "--ple-vocab 64",
-        "--ple-dim 16",
-        "--mm-patch-dim 32",
+        "--loop-start",
+        "--loop-end",
+        "--ple-vocab",
+        "--ple-dim",
+        "--mm-patch-dim",
     ] {
-        assert!(args.contains(flag), "missing `{flag}` in `{args}`");
+        assert!(
+            !args.contains(retired),
+            "retired flag `{retired}` leaked into `{args}`"
+        );
+    }
+
+    let ppo = TrainJobSpec::ppo_cabi(
+        "s",
+        PpoCabiTrainConfig {
+            arch: Some("deltanet".into()),
+            symlog_critic: true,
+            act_spec: Some("2,2".into()),
+            moe_shared_expert: Some(true),
+            loop_start: Some(1),
+            loop_end: Some(2),
+            ple_vocab: Some(64),
+            ple_dim: Some(16),
+            mm_patch_dim: Some(32),
+            ..ppo_cfg()
+        },
+    );
+    let ppo_args = ppo.to_cli_args().unwrap().join(" ");
+    for retired in [
+        "--symlog-critic",
+        "--act-spec",
+        "--moe-shared-expert",
+        "--loop-start",
+        "--loop-end",
+        "--ple-vocab",
+        "--ple-dim",
+        "--mm-patch-dim",
+    ] {
+        assert!(
+            !ppo_args.contains(retired),
+            "retired ppo-cabi flag `{retired}` leaked into `{ppo_args}`"
+        );
     }
 }
 
@@ -679,7 +751,8 @@ mod r2_truth {
 #[test]
 fn bitter_lesson_fields_follow_what_watt_train_trains() {
     let mut job = wt02_job();
-    // watt-train 747ccea3 trains event tokens and the derived backbone (`--arch auto`).
+    // watt-train trains event tokens by default (no `--event-tokens` flag) and the derived
+    // backbone (`--arch auto`).
     let c = job.wt02.as_mut().unwrap();
     c.event_tokens = true;
     c.arch = Some("auto".into());
@@ -688,15 +761,11 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     c.latency_budget_us = Some(500);
     c.event_entity = Some(true);
     let args = job.to_cli_args().unwrap().join(" ");
-    for flag in [
-        "--event-tokens",
-        "--arch auto",
-        "--latency-budget-us 500",
-        "--event-entity",
-    ] {
+    for flag in ["--arch auto", "--latency-budget-us 500", "--event-entity"] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-    // SSL next-event trains (watt-train 01ec3ab2).
+    assert!(!args.contains("--event-tokens"), "always on in watt-train");
+    // SSL next-event still parses in historical specs without emitting a dead flag.
     job.wt02.as_mut().unwrap().ssl_next_event = true;
     job.validate().unwrap();
     // Event tokens and the multimodal tail are exclusive.
