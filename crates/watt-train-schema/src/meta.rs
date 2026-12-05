@@ -837,7 +837,17 @@ pub fn plan_with(
     if let Some(d) = dataset {
         base.dataset_manifest_url = Some(d.manifest_url.clone());
         if let Some(c) = base.wt02.as_mut() {
-            c.val_from_ms = Some(d.val_from_ms);
+            // Everything the dataset decides, refreshed on an incumbent's base: an older
+            // champion's job carries its own (possibly narrower) schema, heads and spec.
+            let fresh = base_job(d, c.latency_budget_us);
+            if let Some(f) = fresh.wt02 {
+                c.val_from_ms = f.val_from_ms;
+                c.obs_dim = f.obs_dim;
+                c.head_names = f.head_names;
+                c.act_dim = f.act_dim;
+                c.schema_hash = f.schema_hash;
+                c.spec = f.spec;
+            }
         }
     }
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
