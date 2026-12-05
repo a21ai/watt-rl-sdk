@@ -37,9 +37,11 @@ use crate::mind::{Mind, SHARDS};
 use crate::rng::Rng;
 
 mod mixture;
-pub use mixture::{mixture_sweep, Chooser, MixturePick, MixtureSweep};
+pub use mixture::{mixture_sweep, Chooser, FailedSlot, MixturePick, MixtureSweep};
 use std::collections::HashMap;
-use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
+use watt_train_schema::control::{
+    run_key, thin_curve, CurvePoint, LedgerRow, ReasonClass, Verdict,
+};
 pub use watt_train_schema::meta::Available;
 use watt_train_schema::meta::{
     features_from_job, job_from_features, ledger_runs, outcomes_from_rows, outcomes_from_rows_with,
@@ -1351,9 +1353,9 @@ pub(crate) struct Located {
     pub(crate) full: f64,
 }
 
-/// Why [`Proposer::new`] has no proposal. Never a silent fallback: Mission Control writes its
-/// `Display` as `LedgerRow::meta_error` on each row of the sweep whose Meta slots the heuristic
-/// then filled (`chooser` = `heuristic`).
+/// Why [`Proposer::new`] has no proposal. Never a silent fallback: [`mixture_sweep`] returns
+/// Meta's slots as [`FailedSlot`]s carrying its `Display` and [`Self::class`], and Mission
+/// Control ledgers each as a `failed` row; the heuristic fills only its own share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposeError {
     /// The champion does not load, or a ledger record does not encode in the serving spec.
@@ -1384,6 +1386,27 @@ impl std::fmt::Display for ProposeError {
 }
 
 impl std::error::Error for ProposeError {}
+
+impl ProposeError {
+    /// The failed slot's `LedgerRow::reason_class`, from the error kind (never from its text).
+    /// None is `infra`: reading the act is a pure function of the champion, its spec and the
+    /// ledger, so retrying elsewhere gives the same error.
+    /// - `model`: the champion is at fault: it does not load or replay ([`Self::Replay`]), its
+    ///   spec has no factored act ([`Self::NoFactoredAct`]), it has no head for it
+    ///   ([`Self::NoActHead`]) or gives no output ([`Self::NoOutput`]).
+    /// - `data`: the inputs are: the model has no run to decide from ([`Self::NoHistory`]) or
+    ///   the decision event does not encode in, or is refused by, the serving spec
+    ///   ([`Self::Decision`]).
+    #[must_use]
+    pub const fn class(&self) -> ReasonClass {
+        match self {
+            Self::Replay(_) | Self::NoFactoredAct | Self::NoActHead(_) | Self::NoOutput => {
+                ReasonClass::Model
+            }
+            Self::NoHistory | Self::Decision(_) => ReasonClass::Data,
+        }
+    }
+}
 
 impl<'a> Proposer<'a> {
     /// The champion's act outputs for `model`'s next decision ([`Proposer`]).

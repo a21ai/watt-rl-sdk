@@ -26,11 +26,17 @@
 //! sweep the first, so a trained config's is `> 0`). The replicate count is [`draw_count`]
 //! over the sweep's own shape, as [`select_logged`]'s: `K` slots over the candidates the
 //! sweep draws from (the heuristic's classes plus Meta's `k_m` draws), fixed before any draw.
+//!
+//! When the planner is Meta but its act cannot be read ([`ProposeError`]), Meta's `k_m` slots
+//! come back as failed slots ([`MixtureSweep::failed`]), never filled by the heuristic: the
+//! heuristic draws its own `K − k_m` slots, and the mixture is the heuristic alone over them
+//! ([`select_logged`] with `K − k_m` jobs), so its propensities stay exact.
 
 #[cfg(doc)]
 use super::KNOBS;
-use super::{same_config, Located, Proposer};
+use super::{same_config, Located, ProposeError, Proposer};
 use crate::rng::Rng;
+use watt_train_schema::control::ReasonClass;
 #[cfg(doc)]
 use watt_train_schema::meta::select_logged;
 use watt_train_schema::meta::{
@@ -73,10 +79,25 @@ pub struct MixturePick {
     pub propensities: Option<Vec<f64>>,
 }
 
+/// A Meta slot of a [`mixture_sweep`] that has no config: [`Proposer::new`] failed. Mission
+/// Control ledgers it as a `failed` experiment row (`chooser` = `meta`, `reason`,
+/// `reason_class`), so a sweep whose Meta could not propose is a recorded failure per slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSlot {
+    /// The Meta slot, `0..k_m`.
+    pub slot: usize,
+    /// The [`ProposeError`] as text (`LedgerRow::reason`).
+    pub reason: String,
+    /// [`ProposeError::class`] (`LedgerRow::reason_class`).
+    pub class: ReasonClass,
+}
+
 /// What [`mixture_sweep`] trains and the replicates its propensities come from.
 pub struct MixtureSweep<'a> {
     /// Meta's distinct draws in draw order, then the heuristic's picks in `planned` order.
     pub picks: Vec<MixturePick>,
+    /// Meta's slots when its act could not be read, in slot order; empty otherwise.
+    pub failed: Vec<FailedSlot>,
     source: Option<&'a dyn Source>,
     meta_slots: usize,
     /// Per planned candidate, its config and (with a Meta act) where it sits in the act.
@@ -121,25 +142,52 @@ impl Source for Proposer<'_> {
     }
 }
 
-/// The sweep of `budget.max_jobs` slots: `meta = Some((proposer, k_m))` gives Meta `k_m` iid
-/// draws (at most `K`), the heuristic's Thompson draw over `planned` (`budget.seed`, as
+/// The sweep of `budget.max_jobs` slots. `meta = Some((Ok(proposer), k_m))` gives Meta `k_m`
+/// iid draws (at most `K`), the heuristic's Thompson draw over `planned` (`budget.seed`, as
 /// [`select_logged`]) fills the rest, skipping Meta's configs; each trained config carries its
 /// exact mixture propensity and per-knob propensities (module docs). `rng` drives Meta's draws
-/// (the realized ones first, then the replicates'). `meta = None` (or `k_m = 0`) is a
-/// heuristic-only sweep with [`select_logged`]'s picks and propensities.
+/// (the realized ones first, then the replicates'). `meta = Some((Err(e), k_m))` ([`Proposer::new`]
+/// failed) returns Meta's `k_m` slots (at most `K`) as [`MixtureSweep::failed`] and the
+/// heuristic's draw of the other `K − k_m` with [`select_logged`]'s propensities for that many
+/// jobs. `meta = None` (or `k_m = 0`) is a heuristic-only sweep of `K` slots.
 #[must_use]
 pub fn mixture_sweep<'a>(
-    meta: Option<(&'a Proposer<'a>, usize)>,
+    meta: Option<(Result<&'a Proposer<'a>, &ProposeError>, usize)>,
     planned: &[PlannedJob],
     budget: SweepBudget,
     rng: &mut Rng,
 ) -> MixtureSweep<'a> {
-    compose(
-        meta.map(|(p, k)| (p as &dyn Source, k)),
-        planned,
-        budget,
-        rng,
-    )
+    match meta {
+        None => compose(None, planned, budget, rng),
+        Some((Ok(p), k_m)) => compose(Some((p as &dyn Source, k_m)), planned, budget, rng),
+        Some((Err(e), k_m)) => failed_meta(e, k_m, planned, budget, rng),
+    }
+}
+
+/// [`mixture_sweep`] with Meta's act unreadable: `k_m` failed slots, the heuristic alone over
+/// the rest.
+fn failed_meta<'a>(
+    e: &ProposeError,
+    k_m: usize,
+    planned: &[PlannedJob],
+    budget: SweepBudget,
+    rng: &mut Rng,
+) -> MixtureSweep<'a> {
+    let k_m = k_m.min(budget.max_jobs);
+    let own = SweepBudget {
+        max_jobs: budget.max_jobs - k_m,
+        ..budget
+    };
+    let mut sweep = compose(None, planned, own, rng);
+    let (reason, class) = (e.to_string(), e.class());
+    sweep.failed = (0..k_m)
+        .map(|slot| FailedSlot {
+            slot,
+            reason: reason.clone(),
+            class,
+        })
+        .collect();
+    sweep
 }
 
 /// The distinct configs of `draws`, first occurrence kept, in order.
@@ -181,6 +229,7 @@ pub(crate) fn compose<'a>(
     let k_eff = k.min(n);
     let mut sweep = MixtureSweep {
         picks: Vec::new(),
+        failed: Vec::new(),
         source,
         meta_slots: k_m,
         features,
@@ -536,6 +585,53 @@ mod tests {
             let own = [l.prefix[0], l.prefix[1] / l.prefix[0]];
             for (a, b) in per.iter().zip(own) {
                 assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+            }
+        }
+    }
+
+    /// Meta's act unreadable: exactly `min(k_m, K)` failed slots carrying the error, and the
+    /// heuristic draws only its own `K − k_m` slots with [`select_logged`]'s picks and
+    /// propensities for that many jobs (the mixture with Meta absent), seed for seed.
+    #[test]
+    fn failed_meta_is_failed_slots_plus_the_heuristic_alone() {
+        let planned = planned();
+        let err = ProposeError::NoHistory;
+        for seed in 0..20 {
+            for (k, k_m) in [(3, 1), (3, 2), (4, 2), (4, 4), (2, 5)] {
+                let budget = SweepBudget { max_jobs: k, seed };
+                let got = mixture_sweep(
+                    Some((Err(&err), k_m)),
+                    &planned,
+                    budget,
+                    &mut Rng::from_seed(seed),
+                );
+                let failed = k_m.min(k);
+                assert_eq!(got.failed.len(), failed);
+                for (i, f) in got.failed.iter().enumerate() {
+                    let want = FailedSlot {
+                        slot: i,
+                        reason: "model has no run in the ledger".into(),
+                        class: ReasonClass::Data,
+                    };
+                    assert_eq!(f, &want);
+                }
+                let own = SweepBudget {
+                    max_jobs: k - failed,
+                    seed,
+                };
+                let want = select_logged(&planned, own);
+                assert_eq!(got.picks.len(), want.len().min(k - failed));
+                assert!(got.picks.len() + got.failed.len() <= k);
+                for (g, w) in got.picks.iter().zip(&want) {
+                    assert_eq!(g.chooser, Chooser::Heuristic);
+                    assert_eq!(g.propensities, None);
+                    assert_eq!(g.job.job.name, w.job.name);
+                    let (a, b) = (g.job.propensity.unwrap(), w.propensity.unwrap());
+                    assert!(
+                        (a - b).abs() < 1e-12,
+                        "seed {seed} K {k} k_m {k_m}: {a} vs {b}"
+                    );
+                }
             }
         }
     }

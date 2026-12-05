@@ -1039,10 +1039,10 @@ wire_object! {
         /// [`crate::rolling::lineage_cutoff_ms`]. Omitted when unset.
         teacher_model: Option<String>,
         /// Why Meta could not propose for this row's sweep (`watt_rl_sdk::meta_rank::ProposeError`
-        /// as text, e.g. `model has no run in the ledger`): its slots went to the heuristic, so
-        /// set only with [`Self::chooser`] = `heuristic`, on every row of that sweep. A sweep
-        /// with no Meta row is then a recorded failure, not a silent fallback. Omitted when
-        /// Meta proposed or no Meta slot was planned.
+        /// as text), set only with [`Self::chooser`] = `heuristic`. Being removed: Meta's slots
+        /// are now `failed` rows of their own (`meta_rank::FailedSlot`: `chooser` = `meta`,
+        /// `reason`, `reason_class`), and the heuristic no longer fills them. Read until Mission
+        /// Control stops writing it; dropped in the next wire batch. Omitted when unset.
         meta_error: Option<String>,
     }
 }

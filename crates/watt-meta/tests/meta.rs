@@ -1275,12 +1275,13 @@ fn propose_never_draws_sim_without_a_simulator() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A Meta proposal that cannot be made says why (`ProposeError`, Mission Control's
-/// `LedgerRow::meta_error`), never a silent `None`: a champion that does not load, a model with
-/// no run, a champion spec without a factored act.
+/// A Meta proposal that cannot be made says why (`ProposeError`, a failed slot's `reason` and
+/// `reason_class` in `mixture_sweep`), never a silent `None`: a champion that does not load
+/// (`model`), a model with no run (`data`), a champion spec without a factored act (`model`).
 #[test]
 fn a_failed_proposal_is_a_typed_reason() {
     use watt_rl_sdk::meta_rank::{ProposeError, Proposer};
+    use watt_rl_sdk::schema::control::ReasonClass;
     use watt_rl_sdk::schema::TrainJobSpec;
     let rows = synthetic();
     let ev = runs(&rows);
@@ -1294,12 +1295,14 @@ fn a_failed_proposal_is_a_typed_reason() {
     assert_eq!(new(&spec, &champion, "p-a/Alpha"), Ok(()));
     let junk = new(&spec, b"junk", "p-a/Alpha").unwrap_err();
     assert!(matches!(junk, ProposeError::Replay(_)), "{junk:?}");
+    assert_eq!(junk.class(), ReasonClass::Model);
     assert!(
         junk.to_string().starts_with("ledger replay failed: "),
         "{junk}"
     );
     let none = new(&spec, &champion, "p-x/None").unwrap_err();
     assert_eq!(none, ProposeError::NoHistory);
+    assert_eq!(none.class(), ReasonClass::Data);
     assert_eq!(none.to_string(), "model has no run in the ledger");
     let mut menu = spec.clone();
     menu.acts.clear();
@@ -1308,6 +1311,7 @@ fn a_failed_proposal_is_a_typed_reason() {
         new(&menu, &menu_champion, "p-a/Alpha"),
         Err(ProposeError::NoFactoredAct)
     );
+    assert_eq!(ProposeError::NoFactoredAct.class(), ReasonClass::Model);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1338,7 +1342,12 @@ fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(1.0);
     for seed in 0..8 {
         let budget = SweepBudget { max_jobs: 1, seed };
-        let sweep = mixture_sweep(Some((&proposer, 1)), &[], budget, &mut Rng::from_seed(seed));
+        let sweep = mixture_sweep(
+            Some((Ok(&proposer), 1)),
+            &[],
+            budget,
+            &mut Rng::from_seed(seed),
+        );
         let own = proposer.draw(&mut Rng::from_seed(seed));
         assert_eq!(sweep.picks.len(), 1);
         let pick = &sweep.picks[0];
@@ -1385,7 +1394,7 @@ fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
     for seed in 0..4 {
         let budget = SweepBudget { max_jobs: 4, seed };
         let sweep = mixture_sweep(
-            Some((&proposer, 2)),
+            Some((Ok(&proposer), 2)),
             &planned,
             budget,
             &mut Rng::from_seed(seed),
