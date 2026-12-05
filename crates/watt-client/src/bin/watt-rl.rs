@@ -45,15 +45,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
-    ("status", "<project>", "the project view from Mission Control (text: a summary; --json: all of it)"),
+    ("status", "<project> [--model M]", "the project view from Mission Control (text: a summary; --json: all of it), with the A/B readout: Meta - heuristic on the primary head over the last 20 packed jobs with both choosers (paired per job, 95% t-interval; current spec only)"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
     ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
-    ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
+    ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps, the gate (Meta vs heuristic per head) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
-    ("spec push", "<spec.json>", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build"),
+    ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note"),
+    ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
@@ -174,14 +175,20 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
         Some("spec") => match rest.first().map(String::as_str) {
-            Some("push") => spec_push(
-                &std::fs::read_to_string(pos(&rest[1..], 0)?)
-                    .map_err(|e| format!("{}: {e}", rest.get(1).map_or("", String::as_str)))?,
-            ),
-            Some("build") => spec_build(&rest[1..]),
-            _ => {
-                Err("usage: watt-rl spec push <spec.json> | spec build <project-crate-dir>".into())
+            Some(sub @ ("push" | "check")) => {
+                let path = pos(&rest[1..], 0)?;
+                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                if sub == "push" {
+                    spec_push(&text, &rest[1..])
+                } else {
+                    spec_check(&text, &rest[1..])
+                }
             }
+            Some("build") => spec_build(&rest[1..]),
+            _ => Err(
+                "usage: watt-rl spec push|check <spec.json> | spec build <project-crate-dir>"
+                    .into(),
+            ),
         },
         Some("planner") => planner(rest),
         Some("--version" | "version") => Ok(version()),
@@ -309,7 +316,14 @@ fn positional(args: &[String]) -> Vec<&str> {
         } else if a.starts_with("--") {
             skip = !matches!(
                 a.as_str(),
-                "--json" | "--list" | "--random" | "--strict" | "--loop" | "--no-sync" | "--push"
+                "--json"
+                    | "--list"
+                    | "--random"
+                    | "--strict"
+                    | "--loop"
+                    | "--no-sync"
+                    | "--push"
+                    | "--force"
             );
         } else {
             out.push(a.as_str());
@@ -404,10 +418,15 @@ fn render(cmd: &str, out: &str) -> String {
     match cmd {
         "planner" => {
             gate_text(&v, &live_names_of(&v), &v, &mut s);
+            ab_text(&v, &mut s);
             return s;
         }
         // `spec build`: the spec itself, so `> spec.json` works without --json.
         "spec" if field(&v, "schema").is_some() => return format!("{out}\n"),
+        "spec" if field(&v, "stamped").is_some() => {
+            trainer_text(&v, false, &mut s);
+            return s;
+        }
         "spec" => {
             let g = |k: &str| field(&v, k).and_then(scalar).unwrap_or_default();
             let _ = writeln!(
@@ -419,6 +438,9 @@ fn render(cmd: &str, out: &str) -> String {
                 g("rows"),
                 g("explore_eps")
             );
+            if let Some(t) = field(&v, "trainer") {
+                trainer_text(t, true, &mut s);
+            }
             return s;
         }
         "train" => {
@@ -621,6 +643,208 @@ fn with_fields(body: &str, extra: &[String]) -> String {
     }
 }
 
+/// One line for a [`TrainerCheck`] reply (`pushed`: of a `spec push`): the deployed trainer
+/// parses the spec, lacks parts of it, or there is no stamp to check against.
+fn trainer_text(v: &Value, pushed: bool, out: &mut String) {
+    let g = |k: &str| field(v, k).and_then(scalar).unwrap_or_default();
+    if g("stamped") != "true" {
+        let what = if pushed {
+            "pushed unchecked"
+        } else {
+            "not checked"
+        };
+        let _ = writeln!(out, "note: {}: {what}", g("note"));
+        return;
+    }
+    let missing: Vec<String> = match field(v, "unsupported") {
+        Some(Value::Arr(a)) => a.iter().filter_map(scalar).collect(),
+        _ => Vec::new(),
+    };
+    if missing.is_empty() {
+        let _ = writeln!(
+            out,
+            "the deployed trainer ({}, build {}) parses this spec",
+            g("platform"),
+            g("build")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "the deployed trainer ({}, build {}) cannot parse this spec: it lacks {}",
+            g("platform"),
+            g("build"),
+            missing.join(", ")
+        );
+    }
+}
+
+/// How many of the latest jobs with both choosers the A/B readout ([`ab_readout`]) pairs.
+const AB_JOBS: usize = 20;
+
+/// Meta vs the heuristic inside packed jobs ([`watt_rl_sdk::wire::LedgerRow::chooser`]): per
+/// job, the mean `head` lockbox score of Meta's candidates minus the heuristic's, over the
+/// last `last` jobs (by latest row) whose rows carry both choosers and a score; the mean of
+/// those paired differences and its 95% t-interval (`lo`/`hi` NaN with one job).
+#[derive(Debug, Clone, PartialEq)]
+struct AbReadout {
+    head: String,
+    delta: f64,
+    lo: f64,
+    hi: f64,
+    jobs: usize,
+}
+
+impl AbReadout {
+    fn to_json(&self) -> String {
+        let n = |x: f64| sig(x, 6);
+        format!(
+            "\"ab\":{{\"head\":{},\"delta\":{},\"lo\":{},\"hi\":{},\"jobs\":{}}}",
+            js(&self.head),
+            n(self.delta),
+            n(self.lo),
+            n(self.hi),
+            self.jobs
+        )
+    }
+}
+
+/// [`AbReadout`] of `rows` on `head` (rows of other heads, kinds, or without a finite score or
+/// a `meta`/`heuristic` chooser are skipped; a job is its `job_id`, else its
+/// `experiment_seq`). `None` without a job carrying both choosers.
+fn ab_readout(rows: &[watt_rl_sdk::wire::LedgerRow], head: &str, last: usize) -> Option<AbReadout> {
+    use watt_rl_sdk::wire::LedgerKind;
+    // (job, latest ts, [meta sum, n], [heuristic sum, n]).
+    let mut jobs: Vec<(String, i64, [f64; 2], [f64; 2])> = Vec::new();
+    for r in rows {
+        if r.kind != LedgerKind::Experiment || r.capability != head {
+            continue;
+        }
+        let Some(score) = r.score.filter(|x| x.is_finite()) else {
+            continue;
+        };
+        let meta = match r.chooser.as_deref() {
+            Some("meta") => true,
+            Some("heuristic") => false,
+            _ => continue,
+        };
+        let Some(job) = r
+            .job_id
+            .clone()
+            .or_else(|| r.experiment_seq.map(|q| format!("seq:{q}")))
+        else {
+            continue;
+        };
+        let i = jobs.iter().position(|j| j.0 == job).unwrap_or_else(|| {
+            jobs.push((job, r.ts_ms, [0.0; 2], [0.0; 2]));
+            jobs.len() - 1
+        });
+        let j = &mut jobs[i];
+        j.1 = j.1.max(r.ts_ms);
+        let side = if meta { &mut j.2 } else { &mut j.3 };
+        side[0] += score;
+        side[1] += 1.0;
+    }
+    jobs.retain(|j| j.2[1] > 0.0 && j.3[1] > 0.0);
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.1));
+    jobs.truncate(last);
+    let diffs: Vec<f64> = jobs
+        .iter()
+        .map(|j| j.2[0] / j.2[1] - j.3[0] / j.3[1])
+        .collect();
+    let n = diffs.len();
+    if n == 0 {
+        return None;
+    }
+    let nf = n as f64;
+    let delta = diffs.iter().sum::<f64>() / nf;
+    let (lo, hi) = if n < 2 {
+        (f64::NAN, f64::NAN)
+    } else {
+        let var = diffs.iter().map(|d| (d - delta).powi(2)).sum::<f64>() / (nf - 1.0);
+        let half = t95(n - 1) * (var / nf).sqrt();
+        (delta - half, delta + half)
+    };
+    Some(AbReadout {
+        head: head.to_string(),
+        delta,
+        lo,
+        hi,
+        jobs: n,
+    })
+}
+
+/// The two-sided 95% Student-t critical value for `df` degrees of freedom (exact table to 30,
+/// then the normal value plus its first-order correction).
+fn t95(df: usize) -> f64 {
+    const T: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    match df {
+        0 => f64::NAN,
+        1..=30 => T[df - 1],
+        _ => 1.96 + 2.4 / df as f64,
+    }
+}
+
+/// The A/B line of a reply carrying `ab` ([`AbReadout::to_json`]).
+fn ab_text(v: &Value, out: &mut String) {
+    let Some(ab) = field(v, "ab") else { return };
+    let g = |k: &str| field(ab, k).and_then(scalar).unwrap_or_else(|| "-".into());
+    let f = |k: &str, plus: bool| {
+        g(k).parse::<f64>().map_or_else(
+            |_| "-".into(),
+            |x| {
+                if plus {
+                    format!("{x:+.3}")
+                } else {
+                    format!("{x:.3}")
+                }
+            },
+        )
+    };
+    let _ = writeln!(
+        out,
+        "A/B (last {} jobs with both choosers): Meta \u{2212} heuristic on {} = {} (95% CI [{}, {}], n={})",
+        g("jobs"),
+        g("head"),
+        f("delta", true),
+        f("lo", false),
+        f("hi", false),
+        g("jobs")
+    );
+}
+
+/// `"ab":{..}` ([`ab_readout`]) of `rows` (a ledger already filtered to the current spec) on
+/// `spec`'s primary head (the first outcome), of `--model` when given; `None` without a spec,
+/// a ledger or a paired job.
+fn ab_of(
+    rows: Option<&[watt_rl_sdk::wire::LedgerRow]>,
+    spec: Option<&ProjectSpec>,
+    args: &[String],
+) -> Option<String> {
+    let head = &spec?.outcomes.first()?.name;
+    let model = opt(args, "--model");
+    let mine: Vec<watt_rl_sdk::wire::LedgerRow> = rows?
+        .iter()
+        .filter(|r| model.as_deref().is_none_or(|m| r.model == m))
+        .cloned()
+        .collect();
+    ab_readout(&mine, head, AB_JOBS).map(|a| a.to_json())
+}
+
+/// [`ab_of`] of project `p`, fetching its spec and ledger (rows of the current spec only).
+fn ab_json(p: &str, args: &[String]) -> Option<String> {
+    let spec =
+        ProjectSpec::from_json(&get(&format!("/v1/projects/{p}/spec{}", model_q(args))).ok()?)
+            .ok()?;
+    let current = spec.version_id();
+    let mut rows = parse_ledger_rows(&get(&format!("/v1/projects/{p}/experiments")).ok()?).ok()?;
+    rows.retain(|r| r.spec_version.as_deref() == Some(current.as_str()));
+    ab_of(Some(&rows), Some(&spec), args)
+}
+
 /// `GET /v1/projects/{p}`, plus `vs_live`: [`vs_live_lines`] over its ledger, when any (a
 /// ledger that fails to load just leaves it out), and the planner gate with its heads' live
 /// names (`live_names`, [`META_PROJECT`]'s).
@@ -633,16 +857,20 @@ fn status(args: &[String]) -> Result<String, String> {
         .ok()
         .and_then(|t| ProjectSpec::from_json(&t).ok());
     let current = spec.as_ref().map(ProjectSpec::version_id);
-    let lines = get(&format!("/v1/projects/{p}/experiments"))
+    let rows = get(&format!("/v1/projects/{p}/experiments"))
         .ok()
         .and_then(|t| parse_ledger_rows(&t).ok())
         .map(|mut rows| {
             if let Some(v) = &current {
                 rows.retain(|r| r.spec_version.as_deref() == Some(v.as_str()));
             }
-            vs_live_lines(&rows, &live_names(spec.as_ref(), &rows))
-        })
+            rows
+        });
+    let lines = rows
+        .as_ref()
+        .map(|rows| vs_live_lines(rows, &live_names(spec.as_ref(), rows)))
         .unwrap_or_default();
+    let ab = ab_of(rows.as_deref(), spec.as_ref(), args);
     // The planner gate (which ranker plans, and whether Meta beats the heuristic per head).
     let project = json::parse(&v).ok();
     let planner = get(&format!(
@@ -655,6 +883,9 @@ fn status(args: &[String]) -> Result<String, String> {
     if !lines.is_empty() {
         let items: Vec<String> = lines.iter().map(|l| js(l)).collect();
         extra.push(format!("\"vs_live\":[{}]", items.join(",")));
+    }
+    if let Some(ab) = ab {
+        extra.push(ab);
     }
     if let Some(pl) = planner {
         extra.push(format!("\"planner\":{}", pl.trim()));
@@ -823,6 +1054,7 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
             let _ = writeln!(out, "{l}");
         }
     }
+    ab_text(v, out);
     if let Some(pl) = field(v, "planner") {
         gate_text(pl, &live_names_of(v), v, out);
     }
@@ -1322,13 +1554,12 @@ fn planner(args: &[String]) -> Result<String, String> {
             "/v1/projects/{p}/planner{}",
             planner_q(args, p, None)
         ))?;
-        return Ok(with_fields(
-            &gate,
-            &[
-                live_names_json(&fetch_live_names(META_PROJECT)),
-                gate_ctx_json(META_PROJECT),
-            ],
-        ));
+        let mut extra = vec![
+            live_names_json(&fetch_live_names(META_PROJECT)),
+            gate_ctx_json(META_PROJECT),
+        ];
+        extra.extend(ab_json(p, args));
+        return Ok(with_fields(&gate, &extra));
     }
     if let Some(r) = ranker
         .as_deref()
@@ -1381,27 +1612,141 @@ fn rollback(args: &[String]) -> Result<String, String> {
 }
 
 /// Store a project spec (`POST /v1/rl/specs`, operator rights), strictly parsed and validated
-/// first. Watt keeps every version; `GET /v1/projects/{p}/spec?model=M` serves the latest, which
+/// first, then checked against the deployed trainer's capability stamp ([`trainer_check`]): a
+/// spec it can't parse is refused unless `--force`. Watt keeps every version;
+/// `GET /v1/projects/{p}/spec?model=M` serves the latest, which
 /// `watt::sync_rows_with_stored_spec` builds the next tape with.
-fn spec_push(text: &str) -> Result<String, String> {
+fn spec_push(text: &str, args: &[String]) -> Result<String, String> {
     let spec = ProjectSpec::from_json(text.trim()).map_err(|e| format!("spec: {e}"))?;
     spec.validate().map_err(|e| format!("spec: {e}"))?;
-    http(
-        "POST",
-        "/v1/rl/specs",
-        Some(&spec.to_json()),
-        Some("spec push"),
-    )?;
+    let wire = spec.to_json();
+    let check = trainer_check(&wire, args)?;
+    if let TrainerCheck::Stamped { build, missing, .. } = &check {
+        if !missing.is_empty() && !args.iter().any(|a| a == "--force") {
+            return Err(format!(
+                "the deployed trainer (build {build}) cannot parse this spec: it lacks {}; \
+                 deploy a newer trainer, or --force to push anyway",
+                missing.join(", ")
+            ));
+        }
+    }
+    http("POST", "/v1/rl/specs", Some(&wire), Some("spec push"))?;
     let eps = spec
         .explore_eps
         .map_or_else(|| "null".to_string(), |e| e.to_string());
     Ok(format!(
-        "{{\"pushed\":{},\"project\":{},\"model\":{},\"rows\":{},\"explore_eps\":{eps}}}",
+        "{{\"pushed\":{},\"project\":{},\"model\":{},\"rows\":{},\"explore_eps\":{eps},\"trainer\":{}}}",
         js(&spec.version_id()),
         js(&spec.project),
         js(&spec.model),
-        spec.rows.is_some()
+        spec.rows.is_some(),
+        check.to_json()
     ))
+}
+
+/// `spec check <spec.json> [--platform P]`: [`trainer_check`] only (no push).
+fn spec_check(text: &str, args: &[String]) -> Result<String, String> {
+    let spec = ProjectSpec::from_json(text.trim()).map_err(|e| format!("spec: {e}"))?;
+    spec.validate().map_err(|e| format!("spec: {e}"))?;
+    Ok(trainer_check(&spec.to_json(), args)?.to_json())
+}
+
+/// The trainer platform whose capability stamp a spec is checked against by default.
+const TRAIN_PLATFORM: &str = "linux-x86_64";
+
+/// What [`trainer_check`] found.
+enum TrainerCheck {
+    /// The deployed trainer stamped its capabilities: its `build` and the spec parts it lacks
+    /// ([`watt_rl_sdk::schema::spec::unsupported_by`]; empty = it parses the spec).
+    Stamped {
+        platform: String,
+        build: String,
+        missing: Vec<String>,
+    },
+    /// No stamp to check against (no endpoint, no stamp in the release, or no `spec_schema`).
+    Unstamped { platform: String, note: String },
+}
+
+impl TrainerCheck {
+    fn to_json(&self) -> String {
+        match self {
+            Self::Stamped {
+                platform,
+                build,
+                missing,
+            } => {
+                let items: Vec<String> = missing.iter().map(|m| js(m)).collect();
+                format!(
+                    "{{\"platform\":{},\"stamped\":true,\"build\":{},\"ok\":{},\"unsupported\":[{}]}}",
+                    js(platform),
+                    js(build),
+                    missing.is_empty(),
+                    items.join(",")
+                )
+            }
+            Self::Unstamped { platform, note } => format!(
+                "{{\"platform\":{},\"stamped\":false,\"note\":{}}}",
+                js(platform),
+                js(note)
+            ),
+        }
+    }
+}
+
+/// Check `spec_json` against Mission Control's train capability stamp
+/// (`GET /v1/train/capabilities?platform=P`, `--platform`, default [`TRAIN_PLATFORM`]: the
+/// deployed trainer's `--version --json`, whose `spec_schema` is the schema crate's
+/// `capabilities_json()`). A missing endpoint or stamp is [`TrainerCheck::Unstamped`], not an
+/// error: the spec is pushed unchecked.
+///
+/// # Errors
+/// A stamp whose `spec_schema` is malformed.
+fn trainer_check(spec_json: &str, args: &[String]) -> Result<TrainerCheck, String> {
+    let platform = opt(args, "--platform").unwrap_or_else(|| TRAIN_PLATFORM.into());
+    let stamp = get(&format!("/v1/train/capabilities?platform={platform}"));
+    trainer_check_of(spec_json, platform, stamp)
+}
+
+/// [`trainer_check`] on a fetched `stamp` reply.
+fn trainer_check_of(
+    spec_json: &str,
+    platform: String,
+    stamp: Result<String, String>,
+) -> Result<TrainerCheck, String> {
+    let unstamped = |why: &str| {
+        Ok(TrainerCheck::Unstamped {
+            note: format!("no trainer capability stamp for {platform} ({why})"),
+            platform: platform.clone(),
+        })
+    };
+    let text = match stamp {
+        Ok(t) => t,
+        Err(e) if e.contains(": HTTP 404") => return unstamped("not published yet"),
+        Err(e) => return unstamped(e.lines().next().unwrap_or("")),
+    };
+    let Ok(v) = json::parse(&text) else {
+        return unstamped("the stamp is not JSON");
+    };
+    // The stamp nests the capabilities under `spec_schema`; a bare capabilities object (its
+    // `spec` key list at the top) is accepted too.
+    let caps = match field(&v, "spec_schema") {
+        Some(c @ Value::Obj(_)) => c,
+        _ if matches!(field(&v, "spec"), Some(Value::Arr(_))) => &v,
+        _ => return unstamped("the stamp has no spec_schema"),
+    };
+    let mut caps_json = String::new();
+    json::push_value(&mut caps_json, caps);
+    let missing = watt_rl_sdk::schema::spec::unsupported_by(spec_json, &caps_json)
+        .map_err(|e| format!("trainer capability stamp: {e}"))?;
+    let build = field(&v, "build")
+        .and_then(scalar)
+        .or_else(|| field(&v, "version").and_then(scalar))
+        .unwrap_or_else(|| "?".into());
+    Ok(TrainerCheck::Stamped {
+        platform,
+        build,
+        missing,
+    })
 }
 
 /// The project file's spec: `cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec`
@@ -1431,7 +1776,7 @@ fn spec_build(args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("{file}: {e}"))?;
     }
     if args.iter().any(|a| a == "--push") {
-        return spec_push(&spec.to_json());
+        return spec_push(&spec.to_json(), args);
     }
     Ok(spec.to_json())
 }
@@ -5953,6 +6298,109 @@ mod tests {
             out.contains(" no-change: same config") && !out.contains("] no-change"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn ab_readout_pairs_meta_and_heuristic_per_job() {
+        use watt_rl_sdk::wire::{LedgerKind, LedgerRow};
+        let row = |ts, job: &str, cap: &str, chooser: Option<&str>, score: Option<f64>| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "acme", "Gen", cap);
+            r.ts_ms = ts;
+            r.job_id = Some(job.into());
+            r.chooser = chooser.map(String::from);
+            r.score = score;
+            r
+        };
+        let rows = [
+            // job a: meta mean 0.8, heuristic mean 0.6 -> +0.2
+            row(1, "a", "turn", Some("meta"), Some(0.9)),
+            row(1, "a", "turn", Some("meta"), Some(0.7)),
+            row(1, "a", "turn", Some("heuristic"), Some(0.6)),
+            // other head, no score, no chooser, unknown chooser: skipped
+            row(1, "a", "spend", Some("heuristic"), Some(0.0)),
+            row(1, "a", "turn", Some("heuristic"), None),
+            row(1, "a", "turn", None, Some(0.0)),
+            row(1, "a", "turn", Some("random"), Some(0.0)),
+            // job b: +0.1; job c: -0.05
+            row(2, "b", "turn", Some("meta"), Some(0.5)),
+            row(2, "b", "turn", Some("heuristic"), Some(0.4)),
+            row(3, "c", "turn", Some("meta"), Some(0.55)),
+            row(3, "c", "turn", Some("heuristic"), Some(0.6)),
+            // job d: meta only, not paired
+            row(4, "d", "turn", Some("meta"), Some(1.0)),
+        ];
+        let ab = super::ab_readout(&rows, "turn", 20).unwrap();
+        assert_eq!(ab.jobs, 3);
+        assert!((ab.delta - 0.25 / 3.0).abs() < 1e-12, "{ab:?}");
+        // diffs 0.2, 0.1, -0.05: sd 0.125831, se 0.072648, t(2) 4.303
+        let half = 4.303 * (0.015_833_333_333_333_33_f64 / 3.0).sqrt();
+        assert!((ab.lo - (ab.delta - half)).abs() < 1e-9, "{ab:?}");
+        assert!((ab.hi - (ab.delta + half)).abs() < 1e-9, "{ab:?}");
+        // The last N jobs only (by latest row): c and b.
+        let two = super::ab_readout(&rows, "turn", 2).unwrap();
+        assert_eq!(two.jobs, 2);
+        assert!((two.delta - 0.025).abs() < 1e-12, "{two:?}");
+        // One job: no interval; JSON nulls.
+        let one = super::ab_readout(&rows, "turn", 1).unwrap();
+        assert!(one.lo.is_nan() && one.hi.is_nan());
+        assert!(
+            one.to_json().contains("\"lo\":null,\"hi\":null,\"jobs\":1"),
+            "{}",
+            one.to_json()
+        );
+        assert_eq!(super::ab_readout(&rows, "spend", 20), None);
+        // Rendered.
+        let reply = format!("{{{}}}", ab.to_json());
+        let mut out = String::new();
+        super::ab_text(&super::json::parse(&reply).unwrap(), &mut out);
+        assert_eq!(
+            out,
+            format!(
+                "A/B (last 3 jobs with both choosers): Meta \u{2212} heuristic on turn = +0.083 (95% CI [{:.3}, {:.3}], n=3)\n",
+                ab.lo, ab.hi
+            )
+        );
+    }
+
+    #[test]
+    fn trainer_check_reads_the_stamp() {
+        use super::TrainerCheck;
+        let spec = watt_meta_spec().to_json();
+        let caps = watt_rl_sdk::schema::spec::capabilities_json();
+        let check = |stamp: Result<String, String>| {
+            super::trainer_check_of(&spec, "linux-x86_64".into(), stamp).unwrap()
+        };
+        // The stamp as the trainer prints it: capabilities under `spec_schema`.
+        let stamp = format!(
+            "{{\"schema\":1,\"trainer\":\"watt-train\",\"version\":\"0.9\",\"build\":\"abc1234\",\"heads\":[],\"spec_schema\":{caps}}}"
+        );
+        match check(Ok(stamp)) {
+            TrainerCheck::Stamped { build, missing, .. } => {
+                assert_eq!(build, "abc1234");
+                assert!(missing.is_empty(), "{missing:?}");
+            }
+            TrainerCheck::Unstamped { note, .. } => panic!("{note}"),
+        }
+        // A bare capabilities object, from an older trainer lacking `spec.outcome.query`.
+        let old = caps.replacen("\"query\",", "", 1);
+        assert_ne!(old, caps);
+        match check(Ok(old)) {
+            TrainerCheck::Stamped { build, missing, .. } => {
+                assert_eq!(build, "?");
+                assert!(
+                    missing.iter().any(|m| m == "spec.outcome.query"),
+                    "{missing:?}"
+                );
+            }
+            TrainerCheck::Unstamped { note, .. } => panic!("{note}"),
+        }
+        // No stamp yet (404), or a stamp without `spec_schema`: pushed unchecked.
+        let gone = Err("GET x: HTTP 404: {\"ok\":false,\"error\":\"the current train/linux-x86_64 release has no capability stamp\"}".to_string());
+        for stamp in [gone, Ok("{\"build\":\"x\"}".into())] {
+            let c = check(stamp);
+            assert!(matches!(c, TrainerCheck::Unstamped { .. }));
+            assert!(c.to_json().contains("\"stamped\":false"), "{}", c.to_json());
+        }
     }
 
     #[test]

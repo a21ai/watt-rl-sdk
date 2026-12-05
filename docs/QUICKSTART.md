@@ -381,8 +381,8 @@ watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better
-watt-rl status <project>
-    the project view from Mission Control (text: a summary; --json: all of it)
+watt-rl status <project> [--model M]
+    the project view from Mission Control (text: a summary; --json: all of it), with the A/B readout: Meta - heuristic on the primary head over the last 20 packed jobs with both choosers (paired per job, 95% t-interval; current spec only)
 watt-rl plan <project> [--model M]
     the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score
 watt-rl elo <project> [--model M]
@@ -394,11 +394,13 @@ watt-rl try <project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<que
 watt-rl train <project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]
     start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split
 watt-rl planner <project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]
-    which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
+    which planner ranks the model's sweeps, the gate (Meta vs heuristic per head) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator rights; ledgered)
-watt-rl spec push <spec.json>
-    store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build
+watt-rl spec push <spec.json> [--platform P (linux-x86_64)] [--force]
+    store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note
+watt-rl spec check <spec.json> [--platform P (linux-x86_64)]
+    whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push
 watt-rl spec build <project-crate-dir> [--out FILE] [--push]
     the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push
 watt-rl version
