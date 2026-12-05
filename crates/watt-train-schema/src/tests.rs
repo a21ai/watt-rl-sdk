@@ -2261,6 +2261,15 @@ fn a_promotion_never_lowers_project_elo() {
         elo[1],
         elo[0]
     );
+    // A new head that strictly beats its live baseline steps up by that lift; one below its
+    // baseline adds nothing.
+    let mut lifted = rows.to_vec();
+    lifted[4].live_baseline = Some(0.464);
+    let hl = elo_history("watt-meta", "Meta", &lifted);
+    assert!(hl.points[1].elo > elo[1] + 1.0, "{:?}", hl.points);
+    lifted[4].live_baseline = Some(0.9);
+    let hd = elo_history("watt-meta", "Meta", &lifted);
+    assert!((hd.points[1].elo - elo[1]).abs() < 1e-9, "{:?}", hd.points);
     // A real same-lockbox lift still moves the line up.
     let mut up = rows.to_vec();
     up.push(exp(

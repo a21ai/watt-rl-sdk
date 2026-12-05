@@ -2141,7 +2141,10 @@ pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow, offset: f64) {
                 from: None,
                 to: None,
             });
-            p.elo - offset
+            // A new head enters at the project level and steps up by its strict lift over its
+            // live baseline on the same lockbox (never down: a promotion never lowers a chain).
+            let lift = r.live_baseline.map_or(0.0, |live| cand - row_elo(live, r));
+            p.elo - offset + lift.max(0.0)
         }
         None => cand,
     };
