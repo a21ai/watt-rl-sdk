@@ -950,6 +950,45 @@ pub fn plan_with(
         })
 }
 
+/// Estimated CPU microseconds per decision step of `job`'s model
+/// ([`crate::recipe::est_step_us`]): its `hidden` / `layers` / `attn_window`, with sizes the job
+/// leaves to the trainer (`--arch auto`) taken from the recipe derived for `n_records`. `None`
+/// for a non-wt02 job, or unset sizes without `n_records`.
+#[must_use]
+pub fn job_step_us(job: &TrainJobSpec, n_records: Option<u64>) -> Option<f64> {
+    let c = job.wt02.as_ref()?;
+    let derived = n_records.map(|n| {
+        crate::recipe::derive_recipe(n, None, crate::recipe::CpuProfile::default()).backbone
+    });
+    let hidden = c
+        .hidden
+        .map(|h| h as usize)
+        .or(derived.as_ref().map(|b| b.hidden))?;
+    let layers = c
+        .layers
+        .map(|l| l as usize)
+        .or(derived.as_ref().map(|b| b.layers))?;
+    let window = c
+        .attn_window
+        .map(|w| w as usize)
+        .or(derived.as_ref().map(|b| b.attn_window))
+        .unwrap_or(0);
+    Some(crate::recipe::est_step_us(
+        hidden,
+        layers,
+        window,
+        crate::recipe::CpuProfile::default(),
+    ))
+}
+
+/// Whether `job`'s model is estimated over the per-step `budget_us` ([`job_step_us`]), so only
+/// a distilled student of it can promote. Unknown size counts as over (needs a student). Mission
+/// Control holds a full model as a teacher only when this is true, not for any budget.
+#[must_use]
+pub fn over_budget(job: &TrainJobSpec, n_records: Option<u64>, budget_us: u32) -> bool {
+    job_step_us(job, n_records).is_none_or(|us| us > f64::from(budget_us))
+}
+
 /// The teacher for a latency-bound student when the champion can't be one (no champion yet,
 /// or one on another event schema): the held experiment row of `spec_version` with the best
 /// positive LCB (then score). Mission Control maps it to its checkpoint and `wt02.schema_hash`

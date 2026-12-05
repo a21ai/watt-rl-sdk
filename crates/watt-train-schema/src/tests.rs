@@ -1257,6 +1257,29 @@ mod plan {
     }
 
     #[test]
+    fn over_budget_uses_the_step_estimate_not_any_budget() {
+        use crate::meta::{job_step_us, over_budget};
+        let d = dataset();
+        let mut job = base_job(&d, Some(50_000));
+        let c = job.wt02.as_mut().unwrap();
+        (c.hidden, c.layers, c.attn_window) = (Some(192), Some(2), None);
+        let us = job_step_us(&job, None).unwrap();
+        assert!(us > 0.0 && us < 50_000.0, "{us}");
+        assert!(!over_budget(&job, None, 50_000), "h192 L2 fits 50 ms");
+        assert!(!over_budget(&job, None, 1_000_000));
+        assert!(over_budget(&job, None, 1), "a 1 µs budget holds it");
+        // Sizes left to the trainer: the recipe for n_records; unknown without it.
+        let c = job.wt02.as_mut().unwrap();
+        (c.hidden, c.layers) = (None, None);
+        assert!(job_step_us(&job, Some(688)).is_some());
+        assert!(job_step_us(&job, None).is_none());
+        assert!(
+            over_budget(&job, None, 1_000_000),
+            "unknown size needs a student"
+        );
+    }
+
+    #[test]
     fn best_held_teacher_picks_the_best_positive_lcb_under_the_spec() {
         use crate::control::{LedgerKind, LedgerRow, Verdict};
         let row = |seq: u64, v: Verdict, spec: &str, lcb: Option<f64>, score: f64| {
