@@ -1789,36 +1789,29 @@ fn sweep_summary(
             models.push(&r.model);
         }
     }
-    let vs = models
+    let vs: Vec<String> = models
         .iter()
         .filter_map(|m| vs_live_line(&project_view(p, m, rows, None)))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let verdicts: Vec<String> = counts.iter().map(|(k, c)| format!("{c} {k}")).collect();
+        .collect();
+    let vs = vs.join("; ");
     if json {
+        let jobs = json_list(jobs.iter().map(|j| js(j)));
+        let counts: Vec<String> = counts
+            .iter()
+            .map(|(k, c)| format!("{}:{c}", js(k)))
+            .collect();
         format!(
-            "{{\"project\":{},\"sweep\":{n},\"jobs\":[{}],\"verdicts\":{{{}}},\"generation\":{},\"vs_live\":{}}}",
+            "{{\"project\":{},\"sweep\":{n},\"jobs\":{jobs},\"verdicts\":{{{}}},\"generation\":{},\"vs_live\":{}}}",
             js(p),
-            jobs.iter().map(|j| js(j)).collect::<Vec<_>>().join(","),
-            counts
-                .iter()
-                .map(|(k, c)| format!("{}:{c}", js(k)))
-                .collect::<Vec<_>>()
-                .join(","),
+            counts.join(","),
             js(&gen),
             js(&vs)
         )
     } else {
-        format!(
-            "{p}: sweep {n} done: {} rows ({}); champion gen {gen}{}",
-            rows.len(),
-            verdicts.join(", "),
-            if vs.is_empty() {
-                String::new()
-            } else {
-                format!("; {vs}")
-            }
-        )
+        let verdicts: Vec<String> = counts.iter().map(|(k, c)| format!("{c} {k}")).collect();
+        let vs = if vs.is_empty() { vs } else { format!("; {vs}") };
+        let (rows, verdicts) = (rows.len(), verdicts.join(", "));
+        format!("{p}: sweep {n} done: {rows} rows ({verdicts}); champion gen {gen}{vs}")
     }
 }
 
@@ -2004,14 +1997,8 @@ fn spec_edits(args: &[String]) -> Result<Vec<Edit>, String> {
     for w in args.windows(2) {
         let (flag, v) = (w[0].as_str(), w[1].as_str());
         edits.push(match flag {
-            "--outcome" => {
-                let (n, q) = named(flag, v)?;
-                Edit::Outcome(n, q)
-            }
-            "--reward" => {
-                let (n, q) = named(flag, v)?;
-                Edit::Reward(n, q)
-            }
+            "--outcome" => named(flag, v).map(|(n, q)| Edit::Outcome(n, q))?,
+            "--reward" => named(flag, v).map(|(n, q)| Edit::Reward(n, q))?,
             "--curriculum" => {
                 let (n, r) = named(flag, v)?;
                 let x = nums(flag, &r)?;
@@ -2026,10 +2013,7 @@ fn spec_edits(args: &[String]) -> Result<Vec<Edit>, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("--latency-us needs a positive integer, got `{v}`"))?,
             ),
-            "--add-outcome" => {
-                let (n, q) = named(flag, v)?;
-                Edit::AddOutcome(n, q, Vec::new())
-            }
+            "--add-outcome" => named(flag, v).map(|(n, q)| Edit::AddOutcome(n, q, Vec::new()))?,
             "--drop-head" => Edit::DropHead(v.trim().to_string()),
             _ => continue,
         });
@@ -2670,8 +2654,6 @@ struct Tape {
     entities: BTreeMap<u32, Vec<usize>>,
     start_ms: i64,
     end_ms: i64,
-    dupes: usize,
-    days: Vec<i64>,
     /// Spec edits (`--outcome`, `--reward`, `--add-outcome`, ...) applied to the spec ([`apply_edits`]'s diff).
     edits: Vec<String>,
 }
@@ -2687,18 +2669,9 @@ fn load(args: &[String]) -> Result<Tape, String> {
         Ok(true)
     })?;
     let mut entities: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut dupes = 0usize;
     for (i, r) in recs.iter().enumerate() {
-        let evs = entities.entry(r.tenant).or_default();
-        let p = evs.last().map(|&l| &recs[l]);
-        dupes += usize::from(
-            p.is_some_and(|p| (p.kind, p.ts, &p.features) == (r.kind, r.ts, &r.features)),
-        );
-        evs.push(i);
+        entities.entry(r.tenant).or_default().push(i);
     }
-    let mut days: Vec<i64> = recs.iter().map(|r| r.ts.div_euclid(86_400_000)).collect();
-    days.sort_unstable();
-    days.dedup();
     let start_ms = recs.iter().map(|r| r.ts).min().unwrap_or(i64::MAX);
     let end_ms = recs.iter().map(|r| r.ts).max().unwrap_or(i64::MIN);
     Ok(Tape {
@@ -2707,8 +2680,6 @@ fn load(args: &[String]) -> Result<Tape, String> {
         entities,
         start_ms,
         end_ms,
-        dupes,
-        days,
         edits,
     })
 }
@@ -2748,7 +2719,20 @@ fn data(args: &[String]) -> Result<String, String> {
             *c += 1;
         }
     }
-    let gaps = t.days.windows(2).filter(|w| w[1] - w[0] > 1).count();
+    let mut days: Vec<i64> = t.recs.iter().map(|r| r.ts.div_euclid(86_400_000)).collect();
+    days.sort_unstable();
+    days.dedup();
+    let gaps = days.windows(2).filter(|w| w[1] - w[0] > 1).count();
+    // An entity's record repeating its previous one exactly.
+    let same = |w: &[usize]| {
+        let (p, r) = (&t.recs[w[0]], &t.recs[w[1]]);
+        (p.kind, p.ts, &p.features) == (r.kind, r.ts, &r.features)
+    };
+    let dupes: usize = t
+        .entities
+        .values()
+        .map(|e| e.windows(2).filter(|w| same(w)).count())
+        .sum();
     let counts: Vec<String> = kinds
         .iter()
         .zip(&per_kind)
@@ -2758,8 +2742,8 @@ fn data(args: &[String]) -> Result<String, String> {
         "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{{{}}},\"schema_hash\":{}}}",
         t.recs.len(),
         t.entities.len(),
-        t.days.len(),
-        t.dupes,
+        days.len(),
+        dupes,
         t.end_ms,
         counts.join(","),
         js(&t.spec.spec.events.schema_hash)
@@ -2894,8 +2878,8 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
         f64::NAN
     };
     let positives = (q.value_type() == ValueType::Bool).then_some(pos);
-    let warning = label_warning(Some(&q), defined, positives, span(&t))
-        .map_or_else(String::new, |w| format!(",\"warning\":{}", js(&w)));
+    let warning = label_warning(Some(&q), defined, positives, span(&t));
+    let warning = kv("warning", warning.as_deref());
     Ok(format!(
         "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{}{warning}{note},\"samples\":[{}]}}",
         js(text.trim()),
@@ -2925,23 +2909,19 @@ fn relabel(args: &[String]) -> Result<String, String> {
         }
         let (_, pos) = l.counts();
         let is_bool = types.get(i) == Some(&ValueType::Bool);
+        let mean = |s: f64, k: usize| num(if k == 0 { f64::NAN } else { s / k as f64 });
+        let rewards = |v: &mut dyn Iterator<Item = f32>| v.map(f64::from).collect::<Vec<_>>();
         let labelled = match l {
             HeadLabels::Outcome(v) => {
-                let vals: Vec<f32> = v.iter().flatten().copied().collect();
-                if is_bool {
+                let vals = rewards(&mut v.iter().flatten().copied());
+                let _ = if is_bool {
                     // The mean of a bool head is its positive rate.
-                    h.push_str(&format!(
-                        ",\"type\":\"bool\",\"positives\":{pos},\"mean\":{}",
-                        num(pos as f64 / vals.len().max(1) as f64)
-                    ));
+                    let rate = num(pos as f64 / vals.len().max(1) as f64);
+                    write!(h, ",\"type\":\"bool\",\"positives\":{pos},\"mean\":{rate}")
                 } else {
-                    let mean =
-                        vals.iter().map(|x| f64::from(*x)).sum::<f64>() / vals.len().max(1) as f64;
-                    h.push_str(&format!(
-                        ",\"type\":\"number\",\"mean\":{}",
-                        num(if vals.is_empty() { f64::NAN } else { mean })
-                    ));
-                }
+                    let m = mean(vals.iter().sum(), vals.len());
+                    write!(h, ",\"type\":\"number\",\"mean\":{m}")
+                };
                 vals.len()
             }
             HeadLabels::Rank(v) => {
@@ -2951,48 +2931,42 @@ fn relabel(args: &[String]) -> Result<String, String> {
             HeadLabels::Act(v) => {
                 let act = &spec.acts[i - spec.outcomes.len()];
                 let mut counts = vec![0usize; act.choices.len()];
-                let mut reward = 0.0f64;
                 for a in v.iter().flatten() {
                     if let Some(c) = counts.get_mut(usize::from(a.choice)) {
                         *c += 1;
                     }
-                    reward += f64::from(a.reward);
                 }
-                let k = v.iter().flatten().count();
-                let per: Vec<String> = act
+                let r = rewards(&mut v.iter().flatten().map(|a| a.reward));
+                let per = act
                     .choices
                     .iter()
                     .zip(&counts)
-                    .map(|(c, n)| format!("{}:{n}", js(c)))
-                    .collect();
-                h.push_str(&format!(
-                    ",\"type\":\"act\",\"mean_reward\":{},\"choices\":{{{}}}",
-                    num(if k == 0 { f64::NAN } else { reward / k as f64 }),
-                    per.join(",")
-                ));
-                k
+                    .map(|(c, n)| format!("{}:{n}", js(c)));
+                let (m, per) = (
+                    mean(r.iter().sum(), r.len()),
+                    per.collect::<Vec<_>>().join(","),
+                );
+                let _ = write!(
+                    h,
+                    ",\"type\":\"act\",\"mean_reward\":{m},\"choices\":{{{per}}}"
+                );
+                r.len()
             }
             HeadLabels::FactoredAct(v) => {
-                let k = v.iter().flatten().count();
-                let reward: f64 = v.iter().flatten().map(|a| f64::from(a.reward)).sum();
-                h.push_str(&format!(
-                    ",\"type\":\"factored_act\",\"mean_reward\":{}",
-                    num(if k == 0 { f64::NAN } else { reward / k as f64 })
-                ));
-                k
+                let r = rewards(&mut v.iter().flatten().map(|a| a.reward));
+                let m = mean(r.iter().sum(), r.len());
+                let _ = write!(h, ",\"type\":\"factored_act\",\"mean_reward\":{m}");
+                r.len()
             }
         };
-        h.push_str(&format!(
-            ",\"labelled\":{labelled},\"coverage\":{}",
-            num(labelled as f64 / n.max(1) as f64)
-        ));
+        let coverage = num(labelled as f64 / n.max(1) as f64);
+        let _ = write!(h, ",\"labelled\":{labelled},\"coverage\":{coverage}");
         let q = spec
             .outcomes
             .get(i)
             .and_then(|o| Query::parse(&o.query).ok());
-        if let Some(w) = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), span(&t)) {
-            h.push_str(&format!(",\"warning\":{}", js(&w)));
-        }
+        let w = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), span(&t));
+        h.push_str(&kv("warning", w.as_deref()));
         h.push('}');
         heads.push(h);
     }
@@ -3417,12 +3391,11 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
         num(m.lockbox_score),
         loads.is_ok()
     );
-    if let Err(e) = loads {
-        let _ = write!(out, ",\"load_error\":{}", js(&e.to_string()));
-    }
-    if let Some(w) = warning {
-        let _ = write!(out, ",\"warning\":{}", js(&w));
-    }
+    out.push_str(&kv(
+        "load_error",
+        loads.err().map(|e| e.to_string()).as_deref(),
+    ));
+    out.push_str(&kv("warning", warning.as_deref()));
     out.push('}');
     Ok(out)
 }
@@ -3638,19 +3611,14 @@ fn predict(args: &[String]) -> Result<String, String> {
         for (k, (h, l)) in heads.iter().zip(&labels).enumerate() {
             let pred = match h {
                 PredHead::Outcome(hd, _, nq) => mind.p(*hd, entity).map(|p| {
+                    let p = num(f64::from(p));
                     match mind.quantiles(*hd, entity, &mut qs).filter(|_| *nq > 0) {
                         Some(n) => {
-                            let q: Vec<String> = qs[..n.min(qs.len())]
-                                .iter()
-                                .map(|x| num(f64::from(*x)))
-                                .collect();
-                            format!(
-                                "{{\"value\":{},\"quantiles\":[{}]}}",
-                                num(f64::from(p)),
-                                q.join(",")
-                            )
+                            let q =
+                                json_list(qs[..n.min(qs.len())].iter().map(|x| num(f64::from(*x))));
+                            format!("{{\"value\":{p},\"quantiles\":{q}}}")
                         }
-                        None => num(f64::from(p)),
+                        None => p,
                     }
                 }),
                 PredHead::Rank(hd) => mind.p(*hd, entity).map(|p| num(f64::from(p))),
@@ -3700,15 +3668,14 @@ fn predict(args: &[String]) -> Result<String, String> {
     );
     for (k, (h, a)) in heads.iter().zip(&acc).enumerate() {
         let (metric, labelled, value) = match h {
-            PredHead::Outcome(_, ValueType::Bool, _) => (
-                "auc",
+            PredHead::Outcome(_, ty, _) => (
+                if *ty == ValueType::Bool {
+                    "auc"
+                } else {
+                    "neg_mae"
+                },
                 a.ys.len(),
-                watt_rl_sdk::schema::score::outcome_metric(ValueType::Bool, &a.preds, &a.ys),
-            ),
-            PredHead::Outcome(_, ValueType::Number, _) => (
-                "neg_mae",
-                a.ys.len(),
-                watt_rl_sdk::schema::score::outcome_metric(ValueType::Number, &a.preds, &a.ys),
+                watt_rl_sdk::schema::score::outcome_metric(*ty, &a.preds, &a.ys),
             ),
             PredHead::Act(_, ai) if !spec.acts[*ai].factors.is_empty() => {
                 let (cs, ls): (Vec<&[u16]>, Vec<_>) =
@@ -3897,21 +3864,20 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
             .map(|w| w[1].clone())
             .collect::<Vec<_>>()
     };
-    let mut patterns = Vec::new();
-    for w in values("--where") {
-        patterns.push(
+    let wheres = values("--where").into_iter().map(|w| ("--where", w));
+    let kinds = values("--kind");
+    let kinds = kinds
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|k| ("--kind", k.to_string()));
+    let patterns = wheres
+        .chain(kinds)
+        .map(|(flag, p)| {
             schema
-                .check_pattern_text(&w)
-                .map_err(|e| format!("--where `{w}`: {e}"))?,
-        );
-    }
-    for k in values("--kind").iter().flat_map(|v| v.split(',')) {
-        patterns.push(
-            schema
-                .check_pattern_text(k)
-                .map_err(|e| format!("--kind `{k}`: {e}"))?,
-        );
-    }
+                .check_pattern_text(&p)
+                .map_err(|e| format!("{flag} `{p}`: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut drop_entities = std::collections::HashSet::new();
     for id in values("--drop-entity").iter().flat_map(|v| v.split(',')) {
         let e: u64 = id
@@ -3920,12 +3886,8 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
             .map_err(|_| format!("--drop-entity needs numeric entity ids, not `{id}`"))?;
         drop_entities.insert(watt_rl_sdk::mind::tenant_id(e));
     }
-    let since = opt(args, "--since")
-        .map(|v| parse_time("--since", &v))
-        .transpose()?;
-    let until = opt(args, "--until")
-        .map(|v| parse_time("--until", &v))
-        .transpose()?;
+    let time = |flag| opt(args, flag).map(|v| parse_time(flag, &v)).transpose();
+    let (since, until) = (time("--since")?, time("--until")?);
     let sample: Option<usize> = opt(args, "--sample")
         .map(|v| {
             v.parse()

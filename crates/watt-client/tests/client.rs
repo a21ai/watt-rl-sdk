@@ -3032,6 +3032,30 @@ mod cli {
             w.write_raw_record(r.next_raw().unwrap().unwrap()).unwrap();
         }
         w.finish().unwrap();
+        // `data` counts an entity's record that repeats its previous one exactly.
+        let dup = d.join("dup");
+        std::fs::create_dir_all(&dup).unwrap();
+        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
+        let first = r.next_raw().unwrap().unwrap().to_vec();
+        let f = std::fs::File::create(dup.join("a.wt02")).unwrap();
+        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
+        for raw in [&first[..], &first, r.next_raw().unwrap().unwrap()] {
+            w.write_raw_record(raw).unwrap();
+        }
+        w.finish().unwrap();
+        let (ok, data, err) = cli(
+            &[
+                "data",
+                "--tape",
+                dup.to_str().unwrap(),
+                "--spec",
+                &spec,
+                "--json",
+            ],
+            &[],
+        );
+        let data = parse(data.trim()).unwrap_or_else(|_| panic!("{err}"));
+        assert!(ok && n(get(&data, "events")) == 3.0 && n(get(&data, "dupes")) == 1.0);
         let out = |tag: &str| d.join(tag).display().to_string();
 
         // --dedupe: the builder's key drops the 10 copies; the output relabels like the source.
