@@ -1,11 +1,13 @@
-//! One evaluation invariant (`docs/FACTOR_DOWN.md` §2), in shadow next to [`decide`].
+//! One evaluation invariant (`docs/FACTOR_DOWN.md` §2): the promotion rule [`decide`]
+//! (re-exported as `crate::spec::decide`).
 //!
-//! **Rolling-origin, score-before-train.** A model is scored only on rows after its lineage
+//! **Score-before-train, block evidence.** A model is scored only on rows after its lineage
 //! cutoff ([`lineage_cutoff_ms`]: the max training cutoff over itself, its teachers and its
-//! champion, inherited through theirs), on every origin window since that cutoff
-//! ([`rolling_origins`], [`RollingOrigin`]).
+//! champion, inherited through theirs), per evidence block: the head's labelled lockbox rows
+//! after the cutoff in contiguous time blocks of `⌊√n⌋` rows ([`evidence_blocks`],
+//! [`RollingOrigin`]).
 //!
-//! **One decision rule** ([`decide_posterior`]). Per head the bar is the best scorable
+//! **One decision rule** ([`decide`]). Per head the bar is the best scorable
 //! incumbent: `max(champion, live)` on a head the champion has, `live` on a head it does not (a
 //! head-set migration), nothing without either (bootstrap: an empty bar). The evidence is the
 //! paired per-origin delta `candidate - bar`; an origin where the bar is unscorable gives none.
@@ -23,9 +25,14 @@
 //! Bayesian bootstrap because the bootstrap's posterior mean exists at `n = 1`: one origin
 //! would decide a head.
 //!
-//! [`decide`]: crate::spec::decide
+//! **Evals without blocks.** An eval from a writer that predates blocks carries one origin per
+//! dataset sync ([`rolling_origins`]), usually one or two: too few for a posterior, so its
+//! heads are not judged and the job holds until its trainer emits blocks. `decide` cannot cut
+//! blocks itself: an eval carries no per-row scores.
+//!
+//! [`RollingOrigin`]: crate::spec::RollingOrigin
 
-use crate::spec::{Decision, DecisionKind, JobEval, OutcomeEval};
+use crate::spec::{Decision, DecisionKind, JobEval, OutcomeEval, SWEEP_RUNNER_UP_REASON};
 
 /// The posterior of a head's mean paired delta over its rolling origins ([`origin_posterior`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,9 +187,9 @@ fn head_deltas(eval: &JobEval, o: &OutcomeEval) -> Option<(Vec<f64>, bool)> {
 /// **Reject** on a loss, a leak, or a champion with no head to judge. A head with no candidate
 /// score has no paired delta (no evidence), like an unscorable incumbent. With
 /// no champion and no live score on any head the bar is empty: any finite candidate promotes
-/// (bootstrap; [`one_promotion_by_posterior`] keeps the best).
+/// (bootstrap; [`one_promotion_per_sweep`] keeps the best).
 #[must_use]
-pub fn decide_posterior(eval: &JobEval) -> Decision {
+pub fn decide(eval: &JobEval) -> Decision {
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
     let (mut wins, mut shared_wins, mut shared_heads, mut judged) = (0, 0, 0, 0);
@@ -214,7 +221,7 @@ pub fn decide_posterior(eval: &JobEval) -> Decision {
         };
         match origin_posterior(&deltas) {
             None => notes.push(format!(
-                "{}: no rolling-origin evidence vs {bar} ({} paired origins)",
+                "{}: not judged: {} paired evidence blocks vs {bar}, too few for a posterior",
                 o.name,
                 deltas.len()
             )),
@@ -247,18 +254,23 @@ pub fn decide_posterior(eval: &JobEval) -> Decision {
     } else if wins > 0 && (shared_heads == 0 || shared_wins > 0) {
         DecisionKind::Promote
     } else {
+        reasons.push(if wins == 0 {
+            "not judged: no head has evidence of a win yet".to_string()
+        } else {
+            "not judged: no head the champion has shows a win yet".to_string()
+        });
         DecisionKind::Hold
     };
     reasons.extend(notes);
     Decision { kind, reasons }
 }
 
-/// One promotion per sweep under [`decide_posterior`]: of the `Promote`s, the best posterior
+/// One promotion per sweep under [`decide`]: of the `Promote`s, the best posterior
 /// promotes: the highest expected improvement on the primary head (the spec's first outcome);
 /// with an empty bar (bootstrap), the highest mean primary score over its origins (else its
 /// aggregate score). Ties: the smaller `job_id`, then `candidate`. Every other `Promote`
 /// becomes `Hold` with [`crate::spec::SWEEP_RUNNER_UP_REASON`]. Returns the winner's index.
-pub fn one_promotion_by_posterior(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
+pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
     let key = |e: &JobEval| {
         let Some(o) = e.outcomes.first() else {
             return f64::NEG_INFINITY;
@@ -280,8 +292,7 @@ pub fn one_promotion_by_posterior(evals: &[JobEval], decisions: &mut [Decision])
     for (i, d) in decisions.iter_mut().enumerate() {
         if i != winner && d.kind == DecisionKind::Promote {
             d.kind = DecisionKind::Hold;
-            d.reasons
-                .push(crate::spec::SWEEP_RUNNER_UP_REASON.to_string());
+            d.reasons.push(SWEEP_RUNNER_UP_REASON.to_string());
         }
     }
     Some(winner)

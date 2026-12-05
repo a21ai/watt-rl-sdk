@@ -177,15 +177,38 @@ nothing, because no head has rolling evidence.
 | unscorable champion (2 unit cases, 7 live), LCB with an unjudged head (6 live) | Reject → Hold | neither promotes; new: no paired delta, evidence may come |
 | 10 live | Hold → Reject | old: LCB hold or runner-up with a skipped head; new: a skipped head loses under saturated evidence (adapter artifact) |
 
-**Recommendation: do not switch yet.** First: (1) watt-train emits `origins` and
-`lineage_cutoff_ms` (Mission Control's SDK pin first: strict parsers); (2) Mission Control passes
-`rolling_origins(lineage, dataset cutoffs)` and always sets `champion_heads`; (3) lineage needs
-each job's teacher *model* identity (the ledger's `teacher` is the auxiliary target `live`, not a
-model): a wire field, batched for the pin line; (4) re-run `shadow_ledgers` on a week of evals that
-carry origins and review every Promote/Hold difference. Optional: `LedgerRow.shadow_verdict`
-(wire; not added) for Mission Control to record the shadow decision.
+**Block evidence (2026-12-05).** A real-data shadow re-run on per-sync origins (207 evals) found
+heads with 1 origin: a fresh candidate's only post-cutoff evidence is its own lockbox, so nothing
+counted and a loss to the bar never rejected (160/160). The evidence unit is now the **block**
+(owner's decision): a head's labelled lockbox rows strictly after `max(lineage, champion)` cutoff,
+contiguous in time, `⌊√n⌋` rows per block (the block-bootstrap length; ties never split, the
+remainder joins the last block): `rolling::evidence_blocks`, `watt_rl_sdk::block_labels`, one
+`RollingOrigin` per block (no new wire field). A head with a proper posterior and E[Δ] ≤ 0
+rejects; one with too few blocks is not judged (Hold, #68).
 
-Deleted at the switch, each with its replacement test:
+Real re-run: every eval's candidate and champion from R2 (`blobs/sha256/<sha>`), its sealed
+lockbox, its specs from Mission Control, re-scored per block with the SDK's own
+`champion_rescore` / `champion_scores` / `live_score` (the recorded per-origin scores reproduce
+exactly). Coverage 207/207.
+
+| Model | Jobs | promote agree | kind agree | promotions recorded / old / new |
+|---|---|---|---|---|
+| Watt/Ampere | 29 | 29 | 16 | 0 / 0 / 0 |
+| watt-meta/Meta | 148 | 146 | 126 | 1 / 2 / 0 |
+| Watt/Volta | 30 | 29 | 26 | 1 / 1 / 2 |
+
+Promote disagreements (all rule-consistent): Meta `1796467847465003` c13-moe and `1796472696497001`
+c7 (recorded Promoted): old promoted on an aggregate AUC beat with underpowered heads skipped;
+blocks show losses (E[Δ] −0.040 ± 0.019 over 77 blocks; −0.021 ± 0.029 over 53, −0.033 over 8,
+−10.1 over 8). Volta `1796459424428002` c11: old held on LCB 0; blocks give node_role E[Δ]
++0.0012 ± 0.079 over 6 (decision 1: E > 0 promotes). Must-agree on real evidence: a loss to the
+bar rejects 160/160 (all on heads with a proper posterior); nothing judged holds 4/4; a leak, an
+unscorable champion and an all-judged old win have no instance in the 207 (unit tests only).
+**Switched:** `decide` is the posterior over block evidence, `one_promotion_per_sweep` the best
+posterior. Evals from writers without blocks (per-sync origins) hold until watt-train emits
+blocks; `decide` cannot cut blocks itself (no per-row scores in an eval).
+
+Deleted at the switch, each with its replacement test (the bootstrap, `paired_lcb`, tape_builder reach-back rows: kept, see below):
 
 | Delete | Replacement test |
 |---|---|
@@ -197,3 +220,10 @@ Deleted at the switch, each with its replacement test:
 | `CHAMPION_TRAINED_ON_LOCKBOX`, `OutcomeEval.trained_rows` | `the_lineage_cutoff_is_inherited_through_teachers_and_champions` + origin windows |
 | `decide`, `one_promotion_per_sweep`, `bootstrap`, `OutcomeEval.lcb`, `score::paired_lcb` | `decide_posterior_on_each_bar` (bootstrap), `the_best_posterior_promotes_once_per_sweep` |
 | the `#[cfg(test)]` shadow hook in `decide`, `rolling/tests.rs` shadow harness | – (shadow ends) |
+
+Kept at the switch: tape_builder's power reach-back (`MAX_SPLIT_FRACTION`, `powered_days`,
+`MIN_POWER_ROWS` now local to it): blocks partition the lockbox, they do not size it, so the
+reach-back still decides how much evidence an eval gets. `bootstrap` and `score::paired_lcb`
+(Mission Control and watt-train call them). Wire fields parsed but unread, for the next pin bump:
+`OutcomeEval.off_mode`, `OutcomeEval.lcb`, `OutcomeEval.trained_rows`, `LedgerRow.off_mode`, the
+views' `power`. The shadow harness lives at commit 64b0766 (`shadow_evals` on re-scored evals).

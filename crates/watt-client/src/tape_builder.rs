@@ -15,8 +15,7 @@
 //!    a day at a time up to [`MAX_SPLIT_FRACTION`], until the window has power: at least
 //!    [`MIN_SPLIT_ENTITIES`] entities (or all of them) and, for every outcome head the capped
 //!    window can power, [`MIN_POWER_ROWS`] labels of each class (bool) or off the most common
-//!    value (number). Heads the cap cannot power are recorded as underpowered (`decide` then
-//!    does not judge them). The cutoffs and why are in [`BuiltTape::split_note`].
+//!    value (number). Heads the cap cannot power are recorded as underpowered. The cutoffs and why are in [`BuiltTape::split_note`].
 //! 3. [`BuiltTape::publish`]: the lockbox is sealed in R2 (local copies removed), train + val
 //!    are published, a [`DatasetEvent`] carrying the spec version is posted to Watt.
 
@@ -44,7 +43,10 @@ pub const VAL_FRACTION: f64 = 0.15;
 pub const MAX_SPLIT_FRACTION: f64 = 0.35;
 /// Fewest distinct entities a power-extended split aims for (or every entity, when fewer).
 pub const MIN_SPLIT_ENTITIES: usize = 5;
-pub use watt_rl_sdk::schema::score::MIN_POWER_ROWS;
+/// Labels of each class (bool) or off the most common value (number) a power-extended split
+/// aims for per outcome head: how far the lockbox reaches back, i.e. how much evidence the
+/// eval's blocks get. `decide` no longer reads it (`docs/FACTOR_DOWN.md` §2).
+pub const MIN_POWER_ROWS: u64 = 30;
 /// Scrub policy recorded in the dataset manifest: derived numeric slots and embeddings.
 pub const SCRUB_POLICY: &str = "wt02-event-slot-tape-no-pii-v1";
 

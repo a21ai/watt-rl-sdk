@@ -530,17 +530,6 @@ fn views_of(v: &Value) -> (Option<ProjectView>, Option<ProjectView>) {
     (view, gate)
 }
 
-/// A judged row's low-power note, when its lockbox is too thin to trust.
-fn row_power(r: &watt_rl_sdk::wire::LedgerRow) -> Option<String> {
-    watt_rl_sdk::schema::score::low_power(
-        r.metric.as_deref()?,
-        r.score?,
-        r.rows?,
-        r.positives,
-        r.off_mode,
-    )
-}
-
 /// The first 8 characters of a spec version id.
 fn short(v: &str) -> &str {
     v.get(..8).unwrap_or(v)
@@ -1101,11 +1090,7 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
                     });
                     format!("[{}] {why}", class.as_str())
                 }
-                _ => match row_power(r) {
-                    Some(p) if why.is_empty() => format!("[{p}]"),
-                    Some(p) => format!("[{p}] {why}"),
-                    None => why,
-                },
+                _ => why,
             };
             vec![
                 r.experiment_seq.map_or("-".into(), |s| s.to_string()),
@@ -1127,7 +1112,7 @@ fn compare(args: &[String]) -> Result<String, String> {
     let (p, a, b) = (pos(args, 0)?, pos(args, 1)?, pos(args, 2)?);
     let rows = ledger(p, &model_q(args))?;
     use watt_rl_sdk::wire::Direction;
-    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>, Option<String>)>;
+    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>)>;
     let score = |run: &str| -> Result<Scores, String> {
         let mine: Vec<_> = rows
             .iter()
@@ -1146,10 +1131,7 @@ fn compare(args: &[String]) -> Result<String, String> {
             .iter()
             .filter_map(|r| {
                 let lockbox = r.lockbox.as_deref();
-                Some((
-                    r.capability.clone(),
-                    (r.score?, r.direction, lockbox, row_power(r)),
-                ))
+                Some((r.capability.clone(), (r.score?, r.direction, lockbox)))
             })
             .collect();
         if s.is_empty() {
@@ -1180,9 +1162,8 @@ fn compare(args: &[String]) -> Result<String, String> {
             .map(|r| r.ts_ms)
             .max()
     };
-    let rows = sa.iter().map(|(cap, (va, dir, la, pa))| {
+    let rows = sa.iter().map(|(cap, (va, dir, la))| {
         let (vb, lb) = (sb.get(cap).map(|x| x.0), sb.get(cap).and_then(|x| x.2));
-        let pb = sb.get(cap).and_then(|x| x.3.as_deref());
         let comparable = vb.is_none() || la == &lb;
         let warning = match (comparable, la, lb) {
             (true, ..) => None,
@@ -1201,17 +1182,14 @@ fn compare(args: &[String]) -> Result<String, String> {
             Some(o) if (o == std::cmp::Ordering::Greater) != lower => "\"b\"",
             _ => "\"a\"",
         });
-        // The low-power notes are omitted when the lockbox has power.
         format!(
-            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{}{}{},\"comparable\":{comparable}{}}}",
+            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{},\"comparable\":{comparable}{}}}",
             js(cap),
             num(*va),
             vb.map_or("null".into(), num),
             vb.map_or("null".into(), |v| sig(v - va, 4)),
             la.map_or("null".into(), js),
             lb.map_or("null".into(), js),
-            kv("low_power_a", pa.as_deref()),
-            kv("low_power_b", pb),
             kv("warning", warning.as_deref()),
         )
     });

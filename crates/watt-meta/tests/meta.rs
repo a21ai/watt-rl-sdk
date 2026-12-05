@@ -122,7 +122,7 @@ fn builds_and_every_head_labels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Labels off the most common value (`score::off_mode`'s count), over every entity.
+/// Labels off the most common value, over every entity.
 fn off_mode(labels: &[(u64, Vec<HeadLabels>)], head: usize) -> (usize, usize) {
     let mut all: Vec<u32> = Vec::new();
     for (_, heads) in labels {

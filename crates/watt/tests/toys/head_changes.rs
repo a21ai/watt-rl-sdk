@@ -9,8 +9,7 @@ use watt_rl_sdk::mind::{synthetic_champion, Mind};
 use watt_rl_sdk::schema::score::{live_score, HeadLabels, SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
     decide, derived_metric, ActDef, DecisionKind, EventSchema, FieldSpec, FieldType, JobEval,
-    OutcomeDef, OutcomeEval, ProjectSpec, Scope, CHAMPION_TRAINED_ON_LOCKBOX, MIN_JUDGED_ROWS,
-    NEW_HEAD_UNJUDGED, NEW_HEAD_VS_LIVE,
+    OutcomeDef, OutcomeEval, ProjectSpec, RollingOrigin, Scope,
 };
 use watt_rl_sdk::{
     block_labels, champion_rescore, champion_scores, exclude_champion_training, origin_labels,
@@ -163,7 +162,8 @@ fn tape<'a>(spec: &'a ProjectSpec, raws: &[Raw], feats: &'a [Vec<f32>]) -> Vec<T
 }
 
 /// What eval in the job does for `candidate` against the Gen 1 champion: rescore, score, build
-/// the `JobEval` (the candidate beats every bar by 0.01) and decide.
+/// the `JobEval` with one `RollingOrigin` per evidence block (`block_labels`; the candidate
+/// beats every block's bar by 0.01 or 0.02) and decide.
 struct Eval {
     preds: Vec<Option<HeadPreds>>,
     champion: Vec<Option<f64>>,
@@ -195,41 +195,51 @@ fn eval_in_job_cut(
     let scores = champion_scores(&compiled, &r, &lb, &labels, cutoff);
     let types = compiled.outcome_types();
     let slots: Vec<SlotEvent<'_>> = lb.iter().map(|t| t.event).collect();
+    let bar = |c: Option<f64>, l: Option<f64>| match (c, l) {
+        (Some(a), Some(b)) => a.max(b),
+        (a, b) => a.or(b).unwrap_or(0.5),
+    };
+    let live_of = |k: usize, l: &[HeadLabels]| match &l[k] {
+        HeadLabels::Outcome(y) if k < types.len() => live_score(&compiled, k, &slots, y),
+        _ => None,
+    };
     let outcomes = candidate
         .head_names()
         .iter()
         .enumerate()
         .map(|(k, name)| {
             let (rows, pos) = labels[k].counts();
-            let live = match &labels[k] {
-                HeadLabels::Outcome(y) if k < types.len() => live_score(&compiled, k, &slots, y),
-                _ => None,
-            };
+            let live = live_of(k, &labels);
             let metric = types.get(k).map_or("act_value", |t| derived_metric(*t));
-            let bar = match (scores[k], live) {
-                (Some(a), Some(b)) => a.max(b),
-                (a, b) => a.or(b).unwrap_or(0.5),
-            };
+            let origins = block_labels(&lb, &labels, k, cutoff)
+                .into_iter()
+                .enumerate()
+                .map(|(b, ((start, _), l))| {
+                    let ch = champion_scores(&compiled, &r, &lb, &l, cutoff)[k];
+                    let lv = live_of(k, &l);
+                    RollingOrigin {
+                        origin_ms: start,
+                        rows: l[k].counts().0 as u64,
+                        candidate: bar(ch, lv) + 0.01 * (1 + b % 2) as f64,
+                        champion: ch,
+                        live: lv,
+                    }
+                })
+                .collect();
             OutcomeEval {
                 name: (*name).to_string(),
                 metric: metric.into(),
                 rows: rows as u64,
                 positives: (types.get(k) == Some(&watt_rl_sdk::schema::outcome::ValueType::Bool))
                     .then_some(pos as u64),
-                off_mode: match (&labels[k], types.get(k)) {
-                    (
-                        HeadLabels::Outcome(y),
-                        Some(&watt_rl_sdk::schema::outcome::ValueType::Number),
-                    ) => Some(watt_rl_sdk::schema::score::off_mode(y) as u64),
-                    _ => None,
-                },
-                candidate: bar + 0.01,
+                off_mode: None,
+                candidate: bar(scores[k], live) + 0.01,
                 champion: scores[k],
                 live,
                 lcb: None,
                 leak_suspected: false,
                 trained_rows: cutoff.map(|_| trained[k]),
-                origins: Vec::new(),
+                origins,
             }
         })
         .collect();
@@ -253,8 +263,14 @@ fn eval_in_job_cut(
         candidate: None,
         teacher: None,
         champion_cutoff_ms: cutoff,
-        champion_heads: None,
-        lineage_cutoff_ms: None,
+        champion_heads: Some(
+            champ_spec
+                .head_names()
+                .iter()
+                .map(|h| (*h).to_string())
+                .collect(),
+        ),
+        lineage_cutoff_ms: cutoff,
         teacher_model: None,
     };
     Eval {
@@ -295,7 +311,6 @@ fn toy_head_changes() {
     );
     let d = decide(&ev.eval);
     assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-    assert!(d.reasons.is_empty(), "{:?}", d.reasons);
 
     // (b) two outcomes added, one with a live path (a field the champion never saw).
     let mut b = gen1();
@@ -323,12 +338,18 @@ fn toy_head_changes() {
     assert!(ev.eval.outcomes[2].live.is_some());
     let d = decide(&ev.eval);
     assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-    assert_eq!(
-        d.reasons,
-        [
-            format!("booked_2d: {NEW_HEAD_VS_LIVE}"),
-            format!("replied: {NEW_HEAD_UNJUDGED} (not judged)"),
-        ]
+    // The new head with a live path is judged against live; the one without has no bar.
+    assert!(
+        d.reasons
+            .iter()
+            .any(|r| r.starts_with("booked_2d: E[Δ]") && r.contains("vs live")),
+        "{:?}",
+        d.reasons
+    );
+    assert!(
+        d.reasons.iter().any(|r| r.starts_with("replied: no bar")),
+        "{:?}",
+        d.reasons
     );
 
     // (c) a changed query on a shared head: rescored on the candidate's labels.
@@ -346,7 +367,6 @@ fn toy_head_changes() {
     );
     let d = decide(&ev.eval);
     assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-    assert!(d.reasons.is_empty(), "{:?}", d.reasons);
 }
 
 /// A quantile head the champion exports at the candidate's levels is scored by mean pinball
@@ -525,17 +545,17 @@ fn champion_never_scored_on_its_training_rows() {
         "champion scored on the candidate's rows"
     );
 
-    // A cutoff that leaves too few rows: not judged (champion trained on the lockbox), and with
-    // every head skipped nothing was judged: the job holds (no evidence, #68).
+    // A cutoff that leaves too few rows for three blocks: not judged, and with every head
+    // skipped nothing was judged: the job holds (no evidence, #68).
     let late = end - 5 * 60_000;
     let ev = eval_in_job_cut(&spec, &champ, &spec, Some(late));
-    assert!(ev.eval.outcomes.iter().all(|o| o.rows < MIN_JUDGED_ROWS));
+    assert!(ev.eval.outcomes.iter().all(|o| o.origins.len() < 3));
     let d = decide(&ev.eval);
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
     assert!(
         d.reasons
             .iter()
-            .filter(|r| r.contains(CHAMPION_TRAINED_ON_LOCKBOX))
+            .filter(|r| r.contains("not judged"))
             .count()
             >= 2,
         "{:?}",
@@ -547,12 +567,15 @@ fn champion_never_scored_on_its_training_rows() {
     e.outcomes.truncate(1);
     e.outcomes[0].champion = None;
     e.outcomes[0].live = Some(0.0);
+    for o in &mut e.outcomes[0].origins {
+        (o.champion, o.live) = (None, Some(0.0));
+    }
     let d = decide(&e);
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
     assert!(
         d.reasons
             .iter()
-            .any(|r| r.starts_with(&format!("booked: {CHAMPION_TRAINED_ON_LOCKBOX}"))),
+            .any(|r| r.starts_with("booked: not judged: 0 paired evidence blocks")),
         "{:?}",
         d.reasons
     );

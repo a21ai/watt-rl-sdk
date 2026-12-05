@@ -1098,32 +1098,30 @@ wire_object! {
         metric: String,
         /// Labelled lockbox rows scored.
         rows: u64,
-        /// Positive labels among `rows` (bool heads). A one-class lockbox can't rank anything:
-        /// fewer than [`MIN_CLASS_ROWS`] of either class is "not judged" in [`decide`].
+        /// Positive labels among `rows` (bool heads).
         positives: Option<u64>,
-        /// Number heads: labelled lockbox rows whose label differs from the most common label
-        /// value ([`crate::score::off_mode`]). A near-constant lockbox can't separate models
-        /// (every MAE is the distance to that value): fewer than [`MIN_CLASS_ROWS`] is "not
-        /// judged" in [`decide`], like a one-class bool head. `None` = not computed.
+        /// Unread since [`decide`] judges block evidence (a near-constant lockbox gives
+        /// zero-variance deltas); parsed for older writers, dropped at the next pin bump.
         off_mode: Option<u64>,
         candidate: f64,
         /// The champion rescored on the same rows.
         champion: Option<f64>,
         /// The live decision path (hand rules / recorded actions) on the same rows.
         live: Option<f64>,
-        /// Paired lower confidence bound of `candidate - max(champion, live)`.
+        /// Paired lower confidence bound of `candidate - max(champion, live)`. Unread by
+        /// [`decide`] (the posterior replaces it); dropped at the next pin bump.
         lcb: Option<f64>,
         leak_suspected: bool,
         /// Labelled lockbox rows left out because they precede the champion's training cutoff
         /// ([`JobEval::champion_cutoff_ms`]): the champion trained on them, so neither it nor
         /// the candidate (nor `live`) is scored there and `rows` / `positives` / `off_mode`
-        /// count only the rest. A head that is then too thin is [`CHAMPION_TRAINED_ON_LOCKBOX`]
-        /// in [`decide`], never a free win. `None` (omitted) = no cutoff applied.
+        /// count only the rest. Unread by [`decide`] (blocks start after the lineage cutoff);
+        /// dropped at the next pin bump. `None` (omitted) = no cutoff applied.
         trained_rows: Option<u64>,
         /// Per-block evidence (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`], [`RollingOrigin`]):
         /// this head scored on each evidence block after the eval's lineage cutoff
-        /// ([`JobEval::lineage_cutoff_ms`]), oldest first. Empty (omitted) = not computed; [`crate::rolling::decide_posterior`]
-        /// then has no paired evidence on the head. Shadow only: [`decide`] ignores it.
+        /// ([`JobEval::lineage_cutoff_ms`]), oldest first: the evidence [`decide`] judges.
+        /// Empty (omitted) = not computed: no paired evidence on the head.
         origins: Vec<RollingOrigin>,
     }
 }
@@ -1131,7 +1129,7 @@ wire_object! {
 wire_object! {
     /// One head's scores on one evidence block (`docs/FACTOR_DOWN.md` §2, score-before-train:
     /// every model here trained only on rows before the eval's lineage cutoff, and this block
-    /// lies after it). The unit [`crate::rolling::decide_posterior`] pairs.
+    /// lies after it). The unit [`decide`] pairs.
     ///
     /// Contract for the eval writer:
     /// - Blocks: [`crate::rolling::evidence_blocks`] of the head's labelled rows strictly after
@@ -1197,8 +1195,8 @@ wire_object! {
         champion_cutoff_ms: Option<i64>,
         /// The champion's own head names (from the spec it trained on: its manifest's
         /// `spec_version`). [`decide`] tells a head-set migration (no name in common: judged
-        /// vs live) from a champion that shares heads but came back unscored (not judged:
-        /// [`CHAMPION_UNSCORABLE`]) by name, never by whether a score came back. `None`
+        /// vs live) from a champion that shares heads but came back unscored (no paired
+        /// evidence, never a win) by name, never by whether a score came back. `None`
         /// (omitted) with a champion and no champion score anywhere is unscorable too.
         champion_heads: Option<Vec<String>>,
         /// The rolling-origin lineage cutoff ([`crate::rolling::lineage_cutoff_ms`]): the max
@@ -1293,247 +1291,10 @@ pub fn top_disagreements(
     }
 }
 
-/// Fewest labelled lockbox rows an outcome needs before [`decide`] judges it.
-pub const MIN_JUDGED_ROWS: u64 = 20;
-
-/// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it, and
-/// fewest labels off the most common value a number outcome needs ([`OutcomeEval::off_mode`]):
-/// [`crate::score::MIN_POWER_ROWS`]. Below it a win or a loss is noise (AUC ±0.17 at 18/49),
-/// so the head is "not judged: lockbox underpowered"; the tape builder moves the lockbox
-/// cutoff back (to a cap) to reach it.
-pub const MIN_CLASS_ROWS: u64 = crate::score::MIN_POWER_ROWS;
-
-/// [`decide`]'s note on a new head judged against `live` alone.
-pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion score)";
-
-/// [`decide`]'s reason when a champion exists but could not be rescored on the heads it shares
-/// with the candidate (or its heads are unknown and nothing was rescored): not judged, never
-/// the head-set-migration path (that needs no head name in common, per
-/// [`JobEval::champion_heads`]).
-pub const CHAMPION_UNSCORABLE: &str = "not judged: champion unscorable";
-
-/// [`decide`]'s reason when every judged head is new (vs live only) although the champion
-/// shares heads with the candidate: a promotion needs a beat over the champion itself.
-pub const NO_HEAD_VS_CHAMPION: &str =
-    "no head judged against the champion: shared heads were not judged, new heads beat live only";
-
-/// [`decide`]'s note on a head left too thin to judge once the lockbox rows the champion
-/// trained on are excluded ([`OutcomeEval::trained_rows`]).
-pub const CHAMPION_TRAINED_ON_LOCKBOX: &str = "not judged: champion trained on the lockbox";
-
-/// [`decide`]'s reason for not judging a new head with no `live` score.
-pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
-
-/// Promotion rule (invariant 5): **Promote** on a strict beat on every outcome over the better
-/// of the rescored champion and the live path, with a positive LCB where computed; **Hold**
-/// when every outcome beats but some LCB is not positive; otherwise **Reject**. A suspected
-/// leak or a non-finite score rejects. With no champion and no live path, any finite score
-/// promotes (a project's very first model). A project with no champion at all seeds Gen 1
-/// through [`bootstrap`] instead. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox
-/// rows are noted and skipped; if every outcome is skipped nothing was judged and the job
-/// **Hold**s (no evidence yet: never a loss, and [`crate::control::classify_failure`] classes
-/// the reason [`crate::control::ReasonClass::NotJudged`], never a failure).
-///
-/// Head-set changes ([`head_map`]): a head with no `champion` score while the job has a
-/// champion (`champion_sha256`) is a **new head**. With a `live` score it is judged against
-/// `live` only and noted ([`NEW_HEAD_VS_LIVE`]); without one it is not judged
-/// ([`NEW_HEAD_UNJUDGED`]), like a thin head. A dropped head is simply absent from the eval.
-///
-/// Champion training rows ([`JobEval::champion_cutoff_ms`]): every score is over the lockbox
-/// rows after the champion's training cutoff only. A head those exclusions leave too thin, or
-/// with no champion score although rows were excluded (the champion is not missing the head,
-/// it only scored nothing past its cutoff), is [`CHAMPION_TRAINED_ON_LOCKBOX`]: noted and not
-/// judged, never judged vs live alone.
-#[must_use]
-pub fn decide(eval: &JobEval) -> Decision {
-    let mut reasons = Vec::new();
-    let mut hold = false;
-    if eval.outcomes.is_empty() {
-        reasons.push("no outcomes scored".to_string());
-    }
-    let mut scored = 0usize;
-    let mut skipped = Vec::new();
-    let mut notes = Vec::new();
-    let mut new_skipped = false;
-    // Judged heads the champion was rescored on (not new heads judged vs live only).
-    let mut vs_champion = 0usize;
-    for o in &eval.outcomes {
-        // Rows the champion trained on were excluded: a head too thin after that is noted as
-        // such ("not judged: champion trained on the lockbox"), never a free win.
-        let trained = o.trained_rows.filter(|n| *n > 0);
-        let why = |detail: String| {
-            match trained {
-            Some(n) => format!(
-                "{}: {CHAMPION_TRAINED_ON_LOCKBOX} ({n} labelled rows precede its training cutoff; {detail})",
-                o.name
-            ),
-            None => format!("{}: {detail}", o.name),
-        }
-        };
-        if trained.is_some() && eval.champion_sha256.is_some() && o.champion.is_none() {
-            skipped.push(why(format!(
-                "no champion score on the {} rows after it",
-                o.rows
-            )));
-            continue;
-        }
-        // Too few labelled lockbox rows to judge: noted, never failing the job.
-        if let Some(p) = o
-            .positives
-            .filter(|p| (*p).min(o.rows.saturating_sub(*p)) < MIN_CLASS_ROWS)
-        {
-            skipped.push(why(format!(
-                "lockbox underpowered: {p} of {} labels positive, fewer than {MIN_CLASS_ROWS} of one class (not judged)",
-                o.rows
-            )));
-            continue;
-        }
-        // A near-constant number lockbox: the same rule as a one-class bool head.
-        if let Some(n) = o.off_mode.filter(|n| *n < MIN_CLASS_ROWS) {
-            skipped.push(why(format!(
-                "lockbox underpowered: {n} of {} labels differ from the most common value, fewer than {MIN_CLASS_ROWS} (not judged)",
-                o.rows
-            )));
-            continue;
-        }
-        if o.rows < MIN_JUDGED_ROWS {
-            skipped.push(why(format!(
-                "{} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)",
-                o.rows
-            )));
-            continue;
-        }
-        let new_head = eval.champion_sha256.is_some() && o.champion.is_none();
-        if new_head {
-            if o.live.is_none() {
-                skipped.push(format!("{}: {NEW_HEAD_UNJUDGED} (not judged)", o.name));
-                new_skipped = true;
-                continue;
-            }
-            notes.push(format!("{}: {NEW_HEAD_VS_LIVE}", o.name));
-        } else if o.champion.is_some() {
-            vs_champion += 1;
-        }
-        scored += 1;
-        let bar = match (o.champion, o.live) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if o.leak_suspected {
-            reasons.push(format!(
-                "{}: leak suspected ({} = {})",
-                o.name, o.metric, o.candidate
-            ));
-        } else if !o.candidate.is_finite() {
-            reasons.push(format!("{}: no finite score", o.name));
-        } else if let Some(b) = bar.filter(|b| o.candidate <= *b) {
-            reasons.push(format!(
-                "{}: {} {:.4} does not beat {:.4}",
-                o.name, o.metric, o.candidate, b
-            ));
-        } else if o.lcb.is_some_and(|l| l <= 0.0) {
-            hold = true;
-            reasons.push(format!(
-                "{}: LCB {:.4} not positive",
-                o.name,
-                o.lcb.unwrap_or(0.0)
-            ));
-        }
-    }
-    // Beating live alone never promotes over a champion that shares heads: at least one
-    // judged head must beat the champion itself. Only a champion with no head in common (a
-    // full head-set migration) is judged vs live alone.
-    if eval.champion_sha256.is_some() {
-        let any_score = eval.outcomes.iter().any(|o| o.champion.is_some());
-        // Heads the champion shares with the candidate, by name (its own spec's heads).
-        let shared: Vec<&str> = match &eval.champion_heads {
-            Some(heads) => eval
-                .outcomes
-                .iter()
-                .filter(|o| heads.contains(&o.name))
-                .map(|o| o.name.as_str())
-                .collect(),
-            None => Vec::new(),
-        };
-        let unscored = !shared.is_empty()
-            && eval
-                .outcomes
-                .iter()
-                .filter(|o| shared.contains(&o.name.as_str()))
-                .all(|o| o.champion.is_none());
-        if unscored || (eval.champion_heads.is_none() && !any_score) {
-            reasons.push(format!(
-                "{CHAMPION_UNSCORABLE}{}",
-                if shared.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (shared heads: {})", shared.join(", "))
-                }
-            ));
-        } else if (any_score || !shared.is_empty()) && vs_champion == 0 && scored > 0 {
-            reasons.push(NO_HEAD_VS_CHAMPION.to_string());
-        }
-    }
-    if scored == 0 && !eval.outcomes.is_empty() {
-        reasons.push(if new_skipped {
-            format!(
-                "no outcome judged (each needs {MIN_JUDGED_ROWS}+ labelled lockbox rows and a \
-                 champion or live score)"
-            )
-        } else {
-            format!("no outcome has {MIN_JUDGED_ROWS}+ labelled lockbox rows")
-        });
-    }
-    // Nothing judged (every outcome thin, underpowered or without a bar) is no evidence yet:
-    // Hold, never a loss and never a failure. A loss on any judged head still rejects.
-    let kind = if reasons.is_empty() {
-        DecisionKind::Promote
-    } else if (scored == 0 && !eval.outcomes.is_empty())
-        || (hold && reasons.iter().all(|r| r.contains("LCB")))
-    {
-        DecisionKind::Hold
-    } else {
-        DecisionKind::Reject
-    };
-    reasons.extend(notes);
-    reasons.extend(skipped);
-    let d = Decision { kind, reasons };
-    #[cfg(test)]
-    crate::rolling::tests::shadow(eval, &d);
-    d
-}
+pub use crate::rolling::{decide, one_promotion_per_sweep};
 
 /// The reason a sweep's runner-up carries ([`one_promotion_per_sweep`]).
 pub const SWEEP_RUNNER_UP_REASON: &str = "a better candidate of the same sweep promoted";
-
-/// One promotion per sweep. Every job (or packed candidate) of a sweep is decided against the
-/// champion released at its own hash time, so two can both pass [`decide`] without ever being
-/// compared. Apply this once every job of the sweep has a decision: of the `Promote`s, only the
-/// one with the highest primary-head (the spec's first outcome) lockbox score promotes (ties:
-/// the smaller `job_id`, then `candidate`); every other `Promote` becomes `Hold` with
-/// [`SWEEP_RUNNER_UP_REASON`]. Returns the winner's index. `evals[i]` pairs with `decisions[i]`.
-pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
-    let primary = |e: &JobEval| {
-        e.outcomes
-            .first()
-            .map_or(f64::NEG_INFINITY, |o| o.candidate)
-    };
-    let winner = (0..evals.len().min(decisions.len()))
-        .filter(|&i| decisions[i].kind == DecisionKind::Promote)
-        .max_by(|&i, &j| {
-            primary(&evals[i])
-                .total_cmp(&primary(&evals[j]))
-                .then_with(|| evals[j].job_id.cmp(&evals[i].job_id))
-                .then_with(|| evals[j].candidate.cmp(&evals[i].candidate))
-        })?;
-    for (i, d) in decisions.iter_mut().enumerate() {
-        if i != winner && d.kind == DecisionKind::Promote {
-            d.kind = DecisionKind::Hold;
-            d.reasons.push(SWEEP_RUNNER_UP_REASON.to_string());
-        }
-    }
-    Some(winner)
-}
 
 /// [`bootstrap`]'s reason on the promoted ledger row.
 pub const BOOTSTRAP_REASON: &str = "bootstrap: first champion (no incumbent)";
@@ -2018,7 +1779,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decide_needs_a_strict_beat_everywhere() {
+    fn eval_round_trips_disagreements_and_bootstrap() {
         let o = |name: &str, c: f64, ch: Option<f64>, l: Option<f64>| OutcomeEval {
             name: name.into(),
             metric: "roc_auc".into(),
@@ -2057,99 +1818,8 @@ pub(crate) mod tests {
             lineage_cutoff_ms: None,
             teacher_model: None,
         };
-        let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
-        assert_eq!(
-            k(vec![o("a", 0.9, Some(0.8), Some(0.85))]),
-            DecisionKind::Promote
-        );
-        assert_eq!(
-            k(vec![o("a", 0.84, Some(0.8), Some(0.85))]),
-            DecisionKind::Reject
-        );
-        assert_eq!(
-            k(vec![o("a", 0.8, Some(0.8), None)]),
-            DecisionKind::Reject,
-            "ties lose"
-        );
-        assert_eq!(
-            k(vec![
-                o("a", 0.9, Some(0.8), None),
-                o("b", 0.7, Some(0.75), None)
-            ]),
-            DecisionKind::Reject
-        );
-        assert_eq!(k(vec![o("a", f64::NAN, None, None)]), DecisionKind::Reject);
-        assert_eq!(
-            k(vec![o("a", 0.6, None, None)]),
-            DecisionKind::Promote,
-            "first model"
-        );
-        let mut held = o("a", 0.9, Some(0.8), None);
-        held.lcb = Some(-0.01);
-        assert_eq!(k(vec![held]), DecisionKind::Hold);
-        let mut leak = o("a", 0.999, Some(0.8), None);
-        leak.leak_suspected = true;
-        let d = decide(&ev(vec![leak]));
-        assert_eq!(d.kind, DecisionKind::Reject);
-        assert!(d.reasons[0].contains("leak"));
-        assert_eq!(k(vec![]), DecisionKind::Reject);
-        let mut empty = o("b", f64::NAN, None, None);
-        empty.rows = 0;
-        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), empty.clone()]));
-        assert_eq!(
-            d.kind,
-            DecisionKind::Promote,
-            "an unlabelled head is skipped"
-        );
-        assert!(d.reasons[0].contains("not judged"));
-        // Nothing judged is no evidence (#68): Hold, never a loss.
-        assert_eq!(k(vec![empty]), DecisionKind::Hold);
-        let mut thin = o("act", 0.0, None, Some(0.0));
-        thin.rows = MIN_JUDGED_ROWS - 1;
-        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), thin.clone()]));
-        assert_eq!(d.kind, DecisionKind::Promote, "a 2-row act head can't veto");
-        thin.rows = MIN_JUDGED_ROWS;
-        assert_eq!(
-            k(vec![o("a", 0.9, Some(0.8), None), thin]),
-            DecisionKind::Reject,
-            "judged at the minimum: a tie loses"
-        );
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
-        // A one-class bool lockbox: AUC is undefined (0.5 for every model), so not judged.
-        let mut one_class = o("promoted", 0.5, Some(0.5), None);
-        one_class.positives = Some(1);
-        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), one_class.clone()]));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert!(d
-            .reasons
-            .iter()
-            .any(|r| r.contains("1 of 100") && r.contains("not judged")));
-        one_class.positives = Some(50);
-        assert_eq!(
-            k(vec![one_class]),
-            DecisionKind::Reject,
-            "two classes: a tie loses"
-        );
-        // A near-constant number lockbox (e.g. 0 of 41 non-zero Elo gains): not judged, so
-        // the other heads alone decide.
-        let mut flat = o("elo_gain", -0.09, None, Some(-5.8));
-        flat.off_mode = Some(0);
-        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), flat.clone()]));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert!(d
-            .reasons
-            .iter()
-            .any(|r| r.contains("elo_gain: lockbox underpowered: 0 of 100")
-                && r.contains("differ from the most common value")
-                && r.contains("not judged")));
-        flat.off_mode = Some(MIN_CLASS_ROWS);
-        flat.candidate = -6.0;
-        assert_eq!(
-            k(vec![o("a", 0.9, Some(0.8), None), flat]),
-            DecisionKind::Reject,
-            "enough spread: judged, and a loss rejects"
-        );
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
             event_ref: format!("shard-0#{i}"),
@@ -2185,31 +1855,6 @@ pub(crate) mod tests {
             top_disagreements("alert", many, 10_000).rows.len(),
             MAX_DISAGREEMENTS
         );
-
-        // One promotion per sweep: the runner-up holds.
-        let sweep = [
-            ev(vec![o("a", 0.91, Some(0.8), None)]),
-            {
-                let mut e = ev(vec![o("a", 0.95, Some(0.8), None)]);
-                e.job_id = "k".into();
-                e
-            },
-            ev(vec![o("a", 0.5, Some(0.8), None)]),
-        ];
-        let mut ds: Vec<Decision> = sweep.iter().map(decide).collect();
-        assert_eq!(one_promotion_per_sweep(&sweep, &mut ds), Some(1));
-        let kinds: Vec<DecisionKind> = ds.iter().map(|d| d.kind).collect();
-        assert_eq!(
-            kinds,
-            [
-                DecisionKind::Hold,
-                DecisionKind::Promote,
-                DecisionKind::Reject
-            ]
-        );
-        assert!(ds[0].reasons.iter().any(|r| r == SWEEP_RUNNER_UP_REASON));
-        let mut none: Vec<Decision> = sweep[2..].iter().map(decide).collect();
-        assert_eq!(one_promotion_per_sweep(&sweep[2..], &mut none), None);
 
         // Bootstrap: no incumbent → the best primary-head score is Gen 1 (watt-meta's sweep).
         let job = |id: &str, auc: f64, nmae: f64| {
@@ -2293,13 +1938,11 @@ pub(crate) mod tests {
         }
     }
 
-    const CH: Option<&str> = Some("cccc");
-
     /// #62: a logger whose shield vetoes about half the decisions and records the vetoed
     /// model's tiny probability (p ~ 0.01, true ~ 1), under a near-constant fleet-wide reward.
     /// Plain IPS scored a policy matching the vetoed picks at ~30x the reward; the act head's
     /// estimator is SNIPS (`crate::score::act_value`, the one scorer eval and rescore use), so
-    /// the candidate scores the reward itself, ties live, and `decide` cannot promote it.
+    /// the candidate scores the reward itself and ties live.
     #[test]
     fn a_shield_vetoed_logger_with_constant_reward_cannot_promote() {
         use crate::score::{act_value, ActLabel};
@@ -2335,165 +1978,6 @@ pub(crate) mod tests {
             (snips - live).abs() < 0.02,
             "SNIPS stays at the reward: {snips} vs {live}"
         );
-        let act = OutcomeEval {
-            metric: "act_value".into(),
-            rows: 104,
-            positives: None,
-            ..head("node_role", snips, Some(live), Some(live))
-        };
-        let d = decide(&eval_with(CH, vec![act]));
-        assert_ne!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-    }
-
-    /// A factored act scored by per-factor IPS (`rows` = decisions with per-factor
-    /// propensities, `crate::score::factored_rows`) with too few rows is "not judged": it
-    /// never blocks a promotion the other heads earn, and never carries one alone, however
-    /// its (noisy) score compares.
-    #[test]
-    fn decide_never_judges_an_underpowered_factored_act() {
-        let factored = |rows: u64, c: f64, ch: Option<f64>, live: Option<f64>| OutcomeEval {
-            metric: "act_value".into(),
-            rows,
-            positives: None,
-            ..head("next_config", c, ch, live)
-        };
-        let not_judged = |d: &Decision, rows: u64| {
-            let want = format!(
-                "next_config: {rows} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)"
-            );
-            assert!(d.reasons.contains(&want), "{:?}", d.reasons);
-        };
-        // A losing factored score does not block the judged head's promotion.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
-                factored(12, -5.0, Some(3.0), Some(1.0)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        not_judged(&d, 12);
-        // A winning factored score alone does not promote (not judged: Hold, #68).
-        let d = decide(&eval_with(
-            CH,
-            vec![factored(12, 9.0, Some(1.0), Some(1.0))],
-        ));
-        assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
-        not_judged(&d, 12);
-        // No usable row (no per-factor propensity, or the champion scored nothing: `None`):
-        // not judged, never a new head judged vs live.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
-                factored(0, f64::NAN, None, Some(1.0)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        not_judged(&d, 0);
-        assert!(!d.reasons.iter().any(|r| r.contains(NEW_HEAD_VS_LIVE)));
-        // Powered: judged like any act.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
-                factored(MIN_JUDGED_ROWS, -5.0, Some(3.0), Some(1.0)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
-    }
-
-    #[test]
-    fn decide_new_head_with_live_is_judged_vs_live_only() {
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.9, Some(0.8), None),
-                head("new", 0.7, None, Some(0.6)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert_eq!(d.reasons, [format!("new: {NEW_HEAD_VS_LIVE}")]);
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.9, Some(0.8), None),
-                head("new", 0.6, None, Some(0.6)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Reject, "a tie with live loses");
-        assert!(d.reasons.iter().any(|r| r.contains("does not beat 0.6000")));
-        assert!(d.reasons.iter().any(|r| r.contains(NEW_HEAD_VS_LIVE)));
-    }
-
-    #[test]
-    fn beating_live_alone_never_promotes_over_a_champion_with_shared_heads() {
-        // The shared head is underpowered (not judged); the new head beats live only.
-        let mut shared = head("beats_incumbent", 0.51, Some(0.645), Some(0.5));
-        shared.positives = Some(18);
-        shared.rows = 49;
-        let d = decide(&eval_with(
-            CH,
-            vec![shared, head("margin", -0.07, None, Some(-0.79))],
-        ));
-        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
-        assert!(
-            d.reasons.iter().any(|r| r == NO_HEAD_VS_CHAMPION),
-            "{:?}",
-            d.reasons
-        );
-        // A full head-set migration (the champion's spec shares no head name): live decides.
-        let mut e = eval_with(CH, vec![head("margin", -0.07, None, Some(-0.79))]);
-        e.champion_heads = Some(vec!["edge_autonomy".into()]);
-        let d = decide(&e);
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        // A judged shared head that beats the champion lets the new head ride on live.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.9, Some(0.8), None),
-                head("margin", -0.07, None, Some(-0.79)),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-    }
-
-    #[test]
-    fn an_unscorable_champion_is_never_the_migration_path() {
-        let live_only = || {
-            vec![
-                head("margin", -0.07, None, Some(-0.79)),
-                head("action", 3.6, None, Some(2.1)),
-            ]
-        };
-        // #51: the champion shares heads by name but came back unscored: not judged.
-        let mut e = eval_with(CH, live_only());
-        e.champion_heads = Some(vec!["margin".into(), "beats_incumbent".into()]);
-        let d = decide(&e);
-        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
-        assert!(
-            d.reasons
-                .iter()
-                .any(|r| r.starts_with(CHAMPION_UNSCORABLE) && r.contains("margin")),
-            "{:?}",
-            d.reasons
-        );
-        // Heads unknown and nothing rescored: unscorable too (can't tell a migration).
-        let d = decide(&eval_with(CH, live_only()));
-        assert!(
-            d.reasons.iter().any(|r| r.starts_with(CHAMPION_UNSCORABLE)),
-            "{:?}",
-            d.reasons
-        );
-        // A real migration: the champion's spec shares no head name -> judged vs live.
-        let mut e = eval_with(CH, live_only());
-        e.champion_heads = Some(vec!["edge_autonomy".into()]);
-        assert_eq!(
-            decide(&e).kind,
-            DecisionKind::Promote,
-            "{:?}",
-            decide(&e).reasons
-        );
     }
 
     #[test]
@@ -2505,11 +1989,11 @@ pub(crate) mod tests {
         let back = JobEval::from_json(&e.to_json()).expect("null reads back");
         assert!(back.outcomes[1].candidate.is_nan());
         let d = decide(&back);
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert_ne!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
         assert!(d
             .reasons
             .iter()
-            .any(|r| r.starts_with("node_drop: lockbox underpowered")));
+            .any(|r| r.starts_with("node_drop: no candidate score")));
     }
 
     const BASE_SPEC: &str = r#"{"schema":1,"project":"p","model":"m","events":{"kinds":["A","B"],"fields":[{"name":"amount","ty":"number","slot":0,"width":1}],"obs_dim":1,"emb_dim":0,"schema_hash":"00"},"outcomes":[{"name":"alert","query":"occurs(B.where(amount>1)).within(7d)"}],"acts":[{"name":"reply","kind":"A","field":"","choices":[],"factors":[{"field":"amount","choices":["x"]}],"reward":"value(amount).sum().within(1d)"}],"ranks":[],"simulator":{"name":"s"}}"#;
@@ -2651,90 +2135,6 @@ pub(crate) mod tests {
                 "{op}: `{q}` does not parse"
             );
         }
-    }
-
-    /// #68: a lockbox too thin to judge any head is no evidence yet: Hold (never Reject, and
-    /// its reason never classes as a failure); a loss on any judged head still rejects.
-    #[test]
-    fn nothing_judged_holds_and_a_judged_loss_rejects() {
-        use crate::control::{classify_failure, ReasonClass};
-        let thin = |name: &str| {
-            let mut h = head(name, 0.9, Some(0.5), Some(0.5));
-            (h.rows, h.positives) = (MIN_JUDGED_ROWS - 1, None);
-            h
-        };
-        let mut underpowered = head("b", 0.9, Some(0.5), None);
-        underpowered.positives = Some(1);
-        let mut new_head = head("new", 0.9, None, None);
-        new_head.rows = 100;
-        for (champion, outs) in [
-            (CH, vec![thin("a"), underpowered.clone()]),
-            (None, vec![thin("a")]),
-            (CH, vec![thin("a"), new_head]),
-        ] {
-            let d = decide(&eval_with(champion, outs));
-            assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
-            let first = &d.reasons[0];
-            assert!(first.starts_with("no outcome"), "{:?}", d.reasons);
-            assert_eq!(classify_failure(first), ReasonClass::NotJudged, "{first}");
-        }
-        let d = decide(&eval_with(
-            CH,
-            vec![thin("a"), head("c", 0.4, Some(0.5), None)],
-        ));
-        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
-    }
-
-    #[test]
-    fn decide_new_head_without_live_is_not_judged() {
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.9, Some(0.8), None),
-                head("new", 0.1, None, None),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert_eq!(
-            d.reasons,
-            [format!("new: {NEW_HEAD_UNJUDGED} (not judged)")]
-        );
-        // A NaN on an unjudged new head can't reject either.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.9, Some(0.8), None),
-                head("new", f64::NAN, None, None),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Promote);
-        // Only new heads and none judged: hold (no evidence, #68), saying why.
-        let d = decide(&eval_with(CH, vec![head("new", 0.9, None, None)]));
-        assert_eq!(d.kind, DecisionKind::Hold);
-        assert!(
-            d.reasons.iter().any(|r| r.starts_with("no outcome judged")),
-            "{:?}",
-            d.reasons
-        );
-        // Shared heads still need a strict beat.
-        let d = decide(&eval_with(
-            CH,
-            vec![
-                head("a", 0.7, Some(0.8), None),
-                head("new", 0.9, None, None),
-            ],
-        ));
-        assert_eq!(d.kind, DecisionKind::Reject);
-    }
-
-    #[test]
-    fn decide_without_a_champion_is_the_first_model_rule() {
-        let d = decide(&eval_with(None, vec![head("a", 0.6, None, None)]));
-        assert_eq!(d.kind, DecisionKind::Promote);
-        assert!(d.reasons.is_empty(), "no new-head note without a champion");
-        let d = decide(&eval_with(None, vec![head("a", 0.6, None, Some(0.7))]));
-        assert_eq!(d.kind, DecisionKind::Reject);
-        assert!(!d.reasons.iter().any(|r| r.contains("new head")));
     }
 
     fn three_heads() -> ProjectSpec {

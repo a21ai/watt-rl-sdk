@@ -122,22 +122,6 @@ impl HeadLabels {
     }
 }
 
-/// Labelled values that differ from the most common labelled value (exact `f32` equality).
-/// `0` for an empty or constant label set; `labelled - 1` when every value is distinct. The
-/// number-head analogue of a bool head's minority class: [`crate::spec::OutcomeEval::off_mode`].
-#[must_use]
-pub fn off_mode(labels: &[Option<f32>]) -> usize {
-    let mut v: Vec<u32> = labels.iter().flatten().map(|x| x.to_bits()).collect();
-    v.sort_unstable();
-    let mut best = 0usize;
-    let mut run = 0usize;
-    for (i, x) in v.iter().enumerate() {
-        run = if i > 0 && v[i - 1] == *x { run + 1 } else { 1 };
-        best = best.max(run);
-    }
-    v.len() - best
-}
-
 /// A tape event with its stream membership, in tape order (the order `sync` wrote: stream
 /// order, global events interleaved by time). "Later" across streams = later tape position.
 #[derive(Debug, Clone, Copy)]
@@ -533,60 +517,6 @@ pub fn live_score(
     (!ys.is_empty()).then(|| outcome_metric(t, &preds, &ys))
 }
 
-/// Fewest lockbox labels of the minority class (bool heads) or off the most common value
-/// (number heads) before a head's lockbox score has usable power ([`low_power`]).
-pub const MIN_POWER_ROWS: u64 = 30;
-
-/// Hanley–McNeil standard error of a ROC-AUC `auc` on `pos` positives and `neg` negatives.
-#[must_use]
-pub fn auc_se(auc: f64, pos: u64, neg: u64) -> f64 {
-    if pos == 0 || neg == 0 {
-        return f64::NAN;
-    }
-    let a = auc.clamp(0.0, 1.0);
-    let (q1, q2) = (a / (2.0 - a), 2.0 * a * a / (1.0 + a));
-    let (n1, n2) = (pos as f64, neg as f64);
-    ((a * (1.0 - a) + (n1 - 1.0) * (q1 - a * a) + (n2 - 1.0) * (q2 - a * a)) / (n1 * n2))
-        .max(0.0)
-        .sqrt()
-}
-
-/// `low power (AUC ±x)` when a judged head's lockbox is too thin to trust a win or a loss:
-/// a bool head (`roc_auc`) with fewer than [`MIN_POWER_ROWS`] of either class (`positives` of
-/// `rows`; unknown = balanced, an optimistic ±), a number head with fewer than
-/// [`MIN_POWER_ROWS`] labels off the most common value (`off_mode`, unknown = `rows`).
-/// `None` when powered, or for other metrics.
-#[must_use]
-pub fn low_power(
-    metric: &str,
-    score: f64,
-    rows: u64,
-    positives: Option<u64>,
-    off_mode: Option<u64>,
-) -> Option<String> {
-    if metric.ends_with("roc_auc") {
-        let (pos, neg) = match positives {
-            Some(p) => (p, rows.saturating_sub(p)),
-            None => (rows / 2, rows - rows / 2),
-        };
-        (pos.min(neg) < MIN_POWER_ROWS).then(|| {
-            let se = auc_se(score, pos, neg);
-            let ci = 1.96 * se;
-            match (positives, se.is_finite()) {
-                (Some(_), true) => format!("low power (AUC ±{ci:.2}, {pos}/{rows} positive)"),
-                (Some(_), false) => format!("low power ({pos}/{rows} positive)"),
-                // Class balance not recorded: the balanced (smallest) interval, a lower bound.
-                (None, _) => format!("low power (AUC ±≥{ci:.2}, {rows} rows)"),
-            }
-        })
-    } else if metric.ends_with("mae") || metric.contains("pinball") {
-        let n = off_mode.unwrap_or(rows);
-        (n < MIN_POWER_ROWS).then(|| format!("low power ({n} of {rows} labels off the mode)"))
-    } else {
-        None
-    }
-}
-
 /// [`crate::spec::JobEval::teacher`] for a job that imitated the live baselines. The field is
 /// a comma-separated list of the teachers a job actually used: [`TEACHER_LIVE`] (outcome
 /// `.live(..)` fields), [`TEACHER_ACT`] (the logged policy's `p_<choice>` fields), e.g.
@@ -759,7 +689,7 @@ pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L
 }
 
 /// Judged rows of a factored act ([`factored_value`]): the decisions with a usable per-factor
-/// propensity (`OutcomeEval::rows`; fewer than `MIN_JUDGED_ROWS` is not judged in `decide`).
+/// propensity (`OutcomeEval::rows`).
 #[must_use]
 pub fn factored_rows<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> u64 {
     logged
@@ -868,29 +798,6 @@ pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn low_power_flags_thin_lockboxes() {
-        use super::{auc_se, low_power};
-        // 18 of 49 positive (watt-meta's f34c93dc lockbox): ±0.17 at AUC 0.5.
-        let w = low_power("roc_auc", 0.5, 49, Some(18), None).unwrap();
-        assert!(
-            w.starts_with("low power (AUC ±0.17, 18/49 positive)"),
-            "{w}"
-        );
-        assert!(low_power("roc_auc", 0.7, 400, Some(120), None).is_none());
-        // Unknown balance: assumed balanced, marked as a lower bound.
-        assert_eq!(
-            low_power("roc_auc", 0.5, 49, None, None).unwrap(),
-            "low power (AUC ±≥0.16, 49 rows)"
-        );
-        assert!(low_power("neg_mae", -0.1, 65, None, Some(0))
-            .unwrap()
-            .contains("0 of 65"));
-        assert!(low_power("neg_mae", -0.1, 65, None, Some(40)).is_none());
-        assert!(low_power("act_value", 1.0, 5, None, None).is_none());
-        assert!((auc_se(0.5, 50, 50) - 0.0580).abs() < 1e-3);
-    }
-
     /// Reference recipe for the trainer's live-baseline warm start, on a 3-weight logistic
     /// model: a strong rule `p = σ(2x)` on every row, labels `σ(2x + 2z)` on some. With 12
     /// labels, imitating the rule (weight [`live_teacher_weight`]) lands at least near rule
@@ -975,15 +882,6 @@ mod tests {
         assert_eq!(w(300, 1000), 0.0);
         assert_eq!(w(900, 1000), 0.0);
         assert_eq!(w(0, 0), 0.0);
-    }
-
-    #[test]
-    fn off_mode_counts_labels_off_the_most_common_value() {
-        use super::off_mode;
-        assert_eq!(off_mode(&[]), 0);
-        assert_eq!(off_mode(&[Some(0.0); 41]), 0);
-        assert_eq!(off_mode(&[Some(0.0), None, Some(0.0), Some(3.0)]), 1);
-        assert_eq!(off_mode(&[Some(1.0), Some(2.0), Some(3.0)]), 2);
     }
 
     use super::*;

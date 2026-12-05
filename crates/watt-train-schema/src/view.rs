@@ -26,7 +26,7 @@ wire_object! {
     pub struct VsLive ("view.vs_live") {
         score: f64,
         live: f64,
-        /// The row's low-power note ([`crate::score::low_power`]), when its lockbox is thin.
+        /// Unset since the posterior rule (`docs/FACTOR_DOWN.md` §2); kept for older readers.
         power: Option<String>,
     }
 }
@@ -148,17 +148,6 @@ fn of<'a>(project: &str, model: &str, rows: &'a [LedgerRow]) -> Vec<&'a LedgerRo
         .collect()
 }
 
-/// A row's low-power note ([`crate::score::low_power`]).
-fn power(r: &LedgerRow) -> Option<String> {
-    crate::score::low_power(
-        r.metric.as_deref()?,
-        r.score?,
-        r.rows?,
-        r.positives,
-        r.off_mode,
-    )
-}
-
 /// Fold `(project, model)`'s `rows` (append order; other models' rows are ignored) and its
 /// current `spec` into its [`ProjectView`]. Without a spec every row counts as current and
 /// heads come from the ledger alone.
@@ -226,10 +215,10 @@ pub fn project_view(
                     })
                     .filter_map(|r| Some((r, pick(r)?, r.live_baseline?)))
                     .max_by_key(|(r, ..)| r.ts_ms)
-                    .map(|(r, score, live)| VsLive {
+                    .map(|(_, score, live)| VsLive {
                         score,
                         live,
-                        power: power(r),
+                        power: None,
                     })
             };
             // A corrected promotion is not the incumbent: it reports the score it was judged
@@ -278,7 +267,7 @@ pub fn project_view(
             lcb: r.lcb,
             rows: r.rows,
             metric: r.metric.clone(),
-            power: power(r),
+            power: None,
             reason: r.reason.clone(),
             chained_elo: dot.map(|d| d.chained_elo),
         };
