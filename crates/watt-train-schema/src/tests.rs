@@ -2676,7 +2676,9 @@ fn classify_failure_on_watt_meta_reasons() {
         ("failed: idle watchdog: no events for 1800s", Infra),
         ("failed: ended without an eval", Infra),
         // The macOS GPU watchdog, as the trainer prints it.
-        ("Error: a command buffer failed: Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity) (the macOS GPU watchdog killed a command buffer that kept the display from updating)", Infra),
+        // Captured from a real job (the trainer's last `Error:` line, prefix stripped by MC).
+        ("a command buffer failed: Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity) (the macOS GPU watchdog: WATT_GPU_MAX_BUFFER_MS bounds a command buffer's GPU time, 50 ms now)", Infra),
+        ("watt-gpu: a command buffer estimated at 139 ms was stopped by the GPU watchdog; command buffers are bounded to 50 ms from now on (WATT_GPU_MAX_BUFFER_MS)", Infra),
         // #68: decide's nothing-judged reasons are not a failure (nor unknown).
         ("no outcome has 20+ labelled lockbox rows", NotJudged),
         ("failed: no outcome judged (each needs 20+ labelled lockbox rows and a champion or live score)", NotJudged),
