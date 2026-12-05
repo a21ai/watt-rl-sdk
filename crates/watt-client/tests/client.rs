@@ -3406,6 +3406,9 @@ mod cli {
         assert!(arr(get(&v, "next"))
             .iter()
             .any(|c| s(c).contains("--local data/events.json tape")));
+        let next: Vec<&str> = arr(get(&v, "next")).iter().map(s).collect();
+        assert_eq!((next.len(), next[1]), (5, "cargo test"), "{next:?}");
+        assert!(next[0].starts_with("cd ") && next[4].starts_with("cargo run   # sync"));
         let (ok, text, _) = cli(&["init", "--help"], &[]);
         assert!(ok && text.contains("watt-rl init <project>"), "{text}");
 
