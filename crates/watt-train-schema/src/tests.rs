@@ -451,6 +451,64 @@ mod control_plane {
     }
 
     #[test]
+    fn failed_rows_carry_a_reason_class_and_only_they_do() {
+        // Real failure reasons from the ledger and job logs.
+        for (text, class) in [
+            ("CUDA_ERROR_NO_DEVICE", ReasonClass::Infra),
+            (
+                "train: driver error: cuda_error_no_device (no GPU on node)",
+                ReasonClass::Infra,
+            ),
+            (
+                "CUDA out of memory. Tried to allocate 2.00 GiB",
+                ReasonClass::Infra,
+            ),
+            ("pod OOMKilled", ReasonClass::Infra),
+            ("R2 presign failed: 403", ReasonClass::Infra),
+            ("dataset download timed out after 600s", ReasonClass::Infra),
+            ("instance preempted", ReasonClass::Infra),
+            ("agent lost heartbeat", ReasonClass::Infra),
+            ("No space left on device", ReasonClass::Infra),
+            (
+                "--spec obs_dim 28 != tape feature width 23",
+                ReasonClass::Data,
+            ),
+            ("schema_hash 00ab != dataset 00cd", ReasonClass::Data),
+            ("lockbox manifest not found", ReasonClass::Data),
+            ("champion has 3 heads, the spec 2", ReasonClass::Model),
+            ("loss diverged at epoch 3", ReasonClass::Model),
+            ("NaN loss at step 1200", ReasonClass::Model),
+            ("eval error: head 2", ReasonClass::Model),
+            (
+                "no-change: the planned job equals the incumbent",
+                ReasonClass::Unknown,
+            ),
+            ("watt-train exited with status 1", ReasonClass::Unknown),
+            // Whole words only: no `oom` in `room`, no `nan` in `financial`.
+            ("no room for the financial head", ReasonClass::Unknown),
+            ("", ReasonClass::Unknown),
+        ] {
+            assert_eq!(classify_failure(text), class, "{text}");
+        }
+        let mut f = promoted(1, 1, 0.8, "x");
+        (f.verdict, f.score) = (Some(Verdict::Failed), None);
+        f.reason = Some("CUDA_ERROR_NO_DEVICE".into());
+        assert!(!f.to_json().contains("reason_class"), "omitted when unset");
+        f.reason_class = Some(classify_failure("CUDA_ERROR_NO_DEVICE"));
+        assert!(f.validate().is_ok());
+        assert!(f.to_json().contains(r#""reason_class":"infra""#));
+        assert_eq!(parse_ledger_rows(&f.to_json()).unwrap()[0], f);
+        // Not on any other row.
+        let mut p = promoted(1, 1, 0.8, "x");
+        p.reason_class = Some(ReasonClass::Model);
+        assert_eq!(p.validate().unwrap_err().field, "reason_class");
+        let mut rb = LedgerRow::new(LedgerKind::Rollback, "p", "m", "*");
+        (rb.generation, rb.reason) = (Some(1), Some("x".into()));
+        rb.reason_class = Some(ReasonClass::Infra);
+        assert_eq!(rb.validate().unwrap_err().field, "reason_class");
+    }
+
+    #[test]
     fn rollback_is_a_validated_wire_request_and_moves_the_incumbent_back() {
         let req = RollbackRequest::new("Squeegee", 1, "gen 3 regressed in prod");
         assert!(req.validate().is_ok());

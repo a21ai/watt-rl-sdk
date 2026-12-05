@@ -54,6 +54,129 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Why a `failed` job failed, coarsely ([`LedgerRow::reason_class`], [`classify_failure`]).
+    pub enum ReasonClass {
+        /// The machine or the plumbing: no GPU, out of memory, download / network / timeout,
+        /// preempted, node lost, disk full. Retrying elsewhere may succeed.
+        Infra = "infra",
+        /// The inputs: dataset or spec mismatch, tape width, manifest, missing lockbox.
+        Data = "data",
+        /// The model: diverged, NaN / inf loss, eval error, champion load or shape.
+        Model = "model",
+        /// Stopped on purpose (an operator cancel, a stopped sweep, a test job): not a failure,
+        /// left out of failure rates.
+        Cancelled = "cancelled",
+        /// None of the above.
+        Unknown = "unknown",
+    }
+}
+
+/// Case-insensitive patterns of each [`ReasonClass`], checked in this order (the first class
+/// with a matching pattern wins: a download timeout while fetching a dataset is `infra`). A
+/// pattern in `<>` matches as a whole word only (`<oom>` is not in `room`, `<nan>` not in
+/// `financial`).
+const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
+    // First: a cancel is never a failure, whatever else the text mentions.
+    (
+        ReasonClass::Cancelled,
+        &[
+            "cancelled",
+            "canceled",
+            "cancel by",
+            "stopped by operator",
+            "aborted by operator",
+        ],
+    ),
+    (
+        ReasonClass::Infra,
+        &[
+            "cuda_error_no_device",
+            "no cuda device",
+            "no device",
+            "no gpu",
+            "out of memory",
+            "<oom>",
+            "oom-kill",
+            "oomkilled",
+            "download",
+            "<r2>",
+            "presign",
+            "network",
+            "connection reset",
+            "connection refused",
+            "timeout",
+            "timed out",
+            "preempt",
+            "node lost",
+            "lost node",
+            "agent lost",
+            "lost agent",
+            "disk full",
+            "no space left",
+        ],
+    ),
+    (
+        ReasonClass::Data,
+        &[
+            "dataset",
+            "spec mismatch",
+            "obs_dim",
+            "schema_hash",
+            "schema hash",
+            "tape width",
+            "tape feature width",
+            "manifest",
+            "lockbox missing",
+            "missing lockbox",
+            "no lockbox",
+        ],
+    ),
+    (
+        ReasonClass::Model,
+        &[
+            "diverge",
+            "<nan>",
+            "non-finite",
+            "inf loss",
+            "loss is inf",
+            "loss inf",
+            "loss=inf",
+            "eval error",
+            "eval failed",
+            "champion",
+            "shape",
+        ],
+    ),
+];
+
+/// Whether lowercase `hay` contains `word` with no ASCII letter or digit on either side.
+fn has_word(hay: &str, word: &str) -> bool {
+    let alnum = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    hay.match_indices(word).any(|(i, _)| {
+        !alnum(hay[..i].chars().next_back()) && !alnum(hay[i + word.len()..].chars().next())
+    })
+}
+
+/// The class of a failed job's `reason` ([`FAILURE_PATTERNS`]): the one classifier the CLI and
+/// Mission Control share, so a row's [`LedgerRow::reason_class`] and an old row's computed
+/// class agree.
+#[must_use]
+pub fn classify_failure(text: &str) -> ReasonClass {
+    let hay = text.to_ascii_lowercase();
+    FAILURE_PATTERNS
+        .iter()
+        .find(|(_, pats)| {
+            pats.iter().any(
+                |p| match p.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
+                    Some(word) => has_word(&hay, word),
+                    None => hay.contains(p),
+                },
+            )
+        })
+        .map_or(ReasonClass::Unknown, |(class, _)| *class)
+}
+
+wire_enum! {
     /// Where a capability's decisions go.
     pub enum LiveStatus {
         Live = "live",
@@ -765,6 +888,9 @@ wire_object! {
         /// `reason` (e.g. `outcome set changed`) is required, the lockbox fields are not.
         /// Omitted when unset.
         head_set: Option<HeadSetChange>,
+        /// `failed` rows only: the class of `reason` ([`classify_failure`]). Omitted when unset
+        /// (every other row, and failed rows written before it existed).
+        reason_class: Option<ReasonClass>,
     }
 }
 
@@ -1075,6 +1201,7 @@ impl LedgerRow {
             propensity: None,
             candidate_set: None,
             head_set: None,
+            reason_class: None,
         }
     }
 
@@ -1092,6 +1219,14 @@ impl LedgerRow {
                 C,
                 "curve",
                 format!("at most {MAX_CURVE_POINTS} points (thin_curve)"),
+            ));
+        }
+        let failed = self.kind == LedgerKind::Experiment && self.verdict == Some(Verdict::Failed);
+        if self.reason_class.is_some() && !failed {
+            return Err(crate::SchemaError::new(
+                C,
+                "reason_class",
+                "set only on failed experiment rows",
             ));
         }
         match self.kind {
