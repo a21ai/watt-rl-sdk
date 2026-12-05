@@ -56,6 +56,10 @@ fn every_kind_round_trips() {
         (s.gpu, s.usd_hr, s.on_ac, s.power_w),
         (Some(Gpu::Cuda), Some(0.42), Some(true), Some(310.0))
     );
+    assert_eq!(
+        (s.revenue_usd, s.energy_usd, s.serve_revenue_usd),
+        (Some(0.0012), Some(0.0004), Some(0.0009))
+    );
     let a = &ev[2];
     assert_eq!(
         (a.profile, a.live_profile, a.p_balanced),
@@ -92,6 +96,10 @@ fn every_kind_round_trips() {
     assert_eq!(
         (t.kind, t.id, t.net_usd, t.embed_queue),
         (FleetTick, 0, Some(0.004), Some(3.0))
+    );
+    assert_eq!(
+        (t.revenue_usd, t.energy_usd, t.serve_revenue_usd),
+        (Some(0.006), Some(0.0015), Some(0.0045))
     );
 }
 

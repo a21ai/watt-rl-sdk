@@ -101,8 +101,10 @@ fn spec_is_pinned_and_spec_json_current() {
     // from c4660af2badd7372 by `.rows(..)` (the fleet row format, so the spec alone syncs the
     // rows) and `.explore(0.05)` (the act epsilon as data); then from db47affb3f1632ab by the
     // placement fields (`native`, `arch`, `serving`, `reason_class`) and `place_job`'s
-    // relevance moving from `job_usd` to completion (`job_ok`: one unit for every job).
-    assert_eq!(spec.version_id(), "eabab99dd13a68d0");
+    // relevance moving from `job_usd` to completion (`job_ok`: one unit for every job); then
+    // from eabab99dd13a68d0 by the shared FleetEvent's dollar fields (`revenue_usd`,
+    // `energy_usd`, `serve_revenue_usd`).
+    assert_eq!(spec.version_id(), "9637b130efff3573");
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(
