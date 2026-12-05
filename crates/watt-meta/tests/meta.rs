@@ -60,10 +60,19 @@ fn builds_and_every_head_labels() {
     // from 2acb289e6af89842 by the `RunProposed` kind (appended last: the other kind indices
     // never move) and `next_config` deciding there (was `RunStarted`, whose raw config knobs
     // were model inputs: the act read its own choice). Slots, columns and outcome heads are
-    // unchanged.
-    assert_eq!(spec.version_id(), "db2f408f7f1eb2b4");
+    // unchanged. Then from db2f408f7f1eb2b4 by per-factor IPS for `next_config` (the joint
+    // IPS matched 0 of 199 lockbox decisions: never judged): the 9 `pick_<knob>_p` per-factor
+    // propensity fields (numbers appended last, targets: 70 to 79 slots, 61 columns unchanged)
+    // and each factor's `propensity` naming its own.
+    assert_eq!(spec.version_id(), "fc6f99456acee2cf");
     assert_eq!(spec.explore_eps, Some(0.3));
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (70, 61));
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (79, 61));
+    for f in &spec.acts[0].factors {
+        assert_eq!(
+            f.propensity.as_deref(),
+            Some(format!("{}_p", f.field).as_str())
+        );
+    }
     assert_eq!(
         spec.events.emb_dim as usize,
         watt_rl_sdk::meta_rank::CONTEXT_DIM
@@ -282,8 +291,9 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // dropped here too). Then from cb3d4af01b599744 only by today's `schema_hash` (the appended
     // `pick_*` choice fields of the factored `next_config`, dropped here too). Then from
     // 96b5667c71c2adf0 only by today's `schema_hash` (the appended `RunProposed` kind, dropped
-    // here too).
-    assert_eq!(gen2.version_id(), "19454441c61b1166");
+    // here too). Then from 19454441c61b1166 only by today's `schema_hash` (the appended
+    // `pick_<knob>_p` per-factor propensity fields, dropped here too).
+    assert_eq!(gen2.version_id(), "4cd1e573815d7f0c");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),
@@ -427,16 +437,6 @@ impl watt::Event for Slots {
     }
 }
 
-/// The factor sizes of watt-meta's `next_config` (spec order) and the joint mixed-radix index
-/// the champion rescore scores a factored act by.
-fn joint(sizes: &[usize], c: &[u16]) -> u16 {
-    let j = sizes
-        .iter()
-        .zip(c)
-        .fold(0usize, |j, (n, x)| j * n + usize::from(*x));
-    u16::try_from(j).unwrap()
-}
-
 /// `next_config` is factored over the raw knobs: each finished run's label is its own knobs'
 /// bins (one choice per factor, by name) and its Elo gain, with the planner's propensity.
 #[test]
@@ -526,6 +526,9 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
             // it no weight.
             let p = e.propensity.map_or(0.0, |p| p as f32);
             assert!((l.propensity - p).abs() < 1e-6, "{} {p}", l.propensity);
+            // No per-factor propensity logged (no `propensities`, no joint propensity of 1, no
+            // candidate set): excluded from the per-factor IPS.
+            assert!(l.propensities.is_empty());
             checked += 1;
         }
     }
@@ -548,9 +551,21 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
     };
     assert_eq!(decided(&labels), decided(&old));
 
-    // End to end: the champion rescore scores the factored act by joint IPS over the labelled
-    // decisions (the champion's per-factor argmax as one mixed-radix choice).
-    use watt_rl_sdk::schema::score::{act_value, ActLabel, SlotEvent, TapeEvent};
+    // End to end: the champion rescore scores the factored act by per-factor IPS over the
+    // decisions with per-factor propensities. Odd days log Meta's per-knob propensities
+    // (`LedgerRow::propensities`), days 0 mod 4 a deterministic slot (joint propensity 1:
+    // every factor 1), days 2 mod 4 nothing per factor (not judged).
+    use watt_rl_sdk::schema::score::{factored_rows, factored_value, SlotEvent, TapeEvent};
+    let logged = [0.9, 0.5, 0.8, 1.0, 0.7, 1.0, 1.0, 1.0, 0.6];
+    let mut rows = synthetic();
+    for r in &mut rows {
+        match r.generation.unwrap() % 4 {
+            1 | 3 => r.propensities = Some(logged.to_vec()),
+            0 => r.propensity = Some(1.0),
+            _ => {}
+        }
+    }
+    let ev = runs(&rows);
     let feats: Vec<Vec<f32>> = ev
         .iter()
         .map(|r| {
@@ -576,44 +591,63 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
         .collect();
     let compiled = spec.compile().unwrap();
     let tl = compiled.tape_labels(&lockbox, tape.last_ts_ms);
+    let HeadLabels::FactoredAct(y) = &tl[3] else {
+        panic!("factored act head")
+    };
+    let (mut meta, mut fixed, mut none) = (0, 0, 0);
+    for (e, l) in ev.iter().zip(y) {
+        let Some(l) = l else { continue };
+        if e.pick_hidden_p.is_none() {
+            assert!(
+                l.propensities.is_empty(),
+                "no per-factor propensity: not judged"
+            );
+            none += 1;
+        } else if e.propensity == Some(1.0) {
+            assert_eq!(l.propensities, vec![1.0; 9]);
+            fixed += 1;
+        } else {
+            for (got, want) in l.propensities.iter().zip(logged) {
+                assert!((f64::from(*got) - want).abs() < 1e-4, "{got} vs {want}");
+            }
+            meta += 1;
+        }
+    }
+    assert_eq!((meta, fixed, none), (60, 30, 30));
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
     let rs =
         watt_rl_sdk::rescore::champion_rescore(&spec, &champion, &spec, &lockbox, &[]).unwrap();
     let scores = watt_rl_sdk::rescore::champion_scores(&compiled, &rs, &lockbox, &tl, None);
-    let HeadLabels::FactoredAct(y) = &tl[3] else {
-        panic!("factored act head")
-    };
     let preds = rs.heads[3].as_ref().expect("next_config rescored");
-    let (cs, ls): (Vec<u16>, Vec<ActLabel>) = y
+    let (cs, ls): (Vec<&[u16]>, Vec<_>) = y
         .iter()
         .enumerate()
-        .filter_map(|(i, l)| {
-            let l = l.as_ref()?;
-            Some((
-                joint(&sizes, preds.choices(i)?),
-                ActLabel {
-                    choice: joint(&sizes, &l.choices),
-                    reward: l.reward,
-                    propensity: l.propensity,
-                },
-            ))
-        })
+        .filter_map(|(i, l)| Some((preds.choices(i)?, l.as_ref()?)))
         .unzip();
     assert_eq!(cs.len(), 120);
-    let want = act_value(&cs, &ls);
+    assert_eq!(
+        factored_rows(&ls),
+        90,
+        "the decisions with per-factor propensities"
+    );
+    let want = factored_value(&cs, &ls);
     assert!(want.is_finite());
     assert_eq!(scores[3], Some(want));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Joint IPS over the factored act is unbiased: logged by `sample_factored` (per-factor
-/// ε-greedy around a logging greedy, the propensity it reports) on watt-meta's factor sizes,
-/// the IPS value of a fixed target joint matches its true mean reward.
+/// Per-factor IPS over the factored act is unbiased and has rows: logged by `sample_factored`
+/// (per-factor ε-greedy around a logging greedy, with the per-factor propensities it reports)
+/// on watt-meta's factor sizes, the per-factor value of a target that changes one factor
+/// matches its true value, every factor matches thousands of decisions where the joint IPS
+/// matches a handful, and the target ranks above the logger.
 #[test]
-fn joint_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
+fn per_factor_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
     use watt_rl_sdk::meta_rank::sample_factored;
     use watt_rl_sdk::rng::Rng;
-    use watt_rl_sdk::schema::score::{act_value, ActLabel};
+    use watt_rl_sdk::schema::score::{
+        factored_live_value, factored_rows, factored_value, FactoredActLabel,
+    };
     let ev = runs(&synthetic()[..12]);
     let dir = std::env::temp_dir().join(format!("watt_meta_ips_{}", std::process::id()));
     let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
@@ -622,41 +656,77 @@ fn joint_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
         .iter()
         .map(|f| f.choices.len())
         .collect();
+    let eps = 0.5;
     // Logging scores: argmax at choice 0 of every factor.
     let logging: Vec<Vec<f32>> = sizes
         .iter()
         .map(|&n| (0..n).map(|c| if c == 0 { 1.0 } else { 0.0 }).collect())
         .collect();
     let scores: Vec<&[f32]> = logging.iter().map(Vec::as_slice).collect();
-    // Reward: additive over factors plus a pairwise term, so a joint is more than its parts.
+    // Reward: additive over factors, and hidden choice 2 pays 1.
     let reward = |c: &[usize]| -> f64 {
         let add: f64 = c.iter().map(|&x| 0.1 * x as f64).sum();
-        add + if c[1] == 2 && c[2] == 3 { 1.0 } else { 0.0 }
+        add + if c[1] == 2 { 1.0 } else { 0.0 }
     };
-    // The target: the logging greedy except hidden 2 and layers 3 (P(logged) = 1/2100: ~950
-    // of the draws, a 3.2% standard error).
-    let mut target = vec![0usize; sizes.len()];
-    (target[1], target[2]) = (2, 3);
-    let truth = reward(&target);
-    let target_u16: Vec<u16> = target.iter().map(|&c| c as u16).collect();
+    // The target: the logging greedy except hidden 2.
+    let mut target = vec![0u16; sizes.len()];
+    target[1] = 2;
+    // Truth: V_f = E[r | factor f set by the target, the others as logged]; the score is the
+    // mean over factors. Under the logger factor g is uniform w.p. eps, else 0.
+    let mean_c = |n: usize| eps * (n as f64 - 1.0) / 2.0;
+    let p_hidden2 = eps / sizes[1] as f64;
+    let truth = (0..sizes.len())
+        .map(|f| {
+            let others: f64 = (0..sizes.len())
+                .filter(|&g| g != f)
+                .map(|g| 0.1 * mean_c(sizes[g]))
+                .sum();
+            let own = 0.1 * f64::from(target[f]);
+            let bonus = if f == 1 { 1.0 } else { p_hidden2 };
+            others + own + bonus
+        })
+        .sum::<f64>()
+        / sizes.len() as f64;
+    let logger_truth: f64 = sizes.iter().map(|&n| 0.1 * mean_c(n)).sum::<f64>() + p_hidden2;
     let mut rng = Rng::from_seed(7);
-    let n = 2_000_000;
-    let mut cs = Vec::with_capacity(n);
+    let n = 20_000;
     let mut ls = Vec::with_capacity(n);
     for _ in 0..n {
-        let (c, p) = sample_factored(&scores, 0.5, &mut rng, |_, c, _| c);
-        let c16: Vec<u16> = c.iter().map(|&x| x as u16).collect();
-        cs.push(joint(&sizes, &target_u16));
-        ls.push(ActLabel {
-            choice: joint(&sizes, &c16),
-            reward: reward(&c) as f32,
-            propensity: p as f32,
+        let d = sample_factored(&scores, eps, &mut rng, |_, c, _| c);
+        let prod: f64 = d.propensities.iter().product();
+        assert!((prod - d.propensity).abs() < 1e-12);
+        ls.push(FactoredActLabel {
+            choices: d.choices.iter().map(|&x| x as u16).collect(),
+            reward: reward(&d.choices) as f32,
+            propensity: d.propensity as f32,
+            propensities: d.propensities.iter().map(|&p| p as f32).collect(),
         });
     }
-    let ips = act_value(&cs, &ls);
+    let cs = vec![target.clone(); n];
+    let ips = factored_value(&cs, &ls);
     assert!(
-        (ips - truth).abs() < 0.1 * truth,
+        (ips - truth).abs() < 0.05 * truth,
         "IPS {ips} vs true {truth}"
+    );
+    let live = factored_live_value(&ls);
+    assert!(
+        (live - logger_truth).abs() < 0.05 * logger_truth,
+        "{live} vs {logger_truth}"
+    );
+    assert!(ips > live, "the target ranks above the logger");
+    assert_eq!(factored_rows(&ls), n as u64);
+    // Every factor matches a sizeable share of the decisions (~(1-eps) + eps/n_f for a greedy
+    // choice, eps/n_f otherwise), an order of magnitude more than the joint target (~n / 350
+    // here, and 1 in 56 700 for a uniform logger).
+    let min_hits = (0..target.len())
+        .map(|f| ls.iter().filter(|l| l.choices[f] == target[f]).count())
+        .min()
+        .unwrap();
+    let joint_hits = ls.iter().filter(|l| l.choices == target).count();
+    assert!(min_hits > n / 20, "{min_hits} matches");
+    assert!(
+        min_hits > 10 * joint_hits,
+        "{min_hits} vs {joint_hits} joint"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -702,15 +772,26 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     };
     let draw = |spec: &watt::ProjectSpec, seed: u64| {
         let mut rng = Rng::from_seed(seed);
-        propose(spec, spec, &champion, &rows, model, &base, &mut rng).expect("a proposal")
+        let p = propose(spec, spec, &champion, &rows, model, &base, &mut rng).expect("a proposal");
+        // One per-factor propensity per knob (`LedgerRow::propensities`), the joint their
+        // product (every knob is a factor of watt-meta's act).
+        assert_eq!(p.propensities.len(), watt_rl_sdk::meta_rank::KNOBS.len());
+        let prod: f64 = p.propensities.iter().product();
+        assert!(
+            (prod - p.propensity).abs() < 1e-12,
+            "{prod} vs {}",
+            p.propensity
+        );
+        (p.features, p.propensity, p.propensities)
     };
     let key = |f: &ConfigFeatures| f.to_json();
 
     // Greedy (ε = 0): deterministic, propensity 1.
     let mut greedy = spec.clone();
     greedy.explore_eps = Some(0.0);
-    let (g, p) = draw(&greedy, 1);
+    let (g, p, ps) = draw(&greedy, 1);
     assert_eq!(p, 1.0);
+    assert!(ps.iter().all(|p| *p == 1.0));
     assert_eq!(key(&draw(&greedy, 2).0), key(&g));
 
     // Uniform (ε = 1): 1/n per factor, except factors that collapse: no teacher in the base, so
@@ -723,8 +804,20 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         .map(|f| (f.field.as_str(), f.choices.len() as f64))
         .collect();
     for seed in 0..8 {
-        let (f, p) = draw(&uniform, seed);
+        let (f, p, ps) = draw(&uniform, seed);
         let auto = f.arch.as_deref() == Some("auto");
+        // Per factor: 1/n, or 1 for a factor that collapses (distill, MoE / SWA under auto).
+        for (knob, q) in watt_rl_sdk::meta_rank::KNOBS.iter().zip(&ps) {
+            let field = format!("pick_{knob}");
+            let collapsed =
+                *knob == "distill" || (auto && ["moe_experts", "attn_every"].contains(knob));
+            let want = if collapsed {
+                1.0
+            } else {
+                1.0 / sizes[field.as_str()]
+            };
+            assert!((q - want).abs() < 1e-12, "{knob}: {q} vs {want}");
+        }
         let want: f64 = sizes
             .iter()
             .filter(|(k, _)| **k != "pick_distill")
@@ -752,7 +845,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let n = 300;
     let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
     for seed in 0..n {
-        let (f, p) = draw(&spec, 1000 + seed);
+        let (f, p, _) = draw(&spec, 1000 + seed);
         let e = seen.entry(key(&f)).or_insert((0, p));
         e.0 += 1;
         assert!((e.1 - p).abs() < 1e-12, "one config, one propensity");
@@ -921,8 +1014,11 @@ fn propose_reads_no_base_knob() {
         )
         .expect("a proposal")
     };
-    let (f1, p1) = draw(&base(128, 4, 40, 1.8e-3, "mingru"));
-    let (f2, p2) = draw(&base(512, 8, 20, 3.6e-3, "deltanet"));
+    let (a, b) = (
+        draw(&base(128, 4, 40, 1.8e-3, "mingru")),
+        draw(&base(512, 8, 20, 3.6e-3, "deltanet")),
+    );
+    let (f1, p1, f2, p2) = (a.features, a.propensity, b.features, b.propensity);
     assert_eq!((p1, p2), (1.0, 1.0));
     assert_eq!(f1.to_json(), f2.to_json());
     let _ = std::fs::remove_dir_all(&dir);

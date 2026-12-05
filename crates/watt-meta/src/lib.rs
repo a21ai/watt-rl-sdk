@@ -20,7 +20,7 @@ use watt::ledger::{
     Kind, PickArch, PickDistill, PickEpochs, PickHidden, PickLayers, PickLr, PickMoe, PickSim,
     PickSwa, Run,
 };
-use watt::{factor, ms, occurs, value, Category, Project};
+use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 
 /// Per run (its window ends at its own `RunEnded`): did its candidate beat the incumbent on
 /// the lockbox, by what margin, and which config to train next.
@@ -29,9 +29,11 @@ use watt::{factor, ms, occurs, value, Category, Project};
 /// layers, epochs, lr, MoE experts, SWA, distill, simulator training), so Meta learns which combinations win
 /// instead of picking from a 5-way change menu. The choices are the `watt::ledger::Pick*`
 /// bins (carried in the spec as data; each run's `pick_<knob>` is its own knob's nearest bin)
-/// and the reward is the run's Elo gain. It is scored off-policy (joint IPS over the
-/// factors, the mixed-radix joint choice) with the planner's logged joint `propensity`;
-/// `watt_rl_sdk::meta_rank::propose` samples it for the planner and returns that propensity.
+/// and the reward is the run's Elo gain. It is scored off-policy by per-factor IPS
+/// (`watt_rl_sdk::schema::score::factored_value`: each knob set by the model, the others as
+/// logged) with each factor's logged propensity `pick_<knob>_p`;
+/// `watt_rl_sdk::meta_rank::propose` samples it for the planner and returns them (a
+/// heuristic-planned run's come from its sweep's candidate set).
 /// It decides at `RunProposed` (right before the run's `RunStarted`), which carries the run
 /// context but no raw config knob: the head never reads the choice it is labelled with. The
 /// outcome heads decide at `RunStarted` / `EpochEnd`, given the config.
@@ -75,7 +77,12 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         factor("pick_attn_every", &all::<PickSwa>()),
         factor("pick_distill", &all::<PickDistill>()),
         factor("pick_sim", &all::<PickSim>()),
-    ];
+    ]
+    // Each factor's propensity is its `pick_<knob>_p` field (per-factor IPS).
+    .map(|f| {
+        let p = format!("{}_p", f.field);
+        f.propensity(&p)
+    });
     Project::new("watt-meta", "Meta")
         .events(runs)
         .outcome(

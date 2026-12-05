@@ -979,6 +979,14 @@ wire_object! {
         /// `propose`) or `heuristic` (the planner's ranking); with [`Self::propensity`] it makes
         /// Meta vs heuristic a paired comparison inside one job. Omitted when unset.
         chooser: Option<String>,
+        /// Per factor of the factored config act, the chooser's probability of that factor's
+        /// choice (given the factors drawn before it), in the planner's knob order
+        /// (`watt_rl_sdk::meta_rank::KNOBS`; `1` for a knob it does not choose): what
+        /// `meta_rank::propose` returns as `Proposal::propensities`. The per-factor IPS of
+        /// the config act reads it ([`crate::score::factored_value`]); a heuristic-planned
+        /// job derives its per-factor propensities from [`Self::candidate_set`] instead.
+        /// Omitted when unset.
+        propensities: Option<Vec<f64>>,
     }
 }
 
@@ -1299,6 +1307,7 @@ impl LedgerRow {
             simulator: None,
             dataset_span_ms: None,
             chooser: None,
+            propensities: None,
         }
     }
 

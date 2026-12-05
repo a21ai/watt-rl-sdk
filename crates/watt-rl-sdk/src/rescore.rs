@@ -27,7 +27,8 @@
 //! `JobEval::champion_cutoff_ms`.
 
 use watt_train_schema::score::{
-    act_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec, HeadLabels, TapeEvent,
+    act_value, factored_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec,
+    FactoredActLabel, HeadLabels, TapeEvent,
 };
 use watt_train_schema::spec::{head_map, HeadMap, ProjectSpec, NDCG_K};
 
@@ -318,8 +319,10 @@ fn argmax(s: &[f32]) -> u16 {
 /// The champion's lockbox score per candidate head with the candidate's derived metric on the
 /// candidate's `labels` (`CompiledSpec::tape_labels` of the same `lockbox`): what eval-in-job
 /// writes to `OutcomeEval.champion`. Outcomes: `outcome_metric` (ROC-AUC / negative MAE) on the
-/// labelled rows; acts: `act_value` of the champion's choices on the labelled decisions (a
-/// factored act's joint choice as one mixed-radix index); ranks: `ndcg@NDCG_K` over
+/// labelled rows; acts: `act_value` of the champion's choices on the labelled decisions, a
+/// factored act the per-factor IPS `factored_value` of its per-factor argmax choices (on the
+/// decisions with a usable per-factor propensity: score the candidate with the same function,
+/// `rows` = `factored_rows`, `live` = `factored_live_value`); ranks: `ndcg@NDCG_K` over
 /// `CompiledSpec::rank_sets`, or with a logged `chosen` field the IPS
 /// `CompiledSpec::rank_value` of the champion's argmax picks. `None` for a new head, or a score that is not finite (no
 /// labelled row the champion read).
@@ -407,29 +410,12 @@ pub fn champion_scores(
                     act_value(&cs, &ls)
                 }
                 (h @ HeadPreds::Act { .. }, HeadLabels::FactoredAct(y)) => {
-                    let a = spec.acts.get(k.checked_sub(n_out)?)?;
-                    let joint = |c: &[u16]| {
-                        let j = a
-                            .factors
-                            .iter()
-                            .zip(c)
-                            .fold(0usize, |j, (f, x)| j * f.choices.len() + usize::from(*x));
-                        u16::try_from(j).ok()
-                    };
-                    let (cs, ls): (Vec<u16>, Vec<ActLabel>) = (0..n.min(y.len()))
-                        .filter_map(|i| {
-                            let l = y[i].as_ref()?;
-                            Some((
-                                joint(h.choices(i)?)?,
-                                ActLabel {
-                                    choice: joint(&l.choices)?,
-                                    reward: l.reward,
-                                    propensity: l.propensity,
-                                },
-                            ))
-                        })
+                    // Per-factor IPS (`factored_value`), never the joint index: the joint
+                    // argmax almost never matches a logged decision.
+                    let (cs, ls): (Vec<&[u16]>, Vec<&FactoredActLabel>) = (0..n.min(y.len()))
+                        .filter_map(|i| Some((h.choices(i)?, y[i].as_ref()?)))
                         .unzip();
-                    act_value(&cs, &ls)
+                    factored_value(&cs, &ls)
                 }
                 _ => return None,
             };

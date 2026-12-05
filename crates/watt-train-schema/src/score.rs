@@ -78,6 +78,10 @@ pub struct FactoredActLabel {
     pub reward: f32,
     /// Probability the logging policy gave the joint choice taken.
     pub propensity: f32,
+    /// Per factor (`ActDef::factors` order), the logging policy's probability of that factor's
+    /// choice taken (`FactorDef::propensity`; `1` for a deterministic factor). Empty when the
+    /// decision has no usable per-factor propensity: [`factored_value`] does not judge it.
+    pub propensities: Vec<f32>,
 }
 
 /// One head's labels, one entry per event (`None` = no label at that event).
@@ -402,15 +406,31 @@ impl CompiledSpec {
                     (0..events.len())
                         .map(|i| {
                             let (reward, propensity) = reward(i)?;
+                            let e = &events[i];
                             let choices = a
                                 .factors
                                 .iter()
-                                .map(|f| pick(&events[i], &f.field, &f.choices))
+                                .map(|f| pick(e, &f.field, &f.choices))
                                 .collect::<Option<_>>()?;
+                            // An undeclared factor propensity is a deterministic factor (1)
+                            // only when the act logs no joint propensity either.
+                            let propensities = a
+                                .factors
+                                .iter()
+                                .map(|f| match &f.propensity {
+                                    Some(field) => e
+                                        .number(field)
+                                        .map(|p| p as f32)
+                                        .filter(|p| p.is_finite() && *p > 0.0),
+                                    None => a.propensity.is_none().then_some(1.0),
+                                })
+                                .collect::<Option<Vec<f32>>>()
+                                .unwrap_or_default();
                             Some(FactoredActLabel {
                                 choices,
                                 reward,
                                 propensity,
+                                propensities,
                             })
                         })
                         .collect(),
@@ -653,6 +673,99 @@ pub fn act_rows(choices: &[u16], logged: &[ActLabel]) -> u64 {
         .iter()
         .zip(logged)
         .filter(|(c, l)| **c == l.choice && l.propensity > 0.0)
+        .count() as u64
+}
+
+/// One decision's per-factor IPS term ([`factored_value`]): `(1/F) Σ_f [choices[f] ==
+/// taken_f] · reward / p_f`. `None` when the decision has no usable per-factor propensity
+/// (`propensities` empty, of another length, or not all positive and finite) or `choices` is
+/// not one choice per factor.
+#[must_use]
+pub fn factored_term(choices: &[u16], logged: &FactoredActLabel) -> Option<f64> {
+    let f = logged.choices.len();
+    if f == 0
+        || choices.len() != f
+        || logged.propensities.len() != f
+        || !logged
+            .propensities
+            .iter()
+            .all(|p| p.is_finite() && *p > 0.0)
+    {
+        return None;
+    }
+    let r = f64::from(logged.reward);
+    let s: f64 = choices
+        .iter()
+        .zip(&logged.choices)
+        .zip(&logged.propensities)
+        .filter(|((c, a), _)| c == a)
+        .map(|(_, p)| r / f64::from(*p))
+        .sum();
+    Some(s / f as f64)
+}
+
+/// Per-factor (marginal) IPS value of a policy on a factored act's logged decisions: the mean
+/// over factors `f` of `V_f = mean_i [π_f(x_i) == a_{i,f}] · r_i / p_f(a_{i,f} | x_i)`, the
+/// value of setting factor `f` by the policy while the other factors follow the logging
+/// policy (unbiased for a logging policy that draws its factors independently, or in order
+/// with `p_f` the probability given the factors drawn before it). Each factor matches about
+/// `1/|choices_f|` of the decisions, so the estimate has rows where the joint IPS (one match
+/// in `Π|choices_f|`) has none. The logging policy's own value is the mean reward on the same
+/// rows ([`factored_live_value`]).
+///
+/// The mean over rows of [`factored_term`], over the decisions with a usable per-factor
+/// propensity (the others are not judged, [`factored_rows`]); additive per row, so a paired
+/// bootstrap ([`paired_lcb`]) resamples it like [`act_value`]. `choices[i]` is the policy's
+/// choice per factor at `logged[i]`. `NaN` when no row is usable.
+#[must_use]
+pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
+    choices: &[C],
+    logged: &[L],
+) -> f64 {
+    let (mut n, mut s) = (0u64, 0.0f64);
+    for (c, l) in choices.iter().zip(logged) {
+        if let Some(t) = factored_term(c.as_ref(), l.borrow()) {
+            n += 1;
+            s += t;
+        }
+    }
+    if n == 0 {
+        f64::NAN
+    } else {
+        s / n as f64
+    }
+}
+
+/// The logging policy's own per-factor IPS value ([`factored_value`] of its own choices,
+/// which is exactly the mean reward) over the decisions with a usable per-factor propensity:
+/// the factored act's `live` score on the candidate's rows. `NaN` when none is usable.
+#[must_use]
+pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> f64 {
+    let (mut n, mut s) = (0u64, 0.0f64);
+    for l in logged {
+        let l = l.borrow();
+        if factored_term(&l.choices, l).is_some() {
+            n += 1;
+            s += f64::from(l.reward);
+        }
+    }
+    if n == 0 {
+        f64::NAN
+    } else {
+        s / n as f64
+    }
+}
+
+/// Judged rows of a factored act ([`factored_value`]): the decisions with a usable per-factor
+/// propensity (`OutcomeEval::rows`; fewer than `MIN_JUDGED_ROWS` is not judged in `decide`).
+#[must_use]
+pub fn factored_rows<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> u64 {
+    logged
+        .iter()
+        .filter(|l| {
+            let l = l.borrow();
+            factored_term(&l.choices, l).is_some()
+        })
         .count() as u64
 }
 
@@ -945,6 +1058,7 @@ mod tests {
         s.acts[2].factors = vec![FactorDef {
             field: "channel".into(),
             choices: vec!["Sms".into(), "Call".into()],
+            propensity: None,
         }];
         s.ranks.push(RankDef {
             name: "r".into(),
@@ -1012,6 +1126,132 @@ mod tests {
         // `labels` over one stream agrees with the Entity scope.
         let one: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
         assert_eq!(reward_at_0(&spec.labels(&one, 2 * day)[3]), Some((1, 1.0)));
+        // Per-factor propensities: an undeclared factor of an act with no joint propensity is
+        // deterministic (1); a declared factor field missing at the decision, or an
+        // undeclared one beside a joint propensity, leaves none (not judged).
+        let props = |s: &CompiledSpec| match &s.tape_labels(&tape, 2 * day)[3] {
+            HeadLabels::FactoredAct(v) => v[0].as_ref().map(|a| a.propensities.clone()),
+            _ => None,
+        };
+        assert_eq!(props(&spec), Some(vec![1.0]));
+        let mut joint = spec.spec.clone();
+        joint.acts[2].propensity = Some("amount".into());
+        assert_eq!(props(&joint.compile().unwrap()), Some(vec![]));
+        let mut missing = spec.spec.clone();
+        missing.acts[2].factors[0].propensity = Some("amount".into());
+        assert_eq!(props(&missing.compile().unwrap()), Some(vec![]));
+    }
+
+    /// A factorized logging policy (independent factors, each with its own non-uniform
+    /// distribution) where one factor value pays: per-factor IPS recovers each policy's true
+    /// per-factor value, ranks the policy that sets the paying value above the logger, has
+    /// rows at a realistic lockbox size where the joint IPS has none, and leaves out a decision
+    /// without per-factor propensities.
+    #[test]
+    fn per_factor_ips_recovers_a_factorized_logging_policy() {
+        // splitmix64 uniforms, deterministic.
+        let mut state = 0x1234_5678u64;
+        let mut u = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // Logging distributions of 4 factors (3, 4, 2, 5 choices).
+        let logger: [&[f64]; 4] = [
+            &[0.6, 0.3, 0.1],
+            &[0.4, 0.3, 0.2, 0.1],
+            &[0.7, 0.3],
+            &[0.2, 0.2, 0.2, 0.2, 0.2],
+        ];
+        // Reward: factor 1 choice 2 pays 1, plus a little per factor-0 choice, plus noise.
+        let mean = |c: &[u16]| f64::from(u8::from(c[1] == 2)) + 0.1 * f64::from(c[0]);
+        let draw = |u: &mut dyn FnMut() -> f64, n: usize| -> Vec<FactoredActLabel> {
+            (0..n)
+                .map(|_| {
+                    let (mut choices, mut ps) = (Vec::new(), Vec::new());
+                    for dist in logger {
+                        let x = u();
+                        let mut acc = 0.0;
+                        let c = dist
+                            .iter()
+                            .position(|p| {
+                                acc += p;
+                                x < acc
+                            })
+                            .unwrap_or(dist.len() - 1);
+                        choices.push(u16::try_from(c).unwrap());
+                        ps.push(dist[c] as f32);
+                    }
+                    let r = mean(&choices) + (u() - 0.5) * 0.2;
+                    FactoredActLabel {
+                        propensity: ps.iter().product(),
+                        choices,
+                        reward: r as f32,
+                        propensities: ps,
+                    }
+                })
+                .collect()
+        };
+        // E[r] under the logger, and V_f of a policy setting factor f to `t_f`.
+        let (e_pay, e_c0) = (0.2, 0.3 + 0.2);
+        let truth = |t: &[u16]| -> f64 {
+            (0..4)
+                .map(|f| {
+                    let pay = if f == 1 {
+                        f64::from(u8::from(t[1] == 2))
+                    } else {
+                        e_pay
+                    };
+                    let c0 = if f == 0 {
+                        0.1 * f64::from(t[0])
+                    } else {
+                        0.1 * e_c0
+                    };
+                    pay + c0
+                })
+                .sum::<f64>()
+                / 4.0
+        };
+        let good: [u16; 4] = [2, 2, 0, 0];
+        let bad: [u16; 4] = [0, 0, 1, 4];
+        let logged = draw(&mut u, 50_000);
+        let v = |t: &[u16; 4]| factored_value(&vec![*t; logged.len()], &logged);
+        let live = factored_live_value(&logged);
+        for t in [&good, &bad] {
+            let (est, want) = (v(t), truth(t));
+            assert!((est - want).abs() < 0.03, "{t:?}: {est} vs {want}");
+        }
+        assert!((live - (e_pay + 0.1 * e_c0)).abs() < 0.01, "{live}");
+        assert!(v(&good) > live && live > v(&bad));
+        // A realistic lockbox: 199 decisions. Every factor of `good` matches ≥ 10% of them,
+        // the joint (P = 0.1 · 0.2 · 0.7 · 0.2 = 0.0028) about none.
+        let small = draw(&mut u, 199);
+        assert_eq!(factored_rows(&small), 199);
+        for (f, g) in good.iter().enumerate() {
+            let hits = small.iter().filter(|l| l.choices[f] == *g).count();
+            assert!(hits >= 19, "factor {f}: {hits}");
+        }
+        assert!(small.iter().filter(|l| l.choices == good).count() <= 3);
+        assert!(factored_value(&vec![good; 199], &small).is_finite());
+        // A decision without per-factor propensities is left out: rows, value and live.
+        let mut gap = small.clone();
+        gap[0].propensities.clear();
+        gap[1].propensities.pop();
+        gap[2].propensities[0] = 0.0;
+        assert_eq!(factored_rows(&gap), 196);
+        assert_eq!(factored_term(&good, &gap[0]), None);
+        let kept: Vec<&FactoredActLabel> = small[3..].iter().collect();
+        assert_eq!(
+            factored_value(&vec![good; 199], &gap),
+            factored_value(&vec![good; 196], &kept)
+        );
+        assert_eq!(factored_live_value(&gap), factored_live_value(&kept));
+        // No usable row: NaN (no champion score), never 0.
+        let none: Vec<FactoredActLabel> = gap[..3].to_vec();
+        assert!(factored_value(&[good; 3], &none).is_nan());
+        assert!(factored_live_value(&none).is_nan());
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub mod ledger;
 pub mod rows;
 pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
-pub use watt_client::{factor, BuiltTape, Global, OutcomeQuery, Project, Synced};
+pub use watt_client::{factor, BuiltTape, FactorPropensity, Global, OutcomeQuery, Project, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
 pub use watt_rl_sdk::mind::{Head, Mind};

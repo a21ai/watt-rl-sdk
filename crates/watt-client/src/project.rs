@@ -88,11 +88,29 @@ impl From<String> for OutcomeQuery {
 }
 
 /// One factor of a factored act: `field` (a category) holds the choice, one of `choices`.
+/// Chain [`FactorPropensity::propensity`] to name the number field holding the logging
+/// policy's probability of this factor's choice (per-factor IPS needs it).
 #[must_use]
 pub fn factor<C: Category>(field: &str, choices: &[C]) -> FactorDef {
     FactorDef {
         field: field.to_string(),
         choices: choices.iter().map(|c| variant(*c).to_string()).collect(),
+        propensity: None,
+    }
+}
+
+/// [`FactorDef::propensity`] as a builder on [`factor`].
+pub trait FactorPropensity {
+    /// The number field on the decision event holding the logging policy's probability of
+    /// this factor's choice taken.
+    #[must_use]
+    fn propensity(self, field: &str) -> Self;
+}
+
+impl FactorPropensity for FactorDef {
+    fn propensity(mut self, field: &str) -> Self {
+        self.propensity = Some(field.to_string());
+        self
     }
 }
 

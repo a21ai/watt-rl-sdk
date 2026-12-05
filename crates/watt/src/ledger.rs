@@ -304,6 +304,30 @@ pub struct Run {
     pub pick_attn_every: Option<PickSwa>,
     pub pick_distill: Option<PickDistill>,
     pub pick_sim: Option<PickSim>,
+    /// Per `pick_<knob>`, the chooser's probability of the run's choice given the knobs drawn
+    /// before it ([`watt_rl_sdk::meta_rank::RunRecord::pick_propensity`]: Meta's logged
+    /// `LedgerRow::propensities`, else the heuristic draw's marginal from the candidate set):
+    /// the factored `next_config` act's per-factor propensities (`FactorDef::propensity`).
+    /// `None` when not logged (the decision is not judged). Appended last: the other slots
+    /// never move. Targets, like `propensity`.
+    #[watt(target)]
+    pub pick_arch_p: Option<f64>,
+    #[watt(target)]
+    pub pick_hidden_p: Option<f64>,
+    #[watt(target)]
+    pub pick_layers_p: Option<f64>,
+    #[watt(target)]
+    pub pick_epochs_p: Option<f64>,
+    #[watt(target)]
+    pub pick_lr_p: Option<f64>,
+    #[watt(target)]
+    pub pick_moe_experts_p: Option<f64>,
+    #[watt(target)]
+    pub pick_attn_every_p: Option<f64>,
+    #[watt(target)]
+    pub pick_distill_p: Option<f64>,
+    #[watt(target)]
+    pub pick_sim_p: Option<f64>,
 }
 
 /// The bin of `f`'s `knob` among `C`'s variants ([`watt_rl_sdk::meta_rank::bin_knob`]).
@@ -369,6 +393,15 @@ impl From<&RunRecord> for Run {
             pick_attn_every: pick(&f, "attn_every"),
             pick_distill: pick(&f, "distill"),
             pick_sim: pick(&f, "sim"),
+            pick_arch_p: rec.pick_propensity("arch", PickArch::VARIANTS),
+            pick_hidden_p: rec.pick_propensity("hidden", PickHidden::VARIANTS),
+            pick_layers_p: rec.pick_propensity("layers", PickLayers::VARIANTS),
+            pick_epochs_p: rec.pick_propensity("epochs", PickEpochs::VARIANTS),
+            pick_lr_p: rec.pick_propensity("lr", PickLr::VARIANTS),
+            pick_moe_experts_p: rec.pick_propensity("moe_experts", PickMoe::VARIANTS),
+            pick_attn_every_p: rec.pick_propensity("attn_every", PickSwa::VARIANTS),
+            pick_distill_p: rec.pick_propensity("distill", PickDistill::VARIANTS),
+            pick_sim_p: rec.pick_propensity("sim", PickSim::VARIANTS),
         }
     }
 }

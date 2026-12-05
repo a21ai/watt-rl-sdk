@@ -92,6 +92,25 @@ pub const HARDWARE: &[&str] = &["Rtx4090", "M3Max", "Other"];
 /// choices; the config act is factored over the `pick_<knob>` fields now).
 pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeOn", "SwaOff"];
 
+/// The config knobs a factored config act can choose (`pick_<knob>`, [`bin_knob`],
+/// [`set_knob`]), in the planner's order: the order of `LedgerRow::propensities` and of
+/// [`RunRecord::pick_propensities`].
+pub const KNOBS: [&str; 9] = [
+    "arch",
+    "hidden",
+    "layers",
+    "epochs",
+    "lr",
+    "moe_experts",
+    "attn_every",
+    "distill",
+    "sim",
+];
+
+/// Suffix of a factor's propensity field: `pick_<knob>_p` holds the chooser's probability of
+/// the run's `pick_<knob>` choice (the factor's `FactorDef::propensity`, a target field).
+pub const PROPENSITY_SUFFIX: &str = "_p";
+
 /// The run-context identifiers, in [`context_embedding`]'s block order.
 pub const CONTEXT_KEYS: [&str; 5] = [
     "node",
@@ -255,6 +274,16 @@ pub struct RunRecord {
     /// `pick_<knob>` choice fields bin ([`Self::features`], [`bin_knob`]). No slots of their own.
     pub arch_name: Option<String>,
     pub distill: Option<bool>,
+    /// Per knob ([`KNOBS`] order), the chooser's probability of the run's `pick_<knob>` choice
+    /// (given the knobs drawn before it): the factored config act's per-factor propensities,
+    /// encoded as the `pick_<knob>_p` fields ([`Self::pick_propensity`]; [`records`] has the
+    /// sources). `None` when not logged.
+    pub pick_propensities: Option<Vec<f64>>,
+    /// A heuristic-planned run's draw distribution over its sweep's candidates (probability,
+    /// config), from `LedgerRow::candidate_set`, when the run filled the sampled slot it
+    /// describes: a knob's propensity is the summed probability of the candidates whose knob
+    /// takes the run's bin ([`Self::pick_propensity`]). `None` without one.
+    pub candidate_draw: Option<std::sync::Arc<[(f64, ConfigFeatures)]>>,
 }
 
 impl RunRecord {
@@ -322,6 +351,49 @@ impl RunRecord {
             .collect()
     }
 
+    /// The chooser's probability of this run's `pick_<knob>` choice among `variants` (the
+    /// knob's bins): its logged [`Self::pick_propensities`] entry, else from its
+    /// [`Self::candidate_draw`] the summed probability of the candidates whose `knob` bins to
+    /// the run's own bin (the marginal of the planner's draw). `None` without either, for an
+    /// unknown knob, or for a non-positive probability.
+    #[must_use]
+    pub fn pick_propensity<S: AsRef<str>>(&self, knob: &str, variants: &[S]) -> Option<f64> {
+        let ok = |p: &f64| p.is_finite() && *p > 0.0;
+        if let Some(p) = &self.pick_propensities {
+            return p
+                .get(KNOBS.iter().position(|k| *k == knob)?)
+                .copied()
+                .filter(ok);
+        }
+        let draw = self.candidate_draw.as_ref()?;
+        let own = bin_knob(variants, &self.features(), knob)?;
+        let p: f64 = draw
+            .iter()
+            .filter(|(_, c)| bin_knob(variants, c, knob) == Some(own))
+            .map(|(q, _)| q)
+            .sum();
+        Some(p.min(1.0)).filter(ok)
+    }
+
+    /// The `pick_<knob>_p` number fields of `schema` ([`PROPENSITY_SUFFIX`]) with this record's
+    /// [`Self::pick_propensity`] over the `pick_<knob>` field's variants; missing when unknown.
+    #[must_use]
+    pub fn pick_propensity_values<'s>(&self, schema: &'s EventSchema) -> Vec<(&'s str, Value<'s>)> {
+        pick_fields(schema)
+            .filter_map(|(choice, knob)| {
+                let name = format!("{}{PROPENSITY_SUFFIX}", choice.name);
+                let f = schema
+                    .fields
+                    .iter()
+                    .find(|f| f.ty == FieldType::Number && f.name == name)?;
+                let v = self
+                    .pick_propensity(knob, &choice.variants)
+                    .map_or(Value::Missing, Value::Number);
+                Some((f.name.as_str(), v))
+            })
+            .collect()
+    }
+
     /// The `RunStarted` record of config `f` for `model` at `ts_ms` (no heuristic, propensity
     /// or cost yet), with the change from `prev`, on the model's own entity (an unpacked job).
     #[must_use]
@@ -374,6 +446,8 @@ impl RunRecord {
             simulator: None,
             arch_name: f.arch.clone(),
             distill: f.distill,
+            pick_propensities: None,
+            candidate_draw: None,
         }
     }
 
@@ -465,6 +539,7 @@ impl RunRecord {
         let mut values = self.values().to_vec();
         if picks {
             values.extend(self.picks(schema));
+            values.extend(self.pick_propensity_values(schema));
         }
         let mut e = DynEvent::new(
             schema,
@@ -595,25 +670,28 @@ pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
 /// `p(c) = (1 − eps)·[c = argmax] + eps / n`. `effective(j, c, picked)` maps a raw choice to the
 /// one the job actually trains as, given the factors already picked (e.g. MoE off under `auto`);
 /// the factor's probability is the sum of `p` over every raw choice with the same effective
-/// choice. Returns the effective choices and their joint probability (the product over factors):
-/// the propensity to log. `eps` is clamped to `0..=1`.
+/// choice. Returns the effective choices, their joint probability (the product over factors:
+/// the propensity to log) and each factor's probability given the factors before it (the
+/// per-factor propensities to log, for the per-factor IPS). `eps` is clamped to `0..=1`.
 pub fn sample_factored(
     scores: &[&[f32]],
     eps: f64,
     rng: &mut Rng,
     mut effective: impl FnMut(usize, usize, &[usize]) -> usize,
-) -> (Vec<usize>, f64) {
+) -> FactoredDraw {
     let eps = if eps.is_finite() {
         eps.clamp(0.0, 1.0)
     } else {
         0.0
     };
     let mut picked = Vec::with_capacity(scores.len());
+    let mut propensities = Vec::with_capacity(scores.len());
     let mut joint = 1.0;
     for (j, s) in scores.iter().enumerate() {
         let n = s.len();
         if n == 0 {
             picked.push(0);
+            propensities.push(1.0);
             continue;
         }
         let greedy = argmax(s);
@@ -624,13 +702,42 @@ pub fn sample_factored(
         };
         let p = |c: usize| (1.0 - eps) * f64::from(u8::from(c == greedy)) + eps / n as f64;
         let eff = effective(j, raw, &picked);
-        joint *= (0..n)
+        let pf = (0..n)
             .filter(|&c| effective(j, c, &picked) == eff)
             .map(p)
             .sum::<f64>();
+        joint *= pf;
+        propensities.push(pf);
         picked.push(eff);
     }
-    (picked, joint)
+    FactoredDraw {
+        choices: picked,
+        propensity: joint,
+        propensities,
+    }
+}
+
+/// [`sample_factored`]'s draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoredDraw {
+    /// The effective choice per factor.
+    pub choices: Vec<usize>,
+    /// The joint probability of `choices` (the product of `propensities`).
+    pub propensity: f64,
+    /// Per factor, the probability of its choice given the factors drawn before it.
+    pub propensities: Vec<f64>,
+}
+
+/// [`propose`]'s config and what to log with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proposal {
+    /// The config to train ([`job_from_features`]`(base, ..)` turns it into the job).
+    pub features: ConfigFeatures,
+    /// The joint probability of its choices: `LedgerRow::propensity`.
+    pub propensity: f64,
+    /// Per knob in [`KNOBS`] order, the probability of its choice given the knobs drawn before
+    /// it (`1` for a knob the act does not choose): `LedgerRow::propensities`.
+    pub propensities: Vec<f64>,
 }
 
 /// The first index of the largest finite score (0 when none is finite).
@@ -833,6 +940,67 @@ pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
     records_of(rows, None)
 }
 
+/// A run's logged per-knob propensities ([`RunRecord::pick_propensities`]): the first row's
+/// `LedgerRow::propensities` with one probability in `(0, 1]` per [`KNOBS`] entry (Meta's
+/// [`propose`]), else every knob `1` when its logged joint `propensity` is 1 (a deterministic
+/// slot: every factor's probability is 1). `None` otherwise (an exploring heuristic slot reads
+/// [`candidate_draw`]; a run that logged nothing is not judged).
+fn logged_pick_propensities<'r>(
+    rows: impl Iterator<Item = &'r LedgerRow> + Clone,
+) -> Option<Vec<f64>> {
+    let valid = |p: &Vec<f64>| {
+        p.len() == KNOBS.len() && p.iter().all(|x| x.is_finite() && *x > 0.0 && *x <= 1.0)
+    };
+    rows.clone()
+        .find_map(|r| r.propensities.clone().filter(valid))
+        .or_else(|| {
+            let p = rows.clone().find_map(|r| r.propensity)?;
+            ((p - 1.0).abs() < 1e-12).then(|| vec![1.0; KNOBS.len()])
+        })
+}
+
+/// A heuristic-planned run's draw distribution ([`RunRecord::candidate_draw`]) from `row`'s
+/// `candidate_set` ([`watt_train_schema::meta::candidate_set_json`]): the candidates carrying
+/// a draw `propensity` (the sweep's first sampled slot) with their configs, when one of them
+/// is the run's own (selected, the same config knobs as `f`, and its draw probability is the
+/// row's logged `propensity`: the run filled that slot). `None` otherwise (a later slot, whose
+/// distribution was not logged, or no candidate set).
+fn candidate_draw(
+    row: &LedgerRow,
+    f: &ConfigFeatures,
+) -> Option<std::sync::Arc<[(f64, ConfigFeatures)]>> {
+    use watt_train_schema::json::{parse, Value};
+    let p = row.propensity.filter(|p| p.is_finite() && *p > 0.0)?;
+    let Value::Arr(items) = parse(row.candidate_set.as_deref()?).ok()? else {
+        return None;
+    };
+    let mut draw = Vec::with_capacity(items.len());
+    let mut own = false;
+    for it in &items {
+        let Value::Obj(kv) = it else { continue };
+        let get = |k: &str| kv.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        let Some(Value::Num(q)) = get("propensity") else {
+            continue;
+        };
+        let Some(q) = q.parse::<f64>().ok().filter(|q| q.is_finite() && *q > 0.0) else {
+            continue;
+        };
+        let Some(c) = get("features").and_then(|v| {
+            <ConfigFeatures as watt_train_schema::field::WireObject>::from_json_value(v).ok()
+        }) else {
+            continue;
+        };
+        if matches!(get("selected"), Some(Value::Bool(true)))
+            && (q - p).abs() <= 1e-9
+            && KNOBS.iter().all(|k| knob_value(&c, k) == knob_value(f, k))
+        {
+            own = true;
+        }
+        draw.push((q, c));
+    }
+    own.then(|| draw.into())
+}
+
 /// The job of a row ([`run_key`] without the packed candidate) and its candidate.
 fn job_of(row: &LedgerRow) -> (String, Option<&str>) {
     let key = run_key(row);
@@ -969,6 +1137,10 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             };
             if let Some(c) = job_of(first.row).1 {
                 started.entity = format!("{}#{c}", first.model);
+            }
+            started.pick_propensities = logged_pick_propensities(rows_of());
+            if started.pick_propensities.is_none() {
+                started.candidate_draw = rows_of().find_map(|r| candidate_draw(r, &lead.features));
             }
             h.fill(&mut started);
             let decider = rows_of()
@@ -1134,8 +1306,10 @@ pub fn ranker<'a>(
 /// (the champion spec's first act with factors) at the model's next decision point, sampled
 /// ε-greedily per factor with `spec.explore_eps` (0 when unset: greedy; [`sample_factored`]),
 /// decoded onto `base`'s knobs ([`set_knob`]; every knob no factor carries stays `base`'s).
-/// Returns the config, which [`job_from_features`]`(base, ..)` turns into the job to train, and
-/// the joint probability of its choices: the `propensity` to log on the job's ledger rows.
+/// Returns the [`Proposal`]: the config, which [`job_from_features`]`(base, ..)` turns into the
+/// job to train, the joint probability of its choices (the `propensity` to log on the job's
+/// ledger rows) and each knob's probability given the knobs before it (the `propensities` to
+/// log: the per-factor IPS of the config act needs them).
 ///
 /// A choice the job cannot train as collapses to the one it does, and its probability is
 /// summed over the raw choices that collapse together (so the logged propensity is exactly
@@ -1160,7 +1334,7 @@ pub fn propose(
     model: &str,
     base: &TrainJobSpec,
     rng: &mut Rng,
-) -> Option<(ConfigFeatures, f64)> {
+) -> Option<Proposal> {
     let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
     let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
     let (last, last_ts) = shadow.last.as_ref()?;
@@ -1210,15 +1384,29 @@ pub fn propose(
             .and_then(|knob| bin_knob(&def.choices, &decode(picked, j, c), knob))
             .unwrap_or(c)
     };
-    let (picked, propensity) =
-        sample_factored(&scores, spec.explore_eps.unwrap_or(0.0), rng, effective);
+    let draw = sample_factored(&scores, spec.explore_eps.unwrap_or(0.0), rng, effective);
+    let picked = &draw.choices;
     let n = act_def.factors.len();
     let features = if n == 0 {
         start
     } else {
-        decode(&picked, n - 1, picked[n - 1])
+        decode(picked, n - 1, picked[n - 1])
     };
-    Some((features, propensity))
+    let propensities = KNOBS
+        .iter()
+        .map(|knob| {
+            act_def
+                .factors
+                .iter()
+                .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(*knob))
+                .map_or(1.0, |j| draw.propensities[j])
+        })
+        .collect();
+    Some(Proposal {
+        features,
+        propensity: draw.propensity,
+        propensities,
+    })
 }
 
 /// A planned model's history, encoded once, and the heuristic's outcomes.
@@ -1401,7 +1589,8 @@ mod tests {
         let n = 200_000;
         let mut seen: HashMap<Vec<usize>, (usize, f64)> = HashMap::new();
         for _ in 0..n {
-            let (c, p) = sample_factored(&scores, 0.4, &mut rng, eff);
+            let d = sample_factored(&scores, 0.4, &mut rng, eff);
+            let (c, p) = (d.choices, d.propensity);
             seen.entry(c).or_insert((0, p)).0 += 1;
         }
         // (0,1), (1,1) and (2,1) never run: (2, *) collapses to (2, 0).

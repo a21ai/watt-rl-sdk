@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Factored acts are scored by per-factor (marginal) IPS** (watt-meta spec
+  `fc6f99456acee2cf`, was `db2f408f7f1eb2b4`). The joint IPS through the mixed-radix index
+  matched 0 of 199 lockbox decisions on watt-meta's 56 700-choice `next_config` (rows = 0:
+  never judged). Now `V_f(π) = mean_i [π_f(x_i) = a_{i,f}] · r_i / p_f(a_{i,f} | x_i)` (factor
+  `f` set by the policy, the others as logged; `p_f` given the factors drawn before it for an
+  in-order sampler), the head's score is the mean over factors, the logger's own value is the
+  mean reward on the same rows, and `rows` = decisions with a usable per-factor propensity
+  (`score::factored_value` / `factored_term` / `factored_rows` / `factored_live_value`; additive
+  per row, so the paired bootstrap LCB resamples it like `act_value`). `champion_scores` and
+  `watt-rl predict --summary` use it; single-discrete acts are unchanged. New optional wire
+  fields (omitted when unset): `FactorDef.propensity` (the number field holding that factor's
+  probability; undeclared = deterministic factor only when the act logs no joint propensity),
+  `LedgerRow.propensities` (per knob, `meta_rank::KNOBS` order). `FactoredActLabel` gains
+  `propensities` (empty = not judged). `meta_rank::sample_factored` returns a `FactoredDraw`
+  and `meta_rank::propose` a `Proposal { features, propensity, propensities }`: Mission
+  Control logs `propensities` on Meta-chosen rows. Heuristic-sampled runs derive each knob's
+  marginal from their `candidate_set` draw; a deterministic slot (joint propensity 1) is 1 per
+  knob; anything else is not judged. watt-meta: 9 `pick_<knob>_p` target fields (70 to 79
+  slots, 61 input columns unchanged), each factor's `propensity` naming its own.
+
 - **watt-meta `next_config` decides at `RunProposed`** (spec `db2f408f7f1eb2b4`, was
   `2acb289e6af89842`): a new ledger-stream kind (`Kind::RunProposed`, appended last, index 10;
   `meta_rank::RUN_PROPOSED`) right before each run's `RunStarted` (same entity and timestamp;

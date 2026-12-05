@@ -3981,6 +3981,8 @@ struct HeadRows {
     ys: Vec<f32>,
     choices: Vec<u16>,
     logged: Vec<watt_rl_sdk::schema::score::ActLabel>,
+    /// Factored acts: the champion's choice per factor and the logged decision, per row.
+    factored: Vec<(Vec<u16>, watt_rl_sdk::schema::score::FactoredActLabel)>,
     groups: Vec<u64>,
     /// Logged-choice ranks: `(tape position, score)` of every scored candidate.
     at: Vec<(usize, f32)>,
@@ -4131,25 +4133,8 @@ fn predict(args: &[String]) -> Result<String, String> {
                         }
                         let _ = mind.probs(*act, entity, &mut probs);
                         let best = act_pred(spec, *ai, &scores, &mut probs);
-                        // The joint choice as one mixed-radix index, for `act_value`.
-                        let joint = |c: &[u16]| {
-                            spec.acts[*ai]
-                                .factors
-                                .iter()
-                                .zip(c)
-                                .fold(0usize, |j, (f, x)| j * f.choices.len() + usize::from(*x))
-                        };
-                        if let (Ok(c), Ok(l)) = (
-                            u16::try_from(joint(&best)),
-                            u16::try_from(joint(&y.choices)),
-                        ) {
-                            a.choices.push(c);
-                            a.logged.push(watt_rl_sdk::schema::score::ActLabel {
-                                choice: l,
-                                reward: y.reward,
-                                propensity: y.propensity,
-                            });
-                        }
+                        // Per-factor IPS (`factored_value`), never the joint index.
+                        a.factored.push((best, y.clone()));
                     }
                     _ => {}
                 }
@@ -4266,6 +4251,15 @@ fn predict(args: &[String]) -> Result<String, String> {
                 a.ys.len(),
                 watt_rl_sdk::schema::score::outcome_metric(ValueType::Number, &a.preds, &a.ys),
             ),
+            PredHead::Act(_, ai) if !spec.acts[*ai].factors.is_empty() => {
+                let (cs, ls): (Vec<&[u16]>, Vec<_>) =
+                    a.factored.iter().map(|(c, l)| (c.as_slice(), l)).unzip();
+                (
+                    "act_value",
+                    watt_rl_sdk::schema::score::factored_rows(&ls) as usize,
+                    watt_rl_sdk::schema::score::factored_value(&cs, &ls),
+                )
+            }
             PredHead::Act(..) => (
                 "act_value",
                 a.logged.len(),
@@ -4302,8 +4296,13 @@ fn predict(args: &[String]) -> Result<String, String> {
         );
         if let PredHead::Act(..) = h {
             // The logged policy's mean reward, for scale.
-            let mean = a.logged.iter().map(|l| f64::from(l.reward)).sum::<f64>()
-                / a.logged.len().max(1) as f64;
+            let mean = if a.factored.is_empty() {
+                a.logged.iter().map(|l| f64::from(l.reward)).sum::<f64>()
+                    / a.logged.len().max(1) as f64
+            } else {
+                let ls: Vec<_> = a.factored.iter().map(|(_, l)| l).collect();
+                watt_rl_sdk::schema::score::factored_live_value(&ls)
+            };
             let _ = write!(out, ",\"logged_mean_reward\":{}", num(mean));
         }
         out.push('}');

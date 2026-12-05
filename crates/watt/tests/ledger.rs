@@ -744,6 +744,98 @@ fn ledger_rows_carry_propensity_and_candidate_set() {
     assert_eq!(with.len(), logged.len());
 }
 
+/// The factored config act's per-factor propensities (`pick_<knob>_p`): Meta's logged
+/// `LedgerRow::propensities`, a deterministic slot's 1s, and for a heuristic-sampled run the
+/// marginal of its sweep's draw over the candidates sharing its bin; nothing otherwise.
+#[test]
+fn per_factor_propensities_from_meta_or_the_heuristic_candidate_set() {
+    use watt_rl_sdk::planner::features_from_job;
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let base = synthetic();
+    // Odd days log a joint propensity (0.5 or 0.25); pick three of them.
+    let odd: Vec<usize> = (0..base.len())
+        .filter(|&i| base[i].propensity.is_some())
+        .take(3)
+        .collect();
+    let (heur, meta, later) = (odd[0], odd[1], odd[2]);
+    let fixed = (0..base.len())
+        .find(|&i| base[i].propensity.is_none())
+        .unwrap();
+    let mut rows = base.clone();
+    let p = rows[heur].propensity.unwrap();
+    let own = features_from_job(
+        &TrainJobSpec::from_json(rows[heur].job_spec.as_deref().unwrap()).unwrap(),
+        rows[heur].rows,
+    );
+    let (mut wider, mut faster) = (own.clone(), own.clone());
+    wider.hidden = own.hidden.map(|h| h * 2);
+    faster.lr = own.lr.map(|l| l * 2.0);
+    let (q_wider, q_faster) = (0.3, 0.7 - p);
+    let set = |own_q: f64| {
+        format!(
+            "[{{\"name\":\"own\",\"features\":{},\"selected\":true,\"propensity\":{own_q}}},\
+             {{\"name\":\"wider\",\"features\":{},\"selected\":false,\"propensity\":{q_wider}}},\
+             {{\"name\":\"faster\",\"features\":{},\"selected\":false,\"propensity\":{q_faster}}},\
+             {{\"name\":\"top\",\"features\":{},\"selected\":true}}]",
+            own.to_json(),
+            wider.to_json(),
+            faster.to_json(),
+            wider.to_json()
+        )
+    };
+    rows[heur].candidate_set = Some(set(p));
+    // A run that filled a later slot (its draw probability is not the logged first draw's).
+    rows[later].candidate_set = Some(set(p / 2.0));
+    let logged = vec![0.9, 0.5, 0.8, 1.0, 0.7, 1.0, 1.0, 1.0, 0.6];
+    rows[meta].propensities = Some(logged.clone());
+    rows[fixed].propensity = Some(1.0);
+    // The wire: omitted when unset, round-trips when set.
+    assert!(!base[meta].to_json().contains("propensities"));
+    assert_eq!(
+        LedgerRow::from_json(&rows[meta].to_json()).unwrap(),
+        rows[meta]
+    );
+
+    let ev = runs(&rows);
+    let decided: Vec<&Run> = ev
+        .iter()
+        .filter(|e| e.kind == Kind::RunProposed && e.pick_hidden_p.is_some())
+        .collect();
+    assert_eq!(decided.len(), 3, "the heuristic, Meta and the fixed run");
+    let props = |e: &Run| {
+        [
+            e.pick_arch_p,
+            e.pick_hidden_p,
+            e.pick_layers_p,
+            e.pick_epochs_p,
+            e.pick_lr_p,
+            e.pick_moe_experts_p,
+            e.pick_attn_every_p,
+            e.pick_distill_p,
+            e.pick_sim_p,
+        ]
+        .map(Option::unwrap)
+    };
+    let at = |row: usize| {
+        decided
+            .iter()
+            .find(|e| e.ts_ms == rows[row].ts_ms - 1)
+            .map(|e| props(e))
+            .unwrap()
+    };
+    // The heuristic run: hidden shared with `faster`, lr with `wider`, every other knob with
+    // both (the deterministic `top` slot carries no draw probability).
+    let h = at(heur);
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    assert!(close(h[1], p + q_faster), "{h:?}");
+    assert!(close(h[4], p + q_wider), "{h:?}");
+    for k in [0, 2, 3, 5, 6, 7, 8] {
+        assert!(close(h[k], 1.0), "{k}: {h:?}");
+    }
+    assert_eq!(at(meta).to_vec(), logged);
+    assert_eq!(at(fixed), [1.0; 9]);
+}
+
 /// The planner grid around a mid-size `mingru` base (the shadow-ranking tests' candidates).
 fn grid() -> Vec<watt_rl_sdk::planner::ConfigFeatures> {
     use watt_rl_sdk::planner::{plan_grid, ConfigFeatures};
@@ -766,6 +858,9 @@ const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 /// Slots of the `pick_*` choice fields appended last to `Run` (the factored `next_config`
 /// act's bins: 3 + 7 + 5 + 3 + 3 + 5 + 3 + 2 + 2).
 const PICK_SLOTS: usize = 33;
+/// Slots of the `pick_<knob>_p` per-factor propensity fields appended after them (one number
+/// per knob, targets).
+const PICK_P_SLOTS: usize = 9;
 
 #[test]
 fn meta_scores_rank_candidates_with_a_champion() {
@@ -966,7 +1061,10 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // `next_config` act (PICK_SLOTS wide): with them dropped the old pins still hold. Then
     // from (1413, 0xb3da_ba11_b1fb_8d72) by the 120 appended `RunProposed` events (the act's
     // decision point, one per run right before its `RunStarted`): without them every old pin
-    // still holds (no other event moved).
+    // still holds (no other event moved). Then from (1533, 0xdc3a_b028_88e6_8c72) by the 9
+    // appended `pick_<knob>_p` per-factor propensity slots (missing here: the synthetic ledger
+    // logs no per-factor propensity and no joint propensity of 1): with them dropped every old
+    // pin still holds.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -976,19 +1074,26 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xdc3a_b028_88e6_8c72));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0x7967_0e3b_7a18_bb96));
+    assert_eq!(
+        (ev.len(), pin(&ev, PICK_P_SLOTS)),
+        (1533, 0xdc3a_b028_88e6_8c72)
+    );
     let ev: Vec<Run> = ev
         .iter()
         .filter(|e| e.kind != Kind::RunProposed)
         .cloned()
         .collect();
-    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xb3da_ba11_b1fb_8d72));
+    assert_eq!(
+        (ev.len(), pin(&ev, PICK_P_SLOTS)),
+        (1413, 0xb3da_ba11_b1fb_8d72)
+    );
     let old_pins = [
         0xe59d_489d_26ab_42b2,
         0xf667_5e2f_3626_31f2,
         0x8291_5188_0954_44f2,
     ];
-    for (drop, old) in (PICK_SLOTS..).zip(old_pins) {
+    for (drop, old) in (PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
         assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
     }
     let unended = |ev: &[Run]| -> Vec<Run> {
@@ -998,7 +1103,10 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             .collect()
     };
     assert_eq!(
-        (unended(&ev).len(), pin(&unended(&ev), PICK_SLOTS + 2)),
+        (
+            unended(&ev).len(),
+            pin(&unended(&ev), PICK_SLOTS + PICK_P_SLOTS + 2)
+        ),
         (1293, 0x397a_3c83_8aee_6b63)
     );
     let mut flat = rows.clone();
@@ -1008,7 +1116,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .filter(|e| e.kind != Kind::RunProposed)
         .collect();
     assert_eq!(
-        (old.len(), pin(&old, PICK_SLOTS + 6)),
+        (old.len(), pin(&old, PICK_SLOTS + PICK_P_SLOTS + 6)),
         (267, 0xf887_6904_e777_e892)
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1786,8 +1894,9 @@ fn run_context_is_a_hashed_text_embedding() {
 
     let (before, ev) = (runs(&base), runs(&rows));
     assert_eq!(before.len(), ev.len());
-    // The `dataset_span_ms` slot: before the appended `sim` bool and `pick_*` choice slots.
-    const SPAN: usize = Run::OBS_DIM - 2 - PICK_SLOTS;
+    // The `dataset_span_ms` slot: before the appended `sim` bool, `pick_*` choice and
+    // `pick_*_p` propensity slots.
+    const SPAN: usize = Run::OBS_DIM - 2 - PICK_SLOTS - PICK_P_SLOTS;
     let slot = |e: &Run| {
         let mut s = vec![0f32; Run::OBS_DIM];
         e.encode(&mut s);

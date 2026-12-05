@@ -280,6 +280,14 @@ wire_object! {
     pub struct FactorDef ("spec.factor") {
         field: String,
         choices: Vec<String>,
+        /// Number field on the decision event holding the logging policy's probability of this
+        /// factor's choice taken (given the factors drawn before it, for a policy that samples
+        /// them in order). The factored act is scored by per-factor IPS
+        /// ([`crate::score::factored_value`]), which needs one per factor: a decision missing a
+        /// declared field is not judged. `None` = a deterministic factor (propensity 1) when
+        /// the act declares no `propensity` either, else no per-factor propensity (not judged).
+        /// Omitted when unset.
+        propensity: Option<String>,
     }
 }
 
@@ -729,6 +737,18 @@ impl ProjectSpec {
             } else {
                 for f in &a.factors {
                     check_choices(&a.name, &f.field, &f.choices)?;
+                    if let Some(p) = &f.propensity {
+                        if !field(p).is_some_and(|x| x.ty == FieldType::Number) {
+                            return Err(err(
+                                "acts",
+                                format!(
+                                    "`{}`: factor `{}` propensity field `{p}` must be a number \
+                                     field",
+                                    a.name, f.field
+                                ),
+                            ));
+                        }
+                    }
                 }
                 // The joint choice is one mixed-radix `u16` index (`act_value`, rescore).
                 let joint = a
@@ -921,6 +941,11 @@ impl ProjectSpec {
         for a in &self.acts {
             if let Some(p) = &a.propensity {
                 wanted.push((p.clone(), format!("act `{}` propensity", a.name)));
+            }
+            for f in &a.factors {
+                if let Some(p) = &f.propensity {
+                    wanted.push((p.clone(), format!("act `{}` factor propensity", a.name)));
+                }
             }
             let choices = a
                 .choices
@@ -1801,6 +1826,7 @@ pub(crate) mod tests {
             factors: vec![FactorDef {
                 field: "channel".into(),
                 choices: vec!["Sms".into(), "Call".into()],
+                propensity: None,
             }],
             reward: "occurs(Reply).within(2h)".into(),
             scope: Scope::Group,
@@ -1828,6 +1854,15 @@ pub(crate) mod tests {
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
         assert_eq!(s.acts[1].width(), 2);
         assert_eq!(s.head_names()[4], "best_reply");
+        // A factor's propensity is a number field (omitted on the wire when unset).
+        assert!(!s.to_json().contains("\"propensity\""));
+        let mut b = s.clone();
+        b.acts[1].factors[0].propensity = Some("channel".into());
+        assert!(msg(b).contains("must be a number field"));
+        let mut b = s.clone();
+        b.acts[1].factors[0].propensity = Some("amount".into());
+        b.validate().unwrap();
+        assert_eq!(ProjectSpec::from_json(&b.to_json()).unwrap(), b);
         let mut b = s.clone();
         b.outcomes[0].quantiles = vec![0.5];
         assert!(msg(b).contains("number outcome"));
@@ -2175,6 +2210,64 @@ pub(crate) mod tests {
     }
 
     const CH: Option<&str> = Some("cccc");
+
+    /// A factored act scored by per-factor IPS (`rows` = decisions with per-factor
+    /// propensities, `crate::score::factored_rows`) with too few rows is "not judged": it
+    /// never blocks a promotion the other heads earn, and never carries one alone, however
+    /// its (noisy) score compares.
+    #[test]
+    fn decide_never_judges_an_underpowered_factored_act() {
+        let factored = |rows: u64, c: f64, ch: Option<f64>, live: Option<f64>| OutcomeEval {
+            metric: "act_value".into(),
+            rows,
+            positives: None,
+            ..head("next_config", c, ch, live)
+        };
+        let not_judged = |d: &Decision, rows: u64| {
+            let want = format!(
+                "next_config: {rows} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)"
+            );
+            assert!(d.reasons.contains(&want), "{:?}", d.reasons);
+        };
+        // A losing factored score does not block the judged head's promotion.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
+                factored(12, -5.0, Some(3.0), Some(1.0)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        not_judged(&d, 12);
+        // A winning factored score alone does not promote.
+        let d = decide(&eval_with(
+            CH,
+            vec![factored(12, 9.0, Some(1.0), Some(1.0))],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+        not_judged(&d, 12);
+        // No usable row (no per-factor propensity, or the champion scored nothing: `None`):
+        // not judged, never a new head judged vs live.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
+                factored(0, f64::NAN, None, Some(1.0)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        not_judged(&d, 0);
+        assert!(!d.reasons.iter().any(|r| r.contains(NEW_HEAD_VS_LIVE)));
+        // Powered: judged like any act.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("beats_incumbent", 0.9, Some(0.8), Some(0.7)),
+                factored(MIN_JUDGED_ROWS, -5.0, Some(3.0), Some(1.0)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    }
 
     #[test]
     fn decide_new_head_with_live_is_judged_vs_live_only() {
