@@ -1,8 +1,10 @@
 //! Volta, the fleet's Outer Loop on the fleet tape (`docs/WATT_SELF_HOSTING.md` §3). Live
 //! paths: `node_role` (Gen 4's head: same name, roles and order) logs the applied role with its
 //! propensity, and the live model's pick and probabilities (`live_role`, `p_*`) ride on the
-//! tape (acts take no `.live(..)`); `place_job` logs the hand rule's handed job (`chosen`). No
-//! outcome has a live prediction to declare.
+//! tape (acts take no `.live(..)`); `place_job` logs the handed job (`chosen`, `propensity`).
+//! No outcome has a live prediction to declare. Placement heads read the pair's stream
+//! (`JobHanded` and the mirrored `JobEnded` are keyed `job@node`); `place_job`'s relevance is
+//! `job_ok` (the job finished `Done` within 12h: 1, else 0), one unit for paid and training jobs.
 //!
 //! `.explore(0.05)`: the placer's act epsilon, read from the spec (`explore_eps`).
 //! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
@@ -16,7 +18,6 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'
     let ok = occurs(K::JobEnded).where_("end", End::Done);
     let wait = value("wait_ms").on(K::JobHanded).sum().within(hours(12));
     let queue_wait = wait.at(K::JobQueued).quantiles(&[0.1, 0.5, 0.9]);
-    let usd = value("job_usd").on(K::JobEnded).sum().within(hours(12));
     let drop = occurs(K::NodeOffline).within(minutes(15));
     let net_usd = value("net_usd").sum().over(minutes(15));
     Project::new("Watt", "Volta")
@@ -25,7 +26,7 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'
         .outcome("job_ok", ok.within(hours(12)).at(K::JobHanded))
         .outcome("queue_wait", queue_wait)
         .outcome("node_drop", drop.at(K::RoleStep))
-        .rank("place_job", K::JobWanted, K::JobOffer, usd)
+        .rank("place_job", K::JobWanted, K::JobOffer, ok.within(hours(12)))
         .chosen("chosen")
         .propensity("propensity")
         .act("node_role", K::RoleStep, "role", &ROLES, net_usd)

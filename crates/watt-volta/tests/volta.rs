@@ -1,11 +1,12 @@
 //! Volta's spec is valid and pinned, `spec.json` is current, and a synthetic fleet tape builds
 //! with every outcome head labelled.
-use watt_fleet::{job, node, pair, End, FleetEvent, Kind, ROLES};
+use watt::HeadLabels;
+use watt_fleet::{job, node, pair, End, FleetEvent, Kind, ReasonClass, ROLES};
 
 const MIN: i64 = 60_000;
 
 /// 6 nodes × 2 days: a role step and a want every 15 minutes per node (two offers, the first
-/// handed), its job ending (every third fails), a node dropping every 4 hours, and a fleet
+/// handed), its job ending on the job and mirrored on the pair (every third fails), a node dropping every 4 hours, and a fleet
 /// tick per step on the global stream.
 fn fleet() -> (Vec<FleetEvent>, Vec<FleetEvent>) {
     let (mut rows, mut ticks) = (Vec::new(), Vec::new());
@@ -68,7 +69,7 @@ fn fleet() -> (Vec<FleetEvent>, Vec<FleetEvent>) {
                     };
                     rows.push(FleetEvent {
                         wait_ms: Some(120_000.0),
-                        ..ev(job(&jid), ts, Kind::JobHanded)
+                        ..ev(pair(&jid, &nid), ts, Kind::JobHanded)
                     });
                     rows.push(FleetEvent {
                         id: pair(&jid, &nid),
@@ -98,8 +99,10 @@ fn spec_is_pinned_and_spec_json_current() {
     );
     // Moved from aef76df4db64c758 by `target_only` on the live policy's logged fields; then
     // from c4660af2badd7372 by `.rows(..)` (the fleet row format, so the spec alone syncs the
-    // rows) and `.explore(0.05)` (the act epsilon as data). Tape and heads unchanged.
-    assert_eq!(spec.version_id(), "db47affb3f1632ab");
+    // rows) and `.explore(0.05)` (the act epsilon as data); then from db47affb3f1632ab by the
+    // placement fields (`native`, `arch`, `serving`, `reason_class`) and `place_job`'s
+    // relevance moving from `job_usd` to completion (`job_ok`: one unit for every job).
+    assert_eq!(spec.version_id(), "eabab99dd13a68d0");
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(
@@ -126,4 +129,70 @@ fn synthetic_fleet_builds_and_outcomes_label() {
         assert!(s.labelled > 0, "{s:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One placement on pair `j@n` at `ts`: the offer (handed), the hand-out and the end mirrored
+/// on the pair, as Mission Control writes them.
+fn placement(j: &str, n: &str, ts: i64, end: End, class: ReasonClass) -> Vec<FleetEvent> {
+    let p = pair(j, n);
+    let ev = |ts_ms, kind| FleetEvent {
+        id: p,
+        ts_ms,
+        kind,
+        ..FleetEvent::default()
+    };
+    vec![
+        FleetEvent {
+            want: Some(format!("{n}.{ts}")),
+            chosen: Some(true),
+            propensity: Some(0.95),
+            native: Some(true),
+            ..ev(ts, Kind::JobOffer)
+        },
+        FleetEvent {
+            wait_ms: Some(1_000.0),
+            ..ev(ts + 1_000, Kind::JobHanded)
+        },
+        FleetEvent {
+            end: Some(end),
+            reason_class: Some(class),
+            run_ms: Some(600_000.0),
+            ..ev(ts + 10 * MIN, Kind::JobEnded)
+        },
+    ]
+}
+
+/// `job_ok` labels the pair's `JobHanded` from the `JobEnded` mirrored on the pair, and
+/// `place_job`'s relevance is the same completion: a native training job killed by infra
+/// scores 0, a clean one 1 (training jobs earn no `job_usd`, so the old relevance scored both 0).
+#[test]
+fn placement_labels_read_the_pair_stream() {
+    let spec = watt_volta::project(&[], &[]).spec::<FleetEvent>(0).unwrap();
+    let names = spec.head_names();
+    let (ok, place) = (
+        names.iter().position(|h| *h == "job_ok").unwrap(),
+        names.iter().position(|h| *h == "place_job").unwrap(),
+    );
+    let mut rows = placement("good", "n1", 0, End::Done, ReasonClass::Unknown);
+    rows.extend(placement("bad", "n1", MIN, End::Failed, ReasonClass::Infra));
+    let labels = watt::labels(&spec, &rows, 13 * 60 * MIN).unwrap();
+    let of = |p: u64| &labels.iter().find(|(e, _)| *e == p).unwrap().1;
+    for (p, done, reward) in [
+        (pair("good", "n1"), 1.0, 1.0),
+        (pair("bad", "n1"), 0.0, 0.0),
+    ] {
+        let heads = of(p);
+        let HeadLabels::Outcome(job_ok) = &heads[ok] else {
+            panic!("job_ok is an outcome")
+        };
+        assert_eq!(job_ok[1], Some(done), "job_ok at the pair's JobHanded");
+        let HeadLabels::Rank(rel) = &heads[place] else {
+            panic!("place_job is a rank")
+        };
+        assert_eq!(
+            rel[0],
+            Some(reward),
+            "place_job relevance at the handed offer"
+        );
+    }
 }

@@ -32,6 +32,7 @@ pub mod meta_rank;
 pub mod mind;
 mod multihead;
 mod policy;
+pub mod rank;
 pub mod rescore;
 pub mod rng;
 mod runtime;
@@ -59,6 +60,7 @@ pub use meta::{
 };
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
+pub use rank::{epsilon_greedy, rank_propose};
 pub use rescore::{
     champion_rescore, champion_scores, exclude_champion_training, ChampionRescore, HeadPreds,
 };
