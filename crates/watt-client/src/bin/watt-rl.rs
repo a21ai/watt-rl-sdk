@@ -669,14 +669,14 @@ fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
 
 /// `<model> vs live: beats_incumbent 0.81 vs heuristic_p_beats 0.74 (+0.07), ..`: per head of
 /// the view, its latest judged row under the current spec that has a live baseline
-/// ([`HeadView::vs_live`](watt_rl_sdk::schema::view::HeadView::vs_live): the champion's lockbox `score` vs the live path's on the same rows),
+/// ([`HeadView::champion_vs_live`](watt_rl_sdk::schema::view::HeadView::champion_vs_live): the champion's lockbox `score` vs the live path's on the same rows),
 /// named by the head's live path, else "heuristic". `None` without any.
 fn vs_live_line(v: &ProjectView) -> Option<String> {
     let parts: Vec<String> = v
         .heads
         .iter()
         .filter_map(|h| {
-            let x = h.vs_live.as_ref()?;
+            let x = h.champion_vs_live.as_ref()?;
             let power = x
                 .power
                 .as_ref()

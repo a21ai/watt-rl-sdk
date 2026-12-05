@@ -21,8 +21,8 @@ use crate::field::wire_object;
 use crate::spec::ProjectSpec;
 
 wire_object! {
-    /// The latest judged row of a head under the current spec that has a live baseline: the
-    /// candidate's lockbox score vs the live decision path's on the same rows.
+    /// A lockbox score vs the live decision path's on the same rows, from the latest judged
+    /// row of a head under the current spec that has a live baseline.
     pub struct VsLive ("view.vs_live") {
         score: f64,
         live: f64,
@@ -45,7 +45,12 @@ wire_object! {
         /// Where the head's Elo chain stands.
         lockbox: Option<String>,
         chained_elo: Option<f64>,
-        vs_live: Option<VsLive>,
+        /// The serving champion vs live: the champion's score on that row (its own `score` on
+        /// its promotion, else the row's `incumbent_score`). The planner gate ("Meta beats the
+        /// heuristic") reads this.
+        champion_vs_live: Option<VsLive>,
+        /// The latest judged candidate (the row's own `score`) vs live: that run's readout.
+        candidate_vs_live: Option<VsLive>,
     }
 }
 
@@ -180,7 +185,13 @@ pub fn project_view(
         .filter(|r| r.kind == LedgerKind::Experiment)
         .collect();
     let mut names: Vec<&str> = spec
-        .map(|s| s.outcomes.iter().map(|o| o.name.as_str()).collect())
+        .map(|s| {
+            s.outcomes
+                .iter()
+                .map(|o| o.name.as_str())
+                .chain(s.acts.iter().map(|a| a.name.as_str()))
+                .collect()
+        })
         .unwrap_or_default();
     for r in &experiments {
         if !names.contains(&r.capability.as_str()) {
@@ -202,22 +213,39 @@ pub fn project_view(
                         .max_by_key(|r| r.ts_ms)
                         .and_then(|r| r.live_baseline_name.clone())
                 });
-            let vs_live = experiments
-                .iter()
-                .filter(|r| r.capability == head && in_spec(r))
-                .filter(|r| {
-                    matches!(
-                        r.verdict,
-                        Some(Verdict::Promoted | Verdict::Rejected | Verdict::Held)
-                    )
-                })
-                .filter_map(|r| Some((r, r.score?, r.live_baseline?)))
-                .max_by_key(|(r, ..)| r.ts_ms)
-                .map(|(r, score, live)| VsLive {
-                    score,
-                    live,
-                    power: power(r),
+            let vs_live = |pick: &dyn Fn(&LedgerRow) -> Option<f64>| {
+                experiments
+                    .iter()
+                    .filter(|r| r.capability == head && in_spec(r))
+                    .filter(|r| {
+                        matches!(
+                            r.verdict,
+                            Some(Verdict::Promoted | Verdict::Rejected | Verdict::Held)
+                        )
+                    })
+                    .filter_map(|r| Some((r, pick(r)?, r.live_baseline?)))
+                    .max_by_key(|(r, ..)| r.ts_ms)
+                    .map(|(r, score, live)| VsLive {
+                        score,
+                        live,
+                        power: power(r),
+                    })
+            };
+            // A corrected promotion is not the incumbent: it reports the score it was judged
+            // against, like any other non-incumbent row.
+            let champion_vs_live = vs_live(&|r| {
+                let own = champion.is_some_and(|c| {
+                    c.ts_ms == r.ts_ms
+                        && c.experiment_seq == r.experiment_seq
+                        && c.run_id == r.run_id
                 });
+                if own {
+                    r.score
+                } else {
+                    r.incumbent_score
+                }
+            });
+            let candidate_vs_live = vs_live(&|r| r.score);
             HeadView {
                 head: head.to_string(),
                 live_name,
@@ -226,7 +254,8 @@ pub fn project_view(
                 live_baseline: champion.and_then(|r| r.live_baseline),
                 lockbox: chain.and_then(|c| c.lockbox.clone()),
                 chained_elo: chain.map(|c| c.chained_elo),
-                vs_live,
+                champion_vs_live,
+                candidate_vs_live,
             }
         })
         .collect();
@@ -950,8 +979,18 @@ mod tests {
         let turn = v.head("turn").unwrap();
         assert_eq!((turn.generation, turn.score), (Some(1), Some(0.8)));
         assert_eq!(turn.live_name.as_deref(), Some("rules"));
-        let vs = turn.vs_live.as_ref().unwrap();
-        assert_eq!((vs.score, vs.live), (0.6, 0.55));
+        let cand = turn.candidate_vs_live.as_ref().unwrap();
+        assert_eq!(
+            (cand.score, cand.live),
+            (0.6, 0.55),
+            "the rejected run's own readout"
+        );
+        let vs = turn.champion_vs_live.as_ref().unwrap();
+        assert_eq!(
+            (vs.score, vs.live),
+            (0.8, 0.55),
+            "the champion (0.8) vs live, not the rejected 0.6"
+        );
         assert_eq!(v.head("spend").unwrap().chained_elo, None);
         // One gate per run; a packed run's heads together; the correction applies.
         let runs: Vec<&str> = v.gates.iter().map(|g| g.run.as_str()).collect();
@@ -985,6 +1024,7 @@ mod tests {
         let spec = ProjectSpec::from_json(spec_json).unwrap();
         let mut r = exp(1, "turn", Verdict::Rejected, Some(0.7), "j1");
         r.live_baseline = Some(0.6);
+        r.incumbent_score = Some(0.65);
         r.chooser = Some("meta".into());
         let v = project_view("acme", "Gen", &[r.clone()], Some(&spec));
         let heads: Vec<&str> = v.heads.iter().map(|h| h.head.as_str()).collect();
@@ -992,12 +1032,49 @@ mod tests {
         assert_eq!(v.heads[0].live_name.as_deref(), Some("budget"));
         assert_eq!(v.spec_version, Some(spec.version_id()));
         assert!(
-            v.heads[1].vs_live.is_none(),
+            v.heads[1].champion_vs_live.is_none(),
             "a row of another spec is history"
         );
         r.spec_version = Some(spec.version_id());
         let v = project_view("acme", "Gen", &[r], Some(&spec));
-        assert!(v.heads[1].vs_live.is_some());
+        assert!(v.heads[1].champion_vs_live.is_some());
         assert_eq!(v.ab, None, "no job with both choosers");
+    }
+
+    #[test]
+    fn vs_live_is_the_champions_score_and_act_heads_are_listed() {
+        let spec_json = r#"{"schema":1,"project":"acme","model":"Gen","events":{"kinds":[],"fields":[],"obs_dim":0,"emb_dim":0,"schema_hash":""},"outcomes":[],"acts":[{"name":"pick","kind":"K","field":"f","choices":["a","b"]}],"ranks":[]}"#;
+        let spec = ProjectSpec::from_json(spec_json);
+        let mut champ = exp(1, "pick", Verdict::Promoted, Some(0.8), "j1");
+        champ.live_baseline = Some(0.5);
+        let mut lost = exp(2, "pick", Verdict::Rejected, Some(0.3), "j2");
+        lost.live_baseline = Some(0.55);
+        lost.incumbent_score = Some(0.8);
+        let only_champ = project_view("acme", "Gen", &[champ.clone()], None);
+        let vs = only_champ
+            .head("pick")
+            .unwrap()
+            .champion_vs_live
+            .as_ref()
+            .unwrap();
+        assert_eq!((vs.score, vs.live), (0.8, 0.5), "its own promotion");
+        let v = project_view("acme", "Gen", &[champ, lost], None);
+        let pick = v.head("pick").unwrap();
+        let vs = pick.champion_vs_live.as_ref().unwrap();
+        assert_eq!(
+            (vs.score, vs.live),
+            (0.8, 0.55),
+            "a losing candidate's row reports the champion, not the candidate"
+        );
+        let cand = pick.candidate_vs_live.as_ref().unwrap();
+        assert_eq!(
+            (cand.score, cand.live),
+            (0.3, 0.55),
+            "the candidate's own readout"
+        );
+        if let Ok(spec) = spec {
+            let v = project_view("acme", "Gen", &[], Some(&spec));
+            assert!(v.head("pick").is_some(), "act heads of the spec are listed");
+        }
     }
 }
