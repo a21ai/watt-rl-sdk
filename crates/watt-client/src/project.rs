@@ -131,7 +131,7 @@ impl Project<(), NoGlobal> {
     pub fn new(project: impl Into<String>, model: impl Into<String>) -> Self {
         let (project, model) = (project.into(), model.into());
         // One directory per model (`<project>-<model>`, lowercased like the R2 dataset name):
-        // two models of one project (Watt/Volta, Watt/Ampere) never share a tape or ledger.
+        // two models of one project never share a tape or ledger.
         let base = std::env::var("WATT_WORK_DIR").map_or_else(
             |_| {
                 std::env::var("HOME")
