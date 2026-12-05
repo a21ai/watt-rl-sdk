@@ -511,7 +511,8 @@ pub const TEACHER_LIVE: &str = "live";
 pub const LIVE_TEACHER_ANNEAL: f64 = 0.3;
 
 /// Per-event live-baseline target of outcome `outcome` for warm-start imitation: its `live`
-/// field's finite value at each event (a probability clamped to `[0, 1]` for a bool outcome,
+/// field's finite value at each event the outcome scores (its `.at(..)` events, labelled or
+/// not; every event without `.at`) (a probability clamped to `[0, 1]` for a bool outcome,
 /// the value for a number one), `None` where absent. A **training target only**, never a model
 /// input (invariant 10). `None` when the outcome declares no `live` field.
 #[must_use]
@@ -521,11 +522,16 @@ pub fn live_targets(
     events: &[SlotEvent<'_>],
 ) -> Option<Vec<Option<f32>>> {
     let field = spec.spec.outcomes.get(outcome)?.live.as_deref()?;
-    let bool_head = spec.outcomes.get(outcome)?.value_type() == ValueType::Bool;
+    let q = spec.outcomes.get(outcome)?;
+    let bool_head = q.value_type() == ValueType::Bool;
     Some(
         events
             .iter()
             .map(|e| {
+                // Only the outcome's own decision points (`.at(..)`), labelled or not.
+                if q.at.as_ref().is_some_and(|p| !p.matches(e)) {
+                    return None;
+                }
                 let v = e.number(field).filter(|v| v.is_finite())? as f32;
                 Some(if bool_head { v.clamp(0.0, 1.0) } else { v })
             })
@@ -1046,6 +1052,12 @@ mod tests {
         assert!((auc - 1.0).abs() < 1e-9, "{auc}");
         // Warm-start targets: the live value on every event, labelled or not.
         let t = super::live_targets(&spec, 0, &events).unwrap();
+        // Not one of the outcome's decision points (`.at(Inbound)`): no target.
+        let off = [SlotEvent {
+            kind: 1,
+            ..events[0]
+        }];
+        assert_eq!(super::live_targets(&spec, 0, &off).unwrap(), [None]);
         let want = [0.9f32, 0.2, 0.6, 0.4, 0.7];
         assert!(
             t.iter()
