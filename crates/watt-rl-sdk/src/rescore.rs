@@ -8,10 +8,10 @@
 //! ```ignore
 //! let r = champion_rescore(&champion_spec, &champion_bytes, &candidate_spec, &lockbox, &[])?;
 //! // Never grade the champion on rows it trained on: drop them for every scorer (paired).
-//! let trained = exclude_champion_training(&lockbox, &mut labels, champion_cutoff_ms);
+//! exclude_champion_training(&lockbox, &mut labels, champion_cutoff_ms);
 //! let scores = champion_scores(&candidate_spec.compile()?, &r, &lockbox, &labels, champion_cutoff_ms);
 //! // OutcomeEval.champion = scores[k] for every candidate head k (None = new head);
-//! // OutcomeEval.trained_rows = Some(trained[k]); the candidate and live are scored on `labels`.
+//! // The candidate and live are scored on the same `labels`.
 //! ```
 //!
 //! ## The champion's training cutoff
@@ -264,7 +264,7 @@ pub fn champion_rescore(
 /// champion_cutoff_ms`): the champion trained on those rows. Apply it to the labels every scorer
 /// uses (candidate, champion and live) so all are scored on the same rows (paired). A rank
 /// head's candidate set is dropped whole when any of its candidates precedes the cutoff. Returns
-/// per head the labelled rows dropped (`OutcomeEval::trained_rows`); all zero for `None`.
+/// per head the labelled rows dropped; all zero for `None`.
 pub fn exclude_champion_training(
     lockbox: &[TapeEvent<'_>],
     labels: &mut [HeadLabels],

@@ -2,7 +2,7 @@
 //! tape events seen through the spec's slot layout, per-head labels from the outcome
 //! evaluator, the derived metrics (act and rank heads by SNIPS) and each head's marginal
 //! (constant) predictor score ([`marginal_score`]). Promotion judges these metrics per evidence
-//! block ([`crate::rolling`]); [`paired_lcb`] fills only the unread `OutcomeEval::lcb`.
+//! block ([`crate::rolling`]).
 
 use crate::outcome::{EventAccess, Query, ValueType};
 use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
@@ -947,40 +947,6 @@ pub fn marginal_score(
     s.is_finite().then_some(s)
 }
 
-/// Paired bootstrap lower bound (5th percentile, 200 deterministic resamples over entities)
-/// of `diff(rows)`, where `diff` scores a row subset (e.g. candidate metric minus baseline
-/// metric). `groups[i]` is row `i`'s entity. Only `OutcomeEval::lcb` holds it, and no rule
-/// reads that: `decide` is the posterior over block evidence ([`crate::rolling`]).
-pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 {
-    let mut ents: Vec<u64> = groups.to_vec();
-    ents.sort_unstable();
-    ents.dedup();
-    let rows_of: Vec<Vec<usize>> = ents
-        .iter()
-        .map(|e| (0..groups.len()).filter(|&i| groups[i] == *e).collect())
-        .collect();
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = || crate::meta::splitmix(&mut state);
-    let mut stats: Vec<f64> = Vec::with_capacity(200);
-    let mut rows: Vec<usize> = Vec::with_capacity(groups.len());
-    for _ in 0..200 {
-        rows.clear();
-        for _ in 0..rows_of.len() {
-            let k = (next() % rows_of.len() as u64) as usize;
-            rows.extend_from_slice(&rows_of[k]);
-        }
-        let d = diff(&rows);
-        if d.is_finite() {
-            stats.push(d);
-        }
-    }
-    if stats.is_empty() {
-        return f64::NAN;
-    }
-    stats.sort_by(f64::total_cmp);
-    stats[stats.len() / 20]
-}
-
 #[cfg(test)]
 mod tests {
     /// Reference recipe for the trainer's live-baseline warm start, on a 3-weight logistic
@@ -1918,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_and_lcb() {
+    fn metrics() {
         assert!(
             (roc_auc(&[0.1, 0.4, 0.35, 0.8], &[false, false, true, true]) - 0.75).abs() < 1e-12
         );
@@ -1944,18 +1910,6 @@ mod tests {
             },
         ];
         assert!((act_value(&[0, 0], &logged) - 1.0).abs() < 1e-12);
-        // Per-row score differences; the bound is over entity resamples of their mean.
-        let groups: Vec<u64> = (0..200).map(|i| i / 2).collect();
-        let mean =
-            |d: &[f64], rows: &[usize]| rows.iter().map(|&r| d[r]).sum::<f64>() / rows.len() as f64;
-        let better: Vec<f64> = (0..200)
-            .map(|i| 0.1 + if i % 3 == 0 { 0.05 } else { -0.02 })
-            .collect();
-        assert!(paired_lcb(&groups, |rows| mean(&better, rows)) > 0.0);
-        let noise: Vec<f64> = (0..200)
-            .map(|i| if (i / 2) % 2 == 0 { 0.1 } else { -0.1 })
-            .collect();
-        assert!(paired_lcb(&groups, |rows| mean(&noise, rows)) < 0.0);
     }
 }
 

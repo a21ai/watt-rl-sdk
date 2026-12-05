@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Retired wire keys dropped** (one migration, no compat shim): `OutcomeEval.{off_mode, lcb,
+  trained_rows, leak_suspected}`, `LedgerRow.{off_mode, lcb, leak_suspected}`,
+  `PromotionCapability.lcb`, the view's `VsLive.power` and `GateHead.{lcb, power}`, and
+  `score::paired_lcb`. Parsers stay strict: a row or `eval.json` stored before this bump fails
+  with `unknown field` until rewritten once by `control::migrate_retired` (CLI: `watt-rl ledger
+  migrate --in F --out F [--eval]`), which strips exactly `control::RETIRED_KEYS` and keeps
+  every other key and the stored `row_id` verbatim (a migrated row's `row_id` is no longer its
+  recomputed hash; nothing checks it on read).
+
 - **`score::marginal_score(compiled, head, lockbox, labels) -> Option<f64>`**: the marginal
   (constant) predictor's score on a head with the head's own metric, on the labels the
   candidate is scored on: the anchor for a first model in place of `0.5` or the candidate's

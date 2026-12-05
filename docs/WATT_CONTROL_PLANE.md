@@ -127,8 +127,7 @@ Every eval a project runs is an `EvalReport`:
 Each experiment row can carry eval detail:
 - what was scored: `metric`, `rows`, `lockbox`;
 - the comparison: `live_baseline` and `live_baseline_name`, `incumbent_score` (the incumbent
-  re-scored on the same lockbox), and `lcb`;
-- `leak_suspected`.
+  re-scored on the same lockbox).
 
 Mission Control appends `EvalReport.rows` to the ledger, idempotent on `row_id`.
 `EvalReport.validate()` rejects rows for another project or model, and corrections; those go to

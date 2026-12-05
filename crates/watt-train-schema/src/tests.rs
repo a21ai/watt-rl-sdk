@@ -2586,12 +2586,8 @@ mod packed {
                 candidate: score,
                 champion: None,
                 live: None,
-                lcb: None,
-                leak_suspected: false,
-                trained_rows: None,
                 origins: Vec::new(),
                 positives: None,
-                off_mode: None,
                 ess: Vec::new(),
                 support: Vec::new(),
                 marginal: None,
@@ -2912,6 +2908,55 @@ fn ledger_row_chooser_round_trips_and_is_omitted_when_unset() {
             .as_deref(),
         Some("meta")
     );
+}
+
+/// A ledger row stored before the retired keys were dropped fails a strict parse; the one-time
+/// migration strips exactly those keys, keeps the stored `row_id` (not the recomputed hash), and
+/// the result parses. No wire object this crate writes still has a retired key.
+#[test]
+fn migrate_retired_rows_strips_the_keys_and_keeps_the_stored_row_id() {
+    use crate::control::{
+        migrate_retired, parse_ledger_rows, Direction, LedgerKind, LedgerRow, PromotionCapability,
+        Verdict, RETIRED_KEYS,
+    };
+    use crate::view::{GateHead, VsLive};
+    let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", "margin");
+    (r.generation, r.experiment_seq, r.verdict) = (Some(1), Some(1), Some(Verdict::Held));
+    (r.score, r.baseline, r.direction) = (Some(0.6), Some(0.5), Some(Direction::HigherIsBetter));
+    // The id Mission Control stored: the hash of the old text, not of the migrated one.
+    r.row_id = Some("00000000deadbeef".into());
+    let old = r.to_json().replacen(
+        '{',
+        "{\"off_mode\":3,\"lcb\":0.01,\"leak_suspected\":false,",
+        1,
+    );
+    let err = LedgerRow::from_json(&old).unwrap_err().to_string();
+    assert!(err.contains("unknown field"), "{err}");
+    let (one, stripped) = migrate_retired(&old, false).unwrap();
+    assert_eq!(stripped, [1, 1, 0, 1, 0]);
+    let back = LedgerRow::from_json(&one).unwrap();
+    assert_eq!(back, r, "every other key verbatim, row_id included");
+    assert_ne!(back.compute_row_id(), "00000000deadbeef");
+    assert_eq!(
+        back.to_json(),
+        one,
+        "re-serialises without the retired keys"
+    );
+    // An exported array; idempotent.
+    let (all, stripped) = migrate_retired(&format!("[{old},{one}]"), false).unwrap();
+    assert_eq!(stripped, [1, 1, 0, 1, 0]);
+    assert_eq!(parse_ledger_rows(&all).unwrap(), [r.clone(), r]);
+    assert_eq!(migrate_retired(&all, false).unwrap(), (all, [0; 5]));
+    for keys in [
+        LedgerRow::KEYS,
+        crate::spec::OutcomeEval::KEYS,
+        crate::spec::JobEval::KEYS,
+        PromotionCapability::KEYS,
+        GateHead::KEYS,
+        VsLive::KEYS,
+    ] {
+        assert!(!keys.iter().any(|k| RETIRED_KEYS.contains(k)), "{keys:?}");
+    }
 }
 
 /// A failed Meta proposal rides on the sweep's rows as `meta_error` (omitted when unset, so old

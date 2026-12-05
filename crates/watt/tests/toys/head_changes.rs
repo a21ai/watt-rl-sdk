@@ -191,7 +191,7 @@ fn eval_in_job_cut(
     let end = raws.last().unwrap().ts;
     let compiled = candidate.compile().unwrap();
     let mut labels = compiled.tape_labels(&lb, end);
-    let trained = exclude_champion_training(&lb, &mut labels, cutoff);
+    exclude_champion_training(&lb, &mut labels, cutoff);
     let r = champion_rescore(champ_spec, champ, candidate, &lb, &[]).unwrap();
     assert_eq!(r.unread, 0);
     assert_eq!(r.heads.len(), candidate.head_names().len());
@@ -236,13 +236,9 @@ fn eval_in_job_cut(
                 rows: rows as u64,
                 positives: (types.get(k) == Some(&watt_rl_sdk::schema::outcome::ValueType::Bool))
                     .then_some(pos as u64),
-                off_mode: None,
                 candidate: bar(scores[k], live) + 0.01,
                 champion: scores[k],
                 live,
-                lcb: None,
-                leak_suspected: false,
-                trained_rows: cutoff.map(|_| trained[k]),
                 origins,
                 ..OutcomeEval::default()
             }
@@ -567,7 +563,6 @@ fn champion_never_scored_on_its_training_rows() {
             "{}: rows after the cutoff",
             o.name
         );
-        assert_eq!(o.trained_rows, Some(trained[k]));
     }
     assert_eq!(
         ev.champion,

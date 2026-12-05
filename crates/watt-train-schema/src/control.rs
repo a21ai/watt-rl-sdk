@@ -942,15 +942,10 @@ wire_object! {
         metric: Option<String>,
         /// Labelled lockbox rows scored.
         rows: Option<u64>,
-        /// Unread (no score-threshold leak rule; score-before-train prevents leaks). Parsed for
-        /// older writers; dropped at the next pin bump.
-        leak_suspected: Option<bool>,
         /// What the live decision path is (e.g. `parser OR old 6-head`).
         live_baseline_name: Option<String>,
         /// The incumbent re-scored on the same lockbox in this eval.
         incumbent_score: Option<f64>,
-        /// Paired lower confidence bound vs the incumbent, when a gate ran.
-        lcb: Option<f64>,
         /// Act heads: the candidate's effective sample size on the lockbox, the binding
         /// (smallest) factor's (`OutcomeEval::ess`).
         ess: Option<f64>,
@@ -1008,9 +1003,6 @@ wire_object! {
         /// Positive labels among `rows` (bool heads; [`crate::spec::OutcomeEval::positives`]).
         /// Omitted when unset.
         positives: Option<u64>,
-        /// Labels off the most common value (number heads;
-        /// [`crate::spec::OutcomeEval::off_mode`]). Omitted when unset.
-        off_mode: Option<u64>,
         /// Run context (raw identifiers, never hand factors): the machine the job ran on
         /// (e.g. `aspen-005`). Omitted when unset.
         node: Option<String>,
@@ -1092,8 +1084,6 @@ wire_object! {
         beat: bool,
         regressed: bool,
         lockbox: Option<String>,
-        /// Paired LCB when a gate ran.
-        lcb: Option<f64>,
     }
 }
 
@@ -1818,6 +1808,63 @@ pub fn parse_ledger_rows(text: &str) -> Result<Vec<LedgerRow>, SchemaError> {
 }
 
 pub use crate::view::{elo_history, incumbents, intelligence_elo};
+
+// ---------------------------------------------------------------------------------------------
+// One-time migration: the retired wire keys
+// ---------------------------------------------------------------------------------------------
+
+/// Wire keys dropped in one pin bump (unread gate leftovers: `OutcomeEval` `off_mode`, `lcb`,
+/// `trained_rows`, `leak_suspected`; `LedgerRow` `off_mode`, `lcb`, `leak_suspected`; the view's
+/// `power`). The parsers stay strict, so a row or eval stored before the bump fails to parse
+/// until [`migrate_retired`] rewrites it once.
+pub const RETIRED_KEYS: [&str; 5] = ["off_mode", "lcb", "trained_rows", "leak_suspected", "power"];
+
+/// One-time migration of stored ledger rows (one row or an array, as [`parse_ledger_rows`]
+/// takes them), or with `eval` of one `eval.json` ([`crate::spec::JobEval`], its `outcomes`):
+/// drops exactly the [`RETIRED_KEYS`] and keeps every other key and value verbatim. `row_id` is
+/// the stored idempotency key and is kept, never recomputed, so a migrated row's `row_id` no
+/// longer equals [`LedgerRow::compute_row_id`] (the hash of its old text); nothing checks it
+/// on read. Returns the migrated JSON and how many objects carried each retired key.
+///
+/// # Errors
+/// The text is not JSON, or the migrated rows (eval) do not parse strictly.
+pub fn migrate_retired(
+    text: &str,
+    eval: bool,
+) -> Result<(String, [usize; RETIRED_KEYS.len()]), SchemaError> {
+    use crate::json::Value;
+    let mut v =
+        crate::json::parse(text).map_err(|e| SchemaError::new("migrate", "", e.to_string()))?;
+    let mut objs: Vec<&mut Value> = match &mut v {
+        Value::Arr(items) if !eval => items.iter_mut().collect(),
+        Value::Obj(fields) if eval => fields
+            .iter_mut()
+            .filter(|(k, _)| k == "outcomes")
+            .flat_map(|(_, o)| match o {
+                Value::Arr(items) => items.iter_mut().collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        one => vec![one],
+    };
+    let mut stripped = [0; RETIRED_KEYS.len()];
+    for o in &mut objs {
+        if let Value::Obj(fields) = o {
+            fields.retain(|(k, _)| {
+                let i = RETIRED_KEYS.iter().position(|r| r == k);
+                i.inspect(|&i| stripped[i] += 1).is_none()
+            });
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    crate::json::push_value(&mut out, &v);
+    if eval {
+        crate::spec::JobEval::from_json(&out)?;
+    } else {
+        parse_ledger_rows(&out)?;
+    }
+    Ok((out, stripped))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Read models

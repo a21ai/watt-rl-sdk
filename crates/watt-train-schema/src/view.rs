@@ -26,8 +26,6 @@ wire_object! {
     pub struct VsLive ("view.vs_live") {
         score: f64,
         live: f64,
-        /// Unset since the posterior rule (`docs/FACTOR_DOWN.md` §2); kept for older readers.
-        power: Option<String>,
     }
 }
 
@@ -67,13 +65,11 @@ wire_object! {
         live: Option<f64>,
         /// The row's live baseline name.
         live_name: Option<String>,
-        lcb: Option<f64>,
         rows: Option<u64>,
         /// Act heads: the row's `ess` and `support` ([`LedgerRow::ess`], [`LedgerRow::support`]).
         ess: Option<f64>,
         support: Option<f64>,
         metric: Option<String>,
-        power: Option<String>,
         reason: Option<String>,
         /// The row's chain-linked Elo ([`replay`]); `None` when not judged.
         chained_elo: Option<f64>,
@@ -218,11 +214,7 @@ pub fn project_view(
                     })
                     .filter_map(|r| Some((r, pick(r)?, r.live_baseline?)))
                     .max_by_key(|(r, ..)| r.ts_ms)
-                    .map(|(_, score, live)| VsLive {
-                        score,
-                        live,
-                        power: None,
-                    })
+                    .map(|(_, score, live)| VsLive { score, live })
             };
             // A corrected promotion is not the incumbent: it reports the score it was judged
             // against, like any other non-incumbent row.
@@ -267,12 +259,10 @@ pub fn project_view(
             champion: r.incumbent_score,
             live: r.live_baseline,
             live_name: r.live_baseline_name.clone(),
-            lcb: r.lcb,
             rows: r.rows,
             ess: r.ess,
             support: r.support,
             metric: r.metric.clone(),
-            power: None,
             reason: r.reason.clone(),
             chained_elo: dot.map(|d| d.chained_elo),
         };

@@ -259,8 +259,7 @@ fn post_cutoff_evidence_only() {
 }
 
 /// A near-perfect score on post-cutoff blocks is judged by the posterior like any other: a
-/// consistent margin promotes, a zero-variance one is no evidence, and the old writers'
-/// `leak_suspected` flag is unread. A hold (#68) is not judged, never a failure; a judged loss
+/// consistent margin promotes and a zero-variance one is no evidence. A hold (#68) is not judged, never a failure; a judged loss
 /// on any head rejects although another head is thin.
 #[test]
 fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
@@ -268,8 +267,7 @@ fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
     let up = [0.70, 0.72, 0.75, 0.71];
     let base = [0.60, 0.65, 0.62, 0.66];
     let perfect = [0.999, 0.998, 1.0, 0.999];
-    let mut flagged = head("a", origins(&perfect, Some(&base), None));
-    flagged.leak_suspected = true;
+    let flagged = head("a", origins(&perfect, Some(&base), None));
     let d = decide(&eval(true, Some(&["a"]), vec![flagged]));
     assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
     assert!(

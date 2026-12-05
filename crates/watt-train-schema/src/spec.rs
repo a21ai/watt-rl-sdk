@@ -1105,28 +1105,11 @@ wire_object! {
         rows: u64,
         /// Positive labels among `rows` (bool heads).
         positives: Option<u64>,
-        /// Unread since [`decide`] judges block evidence (a near-constant lockbox gives
-        /// zero-variance deltas); parsed for older writers, dropped at the next pin bump.
-        off_mode: Option<u64>,
         candidate: f64,
         /// The champion rescored on the same rows.
         champion: Option<f64>,
         /// The live decision path (hand rules / recorded actions) on the same rows.
         live: Option<f64>,
-        /// Paired lower confidence bound of `candidate - max(champion, live)`. Unread by
-        /// [`decide`] (the posterior replaces it); dropped at the next pin bump.
-        lcb: Option<f64>,
-        /// Unread: score-before-train (blocks strictly after the lineage cutoff,
-        /// [`crate::rolling::evidence_blocks`]) keeps training rows out of the evidence by
-        /// construction, so no score threshold judges a leak. Parsed for older writers;
-        /// dropped at the next pin bump.
-        leak_suspected: bool,
-        /// Labelled lockbox rows left out because they precede the champion's training cutoff
-        /// ([`JobEval::champion_cutoff_ms`]): the champion trained on them, so neither it nor
-        /// the candidate (nor `live`) is scored there and `rows` / `positives` / `off_mode`
-        /// count only the rest. Unread by [`decide`] (blocks start after the lineage cutoff);
-        /// dropped at the next pin bump. `None` (omitted) = no cutoff applied.
-        trained_rows: Option<u64>,
         /// Per-block evidence (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`], [`RollingOrigin`]):
         /// this head scored on each evidence block after the eval's lineage cutoff
         /// ([`JobEval::lineage_cutoff_ms`]), oldest first: the evidence [`decide`] judges.
@@ -1895,12 +1878,8 @@ pub(crate) mod tests {
             candidate: c,
             champion: ch,
             live: l,
-            lcb: None,
-            leak_suspected: false,
-            trained_rows: None,
             origins: Vec::new(),
             positives: None,
-            off_mode: None,
             ess: Vec::new(),
             support: Vec::new(),
             marginal: None,
@@ -1931,6 +1910,17 @@ pub(crate) mod tests {
         };
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
+        // A pre-bump eval.json carries the retired keys: strict parse refuses it, the one-time
+        // migration strips them and the result is the eval without them.
+        let old = e.to_json().replace(
+            "\"name\":\"a\",",
+            "\"name\":\"a\",\"off_mode\":3,\"lcb\":-0.01,\"leak_suspected\":true,\"trained_rows\":7,",
+        );
+        let err = JobEval::from_json(&old).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        let (migrated, stripped) = crate::control::migrate_retired(&old, true).unwrap();
+        assert_eq!(stripped, [1, 1, 1, 1, 0]);
+        assert_eq!(JobEval::from_json(&migrated).unwrap(), e);
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
             event_ref: format!("shard-0#{i}"),
@@ -1985,14 +1975,6 @@ pub(crate) mod tests {
         assert_eq!(sweep[i].job_id, "003", "primary head wins, not the others");
         assert_eq!(d.kind, DecisionKind::Promote);
         assert_eq!(d.reasons, [BOOTSTRAP_REASON]);
-        // `leak_suspected` is unread: post-cutoff evidence only, no score threshold.
-        let mut flagged = sweep.clone();
-        flagged[1].outcomes[1].leak_suspected = true;
-        assert_eq!(
-            flagged[bootstrap(&flagged).unwrap().0].job_id,
-            "003",
-            "post-cutoff evidence only"
-        );
         let tie = [job("b", 0.6, 0.0), job("a", 0.6, 0.0)];
         assert_eq!(
             tie[bootstrap(&tie).unwrap().0].job_id,
@@ -2039,13 +2021,9 @@ pub(crate) mod tests {
             metric: "roc_auc".into(),
             rows: 100,
             positives: Some(50),
-            off_mode: None,
             candidate: c,
             champion: ch,
             live,
-            lcb: None,
-            leak_suspected: false,
-            trained_rows: None,
             origins: Vec::new(),
             ess: Vec::new(),
             support: Vec::new(),

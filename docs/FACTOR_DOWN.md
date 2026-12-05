@@ -240,10 +240,12 @@ Deleted at the switch, each with its replacement test (the bootstrap, `paired_lc
 
 Kept at the switch: tape_builder's power reach-back (`MAX_SPLIT_FRACTION`, `powered_days`,
 `MIN_POWER_ROWS` now local to it): blocks partition the lockbox, they do not size it, so the
-reach-back still decides how much evidence an eval gets. `bootstrap` and `score::paired_lcb`
-(Mission Control and watt-train call them). Wire fields parsed but unread, for the next pin bump:
-`OutcomeEval.off_mode`, `OutcomeEval.lcb`, `OutcomeEval.trained_rows`, `LedgerRow.off_mode`, the
-views' `power`. The shadow harness lives at commit 64b0766 (`shadow_evals` on re-scored evals).
+reach-back still decides how much evidence an eval gets. `bootstrap` (Mission Control calls
+it). Dropped at the next pin bump, with a one-time migration of stored rows
+(`control::migrate_retired`, `watt-rl ledger migrate`): `OutcomeEval.off_mode`,
+`OutcomeEval.lcb`, `OutcomeEval.trained_rows`, `OutcomeEval.leak_suspected`,
+`LedgerRow.{off_mode, lcb, leak_suspected}`, `PromotionCapability.lcb`, the views' `power` and
+`lcb`, and `score::paired_lcb`. The shadow harness lives at commit 64b0766 (`shadow_evals` on re-scored evals).
 
 ## §2 act heads: support and the estimator's own variance (2026-12-05)
 
