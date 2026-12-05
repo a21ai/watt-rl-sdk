@@ -984,9 +984,11 @@ pub fn plan_with(
                 Some((si, s)) if *si == i => job.clone_from(s),
                 _ => apply_features(&mut job, &f),
             }
+            // Named by its config, never its lineage: the root of the base's name.
+            let root = root_name(&base.name);
             job.name = match tags[i] {
-                Some(t) => format!("{}-c{i}-{}", base.name, t.suffix()),
-                None => format!("{}-c{i}", base.name),
+                Some(t) => format!("{root}-c{i}-{}", t.suffix()),
+                None => format!("{root}-c{i}"),
             };
             Some(PlannedJob {
                 job,
@@ -1326,6 +1328,33 @@ fn split_candidate(name: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// A job name's root: before any `#candidate`, with the planner's suffixes (`-packed`,
+/// `-student`, `-try`, `-c<i>[-feature]`) stripped repeatedly, so a candidate is named by its
+/// config and promotions never nest (`x-c17-student-packed#c16-larger-packed-try` → `x`).
+fn root_name(name: &str) -> &str {
+    let mut n = name.split('#').next().unwrap_or(name);
+    loop {
+        let before = n;
+        for s in ["-packed", "-student", "-try"] {
+            n = n.strip_suffix(s).unwrap_or(n);
+        }
+        // `-c<digits>` or `-c<digits>-<feature>` at the end.
+        if let Some(i) = n.rfind("-c") {
+            let tail = &n[i + 2..];
+            let digits = tail.split('-').next().unwrap_or("");
+            let rest = tail.get(digits.len()..).unwrap_or("");
+            let feature = rest.strip_prefix('-');
+            let known = feature.is_none_or(|f| Feature::ALL.iter().any(|x| x.suffix() == f));
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && known {
+                n = &n[..i];
+            }
+        }
+        if n == before {
+            return n;
+        }
+    }
+}
+
 /// `a` and `b` train the same model: equal but for names, artifacts and timeout.
 pub(crate) fn trains_as(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
     let norm = |j: &TrainJobSpec| {
@@ -1395,7 +1424,7 @@ pub fn pack(planned: &[&PlannedJob]) -> Option<TrainJobSpec> {
         timeout = timeout.saturating_add(p.job.timeout_secs);
     }
     let mut job = first.clone();
-    job.name = format!("{}-packed", split_candidate(&first.name).0);
+    job.name = format!("{}-packed", root_name(&first.name));
     job.timeout_secs = timeout;
     job.artifact_paths = Vec::new();
     let w = job.wt02.as_mut()?;
@@ -1626,7 +1655,7 @@ pub fn student_of(
         crate::recipe::CpuProfile::default(),
     );
     let mut s = teacher.clone();
-    s.name = format!("{}-student", teacher.name);
+    s.name = format!("{}-student", root_name(&teacher.name));
     if let Some(c) = s.wt02.as_mut() {
         c.hidden = u32::try_from(r.backbone.hidden).ok();
         c.layers = u32::try_from(r.backbone.layers).ok();

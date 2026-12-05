@@ -42,8 +42,10 @@ fn builds_and_every_head_labels() {
     // move) and every window closing at it (`until(RunEnded)`, was `until(RunStarted)`: a
     // candidate name that never recurred and a model's last run were never labelled). Then
     // from fcee3764c6b03717 by `.explore(0.3)`: the planner's sweep epsilon as data
-    // (`explore_eps`); tape and heads unchanged.
-    assert_eq!(spec.version_id(), "ca819e6f5a13fd4e");
+    // (`explore_eps`); tape and heads unchanged. Then from ca819e6f5a13fd4e by the next_config
+    // reward: Elo gain only (elo_delta, was elo_per_gpu_min: GPU minutes are not comparable
+    // across hardware; owner's reward).
+    assert_eq!(spec.version_id(), "626767a0867388dd");
     assert_eq!(spec.explore_eps, Some(0.3));
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 26));
     assert!(

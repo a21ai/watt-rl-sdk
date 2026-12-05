@@ -1370,6 +1370,26 @@ mod plan {
     }
 
     #[test]
+    fn candidate_names_never_nest_lineage() {
+        let d = dataset();
+        let mut base = base_job(&d, None);
+        base.name = "watt-meta-c17-student-packed#c16-larger-packed#c13-moe-packed-try".into();
+        let root = base_job(&d, None).name;
+        for p in plan_with(&base, &[], Some(&d), PlanInputs::default()) {
+            assert!(
+                !p.job.name.contains("packed") && !p.job.name.contains('#'),
+                "{}",
+                p.job.name
+            );
+            assert!(
+                p.job.name.starts_with("watt-meta-c") || p.job.name.starts_with(&root),
+                "{}",
+                p.job.name
+            );
+        }
+    }
+
+    #[test]
     fn a_sixteen_slot_sweep_selects_distinct_configs_and_packs() {
         use crate::meta::{pack, select_logged, trains_as, SweepBudget};
         let d = dataset();

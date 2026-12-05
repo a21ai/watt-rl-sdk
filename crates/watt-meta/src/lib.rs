@@ -77,7 +77,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             Kind::RunStarted,
             "next",
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
+            value("elo_delta").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
         .latency(ms(1000))
