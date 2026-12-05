@@ -1140,6 +1140,11 @@ wire_object! {
         /// gave positive probability (`docs/FACTOR_DOWN.md` §2), one per factor,
         /// [`ImportanceSums::support`]. Empty (omitted) = not an act head, or an older writer.
         support: Vec<f64>,
+        /// The constant (marginal) predictor's score on the same lockbox rows, by the head's
+        /// own metric ([`crate::score::marginal_score`], after the same champion-training
+        /// exclusion as `candidate`): the ledger's `baseline` (a first model's anchor).
+        /// `None` (omitted) = an older writer.
+        marginal: Option<f64>,
     }
 }
 
@@ -1898,6 +1903,7 @@ pub(crate) mod tests {
             off_mode: None,
             ess: Vec::new(),
             support: Vec::new(),
+            marginal: None,
         };
         let ev = |outcomes: Vec<OutcomeEval>| JobEval {
             schema: 1,
@@ -2043,6 +2049,7 @@ pub(crate) mod tests {
             origins: Vec::new(),
             ess: Vec::new(),
             support: Vec::new(),
+            marginal: None,
         }
     }
 

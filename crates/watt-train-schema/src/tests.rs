@@ -2594,6 +2594,7 @@ mod packed {
                 off_mode: None,
                 ess: Vec::new(),
                 support: Vec::new(),
+                marginal: None,
             }],
             disagreements: None,
             hardware: None,
@@ -3673,4 +3674,20 @@ mod metric_identities {
             Err("spec: expected object, got array".into())
         );
     }
+}
+
+/// `OutcomeEval.marginal` (the constant predictor's lockbox score, the ledger baseline) is
+/// omitted when unset and round-trips when set.
+#[test]
+fn outcome_eval_marginal_is_omitted_unset_and_round_trips() {
+    use crate::spec::OutcomeEval;
+    let mut e = OutcomeEval {
+        name: "turn".into(),
+        metric: "roc_auc".into(),
+        ..OutcomeEval::default()
+    };
+    assert!(!e.to_json().contains("marginal"));
+    e.marginal = Some(0.5);
+    let back = OutcomeEval::from_json(&e.to_json()).unwrap();
+    assert_eq!(back.marginal, Some(0.5));
 }
