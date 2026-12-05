@@ -137,7 +137,7 @@ fn teacher_model_round_trips_and_is_a_lineage_parent() {
 fn decide_on_each_bar() {
     let up = [0.70, 0.72, 0.75, 0.71];
     let base = [0.60, 0.65, 0.62, 0.66];
-    // Shared head, beats max(champion, live) at every origin: promote.
+    // Shared head, beats the champion and live at every origin: promote.
     let e = eval(
         true,
         Some(&["a"]),
@@ -253,4 +253,53 @@ fn the_best_posterior_promotes_once_per_sweep() {
     assert!(d.iter().all(|d| d.kind == DecisionKind::Promote));
     assert_eq!(one_promotion_per_sweep(&evals, &mut d), Some(1));
     assert_eq!(d[0].kind, DecisionKind::Hold);
+}
+
+/// The bar is each incumbent on its own, never a per-block `max(champion, live)`: noisy blocks
+/// where the candidate beats the champion and live in expectation, but the per-block max of
+/// the two beats it at every block (the biased bar gave E[Δ] -0.098 and rejected).
+#[test]
+fn each_incumbent_is_a_bar_of_its_own() {
+    let cand: Vec<f64> = (0..12u32)
+        .map(|i| 0.60 + 0.002 * f64::from(i % 3))
+        .collect();
+    let ch: Vec<f64> = (0..12)
+        .map(|i| if i % 2 == 0 { 0.70 } else { 0.45 })
+        .collect();
+    let live: Vec<f64> = (0..12)
+        .map(|i| if i % 2 == 0 { 0.45 } else { 0.70 })
+        .collect();
+    assert!((0..12).all(|i| cand[i] < ch[i].max(live[i])));
+    let e = eval(
+        true,
+        Some(&["a"]),
+        vec![head("a", origins(&cand, Some(&ch), Some(&live)))],
+    );
+    let d = decide(&e);
+    assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+    assert!(
+        d.reasons
+            .iter()
+            .any(|r| r.contains("vs champion") && r.contains("vs live")),
+        "{:?}",
+        d.reasons
+    );
+    // Beats the champion but not live: reject, naming live (the binding incumbent) first.
+    let up = [0.70, 0.72, 0.75, 0.71];
+    let base = [0.60, 0.65, 0.62, 0.66];
+    let above = [0.80, 0.81, 0.79, 0.83];
+    let d = decide(&eval(
+        true,
+        Some(&["a"]),
+        vec![head("a", origins(&up, Some(&base), Some(&above)))],
+    ));
+    assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    assert!(d.reasons[0].starts_with("a: E[Δ] -"), "{:?}", d.reasons);
+    assert!(d.reasons[0].contains("vs live"), "{:?}", d.reasons);
+    // Beats both, but live is scored on two blocks only: not judged.
+    let mut o = origins(&up, Some(&base), Some(&base));
+    o[2].live = None;
+    o[3].live = None;
+    let d = decide(&eval(true, Some(&["a"]), vec![head("a", o)]));
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
 }

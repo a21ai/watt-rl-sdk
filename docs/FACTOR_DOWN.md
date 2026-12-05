@@ -31,7 +31,8 @@ Remaining rule: one name lookup. Gate: list champions + teachers without an embe
 Invariant: **every score is rolling-origin and score-before-train: a model is scored only on rows after
 its lineage cutoff (max training cutoff over itself, its teachers, its champion, inherited transitively),
 on every origin since its cutoff; one decision rule compares the candidate's paired per-origin deltas vs
-the bar (`max(champion, live)` on shared heads) and promotes iff the posterior P(delta > 0) is high.**
+each incumbent (the champion on shared heads, live wherever scored), judged separately, and promotes iff
+the posterior expected improvement is > 0 against every one.**
 Power is then not a threshold: a thin head has a wide posterior and simply cannot win; more origins
 accumulate evidence instead of a reach-back cap.
 
@@ -133,8 +134,9 @@ API: `watt_train_schema::rolling` (`decide_posterior`, `origin_posterior`, `roll
 `OutcomeEval.origins: Vec<RollingOrigin {origin_ms, rows, candidate, champion?, live?}>` and
 `JobEval.lineage_cutoff_ms` (both omitted when unset). `decide` is unchanged and still gates.
 
-**Posterior.** Per judged head, the paired per-origin deltas `candidate - bar` (bar = `max(champion,
-live)` on a head the champion has, `live` on a head it lacks, empty with neither) under a Normal
+**Posterior.** Per judged head and incumbent, the paired per-origin deltas `candidate - incumbent`
+(the champion on a head it has, live wherever scored, none with neither; never a per-origin
+`max(champion, live)`, which biases the bar upward, see *Bar bias* below) under a Normal
 likelihood with the Jeffreys prior `p(μ,σ) ∝ 1/σ`: the mean delta is Student-t(n−1, mean(d),
 sd(d)/√n). There are no prior constants, and it is scale-invariant across metrics. It is proper only
 with n ≥ 2 non-constant deltas and has a mean only with n ≥ 3, so a thin head (or one whose
@@ -207,6 +209,21 @@ unscorable champion and an all-judged old win have no instance in the 207 (unit 
 **Switched:** `decide` is the posterior over block evidence, `one_promotion_per_sweep` the best
 posterior. Evals from writers without blocks (per-sync origins) hold until watt-train emits
 blocks; `decide` cannot cut blocks itself (no per-row scores in an eval).
+
+**Bar bias (2026-12-05).** The switch built deltas as `candidate - max(champion, live)` per block.
+`E[max(X,Y)] ≥ max(E[X], E[Y])`, more so the noisier the blocks, so candidates lost systematically:
+the first live sweep (watt-meta Meta `1796478043287`) rejected every job. Now each incumbent is a bar
+of its own: a head wins iff E[Δ] > 0 against every incumbent with a proper posterior, loses on
+E[Δ] ≤ 0 against any, and is not judged when one is too thin; the reason lists the binding (smallest)
+first; `one_promotion_per_sweep` ranks by it. Re-run on the 207 block evals, promotions biased → fixed:
+Ampere 0 → 1 (`1796459424428003` c0: `action` ties the champion (zero-variance deltas, not judged) and
+beats live by +2.09, which the max had turned into −1.70; `earn` wins vs the champion), Meta 0 → 2
+(`1796461317456001` c13-moe, `1796472696497001` c12: `margin` −4.32 / −8.73 vs the max is +0.04 / +2.16
+vs the champion and +59 / +27 vs live), Volta 2 → 2. The live sweep still rejects all five evals on
+the fixed rule, now on real losses: per-block `beats_incumbent_in_flight` AUC loses to live (−0.013 to
+−0.082 over 70 blocks; pooled AUC says the opposite, 0.759 vs 0.273: per-block AUC ranks within
+blocks only, and one-class blocks score 0.5 for everyone) and job 008's `margin` loses to the champion
+by −3631.
 
 Deleted at the switch, each with its replacement test (the bootstrap, `paired_lcb`, tape_builder reach-back rows: kept, see below):
 

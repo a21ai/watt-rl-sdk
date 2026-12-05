@@ -7,13 +7,16 @@
 //! after the cutoff in contiguous time blocks of `⌊√n⌋` rows ([`evidence_blocks`],
 //! [`RollingOrigin`]).
 //!
-//! **One decision rule** ([`decide`]). Per head the bar is the best scorable
-//! incumbent: `max(champion, live)` on a head the champion has, `live` on a head it does not (a
-//! head-set migration), nothing without either (bootstrap: an empty bar). The evidence is the
-//! paired per-origin delta `candidate - bar`; an origin where the bar is unscorable gives none.
-//! Promote iff the posterior expected paired improvement is `> 0` on the judged heads (and, when
-//! the champion shares heads, on one of those). No floor, cap or p-threshold: a thin head has
-//! too few origins for a proper posterior and neither wins nor loses.
+//! **One decision rule** ([`decide`]). Per head the bar is every scorable incumbent, each
+//! judged on its own: the champion on a head it has, live wherever live is scored, so live alone
+//! on a head the champion lacks (a head-set migration), nothing without either (bootstrap: an
+//! empty bar). The evidence against one incumbent is the paired per-origin delta
+//! `candidate - incumbent` over the origins where both are scored. A head wins iff the posterior
+//! expected paired improvement is `> 0` against every incumbent (the binding one: the smallest);
+//! it loses on `<= 0` against any. Never a per-origin `max(champion, live)`: the max of two noisy
+//! estimates biases the bar upward. Promote iff a judged head wins and none loses (and, when the
+//! champion shares heads, one of those wins). No floor, cap or p-threshold: a head too thin for
+//! a proper posterior against an incumbent neither wins nor loses.
 //!
 //! **The posterior.** Normal deltas with unknown mean and variance under the Jeffreys prior
 //! `p(μ, σ) ∝ 1/σ` (no prior constant: it is the scale-invariant reference prior, so a metric's
@@ -150,10 +153,12 @@ where
     best
 }
 
-/// A head's paired per-origin deltas against its bar, `None` when the head has no bar at all
-/// (no champion head and no live score anywhere). The second value: whether the bar includes
-/// the champion (the champion has the head).
-fn head_deltas(eval: &JobEval, o: &OutcomeEval) -> Option<(Vec<f64>, bool)> {
+/// A head's bar: one `(incumbent, paired per-origin deltas)` per incumbent it must beat, each
+/// over the origins where both sides are scored. The champion on a head it has (`shared`), live
+/// wherever live is scored; empty when the head has no bar at all (no champion head, no live).
+/// Each incumbent is judged on its own: a per-origin `max(champion, live)` would bias the bar
+/// upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so the noisier the blocks).
+fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<(&'static str, Vec<f64>)>, bool) {
     let scored = o.champion.is_some() || o.origins.iter().any(|r| r.champion.is_some());
     let shared = scored
         || (eval.champion_sha256.is_some()
@@ -161,31 +166,74 @@ fn head_deltas(eval: &JobEval, o: &OutcomeEval) -> Option<(Vec<f64>, bool)> {
                 .champion_heads
                 .as_ref()
                 .is_none_or(|h| h.contains(&o.name)));
+    let paired = |side: fn(&crate::spec::RollingOrigin) -> Option<f64>| {
+        o.origins
+            .iter()
+            .filter_map(|r| Some(r.candidate - side(r)?))
+            .collect()
+    };
+    let mut bars = Vec::new();
     if shared {
-        let d = o
-            .origins
-            .iter()
-            .filter_map(|r| Some(r.candidate - r.champion?.max(r.live.unwrap_or(f64::MIN))))
-            .collect();
-        return Some((d, true));
+        bars.push(("champion", paired(|r| r.champion)));
     }
-    let live = o.live.is_some() || o.origins.iter().any(|r| r.live.is_some());
-    live.then(|| {
-        let d = o
-            .origins
-            .iter()
-            .filter_map(|r| Some(r.candidate - r.live?))
-            .collect();
-        (d, false)
-    })
+    if o.live.is_some() || o.origins.iter().any(|r| r.live.is_some()) {
+        bars.push(("live", paired(|r| r.live)));
+    }
+    (bars, shared)
+}
+
+/// A head's verdict against its bar ([`head_bars`]).
+enum HeadVerdict {
+    /// Every incumbent's posterior is proper with `E[Δ] > 0`; the binding (smallest) `E[Δ]`.
+    Win(f64),
+    /// A proper `E[Δ] <= 0` against some incumbent.
+    Loss,
+    /// No loss, but some incumbent's evidence is too thin for a posterior.
+    Thin,
+}
+
+/// [`HeadVerdict`] of a head, and its evidence per incumbent for the reason: what decided first
+/// (on a loss or a win the binding incumbent, else the thin one).
+fn judge(bars: &[(&'static str, Vec<f64>)]) -> (HeadVerdict, String) {
+    let mut proper = Vec::new();
+    let mut thin = Vec::new();
+    for (who, d) in bars {
+        match origin_posterior(d) {
+            Some(p) => proper.push((who, p)),
+            None => thin.push(format!("{} paired evidence blocks vs {who}", d.len())),
+        }
+    }
+    proper.sort_by(|a, b| a.1.mean.total_cmp(&b.1.mean));
+    let v = match proper.first() {
+        Some((_, p)) if p.mean <= 0.0 => HeadVerdict::Loss,
+        _ if !thin.is_empty() => HeadVerdict::Thin,
+        Some((_, p)) => HeadVerdict::Win(p.mean),
+        None => HeadVerdict::Thin,
+    };
+    let mut parts: Vec<String> = proper
+        .iter()
+        .map(|(who, p)| {
+            format!(
+                "E[Δ] {:+.4} ± {:.4} vs {who} over {} origins",
+                p.mean, p.sd, p.origins
+            )
+        })
+        .collect();
+    // What decided first: the binding loss, else the thin evidence.
+    if matches!(v, HeadVerdict::Loss) {
+        parts.extend(thin);
+    } else {
+        parts.splice(0..0, thin);
+    }
+    (v, parts.join(", "))
 }
 
 /// The evaluation invariant's verdict on `eval` (module docs), from its
-/// [`OutcomeEval::origins`]. **Promote** when no judged head's expected improvement is `<= 0`,
-/// one is `> 0`, and (if the champion has any of the heads) one of the champion's heads is;
-/// **Hold** when nothing loses but the evidence is not there yet (more origins accumulate it);
-/// **Reject** on a loss, a leak, or a champion with no head to judge. A head with no candidate
-/// score has no paired delta (no evidence), like an unscorable incumbent. With
+/// [`OutcomeEval::origins`]. **Promote** when no judged head loses to an incumbent, one beats
+/// every incumbent it has, and (if the champion has any of the heads) one of the champion's
+/// heads does; **Hold** when nothing loses but the evidence is not there yet (more origins
+/// accumulate it); **Reject** on a loss, a leak, or a champion with no head to judge. A head with
+/// no candidate score has no paired delta (no evidence), like an unscorable incumbent. With
 /// no champion and no live score on any head the bar is empty: any finite candidate promotes
 /// (bootstrap; [`one_promotion_per_sweep`] keeps the best).
 #[must_use]
@@ -205,37 +253,28 @@ pub fn decide(eval: &JobEval) -> Decision {
             notes.push(format!("{}: no candidate score", o.name));
             continue;
         }
-        let Some((deltas, shared)) = head_deltas(eval, o) else {
+        let (bars, shared) = head_bars(eval, o);
+        if bars.is_empty() {
             notes.push(format!(
                 "{}: no bar (no champion head, no live score)",
                 o.name
             ));
             continue;
-        };
+        }
         judged += 1;
         shared_heads += usize::from(shared);
-        let bar = if shared {
-            "max(champion, live)"
-        } else {
-            "live"
-        };
-        match origin_posterior(&deltas) {
-            None => notes.push(format!(
-                "{}: not judged: {} paired evidence blocks vs {bar}, too few for a posterior",
-                o.name,
-                deltas.len()
+        match judge(&bars) {
+            (HeadVerdict::Thin, why) => notes.push(format!(
+                "{}: not judged: {why}, too few for a posterior",
+                o.name
             )),
-            Some(p) if p.mean <= 0.0 => reasons.push(format!(
-                "{}: E[Δ] {:+.4} ± {:.4} vs {bar} over {} origins is not > 0",
-                o.name, p.mean, p.sd, p.origins
-            )),
-            Some(p) => {
+            (HeadVerdict::Loss, why) => {
+                reasons.push(format!("{}: {why} is not > 0 on every bar", o.name))
+            }
+            (HeadVerdict::Win(_), why) => {
                 wins += 1;
                 shared_wins += usize::from(shared);
-                notes.push(format!(
-                    "{}: E[Δ] {:+.4} ± {:.4} vs {bar} over {} origins",
-                    o.name, p.mean, p.sd, p.origins
-                ));
+                notes.push(format!("{}: {why}", o.name));
             }
         }
     }
@@ -266,7 +305,8 @@ pub fn decide(eval: &JobEval) -> Decision {
 }
 
 /// One promotion per sweep under [`decide`]: of the `Promote`s, the best posterior
-/// promotes: the highest expected improvement on the primary head (the spec's first outcome);
+/// promotes: the highest binding expected improvement (the smallest over its incumbents) on the
+/// primary head (the spec's first outcome);
 /// with an empty bar (bootstrap), the highest mean primary score over its origins (else its
 /// aggregate score). Ties: the smaller `job_id`, then `candidate`. Every other `Promote`
 /// becomes `Hold` with [`crate::spec::SWEEP_RUNNER_UP_REASON`]. Returns the winner's index.
@@ -275,10 +315,17 @@ pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) ->
         let Some(o) = e.outcomes.first() else {
             return f64::NEG_INFINITY;
         };
-        match head_deltas(e, o) {
-            Some((d, _)) => origin_posterior(&d).map_or(f64::NEG_INFINITY, |p| p.mean),
-            None if o.origins.is_empty() => o.candidate,
-            None => o.origins.iter().map(|r| r.candidate).sum::<f64>() / o.origins.len() as f64,
+        let (bars, _) = head_bars(e, o);
+        if !bars.is_empty() {
+            return match judge(&bars).0 {
+                HeadVerdict::Win(m) => m,
+                HeadVerdict::Loss | HeadVerdict::Thin => f64::NEG_INFINITY,
+            };
+        }
+        if o.origins.is_empty() {
+            o.candidate
+        } else {
+            o.origins.iter().map(|r| r.candidate).sum::<f64>() / o.origins.len() as f64
         }
     };
     let winner = (0..evals.len().min(decisions.len()))
