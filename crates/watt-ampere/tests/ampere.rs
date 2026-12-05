@@ -48,7 +48,7 @@ fn builds_and_every_head_labels() {
     let (spec, tape) = watt_ampere::project(&ev, &[]).build_local(&dir).unwrap();
     assert_eq!(
         spec.head_names(),
-        ["thermal_trip", "owner_stop", "earn", "edge_alloc"]
+        ["thermal_trip", "owner_stop", "earn", "action"]
     );
     assert_eq!(spec.acts[0].choices.len(), 8);
     assert_eq!(
@@ -56,7 +56,7 @@ fn builds_and_every_head_labels() {
         format!("{:?}", Profile::EmergencyShed)
     );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
-    assert_eq!(spec.version_id(), "243e46ea9f0ab8e1");
+    assert_eq!(spec.version_id(), "708fe726fd77a099");
     for h in watt::label_summary(&spec, &ev, tape.last_ts_ms).unwrap() {
         assert!(h.labelled > 0 && h.warning.is_none(), "{h:?}");
     }

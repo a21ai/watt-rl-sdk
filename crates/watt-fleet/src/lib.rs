@@ -156,6 +156,19 @@ pub struct FleetEvent {
     pub sandbox_gpu_queue: Option<f32>,
     /// Revenue minus power cost minus the SLA wait price over the tick, in USD.
     pub net_usd: Option<f32>,
+    // The live edge agent's own logged output on an `AgentStep` (facts, not heuristics): its
+    // pick before the shields (`profile` is what was applied; `propensity` is the live
+    // model's probability of the applied profile) and its probability of each profile, from
+    // the champion's probability trailer, in `PROFILES` order.
+    pub live_profile: Option<Profile>,
+    pub p_full_mine: Option<f32>,
+    pub p_balanced: Option<f32>,
+    pub p_serve_first: Option<f32>,
+    pub p_efficiency_70: Option<f32>,
+    pub p_stealth_35: Option<f32>,
+    pub p_battery_eco: Option<f32>,
+    pub p_autonomous_disconnect: Option<f32>,
+    pub p_emergency_shed: Option<f32>,
 }
 
 /// Entity id of node `id`.
