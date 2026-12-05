@@ -245,14 +245,13 @@ struct Bar {
 /// there). `None` when no factor has a matched decision.
 fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[Vec<f64>; 2]> {
     let k = blocks.len() as f64;
-    let factors = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
     let mut out = [vec![0.0; blocks.len()], vec![0.0; blocks.len()]];
     let mut used = 0.0;
-    for f in 0..factors {
+    for (f, t) in factor_totals(blocks.iter().copied())
+        .into_iter()
+        .enumerate()
+    {
         let at = |b: &[ImportanceSums]| b.get(f).cloned().unwrap_or_default();
-        let t = blocks
-            .iter()
-            .fold(ImportanceSums::default(), |t, b| t.add(&at(b)));
         if t.sw <= 0.0 {
             continue;
         }
@@ -397,39 +396,22 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
     let mut thin = Vec::new();
     for b in bars {
         let (who, n) = (b.who, b.lower.len());
+        let txt = |op: &str, p: OriginPosterior| {
+            let (m, sd, k) = (p.mean, p.sd, p.origins);
+            (
+                m,
+                format!("E[Δ] {op}{m:+.4} ± {sd:.4} vs {who} over {k} origins"),
+            )
+        };
         match (origin_posterior(&b.lower), origin_posterior(&b.upper)) {
-            (Some(l), Some(u)) if l.mean <= u.mean && (l.mean > 0.0 || u.mean <= 0.0) => {
-                let (m, txt) = if l == u {
-                    let t = format!(
-                        "E[Δ] {:+.4} ± {:.4} vs {who} over {} origins",
-                        l.mean, l.sd, l.origins
-                    );
-                    (l.mean, t)
-                } else if u.mean <= 0.0 {
-                    let t = format!(
-                        "E[Δ] ≤ {:+.4} ± {:.4} vs {who} over {} origins",
-                        u.mean, u.sd, u.origins
-                    );
-                    (u.mean, t)
-                } else {
-                    let t = format!(
-                        "E[Δ] ≥ {:+.4} ± {:.4} vs {who} over {} origins",
-                        l.mean, l.sd, l.origins
-                    );
-                    (l.mean, t)
-                };
-                proper.push((m, txt));
+            (Some(l), Some(u)) if l == u => proper.push(txt("", l)),
+            (Some(l), Some(u)) if 0.0 < l.mean && l.mean <= u.mean => proper.push(txt("≥ ", l)),
+            (l, Some(u)) if u.mean <= 0.0 && l.is_none_or(|l| l.mean <= u.mean) => {
+                proper.push(txt("≤ ", u));
             }
             (Some(l), Some(u)) => thin.push(format!(
                 "E[Δ] in [{:+.4}, {:+.4}] vs {who} over {n} origins: {OPEN}",
                 l.mean, u.mean
-            )),
-            (_, Some(u)) if u.mean <= 0.0 => proper.push((
-                u.mean,
-                format!(
-                    "E[Δ] ≤ {:+.4} ± {:.4} vs {who} over {} origins",
-                    u.mean, u.sd, u.origins
-                ),
             )),
             _ => thin.push(format!("{n} paired evidence blocks vs {who}")),
         }
@@ -451,18 +433,24 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
     (v, parts.join(", "))
 }
 
-/// An act head's candidate support statistics over its evidence blocks, for the reason:
-/// per factor ESS and support, the binding (smallest) of each.
-fn support_note(o: &OutcomeEval) -> Option<String> {
+/// Per factor, one scorer's [`ImportanceSums`] pooled over `blocks` (each: one entry per factor).
+fn factor_totals<'a>(blocks: impl Iterator<Item = &'a [ImportanceSums]>) -> Vec<ImportanceSums> {
     let mut t: Vec<ImportanceSums> = Vec::new();
-    for r in &o.origins {
-        if t.len() < r.candidate_is.len() {
-            t.resize(r.candidate_is.len(), ImportanceSums::default());
+    for b in blocks {
+        if t.len() < b.len() {
+            t.resize(b.len(), ImportanceSums::default());
         }
-        for (a, x) in t.iter_mut().zip(&r.candidate_is) {
+        for (a, x) in t.iter_mut().zip(b) {
             *a = a.add(x);
         }
     }
+    t
+}
+
+/// An act head's candidate support statistics over its evidence blocks, for the reason:
+/// per factor ESS and support, the binding (smallest) of each.
+fn support_note(o: &OutcomeEval) -> Option<String> {
+    let t = factor_totals(o.origins.iter().map(|r| r.candidate_is.as_slice()));
     let min = |f: fn(&ImportanceSums) -> f64| t.iter().map(f).fold(f64::INFINITY, f64::min);
     (!t.is_empty()).then(|| {
         format!(

@@ -658,12 +658,19 @@ fn add_row(s: &mut ImportanceSums, matched: bool, p: f32, r: f32) {
 /// weight `1`, so `swr / sw` is the mean reward (the act's `live` score).
 #[must_use]
 pub fn act_live_sums(logged: &[ActLabel]) -> ImportanceSums {
+    live_sums(
+        logged
+            .iter()
+            .filter(|l| l.propensity > 0.0 && l.propensity.is_finite())
+            .map(|l| l.reward),
+    )
+}
+
+/// The logging policy's sums over the judged decisions' `rewards`: every weight `1`.
+fn live_sums(rewards: impl Iterator<Item = f32>) -> ImportanceSums {
     let mut s = ImportanceSums::default();
-    for l in logged
-        .iter()
-        .filter(|l| l.propensity > 0.0 && l.propensity.is_finite())
-    {
-        add_row(&mut s, true, 1.0, l.reward);
+    for r in rewards {
+        add_row(&mut s, true, 1.0, r);
     }
     s
 }
@@ -698,15 +705,13 @@ pub fn factored_sums<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
 pub fn factored_live_sums<L: std::borrow::Borrow<FactoredActLabel>>(
     logged: &[L],
 ) -> ImportanceSums {
-    let mut s = ImportanceSums::default();
-    for l in logged
-        .iter()
-        .map(L::borrow)
-        .filter(|l| factored_usable(None, l))
-    {
-        add_row(&mut s, true, 1.0, l.reward);
-    }
-    s
+    live_sums(
+        logged
+            .iter()
+            .map(L::borrow)
+            .filter(|l| factored_usable(None, l))
+            .map(|l| l.reward),
+    )
 }
 
 /// Judged rows of a SNIPS estimate ([`act_value`]): the decisions where the policy's choice is
@@ -753,27 +758,10 @@ pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>
     choices: &[C],
     logged: &[L],
 ) -> f64 {
-    // Per factor: (Σ w, Σ w·r).
-    let mut acc: Vec<(f64, f64)> = Vec::new();
-    for (c, l) in choices.iter().zip(logged) {
-        let (c, l) = (c.as_ref(), l.borrow());
-        if !factored_usable(Some(c), l) {
-            continue;
-        }
-        if acc.len() < c.len() {
-            acc.resize(c.len(), (0.0, 0.0));
-        }
-        let r = f64::from(l.reward);
-        for (f, ((c, a), p)) in c.iter().zip(&l.choices).zip(&l.propensities).enumerate() {
-            let w = weight(c == a, *p);
-            acc[f].0 += w;
-            acc[f].1 += w * r;
-        }
-    }
     let (mut n, mut s) = (0u32, 0.0f64);
-    for (sw, swr) in acc.into_iter().filter(|(sw, _)| *sw > 0.0) {
+    for t in factored_sums(choices, logged).iter().filter(|t| t.sw > 0.0) {
         n += 1;
-        s += swr / sw;
+        s += t.swr / t.sw;
     }
     ratio(s, f64::from(n))
 }
@@ -783,12 +771,8 @@ pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>
 /// act's `live` score on the candidate's rows. `NaN` when none is usable.
 #[must_use]
 pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> f64 {
-    let usable = logged
-        .iter()
-        .map(L::borrow)
-        .filter(|l| factored_usable(None, l));
-    let (n, s) = usable.fold((0u64, 0.0f64), |(n, s), l| (n + 1, s + f64::from(l.reward)));
-    ratio(s, n as f64)
+    let s = factored_live_sums(logged);
+    ratio(s.swr, s.sw)
 }
 
 /// Judged rows of a factored act ([`factored_value`]): the decisions with a usable per-factor
