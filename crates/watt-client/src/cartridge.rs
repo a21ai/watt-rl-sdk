@@ -988,4 +988,19 @@ mod tests {
         assert_eq!(m.artifacts.len(), 1);
         assert_eq!(m.to_json(), old, "round-trips without the field");
     }
+
+    #[test]
+    fn manifest_with_two_builds_and_obs_dims_writes_exactly() {
+        let sha = "a".repeat(64);
+        let text = format!(
+            "{{\"schema\":1,\"name\":\"l\",\"version\":\"1\",\"published_ms\":5,\"artifacts\":{{\
+             \"linux-x86_64\":{{\"key\":\"{k}\",\"sha256\":\"{sha}\",\"bytes\":1,\"kind\":\"other\"}},\
+             \"macos-aarch64\":{{\"key\":\"{k}\",\"sha256\":\"{sha}\",\"bytes\":1,\"kind\":\"other\"}}}},\
+             \"obs_dims\":{{\"a\":3,\"b\":40}}}}",
+            k = blob_key(&sha)
+        );
+        let m = CartridgeManifest::from_json(&text).unwrap();
+        assert_eq!((m.artifacts.len(), m.obs_dims.get("b")), (2, Some(&40)));
+        assert_eq!(m.to_json(), text);
+    }
 }

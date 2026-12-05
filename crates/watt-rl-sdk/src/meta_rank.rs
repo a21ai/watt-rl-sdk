@@ -149,16 +149,11 @@ pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
 /// an outcome given the config).
 pub const RUN_STARTED: &str = "RunStarted";
 /// The config act's decision point: one per run, right before its [`RUN_STARTED`] on the same
-/// entity at the same timestamp, carrying what the planner knows before choosing (the run
-/// context, hardware, dataset size, mode, the logged `propensity`) and the chosen `pick_<knob>`
-/// bins as the act's choice fields (masked out of the input at the decision), but none of the
-/// raw config knobs ([`RunRecord::input`]): the act head never reads its own choice, and at
-/// serve time ([`propose`]) the same event carries no config either.
+/// entity and timestamp, with the chosen `pick_<knob>` bins as the act's choice fields but no
+/// raw config knob ([`RunRecord::input`]): the act head never reads its own choice.
 pub const RUN_PROPOSED: &str = "RunProposed";
-/// The run-close kind: one per finished run, on its own entity, right after its last own
-/// record (its verdict, else its `Beat`), at the verdict's timestamp. Outcome windows close
-/// here (`until(RunEnded)`), so every finished run is labelled from its own outcome alone,
-/// whether or not its entity ever runs again; a run with no verdict yet has none (censored).
+/// The run-close kind: one per finished run, after its last own record. Outcome windows close
+/// here (`until(RunEnded)`); a run with no verdict yet has none (censored).
 pub const RUN_ENDED: &str = "RunEnded";
 const OTHER: &str = "Other";
 
@@ -309,11 +304,9 @@ impl RunRecord {
             .collect()
     }
 
-    /// The chooser's probability of this run's `pick_<knob>` choice among `variants` (the
-    /// knob's bins): its logged [`Self::pick_propensities`] entry, else from its
-    /// [`Self::candidate_draw`] the summed probability of the candidates whose `knob` bins to
-    /// the run's own bin (the marginal of the planner's draw). `None` without either, for an
-    /// unknown knob, or for a non-positive probability.
+    /// The chooser's probability of this run's `pick_<knob>` choice among `variants`: its
+    /// logged [`Self::pick_propensities`] entry, else the marginal of its
+    /// [`Self::candidate_draw`] on the run's bin. `None` without either or when non-positive.
     #[must_use]
     pub fn pick_propensity<S: AsRef<str>>(&self, knob: &str, variants: &[S]) -> Option<f64> {
         let ok = |p: &f64| p.is_finite() && *p > 0.0;
@@ -390,11 +383,8 @@ impl RunRecord {
     }
 
     /// The record as it reaches the model's input fields: itself, except a [`RUN_PROPOSED`]
-    /// record, whose raw config knobs (`hidden`, `layers`, `lr`, `epochs`, `moe_experts`,
-    /// `attn_every`, `arch` (read as `Other`), `sim`, the change `next`) and the run's
-    /// `gpu_minutes` (a cost of the chosen config) are cleared: the config is the act's choice
-    /// there and reaches the event only as its `pick_<knob>` fields ([`Self::picks`], from the
-    /// record itself). One implementation for [`Self::values`] and the facade `Run`.
+    /// record, whose raw config knobs, `next` and `gpu_minutes` are cleared (the config reaches
+    /// it only as its `pick_<knob>` fields). One implementation for [`Self::values`] and `Run`.
     #[must_use]
     pub fn input(&self) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
@@ -642,11 +632,7 @@ pub fn sample_factored(
             continue;
         }
         let greedy = argmax(s);
-        let raw = if f64::from(rng.next_f32()) < eps {
-            rng.next_usize(n)
-        } else {
-            greedy
-        };
+        let raw = crate::rank::epsilon_greedy(greedy, n, eps, rng).map_or(greedy, |(c, _)| c);
         let p = |c: usize| (1.0 - eps) * f64::from(u8::from(c == greedy)) + eps / n as f64;
         let eff = effective(j, raw, &picked);
         let pf = (0..n)
@@ -844,19 +830,8 @@ fn row_kind(row: &LedgerRow) -> &'static str {
     }
 }
 
-/// The job-level verdict kinds, strongest first: a job is `Promoted` when any of its rows
-/// promoted, else `Held` when any held, else `Rejected` when any was rejected, else
-/// `Evaluated` (scored without a promotion attempt, or a verdict with no kind of its own),
-/// else `RunFailed` (every row failed).
+/// The job-level verdict kinds, strongest first: the strongest kind among a job's rows.
 const JOB_KINDS: &[&str] = &["Promoted", "Held", "Rejected", "Evaluated", "RunFailed"];
-
-/// The rank of a row kind in [`JOB_KINDS`] (lower is stronger).
-fn strength(kind: &str) -> usize {
-    JOB_KINDS
-        .iter()
-        .position(|k| *k == kind)
-        .unwrap_or(JOB_KINDS.len())
-}
 
 /// Ledger rows (any order) as records in stream order: one run per [`run_key`] per model (a
 /// row without a job key is its own job), one decision point per job.
@@ -1112,7 +1087,10 @@ fn records_of(
             }
             h.fill(&mut started);
             let decider = rows_of()
-                .min_by_key(|r| strength(row_kind(r)))
+                .min_by_key(|r| {
+                    let rank = JOB_KINDS.iter().position(|k| *k == row_kind(r));
+                    rank.unwrap_or(JOB_KINDS.len())
+                })
                 .unwrap_or(first.row);
             let kind = row_kind(decider);
             let elo_delta =
