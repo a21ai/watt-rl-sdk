@@ -959,6 +959,18 @@ wire_object! {
         /// Labels off the most common value (number heads;
         /// [`crate::spec::OutcomeEval::off_mode`]). Omitted when unset.
         off_mode: Option<u64>,
+        /// Run context (raw identifiers, never hand factors): the machine the job ran on
+        /// (e.g. `aspen-005`). Omitted when unset.
+        node: Option<String>,
+        /// The compute device, free-form (e.g. `cuda RTX 4090`, `metal M1`). Omitted when unset.
+        device: Option<String>,
+        /// The trainer build that ran the job (e.g. a git sha). Omitted when unset.
+        trainer_build: Option<String>,
+        /// The simulator the job trained against, `<id>@<sha>` (e.g. `watt_fleet_sim@1a2b3c4`).
+        /// Omitted when unset.
+        simulator: Option<String>,
+        /// The training dataset's time span, last event minus first, in ms. Omitted when unset.
+        dataset_span_ms: Option<i64>,
     }
 }
 
@@ -1273,6 +1285,11 @@ impl LedgerRow {
             teacher: None,
             positives: None,
             off_mode: None,
+            node: None,
+            device: None,
+            trainer_build: None,
+            simulator: None,
+            dataset_span_ms: None,
         }
     }
 

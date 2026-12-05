@@ -34,6 +34,13 @@
 //! [`HARDWARE`] and [`NEXT_CONFIGS`]. The facade's `watt::ledger::Run` (a derived event with
 //! those variants, in that order) is built from it, and [`RunRecord::event`] encodes it through
 //! a spec's event schema exactly as the derive encodes the `Run`.
+//!
+//! Run context. Every record also carries its run's raw context from the job's rows
+//! (`LedgerRow::node`, `device`, `spec_version`, `trainer_build`, `simulator`: the first row
+//! that has each) and `dataset_span_ms` (a number slot). No hand factor and no "changed" flag:
+//! the identifiers reach the model as the event's `text` embedding ([`context_embedding`]), a
+//! deterministic hashed code computed here with no embedder call, so identical identifiers
+//! share an embedding and a change of any one of them is visible at the next `RunStarted`.
 
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
@@ -67,6 +74,66 @@ pub const MODES: &[&str] = &["Wt02", "PpoCabi", "Other"];
 pub const HARDWARE: &[&str] = &["Rtx4090", "M3Max", "Other"];
 /// Config changes from a model's previous run (the `next_config` act's choices).
 pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeOn", "SwaOff"];
+
+/// The run-context identifiers, in [`context_embedding`]'s block order.
+pub const CONTEXT_KEYS: [&str; 5] = [
+    "node",
+    "device",
+    "spec_version",
+    "trainer_build",
+    "simulator",
+];
+/// Embedding dims per context identifier (one ±1 sign per hash bit).
+pub const CONTEXT_BLOCK: usize = 32;
+/// The `text` width of the ledger stream: one block per [`CONTEXT_KEYS`] entry.
+pub const CONTEXT_DIM: usize = CONTEXT_KEYS.len() * CONTEXT_BLOCK;
+/// The embedding's dequantization scale: a set dim reads `±127 · scale = ±1`.
+pub const CONTEXT_SCALE: f32 = 1.0 / 127.0;
+
+/// The run-context identifiers (in [`CONTEXT_KEYS`] order) as the `text` embedding:
+/// [`CONTEXT_DIM`] `i8` values, dequantized by [`CONTEXT_SCALE`].
+///
+/// Each identifier owns one [`CONTEXT_BLOCK`]-wide block: `h = mix(fnv1a_64("<key>=<value>"))`
+/// (the value trimmed; `mix` the splitmix64 finalizer, so every bit depends on every byte), dim
+/// `j` of the block `+127` when bit `j` of `h` is set, else `-127`. An absent (or empty)
+/// identifier leaves its block `0`: no contribution through the model's linear text
+/// projection (`deq(emb)·W_txt`), exactly a missing value, as a missing slot reads `0`.
+///
+/// Why hashed and not a text embedder: the embedder is a Watt service call, and a sync (and
+/// the shadow ranker's replay) must encode the same rows to the same bytes offline. A random
+/// ±1 code per distinct identifier is what a learned per-identifier vector needs: equal
+/// strings share it, two different ones are near-orthogonal (expected cosine 0, sd
+/// `1/√32`), so the projection can learn each node's, build's or simulator's effect (and, from
+/// the stream, the effect of a change) with no hand factor. Why one block per key, not one
+/// string of `key=value` lines: the event has one `text` field, and hashing the joined string
+/// would give every combination an unrelated code; per-key blocks keep a node's code the same
+/// across builds. Why always [`CONTEXT_DIM`] wide (all `0` when every identifier is absent):
+/// the spec's `text` width is fixed, so history without context and history with it build
+/// the same spec.
+#[must_use]
+pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
+    use watt_train_schema::hash::{fnv1a_extend, FNV_OFFSET};
+    let mut out = vec![0i8; CONTEXT_DIM];
+    for ((key, id), block) in CONTEXT_KEYS
+        .iter()
+        .zip(ids)
+        .zip(out.as_chunks_mut::<CONTEXT_BLOCK>().0)
+    {
+        let Some(id) = id.map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let h = fnv1a_extend(fnv1a_extend(FNV_OFFSET, key.as_bytes()), b"=");
+        let mut h = fnv1a_extend(h, id.as_bytes());
+        // splitmix64's finalizer.
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        for (j, q) in block.iter_mut().enumerate() {
+            *q = if (h >> j) & 1 == 1 { 127 } else { -127 };
+        }
+    }
+    out
+}
 
 /// The decision-point kind.
 pub const RUN_STARTED: &str = "RunStarted";
@@ -143,9 +210,49 @@ pub struct RunRecord {
     pub train_loss: Option<f64>,
     pub val_metric: Option<f64>,
     pub wall_ms: Option<f64>,
+    /// The training dataset's time span in ms (`LedgerRow::dataset_span_ms`, the first of the
+    /// job's rows that has one): a number slot, appended after `wall_ms`.
+    pub dataset_span_ms: Option<i64>,
+    /// Run context, raw (the first of the job's rows that has each; module docs): the
+    /// machine, the compute device, the spec version, the trainer build and the simulator
+    /// (`<id>@<sha>`). No slots: they reach the model as the `text` embedding
+    /// ([`Self::context_embedding`]).
+    pub node: Option<String>,
+    pub device: Option<String>,
+    pub spec_version: Option<String>,
+    pub trainer_build: Option<String>,
+    pub simulator: Option<String>,
 }
 
 impl RunRecord {
+    /// The run-context identifiers, in [`CONTEXT_KEYS`] order.
+    #[must_use]
+    pub fn context(&self) -> [Option<&str>; 5] {
+        [
+            self.node.as_deref(),
+            self.device.as_deref(),
+            self.spec_version.as_deref(),
+            self.trainer_build.as_deref(),
+            self.simulator.as_deref(),
+        ]
+    }
+
+    /// The record's `text` embedding ([`context_embedding`] of [`Self::context`]).
+    #[must_use]
+    pub fn context_embedding(&self) -> Vec<i8> {
+        context_embedding(self.context())
+    }
+
+    /// Copy `other`'s run context (the identifiers and `dataset_span_ms`).
+    pub fn set_context(&mut self, other: &Self) {
+        self.dataset_span_ms = other.dataset_span_ms;
+        self.node.clone_from(&other.node);
+        self.device.clone_from(&other.device);
+        self.spec_version.clone_from(&other.spec_version);
+        self.trainer_build.clone_from(&other.trainer_build);
+        self.simulator.clone_from(&other.simulator);
+    }
+
     /// The config knobs a record carries, as [`ConfigFeatures`] (enough for the change from
     /// it).
     #[must_use]
@@ -199,12 +306,18 @@ impl RunRecord {
             train_loss: None,
             val_metric: None,
             wall_ms: None,
+            dataset_span_ms: None,
+            node: None,
+            device: None,
+            spec_version: None,
+            trainer_build: None,
+            simulator: None,
         }
     }
 
     /// The field values by name, in the facade `Run`'s field order.
     #[must_use]
-    pub fn values(&self) -> [(&'static str, Value<'static>); 25] {
+    pub fn values(&self) -> [(&'static str, Value<'static>); 26] {
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
@@ -234,11 +347,12 @@ impl RunRecord {
             ("train_loss", n(self.train_loss)),
             ("val_metric", n(self.val_metric)),
             ("wall_ms", n(self.wall_ms)),
+            ("dataset_span_ms", n(self.dataset_span_ms.map(|x| x as f64))),
         ]
     }
 
     /// The record as an event of a spec built from `watt::ledger::Run` (its `events` schema),
-    /// encoded as the derive encodes the `Run`.
+    /// encoded as the derive encodes the `Run`, its run context as the `text` embedding.
     ///
     /// # Errors
     /// A schema that is not the ledger stream's (see [`DynEvent::new`]).
@@ -251,7 +365,7 @@ impl RunRecord {
             &self.values(),
         )?;
         e.group = self.model.group_id();
-        Ok(e)
+        Ok(e.with_text(CONTEXT_SCALE, &self.context_embedding()))
     }
 }
 
@@ -392,7 +506,8 @@ fn strength(kind: &str) -> usize {
 ///
 /// A run has one row per capability (each judged head) but is one decision: one `RunStarted`
 /// with the config of its first row that has a parseable job (else its first row), the first
-/// logged `propensity` and `hardware`, and the run's `gpu_minutes` (the max over its rows, as
+/// logged `propensity`, `hardware` and run context (each identifier and `dataset_span_ms`
+/// from the first row that has it), and the run's `gpu_minutes` (the max over its rows, as
 /// [`outcomes_from_rows`]). Its completion follows at its last row's timestamp: one verdict
 /// record of the run-level kind ([`JOB_KINDS`]: `Promoted` if any row promoted, else `Held`,
 /// else `Rejected`, else `Evaluated`, else `RunFailed`) carrying the `score` of the first row
@@ -565,6 +680,12 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
                     .and_then(|h| pick(HARDWARE, h))
                     .unwrap_or(OTHER),
                 propensity: rows_of().find_map(|r| r.propensity),
+                dataset_span_ms: rows_of().find_map(|r| r.dataset_span_ms),
+                node: rows_of().find_map(|r| r.node.clone()),
+                device: rows_of().find_map(|r| r.device.clone()),
+                spec_version: rows_of().find_map(|r| r.spec_version.clone()),
+                trainer_build: rows_of().find_map(|r| r.trainer_build.clone()),
+                simulator: rows_of().find_map(|r| r.simulator.clone()),
                 ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
             };
             if let Some(c) = job_of(first.row).1 {
@@ -682,7 +803,7 @@ fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
 ///
 /// `ledger`: the rows the heuristic plans from (any order, every model): `model`'s records
 /// ([`records`]) are its history, and the candidate events carry the heuristic's fields
-/// ([`rank_candidates`] over [`outcomes_from_rows`]`(ledger)`), its hardware and the change from
+/// ([`rank_candidates`] over [`outcomes_from_rows`]`(ledger)`), its hardware, run context and the change from
 /// its last run.
 ///
 /// `spec` is the ledger stream's current spec (events are encoded in its layout);
@@ -820,6 +941,8 @@ impl<'a> Shadow<'a> {
                 let mut r = RunRecord::started(&last.model, last_ts + 1, c, Some(&prev));
                 r.entity.clone_from(&last.entity);
                 r.hardware = last.hardware;
+                // The candidate runs where the model last ran: the best guess of its context.
+                r.set_context(last);
                 r.gpu_minutes = s.map(|s| s.gpu_minutes);
                 heuristic(&self.outcomes, &self.margins, c).fill(&mut r);
                 r.event(&self.spec.events).ok()

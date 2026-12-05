@@ -836,7 +836,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     let ev = runs(&rows);
     let dir = tmp("dyn_events");
     let (spec, _) = per_run(&ev).build_local(&dir).unwrap();
-    assert_eq!(spec.events, watt_rl_sdk::event::schema_of::<Run>(0));
+    // The `text` field is the run context, always CONTEXT_DIM wide (the synthetic ledger has
+    // none: every block 0).
+    assert_eq!(
+        spec.events,
+        watt_rl_sdk::event::schema_of::<Run>(meta_rank::CONTEXT_DIM)
+    );
     // The category lists are the derived enums'.
     use watt::Category;
     assert_eq!(Kind::VARIANTS, meta_rank::KINDS);
@@ -863,6 +868,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         d.encode(&mut dyn_slot);
         let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(b(&dyn_slot), b(&slot), "{r:?}");
+        assert_eq!(d.text(), run.text(), "{r:?}");
         assert_eq!(
             (d.entity, d.ts_ms, d.kind),
             (run.entity(), run.ts_ms(), run.kind())
@@ -895,6 +901,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // the curves cleared and those 4 slots dropped the old pin still holds; then from
     // (1293, 0x397a_3c83_8aee_6b63) by the 120 appended `RunEnded` events (one per run, after
     // its verdict / `Beat`, at the verdict's timestamp): without them the old pin still holds.
+    // Then from (1413, 0x8291_5188_0954_44f2) by the appended `dataset_span_ms` slot (0 here:
+    // the synthetic ledger has no run context); with it dropped the old pin still holds.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -904,7 +912,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0x8291_5188_0954_44f2));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xf667_5e2f_3626_31f2));
+    assert_eq!((ev.len(), pin(&ev, 1)), (1413, 0x8291_5188_0954_44f2));
     let unended = |ev: &[Run]| -> Vec<Run> {
         ev.iter()
             .filter(|e| e.kind != Kind::RunEnded)
@@ -912,13 +921,13 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             .collect()
     };
     assert_eq!(
-        (unended(&ev).len(), pin(&unended(&ev), 0)),
+        (unended(&ev).len(), pin(&unended(&ev), 1)),
         (1293, 0x397a_3c83_8aee_6b63)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
     let old = unended(&runs(&flat));
-    assert_eq!((old.len(), pin(&old, 4)), (267, 0xf887_6904_e777_e892));
+    assert_eq!((old.len(), pin(&old, 5)), (267, 0xf887_6904_e777_e892));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1606,5 +1615,167 @@ fn meta_scores_read_a_packed_history() {
     assert!(s.iter().any(|v| *v != s[0]), "{s:?}");
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, alpha).unwrap();
     assert_eq!(f(&candidates), s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The run context: raw identifiers from the job's rows reach every event of the run as the
+/// `text` embedding (a hashed code per identifier, no embedder call) and `dataset_span_ms` as
+/// a slot. Identical identifiers encode identically, a changed `trainer_build` or
+/// `spec_version` changes exactly its block at the next `RunStarted`, absent ones encode as
+/// missing (`0`), and the rest of the stream is what it was without them.
+#[test]
+fn run_context_is_a_hashed_text_embedding() {
+    use watt::Event as _;
+    use watt_rl_sdk::meta_rank::{
+        context_embedding, records, CONTEXT_BLOCK, CONTEXT_DIM, CONTEXT_KEYS, CONTEXT_SCALE,
+    };
+    // The code itself: deterministic, trimmed, one block per key, absent / empty = 0.
+    let ids = [
+        Some("aspen-005"),
+        Some("cuda RTX 4090"),
+        Some("836b1d2c503b895c"),
+        Some("b1"),
+        Some("watt_fleet_sim@1a2b3c4"),
+    ];
+    let e = context_embedding(ids);
+    assert_eq!(e.len(), CONTEXT_DIM);
+    assert_eq!(e, context_embedding(ids));
+    assert!(e.iter().all(|q| q.abs() == 127));
+    let mut padded = ids;
+    padded[0] = Some(" aspen-005 ");
+    assert_eq!(context_embedding(padded), e);
+    assert!(context_embedding([None; 5]).iter().all(|q| *q == 0));
+    let mut empty = ids;
+    empty[1] = Some("");
+    let blank = context_embedding(empty);
+    assert!(blank[CONTEXT_BLOCK..2 * CONTEXT_BLOCK]
+        .iter()
+        .all(|q| *q == 0));
+    assert_eq!(blank[..CONTEXT_BLOCK], e[..CONTEXT_BLOCK]);
+    // The same value under another key is another code (the key is hashed in).
+    let mut swapped = [None; 5];
+    swapped[1] = ids[0];
+    assert_ne!(
+        context_embedding(swapped)[CONTEXT_BLOCK..2 * CONTEXT_BLOCK],
+        e[..CONTEXT_BLOCK]
+    );
+    let block = |v: &[i8], key: &str| {
+        let k = CONTEXT_KEYS.iter().position(|x| *x == key).unwrap();
+        v[k * CONTEXT_BLOCK..(k + 1) * CONTEXT_BLOCK].to_vec()
+    };
+
+    // Alpha: full context, trainer build `b1` then `b2` from day 20. Beta: its spec version
+    // changes at day 10. Gamma: none (old history).
+    let base = synthetic();
+    let mut rows = base.clone();
+    for r in &mut rows {
+        let day = r.generation.unwrap();
+        match r.model.as_str() {
+            "Alpha" => {
+                r.node = Some("aspen-005".into());
+                r.device = Some("cuda RTX 4090".into());
+                r.spec_version = Some("s1".into());
+                r.trainer_build = Some(if day < 20 { "b1" } else { "b2" }.into());
+                r.simulator = Some("watt_fleet_sim@1a2b3c4".into());
+                r.dataset_span_ms = Some(30 * 86_400_000);
+            }
+            "Beta" => r.spec_version = Some(if day < 10 { "s1" } else { "s2" }.into()),
+            _ => {}
+        }
+    }
+    // The wire: omitted when unset, round-trips when set.
+    assert!(!base[0].to_json().contains("\"node\""));
+    let alpha = rows.iter().find(|r| r.model == "Alpha").unwrap();
+    let back = parse_ledger_rows(&ledger_json(std::slice::from_ref(alpha))).unwrap();
+    assert_eq!(back[0], *alpha);
+    assert_eq!(back[0].dataset_span_ms, Some(30 * 86_400_000));
+
+    let (before, ev) = (runs(&base), runs(&rows));
+    assert_eq!(before.len(), ev.len());
+    let slot = |e: &Run| {
+        let mut s = vec![0f32; Run::OBS_DIM];
+        e.encode(&mut s);
+        s
+    };
+    for (a, b) in before.iter().zip(&ev) {
+        // Absent context is missing: a zero code, no span.
+        assert_eq!(a.context, (CONTEXT_SCALE, vec![0; CONTEXT_DIM]));
+        assert_eq!(a.dataset_span_ms, None);
+        // Everything but the context is what it was.
+        assert_eq!(
+            (a.entity.as_str(), a.ts_ms, a.kind),
+            (b.entity.as_str(), b.ts_ms, b.kind)
+        );
+        let (sa, sb) = (slot(a), slot(b));
+        assert_eq!(sa[..Run::OBS_DIM - 1], sb[..Run::OBS_DIM - 1]);
+        match b.model.as_str() {
+            "p-a/Alpha" => {
+                assert_eq!(b.dataset_span_ms, Some(30 * 86_400_000));
+                assert!(sb[Run::OBS_DIM - 1] > 0.0);
+                assert_eq!(b.node.as_deref(), Some("aspen-005"));
+                assert_eq!(b.text().unwrap().1.len(), CONTEXT_DIM);
+            }
+            "p-b/Beta" => {
+                assert_eq!(sb[Run::OBS_DIM - 1], 0.0);
+                // Only its spec_version block is set.
+                let c = &b.context.1;
+                assert!(block(c, "spec_version").iter().all(|q| *q != 0));
+                assert!(block(c, "node").iter().all(|q| *q == 0));
+            }
+            _ => assert_eq!(b.context, a.context),
+        }
+    }
+    // Per model, each RunStarted against the previous: the code changes exactly when (and
+    // only in the block where) an identifier changed.
+    let started = |m: &str| -> Vec<&Run> {
+        ev.iter()
+            .filter(|e| e.kind == Kind::RunStarted && e.model == m)
+            .collect()
+    };
+    for (m, key, at) in [
+        ("p-a/Alpha", "trainer_build", "b2"),
+        ("p-b/Beta", "spec_version", "s2"),
+    ] {
+        let s = started(m);
+        let mut changes = 0;
+        for w in s.windows(2) {
+            let (p, n) = (&w[0].context.1, &w[1].context.1);
+            let changed = (w[0].trainer_build.as_deref(), w[0].spec_version.as_deref())
+                != (w[1].trainer_build.as_deref(), w[1].spec_version.as_deref());
+            assert_eq!(p != n, changed, "{m}");
+            if changed {
+                changes += 1;
+                assert_ne!(block(p, key), block(n, key));
+                for other in CONTEXT_KEYS.iter().filter(|k| **k != key) {
+                    assert_eq!(block(p, other), block(n, other), "{m} {other}");
+                }
+                let now = if key == "trainer_build" {
+                    w[1].trainer_build.as_deref()
+                } else {
+                    w[1].spec_version.as_deref()
+                };
+                assert_eq!(now, Some(at));
+            }
+        }
+        assert_eq!(changes, 1, "{m}");
+    }
+    // Identical identifiers encode identically, across models too.
+    let a0 = started("p-a/Alpha")[0];
+    let b0 = started("p-b/Beta")[0];
+    assert_eq!(
+        block(&a0.context.1, "spec_version"),
+        block(&b0.context.1, "spec_version")
+    );
+    // The spec's event encoding carries the same code as the derive.
+    let dir = tmp("context");
+    let (spec, tape) = per_run(&ev).build_local(&dir).unwrap();
+    assert_eq!(spec.events.emb_dim as usize, CONTEXT_DIM);
+    assert_eq!(tape.n_records(), ev.len() as u64);
+    for (r, e) in records(&rows).iter().zip(&ev) {
+        assert_eq!(r.event(&spec.events).unwrap().text(), e.text());
+    }
+    // One spec with or without context in the history (the text width is fixed).
+    let (plain, _) = per_run(&before).build_local(&dir.join("plain")).unwrap();
+    assert_eq!(plain.version_id(), spec.version_id());
     let _ = std::fs::remove_dir_all(&dir);
 }

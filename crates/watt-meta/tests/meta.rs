@@ -44,10 +44,30 @@ fn builds_and_every_head_labels() {
     // from fcee3764c6b03717 by `.explore(0.3)`: the planner's sweep epsilon as data
     // (`explore_eps`); tape and heads unchanged. Then from ca819e6f5a13fd4e by the next_config
     // reward: Elo gain only (elo_delta, was elo_per_gpu_min: GPU minutes are not comparable
-    // across hardware; owner's reward).
-    assert_eq!(spec.version_id(), "626767a0867388dd");
+    // across hardware; owner's reward). Then from 626767a0867388dd by the run context: the
+    // `dataset_span_ms` slot (a model input, appended after `wall_ms`: 35 to 36 slots, 26 to 27
+    // columns) and the `text` field, CONTEXT_DIM (160) wide: the raw identifiers `node`,
+    // `device`, `spec_version`, `trainer_build`, `simulator` as a hashed code
+    // (`meta_rank::context_embedding`). The text width is fixed, so this spec is the same
+    // whether or not the history carries any context (checked below).
+    assert_eq!(spec.version_id(), "6e787e8851ff3be7");
     assert_eq!(spec.explore_eps, Some(0.3));
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 26));
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (36, 27));
+    assert_eq!(
+        spec.events.emb_dim as usize,
+        watt_rl_sdk::meta_rank::CONTEXT_DIM
+    );
+    let mut with_context = synthetic();
+    for r in &mut with_context {
+        r.node = Some("aspen-005".into());
+        r.trainer_build = Some("b1".into());
+        r.dataset_span_ms = Some(86_400_000);
+    }
+    let dir2 = dir.join("context");
+    let (ctx_spec, _) = watt_meta::project(&runs(&with_context))
+        .build_local(&dir2)
+        .unwrap();
+    assert_eq!(ctx_spec.version_id(), spec.version_id());
     assert!(
         spec.target_warnings().is_empty(),
         "{:?}",
@@ -219,8 +239,12 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         "train_loss",
         "val_metric",
         "wall_ms",
+        "dataset_span_ms",
+        "text",
     ];
     let e = &mut gen2.events;
+    // Gen 2 read no text (the run context came later).
+    e.emb_dim = 0;
     e.kinds
         .retain(|k| k != "Beat" && k != "EpochEnd" && k != "RunEnded");
     e.fields.retain(|f| !later.contains(&f.name.as_str()));
@@ -239,8 +263,9 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     assert_eq!((gen2.events.obs_dim, gen2.input_schema().dim), (29, 29));
     // Pinned: the fixture spec itself must not drift. Moved from 26ca3c54116f9fe9 only by
     // today's `schema_hash` it copies (the appended `RunEnded` kind); kinds, slots and heads
-    // are unchanged.
-    assert_eq!(gen2.version_id(), "8cd64737f29da270");
+    // are unchanged. Then from 8cd64737f29da270 only by today's `schema_hash` (the appended
+    // `dataset_span_ms` field; the fixture drops it and the `text` field: Gen 2 read neither).
+    assert_eq!(gen2.version_id(), "10a198217a16173d");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),

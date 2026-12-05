@@ -21,6 +21,13 @@
 //! verdict (which moves up to `points + 1` ms past its last row to make room): raw in-flight
 //! signal, never visible at its own decision point.
 //!
+//! Every event also carries its run's raw context from the job's rows: the identifiers
+//! `node`, `device`, `spec_version`, `trainer_build` and `simulator` (`<id>@<sha>`) reach the
+//! model as the `text` embedding ([`watt_rl_sdk::meta_rank::context_embedding`]: a
+//! deterministic hashed code, identical identifiers share it, no embedder call), and
+//! `dataset_span_ms` is a number slot. No hand factor and no "changed" flag: hardware and
+//! context effects are the model's to learn.
+//!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
 //! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
 
@@ -159,6 +166,26 @@ pub struct Run {
     pub train_loss: Option<f64>,
     pub val_metric: Option<f64>,
     pub wall_ms: Option<f64>,
+    /// The training dataset's time span in ms (`LedgerRow::dataset_span_ms`). A model input,
+    /// appended after `wall_ms`: the other slots never move.
+    pub dataset_span_ms: Option<i64>,
+    /// Run context, raw (`LedgerRow::node` etc.): no slots, carried for reading; the model
+    /// sees them through [`Self::context`].
+    #[watt(skip)]
+    pub node: Option<String>,
+    #[watt(skip)]
+    pub device: Option<String>,
+    #[watt(skip)]
+    pub spec_version: Option<String>,
+    #[watt(skip)]
+    pub trainer_build: Option<String>,
+    #[watt(skip)]
+    pub simulator: Option<String>,
+    /// The run context as the `text` embedding (`(scale, i8 values)`,
+    /// [`watt_rl_sdk::meta_rank::context_embedding`]): always
+    /// [`watt_rl_sdk::meta_rank::CONTEXT_DIM`] wide, an absent identifier's block `0`.
+    #[watt(text)]
+    pub context: (f32, Vec<i8>),
 }
 
 /// The variant of `C` named `name` (a [`RunRecord`] category), else `other`.
@@ -198,6 +225,13 @@ impl From<&RunRecord> for Run {
             train_loss: r.train_loss,
             val_metric: r.val_metric,
             wall_ms: r.wall_ms,
+            dataset_span_ms: r.dataset_span_ms,
+            node: r.node.clone(),
+            device: r.device.clone(),
+            spec_version: r.spec_version.clone(),
+            trainer_build: r.trainer_build.clone(),
+            simulator: r.simulator.clone(),
+            context: (watt_rl_sdk::meta_rank::CONTEXT_SCALE, r.context_embedding()),
         }
     }
 }
