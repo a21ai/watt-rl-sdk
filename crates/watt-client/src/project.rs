@@ -389,7 +389,7 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
     /// Build the tape under `dir` and its spec, with no network.
     ///
     /// # Errors
-    /// See [`BuiltTape::build_with_global`] and [`Self::spec`].
+    /// See [`BuiltTape::build_powered`] and [`Self::spec`].
     pub fn build_local(self, dir: &Path) -> Result<(ProjectSpec, BuiltTape), String> {
         let rest = Project {
             project: self.project,
@@ -404,15 +404,15 @@ impl<'a, E: Event + 'a, I: IntoIterator<Item = &'a E>, G: GlobalEvents<'a, E>> P
             latency_us: self.latency_us,
             work_dir: self.work_dir,
         };
-        let tape = BuiltTape::build_with_global(
+        // The split moves back for power on the spec's own labels (`BuiltTape::build_powered`).
+        BuiltTape::build_powered(
             &rest.project,
             &rest.model,
             self.events,
             self.global.into_events(),
             dir,
-        )?;
-        let spec = rest.spec::<E>(tape.emb_dim)?;
-        Ok((spec, tape))
+            |emb_dim| rest.spec::<E>(emb_dim),
+        )
     }
 
     /// Hand the project to Watt: spec to R2 + Watt, tape to R2, `DatasetEvent` to Watt.

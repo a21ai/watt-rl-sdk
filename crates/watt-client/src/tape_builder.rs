@@ -7,9 +7,16 @@
 //!    text embedding, `stream_id` = kind, `tenant_id` = `mind::tenant_id` of the entity (the
 //!    runtime's fold; 0 and flag `GLOBAL` for global events), `#[watt(group)]` = flag `HAS_GROUP`
 //!    and `group_id`, no actions. Exact duplicate events are dropped.
-//! 2. Split by day, newest last (derived, no knobs): the newest days holding at least
-//!    [`LOCKBOX_FRACTION`] of records are the lockbox; the newest remaining days holding at least
-//!    [`VAL_FRACTION`] of the rest are validation (`val_from_ms`).
+//! 2. Split by day, newest last (derived, no knobs), at one global time cutoff per split (never
+//!    per entity: a later run of another entity in train would leak shared streams): the
+//!    newest days holding at least [`LOCKBOX_FRACTION`] of records are the lockbox; the newest
+//!    remaining days holding at least [`VAL_FRACTION`] of the rest are validation
+//!    (`val_from_ms`). With the spec ([`BuiltTape::build_powered`]) each cutoff moves back,
+//!    a day at a time up to [`MAX_SPLIT_FRACTION`], until the window has power: at least
+//!    [`MIN_SPLIT_ENTITIES`] entities (or all of them) and, for every outcome head the capped
+//!    window can power, [`MIN_POWER_ROWS`] labels of each class (bool) or off the most common
+//!    value (number). Heads the cap cannot power are recorded as underpowered (`decide` then
+//!    does not judge them). The cutoffs and why are in [`BuiltTape::split_note`].
 //! 3. [`BuiltTape::publish`]: the lockbox is sealed in R2 (local copies removed), train + val
 //!    are published, a [`DatasetEvent`] carrying the spec version is posted to Watt.
 
@@ -33,6 +40,11 @@ use crate::r2_store::ContentStore;
 pub const LOCKBOX_FRACTION: f64 = 0.15;
 /// Share of the remaining records validation holds (newest whole days before the lockbox).
 pub const VAL_FRACTION: f64 = 0.15;
+/// Most a power-extended lockbox (of all records) or validation split (of the rest) holds.
+pub const MAX_SPLIT_FRACTION: f64 = 0.35;
+/// Fewest distinct entities a power-extended split aims for (or every entity, when fewer).
+pub const MIN_SPLIT_ENTITIES: usize = 5;
+pub use watt_rl_sdk::schema::score::MIN_POWER_ROWS;
 /// Scrub policy recorded in the dataset manifest: derived numeric slots and embeddings.
 pub const SCRUB_POLICY: &str = "wt02-event-slot-tape-no-pii-v1";
 
@@ -64,6 +76,10 @@ pub struct BuiltTape {
     pub emb_dim: usize,
     pub first_ts_ms: i64,
     pub last_ts_ms: i64,
+    /// How the cutoffs were chosen (`lockbox_from=<ms>:<why>|val_from=<ms>:<why>`), recorded in
+    /// the lockbox's `split_def`. `why` is `fraction`, `power(<heads>)` (moved back for those
+    /// heads), or `cap` with `underpowered(<heads>)`.
+    pub split_note: String,
 }
 
 /// Buffered events, columnar, in input order (entity events first, then global events).
@@ -121,6 +137,42 @@ impl BuiltTape {
         global: impl IntoIterator<Item = &'a E>,
         dir: &Path,
     ) -> Result<Self, String> {
+        Self::build_inner(
+            project,
+            model,
+            events,
+            global,
+            dir,
+            None::<fn(usize) -> Result<ProjectSpec, String>>,
+        )
+        .map(|(t, _)| t)
+    }
+
+    /// [`Self::build_with_global`] with the split extended for power (module docs, step 2):
+    /// `spec_for(emb_dim)` gives the project spec whose labels decide it. Returns the spec too.
+    ///
+    /// # Errors
+    /// As [`Self::build_with_global`], or an invalid spec.
+    pub fn build_powered<'a, E: Event + 'a>(
+        project: &str,
+        model: &str,
+        events: impl IntoIterator<Item = &'a E>,
+        global: impl IntoIterator<Item = &'a E>,
+        dir: &Path,
+        spec_for: impl FnOnce(usize) -> Result<ProjectSpec, String>,
+    ) -> Result<(ProjectSpec, Self), String> {
+        let (tape, spec) = Self::build_inner(project, model, events, global, dir, Some(spec_for))?;
+        Ok((spec.ok_or("no spec")?, tape))
+    }
+
+    fn build_inner<'a, E: Event + 'a, F: FnOnce(usize) -> Result<ProjectSpec, String>>(
+        project: &str,
+        model: &str,
+        events: impl IntoIterator<Item = &'a E>,
+        global: impl IntoIterator<Item = &'a E>,
+        dir: &Path,
+        spec_for: Option<F>,
+    ) -> Result<(Self, Option<ProjectSpec>), String> {
         let obs_dim = E::OBS_DIM;
         let mut b = Buffered::default();
         let mut seen: HashSet<u64> = HashSet::new();
@@ -189,9 +241,11 @@ impl BuiltTape {
             u64::from_str_radix(&watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash, 16)
                 .unwrap_or(0);
         let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
+        // Each written event's bucket, in tape order.
+        let mut bucket_of: Vec<i64> = Vec::with_capacity(order.len());
         let (mut first, mut last) = (i64::MAX, i64::MIN);
         let mut rec: Vec<u8> = Vec::with_capacity(64 + obs_dim * 4 + emb_dim);
-        for i in order {
+        for &i in &order {
             let ts = b.ts[i];
             let (start, len) = b.emb_at[i];
             let mut r = TapeRecordBuilder::new(RecordKind::Event, ts)
@@ -228,6 +282,7 @@ impl BuiltTape {
                     .map_err(|e| format!("append record: {e}"))?;
             }
             *per_day.entry(bucket).or_default() += 1;
+            bucket_of.push(bucket);
             first = first.min(ts);
             last = last.max(ts);
         }
@@ -235,9 +290,27 @@ impl BuiltTape {
             w.flush().map_err(|e| format!("flush: {e}"))?;
         }
         let days: Vec<(i64, u64)> = per_day.into_iter().collect();
-        let (lockbox_days, n_lockbox) = newest_days_holding(&days, LOCKBOX_FRACTION);
+        let spec = match spec_for {
+            Some(f) => Some(f(emb_dim)?),
+            None => None,
+        };
+        let stats = match &spec {
+            Some(sp) => Some(bucket_stats(sp, &b, &order, &bucket_of, &days, obs_dim)?),
+            None => None,
+        };
+        let (lockbox_days, lb_note) = powered_days(&days, stats.as_ref(), LOCKBOX_FRACTION);
+        let n_lockbox: u64 = days[days.len() - lockbox_days..].iter().map(|d| d.1).sum();
         let rest = &days[..days.len() - lockbox_days];
-        let (val_days, n_val) = newest_days_holding(rest, VAL_FRACTION);
+        let rest_stats = stats.as_ref().map(|s| BucketStats {
+            heads: s.heads.clone(),
+            buckets: s.buckets[..rest.len()].to_vec(),
+            n_entities: s.n_entities,
+        });
+        let (val_days, val_note) = powered_days(rest, rest_stats.as_ref(), VAL_FRACTION);
+        let n_val: u64 = rest[rest.len().saturating_sub(val_days)..]
+            .iter()
+            .map(|d| d.1)
+            .sum();
         if rest.len() <= val_days || n_lockbox == 0 {
             return Err(format!(
                 "{} shard(s) of events: need at least 3 (train, val, lockbox)",
@@ -246,7 +319,8 @@ impl BuiltTape {
         }
         let train_days = &rest[..rest.len() - val_days];
         let val = &rest[rest.len() - val_days..];
-        Ok(Self {
+        let lockbox_from_ms = days[days.len() - lockbox_days].0 * shard_ms;
+        let tape = Self {
             project: project.to_string(),
             model: model.to_string(),
             dir: dir.to_path_buf(),
@@ -266,7 +340,12 @@ impl BuiltTape {
             emb_dim,
             first_ts_ms: first,
             last_ts_ms: last,
-        })
+            split_note: format!(
+                "lockbox_from={lockbox_from_ms}:{lb_note}|val_from={}:{val_note}",
+                val[0].0 * shard_ms
+            ),
+        };
+        Ok((tape, spec))
     }
 
     /// Seal the lockbox, publish train + val, post the [`DatasetEvent`] (spooled when Watt is
@@ -283,8 +362,11 @@ impl BuiltTape {
         spec_ref: Option<String>,
     ) -> Result<DatasetEvent, String> {
         let spec_version = spec.version_id();
-        let split_def =
-            format!("days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION})|spec={spec_version}");
+        let split_def = format!(
+            "days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION},power>={MIN_POWER_ROWS},\
+             entities>={MIN_SPLIT_ENTITIES},cap={MAX_SPLIT_FRACTION})|{}|spec={spec_version}",
+            self.split_note
+        );
         let (lb, lb_ref): (LockboxManifest, _) =
             store.seal_lockbox(&self.project, &self.model, &self.lockbox, &split_def, true)?;
         let parts: Vec<FilePartitionRef> = self
@@ -379,6 +461,202 @@ impl DupeKey {
 
 /// The fewest newest days whose records reach `fraction` of `days`' total (at least one day
 /// when `days` is non-empty). Returns `(days, records)`.
+/// An outcome head's labels in one bucket: bool `(positives, negatives)`, number value bits.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct HeadBucket {
+    pos: u64,
+    neg: u64,
+    values: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Bucket {
+    entities: Vec<u64>,
+    heads: Vec<HeadBucket>,
+}
+
+/// Per-bucket entities and outcome labels (buckets in `days` order) and each head's
+/// `(name, is_bool)`, for [`powered_days`].
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BucketStats {
+    heads: Vec<(String, bool)>,
+    buckets: Vec<Bucket>,
+    n_entities: usize,
+}
+
+fn bucket_stats(
+    spec: &ProjectSpec,
+    b: &Buffered,
+    order: &[usize],
+    bucket_of: &[i64],
+    days: &[(i64, u64)],
+    obs_dim: usize,
+) -> Result<BucketStats, String> {
+    use watt_rl_sdk::schema::outcome::ValueType;
+    use watt_rl_sdk::schema::score::{HeadLabels, SlotEvent, TapeEvent};
+    let compiled = spec.compile().map_err(|e| e.to_string())?;
+    let events: Vec<TapeEvent<'_>> = order
+        .iter()
+        .map(|&i| TapeEvent {
+            tenant: if b.global[i] {
+                0
+            } else {
+                tenant_id(b.entity[i])
+            },
+            group: b.group[i],
+            global: b.global[i],
+            event: SlotEvent {
+                schema: &spec.events,
+                kind: b.kind[i],
+                ts_ms: b.ts[i],
+                features: &b.slots[i * obs_dim..(i + 1) * obs_dim],
+            },
+        })
+        .collect();
+    let end = events.last().map_or(0, |e| e.event.ts_ms);
+    let labels = compiled.tape_labels(&events, end);
+    let types = compiled.outcome_types();
+    let heads: Vec<(String, bool)> = spec
+        .outcomes
+        .iter()
+        .zip(&types)
+        .map(|(o, t)| (o.name.clone(), *t == ValueType::Bool))
+        .collect();
+    let index: BTreeMap<i64, usize> = days.iter().enumerate().map(|(k, d)| (d.0, k)).collect();
+    let mut buckets = vec![
+        Bucket {
+            entities: Vec::new(),
+            heads: vec![HeadBucket::default(); heads.len()],
+        };
+        days.len()
+    ];
+    for (j, &i) in order.iter().enumerate() {
+        let k = index[&bucket_of[j]];
+        if !b.global[i] {
+            buckets[k].entities.push(b.entity[i]);
+        }
+        for (h, (_, is_bool)) in heads.iter().enumerate() {
+            let Some(HeadLabels::Outcome(y)) = labels.get(h) else {
+                continue;
+            };
+            let Some(v) = y.get(j).copied().flatten() else {
+                continue;
+            };
+            let hb = &mut buckets[k].heads[h];
+            match (is_bool, v > 0.5) {
+                (true, true) => hb.pos += 1,
+                (true, false) => hb.neg += 1,
+                (false, _) => hb.values.push(v.to_bits()),
+            }
+        }
+    }
+    for bk in &mut buckets {
+        bk.entities.sort_unstable();
+        bk.entities.dedup();
+    }
+    let n_entities = order
+        .iter()
+        .filter(|&&i| !b.global[i])
+        .map(|&i| b.entity[i])
+        .collect::<HashSet<_>>()
+        .len();
+    Ok(BucketStats {
+        heads,
+        buckets,
+        n_entities,
+    })
+}
+
+/// Each head's power in the window of the newest `k` buckets: the minority class count (bool)
+/// or labels off the most common value (number); and the window's distinct entities.
+fn window_power(stats: &BucketStats, k: usize) -> (Vec<u64>, usize) {
+    let window = &stats.buckets[stats.buckets.len() - k..];
+    let entities: HashSet<u64> = window
+        .iter()
+        .flat_map(|b| b.entities.iter().copied())
+        .collect();
+    let power = (0..stats.heads.len())
+        .map(|h| {
+            if stats.heads[h].1 {
+                let (p, n) = window
+                    .iter()
+                    .fold((0, 0), |(p, n), b| (p + b.heads[h].pos, n + b.heads[h].neg));
+                p.min(n)
+            } else {
+                let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
+                for v in window.iter().flat_map(|b| b.heads[h].values.iter()) {
+                    *counts.entry(*v).or_default() += 1;
+                }
+                let total: u64 = counts.values().sum();
+                total - counts.values().max().copied().unwrap_or(0)
+            }
+        })
+        .collect();
+    (power, entities.len())
+}
+
+/// The newest buckets of a split: [`newest_days_holding`] `fraction`, then (with `stats`) one
+/// more bucket at a time, up to [`MAX_SPLIT_FRACTION`] of the records and never the oldest two
+/// buckets (train and the other split), until the window has power (module docs). Returns the
+/// bucket count and why (`fraction`, `power(<heads>)`, or `cap` + `underpowered(<heads>)`).
+fn powered_days(
+    days: &[(i64, u64)],
+    stats: Option<&BucketStats>,
+    fraction: f64,
+) -> (usize, String) {
+    let (k0, _) = newest_days_holding(days, fraction);
+    let Some(stats) = stats else {
+        return (k0, "fraction".into());
+    };
+    let total: u64 = days.iter().map(|d| d.1).sum();
+    let cap_rows = (total as f64 * MAX_SPLIT_FRACTION).floor() as u64;
+    let mut kmax = k0;
+    let mut n: u64 = days[days.len().saturating_sub(k0)..]
+        .iter()
+        .map(|d| d.1)
+        .sum();
+    while kmax + 2 < days.len() && n + days[days.len() - kmax - 1].1 <= cap_rows {
+        kmax += 1;
+        n += days[days.len() - kmax].1;
+    }
+    let want_entities = MIN_SPLIT_ENTITIES.min(stats.n_entities);
+    // Heads the capped window can power; the others are underpowered whatever the cutoff.
+    let (at_cap, _) = window_power(stats, kmax.min(stats.buckets.len()));
+    let reachable: Vec<usize> = (0..stats.heads.len())
+        .filter(|&h| at_cap[h] >= MIN_POWER_ROWS)
+        .collect();
+    let under: Vec<&str> = (0..stats.heads.len())
+        .filter(|h| !reachable.contains(h))
+        .map(|h| stats.heads[h].0.as_str())
+        .collect();
+    let (p0, e0) = window_power(stats, k0.min(stats.buckets.len()));
+    let mut short: Vec<&str> = reachable
+        .iter()
+        .filter(|&&h| p0[h] < MIN_POWER_ROWS)
+        .map(|&h| stats.heads[h].0.as_str())
+        .collect();
+    if e0 < want_entities {
+        short.push("entities");
+    }
+    let mut k = k0;
+    while k < kmax {
+        let (p, e) = window_power(stats, k);
+        if e >= want_entities && reachable.iter().all(|&h| p[h] >= MIN_POWER_ROWS) {
+            break;
+        }
+        k += 1;
+    }
+    let mut why = if k == k0 {
+        "fraction".to_string()
+    } else {
+        format!("power({})", short.join(","))
+    };
+    if !under.is_empty() {
+        why.push_str(&format!(",underpowered({})", under.join(",")));
+    }
+    (k, why)
+}
+
 fn newest_days_holding(days: &[(i64, u64)], fraction: f64) -> (usize, u64) {
     let total: u64 = days.iter().map(|d| d.1).sum();
     let want = (total as f64 * fraction).ceil() as u64;
@@ -395,6 +673,56 @@ fn newest_days_holding(days: &[(i64, u64)], fraction: f64) -> (usize, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stats(buckets: &[(&[u64], u64, u64)]) -> BucketStats {
+        BucketStats {
+            heads: vec![("beat".into(), true)],
+            buckets: buckets
+                .iter()
+                .map(|(e, p, n)| Bucket {
+                    entities: e.to_vec(),
+                    heads: vec![HeadBucket {
+                        pos: *p,
+                        neg: *n,
+                        values: Vec::new(),
+                    }],
+                })
+                .collect(),
+            n_entities: 6,
+        }
+    }
+
+    #[test]
+    fn the_lockbox_moves_back_for_power_up_to_the_cap() {
+        // 10 buckets of 100 records; the newest holds one entity and 10 positives.
+        let days: Vec<(i64, u64)> = (0..10).map(|d| (d, 100)).collect();
+        let mut b: Vec<(&[u64], u64, u64)> = vec![(&[1, 2, 3, 4, 5, 6], 20, 20); 9];
+        b.push((&[1], 10, 40));
+        let s = stats(&b);
+        assert_eq!(powered_days(&days, None, 0.1), (1, "fraction".into()));
+        // One more bucket: 30 positives, six entities.
+        assert_eq!(
+            powered_days(&days, Some(&s), 0.1),
+            (2, "power(beat,entities)".into())
+        );
+        // Never more than the cap (35% = 3 buckets): a head it cannot power is recorded.
+        let thin = stats(&vec![(&[1, 2, 3, 4, 5, 6][..], 1, 50); 10]);
+        assert_eq!(
+            powered_days(&days, Some(&thin), 0.1),
+            (1, "fraction,underpowered(beat)".into())
+        );
+        // A number head: labels off the mode.
+        let mut num = stats(&vec![(&[1, 2, 3, 4, 5, 6][..], 0, 0); 10]);
+        num.heads[0].1 = false;
+        for (k, bk) in num.buckets.iter_mut().enumerate() {
+            bk.heads[0].values = if k < 8 {
+                (100..140u32).collect()
+            } else {
+                vec![0; 20]
+            };
+        }
+        assert_eq!(powered_days(&days, Some(&num), 0.1).0, 3);
+    }
 
     #[test]
     fn newest_days_reach_the_fraction() {

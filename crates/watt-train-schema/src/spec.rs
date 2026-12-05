@@ -824,8 +824,11 @@ pub fn top_disagreements(
 pub const MIN_JUDGED_ROWS: u64 = 20;
 
 /// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it, and
-/// fewest labels off the most common value a number outcome needs ([`OutcomeEval::off_mode`]).
-pub const MIN_CLASS_ROWS: u64 = 5;
+/// fewest labels off the most common value a number outcome needs ([`OutcomeEval::off_mode`]):
+/// [`crate::score::MIN_POWER_ROWS`]. Below it a win or a loss is noise (AUC ±0.17 at 18/49),
+/// so the head is "not judged: lockbox underpowered"; the tape builder moves the lockbox
+/// cutoff back (to a cap) to reach it.
+pub const MIN_CLASS_ROWS: u64 = crate::score::MIN_POWER_ROWS;
 
 /// [`decide`]'s note on a new head judged against `live` alone.
 pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion score)";
@@ -863,7 +866,7 @@ pub fn decide(eval: &JobEval) -> Decision {
             .filter(|p| (*p).min(o.rows.saturating_sub(*p)) < MIN_CLASS_ROWS)
         {
             skipped.push(format!(
-                "{}: {p} of {} lockbox labels positive: fewer than {MIN_CLASS_ROWS} of one class (not judged)",
+                "{}: lockbox underpowered: {p} of {} labels positive, fewer than {MIN_CLASS_ROWS} of one class (not judged)",
                 o.name, o.rows
             ));
             continue;
@@ -871,7 +874,7 @@ pub fn decide(eval: &JobEval) -> Decision {
         // A near-constant number lockbox: the same rule as a one-class bool head.
         if let Some(n) = o.off_mode.filter(|n| *n < MIN_CLASS_ROWS) {
             skipped.push(format!(
-                "{}: {n} of {} lockbox labels differ from the most common value: fewer than {MIN_CLASS_ROWS} (not judged)",
+                "{}: lockbox underpowered: {n} of {} labels differ from the most common value, fewer than {MIN_CLASS_ROWS} (not judged)",
                 o.name, o.rows
             ));
             continue;
@@ -1400,7 +1403,7 @@ pub(crate) mod tests {
         flat.off_mode = Some(0);
         let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), flat.clone()]));
         assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
-        assert!(d.reasons.iter().any(|r| r.contains("elo_gain: 0 of 100")
+        assert!(d.reasons.iter().any(|r| r.contains("elo_gain: lockbox underpowered: 0 of 100")
             && r.contains("differ from the most common value")
             && r.contains("not judged")));
         flat.off_mode = Some(MIN_CLASS_ROWS);
