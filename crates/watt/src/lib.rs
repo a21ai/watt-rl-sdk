@@ -21,6 +21,10 @@
 //!     .latency(ms(5))
 //!     .sync()?;
 //! ```
+//!
+//! Serving needs no project code either: [`serve::Server`] takes the spec JSON and a champion,
+//! eats the same JSONL rows the tape sync writes, and returns picks with the exact propensity
+//! to log (see the [`serve`] module for the snippet to paste).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -29,6 +33,7 @@ extern crate self as watt;
 
 pub mod ledger;
 pub mod rows;
+pub mod serve;
 pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
 pub use watt_client::{factor, BuiltTape, FactorPropensity, Global, OutcomeQuery, Project, Synced};
