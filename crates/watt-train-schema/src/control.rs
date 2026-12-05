@@ -302,7 +302,9 @@ wire_enum! {
 
 wire_enum! {
     /// Why the Elo reference moved.
+    #[derive(Default)]
     pub enum AnnotationKind {
+        #[default]
         LockboxUpgraded = "lockbox_upgraded",
         CapabilityAdded = "capability_added",
         ArchChanged = "arch_changed",
@@ -1123,6 +1125,7 @@ wire_object! {
     /// Why the reference moved. Fields used per kind: `lockbox_upgraded` (capability,
     /// old_lockbox, new_lockbox, linked), `capability_added` (capability, entry_elo),
     /// `arch_changed` (from, to).
+    #[derive(Default)]
     pub struct EloAnnotation ("elo.annotation") {
         ts_ms: i64,
         generation: u64,
@@ -1461,7 +1464,11 @@ impl LiveObservation {
 /// `true` for 64 lowercase hex digits.
 #[must_use]
 pub fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 64 && is_lower_hex(s)
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl ArtifactRef {
@@ -1508,11 +1515,7 @@ impl LockboxManifest {
         non_empty(C, "capability", &self.capability)?;
         let prefix = format!("{}/{}@", self.project, self.capability);
         let hash8 = self.version_id.strip_prefix(&prefix).unwrap_or("");
-        if hash8.len() != 8
-            || !hash8
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if hash8.len() != 8 || !is_lower_hex(hash8) {
             return fail(C, "version_id", format!("expected `{prefix}<hash8>`"));
         }
         if self.shards.is_empty() {

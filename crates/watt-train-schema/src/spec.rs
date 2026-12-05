@@ -426,6 +426,11 @@ wire_object! {
     }
 }
 
+/// `<path>: expected <what>, got <kind of v>`.
+fn expected(path: &str, what: &str, v: &Value) -> String {
+    format!("{path}: expected {what}, got {}", v.kind())
+}
+
 fn has_dups(names: &[&str]) -> bool {
     let mut sorted = names.to_vec();
     sorted.sort_unstable();
@@ -482,30 +487,19 @@ pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>
     let spec = crate::json::parse(spec_json).map_err(|e| format!("spec: {e}"))?;
     let caps = crate::json::parse(capabilities).map_err(|e| format!("capabilities: {e}"))?;
     let Value::Obj(entries) = &caps else {
-        return Err(format!(
-            "capabilities: expected object, got {}",
-            caps.kind()
-        ));
+        return Err(expected("capabilities", "object", &caps));
     };
     let mut lists: Vec<(&str, Vec<&str>)> = Vec::with_capacity(entries.len());
     for (path, v) in entries {
+        let path_of = || format!("capabilities.{path}");
         let Value::Arr(items) = v else {
-            return Err(format!(
-                "capabilities.{path}: expected array, got {}",
-                v.kind()
-            ));
+            return Err(expected(&path_of(), "array", v));
         };
-        let mut keys = Vec::with_capacity(items.len());
-        for item in items {
-            let Value::Str(k) = item else {
-                return Err(format!(
-                    "capabilities.{path}: expected strings, got {}",
-                    item.kind()
-                ));
-            };
-            keys.push(k.as_str());
-        }
-        lists.push((path.as_str(), keys));
+        let keys = items.iter().map(|item| match item {
+            Value::Str(k) => Ok(k.as_str()),
+            _ => Err(expected(&path_of(), "strings", item)),
+        });
+        lists.push((path.as_str(), keys.collect::<Result<_, _>>()?));
     }
     let mut w = Unsupported {
         lists,
@@ -601,7 +595,7 @@ impl Unsupported<'_> {
     /// Report `v`'s keys that `path`'s list lacks (or `path` itself when it has no list).
     fn object<'v>(&mut self, path: &str, v: &'v Value) -> Result<Checked<'v>, String> {
         let Value::Obj(fields) = v else {
-            return Err(format!("{path}: expected object, got {}", v.kind()));
+            return Err(expected(path, "object", v));
         };
         let Some(keys) = self.list(path) else {
             self.push(path.to_string());
@@ -640,7 +634,7 @@ impl Unsupported<'_> {
         match v {
             None | Some(Value::Null) => Ok(&[]),
             Some(Value::Arr(items)) => Ok(items),
-            Some(other) => Err(format!("{path}: expected array, got {}", other.kind())),
+            Some(other) => Err(expected(path, "array", other)),
         }
     }
 
@@ -686,17 +680,17 @@ impl ProjectSpec {
     /// # Errors
     /// The first problem found.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
-        let err = |f: &str, m: String| crate::SchemaError::new("spec", f, m);
+        fn err(f: &str, m: impl Into<String>) -> crate::SchemaError {
+            crate::SchemaError::new("spec", f, m.into())
+        }
         if self.project.is_empty() || self.model.is_empty() {
-            return Err(err("project", "project and model are required".into()));
+            return Err(err("project", "project and model are required"));
         }
         if self.outcomes.is_empty() && self.acts.is_empty() && self.ranks.is_empty() {
-            return Err(err(
-                "outcomes",
-                "declare at least one outcome, act or rank".into(),
-            ));
+            return Err(err("outcomes", "declare at least one outcome, act or rank"));
         }
         let field = |name: &str| self.events.fields.iter().find(|f| f.name == name);
+        let typed = |name: &str, ty: FieldType| field(name).is_some_and(|f| f.ty == ty);
         let check_kind = |ctx: &str, k: &str| self.events.check_kind(k).map_err(|m| err(ctx, m));
         let check_query = |ctx: &str, name: &str, q: &str| {
             self.events
@@ -722,7 +716,7 @@ impl ProjectSpec {
         for o in &self.outcomes {
             let q = check_query("outcomes", &o.name, &o.query)?;
             let qs = &o.quantiles;
-            let bad = |m: &str| err(&format!("outcomes[{}]", o.name), m.into());
+            let bad = |m: &str| err(&format!("outcomes[{}]", o.name), m);
             if !qs.is_empty() && q.value_type() != ValueType::Number {
                 return Err(bad("quantiles need a number outcome"));
             }
@@ -733,7 +727,7 @@ impl ProjectSpec {
                 return Err(bad("scope `entity` is the default: omit it"));
             }
             if let Some(l) = &o.live {
-                if !field(l).is_some_and(|f| f.ty == FieldType::Number) {
+                if !typed(l, FieldType::Number) {
                     return Err(bad(&format!("live field `{l}` must be a number field")));
                 }
             }
@@ -745,18 +739,16 @@ impl ProjectSpec {
             if a.factors.is_empty() {
                 check_choices(&a.name, &a.field, &a.choices)?;
             } else if !a.choices.is_empty() || !a.field.is_empty() {
+                let n = &a.name;
                 return Err(err(
                     "acts",
-                    format!(
-                        "`{}`: a factored act has no top-level field/choices",
-                        a.name
-                    ),
+                    format!("`{n}`: a factored act has no top-level field/choices"),
                 ));
             } else {
                 for f in &a.factors {
                     check_choices(&a.name, &f.field, &f.choices)?;
                     if let Some(p) = &f.propensity {
-                        if !field(p).is_some_and(|x| x.ty == FieldType::Number) {
+                        if !typed(p, FieldType::Number) {
                             return Err(err(
                                 "acts",
                                 format!(
@@ -788,15 +780,15 @@ impl ProjectSpec {
             check_query("ranks", &r.name, &r.relevance)?;
             let bad = |m: String| err(&format!("ranks[{}]", r.name), m);
             if let Some(c) = &r.chosen {
-                if !field(c).is_some_and(|f| f.ty == FieldType::Bool) {
+                if !typed(c, FieldType::Bool) {
                     return Err(bad(format!("chosen field `{c}` must be a bool field")));
                 }
             }
             if let Some(p) = &r.propensity {
                 if r.chosen.is_none() {
-                    return Err(bad("propensity needs a chosen field".into()));
+                    return Err(bad("propensity needs a chosen field".to_string()));
                 }
-                if !field(p).is_some_and(|f| f.ty == FieldType::Number) {
+                if !typed(p, FieldType::Number) {
                     return Err(bad(format!(
                         "propensity field `{p}` must be a number field"
                     )));
@@ -805,7 +797,7 @@ impl ProjectSpec {
             names.push(&r.name);
         }
         if let Some(sim) = &self.simulator {
-            let bad = |m: &str| err("simulator", m.to_string());
+            let bad = |m: &str| err("simulator", m);
             if sim.name.is_empty() {
                 return Err(bad("a simulator needs a name"));
             }
@@ -831,7 +823,7 @@ impl ProjectSpec {
         if has_dups(&names) {
             return Err(err(
                 "outcomes",
-                "outcome, act and rank names must be unique".into(),
+                "outcome, act and rank names must be unique",
             ));
         }
         if let Some(e) = self.explore_eps {
@@ -848,26 +840,25 @@ impl ProjectSpec {
                 return Err(err(
                     "rows",
                     "entity and group keys: at least one entity, unique, non-empty, not `kind`, \
-                     `ts_ms` or a field name"
-                        .into(),
+                     `ts_ms` or a field name",
                 ));
             }
         }
-        if let Some(f) = self
+        match self
             .events
             .fields
             .iter()
             .find(|f| f.target_only == Some(false))
         {
-            return Err(err(
+            Some(f) => Err(err(
                 "events",
                 format!(
                     "field `{}`: target_only false is the default: omit it",
                     f.name
                 ),
-            ));
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// The capability manifest Watt shows for this spec: one shadow capability per head, the

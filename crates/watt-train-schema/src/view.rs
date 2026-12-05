@@ -755,13 +755,7 @@ fn note(ts_ms: i64, generation: u64, kind: AnnotationKind) -> EloAnnotation {
         ts_ms,
         generation,
         kind,
-        capability: None,
-        old_lockbox: None,
-        new_lockbox: None,
-        linked: None,
-        entry_elo: None,
-        from: None,
-        to: None,
+        ..EloAnnotation::default()
     }
 }
 

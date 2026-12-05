@@ -3480,4 +3480,26 @@ mod metric_identities {
         assert_eq!(m, -(1.0 + 0.0 + 0.75) / 3.0);
         assert!(outcome_metric(ValueType::Number, &[], &[]).is_nan());
     }
+
+    #[test]
+    fn unsupported_by_names_the_malformed_capability_path() {
+        use crate::spec::unsupported_by;
+        let spec = r#"{"schema":1}"#;
+        assert_eq!(
+            unsupported_by(spec, "[]"),
+            Err("capabilities: expected object, got array".into())
+        );
+        assert_eq!(
+            unsupported_by(spec, r#"{"spec":1}"#),
+            Err("capabilities.spec: expected array, got number".into())
+        );
+        assert_eq!(
+            unsupported_by(spec, r#"{"spec":["schema",2]}"#),
+            Err("capabilities.spec: expected strings, got number".into())
+        );
+        assert_eq!(
+            unsupported_by("[]", r#"{"spec":[]}"#),
+            Err("spec: expected object, got array".into())
+        );
+    }
 }
