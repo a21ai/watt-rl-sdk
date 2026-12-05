@@ -62,8 +62,8 @@ pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};
 pub use rescore::{
-    champion_rescore, champion_scores, exclude_champion_training, origin_labels, ChampionRescore,
-    HeadPreds,
+    block_labels, champion_rescore, champion_scores, exclude_champion_training, origin_labels,
+    ChampionRescore, HeadPreds,
 };
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
 pub use runtime::{RuntimePolicy, RuntimeState};

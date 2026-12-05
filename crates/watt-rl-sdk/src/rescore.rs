@@ -296,6 +296,34 @@ pub fn origin_labels(
         .collect()
 }
 
+/// Head `head`'s evidence blocks ([`watt_train_schema::rolling::evidence_blocks`] of its
+/// labelled rows' times after `lineage_cutoff_ms`), each with `labels` cut to it as
+/// [`origin_labels`] cuts a window: score the candidate, champion and live on each block's
+/// labels exactly as on the whole lockbox and keep head `head`'s scores, one
+/// `RollingOrigin { origin_ms: start, rows: the head's labelled rows in the block, .. }` per
+/// block.
+#[must_use]
+pub fn block_labels(
+    lockbox: &[TapeEvent<'_>],
+    labels: &[HeadLabels],
+    head: usize,
+    lineage_cutoff_ms: Option<i64>,
+) -> Vec<((i64, i64), Vec<HeadLabels>)> {
+    let ts: Vec<i64> = labels.get(head).map_or_else(Vec::new, |l| {
+        (0..lockbox.len())
+            .filter(|&i| l.labelled(i))
+            .map(|i| lockbox[i].event.ts_ms)
+            .collect()
+    });
+    let blocks = watt_train_schema::rolling::evidence_blocks(lineage_cutoff_ms, &ts);
+    let starts: Vec<i64> = blocks.iter().map(|b| b.0).collect();
+    let mut cut = origin_labels(lockbox, labels, &starts);
+    if let (Some(last), Some(&(_, end))) = (cut.last_mut(), blocks.last()) {
+        mask_rows(lockbox, last, |t| t >= end);
+    }
+    blocks.into_iter().zip(cut).collect()
+}
+
 /// Drop every label at a lockbox event whose `ts_ms` is `out`, and every rank set with a
 /// candidate there. Returns per head the labelled rows dropped.
 fn mask_rows(

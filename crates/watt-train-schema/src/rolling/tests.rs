@@ -54,6 +54,36 @@ fn origins_start_at_the_lineage_cutoff() {
 }
 
 #[test]
+fn evidence_blocks_are_root_n_rows_after_the_cutoff() {
+    // 10 rows after the cutoff (and 2 at or before it): blocks of ⌊√10⌋ = 3, the remainder
+    // (1 row) joins the last block.
+    let ts: Vec<i64> = (0..12).rev().collect();
+    let b = evidence_blocks(Some(1), &ts);
+    assert_eq!(b, vec![(2, 5), (5, 8), (8, 12)]);
+    // No cutoff: every row; 16 rows, blocks of 4.
+    let ts: Vec<i64> = (0..16).collect();
+    assert_eq!(evidence_blocks(None, &ts).len(), 4);
+    // Ties never split: a block runs on to the last row of its timestamp.
+    assert_eq!(
+        evidence_blocks(None, &[1, 1, 1, 1, 2, 3, 4, 5, 6]),
+        vec![(1, 2), (2, 7)]
+    );
+    // A remainder that is a whole block stays one: 4 rows, blocks of 2.
+    assert_eq!(evidence_blocks(None, &[1, 2, 3, 4]), vec![(1, 3), (3, 5)]);
+    assert!(evidence_blocks(Some(10), &[1, 10]).is_empty());
+    // Every row after the cutoff is in exactly one block.
+    let ts: Vec<i64> = (0..500).map(|i| (i * 7919) % 1000).collect();
+    let b = evidence_blocks(Some(100), &ts);
+    let n = ts.iter().filter(|t| **t > 100).count();
+    let inside: usize = b
+        .iter()
+        .map(|(s, e)| ts.iter().filter(|t| (*s..*e).contains(*t)).count())
+        .sum();
+    assert_eq!(inside, n);
+    assert!(b.windows(2).all(|w| w[0].1 == w[1].0));
+}
+
+#[test]
 fn the_lineage_cutoff_is_inherited_through_teachers_and_champions() {
     // student <- teacher (cutoff 90) <- its champion (cutoff 120); the student's own is 100.
     let cut = |m: &str| match m {
@@ -523,9 +553,10 @@ fn shadow_evals() {
         // jobs, promote-agree, kind-agree, promotes: recorded, old, new; heads by origins.
         let mut c = [0usize; 6];
         let mut by_origins: BTreeMap<usize, usize> = BTreeMap::new();
-        // leak promotes, unscorable promotes (new), same-bar losses, of them not rejected (new),
-        // all-judged old wins, of them not promoted (new).
-        let mut must = [0usize; 6];
+        // leak promotes, unscorable promotes (new), same-bar losses with a proper posterior, of
+        // them not rejected (new), all-judged old wins, of them not promoted (new), nothing
+        // judged, of them not held (new).
+        let mut must = [0usize; 8];
         for evals in sweeps.values() {
             let mut old: Vec<Decision> = evals.iter().map(decide).collect();
             one_promotion_per_sweep(evals, &mut old);
@@ -555,17 +586,36 @@ fn shadow_evals() {
                     .iter()
                     .any(|r| r.starts_with(crate::spec::CHAMPION_UNSCORABLE));
                 must[1] += usize::from(unscorable && promotes(n.kind));
+                // A loss to the same bar on a head with a proper posterior (enough blocks).
                 let same_bar_loss = e.outcomes.iter().any(|h| {
                     h.champion.is_some()
+                        && head_deltas(e, h).is_some_and(|(d, _)| origin_posterior(&d).is_some())
                         && o.reasons.iter().any(|r| {
                             r.starts_with(&format!("{}: ", h.name)) && r.contains("does not beat")
                         })
                 });
                 must[2] += usize::from(same_bar_loss);
                 must[3] += usize::from(same_bar_loss && n.kind != DecisionKind::Reject);
+                if same_bar_loss && n.kind != DecisionKind::Reject {
+                    diffs.insert(format!(
+                        "LOSS-NOT-REJECTED {model} {} {}: old [{}], new {:?} [{}]",
+                        e.job_id,
+                        e.candidate.as_deref().unwrap_or("-"),
+                        o.reasons.join(" | "),
+                        n.kind,
+                        n.reasons.join(" | ")
+                    ));
+                }
                 let all_judged_win = promotes(o.kind) && !old_skipped(o);
                 must[4] += usize::from(all_judged_win);
                 must[5] += usize::from(all_judged_win && !promotes(n.kind));
+                // Nothing judged: no head has a proper posterior and nothing rejects outright.
+                let none_judged = !leak
+                    && e.outcomes.iter().all(|h| {
+                        head_deltas(e, h).is_none_or(|(d, _)| origin_posterior(&d).is_none())
+                    });
+                must[6] += usize::from(none_judged);
+                must[7] += usize::from(none_judged && n.kind != DecisionKind::Hold);
                 if promotes(o.kind) != promotes(n.kind) {
                     diffs.insert(format!(
                         "{model} {} {}: recorded {rec:?}, old {:?} [{}], new {:?} [{}]",
@@ -583,7 +633,7 @@ fn shadow_evals() {
             "{model}: {} jobs | promote-agree {} | kind-agree {} | promotes: recorded {}, \
              old {}, new {} | heads by origin count {by_origins:?}\n  must-agree: leak promotes \
              {}, unscorable champion promotes {}, same-bar losses {} (new does not reject {}), \
-             all-judged old wins {} (new does not promote {})",
+             all-judged old wins {} (new does not promote {}), nothing judged (new not Hold) {}/{}",
             c[0],
             c[1],
             c[2],
@@ -595,7 +645,9 @@ fn shadow_evals() {
             must[2],
             must[3],
             must[4],
-            must[5]
+            must[5],
+            must[6],
+            must[7]
         );
     }
     println!("\npromote disagreements:");

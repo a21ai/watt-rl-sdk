@@ -97,6 +97,16 @@ pub enum HeadLabels {
 }
 
 impl HeadLabels {
+    /// Whether event `i` has a label.
+    #[must_use]
+    pub fn labelled(&self, i: usize) -> bool {
+        match self {
+            Self::Outcome(l) | Self::Rank(l) => l.get(i).is_some_and(Option::is_some),
+            Self::Act(l) => l.get(i).is_some_and(Option::is_some),
+            Self::FactoredAct(l) => l.get(i).is_some_and(Option::is_some),
+        }
+    }
+
     /// `(labelled, positives)`: events with a label, and of those the values above 0.5 (the
     /// positives of a bool outcome; `0` for acts).
     #[must_use]

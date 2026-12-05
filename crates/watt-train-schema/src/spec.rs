@@ -1120,29 +1120,32 @@ wire_object! {
         /// count only the rest. A head that is then too thin is [`CHAMPION_TRAINED_ON_LOCKBOX`]
         /// in [`decide`], never a free win. `None` (omitted) = no cutoff applied.
         trained_rows: Option<u64>,
-        /// Rolling-origin scores (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`]): this head scored
-        /// on each origin window since the eval's lineage cutoff ([`JobEval::lineage_cutoff_ms`]),
-        /// oldest first. Empty (omitted) = not computed; [`crate::rolling::decide_posterior`]
+        /// Per-block evidence (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`], [`RollingOrigin`]):
+        /// this head scored on each evidence block after the eval's lineage cutoff
+        /// ([`JobEval::lineage_cutoff_ms`]), oldest first. Empty (omitted) = not computed; [`crate::rolling::decide_posterior`]
         /// then has no paired evidence on the head. Shadow only: [`decide`] ignores it.
         origins: Vec<RollingOrigin>,
     }
 }
 
 wire_object! {
-    /// One head's scores on one rolling-origin window (score-before-train: every model here
-    /// trained only on rows before the eval's lineage cutoff, and this window lies after it).
+    /// One head's scores on one evidence block (`docs/FACTOR_DOWN.md` §2, score-before-train:
+    /// every model here trained only on rows before the eval's lineage cutoff, and this block
+    /// lies after it). The unit [`crate::rolling::decide_posterior`] pairs.
     ///
     /// Contract for the eval writer:
-    /// - Windows: `[origin_ms, next origin_ms)`, the last open-ended. The origins are
-    ///   [`crate::rolling::rolling_origins`] of the lineage cutoff and the dataset cutoffs
-    ///   Mission Control has seen (each sync's `LockboxManifest::lockbox_from_ms`); no row
-    ///   before the lineage cutoff is in any window.
+    /// - Blocks: [`crate::rolling::evidence_blocks`] of the head's labelled rows strictly after
+    ///   `max(lineage_cutoff_ms, champion_cutoff_ms)`: contiguous in time, `⌊√n⌋` labelled rows
+    ///   each (`n`: the head's rows after the cutoff). `watt_rl_sdk::block_labels` cuts the
+    ///   labels per block; one entry per block, oldest first, `origin_ms` = the block start.
     /// - Scores: the head's own metric ([`derived_metric`], the same function as the
-    ///   aggregate `OutcomeEval` scores) over the labelled rows in the window only, for the
+    ///   aggregate `OutcomeEval` scores) over the labelled rows in the block only, for the
     ///   candidate, the champion and the live path on the same rows (paired).
-    ///   `watt_rl_sdk::origin_labels` cuts the labels per window.
-    /// - A window with no labelled row, or no finite candidate score, is omitted. `champion` /
-    ///   `live` are `None` where that scorer has no finite score in the window.
+    /// - A block with no finite candidate score is omitted. `champion` / `live` are `None`
+    ///   where that scorer has no finite score in the block.
+    /// - Older writers emit one entry per dataset-sync window
+    ///   ([`crate::rolling::rolling_origins`], cut by `watt_rl_sdk::origin_labels`) instead: the
+    ///   same shape, read the same way, usually too few entries to judge a head.
     pub struct RollingOrigin ("eval.rolling_origin") {
         /// Window start (inclusive), ms since the epoch.
         origin_ms: i64,

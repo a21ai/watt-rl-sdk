@@ -81,6 +81,44 @@ pub fn rolling_origins(lineage_cutoff_ms: Option<i64>, cutoffs: &[i64]) -> Vec<i
     o
 }
 
+/// The evidence blocks of one head (`docs/FACTOR_DOWN.md` §2): its labelled rows strictly
+/// after `lineage_cutoff_ms` (all of them when `None`), sorted by time and cut into contiguous
+/// blocks of `⌊√n⌋` rows (`n`: those rows), the standard block-bootstrap length: the block
+/// count and the rows per block both grow with the evidence, with no constant. A block never
+/// splits rows with the same timestamp (it runs on to the last of them), and a remainder short
+/// of `⌊√n⌋` rows joins the last block. Each block is `[start_ms, end_ms)`: `start_ms` its first
+/// row's time, `end_ms` the next block's `start_ms` (the last: its last row's time + 1), so the
+/// blocks tile time from the first row on and `watt_rl_sdk::origin_labels` with the starts
+/// cuts the labels block by block. One [`crate::spec::RollingOrigin`] per block.
+#[must_use]
+pub fn evidence_blocks(lineage_cutoff_ms: Option<i64>, labelled_row_ts: &[i64]) -> Vec<(i64, i64)> {
+    let mut ts: Vec<i64> = labelled_row_ts
+        .iter()
+        .copied()
+        .filter(|t| lineage_cutoff_ms.is_none_or(|c| *t > c))
+        .collect();
+    ts.sort_unstable();
+    let k = ts.len().isqrt();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < ts.len() {
+        starts.push(i);
+        i += k;
+        while i < ts.len() && ts[i] == ts[i - 1] {
+            i += 1;
+        }
+    }
+    if starts.len() > 1 && ts.len() - starts[starts.len() - 1] < k {
+        starts.pop();
+    }
+    (0..starts.len())
+        .map(|b| {
+            let end = starts.get(b + 1).map_or(ts[ts.len() - 1] + 1, |&j| ts[j]);
+            (ts[starts[b]], end)
+        })
+        .collect()
+}
+
 /// The rolling-origin lineage cutoff of `model`: the max training cutoff over `model` and every
 /// model reachable through `parents` (its teachers and the champion it was judged against, and
 /// theirs, transitively). `cutoff(m)`: `m`'s own training cutoff (its dataset's

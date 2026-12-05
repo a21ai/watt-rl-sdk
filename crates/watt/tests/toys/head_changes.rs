@@ -13,8 +13,8 @@ use watt_rl_sdk::schema::spec::{
     NEW_HEAD_UNJUDGED, NEW_HEAD_VS_LIVE,
 };
 use watt_rl_sdk::{
-    champion_rescore, champion_scores, exclude_champion_training, origin_labels, ChampionRescore,
-    HeadPreds,
+    block_labels, champion_rescore, champion_scores, exclude_champion_training, origin_labels,
+    ChampionRescore, HeadPreds,
 };
 
 use crate::common::{Rng, H};
@@ -443,6 +443,32 @@ fn champion_never_scored_on_its_training_rows() {
                 t if t < mid => [f[i], None],
                 _ => [None, f[i]],
             };
+            assert_eq!(got, want, "head {k} row {i}");
+        }
+    }
+
+    // Evidence blocks since that cutoff: each head's labelled rows strictly after it, in
+    // ⌊√n⌋-row blocks; every such label lands in exactly one block, none at or before the cutoff.
+    for (k, f) in full.iter().enumerate() {
+        let HeadLabels::Outcome(f) = f else { continue };
+        let blocks = block_labels(&lb, &full, k, Some(cut));
+        let n = (0..lb.len())
+            .filter(|&i| f[i].is_some() && lb[i].event.ts_ms > cut)
+            .count();
+        assert!(n >= 9, "head {k}: enough rows for three blocks");
+        assert!(blocks.len() >= 3, "head {k}");
+        for (_, w) in &blocks {
+            assert!(
+                w[k].counts().0 >= n.isqrt(),
+                "head {k}: ⌊√n⌋ rows per block"
+            );
+        }
+        for i in 0..lb.len() {
+            let got = blocks
+                .iter()
+                .filter(|(_, w)| matches!(&w[k], HeadLabels::Outcome(v) if v[i].is_some()))
+                .count();
+            let want = usize::from(f[i].is_some() && lb[i].event.ts_ms > cut);
             assert_eq!(got, want, "head {k} row {i}");
         }
     }
