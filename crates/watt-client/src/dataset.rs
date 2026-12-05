@@ -543,17 +543,6 @@ impl R2Publisher {
         })
     }
 
-    fn put_presigned_url(
-        &self,
-        put_url: &str,
-        key: &str,
-        content_type: &str,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        let ctx = format!("R2 presigned PUT {key}");
-        put_bytes_with_retry(&self.agent, put_url, &ctx, content_type, &[], bytes)
-    }
-
     /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`
     /// PUTs with `O(1)` RAM per worker on [`Self::run_pool`], invoking `on_complete(job_idx)` as
     /// each PUT finishes and returning `(succeeded_indices, first_err)`.
@@ -919,90 +908,56 @@ impl IncrementalDataset {
                 fs::metadata(&p.path).map_err(|e| format!("stat {}: {e}", p.path.display()))?;
             let file_len = meta.len();
 
-            if let Some(chunk_sz) = self.max_chunk_bytes.filter(|&c| c > 0 && file_len > c) {
-                let num_parts = file_len.div_ceil(chunk_sz);
-                for part_idx in 0..num_parts {
-                    let offset = part_idx * chunk_sz;
-                    let part_len = (file_len - offset).min(chunk_sz);
-                    let part_name = format!("{}.part{:04}", p.name, part_idx);
-                    let r2_key = format!("{project}/{part_name}");
-
-                    if p.sealed {
-                        if let Some(existing) = ledger.get(&part_name) {
-                            if existing.sealed && existing.bytes == part_len {
-                                skipped_sealed += 1;
-                                active_shards.push(DatasetShard {
-                                    name: part_name,
-                                    sha256: existing.sha256.clone(),
-                                    bytes: existing.bytes,
-                                    r2_key,
-                                });
-                                continue;
-                            }
-                        }
+            // One part (the whole file under its own name) unless chunking splits it.
+            let chunk = self.max_chunk_bytes.filter(|&c| c > 0 && file_len > c);
+            for part_idx in 0..chunk.map_or(1, |c| file_len.div_ceil(c)) {
+                let (offset, part_len, part_name) = match chunk {
+                    Some(c) => {
+                        let offset = part_idx * c;
+                        let name = format!("{}.part{:04}", p.name, part_idx);
+                        (offset, (file_len - offset).min(c), name)
                     }
-
-                    let sha256 = stream_sha256_range(&p.path, offset, part_len)?;
-                    let unchanged = ledger
-                        .get(&part_name)
-                        .is_some_and(|e| e.sha256 == sha256 && e.bytes == part_len);
-                    if unchanged {
-                        skipped_unchanged_open += 1;
-                        ledger.insert(
-                            part_name.clone(),
-                            PublishedEntry {
-                                sha256: sha256.clone(),
-                                bytes: part_len,
-                                sealed: p.sealed,
-                            },
-                        );
-                    } else {
-                        pending_uploads.push((
-                            part_name.clone(),
-                            sha256.clone(),
-                            p.path.clone(),
-                            offset,
-                            part_len,
-                            !p.sealed,
-                        ));
-                    }
+                    None => (0, file_len, p.name.clone()),
+                };
+                let r2_key = format!("{project}/{part_name}");
+                let entry = ledger.get(&part_name);
+                if p.sealed && entry.is_some_and(|e| e.sealed && e.bytes == part_len) {
+                    skipped_sealed += 1;
+                    let sha256 = entry.map(|e| e.sha256.clone()).unwrap_or_default();
                     active_shards.push(DatasetShard {
                         name: part_name,
                         sha256,
                         bytes: part_len,
                         r2_key,
                     });
+                    continue;
                 }
-            } else {
-                let sha256 = stream_sha256_range(&p.path, 0, file_len)?;
-                let unchanged = ledger
-                    .get(&p.name)
-                    .is_some_and(|e| e.sha256 == sha256 && e.bytes == file_len);
-                if unchanged {
+                let sha256 = stream_sha256_range(&p.path, offset, part_len)?;
+                if entry.is_some_and(|e| e.sha256 == sha256 && e.bytes == part_len) {
                     skipped_unchanged_open += 1;
                     ledger.insert(
-                        p.name.clone(),
+                        part_name.clone(),
                         PublishedEntry {
                             sha256: sha256.clone(),
-                            bytes: file_len,
+                            bytes: part_len,
                             sealed: p.sealed,
                         },
                     );
                 } else {
                     pending_uploads.push((
-                        p.name.clone(),
+                        part_name.clone(),
                         sha256.clone(),
                         p.path.clone(),
-                        0,
-                        file_len,
+                        offset,
+                        part_len,
                         !p.sealed,
                     ));
                 }
                 active_shards.push(DatasetShard {
-                    name: p.name.clone(),
+                    name: part_name,
                     sha256,
-                    bytes: file_len,
-                    r2_key: format!("{project}/{}", p.name),
+                    bytes: part_len,
+                    r2_key,
                 });
             }
         }
@@ -1141,17 +1096,11 @@ impl IncrementalDataset {
             }
         }
 
-        let manifest_url = match &self.publisher.transport {
+        let (uploaded_manifest, manifest_url) = match &self.publisher.transport {
             DatasetTransport::Direct(r2) => {
                 let manifest_key = format!("{project}/manifest.json");
                 r2.put_object(agent, &manifest_key, &manifest_bytes)?;
-                if stderr_progress {
-                    eprintln!(
-                        "[watt-client] uploaded manifest.json ({} shards)",
-                        manifest.shards.len()
-                    );
-                }
-                format!("r2://{project}/manifest.json")
+                (true, format!("r2://{project}/manifest.json"))
             }
             DatasetTransport::WattPresign {
                 presign_url,
@@ -1182,24 +1131,19 @@ impl IncrementalDataset {
                     }
                 }
                 if let Some(murl) = manifest_put_url {
-                    self.publisher.put_presigned_url(
-                        murl,
-                        "manifest.json",
-                        "application/json",
-                        &manifest_bytes,
-                    )?;
-                    if stderr_progress {
-                        eprintln!(
-                            "[watt-client] uploaded manifest.json ({} shards)",
-                            manifest.shards.len()
-                        );
-                    }
+                    let ctx = "R2 presigned PUT manifest.json";
+                    let ct = "application/json";
+                    put_bytes_with_retry(agent, murl, ctx, ct, &[], &manifest_bytes)?;
                 }
-                m_resp
-                    .manifest_url
-                    .unwrap_or_else(|| format!("r2://{project}/manifest.json"))
+                let url = m_resp.manifest_url.clone();
+                let url = url.unwrap_or_else(|| format!("r2://{project}/manifest.json"));
+                (manifest_put_url.is_some(), url)
             }
         };
+        if uploaded_manifest && stderr_progress {
+            let n = manifest.shards.len();
+            eprintln!("[watt-client] uploaded manifest.json ({n} shards)");
+        }
 
         self.save_ledger(&ledger)?;
 
@@ -1871,13 +1815,9 @@ mod tests {
             .find(|o| o.key == "shard_000.wt02")
             .and_then(|o| o.put_url.clone())
             .expect("shard_000 uploads");
-        pubr.put_presigned_url(
-            &url,
-            "shard_000.wt02",
-            "application/octet-stream",
-            b"payload-0",
-        )
-        .expect("a transient 500 is retried");
+        let ct = "application/octet-stream";
+        put_bytes_with_retry(&pubr.agent, &url, "shard_000.wt02", ct, &[], b"payload-0")
+            .expect("a transient 500 is retried");
         assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
 
         // Verify HTTP 400 response body is surfaced in error string!
