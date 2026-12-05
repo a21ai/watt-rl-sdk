@@ -129,6 +129,10 @@ pub fn elo_timeline(
         row.ts_ms = t;
         match row.kind {
             LedgerKind::Rebaseline if row.head_set.is_some() => {
+                // The previous generation's point first: its chains are what this drops.
+                if group.as_ref().is_some_and(|g| Some(g.0) != row.generation) {
+                    close_group(&mut h, group.take(), offset);
+                }
                 head_set_changed(&mut h, &row, t, &mut offset);
             }
             LedgerKind::Rebaseline if row.applies_before_seq.is_none() => {

@@ -2387,3 +2387,46 @@ fn a_promotion_never_lowers_project_elo() {
     let h3 = elo_history("watt-meta", "Meta", &up);
     assert!(h3.points[2].elo > h3.points[1].elo, "{:?}", h3.points);
 }
+
+/// #50: a head-set migration (Ampere Gen 8 -> Gen 9: old capability dropped, new heads added)
+/// chains from the previous champion's Elo: Gen 8's point is written before its chain drops,
+/// and the migration promotion never lowers the line.
+#[test]
+fn a_migration_promotion_never_lowers_elo() {
+    use crate::control::{elo_history, HeadSetChange, LedgerKind, LedgerRow, Verdict};
+    let exp = |seq: u64, cap: &str, gen: u64, score: f64, live: Option<f64>, ts: i64| {
+        let mut r = LedgerRow::new(LedgerKind::Experiment, "Watt", "Ampere", cap);
+        r.experiment_seq = Some(seq);
+        r.generation = Some(gen);
+        r.verdict = Some(Verdict::Promoted);
+        r.score = Some(score);
+        r.baseline = Some(-14.2);
+        r.live_baseline = live;
+        r.ts_ms = ts;
+        r
+    };
+    let head = |cap: &str, change: HeadSetChange| {
+        let mut r = LedgerRow::new(LedgerKind::Rebaseline, "Watt", "Ampere", cap);
+        r.generation = Some(9);
+        r.head_set = Some(change);
+        r.reason = Some("outcome set changed".into());
+        r.ts_ms = 100;
+        r
+    };
+    let rows = [
+        exp(1, "edge_autonomy", 7, -7.18, None, 1),
+        exp(2, "edge_autonomy", 8, 13.73, None, 1),
+        head("edge_autonomy", HeadSetChange::Dropped),
+        head("earn", HeadSetChange::Added),
+        head("action", HeadSetChange::Added),
+        exp(5, "earn", 9, -0.009, None, 101),
+        exp(5, "action", 9, 3.64, Some(2.14), 101),
+    ];
+    let h = elo_history("Watt", "Ampere", &rows);
+    let by_gen = |g: u64| h.points.iter().find(|p| p.generation == g).map(|p| p.elo);
+    let (g8, g9) = (
+        by_gen(8).expect("Gen 8 has a point"),
+        by_gen(9).expect("Gen 9"),
+    );
+    assert!(g9 >= g8 - 1e-9, "Gen 9 {g9} < Gen 8 {g8}");
+}

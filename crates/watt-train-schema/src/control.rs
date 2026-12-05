@@ -2018,6 +2018,10 @@ pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory
     for r in &mine {
         match r.kind {
             LedgerKind::Rebaseline if r.head_set.is_some() => {
+                // The previous generation's point first: its chains are what this drops.
+                if group.as_ref().is_some_and(|g| Some(g.0) != r.generation) {
+                    close_group(&mut h, group.take(), offset);
+                }
                 head_set_changed(&mut h, r, r.ts_ms, &mut offset);
             }
             LedgerKind::Rebaseline if r.applies_before_seq.is_none() => {
