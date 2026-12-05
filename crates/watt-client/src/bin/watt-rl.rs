@@ -2898,6 +2898,8 @@ struct HeadRows {
     choices: Vec<u16>,
     logged: Vec<watt_rl_sdk::schema::score::ActLabel>,
     groups: Vec<u64>,
+    /// Logged-choice ranks: `(tape position, score)` of every scored candidate.
+    at: Vec<(usize, f32)>,
 }
 
 /// An act's best choice per factor (one for a flat act) from `choose`'s scores, and the
@@ -2930,7 +2932,8 @@ fn act_pred(spec: &ProjectSpec, a: usize, scores: &[f32], probs: &mut [f32]) -> 
 /// spec (`CompiledSpec::tape_labels`). `--entity ID` keeps one entity's rows, `--limit N`
 /// (100; 0 = all) caps them. `--summary`: per-head metrics instead, the training scorers on the
 /// labelled rows (AUC for bool outcomes, negative MAE for numbers, the IPS `act_value` of the
-/// champion's choices for acts, NDCG for ranks).
+/// champion's choices for acts, NDCG for ranks; the IPS value of its argmax picks for a rank
+/// with a logged `chosen` field).
 fn predict(args: &[String]) -> Result<String, String> {
     let args = with_champion_spec(args);
     let t = load(&args)?;
@@ -3020,6 +3023,9 @@ fn predict(args: &[String]) -> Result<String, String> {
                     }
                     (PredHead::Rank(hd), HeadLabels::Rank(v)) => {
                         let set = sets[k - spec.outcomes.len() - spec.acts.len()][i];
+                        if let (Some(_), Some(p)) = (set, mind.p(*hd, entity)) {
+                            a.at.push((i, p));
+                        }
                         if let (Some(y), Some(g), Some(p)) = (v[i], set, mind.p(*hd, entity)) {
                             a.preds.push(p);
                             a.ys.push(y);
@@ -3180,11 +3186,25 @@ fn predict(args: &[String]) -> Result<String, String> {
                 a.logged.len(),
                 watt_rl_sdk::schema::score::act_value(&a.choices, &a.logged),
             ),
-            PredHead::Rank(_) => (
-                "ndcg",
-                a.ys.len(),
-                watt_rl_sdk::schema::score::ndcg(&a.preds, &a.ys, &a.groups, 0),
-            ),
+            PredHead::Rank(_) => {
+                let r = k - spec.outcomes.len() - spec.acts.len();
+                match (spec.ranks[r].chosen.is_some(), &labels[k]) {
+                    (true, HeadLabels::Rank(v)) => {
+                        // IPS value of the champion's argmax pick per set, on the shown rows.
+                        let (mut sc, mut ys) = (vec![f32::NAN; tev.len()], vec![None; tev.len()]);
+                        for &(i, p) in &a.at {
+                            (sc[i], ys[i]) = (p, v[i]);
+                        }
+                        let (value, _) = t.spec.rank_value(r, &tev, &ys, &sc);
+                        ("act_value", a.ys.len(), value)
+                    }
+                    _ => (
+                        "ndcg",
+                        a.ys.len(),
+                        watt_rl_sdk::schema::score::ndcg(&a.preds, &a.ys, &a.groups, 0),
+                    ),
+                }
+            }
         };
         if k > 0 {
             out.push(',');

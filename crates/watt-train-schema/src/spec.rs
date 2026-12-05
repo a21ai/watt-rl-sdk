@@ -283,11 +283,36 @@ wire_object! {
     /// decision (`CompiledSpec::rank_sets`). Each candidate's label is
     /// its `relevance` [`Query`] evaluated at the candidate event (its own entity's future).
     /// Derived loss: listwise; derived metric: [`RANK_METRIC`] at [`NDCG_K`] per group.
+    ///
+    /// With `chosen` (a logged choice: off-policy decisions such as "which job a node takes"),
+    /// only the candidate the logging policy picked is labelled (its relevance is the reward),
+    /// the others are unlabelled, and the head is scored by the IPS policy value of picking
+    /// the argmax-score candidate per set ([`crate::score::CompiledSpec::rank_value`], metric
+    /// [`RankDef::metric`]).
     pub struct RankDef ("spec.rank") {
         name: String,
         decision: String,
         candidate: String,
         relevance: String,
+        /// Bool field on candidate events marking the one the logging policy chose (`None` =
+        /// every candidate is labelled, scored by NDCG).
+        chosen: Option<String>,
+        /// Number field on the chosen candidate holding the logging policy's probability of
+        /// that choice (`None` = a deterministic rule, propensity 1). Needs `chosen`.
+        propensity: Option<String>,
+    }
+}
+
+impl RankDef {
+    /// Derived lockbox metric: [`RANK_METRIC`], or `act_value` (the IPS policy value, the
+    /// acts' estimator) for a rank with a logged `chosen` field.
+    #[must_use]
+    pub const fn metric(&self) -> &'static str {
+        if self.chosen.is_some() {
+            "act_value"
+        } else {
+            RANK_METRIC
+        }
     }
 }
 
@@ -421,6 +446,22 @@ impl ProjectSpec {
             check_kind("ranks", &r.decision)?;
             check_kind("ranks", &r.candidate)?;
             check_query("ranks", &r.name, &r.relevance)?;
+            let bad = |m: String| err(&format!("ranks[{}]", r.name), m);
+            if let Some(c) = &r.chosen {
+                if !field(c).is_some_and(|f| f.ty == FieldType::Bool) {
+                    return Err(bad(format!("chosen field `{c}` must be a bool field")));
+                }
+            }
+            if let Some(p) = &r.propensity {
+                if r.chosen.is_none() {
+                    return Err(bad("propensity needs a chosen field".into()));
+                }
+                if !field(p).is_some_and(|f| f.ty == FieldType::Number) {
+                    return Err(bad(format!(
+                        "propensity field `{p}` must be a number field"
+                    )));
+                }
+            }
             names.push(&r.name);
         }
         if let Some(sim) = &self.simulator {
@@ -469,7 +510,13 @@ impl ProjectSpec {
                     _ => (derived_metric(ValueType::Bool), 0.5),
                 },
                 None if self.acts.iter().any(|a| a.name == name) => ("act_value", 0.0),
-                None => ("ndcg", 0.0),
+                None => (
+                    self.ranks
+                        .iter()
+                        .find(|r| r.name == name)
+                        .map_or(RANK_METRIC, RankDef::metric),
+                    0.0,
+                ),
             }
         };
         let kind_of = |name: &str| {
@@ -558,14 +605,16 @@ impl HeadMap {
 
 /// A head's identity for [`head_map`]: what must match for the champion's prediction to be
 /// scored on the candidate's labels. A changed query, decision kind or reward is fine (the
-/// champion is rescored on the candidate's labels); a changed value type or choice set is not.
+/// champion is rescored on the candidate's labels); a changed value type, choice set or rank
+/// `chosen` field is not (a logged-choice rank is a different estimand).
 #[derive(Debug, PartialEq, Eq)]
 enum HeadSig<'a> {
     /// `None`: the query does not parse (never shared).
     Outcome(Option<ValueType>),
     /// Single-discrete: one choice list; factored: one per factor.
     Act(Vec<&'a [String]>),
-    Rank,
+    /// The rank's `chosen` field.
+    Rank(Option<&'a str>),
 }
 
 impl ProjectSpec {
@@ -582,14 +631,17 @@ impl ProjectSpec {
             };
             (a.name.as_str(), HeadSig::Act(c))
         });
-        let ranks = self.ranks.iter().map(|r| (r.name.as_str(), HeadSig::Rank));
+        let ranks = self
+            .ranks
+            .iter()
+            .map(|r| (r.name.as_str(), HeadSig::Rank(r.chosen.as_deref())));
         outcomes.chain(acts).chain(ranks).collect()
     }
 }
 
 /// Map `candidate`'s heads onto `champion`'s (see [`HeadMap`]): a head is shared when the
-/// champion has a head of the same name and kind whose value type (outcomes) or choices (acts,
-/// per factor) are the same.
+/// champion has a head of the same name and kind whose value type (outcomes), choices (acts,
+/// per factor) or `chosen` field (ranks) are the same.
 #[must_use]
 pub fn head_map(champion: &ProjectSpec, candidate: &ProjectSpec) -> HeadMap {
     let old = champion.head_sigs();
@@ -1131,6 +1183,8 @@ pub(crate) mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         s.simulator = Some(SimulatorDef {
             name: "reply-sim".into(),
@@ -1166,6 +1220,35 @@ pub(crate) mod tests {
         let mut b = s.clone();
         b.ranks[0].name = "spend".into();
         assert!(msg(b).contains("unique"));
+        // A logged-choice rank: `chosen` a bool field, `propensity` a number field.
+        let mut b = s.clone();
+        b.events.fields.push(FieldSpec {
+            name: "taken".into(),
+            ty: FieldType::Bool,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+        });
+        b.ranks[0].chosen = Some("taken".into());
+        b.ranks[0].propensity = Some("amount".into());
+        b.validate().unwrap();
+        assert_eq!(ProjectSpec::from_json(&b.to_json()).unwrap(), b);
+        assert_eq!(b.ranks[0].metric(), "act_value");
+        assert_eq!(s.ranks[0].metric(), RANK_METRIC);
+        let m = b.manifest("test");
+        assert_eq!(m.capabilities[4].metric.as_deref(), Some("act_value"));
+        let mut c = b.clone();
+        c.ranks[0].chosen = Some("amount".into());
+        assert!(msg(c).contains("must be a bool field"));
+        let mut c = b.clone();
+        c.ranks[0].propensity = Some("taken".into());
+        assert!(msg(c).contains("must be a number field"));
+        let mut c = b.clone();
+        c.ranks[0].chosen = None;
+        assert!(msg(c).contains("needs a chosen field"));
+        // Additive: a rank without them writes neither key (its version_id is unchanged).
+        let json = s.to_json();
+        assert!(!json.contains("chosen") && !json.contains("\"propensity\""));
         let mut b = s.clone();
         if let Some(sim) = b.simulator.as_mut() {
             sim.curriculum[0].center = 3.0;
@@ -1574,9 +1657,22 @@ pub(crate) mod tests {
             decision: "Inbound".into(),
             candidate: "Outbound".into(),
             relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: None,
+            propensity: None,
         });
         let m = head_map(&champ, &c);
         assert_eq!(m.shared, [Some(1), Some(2), None]);
+        assert_eq!(m.dropped, ["measure_alert"]);
+
+        // A rank whose `chosen` field changed is a different estimand: not shared. Its
+        // relevance or propensity changing is fine (rescored on the candidate's labels).
+        let mut r = c.clone();
+        r.ranks[0].propensity = Some("amount".into());
+        r.ranks[0].relevance = "occurs(Reply).within(2d).count()".into();
+        assert!(head_map(&c, &r).unchanged());
+        r.ranks[0].chosen = Some("taken".into());
+        let m = head_map(&c, &r);
+        assert_eq!(m.shared[2], None);
         assert_eq!(m.dropped, ["measure_alert"]);
     }
 }

@@ -257,10 +257,11 @@ as domain code (3405), as the plan doc says.
 3. **Outcome scope (SDK).** Acts take `.scope(Group|Global)`; outcomes label only from the
    entity's own future (`score.rs:265-270`). Fleet-level outcomes (serving wait, embed floor
    breaches) cannot be heads today. Needed: `.scope(..)` on outcomes, or emit per-node copies
-   (duplication).
+   (duplication). Design note: `WATT_INTERFACE_PLAN.md`, "Fleet-wide outcome heads".
 4. **Candidate scoring without state mutation (SDK).** `Mind::choose` over K offer tokens
    must not advance the node's state. `meta_rank` works around the missing rewind by
-   replaying per candidate (`meta_rank.rs` header). Volta needs that at 20 ms.
+   replaying per candidate (`meta_rank.rs` header). Volta needs that at 20 ms. Done:
+   `Mind::score_candidates` (scratch state per candidate, 0 allocations); `meta_rank` uses it.
 5. **Project rename / alias (MC).** Moving `watt-meta/Meta` → `watt/Meta` must chain-link
    Elo and the champion, or Meta restarts at Gen 0.
 6. **Several specs over one tape.** Volta and Ampere sync the same events. This needs one

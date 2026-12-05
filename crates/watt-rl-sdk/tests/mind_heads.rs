@@ -546,6 +546,79 @@ fn hierarchical_memory_fuses_previous_tier_outputs() {
     assert_eq!(bits(&group_only, 0).unwrap(), before);
 }
 
+/// `score_candidates` equals observing each candidate on a fresh replay of the entity's
+/// history, and leaves every state as it was (entity, group and global tiers): plain and
+/// hierarchical champions.
+#[test]
+fn score_candidates_steps_a_scratch_copy() {
+    let sp = spec(&[], Scope::Entity);
+    let (t, m) = hier(4, 3, 1.5);
+    for bytes in [champion(&[], &[]), champion(&t, &m)] {
+        let history: Vec<Row> = (0..40)
+            .map(|i| Row {
+                global: i % 6 == 5,
+                ..row(i)
+            })
+            .collect();
+        let replay = || {
+            let m = Mind::new(&sp, &bytes, 64).unwrap();
+            for r in &history {
+                m.observe(r).unwrap();
+            }
+            m
+        };
+        let (scored, untouched) = (replay(), replay());
+        let e = 2u64;
+        // A candidate's own entity is ignored: it is stepped as `e`'s next event.
+        let cands: Vec<Row> = (0..4u64)
+            .map(|k| Row {
+                entity: 999,
+                group: Some(100 + k % 2),
+                ts: 50_000 + k as i64,
+                x: [k as f32, -1.0, 0.5],
+                ..row(0)
+            })
+            .collect();
+        let mut out = [0.0f32; 4];
+        assert_eq!(
+            scored.score_candidates(e, &cands, ALERT, &mut out).unwrap(),
+            4
+        );
+        for (k, c) in cands.iter().enumerate() {
+            let copy = replay();
+            copy.observe(&Row { entity: e, ..*c }).unwrap();
+            assert_eq!(copy.p(ALERT, e).unwrap().to_bits(), out[k].to_bits(), "{k}");
+        }
+        // An unseen entity scores from a fresh state, and no state is created for it.
+        let mut one = [0.0f32];
+        scored
+            .score_candidates(77, &cands[..1], AMOUNT, &mut one)
+            .unwrap();
+        let fresh = replay();
+        fresh
+            .observe(&Row {
+                entity: 77,
+                ..cands[0]
+            })
+            .unwrap();
+        assert_eq!(fresh.p(AMOUNT, 77).unwrap().to_bits(), one[0].to_bits());
+        assert!(
+            scored.p(ALERT, 77).is_none(),
+            "no state for an unseen entity"
+        );
+        // An act head is refused.
+        assert!(scored
+            .score_candidates(e, &cands, Head(2), &mut out)
+            .is_err());
+        // Nothing moved: every later read equals a Mind that never scored.
+        for r in (40..80).map(row) {
+            scored.observe(&r).unwrap();
+            untouched.observe(&r).unwrap();
+            assert_eq!(bits(&scored, r.entity), bits(&untouched, r.entity));
+        }
+    }
+}
+
 fn hier_group_only() -> (Vec<Tensor>, Vec<(String, String)>) {
     hier(4, 0, 1.5)
 }
@@ -631,11 +704,14 @@ fn hot_path_with_every_extension_does_not_allocate() {
     }
     let mut out = [0.0f32; CHOICES];
     let mut qs = [0.0f32; 3];
+    let cands: Vec<Row> = (0..5).map(row).collect();
+    let mut scores = [0.0f32; 5];
     let mut i = 2000;
     let ((), allocs) = count_allocs(|| {
         for _ in 0..2000 {
             let r = row(i);
             mind.observe(&r).unwrap();
+            let _ = mind.score_candidates(r.entity, &cands, AMOUNT, &mut scores);
             let _ = mind.p(ALERT, r.entity);
             let _ = mind.p(AMOUNT, r.entity);
             let _ = mind.quantile(AMOUNT, r.entity, 0.3);

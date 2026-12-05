@@ -59,6 +59,23 @@ act → per-choice Q / mean return.
   a candidate set = later `candidate` events with the decision's group id, up to that group's
   next decision (`CompiledSpec::rank_sets`); label `HeadLabels::Rank` = relevance at each
   candidate (its own entity's future); metric `ndcg(scores, rel, groups, k)` @ `NDCG_K = 10`.
+- Logged-choice ranks (off-policy decisions such as "which job does a node take"): optional
+  `RankDef.chosen: Option<String>` (a **bool** field on candidate events marking the one the
+  logging policy picked) and `RankDef.propensity: Option<String>` (a **number** field on the
+  chosen candidate, the logged probability of that choice; needs `chosen`; absent = 1, as for
+  acts). With `chosen`, `HeadLabels::Rank` labels the chosen candidate only (its relevance =
+  the reward); every other candidate is `None` (unlabelled, never a negative). Scoring:
+  `CompiledSpec::rank_value(rank, tape, labels, scores) -> (value, rows)`: per set the policy
+  picks the argmax finite score (first on ties); value = `score::act_value` over the labelled
+  sets (`reward / propensity` where the pick is the logged choice; one implementation with
+  acts); `rows` = `score::act_rows` = the matched sets with propensity > 0 (the acts' rule for
+  judged rows). Metric name `RankDef::metric()` = `act_value` (manifest + eval). Validation:
+  `chosen` must be a bool field, `propensity` a number field. Wire: both fields additive and
+  omitted when `None`, so existing specs keep their `version_id`; `head_map` treats `chosen`
+  as part of a rank's identity (a rank whose `chosen` changed is not shared; a changed
+  relevance or propensity is). `rescore::champion_scores` and `watt-rl predict --summary` use
+  `rank_value` for such ranks. Builder: `.rank(..).chosen("taken").propensity("p")`
+  (`.propensity` after a rank applies to the rank, after an act to the act).
 - Factored acts: `ActDef.factors: Vec<FactorDef { field, choices }>` (then `field = ""`,
   `choices = []`); head width = Σ factor choices (`ActDef::width`); label
   `HeadLabels::FactoredAct(FactoredActLabel { choices: Vec<u16>, reward, propensity })`.
@@ -119,6 +136,15 @@ champion without them serves exactly as before.
 - Rank heads: `actor.{k}.weight [H, 1]` + `actor.{k}.bias [1]`, `k` = #outcomes + #acts + i,
   `head_kinds` `continuous`; the raw output is the candidate's score (`Mind::p`). A ranking
   sorts a group's candidate events by score.
+- Candidate scoring without state mutation: `Mind::score_candidates(entity, &[E], head,
+  &mut out) -> Result<usize, PolicyError>` steps each candidate from the entity's current state
+  (fresh before its first event) on a scratch state copied per candidate (`RuntimeState::
+  copy_from`, preallocated with the shard), reads `head` (outcome or rank) as `Mind::p` would,
+  and leaves the entity state, its cache, the sample ring and every tier untouched (with
+  `memory = hier` each candidate reads its group's and the global tier's current outputs; no
+  tier steps). Equal, bit for bit, to observing the candidate on a fresh replay; 0 allocations
+  after warm-up (`tests/mind_heads.rs`, `tests/mind_hotpath.rs`). A candidate's own
+  `entity()` / `global()` are ignored.
 - Golden parity fixtures for every key above: `fixtures/golden/` (README for the trainer team);
   generated and checked by `crates/watt-rl-sdk/tests/golden.rs`.
 
@@ -256,8 +282,10 @@ same gate that promotes any model.
   (`<project>/<model>`); the label is 0 unless promoted, so this is `P(promoted) · E[gain |
   promoted]`. `ledger` is the rows the heuristic plans from: `model`'s runs are the history
   and the candidate events carry `rank_candidates(outcomes_from_rows(ledger), candidates)`'s
-  fields. It builds its own `Mind` (no entity rewind exists) and replays the model's history
-  once per candidate on that candidate's own entity, so candidates never see each other.
+  fields. It builds its own `Mind`, replays the model's history once on a shadow entity and
+  scores every candidate from that state with `Mind::score_candidates`, so candidates never
+  see each other (O(history + candidates) steps; scores bit-identical to the old
+  replay-per-candidate path, pinned by `meta_scores_are_bit_identical_to_the_facade_ones`).
   `meta_rank::ranker(spec, champion, ledger, model)` returns the same scorer as a closure for
   `PlanInputs.ranker = Some(Ranker(&f))`, which makes `plan_with` order by it; `p_beat` and
   `gpu_minutes` stay the heuristic's (so `select`'s budget and `min_p_beat` are unchanged). The
@@ -392,6 +420,37 @@ restarts there rather than resuming its stale chain. Test:
 - Compat: `LedgerRow.head_set` is optional and omitted when unset (existing row ids do not
   move); `AnnotationKind::CapabilityDropped` (`"capability_dropped"`) is a new enum value in
   `EloHistory.annotations`. An old strict parser rejects exactly these when present.
+
+### Fleet-wide outcome heads (design note, not implemented)
+
+Today an outcome (C3) reads only its entity's own later events, so a fleet-level quantity
+(the serving queue's wait, an embed-floor breach, total throughput) cannot be a head without
+copying the global event into every entity's stream. Acts already pick the stream their reward
+reads (`ActDef.scope`, `CompiledSpec::tape_labels`); outcomes should get the same choice.
+
+- **Interface.** `occurs(K).global().within(d)` / `value("f").global().sum().over(d)` (and
+  `.group()`) on the builder, lowering to a new optional `OutcomeDef.scope: Scope` (default
+  `Entity`, omitted on the wire, so existing specs keep their `version_id`). The query text is
+  unchanged; scope is a field, as for acts, not query syntax. `head_map` treats a changed
+  scope as a different head (another estimand), like a rank's `chosen`.
+- **Labelling.** `heads()` already takes `future(i, scope)`; an outcome would call it with its
+  own scope instead of `Entity`. The label at entity event `i` is the query over the global
+  (or group) stream after tape position `i`; censoring is unchanged (no full window before the
+  tape end → masked). `.at(K)` still picks the decision points, so the head is still read per
+  entity event: "given this entity's state now, what will the fleet do".
+- **Leakage.** (1) Every entity labelled within the same window shares one future, so labels
+  are highly correlated across entities; lockbox splits must be by **time**, never by entity,
+  or a global future seen in train reappears in the lockbox. (2) The global stream is also an
+  input (the global tier, `Project::global`); a label window must start strictly after the
+  decision's tape position, so events at the same ms that the tape orders later (global after
+  entity, C5) are future, never input. (3) The paired LCB resamples entities, which
+  overstates confidence when every entity shares the label; resample time blocks for
+  global-scope heads. (4) Per-entity evaluation weights the fleet future by event volume; a
+  fleet head should be judged once per decision time (deduplicated rows), which `decide`'s
+  `MIN_JUDGED_ROWS` must count.
+- **Not in scope.** Training targets per entity for a fleet quantity is a credit-assignment
+  question (which node's action moved the wait?): that belongs to acts with
+  `Scope::Global` rewards, not outcomes. Fleet outcomes are predictions, not policies.
 
 ## Milestones (SDK)
 

@@ -215,6 +215,8 @@ fn zero_allocations_and_latency_after_warmup() {
         mind.observe(&row(i, entities)).unwrap();
     }
     let mut scores = [0.0f32; 2];
+    let cands: Vec<Row> = (0..8).map(|k| row(k, entities)).collect();
+    let mut cand_scores = [0.0f32; 8];
     let mut i = 4 * entities as i64;
     let ((), allocs) = count_allocs(|| {
         for _ in 0..2000 {
@@ -222,6 +224,8 @@ fn zero_allocations_and_latency_after_warmup() {
             mind.observe(&r).unwrap();
             let _ = mind.p(alert, r.thread);
             let _ = mind.choose(reply, r.thread, &mut scores);
+            let n = mind.score_candidates(r.thread, &cands, alert, &mut cand_scores);
+            assert_eq!(n.ok(), Some(8));
             i += 1;
         }
     });
