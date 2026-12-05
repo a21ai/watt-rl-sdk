@@ -72,13 +72,11 @@
 //! Rows of rarely logged choices are support, not unsupported mass: their thinness shows in the
 //! ESS and the posterior's width, not in `s`.
 //!
-//! An act head without the sums (an older writer) is judged on its per-block deltas, as every
-//! other head.
-//!
-//! **Evals without blocks.** An eval from a writer that predates blocks carries one origin per
-//! dataset sync ([`rolling_origins`]), usually one or two: too few for a posterior, so its
-//! heads are not judged and the job holds until its trainer emits blocks. `decide` cannot cut
-//! blocks itself: an eval carries no per-row scores.
+//! An act head (one whose blocks carry the candidate's sums) needs the sums of every scorer it
+//! is judged against on every block where that scorer is scored: a block without them leaves
+//! the head not judged, naming the scorer and the blocks ([`decide`]); never a per-block
+//! fallback. A head without sums on any block (not an act head, a rank with a logged choice) is
+//! judged on its per-block deltas.
 //!
 //! [`RollingOrigin`]: crate::spec::RollingOrigin
 
@@ -124,21 +122,6 @@ pub fn origin_posterior(deltas: &[f64]) -> Option<OriginPosterior> {
         mean,
         sd,
     })
-}
-
-/// The rolling origins since `lineage_cutoff_ms`: the cutoff itself, then every later dataset
-/// cutoff in `cutoffs` (sorted, deduplicated). No cutoff known: `cutoffs` from the first one.
-#[must_use]
-pub fn rolling_origins(lineage_cutoff_ms: Option<i64>, cutoffs: &[i64]) -> Vec<i64> {
-    let mut o: Vec<i64> = cutoffs
-        .iter()
-        .copied()
-        .filter(|c| lineage_cutoff_ms.is_none_or(|l| *c > l))
-        .chain(lineage_cutoff_ms)
-        .collect();
-    o.sort_unstable();
-    o.dedup();
-    o
 }
 
 /// The evidence blocks of one head (`docs/FACTOR_DOWN.md` §2): its labelled rows strictly
@@ -292,9 +275,10 @@ fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Op
 /// (`shared`), live wherever live is scored; empty when the head has no bar at all (no
 /// champion head, no live). Each incumbent is judged on its own: a per-origin
 /// `max(champion, live)` would bias the bar upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so
-/// the noisier the blocks). An act head whose every origin carries the candidate's
-/// [`ImportanceSums`] is judged on the pooled SNIPS (module docs), else per origin.
-fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
+/// the noisier the blocks). An act head (any origin carries the candidate's [`ImportanceSums`])
+/// is judged on the pooled SNIPS (module docs), and `Err` names the scorer and blocks missing
+/// their sums; any other head per origin.
+fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Result<Vec<Bar>, String>, bool) {
     let r = &o.origins;
     let scored = o.champion.is_some() || r.iter().any(|r| r.champion.is_some());
     let shared = scored
@@ -320,9 +304,34 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
         let b: Vec<&[ImportanceSums]> = r.iter().map(f).collect();
         pseudo_values(&b, lo, hi)
     };
-    let cand = (!r.is_empty() && r.iter().all(|x| !x.candidate_is.is_empty()))
-        .then(|| side(|x| &x.candidate_is))
-        .flatten();
+    let act = r.iter().any(|x| !x.candidate_is.is_empty());
+    let live_scored = o.live.is_some() || r.iter().any(|x| x.live.is_some());
+    if act {
+        let missing = |who: &str, lacks: &dyn Fn(&RollingOrigin) -> bool| {
+            let k = r.iter().filter(|x| lacks(x)).count();
+            (k > 0).then(|| {
+                format!(
+                    "act head without {who} importance sums on {k} of {} blocks",
+                    r.len()
+                )
+            })
+        };
+        let cause = missing("candidate", &|x| x.candidate_is.is_empty())
+            .or_else(|| {
+                shared
+                    .then(|| {
+                        missing("champion", &|x| {
+                            x.champion.is_some() && x.champion_is.is_empty()
+                        })
+                    })
+                    .flatten()
+            })
+            .or_else(|| missing("live", &|x| x.live.is_some() && x.live_is.is_empty()));
+        if let Some(cause) = cause {
+            return (Err(cause), shared);
+        }
+    }
+    let cand = act.then(|| side(|x| &x.candidate_is)).flatten();
     let vs = |cand: &[Vec<f64>; 2], who, inc: Option<[Vec<f64>; 2]>| {
         let [il, iu] = inc.unwrap_or_else(|| [Vec::new(), Vec::new()]);
         let d = |c: &[f64], i: &[f64]| c.iter().zip(i).map(|(c, i)| c - i).collect();
@@ -335,40 +344,18 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
     };
     let mut bars = Vec::new();
     if shared {
-        // A champion score without its sums (an older writer): that bar stays per-origin.
         bars.push(match &cand {
-            Some(c)
-                if r.iter()
-                    .all(|x| x.champion.is_none() || !x.champion_is.is_empty()) =>
-            {
-                vs(c, "champion", side(|x| &x.champion_is))
-            }
-            _ => paired_bar(o, "champion", |x| x.champion),
+            Some(c) => vs(c, "champion", side(|x| &x.champion_is)),
+            None => paired_bar(o, "champion", |x| x.champion),
         });
     }
-    if o.live.is_some() || r.iter().any(|x| x.live.is_some()) {
-        let Some(c) = &cand else {
-            bars.push(paired_bar(o, "live", |x| x.live));
-            return (bars, shared);
-        };
-        let live: Vec<Vec<ImportanceSums>> = r
-            .iter()
-            .map(|x| match (x.live_is.is_empty(), x.live) {
-                (false, _) => x.live_is.clone(),
-                (true, Some(v)) => vec![ImportanceSums {
-                    n: x.rows,
-                    sw: x.rows as f64,
-                    sw2: x.rows as f64,
-                    swr: v * x.rows as f64,
-                    unsupported: 0,
-                }],
-                (true, None) => Vec::new(),
-            })
-            .collect();
-        let b: Vec<&[ImportanceSums]> = live.iter().map(Vec::as_slice).collect();
-        bars.push(vs(c, "live", pseudo_values(&b, lo, hi)));
+    if live_scored {
+        bars.push(match &cand {
+            Some(c) => vs(c, "live", side(|x| &x.live_is)),
+            None => paired_bar(o, "live", |x| x.live),
+        });
     }
-    (bars, shared)
+    (Ok(bars), shared)
 }
 
 /// A head's verdict against its bar ([`head_bars`]).
@@ -498,6 +485,15 @@ pub fn decide(eval: &JobEval) -> Decision {
             continue;
         }
         let (bars, shared) = head_bars(eval, o);
+        let bars = match bars {
+            Ok(b) => b,
+            Err(cause) => {
+                judged += 1;
+                shared_heads += usize::from(shared);
+                notes.push(format!("{}: not judged: {cause}", o.name));
+                continue;
+            }
+        };
         if bars.is_empty() {
             notes.push(format!(
                 "{}: no bar (no champion head, no live score)",
@@ -559,7 +555,9 @@ enum Standing {
 }
 
 fn standing(e: &JobEval, o: &OutcomeEval) -> Standing {
-    let (bars, _) = head_bars(e, o);
+    let Ok(bars) = head_bars(e, o).0 else {
+        return Standing::Unjudged;
+    };
     if bars.is_empty() {
         let s = if o.origins.is_empty() {
             o.candidate

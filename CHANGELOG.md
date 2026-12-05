@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **The one-time ledger migration is gone**: `control::migrate_retired`, `RETIRED_KEYS`,
+  `Migrated`, `Reclassified` and `watt-rl ledger migrate`. The cutover ran; a row still
+  carrying a retired key fails a strict parse with `unknown field`.
+
+- **A failed Meta proposal is failed slots** (`meta_rank::mixture_sweep`): `meta` is
+  `Option<(Result<&Proposer, &ProposeError>, k_m)>`, the `Proposer::new` result as is. On
+  `Err(e)` the sweep returns Meta's `min(k_m, K)` slots as `MixtureSweep::failed`
+  (`FailedSlot { slot, reason, class }`, `class` = `ProposeError::class`: `model` or `data`)
+  and the heuristic draws only its own `K − k_m` slots, with `select_logged`'s propensities
+  for that many jobs. Mission Control ledgers each failed slot as a `failed` experiment row
+  (`chooser` = `meta`, `reason`, `reason_class`) and stops writing `LedgerRow.meta_error`,
+  which is still read and is dropped in the next wire batch.
+
 - **Retired wire keys dropped** (one migration, no compat shim): `OutcomeEval.{off_mode, lcb,
   trained_rows, leak_suspected}`, `LedgerRow.{off_mode, lcb, leak_suspected}`,
   `PromotionCapability.lcb`, the view's `VsLive.power` and `GateHead.{lcb, power}`, and

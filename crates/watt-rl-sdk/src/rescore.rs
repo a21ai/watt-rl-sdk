@@ -276,8 +276,8 @@ pub fn exclude_champion_training(
     }
 }
 
-/// `labels` cut to each rolling-origin window `[origins_ms[i], origins_ms[i + 1])` (the last
-/// open-ended; [`watt_train_schema::rolling::rolling_origins`]): one label set per origin, every
+/// `labels` cut to each window `[origins_ms[i], origins_ms[i + 1])` (the last open-ended; the
+/// evidence blocks' starts, as [`block_labels`] cuts them): one label set per window, every
 /// label outside the window dropped (a rank set whole when any candidate is outside). Score the
 /// candidate, champion and live on each to fill `OutcomeEval::origins`
 /// ([`watt_train_schema::spec::RollingOrigin`]); rows before `origins_ms[0]` (the lineage

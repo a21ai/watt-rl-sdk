@@ -1119,16 +1119,16 @@ wire_object! {
         origins: Vec<RollingOrigin>,
         /// Act heads: the candidate's effective sample size `(Σw)² / Σw²` over the scored rows,
         /// one per factor (a plain act: one entry), [`ImportanceSums::ess`]. Empty (omitted) =
-        /// not an act head, or an older writer.
+        /// not an act head.
         ess: Vec<f64>,
         /// Act heads: the candidate's support, the share of its choices the logging policy
         /// gave positive probability (`docs/FACTOR_DOWN.md` §2), one per factor,
-        /// [`ImportanceSums::support`]. Empty (omitted) = not an act head, or an older writer.
+        /// [`ImportanceSums::support`]. Empty (omitted) = not an act head.
         support: Vec<f64>,
         /// The constant (marginal) predictor's score on the same lockbox rows, by the head's
         /// own metric ([`crate::score::marginal_score`], after the same champion-training
         /// exclusion as `candidate`): the ledger's `baseline` (a first model's anchor).
-        /// `None` (omitted) = an older writer.
+        /// `None` (omitted) = no marginal score (`marginal_score` is `None`).
         marginal: Option<f64>,
     }
 }
@@ -1217,11 +1217,8 @@ wire_object! {
     ///   `reward_min` / `reward_max` on every entry, from the block's labels
     ///   (`watt_rl_sdk::act_sums_by_head`, `live_act_sums`, `act_reward_range`). [`decide`]
     ///   then pools the blocks into one SNIPS with its own variance and bounds the choices
-    ///   the logger never made ([`crate::rolling`]); without them it reads the per-block
-    ///   ratios.
-    /// - Older writers emit one entry per dataset-sync window
-    ///   ([`crate::rolling::rolling_origins`], cut by `watt_rl_sdk::origin_labels`) instead: the
-    ///   same shape, read the same way, usually too few entries to judge a head.
+    ///   the logger never made ([`crate::rolling`]); an act head missing a scorer's sums on a
+    ///   block where it is scored is not judged.
     #[derive(Default)]
     pub struct RollingOrigin ("eval.rolling_origin") {
         /// Window start (inclusive), ms since the epoch.
@@ -1234,7 +1231,7 @@ wire_object! {
         /// Act heads: the candidate's [`ImportanceSums`] on the block's decisions, one per
         /// factor (a plain act: one). With them [`decide`] judges the pooled SNIPS delta
         /// ([`crate::rolling`] module docs) instead of the per-block ratios. Empty (omitted) =
-        /// an older writer, or not an act head.
+        /// not an act head.
         candidate_is: Vec<ImportanceSums>,
         /// The champion's, as `candidate_is` (empty where `champion` is `None`).
         champion_is: Vec<ImportanceSums>,
@@ -1912,17 +1909,12 @@ pub(crate) mod tests {
         };
         let e = ev(vec![o("a", 0.9, Some(0.8), None)]);
         assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
-        // A pre-bump eval.json carries the retired keys: strict parse refuses it, the one-time
-        // migration strips them and the result is the eval without them.
-        let old = e.to_json().replace(
-            "\"name\":\"a\",",
-            "\"name\":\"a\",\"off_mode\":3,\"lcb\":-0.01,\"leak_suspected\":true,\"trained_rows\":7,",
-        );
-        let err = JobEval::from_json(&old).unwrap_err().to_string();
+        // A key this build does not read is refused (strict parse).
+        let unknown = e
+            .to_json()
+            .replace("\"name\":\"a\",", "\"name\":\"a\",\"lcb\":-0.01,");
+        let err = JobEval::from_json(&unknown).unwrap_err().to_string();
         assert!(err.contains("unknown field"), "{err}");
-        let m = crate::control::migrate_retired(&old, true).unwrap();
-        assert_eq!(m.stripped, [1, 1, 1, 1, 0]);
-        assert_eq!(JobEval::from_json(&m.json).unwrap(), e);
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
             event_ref: format!("shard-0#{i}"),

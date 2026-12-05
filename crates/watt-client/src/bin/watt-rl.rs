@@ -46,7 +46,6 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
-    ("ledger migrate", "--in <file> --out <file> [--eval]", "one-time migration of an exported ledger (a row or an array of rows; --eval: one eval.json) written before the retired wire keys were dropped (off_mode, lcb, trained_rows, leak_suspected, power): strips exactly those, keeps every other key and the stored row_id verbatim, checks the result parses strictly, writes it to --out; per key, how many rows carried it. A failed row with a stored reason_class gets it recomputed from its reason by the current classifier (row_id kept), each listed under reclassified (from, to, job_id, reason). Local files only: Mission Control's store is rewritten by ops"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)"),
     ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only), and per act head of the latest run its off-policy ESS and support; text: a summary"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
@@ -168,9 +167,6 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("bench") => bench(rest),
         Some("audit") => audit(rest),
         Some("runs") => runs(rest),
-        Some("ledger") if rest.first().map(String::as_str) == Some("migrate") => {
-            ledger_migrate(&rest[1..])
-        }
         Some("compare") => compare(rest),
         Some("status") => status(rest),
         Some("plan") => plan(rest),
@@ -1093,43 +1089,6 @@ fn runs(args: &[String]) -> Result<String, String> {
         return Err(format!("no runs for model {m} in {p} (models: {models})"));
     }
     Ok(json_list(rows.iter().map(|r| r.to_json())))
-}
-
-/// `ledger migrate --in F --out F [--eval]`: [`watt_rl_sdk::wire::migrate_retired`] over a
-/// local file; prints the per-key counts.
-fn ledger_migrate(args: &[String]) -> Result<String, String> {
-    let src = opt(args, "--in").ok_or("--in <file> is required")?;
-    let dst = opt(args, "--out").ok_or("--out <file> is required")?;
-    let text = std::fs::read_to_string(&src).map_err(|e| format!("{src}: {e}"))?;
-    let eval = args.iter().any(|a| a == "--eval");
-    let m = watt_rl_sdk::wire::migrate_retired(&text, eval).map_err(|e| format!("{src}: {e}"))?;
-    let out = m.json;
-    let rows = if eval {
-        1
-    } else {
-        parse_ledger_rows(&out).map_err(|e| e.to_string())?.len()
-    };
-    std::fs::write(&dst, &out).map_err(|e| format!("{dst}: {e}"))?;
-    let counts = watt_rl_sdk::wire::RETIRED_KEYS
-        .iter()
-        .zip(m.stripped)
-        .map(|(k, n)| format!("{}:{n}", js(k)));
-    let opt_js = |s: &Option<String>| s.as_deref().map_or_else(|| "null".into(), js);
-    let reclassified = m.reclassified.iter().map(|r| {
-        json_obj([
-            format!("\"row_id\":{}", opt_js(&r.row_id)),
-            format!("\"job_id\":{}", opt_js(&r.job_id)),
-            format!("\"from\":{}", js(&r.from)),
-            format!("\"to\":{}", js(r.to.as_str())),
-            format!("\"reason\":{}", js(&redact_reason(&r.reason))),
-        ])
-    });
-    Ok(json_obj([
-        format!("\"rows\":{rows}"),
-        format!("\"out\":{}", js(&dst)),
-        format!("\"stripped\":{}", json_obj(counts)),
-        format!("\"reclassified\":{}", json_list(reclassified)),
-    ]))
 }
 
 /// `schema compat <writer> <reader>`: [`watt_rl_sdk::wire::wire_compat`]; an error (exit 1)

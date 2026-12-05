@@ -46,15 +46,6 @@ fn the_posterior_needs_three_unequal_deltas() {
 }
 
 #[test]
-fn origins_start_at_the_lineage_cutoff() {
-    assert_eq!(
-        rolling_origins(Some(50), &[90, 10, 50, 70, 90]),
-        vec![50, 70, 90]
-    );
-    assert_eq!(rolling_origins(None, &[3, 1, 2]), vec![1, 2, 3]);
-}
-
-#[test]
 fn evidence_blocks_are_root_n_rows_after_the_cutoff() {
     // 10 rows after the cutoff (and 2 at or before it): blocks of ⌊√10⌋ = 3, the remainder
     // (1 row) joins the last block.
@@ -583,6 +574,44 @@ fn a_candidate_on_rarely_logged_choices_does_not_promote() {
         s.n,
         s.support()
     );
+}
+
+/// An act head missing a scorer's sums on some block is not judged (no per-block fallback): the
+/// reason names the scorer and the blocks, the job holds, and the head has no standing.
+#[test]
+fn an_act_head_without_every_blocks_sums_is_not_judged() {
+    let mixed = |ctx: usize| {
+        if ctx == 0 {
+            [0.9625, 0.0125, 0.0125, 0.0125]
+        } else {
+            [0.5, 0.45, 0.025, 0.025]
+        }
+    };
+    let reward = |ctx: usize, a: u16| match (ctx, a) {
+        (1, 1) => 2.5,
+        (_, 0) => 2.0,
+        _ => 1.0,
+    };
+    let log = logged_act(1600, mixed, reward);
+    let policy = |ctx: usize| u16::from(ctx == 1);
+    let full = act_eval(&log, policy, true);
+    assert_eq!(decide(&full).kind, DecisionKind::Promote);
+    let n = full.outcomes[0].origins.len();
+    for (who, strip) in [
+        (
+            "live",
+            (|o: &mut RollingOrigin| o.live_is.clear()) as fn(&mut RollingOrigin),
+        ),
+        ("candidate", |o: &mut RollingOrigin| o.candidate_is.clear()),
+    ] {
+        let mut e = full.clone();
+        strip(&mut e.outcomes[0].origins[1]);
+        let d = decide(&e);
+        assert_eq!(d.kind, DecisionKind::Hold, "{who}: {:?}", d.reasons);
+        let want =
+            format!("role: not judged: act head without {who} importance sums on 1 of {n} blocks");
+        assert!(d.reasons.contains(&want), "{:?}", d.reasons);
+    }
 }
 
 /// A candidate on frequently logged choices that is truly better is still judged and promotes.
