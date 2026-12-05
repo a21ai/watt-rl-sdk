@@ -1,5 +1,5 @@
 //! The Watt ledger as run records, and the Meta champion's shadow ranking of planner
-//! candidates ([`meta_scores`], [`ranker`]) and config proposals ([`propose`]), for callers
+//! candidates ([`meta_scores`], [`ranker`]) and config proposals ([`Proposer`]), for callers
 //! without the `watt` facade (Mission Control).
 //!
 //! A job is one decision; a packed job's candidates are separate runs by [`run_key`]
@@ -30,13 +30,14 @@
 //! each [`KNOBS`] entry. The bins are the field's variants in the spec, each naming its value
 //! ([`choice_value`]); a knob takes the nearest bin ([`bin_knob`]). The act decides at
 //! `RunProposed`, which carries the chosen bins but no raw knob ([`RunRecord::input`]), so it
-//! never reads its own choice; [`propose`] samples it and decodes the bins ([`set_knob`]).
+//! never reads its own choice; [`Proposer`] samples it and decodes the bins ([`set_knob`]).
 
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
 use crate::rng::Rng;
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
+pub use watt_train_schema::meta::Available;
 use watt_train_schema::meta::{
     features_from_job, job_from_features, ledger_runs, outcomes_from_rows, outcomes_from_rows_with,
     params_of, rank_candidates, row_features, ConfigFeatures, ExperimentOutcome, LabelPrior,
@@ -462,7 +463,7 @@ impl RunRecord {
     }
 
     /// [`Self::event`], with the `pick_<knob>` choice fields ([`Self::picks`]) or without them
-    /// (missing: a decision not taken yet, [`propose`]).
+    /// (missing: a decision not taken yet, [`Proposer`]).
     fn event_with(&self, schema: &EventSchema, picks: bool) -> Result<DynEvent, String> {
         let mut values = self.values().to_vec();
         if picks {
@@ -661,7 +662,7 @@ pub struct FactoredDraw {
     pub propensities: Vec<f64>,
 }
 
-/// [`propose`]'s config and what to log with it.
+/// [`Proposer`]'s config and what to log with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
     /// The config to train ([`job_from_features`]`(base, ..)` turns it into the job).
@@ -1239,7 +1240,7 @@ pub fn ranker<'a>(
     Ok(move |c: &[ConfigFeatures]| shadow.scores(c).unwrap_or_else(|_| vec![f64::NAN; c.len()]))
 }
 
-/// The Meta champion's next config for `model` (`<project>/<model>`): its factored act head
+/// Proposals of the Meta champion's next config for `model` (`<project>/<model>`): its factored act head
 /// (the champion spec's first act with factors) at the model's next decision point, sampled
 /// ε-greedily per factor with `spec.explore_eps` (0 when unset: greedy; [`sample_factored`]),
 /// decoded onto `base`'s knobs ([`set_knob`]). The [`Proposal`] carries the config, the joint
@@ -1248,31 +1249,17 @@ pub fn ranker<'a>(
 ///
 /// Raw choices whose jobs are the same canonical config ([`job_from_features`]: knobs the
 /// backbone does not read or a `REQUIRES` rule disables are dropped, `distill` is off without a
-/// teacher in `base`) collapse to one, its probability summed, so the logged propensity is the
-/// draw frequency of the config that runs. Factors are sampled in the spec's order.
+/// teacher in `base`, a knob `available` lacks is off: `sim` without a simulator) collapse to
+/// one, its probability summed, so the logged propensity is the draw frequency of the config
+/// that runs. Factors are sampled in the spec's order.
 ///
 /// The decision point is the next [`RUN_PROPOSED`] of the entity the model's last job decided
 /// on (as [`meta_scores`]): its last hardware, run context, dataset size and `base`'s mode, no
 /// config knob, no heuristic field and no `pick_*` choice.
 ///
-/// `None` when the champion does not load, has no factored act, the model has no run in
-/// `ledger`, or the decision event does not encode.
-#[must_use]
-pub fn propose(
-    spec: &ProjectSpec,
-    champion_spec: &ProjectSpec,
-    champion: &[u8],
-    ledger: &[LedgerRow],
-    model: &str,
-    base: &TrainJobSpec,
-    rng: &mut Rng,
-) -> Option<Proposal> {
-    Some(Proposer::new(spec, champion_spec, champion, ledger, model, base)?.draw(rng))
-}
-
-/// [`propose`] for many draws: the ledger replayed and the champion's factored act read once
-/// at the model's next decision point ([`Self::new`]), then each [`Self::draw`] samples it.
-/// `Proposer::new(..)?.draw(rng)` is [`propose`]: the same draws from the same `rng`.
+/// [`Self::new`] replays the ledger and reads the champion's act once at the model's next
+/// decision point (`None` when the champion does not load, has no factored act, the model has
+/// no run in `ledger`, or the decision event does not encode); each [`Self::draw`] samples it.
 pub struct Proposer<'a> {
     act_def: &'a watt_train_schema::spec::ActDef,
     base: &'a TrainJobSpec,
@@ -1281,11 +1268,13 @@ pub struct Proposer<'a> {
     /// The act's outputs, factor after factor.
     out: Vec<f32>,
     eps: f64,
+    /// What the planned project can train against (Mission Control's [`Available`]).
+    available: Available,
 }
 
 impl<'a> Proposer<'a> {
-    /// The champion's act outputs for `model`'s next decision ([`propose`]); `None` as
-    /// [`propose`].
+    /// The champion's act outputs for `model`'s next decision ([`Proposer`]); `None` as
+    /// it says.
     #[must_use]
     pub fn new(
         spec: &ProjectSpec,
@@ -1294,6 +1283,7 @@ impl<'a> Proposer<'a> {
         ledger: &[LedgerRow],
         model: &str,
         base: &'a TrainJobSpec,
+        available: Available,
     ) -> Option<Self> {
         let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
         let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
@@ -1313,6 +1303,7 @@ impl<'a> Proposer<'a> {
             start,
             out,
             eps: spec.explore_eps.unwrap_or(0.0),
+            available,
         })
     }
 
@@ -1341,7 +1332,10 @@ impl<'a> Proposer<'a> {
                     set_knob(&mut f, knob, name);
                 }
             }
-            features_from_job(&job_from_features(base, &f), start.n_records)
+            features_from_job(
+                &job_from_features(base, &f, self.available),
+                start.n_records,
+            )
         };
         // Raw choice `c` trains as the first choice whose job is the same canonical config (the
         // job's backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops

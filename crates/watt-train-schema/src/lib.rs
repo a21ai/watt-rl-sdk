@@ -1226,6 +1226,20 @@ impl TrainJobSpec {
     pub fn validate(&self) -> Result<(), SchemaError> {
         self.to_cli_args().map(drop)
     }
+
+    /// [`Self::validate`], plus what only the project's `spec` decides: `sim` needs a
+    /// `spec.simulator` (the trainer refuses `--sim` without one). Mission Control calls it at
+    /// submit, with the spec it renders into the job.
+    ///
+    /// # Errors
+    /// The first [`SchemaError`] found.
+    pub fn validate_for(&self, spec: &crate::spec::ProjectSpec) -> Result<(), SchemaError> {
+        self.validate()?;
+        if spec.simulator.is_none() && self.wt02.as_ref().is_some_and(|c| c.sim == Some(true)) {
+            return fail("wt02", "sim", "the spec declares no simulator");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

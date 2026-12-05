@@ -825,12 +825,17 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
 }
 
 /// `base` with `f`'s knobs ([`apply_features`]): the job a decoded config trains as (e.g.
-/// `watt_rl_sdk::meta_rank::propose`'s), keeping the base's name, dataset and every field
-/// `f` does not carry. `f`'s arch is binding ([`ArchIs::Binding`]).
+/// `watt_rl_sdk::meta_rank::Proposer`'s), keeping the base's name, dataset and every field
+/// `f` does not carry. `f`'s arch is binding ([`ArchIs::Binding`]); a knob `available` lacks
+/// is off.
 #[must_use]
-pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpec {
+pub fn job_from_features(
+    base: &TrainJobSpec,
+    f: &ConfigFeatures,
+    available: Available,
+) -> TrainJobSpec {
     let mut job = base.clone();
-    apply_features(&mut job, f);
+    apply_features(&mut job, f, available);
     job
 }
 
@@ -839,10 +844,14 @@ pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpe
 /// base trains as `deltanet` with loops 2). `None` when the arm conflicts with the base (its
 /// needs and another set knob's on one field do not intersect: halting on a `sim` base).
 #[must_use]
-pub fn job_from_arm(base: &TrainJobSpec, f: &ConfigFeatures) -> Option<TrainJobSpec> {
+pub fn job_from_arm(
+    base: &TrainJobSpec,
+    f: &ConfigFeatures,
+    available: Available,
+) -> Option<TrainJobSpec> {
     let mut job = base.clone();
     write_features(&mut job, f);
-    canonicalise(&mut job, ArchIs::Free).ok()?;
+    canonicalise(&mut job, ArchIs::Free, available).ok()?;
     Some(job)
 }
 
@@ -850,9 +859,10 @@ pub fn job_from_arm(base: &TrainJobSpec, f: &ConfigFeatures) -> Option<TrainJobS
 /// the job's backbone does not read dropped, every [`crate::REQUIRES`] need turned on at its
 /// minimum, so two feature sets that differ only in a knob the arch ignores build the same
 /// job. DeltaNet heads follow `hidden`; MoE top-k and the SWA window follow their block.
-pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
+/// A knob `available` lacks is off.
+pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures, available: Available) {
     write_features(job, f);
-    drop_unread(job);
+    let _ = canonicalise(job, ArchIs::Binding, available);
 }
 
 fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
@@ -911,20 +921,37 @@ pub enum ArchIs {
     Binding,
 }
 
-/// The one canonicaliser every planner path ends in: meet every [`crate::REQUIRES`] rule by
-/// turning its needs on at their minimum (never lowering a value that meets one; an arch need
-/// as `arch` says), then drop every field the job's backbone does not read (its mode's
-/// `BACKBONES`: [`crate::BACKBONES`], [`crate::PPO_CABI_BACKBONES`]).
+/// What the project can train against, as Mission Control decides it ([`PlanInputs::available`]:
+/// the spec names a simulator and its cartridge is published and fits): [`canonicalise`] turns
+/// off every knob that needs what is absent, on every planner path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Available {
+    /// `sim` can train ([`PlanInputs::simulator_available`]); without it `sim` is off.
+    pub simulator: bool,
+}
+
+/// The one canonicaliser every planner path ends in: turn off every knob `available` lacks
+/// (`sim` without a simulator), meet every [`crate::REQUIRES`] rule by turning its needs on at
+/// their minimum (never lowering a value that meets one; an arch need as `arch` says), then
+/// drop every field the job's backbone does not read (its mode's `BACKBONES`:
+/// [`crate::BACKBONES`], [`crate::PPO_CABI_BACKBONES`]).
 ///
 /// # Errors
 /// The rule that conflicts with another set knob on one field ([`crate::Requires::resolve`]);
 /// `job` is then partly resolved and is to be discarded.
-pub fn canonicalise(job: &mut TrainJobSpec, arch: ArchIs) -> Result<(), &'static crate::Requires> {
+pub fn canonicalise(
+    job: &mut TrainJobSpec,
+    arch: ArchIs,
+    available: Available,
+) -> Result<(), &'static crate::Requires> {
     let fixed: &[&str] = match arch {
         ArchIs::Free => &[],
         ArchIs::Binding => &["arch"],
     };
     if let Some(c) = job.wt02.as_mut() {
+        if !available.simulator {
+            c.sim = None;
+        }
         crate::Requires::resolve(c, fixed)?;
         let a = c.arch.clone();
         c.drop_unread(a.as_deref());
@@ -937,10 +964,11 @@ pub fn canonicalise(job: &mut TrainJobSpec, arch: ArchIs) -> Result<(), &'static
     Ok(())
 }
 
-/// [`canonicalise`] with the job's arch binding ([`apply_features`], [`student_of`]). A
-/// binding arch never conflicts: a knob it cannot carry is dropped instead.
+/// [`canonicalise`] with the job's arch binding, every knob it has kept (no [`Available`]
+/// gate: the job's own knobs, e.g. a base [`refresh_base`] already gated). A binding arch never
+/// conflicts: a knob it cannot carry is dropped instead.
 pub fn drop_unread(job: &mut TrainJobSpec) {
-    let _ = canonicalise(job, ArchIs::Binding);
+    let _ = canonicalise(job, ArchIs::Binding, Available { simulator: true });
 }
 
 fn round32(h: f64) -> u32 {
@@ -1131,13 +1159,24 @@ pub struct PlanInputs<'a> {
     /// default). `p_beat`, `evidence` and `gpu_minutes` stay the heuristic's, so [`select`]'s
     /// posterior draw keeps the heuristic's spread around the ranker's score.
     pub ranker: Option<Ranker<'a>>,
-    /// The spec's simulator cartridge can be trained against; without it [`refresh_base`] strips
-    /// `sim` from the base. The planner never proposes `sim` itself (Meta's `pick_sim` does).
+    /// The spec's simulator cartridge can be trained against; without it `sim` is off on every
+    /// candidate ([`Available`], [`refresh_base`] strips it from the base). The planner never
+    /// proposes `sim` itself (Meta's `pick_sim` does).
     pub simulator_available: bool,
     /// The project spec has an act teacher ([`crate::spec::ProjectSpec::has_act_teacher`]):
     /// every sweep plans both arms, the base config with the teacher as it is and flipped
     /// (`--no-act-teacher`), so the lockbox decides; neither arm is a default.
     pub act_teacher: bool,
+}
+
+impl PlanInputs<'_> {
+    /// What the project can train against ([`canonicalise`]'s gate), from these inputs.
+    #[must_use]
+    pub const fn available(&self) -> Available {
+        Available {
+            simulator: self.simulator_available,
+        }
+    }
 }
 
 /// An external candidate scorer for [`PlanInputs::ranker`] (e.g. the Meta model through
@@ -1164,7 +1203,7 @@ pub fn plan(
 }
 
 /// The base every candidate of a sweep is built on (by [`plan_with`] and by Meta's proposals,
-/// `meta_rank::propose` + [`job_from_features`]): the incumbent's job with everything the
+/// `meta_rank::Proposer` + [`job_from_features`]): the incumbent's job with everything the
 /// latest `dataset` decides refreshed (manifest url, `val_from_ms`, `obs_dim`, heads,
 /// `act_dim`, `schema_hash`, spec: an older champion's job carries its own, possibly narrower
 /// schema), and `sim` stripped unless a simulator is available (an incumbent trained with
@@ -1209,8 +1248,9 @@ pub fn plan_with(
     inputs: PlanInputs<'_>,
 ) -> Vec<PlannedJob> {
     // The base canonical first (its arch binding): an arm builds on what the base trains as.
+    let available = inputs.available();
     let mut base = refresh_base(base, dataset, inputs.simulator_available);
-    drop_unread(&mut base);
+    let _ = canonicalise(&mut base, ArchIs::Binding, available);
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);
@@ -1256,7 +1296,7 @@ pub fn plan_with(
         .filter(|_| same_schema);
     let student = match (teacher, feats.n_records, lat) {
         (Some(ckpt), Some(n), Some(lat)) => {
-            let s = student_of(&base, ckpt, n, lat);
+            let s = student_of(&base, ckpt, n, lat, available);
             candidates.push(features_from_job(&s, Some(n)));
             tags.push(Some(Feature::Distill));
             Some((candidates.len() - 1, s))
@@ -1271,12 +1311,12 @@ pub fn plan_with(
     let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
     // An arm trains with its prerequisites on ([`job_from_arm`]); one that conflicts with
     // the base (halting on a `sim` base) collapses to the base.
-    let canon_base = job_from_features(&base, &feats);
+    let canon_base = job_from_features(&base, &feats, available);
     for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
         let job = match &student {
             Some((si, s)) if *si == i => s.clone(),
             _ if *f == feats => canon_base.clone(),
-            _ => job_from_arm(&base, f).unwrap_or_else(|| canon_base.clone()),
+            _ => job_from_arm(&base, f, available).unwrap_or_else(|| canon_base.clone()),
         };
         if let Some(k) = jobs.iter().position(|j| trains_as(j, &job)) {
             canon_tags[k] = canon_tags[k].or(*tag);
@@ -1758,13 +1798,14 @@ pub fn params_of(f: &ConfigFeatures) -> Option<f64> {
 
 /// The latency-bound student of a teacher job (distillation): the derived recipe under the
 /// budget, trained from the teacher's checkpoint (`distill_from`). Only students are
-/// promotion candidates when a budget exists.
+/// promotion candidates when a budget exists. A knob `available` lacks is off.
 #[must_use]
 pub fn student_of(
     teacher: &TrainJobSpec,
     teacher_checkpoint: &str,
     n_records: u64,
     latency_budget_us: u32,
+    available: Available,
 ) -> TrainJobSpec {
     let r = crate::recipe::derive_recipe(
         n_records,
@@ -1780,6 +1821,6 @@ pub fn student_of(
         c.latency_budget_us = Some(latency_budget_us);
         c.distill_from = Some(teacher_checkpoint.to_string());
     }
-    drop_unread(&mut s);
+    let _ = canonicalise(&mut s, ArchIs::Binding, available);
     s
 }

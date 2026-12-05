@@ -2,6 +2,10 @@
 //! is the heuristic planner.
 use watt::ledger::{runs, synthetic, Kind, Run};
 use watt::{value, HeadLabels, Project};
+use watt_rl_sdk::meta_rank::Available;
+
+/// Every knob available: the draws as before availability gated them.
+const SIM: Available = Available { simulator: true };
 
 #[test]
 fn builds_and_every_head_labels() {
@@ -758,12 +762,12 @@ fn halting_loops_min() -> i128 {
         .unwrap()
 }
 
-/// `meta_rank::propose` decodes the champion's factored act into a config whose job packs with
+/// `meta_rank::Proposer` decodes the champion's factored act into a config whose job packs with
 /// its base, and the propensity it logs is the probability of drawing that config.
 #[test]
 fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     use std::collections::HashMap;
-    use watt_rl_sdk::meta_rank::propose;
+    use watt_rl_sdk::meta_rank::Proposer;
     use watt_rl_sdk::planner::{
         features_from_job, job_from_features, pack, CandidateScore, ConfigFeatures, PlannedJob,
     };
@@ -800,7 +804,9 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     };
     let draw_on = |spec: &watt::ProjectSpec, base: &TrainJobSpec, seed: u64| {
         let mut rng = Rng::from_seed(seed);
-        let p = propose(spec, spec, &champion, &rows, model, base, &mut rng).expect("a proposal");
+        let p = Proposer::new(spec, spec, &champion, &rows, model, base, SIM)
+            .expect("a proposal")
+            .draw(&mut rng);
         // One per-factor propensity per knob (`LedgerRow::propensities`), the joint their
         // product (every knob is a factor of watt-meta's act).
         assert_eq!(p.propensities.len(), watt_rl_sdk::meta_rank::KNOBS.len());
@@ -817,7 +823,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     // #71: the proposal's job sets, and renders, only fields its backbone reads, and breaks no
     // `REQUIRES` rule.
     let reads_only_on = |base: &TrainJobSpec, f: &ConfigFeatures| {
-        let job = job_from_features(base, f);
+        let job = job_from_features(base, f, SIM);
         let c = job.wt02.as_ref().unwrap();
         let arch = c.arch.as_deref();
         assert_eq!(c.unread(arch), Vec::<&str>::new(), "{arch:?}");
@@ -869,7 +875,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     {
         let (f, p, ps) = draw_on(&uniform, base, seed);
         archs.insert(reads_only_on(base, &f));
-        let w = job_from_features(base, &f).wt02.unwrap();
+        let w = job_from_features(base, &f, SIM).wt02.unwrap();
         let deltanet = matches!(f.arch.as_deref(), Some("deltanet" | "auto"));
         if std::ptr::eq(base, halting_base) && deltanet {
             assert_eq!(
@@ -899,7 +905,10 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         let teacher = f.act_teacher.expect("a wt02 base has the knob");
         teacher_arms[usize::from(teacher)] = true;
         assert_eq!(
-            job_from_features(base, &f).wt02.unwrap().no_act_teacher,
+            job_from_features(base, &f, SIM)
+                .wt02
+                .unwrap()
+                .no_act_teacher,
             !teacher
         );
         // Per factor: 1/n, or 1 for a factor that collapses (distill, an unread MoE / SWA).
@@ -928,13 +937,13 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
             assert_eq!((f.hidden, f.layers), (None, None), "auto sizes itself");
         }
         // A valid job that packs with its base, and the ledger bins it back to the same config.
-        let job = job_from_features(base, &f);
+        let job = job_from_features(base, &f, SIM);
         assert_eq!(features_from_job(&job, None).to_json(), {
             let mut g = f.clone();
             g.n_records = None;
             g.to_json()
         });
-        let canon_base = job_from_features(base, &features_from_job(base, None));
+        let canon_base = job_from_features(base, &features_from_job(base, None), SIM);
         let (a, b) = (planned(canon_base), planned(job));
         assert!(pack(&[&a, &b]).is_some(), "{f:?}");
     }
@@ -968,7 +977,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let mut halting: HashMap<String, (usize, f64)> = HashMap::new();
     for seed in 0..n {
         let (f, p, _) = draw_on(&spec, halting_base, 5000 + seed);
-        let w = job_from_features(halting_base, &f).wt02.unwrap();
+        let w = job_from_features(halting_base, &f, SIM).wt02.unwrap();
         if w.halting.is_some() {
             assert_eq!(w.loops.map(i128::from), Some(halting_loops_min()));
             let e = halting.entry(key(&f)).or_insert((0, p));
@@ -1104,12 +1113,12 @@ fn next_config_never_reads_its_own_choice() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Serving matches training: `propose` steps the champion to a `RunProposed` that carries no
+/// Serving matches training: a `Proposer` steps the champion to a `RunProposed` that carries no
 /// config, so the base job's knobs (only the defaults the choices decode onto) never reach the
 /// act: two bases differing in every factored knob draw the same greedy config.
 #[test]
 fn propose_reads_no_base_knob() {
-    use watt_rl_sdk::meta_rank::propose;
+    use watt_rl_sdk::meta_rank::Proposer;
     use watt_rl_sdk::rng::Rng;
     use watt_rl_sdk::schema::TrainJobSpec;
     let rows = synthetic();
@@ -1132,16 +1141,9 @@ fn propose_reads_no_base_knob() {
         b
     };
     let draw = |b: &TrainJobSpec| {
-        propose(
-            &spec,
-            &spec,
-            &champion,
-            &rows,
-            "p-a/Alpha",
-            b,
-            &mut Rng::from_seed(1),
-        )
-        .expect("a proposal")
+        Proposer::new(&spec, &spec, &champion, &rows, "p-a/Alpha", b, SIM)
+            .expect("a proposal")
+            .draw(&mut Rng::from_seed(1))
     };
     let (a, b) = (
         draw(&base(128, 4, 40, 1.8e-3, "mingru")),
@@ -1183,4 +1185,75 @@ fn print_spec_builds_from_the_ledger_and_unknown_flags_never_sync() {
     for bad in [&["--print"][..], &["--local", "only-one"], &["--sync", "x"]] {
         assert!(watt::cli(&args(bad), watt_meta::project, no_fetch, no_load).is_err());
     }
+}
+
+/// #76: without a simulator (`Available::default()`, Mission Control's `simulator_available`
+/// false: the spec has none) no draw sets `sim`, at ε = 1 or the spec's ε: `pick_sim` collapses
+/// to off, its factor's propensity 1, and the logged propensity stays each canonical config's
+/// draw frequency. With one, `sim` is drawn.
+#[test]
+fn propose_never_draws_sim_without_a_simulator() {
+    use std::collections::HashMap;
+    use watt_rl_sdk::meta_rank::{Proposer, KNOBS};
+    use watt_rl_sdk::planner::job_from_features;
+    use watt_rl_sdk::rng::Rng;
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = std::env::temp_dir().join(format!("watt_meta_no_sim_{}", std::process::id()));
+    let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
+    let mut base = TrainJobSpec::wt02_default("p-a", 0);
+    base.name = "p-a-meta".into();
+    if let Some(w) = base.wt02.as_mut() {
+        (w.hidden, w.layers, w.epochs) = (Some(128), Some(4), Some(40));
+        (w.lr, w.arch) = (Some(1.8e-3), Some("mingru".into()));
+    }
+    let model = "p-a/Alpha";
+    let none = Available::default();
+    let sim_at = KNOBS.iter().position(|k| *k == "sim").unwrap();
+    let mut uniform = spec.clone();
+    uniform.explore_eps = Some(1.0);
+    let proposer = |s, available| {
+        Proposer::new(s, s, &champion, &rows, model, &base, available).expect("a proposer")
+    };
+    let (off, on) = (proposer(&uniform, none), proposer(&uniform, SIM));
+    let mut drawn_on = false;
+    for seed in 0..64 {
+        let p = off.draw(&mut Rng::from_seed(seed));
+        assert!(!p.features.sim, "seed {seed}");
+        assert!(job_from_features(&base, &p.features, none)
+            .wt02
+            .unwrap()
+            .sim
+            .is_none());
+        assert_eq!(p.propensities[sim_at], 1.0, "pick_sim collapsed");
+        drawn_on |= on.draw(&mut Rng::from_seed(seed)).features.sim;
+    }
+    assert!(drawn_on, "with a simulator, sim is drawn");
+    // The spec's ε: one canonical config, one propensity, and it is the draw frequency.
+    assert_eq!(spec.explore_eps, Some(0.3));
+    let at_spec = proposer(&spec, none);
+    let n = 300;
+    let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
+    for seed in 0..n {
+        let p = at_spec.draw(&mut Rng::from_seed(7000 + seed));
+        assert!(!p.features.sim);
+        assert_eq!(p.propensities[sim_at], 1.0);
+        let e = seen
+            .entry(p.features.to_json())
+            .or_insert((0, p.propensity));
+        e.0 += 1;
+        assert!(
+            (e.1 - p.propensity).abs() < 1e-12,
+            "one config, one propensity"
+        );
+    }
+    let (count, p) = seen.values().max_by_key(|(c, _)| *c).copied().unwrap();
+    let (expect, sd) = (p * n as f64, (n as f64 * p * (1.0 - p)).sqrt());
+    assert!(
+        (count as f64 - expect).abs() < 4.0 * sd,
+        "drawn {count} of {n}, propensity {p} (expected {expect:.1} ± {sd:.1})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

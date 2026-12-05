@@ -1802,6 +1802,7 @@ mod plan {
             "r2://asg-glass/teacher.safetensors",
             d.n_records,
             100,
+            Available { simulator: true },
         );
         let c = s.wt02.as_ref().unwrap();
         assert_eq!(
@@ -1982,7 +1983,7 @@ mod plan {
         let mut f = c0.features.clone();
         f.sim = true;
         let mut s = c0.clone();
-        s.job = job_from_features(&c0.job, &f);
+        s.job = job_from_features(&c0.job, &f, Available { simulator: true });
         s.job.name = format!("{}-c99", root_name(&c0.job.name));
         s.features = f;
         assert!(!trains_as(&s.job, &c0.job), "sim trains a different model");
@@ -1997,6 +1998,87 @@ mod plan {
         // Old `-sim` names keep their root; no feature is read from them.
         assert_eq!(root_name("watt-meta-g3-c7-sim"), "watt-meta-g3");
         assert_eq!(Feature::of_name("job#c7-sim"), None);
+    }
+
+    /// #76: without a simulator (Mission Control's `simulator_available`, false when the spec
+    /// has none) no path builds a `sim` job: no plan_with candidate, under any inputs and any
+    /// sweep seed, no arm, no student. With one, the sim arm is reachable (a sim incumbent's).
+    #[test]
+    fn sim_is_off_on_every_path_without_a_simulator() {
+        let (d, inc, _) = watt_meta();
+        let none = Available::default();
+        let sim = |j: &crate::TrainJobSpec| j.wt02.as_ref().is_some_and(|c| c.sim.is_some());
+        let mut sim_inc = inc.clone();
+        sim_inc.wt02.as_mut().unwrap().sim = Some(true);
+        for teacher in [None, Some(WATT_META_CKPT)] {
+            for act_teacher in [false, true] {
+                let inputs = PlanInputs {
+                    teacher_checkpoint: teacher,
+                    act_teacher,
+                    ..PlanInputs::default()
+                };
+                assert_eq!(inputs.available(), none);
+                let planned = plan_with(&sim_inc, &[], Some(&d), inputs);
+                assert!(!planned.iter().any(|p| sim(&p.job) || p.features.sim));
+                for seed in 0..16 {
+                    let picks = select_logged(&planned, SweepBudget { max_jobs: 4, seed });
+                    assert!(!picks.iter().any(|p| sim(&p.job)), "seed {seed}");
+                }
+                // With the simulator the sim incumbent's config plans as it is.
+                let with = PlanInputs {
+                    simulator_available: true,
+                    ..inputs
+                };
+                assert!(plan_with(&sim_inc, &[], Some(&d), with)
+                    .iter()
+                    .any(|p| sim(&p.job) && p.features.sim));
+            }
+        }
+        // An arm, a decoded config and a student with `sim` on: off without a simulator.
+        let mut f = features_from_job(&inc, Some(d.n_records));
+        f.sim = true;
+        assert!(!sim(&job_from_arm(&inc, &f, none).unwrap()));
+        assert!(!sim(&job_from_features(&inc, &f, none)));
+        let on = Available { simulator: true };
+        assert!(sim(&job_from_arm(&inc, &f, on).unwrap()));
+        assert!(sim(&job_from_features(&inc, &f, on)));
+        assert!(!sim(&student_of(
+            &sim_inc,
+            WATT_META_CKPT,
+            d.n_records,
+            50_000,
+            none
+        )));
+        assert!(sim(&student_of(
+            &sim_inc,
+            WATT_META_CKPT,
+            d.n_records,
+            50_000,
+            on
+        )));
+    }
+
+    /// #76: `validate_for` refuses `sim` when the spec declares no simulator.
+    #[test]
+    fn validate_for_refuses_sim_without_a_spec_simulator() {
+        let (_, inc, _) = watt_meta();
+        let mut spec = crate::spec::tests::asg_spec();
+        spec.simulator = None;
+        inc.validate_for(&spec).unwrap();
+        let mut job = inc.clone();
+        job.wt02.as_mut().unwrap().sim = Some(true);
+        job.validate().unwrap();
+        let e = job.validate_for(&spec).unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.message.as_str()),
+            ("sim", "the spec declares no simulator")
+        );
+        spec.simulator = Some(crate::spec::SimulatorDef {
+            name: "sim".into(),
+            reward_terms: vec!["r".into()],
+            curriculum: vec![],
+        });
+        job.validate_for(&spec).unwrap();
     }
 
     #[test]
@@ -2027,7 +2109,11 @@ mod plan {
         assert_eq!(f.act_teacher, Some(false));
         assert_eq!(features_from_job(&inc, None).act_teacher, Some(true));
         let mut on = off.clone();
-        apply_features(&mut on, &features_from_job(&inc, None));
+        apply_features(
+            &mut on,
+            &features_from_job(&inc, None),
+            Available { simulator: true },
+        );
         assert!(!on.wt02.unwrap().no_act_teacher);
     }
 
@@ -2575,6 +2661,8 @@ fn classify_failure_on_watt_meta_reasons() {
         ("failed: --spec obs_dim 28 != tape feature width 23", Data),
         ("failed: --arch auto sizes SWA and MoE itself: drop --moe-experts / --moe-top-k / --attn-every / --attn-window, or set them with --arch deltanet", Data),
         ("failed: watt-train exited with status 1", Unknown),
+        // #76: `--sim` drawn for a spec without a simulator is the config's.
+        ("failed: --sim: the spec declares no simulator", Data),
         ("failed: eval in job: watt-train eval exited 1: Error: champion has 3 heads, the spec 2", Model),
         ("failed: read --candidates candidates.json (No such file or directory (os error 2))", Infra),
         ("open watt-gpu device: no GPU found (adapters: ); and by CUDA: CUDA init: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")", Infra),
@@ -3043,7 +3131,7 @@ mod canonical {
                     assert!(matches!(e.field.as_str(), "halting" | "vod_head"), "{e}");
                     for mode in [ArchIs::Free, ArchIs::Binding] {
                         let mut j = hand.clone();
-                        canonicalise(&mut j, mode).unwrap();
+                        canonicalise(&mut j, mode, Available { simulator: true }).unwrap();
                         let c = j.wt02.as_ref().unwrap();
                         assert_eq!(
                             (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
@@ -3085,7 +3173,7 @@ mod canonical {
             );
             j.validate().unwrap();
             let mut j = hand.clone();
-            canonicalise(&mut j, ArchIs::Free).unwrap();
+            canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).unwrap();
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
                 (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
@@ -3101,7 +3189,7 @@ mod canonical {
             (c.sim, c.loop_start) = (Some(true), Some(1));
             assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
             let mut j = hand.clone();
-            canonicalise(&mut j, ArchIs::Free).unwrap();
+            canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).unwrap();
             assert_reads_only(&j);
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
@@ -3120,7 +3208,10 @@ mod canonical {
             hand.wt02.as_mut().unwrap().sim = Some(true);
             assert!(hand.validate().is_err());
             let mut j = hand.clone();
-            assert!(canonicalise(&mut j, ArchIs::Free).is_err(), "{arch}");
+            assert!(
+                canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).is_err(),
+                "{arch}"
+            );
             let mut j = hand.clone();
             drop_unread(&mut j);
             assert_reads_only(&j);
@@ -3268,8 +3359,8 @@ mod canonical {
         let mut b = a.clone();
         (b.hidden, b.layers) = (Some(512), Some(6));
         assert_eq!(
-            job_from_features(&inc, &a).to_json(),
-            job_from_features(&inc, &b).to_json()
+            job_from_features(&inc, &a, Available { simulator: true }).to_json(),
+            job_from_features(&inc, &b, Available { simulator: true }).to_json()
         );
         let mut seeded = inc.clone();
         let c = seeded.wt02.as_mut().unwrap();
@@ -3336,7 +3427,10 @@ mod canonical {
         let mut b = a.clone();
         (b.moe_experts, b.attn_every, b.halting) = (Some(8), Some(2), true);
         assert_ne!(a, b);
-        let (ja, jb) = (job_from_features(&inc, &a), job_from_features(&inc, &b));
+        let (ja, jb) = (
+            job_from_features(&inc, &a, Available { simulator: true }),
+            job_from_features(&inc, &b, Available { simulator: true }),
+        );
         assert_eq!(ja.to_json(), jb.to_json(), "one job");
         assert_eq!(
             features_from_job(&jb, a.n_records),

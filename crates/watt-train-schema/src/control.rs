@@ -155,6 +155,9 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "no lockbox",
             // A trainer flag conflict (`--arch auto sizes SWA and MoE itself: drop --moe-..`).
             "--arch",
+            // `--sim` on a project whose spec has no simulator (#76).
+            "--sim:",
+            "declares no simulator",
             // A spec the deployed trainer cannot parse (a newer key or op: deploy order).
             "schemaerror",
             "unknown field",
@@ -1015,7 +1018,7 @@ wire_object! {
         /// Per factor of the factored config act, the chooser's probability of that factor's
         /// choice (given the factors drawn before it), in the planner's knob order
         /// (`watt_rl_sdk::meta_rank::KNOBS`; `1` for a knob it does not choose): what
-        /// `meta_rank::propose` returns as `Proposal::propensities`. The per-factor IPS of
+        /// `meta_rank::Proposer::draw` returns as `Proposal::propensities`. The per-factor IPS of
         /// the config act reads it ([`crate::score::factored_value`]); a heuristic-planned
         /// job derives its per-factor propensities from [`Self::candidate_set`] instead.
         /// Omitted when unset.

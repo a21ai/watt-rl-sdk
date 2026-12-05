@@ -1,10 +1,14 @@
 //! Sweep planning cost (#73): Mission Control plans one sweep from the heuristic's plan
 //! (`plan_with`, `select_logged`, `candidate_sets_json`), Meta's shadow scores (`meta_scores`)
-//! and Meta's factored proposals (`propose`, a few draws per Meta slot), all over the whole
+//! and Meta's factored proposals (`Proposer`, a few draws per Meta slot), all over the whole
 //! ledger. The planned sweep is pinned bit for bit, and the work per sweep is bounded.
 use watt::ledger::synthetic;
 use watt_alloc_count::{assert_installed, count, Counting};
-use watt_rl_sdk::meta_rank::{meta_scores, propose, records, Proposer};
+use watt_rl_sdk::meta_rank::Available;
+use watt_rl_sdk::meta_rank::{meta_scores, records, Proposer};
+
+/// Every knob available: the draws as before availability gated them.
+const SIM: Available = Available { simulator: true };
 use watt_rl_sdk::planner::{self as meta, PlanInputs, SweepBudget};
 use watt_rl_sdk::rng::Rng;
 use watt_rl_sdk::schema::TrainJobSpec;
@@ -64,8 +68,9 @@ fn sweep(rows: &[LedgerRow], model: &str, seed: u64) -> String {
     let (spec, champion) = meta_model(rows);
     let mut out = String::new();
     let mut rng = Rng::from_seed(seed);
+    let proposer = Proposer::new(&spec, &spec, &champion, rows, model, &base, SIM).unwrap();
     for _ in 0..3 {
-        let p = propose(&spec, &spec, &champion, rows, model, &base, &mut rng).unwrap();
+        let p = proposer.draw(&mut rng);
         out.push_str(&p.features.to_json());
         out.push_str(&format!("{:x}", p.propensity.to_bits()));
         for q in &p.propensities {
@@ -117,21 +122,6 @@ fn a_planned_sweep_is_pinned() {
     );
 }
 
-/// A [`Proposer`] reads the champion once; its draws are [`propose`]'s from the same rng.
-#[test]
-fn a_proposer_draws_what_propose_draws() {
-    let rows = scaled(2);
-    let (spec, champion) = meta_model(&rows);
-    let base = TrainJobSpec::from_json(rows[0].job_spec.as_deref().unwrap()).unwrap();
-    let model = "p-b-0/Beta";
-    let proposer = Proposer::new(&spec, &spec, &champion, &rows, model, &base).unwrap();
-    let (mut a, mut b) = (Rng::from_seed(11), Rng::from_seed(11));
-    for _ in 0..8 {
-        let p = propose(&spec, &spec, &champion, &rows, model, &base, &mut a);
-        assert_eq!(p, Some(proposer.draw(&mut b)));
-    }
-}
-
 /// Replaying the ledger parses each row once and fits the heuristic's priors once per job, not
 /// per run or per history prefix (#73: re-parsing every job spec for every job and refitting
 /// per run made one `propose` take 5 s on the live ledger).
@@ -159,7 +149,7 @@ fn planning_a_sweep_is_cheap() {
     for seed in 0..5 {
         let t = std::time::Instant::now();
         let _ = sweep(&rows, model, seed);
-        let proposer = Proposer::new(&spec, &spec, &champion, &rows, model, &base).unwrap();
+        let proposer = Proposer::new(&spec, &spec, &champion, &rows, model, &base, SIM).unwrap();
         let mut rng = Rng::from_seed(seed);
         for _ in 0..24 {
             let _ = proposer.draw(&mut rng);
@@ -168,7 +158,7 @@ fn planning_a_sweep_is_cheap() {
     }
     ms.sort_by(f64::total_cmp);
     let p50 = ms[ms.len() / 2];
-    // Baseline p50 640 ms (release, Apple M-series); 76 s before #73 (24 `propose` calls, each replaying the ledger).
+    // Baseline p50 640 ms (release, Apple M-series); 76 s before #73 (24 proposer calls, each replaying the ledger).
     const BUDGET_MS: f64 = 3.0 * 640.0;
     eprintln!("p50 {p50:.0} ms");
     assert!(p50 <= BUDGET_MS, "p50 {p50:.0} ms > {BUDGET_MS:.0} ms");

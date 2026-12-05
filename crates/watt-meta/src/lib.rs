@@ -32,7 +32,7 @@ use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 /// and the reward is the run's Elo gain. It is scored off-policy by per-factor IPS
 /// (`watt_rl_sdk::schema::score::factored_value`: each knob set by the model, the others as
 /// logged) with each factor's logged propensity `pick_<knob>_p`;
-/// `watt_rl_sdk::meta_rank::propose` samples it for the planner and returns them (a
+/// `watt_rl_sdk::meta_rank::Proposer` samples it for the planner and returns them (a
 /// heuristic-planned run's come from its sweep's candidate set).
 /// It decides at `RunProposed` (right before the run's `RunStarted`), which carries the run
 /// context but no raw config knob: the head never reads the choice it is labelled with. The
@@ -66,7 +66,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             .filter_map(|i| C::from_index(u16::try_from(i).ok()?))
             .collect()
     }
-    // `arch` first: `propose` samples in this order and MoE / SWA collapse under `auto`.
+    // `arch` first: `Proposer` samples in this order and MoE / SWA collapse under `auto`.
     let factors = [
         factor("pick_arch", &all::<PickArch>()),
         factor("pick_hidden", &all::<PickHidden>()),
