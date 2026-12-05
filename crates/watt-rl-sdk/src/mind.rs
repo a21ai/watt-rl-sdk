@@ -79,7 +79,8 @@ pub const fn tenant_id(entity: u64) -> u32 {
 /// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in spec order (bool 2, number
 /// `max(1, quantiles)`, act its width, rank 1), its input schema
 /// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata such as `scope.{k}`
-/// (an empty `input_schema` entry writes none: a checkpoint from before the key).
+/// (an empty `input_schema` entry writes none: a checkpoint from before the key). `memory =
+/// hier` in `extra` adds a group tier (hidden 4, no global tier).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
@@ -124,6 +125,39 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         ));
         tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
     }
+    let mut tiers = String::new();
+    if extra
+        .iter()
+        .any(|(k, v)| k == key::MEMORY && v == key::MEMORY_HIER)
+    {
+        const TIER: usize = 4;
+        let g = key::GROUP;
+        tensors.extend([
+            (
+                key::tier_enc_weight(g),
+                vec![obs, TIER],
+                w(obs * TIER, 0.8, 30),
+            ),
+            (key::tier_enc_bias(g), vec![TIER], w(TIER, 0.2, 31)),
+            (
+                key::tier_mingru_weight(g),
+                vec![TIER, 3 * TIER],
+                w(3 * TIER * TIER, 0.5, 32),
+            ),
+            (
+                key::tier_mingru_bias(g),
+                vec![3 * TIER],
+                w(3 * TIER, 0.1, 33),
+            ),
+            (key::fuse_weight(g), vec![TIER, HID], w(TIER * HID, 1.0, 34)),
+        ]);
+        let _ = write!(
+            tiers,
+            ",\"{}\":\"{TIER}\",\"{}\":\"1\"",
+            key::tier_hidden(g),
+            key::tier_layers(g)
+        );
+    }
     let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
     let mut hdr = format!(
         "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs}\",\"hidden\":\"{HID}\",\
@@ -144,6 +178,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
     for (k, v) in extra.iter().filter(|(k, _)| k != key::INPUT_SCHEMA) {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
+    hdr.push_str(&tiers);
     crate::deltanet::serialize_safetensors(hdr, &tensors)
 }
 

@@ -4,15 +4,20 @@
 //! prediction of that head's own label for the run (`heuristic_p_beats`: P(beat the incumbent),
 //! `heuristic_margin`: E[lockbox margin]; the field name is the baseline's identity), so
 //! promotion needs a strict lockbox beat over it. `heuristic_p_beat` (the planner's
-//! P(promotion)) is a rarer event than a beat and is no head's baseline, so it stays a model
-//! input; the live paths, the verdict results (labels) and the planner's `propensity` are
-//! `#[watt(target)]` (`watt::ledger::Run`): on the tape, never model inputs, so adding one
-//! never widens the model (docs/INPUT_LAYOUT.md).
+//! P(promotion)) is a rarer event than a beat and is no head's baseline; like every heuristic
+//! field, the verdict results (labels) and the planner's `propensity`, it is `#[watt(target)]`
+//! (`watt::ledger::Run`): on the tape, never a model input, so adding one never widens the
+//! model (docs/INPUT_LAYOUT.md).
+//!
+//! Each run is its own entity (a packed job's candidates are `<model>#<candidate>`, the model
+//! the group) and all of a job's decision points precede its candidates' outcomes, so the
+//! `until(RunStarted)` windows below are per run: a candidate's labels are its own run's, and
+//! its decision point has seen no sibling's verdict, margin, `Beat` or curve.
 
 use watt::ledger::{Kind, NextConfig, Run};
 use watt::{ms, occurs, value, Project};
 
-/// Per run (its window ends at the model's next run): did its candidate beat the incumbent on
+/// Per run (its window ends at its entity's next run): did its candidate beat the incumbent on
 /// the lockbox, by what margin, and which config change to try next. The act is scored off-policy
 /// (IPS) on the runs an exploring planner logged a `propensity` for; the others carry no
 /// propensity and add nothing to its value.

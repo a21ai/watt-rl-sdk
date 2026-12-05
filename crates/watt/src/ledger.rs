@@ -1,15 +1,20 @@
 //! The Watt ledger as an event stream (a built-in data source): every training run of every
-//! model is an event of that model (`<project>/<model>`). A finished job (one ledger row per
-//! capability; a packed job's candidates are separate runs) is one run: one `RunStarted` (the
-//! config, the decision point) 1 ms before its first row, then one job-level verdict.
-//! `watt-meta` and any project that learns from training runs declare outcomes over it.
+//! model is an event stream. A finished job (one ledger row per capability) is one decision: an
+//! unpacked job is one run of the model's entity (`<project>/<model>`); a packed job's
+//! candidates are separate runs, each its own entity `<model>#<candidate>`, every event with
+//! the model as its `#[watt(group)]` id (the model's history is shared through group scope /
+//! hierarchical memory). A run is one `RunStarted` (the config, the decision point) 1 ms before
+//! its job's first row, then one run-level verdict; all of a job's `RunStarted`s come before
+//! any of its candidates' curves and verdicts, so no decision point has seen a sibling's
+//! outcome. `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
 //! Every `RunStarted` also carries the heuristic's causal predictions for its config, from the
 //! outcomes of rows strictly before the job: `heuristic_p_beats` (P(beat the incumbent)),
 //! `heuristic_margin` (E[lockbox margin over the incumbent]) and `heuristic_elo_gain`
 //! (E[chained Elo gain]), the live paths a Meta model must beat, and `heuristic_p_beat` (the
-//! planner's P(promotion), an input only); and the planner's logged `propensity`.
-//! A job's verdict carries its lockbox `margin`; when it is positive (the job beat the
+//! planner's P(promotion)); and the planner's logged `propensity`. None of them is a model
+//! input (`#[watt(target)]`).
+//! A run's verdict carries its lockbox `margin`; when it is positive (the run beat the
 //! incumbent) a [`Kind::Beat`] event follows right after the verdict. A run with a training
 //! curve has one [`Kind::EpochEnd`] per curve point strictly between its `RunStarted` and its
 //! verdict (which moves up to `points + 1` ms past its last row to make room): raw in-flight
@@ -71,13 +76,18 @@ pub enum NextConfig {
 /// `#[watt(target)]` (on the tape for labels and live paths, no model input column,
 /// docs/INPUT_LAYOUT.md): a run's verdict results (`elo_delta`, `elo_per_gpu_min`, `score`,
 /// `margin`: the heads' labels and the act's reward; a verdict still reaches the model as its
-/// event kind, `Promoted` / `Rejected` / `Held` / `Beat`), the heuristic's per-head live paths
-/// (`heuristic_p_beats`, `heuristic_elo_gain`, `heuristic_margin`: the baselines a model is
-/// judged against, not inputs it may copy) and the planner's logged `propensity`. The config,
-/// hardware, curve points and the planner's `heuristic_p_beat` (no head's baseline) are inputs.
+/// event kind, `Promoted` / `Rejected` / `Held` / `Beat`), every heuristic field (the per-head
+/// live paths `heuristic_p_beats`, `heuristic_elo_gain`, `heuristic_margin`: the baselines a
+/// model is judged against, not inputs it may copy; and the planner's `heuristic_p_beat`) and
+/// the planner's logged `propensity`. The config, hardware and curve points are inputs.
 #[derive(Debug, Clone, Event)]
 pub struct Run {
+    /// The run's entity: the model for an unpacked job, `<model>#<candidate>` for a packed
+    /// job's candidate.
     #[watt(entity)]
+    pub entity: String,
+    /// `<project>/<model>`: the group (no slot), shared by a packed job's candidates.
+    #[watt(group)]
     pub model: String,
     #[watt(ts)]
     pub ts_ms: i64,
@@ -105,7 +115,9 @@ pub struct Run {
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
     /// The heuristic planner's `p_beat` for this run's config (P(live promotion)), from
-    /// strictly earlier rows. The planner's own estimate; no head's live path.
+    /// strictly earlier rows. The planner's own estimate; no head's live path, and like every
+    /// heuristic field no model input.
+    #[watt(target)]
     pub heuristic_p_beat: Option<f64>,
     /// The heuristic's P(the job beats the incumbent on its lockbox), the same similarity-
     /// weighted estimate over strictly earlier jobs labelled by the `Beat` rule: the
@@ -150,6 +162,7 @@ fn cat<C: Category>(name: &str, other: C) -> C {
 impl From<&RunRecord> for Run {
     fn from(r: &RunRecord) -> Self {
         Self {
+            entity: r.entity.clone(),
             model: r.model.clone(),
             ts_ms: r.ts_ms,
             kind: cat(r.kind, Kind::Evaluated),

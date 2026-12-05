@@ -2,13 +2,14 @@
 //! candidates ([`meta_scores`], [`ranker`]), for callers without the `watt` facade (Mission
 //! Control).
 //!
-//! A finished job has one ledger row per capability (each judged head; a packed job's
-//! candidates are separate runs by [`run_key`] `<job>#<candidate>`: separate models), and
-//! is one run: one `RunStarted` record (the config, the decision point) 1 ms before its first
-//! row, then its completion: one job-level verdict record and, when the job beat the
-//! incumbent, a `Beat` ([`records`] has the rules). One run per row would end every row's
-//! outcome window at its sibling row's `RunStarted`, so only a job's last row would see the
-//! job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic's causal
+//! A finished job has one ledger row per capability (each judged head) and is one decision; a
+//! packed job's candidates are separate runs by [`run_key`] `<job>#<candidate>`, each its own
+//! entity `<model>#<candidate>` with the model as group. A run is one `RunStarted` record (the
+//! config, the decision point) 1 ms before its job's first row, then its completion: one
+//! run-level verdict record and, when the run beat the incumbent, a `Beat` ([`records`] has
+//! the rules); all of a job's `RunStarted`s precede its candidates' completions. One run per
+//! row would end every row's outcome window at its sibling row's `RunStarted`, so only a job's
+//! last row would see the job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic's causal
 //! predictions for its config, from the outcomes of rows strictly before the job (the live
 //! paths a Meta model must beat; the field name is the baseline's identity), and the planner's
 //! logged `propensity`:
@@ -19,8 +20,8 @@
 //!   [`job_margins`], 0 for a job without one, prior their mean): `margin`'s;
 //! - `heuristic_p_beat`: the planner's `p_beat` ([`rank_candidates`]), P(live promotion). No
 //!   head's live path: it predicts a rarer event than a beat (a held job can beat the
-//!   incumbent), so as `beats_incumbent`'s baseline it under-predicted and flattered Meta. It
-//!   stays an input, being what the planner ranks by.
+//!   incumbent), so as `beats_incumbent`'s baseline it under-predicted and flattered Meta. Like
+//!   every heuristic field it is no model input (`#[watt(target)]` on `watt::ledger::Run`).
 //!
 //! A run whose job beat the incumbent on its lockbox (every judged, non-tied row's margin
 //! over the rescored incumbent, else the baseline, is positive) gets its `Beat` record at its
@@ -33,7 +34,7 @@
 //! those variants, in that order) is built from it, and [`RunRecord::event`] encodes it through
 //! a spec's event schema exactly as the derive encodes the `Run`.
 
-use crate::event::{variant_index, DynEvent, Event, EventEntity, Value};
+use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
@@ -77,7 +78,11 @@ fn pick(list: &'static [&'static str], name: &str) -> Option<&'static str> {
 /// One event of the ledger stream, as plain data (the fields of `watt::ledger::Run`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
-    /// `<project>/<model>` (the entity).
+    /// The decision's entity: the model (`<project>/<model>`) for an unpacked job, the model's
+    /// candidate `<model>#<candidate>` for a packed job's candidate ([`records`]).
+    pub entity: String,
+    /// `<project>/<model>`: the `#[watt(group)]` id, so a packed job's candidates share the
+    /// model's history through group scope / hierarchical memory.
     pub model: String,
     pub ts_ms: i64,
     /// One of [`KINDS`].
@@ -145,7 +150,7 @@ impl RunRecord {
     }
 
     /// The `RunStarted` record of config `f` for `model` at `ts_ms` (no heuristic, propensity
-    /// or cost yet), with the change from `prev`.
+    /// or cost yet), with the change from `prev`, on the model's own entity (an unpacked job).
     #[must_use]
     pub fn started(
         model: &str,
@@ -154,6 +159,7 @@ impl RunRecord {
         prev: Option<&ConfigFeatures>,
     ) -> Self {
         Self {
+            entity: model.to_string(),
             model: model.to_string(),
             ts_ms,
             kind: RUN_STARTED,
@@ -230,13 +236,15 @@ impl RunRecord {
     /// # Errors
     /// A schema that is not the ledger stream's (see [`DynEvent::new`]).
     pub fn event(&self, schema: &EventSchema) -> Result<DynEvent, String> {
-        DynEvent::new(
+        let mut e = DynEvent::new(
             schema,
-            self.model.entity_id(),
+            self.entity.entity_id(),
             self.ts_ms,
             self.kind,
             &self.values(),
-        )
+        )?;
+        e.group = self.model.group_id();
+        Ok(e)
     }
 }
 
@@ -371,21 +379,33 @@ fn strength(kind: &str) -> usize {
         .unwrap_or(JOB_KINDS.len())
 }
 
-/// Ledger rows (any order) as records in stream order: one run per job ([`run_key`], per
-/// model; a row without a job key is its own job, and a packed job's candidates are separate
-/// runs: separate models).
+/// Ledger rows (any order) as records in stream order: one run per [`run_key`] (per model; a
+/// row without a job key is its own job), one decision point per job (a packed job's
+/// candidates are separate runs, decided at once).
 ///
-/// A job has one row per capability (each judged head) but is one decision: one `RunStarted`
-/// 1 ms before its first row, with the config of its first row that has a parseable job (else
-/// its first row), the first logged `propensity` and `hardware`, and the job's `gpu_minutes`
-/// (the max over its rows, as [`outcomes_from_rows`]). Its completion follows at its last
-/// row's timestamp: one verdict record of the job-level kind ([`JOB_KINDS`]: `Promoted` if any
-/// row promoted, else `Held`, else `Rejected`, else `Evaluated`, else `RunFailed`) carrying the
-/// `score` of the first row with that verdict, and, when `Promoted`, `elo_delta` = the job's
-/// chained Elo gain summed over its rows (exactly [`outcomes_from_rows`]' per-job
-/// `elo_delta`); then `Beat` when the job beat the incumbent. So every outcome window (until
-/// the model's next `RunStarted`) holds its whole job's verdict, instead of only the job's
-/// last row seeing it. The verdict record also carries the job's `margin` ([`job_margins`]).
+/// A run has one row per capability (each judged head) but is one decision: one `RunStarted`
+/// with the config of its first row that has a parseable job (else its first row), the first
+/// logged `propensity` and `hardware`, and the run's `gpu_minutes` (the max over its rows, as
+/// [`outcomes_from_rows`]). Its completion follows at its last row's timestamp: one verdict
+/// record of the run-level kind ([`JOB_KINDS`]: `Promoted` if any row promoted, else `Held`,
+/// else `Rejected`, else `Evaluated`, else `RunFailed`) carrying the `score` of the first row
+/// with that verdict, and, when `Promoted`, `elo_delta` = the run's chained Elo gain summed
+/// over its rows (exactly [`outcomes_from_rows`]' per-job `elo_delta`); then `Beat` when the
+/// run beat the incumbent. So every outcome window (until the entity's next `RunStarted`)
+/// holds its whole run's verdict, instead of only the run's last row seeing it. The verdict
+/// record also carries the run's `margin` ([`job_margins`]).
+///
+/// Entities and the decision point. Each run is its own entity: the model (`<project>/<model>`)
+/// for an unpacked job, `<model>#<candidate>` for a packed job's candidate, and every record
+/// carries the model as its `#[watt(group)]` id (the model's history reaches a candidate
+/// through group scope / hierarchical memory). A job's candidates are decided at once, so all
+/// of their `RunStarted` records come first, at one timestamp (the job's first row − 1, or the
+/// model's last emitted timestamp when that is later), before any sibling's curve, verdict or
+/// `Beat`: no decision point, in its entity's stream or its group's, has seen a sibling's
+/// outcome. Each candidate's window still closes at its own entity's next `RunStarted`, so its
+/// labels are its own run's. (One stream per model serialized the candidates: a later
+/// candidate's decision point followed its sibling's verdict, a leak.) An unpacked model's
+/// stream is exactly one entity, as before.
 ///
 /// A run with a training curve (`LedgerRow::curve`, from the first of its rows that has one:
 /// they share it) has one `EpochEnd` record per point (a repeated epoch once, at most 40),
@@ -393,162 +413,203 @@ fn strength(kind: &str) -> usize {
 /// `train_loss`, `val_metric` and `wall_ms`, at strictly increasing timestamps strictly
 /// between its `RunStarted` and its verdict, placed by the point's share of the run's wall
 /// time (else of its epoch count). The `RunStarted` never moves for them (the Mind reads its
-/// `dt`, which must not depend on its own run's curve): the verdict (and `Beat`) moves up to
-/// `points + 1` ms past the last row instead. So no decision point sees its own run's curve,
-/// and every later one of the model sees it as history.
+/// `dt`, which must not depend on its own run's curve, nor a sibling's): the verdict (and
+/// `Beat`) moves up to `points + 1` ms past the last row instead. So no decision point sees
+/// its own run's curve, and every later one of the model sees it as history.
 ///
 /// The heuristic fields are causal: each run's come from [`outcomes_from_rows`] over the rows
 /// strictly before its job's first row (all kinds, so corrections count only once they
 /// happened), minus rows of its own job. One pass over the history per distinct timestamp:
 /// O(n · history).
 ///
-/// Runs are emitted in the order of their first rows, and each model's stream is monotonic in
-/// time: a run's `RunStarted` is at its first row − 1, or at the model's last emitted
-/// timestamp when that is later, and its completion at its last row, or its `RunStarted` when
-/// that is later. Without the clamp, runs of one model that overlap in time (a packed job's
-/// candidates share their rows' timestamp) would put a later run's `RunStarted` before an
-/// earlier run's verdict in time, and an `until` window, which also stops at the stop event's
-/// timestamp, would drop that verdict. Overlapping runs are still sequential in the stream:
-/// a later candidate's decision point follows its sibling's verdict.
+/// Jobs are emitted in the order of their first rows, and each model's stream is monotonic in
+/// time: a job's completions (its candidates' interleaved in time order) are at their last
+/// rows, or past its `RunStarted` when that is later, and the next job of the model starts no
+/// earlier than the last of them.
 #[must_use]
 pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
     records_of(rows, None)
 }
 
+/// The job of a row ([`run_key`] without the packed candidate) and its candidate.
+fn job_of(row: &LedgerRow) -> (String, Option<&str>) {
+    let key = run_key(row);
+    match row.candidate.as_deref() {
+        Some(c) if key.len() > c.len() => (key[..key.len() - c.len() - 1].to_string(), Some(c)),
+        _ => (key, None),
+    }
+}
+
 /// [`records`] of one model (`<project>/<model>`) only; the heuristic still reads every row.
 fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
+    use std::collections::hash_map::Entry;
     let mut all = rows.to_vec();
     all.sort_by_key(|r| r.ts_ms);
     let runs = ledger_runs(rows);
     let margins = job_margins(&runs);
-    // Each job's rows (indices into `runs`, time order), jobs in first-row order.
+    // Each run's rows (indices into `runs`, time order), and each job's runs (indices into
+    // `run_rows`: its packed candidates, else one), jobs in first-row order.
+    let mut run_rows: Vec<Vec<usize>> = Vec::new();
     let mut jobs: Vec<Vec<usize>> = Vec::new();
-    let mut index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
+    let mut run_index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
+    let mut job_index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
     for (i, r) in runs.iter().enumerate() {
         if model.is_some_and(|m| m != r.model) {
             continue;
         }
         let key = run_key(r.row);
         if key.is_empty() {
-            jobs.push(vec![i]);
+            jobs.push(vec![run_rows.len()]);
+            run_rows.push(vec![i]);
             continue;
         }
-        match index.entry((r.model.as_str(), key)) {
-            std::collections::hash_map::Entry::Occupied(e) => jobs[*e.get()].push(i),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(jobs.len());
-                jobs.push(vec![i]);
+        match run_index.entry((r.model.as_str(), key)) {
+            Entry::Occupied(e) => run_rows[*e.get()].push(i),
+            Entry::Vacant(e) => {
+                let run = run_rows.len();
+                e.insert(run);
+                run_rows.push(vec![i]);
+                match job_index.entry((r.model.as_str(), job_of(r.row).0)) {
+                    Entry::Occupied(j) => jobs[*j.get()].push(run),
+                    Entry::Vacant(j) => {
+                        j.insert(jobs.len());
+                        jobs.push(vec![run]);
+                    }
+                }
             }
         }
     }
-    let mut out = Vec::with_capacity(jobs.len() * 3);
+    let mut out = Vec::with_capacity(runs.len() * 3);
     // Each model's last emitted timestamp.
     let mut cursor: HashMap<&str, i64> = HashMap::new();
     // The outcomes of the rows before an index, and their jobs' margins (judged on those rows
     // only: a job's later rows are not known yet).
     let mut history: (usize, Vec<ExperimentOutcome>, HashMap<String, f64>) =
         (0, outcomes_from_rows(&[]), HashMap::new());
+    let mut completions: Vec<RunRecord> = Vec::new();
     for job in &jobs {
-        let first = &runs[job[0]];
-        let lead = job
-            .iter()
-            .map(|&i| &runs[i])
-            .find(|r| !r.features.mode.is_empty())
-            .unwrap_or(first);
-        let last = &runs[job[job.len() - 1]];
-        let before = all.partition_point(|x| x.ts_ms < first.row.ts_ms);
+        // The job's first row (its first run was created at it).
+        let head = &runs[run_rows[job[0]][0]];
+        let job_ts = head.row.ts_ms;
+        let before = all.partition_point(|x| x.ts_ms < job_ts);
         if before != history.0 {
             // `runs` is the experiment rows in time order: its prefix before this job.
-            let judged = runs.partition_point(|r| r.row.ts_ms < first.row.ts_ms);
+            let judged = runs.partition_point(|r| r.row.ts_ms < job_ts);
             history = (
                 before,
                 outcomes_from_rows(&all[..before]),
                 job_margins(&runs[..judged]),
             );
         }
-        let key = run_key(first.row);
+        // Rows of the job itself (any candidate) are not its history.
+        let (job_key, _) = job_of(head.row);
+        let ours = |id: &str| {
+            !job_key.is_empty()
+                && id
+                    .strip_prefix(job_key.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+        };
         let mine: Vec<ExperimentOutcome>;
-        let hist = if !key.is_empty() && history.1.iter().any(|o| o.run_id == key) {
+        let hist = if history.1.iter().any(|o| ours(&o.run_id)) {
             mine = history
                 .1
                 .iter()
-                .filter(|o| o.run_id != key)
+                .filter(|o| !ours(&o.run_id))
                 .cloned()
                 .collect();
             &mine
         } else {
             &history.1
         };
-        // Score the config as the planner sees it: the job, else the backfilled arch label.
-        let label = lead
-            .features
-            .mode
-            .is_empty()
-            .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
-            .flatten();
-        let h = heuristic(hist, &history.2, label.as_ref().unwrap_or(&lead.features));
-        let rows_of = || job.iter().map(|&i| runs[i].row);
-        let curve = curve_of(rows_of());
-        let n = curve.len() as i64;
-        let at = cursor.entry(first.model.as_str()).or_insert(i64::MIN);
-        let start_ts = (first.row.ts_ms - 1).max(*at);
-        // The epochs need room strictly inside the run: the verdict moves, never the decision
-        // point (its timestamp, read through `dt`, must not depend on its own run's curve).
-        let done_ts = last.row.ts_ms.max(start_ts + if n > 0 { n + 1 } else { 0 });
-        *at = done_ts;
-        let gpu_minutes = rows_of().filter_map(|r| r.gpu_minutes).reduce(f64::max);
-        let mut started = RunRecord {
-            gpu_minutes,
-            hardware: rows_of()
-                .find_map(|r| r.hardware.as_deref())
-                .and_then(|h| pick(HARDWARE, h))
-                .unwrap_or(OTHER),
-            propensity: rows_of().find_map(|r| r.propensity),
-            ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
-        };
-        h.fill(&mut started);
-        let decider = rows_of()
-            .min_by_key(|r| strength(row_kind(r)))
-            .unwrap_or(first.row);
-        let kind = row_kind(decider);
-        let elo_delta =
-            (kind == "Promoted").then(|| job.iter().map(|&i| runs[i].elo_gain).sum::<f64>());
-        let per_min = elo_delta.map(|g| g / gpu_minutes.unwrap_or(1.0).max(1.0));
-        // The margin is only known once the job is scored: at the verdict, never earlier.
-        let margin = job_margin(&margins, first);
-        let done = RunRecord {
-            ts_ms: done_ts,
-            kind,
-            elo_delta,
-            elo_per_gpu_min: per_min,
-            score: decider.score,
-            next: None,
-            margin,
-            ..started.clone()
-        };
-        // It adds no Elo and no margin (their heads aggregate over the window).
-        let beat = margin.is_some_and(|m| m > 0.0).then(|| RunRecord {
-            kind: "Beat",
-            elo_delta: None,
-            elo_per_gpu_min: None,
-            margin: None,
-            ..done.clone()
-        });
-        let epochs = epoch_times(&curve, start_ts, done_ts);
-        let epoch_ends = curve.iter().zip(epochs).map(|(p, ts_ms)| RunRecord {
-            ts_ms,
-            kind: EPOCH_END,
-            next: None,
-            epoch: Some(p.epoch),
-            train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
-            val_metric: p.val_metric.filter(|v| v.is_finite()),
-            wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
-            ..started.clone()
-        });
-        out.push(started.clone());
-        out.extend(epoch_ends);
-        out.push(done);
-        out.extend(beat);
+        let start_ts =
+            (job_ts - 1).max(cursor.get(head.model.as_str()).copied().unwrap_or(i64::MIN));
+        let mut end_ts = start_ts;
+        completions.clear();
+        for &run in job {
+            let rr = &run_rows[run];
+            let first = &runs[rr[0]];
+            let lead = rr
+                .iter()
+                .map(|&i| &runs[i])
+                .find(|r| !r.features.mode.is_empty())
+                .unwrap_or(first);
+            let last = &runs[rr[rr.len() - 1]];
+            // Score the config as the planner sees it: the job, else the backfilled arch label.
+            let label = lead
+                .features
+                .mode
+                .is_empty()
+                .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
+                .flatten();
+            let h = heuristic(hist, &history.2, label.as_ref().unwrap_or(&lead.features));
+            let rows_of = || rr.iter().map(|&i| runs[i].row);
+            let curve = curve_of(rows_of());
+            let n = curve.len() as i64;
+            // The epochs need room strictly inside the run: the verdict moves, never the
+            // decision point (its timestamp, read through `dt`, must not depend on any curve).
+            let done_ts = last.row.ts_ms.max(start_ts + if n > 0 { n + 1 } else { 0 });
+            end_ts = end_ts.max(done_ts);
+            let gpu_minutes = rows_of().filter_map(|r| r.gpu_minutes).reduce(f64::max);
+            let mut started = RunRecord {
+                gpu_minutes,
+                hardware: rows_of()
+                    .find_map(|r| r.hardware.as_deref())
+                    .and_then(|h| pick(HARDWARE, h))
+                    .unwrap_or(OTHER),
+                propensity: rows_of().find_map(|r| r.propensity),
+                ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
+            };
+            if let Some(c) = job_of(first.row).1 {
+                started.entity = format!("{}#{c}", first.model);
+            }
+            h.fill(&mut started);
+            let decider = rows_of()
+                .min_by_key(|r| strength(row_kind(r)))
+                .unwrap_or(first.row);
+            let kind = row_kind(decider);
+            let elo_delta =
+                (kind == "Promoted").then(|| rr.iter().map(|&i| runs[i].elo_gain).sum::<f64>());
+            let per_min = elo_delta.map(|g| g / gpu_minutes.unwrap_or(1.0).max(1.0));
+            // The margin is only known once the run is scored: at the verdict, never earlier.
+            let margin = job_margin(&margins, first);
+            let done = RunRecord {
+                ts_ms: done_ts,
+                kind,
+                elo_delta,
+                elo_per_gpu_min: per_min,
+                score: decider.score,
+                next: None,
+                margin,
+                ..started.clone()
+            };
+            // It adds no Elo and no margin (their heads aggregate over the window).
+            let beat = margin.is_some_and(|m| m > 0.0).then(|| RunRecord {
+                kind: "Beat",
+                elo_delta: None,
+                elo_per_gpu_min: None,
+                margin: None,
+                ..done.clone()
+            });
+            let epochs = epoch_times(&curve, start_ts, done_ts);
+            completions.extend(curve.iter().zip(epochs).map(|(p, ts_ms)| RunRecord {
+                ts_ms,
+                kind: EPOCH_END,
+                next: None,
+                epoch: Some(p.epoch),
+                train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
+                val_metric: p.val_metric.filter(|v| v.is_finite()),
+                wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
+                ..started.clone()
+            }));
+            completions.push(done);
+            completions.extend(beat);
+            // Every decision point of the job before any of its completions.
+            out.push(started);
+        }
+        // In time order (stable: a verdict keeps its `Beat` right after it), as the tape is.
+        completions.sort_by_key(|r| r.ts_ms);
+        out.append(&mut completions);
+        cursor.insert(head.model.as_str(), end_ts);
     }
     out
 }
@@ -611,10 +672,12 @@ fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
 /// the events by field name ([`Mind::new`]), so fields added since it trained never break it.
 ///
 /// State isolation: this builds its own `Mind` from the specs and the champion bytes (never the
-/// serving one), replays the history once on a shadow entity (`<model>#shadow0`) and scores
-/// every candidate from that state with [`Mind::score_candidates`] (a scratch copy per
-/// candidate): candidates never see each other, repeated calls agree, and serving state is
-/// untouched. O(history + candidates) steps.
+/// serving one), replays the history once in the stream's layout ([`records`]: each run on its
+/// entity, the model as their group) and scores every candidate with
+/// [`Mind::score_candidates`] (a scratch copy per candidate) as the next decision of the entity
+/// the model's last job decided on (the model for an unpacked job, else its first candidate),
+/// with the model's group state: candidates never see each other, repeated calls agree, and
+/// serving state is untouched. O(history + candidates) steps.
 ///
 /// # Errors
 /// A champion that does not load for `champion_spec`, or a spec whose event schema is not the
@@ -652,9 +715,12 @@ struct Shadow<'a> {
     spec: &'a ProjectSpec,
     champion_spec: &'a ProjectSpec,
     champion: &'a [u8],
-    /// The last `RunStarted` record and the history's last timestamp.
+    /// The `RunStarted` record of the model's last job's first run (the scoring entity) and
+    /// the history's last timestamp.
     last: Option<(RunRecord, i64)>,
     history: Vec<DynEvent>,
+    /// Distinct entities in `history` (the Mind's capacity).
+    entities: usize,
     outcomes: Vec<ExperimentOutcome>,
     /// `outcomes`' jobs' margins ([`job_margins`]).
     margins: HashMap<String, f64>,
@@ -675,13 +741,26 @@ impl<'a> Shadow<'a> {
             .iter()
             .map(|r| r.event(&spec.events))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut ids: Vec<u64> = history.iter().map(|e| e.entity).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // A job's decision points are contiguous at one timestamp: the last job's first one.
         let last = records
             .iter()
-            .rev()
-            .find(|r| r.kind == RUN_STARTED)
-            .map(|l| {
-                let ts = records.iter().map(|r| r.ts_ms).max().unwrap_or(l.ts_ms);
-                (l.clone(), ts)
+            .rposition(|r| r.kind == RUN_STARTED)
+            .map(|mut i| {
+                while i > 0
+                    && records[i - 1].kind == RUN_STARTED
+                    && records[i - 1].ts_ms == records[i].ts_ms
+                {
+                    i -= 1;
+                }
+                let ts = records
+                    .iter()
+                    .map(|r| r.ts_ms)
+                    .max()
+                    .unwrap_or(records[i].ts_ms);
+                (records[i].clone(), ts)
             });
         Ok(Self {
             spec,
@@ -689,14 +768,16 @@ impl<'a> Shadow<'a> {
             champion,
             last,
             history,
+            entities: ids.len(),
             outcomes: outcomes_from_rows(ledger),
             margins: job_margins(&ledger_runs(ledger)),
         })
     }
 
     fn scores(&self, candidates: &[ConfigFeatures]) -> Result<Vec<f64>, String> {
-        // One entity: a slot per shard is enough.
-        let mind = Mind::new(self.spec, self.champion_spec, self.champion, SHARDS)
+        // Every history entity fits in any one shard: no eviction.
+        let cap = (self.entities + 1) * SHARDS;
+        let mind = Mind::new(self.spec, self.champion_spec, self.champion, cap)
             .map_err(|e| e.to_string())?;
         let head = ["elo_gain", "margin", "promoted"]
             .into_iter()
@@ -706,19 +787,20 @@ impl<'a> Shadow<'a> {
         };
         let prev = last.features();
         let scored = rank_candidates(&self.outcomes, candidates);
-        // The history once on one shadow entity, then every candidate from its state. Events
+        // The history once in its own layout (each run's entity, the model as group), then
+        // every candidate from the state of the entity the model's last job decided on. Events
         // the champion cannot read (a kind added after it trained) are skipped, as in rescore.
-        let name = format!("{}#shadow0", last.model);
-        let entity = name.entity_id();
         for e in &self.history {
-            let _ = mind.observe(&Rekeyed(e, entity));
+            let _ = mind.observe(e);
         }
+        let entity = last.entity.entity_id();
         let events: Vec<Option<DynEvent>> = candidates
             .iter()
             .enumerate()
             .map(|(k, c)| {
                 let s = scored.iter().find(|s| s.index == k as u64);
-                let mut r = RunRecord::started(&name, last_ts + 1, c, Some(&prev));
+                let mut r = RunRecord::started(&last.model, last_ts + 1, c, Some(&prev));
+                r.entity.clone_from(&last.entity);
                 r.hardware = last.hardware;
                 r.gpu_minutes = s.map(|s| s.gpu_minutes);
                 heuristic(&self.outcomes, &self.margins, c).fill(&mut r);
@@ -726,52 +808,19 @@ impl<'a> Shadow<'a> {
             })
             .collect();
         // A candidate whose event does not encode scores NaN.
-        let refs: Vec<Rekeyed<'_>> = events
-            .iter()
-            .flatten()
-            .map(|e| Rekeyed(e, entity))
-            .collect();
-        let mut out = vec![f32::NAN; refs.len()];
+        let ok: Vec<bool> = events.iter().map(Option::is_some).collect();
+        let events: Vec<DynEvent> = events.into_iter().flatten().collect();
+        let mut out = vec![f32::NAN; events.len()];
         if mind
-            .score_candidates(entity, &refs, head, &mut out)
+            .score_candidates(entity, &events, head, &mut out)
             .is_err()
         {
             return Ok(vec![f64::NAN; candidates.len()]);
         }
         let mut it = out.into_iter().map(f64::from);
-        Ok(events
+        Ok(ok
             .iter()
-            .map(|e| e.as_ref().and_then(|_| it.next()).unwrap_or(f64::NAN))
+            .map(|&k| if k { it.next() } else { None }.unwrap_or(f64::NAN))
             .collect())
-    }
-}
-
-/// A history event replayed on another entity.
-struct Rekeyed<'a>(&'a DynEvent, u64);
-
-impl Event for Rekeyed<'_> {
-    const FIELDS: &'static [crate::event::FieldDesc] = &[];
-    const KINDS: &'static [&'static str] = &[];
-    const OBS_DIM: usize = usize::MAX;
-    fn entity(&self) -> u64 {
-        self.1
-    }
-    fn ts_ms(&self) -> i64 {
-        self.0.ts_ms()
-    }
-    fn kind(&self) -> u16 {
-        self.0.kind()
-    }
-    fn encode(&self, slot: &mut [f32]) {
-        self.0.encode(slot);
-    }
-    fn text(&self) -> Option<(f32, &[i8])> {
-        self.0.text()
-    }
-    fn group(&self) -> Option<u64> {
-        self.0.group()
-    }
-    fn global(&self) -> bool {
-        self.0.global()
     }
 }

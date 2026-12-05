@@ -33,9 +33,13 @@ fn builds_and_every_head_labels() {
     // label, live-path and propensity fields (`elo_delta`, `elo_per_gpu_min`, `score`,
     // `heuristic_p_beats`, `heuristic_elo_gain`, `propensity`, `margin`, `heuristic_margin`):
     // on the tape, no model input column (docs/INPUT_LAYOUT.md). The tape layout (slots) is
-    // unchanged; the model input shrinks from 35 to 27 columns.
-    assert_eq!(spec.version_id(), "db0dc64649a846d9");
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 27));
+    // unchanged; the model input shrinks from 35 to 27 columns. Then from db0dc64649a846d9 by
+    // `heuristic_p_beat` (the planner's P(promotion)) becoming `target_only` too: no heuristic
+    // field is a model input (27 to 26 columns, slots unchanged). The per-candidate entities
+    // (`<model>#<candidate>`, the model as `#[watt(group)]`: one decision point per job) are
+    // not in the spec (an entity / group id has no slot) and move nothing by themselves.
+    assert_eq!(spec.version_id(), "97a675df6d1b0ff3");
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 26));
     assert!(
         spec.target_warnings().is_empty(),
         "{:?}",
@@ -115,11 +119,11 @@ fn margin_is_dense_where_elo_gain_is_not() {
             _ => 0,
         })
         .sum();
-    // (A model's last run has no next run: its window never closes, so it is unlabelled.)
+    // (An entity's last run has no next run: its window never closes, so it is unlabelled.)
     let closed = |i: usize| {
         ev[i + 1..]
             .iter()
-            .any(|n| n.model == ev[i].model && n.kind == Kind::RunStarted)
+            .any(|n| n.entity == ev[i].entity && n.kind == Kind::RunStarted)
     };
     let beats = (0..ev.len())
         .filter(|&i| ev[i].kind == Kind::Beat && closed(i))

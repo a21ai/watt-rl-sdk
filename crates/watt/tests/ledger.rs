@@ -315,8 +315,9 @@ fn beat_is_every_judged_row_over_the_incumbent() {
 /// One run per job: a job's rows (one per capability) share one `RunStarted`, its completion
 /// is one job-level verdict (`Promoted` > `Held` > `Rejected` > `Evaluated` > `RunFailed`)
 /// with the job's summed chained Elo, and every head labels the whole job; a packed job's
-/// candidates are separate runs whose windows each keep their own verdict, though they share
-/// their rows' timestamp.
+/// candidates are separate runs (entities `<model>#<candidate>`, the model their group),
+/// decided at once: both `RunStarted`s precede either verdict, and each window keeps its own
+/// verdict, though they share their rows' timestamp.
 #[test]
 fn one_run_per_job() {
     use watt_rl_sdk::planner::outcomes_from_rows;
@@ -367,16 +368,25 @@ fn one_run_per_job() {
     assert_eq!(
         kinds,
         [
-            S, Promoted, Beat, S, Promoted, S, Held, Beat, S, Held, Beat, S, Held, Beat, S,
+            S, Promoted, Beat, S, Promoted, S, Held, Beat, S, S, Held, Beat, Held, Beat, S,
             RunFailed, S, Rejected
         ]
     );
-    // The completion is at the job's last row; the next candidate starts at its sibling's
-    // verdict (not 1 ms before it), so the sibling's window keeps its verdict.
+    // The completion is at the job's last row; a packed job's candidates both start 1 ms
+    // before their rows, before either verdict.
     let ts: Vec<i64> = ev.iter().map(|e| e.ts_ms - 1_000).collect();
     assert_eq!(
         ts,
-        [-1, 0, 0, 9, 12, 19, 20, 20, 29, 30, 30, 30, 30, 30, 39, 40, 49, 50]
+        [-1, 0, 0, 9, 12, 19, 20, 20, 29, 29, 30, 30, 30, 30, 39, 40, 49, 50]
+    );
+    let entities: Vec<&str> = ev.iter().map(|e| e.entity.as_str()).collect();
+    assert_eq!(
+        &entities[8..14],
+        ["p/M#x", "p/M#y", "p/M#x", "p/M#x", "p/M#y", "p/M#y"]
+    );
+    assert!(
+        ev.iter().all(|e| e.model == "p/M"),
+        "the model is every run's group"
     );
     // elo_delta: the job's chained Elo, summed over its rows like `outcomes_from_rows`.
     let outcomes = outcomes_from_rows(&rows);
@@ -391,23 +401,20 @@ fn one_run_per_job() {
     let dir = tmp("per_job");
     let (spec, _) = per_run(&runs(&synthetic())).build_local(&dir).unwrap();
     let labels = watt::labels(&spec, &ev, ev[ev.len() - 1].ts_ms).unwrap();
-    let [(_, heads)] = &labels[..] else {
-        panic!("one model")
-    };
-    let at_started = |h: &HeadLabels| -> Vec<Option<f32>> {
-        let HeadLabels::Outcome(l) = h else {
-            panic!("outcome head")
-        };
-        kinds
-            .iter()
-            .zip(l)
-            .filter(|(k, _)| **k == S)
-            .map(|(_, l)| *l)
+    assert_eq!(labels.len(), 3, "the model and its two candidates");
+    let at_started = |head: usize| -> Vec<Option<f32>> {
+        aligned(&labels, &ev, head)
+            .into_iter()
+            .zip(&kinds)
+            .filter(|(_, k)| **k == S)
+            .map(|(l, _)| l)
             .collect()
     };
     let last_open = None; // j5: no later run, no Beat: its window is still open.
+                          // x and y: no later run of their entities, so their windows stay open too; a beat is
+                          // already final (an `occurs` hit), a sum is not.
     assert_eq!(
-        at_started(&heads[0]),
+        at_started(0),
         [
             Some(1.0),
             Some(0.0),
@@ -419,12 +426,12 @@ fn one_run_per_job() {
         ]
     );
     // The encoded slot rounds 10 to 10.000001.
-    let gain: Vec<Option<f32>> = at_started(&heads[1])
+    let gain: Vec<Option<f32>> = at_started(1)
         .iter()
         .map(|g| g.map(|g| (g * 1e3).round() / 1e3))
         .collect();
     let zero = Some(0.0);
-    assert_eq!(gain, [zero, Some(10.0), zero, zero, zero, zero, None]);
+    assert_eq!(gain, [zero, Some(10.0), zero, None, None, zero, None]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -735,7 +742,12 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// again (from first bits 13_844_172_921_313_951_744.., fnv 0xc848_518a_43cf_f60d) by the
 /// label / live-path / propensity fields of `Run` becoming `#[watt(target)]`: the model input
 /// shrinks from 35 to 27 columns (docs/INPUT_LAYOUT.md), so a new champion from
-/// `synthetic_champion`.
+/// `synthetic_champion`. Re-pinned again (from first bits 13_846_885_670_439_616_512.., fnv
+/// 0x5870_9342_c3cf_f60d) by `heuristic_p_beat` becoming `#[watt(target)]` too (no heuristic
+/// field is a model input: 27 to 26 columns, a new champion). The per-candidate entities with
+/// the model as group (one decision point per job) move no score by themselves: with
+/// `heuristic_p_beat` still an input the old pin holds (the synthetic ledger has no packed job,
+/// so every run is its model's entity, as before).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -756,13 +768,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_846_885_670_439_616_512,
-            13_846_798_509_983_924_224,
-            13_847_390_061_198_311_424,
-            13_846_873_672_985_346_048
+            13_848_445_587_529_138_176,
+            13_848_316_721_330_388_992,
+            13_848_809_490_444_451_840,
+            13_848_432_307_490_258_944
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x5870_9342_c3cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x9cc5_3796_a3cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -869,15 +881,33 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
 }
 
 /// Each run's `(RunStarted, events up to its verdict)` per model, from a stream.
+/// Each event's label from head `head`: the per-entity label streams of [`watt::labels`] back
+/// in `ev` order.
+fn aligned(labels: &[(u64, Vec<HeadLabels>)], ev: &[Run], head: usize) -> Vec<Option<f32>> {
+    let mut next: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    ev.iter()
+        .map(|e| {
+            let id = watt::Event::entity(e);
+            let (_, heads) = labels.iter().find(|(x, _)| *x == id).unwrap();
+            let HeadLabels::Outcome(l) = &heads[head] else {
+                panic!("outcome head")
+            };
+            let i = next.entry(id).or_insert(0);
+            *i += 1;
+            l[*i - 1]
+        })
+        .collect()
+}
+
 fn run_spans(ev: &[Run]) -> Vec<(&Run, Vec<&Run>, &Run)> {
     let mut open: Vec<(&str, &Run, Vec<&Run>)> = Vec::new();
     let mut out = Vec::new();
     for e in ev {
         match e.kind {
-            Kind::RunStarted => open.push((e.model.as_str(), e, Vec::new())),
+            Kind::RunStarted => open.push((e.entity.as_str(), e, Vec::new())),
             Kind::Beat => {}
             k => {
-                let i = open.iter().position(|o| o.0 == e.model).unwrap();
+                let i = open.iter().position(|o| o.0 == e.entity).unwrap();
                 if k == Kind::EpochEnd {
                     open[i].2.push(e);
                 } else {
@@ -1017,8 +1047,8 @@ fn a_jobs_curve_is_emitted_once_per_run() {
     let walled_ts: Vec<i64> = spans[1].1.iter().map(|e| e.ts_ms).collect();
     assert_eq!(walled_ts, [9_999 + 222, 11_999]);
     assert_eq!(spans[1].2.ts_ms, 12_000);
-    // The second candidate starts at its sibling's verdict; its verdict moves past the rows
-    // to make room for its epochs.
+    // Both candidates start before either one's epochs (decided at once); each verdict moves
+    // past the rows to make room for its epochs, and the two runs interleave in time.
     let packed: Vec<(Kind, i64)> = ev
         .iter()
         .filter(|e| (19_999..=20_010).contains(&e.ts_ms))
@@ -1029,15 +1059,15 @@ fn a_jobs_curve_is_emitted_once_per_run() {
         packed,
         [
             (S, 19_999),
+            (S, 19_999),
+            (E, 20_000),
             (E, 20_000),
             (E, 20_001),
+            (E, 20_001),
+            (E, 20_002),
             (E, 20_002),
             (Held, 20_003),
-            (S, 20_003),
-            (E, 20_004),
-            (E, 20_005),
-            (E, 20_006),
-            (Held, 20_007)
+            (Held, 20_003)
         ]
     );
 }
@@ -1102,4 +1132,334 @@ fn a_runs_curve_is_never_seen_at_its_own_decision() {
         let pos = |x: &Run| ev.iter().position(|e| std::ptr::eq(e, x)).unwrap();
         assert!(epochs.iter().all(|e| pos(e) > pos(s)));
     }
+}
+
+/// The watt-meta heads (`crates/watt-meta`), over these events.
+fn meta_like(runs: &[Run]) -> Project<&[Run]> {
+    use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    let until = |v: watt::Outcome| v.until(Kind::RunStarted);
+    Project::new("meta-like", "Meta")
+        .events(runs)
+        .outcome(
+            "beats_incumbent",
+            occurs(Kind::Beat)
+                .until(Kind::RunStarted)
+                .at(Kind::RunStarted)
+                .live("heuristic_p_beats"),
+        )
+        .outcome(
+            "beats_incumbent_in_flight",
+            occurs(Kind::Beat)
+                .until(Kind::RunStarted)
+                .at(Kind::EpochEnd)
+                .live("heuristic_p_beats"),
+        )
+        .outcome(
+            "margin",
+            until(value("margin").sum())
+                .at(Kind::RunStarted)
+                .live("heuristic_margin"),
+        )
+        .act(
+            "next_config",
+            Kind::RunStarted,
+            "next",
+            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+        )
+        .propensity("propensity")
+        .latency(ms(1000))
+}
+
+/// The synthetic ledger plus packed jobs, live-shaped: on every 5th day (not failed) Alpha and
+/// Gamma run a 3-candidate job instead (`c0` = the day's row, `c1` a bigger config that beats
+/// the incumbent and holds, `c2` a smaller one that loses with a shorter curve): one job id and
+/// timestamp, distinct configs, verdicts, margins and curves. Beta stays unpacked.
+fn packed_synthetic() -> Vec<LedgerRow> {
+    use watt_rl_sdk::schema::TrainJobSpec;
+    use watt_rl_sdk::wire::Verdict;
+    let mut rows = synthetic();
+    let packed = |r: &LedgerRow| {
+        r.model != "Beta"
+            && r.generation.is_some_and(|d| d % 5 == 2)
+            && r.verdict != Some(Verdict::Failed)
+    };
+    let mut extra = Vec::new();
+    for r in rows.iter_mut().filter(|r| packed(r)) {
+        r.candidate = Some("c0".into());
+        for (k, hidden, score, verdict) in
+            [(1, 2, 0.74, Verdict::Held), (2, 0, 0.62, Verdict::Rejected)]
+        {
+            let mut c = r.clone();
+            c.candidate = Some(format!("c{k}"));
+            (c.score, c.verdict) = (Some(score), Some(verdict));
+            let mut job = TrainJobSpec::from_json(r.job_spec.as_deref().unwrap()).unwrap();
+            if let Some(w) = job.wt02.as_mut() {
+                w.hidden = w
+                    .hidden
+                    .map(|h| if hidden == 0 { h / 2 } else { h * hidden });
+            }
+            c.job_spec = Some(job.to_json());
+            for p in &mut c.curve {
+                p.val_metric = p.val_metric.map(|v| v + score - 0.7);
+                p.train_loss *= f64::from(k);
+            }
+            if k == 2 {
+                c.curve.truncate(3);
+            }
+            extra.push(c);
+        }
+    }
+    rows.extend(extra);
+    rows
+}
+
+/// One decision point per job: on the packed fixture every candidate's `RunStarted` precedes
+/// every sibling's `EpochEnd`, verdict and `Beat` (in each model's stream, which is the group
+/// stream); each candidate is its own entity `<model>#<candidate>` with the model as group.
+#[test]
+fn a_packed_jobs_decision_points_precede_every_siblings_outcome() {
+    let ev = runs(&packed_synthetic());
+    let mut jobs = 0;
+    for model in ["p-a/Alpha", "p-c/Gamma"] {
+        let stream: Vec<&Run> = ev.iter().filter(|e| e.model == model).collect();
+        assert!(stream.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
+        // Runs of one job: consecutive decision points at one timestamp.
+        let mut i = 0;
+        while i < stream.len() {
+            let n = stream[i..]
+                .iter()
+                .take_while(|e| e.kind == Kind::RunStarted && e.ts_ms == stream[i].ts_ms)
+                .count()
+                .max(1);
+            if n > 1 {
+                jobs += 1;
+                let mine: Vec<&str> = stream[i..i + n].iter().map(|e| e.entity.as_str()).collect();
+                assert_eq!(mine, ["#c0", "#c1", "#c2"].map(|c| format!("{model}{c}")));
+                // The job's completions follow, before the model's next decision point.
+                let rest = &stream[i + n..];
+                let done = rest
+                    .iter()
+                    .position(|e| e.kind == Kind::RunStarted)
+                    .unwrap_or(rest.len());
+                let outcomes = &rest[..done];
+                assert!(outcomes.iter().all(|e| mine.contains(&e.entity.as_str())));
+                // c1 always beats (c0 when the day promoted), c2 never.
+                let beat = |e: &&&Run| e.kind == Kind::Beat;
+                assert!(outcomes.iter().filter(beat).any(|e| e.entity == mine[1]));
+                assert!(!outcomes.iter().filter(beat).any(|e| e.entity == mine[2]));
+            }
+            i += n;
+        }
+    }
+    assert_eq!(jobs, 14, "packed jobs");
+}
+
+/// Dagny's leak test. Perturbing a sibling's verdict, margin (its score) or curve leaves
+/// candidate B's state at its decision point bit-identical: every event up to and including
+/// B's `RunStarted`, in B's entity stream and in its group's (the model's) stream, and every
+/// head and act output of a `memory = hier` Mind (group tier on) stepped through the tape up
+/// to it; later events do change.
+#[test]
+fn a_siblings_outcome_never_reaches_a_candidates_decision() {
+    use watt_rl_sdk::mind::{synthetic_champion, Mind};
+    use watt_rl_sdk::schema::export as key;
+    use watt_rl_sdk::wire::Verdict;
+    let rows = packed_synthetic();
+    let ev = runs(&rows);
+    let dir = tmp("leak");
+    let (spec, _) = meta_like(&ev).build_local(&dir).unwrap();
+    let hier = [(key::MEMORY.to_string(), key::MEMORY_HIER.to_string())];
+    let champion = synthetic_champion(&spec, &hier);
+    // B: the last candidate of Alpha's third packed job; its siblings: c0 and c1.
+    let b = ev
+        .iter()
+        .filter(|e| e.kind == Kind::RunStarted && e.entity == "p-a/Alpha#c2")
+        .nth(2)
+        .unwrap()
+        .clone();
+    let sibling = |r: &LedgerRow| {
+        r.ts_ms == b.ts_ms + 1 && r.model == "Alpha" && r.candidate.as_deref() != Some("c2")
+    };
+    assert_eq!(rows.iter().filter(|r| sibling(r)).count(), 2);
+    let at = |ev: &[Run]| {
+        ev.iter()
+            .position(|e| e.entity == b.entity && e.kind == Kind::RunStarted && e.ts_ms == b.ts_ms)
+            .unwrap()
+    };
+    let prefix = |ev: &[Run], keep: &dyn Fn(&Run) -> bool| -> Vec<String> {
+        ev[..=at(ev)]
+            .iter()
+            .filter(|e| keep(e))
+            .map(|e| format!("{e:?}"))
+            .collect()
+    };
+    let own = |e: &Run| e.entity == b.entity;
+    let group = |e: &Run| e.model == b.model;
+    // B's entity's next decision point (the next packed job's c2).
+    let next = |ev: &[Run]| {
+        let i = at(ev);
+        i + 1
+            + ev[i + 1..]
+                .iter()
+                .position(|e| own(e) && e.kind == Kind::RunStarted)
+                .unwrap()
+    };
+    // Every head and act output for B at event `upto` (its decision point), the tape replayed
+    // in tape order.
+    let state_at = |ev: &[Run], upto: usize| -> Vec<u32> {
+        let mind = Mind::new(&spec, &spec, &champion, 1024).unwrap();
+        let mut tape: Vec<&Run> = ev[..=upto].iter().collect();
+        tape.sort_by_key(|e| e.ts_ms);
+        for e in tape {
+            mind.observe(e).unwrap();
+        }
+        let id = watt::Event::entity(&b);
+        let mut out: Vec<u32> = ["beats_incumbent", "beats_incumbent_in_flight", "margin"]
+            .iter()
+            .map(|h| mind.p(mind.head(h).unwrap(), id).unwrap().to_bits())
+            .collect();
+        let mut q = [0.0f32; 5];
+        mind.choose(mind.act("next_config").unwrap(), id, &mut q)
+            .unwrap();
+        out.extend(q.map(f32::to_bits));
+        out
+    };
+    let state = |ev: &[Run]| state_at(ev, at(ev));
+    let base = (prefix(&ev, &own), prefix(&ev, &group), state(&ev));
+    assert!(base.0.len() > 1, "B's entity has history");
+    let perturbations: [fn(&mut LedgerRow); 4] = [
+        |r| r.verdict = Some(Verdict::Promoted),
+        |r| r.score = Some(0.99),
+        |r| r.curve.truncate(1),
+        |r| {
+            for p in &mut r.curve {
+                (p.train_loss, p.val_metric, p.wall_secs) = (9.0, Some(0.0), Some(1e6));
+            }
+        },
+    ];
+    let mut seen = 0;
+    for perturb in perturbations {
+        let mut changed = rows.clone();
+        changed.iter_mut().filter(|r| sibling(r)).for_each(perturb);
+        let other = runs(&changed);
+        assert_eq!(prefix(&other, &own), base.0);
+        assert_eq!(prefix(&other, &group), base.1);
+        assert_eq!(state(&other), base.2);
+        // Teeth: B's entity's next decision does see the siblings' outcomes, only through
+        // the group tier (they are other entities' events). This champion's tier input is
+        // the model input alone (no stream one-hot), so a verdict kind or a target field is
+        // invisible to it; a curve or an extra `Beat` event is not.
+        seen += usize::from(state_at(&other, next(&other)) != state_at(&ev, next(&ev)));
+        assert_ne!(
+            format!("{:?}", &other[at(&other)..]),
+            format!("{:?}", &ev[at(&ev)..]),
+            "the perturbation shows up after B's decision"
+        );
+    }
+    assert!(seen >= 2, "the group tier carries siblings' curves: {seen}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Per-candidate labels are the per-run labels the serialized stream gave (one window per
+/// run, holding only its own events): on the packed fixture every labelled decision point's
+/// `beats_incumbent` is whether its own run beat, its `margin` its own verdict's margin (0 when
+/// failed), every `EpochEnd` carries its own run's beat, and `next_config`'s reward is its own
+/// run's Elo per GPU-minute. Unlabelled are exactly the runs whose entity has no later
+/// decision point (a model's or a candidate's last run).
+#[test]
+fn per_candidate_labels_are_their_own_runs() {
+    let ev = runs(&packed_synthetic());
+    let dir = tmp("per_candidate_labels");
+    let (spec, tape) = meta_like(&ev).build_local(&dir).unwrap();
+    let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
+    let [beats, flight, margin] = [0, 1, 2].map(|h| aligned(&labels, &ev, h));
+    let act: Vec<Option<f32>> = {
+        let mut next: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        ev.iter()
+            .map(|e| {
+                let id = watt::Event::entity(e);
+                let (_, heads) = labels.iter().find(|(x, _)| *x == id).unwrap();
+                let HeadLabels::Act(l) = &heads[3] else {
+                    panic!("act head")
+                };
+                let i = next.entry(id).or_insert(0);
+                *i += 1;
+                l[*i - 1].as_ref().map(|a| a.reward)
+            })
+            .collect()
+    };
+    let (mut labelled, mut open, mut rewarded) = (0, 0, 0);
+    for (s, epochs, done) in run_spans(&ev) {
+        let pos = |x: &Run| ev.iter().position(|e| std::ptr::eq(e, x)).unwrap();
+        let i = pos(s);
+        let closed = ev[pos(done)..]
+            .iter()
+            .any(|e| e.entity == s.entity && e.kind == Kind::RunStarted);
+        let beat = ev[pos(done)..]
+            .iter()
+            .take_while(|e| e.entity != s.entity || e.kind != Kind::RunStarted)
+            .any(|e| e.entity == s.entity && e.kind == Kind::Beat);
+        let b = Some(f32::from(u8::from(beat)));
+        if !closed {
+            open += 1;
+            assert_eq!(margin[i], None);
+            continue;
+        }
+        labelled += 1;
+        assert_eq!(beats[i], b);
+        // (The encoded slot rounds: 0.02 reads back as 0.020000001.)
+        let m = done.margin.unwrap_or(0.0);
+        assert!(
+            (f64::from(margin[i].unwrap()) - m).abs() < 1e-6,
+            "{:?} vs {m}",
+            margin[i]
+        );
+        assert!(epochs.iter().all(|e| flight[pos(e)] == b));
+        // (The act labels only decisions with a logged choice.)
+        if let Some(a) = act[i] {
+            let r = done.elo_per_gpu_min.unwrap_or(0.0);
+            assert!(
+                (f64::from(a) - r).abs() < 1e-4 * r.abs().max(1.0),
+                "{a} vs {r}"
+            );
+            rewarded += 1;
+        }
+    }
+    assert!(rewarded > 20, "{rewarded}");
+    // Open: each model's last unpacked run (3), and Alpha's and Gamma's last packed job's
+    // three candidates (no later packed job of theirs: unpacked days are the model's entity).
+    println!("{labelled} labelled runs, {open} open");
+    assert!(labelled > 100, "{labelled}");
+    assert_eq!(open, 3 + 2 * 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shadow ranker on a packed history (the model's last job packed): it replays the history
+/// in the stream's layout (each run its entity, the model their group) and scores candidates
+/// as the next decision of the last job's first candidate, group tier on.
+#[test]
+fn meta_scores_read_a_packed_history() {
+    use watt_rl_sdk::schema::export as key;
+    let mut rows = packed_synthetic();
+    let last = rows
+        .iter()
+        .filter(|r| r.model == "Alpha" && r.candidate.is_some())
+        .map(|r| r.ts_ms)
+        .max()
+        .unwrap();
+    rows.retain(|r| r.ts_ms <= last);
+    let ev = runs(&rows);
+    let dir = tmp("packed_scores");
+    let (spec, _) = meta_like(&ev).build_local(&dir).unwrap();
+    let hier = [(key::MEMORY.to_string(), key::MEMORY_HIER.to_string())];
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &hier);
+    let candidates = grid();
+    let alpha = "p-a/Alpha";
+    let s = watt::ledger::meta_scores(&spec, &spec, &champion, &rows, alpha, &candidates).unwrap();
+    assert!(s.iter().all(|v| v.is_finite()), "{s:?}");
+    assert!(s.iter().any(|v| *v != s[0]), "{s:?}");
+    let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, alpha).unwrap();
+    assert_eq!(f(&candidates), s);
+    let _ = std::fs::remove_dir_all(&dir);
 }
