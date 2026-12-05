@@ -213,6 +213,9 @@ pub struct RunRecord {
     /// The training dataset's time span in ms (`LedgerRow::dataset_span_ms`, the first of the
     /// job's rows that has one): a number slot, appended after `wall_ms`.
     pub dataset_span_ms: Option<i64>,
+    /// The run trained with simulator training (`ConfigFeatures::sim`, `--sim`): a bool slot,
+    /// appended after `dataset_span_ms`, so the model can learn the simulator's effect.
+    pub sim: bool,
     /// Run context, raw (the first of the job's rows that has each; module docs): the
     /// machine, the compute device, the spec version, the trainer build and the simulator
     /// (`<id>@<sha>`). No slots: they reach the model as the `text` embedding
@@ -260,6 +263,7 @@ impl RunRecord {
         let mut f = ConfigFeatures::unknown("", None);
         (f.hidden, f.layers, f.lr, f.epochs) = (self.hidden, self.layers, self.lr, self.epochs);
         (f.moe_experts, f.attn_every) = (self.moe_experts, self.attn_every);
+        f.sim = self.sim;
         f
     }
 
@@ -307,6 +311,7 @@ impl RunRecord {
             val_metric: None,
             wall_ms: None,
             dataset_span_ms: None,
+            sim: f.sim,
             node: None,
             device: None,
             spec_version: None,
@@ -317,7 +322,7 @@ impl RunRecord {
 
     /// The field values by name, in the facade `Run`'s field order.
     #[must_use]
-    pub fn values(&self) -> [(&'static str, Value<'static>); 26] {
+    pub fn values(&self) -> [(&'static str, Value<'static>); 27] {
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
@@ -348,6 +353,7 @@ impl RunRecord {
             ("val_metric", n(self.val_metric)),
             ("wall_ms", n(self.wall_ms)),
             ("dataset_span_ms", n(self.dataset_span_ms.map(|x| x as f64))),
+            ("sim", Value::Bool(self.sim)),
         ]
     }
 

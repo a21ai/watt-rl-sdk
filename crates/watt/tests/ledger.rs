@@ -903,6 +903,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // its verdict / `Beat`, at the verdict's timestamp): without them the old pin still holds.
     // Then from (1413, 0x8291_5188_0954_44f2) by the appended `dataset_span_ms` slot (0 here:
     // the synthetic ledger has no run context); with it dropped the old pin still holds.
+    // Then from (1413, 0xf667_5e2f_3626_31f2) by the appended `sim` bool slot (false here: no
+    // synthetic job trains with `--sim`); with it dropped the old pin still holds.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -912,8 +914,9 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xf667_5e2f_3626_31f2));
-    assert_eq!((ev.len(), pin(&ev, 1)), (1413, 0x8291_5188_0954_44f2));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xe59d_489d_26ab_42b2));
+    assert_eq!((ev.len(), pin(&ev, 1)), (1413, 0xf667_5e2f_3626_31f2));
+    assert_eq!((ev.len(), pin(&ev, 2)), (1413, 0x8291_5188_0954_44f2));
     let unended = |ev: &[Run]| -> Vec<Run> {
         ev.iter()
             .filter(|e| e.kind != Kind::RunEnded)
@@ -921,13 +924,13 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             .collect()
     };
     assert_eq!(
-        (unended(&ev).len(), pin(&unended(&ev), 1)),
+        (unended(&ev).len(), pin(&unended(&ev), 2)),
         (1293, 0x397a_3c83_8aee_6b63)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
     let old = unended(&runs(&flat));
-    assert_eq!((old.len(), pin(&old, 5)), (267, 0xf887_6904_e777_e892));
+    assert_eq!((old.len(), pin(&old, 6)), (267, 0xf887_6904_e777_e892));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1707,16 +1710,19 @@ fn run_context_is_a_hashed_text_embedding() {
             (b.entity.as_str(), b.ts_ms, b.kind)
         );
         let (sa, sb) = (slot(a), slot(b));
-        assert_eq!(sa[..Run::OBS_DIM - 1], sb[..Run::OBS_DIM - 1]);
+        // `dataset_span_ms` is the slot before the appended `sim` bool.
+        let span = Run::OBS_DIM - 2;
+        assert_eq!(sa[..span], sb[..span]);
+        assert_eq!(sa[span + 1..], sb[span + 1..]);
         match b.model.as_str() {
             "p-a/Alpha" => {
                 assert_eq!(b.dataset_span_ms, Some(30 * 86_400_000));
-                assert!(sb[Run::OBS_DIM - 1] > 0.0);
+                assert!(sb[span] > 0.0);
                 assert_eq!(b.node.as_deref(), Some("aspen-005"));
                 assert_eq!(b.text().unwrap().1.len(), CONTEXT_DIM);
             }
             "p-b/Beta" => {
-                assert_eq!(sb[Run::OBS_DIM - 1], 0.0);
+                assert_eq!(sb[span], 0.0);
                 // Only its spec_version block is set.
                 let c = &b.context.1;
                 assert!(block(c, "spec_version").iter().all(|q| *q != 0));

@@ -295,6 +295,15 @@ pub struct Wt02TrainConfig {
     /// Softmax temperature of the teacher's targets (`None` = 1).
     #[cfg_attr(feature = "serde", serde(default))]
     pub distill_temp: Option<f32>,
+    /// Simulator training (`--sim`): supervised on the tape for every head, then PPO on the
+    /// act heads against the spec's published cartridge (resolved by its `simulator` name).
+    /// Opt-in: an unpublished cartridge fails the job, so the planner sweeps it as a
+    /// candidate ([`crate::meta::Feature::Sim`]) and the lockbox decides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub sim: Option<bool>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -339,6 +348,7 @@ crate::field::wire_object! {
         vod_head: Option<bool>,
         distill_from: Option<String>,
         latency_budget_us: Option<u32>,
+        sim: Option<bool>,
     }
 }
 
@@ -373,6 +383,16 @@ impl Knob for Option<String> {
     }
     fn wire(&self) -> String {
         self.clone().unwrap_or_default()
+    }
+}
+
+impl Knob for Option<bool> {
+    type Wire = bool;
+    fn set(&mut self, w: &bool) {
+        *self = w.then_some(true);
+    }
+    fn wire(&self) -> bool {
+        self.unwrap_or(false)
     }
 }
 
@@ -432,7 +452,8 @@ knobs!(
     halting,
     vod_head,
     distill_from,
-    latency_budget_us
+    latency_budget_us,
+    sim
 );
 
 impl Default for Wt02TrainConfig {
@@ -490,6 +511,7 @@ impl Default for Wt02TrainConfig {
             distill_from: None,
             distill_alpha: None,
             distill_temp: None,
+            sim: None,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),

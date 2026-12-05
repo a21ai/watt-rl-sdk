@@ -41,6 +41,9 @@ wire_object! {
         halting: bool,
         /// Training records (dataset size), when known.
         n_records: Option<u64>,
+        /// Simulator training (`wt02.sim`, `--sim`): PPO on the act heads against the spec's
+        /// published cartridge after the supervised pass ([`Feature::Sim`]).
+        sim: bool,
     }
 }
 
@@ -91,6 +94,7 @@ impl ConfigFeatures {
             event_tokens: false,
             halting: false,
             n_records,
+            sim: false,
         }
     }
 }
@@ -162,6 +166,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.seq_len = c.seq_len;
         f.event_tokens = c.event_tokens;
         f.halting = c.halting.is_some();
+        f.sim = c.sim == Some(true);
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         f.hidden = c.hidden;
@@ -374,7 +379,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
 }
 
 /// Normalized numeric vector (absent values are skipped in distances).
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 11] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 12] {
     [
         lg(f.hidden.map(f64::from)),
         f.layers.map(f64::from),
@@ -387,6 +392,7 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 11] {
         lg(f.seq_len.map(f64::from)),
         Some(if f.event_tokens { 2.0 } else { 0.0 }),
         f.n_records.filter(|n| *n > 0).map(|n| (n as f64).log10()),
+        Some(if f.sim { 2.0 } else { 0.0 }),
     ]
 }
 
@@ -604,6 +610,7 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.attn_every = f.attn_every;
         c.seq_len = f.seq_len;
         c.event_tokens = f.event_tokens;
+        c.sim = f.sim.then_some(true);
         let deltanet = c.arch.as_deref() == Some("deltanet");
         c.halting = (f.halting && deltanet).then(|| "pondernet".to_string());
         c.vod_head = f.halting && deltanet;
@@ -794,10 +801,13 @@ pub enum Feature {
     Moe,
     /// `arch: "auto"` at twice the incumbent's hidden width.
     Larger,
+    /// The base config with simulator training on (`wt02.sim`, `--sim`): planned only when
+    /// [`PlanInputs::simulator_available`], so the lockbox decides whether it helps.
+    Sim,
 }
 
 impl Feature {
-    pub const ALL: [Self; 3] = [Self::Distill, Self::Moe, Self::Larger];
+    pub const ALL: [Self; 4] = [Self::Distill, Self::Moe, Self::Larger, Self::Sim];
 
     #[must_use]
     pub const fn suffix(self) -> &'static str {
@@ -805,6 +815,7 @@ impl Feature {
             Self::Distill => "distill",
             Self::Moe => "moe",
             Self::Larger => "larger",
+            Self::Sim => "sim",
         }
     }
 
@@ -824,7 +835,7 @@ impl Feature {
     }
 }
 
-/// Optional [`plan_with`] inputs (all `None` by default).
+/// Optional [`plan_with`] inputs (all `None` / `false` by default).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlanInputs<'a> {
     /// Adds the size the fitted law predicts is best (a refit prior center).
@@ -843,6 +854,12 @@ pub struct PlanInputs<'a> {
     /// default). `p_beat`, `expected_elo_gain` and `gpu_minutes` stay the heuristic's, so
     /// [`select`]'s budget and `min_p_beat` work unchanged; only the order changes.
     pub ranker: Option<Ranker<'a>>,
+    /// The spec's simulator cartridge can be trained against: adds the base config with
+    /// `sim: Some(true)` ([`Feature::Sim`]) for a `wt02` base. Mission Control sets it when the
+    /// project spec names a `simulator` and `watt_client::cartridge::resolve` succeeds for the
+    /// trainer's target triple (a published build exists); never otherwise, since a missing
+    /// cartridge fails the job.
+    pub simulator_available: bool,
 }
 
 /// An external candidate scorer for [`PlanInputs::ranker`] (e.g. the Meta model through
@@ -885,7 +902,8 @@ pub fn plan_with_law(
 
 /// [`plan`] with [`PlanInputs`], plus one candidate per [`Feature`] it can build, named
 /// `{base}-c{i}-{suffix}`: MoE always, larger when the base has a hidden width, distill for a
-/// `wt02` base given a teacher checkpoint, `n_records` and a latency budget.
+/// `wt02` base given a teacher checkpoint, `n_records` and a latency budget, sim for a `wt02`
+/// base when [`PlanInputs::simulator_available`].
 #[must_use]
 pub fn plan_with(
     base: &TrainJobSpec,
@@ -908,6 +926,12 @@ pub fn plan_with(
                 c.schema_hash = f.schema_hash;
                 c.spec = f.spec;
             }
+        }
+    }
+    if !inputs.simulator_available {
+        // An incumbent trained with `--sim` cannot pass it on without a published cartridge.
+        if let Some(c) = base.wt02.as_mut() {
+            c.sim = None;
         }
     }
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
@@ -938,6 +962,15 @@ pub fn plan_with(
         c.arch = Some("auto".to_string());
         c.hidden = Some(round32(f64::from(h) * 2.0));
         add(c, Some(Feature::Larger));
+    }
+    if inputs.simulator_available && base.wt02.is_some() {
+        add(
+            ConfigFeatures {
+                sim: true,
+                ..feats.clone()
+            },
+            Some(Feature::Sim),
+        );
     }
     let lat = inputs.latency_budget_us.or(latency);
     let same_schema = match (inputs.teacher_schema_hash, dataset) {
@@ -1331,7 +1364,7 @@ fn split_candidate(name: &str) -> (&str, Option<&str>) {
 /// A job name's root: before any `#candidate`, with the planner's suffixes (`-packed`,
 /// `-student`, `-try`, `-c<i>[-feature]`) stripped repeatedly, so a candidate is named by its
 /// config and promotions never nest (`x-c17-student-packed#c16-larger-packed-try` → `x`).
-fn root_name(name: &str) -> &str {
+pub(crate) fn root_name(name: &str) -> &str {
     let mut n = name.split('#').next().unwrap_or(name);
     loop {
         let before = n;

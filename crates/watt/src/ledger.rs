@@ -169,6 +169,10 @@ pub struct Run {
     /// The training dataset's time span in ms (`LedgerRow::dataset_span_ms`). A model input,
     /// appended after `wall_ms`: the other slots never move.
     pub dataset_span_ms: Option<i64>,
+    /// The run trained with simulator training (`wt02.sim`, `--sim`; the planner's
+    /// `Feature::Sim` candidate). A model input, appended after `dataset_span_ms`: the other
+    /// slots never move.
+    pub sim: bool,
     /// Run context, raw (`LedgerRow::node` etc.): no slots, carried for reading; the model
     /// sees them through [`Self::context`].
     #[watt(skip)]
@@ -226,6 +230,7 @@ impl From<&RunRecord> for Run {
             val_metric: r.val_metric,
             wall_ms: r.wall_ms,
             dataset_span_ms: r.dataset_span_ms,
+            sim: r.sim,
             node: r.node.clone(),
             device: r.device.clone(),
             spec_version: r.spec_version.clone(),

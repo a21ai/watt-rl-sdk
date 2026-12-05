@@ -49,10 +49,13 @@ fn builds_and_every_head_labels() {
     // columns) and the `text` field, CONTEXT_DIM (160) wide: the raw identifiers `node`,
     // `device`, `spec_version`, `trainer_build`, `simulator` as a hashed code
     // (`meta_rank::context_embedding`). The text width is fixed, so this spec is the same
-    // whether or not the history carries any context (checked below).
-    assert_eq!(spec.version_id(), "6e787e8851ff3be7");
+    // whether or not the history carries any context (checked below). Then from
+    // 6e787e8851ff3be7 by the `sim` bool slot (simulator training, the planner's `Feature::Sim`
+    // candidate; a model input appended after `dataset_span_ms`: 36 to 37 slots, 27 to 28
+    // columns).
+    assert_eq!(spec.version_id(), "96e49d307237d456");
     assert_eq!(spec.explore_eps, Some(0.3));
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (36, 27));
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (37, 28));
     assert_eq!(
         spec.events.emb_dim as usize,
         watt_rl_sdk::meta_rank::CONTEXT_DIM
@@ -240,6 +243,7 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         "val_metric",
         "wall_ms",
         "dataset_span_ms",
+        "sim",
         "text",
     ];
     let e = &mut gen2.events;
@@ -265,7 +269,9 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // today's `schema_hash` it copies (the appended `RunEnded` kind); kinds, slots and heads
     // are unchanged. Then from 8cd64737f29da270 only by today's `schema_hash` (the appended
     // `dataset_span_ms` field; the fixture drops it and the `text` field: Gen 2 read neither).
-    assert_eq!(gen2.version_id(), "10a198217a16173d");
+    // Then from 10a198217a16173d only by today's `schema_hash` (the appended `sim` field,
+    // dropped here too).
+    assert_eq!(gen2.version_id(), "cb3d4af01b599744");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),

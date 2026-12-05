@@ -1843,6 +1843,102 @@ mod plan {
     }
 
     #[test]
+    fn sim_is_swept_once_when_a_simulator_is_available() {
+        let (d, inc, without) = watt_meta();
+        // No simulator: no sim candidate, and no job carries `--sim`.
+        assert!(without
+            .iter()
+            .all(|p| Feature::of(&p.job) != Some(Feature::Sim)));
+        assert!(without
+            .iter()
+            .all(|p| p.job.wt02.as_ref().unwrap().sim.is_none() && !p.features.sim));
+        // An incumbent trained with `--sim` does not pass it on without a simulator.
+        let mut sim_inc = inc.clone();
+        sim_inc.wt02.as_mut().unwrap().sim = Some(true);
+        let stripped = plan_with(&sim_inc, &[], Some(&d), PlanInputs::default());
+        assert!(stripped
+            .iter()
+            .all(|p| p.job.wt02.as_ref().unwrap().sim.is_none()));
+
+        let inputs = PlanInputs {
+            teacher_checkpoint: Some(WATT_META_CKPT),
+            simulator_available: true,
+            ..PlanInputs::default()
+        };
+        let planned = plan_with(&inc, &[], Some(&d), inputs);
+        let sims: Vec<_> = planned
+            .iter()
+            .filter(|p| Feature::of(&p.job) == Some(Feature::Sim))
+            .collect();
+        assert_eq!(sims.len(), 1, "exactly one sim candidate");
+        let s = sims[0];
+        assert!(s.job.name.starts_with("watt-meta-g3-c") && s.job.name.ends_with("-sim"));
+        assert!(s.features.sim);
+        // The base config with `sim` on, nothing else changed.
+        let mut base = s.job.wt02.clone().unwrap();
+        assert_eq!(base.sim, Some(true));
+        base.sim = None;
+        let c0 = planned
+            .iter()
+            .find(|p| {
+                p.features
+                    == ConfigFeatures {
+                        sim: false,
+                        ..s.features.clone()
+                    }
+            })
+            .unwrap();
+        assert_eq!(&base, c0.job.wt02.as_ref().unwrap());
+        assert!(!trains_as(&s.job, &c0.job), "sim trains a different model");
+        // Every other candidate trains without the simulator.
+        assert_eq!(
+            planned
+                .iter()
+                .filter(|p| p.job.wt02.as_ref().unwrap().sim.is_some())
+                .count(),
+            1
+        );
+        // The job's argv carries `--sim`; the plain base's does not.
+        s.job.validate().unwrap();
+        let args = s.job.to_cli_args().unwrap();
+        assert!(args.iter().any(|a| a == "--sim"), "{args:?}");
+        assert!(!c0.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
+        // The job JSON roundtrips the knob.
+        let back = crate::TrainJobSpec::from_json(&s.job.to_json()).unwrap();
+        assert_eq!(back.wt02.unwrap().sim, Some(true));
+        // Reserved: every sweep tries it once.
+        let picked = select(
+            &planned,
+            SweepBudget {
+                max_jobs: 6,
+                ..SweepBudget::default()
+            },
+        );
+        assert!(picked
+            .iter()
+            .any(|p| Feature::of(&p.job) == Some(Feature::Sim)));
+        // It packs: the candidate's override is `sim`, its argv carries `--sim`.
+        let packed = pack(&[c0, s]).expect("packs");
+        let w = packed.wt02.as_ref().unwrap();
+        let o = w
+            .candidates
+            .iter()
+            .find(|o| o.name.ends_with("-sim"))
+            .unwrap();
+        assert_eq!(o.sim, Some(true));
+        let unpacked = packed.candidate_jobs();
+        assert!(unpacked
+            .iter()
+            .any(|j| j.wt02.as_ref().unwrap().sim == Some(true)));
+        assert!(unpacked
+            .iter()
+            .any(|j| j.wt02.as_ref().unwrap().sim.is_none()));
+        // Named by its config: the root strips the `-sim` suffix.
+        assert_eq!(root_name(&s.job.name), "watt-meta-g3");
+        assert_eq!(Feature::of_name("job#c7-sim"), Some(Feature::Sim));
+    }
+
+    #[test]
     fn explore_logs_propensities_deterministically_per_seed() {
         let (_, _, planned) = watt_meta();
         let budget = |seed| SweepBudget {
@@ -1873,7 +1969,8 @@ mod plan {
         // The top candidate and the reserved features are deterministic (propensity 1).
         assert_eq!(a[0].job, planned[0].job);
         assert_eq!(a[0].propensity, Some(1.0));
-        for f in Feature::ALL {
+        // Sim is planned only with a simulator (`PlanInputs::simulator_available`).
+        for f in Feature::ALL.into_iter().filter(|f| *f != Feature::Sim) {
             let r = a.iter().find(|p| Feature::of(&p.job) == Some(f)).unwrap();
             assert_eq!(r.propensity, Some(1.0), "{f:?}");
         }
