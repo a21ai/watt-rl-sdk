@@ -28,7 +28,10 @@ takes `--json`.
 | Sample | `export --sample N` (evenly spaced records, JSON); a sampled tape: `watt-rl tape filter --tape tape --spec tape/spec.json --out small --sample 50 --seed 1` (or `--fraction 0.1`; whole entities) | CLI |
 | Export the whole tape (JSONL/CSV) | `watt-rl export --tape tape --spec tape/spec.json --all --format jsonl\|csv [--out F]` (streamed shard by shard; CSV: one column per field and feature slot) | CLI |
 | Clean: drop bad rows | `watt-rl tape filter ... --out clean --where 'Purchase.where(amount<1000000)'` (records matching a pattern stay) | CLI |
-| Clean: clamp outliers, fix units | none: `tape filter` keeps or drops records, it never rewrites a value | **needs code**: a `map` in `load()` / `fetch()`, then rebuild |
+| Clean: clamp outliers, fix units | `watt-rl tape map ... --out m --clamp amount=0,1000 --winsorize amount=1,99 --scale Purchase.amount=0.01[,offset] --log f --symlog f` (ops in command-line order, on decoded values, re-encoded as the derive does; `Kind.field` scopes one kind) | CLI |
+| Fill missing values | `watt-rl tape map ... --fill amount=0 --fill channel=Sms` | CLI |
+| Rename or merge kinds | `watt-rl tape map ... --rename-kind Old=New --merge-kinds A,B=Target` (targets must be declared kinds) | CLI |
+| Fill a declared field from the same event's fields | `watt-rl tape map ... --derive 'per_item=amount / max(items, 1)'` (`+ - * /`, `min`, `max`, `abs`, `log`; same event only, invariant 1) | CLI. Declaring the field is a code change (the slot layout is the spec's) |
 | Dedupe | `data` counts `dupes` (same entity, kind, ts and slot, back to back); `watt-rl tape filter ... --out clean --dedupe` drops exact duplicates by the tape builder's key | CLI |
 | Filter (kinds, entities, time window) | `watt-rl tape filter ... --out f [--kind A,B] [--where '<pattern>'] [--drop-entity ID,..] [--since T] [--until T]` | CLI |
 | Relabel: label counts under the current spec | `watt-rl relabel --tape tape --spec tape/spec.json [--strict]` | CLI |
@@ -87,7 +90,7 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Latency against the spec's budget | `watt-rl bench --spec tape/spec.json --champion <file\|dir> \| --random [--tape tape]` | CLI |
-| Get the current champion to a local file | `watt-rl champion pull acme [--model M] [--out DIR]`: the spec from Mission Control and the champion from R2 (`<project>-<model>/champion/manifest.json`), sha256-verified into a `ChampionStore` directory with `spec.json`. Read-only | CLI |
+| Get the current champion to a local file | `watt-rl champion pull acme [--model M] [--out DIR]`: the champion from R2 (`<project>-<model>/champion/manifest.json`), sha256-verified into a `ChampionStore` directory, with the spec it trained on as `spec.json` (its promoted ledger row's `spec_version`, `GET /v1/projects/{p}/spec?version=`; the current spec, with a warning, when unknown). Read-only | CLI |
 | A champion's scores on local events, next to the labels | `watt-rl predict --tape tape --champion DIR [--entity ID] [--limit N]`; `--summary`: per-head AUC / neg-MAE / act_value / NDCG with the training scorers | CLI |
 | Serve in production | `Mind::new` + `observe` / `p` in the service (QUICKSTART section 8) | code (by design): serving runs inside the product, not the CLI |
 
@@ -98,8 +101,7 @@ Ranked by how often a research loop hits the gap, and whether the workaround is 
 1. ~~**`watt-rl tape filter`**~~ **done**: `--tape in --spec s --out out [--dedupe] [--where
    '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N |
    --fraction F] [--seed S]`. It copies kept records into same-named `.wt02` shards plus
-   `spec.json` and prints kept and dropped per step. Value rewrites (clamping, unit fixes)
-   remain code.
+   `spec.json` and prints kept and dropped per step. Value rewrites: `tape map` (below).
 2. ~~**Local spec edits on `relabel` and `timeline`**~~ **done**: `--outcome 'name=<query>'`
    and `--reward 'act=<query>'`, the same edit and checks as `try`, with a one-line diff
    header.
@@ -118,6 +120,12 @@ Ranked by how often a research loop hits the gap, and whether the workaround is 
 8. ~~**`watt-rl elo <project>`** and **`watt-rl live <project>`**~~: done. `elo` falls back to
    `control::elo_history` over `/experiments` (the replay Mission Control runs) when `/elo`
    answers 404.
+
+9. ~~**`watt-rl tape map`**~~ **done**: value rewrites without code: `--clamp`, `--winsorize`,
+   `--scale`, `--log`, `--symlog`, `--fill`, `--rename-kind`, `--merge-kinds` and `--derive`
+   (a declared field from the same event's fields), in command-line order, re-encoded as the
+   derive does; touched and changed per op. `champion pull` now writes the champion's own
+   training spec (`spec_version` of its ledger row), so an older champion loads.
 
 Closed: 4 (`champion pull`), 5 (`predict`) and 7 (`export --all --format jsonl|csv`). Earlier:
 `cartridge new`, `cartridge check` and `cartridge sim`. Writing a

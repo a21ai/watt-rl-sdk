@@ -788,13 +788,39 @@ mod cli {
             o.insert(format!("blobs/sha256/{sha}"), bytes.clone());
         }
         let r2 = r2_mock(Arc::clone(&objects));
-        let spec_json = spec().to_json();
-        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
-            if path.starts_with("/v1/projects/toy/spec") {
-                json(200, &spec_json)
-            } else {
-                json(404, "{}")
+        // The champion trained on `spec()` (version `v-old`); the project's current spec has
+        // moved on (another encoding), which this checkpoint does not load under.
+        let trained = spec().to_json();
+        let mut current = spec();
+        let mut extra = current.outcomes[0].clone();
+        extra.name = "alert_1h".into();
+        current.outcomes.push(extra);
+        let current = current.to_json();
+        // The ledger's live promotion of generation 3, with the spec version it trained on.
+        let ledger_row = |version: Option<&str>| {
+            use watt_rl_sdk::wire::{Direction, LedgerKind, LedgerRow, Verdict};
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "toy", "Gen", "alert");
+            r.experiment_seq = Some(7);
+            r.run_id = Some("run-7".into());
+            r.generation = Some(3);
+            r.verdict = Some(Verdict::Promoted);
+            r.score = Some(0.71);
+            r.baseline = Some(0.5);
+            r.direction = Some(Direction::HigherIsBetter);
+            r.spec_version = version.map(Into::into);
+            format!("[{}]", r.to_json())
+        };
+        let ledger = Arc::new(Mutex::new(ledger_row(Some("v-old"))));
+        let served = Arc::clone(&ledger);
+        let current_served = current.clone();
+        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| match path {
+            "/v1/projects/toy/spec?version=v-old" => json(200, &trained),
+            p if p.starts_with("/v1/projects/toy/spec?version=") => {
+                json(404, r#"{"error":"no spec for that project"}"#)
             }
+            p if p.starts_with("/v1/projects/toy/spec") => json(200, &current_served),
+            "/v1/projects/toy/experiments?model=Gen" => json(200, &served.lock().unwrap()),
+            _ => json(404, "{}"),
         }));
         let env = [
             ("WATT_BASE_URL", mc.base.as_str()),
@@ -823,7 +849,12 @@ mod cli {
         assert_eq!(s(get(&v, "sha256")), sha);
         assert_eq!(s(get(&v, "model")), "Gen");
         assert_eq!(get(&v, "downloaded"), &Value::Bool(true));
-        assert_eq!(get(&v, "loads"), &Value::Bool(true));
+        assert_eq!(get(&v, "loads"), &Value::Bool(true), "{out}");
+        assert!(
+            matches!(get(&v, "spec_version"), Value::Str(x) if x == "v-old"),
+            "{out}"
+        );
+        assert!(!out.contains("\"warning\""), "{out}");
         assert_eq!(
             s(get(&v, "from")),
             format!("r2://bucket/blobs/sha256/{sha}")
@@ -849,6 +880,22 @@ mod cli {
         );
         assert!(ok, "{err}");
         assert_eq!(n(get(&parse(&out).unwrap(), "events")), 10.0);
+        // No spec_version on the row, or a version Mission Control does not have: the current
+        // spec, with a warning (here it does not load the checkpoint).
+        for (row, why) in [
+            (ledger_row(None), "has no spec_version"),
+            (ledger_row(Some("v-gone")), "spec version v-gone"),
+            ("[]".to_string(), "no live promoted ledger row"),
+        ] {
+            *ledger.lock().unwrap() = row;
+            let (ok, out, err) = pull();
+            assert!(ok, "{err}");
+            let v = parse(&out).unwrap();
+            assert!(s(get(&v, "warning")).contains(why), "{out}");
+            assert!(matches!(get(&v, "spec_version"), Value::Null));
+            assert_eq!(get(&v, "loads"), &Value::Bool(false));
+            assert_eq!(std::fs::read_to_string(&spec_path).unwrap(), current);
+        }
         // A checkpoint that does not match the manifest's sha256 is rejected, not installed.
         objects.lock().unwrap().insert(
             "toy-gen/champion/manifest.json".into(),
@@ -2362,6 +2409,299 @@ mod cli {
         (n(get(st, "in")), n(get(st, "kept")), n(get(st, "dropped")))
     }
 
+    /// `tape map` into `out`: its JSON report, and the output's records decoded by
+    /// `export --all --format jsonl` (spec from the output).
+    fn map(tape: &str, spec: &str, out: &str, ops: &[&str]) -> (Value, Vec<Value>) {
+        let mut a = vec!["tape", "map", "--tape", tape, "--spec", spec, "--out", out];
+        a.extend_from_slice(ops);
+        a.push("--json");
+        let (ok, res, err) = cli(&a, &[]);
+        assert!(ok, "{ops:?}: {err}{res}");
+        (
+            parse(&res).unwrap(),
+            exported(out, &format!("{out}/spec.json")),
+        )
+    }
+
+    /// Every record of a tape, decoded (`export --all --format jsonl`).
+    fn exported(tape: &str, spec: &str) -> Vec<Value> {
+        let (ok, out, err) = cli(
+            &[
+                "export", "--tape", tape, "--spec", spec, "--all", "--format", "jsonl",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        out.lines().skip(1).map(|l| parse(l).unwrap()).collect()
+    }
+
+    /// `(touched, changed)` of op `i` of a `tape map` report.
+    fn op(v: &Value, i: usize) -> (f64, f64) {
+        let o = &arr(get(v, "ops"))[i];
+        (n(get(o, "touched")), n(get(o, "changed")))
+    }
+
+    fn field_n(r: &Value, f: &str) -> f64 {
+        n(get(get(r, "fields"), f))
+    }
+
+    #[test]
+    fn tape_map_rewrites_values_per_op_and_relabels() {
+        let d = fixture("tape_map");
+        let (tape, spec) = paths(&d);
+        let src = exported(&tape, &spec);
+        assert_eq!(src.len(), 320);
+        let amount = |r: &Value| field_n(r, "amount");
+        let out = |tag: &str| d.join(tag).display().to_string();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-4 * b.abs().max(1.0);
+        let zeros = src.iter().filter(|r| amount(r) == 0.0).count() as f64;
+        let sixes = src.iter().filter(|r| amount(r) == 6.0).count() as f64;
+
+        // --clamp: every value in range; only the ones outside changed.
+        let (v, rows) = map(&tape, &spec, &out("clamp"), &["--clamp", "amount=1,5"]);
+        assert_eq!(op(&v, 0), (320.0, zeros + sixes));
+        assert_eq!(n(get(&v, "records")), 320.0);
+        for (a, b) in src.iter().zip(&rows) {
+            assert!(close(amount(b), amount(a).clamp(1.0, 5.0)));
+            assert_eq!(get(a, "ts_ms"), get(b, "ts_ms"));
+            assert_eq!(
+                get(get(a, "fields"), "channel"),
+                get(get(b, "fields"), "channel")
+            );
+        }
+        // relabel works on the output, and labels like the source (only amount moved).
+        let relabel = |tape: &str, spec: &str| {
+            let (ok, out, err) = cli(&["relabel", "--tape", tape, "--spec", spec, "--json"], &[]);
+            assert!(ok, "{err}");
+            get(&parse(&out).unwrap(), "heads").clone()
+        };
+        let o = out("clamp");
+        assert_eq!(
+            relabel(&o, &format!("{o}/spec.json")),
+            relabel(&tape, &spec)
+        );
+
+        // --winsorize: the percentiles of the tape's values, then a clamp.
+        let (v, rows) = map(&tape, &spec, &out("wins"), &["--winsorize", "amount=0,50"]);
+        let w = &arr(get(&v, "ops"))[0];
+        assert_eq!((n(get(w, "lo")), n(get(w, "hi"))), (0.0, 3.0));
+        assert!(rows.iter().all(|r| amount(r) <= 3.0 + 1e-6));
+
+        // --scale, --log and --symlog act on the decoded value, in command-line order.
+        let (_, rows) = map(&tape, &spec, &out("scale"), &["--scale", "amount=2,1"]);
+        for (a, b) in src.iter().zip(&rows) {
+            assert!(close(amount(b), 2.0 * amount(a) + 1.0), "{a:?} {b:?}");
+        }
+        let (_, rows) = map(&tape, &spec, &out("log"), &["--log", "amount"]);
+        for (a, b) in src.iter().zip(&rows) {
+            assert!(close(amount(b), amount(a).max(1e-9).ln()), "{a:?} {b:?}");
+        }
+        let (_, rows) = map(
+            &tape,
+            &spec,
+            &out("symlog"),
+            &["--symlog", "amount", "--scale", "amount=10"],
+        );
+        for (a, b) in src.iter().zip(&rows) {
+            assert!(close(amount(b), 10.0 * amount(a).ln_1p()), "{a:?} {b:?}");
+        }
+
+        // --fill: a number's missing value is its 0 slot; set categories are left alone.
+        let (v, rows) = map(
+            &tape,
+            &spec,
+            &out("fill"),
+            &["--fill", "amount=9", "--fill", "channel=Call"],
+        );
+        assert_eq!(op(&v, 0), (320.0, zeros));
+        assert_eq!(op(&v, 1), (320.0, 0.0));
+        assert_eq!(
+            rows.iter().filter(|r| amount(r) == 9.0).count() as f64,
+            zeros
+        );
+
+        // Kind.field scopes an op to one kind.
+        let (_, rows) = map(
+            &tape,
+            &spec,
+            &out("scoped"),
+            &["--clamp", "Inbound.amount=2,2"],
+        );
+        for (a, b) in src.iter().zip(&rows) {
+            let want = if s(get(a, "kind")) == "Inbound" {
+                2.0
+            } else {
+                amount(a)
+            };
+            assert!(close(amount(b), want));
+        }
+
+        // --rename-kind and --merge-kinds; the output still relabels.
+        let kinds =
+            |rows: &[Value], k: &str| rows.iter().filter(|r| s(get(r, "kind")) == k).count();
+        let (v, rows) = map(
+            &tape,
+            &spec,
+            &out("rename"),
+            &["--rename-kind", "JobBooked=Outbound"],
+        );
+        assert_eq!(op(&v, 0), (80.0, 80.0));
+        assert_eq!(
+            (kinds(&rows, "JobBooked"), kinds(&rows, "Outbound")),
+            (0, 160)
+        );
+        let (v, rows) = map(
+            &tape,
+            &spec,
+            &out("merge"),
+            &["--merge-kinds", "Inbound,Outbound=JobBooked"],
+        );
+        assert_eq!(op(&v, 0), (240.0, 240.0));
+        assert_eq!(kinds(&rows, "JobBooked"), 320);
+        let o = out("merge");
+        let heads = relabel(&o, &format!("{o}/spec.json"));
+        assert_eq!(n(get(&arr(&heads)[0], "labelled")), 0.0, "no Inbound left");
+
+        // --derive fills a declared field from the same event's fields (the slot grows to the
+        // spec's width); a bool target is `expr != 0`.
+        let mut wide = self::spec();
+        let field = |name: &str, ty, slot| FieldSpec {
+            name: name.into(),
+            ty,
+            slot,
+            width: 1,
+            variants: Vec::new(),
+        };
+        wide.events
+            .fields
+            .push(field("ratio", FieldType::Number, 3));
+        wide.events.fields.push(field("big", FieldType::Bool, 4));
+        wide.events.obs_dim = 5;
+        let wide_spec = d.join("wide.json");
+        std::fs::write(&wide_spec, wide.to_json()).unwrap();
+        let wide_spec = wide_spec.display().to_string();
+        let (v, rows) = map(
+            &tape,
+            &wide_spec,
+            &out("derive"),
+            &[
+                "--derive",
+                "ratio = max(amount, 1) / 2 + abs(-amount) - log(1)",
+                "--derive",
+                "big=amount - 3",
+            ],
+        );
+        assert_eq!(n(get(&arr(get(&v, "ops"))[0], "nonfinite")), 0.0);
+        for (a, b) in src.iter().zip(&rows) {
+            let x = amount(a);
+            assert!(close(field_n(b, "ratio"), x.max(1.0) / 2.0 + x), "{b:?}");
+            assert_eq!(get(get(b, "fields"), "big"), &Value::Bool(x != 3.0));
+            assert_eq!(arr(get(b, "features")).len(), 5);
+        }
+        let (v, _) = map(
+            &tape,
+            &wide_spec,
+            &out("div0"),
+            &["--derive", "ratio=1/(amount-amount)"],
+        );
+        assert_eq!(n(get(&arr(get(&v, "ops"))[0], "nonfinite")), 320.0);
+
+        // Text output: one line per op.
+        let ops = [
+            "--winsorize",
+            "amount=5,95",
+            "--scale",
+            "amount=100",
+            "--fill",
+            "channel=Sms",
+            "--rename-kind",
+            "JobBooked=Outbound",
+        ];
+        let mut a = vec!["tape", "map", "--tape", &tape, "--spec", &spec];
+        let o = out("text");
+        a.extend(["--out", &o]);
+        a.extend(ops);
+        let (ok, text, err) = cli(&a, &[]);
+        assert!(
+            ok && text.contains("touched") && text.contains("changed"),
+            "{err}{text}"
+        );
+        println!(
+            "$ watt-rl tape map --tape tape --spec tape/spec.json --out mapped {}\n{text}",
+            ops.join(" ")
+        );
+
+        // Errors name what is valid; a derive cannot reach another event.
+        let refused = |spec: &str, ops: &[&str], want: &str| {
+            let mut a = vec!["tape", "map", "--tape", &tape, "--spec", spec, "--out"];
+            let o = out("refused");
+            a.push(&o);
+            a.extend_from_slice(ops);
+            let (ok, _, err) = cli(&a, &[]);
+            assert!(!ok && err.contains(want), "{ops:?}: {err}");
+        };
+        refused(
+            &spec,
+            &["--clamp", "amt=1,2"],
+            "unknown field `amt`; number fields: `amount`",
+        );
+        refused(
+            &spec,
+            &["--clamp", "channel=1,2"],
+            "a category field; --clamp takes number fields: `amount`",
+        );
+        refused(&spec, &["--log", "Nope.amount"], "`Inbound`");
+        refused(&spec, &["--rename-kind", "Inbound=Nope"], "`JobBooked`");
+        refused(&spec, &["--fill", "channel=Fax"], "Sms, Call");
+        refused(
+            &spec,
+            &["--derive", "ratio=amount"],
+            "declare `ratio` in the event type first",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "channel=amount"],
+            "a category field",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "ratio=Inbound.amount"],
+            "same event only",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "ratio=amount[1]"],
+            "same event only",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "ratio=prev(amount)"],
+            "unknown function `prev`",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "ratio=lag(amount, 1)"],
+            "no lookback",
+        );
+        refused(
+            &wide_spec,
+            &["--derive", "ratio=channel * 2"],
+            "number and bool fields",
+        );
+        refused(&wide_spec, &["--derive", "ratio=amount +"], "unexpected");
+        refused(&spec, &[], "give at least one op");
+        let (ok, _, err) = cli(
+            &[
+                "tape", "map", "--tape", &tape, "--spec", &spec, "--out", &tape, "--log", "amount",
+            ],
+            &[],
+        );
+        assert!(
+            !ok && err.contains("different directory from --tape"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn tape_filter_round_trips_each_step_and_relabels() {
         let d = fixture("tape_filter");
@@ -2552,7 +2892,8 @@ mod cli {
             "not both",
         );
         let (ok, help, _) = cli(&["tape", "--help"], &[]);
-        assert!(ok && help.starts_with("watt-rl tape filter ") && help.lines().count() == 2);
+        assert!(ok && help.starts_with("watt-rl tape filter ") && help.lines().count() == 4);
+        assert!(help.contains("\nwatt-rl tape map "), "{help}");
     }
 
     #[test]

@@ -630,6 +630,40 @@ impl<'a> TapeRecordRef<'a> {
     }
 }
 
+/// Re-encode the `WT02` record `raw` into `out` with a new `stream_id` and feature slot,
+/// everything else (flags, actions, hidden state, reward and every trailer) byte for byte;
+/// `features` may be longer or shorter than the record's (`n_feat` follows it). The `WT02`
+/// magic prefix is kept when `raw` has it.
+///
+/// # Errors
+/// A malformed `raw`, or more than `u16::MAX` features.
+pub fn rewrite_record(
+    raw: &[u8],
+    stream_id: u16,
+    features: &[f32],
+    out: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    TapeRecordRef::decode(raw)?;
+    let pre = if raw.len() >= 4 && raw[..4] == TAPE_ENVELOPE_MAGIC {
+        4
+    } else {
+        0
+    };
+    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
+    let old_nf = usize::from(u16::from_le_bytes([raw[pre + 18], raw[pre + 19]]));
+    let end_feat = pre + TAPE_HEADER_BYTES + old_nf * 4;
+    out.clear();
+    out.reserve(raw.len() + features.len() * 4);
+    out.extend_from_slice(&raw[..pre + TAPE_HEADER_BYTES]);
+    out[pre + 16..pre + 18].copy_from_slice(&stream_id.to_le_bytes());
+    out[pre + 18..pre + 20].copy_from_slice(&nf.to_le_bytes());
+    for v in features {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&raw[end_feat..]);
+    Ok(())
+}
+
 /// Canonical length-prefixed framed `WT02` daily shard writer (`0` per-record heap allocs).
 ///
 /// Wire format (`WTS1`):
@@ -757,6 +791,48 @@ impl<'a> Iterator for Wt02ShardReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_record_changes_kind_and_slot_and_keeps_every_trailer() {
+        let mut buf = Vec::new();
+        let emb = [1i8, -2, 3];
+        TapeRecordBuilder::new(RecordKind::Decision, 42)
+            .flags(record_flags::GLOBAL)
+            .tenant(7)
+            .stream(3)
+            .schema_hash(0xabcd)
+            .features(&[1.0, 2.0])
+            .actions(&[4, 5])
+            .emb_i8(0.5, &emb)
+            .group(9)
+            .reward(1.5)
+            .encode_into(&mut buf)
+            .unwrap();
+        let mut out = Vec::new();
+        for (feats, magic) in [(&[8.0f32, 9.0, 10.0][..], true), (&[8.0][..], false)] {
+            let src = if magic { &buf[..] } else { &buf[4..] };
+            rewrite_record(src, 1, feats, &mut out).unwrap();
+            assert_eq!(out.starts_with(&TAPE_ENVELOPE_MAGIC), magic);
+            let (a, b) = (
+                TapeRecordRef::decode(src).unwrap(),
+                TapeRecordRef::decode(&out).unwrap(),
+            );
+            assert_eq!(b.stream_id, 1);
+            assert!(b.feature(feats.len()).is_none() && b.feature(feats.len() - 1).is_some());
+            assert_eq!(b.feature(0), Some(8.0));
+            assert_eq!(
+                (b.kind, b.flags, b.ts_ms, b.tenant_id),
+                (a.kind, a.flags, 42, 7)
+            );
+            assert_eq!(
+                (b.action(1), b.reward, b.group_id()),
+                (Some(5), 1.5, Some(9))
+            );
+            assert_eq!(b.schema_hash(), 0xabcd);
+            assert_eq!(b.emb_i8_raw(), a.emb_i8_raw());
+        }
+        assert!(rewrite_record(&buf[..10], 0, &[], &mut out).is_err());
+    }
 
     #[test]
     fn group_and_global_round_trip_and_old_records_stay_readable() {
