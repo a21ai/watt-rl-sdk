@@ -108,8 +108,9 @@ fn spec_is_pinned_and_spec_json_current() {
     // then from 91293652ed96e814 by `reason_class` becoming `#[watt(target)]` (a
     // pattern-matched class: on the tape for the readout, no model input column); then from
     // a04f2262b947bf84 by `.text(TEXT_DIM, TEXT_MODEL)` (`JobEnded.text`, the redacted end
-    // reason's 128-wide embedding: `emb_dim` 128 and `emb_model` pinned in the spec).
-    assert_eq!(spec.version_id(), "9fecc89e63d8ca85");
+    // reason's 128-wide embedding: `emb_dim` 128 and `emb_model` pinned in the spec); then from
+    // 9fecc89e63d8ca85 by `TEXT_MODEL` = the served model `qwen3-vl-embedding-2b`.
+    assert_eq!(spec.version_id(), "e95cc103c040e5e4");
     assert_eq!(
         (spec.events.emb_dim, spec.events.emb_model.as_deref()),
         (128, Some(watt_fleet::TEXT_MODEL))

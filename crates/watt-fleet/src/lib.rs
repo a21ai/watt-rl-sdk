@@ -87,9 +87,9 @@ pub use jsonl::load_jsonl;
 pub const TEXT_DIM: usize = 128;
 
 /// The embedding model that writes [`FleetEvent::text`], pinned in each fleet project's spec
-/// (`events.emb_model`): a new model is a new spec version. Placeholder until ops names the
-/// model Mission Control's embeddings endpoint serves.
-pub const TEXT_MODEL: &str = "placeholder-text-embedding-128";
+/// (`events.emb_model`): a new model is a new spec version. The model Mission Control's
+/// embeddings endpoint serves (`dimensions` 128 of its 2048).
+pub const TEXT_MODEL: &str = "qwen3-vl-embedding-2b";
 
 /// What happened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, watt::Category, serde::Deserialize)]
