@@ -60,9 +60,9 @@ use crate::rng::Rng;
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
 use watt_train_schema::meta::{
-    expected_label, features_from_job, fit_priors, job_from_features, ledger_runs,
-    outcomes_from_rows, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome, LedgerRun,
-    Prior,
+    features_from_job, job_from_features, ledger_runs, outcomes_from_rows, outcomes_from_rows_with,
+    params_of, rank_candidates, row_features, ConfigFeatures, ExperimentOutcome, LabelPrior,
+    LedgerRun, LooSums, Prior, Similarity,
 };
 use watt_train_schema::spec::{EventSchema, FieldType, ProjectSpec};
 use watt_train_schema::TrainJobSpec;
@@ -789,47 +789,75 @@ impl Heuristic {
     }
 }
 
-/// The heuristic for config `f` over `history`, whose jobs (by `run_id` = [`run_key`]) have
-/// the lockbox margins `margins` ([`job_margins`] over the same rows; beat = margin `> 0`).
+/// The heuristic over `history`, whose jobs (by `run_id` = [`run_key`]) have the lockbox
+/// margins `margins` ([`job_margins`] over the same rows; beat = margin `> 0`): its priors
+/// fitted once ([`HeuristicFit::predict`] reads them for every config of the same history).
 ///
 /// The expected margin is the one estimator ([`expected_label`]) of the job's margin, 0 for a
 /// job without one (a failed job: its `margin` head label is 0, as the tape reads a missing
 /// number), shrunk toward its empirical-Bayes prior ([`fit_prior`], vague: 0), as
 /// `heuristic_elo_gain` is.
-fn heuristic(
-    history: &[ExperimentOutcome],
-    margins: &HashMap<String, f64>,
-    f: &ConfigFeatures,
-) -> Heuristic {
-    let beats = |h: &ExperimentOutcome| margins.get(&h.run_id).is_some_and(|m| *m > 0.0);
-    let label = |h: &ExperimentOutcome| margins.get(&h.run_id).copied().unwrap_or(0.0);
-    let one = |b: bool| f64::from(u8::from(b));
-    let (beat_l, beats_l) = (
-        |h: &ExperimentOutcome| Some(one(h.beat)),
-        |h: &ExperimentOutcome| Some(one(beats(h))),
-    );
-    let (elo_l, margin_l) = (
-        |h: &ExperimentOutcome| Some(h.elo_delta),
-        |h: &ExperimentOutcome| Some(label(h)),
-    );
-    // One kernel pass for the four priors (the same fits as `p_label` / `expected_elo_gain`).
-    let [p1, p2, p3, p4] = fit_priors(
-        history,
-        &[
+///
+/// [`expected_label`]: watt_train_schema::meta::expected_label
+/// [`fit_prior`]: watt_train_schema::meta::fit_prior
+struct HeuristicFit<'h> {
+    sim: Similarity<'h>,
+    margins: &'h HashMap<String, f64>,
+    /// P(live promotion), P(beat), Elo gain, margin.
+    priors: [Prior; 4],
+}
+
+impl<'h> HeuristicFit<'h> {
+    /// Fitted over `history`, reusing `sums` (the previous history's, [`LooSums`]).
+    fn new(
+        history: &'h [ExperimentOutcome],
+        margins: &'h HashMap<String, f64>,
+        sums: &mut LooSums,
+    ) -> Self {
+        let sim = Similarity::new(history);
+        let one = |b: bool| f64::from(u8::from(b));
+        let beats = |h: &ExperimentOutcome| margins.get(&h.run_id).is_some_and(|m| *m > 0.0);
+        let label = |h: &ExperimentOutcome| margins.get(&h.run_id).copied().unwrap_or(0.0);
+        let (beat_l, beats_l) = (
+            |h: &ExperimentOutcome| Some(one(h.beat)),
+            |h: &ExperimentOutcome| Some(one(beats(h))),
+        );
+        let (elo_l, margin_l) = (
+            |h: &ExperimentOutcome| Some(h.elo_delta),
+            |h: &ExperimentOutcome| Some(label(h)),
+        );
+        // One kernel pass for the four priors (the same fits as `p_label` / `expected_elo_gain`).
+        let labels: [LabelPrior<'_>; 4] = [
             (Prior::UNIFORM, &beat_l),
             (Prior::UNIFORM, &beats_l),
             (Prior::vague(0.0), &elo_l),
             (Prior::vague(0.0), &margin_l),
-        ],
-    )[..] else {
-        unreachable!("four labels, four priors")
-    };
-    let e = |prior, l: &dyn Fn(&ExperimentOutcome) -> f64| expected_label(history, f, prior, l).0;
-    Heuristic {
-        p_beat: e(p1, &|h| one(h.beat)),
-        p_beats: e(p2, &|h| one(beats(h))),
-        elo: e(p3, &|h| h.elo_delta),
-        margin: e(p4, &label),
+        ];
+        let [p1, p2, p3, p4] = sim.fit_priors_from(&labels, sums)[..] else {
+            unreachable!("four labels, four priors")
+        };
+        Self {
+            sim,
+            margins,
+            priors: [p1, p2, p3, p4],
+        }
+    }
+
+    /// The heuristic for config `f`.
+    fn predict(&self, f: &ConfigFeatures) -> Heuristic {
+        let margins = self.margins;
+        let one = |b: bool| f64::from(u8::from(b));
+        let beats = |h: &ExperimentOutcome| margins.get(&h.run_id).is_some_and(|m| *m > 0.0);
+        let label = |h: &ExperimentOutcome| margins.get(&h.run_id).copied().unwrap_or(0.0);
+        let e =
+            |prior, l: &dyn Fn(&ExperimentOutcome) -> f64| self.sim.expected_label(f, prior, l).0;
+        let [p1, p2, p3, p4] = self.priors;
+        Heuristic {
+            p_beat: e(p1, &|h| one(h.beat)),
+            p_beats: e(p2, &|h| one(beats(h))),
+            elo: e(p3, &|h| h.elo_delta),
+            margin: e(p4, &label),
+        }
     }
 }
 
@@ -954,7 +982,7 @@ fn strength(kind: &str) -> usize {
 /// earlier than the last of them.
 #[must_use]
 pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
-    records_of(rows, None)
+    records_of(rows, None).0
 }
 
 /// A run's logged per-knob propensities ([`RunRecord::pick_propensities`]): the first row's
@@ -1036,10 +1064,21 @@ fn job_of(row: &LedgerRow) -> (String, Option<&str>) {
 }
 
 /// [`records`] of one model (`<project>/<model>`) only; the heuristic still reads every row.
-fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
+/// With every row's outcomes ([`outcomes_from_rows`]) and their jobs' margins
+/// ([`job_margins`]), parsed on the way.
+fn records_of(
+    rows: &[LedgerRow],
+    model: Option<&str>,
+) -> (Vec<RunRecord>, Vec<ExperimentOutcome>, HashMap<String, f64>) {
     use std::collections::hash_map::Entry;
     let mut all = rows.to_vec();
     all.sort_by_key(|r| r.ts_ms);
+    // Every row's config parsed once: each job's history is a prefix of `all`.
+    let parsed: HashMap<*const LedgerRow, Option<ConfigFeatures>> = all
+        .iter()
+        .map(|r| (std::ptr::from_ref(r), row_features(r)))
+        .collect();
+    let features_of = |r: &LedgerRow| parsed.get(&std::ptr::from_ref(r)).cloned().flatten();
     let runs = ledger_runs(rows);
     let margins = job_margins(&runs);
     // Each run's rows (indices into `runs`, time order), and each job's runs (indices into
@@ -1082,6 +1121,8 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
     let mut history: (usize, Vec<ExperimentOutcome>, HashMap<String, f64>) =
         (0, outcomes_from_rows(&[]), HashMap::new());
     let mut completions: Vec<RunRecord> = Vec::new();
+    // The heuristic's leave-one-out sums, carried from each job's history to the next.
+    let mut sums = LooSums::default();
     for job in &jobs {
         // The job's first row (its first run was created at it).
         let head = &runs[run_rows[job[0]][0]];
@@ -1092,7 +1133,7 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             let judged = runs.partition_point(|r| r.row.ts_ms < job_ts);
             history = (
                 before,
-                outcomes_from_rows(&all[..before]),
+                outcomes_from_rows_with(&all[..before], features_of),
                 job_margins(&runs[..judged]),
             );
         }
@@ -1116,6 +1157,8 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
         } else {
             &history.1
         };
+        // The job's runs share its history: the heuristic's priors are fitted once per job.
+        let fit = HeuristicFit::new(hist, &history.2, &mut sums);
         let start_ts =
             (job_ts - 1).max(cursor.get(head.model.as_str()).copied().unwrap_or(i64::MIN));
         let mut end_ts = start_ts;
@@ -1136,7 +1179,7 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
                 .is_empty()
                 .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
                 .flatten();
-            let h = heuristic(hist, &history.2, label.as_ref().unwrap_or(&lead.features));
+            let h = fit.predict(label.as_ref().unwrap_or(&lead.features));
             let rows_of = || rr.iter().map(|&i| runs[i].row);
             let curve = curve_of(rows_of());
             let n = curve.len() as i64;
@@ -1228,7 +1271,8 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
         out.append(&mut completions);
         cursor.insert(head.model.as_str(), end_ts);
     }
-    out
+    let outcomes = outcomes_from_rows_with(&all, features_of);
+    (out, outcomes, margins)
 }
 
 /// The in-flight kind: one per point of a run's training curve.
@@ -1361,92 +1405,135 @@ pub fn propose(
     base: &TrainJobSpec,
     rng: &mut Rng,
 ) -> Option<Proposal> {
-    let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
-    let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
-    let (last, last_ts) = shadow.last.as_ref()?;
-    let cap = (shadow.entities + 1) * SHARDS;
-    let mind = Mind::new(spec, champion_spec, champion, cap).ok()?;
-    let act = mind.act(&act_def.name)?;
-    for e in &shadow.history {
-        let _ = mind.observe(e);
+    Some(Proposer::new(spec, champion_spec, champion, ledger, model, base)?.draw(rng))
+}
+
+/// [`propose`] for many draws: the ledger replayed and the champion's factored act read once
+/// at the model's next decision point ([`Self::new`]), then each [`Self::draw`] samples it.
+/// `Proposer::new(..)?.draw(rng)` is [`propose`]: the same draws from the same `rng`.
+pub struct Proposer<'a> {
+    act_def: &'a watt_train_schema::spec::ActDef,
+    base: &'a TrainJobSpec,
+    /// The base's config at the decision point: every knob no factor carries.
+    start: ConfigFeatures,
+    /// The act's outputs, factor after factor.
+    out: Vec<f32>,
+    eps: f64,
+}
+
+impl<'a> Proposer<'a> {
+    /// The champion's act outputs for `model`'s next decision ([`propose`]); `None` as
+    /// [`propose`].
+    #[must_use]
+    pub fn new(
+        spec: &ProjectSpec,
+        champion_spec: &'a ProjectSpec,
+        champion: &[u8],
+        ledger: &[LedgerRow],
+        model: &str,
+        base: &'a TrainJobSpec,
+    ) -> Option<Self> {
+        let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
+        let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
+        let (last, last_ts) = shadow.last.as_ref()?;
+        let cap = (shadow.entities + 1) * SHARDS;
+        let mind = Mind::new(spec, champion_spec, champion, cap).ok()?;
+        let act = mind.act(&act_def.name)?;
+        for e in &shadow.history {
+            let _ = mind.observe(e);
+        }
+        let start = features_from_job(base, last.n_records);
+        let mut r =
+            RunRecord::proposed(&RunRecord::started(&last.model, last_ts + 1, &start, None));
+        r.entity.clone_from(&last.entity);
+        r.hardware = last.hardware;
+        r.set_context(last);
+        let entity = last.entity.entity_id();
+        mind.observe(&r.event_with(&spec.events, false).ok()?)
+            .ok()?;
+        let mut out = vec![f32::NAN; act_def.width()];
+        mind.choose(act, entity, &mut out)?;
+        Some(Self {
+            act_def,
+            base,
+            start,
+            out,
+            eps: spec.explore_eps.unwrap_or(0.0),
+        })
     }
-    let start = features_from_job(base, last.n_records);
-    let mut r = RunRecord::proposed(&RunRecord::started(&last.model, last_ts + 1, &start, None));
-    r.entity.clone_from(&last.entity);
-    r.hardware = last.hardware;
-    r.set_context(last);
-    let entity = last.entity.entity_id();
-    mind.observe(&r.event_with(&spec.events, false).ok()?)
-        .ok()?;
-    let mut out = vec![f32::NAN; act_def.width()];
-    mind.choose(act, entity, &mut out)?;
-    let mut at = 0;
-    let scores: Vec<&[f32]> = act_def
-        .factors
-        .iter()
-        .map(|f| {
-            let s = out.get(at..at + f.choices.len()).unwrap_or(&[]);
-            at += f.choices.len();
-            s
-        })
-        .collect();
-    // The config with factors `0..j` as picked and factor `j` as choice `c`, as it trains.
-    let decode = |picked: &[usize], j: usize, c: usize| {
-        let mut f = start.clone();
-        for (k, def) in act_def.factors.iter().enumerate().take(j + 1) {
-            let choice = if k == j { c } else { picked[k] };
-            if let (Some(knob), Some(name)) =
-                (def.field.strip_prefix(PICK_PREFIX), def.choices.get(choice))
-            {
-                set_knob(&mut f, knob, name);
+
+    /// One proposal: the act sampled ε-greedily per factor ([`sample_factored`]), decoded onto
+    /// the base.
+    pub fn draw(&self, rng: &mut Rng) -> Proposal {
+        let (act_def, base, start) = (self.act_def, self.base, &self.start);
+        let mut at = 0;
+        let scores: Vec<&[f32]> = act_def
+            .factors
+            .iter()
+            .map(|f| {
+                let s = self.out.get(at..at + f.choices.len()).unwrap_or(&[]);
+                at += f.choices.len();
+                s
+            })
+            .collect();
+        // The config with factors `0..j` as picked and factor `j` as choice `c`, as it trains.
+        let decode = |picked: &[usize], j: usize, c: usize| {
+            let mut f = start.clone();
+            for (k, def) in act_def.factors.iter().enumerate().take(j + 1) {
+                let choice = if k == j { c } else { picked[k] };
+                if let (Some(knob), Some(name)) =
+                    (def.field.strip_prefix(PICK_PREFIX), def.choices.get(choice))
+                {
+                    set_knob(&mut f, knob, name);
+                }
             }
+            features_from_job(&job_from_features(base, &f), start.n_records)
+        };
+        // Raw choice `c` trains as the first choice whose job is the same canonical config (the
+        // job's backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
+        // (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one. Per
+        // factor, the configs are decoded once (the factors before `j` are fixed while it draws).
+        let mut classes: Option<(usize, Vec<usize>)> = None;
+        let effective = |j: usize, c: usize, picked: &[usize]| {
+            if classes.as_ref().is_none_or(|(k, _)| *k != j) {
+                let configs: Vec<String> = (0..act_def.factors[j].choices.len())
+                    .map(|c| decode(picked, j, c).to_json())
+                    .collect();
+                let first = configs
+                    .iter()
+                    .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
+                    .collect();
+                classes = Some((j, first));
+            }
+            classes
+                .as_ref()
+                .and_then(|(_, first)| first.get(c).copied())
+                .unwrap_or(c)
+        };
+        let draw = sample_factored(&scores, self.eps, rng, effective);
+        let picked = &draw.choices;
+        let n = act_def.factors.len();
+        let features = if n == 0 {
+            start.clone()
+        } else {
+            decode(picked, n - 1, picked[n - 1])
+        };
+        let propensities = KNOBS
+            .iter()
+            .map(|knob| {
+                act_def
+                    .factors
+                    .iter()
+                    .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(*knob))
+                    .map_or(1.0, |j| draw.propensities[j])
+            })
+            .collect();
+        Proposal {
+            features,
+            propensity: draw.propensity,
+            propensities,
         }
-        features_from_job(&job_from_features(base, &f), start.n_records)
-    };
-    // Raw choice `c` trains as the first choice whose job is the same canonical config (the
-    // job's backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
-    // (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one. Per
-    // factor, the configs are decoded once (the factors before `j` are fixed while it draws).
-    let mut classes: Option<(usize, Vec<usize>)> = None;
-    let effective = |j: usize, c: usize, picked: &[usize]| {
-        if classes.as_ref().is_none_or(|(k, _)| *k != j) {
-            let configs: Vec<String> = (0..act_def.factors[j].choices.len())
-                .map(|c| decode(picked, j, c).to_json())
-                .collect();
-            let first = configs
-                .iter()
-                .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
-                .collect();
-            classes = Some((j, first));
-        }
-        classes
-            .as_ref()
-            .and_then(|(_, first)| first.get(c).copied())
-            .unwrap_or(c)
-    };
-    let draw = sample_factored(&scores, spec.explore_eps.unwrap_or(0.0), rng, effective);
-    let picked = &draw.choices;
-    let n = act_def.factors.len();
-    let features = if n == 0 {
-        start
-    } else {
-        decode(picked, n - 1, picked[n - 1])
-    };
-    let propensities = KNOBS
-        .iter()
-        .map(|knob| {
-            act_def
-                .factors
-                .iter()
-                .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(*knob))
-                .map_or(1.0, |j| draw.propensities[j])
-        })
-        .collect();
-    Some(Proposal {
-        features,
-        propensity: draw.propensity,
-        propensities,
-    })
+    }
 }
 
 /// A planned model's history, encoded once, and the heuristic's outcomes.
@@ -1475,7 +1562,7 @@ impl<'a> Shadow<'a> {
     ) -> Result<Self, String> {
         // Fail early on a champion that does not load.
         Mind::new(spec, champion_spec, champion, SHARDS).map_err(|e| e.to_string())?;
-        let records = records_of(ledger, Some(model));
+        let (records, outcomes, margins) = records_of(ledger, Some(model));
         let history = records
             .iter()
             .map(|r| r.event(&spec.events))
@@ -1511,8 +1598,8 @@ impl<'a> Shadow<'a> {
             last,
             history,
             entities: ids.len(),
-            outcomes: outcomes_from_rows(ledger),
-            margins: job_margins(&ledger_runs(ledger)),
+            outcomes,
+            margins,
         })
     }
 
@@ -1536,6 +1623,7 @@ impl<'a> Shadow<'a> {
             let _ = mind.observe(e);
         }
         let entity = last.entity.entity_id();
+        let fit = HeuristicFit::new(&self.outcomes, &self.margins, &mut LooSums::default());
         let events: Vec<Option<DynEvent>> = candidates
             .iter()
             .enumerate()
@@ -1547,7 +1635,7 @@ impl<'a> Shadow<'a> {
                 // The candidate runs where the model last ran: the best guess of its context.
                 r.set_context(last);
                 r.gpu_minutes = s.map(|s| s.gpu_minutes);
-                heuristic(&self.outcomes, &self.margins, c).fill(&mut r);
+                fit.predict(c).fill(&mut r);
                 r.event(&self.spec.events).ok()
             })
             .collect();

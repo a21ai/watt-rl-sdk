@@ -10,3 +10,4 @@ watt = { path = "../watt" }
 
 [dev-dependencies]
 watt-rl-sdk = { path = "../watt-rl-sdk" }
+watt-alloc-count = { path = "../alloc-count" }

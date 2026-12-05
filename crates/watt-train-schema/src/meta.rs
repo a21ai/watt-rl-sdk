@@ -301,34 +301,52 @@ pub fn outcomes_from_events(
 /// Rows without a parseable `job_spec` are skipped. Order: the job's first row in time.
 #[must_use]
 pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
+    outcomes_from_rows_with(rows, row_features)
+}
+
+/// The config a ledger row trained ([`outcomes_from_rows`]'): its job when recorded, else the
+/// arch label backfilled rows carry (`mingru-h384-l3-loops2`).
+#[must_use]
+pub fn row_features(r: &LedgerRow) -> Option<ConfigFeatures> {
+    r.job_spec
+        .as_deref()
+        .and_then(|j| TrainJobSpec::from_json(j).ok())
+        .map(|job| features_from_job(&job, r.rows))
+        .or_else(|| ConfigFeatures::from_arch_label(r.arch.as_deref()?, r.rows))
+}
+
+/// [`outcomes_from_rows`] with each row's config from `features` (e.g. [`row_features`] parsed
+/// once, for many prefixes of one ledger).
+#[must_use]
+pub fn outcomes_from_rows_with(
+    rows: &[LedgerRow],
+    features: impl Fn(&LedgerRow) -> Option<ConfigFeatures>,
+) -> Vec<ExperimentOutcome> {
     let mut out: Vec<ExperimentOutcome> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (r, live, delta) in crate::view::promotion_lifts(rows) {
-        // The job when recorded; else the arch label backfilled rows carry
-        // (`mingru-h384-l3-loops2`).
-        let features = r
-            .job_spec
-            .as_deref()
-            .and_then(|j| TrainJobSpec::from_json(j).ok())
-            .map(|job| features_from_job(&job, r.rows))
-            .or_else(|| ConfigFeatures::from_arch_label(r.arch.as_deref()?, r.rows));
-        let Some(features) = features else {
+        let Some(features) = features(r) else {
             continue;
         };
         let id = crate::control::run_key(r);
         let gpu = r.gpu_minutes.unwrap_or(0.0);
-        match out.iter_mut().find(|o| o.run_id == id) {
-            Some(o) => {
+        match index.get(&id) {
+            Some(&i) => {
+                let o = &mut out[i];
                 o.beat |= live;
                 o.elo_delta += delta;
                 o.gpu_minutes = o.gpu_minutes.max(gpu);
             }
-            None => out.push(ExperimentOutcome {
-                run_id: id,
-                features,
-                beat: live,
-                elo_delta: delta,
-                gpu_minutes: gpu,
-            }),
+            None => {
+                index.insert(id.clone(), out.len());
+                out.push(ExperimentOutcome {
+                    run_id: id,
+                    features,
+                    beat: live,
+                    elo_delta: delta,
+                    gpu_minutes: gpu,
+                });
+            }
         }
     }
     out
@@ -357,33 +375,71 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
     ]
 }
 
-fn kernel(a: &ConfigFeatures, b: &ConfigFeatures) -> f64 {
-    if a.mode != b.mode {
-        return 0.0;
-    }
-    let (va, vb) = (vector(a), vector(b));
-    let mut d2 = 0.0;
-    for (x, y) in va.iter().zip(&vb) {
-        if let (Some(x), Some(y)) = (x, y) {
-            d2 += (x - y) * (x - y);
-        }
-    }
-    if a.arch.is_some() && b.arch.is_some() && a.arch != b.arch {
-        d2 += 1.0;
-    }
-    (-d2 / 2.0).exp()
+/// A config's kernel coordinates ([`vector`], mode, arch), computed once per config: the
+/// O(n²) fits evaluate the kernel over pairs, never a config's logs per pair.
+struct Point<'f> {
+    mode: &'f str,
+    arch: Option<&'f str>,
+    v: [Option<f64>; 13],
 }
 
-/// `history` items with their similarity to `candidate` (the config kernel), skipping the
-/// negligible ones (`w < 1e-6`).
-fn similar<'h>(
+impl<'f> Point<'f> {
+    fn of(f: &'f ConfigFeatures) -> Self {
+        Self {
+            mode: &f.mode,
+            arch: f.arch.as_deref(),
+            v: vector(f),
+        }
+    }
+
+    /// The config kernel.
+    fn kernel(&self, b: &Point<'_>) -> f64 {
+        if self.mode != b.mode {
+            return 0.0;
+        }
+        let mut d2 = 0.0;
+        for (x, y) in self.v.iter().zip(&b.v) {
+            if let (Some(x), Some(y)) = (x, y) {
+                d2 += (x - y) * (x - y);
+            }
+        }
+        if self.arch.is_some() && b.arch.is_some() && self.arch != b.arch {
+            d2 += 1.0;
+        }
+        (-d2 / 2.0).exp()
+    }
+}
+
+/// A history with its configs' kernel coordinates, computed once: every fit and estimate over
+/// the same history (a ranking's candidates, a ledger job's runs) reads them instead of
+/// recomputing each config's per pair. Bit-identical to [`fit_priors`] / [`expected_label`].
+pub struct Similarity<'h> {
     history: &'h [ExperimentOutcome],
-    candidate: &'h ConfigFeatures,
-) -> impl Iterator<Item = (f64, &'h ExperimentOutcome)> + 'h {
-    history
-        .iter()
-        .map(move |h| (kernel(candidate, &h.features), h))
-        .filter(|(w, _)| *w >= 1e-6)
+    points: Vec<Point<'h>>,
+}
+
+impl<'h> Similarity<'h> {
+    #[must_use]
+    pub fn new(history: &'h [ExperimentOutcome]) -> Self {
+        Self {
+            history,
+            points: history.iter().map(|h| Point::of(&h.features)).collect(),
+        }
+    }
+
+    /// `history` items with their similarity to `candidate` (the config kernel), skipping the
+    /// negligible ones (`w < 1e-6`).
+    fn similar<'s>(
+        &'s self,
+        candidate: &'s ConfigFeatures,
+    ) -> impl Iterator<Item = (f64, &'h ExperimentOutcome)> + 's {
+        let c = Point::of(candidate);
+        self.points
+            .iter()
+            .zip(self.history)
+            .map(move |(p, h)| (c.kernel(p), h))
+            .filter(|(w, _)| *w >= 1e-6)
+    }
 }
 
 /// The heuristic's prior for one label: the mean of its pseudo-observations and their weight
@@ -443,47 +499,106 @@ pub type LabelPrior<'a> = (Prior, &'a dyn Fn(&ExperimentOutcome) -> Option<f64>)
 /// [`fit_prior`] of several labels over one pass of pairwise kernel evaluations.
 #[must_use]
 pub fn fit_priors(history: &[ExperimentOutcome], labels: &[LabelPrior<'_>]) -> Vec<Prior> {
-    let n = history.len();
-    let ys: Vec<Vec<Option<f64>>> = labels
-        .iter()
-        .map(|(_, l)| {
-            history
+    Similarity::new(history).fit_priors(labels)
+}
+
+/// [`Similarity::fit_priors_from`]'s leave-one-out sums, carried from one history to the
+/// next: a ledger replay fits every job's history, each the previous one plus the outcomes
+/// logged since.
+#[derive(Debug, Default)]
+pub struct LooSums {
+    ids: Vec<String>,
+    features: Vec<ConfigFeatures>,
+    /// Per label, each outcome's label.
+    ys: Vec<Vec<Option<f64>>>,
+    /// Per label, each outcome's kernel mass and weighted label sum of the others.
+    loo: Vec<Vec<(f64, f64)>>,
+}
+
+impl Similarity<'_> {
+    /// [`fit_priors`] over this history.
+    #[must_use]
+    pub fn fit_priors(&self, labels: &[LabelPrior<'_>]) -> Vec<Prior> {
+        self.fit_priors_from(labels, &mut LooSums::default())
+    }
+
+    /// [`Self::fit_priors`], reusing `sums` (left by the previous fit) when that history is
+    /// this one's prefix with the same configs and labels: only the pairs with a new outcome
+    /// are evaluated. Each outcome's sums add the others in index order either way, so the fit
+    /// is bit-identical; `sums` is then this history's.
+    pub fn fit_priors_from(&self, labels: &[LabelPrior<'_>], sums: &mut LooSums) -> Vec<Prior> {
+        let (history, n) = (self.history, self.history.len());
+        let ys: Vec<Vec<Option<f64>>> = labels
+            .iter()
+            .map(|(_, l)| {
+                history
+                    .iter()
+                    .map(|h| l(h).filter(|y| y.is_finite()))
+                    .collect()
+            })
+            .collect();
+        let m = sums.ids.len();
+        let bits = |v: &[Option<f64>]| v.iter().map(|y| y.map(f64::to_bits)).collect::<Vec<_>>();
+        let prefix = m <= n
+            && sums.ys.len() == labels.len()
+            && history
                 .iter()
-                .map(|h| l(h).filter(|y| y.is_finite()))
-                .collect()
-        })
-        .collect();
-    // Per label and outcome: the kernel mass and weighted label sum of the others.
-    let mut loo = vec![vec![(0.0f64, 0.0f64); n]; labels.len()];
-    for i in 0..n {
-        for j in i + 1..n {
-            let k = kernel(&history[i].features, &history[j].features);
-            if k < 1e-6 {
-                continue;
-            }
-            for (y, acc) in ys.iter().zip(&mut loo) {
-                if let (Some(yi), Some(yj)) = (y[i], y[j]) {
-                    acc[i].0 += k;
-                    acc[i].1 += k * yj;
-                    acc[j].0 += k;
-                    acc[j].1 += k * yi;
+                .zip(sums.ids.iter().zip(&sums.features))
+                .all(|(h, (id, f))| h.run_id == *id && h.features == *f)
+            && ys
+                .iter()
+                .zip(&sums.ys)
+                .all(|(y, old)| bits(&y[..m]) == bits(old));
+        let start = if prefix {
+            m
+        } else {
+            sums.ids.clear();
+            sums.features.clear();
+            sums.loo = vec![Vec::with_capacity(n); labels.len()];
+            0
+        };
+        for acc in &mut sums.loo {
+            acc.resize(n, (0.0, 0.0));
+        }
+        // Per label and outcome: the kernel mass and weighted label sum of the others, each
+        // added in index order (outcome `j`'s pairs with every earlier one).
+        let loo = &mut sums.loo;
+        for j in start..n {
+            for i in 0..j {
+                let k = self.points[i].kernel(&self.points[j]);
+                if k < 1e-6 {
+                    continue;
+                }
+                for (y, acc) in ys.iter().zip(loo.iter_mut()) {
+                    if let (Some(yi), Some(yj)) = (y[i], y[j]) {
+                        acc[i].0 += k;
+                        acc[i].1 += k * yj;
+                        acc[j].0 += k;
+                        acc[j].1 += k * yi;
+                    }
                 }
             }
         }
+        for h in &history[start..] {
+            sums.ids.push(h.run_id.clone());
+            sums.features.push(h.features.clone());
+        }
+        let priors = labels
+            .iter()
+            .zip(&ys)
+            .zip(&sums.loo)
+            .map(|(((vague, _), y), acc)| {
+                let pts: Vec<(f64, f64, f64)> = y
+                    .iter()
+                    .zip(acc)
+                    .filter_map(|(y, (w, s))| Some((*w, *s, (*y)?)))
+                    .collect();
+                fit_weight(*vague, &pts)
+            })
+            .collect();
+        sums.ys = ys;
+        priors
     }
-    labels
-        .iter()
-        .zip(&ys)
-        .zip(&loo)
-        .map(|(((vague, _), y), acc)| {
-            let pts: Vec<(f64, f64, f64)> = y
-                .iter()
-                .zip(acc)
-                .filter_map(|(y, (w, s))| Some((*w, *s, (*y)?)))
-                .collect();
-            fit_weight(*vague, &pts)
-        })
-        .collect()
 }
 
 /// [`fit_priors`]' fit of one label from its leave-one-out sums `(Σw, Σw·y, y)`.
@@ -536,26 +651,40 @@ pub fn expected_label(
     prior: Prior,
     label: impl Fn(&ExperimentOutcome) -> f64,
 ) -> (f64, f64) {
-    estimate(history, candidate, prior, |h| Some(label(h)))
+    Similarity::new(history).expected_label(candidate, prior, label)
 }
 
-/// [`expected_label`] over the outcomes whose label is `Some`.
-fn estimate(
-    history: &[ExperimentOutcome],
-    candidate: &ConfigFeatures,
-    prior: Prior,
-    label: impl Fn(&ExperimentOutcome) -> Option<f64>,
-) -> (f64, f64) {
-    let (sw, sy) = similar(history, candidate)
-        .filter_map(|(w, h)| Some((w, label(h).filter(|y| y.is_finite())?)))
-        .fold((0.0, 0.0), |(sw, sy), (w, y)| (sw + w, sy + w * y));
-    let d = prior.weight + sw;
-    let mean = if d > 0.0 {
-        (prior.weight * prior.mean + sy) / d
-    } else {
-        prior.mean
-    };
-    (mean, sw)
+impl Similarity<'_> {
+    /// [`expected_label`] over this history.
+    #[must_use]
+    pub fn expected_label(
+        &self,
+        candidate: &ConfigFeatures,
+        prior: Prior,
+        label: impl Fn(&ExperimentOutcome) -> f64,
+    ) -> (f64, f64) {
+        self.estimate(candidate, prior, |h| Some(label(h)))
+    }
+
+    /// [`Self::expected_label`] over the outcomes whose label is `Some`.
+    fn estimate(
+        &self,
+        candidate: &ConfigFeatures,
+        prior: Prior,
+        label: impl Fn(&ExperimentOutcome) -> Option<f64>,
+    ) -> (f64, f64) {
+        let (sw, sy) = self
+            .similar(candidate)
+            .filter_map(|(w, h)| Some((w, label(h).filter(|y| y.is_finite())?)))
+            .fold((0.0, 0.0), |(sw, sy), (w, y)| (sw + w, sy + w * y));
+        let d = prior.weight + sw;
+        let mean = if d > 0.0 {
+            (prior.weight * prior.mean + sy) / d
+        } else {
+            prior.mean
+        };
+        (mean, sw)
+    }
 }
 
 /// A 0/1 label as a number.
@@ -603,23 +732,21 @@ pub fn rank_candidates(
     let beat = |h: &ExperimentOutcome| Some(indicator(h.beat));
     let win = |h: &ExperimentOutcome| (h.beat && h.elo_delta > 0.0).then_some(h.elo_delta);
     let cost = |h: &ExperimentOutcome| (h.gpu_minutes > 0.0).then_some(h.gpu_minutes);
-    let [p_prior, win_prior, cost_prior] = fit_priors(
-        history,
-        &[
-            (Prior::UNIFORM, &beat),
-            (Prior::vague(1.0), &win),
-            (Prior::vague(1.0), &cost),
-        ],
-    )[..] else {
+    let sim = Similarity::new(history);
+    let [p_prior, win_prior, cost_prior] = sim.fit_priors(&[
+        (Prior::UNIFORM, &beat),
+        (Prior::vague(1.0), &win),
+        (Prior::vague(1.0), &cost),
+    ])[..] else {
         unreachable!("three labels, three priors")
     };
     let mut out: Vec<CandidateScore> = candidates
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let (p_beat, evidence) = estimate(history, c, p_prior, beat);
-            let expected_elo_gain = estimate(history, c, win_prior, win).0;
-            let gpu_minutes = estimate(history, c, cost_prior, cost).0;
+            let (p_beat, evidence) = sim.estimate(c, p_prior, beat);
+            let expected_elo_gain = sim.estimate(c, win_prior, win).0;
+            let gpu_minutes = sim.estimate(c, cost_prior, cost).0;
             CandidateScore {
                 index: i as u64,
                 p_beat,
