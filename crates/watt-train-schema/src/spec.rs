@@ -1008,6 +1008,11 @@ pub const MIN_CLASS_ROWS: u64 = crate::score::MIN_POWER_ROWS;
 /// [`decide`]'s note on a new head judged against `live` alone.
 pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion score)";
 
+/// [`decide`]'s reason when every judged head is new (vs live only) although the champion
+/// shares heads with the candidate: a promotion needs a beat over the champion itself.
+pub const NO_HEAD_VS_CHAMPION: &str =
+    "no head judged against the champion: shared heads were not judged, new heads beat live only";
+
 /// [`decide`]'s reason for not judging a new head with no `live` score.
 pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
 
@@ -1034,6 +1039,8 @@ pub fn decide(eval: &JobEval) -> Decision {
     let mut skipped = Vec::new();
     let mut notes = Vec::new();
     let mut new_skipped = false;
+    // Judged heads the champion was rescored on (not new heads judged vs live only).
+    let mut vs_champion = 0usize;
     for o in &eval.outcomes {
         // Too few labelled lockbox rows to judge: noted, never failing the job.
         if let Some(p) = o
@@ -1069,6 +1076,8 @@ pub fn decide(eval: &JobEval) -> Decision {
                 continue;
             }
             notes.push(format!("{}: {NEW_HEAD_VS_LIVE}", o.name));
+        } else if o.champion.is_some() {
+            vs_champion += 1;
         }
         scored += 1;
         let bar = match (o.champion, o.live) {
@@ -1095,6 +1104,13 @@ pub fn decide(eval: &JobEval) -> Decision {
                 o.lcb.unwrap_or(0.0)
             ));
         }
+    }
+    // Beating live alone never promotes over a champion that shares heads: at least one
+    // judged head must beat the champion itself. Only a champion with no head in common (a
+    // full head-set migration) is judged vs live alone.
+    let shared = eval.outcomes.iter().any(|o| o.champion.is_some());
+    if eval.champion_sha256.is_some() && shared && vs_champion == 0 && scored > 0 {
+        reasons.push(NO_HEAD_VS_CHAMPION.to_string());
     }
     if scored == 0 && !eval.outcomes.is_empty() {
         reasons.push(if new_skipped {
@@ -1879,6 +1895,39 @@ pub(crate) mod tests {
         assert_eq!(d.kind, DecisionKind::Reject, "a tie with live loses");
         assert!(d.reasons.iter().any(|r| r.contains("does not beat 0.6000")));
         assert!(d.reasons.iter().any(|r| r.contains(NEW_HEAD_VS_LIVE)));
+    }
+
+    #[test]
+    fn beating_live_alone_never_promotes_over_a_champion_with_shared_heads() {
+        // The shared head is underpowered (not judged); the new head beats live only.
+        let mut shared = head("beats_incumbent", 0.51, Some(0.645), Some(0.5));
+        shared.positives = Some(18);
+        shared.rows = 49;
+        let d = decide(&eval_with(
+            CH,
+            vec![shared, head("margin", -0.07, None, Some(-0.79))],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+        assert!(
+            d.reasons.iter().any(|r| r == NO_HEAD_VS_CHAMPION),
+            "{:?}",
+            d.reasons
+        );
+        // A full head-set migration (the champion shares no head): live alone still decides.
+        let d = decide(&eval_with(
+            CH,
+            vec![head("margin", -0.07, None, Some(-0.79))],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        // A judged shared head that beats the champion lets the new head ride on live.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.9, Some(0.8), None),
+                head("margin", -0.07, None, Some(-0.79)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
     }
 
     #[test]

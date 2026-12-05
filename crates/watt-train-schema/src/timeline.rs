@@ -3,8 +3,8 @@
 //! [`crate::control::elo_history`], so promoted dots sit exactly on the line.
 
 use crate::control::{
-    close_group, demoted_keys, head_set_changed, is_live_promotion, promote, rebaseline, row_elo,
-    AnnotationKind, EloHistory, LedgerKind, LedgerRow, Verdict,
+    chain_mean, close_group, demoted_keys, head_set_changed, is_live_promotion, promote,
+    rebaseline, row_elo, AnnotationKind, EloHistory, LedgerKind, LedgerRow, Verdict,
 };
 use crate::field::wire_object;
 
@@ -120,6 +120,8 @@ pub fn elo_timeline(
         chains: Vec::new(),
     };
     let mut experiments = Vec::new();
+    // (index into `experiments`, lift over the champion when the head has a champion score).
+    let mut judged: Vec<(usize, Option<f64>)> = Vec::new();
     let mut group: Option<(u64, i64, String)> = None;
     let mut offset = 0.0f64;
     for (r, &t) in mine.iter().zip(&ts) {
@@ -170,12 +172,29 @@ pub fn elo_timeline(
                         chained_elo: elo,
                     });
                 } else if let Some(score) = row.score {
-                    let cand = row_elo(score, &row);
-                    let chained_elo = match h.chains.iter().find(|c| c.capability == row.capability)
-                    {
-                        Some(c) => c.chained_elo + cand - row_elo(c.incumbent_score, &row),
-                        None => cand,
-                    };
+                    // Follows the gate: the lift over the champion on the same lockbox (its
+                    // rescored score on this row, else the chain's), only on heads the
+                    // champion has; a head without a champion score (judged vs live only)
+                    // adds nothing. Not promoted ⇒ never above the champion line. A job's
+                    // rows then share its worst judged head's lift (below).
+                    let line = chain_mean(&h).map_or(0.0, |m| m + offset);
+                    let lift = h
+                        .chains
+                        .iter()
+                        .find(|c| c.capability == row.capability)
+                        .map(|c| {
+                            let inc = row.incumbent_score.unwrap_or(c.incumbent_score);
+                            row_elo(score, &row) - row_elo(inc, &row)
+                        });
+                    let lift = lift.map(|l| {
+                        if verdict == Verdict::Promoted {
+                            l
+                        } else {
+                            l.min(0.0)
+                        }
+                    });
+                    judged.push((experiments.len(), lift));
+                    let chained_elo = line + lift.unwrap_or(0.0);
                     experiments.push(TimelineExperiment {
                         ts_ms: t,
                         generation: row.generation.unwrap_or(0),
@@ -188,6 +207,24 @@ pub fn elo_timeline(
             }
             _ => {}
         }
+    }
+    // A job's dots sit at its worst judged head (as `decide`: a strict beat on every one).
+    let mut worst: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+    for (i, lift) in &judged {
+        if let (Some(run), Some(l)) = (experiments[*i].run_id.as_deref(), lift) {
+            let w = worst.entry(run).or_insert(*l);
+            *w = w.min(*l);
+        }
+    }
+    let worst: Vec<(usize, f64)> = judged
+        .iter()
+        .filter_map(|(i, l)| {
+            let run = experiments[*i].run_id.as_deref()?;
+            Some((*i, worst.get(run)? - l.unwrap_or(0.0)))
+        })
+        .collect();
+    for (i, d) in worst {
+        experiments[i].chained_elo += d;
     }
     close_group(&mut h, group.take(), offset);
     let mut champion_steps = Vec::with_capacity(2 * h.points.len());
@@ -265,8 +302,8 @@ mod tests {
         let d = row_elo(0.78, &rows[1]) - row_elo(0.80, &rows[1]);
         assert!((t.experiments[1].chained_elo - (h.points[0].elo + d)).abs() < 1e-9);
         assert!(t.experiments[1].chained_elo < h.points[0].elo);
-        // Better than the champion but rejected still plots above the line.
-        assert!(t.experiments[3].chained_elo > h.points[1].elo);
+        // Better on this head but rejected (another gate failed): never above the line (#46).
+        assert!((t.experiments[3].chained_elo - h.points[1].elo).abs() < 1e-9);
         let steps: Vec<(u64, i64)> = t
             .champion_steps
             .iter()
@@ -274,6 +311,30 @@ mod tests {
             .collect();
         assert_eq!(steps, vec![(1, 100), (1, 299), (2, 300), (2, 1_000)]);
         assert_eq!(EloTimeline::from_json(&t.to_json()).unwrap(), t);
+    }
+
+    #[test]
+    fn a_rejected_job_never_plots_above_the_champion_line() {
+        // #46: a job beats live hugely on a head the champion lacks (judged vs live only) and
+        // loses on the shared head. Its dots sit at its worst judged head, below the line.
+        let mut rows = vec![exp(1, 1, Verdict::Promoted, 0.645, 100, "g")];
+        let mut shared = exp(2, 1, Verdict::Rejected, 0.51, 200, "j#c10");
+        shared.incumbent_score = Some(0.645);
+        let mut new_head = exp(2, 1, Verdict::Rejected, 0.99, 200, "j#c10");
+        new_head.capability = "margin".into();
+        new_head.live_baseline = Some(0.01);
+        rows.extend([shared, new_head]);
+        let t = elo_timeline("asg-glass", "Squeegee", &rows, None, 1_000);
+        let line = elo_history("asg-glass", "Squeegee", &rows).points[0].elo;
+        for e in &t.experiments[1..] {
+            assert!(
+                e.chained_elo < line,
+                "{} plots at {} above {line}",
+                e.capability,
+                e.chained_elo
+            );
+        }
+        assert!((t.experiments[1].chained_elo - t.experiments[2].chained_elo).abs() < 1e-9);
     }
 
     #[test]

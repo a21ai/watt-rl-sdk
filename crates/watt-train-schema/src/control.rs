@@ -2024,7 +2024,7 @@ pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory
     h
 }
 
-fn chain_mean(h: &EloHistory) -> Option<f64> {
+pub(crate) fn chain_mean(h: &EloHistory) -> Option<f64> {
     (!h.chains.is_empty())
         .then(|| h.chains.iter().map(|c| c.chained_elo).sum::<f64>() / h.chains.len() as f64)
 }
