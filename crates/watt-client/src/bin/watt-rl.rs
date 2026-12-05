@@ -49,7 +49,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
-    ("train", "<project> [--model M] [--loop [--max N] [--pause S (60)]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops)"),
+    ("train", "<project> [--model M] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
@@ -288,7 +288,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         } else if a.starts_with("--") {
             skip = !matches!(
                 a.as_str(),
-                "--json" | "--list" | "--random" | "--strict" | "--loop"
+                "--json" | "--list" | "--random" | "--strict" | "--loop" | "--no-sync"
             );
         } else {
             out.push(a.as_str());
@@ -1347,10 +1347,38 @@ fn train_loop(args: &[String]) -> Result<String, String> {
     let json = args.iter().any(|a| a == "--json");
     let say = |line: &str| emit(&format!("{line}\n"));
     let nap = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
+    // The project's sync before each sweep: the dataset follows the source (watt-meta: the
+    // ledger, which every sweep grows), so each sweep trains on all rows with a fresh split.
+    let sync_cmd = if args.iter().any(|a| a == "--no-sync") {
+        None
+    } else {
+        opt(args, "--sync").or_else(|| (p == META_PROJECT).then(|| "watt-meta".to_string()))
+    };
     let (mut done, mut errors, mut waiting) = (0u64, 0u32, false);
     // A job that never reports (lost) stops being waited for after this long.
     const MAX_WAIT_SECS: u64 = 6 * 3600;
     while max == 0 || done < max {
+        if let Some(cmd) = sync_cmd.as_deref().filter(|_| !waiting) {
+            match std::process::Command::new("sh").args(["-c", cmd]).output() {
+                Ok(o) if o.status.success() => {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    if !json {
+                        say(&format!(
+                            "{p}: sync: {}",
+                            out.trim().lines().last().unwrap_or("ok")
+                        ));
+                    }
+                }
+                Ok(o) => say(&format!(
+                    "{p}: sync `{cmd}` failed ({}): {}; training on the previous dataset",
+                    o.status,
+                    redact_reason(String::from_utf8_lossy(&o.stderr).trim())
+                )),
+                Err(e) => say(&format!(
+                    "{p}: sync `{cmd}`: {e}; training on the previous dataset"
+                )),
+            }
+        }
         let reply = match http(
             "POST",
             &format!("/v1/projects/{p}/train{query}"),

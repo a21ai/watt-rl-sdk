@@ -354,8 +354,8 @@ watt-rl live <project> [--model M]
     the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks
 watt-rl try <project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]
     train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs
-watt-rl train <project> [--model M] [--loop [--max N] [--pause S (60)]]
-    start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops)
+watt-rl train <project> [--model M] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]
+    start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split
 watt-rl planner <project> [--model M] [--set meta|heuristic --reason TEXT]
     which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
 watt-rl rollback <project> <generation> --model M --reason TEXT
