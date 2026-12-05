@@ -1,10 +1,12 @@
 //! Volta, the fleet's Outer Loop on the fleet tape (`docs/WATT_SELF_HOSTING.md` §3). Live
-//! paths: `node_role` logs the live placer's applied role, `place_job` the hand rule's handed
-//! job (`chosen`), each with its propensity; no outcome has a live prediction to declare.
+//! paths: `node_role` (Gen 4's head: same name, roles and order) logs the applied role with its
+//! propensity, and the live model's pick and probabilities (`live_role`, `p_*`) ride on the
+//! tape (acts take no `.live(..)`); `place_job` logs the hand rule's handed job (`chosen`). No
+//! outcome has a live prediction to declare.
 use watt::{hours, minutes, ms, occurs, value, Global, Project, Scope};
 use watt_fleet::{End, FleetEvent as E, Kind as K, ROLES};
 
-/// TODO(OutcomeDef.scope): fleet-wide outcome heads once outcome scope lands (entity-scoped now).
+/// Volta's spec over the fleet tape (`fleet`) and Mission Control's fleet ticks (`ticks`).
 #[must_use]
 pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'a [E]>> {
     let ok = occurs(K::JobEnded).where_("end", End::Done);

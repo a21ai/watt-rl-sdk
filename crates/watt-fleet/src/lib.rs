@@ -46,7 +46,8 @@ pub enum Gpu {
     Metal,
 }
 
-/// A node's Outer Loop role.
+/// A node's Outer Loop role, in the Gen 4 placer's action order (`node_role` head:
+/// mine, embed, decide, both_ai, sandbox).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Role {
     Mine,
@@ -147,6 +148,25 @@ pub struct FleetEvent {
     pub applied: Option<bool>,
     pub chosen: Option<bool>,
     pub propensity: Option<f32>,
+    // The current live model's logged outputs (facts, not heuristics): its pick (before
+    // shields) and `p_<choice>` per choice (snake_case of the variant, in choice order; the
+    // probability trailer). Roles on a `RoleStep`; profiles on an `AgentStep`, where `profile`
+    // is the applied one and `propensity` the live model's probability of it.
+    pub live_role: Option<Role>,
+    pub p_mine: Option<f32>,
+    pub p_embed: Option<f32>,
+    pub p_decide: Option<f32>,
+    pub p_both_ai: Option<f32>,
+    pub p_sandbox: Option<f32>,
+    pub live_profile: Option<Profile>,
+    pub p_full_mine: Option<f32>,
+    pub p_balanced: Option<f32>,
+    pub p_serve_first: Option<f32>,
+    pub p_efficiency70: Option<f32>,
+    pub p_stealth35: Option<f32>,
+    pub p_battery_eco: Option<f32>,
+    pub p_autonomous_disconnect: Option<f32>,
+    pub p_emergency_shed: Option<f32>,
     // Fleet tick (global): raw counts and money.
     pub online_nodes: Option<f32>,
     pub embed_queue: Option<f32>,
@@ -156,19 +176,6 @@ pub struct FleetEvent {
     pub sandbox_gpu_queue: Option<f32>,
     /// Revenue minus power cost minus the SLA wait price over the tick, in USD.
     pub net_usd: Option<f32>,
-    // The live edge agent's own logged output on an `AgentStep` (facts, not heuristics): its
-    // pick before the shields (`profile` is what was applied; `propensity` is the live
-    // model's probability of the applied profile) and its probability of each profile, from
-    // the champion's probability trailer, in `PROFILES` order.
-    pub live_profile: Option<Profile>,
-    pub p_full_mine: Option<f32>,
-    pub p_balanced: Option<f32>,
-    pub p_serve_first: Option<f32>,
-    pub p_efficiency_70: Option<f32>,
-    pub p_stealth_35: Option<f32>,
-    pub p_battery_eco: Option<f32>,
-    pub p_autonomous_disconnect: Option<f32>,
-    pub p_emergency_shed: Option<f32>,
 }
 
 /// Entity id of node `id`.

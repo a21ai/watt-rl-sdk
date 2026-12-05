@@ -56,7 +56,9 @@ fn builds_and_every_head_labels() {
         format!("{:?}", Profile::EmergencyShed)
     );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
-    assert_eq!(spec.version_id(), "708fe726fd77a099");
+    // Moved from 708fe726fd77a099: the shared FleetEvent's `p_<choice>` names follow the Watt
+    // Training convention (`p_efficiency70`, `p_stealth35`) and the role outputs joined it.
+    assert_eq!(spec.version_id(), "d6f4a7c190317b72");
     for h in watt::label_summary(&spec, &ev, tape.last_ts_ms).unwrap() {
         assert!(h.labelled > 0 && h.warning.is_none(), "{h:?}");
     }

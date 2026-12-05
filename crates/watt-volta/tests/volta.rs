@@ -96,7 +96,7 @@ fn spec_is_pinned_and_spec_json_current() {
             "place_job"
         ]
     );
-    assert_eq!(spec.version_id(), "8ed584a939fd3924");
+    assert_eq!(spec.version_id(), "aef76df4db64c758");
     let file = include_str!("../spec.json");
     assert_eq!(
         file.trim_end(),
