@@ -99,6 +99,23 @@ wire_enum! {
         LockboxUpgraded = "lockbox_upgraded",
         CapabilityAdded = "capability_added",
         ArchChanged = "arch_changed",
+        /// A head left the project's head set: its chain stopped counting
+        /// ([`HeadSetChange::Dropped`]).
+        CapabilityDropped = "capability_dropped",
+    }
+}
+
+wire_enum! {
+    /// How the spec's head set changed for one capability ([`LedgerRow::head_set`] on a
+    /// [`LedgerKind::Rebaseline`] row, written by Mission Control when a new spec version's
+    /// `spec::head_map` against the champion's spec lists the head as added or dropped).
+    pub enum HeadSetChange {
+        /// The head is new (or changed type): any old chain of that name stops; its chain
+        /// starts at its first promotion, at the current project Elo.
+        Added = "added",
+        /// The head left the spec (or changed type): its chain stops counting toward project
+        /// Elo from this row on; project Elo does not move.
+        Dropped = "dropped",
     }
 }
 
@@ -743,6 +760,10 @@ wire_object! {
         /// The sweep's full candidate set ([`crate::meta::candidate_set_json`]) the job was
         /// picked from; omitted when not logged.
         candidate_set: Option<String>,
+        /// Rebaseline only: the spec's head set changed for `capability` ([`HeadSetChange`]);
+        /// `reason` (e.g. `outcome set changed`) is required, the lockbox fields are not.
+        /// Omitted when unset.
+        head_set: Option<HeadSetChange>,
     }
 }
 
@@ -1052,6 +1073,7 @@ impl LedgerRow {
             candidate: None,
             propensity: None,
             candidate_set: None,
+            head_set: None,
         }
     }
 
@@ -1083,6 +1105,16 @@ impl LedgerRow {
                 }
                 need(self.baseline.as_ref(), C, "baseline")?;
                 need(self.direction.as_ref(), C, "direction")?;
+            }
+            LedgerKind::Rebaseline if self.head_set.is_some() => {
+                need(self.reason.as_ref(), C, "reason")?;
+                if self.applies_before_seq.is_some() {
+                    return Err(crate::SchemaError::new(
+                        C,
+                        "applies_before_seq",
+                        "a head-set change applies where it is written (no backfill)",
+                    ));
+                }
             }
             LedgerKind::Rebaseline => {
                 need(self.new_lockbox.as_ref(), C, "new_lockbox")?;
@@ -1729,6 +1761,11 @@ pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
 /// the mean of the chains; a capability first promoted after the project has a line enters at
 /// the current project level. Corrections demote promoted rows. Rows of other projects or
 /// models are ignored.
+///
+/// Head-set changes ([`LedgerRow::head_set`] rebaseline rows): the capability's chain is
+/// removed and an offset is re-solved so the project Elo does not move (project Elo = mean of
+/// the chains + offset, offset `0` until a chain is removed); a later new chain enters at the
+/// last point's Elo minus the offset, so neither a drop nor an add moves the project line.
 #[must_use]
 pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory {
     let mine: Vec<&LedgerRow> = rows
@@ -1745,8 +1782,12 @@ pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory
     };
     // (generation, ts_ms, arch) of the open group.
     let mut group: Option<(u64, i64, String)> = None;
+    let mut offset = 0.0f64;
     for r in &mine {
         match r.kind {
+            LedgerKind::Rebaseline if r.head_set.is_some() => {
+                head_set_changed(&mut h, r, r.ts_ms, &mut offset);
+            }
             LedgerKind::Rebaseline if r.applies_before_seq.is_none() => {
                 rebaseline(&mut h, r, r.ts_ms)
             }
@@ -1762,18 +1803,49 @@ pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory
                 }
                 let gen = r.generation.unwrap_or(0);
                 if group.as_ref().is_some_and(|g| g.0 != gen) {
-                    close_group(&mut h, group.take());
+                    close_group(&mut h, group.take(), offset);
                 }
                 let g =
                     group.get_or_insert_with(|| (gen, r.ts_ms, r.arch.clone().unwrap_or_default()));
                 g.1 = g.1.max(r.ts_ms);
-                promote(&mut h, r);
+                promote(&mut h, r, offset);
             }
             _ => {}
         }
     }
-    close_group(&mut h, group.take());
+    close_group(&mut h, group.take(), offset);
     h
+}
+
+fn chain_mean(h: &EloHistory) -> Option<f64> {
+    (!h.chains.is_empty())
+        .then(|| h.chains.iter().map(|c| c.chained_elo).sum::<f64>() / h.chains.len() as f64)
+}
+
+/// A head-set change row: remove the capability's chain (annotated
+/// [`AnnotationKind::CapabilityDropped`]) and re-solve `offset` so the project Elo stays put.
+pub(crate) fn head_set_changed(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: &mut f64) {
+    let Some(i) = h.chains.iter().position(|c| c.capability == r.capability) else {
+        return;
+    };
+    let before = chain_mean(h).map(|m| m + *offset);
+    let st = h.chains.remove(i);
+    *offset = match (before, chain_mean(h)) {
+        (Some(b), Some(m)) => b - m,
+        _ => 0.0,
+    };
+    h.annotations.push(EloAnnotation {
+        ts_ms,
+        generation: st.generation,
+        kind: AnnotationKind::CapabilityDropped,
+        capability: Some(st.capability),
+        old_lockbox: st.lockbox,
+        new_lockbox: None,
+        linked: None,
+        entry_elo: None,
+        from: None,
+        to: None,
+    });
 }
 
 pub(crate) fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
@@ -1799,7 +1871,8 @@ pub(crate) fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
     st.lockbox = Some(new.clone());
 }
 
-pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow) {
+/// `offset`: the project Elo's offset over the chain mean (see [`elo_history`]).
+pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow, offset: f64) {
     let score = r.score.unwrap_or(0.0);
     let gen = r.generation.unwrap_or(0);
     let cand = row_elo(score, r);
@@ -1842,7 +1915,7 @@ pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow) {
                 from: None,
                 to: None,
             });
-            p.elo
+            p.elo - offset
         }
         None => cand,
     };
@@ -1855,7 +1928,7 @@ pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow) {
     });
 }
 
-pub(crate) fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>) {
+pub(crate) fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>, offset: f64) {
     let Some((generation, ts_ms, arch)) = group else {
         return;
     };
@@ -1878,7 +1951,7 @@ pub(crate) fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>)
             });
         }
     }
-    let elo = h.chains.iter().map(|c| c.chained_elo).sum::<f64>() / h.chains.len() as f64;
+    let elo = chain_mean(h).unwrap_or(0.0) + offset;
     h.points.push(EloPoint {
         generation,
         ts_ms,

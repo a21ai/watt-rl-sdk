@@ -333,9 +333,9 @@ pub fn write_value(f: &FieldSpec, v: Value<'_>, out: &mut [f32]) -> Result<(), S
 /// An event whose layout comes from a spec's [`EventSchema`] at run time instead of a derive,
 /// for callers that hold a spec but not the project's event type (Mission Control scoring a
 /// Watt-RL champion). The encoding is the derive's, field by field: numbers `symlog(x)`, bools
-/// raw `0`/`1`, categories one-hot over the spec's variants, missing values `0`; `text` fields
-/// are not supported (their slots stay `0`, no embedding). The slot is encoded once, at
-/// [`DynEvent::new`].
+/// raw `0`/`1`, categories one-hot over the spec's variants, missing values `0`; a `text`
+/// field's embedding is attached with [`DynEvent::with_text`] (none by default). The slot is
+/// encoded once, at [`DynEvent::new`].
 ///
 /// As an [`Event`] it has no static layout (`FIELDS`/`KINDS` empty, `OBS_DIM = usize::MAX`:
 /// the `Mind` clamps to the spec's slot), so it is never a `schema_of` source.
@@ -351,6 +351,8 @@ pub struct DynEvent {
     /// A project-wide record ([`Event::global`]).
     pub global: bool,
     features: Vec<f32>,
+    /// The `text` field's `(scale, i8 embedding)` ([`DynEvent::with_text`]).
+    text: Option<(f32, Vec<i8>)>,
 }
 
 impl DynEvent {
@@ -396,7 +398,15 @@ impl DynEvent {
             group: None,
             global: false,
             features,
+            text: None,
         })
+    }
+
+    /// Attach the `text` field's embedding (`scale`, `i8` values; the tape's `emb`).
+    #[must_use]
+    pub fn with_text(mut self, scale: f32, emb: &[i8]) -> Self {
+        self.text = Some((scale, emb.to_vec()));
+        self
     }
 
     /// The encoded slot (`schema.obs_dim` values).
@@ -426,7 +436,7 @@ impl Event for DynEvent {
         slot[n..].fill(0.0);
     }
     fn text(&self) -> Option<(f32, &[i8])> {
-        None
+        self.text.as_ref().map(|(s, q)| (*s, q.as_slice()))
     }
     fn group(&self) -> Option<u64> {
         self.group

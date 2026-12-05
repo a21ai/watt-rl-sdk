@@ -10,10 +10,12 @@
 //! | number outcome with quantiles      | `toy_quantile`       |
 //! | rank                               | `toy_rank`           |
 //! | act + simulator + global scope     | `toy_act_sim_global` |
+//! | head-set changes after Gen 1       | `toy_head_changes`   |
 
 mod act_sim_global;
 mod bool_outcome;
 mod common;
 mod declarations;
+mod head_changes;
 mod quantile;
 mod rank;

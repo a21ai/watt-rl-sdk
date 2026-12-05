@@ -1622,6 +1622,10 @@ fn elo_text(out_json: &str, out: &mut String) {
                     .map_or_else(|| "?".into(), |e| format!("{e:.1}"))
             ),
             AnnotationKind::ArchChanged => format!("arch {} -> {}", o(&a.from), o(&a.to)),
+            AnnotationKind::CapabilityDropped => format!(
+                "{} dropped from the head set (its chain stops counting)",
+                o(&a.capability)
+            ),
         };
         let _ = writeln!(
             out,

@@ -32,6 +32,7 @@ pub mod meta_rank;
 pub mod mind;
 mod multihead;
 mod policy;
+pub mod rescore;
 pub mod rng;
 mod runtime;
 pub mod tape;
@@ -56,6 +57,7 @@ pub use math::{binary_prob, symexp};
 pub use meta::PolicyMetadata;
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
+pub use rescore::{champion_rescore, champion_scores, ChampionRescore, HeadPreds};
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
 pub use runtime::{RuntimePolicy, RuntimeState};
 pub use tape::{
