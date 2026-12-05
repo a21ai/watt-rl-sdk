@@ -58,7 +58,14 @@ fn ledger_to_events() {
         beats,
         ev.iter().filter(|e| e.kind == Kind::Promoted).count()
     );
-    assert_eq!(ev.len(), 2 * 120 + beats);
+    // One EpochEnd per curve point of each (non-failed) run.
+    let epochs: usize = rows
+        .iter()
+        .filter(|r| r.capability == "main")
+        .map(|r| r.curve.len())
+        .sum();
+    assert!(epochs > 0);
+    assert_eq!(ev.len(), 2 * 120 + beats + epochs);
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
     // Each Beat right after its verdict, at the same timestamp, adding no Elo.
     for (i, e) in ev.iter().enumerate().filter(|(_, e)| e.kind == Kind::Beat) {
@@ -102,13 +109,15 @@ fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
     let outcomes = outcomes_from_rows(&rows);
     let done: Vec<&Run> = ev
         .iter()
-        .filter(|e| !matches!(e.kind, Kind::RunStarted | Kind::Beat))
+        .filter(|e| !matches!(e.kind, Kind::RunStarted | Kind::Beat | Kind::EpochEnd))
         .collect();
     assert_eq!(done.len(), outcomes.len(), "one job per row");
     let mut by_ts: Vec<&LedgerRow> = rows.iter().collect();
     by_ts.sort_by_key(|r| r.ts_ms);
     for (r, e) in by_ts.iter().zip(&done) {
-        assert_eq!(r.ts_ms, e.ts_ms);
+        // At its row, or just past it when its curve's epochs needed the room.
+        assert_eq!(e.ts_ms.max(r.ts_ms + r.curve.len() as i64), e.ts_ms);
+        assert!(e.ts_ms - r.ts_ms <= r.curve.len() as i64);
         let job = r.job_id.as_deref().unwrap();
         let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
         assert_eq!(e.elo_delta.unwrap_or(0.0), o.elo_delta, "{job}");
@@ -130,8 +139,8 @@ fn build_local_spec_and_labels() {
         ["beats_incumbent", "elo_gain", "next_config"]
     );
     assert_eq!(tape.n_entities, 3);
+    assert_eq!(tape.n_records(), ev.len() as u64);
     let beats = ev.iter().filter(|e| e.kind == Kind::Beat).count();
-    assert_eq!(tape.n_records(), 240 + beats as u64);
 
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     assert_eq!(labels.len(), 3);
@@ -206,13 +215,13 @@ fn cli_local_builds_from_a_ledger_file() {
     let (spec, _) = per_run(&runs(&synthetic()))
         .build_local(&dir.join("tape2"))
         .unwrap();
-    let beats = runs(&synthetic())
-        .iter()
-        .filter(|e| e.kind == Kind::Beat)
-        .count();
     assert_eq!(
         out,
-        format!("{} records, spec {}", 240 + beats, spec.version_id())
+        format!(
+            "{} records, spec {}",
+            runs(&synthetic()).len(),
+            spec.version_id()
+        )
     );
     let written = std::fs::read_to_string(dir.join("tape").join("spec.json")).unwrap();
     assert_eq!(
@@ -466,12 +475,20 @@ fn heuristic_fields_are_causal() {
     assert!(h.iter().any(|e| e.heuristic_p_beats > e.heuristic_p_beat));
     // Recomputed by hand for one mid run: earlier rows only.
     let mid = &a[60];
-    let earlier: Vec<LedgerRow> = rows
-        .iter()
-        .filter(|r| r.ts_ms < mid.ts_ms + 1)
-        .cloned()
-        .collect();
-    let row = rows.iter().find(|r| r.ts_ms == mid.ts_ms + 1).unwrap();
+    let verdict_of = |ev: &[Run], start: &Run| -> usize {
+        let at = ev
+            .iter()
+            .position(|e| e.kind == Kind::RunStarted && e.ts_ms == start.ts_ms)
+            .unwrap();
+        at + 1
+            + ev[at + 1..]
+                .iter()
+                .position(|e| e.kind != Kind::EpochEnd)
+                .unwrap()
+    };
+    let row_ts = mid.ts_ms + 1;
+    let earlier: Vec<LedgerRow> = rows.iter().filter(|r| r.ts_ms < row_ts).cloned().collect();
+    let row = rows.iter().find(|r| r.ts_ms == row_ts).unwrap();
     let job =
         watt_rl_sdk::schema::TrainJobSpec::from_json(row.job_spec.as_deref().unwrap()).unwrap();
     let f = watt_rl_sdk::planner::features_from_job(&job, row.rows);
@@ -531,13 +548,14 @@ fn heuristic_fields_are_causal() {
     // The job's own rows are not its history: rescoring them moves its realized margin, not
     // its prediction.
     let mut own = rows.clone();
-    for r in own.iter_mut().filter(|r| r.ts_ms == mid.ts_ms + 1) {
+    for r in own.iter_mut().filter(|r| r.ts_ms == row_ts) {
         r.score = Some(0.99);
     }
     let o = runs(&own);
     let at = o.iter().position(|e| e.ts_ms == mid.ts_ms).unwrap();
     assert_eq!(o[at].heuristic_margin, mid.heuristic_margin);
-    assert_eq!(o[at + 1].margin.map(|m| (m * 1e6).round()), Some(290_000.0));
+    let done = verdict_of(&o, mid);
+    assert_eq!(o[done].margin.map(|m| (m * 1e6).round()), Some(290_000.0));
     // Rewriting every later verdict moves no earlier run's prediction, only later ones.
     let cut = mid.ts_ms;
     let mut flipped = rows.clone();
@@ -585,7 +603,9 @@ fn margin_is_positive_exactly_when_the_job_beats() {
         for (i, e) in ev.iter().enumerate() {
             let beat_next = ev.get(i + 1).is_some_and(|n| n.kind == Kind::Beat);
             match e.kind {
-                Kind::RunStarted | Kind::Beat => assert_eq!(e.margin, None, "{e:?}"),
+                Kind::RunStarted | Kind::Beat | Kind::EpochEnd => {
+                    assert_eq!(e.margin, None, "{e:?}");
+                }
                 Kind::RunFailed => assert_eq!(e.margin, None, "a failed job is unlabelled"),
                 _ => assert_eq!(e.margin.is_some_and(|m| m > 0.0), beat_next, "{e:?}"),
             }
@@ -706,7 +726,10 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// `synthetic_champion`) and `heuristic_elo_gain` replacing `heuristic_elo` (E[label], a new
 /// value on every run). Re-pinned again (from first bits 13_844_159_370_155_261_952.., fnv
 /// 0xdf53_8f57_23cf_f60d) by the `margin` and `heuristic_margin` slots appended to `Run` (a
-/// wider event, so a new champion from `synthetic_champion`).
+/// wider event, so a new champion from `synthetic_champion`). Re-pinned again (from first bits
+/// 13_844_158_527_267_930_112.., fnv 0xdc9d_25fd_23cf_f60d) by the `EpochEnd` kind and its
+/// four appended slots (`epoch`, `train_loss`, `val_metric`, `wall_ms`: a wider event, a new
+/// champion) and the synthetic ledger's curves (EpochEnd events in every history).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -727,13 +750,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_844_158_527_267_930_112,
-            13_844_090_781_138_157_568,
-            13_844_467_764_376_371_200,
-            13_844_151_404_601_540_608
+            13_844_172_921_313_951_744,
+            13_844_104_331_223_105_536,
+            13_844_483_181_161_480_192,
+            13_844_165_783_615_176_704
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xdc9d_25fd_23cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0xc848_518a_43cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -819,13 +842,258 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // 0x7491_6952_fb21_2342 by the heuristic baselines: the `heuristic_p_beats` slot and
     // `heuristic_elo_gain` (E[label]) replacing `heuristic_elo` (p_beat · E[gain | win]); then
     // from 0xf291_7cb5_1bbf_da16 by the appended `margin` (on verdicts) and `heuristic_margin`
-    // slots.
-    let h = ev.iter().fold(FNV, |h, e| {
-        let mut s = vec![0f32; Run::OBS_DIM];
-        e.encode(&mut s);
-        let tail = [e.entity(), e.ts_ms().cast_unsigned(), u64::from(e.kind())];
-        fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
-    });
-    assert_eq!((ev.len(), h), (267, 0xf887_6904_e777_e892));
+    // slots; then from 0xf887_6904_e777_e892 by the synthetic ledger's curves (1026 `EpochEnd`
+    // events, verdicts up to `points + 1` ms later) and the 4 appended `EpochEnd` slots: with
+    // the curves cleared and those 4 slots dropped the old pin still holds.
+    let pin = |ev: &[Run], drop: usize| {
+        ev.iter().fold(FNV, |h, e| {
+            let mut s = vec![0f32; Run::OBS_DIM];
+            e.encode(&mut s);
+            let tail = [e.entity(), e.ts_ms().cast_unsigned(), u64::from(e.kind())];
+            let s = &s[..Run::OBS_DIM - drop];
+            fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
+        })
+    };
+    assert_eq!((ev.len(), pin(&ev, 0)), (1293, 0x397a_3c83_8aee_6b63));
+    let mut flat = rows.clone();
+    flat.iter_mut().for_each(|r| r.curve.clear());
+    let old = runs(&flat);
+    assert_eq!((old.len(), pin(&old, 4)), (267, 0xf887_6904_e777_e892));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each run's `(RunStarted, events up to its verdict)` per model, from a stream.
+fn run_spans(ev: &[Run]) -> Vec<(&Run, Vec<&Run>, &Run)> {
+    let mut open: Vec<(&str, &Run, Vec<&Run>)> = Vec::new();
+    let mut out = Vec::new();
+    for e in ev {
+        match e.kind {
+            Kind::RunStarted => open.push((e.model.as_str(), e, Vec::new())),
+            Kind::Beat => {}
+            k => {
+                let i = open.iter().position(|o| o.0 == e.model).unwrap();
+                if k == Kind::EpochEnd {
+                    open[i].2.push(e);
+                } else {
+                    let (_, s, epochs) = open.remove(i);
+                    out.push((s, epochs, e));
+                }
+            }
+        }
+    }
+    assert!(open.is_empty());
+    out
+}
+
+/// One `EpochEnd` per curve point of each run, in epoch order, strictly between the run's
+/// `RunStarted` and its verdict (and so before its `Beat`); runs without a curve (failed) emit
+/// none; the curve fields are only on `EpochEnd`s and they carry no label field.
+#[test]
+fn epoch_ends_are_each_runs_curve_strictly_inside_it() {
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let (mut with, mut without, mut walled) = (0, 0, 0);
+    for (s, epochs, done) in run_spans(&ev) {
+        let row = rows
+            .iter()
+            .find(|r| r.ts_ms == s.ts_ms + 1 && format!("{}/{}", r.project, r.model) == s.model)
+            .unwrap();
+        let want: Vec<(Option<u32>, Option<f64>, Option<f64>)> = row
+            .curve
+            .iter()
+            .map(|p| (Some(p.epoch), Some(p.train_loss), p.val_metric))
+            .collect();
+        let got: Vec<_> = epochs
+            .iter()
+            .map(|e| (e.epoch, e.train_loss, e.val_metric))
+            .collect();
+        assert_eq!(got, want, "{}", s.ts_ms);
+        let mut ts = vec![s.ts_ms];
+        ts.extend(epochs.iter().map(|e| e.ts_ms));
+        ts.push(done.ts_ms);
+        assert!(
+            ts.windows(2).all(|w| w[0] < w[1]),
+            "strictly inside: {ts:?}"
+        );
+        for e in &epochs {
+            assert_eq!(
+                (e.margin, e.score, e.elo_delta, e.next),
+                (None, None, None, None)
+            );
+            // The config and the heuristic: what the decision point knew.
+            assert_eq!(
+                (e.hidden, e.heuristic_p_beats),
+                (s.hidden, s.heuristic_p_beats)
+            );
+        }
+        if epochs.is_empty() {
+            assert_eq!(done.kind, Kind::RunFailed);
+            without += 1;
+        } else {
+            with += 1;
+            walled += usize::from(epochs[0].wall_ms.is_some());
+        }
+        assert!([s, done].iter().all(|e| e.epoch.is_none()
+            && e.train_loss.is_none()
+            && e.val_metric.is_none()
+            && e.wall_ms.is_none()));
+    }
+    assert!(
+        with > 0 && without > 0,
+        "{with} with a curve, {without} without"
+    );
+    assert!(
+        walled > 0 && walled < with,
+        "wall-time and epoch-index placement"
+    );
+    // Tape size: O(epochs) per run.
+    assert!(rows
+        .iter()
+        .all(|r| r.curve.len() <= watt_rl_sdk::wire::MAX_CURVE_POINTS));
+}
+
+/// A job's rows (one per capability) share one curve: emitted once, a repeated epoch once; a
+/// packed job's candidates each emit their own curve inside their own run, though they share
+/// their rows' timestamp; wall times place epochs by their share of the run's span.
+#[test]
+fn a_jobs_curve_is_emitted_once_per_run() {
+    use watt_rl_sdk::wire::{CurvePoint, LedgerKind, Verdict};
+    let point = |epoch: u32, loss: f64, wall: Option<f64>| CurvePoint {
+        epoch,
+        train_loss: loss,
+        val_metric: Some(1.0 - loss),
+        wall_secs: wall,
+    };
+    let row = |job: &str, cap: &str, t: i64, loss: f64| {
+        let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", cap);
+        (r.ts_ms, r.job_id, r.verdict) = (t, Some(job.to_string()), Some(Verdict::Held));
+        r.curve = (1..=3)
+            .map(|e| point(e, loss / f64::from(e), None))
+            .collect();
+        r
+    };
+    let mut b = row("j0", "b", 1_000, 0.9);
+    b.curve.insert(1, point(1, 0.0, None)); // a repeated epoch
+    let mut walled = row("j1", "a", 10_000, 0.6);
+    walled.curve = vec![point(1, 0.6, Some(1.0)), point(2, 0.5, Some(9.0))];
+    let mut x = row("packed", "a", 20_000, 0.8);
+    x.candidate = Some("x".into());
+    let mut y = row("packed", "a", 20_000, 0.4);
+    y.candidate = Some("y".into());
+    let mut bare = row("j3", "a", 30_000, 0.5);
+    bare.curve.clear();
+    // `walled` lands 2 s after its first row (a second capability): the span to share.
+    let mut walled_b = row("j1", "b", 12_000, 0.6);
+    walled_b.curve = walled.curve.clone();
+    let rows = vec![row("j0", "a", 1_000, 0.9), b, walled, walled_b, x, y, bare];
+    let ev = runs(&rows);
+    let spans = run_spans(&ev);
+    let losses: Vec<Vec<f64>> = spans
+        .iter()
+        .map(|(_, e, _)| e.iter().map(|e| e.train_loss.unwrap()).collect())
+        .collect();
+    assert_eq!(
+        losses,
+        [
+            vec![0.9, 0.45, 0.3],
+            vec![0.6, 0.5],
+            vec![0.8, 0.4, 0.8 / 3.0],
+            vec![0.4, 0.2, 0.4 / 3.0],
+            vec![]
+        ]
+    );
+    for (s, epochs, done) in &spans {
+        assert!(epochs
+            .iter()
+            .all(|e| s.ts_ms < e.ts_ms && e.ts_ms < done.ts_ms));
+    }
+    // Wall shares of the 2001 ms span (9_999 → 12_000): 1/9 and 9/9 (clamped inside).
+    let walled_ts: Vec<i64> = spans[1].1.iter().map(|e| e.ts_ms).collect();
+    assert_eq!(walled_ts, [9_999 + 222, 11_999]);
+    assert_eq!(spans[1].2.ts_ms, 12_000);
+    // The second candidate starts at its sibling's verdict; its verdict moves past the rows
+    // to make room for its epochs.
+    let packed: Vec<(Kind, i64)> = ev
+        .iter()
+        .filter(|e| (19_999..=20_010).contains(&e.ts_ms))
+        .map(|e| (e.kind, e.ts_ms))
+        .collect();
+    use Kind::{EpochEnd as E, Held, RunStarted as S};
+    assert_eq!(
+        packed,
+        [
+            (S, 19_999),
+            (E, 20_000),
+            (E, 20_001),
+            (E, 20_002),
+            (Held, 20_003),
+            (S, 20_003),
+            (E, 20_004),
+            (E, 20_005),
+            (E, 20_006),
+            (Held, 20_007)
+        ]
+    );
+}
+
+/// Leak safety: a run's own curve comes after its decision point. Every event up to and
+/// including a run's `RunStarted` (timestamps included: the Mind reads `dt`) is the same
+/// whatever its curve is, so `next_config` and every head at that `RunStarted` never see it;
+/// past runs' curves are earlier events of the model's stream.
+#[test]
+fn a_runs_curve_is_never_seen_at_its_own_decision() {
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let mid = ev
+        .iter()
+        .filter(|e| e.kind == Kind::RunStarted)
+        .nth(60)
+        .unwrap()
+        .clone();
+    let own = |r: &LedgerRow| r.ts_ms == mid.ts_ms + 1;
+    assert!(rows.iter().any(|r| own(r) && !r.curve.is_empty()));
+    let at = |ev: &[Run]| {
+        ev.iter()
+            .position(|e| e.kind == Kind::RunStarted && e.ts_ms == mid.ts_ms)
+            .unwrap()
+    };
+    let prefix = |ev: &[Run]| -> Vec<String> {
+        ev[..=at(ev)]
+            .iter()
+            .filter(|e| e.model == mid.model)
+            .map(|e| format!("{e:?}"))
+            .collect()
+    };
+    for perturb in [
+        |r: &mut LedgerRow| r.curve.clear(),
+        |r: &mut LedgerRow| r.curve.truncate(2),
+        |r: &mut LedgerRow| {
+            for p in &mut r.curve {
+                p.train_loss *= 10.0;
+                p.val_metric = Some(0.0);
+                p.wall_secs = Some(1e6);
+            }
+        },
+    ] {
+        let mut changed = rows.clone();
+        changed.iter_mut().filter(|r| own(r)).for_each(perturb);
+        let other = runs(&changed);
+        assert_eq!(prefix(&other), prefix(&ev));
+        assert_ne!(
+            format!("{:?}", &other[at(&other)..]),
+            format!("{:?}", &ev[at(&ev)..])
+        );
+    }
+    // Stream positions: every model's EpochEnds sit after their own RunStarted, and the
+    // decision point's history holds the earlier runs' curves.
+    let i = at(&ev);
+    let seen = ev[..i]
+        .iter()
+        .filter(|e| e.model == mid.model && e.kind == Kind::EpochEnd)
+        .count();
+    assert!(seen > 0, "past runs' curves are history");
+    for (s, epochs, _) in run_spans(&ev) {
+        let pos = |x: &Run| ev.iter().position(|e| std::ptr::eq(e, x)).unwrap();
+        assert!(epochs.iter().all(|e| pos(e) > pos(s)));
+    }
 }

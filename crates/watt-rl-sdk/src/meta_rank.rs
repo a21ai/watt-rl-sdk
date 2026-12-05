@@ -36,7 +36,7 @@
 use crate::event::{variant_index, DynEvent, Event, EventEntity, Value};
 use crate::mind::{Mind, SHARDS};
 use std::collections::HashMap;
-use watt_train_schema::control::{run_key, LedgerRow, Verdict};
+use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
 use watt_train_schema::meta::{
     expected_elo_gain, expected_label, ledger_runs, outcomes_from_rows, p_label, params_of,
     rank_candidates, ConfigFeatures, ExperimentOutcome, LedgerRun,
@@ -54,6 +54,7 @@ pub const KINDS: &[&str] = &[
     "Evaluated",
     // Appended: the indices of the kinds above never move.
     "Beat",
+    "EpochEnd",
 ];
 /// Model architectures.
 pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
@@ -122,6 +123,14 @@ pub struct RunRecord {
     /// strictly earlier jobs (0 for a job without a margin: the label a slot reads for a
     /// missing value), shrunk toward their mean (0 for none): the `margin` head's live path.
     pub heuristic_margin: Option<f64>,
+    /// On an `EpochEnd` record only (one per point of the run's training curve,
+    /// `LedgerRow::curve`): the epoch, its train loss, its mean derived val metric over heads
+    /// (higher is better) and its wall time since training started, in ms. Raw signal: the
+    /// curve's shape is the model's to learn, no slopes or stop rules are derived here.
+    pub epoch: Option<u32>,
+    pub train_loss: Option<f64>,
+    pub val_metric: Option<f64>,
+    pub wall_ms: Option<f64>,
 }
 
 impl RunRecord {
@@ -173,12 +182,16 @@ impl RunRecord {
             next: prev.and_then(|p| change(f, p)),
             margin: None,
             heuristic_margin: None,
+            epoch: None,
+            train_loss: None,
+            val_metric: None,
+            wall_ms: None,
         }
     }
 
     /// The field values by name, in the facade `Run`'s field order.
     #[must_use]
-    pub fn values(&self) -> [(&'static str, Value<'static>); 21] {
+    pub fn values(&self) -> [(&'static str, Value<'static>); 25] {
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
@@ -204,6 +217,10 @@ impl RunRecord {
             ("next", self.next.map_or(Value::Missing, Value::Category)),
             ("margin", n(self.margin)),
             ("heuristic_margin", n(self.heuristic_margin)),
+            ("epoch", u(self.epoch)),
+            ("train_loss", n(self.train_loss)),
+            ("val_metric", n(self.val_metric)),
+            ("wall_ms", n(self.wall_ms)),
         ]
     }
 
@@ -370,6 +387,16 @@ fn strength(kind: &str) -> usize {
 /// the model's next `RunStarted`) holds its whole job's verdict, instead of only the job's
 /// last row seeing it. The verdict record also carries the job's `margin` ([`job_margins`]).
 ///
+/// A run with a training curve (`LedgerRow::curve`, from the first of its rows that has one:
+/// they share it) has one `EpochEnd` record per point (a repeated epoch once, at most 40),
+/// carrying the `RunStarted`'s config and heuristic plus the point's raw `epoch`,
+/// `train_loss`, `val_metric` and `wall_ms`, at strictly increasing timestamps strictly
+/// between its `RunStarted` and its verdict, placed by the point's share of the run's wall
+/// time (else of its epoch count). The `RunStarted` never moves for them (the Mind reads its
+/// `dt`, which must not depend on its own run's curve): the verdict (and `Beat`) moves up to
+/// `points + 1` ms past the last row instead. So no decision point sees its own run's curve,
+/// and every later one of the model sees it as history.
+///
 /// The heuristic fields are causal: each run's come from [`outcomes_from_rows`] over the rows
 /// strictly before its job's first row (all kinds, so corrections count only once they
 /// happened), minus rows of its own job. One pass over the history per distinct timestamp:
@@ -461,9 +488,13 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             .flatten();
         let h = heuristic(hist, &history.2, label.as_ref().unwrap_or(&lead.features));
         let rows_of = || job.iter().map(|&i| runs[i].row);
+        let curve = curve_of(rows_of());
+        let n = curve.len() as i64;
         let at = cursor.entry(first.model.as_str()).or_insert(i64::MIN);
         let start_ts = (first.row.ts_ms - 1).max(*at);
-        let done_ts = last.row.ts_ms.max(start_ts);
+        // The epochs need room strictly inside the run: the verdict moves, never the decision
+        // point (its timestamp, read through `dt`, must not depend on its own run's curve).
+        let done_ts = last.row.ts_ms.max(start_ts + if n > 0 { n + 1 } else { 0 });
         *at = done_ts;
         let gpu_minutes = rows_of().filter_map(|r| r.gpu_minutes).reduce(f64::max);
         let mut started = RunRecord {
@@ -503,10 +534,62 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             margin: None,
             ..done.clone()
         });
-        out.extend([started, done]);
+        let epochs = epoch_times(&curve, start_ts, done_ts);
+        let epoch_ends = curve.iter().zip(epochs).map(|(p, ts_ms)| RunRecord {
+            ts_ms,
+            kind: EPOCH_END,
+            next: None,
+            epoch: Some(p.epoch),
+            train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
+            val_metric: p.val_metric.filter(|v| v.is_finite()),
+            wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
+            ..started.clone()
+        });
+        out.push(started.clone());
+        out.extend(epoch_ends);
+        out.push(done);
         out.extend(beat);
     }
     out
+}
+
+/// The in-flight kind: one per point of a run's training curve.
+pub const EPOCH_END: &str = "EpochEnd";
+
+/// A run's training curve: the first of its rows' curves that has a point (a job's rows, one
+/// per capability, share it), one point per epoch (the first of a repeated epoch), at most
+/// [`watt_train_schema::control::MAX_CURVE_POINTS`] ([`thin_curve`]).
+fn curve_of<'a>(rows: impl Iterator<Item = &'a LedgerRow>) -> Vec<CurvePoint> {
+    let mut rows = rows;
+    let Some(row) = rows.find(|r| !r.curve.is_empty()) else {
+        return Vec::new();
+    };
+    let mut points = row.curve.clone();
+    points.dedup_by_key(|p| p.epoch);
+    thin_curve(&points)
+}
+
+/// The timestamps of `curve`'s epochs, strictly increasing and strictly between `start` and
+/// `done` (which are at least `curve.len() + 1` ms apart): placed at each epoch's share of the
+/// run's wall time (its `wall_secs` over the last point's), else of its epoch count.
+fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
+    let n = curve.len();
+    let total = curve.last().and_then(|p| p.wall_secs).filter(|w| *w > 0.0);
+    let span = (done - start) as f64;
+    let mut prev = start;
+    (0..n)
+        .map(|i| {
+            let share = match (total, curve[i].wall_secs) {
+                (Some(t), Some(w)) if w.is_finite() => (w / t).clamp(0.0, 1.0),
+                _ => (i + 1) as f64 / (n + 1) as f64,
+            };
+            let ts = (start + (share * span).round() as i64)
+                .max(prev + 1)
+                .min(done - (n - i) as i64);
+            prev = ts;
+            ts
+        })
+        .collect()
 }
 
 /// The Meta champion's score per candidate config for `/plan` in shadow (and, after the

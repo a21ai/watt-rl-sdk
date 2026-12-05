@@ -30,6 +30,11 @@ use watt::{ms, occurs, value, Project};
 /// number, so `margin > 0` ⇔ `Beat`), on its verdict. `sum`, not `last`: the tape reads a
 /// missing number as 0, so `last` would read the `Beat` after a winning verdict as 0; a
 /// failed job (no margin) labels 0, as its live path counts it.
+///
+/// `beats_incumbent_in_flight` is the same label judged at every `EpochEnd` of the run (each
+/// point of its training curve, raw): whether early epochs predict the final beat is the
+/// model's to learn, with no stop rule or curve feature written here. Its live path is the
+/// curve-blind heuristic, copied onto each `EpochEnd`.
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
@@ -40,6 +45,13 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             occurs(Kind::Beat)
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
+                .live("heuristic_p_beats"),
+        )
+        .outcome(
+            "beats_incumbent_in_flight",
+            occurs(Kind::Beat)
+                .until(Kind::RunStarted)
+                .at(Kind::EpochEnd)
                 .live("heuristic_p_beats"),
         )
         .outcome(

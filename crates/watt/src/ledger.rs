@@ -10,7 +10,10 @@
 //! (E[chained Elo gain]), the live paths a Meta model must beat, and `heuristic_p_beat` (the
 //! planner's P(promotion), an input only); and the planner's logged `propensity`.
 //! A job's verdict carries its lockbox `margin`; when it is positive (the job beat the
-//! incumbent) a [`Kind::Beat`] event follows right after the verdict.
+//! incumbent) a [`Kind::Beat`] event follows right after the verdict. A run with a training
+//! curve has one [`Kind::EpochEnd`] per curve point strictly between its `RunStarted` and its
+//! verdict (which moves up to `points + 1` ms past its last row to make room): raw in-flight
+//! signal, never visible at its own decision point.
 //!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
 //! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
@@ -34,6 +37,9 @@ pub enum Kind {
     /// baseline, for a first model), direction-signed, is positive. Appended last: the other
     /// indices never move.
     Beat,
+    /// One point of the run's training curve (`LedgerRow::curve`), strictly between its
+    /// `RunStarted` and its verdict: the run in flight. Appended last.
+    EpochEnd,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Arch {
@@ -112,6 +118,13 @@ pub struct Run {
     /// earlier jobs, 0 for one without a margin as its label, shrunk toward their mean): the
     /// `margin` head's live path.
     pub heuristic_margin: Option<f64>,
+    /// On an [`Kind::EpochEnd`] only (`None` elsewhere): the curve point's epoch, train loss,
+    /// mean derived val metric over heads (higher is better) and wall time since training
+    /// started (ms). Appended after `heuristic_margin`: the other slots never move.
+    pub epoch: Option<u32>,
+    pub train_loss: Option<f64>,
+    pub val_metric: Option<f64>,
+    pub wall_ms: Option<f64>,
 }
 
 /// The variant of `C` named `name` (a [`RunRecord`] category), else `other`.
@@ -146,6 +159,10 @@ impl From<&RunRecord> for Run {
             next: r.next.and_then(NextConfig::from_name),
             margin: r.margin,
             heuristic_margin: r.heuristic_margin,
+            epoch: r.epoch,
+            train_loss: r.train_loss,
+            val_metric: r.val_metric,
+            wall_ms: r.wall_ms,
         }
     }
 }
@@ -195,6 +212,8 @@ pub fn main(
 /// rest are held. Odd days log a planner propensity (an exploring sweep's draw). Scored rows
 /// carry Mission Control's chained `intelligence_elo` (the model's Elo at its last promotion
 /// plus the candidate's lockbox Elo gain over the incumbent); promotions score 0.71 to 0.73.
+/// Every row but the failed ones carries its job's training curve, one point per epoch (a
+/// minute each; the val metric ends at the row's score), the even days with wall times.
 #[must_use]
 pub fn synthetic() -> Vec<LedgerRow> {
     use watt_rl_sdk::schema::TrainJobSpec;
@@ -245,6 +264,20 @@ pub fn synthetic() -> Vec<LedgerRow> {
                 r.score = Some(score);
                 r.incumbent_score = Some(0.70);
                 r.intelligence_elo = Some(candidate);
+            }
+            if let Some(score) = r.score {
+                let epochs = 8 + u32::try_from(step).unwrap_or(0);
+                r.curve = (1..=epochs)
+                    .map(|e| {
+                        let left = f64::from(epochs - e);
+                        watt_rl_sdk::wire::CurvePoint {
+                            epoch: e,
+                            train_loss: 0.5 + 0.1 * left,
+                            val_metric: Some(score - 0.01 * left),
+                            wall_secs: (d % 2 == 0).then_some(60.0 * f64::from(e)),
+                        }
+                    })
+                    .collect();
             }
             r.job_spec = Some(job.to_json());
             r.hardware = Some(if m == 2 { "m3-max" } else { "rtx4090" }.into());
