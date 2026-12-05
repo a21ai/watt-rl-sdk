@@ -2231,9 +2231,23 @@ fn audit(args: &[String]) -> Result<String, String> {
     let body = if let Some(job) = job.filter(|_| opt(args, "--eval").is_none()) {
         // `runs` shows run ids as `job-<id>`.
         let job = job.strip_prefix("job-").unwrap_or(&job);
-        // A packed job's candidate: a run id `<job>#<candidate>` or `--candidate NAME`.
+        // A packed job's candidate: a run id `<run>#<candidate>` (its job id from the
+        // project's ledger, when `audit <project> <run>`) or `--candidate NAME`.
+        let mapped;
         let (job, cand) = match job.split_once('#') {
-            Some((j, c)) => (j, Some(c.to_string())),
+            Some((j, c)) => {
+                mapped = positional(args)
+                    .first()
+                    .filter(|p| **p != job)
+                    .and_then(|p| get(&format!("/v1/projects/{p}/experiments")).ok())
+                    .and_then(|t| parse_ledger_rows(&t).ok())
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .find(|r| r.run_id.as_deref() == Some(job))
+                            .and_then(|r| r.job_id)
+                    });
+                (mapped.as_deref().unwrap_or(j), Some(c.to_string()))
+            }
             None => (job, opt(args, "--candidate")),
         };
         let q = cand
