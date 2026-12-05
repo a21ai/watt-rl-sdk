@@ -1318,6 +1318,44 @@ mod plan {
     }
 
     #[test]
+    fn only_the_student_distills_in_a_packed_job() {
+        use crate::meta::{pack, PlannedJob};
+        let d = dataset();
+        let base = base_job(&d, Some(50_000));
+        let plan = plan_with(
+            &base,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some("r2://bucket/teacher.wrl6"),
+                ..PlanInputs::default()
+            },
+        );
+        let student = plan
+            .iter()
+            .find(|p| Feature::of(&p.job) == Some(Feature::Distill))
+            .expect("a student");
+        let others: Vec<&PlannedJob> = plan
+            .iter()
+            .filter(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none())
+            .take(2)
+            .collect();
+        // The student first: before the fix it became the base and every candidate distilled.
+        let picked = [student, others[0], others[1]];
+        let packed = pack(&picked).expect("packs");
+        let jobs = packed.candidate_jobs();
+        let distilling = jobs
+            .iter()
+            .filter(|j| j.wt02.as_ref().unwrap().distill_from.is_some())
+            .count();
+        assert_eq!(distilling, 1, "only the student distills");
+        assert!(
+            packed.wt02.as_ref().unwrap().distill_from.is_none(),
+            "the base distills from nothing"
+        );
+    }
+
+    #[test]
     fn a_sixteen_slot_sweep_selects_distinct_configs_and_packs() {
         use crate::meta::{pack, select_logged, trains_as, SweepBudget};
         let d = dataset();

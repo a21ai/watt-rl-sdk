@@ -1355,6 +1355,27 @@ pub fn pack(planned: &[&PlannedJob]) -> Option<TrainJobSpec> {
     if !(2..=crate::MAX_PACKED_CANDIDATES).contains(&k) {
         return None;
     }
+    // The base is the first job that distills from nothing: overrides can set `distill_from`
+    // but never clear it, so a student as the base would make every candidate distill.
+    let lead = planned
+        .iter()
+        .position(|p| {
+            p.job
+                .wt02
+                .as_ref()
+                .is_some_and(|c| c.distill_from.is_none())
+        })
+        .unwrap_or(0);
+    let mut order: Vec<&PlannedJob> = Vec::with_capacity(k);
+    order.push(planned[lead]);
+    order.extend(
+        planned
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != lead)
+            .map(|(_, p)| *p),
+    );
+    let planned = order.as_slice();
     let first = &planned.first()?.job;
     let base = first.wt02.as_ref()?;
     let mut candidates = Vec::with_capacity(k);
