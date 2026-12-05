@@ -297,7 +297,9 @@ pub fn champion(spec: &ProjectSpec, hier: Option<(usize, usize)>) -> Vec<u8> {
         ));
         tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
     }
-    let mut extra = Vec::new();
+    let mut schema = String::new();
+    watt_rl_sdk::schema::json::push_esc(&mut schema, &spec.input_schema().to_json());
+    let mut extra = vec![(key::INPUT_SCHEMA.to_string(), schema)];
     if let Some((hg, hb)) = hier {
         extra.push((key::MEMORY.to_string(), key::MEMORY_HIER.to_string()));
         for (t, n, seed) in [(key::GROUP, hg, 30), (key::GLOBAL, hb, 40)] {

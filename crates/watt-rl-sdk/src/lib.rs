@@ -27,7 +27,6 @@ mod events;
 mod head_ext;
 mod hier;
 mod math;
-mod meta;
 pub mod meta_rank;
 pub mod mind;
 mod multihead;
@@ -55,9 +54,6 @@ pub use env::{
 };
 pub use events::EventInput;
 pub use math::{binary_prob, symexp};
-pub use meta::{
-    append_input_trailer, checkpoint_input_schema, split_input_trailer, PolicyMetadata,
-};
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};

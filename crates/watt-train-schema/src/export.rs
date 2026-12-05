@@ -45,10 +45,7 @@
 //!   `p_<choice>`, propensities, `chosen`) has no column. Train on
 //!   `ColumnMap::new(&spec.input_schema(), &tape_schema).gather(record_features, input)`.
 //!   Store the schema in the checkpoint: metadata [`INPUT_SCHEMA`] = `InputSchema::to_json()`
-//!   (safetensors), or for a `WRL6` payload the [`INPUT_SCHEMA_TRAILER`] block. A checkpoint
-//!   without it (written before) reads its layout from the spec of its `spec_version`
-//!   (`EventSchema::input_schema_for`: a checkpoint whose input is the whole tape slot,
-//!   `events.obs_dim`, reads the slot layout with the target slots left `0`).
+//!   (safetensors); loaders refuse a checkpoint without it.
 //! - **Act mask** (champion-wide): metadata [`ACT_MASK`] = [`ACT_MASK_DECISION`] zeroes, on
 //!   every non-global event whose kind is an act's decision `kind`, that act's own choice
 //!   columns (its `field`, or every factor field) in the model input before anything reads
@@ -170,10 +167,6 @@ pub fn fuse_weight(t: &str) -> String {
 /// Metadata: the model's input schema, `InputSchema::to_json()` of
 /// [`crate::input::InputSchema`] (docs/INPUT_LAYOUT.md). Loaders prefer it over the spec.
 pub const INPUT_SCHEMA: &str = "input_schema";
-
-/// `WRL6` checkpoints (no metadata map): the [`INPUT_SCHEMA`] JSON as a trailer after the
-/// payload and before the `WMD1` footer: `payload ++ json ++ u32 LE len(json) ++ b"WIS1"`.
-pub const INPUT_SCHEMA_TRAILER: [u8; 4] = *b"WIS1";
 
 /// Metadata: the act mask ([`ACT_MASK_DECISION`]; absent = no mask).
 pub const ACT_MASK: &str = "act_mask";

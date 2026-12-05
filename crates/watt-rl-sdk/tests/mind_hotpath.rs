@@ -140,7 +140,7 @@ fn champion(hidden: usize, scale: f32) -> Vec<u8> {
         0.0,
     )
     .unwrap()
-    .to_safetensors_bytes(0)
+    .to_safetensors_bytes(&spec().input_schema())
 }
 
 fn row(i: i64, entities: u64) -> Row {
@@ -179,7 +179,7 @@ fn handles_heads_hot_swap_and_ring() {
     mind.observe(&r).unwrap();
     assert!((mind.p(alert, 1).unwrap() - p1).abs() > 1e-7);
     // Hot swap restarts state.
-    let g = mind.install(&spec(), &champion(8, -0.8), None).unwrap();
+    let g = mind.install(&spec(), &champion(8, -0.8)).unwrap();
     assert_eq!(mind.generation(), g);
     mind.observe(&row(1, 10)).unwrap();
     assert!(mind.p(alert, 2).is_none(), "states restart on install");

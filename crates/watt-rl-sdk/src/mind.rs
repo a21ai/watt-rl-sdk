@@ -39,7 +39,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use watt_train_schema::export as key;
-use watt_train_schema::input::{ColumnMap, InputSchema, ObsMask};
+use watt_train_schema::input::{ColumnMap, ObsMask};
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{EventSchema, ProjectSpec};
 
@@ -50,8 +50,7 @@ use crate::head_ext::{self, Monotone};
 use crate::hier::{self, Hier, Tier};
 use crate::math::binary_prob;
 use crate::math::symexp;
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, POLICY_V6_MAGIC};
+use crate::multihead::DecisionHead;
 use crate::policy::{MinGruState, PolicyError};
 use crate::runtime::{RuntimePolicy, RuntimeState};
 
@@ -79,8 +78,7 @@ pub const fn tenant_id(entity: u64) -> u32 {
 /// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in spec order (bool 2, number
 /// `max(1, quantiles)`, act its width, rank 1), its input schema
 /// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata such as `scope.{k}`
-/// (an empty `input_schema` entry writes none: a checkpoint from before the key). `memory =
-/// hier` in `extra` adds a group tier (hidden 4, no global tier). `event_tokens = 1` in
+/// `memory = hier` in `extra` adds a group tier (hidden 4, no global tier). `event_tokens = 1` in
 /// `extra` adds event tokens (`event.*`: type, `dt` and, for a spec with a text field, text
 /// terms; no entity term; not with `memory = hier`).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
@@ -165,17 +163,8 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         spec.head_names().join(","),
         kinds.join(",")
     );
-    let legacy = extra
-        .iter()
-        .any(|(k, v)| k == key::INPUT_SCHEMA && v.is_empty());
-    if !legacy {
-        hdr.push_str(",\"");
-        hdr.push_str(key::INPUT_SCHEMA);
-        hdr.push_str("\":\"");
-        watt_train_schema::json::push_esc(&mut hdr, &spec.input_schema().to_json());
-        hdr.push('"');
-    }
-    for (k, v) in extra.iter().filter(|(k, _)| k != key::INPUT_SCHEMA) {
+    crate::deltanet::push_input_schema(&mut hdr, &spec.input_schema());
+    for (k, v) in extra {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
     hdr.push_str(&tiers);
@@ -421,11 +410,7 @@ impl Champion {
 
 /// The champion's `act_mask` metadata: `true` for `"decision"`, `false` when absent.
 fn act_mask(bytes: &[u8]) -> Result<bool, PolicyError> {
-    let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
-    if payload.starts_with(&POLICY_V6_MAGIC) {
-        return Ok(false);
-    }
-    let (h, _) = split_safetensors(payload)?;
+    let (h, _) = split_safetensors(bytes)?;
     match h.meta.get(key::ACT_MASK).map(String::as_str) {
         None => Ok(false),
         Some(key::ACT_MASK_DECISION) => Ok(true),
@@ -570,7 +555,7 @@ impl Shard {
         self.ch = Some(Arc::clone(ch));
         self.cw = ch.cache_width;
         self.clock = Clock::new(cap);
-        self.states = (0..cap).map(|_| p.new_state(1)).collect();
+        self.states = (0..cap).map(|_| p.new_state()).collect();
         self.last_ts = vec![0; cap];
         self.cache = vec![f32::NAN; cap * self.cw];
         self.tape = vec![0.0; ch.tape_dim];
@@ -578,7 +563,7 @@ impl Shard {
         self.emb = Vec::with_capacity(emb_dim);
         self.scratch = vec![0.0; width];
         self.fuse = vec![0.0; if ch.hier.is_some() { p.hidden() } else { 0 }];
-        self.cand = vec![p.new_state(1)];
+        self.cand = vec![p.new_state()];
         self.cand_cache = vec![f32::NAN; self.cw];
     }
 
@@ -714,7 +699,7 @@ pub struct Mind {
 
 impl Mind {
     /// A runtime fed events of `serving` (the spec whose tape layout events are encoded in:
-    /// the project's current one) serving `champion` (SDK safetensors or WRL6) trained on
+    /// the project's current one) serving `champion` (SDK safetensors) trained on
     /// `champion_spec` (the spec of its `spec_version`; the heads come from it), holding at
     /// most `max_entities` entity states (and as many group tier states). Each event is
     /// gathered into the champion's input by field name ([`ColumnMap`]); an event of a kind
@@ -730,7 +715,7 @@ impl Mind {
     ) -> Result<Self, PolicyError> {
         let heads = Self::heads_of(champion_spec)?;
         let tape = serving.events.clone();
-        let mut first = Self::build(&heads, champion_spec, &tape, champion, None)?;
+        let mut first = Self::build(&heads, champion_spec, &tape, champion)?;
         first.generation = 1;
         let cap = max_entities.div_ceil(SHARDS).max(1);
         Ok(Self {
@@ -786,14 +771,6 @@ impl Mind {
         Ok(heads)
     }
 
-    fn load(bytes: &[u8], loops: Option<u8>) -> Result<RuntimePolicy, PolicyError> {
-        let (mut p, _) = RuntimePolicy::from_bytes_verified(bytes, 0, 0, false)?;
-        if let (RuntimePolicy::MultiHead(m), Some(n)) = (&mut p, loops) {
-            m.loops = n.max(1);
-        }
-        Ok(p)
-    }
-
     /// Load, check against the heads and input layout of `spec` (the champion's own), map the
     /// serving `tape` onto its input and plan a champion (generation `0`).
     fn build(
@@ -801,11 +778,9 @@ impl Mind {
         spec: &ProjectSpec,
         tape: &EventSchema,
         bytes: &[u8],
-        loops: Option<u8>,
     ) -> Result<Champion, PolicyError> {
-        let policy = Self::load(bytes, loops)?;
+        let (policy, input) = RuntimePolicy::from_bytes(bytes, 0)?;
         Self::check(heads, &policy)?;
-        let input = Self::input_schema(spec, bytes, policy.input_dim())?;
         let widths: Vec<usize> = (0..heads.len())
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
@@ -883,24 +858,6 @@ impl Mind {
         })
     }
 
-    /// The champion's input layout: the schema its checkpoint carries, else (a checkpoint
-    /// written before) its own spec's ([`EventSchema::input_schema_for`]).
-    fn input_schema(
-        spec: &ProjectSpec,
-        bytes: &[u8],
-        input_dim: usize,
-    ) -> Result<InputSchema, PolicyError> {
-        let bad = PolicyError::InvalidShape;
-        match crate::meta::checkpoint_input_schema(bytes)? {
-            Some(s) if s.dim as usize == input_dim => Ok(s),
-            Some(s) => Err(bad(format!(
-                "checkpoint input_schema is {} wide, its input {input_dim}",
-                s.dim
-            ))),
-            None => spec.events.input_schema_for(input_dim).map_err(bad),
-        }
-    }
-
     fn check(heads: &[HeadMeta], p: &RuntimePolicy) -> Result<(), PolicyError> {
         if p.num_heads() != heads.len() {
             return Err(PolicyError::InvalidShape(format!(
@@ -934,24 +891,18 @@ impl Mind {
 
     /// Swap in a new champion trained on `champion_spec` (every entity state restarts; replay
     /// recent events with [`Self::warm`]). Its input layout may differ from the serving
-    /// champion's (it is gathered by name); its heads must be the same. `loops` is the champion
-    /// manifest's loop count for WRL6 checkpoints.
+    /// champion's (it is gathered by name); its heads must be the same.
     ///
     /// # Errors
     /// A bad checkpoint, one that does not match `champion_spec`, or a changed head set (build
     /// a new `Mind` for that).
-    pub fn install(
-        &self,
-        champion_spec: &ProjectSpec,
-        bytes: &[u8],
-        loops: Option<u8>,
-    ) -> Result<u64, PolicyError> {
+    pub fn install(&self, champion_spec: &ProjectSpec, bytes: &[u8]) -> Result<u64, PolicyError> {
         if Self::heads_of(champion_spec)? != self.heads {
             return Err(PolicyError::InvalidShape(
                 "the new champion's heads differ from the serving ones: build a new Mind".into(),
             ));
         }
-        let mut ch = Self::build(&self.heads, champion_spec, &self.tape, bytes, loops)?;
+        let mut ch = Self::build(&self.heads, champion_spec, &self.tape, bytes)?;
         let mut w = self
             .champion
             .write()

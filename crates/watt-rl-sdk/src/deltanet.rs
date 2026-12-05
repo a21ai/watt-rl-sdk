@@ -263,8 +263,6 @@ pub struct DeltaNetPolicy {
     pub num_layers: usize,
     pub symlog_critic: bool,
     pub critic_bins: usize,
-    /// Optional schema hash from SafeTensors `__metadata__` (`0` if absent).
-    pub schema_hash: u64,
     /// 3:1 Hybrid Sliding-Window Attention stride (`0` = pure DeltaNet; layer `l` is SWA iff `(l + 1) % attn_every == 0`).
     pub attn_every: usize,
     /// Sliding-Window Attention KV window length (`0` when disabled, else `1..=256`).
@@ -362,30 +360,6 @@ impl DeltaNetPolicy {
         DeltaNetState::for_policy(self)
     }
 
-    /// Quick sniff check for `watt-train` `deltanet-safetensors` payloads (no allocations).
-    #[must_use]
-    pub fn looks_like_safetensors(bytes: &[u8]) -> bool {
-        if bytes.len() < 16 {
-            return false;
-        }
-        let header_len = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) as usize;
-        if !(2..=16 * 1024 * 1024).contains(&header_len) {
-            return false;
-        }
-        if 8usize.saturating_add(header_len) > bytes.len() {
-            return false;
-        }
-        let Ok(hdr) = std::str::from_utf8(&bytes[8..8 + header_len]) else {
-            return false;
-        };
-        let trimmed = hdr.trim_start();
-        trimmed.starts_with('{')
-            && trimmed.contains("\"__metadata__\"")
-            && trimmed.contains("\"deltanet\"")
-    }
-
     /// Load a `watt-train` `deltanet-safetensors` checkpoint (`format: "deltanet-safetensors"`).
     ///
     /// Transposes weight matrices from `[in_dim, out_dim]` to `[out_dim, in_dim]` once at load
@@ -428,11 +402,6 @@ impl DeltaNetPolicy {
             .get("critic_bins")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(if symlog_critic { 41 } else { 1 });
-        let schema_hash = parsed
-            .meta
-            .get("schema_hash")
-            .map(|s| parse_hex_or_dec_u64(s))
-            .unwrap_or(0);
         let attn_every = parsed
             .meta
             .get("attn_every")
@@ -873,7 +842,6 @@ impl DeltaNetPolicy {
             num_layers,
             symlog_critic,
             critic_bins,
-            schema_hash,
             attn_every,
             attn_window,
             moe_experts,
@@ -1736,6 +1704,15 @@ pub(crate) fn split_safetensors(bytes: &[u8]) -> Result<(ParsedHeader, &[u8]), P
     ))
 }
 
+/// Append `,"input_schema":"<escaped json>"` to a safetensors `__metadata__` header.
+pub(crate) fn push_input_schema(hdr: &mut String, s: &watt_train_schema::input::InputSchema) {
+    hdr.push_str(",\"");
+    hdr.push_str(watt_train_schema::export::INPUT_SCHEMA);
+    hdr.push_str("\":\"");
+    watt_train_schema::json::push_esc(hdr, &s.to_json());
+    hdr.push('"');
+}
+
 pub(crate) fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut dst = vec![0.0f32; rows * cols];
     for r in 0..rows {
@@ -1771,15 +1748,6 @@ pub(crate) fn parse_meta_usize(
     })?;
     raw.parse::<usize>()
         .map_err(|e| PolicyError::Parse(format!("invalid __metadata__.{key}='{raw}': {e}")))
-}
-
-fn parse_hex_or_dec_u64(s: &str) -> u64 {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).unwrap_or(0)
-    } else {
-        t.parse::<u64>().unwrap_or(0)
-    }
 }
 
 pub(crate) fn read_f32_tensor(
@@ -1902,12 +1870,26 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
     Ok(ParsedHeader { meta, tensors })
 }
 
+/// An input schema of `dim` columns with no named fields (test checkpoints).
+#[cfg(test)]
+pub(crate) fn test_schema(dim: usize) -> watt_train_schema::input::InputSchema {
+    watt_train_schema::input::InputSchema {
+        kinds: Vec::new(),
+        fields: Vec::new(),
+        dim: dim as u32,
+        emb_dim: 0,
+    }
+}
+
 /// Test-only writer: `watt-train` produces these files; the SDK only reads them.
 #[cfg(test)]
 impl DeltaNetPolicy {
     /// Serialize this [`DeltaNetPolicy`] back to canonical `watt-train` `deltanet-safetensors` bytes.
     #[must_use]
-    pub fn to_safetensors_bytes(&self) -> Vec<u8> {
+    pub fn to_safetensors_bytes(
+        &self,
+        input_schema: &watt_train_schema::input::InputSchema,
+    ) -> Vec<u8> {
         let pd = self.proj_dim();
         let tab_dim = self.obs_dim.saturating_sub(self.mm_dim);
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -2096,9 +2078,7 @@ impl DeltaNetPolicy {
             self.symlog_critic,
             self.critic_bins
         );
-        if self.schema_hash != 0 {
-            let _ = write!(hdr, ",\"schema_hash\":\"0x{:016x}\"", self.schema_hash);
-        }
+        push_input_schema(&mut hdr, input_schema);
         if self.moe_experts > 0 {
             let _ = write!(
                 hdr,
@@ -2288,7 +2268,6 @@ mod tests {
             num_layers: 1,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0xDEAD_BEEF,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2331,14 +2310,12 @@ mod tests {
             halting: None,
         };
 
-        let st_bytes = pol.to_safetensors_bytes();
-        assert!(DeltaNetPolicy::looks_like_safetensors(&st_bytes));
+        let st_bytes = pol.to_safetensors_bytes(&test_schema(pol.obs_dim));
         let loaded = DeltaNetPolicy::from_safetensors_bytes(&st_bytes).unwrap();
         assert_eq!(loaded.obs_dim, obs_dim);
         assert_eq!(loaded.hidden, hidden);
         assert_eq!(loaded.n_heads, n_heads);
         assert_eq!(loaded.num_layers, 1);
-        assert_eq!(loaded.schema_hash, 0xDEAD_BEEF);
 
         // Run 5 sequential steps and verify bit-close parity against watt-train reference!
         let mut st_loaded = loaded.new_state();
@@ -2407,7 +2384,6 @@ mod tests {
             num_layers: 1,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0xDEAD_BEEF,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2471,7 +2447,10 @@ mod tests {
         half.halting = Some(mk(0.0));
         assert_eq!(run(&half), 1);
 
-        let back = DeltaNetPolicy::from_safetensors_bytes(&sure.to_safetensors_bytes()).unwrap();
+        let back = DeltaNetPolicy::from_safetensors_bytes(
+            &sure.to_safetensors_bytes(&test_schema(sure.obs_dim)),
+        )
+        .unwrap();
         assert_eq!(back.halting, sure.halting);
     }
 
@@ -2511,7 +2490,6 @@ mod tests {
             num_layers: 1,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0xDEAD_BEEF,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2617,7 +2595,6 @@ mod tests {
             num_layers: 1,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0xDEAD_BEEF,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2693,7 +2670,7 @@ mod tests {
             dt_b: vec![0.01; hidden],
             txt_w: Vec::new(),
         });
-        let bytes = with_ev.to_safetensors_bytes();
+        let bytes = with_ev.to_safetensors_bytes(&test_schema(with_ev.obs_dim));
         let back = DeltaNetPolicy::from_safetensors_bytes(&bytes).expect("roundtrip");
         assert_eq!(back.event, with_ev.event);
         let mut c = back.new_state();
@@ -2749,7 +2726,6 @@ mod tests {
             num_layers: 2,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0x9944,
             attn_every,
             attn_window,
             moe_experts,
@@ -2804,7 +2780,7 @@ mod tests {
         };
 
         // Round-trip through SafeTensors binary format
-        let bytes = pol.to_safetensors_bytes();
+        let bytes = pol.to_safetensors_bytes(&test_schema(pol.obs_dim));
         let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
         assert_eq!(loaded.attn_every, 2);
         assert_eq!(loaded.attn_window, 3);
@@ -2940,7 +2916,6 @@ mod tests {
             num_layers,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0xABCD_EF01,
             attn_every: 4,
             attn_window: 4,
             moe_experts,
@@ -2985,7 +2960,7 @@ mod tests {
             halting: None,
         };
 
-        let bytes = pol.to_safetensors_bytes();
+        let bytes = pol.to_safetensors_bytes(&test_schema(pol.obs_dim));
         let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
         assert!(loaded.moe_shared_expert);
         assert_eq!(

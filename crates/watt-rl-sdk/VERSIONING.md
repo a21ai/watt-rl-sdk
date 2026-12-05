@@ -2,15 +2,12 @@
 
 ## 1. Crate SemVer (`MAJOR.MINOR.PATCH`)
 - **`PATCH` (`0.7.x`):** Bug fixes, SIMD/perf improvements, docs, internal refactors. **100% API and binary compatible.**
-- **`MINOR` (`0.x.0`):** New additive APIs, new optional modules, new backward-compatible metadata footers (e.g. `WMD1`). **Never breaks existing binary weights or tapes.**
+- **`MINOR` (`0.x.0`):** New APIs and modules, or a breaking change on the `0.x` line (a removed checkpoint format is announced in `CHANGELOG.md`).
 - **`MAJOR` (`x.0.0`):** Breaking Rust API changes only.
 
-## 2. Binary Format Versioning Rule (Strict)
-Binary magic headers (`WRL6`, `WT02`, `WRS1`, `WMD1`) are **decoupled from crate SemVer**:
-1. **Do NOT bump a binary file format version** for non-breaking SDK upgrades, new Python trainers, or optional metadata additions.
-2. **Only mint a new binary format magic** when an irreconcilable breaking tensor or record layout change is required.
-3. **Backward-compatible decoding is mandatory:** Every new `watt-rl-sdk` release must continue reading all previously deployed binary formats (`WRL6`, raw PufferLib `.bin`, `WT02`, `WRS1`) cleanly so rolling-update pods never fail `/readyz` against existing PVCs.
-4. **Non-breaking extensibility via trailing footers (`WMD1`):** Optional self-describing metadata (shape, `git_sha`, `val_score`, `dataset_hash`, `schema_hash`, SDK sub-version) is appended as a 56-byte trailing footer checked from EOF — older raw `.bin` / `.wrl6` readers ignore it or strip it cleanly, and new readers auto-detect exact shapes & verify `FeatureCodec::schema_hash()` without sidecar JSON files.
+## 2. Binary Formats
+- **Checkpoints:** safetensors only (`__metadata__.arch` `mingru` or `deltanet`), each carrying its `input_schema`. Optional metadata keys are additive; unknown keys are ignored. The retired `WRL6` payload and `WMD1` footer are refused, with no fallback: re-export through the trainer.
+- **Tapes:** `WT02` records, `WRS1` summaries. Mint a new magic only for an irreconcilable record layout change.
 
 ## 3. Distribution & Companion Crate Alignment
 - Canonical git mirror: `gitlab.com/twetch/watt.git` (tagged `watt-rl-sdk-vX.Y.Z` for every release) + synced to `github.com/a21ai/watt.git`.

@@ -336,11 +336,7 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // today's `schema_hash` (`next` removed from `Run`; the fixture adds it back as Gen 2 had
     // it: with the old `schema_hash` 6be55d7d02ad4114 it is 0480146cbaaa57ed again).
     assert_eq!(gen2.version_id(), "f8f835d096a7c267");
-    let legacy = (
-        watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
-        String::new(),
-    );
-    let champion = synthetic_champion(&gen2, &[legacy]);
+    let champion = synthetic_champion(&gen2, &[]);
 
     // Reference: the champion on its own 29-slot layout, slots copied by name by hand.
     let old_slots = |r: &Run| -> Option<(u16, Vec<f32>)> {

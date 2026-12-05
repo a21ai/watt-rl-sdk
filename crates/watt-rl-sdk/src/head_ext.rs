@@ -1,12 +1,11 @@
 //! Optional head extensions of a champion export ([`watt_train_schema::export`]): quantile
 //! levels, action-conditioned Q + V, and calibration temperature. Read once at
-//! load; a checkpoint without them (or a `WRL6` one) yields all-`None` extensions.
+//! load; a checkpoint without them yields all-`None` extensions.
 
 use watt_train_schema::export as key;
 
 use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, POLICY_V6_MAGIC};
+use crate::multihead::DecisionHead;
 use crate::policy::PolicyError;
 
 /// How raw quantile outputs become non-crossing quantiles.
@@ -60,11 +59,7 @@ pub struct HeadExt {
 /// A malformed extension (bad shape, unknown value, non-positive temperature).
 pub fn parse(bytes: &[u8], hidden: usize, widths: &[usize]) -> Result<Vec<HeadExt>, PolicyError> {
     let mut out = vec![HeadExt::default(); widths.len()];
-    let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
-    if payload.starts_with(&POLICY_V6_MAGIC) {
-        return Ok(out);
-    }
-    let (parsed, blob) = split_safetensors(payload)?;
+    let (parsed, blob) = split_safetensors(bytes)?;
     let t = &parsed.tensors;
     let bad = |k: usize, m: String| PolicyError::InvalidShape(format!("head {k}: {m}"));
     let linear = |k: usize, w: &str, b: &str, n: usize| -> Result<DecisionHead, PolicyError> {

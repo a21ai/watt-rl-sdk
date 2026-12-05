@@ -3,12 +3,10 @@
 //! Shared schema for the keyless R2 Champion Registry (`r2://<project>/champion/manifest.json`)
 //! so ANY training producer (local Mac research, `[Autopilot]`, `Protein` `SweepRunner`, or
 //! `OpenEvolve` anywhere) can publish a lockbox-verified champion and ANY prod runtime (local
-//! macOS or k8s container) can verify `sha256` + `WMD1` `schema_hash` and hot-reload atomically
+//! macOS or k8s container) can verify `sha256` + size and hot-reload atomically
 //! with zero code changes, zero CI rebuilds, and zero pod restarts.
 
 use std::fmt::Write as _;
-
-use crate::meta::PolicyMetadata;
 
 /// Canonical object key under `r2://<project>/` for the active champion manifest.
 pub const CHAMPION_MANIFEST_KEY: &str = "champion/manifest.json";
@@ -53,7 +51,8 @@ pub struct ChampionManifest {
     pub generation: u64,
     /// Lowercase 64-character hex SHA-256 of the exact checkpoint bytes stored at `artifact_key`.
     pub sha256: String,
-    /// Expected `WMD1` `PolicyMetadata::schema_hash` (`0` = unchecked/legacy).
+    /// The tape schema hash the champion trained on (written by the publisher; informational,
+    /// the SDK does not check it).
     pub schema_hash: u64,
     /// Relative object key under `r2://<project>/`, e.g. `"champion/gen-12-a1b2c3d4.wrl6"`.
     pub artifact_key: String,
@@ -83,13 +82,6 @@ pub struct ChampionManifest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub arch: Option<String>,
-    /// Typed runtime config: looped recurrent depth the champion was trained with (`v0.9.6`,
-    /// replaces `loops=2` in free-form `notes`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub loops: Option<u8>,
     /// Absolute key of the checkpoint in the fleet bucket (`blobs/sha256/<sha256>`, written
     /// once by the training job). When set it wins over `artifact_key`: Watt publishes the
     /// manifest without copying the bytes (storage rule).
@@ -123,7 +115,6 @@ impl Default for ChampionManifest {
             notes: None,
             model_name: None,
             arch: None,
-            loops: None,
             blob_key: None,
             spec_version: None,
         }
@@ -180,57 +171,16 @@ impl ChampionManifest {
         Ok(())
     }
 
-    /// Verify `wrl6_bytes` against `self.size_bytes`, `self.schema_hash`, and an optional
-    /// runtime `expected_schema_hash` using the trailing `WMD1` [`PolicyMetadata`] footer, or,
-    /// for a raw `watt-train` safetensors checkpoint (no footer), its
-    /// `__metadata__.schema_hash`.
-    ///
-    /// Returns the parsed [`PolicyMetadata`] if a `WMD1` footer was present.
-    pub fn verify_wmd1_schema(
-        &self,
-        wrl6_bytes: &[u8],
-        expected_schema_hash: Option<u64>,
-    ) -> Result<Option<PolicyMetadata>, String> {
-        if self.size_bytes > 0 && wrl6_bytes.len() as u64 != self.size_bytes {
+    /// Verify `bytes` against `self.size_bytes`.
+    pub fn verify_size(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.size_bytes > 0 && bytes.len() as u64 != self.size_bytes {
             return Err(format!(
                 "champion size mismatch: manifest expects {} bytes, got {} bytes",
                 self.size_bytes,
-                wrl6_bytes.len()
+                bytes.len()
             ));
         }
-        let runtime_expected = expected_schema_hash.unwrap_or(0);
-        if runtime_expected != 0 && self.schema_hash != 0 && self.schema_hash != runtime_expected {
-            return Err(format!(
-                "champion manifest schema_hash mismatch: manifest=0x{:016x}, runtime=0x{:016x}",
-                self.schema_hash, runtime_expected
-            ));
-        }
-        let parsed = PolicyMetadata::strip_from(wrl6_bytes).map(|(_, m)| m);
-        let required_hash = if runtime_expected != 0 {
-            runtime_expected
-        } else {
-            self.schema_hash
-        };
-        if required_hash != 0 {
-            let Some(meta) = parsed else {
-                return match crate::MultiHeadPolicy::safetensors_schema_hash(wrl6_bytes) {
-                    h if h == required_hash => Ok(None),
-                    0 => Err(format!(
-                        "champion checkpoint has neither a WMD1 footer nor a safetensors schema_hash to verify schema_hash 0x{required_hash:016x}"
-                    )),
-                    h => Err(format!(
-                        "champion safetensors schema_hash mismatch: checkpoint=0x{h:016x}, expected=0x{required_hash:016x}"
-                    )),
-                };
-            };
-            if meta.schema_hash != required_hash {
-                return Err(format!(
-                    "champion WMD1 schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{required_hash:016x}",
-                    meta.schema_hash
-                ));
-            }
-        }
-        Ok(parsed)
+        Ok(())
     }
 
     /// Zero-dependency JSON serialization.
@@ -269,9 +219,6 @@ impl ChampionManifest {
                 watt_train_schema::json::push_esc(&mut out, v);
                 out.push('"');
             }
-        }
-        if let Some(l) = self.loops {
-            let _ = write!(out, ",\"loops\":{l}");
         }
         for (k, v) in [
             ("blob_key", &self.blob_key),
@@ -316,18 +263,6 @@ impl ChampionManifest {
                 "size_bytes" => m.size_bytes = num(&v)?.parse().map_err(|_| err(&k))?,
                 "published_at_ms" => m.published_at_ms = num(&v)?.parse().map_err(|_| err(&k))?,
                 "lockbox_score" => m.lockbox_score = num(&v)?.parse().map_err(|_| err(&k))?,
-                "loops" => {
-                    m.loops = match v {
-                        Value::Null => None,
-                        v => Some(
-                            num(&v)?
-                                .parse::<u64>()
-                                .map_err(|_| err(&k))?
-                                .try_into()
-                                .unwrap_or(u8::MAX),
-                        ),
-                    };
-                }
                 "sha256" | "artifact_key" | "source" => {
                     let s = opt_str(v)?.ok_or_else(|| err(&k))?;
                     match k.as_str() {
@@ -353,49 +288,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn champion_manifest_zero_dep_json_roundtrip_and_wmd1_check() {
+    fn champion_manifest_zero_dep_json_roundtrip_and_size_check() {
         let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
         let manifest = ChampionManifest {
             generation: 7,
             sha256: sha.to_string(),
             schema_hash: 0xDEAD_BEEF_CAFE_BABE,
             artifact_key: champion_artifact_key(7, sha),
-            size_bytes: 60,
+            size_bytes: 4,
             lockbox_score: 0.8425,
             source: "openevolve".to_string(),
             published_at_ms: 1_760_000_000_000,
             notes: Some("gen-7 beat incumbent by +4.2%".to_string()),
             model_name: Some("Taco Brain".to_string()),
             arch: Some("mingru".to_string()),
-            loops: Some(2),
             blob_key: None,
             spec_version: Some("00ab12cd34ef5678".to_string()),
         };
         assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
         manifest.validate().unwrap();
-
         let json = manifest.to_json();
-        let decoded = ChampionManifest::from_json(&json).unwrap();
-        assert_eq!(decoded, manifest);
-
-        // Verify WMD1 schema check passes with matching footer and rejects mismatched schema_hash
-        let mut bytes = vec![1u8, 2, 3, 4];
-        let meta = PolicyMetadata {
-            schema_hash: 0xDEAD_BEEF_CAFE_BABE,
-            ..PolicyMetadata::default()
-        };
-        meta.append_to(&mut bytes);
-        assert_eq!(bytes.len(), 60);
-        let parsed = manifest
-            .verify_wmd1_schema(&bytes, Some(0xDEAD_BEEF_CAFE_BABE))
-            .unwrap()
-            .unwrap();
-        assert_eq!(parsed.schema_hash, 0xDEAD_BEEF_CAFE_BABE);
-
-        // Wrong runtime expected schema_hash -> rejected
-        assert!(manifest
-            .verify_wmd1_schema(&bytes, Some(0x1111_2222_3333_4444))
-            .is_err());
+        assert_eq!(ChampionManifest::from_json(&json).unwrap(), manifest);
+        // A manifest written with the dropped `loops` key still parses (unknown keys skipped).
+        let old = json.replacen('{', "{\"loops\":2,", 1);
+        assert_eq!(ChampionManifest::from_json(&old).unwrap(), manifest);
+        manifest.verify_size(&[1, 2, 3, 4]).unwrap();
+        assert!(manifest.verify_size(&[1, 2, 3]).is_err());
     }
 }
 

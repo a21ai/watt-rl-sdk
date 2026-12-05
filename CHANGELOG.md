@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **Old checkpoint formats deleted** (one migration, no fallback, breaking): checkpoints are
+  safetensors only (`__metadata__.arch` `mingru` or `deltanet`) with an embedded
+  `input_schema`.
+  - `RuntimePolicy::from_bytes(bytes, expected_in_dim) -> Result<(RuntimePolicy, InputSchema),
+    PolicyError>` replaces `from_bytes_verified`. A file without `input_schema` is refused
+    (`checkpoint has no embedded input_schema; re-export it through the trainer`); anything
+    else is refused (`unsupported checkpoint format: expected safetensors`).
+    `expected_in_dim != 0` still checks the input width. `RuntimePolicy::new_state()` lost its
+    unused `max_entities` argument; `arch_name()` reads `"mingru"`.
+  - `MultiHeadPolicy::to_safetensors_bytes(&InputSchema)` (and the test-only
+    `DeltaNetPolicy` writer) always writes `input_schema`; the `schema_hash` argument and
+    metadata are gone. Files that carry `schema_hash` still load (unknown keys are ignored).
+  - Deleted: `WRL6` (`MultiHeadPolicy::{from_bytes, to_bytes}`, `HeadKind::from_u8`,
+    `POLICY_V6_MAGIC`), the `WMD1` footer (`PolicyMetadata`, `sdk_version_tuple`), the `WIS1`
+    input-schema trailer (`split_input_trailer`, `append_input_trailer`,
+    `export::INPUT_SCHEMA_TRAILER`), `checkpoint_input_schema` (folded into `from_bytes`),
+    `DeltaNetPolicy::{looks_like_safetensors, schema_hash}`, the no-schema fallback
+    (`EventSchema::{slot_input_schema, input_schema_for}`), and the schema-hash checks
+    (`MultiHeadPolicy::safetensors_schema_hash`, `R2ChampionWatcher::with_expected_schema_hash`;
+    `ChampionManifest::verify_wmd1_schema` is now `verify_size`).
+  - `Mind::install(spec, bytes)` lost the `loops` override; `ChampionManifest.loops` is
+    dropped from the wire (old manifests with it still parse). `ChampionManifest.schema_hash`
+    stays on the wire (Mission Control writes it); the SDK no longer checks it.
+  - The keyless champion fetch has one path: `POST /v1/datasets/presign-get`. The 404/405
+    fallback to `GET /v1/datasets/presign?project=&key=` is gone; a failure is an error.
+  - Census: Watt keeps three champions, all safetensors with an embedded schema: Volta gen 6
+    (`80e28246`), Ampere gen 10 (`bd1e91e8`), Meta gen 6 (`aee38b03`). watt-placer gen 4
+    (`WRL6`) is deleted with the old engine, not converted. Ampere gen 9 (teacher, no schema)
+    is not converted: teachers come from the current champion, so a job that references gen 9
+    runs without it. Ops strip `loops` from `watt-ampere/champion/manifest.json`,
+    `history/gen-000009.json` and `history/gen-000010.json` in the same batch.
+  - Other projects (asg-glass, quant, twetch, clip-rl, shreddys-tacos, area21-os) hold or
+    snooze on older SDK lines and do not train on `wip/next`, so this deletion cannot affect
+    them; each gets its checkpoints converted when it migrates.
+
 - **No fallbacks** (breaking): an act head missing a judged scorer's importance sums on a
   block is not judged (`rolling::decide`; no per-origin path, no live sums synthesized from
   the live mean); `rolling::rolling_origins` removed; `TapeRecordRef::decode` requires the

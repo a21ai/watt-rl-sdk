@@ -1,18 +1,10 @@
-//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` `WRL6`/safetensors and `DeltaNet`): one
+//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` and `DeltaNet` safetensors): one
 //! interface the `Mind` serves through, so an architecture change is a champion swap with
 //! **0 heap allocations** on inference.
 
 use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::multihead::MultiHeadPolicy;
 use crate::policy::{MinGruState, PolicyError};
-
-/// `true` for a `watt-train` safetensors payload with `__metadata__.arch == "mingru"`.
-fn is_mingru_safetensors(bytes: &[u8]) -> bool {
-    bytes.get(8..).is_some_and(|b| b.first() == Some(&b'{'))
-        && crate::deltanet::split_safetensors(bytes)
-            .is_ok_and(|(p, _)| p.meta.get("arch").map(String::as_str) == Some("mingru"))
-}
 
 /// Architecture-agnostic reusable inference state (`0` heap allocations after creation).
 #[derive(Debug, Clone)]
@@ -44,8 +36,8 @@ impl RuntimeState {
     }
 }
 
-/// Architecture-agnostic verified policy runtime (`WRL6`/`mingru` safetensors multi-head
-/// `MinGRU`, `deltanet` safetensors) behind one uniform interface.
+/// Architecture-agnostic policy runtime (`mingru` or `deltanet` safetensors) behind one
+/// uniform interface.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimePolicy {
@@ -75,88 +67,43 @@ fn head_dim(
 }
 
 impl RuntimePolicy {
-    /// Auto-detect and strictly verify a binary champion (`WRL6`, `mingru` or `deltanet`
-    /// safetensors).
+    /// Load a `watt-train` safetensors champion (`__metadata__.arch` `mingru` gives
+    /// [`Self::MultiHead`], `deltanet` [`Self::DeltaNet`]) and its embedded input schema
+    /// ([`watt_train_schema::export::INPUT_SCHEMA`]). `expected_in_dim != 0` also checks the
+    /// input width.
     ///
-    /// - `WRL6` checkpoints require a `WMD1` metadata footer.
-    /// - safetensors checkpoints work both with a `WMD1` footer AND as raw `watt-train` files
-    ///   (validating `__metadata__.schema_hash` when present and always enforcing
-    ///   `expected_in_dim`).
-    /// - `_legacy_quantize` is ignored (the set-transformer runtimes were removed); it keeps the
-    ///   signature stable for existing callers.
-    pub fn from_bytes_verified(
+    /// # Errors
+    /// Not a `mingru`/`deltanet` safetensors file, no embedded `input_schema`, an invalid or
+    /// mis-sized schema, an input width other than `expected_in_dim`, or bad tensors.
+    pub fn from_bytes(
         bytes: &[u8],
-        expected_schema_hash: u64,
         expected_in_dim: usize,
-        _legacy_quantize: bool,
-    ) -> Result<(Self, PolicyMetadata), PolicyError> {
-        let (policy, meta) = if let Some((payload, meta)) = PolicyMetadata::strip_from(bytes) {
-            if expected_schema_hash != 0 && meta.schema_hash != expected_schema_hash {
-                return Err(PolicyError::InvalidShape(format!(
-                    "RuntimePolicy schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
-                    meta.schema_hash, expected_schema_hash
-                )));
-            }
-            let policy = if payload.len() >= 4 && payload[0..4] == POLICY_V6_MAGIC {
-                // The input schema trailer (if any) is not part of the WRL6 payload.
-                let payload = crate::meta::split_input_trailer(payload).0;
-                Self::MultiHead(MultiHeadPolicy::from_bytes(payload)?)
-            } else if is_mingru_safetensors(payload) {
-                Self::MultiHead(MultiHeadPolicy::from_safetensors_bytes(payload)?)
-            } else if DeltaNetPolicy::looks_like_safetensors(payload) {
-                Self::DeltaNet(DeltaNetPolicy::from_safetensors_bytes(payload)?)
-            } else {
-                return Err(PolicyError::InvalidShape(
-                    "RuntimePolicy: unsupported checkpoint format (expected WRL6 or safetensors)"
+    ) -> Result<(Self, watt_train_schema::input::InputSchema), PolicyError> {
+        use watt_train_schema::input::InputSchema;
+        let bad = |e: String| PolicyError::InvalidShape(format!("checkpoint input_schema: {e}"));
+        let unsupported = || {
+            PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
+        };
+        let (h, _) = crate::deltanet::split_safetensors(bytes).map_err(|_| unsupported())?;
+        let arch = h.meta.get("arch").map(String::as_str);
+        if !matches!(arch, Some("mingru" | "deltanet")) {
+            return Err(unsupported());
+        }
+        let json = h
+            .meta
+            .get(watt_train_schema::export::INPUT_SCHEMA)
+            .ok_or_else(|| {
+                PolicyError::InvalidShape(
+                    "checkpoint has no embedded input_schema; re-export it through the trainer"
                         .into(),
-                ));
-            };
-            (policy, meta)
-        } else if is_mingru_safetensors(bytes) {
-            let mh = MultiHeadPolicy::from_safetensors_bytes(bytes)?;
-            let sh = MultiHeadPolicy::safetensors_schema_hash(bytes);
-            if expected_schema_hash != 0 && sh != 0 && sh != expected_schema_hash {
-                return Err(PolicyError::InvalidShape(format!(
-                    "RuntimePolicy MinGRU schema_hash mismatch: checkpoint=0x{sh:016x}, expected=0x{expected_schema_hash:016x}"
-                )));
-            }
-            let meta = PolicyMetadata {
-                schema_hash: if sh != 0 { sh } else { expected_schema_hash },
-                obs_dim: mh.obs_dim as u32,
-                hidden_size: mh.hidden as u32,
-                num_layers: mh.num_layers as u16,
-                num_actions: mh.heads.first().map_or(0, |h| h.num_actions as u16),
-                ..PolicyMetadata::default()
-            };
-            (Self::MultiHead(mh), meta)
-        } else if DeltaNetPolicy::looks_like_safetensors(bytes) {
-            let dn = DeltaNetPolicy::from_safetensors_bytes(bytes)?;
-            if expected_schema_hash != 0
-                && dn.schema_hash != 0
-                && dn.schema_hash != expected_schema_hash
-            {
-                return Err(PolicyError::InvalidShape(format!(
-                    "RuntimePolicy DeltaNet schema_hash mismatch: checkpoint=0x{:016x}, expected=0x{:016x}",
-                    dn.schema_hash, expected_schema_hash
-                )));
-            }
-            let meta = PolicyMetadata {
-                schema_hash: if dn.schema_hash != 0 {
-                    dn.schema_hash
-                } else {
-                    expected_schema_hash
-                },
-                obs_dim: dn.obs_dim as u32,
-                hidden_size: dn.hidden as u32,
-                num_layers: dn.num_layers as u16,
-                num_actions: dn.heads.first().map_or(0, |h| h.num_actions as u16),
-                ..PolicyMetadata::default()
-            };
-            (Self::DeltaNet(dn), meta)
+                )
+            })?;
+        let schema = InputSchema::from_json(json).map_err(|e| bad(e.to_string()))?;
+        schema.validate().map_err(bad)?;
+        let policy = if arch == Some("mingru") {
+            Self::MultiHead(MultiHeadPolicy::from_safetensors_bytes(bytes)?)
         } else {
-            return Err(PolicyError::InvalidShape(
-                "RuntimePolicy refuses checkpoint without WMD1 metadata footer".into(),
-            ));
+            Self::DeltaNet(DeltaNetPolicy::from_safetensors_bytes(bytes)?)
         };
         if expected_in_dim != 0 && policy.input_dim() != expected_in_dim {
             return Err(PolicyError::InvalidShape(format!(
@@ -164,15 +111,22 @@ impl RuntimePolicy {
                 policy.input_dim()
             )));
         }
-        Ok((policy, meta))
+        if schema.dim as usize != policy.input_dim() {
+            return Err(bad(format!(
+                "{} wide, the checkpoint input {}",
+                schema.dim,
+                policy.input_dim()
+            )));
+        }
+        Ok((policy, schema))
     }
 
-    /// Architecture family label (`"wrl6_multihead"`, `"deltanet"`).
+    /// Architecture family label (`"mingru"`, `"deltanet"`).
     #[inline]
     #[must_use]
     pub const fn arch_name(&self) -> &'static str {
         match self {
-            Self::MultiHead(_) => "wrl6_multihead",
+            Self::MultiHead(_) => "mingru",
             Self::DeltaNet(_) => "deltanet",
         }
     }
@@ -197,10 +151,9 @@ impl RuntimePolicy {
         }
     }
 
-    /// Allocate a reusable [`RuntimeState`] (`_max_entities` is kept for signature stability;
-    /// recurrent policies ignore it).
+    /// Allocate a reusable [`RuntimeState`].
     #[must_use]
-    pub fn new_state(&self, _max_entities: usize) -> RuntimeState {
+    pub fn new_state(&self) -> RuntimeState {
         match self {
             Self::MultiHead(p) => RuntimeState::Recurrent(p.new_state()),
             Self::DeltaNet(p) => RuntimeState::DeltaNet(p.new_state()),
@@ -388,7 +341,7 @@ mod tests {
         assert!(ref_out.iter().any(|&v| v.abs() > 1e-4));
 
         let pol = RuntimePolicy::MultiHead(mh);
-        let mut st = pol.new_state(1);
+        let mut st = pol.new_state();
         let mut out = [0.0f32; 3];
         step(&pol, &obs, &mut st, &mut out);
         for (got, want) in out.iter().zip(ref_out.iter()) {
@@ -459,7 +412,7 @@ mod tests {
         assert_eq!(pol.head_output_dim(3), None);
 
         // 1. step_event steps the trunk; head_logits(1, ..) projects head 1
-        let mut st = pol.new_state(1);
+        let mut st = pol.new_state();
         let mut h0_out = [0.0f32; 2];
         step(&pol, &obs, &mut st, &mut h0_out);
         let mut h1_out = [0.0f32; 3];
@@ -479,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_policy_loads_deltanet_safetensors_raw_and_wmd1_multihead() {
+    fn runtime_policy_loads_safetensors_with_a_schema_and_refuses_the_rest() {
         use crate::deltanet::{DeltaNetLayer, DeltaNetPolicy};
 
         let obs_dim = 6;
@@ -493,7 +446,6 @@ mod tests {
             num_layers: 1,
             symlog_critic: false,
             critic_bins: 1,
-            schema_hash: 0x55AA,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -547,39 +499,45 @@ mod tests {
             halting: None,
         };
 
-        // 1. Raw watt-train deltanet-safetensors (no WMD1 footer)
-        let raw_bytes = dn.to_safetensors_bytes();
-        let (pol_raw, meta_raw) =
-            RuntimePolicy::from_bytes_verified(&raw_bytes, 0x55AA, obs_dim, false).unwrap();
-        assert_eq!(pol_raw.arch_name(), "deltanet");
-        assert_eq!(pol_raw.num_heads(), 2);
-        assert_eq!(pol_raw.head_output_dim(0), Some(3));
-        assert_eq!(pol_raw.head_output_dim(1), Some(2));
-        assert_eq!(meta_raw.schema_hash, 0x55AA);
+        let schema = crate::deltanet::test_schema(obs_dim);
+        let bytes = dn.to_safetensors_bytes(&schema);
+        let (pol, got) = RuntimePolicy::from_bytes(&bytes, obs_dim).unwrap();
+        assert_eq!(got, schema);
+        assert_eq!(pol.arch_name(), "deltanet");
+        assert_eq!(pol.num_heads(), 2);
+        assert_eq!(pol.head_output_dim(0), Some(3));
+        assert_eq!(pol.head_output_dim(1), Some(2));
+        assert_eq!(RuntimePolicy::from_bytes(&bytes, 0).unwrap().1, schema);
 
-        let mut st = pol_raw.new_state(1);
+        let mut st = pol.new_state();
         let obs = [0.5f32, -0.25, 0.75, 1.0, -0.5, 0.25];
         let mut h0 = [0.0f32; 3];
         let mut h1 = [0.0f32; 2];
-        step(&pol_raw, &obs, &mut st, &mut h0);
+        step(&pol, &obs, &mut st, &mut h0);
         assert!(h0.iter().any(|&v| v.abs() > 1e-4));
-        assert_eq!(pol_raw.head_logits(1, &st, &mut h1).unwrap(), 2);
+        assert_eq!(pol.head_logits(1, &st, &mut h1).unwrap(), 2);
         assert!(h1.iter().any(|&v| v.abs() > 1e-4));
 
-        // 2. WMD1-stamped deltanet-safetensors
-        let mut stamped = raw_bytes.clone();
-        PolicyMetadata {
-            schema_hash: 0x77BB,
-            obs_dim: obs_dim as u32,
-            hidden_size: hidden as u32,
-            num_layers: 1,
-            num_actions: 3,
-            ..PolicyMetadata::default()
-        }
-        .append_to(&mut stamped);
-        let (pol_wmd, meta_wmd) =
-            RuntimePolicy::from_bytes_verified(&stamped, 0x77BB, obs_dim, false).unwrap();
-        assert_eq!(pol_wmd.arch_name(), "deltanet");
-        assert_eq!(meta_wmd.schema_hash, 0x77BB);
+        let err = |b: &[u8], dim: usize| RuntimePolicy::from_bytes(b, dim).unwrap_err().to_string();
+        assert!(err(&bytes, obs_dim + 1).contains("input_dim mismatch"));
+        // A file whose schema is not as wide as its input.
+        let narrow = dn.to_safetensors_bytes(&crate::deltanet::test_schema(obs_dim - 1));
+        assert!(err(&narrow, 0).contains("input_schema"));
+        // No embedded schema: the same file with the key renamed (same length, same offsets).
+        let key = watt_train_schema::export::INPUT_SCHEMA.as_bytes();
+        let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+        let mut bare = bytes.clone();
+        bare[at] = b'x';
+        assert!(err(&bare, 0)
+            .contains("checkpoint has no embedded input_schema; re-export it through the trainer"));
+        // Not safetensors (an old binary payload), or safetensors of another arch.
+        let unsupported = "unsupported checkpoint format: expected safetensors";
+        let mut old = b"WRL6".to_vec();
+        old.extend_from_slice(&[0u8; 64]);
+        assert!(err(&old, 0).contains(unsupported));
+        let arch = bytes.windows(8).position(|w| w == b"deltanet").unwrap();
+        let mut other = bytes.clone();
+        other[arch] = b'x';
+        assert!(err(&other, 0).contains(unsupported));
     }
 }

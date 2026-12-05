@@ -37,10 +37,8 @@ pub fn watch_champion(
         {
             return;
         }
-        let installed = champion_spec(manifest).and_then(|spec| {
-            mind.install(&spec, bytes, manifest.loops)
-                .map_err(|e| e.to_string())
-        });
+        let installed = champion_spec(manifest)
+            .and_then(|spec| mind.install(&spec, bytes).map_err(|e| e.to_string()));
         if let Err(e) = installed {
             eprintln!(
                 "watt mind {project}: champion gen {} refused: {e}",

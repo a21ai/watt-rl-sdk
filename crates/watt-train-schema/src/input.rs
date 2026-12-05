@@ -8,9 +8,8 @@
 //! A model is fed by field **name**, never by position: [`ColumnMap::new`] maps a tape schema
 //! onto a model's input schema once, and [`ColumnMap::gather`] copies one record's tape slots
 //! into the model's columns with 0 allocations. A checkpoint carries its input schema
-//! ([`crate::export::INPUT_SCHEMA`]); one written before that reads it from the spec it trained
-//! on (its `spec_version`). Either way a champion keeps loading, rescoring and teaching while
-//! later specs add, drop or reorder fields.
+//! ([`crate::export::INPUT_SCHEMA`]; loaders refuse one without it), so a champion keeps
+//! loading, rescoring and teaching while later specs add, drop or reorder fields.
 
 use crate::field::{wire_enum, wire_object};
 use crate::spec::{EventSchema, FieldSpec, FieldType, ProjectSpec};
@@ -143,36 +142,6 @@ impl EventSchema {
             })
             .collect();
         self.input_with(fields, col)
-    }
-
-    /// The input schema of a checkpoint trained before the split of tape and input layouts:
-    /// its input was the whole tape slot (`obs_dim` wide) with target fields zeroed. The same
-    /// fields as [`Self::input_schema`], each at its tape slot; the target slots are columns
-    /// nothing fills (always `0`, as the old mask left them).
-    #[must_use]
-    pub fn slot_input_schema(&self) -> InputSchema {
-        let fields = self.inputs().map(|f| input_field(f, f.slot)).collect();
-        self.input_with(fields, self.obs_dim)
-    }
-
-    /// The input schema of a checkpoint of this spec whose input is `input_dim` wide:
-    /// [`Self::input_schema`], or [`Self::slot_input_schema`] for a checkpoint trained on the
-    /// whole tape slot (the two agree when the spec has no target field).
-    ///
-    /// # Errors
-    /// A width that is neither.
-    pub fn input_schema_for(&self, input_dim: usize) -> Result<InputSchema, String> {
-        let s = self.input_schema();
-        if s.dim as usize == input_dim {
-            return Ok(s);
-        }
-        if self.obs_dim as usize == input_dim {
-            return Ok(self.slot_input_schema());
-        }
-        Err(format!(
-            "checkpoint input is {input_dim} wide; its spec's model input is {} (tape slot {})",
-            s.dim, self.obs_dim
-        ))
     }
 }
 
@@ -365,10 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn targets_take_no_input_column_and_legacy_checkpoints_read_the_slot() {
+    fn targets_take_no_input_column() {
         let mut s = asg_spec();
         assert_eq!(s.input_schema().dim, 3);
-        assert_eq!(s.input_schema(), s.events.slot_input_schema());
         // `amount` (slot 2) a target, `urgent` (slot 3) an input: packed, urgent at column 2.
         s.events.fields[1].target_only = Some(true);
         s.events
@@ -380,16 +348,6 @@ mod tests {
         let cols: Vec<(&str, u32)> = i.fields.iter().map(|f| (f.name.as_str(), f.col)).collect();
         assert_eq!(cols, [("channel", 0), ("urgent", 2)]);
         assert_eq!(i.emb_dim, 128);
-        // A 4-wide checkpoint is the old whole-slot layout; anything else is an error.
-        assert_eq!(s.events.input_schema_for(3).unwrap(), i);
-        let old = s.events.input_schema_for(4).unwrap();
-        assert_eq!(old.dim, 4);
-        assert_eq!(old.fields[1].col, 3);
-        assert!(s
-            .events
-            .input_schema_for(5)
-            .unwrap_err()
-            .contains("model input is 3"));
         // The checkpoint form: JSON that roundtrips and validates.
         let json = i.to_json();
         assert!(json.contains(r#""encoding":"one_hot""#), "{json}");
@@ -466,7 +424,5 @@ mod tests {
         m.apply(&mut x, 1, false, false);
         m.apply(&mut x, 0, false, true);
         assert_eq!(x, [1.0, 2.0, 3.0]);
-        let legacy = s.obs_mask(&s.events.slot_input_schema());
-        assert_eq!(legacy.decision[1], vec![1..3]);
     }
 }

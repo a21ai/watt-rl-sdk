@@ -522,6 +522,9 @@ fn metadata(c: &Case) -> Vec<(String, String)> {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    let mut schema = String::new();
+    json::push_esc(&mut schema, &spec(c).input_schema().to_json());
+    m.push((key::INPUT_SCHEMA.into(), schema));
     if c.mask {
         m.push((key::ACT_MASK.into(), key::ACT_MASK_DECISION.into()));
     }

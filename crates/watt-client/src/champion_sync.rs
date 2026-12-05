@@ -2,8 +2,8 @@
 //!
 //! Enables any training producer (local Mac research, `[Autopilot]`, `Protein` `SweepRunner`, or
 //! `OpenEvolve` running anywhere) to publish a lockbox-verified champion to R2 and any prod
-//! runtime (local macOS or k8s container) to verify `sha256` + `WMD1` `schema_hash` and
-//! atomically hot-reload via [`ChampionStore`] with zero code changes, zero CI rebuilds, and
+//! runtime (local macOS or k8s container) to verify `sha256` + size and atomically
+//! hot-reload via [`ChampionStore`] with zero code changes, zero CI rebuilds, and
 //! zero pod restarts.
 
 use std::io::Read;
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 
 use crate::auth::{atomic_write_bytes, format_ureq_error, sha256_hex, WattConfig};
-use crate::dataset::{push_pct_encoded, with_retry, DatasetTransport, R2Config};
+use crate::dataset::{with_retry, DatasetTransport, R2Config};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
@@ -194,7 +194,7 @@ pub enum ChampionSyncOutcome {
     NoRemoteManifest,
     /// Local champion already matches the remote generation & `sha256` (zero download).
     UpToDate { generation: u64, sha256: String },
-    /// Downloaded, verified (`sha256` + `WMD1` `schema_hash`), and atomically installed into
+    /// Downloaded, verified (`sha256` + size), and atomically installed into
     /// [`ChampionStore`], bumping `local_generation` to trigger zero-downtime hot-reload.
     Updated {
         local_generation: u64,
@@ -216,7 +216,7 @@ pub struct ChampionWatchStats {
 type OnErrorHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Keyless (`WATT_API_KEY`) or direct-R2 watcher that polls `r2://<project>/champion/manifest.json`,
-/// verifies `sha256` and `WMD1` `schema_hash`, and atomically installs new champions into
+/// verifies `sha256` and size, and atomically installs new champions into
 /// [`ChampionStore`] so live runtimes hot-reload with zero downtime.
 ///
 /// Works identically on local macOS and inside k8s containers; transient network/R2 errors or
@@ -227,7 +227,6 @@ pub struct R2ChampionWatcher {
     transport: DatasetTransport,
     agent: ureq::Agent,
     poll_interval: Duration,
-    expected_schema_hash: Option<u64>,
     on_error: Option<OnErrorHook>,
     state: Arc<Mutex<ChampionWatchStats>>,
 }
@@ -292,7 +291,6 @@ impl R2ChampionWatcher {
             transport,
             agent,
             poll_interval: Duration::from_secs(DEFAULT_CHAMPION_POLL_INTERVAL_SECS),
-            expected_schema_hash: None,
             on_error: None,
             state: Arc::new(Mutex::new(ChampionWatchStats {
                 local_generation,
@@ -307,14 +305,6 @@ impl R2ChampionWatcher {
     #[must_use]
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval.max(Duration::from_millis(50));
-        self
-    }
-
-    /// Require every downloaded champion's `WMD1` footer (and manifest) to match
-    /// `expected_schema_hash` before installing into [`ChampionStore`].
-    #[must_use]
-    pub fn with_expected_schema_hash(mut self, schema_hash: u64) -> Self {
-        self.expected_schema_hash = (schema_hash != 0).then_some(schema_hash);
         self
     }
 
@@ -339,8 +329,8 @@ impl R2ChampionWatcher {
     ///
     /// Survives pod restarts: on construction it is reloaded from
     /// [`Self::local_manifest_path`] when that file describes the champion bytes on disk, so
-    /// per-champion runtime config carried in the manifest (e.g. `notes`/`model_card` with
-    /// `loops=2`) is available before the first network round trip.
+    /// per-champion config carried in the manifest (e.g. `notes`, `spec_version`) is
+    /// available before the first network round trip.
     #[must_use]
     pub fn last_manifest(&self) -> Option<ChampionManifest> {
         self.state.lock().ok().and_then(|g| g.last_manifest.clone())
@@ -372,12 +362,12 @@ impl R2ChampionWatcher {
     /// Perform one synchronous check against `r2://<project>/champion/manifest.json`.
     ///
     /// - Returns [`ChampionSyncOutcome::NoRemoteManifest`] if the remote manifest returns `404`.
-    /// - Returns [`ChampionSyncOutcome::UpToDate`] without downloading the `.wrl6` when
+    /// - Returns [`ChampionSyncOutcome::UpToDate`] without downloading the checkpoint when
     ///   `manifest.generation <= local_generation && manifest.sha256 == local_sha256`.
     /// - On any newer generation or different `sha256`: downloads `manifest.artifact_key`,
-    ///   verifies **both `sha256` and `WMD1` `schema_hash`**, and only then atomically installs
+    ///   verifies **both `sha256` and `size_bytes`**, and only then atomically installs
     ///   into [`ChampionStore`] (triggering hot-reload).
-    /// - On any network error, corrupt hash, or schema mismatch, returns `Err` and **never**
+    /// - On any network error, corrupt hash, or size mismatch, returns `Err` and **never**
     ///   modifies the live incumbent on disk.
     pub fn poll_once(&self) -> Result<ChampionSyncOutcome, String> {
         self.poll_once_tracked().map(|(outcome, _)| outcome)
@@ -429,26 +419,16 @@ impl R2ChampionWatcher {
             ));
         }
 
-        // Pre-check schema_hash against runtime expectation before downloading weights.
-        if let Some(expected) = self.expected_schema_hash {
-            if manifest.schema_hash != 0 && manifest.schema_hash != expected {
-                return Err(format!(
-                    "rejecting remote champion gen {}: manifest schema_hash 0x{:016x} != runtime 0x{expected:016x}",
-                    manifest.generation, manifest.schema_hash
-                ));
-            }
-        }
-
         let (key, absolute) = manifest
             .blob_key
             .as_deref()
             .map_or((manifest.artifact_key.as_str(), false), |b| (b, true));
-        let Some(wrl6_bytes) = self.fetch_object_at(key, absolute)? else {
+        let Some(bytes) = self.fetch_object_at(key, absolute)? else {
             return Err(format!("remote champion artifact `{key}` not found (404)"));
         };
 
         // 1. Verify SHA-256 strictly before touching disk.
-        let got_sha = sha256_hex(&wrl6_bytes);
+        let got_sha = sha256_hex(&bytes);
         if !got_sha.eq_ignore_ascii_case(&manifest.sha256) {
             return Err(format!(
                 "rejecting corrupt champion gen {}: sha256 mismatch (expected {}, got {got_sha})",
@@ -456,14 +436,14 @@ impl R2ChampionWatcher {
             ));
         }
 
-        // 2. Verify size_bytes and WMD1 schema_hash strictly before touching disk.
-        manifest.verify_wmd1_schema(&wrl6_bytes, self.expected_schema_hash)?;
+        // 2. Verify size_bytes strictly before touching disk.
+        manifest.verify_size(&bytes)?;
 
         // 3. Atomically write to ChampionStore (weights first, then champion_meta.json).
         let local_generation = self
             .store
             .install_verified_champion(
-                &wrl6_bytes,
+                &bytes,
                 Some(manifest.lockbox_score as f32),
                 Some(manifest.generation),
             )
@@ -481,7 +461,7 @@ impl R2ChampionWatcher {
                 local_generation,
                 manifest: Box::new(manifest),
             },
-            Some(wrl6_bytes),
+            Some(bytes),
         ))
     }
 
@@ -511,7 +491,7 @@ impl R2ChampionWatcher {
     /// `v0.9.6`: the callback also fires **once on the first poll after construction** when that
     /// poll did not install a new champion (up to date, no remote manifest, or a network error)
     /// but a local champion plus a matching manifest exist. A restarted pod therefore re-applies
-    /// per-champion runtime config (e.g. `loops=2`) without waiting for the next promotion.
+    /// per-champion config (e.g. `notes`) without waiting for the next promotion.
     #[must_use]
     pub fn spawn_with_bytes_callback<F>(self, on_update: F) -> ChampionWatchHandle
     where
@@ -643,46 +623,7 @@ pub(crate) fn keyless_get(
                 .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
             get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"))
         }
-        // Fallback: GET {presign_url}?project=<p>&key=<k> (supports JSON url, 302 redirect, or
-        // direct 200 byte stream; 404 means object does not exist).
-        Err(ureq::Error::Status(404 | 405, _)) => {
-            keyless_get_fallback(agent, project, presign_url, auth_header, key)
-        }
         Err(e) => Err(format_ureq_error("champion presign-get request failed", e)),
-    }
-}
-
-fn keyless_get_fallback(
-    agent: &ureq::Agent,
-    project: &str,
-    presign_url: &str,
-    auth_header: &str,
-    key: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut url = format!("{presign_url}?project=");
-    push_pct_encoded(&mut url, project);
-    url.push_str("&key=");
-    push_pct_encoded(&mut url, key);
-    match agent.get(&url).set("Authorization", auth_header).call() {
-        Ok(resp) => {
-            let is_json = resp
-                .header("Content-Type")
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-            let mut buf = Vec::new();
-            resp.into_reader()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read presign fallback body: {e}"))?;
-            let get_url = is_json
-                .then(|| serde_json::from_slice::<PresignGetBatchResp>(&buf).ok())
-                .flatten()
-                .and_then(|parsed| parsed.url_for(key));
-            if let Some(get_url) = get_url {
-                return get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"));
-            }
-            Ok(Some(buf))
-        }
-        Err(ureq::Error::Status(404, _)) => Ok(None),
-        Err(e) => Err(format_ureq_error("champion presign GET fallback failed", e)),
     }
 }
 
@@ -752,9 +693,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::net::TcpListener;
-    use watt_rl_sdk::{
-        champion_artifact_key_with_ext, DecisionHead, HeadKind, MultiHeadPolicy, PolicyMetadata,
-    };
+    use watt_rl_sdk::schema::input::InputSchema;
+    use watt_rl_sdk::{champion_artifact_key_with_ext, DecisionHead, HeadKind, MultiHeadPolicy};
 
     /// Stand-in for Mission Control's champion install: the artifact first, then the manifest.
     struct Publisher(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
@@ -770,7 +710,7 @@ mod tests {
             b: &[u8],
             m: &ChampionManifest,
         ) -> Result<Published, String> {
-            self.publish_artifact(project, b, "wrl6", m)
+            self.publish_artifact(project, b, "safetensors", m)
         }
 
         fn publish_artifact(
@@ -796,13 +736,8 @@ mod tests {
         }
     }
 
-    /// Build a real WRL6 checkpoint stamped with a `WMD1` footer carrying `schema_hash`.
-    fn make_stamped_wrl6(
-        obs_dim: usize,
-        hidden: usize,
-        schema_hash: u64,
-        seed_val: f32,
-    ) -> Vec<u8> {
+    /// A real `mingru` safetensors champion with an embedded input schema.
+    fn make_champion(obs_dim: usize, hidden: usize, seed_val: f32) -> Vec<u8> {
         let mut enc_w = vec![0.0f32; hidden * obs_dim];
         enc_w[0] = seed_val;
         let head = DecisionHead {
@@ -825,17 +760,16 @@ mod tests {
             seed_val,
         )
         .expect("build MultiHeadPolicy");
-        let mut bytes = p.to_bytes();
-        let meta = PolicyMetadata {
-            obs_dim: obs_dim as u32,
-            hidden_size: hidden as u32,
-            num_layers: 1,
-            num_actions: 2,
-            schema_hash,
-            ..PolicyMetadata::default()
-        };
-        meta.append_to(&mut bytes);
-        bytes
+        p.to_safetensors_bytes(&InputSchema {
+            kinds: Vec::new(),
+            fields: Vec::new(),
+            dim: obs_dim as u32,
+            emb_dim: 0,
+        })
+    }
+
+    fn load(bytes: &[u8]) -> MultiHeadPolicy {
+        MultiHeadPolicy::from_safetensors_bytes(bytes).expect("valid champion")
     }
 
     /// Minimal in-memory mock `watt-mc` + R2 server supporting:
@@ -975,10 +909,8 @@ mod tests {
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
 
-        let schema_v1: u64 = 0xCAFE_BABE_1234_5678;
         let publisher = Publisher(Arc::clone(&r2_db));
-        let watcher = R2ChampionWatcher::from_watt_config(&cfg, "shreddys", store.clone())
-            .with_expected_schema_hash(schema_v1);
+        let watcher = R2ChampionWatcher::from_watt_config(&cfg, "shreddys", store.clone());
 
         // 0. Before anything is published -> NoRemoteManifest
         assert_eq!(
@@ -987,19 +919,18 @@ mod tests {
         );
 
         // 1. Publish Gen-1 champion via keyless presign
-        let wrl6_gen1 = make_stamped_wrl6(4, 8, schema_v1, 1.25);
+        let gen1 = make_champion(4, 8, 1.25);
         let m1 = ChampionManifest {
             generation: 1,
-            schema_hash: schema_v1,
             lockbox_score: 0.72,
             source: "protein-sweep".to_string(),
             notes: Some("gen-1 baseline".to_string()),
             ..ChampionManifest::default()
         };
-        let pub1 = publisher.publish("shreddys", &wrl6_gen1, &m1).unwrap();
+        let pub1 = publisher.publish("shreddys", &gen1, &m1).unwrap();
         assert!(pub1.manifest.artifact_key.starts_with("champion/gen-1-"));
 
-        // 2. Watcher polls -> downloads, verifies sha256 + WMD1 schema_hash, atomically installs
+        // 2. Watcher polls -> downloads, verifies sha256 + size, atomically installs
         let mut last_seen_gen = 0u64;
         let out1 = watcher.poll_once().unwrap();
         match out1 {
@@ -1018,8 +949,7 @@ mod tests {
             .poll_reload(&mut last_seen_gen)
             .expect("ChampionStore must hot-reload after watcher install");
         assert_eq!(last_seen_gen, 1);
-        let loaded = MultiHeadPolicy::from_bytes(&std::fs::read(&reloaded_path).unwrap())
-            .expect("valid WRL6");
+        let loaded = load(&std::fs::read(&reloaded_path).unwrap());
         assert!((loaded.heads[0].bias[0] - 1.25).abs() < 1e-6);
 
         // 3. Re-polling with no remote change -> UpToDate (zero download)
@@ -1031,15 +961,14 @@ mod tests {
 
         // 4. Publish Gen-2 champion, but inject 1-bit corruption on GET -> MUST BE REJECTED
         //    and live Gen-1 incumbent MUST remain untouched!
-        let wrl6_gen2 = make_stamped_wrl6(4, 8, schema_v1, 2.50);
+        let gen2 = make_champion(4, 8, 2.50);
         let m2 = ChampionManifest {
             generation: 2,
-            schema_hash: schema_v1,
             lockbox_score: 0.85,
             source: "openevolve".to_string(),
             ..ChampionManifest::default()
         };
-        let pub2 = publisher.publish("shreddys", &wrl6_gen2, &m2).unwrap();
+        let pub2 = publisher.publish("shreddys", &gen2, &m2).unwrap();
         *corrupt_key.lock().unwrap() = Some(format!("shreddys/{}", pub2.manifest.artifact_key));
 
         let err = watcher
@@ -1051,8 +980,7 @@ mod tests {
         );
         // Incumbent on disk is still Gen-1 (bias[0] == 1.25) and generation is still 1!
         assert_eq!(store.champion_generation(), 1);
-        let still_gen1 =
-            MultiHeadPolicy::from_bytes(&std::fs::read(store.champion_path()).unwrap()).unwrap();
+        let still_gen1 = load(&std::fs::read(store.champion_path()).unwrap());
         assert!((still_gen1.heads[0].bias[0] - 1.25).abs() < 1e-6);
 
         // 5. Next poll (uncorrupted) succeeds and hot-reloads Gen-2!
@@ -1067,32 +995,11 @@ mod tests {
             .poll_reload(&mut last_seen_gen)
             .expect("Gen-2 hot-reload");
         assert_eq!(last_seen_gen, 2);
-        let loaded2 = MultiHeadPolicy::from_bytes(&std::fs::read(&path2).unwrap()).unwrap();
+        let loaded2 = load(&std::fs::read(&path2).unwrap());
         assert!((loaded2.heads[0].bias[0] - 2.50).abs() < 1e-6);
 
-        // 6. Publish Gen-3 with WRONG WMD1 schema_hash -> watcher MUST reject & keep Gen-2!
-        let wrl6_bad_schema = make_stamped_wrl6(4, 8, 0x9999_8888_7777_6666, 9.99);
-        let m3 = ChampionManifest {
-            generation: 3,
-            schema_hash: 0x9999_8888_7777_6666,
-            lockbox_score: 0.99,
-            source: "autopilot".to_string(),
-            ..ChampionManifest::default()
-        };
-        let _ = publisher
-            .publish("shreddys", &wrl6_bad_schema, &m3)
-            .unwrap();
-        let schema_err = watcher
-            .poll_once()
-            .expect_err("wrong schema_hash must be rejected");
-        assert!(
-            schema_err.contains("schema_hash"),
-            "unexpected error message: {schema_err}"
-        );
-        assert_eq!(store.champion_generation(), 2);
-
-        // 7. Non-WRL6 artifact (PEFT `adapter.safetensors`, `schema_hash == 0`):
-        //    skips WMD1 check while still enforcing strict sha256 + monotonic generation!
+        // 6. Any artifact (PEFT `adapter.safetensors`): the watcher checks sha256 + size and
+        //    monotonic generation, never the payload format.
         let dir_lora =
             std::env::temp_dir().join(format!("watt_v084_lora_sync_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir_lora);
@@ -1105,7 +1012,6 @@ mod tests {
             b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}rawweights";
         let lora_m1 = ChampionManifest {
             generation: 1,
-            schema_hash: 0,
             lockbox_score: 0.91,
             source: "grpo".to_string(),
             notes: Some("Qwen3.5-0.8B LoRA gen-1".to_string()),
@@ -1115,7 +1021,6 @@ mod tests {
             .publish_artifact("rust-evolve", fake_safetensors, "safetensors", &lora_m1)
             .expect("publish safetensors");
         assert!(lora_pub.manifest.artifact_key.ends_with(".safetensors"));
-        assert_eq!(lora_pub.manifest.schema_hash, 0);
 
         let mut lora_gen = 0u64;
         assert!(matches!(
@@ -1136,7 +1041,6 @@ mod tests {
             b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}gen2weight";
         let lora_m2 = ChampionManifest {
             generation: 2,
-            schema_hash: 0,
             lockbox_score: 0.94,
             source: "grpo".to_string(),
             ..ChampionManifest::default()
@@ -1177,18 +1081,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
-        let schema_v1: u64 = 0x1122_3344_5566_7788;
 
         let publisher = Publisher(Arc::clone(&r2_db));
-        let wrl6_gen1 = make_stamped_wrl6(4, 8, schema_v1, 3.25);
+        let gen1 = make_champion(4, 8, 3.25);
         let m1 = ChampionManifest {
             generation: 1,
-            schema_hash: schema_v1,
             lockbox_score: 0.88,
             source: "autopilot".to_string(),
             ..ChampionManifest::default()
         };
-        publisher.publish("asg", &wrl6_gen1, &m1).unwrap();
+        publisher.publish("asg", &gen1, &m1).unwrap();
 
         let received = Arc::new(Mutex::new(
             Option::<(u64, std::path::PathBuf, Vec<u8>)>::None,
@@ -1199,7 +1101,6 @@ mod tests {
 
         let handle = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
             .with_poll_interval(Duration::from_millis(60))
-            .with_expected_schema_hash(schema_v1)
             .with_on_error(move |err| {
                 errors_cb.lock().unwrap().push(err.to_string());
             })
@@ -1220,18 +1121,18 @@ mod tests {
             .expect("spawn_with_bytes_callback must fire on gen-1");
         assert_eq!(gen, 1);
         assert_eq!(path, store.champion_path());
-        assert_eq!(bytes, wrl6_gen1);
+        assert_eq!(bytes, gen1);
 
-        // Publish gen-2 with wrong schema_hash -> triggers structured on_error hook (no panic/eprintln)
-        let bad_wrl6 = make_stamped_wrl6(4, 8, 0xAAAA_BBBB_CCCC_DDDD, 9.0);
+        // Publish gen-2 and corrupt its download -> triggers structured on_error hook (no panic/eprintln)
+        let gen2 = make_champion(4, 8, 9.0);
         let m2 = ChampionManifest {
             generation: 2,
-            schema_hash: 0xAAAA_BBBB_CCCC_DDDD,
             lockbox_score: 0.99,
             source: "autopilot".to_string(),
             ..ChampionManifest::default()
         };
-        publisher.publish("asg", &bad_wrl6, &m2).unwrap();
+        let pub2 = publisher.publish("asg", &gen2, &m2).unwrap();
+        *corrupt_key.lock().unwrap() = Some(format!("asg/{}", pub2.manifest.artifact_key));
 
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 && errors.lock().unwrap().is_empty() {
@@ -1239,8 +1140,8 @@ mod tests {
         }
         let errs = errors.lock().unwrap().clone();
         assert!(
-            errs.iter().any(|e| e.contains("schema_hash")),
-            "expected structured on_error hook to capture schema_hash error, got {errs:?}"
+            errs.iter().any(|e| e.contains("sha256 mismatch")),
+            "expected structured on_error hook to capture the sha256 error, got {errs:?}"
         );
 
         handle.stop();
@@ -1264,37 +1165,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
-        let schema: u64 = 0x0102_0304_0506_0708;
 
         let publisher = Publisher(Arc::clone(&r2_db));
-        let wrl6 = make_stamped_wrl6(4, 8, schema, 1.5);
+        let champ = make_champion(4, 8, 1.5);
         let m1 = ChampionManifest {
             generation: 7,
-            schema_hash: schema,
             lockbox_score: 0.91,
             source: "autopilot".to_string(),
-            notes: Some("loops=2".to_string()),
+            notes: Some("gen-7 note".to_string()),
             ..ChampionManifest::default()
         };
-        publisher.publish("asg", &wrl6, &m1).unwrap();
+        publisher.publish("asg", &champ, &m1).unwrap();
 
         // 1. First pod: installs gen 7 and persists the manifest next to the champion.
-        let w1 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
-            .with_expected_schema_hash(schema);
+        let w1 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone());
         assert!(matches!(
             w1.poll_once().unwrap(),
             ChampionSyncOutcome::Updated { .. }
         ));
         assert_eq!(
             w1.last_manifest().unwrap().notes.as_deref(),
-            Some("loops=2")
+            Some("gen-7 note")
         );
         assert!(w1.local_manifest_path().exists());
 
         // 2. Restarted pod: manifest is known before any network call...
         let w2 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
-            .with_poll_interval(Duration::from_secs(30))
-            .with_expected_schema_hash(schema);
+            .with_poll_interval(Duration::from_secs(30));
         assert_eq!(w2.last_manifest().unwrap().generation, 7);
 
         // ...and the callback fires exactly once on the first (up-to-date) poll.
@@ -1312,7 +1209,7 @@ mod tests {
         }
         thread::sleep(Duration::from_millis(150));
         let got = fired.lock().unwrap().clone();
-        assert_eq!(got, vec![(7, Some("loops=2".to_string()), wrl6.len())]);
+        assert_eq!(got, vec![(7, Some("gen-7 note".to_string()), champ.len())]);
         assert_eq!(handle.last_manifest().unwrap().generation, 7);
         handle.stop();
 
@@ -1325,7 +1222,7 @@ mod tests {
             .with_poll_interval(Duration::from_secs(30))
             .with_on_error(|_| {})
             .spawn_with_bytes_callback(move |m, _, _| {
-                assert_eq!(m.notes.as_deref(), Some("loops=2"));
+                assert_eq!(m.notes.as_deref(), Some("gen-7 note"));
                 *fired2_cb.lock().unwrap() += 1;
             });
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1337,79 +1234,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// presign-get answering 404/405 falls back to `GET {presign}?project=&key=` (both
-    /// percent-encoded); a JSON answer there is followed to its URL, a byte answer is the object.
+    /// presign-get is the only keyless path: a 404/405 there is an error, not a fallback.
     #[test]
-    fn keyless_get_falls_back_to_query_presign_on_404_and_405() {
+    fn keyless_get_has_no_fallback() {
         use std::io::{BufRead, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let base_srv = base.clone();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_srv = Arc::clone(&seen);
         let srv = thread::spawn(move || {
-            for (i, stream) in listener.incoming().take(5).enumerate() {
+            for (i, stream) in listener.incoming().take(2).enumerate() {
                 let mut stream = stream.unwrap();
                 let mut line = String::new();
                 let mut rd = BufReader::new(stream.try_clone().unwrap());
                 rd.read_line(&mut line).unwrap();
-                let mut len = 0usize;
                 loop {
                     let mut h = String::new();
                     rd.read_line(&mut h).unwrap();
-                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
                     if h == "\r\n" {
                         break;
                     }
                 }
-                let mut body = vec![0u8; len];
-                rd.read_exact(&mut body).unwrap();
-                let target = line.split(' ').nth(1).unwrap().to_string();
-                seen_srv.lock().unwrap().push(target.clone());
-                let (status, ct, payload) = match (i, target.as_str()) {
-                    (0, _) => ("404 Not Found", "text/plain", String::new()),
-                    (1, _) => (
-                        "200 OK",
-                        "application/octet-stream",
-                        "raw-bytes".to_string(),
-                    ),
-                    (2, _) => ("405 Method Not Allowed", "text/plain", String::new()),
-                    (3, _) => (
-                        "200 OK",
-                        "application/json",
-                        format!("{{\"url\":\"{base_srv}/obj\"}}"),
-                    ),
-                    _ => ("200 OK", "application/octet-stream", "via-url".to_string()),
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(line.split(' ').nth(1).unwrap().to_string());
+                let status = if i == 0 {
+                    "404 Not Found"
+                } else {
+                    "405 Method Not Allowed"
                 };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
+                let resp =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 stream.write_all(resp.as_bytes()).unwrap();
             }
         });
         let agent = ureq::AgentBuilder::new().build();
         let presign = format!("{base}/v1/datasets/presign");
-        let get = |key: &str| keyless_get(&agent, "my proj", &presign, "Bearer k", key, false);
-        assert_eq!(
-            get("champion/m@1.json").unwrap(),
-            Some(b"raw-bytes".to_vec())
-        );
-        assert_eq!(get("champion/m@1.json").unwrap(), Some(b"via-url".to_vec()));
+        let get = |key: &str| keyless_get(&agent, "p", &presign, "Bearer k", key, false);
+        assert!(get("champion/m.json").is_err());
+        assert!(get("champion/m.json").is_err());
         srv.join().unwrap();
-        let seen = seen.lock().unwrap();
-        let fallback = "/v1/datasets/presign?project=my%20proj&key=champion%2Fm%401.json";
         assert_eq!(
-            *seen,
-            [
-                "/v1/datasets/presign-get",
-                fallback,
-                "/v1/datasets/presign-get",
-                fallback,
-                "/obj"
-            ]
+            *seen.lock().unwrap(),
+            ["/v1/datasets/presign-get", "/v1/datasets/presign-get"]
         );
     }
 }

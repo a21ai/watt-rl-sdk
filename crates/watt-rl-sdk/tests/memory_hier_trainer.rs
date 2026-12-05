@@ -155,6 +155,11 @@ fn mind_matches_the_trainer_hier_fixture() {
         .map(|(k, v)| (k.clone(), nums(field(v, "shape")), nums(field(v, "data"))))
         .collect();
     let sp = spec(&meta);
+    // The fixture predates the embedded input schema: add it as a current export writes it.
+    let mut meta = meta;
+    let mut schema = String::new();
+    json::push_esc(&mut schema, &sp.input_schema().to_json());
+    meta.push((watt_train_schema::export::INPUT_SCHEMA.into(), schema));
     let mind = Mind::new(&sp, &sp, &safetensors(&meta, &tensors), 64).unwrap();
     let acts = [mind.act("alert").unwrap(), mind.act("kind").unwrap()];
     let (mut worst, mut checked, mut globals) = (0.0f32, 0, 0);

@@ -6,8 +6,8 @@ label, a live baseline or a new input. The champion keeps serving, rescoring and
 its outputs stay bit-identical on the fields it knows.
 
 Code: `watt_train_schema::input` (`InputSchema`, `ColumnMap`, `ObsMask`) and
-`watt_rl_sdk::checkpoint_input_schema`. Tests: `crates/watt-rl-sdk/tests/input_layout.rs`
-covers cases (a) to (c) and the legacy cases. `crates/watt-meta/tests/meta.rs` covers (d):
+`watt_rl_sdk::RuntimePolicy::from_bytes`. Tests: `crates/watt-rl-sdk/tests/input_layout.rs`
+covers cases (a) to (c) and the refusals. `crates/watt-meta/tests/meta.rs` covers (d):
 a Gen-2 champion on today's tape.
 
 ## Two layouts
@@ -54,43 +54,29 @@ mask.apply(&mut input, kind, global, act_mask);        // the act mask, on the i
 
 ## Where a checkpoint's input schema comes from
 
-Loaders try these sources in order:
+Every checkpoint embeds it: safetensors `__metadata__["input_schema"]` =
+`InputSchema::to_json()` (the key is `export::INPUT_SCHEMA`). `RuntimePolicy::from_bytes(bytes,
+expected_in_dim)` returns it with the policy. A checkpoint without it is refused
+(`checkpoint has no embedded input_schema; re-export it through the trainer`); anything but
+`mingru`/`deltanet` safetensors is refused (`unsupported checkpoint format: expected
+safetensors`). There is no fallback to the spec.
 
-1. **Embedded in the checkpoint** (preferred; every new checkpoint):
-   - safetensors: `__metadata__["input_schema"]` = `InputSchema::to_json()`. The key is
-     `export::INPUT_SCHEMA`.
-   - `WRL6`: a trailer after the payload and before the `WMD1` footer:
-     `payload ++ json ++ u32 LE len(json) ++ b"WIS1"`. The magic is
-     `export::INPUT_SCHEMA_TRAILER`. Write it with
-     `watt_rl_sdk::append_input_trailer(&mut buf, &schema)`.
+JSON shape (strict; unknown keys are rejected; empty `variants` may be omitted):
 
-   JSON shape (strict; unknown keys are rejected; empty `variants` may be omitted):
+```json
+{"kinds":["Open","Close"],
+ "fields":[{"name":"x","ty":"number","col":0,"width":1,"encoding":"symlog"},
+           {"name":"c","ty":"category","col":1,"width":2,"variants":["Lo","Hi"],"encoding":"one_hot"}],
+ "dim":3,"emb_dim":0}
+```
 
-   ```json
-   {"kinds":["Open","Close"],
-    "fields":[{"name":"x","ty":"number","col":0,"width":1,"encoding":"symlog"},
-              {"name":"c","ty":"category","col":1,"width":2,"variants":["Lo","Hi"],"encoding":"one_hot"}],
-    "dim":3,"emb_dim":0}
-   ```
+`InputSchema::validate` checks the schema on load:
+- every encoding matches its type;
+- every width is 1, or the variant count for a category;
+- every column is inside `dim`;
+- names are unique.
 
-   `InputSchema::validate` checks the schema on load:
-   - every encoding matches its type;
-   - every width is 1, or the variant count for a category;
-   - every column is inside `dim`;
-   - names are unique.
-
-   The checkpoint's input width must equal `dim`.
-2. **The champion's own spec** (checkpoints written before the key): the spec of the
-   champion's `spec_version`, via `GET /v1/projects/{p}/spec?version=..`. The champion manifest
-   now carries `spec_version` (`ChampionManifest.spec_version`), so a watcher needs no ledger
-   lookup. `EventSchema::input_schema_for(input_dim)` picks the layout:
-   - `input_dim == input_schema().dim`: the packed layout.
-   - `input_dim == events.obs_dim`: the **whole-slot layout** of checkpoints trained before
-     this split. The same input fields sit at their tape slots, and target slots are columns
-     nothing fills (always `0`, as the old `ObsMask` left them).
-   - Any other width is an error that names both widths.
-
-   When the spec has no target field, the packed and whole-slot layouts are the same.
+The checkpoint's input width must equal `dim`.
 
 The heads (names, kinds, act widths, quantile levels) still come from the champion's own spec.
 Pass that spec to `Mind::new` even when the checkpoint embeds its input schema.
@@ -99,7 +85,8 @@ Pass that spec to `Mind::new` even when the checkpoint embeds its input schema.
 
 ```rust
 Mind::new(serving: &ProjectSpec, champion_spec: &ProjectSpec, champion: &[u8], max_entities)
-Mind::install(&self, champion_spec: &ProjectSpec, bytes: &[u8], loops: Option<u8>) // same heads
+Mind::install(&self, champion_spec: &ProjectSpec, bytes: &[u8]) // same heads
+RuntimePolicy::from_bytes(bytes, expected_in_dim) -> (RuntimePolicy, InputSchema)
 champion_rescore(champion_spec, champion, candidate_spec, lockbox, text) // champion reads the candidate tape by name
 meta_scores(spec, champion_spec, champion, ledger, model, candidates) / ranker(..)
 watch_champion(mind, watcher, project, model, control, champion_spec: Fn(&ChampionManifest) -> Result<ProjectSpec, String>)
@@ -137,18 +124,16 @@ watt-rl predict|bench --champion DIR [--champion-spec spec.json] // default DIR/
    **unmasked tape record** (`SlotEvent` over `tape_spec.events`), never `x`. `tape_spec` is
    the spec the tape was built with (normally the same spec).
 3. **Teachers / distillation**: a teacher checkpoint is a model like any other.
-   - Get its input schema with `checkpoint_input_schema(bytes)?`.
-   - If that returns `None`, fall back to
-     `teacher_spec.events.input_schema_for(teacher_obs_dim)`.
+   - Get its input schema with `RuntimePolicy::from_bytes(bytes, 0)?.1`; a teacher without one
+     is refused (no fallback).
    - Build `ColumnMap::new(&teacher_input, &tape_spec.events)` and its own
      `teacher_spec.obs_mask(&teacher_input)`.
    - Feed the teacher its own gathered input.
 
    This fixes "teacher reads 29-wide events, this tape has 31".
 4. **Write into every checkpoint**: `__metadata__["input_schema"] = input_schema.to_json()`
-   (or the `WIS1` trailer for `WRL6`). Keep `spec_version` in `eval.json` (`JobEval`) as today;
+   (`MultiHeadPolicy::to_safetensors_bytes(&input_schema)`). Keep `spec_version` in `eval.json` (`JobEval`) as today;
    Mission Control copies it into the champion manifest (`spec_version`) on promotion.
-   `spec_version` alone is enough for loaders only for checkpoints written before the key.
 
 ## Contract for Mission Control
 
@@ -159,11 +144,9 @@ watt-rl predict|bench --champion DIR [--champion-spec spec.json] // default DIR/
 
 ## Migration
 
-- **No champion is re-exported.** Existing safetensors and `WRL6` checkpoints have no
-  `input_schema`, so they load through their spec (step 2 above) by input width. One trained
-  on the whole slot reads the whole-slot layout with target slots `0`. That is bit-identical
-  to what it saw in training.
-- New checkpoints embed their schema and are packed (no target columns).
+- Checkpoints without an embedded `input_schema` (and every `WRL6` one) no longer load:
+  re-export them through the trainer. The spec fallback and the whole-slot layout are gone.
+- Checkpoints embed their schema and are packed (no target columns).
 - `ObsMask` changed: its `targets` field is gone (targets are not in the input).
   `ProjectSpec::obs_mask` takes the input schema the mask applies to.
 - Specs: only specs whose fields gained `#[watt(target)]` change `version_id`. Here that is

@@ -171,6 +171,13 @@ fn champion(extra: &[Tensor], meta: &[(String, String)]) -> Vec<u8> {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    // The input schema does not depend on the heads: every test spec shares these events.
+    let mut schema = String::new();
+    watt_train_schema::json::push_esc(
+        &mut schema,
+        &spec(&LEVELS, Scope::Entity).input_schema().to_json(),
+    );
+    all.push((key::INPUT_SCHEMA.into(), schema));
     all.extend(meta.iter().cloned());
     safetensors(&all, &tensors)
 }
@@ -220,7 +227,7 @@ struct Step {
 
 impl Reference {
     fn new(bytes: &[u8]) -> Self {
-        let (policy, _) = RuntimePolicy::from_bytes_verified(bytes, 0, OBS, false).unwrap();
+        let (policy, _) = RuntimePolicy::from_bytes(bytes, OBS).unwrap();
         Self {
             policy,
             states: HashMap::new(),
@@ -228,7 +235,7 @@ impl Reference {
     }
 
     fn step(&mut self, key: u64, tenant: u32, r: &Row) -> Step {
-        let fresh = self.policy.new_state(1);
+        let fresh = self.policy.new_state();
         let (state, last) = self.states.entry(key).or_insert((fresh, r.ts));
         let dt_s = (r.ts - *last).max(0) as f32 / 1000.0;
         *last = r.ts;

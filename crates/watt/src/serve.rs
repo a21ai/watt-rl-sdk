@@ -173,7 +173,7 @@ impl Server {
     /// A bad checkpoint, or one that does not match the spec.
     pub fn install(&self, champion: &[u8]) -> Result<u64, String> {
         self.mind
-            .install(&self.spec, champion, None)
+            .install(&self.spec, champion)
             .map_err(|e| e.to_string())
     }
 

@@ -11,7 +11,7 @@ use watt_rl_sdk::schema::score::{SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
     ActDef, EventSchema, FieldSpec, FieldType, OutcomeDef, ProjectSpec, Scope,
 };
-use watt_rl_sdk::{checkpoint_input_schema, split_input_trailer};
+use watt_rl_sdk::RuntimePolicy;
 
 /// `(name, type, variants, target)`.
 type F = (&'static str, FieldType, &'static [&'static str], bool);
@@ -158,22 +158,19 @@ fn events(s: &ProjectSpec, drop: &[&str]) -> Vec<DynEvent> {
         .collect()
 }
 
-/// The champions under test: one carrying its input schema, one from before the key, both
-/// with the act mask (by field name on its own input layout).
-fn champions(s: &ProjectSpec) -> [Vec<u8>; 2] {
+/// The champion under test: its input schema embedded, with the act mask (by field name on
+/// its own input layout).
+fn champion(s: &ProjectSpec) -> Vec<u8> {
     let mask = (
         key::ACT_MASK.to_string(),
         key::ACT_MASK_DECISION.to_string(),
     );
-    let legacy = (key::INPUT_SCHEMA.to_string(), String::new());
-    let embedded = synthetic_champion(s, std::slice::from_ref(&mask));
-    let old = synthetic_champion(s, &[mask, legacy]);
+    let bytes = synthetic_champion(s, &[mask]);
     assert_eq!(
-        checkpoint_input_schema(&embedded).unwrap(),
-        Some(s.input_schema())
+        RuntimePolicy::from_bytes(&bytes, 0).unwrap().1,
+        s.input_schema()
     );
-    assert_eq!(checkpoint_input_schema(&old).unwrap(), None);
-    [embedded, old]
+    bytes
 }
 
 /// The champion's `closes` value per lockbox event, rescored on `candidate`'s tape.
@@ -227,13 +224,12 @@ fn a_label_field_and_its_outcome_leave_the_champion_bit_identical() {
         "a target is no input"
     );
     assert_ne!(b.events.obs_dim, a.events.obs_dim);
-    for bytes in champions(&a) {
-        let before = serve(&a, &a, &bytes, &events(&a, &[]));
-        let after = serve(&b, &a, &bytes, &events(&b, &[]));
-        assert_eq!(before, after);
-        let r = rescored(&a, &bytes, &b, &events(&b, &[]));
-        assert_eq!(r, closes(&before));
-    }
+    let bytes = champion(&a);
+    let before = serve(&a, &a, &bytes, &events(&a, &[]));
+    let after = serve(&b, &a, &bytes, &events(&b, &[]));
+    assert_eq!(before, after);
+    let r = rescored(&a, &bytes, &b, &events(&b, &[]));
+    assert_eq!(r, closes(&before));
 }
 
 /// (b) A new input field (in the middle of the slot) and a new kind: the old champion ignores
@@ -245,12 +241,12 @@ fn a_new_input_is_ignored_by_the_old_champion_and_read_by_a_new_one() {
     let a = base();
     let z = ("z", FieldType::Number, &[][..], false);
     let c = spec(&["Open", "New", "Close"], &[X, z, C, FLAG], &[O1]);
-    let [bytes, _] = champions(&a);
+    let bytes = champion(&a);
     let before = serve(&a, &a, &bytes, &events(&a, &[]));
     assert_eq!(serve(&c, &a, &bytes, &events(&c, &[])), before);
     assert_eq!(rescored(&a, &bytes, &c, &events(&c, &[])), closes(&before));
     // Teacher input: the champion's input gathered from the new tape equals the old tape's.
-    let input = checkpoint_input_schema(&bytes).unwrap().unwrap();
+    let input = RuntimePolicy::from_bytes(&bytes, 0).unwrap().1;
     let (from_new, from_old) = (
         ColumnMap::new(&input, &c.events),
         ColumnMap::new(&input, &a.events),
@@ -286,67 +282,28 @@ fn a_new_input_is_ignored_by_the_old_champion_and_read_by_a_new_one() {
 fn a_removed_field_reads_as_missing() {
     let a = base();
     let d = spec(&["Open", "Close"], &[C, FLAG], &[O1]);
-    for bytes in champions(&a) {
-        let missing = serve(&a, &a, &bytes, &events(&a, &["x"]));
-        assert_eq!(serve(&d, &a, &bytes, &events(&d, &[])), missing);
-        assert_eq!(rescored(&a, &bytes, &d, &events(&d, &[])), closes(&missing));
-        assert_ne!(missing, serve(&a, &a, &bytes, &events(&a, &[])));
-    }
+    let bytes = champion(&a);
+    let missing = serve(&a, &a, &bytes, &events(&a, &["x"]));
+    assert_eq!(serve(&d, &a, &bytes, &events(&d, &[])), missing);
+    assert_eq!(rescored(&a, &bytes, &d, &events(&d, &[])), closes(&missing));
+    assert_ne!(missing, serve(&a, &a, &bytes, &events(&a, &[])));
 }
 
-/// A checkpoint trained before the split (input = the whole tape slot, target slots zeroed)
-/// reads its spec's slot layout: its target column stays 0 whatever the tape holds.
+/// A checkpoint without an embedded input schema, or not safetensors, is refused.
 #[test]
-fn whole_slot_checkpoints_read_their_slot_layout_with_targets_zero() {
-    let t = ("t", FieldType::Number, &[][..], true);
-    let marked = spec(&["Open", "Close"], &[X, t, C, FLAG], &[O1]);
-    let mut unmarked = marked.clone();
-    unmarked.events.fields[1].target_only = None;
-    // Its shape: 5 inputs (the slot), no embedded schema.
-    let legacy = (key::INPUT_SCHEMA.to_string(), String::new());
-    let bytes = synthetic_champion(&unmarked, &[legacy]);
-    assert_eq!(marked.input_schema().dim, 4);
-    let zero_t = serve(&unmarked, &unmarked, &bytes, &events(&unmarked, &["t"]));
-    // `t` holds 7 on the tape: the champion never sees it.
-    let with_t: Vec<DynEvent> = stream()
-        .iter()
-        .map(|e| {
-            let values = [
-                ("x", Value::Number(e.x)),
-                ("t", Value::Number(7.0)),
-                ("c", Value::Category(if e.hi { "Hi" } else { "Lo" })),
-                ("flag", Value::Bool(e.flag)),
-            ];
-            DynEvent::new(&marked.events, e.entity, e.ts, e.kind, &values).unwrap()
-        })
-        .collect();
-    assert_eq!(serve(&marked, &marked, &bytes, &with_t), zero_t);
-    // Any other width is refused, naming both layouts.
-    let five = synthetic_champion(
-        &spec(&["Open", "Close"], &[X, C, FLAG, X], &[O1]),
-        &[(key::INPUT_SCHEMA.to_string(), String::new())],
+fn a_checkpoint_without_its_schema_or_not_safetensors_is_refused() {
+    let a = base();
+    let mut bare = champion(&a);
+    let k = key::INPUT_SCHEMA.as_bytes();
+    let at = bare.windows(k.len()).position(|w| w == k).unwrap();
+    bare[at] = b'x';
+    let err = |b: &[u8]| Mind::new(&a, &a, b, 8).err().unwrap().to_string();
+    assert!(
+        err(&bare).contains("no embedded input_schema; re-export it through the trainer"),
+        "{}",
+        err(&bare)
     );
-    let err = Mind::new(&marked, &base(), &five, 8)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("model input is 4"), "{err}");
-}
-
-/// The `WRL6` trailer form of the embedded schema roundtrips and sits before the `WMD1` footer.
-#[test]
-fn the_wrl6_input_schema_trailer_roundtrips() {
-    let s = base().input_schema();
-    let mut buf = b"WRL6".to_vec();
-    buf.extend_from_slice(&[1, 2, 3]);
-    let meta = watt_rl_sdk::PolicyMetadata::default();
-    meta.append_to(&mut buf);
-    watt_rl_sdk::append_input_trailer(&mut buf, &s);
-    watt_rl_sdk::append_input_trailer(&mut buf, &s); // replaces, never stacks
-    let (payload, m) = watt_rl_sdk::PolicyMetadata::strip_from(&buf).unwrap();
-    assert_eq!(m, meta);
-    let (rest, json) = split_input_trailer(payload);
-    assert_eq!(rest.len(), 7);
-    assert_eq!(json, Some(s.to_json().as_bytes()));
-    assert_eq!(checkpoint_input_schema(&buf).unwrap(), Some(s));
+    let mut old = b"WRL6".to_vec();
+    old.extend_from_slice(&[0u8; 64]);
+    assert!(err(&old).contains("unsupported checkpoint format: expected safetensors"));
 }

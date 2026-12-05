@@ -7,8 +7,7 @@ use watt_train_schema::export as key;
 
 use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
 use crate::events::{dt_features, entity_bucket, EVENT_DT_FEATURES};
-use crate::meta::PolicyMetadata;
-use crate::multihead::{DecisionHead, MultiHeadPolicy, POLICY_V6_MAGIC};
+use crate::multihead::{DecisionHead, MultiHeadPolicy};
 use crate::policy::{MinGruState, PolicyError};
 
 /// One tier: a head-less one-layer `MinGRU` trunk (same cell as the entity trunk) and its
@@ -119,11 +118,7 @@ pub struct Hier {
 /// A retired `scope.{k}` key, an unknown `memory` value, tier keys without `memory = "hier"`,
 /// a non-`MinGRU` champion, layers ≠ 1, or a missing / mis-shaped tier tensor.
 pub fn parse(bytes: &[u8], trunk: Option<&MultiHeadPolicy>) -> Result<Option<Hier>, PolicyError> {
-    let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
-    if payload.starts_with(&POLICY_V6_MAGIC) {
-        return Ok(None);
-    }
-    let (parsed, blob) = split_safetensors(payload)?;
+    let (parsed, blob) = split_safetensors(bytes)?;
     let bad = |m: String| PolicyError::InvalidShape(format!("memory: {m}"));
     let (meta, t) = (&parsed.meta, &parsed.tensors);
     if let Some(k) = meta.keys().find(|k| k.starts_with(key::RETIRED_SCOPE)) {

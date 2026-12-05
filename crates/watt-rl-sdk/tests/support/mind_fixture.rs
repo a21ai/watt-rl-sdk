@@ -158,7 +158,7 @@ pub fn champion() -> Vec<u8> {
         0.0,
     )
     .unwrap()
-    .to_safetensors_bytes(0)
+    .to_safetensors_bytes(&spec().input_schema())
 }
 
 /// [`champion`] with `memory = hier`: a group tier (`Hg = 32`) and a global tier (`Hb = 16`).

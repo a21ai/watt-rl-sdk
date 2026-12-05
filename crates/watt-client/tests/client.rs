@@ -466,7 +466,7 @@ mod cli {
             0.0,
         )
         .unwrap()
-        .to_safetensors_bytes(0)
+        .to_safetensors_bytes(&spec().input_schema())
     }
 
     /// Run the built `watt-rl` with only the given `WATT_*` env: `(success, stdout, stderr)`.
@@ -1356,7 +1356,7 @@ mod cli {
     fn champion_pull_verifies_and_installs_from_r2_read_only() {
         use sha2::{Digest, Sha256};
         let d = tmp("cli_champion_pull");
-        // A raw safetensors checkpoint: its schema hash is in `__metadata__`, no WMD1 footer.
+        // A safetensors checkpoint with its input schema (a stray `schema_hash` key is ignored).
         let hash = spec().events.schema_hash;
         let bytes = watt_rl_sdk::mind::synthetic_champion(&spec(), &[("schema_hash".into(), hash)]);
         let sha: String = Sha256::digest(&bytes)

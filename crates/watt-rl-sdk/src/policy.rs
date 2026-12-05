@@ -41,11 +41,6 @@ impl From<io::Error> for PolicyError {
     }
 }
 
-#[inline]
-pub(crate) const fn align16(offset_bytes: usize) -> usize {
-    (offset_bytes + 15) & !15
-}
-
 /// `exp(-x)` for `x >= 0.0` (std `exp`, within about 1 ulp). The former degree-5
 /// Taylor polynomial erred by up to `1.5e-4` near `f -> 1` (`ln2^6 / 6!`), which compounds
 /// through the recurrent state and breaks parity with the trainer's exact forward pass.

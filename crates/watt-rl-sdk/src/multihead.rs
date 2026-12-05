@@ -12,11 +12,8 @@
 //! tick and projecting all `K` heads with `0` heap allocations.
 
 use crate::policy::{
-    align16, dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
+    dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
 };
-
-/// Binary magic header for `PolicyV6` checkpoints (`"WRL6"`).
-pub const POLICY_V6_MAGIC: [u8; 4] = *b"WRL6";
 
 /// Output semantics for a [`DecisionHead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,20 +56,6 @@ pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32
     }
 }
 
-impl HeadKind {
-    #[inline]
-    #[must_use]
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Discrete),
-            1 => Some(Self::BinarySigmoid),
-            2 => Some(Self::Continuous),
-            3 => Some(Self::Listwise),
-            _ => None,
-        }
-    }
-}
-
 /// One thin linear decision head attached to the shared `MinGRU` trunk.
 #[derive(Debug, Clone)]
 pub struct DecisionHead {
@@ -86,7 +69,7 @@ pub struct DecisionHead {
 }
 
 impl DecisionHead {
-    /// Create a validated discrete decision head (backwards-compatible with v0.2).
+    /// Create a validated discrete decision head.
     pub fn new(
         name: impl Into<String>,
         num_actions: usize,
@@ -444,10 +427,13 @@ impl MultiHeadPolicy {
     /// - `actor.{k}.weight [H, A_k]` + `.bias`, optional `critic.weight [H, 1]` + `.bias`;
     /// - optional `event.*` (as DeltaNet).
     ///
-    /// Metadata: `arch`, `obs_dim`, `hidden`, `layers`, `loops`, `head_names`, `head_kinds`,
-    /// `schema_hash` (when non-zero), `event_*`.
+    /// Metadata: `arch`, `obs_dim`, `hidden`, `layers`, `loops`, `input_schema`, `head_names`,
+    /// `head_kinds`, `event_*`.
     #[must_use]
-    pub fn to_safetensors_bytes(&self, schema_hash: u64) -> Vec<u8> {
+    pub fn to_safetensors_bytes(
+        &self,
+        input_schema: &watt_train_schema::input::InputSchema,
+    ) -> Vec<u8> {
         use crate::deltanet::{
             push_actor_tensors, push_event_meta, push_event_tensors, push_head_meta,
             serialize_safetensors, transpose_2d,
@@ -490,9 +476,7 @@ impl MultiHeadPolicy {
             self.num_layers,
             self.loops.max(1)
         );
-        if schema_hash != 0 {
-            let _ = write!(hdr, ",\"schema_hash\":\"0x{schema_hash:016x}\"");
-        }
+        crate::deltanet::push_input_schema(&mut hdr, input_schema);
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
             push_event_meta(&mut hdr, ev);
@@ -560,217 +544,6 @@ impl MultiHeadPolicy {
         p.loops = loops;
         Ok(p)
     }
-
-    /// `__metadata__.schema_hash` of a MinGRU safetensors payload (`0` when absent).
-    #[must_use]
-    pub fn safetensors_schema_hash(bytes: &[u8]) -> u64 {
-        crate::deltanet::split_safetensors(bytes)
-            .ok()
-            .and_then(|(p, _)| p.meta.get("schema_hash").cloned())
-            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0)
-    }
-
-    /// Serialize to compact 16-byte-aligned `PolicyV6` binary format (`WRL6`).
-    ///
-    /// Emits format version `6` when all heads are `Discrete` (100% wire-compatible with v0.2),
-    /// or format version `7` when any head uses `BinarySigmoid` or `Continuous`.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let has_typed_heads = self.heads.iter().any(|h| h.kind != HeadKind::Discrete);
-        let ver: u32 = if has_typed_heads { 7 } else { 6 };
-        let mut out = Vec::new();
-        out.extend_from_slice(&POLICY_V6_MAGIC);
-        out.extend_from_slice(&ver.to_le_bytes());
-        out.extend_from_slice(&(self.obs_dim as u32).to_le_bytes());
-        out.extend_from_slice(&(self.hidden as u32).to_le_bytes());
-        out.extend_from_slice(&(self.num_layers as u32).to_le_bytes());
-        out.extend_from_slice(&(self.heads.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(if self.value_w.is_empty() { 0u32 } else { 1u32 }).to_le_bytes());
-        // Head descriptors: name_len(u16) + num_actions(u16) + [kind(u8) if ver==7] + utf8 name
-        for h in &self.heads {
-            let nb = h.name.as_bytes();
-            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(h.num_actions as u16).to_le_bytes());
-            if ver == 7 {
-                out.push(h.kind as u8);
-            }
-            out.extend_from_slice(nb);
-        }
-        let pad_to_16 = |buf: &mut Vec<u8>| {
-            let target = align16(buf.len());
-            buf.resize(target, 0);
-        };
-        let write_f32s = |buf: &mut Vec<u8>, xs: &[f32]| {
-            for &x in xs {
-                buf.extend_from_slice(&x.to_le_bytes());
-            }
-        };
-        pad_to_16(&mut out);
-        write_f32s(&mut out, &self.enc_w);
-        write_f32s(&mut out, &self.enc_b);
-        let h_dim = self.hidden;
-        let stride = 3 * h_dim;
-        let layer_w_stride = h_dim * stride;
-        for l in 0..self.num_layers {
-            pad_to_16(&mut out);
-            // Store in canonical stacked order `[hidden, gate, proj]` for Python/CUDA interop.
-            let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
-            for part in 0..3 {
-                for row in 0..h_dim {
-                    let s = row * stride + part * h_dim;
-                    write_f32s(&mut out, &inter[s..s + h_dim]);
-                }
-            }
-            write_f32s(&mut out, &self.layers_bias[l * stride..(l + 1) * stride]);
-        }
-        for h in &self.heads {
-            pad_to_16(&mut out);
-            write_f32s(&mut out, &h.weight);
-            write_f32s(&mut out, &h.bias);
-        }
-        if !self.value_w.is_empty() {
-            pad_to_16(&mut out);
-            write_f32s(&mut out, &self.value_w);
-            out.extend_from_slice(&self.value_b.to_le_bytes());
-        }
-        out
-    }
-
-    /// Load a `PolicyV6` binary checkpoint (`WRL6`).
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
-        let bytes = crate::meta::PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
-        if bytes.len() < 28 || bytes[0..4] != POLICY_V6_MAGIC {
-            return Err(PolicyError::Parse(
-                "invalid PolicyV6 magic (expected WRL6)".into(),
-            ));
-        }
-        let u32_at = |off: usize| -> u32 {
-            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
-        let ver = u32_at(4);
-        if ver != 6 && ver != 7 {
-            return Err(PolicyError::UnsupportedVersion(ver));
-        }
-        let obs_dim = u32_at(8) as usize;
-        let hidden = u32_at(12) as usize;
-        let num_layers = u32_at(16) as usize;
-        let num_heads = u32_at(20) as usize;
-        let has_value = u32_at(24) != 0;
-
-        let mut pos = 28usize;
-        let mut head_meta = Vec::with_capacity(num_heads);
-        for _ in 0..num_heads {
-            if pos + 4 > bytes.len() {
-                return Err(PolicyError::Parse("truncated head table".into()));
-            }
-            let nlen = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-            let nact = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-            pos += 4;
-            let kind = if ver == 7 {
-                if pos >= bytes.len() {
-                    return Err(PolicyError::Parse("truncated head kind".into()));
-                }
-                let k = HeadKind::from_u8(bytes[pos])
-                    .ok_or_else(|| PolicyError::Parse("unknown head kind".into()))?;
-                pos += 1;
-                k
-            } else {
-                HeadKind::Discrete
-            };
-            if pos + nlen > bytes.len() {
-                return Err(PolicyError::Parse("truncated head name".into()));
-            }
-            let name = String::from_utf8(bytes[pos..pos + nlen].to_vec())
-                .map_err(|_| PolicyError::Parse("non-utf8 head name".into()))?;
-            pos += nlen;
-            head_meta.push((name, kind, nact));
-        }
-
-        if obs_dim == 0 || hidden == 0 || num_layers == 0 || num_heads == 0 {
-            return Err(PolicyError::InvalidShape(
-                "obs_dim, hidden, num_layers, and heads must be non-zero".into(),
-            ));
-        }
-
-        let read_f32s = |pos: &mut usize, count: usize| -> Result<Vec<f32>, PolicyError> {
-            let need = count * 4;
-            if *pos + need > bytes.len() {
-                return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
-            }
-            let (chunks, _) = bytes[*pos..*pos + need].as_chunks::<4>();
-            let out: Vec<f32> = chunks.iter().map(|&c| f32::from_le_bytes(c)).collect();
-            *pos += need;
-            Ok(out)
-        };
-
-        pos = align16(pos);
-        let enc_w = read_f32s(&mut pos, hidden * obs_dim)?;
-        let enc_b = read_f32s(&mut pos, hidden)?;
-
-        // Directly interleave stacked [3*H, H] -> [H, 3, H] from raw bytes (zero intermediate Vecs!).
-        let hh = hidden * hidden;
-        let block_bytes = hh * 4;
-        let row_bytes = hidden * 4;
-        let layer_bytes = 3 * block_bytes;
-        let bias_bytes = 3 * row_bytes;
-        let mut layers_interleaved = Vec::with_capacity(num_layers * 3 * hh);
-        let mut layers_bias = Vec::with_capacity(num_layers * 3 * hidden);
-        for _ in 0..num_layers {
-            pos = align16(pos);
-            if pos + layer_bytes + bias_bytes > bytes.len() {
-                return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
-            }
-            let layer_slice = &bytes[pos..pos + layer_bytes];
-            for row in 0..hidden {
-                let r = row * row_bytes;
-                for part in 0..3 {
-                    let s = part * block_bytes + r;
-                    let (chunks, _) = layer_slice[s..s + row_bytes].as_chunks::<4>();
-                    layers_interleaved.extend(chunks.iter().map(|&c| f32::from_le_bytes(c)));
-                }
-            }
-            pos += layer_bytes;
-            let (b_chunks, _) = bytes[pos..pos + bias_bytes].as_chunks::<4>();
-            layers_bias.extend(b_chunks.iter().map(|&c| f32::from_le_bytes(c)));
-            pos += bias_bytes;
-        }
-
-        let mut heads = Vec::with_capacity(num_heads);
-        for (name, kind, nact) in head_meta {
-            pos = align16(pos);
-            let w = read_f32s(&mut pos, nact * hidden)?;
-            let b = read_f32s(&mut pos, nact)?;
-            heads.push(DecisionHead::with_kind(name, kind, nact, hidden, w, b)?);
-        }
-        let (value_w, value_b) = if has_value {
-            pos = align16(pos);
-            let vw = read_f32s(&mut pos, hidden)?;
-            if pos + 4 > bytes.len() {
-                return Err(PolicyError::Parse("truncated PolicyV6 tensor data".into()));
-            }
-            let vb =
-                f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-            (vw, vb)
-        } else {
-            (Vec::new(), 0.0)
-        };
-
-        Ok(Self {
-            obs_dim,
-            hidden,
-            num_layers,
-            enc_w,
-            enc_b,
-            layers_interleaved,
-            layers_bias,
-            heads,
-            value_w,
-            value_b,
-            event: None,
-            loops: 1,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -831,9 +604,9 @@ mod mingru_safetensors_tests {
     #[test]
     fn roundtrips_and_steps_like_the_original() {
         let p = policy(true, 2);
-        let bytes = p.to_safetensors_bytes(0xABCD);
+        let schema = crate::deltanet::test_schema(5);
+        let bytes = p.to_safetensors_bytes(&schema);
         let q = MultiHeadPolicy::from_safetensors_bytes(&bytes).unwrap();
-        assert_eq!(MultiHeadPolicy::safetensors_schema_hash(&bytes), 0xABCD);
         assert_eq!((q.obs_dim, q.hidden, q.num_layers, q.loops), (5, 8, 2, 2));
         assert_eq!(q.heads.len(), 2);
         assert_eq!(q.heads[1].kind, HeadKind::BinarySigmoid);
@@ -859,10 +632,9 @@ mod mingru_safetensors_tests {
         assert_eq!(a.x, b.x);
 
         // Through the runtime: detected as MinGRU, steps the event path.
-        let (rp, meta) =
-            crate::runtime::RuntimePolicy::from_bytes_verified(&bytes, 0xABCD, 5, false).unwrap();
-        assert_eq!(meta.schema_hash, 0xABCD);
-        let mut st = rp.new_state(1);
+        let (rp, got) = crate::runtime::RuntimePolicy::from_bytes(&bytes, 5).unwrap();
+        assert_eq!((rp.arch_name(), got), ("mingru", schema));
+        let mut st = rp.new_state();
         let mut scratch = vec![0.0f32; 2];
         let mut seen = Vec::new();
         for _ in 0..3 {
@@ -893,11 +665,11 @@ mod mingru_safetensors_tests {
         p.step_event(&obs, &ev, &mut a);
         p.step_trunk(&obs, &mut b);
         assert_eq!(a.x, b.x);
-        assert!(
-            MultiHeadPolicy::from_safetensors_bytes(&policy(false, 1).to_safetensors_bytes(0))
-                .unwrap()
-                .event
-                .is_none()
-        );
+        assert!(MultiHeadPolicy::from_safetensors_bytes(
+            &policy(false, 1).to_safetensors_bytes(&crate::deltanet::test_schema(5))
+        )
+        .unwrap()
+        .event
+        .is_none());
     }
 }

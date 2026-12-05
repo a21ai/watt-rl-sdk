@@ -135,7 +135,8 @@ weights), export with your exporter for the case's `spec.json`, and compare with
 
 - every tensor: same name, shape, dtype and **byte-identical** data;
 - every `__metadata__` key and value identical (`arch`, `obs_dim`, `hidden`, `layers`, `loops`,
-  `head_names`, `head_kinds`, plus `quantiles.{k}`, `quantile_monotone.{k}`, `memory`,
+  `head_names`, `head_kinds`, `input_schema` (required: `Mind` refuses a checkpoint without
+  it), plus `quantiles.{k}`, `quantile_monotone.{k}`, `memory`,
   `group.hidden`, `global.hidden`, `group.layers`, `global.layers`, `act_mask`). The retired `scope.{k}`
   key must not appear: `Mind` rejects it.
 
