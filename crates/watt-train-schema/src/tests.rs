@@ -1166,6 +1166,33 @@ mod plan {
     }
 
     #[test]
+    fn plan_refreshes_dataset_fields_on_an_incumbent_base() {
+        let d = dataset();
+        let mut old = base_job(&d, Some(50_000));
+        if let Some(c) = old.wt02.as_mut() {
+            c.obs_dim = Some(23);
+            c.head_names = Some("a,b,c".into());
+            c.schema_hash = Some("1".into());
+            c.spec = Some("r2://old-spec".into());
+        }
+        let fresh = base_job(&d, Some(50_000)).wt02.unwrap();
+        for p in plan(&old, &[], Some(&d)) {
+            let c = p.job.wt02.as_ref().unwrap();
+            assert_eq!(
+                (&c.obs_dim, &c.head_names, &c.schema_hash, &c.spec),
+                (
+                    &fresh.obs_dim,
+                    &fresh.head_names,
+                    &fresh.schema_hash,
+                    &fresh.spec
+                ),
+                "{}: the dataset's schema, not the incumbent's",
+                p.job.name
+            );
+        }
+    }
+
+    #[test]
     fn outcomes_from_rows_folds_mc_ledger_rows_per_job() {
         use crate::control::{Direction, LedgerKind, LedgerRow, Verdict};
         use crate::meta::outcomes_from_rows;
