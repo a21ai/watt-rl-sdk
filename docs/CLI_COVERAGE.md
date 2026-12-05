@@ -55,7 +55,7 @@ takes `--json`.
 | New cartridge crate | `watt-rl cartridge new acme-amm [--dir D] [--sdk-path P \| --sdk-rev R]` | CLI (new). It writes `Cargo.toml` (`cdylib`), `src/lib.rs` (one `CartridgeMultiEnv`, `export_cabi_env!`, unit tests) and a README |
 | Write the dynamics | `src/lib.rs`: `OBS_DIM`, `ACT_SIZES`, `create`, `reset`, `step_ext` | code (by design) |
 | Build | `cargo build --release` in the cartridge crate | CLI (cargo) |
-| Check: symbols, observation width, NaNs, act sizes, determinism | `watt-rl cartridge check target/release/libacme_amm.dylib [--spec tape/spec.json]` | CLI (new). A panic becomes a failing `aborted` row. Exits 1 on a fail |
+| Check: symbols, observation width, NaNs, act sizes, determinism; with `--spec`, every outcome head names a live baseline (gate baselines) | `watt-rl cartridge check target/release/libacme_amm.dylib [--spec tape/spec.json]` | CLI (new). A panic becomes a failing `aborted` row. Exits 1 on a fail |
 | Simulate: reward stats per curriculum level, random policy | `watt-rl cartridge sim --spec tape/spec.json --cartridge <lib>` (= `watt-rl sim`) | CLI |
 | Curriculum: declare it, or change its range | `.curriculum("level", center, lo, hi)` in `project()` | code (by design). `--param0 P` on `sim` and `check` tries one level without changing code |
 | Train on the simulator | `train` (Mission Control plans `ppo-cabi` jobs from the spec) | CLI. Whether the planner emits `ppo-cabi` jobs for a spec with a simulator is decided in Mission Control, not here |

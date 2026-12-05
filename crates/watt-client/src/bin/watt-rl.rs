@@ -4563,6 +4563,41 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
     ))
 }
 
+/// Whether every outcome head names a live baseline (`OutcomeDef.live`). The Meta-vs-heuristic
+/// gate needs one per outcome: without it MC reports "no live baseline in the spec" and the
+/// gate stays blocked.
+fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
+    let missing: Vec<&str> = spec
+        .outcomes
+        .iter()
+        .filter(|o| o.live.is_none())
+        .map(|o| o.name.as_str())
+        .collect();
+    if missing.is_empty() {
+        let named: Vec<String> = spec
+            .outcomes
+            .iter()
+            .map(|o| format!("{} -> {}", o.name, o.live.as_deref().unwrap_or_default()))
+            .collect();
+        (
+            true,
+            if named.is_empty() {
+                "no outcome heads".into()
+            } else {
+                named.join(", ")
+            },
+        )
+    } else {
+        (
+            false,
+            format!(
+                "no live baseline for {}: the gate stays blocked (set .live(..) on each outcome)",
+                missing.join(", ")
+            ),
+        )
+    }
+}
+
 fn check_row(check: &str, ok: bool, detail: &str) -> String {
     format!(
         "{{\"check\":{},\"ok\":{ok},\"detail\":{}}}",
@@ -4585,6 +4620,8 @@ fn check_child(args: &[String]) -> Result<String, String> {
         let spec = load_spec(args)?;
         plan.act_sizes = act_sizes(&spec);
         plan.obs_dim = Some(spec.events.obs_dim as usize);
+        let (ok, detail) = gate_baselines(&spec);
+        row("gate baselines", ok, &detail);
         match spec.simulator.as_ref().map(|s| s.curriculum.first()) {
             None => row(
                 "simulator",
@@ -4931,6 +4968,21 @@ mod tests {
             simulator: None,
             latency_us: None,
         }
+    }
+
+    #[test]
+    fn gate_baselines_flag_outcomes_without_live() {
+        let mut spec = watt_meta_spec();
+        let (ok, d) = super::gate_baselines(&spec);
+        assert!(ok, "{d}");
+        assert!(d.contains("beats_incumbent -> heuristic_p_beats"), "{d}");
+        spec.outcomes[0].live = None;
+        let (ok, d) = super::gate_baselines(&spec);
+        assert!(!ok);
+        assert!(
+            d.starts_with(&format!("no live baseline for {}", spec.outcomes[0].name)),
+            "{d}"
+        );
     }
 
     #[test]
