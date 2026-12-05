@@ -2352,6 +2352,56 @@ pub(crate) mod tests {
 
     const CH: Option<&str> = Some("cccc");
 
+    /// #62: a logger whose shield vetoes about half the decisions and records the vetoed
+    /// model's tiny probability (p ~ 0.01, true ~ 1), under a near-constant fleet-wide reward.
+    /// Plain IPS scored a policy matching the vetoed picks at ~30x the reward; the act head's
+    /// estimator is SNIPS (`crate::score::act_value`, the one scorer eval and rescore use), so
+    /// the candidate scores the reward itself, ties live, and `decide` cannot promote it.
+    #[test]
+    fn a_shield_vetoed_logger_with_constant_reward_cannot_promote() {
+        use crate::score::{act_value, ActLabel};
+        let logged: Vec<ActLabel> = (0..104u16)
+            .map(|i| ActLabel {
+                choice: i % 4,
+                reward: 240.0 + f32::from(i % 3) * 0.01,
+                propensity: if i % 2 == 0 { 0.01 } else { 0.95 },
+            })
+            .collect();
+        let live = logged.iter().map(|l| f64::from(l.reward)).sum::<f64>() / 104.0;
+        // The candidate takes the logged choice where the propensity is tiny (weight ~100).
+        let choices: Vec<u16> = logged
+            .iter()
+            .map(|l| {
+                if l.propensity < 0.5 {
+                    l.choice
+                } else {
+                    (l.choice + 1) % 4
+                }
+            })
+            .collect();
+        let snips = act_value(&choices, &logged);
+        let ips = logged
+            .iter()
+            .zip(&choices)
+            .filter(|(l, c)| l.choice == **c)
+            .map(|(l, _)| f64::from(l.reward / l.propensity))
+            .sum::<f64>()
+            / 104.0;
+        assert!(ips > 25.0 * live, "plain IPS explodes: {ips}");
+        assert!(
+            (snips - live).abs() < 0.02,
+            "SNIPS stays at the reward: {snips} vs {live}"
+        );
+        let act = OutcomeEval {
+            metric: "act_value".into(),
+            rows: 104,
+            positives: None,
+            ..head("node_role", snips, Some(live), Some(live))
+        };
+        let d = decide(&eval_with(CH, vec![act]));
+        assert_ne!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+    }
+
     /// A factored act scored by per-factor IPS (`rows` = decisions with per-factor
     /// propensities, `crate::score::factored_rows`) with too few rows is "not judged": it
     /// never blocks a promotion the other heads earn, and never carries one alone, however
