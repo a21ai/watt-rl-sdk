@@ -1166,6 +1166,39 @@ mod plan {
     }
 
     #[test]
+    fn no_student_when_the_teacher_is_on_another_event_schema() {
+        let d = dataset();
+        let base = base_job(&d, Some(50_000));
+        let fresh = base.wt02.as_ref().unwrap().schema_hash.clone().unwrap();
+        let students = |hash: Option<&str>| {
+            plan_with(
+                &base,
+                &[],
+                Some(&d),
+                PlanInputs {
+                    teacher_checkpoint: Some("r2://ckpt"),
+                    teacher_schema_hash: hash,
+                    ..PlanInputs::default()
+                },
+            )
+            .iter()
+            .filter(|p| Feature::of(&p.job) == Some(Feature::Distill))
+            .count()
+        };
+        assert_eq!(
+            students(Some(&fresh)),
+            1,
+            "same schema: the student is planned"
+        );
+        assert_eq!(students(None), 1, "unknown: as before");
+        assert_eq!(
+            students(Some("1")),
+            0,
+            "teacher on another schema: no student"
+        );
+    }
+
+    #[test]
     fn plan_refreshes_dataset_fields_on_an_incumbent_base() {
         let d = dataset();
         let mut old = base_job(&d, Some(50_000));

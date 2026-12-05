@@ -112,8 +112,13 @@ pub fn champion_rescore(
     let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
     tenants.sort_unstable();
     tenants.dedup();
-    let mind = Mind::new(champion_spec, champion, tenants.len().max(1))
-        .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
+    // Room for every lockbox entity in every shard: no eviction mid-replay.
+    let mind = Mind::new(
+        champion_spec,
+        champion,
+        (tenants.len() + 1) * crate::mind::SHARDS,
+    )
+    .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
 
     let old = &champion_spec.events;
     let new = &candidate_spec.events;
