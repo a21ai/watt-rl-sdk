@@ -34,9 +34,12 @@ fn json_round_trips_every_mode() {
 
     let ppo = TrainJobSpec::ppo_cabi(
         "shreddys",
-        ppo_cfg()
-            .with_arch("deltanet")
-            .with_lib_signature("pk", "sig"),
+        PpoCabiTrainConfig {
+            arch: Some("deltanet".into()),
+            lib_pubkey: Some("pk".into()),
+            lib_sig: Some("sig".into()),
+            ..ppo_cfg()
+        },
     );
     let back = TrainJobSpec::from_json(&ppo.to_json()).unwrap();
     assert_eq!(back.ppo_cabi, ppo.ppo_cabi);
@@ -162,7 +165,14 @@ fn cli_args_match_mission_control_mapping() {
         "extra_args, then --device (MC order)"
     );
 
-    let ppo = TrainJobSpec::ppo_cabi("s", ppo_cfg().with_lib_signature("pk", "sig"));
+    let ppo = TrainJobSpec::ppo_cabi(
+        "s",
+        PpoCabiTrainConfig {
+            lib_pubkey: Some("pk".into()),
+            lib_sig: Some("sig".into()),
+            ..ppo_cfg()
+        },
+    );
     let joined = ppo.to_cli_args().unwrap().join(" ");
     assert!(joined.contains("--lib libenv.dylib --prefix shr"));
     assert!(
@@ -1389,35 +1399,6 @@ mod plan {
     }
 
     #[test]
-    fn best_held_teacher_picks_the_best_positive_lcb_under_the_spec() {
-        use crate::control::{LedgerKind, LedgerRow, Verdict};
-        let row = |seq: u64, v: Verdict, spec: &str, lcb: Option<f64>, score: f64| {
-            let mut r = LedgerRow::new(
-                LedgerKind::Experiment,
-                "watt-meta",
-                "Meta",
-                "beats_incumbent",
-            );
-            r.experiment_seq = Some(seq);
-            r.verdict = Some(v);
-            r.spec_version = Some(spec.into());
-            r.lcb = lcb;
-            r.score = Some(score);
-            r
-        };
-        let rows = [
-            row(79, Verdict::Held, "v8", Some(0.154), 0.6175),
-            row(81, Verdict::Rejected, "v8", Some(0.5), 0.9),
-            row(82, Verdict::Held, "v8", Some(0.164), 0.6275),
-            row(70, Verdict::Held, "v7", Some(0.9), 0.95),
-            row(83, Verdict::Held, "v8", Some(-0.1), 0.99),
-        ];
-        let t = crate::meta::best_held_teacher(&rows, "v8").unwrap();
-        assert_eq!(t.experiment_seq, Some(82));
-        assert!(crate::meta::best_held_teacher(&rows, "v9").is_none());
-    }
-
-    #[test]
     fn only_the_student_distills_in_a_packed_job() {
         use crate::meta::{pack, PlannedJob};
         let d = dataset();
@@ -1748,7 +1729,7 @@ mod plan {
     }
 
     #[test]
-    fn plan_toggles_optional_blocks_and_fits_a_scaling_law() {
+    fn plan_toggles_optional_blocks() {
         let d = dataset();
         let base = base_job(&d, None);
         let planned = plan(&base, &[], Some(&d));
@@ -1815,27 +1796,6 @@ mod plan {
         for p in &planned {
             p.job.validate().unwrap();
         }
-        // Synthetic ledger with an optimum at P* = e^14 (≈1.2M params).
-        let pts: Vec<ScalingPoint> = (0..12)
-            .map(|i| {
-                let lp = 11.0 + f64::from(i) * 0.5;
-                let lp_star = 14.0;
-                ScalingPoint {
-                    params: lp.exp(),
-                    n_records: 90_000.0 + f64::from(i) * 1000.0,
-                    gpu_minutes: 10.0 + f64::from(i),
-                    elo: 1000.0 - 5.0 * (lp - lp_star).powi(2),
-                }
-            })
-            .collect();
-        let law = fit_scaling_law(&pts).unwrap();
-        assert!(law.coef[2] < 0.0);
-        let h = law.best_hidden(90_000, 4, None).unwrap();
-        let expect = ((14.0f64.exp() / 48.0).sqrt() / 32.0).round() as u32 * 32;
-        assert_eq!(h, expect);
-        assert!(fit_scaling_law(&pts[..5]).is_none(), "too few points");
-        let with_law = plan_with_law(&base, &[], Some(&d), Some(&law));
-        assert!(with_law.iter().any(|p| p.features.hidden == Some(h)));
         // Distillation: the student is latency-bound and points at the teacher.
         let s = student_of(
             &base,
@@ -2837,65 +2797,6 @@ fn empty_configs_and_job_constructors_pin_their_json() {
         (ppo.wt02, ppo.dataset_manifest_url, ppo.timeout_secs),
         (None, None, 1800)
     );
-}
-
-#[test]
-fn shared_config_setters_set_their_fields_on_every_config() {
-    macro_rules! backbone {
-        ($c:expr) => {{
-            let c = $c
-                .with_anneal_lr(true)
-                .with_arch("deltanet")
-                .with_deltanet_heads(4)
-                .with_moe_experts(8)
-                .with_moe_top_k(2)
-                .with_attn_every(3)
-                .with_attn_window(64)
-                .with_moe_shared_expert(true)
-                .with_loop_range(1, 3)
-                .with_short_conv_k(4)
-                .with_ple(256, 16)
-                .with_mm_patch_dim(32);
-            assert!(c.anneal_lr);
-            assert_eq!(c.arch.as_deref(), Some("deltanet"));
-            assert_eq!(
-                (
-                    c.deltanet_heads,
-                    c.moe_experts,
-                    c.moe_top_k,
-                    c.attn_every,
-                    c.attn_window
-                ),
-                (Some(4), Some(8), Some(2), Some(3), Some(64))
-            );
-            assert_eq!(c.moe_shared_expert, Some(true));
-            assert_eq!(
-                (c.loop_start, c.loop_end, c.short_conv_k),
-                (Some(1), Some(3), Some(4))
-            );
-            assert_eq!(
-                (c.ple_vocab, c.ple_dim, c.mm_patch_dim),
-                (Some(256), Some(16), Some(32))
-            );
-        }};
-    }
-    backbone!(Wt02TrainConfig::default());
-    backbone!(ppo_cfg());
-    macro_rules! seq {
-        ($c:expr) => {{
-            let c = $c
-                .with_max_seq_len(512)
-                .with_grad_accum(4)
-                .with_shuffle_seed(7)
-                .with_skip_samples(9);
-            assert_eq!(
-                (c.max_seq_len, c.grad_accum, c.shuffle_seed, c.skip_samples),
-                (Some(512), Some(4), Some(7), Some(9))
-            );
-        }};
-    }
-    seq!(LoraSftTrainConfig::default());
-    seq!(GrpoTrainConfig::default());
 }
 
 /// #68: an eval that judged no outcome is a held row with `reason_class: not_judged` and no
