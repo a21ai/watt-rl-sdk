@@ -2398,6 +2398,56 @@ mod cli {
     }
 
     #[test]
+    fn spec_check_and_push_parse_once_and_note_a_missing_stamp() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let mock = Mock::start(Arc::new(move |m, path, body, _base| {
+            if m == "op:POST" && path == "/v1/rl/specs" {
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(body).into_owned());
+                json(200, "{\"ok\":true}")
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let dir = fixture("spec_push");
+        let file = dir.join("spec.json");
+        let file = file.to_str().unwrap();
+        let (ok, out, err) = cli(&["spec", "check", file, "--json"], &env);
+        assert!(ok, "{err}");
+        let v = parse(out.trim()).unwrap();
+        assert!(matches!(get(&v, "stamped"), Value::Bool(false)), "{out}");
+        assert!(s(get(&v, "note")).contains("not published yet"), "{out}");
+        let (ok, text, _) = cli(&["spec", "check", file], &env);
+        assert!(ok && text.contains(": not checked"), "{text}");
+        let (ok, out, err) = cli(&["spec", "push", file, "--json"], &env);
+        assert!(ok, "{err}");
+        let v = parse(out.trim()).unwrap();
+        assert_eq!(s(get(&v, "pushed")), spec().version_id());
+        assert!(matches!(
+            get(get(&v, "trainer"), "stamped"),
+            Value::Bool(false)
+        ));
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(
+            ProjectSpec::from_json(&sent[0]).unwrap().version_id(),
+            spec().version_id()
+        );
+        let (ok, text, _) = cli(&["spec", "push", file], &env);
+        assert!(ok && text.starts_with("pushed spec ") && text.contains("pushed unchecked"));
+        std::fs::write(dir.join("bad.json"), "{\"schema\":1}").unwrap();
+        let bad = dir.join("bad.json");
+        let (ok, _, err) = cli(&["spec", "push", bad.to_str().unwrap()], &env);
+        assert!(!ok && err.contains("watt-rl: spec: "), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "a bad spec is never pushed");
+    }
+
+    #[test]
     fn rollback_posts_a_validated_request() {
         use watt_rl_sdk::wire::RollbackRequest;
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
