@@ -509,7 +509,7 @@ mod control_plane {
             ("cancelled by operator", ReasonClass::Cancelled),
             ("job canceled: sweep stopped", ReasonClass::Cancelled),
             ("timed out after 7200s", ReasonClass::Infra),
-            ("ended without an eval", ReasonClass::Unknown),
+            ("ended without an eval", ReasonClass::Infra), // #72: the platform's
             ("diverged: loss NaN at step 40", ReasonClass::Model),
         ] {
             assert_eq!(classify_failure(text), class, "{text}");
@@ -2584,6 +2584,9 @@ fn classify_failure_on_watt_meta_reasons() {
             "failed: parse --spec spec.json: SchemaError { ctx: \"spec\", field: \"explore_eps\", message: \"unknown field\" }",
             Data,
         ),
+        // #72: Mission Control's watchdog and lifecycle reasons are the platform's.
+        ("failed: idle watchdog: no events for 1800s", Infra),
+        ("failed: ended without an eval", Infra),
         // #68: decide's nothing-judged reasons are not a failure (nor unknown).
         ("no outcome has 20+ labelled lockbox rows", NotJudged),
         ("failed: no outcome judged (each needs 20+ labelled lockbox rows and a champion or live score)", NotJudged),

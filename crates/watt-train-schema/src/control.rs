@@ -107,6 +107,9 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
     (
         ReasonClass::Infra,
         &[
+            // Mission Control's own watchdog and lifecycle texts (#72).
+            "idle watchdog",
+            "ended without an eval",
             "cuda_error_no_device",
             "no cuda device",
             "no device",
