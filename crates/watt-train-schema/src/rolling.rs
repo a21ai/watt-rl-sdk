@@ -23,8 +23,10 @@
 //! units do not matter). The marginal posterior of the mean delta is Student-t with `n - 1`
 //! degrees of freedom, centre `mean(d)`, scale `sd(d)/√n`. It is proper only with `n ≥ 2`
 //! deltas that are not all equal, and has a mean only with `n ≥ 3`; otherwise the head has no
-//! evidence. Zero-variance deltas (a constant lockbox, one-class windows: every model scores
-//! the same) are improper, so "no win" falls out instead of an off-mode rule. Chosen over a
+//! evidence. Zero-variance deltas (a constant lockbox: every model scores the same) are
+//! improper, so "no win" falls out instead of an off-mode rule. A block whose labels cannot
+//! rank models (one class on a bool head's ROC-AUC) is no unit at all: its writer omits it
+//! ([`crate::score::ranks_models`], [`RollingOrigin`]), so it adds no zero delta. Chosen over a
 //! Bayesian bootstrap because the bootstrap's posterior mean exists at `n = 1`: one origin
 //! would decide a head.
 //!

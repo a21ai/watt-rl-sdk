@@ -1141,6 +1141,13 @@ wire_object! {
     ///   candidate, the champion and the live path on the same rows (paired).
     /// - A block with no finite candidate score is omitted. `champion` / `live` are `None`
     ///   where that scorer has no finite score in the block.
+    /// - A block whose labels cannot rank models is omitted
+    ///   ([`crate::score::ranks_models`]: on a bool head (ROC-AUC), a block whose labelled
+    ///   rows hold one class; every model scores `0.5` there, a zero delta with no evidence).
+    ///   It is no paired unit; the other blocks keep their cut (never merged into a
+    ///   neighbour). `watt_rl_sdk::block_labels` returns only the blocks to emit. [`decide`]
+    ///   cannot tell such a block from an entry (it carries no class counts), so the writer
+    ///   must drop it.
     /// - Older writers emit one entry per dataset-sync window
     ///   ([`crate::rolling::rolling_origins`], cut by `watt_rl_sdk::origin_labels`) instead: the
     ///   same shape, read the same way, usually too few entries to judge a head.

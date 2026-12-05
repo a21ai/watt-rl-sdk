@@ -6,6 +6,8 @@
 
 use watt_rl_sdk::event::{DynEvent, Value};
 use watt_rl_sdk::mind::{synthetic_champion, Mind};
+use watt_rl_sdk::schema::outcome::ValueType;
+use watt_rl_sdk::schema::rolling::evidence_blocks;
 use watt_rl_sdk::schema::score::{live_score, HeadLabels, SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
     decide, derived_metric, ActDef, DecisionKind, EventSchema, FieldSpec, FieldType, JobEval,
@@ -211,7 +213,7 @@ fn eval_in_job_cut(
             let (rows, pos) = labels[k].counts();
             let live = live_of(k, &labels);
             let metric = types.get(k).map_or("act_value", |t| derived_metric(*t));
-            let origins = block_labels(&lb, &labels, k, cutoff)
+            let origins = block_labels(&compiled, &lb, &labels, k, cutoff)
                 .into_iter()
                 .enumerate()
                 .map(|(b, ((start, _), l))| {
@@ -468,28 +470,43 @@ fn champion_never_scored_on_its_training_rows() {
     }
 
     // Evidence blocks since that cutoff: each head's labelled rows strictly after it, in
-    // ⌊√n⌋-row blocks; every such label lands in exactly one block, none at or before the cutoff.
+    // ⌊√n⌋-row blocks; every such label lands in exactly one block, none at or before the
+    // cutoff, and the blocks returned are those whose labels rank models (both classes on
+    // the bool head).
+    let types = compiled.outcome_types();
     for (k, f) in full.iter().enumerate() {
         let HeadLabels::Outcome(f) = f else { continue };
-        let blocks = block_labels(&lb, &full, k, Some(cut));
-        let n = (0..lb.len())
-            .filter(|&i| f[i].is_some() && lb[i].event.ts_ms > cut)
-            .count();
-        assert!(n >= 9, "head {k}: enough rows for three blocks");
-        assert!(blocks.len() >= 3, "head {k}");
+        let ts: Vec<i64> = (0..lb.len())
+            .filter(|&i| f[i].is_some())
+            .map(|i| lb[i].event.ts_ms)
+            .collect();
+        let cut_blocks = evidence_blocks(Some(cut), &ts);
+        let n = ts.iter().filter(|&&t| t > cut).count();
+        assert!(n >= 9 && cut_blocks.len() >= 3, "head {k}: three blocks");
+        let blocks = block_labels(&compiled, &lb, &full, k, Some(cut));
+        let block_of = |t: i64| cut_blocks.iter().find(|b| (b.0..b.1).contains(&t));
+        for (i, y) in f.iter().enumerate() {
+            let t = lb[i].event.ts_ms;
+            let Some(b) = y.and(block_of(t)) else {
+                assert!(y.is_none() || t <= cut, "head {k} row {i}");
+                continue;
+            };
+            let both = (0..lb.len())
+                .filter(|&j| (b.0..b.1).contains(&lb[j].event.ts_ms))
+                .filter_map(|j| f[j])
+                .fold((false, false), |(p, q), v| (p || v >= 0.5, q || v < 0.5));
+            let ranks = types.get(k) != Some(&ValueType::Bool) || both == (true, true);
+            let got = blocks
+                .iter()
+                .filter(|(_, w)| matches!(&w[k], HeadLabels::Outcome(v) if v[i].is_some()))
+                .count();
+            assert_eq!(got, usize::from(ranks), "head {k} row {i}");
+        }
         for (_, w) in &blocks {
             assert!(
                 w[k].counts().0 >= n.isqrt(),
                 "head {k}: ⌊√n⌋ rows per block"
             );
-        }
-        for i in 0..lb.len() {
-            let got = blocks
-                .iter()
-                .filter(|(_, w)| matches!(&w[k], HeadLabels::Outcome(v) if v[i].is_some()))
-                .count();
-            let want = usize::from(f[i].is_some() && lb[i].event.ts_ms > cut);
-            assert_eq!(got, want, "head {k} row {i}");
         }
     }
 
@@ -576,6 +593,84 @@ fn champion_never_scored_on_its_training_rows() {
         d.reasons
             .iter()
             .any(|r| r.starts_with("booked: not judged: 0 paired evidence blocks")),
+        "{:?}",
+        d.reasons
+    );
+}
+
+/// A bool head's block whose labels hold one class has no ranking information (every model
+/// scores 0.5 there): `block_labels` returns no such block, so it adds no paired unit and the
+/// verdict is the one on the other blocks alone; a head with only such blocks is not judged.
+#[test]
+fn single_class_blocks_are_no_paired_unit() {
+    let spec = gen1();
+    let champ = synthetic_champion(&spec, &[]);
+    let raws = lockbox();
+    let feats = encode(&spec, &raws);
+    let lb = tape(&spec, &raws, &feats);
+    let compiled = spec.compile().unwrap();
+    let full = compiled.tape_labels(&lb, raws.last().unwrap().ts);
+    let r = champion_rescore(&spec, &champ, &spec, &lb, &[]).unwrap();
+    let booked = 0;
+    let base = block_labels(&compiled, &lb, &full, booked, None);
+    assert!(base.len() >= 6, "{} blocks", base.len());
+    // Blocks 1 and 3 become one class (every label negative); the cut is unchanged.
+    let mut one = full.clone();
+    let HeadLabels::Outcome(y) = &mut one[booked] else {
+        panic!("booked is an outcome")
+    };
+    let gone = [base[1].0, base[3].0];
+    for (i, v) in y.iter_mut().enumerate() {
+        let t = lb[i].event.ts_ms;
+        if v.is_some() && gone.iter().any(|&(a, b)| (a..b).contains(&t)) {
+            *v = Some(0.0);
+        }
+    }
+    // Scored per block as eval in the job does; the candidate's edge depends on the block only.
+    let origins = |blocks: Vec<((i64, i64), Vec<HeadLabels>)>| -> Vec<RollingOrigin> {
+        blocks
+            .into_iter()
+            .map(|((start, _), l)| {
+                let ch = champion_scores(&compiled, &r, &lb, &l, None)[booked];
+                RollingOrigin {
+                    origin_ms: start,
+                    rows: l[booked].counts().0 as u64,
+                    candidate: ch.unwrap() + 0.01 * (1 + (start / 60_000) % 3) as f64 - 0.015,
+                    champion: ch,
+                    live: None,
+                }
+            })
+            .collect()
+    };
+    let with = origins(block_labels(&compiled, &lb, &one, booked, None));
+    let removed = origins(
+        base.iter()
+            .filter(|(b, _)| !gone.contains(b))
+            .cloned()
+            .collect(),
+    );
+    assert_eq!(with.len(), base.len() - 2, "no paired unit from them");
+    assert_eq!(with, removed);
+    let mut ev = eval_in_job(&spec, &champ, &spec).eval;
+    ev.outcomes.truncate(1);
+    ev.outcomes[0].origins = with;
+    let d = decide(&ev);
+    ev.outcomes[0].origins = removed;
+    assert_eq!(d, decide(&ev), "same verdict as with the blocks removed");
+
+    // Every block one class: no unit at all, not judged, the job holds.
+    let mut all = full.clone();
+    let HeadLabels::Outcome(y) = &mut all[booked] else {
+        unreachable!()
+    };
+    y.iter_mut().flatten().for_each(|v| *v = 1.0);
+    let none = block_labels(&compiled, &lb, &all, booked, None);
+    assert!(none.is_empty());
+    ev.outcomes[0].origins = origins(none);
+    let d = decide(&ev);
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.contains("not judged")),
         "{:?}",
         d.reasons
     );

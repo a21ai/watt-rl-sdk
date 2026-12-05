@@ -24,8 +24,8 @@
 //! `JobEval::champion_cutoff_ms`.
 
 use watt_train_schema::score::{
-    act_value, factored_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec,
-    FactoredActLabel, HeadLabels, TapeEvent,
+    act_value, factored_value, ndcg, neg_pinball, outcome_metric, ranks_models, ActLabel,
+    CompiledSpec, FactoredActLabel, HeadLabels, TapeEvent,
 };
 use watt_train_schema::spec::{head_map, HeadMap, ProjectSpec, NDCG_K};
 
@@ -301,9 +301,15 @@ pub fn origin_labels(
 /// [`origin_labels`] cuts a window: score the candidate, champion and live on each block's
 /// labels exactly as on the whole lockbox and keep head `head`'s scores, one
 /// `RollingOrigin { origin_ms: start, rows: the head's labelled rows in the block, .. }` per
-/// block.
+/// block returned. `spec` is the candidate's (head `head` indexes its heads, outcomes first).
+///
+/// A block whose labels cannot rank models under the head's metric
+/// ([`watt_train_schema::score::ranks_models`]: one class on a bool head's ROC-AUC) is cut but
+/// not returned: it is no paired unit (every model scores `0.5` there, a zero delta that pulls
+/// the posterior to `0`). The other blocks keep their `⌊√n⌋` cut.
 #[must_use]
 pub fn block_labels(
+    spec: &CompiledSpec,
     lockbox: &[TapeEvent<'_>],
     labels: &[HeadLabels],
     head: usize,
@@ -321,7 +327,12 @@ pub fn block_labels(
     if let (Some(last), Some(&(_, end))) = (cut.last_mut(), blocks.last()) {
         mask_rows(lockbox, last, |t| t >= end);
     }
-    blocks.into_iter().zip(cut).collect()
+    let t = spec.outcome_types().get(head).copied();
+    blocks
+        .into_iter()
+        .zip(cut)
+        .filter(|(_, l)| l.get(head).is_some_and(|h| ranks_models(t, h)))
+        .collect()
 }
 
 /// Drop every label at a lockbox event whose `ts_ms` is `out`, and every rank set with a

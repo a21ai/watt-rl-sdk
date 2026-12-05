@@ -468,6 +468,25 @@ pub fn roc_auc(scores: &[f32], labels: &[bool]) -> f64 {
     (rank_sum - (pos * (pos + 1)) as f64 / 2.0) / (pos * neg) as f64
 }
 
+/// Whether `labels` can rank models under the derived metric of a head of type `t` (`None`:
+/// not an outcome head): a bool outcome's ROC-AUC needs both classes among the labelled rows
+/// (one class: every model scores `0.5`, no ranking information); any other head needs one
+/// labelled row. Derived from the labels, never a row count.
+#[must_use]
+pub fn ranks_models(t: Option<ValueType>, labels: &HeadLabels) -> bool {
+    match (t, labels) {
+        (Some(ValueType::Bool), HeadLabels::Outcome(l)) => {
+            let (mut pos, mut neg) = (false, false);
+            for y in l.iter().flatten() {
+                pos |= *y >= 0.5;
+                neg |= *y < 0.5;
+            }
+            pos && neg
+        }
+        _ => labels.counts().0 > 0,
+    }
+}
+
 /// The derived metric of an outcome head over paired `(prediction, label)` rows.
 #[must_use]
 pub fn outcome_metric(t: ValueType, preds: &[f32], labels: &[f32]) -> f64 {
@@ -1572,6 +1591,13 @@ mod tests {
             (roc_auc(&[0.1, 0.4, 0.35, 0.8], &[false, false, true, true]) - 0.75).abs() < 1e-12
         );
         assert_eq!(roc_auc(&[0.1, 0.2], &[true, true]), 0.5);
+        // One class ranks nothing under ROC-AUC; a number head needs only a labelled row.
+        let one = HeadLabels::Outcome(vec![Some(1.0), None, Some(1.0)]);
+        let two = HeadLabels::Outcome(vec![Some(1.0), None, Some(0.0)]);
+        assert!(!ranks_models(Some(ValueType::Bool), &one));
+        assert!(ranks_models(Some(ValueType::Bool), &two));
+        assert!(ranks_models(Some(ValueType::Number), &one));
+        assert!(!ranks_models(None, &HeadLabels::Outcome(vec![None])));
         assert!((outcome_metric(ValueType::Number, &[1.0, 3.0], &[2.0, 3.0]) + 0.5).abs() < 1e-12);
         let logged = [
             ActLabel {
