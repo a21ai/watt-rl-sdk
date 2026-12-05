@@ -158,9 +158,6 @@ pub struct DeltaNetState {
     pub moe_acc: Vec<f32>,
     /// Preallocated Multimodal hMLP hidden scratch `[mm_hidden]`.
     pub mm_buf: Vec<f32>,
-    pub num_layers: usize,
-    pub hidden: usize,
-    pub n_heads: usize,
 }
 
 impl DeltaNetState {
@@ -188,9 +185,6 @@ impl DeltaNetState {
             moe_out: Vec::new(),
             moe_acc: Vec::new(),
             mm_buf: Vec::new(),
-            num_layers,
-            hidden,
-            n_heads,
         }
     }
 
@@ -326,9 +320,6 @@ pub struct DeltaNetPolicy {
     /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): the pass count of
     /// [`Self::step_halting`].
     pub halting: Option<HaltingHead>,
-    /// Value-of-deliberation head (`v0.10.0`): [`Self::should_deliberate`] replaces the hand
-    /// System-2 trigger.
-    pub vod: Option<ScalarHead>,
 }
 
 /// A learned scalar readout `w·x + b` over the trunk state.
@@ -337,7 +328,7 @@ pub struct ScalarHead {
     /// `[hidden]`.
     pub w: Vec<f32>,
     pub b: f32,
-    /// Decision threshold carried in metadata (`halt_threshold` / `vod_cost`).
+    /// Decision threshold carried in metadata (`halt_threshold`).
     pub threshold: f32,
 }
 
@@ -358,22 +349,6 @@ pub struct HaltingHead {
 }
 
 impl DeltaNetPolicy {
-    /// `true` when the learned value of deliberation exceeds its cost (`vod_cost`). Without the
-    /// head this is `false`; callers keep their own trigger.
-    #[must_use]
-    pub fn should_deliberate(&self, state: &DeltaNetState) -> bool {
-        self.vod
-            .as_ref()
-            .is_some_and(|h| h.eval(&state.x[..self.hidden]) > h.threshold)
-    }
-
-    /// Per-head dimension (`hidden / n_heads`).
-    #[inline]
-    #[must_use]
-    pub fn head_dim(&self) -> usize {
-        self.hidden / self.n_heads
-    }
-
     /// Per-layer projection width (`3 * hidden + 2 * n_heads`).
     #[inline]
     #[must_use]
@@ -889,15 +864,6 @@ impl DeltaNetPolicy {
         } else {
             None
         };
-        let vod = if parsed.tensors.contains_key("vod.weight") {
-            Some(ScalarHead {
-                w: read_f32_tensor(&parsed.tensors, data_blob, "vod.weight", &[hidden, 1])?,
-                b: read_f32_tensor(&parsed.tensors, data_blob, "vod.bias", &[1])?[0],
-                threshold: meta_f32("vod_cost", 0.0),
-            })
-        } else {
-            None
-        };
         let event = read_event_tensors(&parsed, data_blob, hidden)?;
 
         Ok(Self {
@@ -935,7 +901,6 @@ impl DeltaNetPolicy {
             critic_b,
             event,
             halting,
-            vod,
         })
     }
 
@@ -2116,10 +2081,6 @@ impl DeltaNetPolicy {
             tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
             tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
         }
-        if let Some(v) = &self.vod {
-            tensors.push(("vod.weight".into(), vec![self.hidden, 1], v.w.clone()));
-            tensors.push(("vod.bias".into(), vec![1], vec![v.b]));
-        }
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
@@ -2185,9 +2146,6 @@ impl DeltaNetPolicy {
                 ",\"halting\":\"pondernet\",\"halt_max_steps\":\"{}\",\"halt_threshold\":\"{}\"",
                 h.max_steps, h.head.threshold
             );
-        }
-        if let Some(v) = &self.vod {
-            let _ = write!(hdr, ",\"vod_cost\":\"{}\"", v.threshold);
         }
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
@@ -2371,7 +2329,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
 
         let st_bytes = pol.to_safetensors_bytes();
@@ -2415,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn pondernet_halting_and_value_of_deliberation_heads() {
+    fn pondernet_halting_head() {
         let obs_dim = 6;
         let hidden = 16;
         let n_heads = 4;
@@ -2491,7 +2448,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
         let run = |p: &DeltaNetPolicy| p.step_halting(&obs, &mut p.new_state());
@@ -2515,19 +2471,8 @@ mod tests {
         half.halting = Some(mk(0.0));
         assert_eq!(run(&half), 1);
 
-        let mut with_vod = sure.clone();
-        with_vod.vod = Some(ScalarHead {
-            w: vec![0.0; hidden],
-            b: 0.3,
-            threshold: 0.1,
-        });
-        let back =
-            DeltaNetPolicy::from_safetensors_bytes(&with_vod.to_safetensors_bytes()).unwrap();
-        assert_eq!(back.halting, with_vod.halting);
-        assert_eq!(back.vod, with_vod.vod);
-        let st = back.new_state();
-        assert!(back.should_deliberate(&st), "vod 0.3 > cost 0.1");
-        assert!(!pol.should_deliberate(&st), "no head, no learned trigger");
+        let back = DeltaNetPolicy::from_safetensors_bytes(&sure.to_safetensors_bytes()).unwrap();
+        assert_eq!(back.halting, sure.halting);
     }
 
     #[test]
@@ -2607,7 +2552,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         // A 1-layer policy looped twice == a plain 2-layer policy with the layer duplicated.
         let mut looped = pol.clone();
@@ -2714,7 +2658,6 @@ mod tests {
             critic_b: b_val.clone(),
             event: None,
             halting: None,
-            vod: None,
         };
         // Without event embeddings, step_event == step_trunk.
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
@@ -2858,7 +2801,6 @@ mod tests {
             critic_b: vec![0.2],
             event: None,
             halting: None,
-            vod: None,
         };
 
         // Round-trip through SafeTensors binary format
@@ -3041,7 +2983,6 @@ mod tests {
             critic_b: vec![0.1],
             event: None,
             halting: None,
-            vod: None,
         };
 
         let bytes = pol.to_safetensors_bytes();

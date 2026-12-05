@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Dead kernel API removed** (no behaviour change for any caller in this workspace):
+  `DecisionHead::argmax`, `DeltaNetPolicy::{vod, should_deliberate, head_dim}` and the
+  `DeltaNetState::{num_layers, hidden, n_heads}` fields. A checkpoint's `vod.*` tensors and
+  `vod_cost` metadata are now ignored at load (nothing read them).
 - **Factored acts are scored by per-factor (marginal) IPS** (watt-meta spec
   `fc6f99456acee2cf`, was `db2f408f7f1eb2b4`). The joint IPS through the mixed-radix index
   matched 0 of 199 lockbox decisions on watt-meta's 56 700-choice `next_config` (rows = 0:

@@ -538,7 +538,6 @@ mod tests {
             critic_b: vec![0.25],
             event: None,
             halting: None,
-            vod: None,
         };
 
         // 1. Raw watt-train deltanet-safetensors (no WMD1 footer)

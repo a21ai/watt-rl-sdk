@@ -163,49 +163,6 @@ impl DecisionHead {
             a += 1;
         }
     }
-
-    /// Greedy argmax action directly from trunk output `x` (`0` allocations, no logit buffer needed).
-    #[inline]
-    #[must_use]
-    pub fn argmax(&self, x: &[f32]) -> usize {
-        let h = x.len();
-        let n = self.num_actions;
-        let mut best_a = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        let mut a = 0usize;
-        while a + 4 <= n {
-            let b0 = a * h;
-            let (d0, d1, d2, d3) = dot4_f32_fma8(
-                &self.weight[b0..b0 + h],
-                &self.weight[b0 + h..b0 + 2 * h],
-                &self.weight[b0 + 2 * h..b0 + 3 * h],
-                &self.weight[b0 + 3 * h..b0 + 4 * h],
-                x,
-            );
-            let vals = [
-                d0 + self.bias[a],
-                d1 + self.bias[a + 1],
-                d2 + self.bias[a + 2],
-                d3 + self.bias[a + 3],
-            ];
-            for (k, &v) in vals.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best_a = a + k;
-                }
-            }
-            a += 4;
-        }
-        while a < n {
-            let v = dot_f32_fma8(&self.weight[a * h..(a + 1) * h], x) + self.bias[a];
-            if v > best_v {
-                best_v = v;
-                best_a = a;
-            }
-            a += 1;
-        }
-        best_a
-    }
 }
 
 /// Shared `MinGRU` trunk + `K` thin decision heads (`PolicyV6`).
