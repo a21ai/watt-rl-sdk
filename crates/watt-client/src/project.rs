@@ -14,7 +14,8 @@
 //! version. Watt does everything else. There are no hyperparameters here.
 //!
 //! Environment: `WATT_BASE_URL` + `WATT_API_KEY`, `WATT_R2_*` (content store), optional
-//! `WATT_WORK_DIR` (default `~/.area21/watt/<project>`).
+//! `WATT_WORK_DIR` (default `~/.area21/watt`), under which each model works in
+//! `<project>-<model>` (lowercased).
 
 use std::path::{Path, PathBuf};
 
@@ -128,19 +129,21 @@ pub struct Synced {
 impl Project<(), NoGlobal> {
     #[must_use]
     pub fn new(project: impl Into<String>, model: impl Into<String>) -> Self {
-        let project = project.into();
-        let work_dir = std::env::var("WATT_WORK_DIR").map_or_else(
+        let (project, model) = (project.into(), model.into());
+        // One directory per model (`<project>-<model>`, lowercased like the R2 dataset name):
+        // two models of one project (Watt/Volta, Watt/Ampere) never share a tape or ledger.
+        let base = std::env::var("WATT_WORK_DIR").map_or_else(
             |_| {
                 std::env::var("HOME")
                     .map_or_else(|_| PathBuf::from("."), PathBuf::from)
                     .join(".area21/watt")
-                    .join(&project)
             },
             PathBuf::from,
         );
+        let work_dir = base.join(format!("{project}-{model}").to_ascii_lowercase());
         Self {
             project,
-            model: model.into(),
+            model,
             events: (),
             global: NoGlobal,
             outcomes: Vec::new(),
