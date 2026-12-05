@@ -258,11 +258,15 @@ same gate that promotes any model.
   `meta::expected_label` (the kernel-weighted mean of a per-job label shrunk toward a prior by
   4 pseudo-observations): `heuristic_p_beats` = `p_label` with the label "the job beat the
   incumbent" (the `Beat` rule on those rows), `heuristic_elo_gain` = `expected_elo_gain` (the
-  label `elo_delta`, prior its history mean), and `heuristic_p_beat` = `rank_candidates`'
-  `p_beat` (P(live promotion), an input only). watt-meta declares
-  `.live("heuristic_p_beats")` on `beats_incumbent` and `.live("heuristic_elo_gain")` on
-  `elo_gain`: each baseline predicts its head's own label, and the live field's name is the
-  baseline's identity (the CLI's gate lines name it per head).
+  label `elo_delta`, prior its history mean), `heuristic_margin` = `expected_label` of the
+  job's lockbox `margin` (0 for a job without one, prior its history mean), and
+  `heuristic_p_beat` = `rank_candidates`' `p_beat` (P(live promotion), an input only).
+  watt-meta declares `.live("heuristic_p_beats")` on `beats_incumbent` and
+  `.live("heuristic_margin")` on `margin` (`value("margin").sum()`: the job's min margin over
+  its judged rows, on its verdict, `> 0` exactly when a `Beat` follows; it replaced `elo_gain`,
+  whose label was ~always 0 and never judged): each baseline predicts its head's own label,
+  and the live field's name is the baseline's identity (the CLI's gate lines name it per
+  head).
   These fields are also model inputs (the live field must be a declared event field, and every
   field is an input): stacking is allowed, since a model that beats the heuristic with the
   heuristic's prediction as an input still beats it on the same rows.

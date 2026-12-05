@@ -2,7 +2,7 @@
 //!
 //! Live path = the heuristic: each head declares the field holding the heuristic's causal
 //! prediction of that head's own label for the run (`heuristic_p_beats`: P(beat the incumbent),
-//! `heuristic_elo_gain`: E[chained Elo gain]; the field name is the baseline's identity), so
+//! `heuristic_margin`: E[lockbox margin]; the field name is the baseline's identity), so
 //! promotion needs a strict lockbox beat over it. `heuristic_p_beat` (the planner's
 //! P(promotion)) is a rarer event than a beat and is no head's baseline. Those fields are also
 //! model inputs (every `Run` field is): stacking on the heuristic is allowed, since a model
@@ -12,7 +12,7 @@ use watt::ledger::{Kind, NextConfig, Run};
 use watt::{ms, occurs, value, Project};
 
 /// Per run (its window ends at the model's next run): did its candidate beat the incumbent on
-/// the lockbox, Elo gained, and which config change to try next. The act is scored off-policy
+/// the lockbox, by what margin, and which config change to try next. The act is scored off-policy
 /// (IPS) on the runs an exploring planner logged a `propensity` for; the others carry no
 /// propensity and add nothing to its value.
 ///
@@ -23,6 +23,13 @@ use watt::{ms, occurs, value, Project};
 /// gate. A new name, not `promoted` redefined: head-set tracking (`head_map`) then sees a new
 /// head with its own Elo row, instead of comparing champions whose `promoted` heads learnt a
 /// different label.
+///
+/// `margin` replaced `elo_gain`: `elo_delta` is non-zero only on promotions, so `elo_gain` was
+/// ~always 0 and its lockbox had no label off the mode (never judged). `margin` is dense: the
+/// job's lockbox margin over the incumbent (the min over its judged rows, the `Beat` rule's
+/// number, so `margin > 0` ⇔ `Beat`), on its verdict. `sum`, not `last`: the tape reads a
+/// missing number as 0, so `last` would read the `Beat` after a winning verdict as 0; a
+/// failed job (no margin) labels 0, as its live path counts it.
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
@@ -36,12 +43,12 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
                 .live("heuristic_p_beats"),
         )
         .outcome(
-            "elo_gain",
-            value("elo_delta")
+            "margin",
+            value("margin")
                 .sum()
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
-                .live("heuristic_elo_gain"),
+                .live("heuristic_margin"),
         )
         .act(
             "next_config",

@@ -5,11 +5,12 @@
 //! `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
 //! Every `RunStarted` also carries the heuristic's causal predictions for its config, from the
-//! outcomes of rows strictly before the job: `heuristic_p_beats` (P(beat the incumbent)) and
-//! `heuristic_elo_gain` (E[chained Elo gain]), the live paths a Meta model must beat, and
-//! `heuristic_p_beat` (the planner's P(promotion), an input only); and the planner's logged
-//! `propensity`.
-//! A run whose job beat the incumbent also gets a [`Kind::Beat`] event right after its verdict.
+//! outcomes of rows strictly before the job: `heuristic_p_beats` (P(beat the incumbent)),
+//! `heuristic_margin` (E[lockbox margin over the incumbent]) and `heuristic_elo_gain`
+//! (E[chained Elo gain]), the live paths a Meta model must beat, and `heuristic_p_beat` (the
+//! planner's P(promotion), an input only); and the planner's logged `propensity`.
+//! A job's verdict carries its lockbox `margin`; when it is positive (the job beat the
+//! incumbent) a [`Kind::Beat`] event follows right after the verdict.
 //!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
 //! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
@@ -94,13 +95,23 @@ pub struct Run {
     /// weighted estimate over strictly earlier jobs labelled by the `Beat` rule: the
     /// `beats_incumbent` head's live path.
     pub heuristic_p_beats: Option<f64>,
-    /// The heuristic's expected chained-Elo gain (0 unless promoted, as the label), from
-    /// strictly earlier rows: the `elo_gain` head's live path.
+    /// The heuristic's expected chained-Elo gain (0 unless promoted, as `elo_delta`), from
+    /// strictly earlier rows: the live path of an `elo_gain` head.
     pub heuristic_elo_gain: Option<f64>,
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     pub propensity: Option<f64>,
     /// The config change from the model's previous run (the `next_config` act's choice).
     pub next: Option<NextConfig>,
+    /// On a job's verdict event, its lockbox margin over the incumbent: the min over its
+    /// judged (not failed, not tied) rows of `score` minus the rescored incumbent (else the
+    /// baseline), direction-signed, so `> 0` exactly when a [`Kind::Beat`] follows. `None` on
+    /// every other event and for a job with no judged row (failed). Appended after `next`: the
+    /// other slots never move.
+    pub margin: Option<f64>,
+    /// The heuristic's expected `margin` (the same similarity-weighted estimate over strictly
+    /// earlier jobs, 0 for one without a margin as its label, shrunk toward their mean): the
+    /// `margin` head's live path.
+    pub heuristic_margin: Option<f64>,
 }
 
 /// The variant of `C` named `name` (a [`RunRecord`] category), else `other`.
@@ -133,6 +144,8 @@ impl From<&RunRecord> for Run {
             heuristic_elo_gain: r.heuristic_elo_gain,
             propensity: r.propensity,
             next: r.next.and_then(NextConfig::from_name),
+            margin: r.margin,
+            heuristic_margin: r.heuristic_margin,
         }
     }
 }
