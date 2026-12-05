@@ -32,6 +32,9 @@ use watt::{factor, ms, occurs, value, Category, Project};
 /// and the reward is the run's Elo gain. It is scored off-policy (joint IPS over the
 /// factors, the mixed-radix joint choice) with the planner's logged joint `propensity`;
 /// `watt_rl_sdk::meta_rank::propose` samples it for the planner and returns that propensity.
+/// It decides at `RunProposed` (right before the run's `RunStarted`), which carries the run
+/// context but no raw config knob: the head never reads the choice it is labelled with. The
+/// outcome heads decide at `RunStarted` / `EpochEnd`, given the config.
 ///
 /// `beats_incumbent` replaced `promoted` (about 1 run in 60 promotes, so its lockbox held no
 /// positive and the head could not be judged). A job beats when every judged (not failed, not
@@ -99,7 +102,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         )
         .factored_act(
             "next_config",
-            Kind::RunStarted,
+            Kind::RunProposed,
             &factors,
             value("elo_delta").sum().until(Kind::RunEnded),
         )

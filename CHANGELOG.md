@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **watt-meta `next_config` decides at `RunProposed`** (spec `db2f408f7f1eb2b4`, was
+  `2acb289e6af89842`): a new ledger-stream kind (`Kind::RunProposed`, appended last, index 10;
+  `meta_rank::RUN_PROPOSED`) right before each run's `RunStarted` (same entity and timestamp;
+  all of a job's `RunProposed`/`RunStarted` still precede any sibling outcome). It carries the
+  run context, hardware, dataset size, mode, the logged `propensity` and the chosen `pick_*`
+  bins (the act's choice fields, masked at the decision), but none of the raw config knobs,
+  `next`, `gpu_minutes` or heuristic fields (`RunRecord::input`, `RunRecord::proposed`). The
+  act head read its own choice at `RunStarted` (the raw knobs were inputs): trivial imitation
+  and a train/serve mismatch. Labels (choices, reward, propensity) are unchanged; the outcome
+  heads still decide at `RunStarted` / `EpochEnd` with the config. `meta_rank::propose` steps
+  the champion to a `RunProposed` with no config (the base job's knobs only seed the decode);
+  a champion trained before this spec has no `RunProposed` kind, so `propose` returns `None`
+  for it until Meta retrains. Ledger rows are unchanged: the event derives from them.
+
 - **Logged-choice ranks**: `.rank(..).chosen("taken").propensity("p")` (`RankDef.chosen` /
   `RankDef.propensity`, additive optional wire fields, omitted when unset: existing specs keep
   their `version_id`). Only the chosen candidate is labelled; the head is scored by the IPS

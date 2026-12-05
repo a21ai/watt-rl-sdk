@@ -3,8 +3,10 @@
 //! unpacked job is one run of the model's entity (`<project>/<model>`); a packed job's
 //! candidates are separate runs, each its own entity `<model>#<candidate>`, every event with
 //! the model as its `#[watt(group)]` id (the model's history is shared through group scope /
-//! hierarchical memory). A run is one `RunStarted` (the config, the decision point) 1 ms before
-//! its job's first row, then one run-level verdict; all of a job's `RunStarted`s come before
+//! hierarchical memory). A run is one [`Kind::RunProposed`] (the config act's decision point:
+//! no config) and one `RunStarted` (the config, the outcome heads' decision point) 1 ms before
+//! its job's first row, then one run-level verdict; all of a job's `RunProposed`s and
+//! `RunStarted`s come before
 //! any of its candidates' curves and verdicts, so no decision point has seen a sibling's
 //! outcome. `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
@@ -67,6 +69,15 @@ pub enum Kind {
     /// whether or not its entity runs again; a run whose verdict is not in yet has none and
     /// stays unlabelled. Appended last: the other indices never move.
     RunEnded,
+    /// The config act's decision point (`next_config`): right before each run's `RunStarted`,
+    /// on its entity at the same timestamp, carrying what the planner knows before choosing
+    /// (run context, hardware, dataset size, mode, the logged `propensity`) and the chosen
+    /// `pick_<knob>` bins (the act's choice fields, masked at the decision), but none of the
+    /// raw config knobs, the change `next` or `gpu_minutes` (cleared:
+    /// [`watt_rl_sdk::meta_rank::RunRecord::input`]) and no heuristic field. So the act head
+    /// never reads its own choice, and serving ([`watt_rl_sdk::meta_rank::propose`]) feeds it
+    /// the same event. Appended last: the other indices never move.
+    RunProposed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Arch {
@@ -283,7 +294,7 @@ pub struct Run {
     /// The run's config knobs as the factored `next_config` act's choices (module docs): each
     /// the nearest bin of its knob, `None` for a run without a parsed job. Appended last: the
     /// other slots never move. As an act's choice fields they are masked out of the model input
-    /// at the decision (`RunStarted`).
+    /// at the decision (`RunProposed`); at `RunStarted` and after they are inputs.
     pub pick_arch: Option<PickArch>,
     pub pick_hidden: Option<PickHidden>,
     pub pick_layers: Option<PickLayers>,
@@ -307,8 +318,10 @@ fn cat<C: Category>(name: &str, other: C) -> C {
 }
 
 impl From<&RunRecord> for Run {
-    fn from(r: &RunRecord) -> Self {
-        let f = r.features();
+    fn from(rec: &RunRecord) -> Self {
+        // The choices from the record itself, every input field as the model reads it.
+        let f = rec.features();
+        let r: &RunRecord = &rec.input();
         Self {
             entity: r.entity.clone(),
             model: r.model.clone(),

@@ -65,8 +65,9 @@ fn ledger_to_events() {
         .map(|r| r.curve.len())
         .sum();
     assert!(epochs > 0);
-    // Per run: RunStarted, its curve, its verdict, its Beat (if any), its RunEnded.
-    assert_eq!(ev.len(), 3 * 120 + beats + epochs);
+    // Per run: RunProposed, RunStarted, its curve, its verdict, its Beat (if any), its
+    // RunEnded.
+    assert_eq!(ev.len(), 4 * 120 + beats + epochs);
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
     // Each Beat right after its verdict, at the same timestamp, adding no Elo.
     for (i, e) in ev.iter().enumerate().filter(|(_, e)| e.kind == Kind::Beat) {
@@ -83,7 +84,7 @@ fn ledger_to_events() {
         let (e, p) = (&ev[i], &ev[i - 1]);
         assert!(!matches!(
             p.kind,
-            Kind::RunStarted | Kind::EpochEnd | Kind::RunEnded
+            Kind::RunProposed | Kind::RunStarted | Kind::EpochEnd | Kind::RunEnded
         ));
         assert_eq!((p.entity.as_str(), p.ts_ms), (e.entity.as_str(), e.ts_ms));
         assert_eq!(
@@ -94,6 +95,40 @@ fn ledger_to_events() {
     let started: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::RunStarted).collect();
     assert_eq!(started.len(), 120);
     assert!(started.iter().all(|e| e.hidden.is_some() && e.lr.is_some()));
+    // Each run's act decision point right before its RunStarted (same entity and timestamp):
+    // the chosen bins and the propensity, no raw knob, change, cost or heuristic field.
+    let proposed: Vec<usize> = (0..ev.len())
+        .filter(|&i| ev[i].kind == Kind::RunProposed)
+        .collect();
+    assert_eq!(proposed.len(), 120);
+    for i in proposed {
+        let (p, s) = (&ev[i], &ev[i + 1]);
+        assert_eq!(s.kind, Kind::RunStarted);
+        assert_eq!((p.entity.as_str(), p.ts_ms), (s.entity.as_str(), s.ts_ms));
+        assert_eq!(
+            (
+                p.hidden,
+                p.layers,
+                p.lr,
+                p.epochs,
+                p.moe_experts,
+                p.attn_every
+            ),
+            (None, None, None, None, None, None)
+        );
+        assert_eq!(
+            (p.arch, p.sim, p.next, p.gpu_minutes),
+            (Arch::Other, false, None, None)
+        );
+        assert_eq!((p.heuristic_p_beats, p.heuristic_margin), (None, None));
+        assert_eq!((p.pick_hidden, p.pick_lr), (s.pick_hidden, s.pick_lr));
+        assert!(p.pick_hidden.is_some());
+        assert_eq!(p.propensity, s.propensity);
+        assert_eq!(
+            (&p.node, p.context.clone(), p.hardware),
+            (&s.node, s.context.clone(), s.hardware)
+        );
+    }
     for next in [Bigger, Smaller, SameMoreEpochs] {
         assert!(started.iter().any(|e| e.next == Some(next)), "{next:?}");
     }
@@ -131,7 +166,7 @@ fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
         .filter(|e| {
             !matches!(
                 e.kind,
-                Kind::RunStarted | Kind::Beat | Kind::EpochEnd | Kind::RunEnded
+                Kind::RunProposed | Kind::RunStarted | Kind::Beat | Kind::EpochEnd | Kind::RunEnded
             )
         })
         .collect();
@@ -314,7 +349,12 @@ fn beat_is_every_judged_row_over_the_incumbent() {
     let verdicts: Vec<(i64, Option<f64>, bool)> = ev
         .iter()
         .enumerate()
-        .filter(|(_, e)| !matches!(e.kind, Kind::RunStarted | Kind::Beat | Kind::RunEnded))
+        .filter(|(_, e)| {
+            !matches!(
+                e.kind,
+                Kind::RunProposed | Kind::RunStarted | Kind::Beat | Kind::RunEnded
+            )
+        })
         .map(|(i, e)| (e.ts_ms - 1_000, e.score, beat_after(i)))
         .collect();
     let beat: Vec<(i64, Option<f64>)> = verdicts
@@ -388,12 +428,14 @@ fn one_run_per_job() {
     );
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms), "monotonic");
     let kinds: Vec<Kind> = ev.iter().map(|e| e.kind).collect();
-    use Kind::{Beat, Held, Promoted, Rejected, RunEnded as E, RunFailed, RunStarted as S};
+    use Kind::{
+        Beat, Held, Promoted, Rejected, RunEnded as E, RunFailed, RunProposed as P, RunStarted as S,
+    };
     assert_eq!(
         kinds,
         [
-            S, Promoted, Beat, E, S, Promoted, E, S, Held, Beat, E, S, S, Held, Beat, E, Held,
-            Beat, E, S, RunFailed, E, S, Rejected, E
+            P, S, Promoted, Beat, E, P, S, Promoted, E, P, S, Held, Beat, E, P, S, P, S, Held,
+            Beat, E, Held, Beat, E, P, S, RunFailed, E, P, S, Rejected, E
         ]
     );
     // The completion is at the job's last row; a packed job's candidates both start 1 ms
@@ -402,14 +444,17 @@ fn one_run_per_job() {
     assert_eq!(
         ts,
         [
-            -1, 0, 0, 0, 9, 12, 12, 19, 20, 20, 20, 29, 29, 30, 30, 30, 30, 30, 30, 39, 40, 40, 49,
-            50, 50
+            -1, -1, 0, 0, 0, 9, 9, 12, 12, 19, 19, 20, 20, 20, 29, 29, 29, 29, 30, 30, 30, 30, 30,
+            30, 39, 39, 40, 40, 49, 49, 50, 50
         ]
     );
     let entities: Vec<&str> = ev.iter().map(|e| e.entity.as_str()).collect();
     assert_eq!(
-        &entities[11..19],
-        ["p/M#x", "p/M#y", "p/M#x", "p/M#x", "p/M#x", "p/M#y", "p/M#y", "p/M#y"]
+        &entities[14..24],
+        [
+            "p/M#x", "p/M#x", "p/M#y", "p/M#y", "p/M#x", "p/M#x", "p/M#x", "p/M#y", "p/M#y",
+            "p/M#y"
+        ]
     );
     assert!(
         ev.iter().all(|e| e.model == "p/M"),
@@ -422,8 +467,8 @@ fn one_run_per_job() {
         let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
         assert_eq!(e.elo_delta, Some(o.elo_delta), "{job}");
     }
-    assert_eq!(ev[5].elo_delta, Some(10.0));
-    assert_eq!((ev[5].score, ev[8].score), (Some(0.8), Some(0.75)));
+    assert_eq!(ev[7].elo_delta, Some(10.0));
+    assert_eq!((ev[7].score, ev[11].score), (Some(0.8), Some(0.75)));
     // Labels: per job (the spec of the same project over the synthetic ledger).
     let dir = tmp("per_job");
     let (spec, _) = per_run(&runs(&synthetic())).build_local(&dir).unwrap();
@@ -586,7 +631,10 @@ fn heuristic_fields_are_causal() {
         r.score = Some(0.99);
     }
     let o = runs(&own);
-    let at = o.iter().position(|e| e.ts_ms == mid.ts_ms).unwrap();
+    let at = o
+        .iter()
+        .position(|e| e.kind == Kind::RunStarted && e.ts_ms == mid.ts_ms)
+        .unwrap();
     assert_eq!(o[at].heuristic_margin, mid.heuristic_margin);
     let done = verdict_of(&o, mid);
     assert_eq!(o[done].margin.map(|m| (m * 1e6).round()), Some(290_000.0));
@@ -783,6 +831,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// event closing every run in the replayed history. Re-pinned again (from first bits
 /// 13_848_402_822_539_771_904.., fnv 0xcfb2_d022_83cf_f60d) by the `sim` slot and the appended
 /// `pick_*` choice slots of the factored `next_config` act (a wider event, a new champion).
+/// Re-pinned again (from first bits 13_834_976_795_574_665_216.., fnv 0xab67_8400_63cf_f60d)
+/// by the `RunProposed` kind (an eleventh kind, so a new champion from `synthetic_champion`)
+/// and its event before every `RunStarted` in the replayed history.
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -803,13 +854,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_834_976_795_574_665_216,
-            13_835_407_243_639_521_280,
-            13_838_145_811_424_215_040,
-            13_839_526_988_081_004_544
+            13_834_979_330_679_111_680,
+            13_835_408_570_784_415_744,
+            13_838_147_416_668_241_920,
+            13_839_528_878_940_356_608
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xab67_8400_63cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x2357_fc13_23cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -860,6 +911,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     for c in grid() {
         let mut r = RunRecord::started("p-a/Alpha#shadow0", 1, &c, Some(&prev));
         r.heuristic_p_beat = Some(0.25);
+        all.push(RunRecord::proposed(&r));
         all.push(r);
     }
     let mut seen_kinds = vec![false; Kind::VARIANTS.len()];
@@ -911,7 +963,10 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // Then from (1413, 0xf667_5e2f_3626_31f2) by the appended `sim` bool slot (false here: no
     // synthetic job trains with `--sim`); with it dropped the old pin still holds. Then from
     // (1413, 0xe59d_489d_26ab_42b2) by the appended `pick_*` choice slots of the factored
-    // `next_config` act (PICK_SLOTS wide): with them dropped the old pins still hold.
+    // `next_config` act (PICK_SLOTS wide): with them dropped the old pins still hold. Then
+    // from (1413, 0xb3da_ba11_b1fb_8d72) by the 120 appended `RunProposed` events (the act's
+    // decision point, one per run right before its `RunStarted`): without them every old pin
+    // still holds (no other event moved).
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -921,6 +976,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xdc3a_b028_88e6_8c72));
+    let ev: Vec<Run> = ev
+        .iter()
+        .filter(|e| e.kind != Kind::RunProposed)
+        .cloned()
+        .collect();
     assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xb3da_ba11_b1fb_8d72));
     let old_pins = [
         0xe59d_489d_26ab_42b2,
@@ -942,7 +1003,10 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
-    let old = unended(&runs(&flat));
+    let old: Vec<Run> = unended(&runs(&flat))
+        .into_iter()
+        .filter(|e| e.kind != Kind::RunProposed)
+        .collect();
     assert_eq!(
         (old.len(), pin(&old, PICK_SLOTS + 6)),
         (267, 0xf887_6904_e777_e892)
@@ -975,7 +1039,7 @@ fn run_spans(ev: &[Run]) -> Vec<(&Run, Vec<&Run>, &Run)> {
     for e in ev {
         match e.kind {
             Kind::RunStarted => open.push((e.entity.as_str(), e, Vec::new())),
-            Kind::Beat | Kind::RunEnded => {}
+            Kind::RunProposed | Kind::Beat | Kind::RunEnded => {}
             k => {
                 let i = open.iter().position(|o| o.0 == e.entity).unwrap();
                 if k == Kind::EpochEnd {
@@ -1124,11 +1188,13 @@ fn a_jobs_curve_is_emitted_once_per_run() {
         .filter(|e| (19_999..=20_010).contains(&e.ts_ms))
         .map(|e| (e.kind, e.ts_ms))
         .collect();
-    use Kind::{EpochEnd as E, Held, RunEnded, RunStarted as S};
+    use Kind::{EpochEnd as E, Held, RunEnded, RunProposed as P, RunStarted as S};
     assert_eq!(
         packed,
         [
+            (P, 19_999),
             (S, 19_999),
+            (P, 19_999),
             (S, 19_999),
             (E, 20_000),
             (E, 20_000),
@@ -1286,9 +1352,10 @@ fn packed_synthetic() -> Vec<LedgerRow> {
     rows
 }
 
-/// One decision point per job: on the packed fixture every candidate's `RunStarted` precedes
-/// every sibling's `EpochEnd`, verdict and `Beat` (in each model's stream, which is the group
-/// stream); each candidate is its own entity `<model>#<candidate>` with the model as group.
+/// One decision point per job: on the packed fixture every candidate's `RunProposed` and
+/// `RunStarted` (in that order, per candidate) precede every sibling's `EpochEnd`, verdict and
+/// `Beat` (in each model's stream, which is the group stream); each candidate is its own entity
+/// `<model>#<candidate>` with the model as group.
 #[test]
 fn a_packed_jobs_decision_points_precede_every_siblings_outcome() {
     let ev = runs(&packed_synthetic());
@@ -1297,23 +1364,31 @@ fn a_packed_jobs_decision_points_precede_every_siblings_outcome() {
         let stream: Vec<&Run> = ev.iter().filter(|e| e.model == model).collect();
         assert!(stream.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
         // Runs of one job: consecutive decision points at one timestamp.
+        let decision = |e: &&Run| matches!(e.kind, Kind::RunProposed | Kind::RunStarted);
         let mut i = 0;
         while i < stream.len() {
             let n = stream[i..]
                 .iter()
-                .take_while(|e| e.kind == Kind::RunStarted && e.ts_ms == stream[i].ts_ms)
+                .take_while(|e| decision(e) && e.ts_ms == stream[i].ts_ms)
                 .count()
                 .max(1);
-            if n > 1 {
+            if n > 2 {
                 jobs += 1;
-                let mine: Vec<&str> = stream[i..i + n].iter().map(|e| e.entity.as_str()).collect();
+                let kinds: Vec<Kind> = stream[i..i + n].iter().map(|e| e.kind).collect();
+                use Kind::{RunProposed as P, RunStarted as S};
+                assert_eq!(kinds, [P, S, P, S, P, S]);
+                let mine: Vec<&str> = stream[i..i + n]
+                    .iter()
+                    .step_by(2)
+                    .map(|e| e.entity.as_str())
+                    .collect();
                 assert_eq!(mine, ["#c0", "#c1", "#c2"].map(|c| format!("{model}{c}")));
+                assert!(stream[i..i + n]
+                    .chunks(2)
+                    .all(|w| w[0].entity == w[1].entity));
                 // The job's completions follow, before the model's next decision point.
                 let rest = &stream[i + n..];
-                let done = rest
-                    .iter()
-                    .position(|e| e.kind == Kind::RunStarted)
-                    .unwrap_or(rest.len());
+                let done = rest.iter().position(decision).unwrap_or(rest.len());
                 let outcomes = &rest[..done];
                 assert!(outcomes.iter().all(|e| mine.contains(&e.entity.as_str())));
                 // c1 always beats (c0 when the day promoted), c2 never.

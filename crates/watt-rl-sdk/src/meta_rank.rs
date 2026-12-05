@@ -4,11 +4,12 @@
 //!
 //! A finished job has one ledger row per capability (each judged head) and is one decision; a
 //! packed job's candidates are separate runs by [`run_key`] `<job>#<candidate>`, each its own
-//! entity `<model>#<candidate>` with the model as group. A run is one `RunStarted` record (the
-//! config, the decision point) 1 ms before its job's first row, then its completion: one
+//! entity `<model>#<candidate>` with the model as group. A run is one `RunProposed` record (the
+//! config act's decision point: no config, [`RUN_PROPOSED`]) and one `RunStarted` record (the
+//! config, the outcome heads' decision point), both 1 ms before its job's first row, then its completion: one
 //! run-level verdict record, when the run beat the incumbent a `Beat`, and its close, a
 //! `RunEnded` (where outcome windows end; [`records`] has the rules); all of a job's
-//! `RunStarted`s precede its candidates' completions. One run per
+//! `RunProposed`s and `RunStarted`s precede its candidates' completions. One run per
 //! row would end every row's outcome window at its sibling row's `RunStarted`, so only a job's
 //! last row would see the job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic's causal
 //! predictions for its config, from the outcomes of rows strictly before the job (the live
@@ -48,7 +49,9 @@
 //! `distill`, `sim`). The bins are data: the field's variants in the spec (declared once, in the
 //! project), each naming its value ([`choice_value`]: `H64` is 64, `Lr18e4` is 1.8e-3, `Moe0`
 //! is off, `Off`/`On`; an arch is its name), and a knob takes the nearest bin ([`bin_knob`]).
-//! [`propose`] runs the champion's factored act head at the model's next decision point,
+//! The act decides at `RunProposed`, which carries the chosen bins (its choice fields, masked
+//! at the decision) but no raw knob ([`RunRecord::input`]), so it never reads its own choice.
+//! [`propose`] runs the champion's factored act head at the model's next `RunProposed`,
 //! samples each factor and decodes the chosen bins back into knobs ([`set_knob`]).
 
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
@@ -77,6 +80,7 @@ pub const KINDS: &[&str] = &[
     "Beat",
     "EpochEnd",
     "RunEnded",
+    "RunProposed",
 ];
 /// Model architectures.
 pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
@@ -148,8 +152,16 @@ pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
     out
 }
 
-/// The decision-point kind.
+/// The run's start: its config, where the outcome heads decide (`beats_incumbent`, `margin`:
+/// an outcome given the config).
 pub const RUN_STARTED: &str = "RunStarted";
+/// The config act's decision point: one per run, right before its [`RUN_STARTED`] on the same
+/// entity at the same timestamp, carrying what the planner knows before choosing (the run
+/// context, hardware, dataset size, mode, the logged `propensity`) and the chosen `pick_<knob>`
+/// bins as the act's choice fields (masked out of the input at the decision), but none of the
+/// raw config knobs ([`RunRecord::input`]): the act head never reads its own choice, and at
+/// serve time ([`propose`]) the same event carries no config either.
+pub const RUN_PROPOSED: &str = "RunProposed";
 /// The run-close kind: one per finished run, on its own entity, right after its last own
 /// record (its verdict, else its `Beat`), at the verdict's timestamp. Outcome windows close
 /// here (`until(RunEnded)`), so every finished run is labelled from its own outcome alone,
@@ -365,40 +377,76 @@ impl RunRecord {
         }
     }
 
-    /// The field values by name, in the facade `Run`'s field order.
+    /// The record as it reaches the model's input fields: itself, except a [`RUN_PROPOSED`]
+    /// record, whose raw config knobs (`hidden`, `layers`, `lr`, `epochs`, `moe_experts`,
+    /// `attn_every`, `arch` (read as `Other`), `sim`, the change `next`) and the run's
+    /// `gpu_minutes` (a cost of the chosen config) are cleared: the config is the act's choice
+    /// there and reaches the event only as its `pick_<knob>` fields ([`Self::picks`], from the
+    /// record itself). One implementation for [`Self::values`] and the facade `Run`.
+    #[must_use]
+    pub fn input(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        if self.kind != RUN_PROPOSED {
+            return Cow::Borrowed(self);
+        }
+        let mut r = self.clone();
+        (r.hidden, r.layers, r.lr, r.epochs) = (None, None, None, None);
+        (r.moe_experts, r.attn_every, r.gpu_minutes) = (None, None, None);
+        (r.arch, r.sim, r.next) = (OTHER, false, None);
+        Cow::Owned(r)
+    }
+
+    /// The [`RUN_PROPOSED`] record of the run `started` decides (its config kept for
+    /// [`Self::picks`], hidden from the input by [`Self::input`]), without the heuristic's
+    /// predictions for the chosen config.
+    #[must_use]
+    pub fn proposed(started: &Self) -> Self {
+        Self {
+            kind: RUN_PROPOSED,
+            heuristic_p_beat: None,
+            heuristic_p_beats: None,
+            heuristic_elo_gain: None,
+            heuristic_margin: None,
+            ..started.clone()
+        }
+    }
+
+    /// The field values by name, in the facade `Run`'s field order ([`Self::input`]).
     #[must_use]
     pub fn values(&self) -> [(&'static str, Value<'static>); 27] {
+        let input = self.input();
+        let s: &Self = &input;
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
             // The derive's `*self as f64`.
-            ("n_records", n(self.n_records.map(|x| x as f64))),
-            ("hidden", u(self.hidden)),
-            ("layers", u(self.layers)),
-            ("lr", n(self.lr)),
-            ("epochs", u(self.epochs)),
-            ("gpu_minutes", n(self.gpu_minutes)),
-            ("elo_delta", n(self.elo_delta)),
-            ("elo_per_gpu_min", n(self.elo_per_gpu_min)),
-            ("score", n(self.score)),
-            ("arch", Value::Category(self.arch)),
-            ("mode", Value::Category(self.mode)),
-            ("hardware", Value::Category(self.hardware)),
-            ("moe_experts", u(self.moe_experts)),
-            ("attn_every", u(self.attn_every)),
-            ("heuristic_p_beat", n(self.heuristic_p_beat)),
-            ("heuristic_p_beats", n(self.heuristic_p_beats)),
-            ("heuristic_elo_gain", n(self.heuristic_elo_gain)),
-            ("propensity", n(self.propensity)),
-            ("next", self.next.map_or(Value::Missing, Value::Category)),
-            ("margin", n(self.margin)),
-            ("heuristic_margin", n(self.heuristic_margin)),
-            ("epoch", u(self.epoch)),
-            ("train_loss", n(self.train_loss)),
-            ("val_metric", n(self.val_metric)),
-            ("wall_ms", n(self.wall_ms)),
-            ("dataset_span_ms", n(self.dataset_span_ms.map(|x| x as f64))),
-            ("sim", Value::Bool(self.sim)),
+            ("n_records", n(s.n_records.map(|x| x as f64))),
+            ("hidden", u(s.hidden)),
+            ("layers", u(s.layers)),
+            ("lr", n(s.lr)),
+            ("epochs", u(s.epochs)),
+            ("gpu_minutes", n(s.gpu_minutes)),
+            ("elo_delta", n(s.elo_delta)),
+            ("elo_per_gpu_min", n(s.elo_per_gpu_min)),
+            ("score", n(s.score)),
+            ("arch", Value::Category(s.arch)),
+            ("mode", Value::Category(s.mode)),
+            ("hardware", Value::Category(s.hardware)),
+            ("moe_experts", u(s.moe_experts)),
+            ("attn_every", u(s.attn_every)),
+            ("heuristic_p_beat", n(s.heuristic_p_beat)),
+            ("heuristic_p_beats", n(s.heuristic_p_beats)),
+            ("heuristic_elo_gain", n(s.heuristic_elo_gain)),
+            ("propensity", n(s.propensity)),
+            ("next", s.next.map_or(Value::Missing, Value::Category)),
+            ("margin", n(s.margin)),
+            ("heuristic_margin", n(s.heuristic_margin)),
+            ("epoch", u(s.epoch)),
+            ("train_loss", n(s.train_loss)),
+            ("val_metric", n(s.val_metric)),
+            ("wall_ms", n(s.wall_ms)),
+            ("dataset_span_ms", n(s.dataset_span_ms.map(|x| x as f64))),
+            ("sim", Value::Bool(s.sim)),
         ]
     }
 
@@ -732,7 +780,10 @@ fn strength(kind: &str) -> usize {
 /// row without a job key is its own job), one decision point per job (a packed job's
 /// candidates are separate runs, decided at once).
 ///
-/// A run has one row per capability (each judged head) but is one decision: one `RunStarted`
+/// A run has one row per capability (each judged head) but is one decision: one
+/// [`RUN_PROPOSED`] (the config act's decision point: the `RunStarted` below with its config
+/// hidden from the input and no heuristic field, [`RunRecord::proposed`]) right before one
+/// `RunStarted`
 /// with the config of its first row that has a parseable job (else its first row), the first
 /// logged `propensity`, `hardware` and run context (each identifier and `dataset_span_ms`
 /// from the first row that has it), and the run's `gpu_minutes` (the max over its rows, as
@@ -750,7 +801,7 @@ fn strength(kind: &str) -> usize {
 /// for an unpacked job, `<model>#<candidate>` for a packed job's candidate, and every record
 /// carries the model as its `#[watt(group)]` id (the model's history reaches a candidate
 /// through group scope / hierarchical memory). A job's candidates are decided at once, so all
-/// of their `RunStarted` records come first, at one timestamp (the job's first row − 1, or the
+/// of their decision records (each run's `RunProposed`, then its `RunStarted`) come first, at one timestamp (the job's first row − 1, or the
 /// model's last emitted timestamp when that is later), before any sibling's curve, verdict or
 /// `Beat`: no decision point, in its entity's stream or its group's, has seen a sibling's
 /// outcome. Each candidate's window closes at its own run's `RunEnded`, so its labels are its
@@ -970,7 +1021,9 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             completions.push(done);
             completions.extend(beat);
             completions.push(ended);
-            // Every decision point of the job before any of its completions.
+            // Every decision point of the job before any of its completions: the act's
+            // (`RunProposed`, no config) right before the run's `RunStarted` (its config).
+            out.push(RunRecord::proposed(&started));
             out.push(started);
         }
         // In time order (stable: a verdict keeps its `Beat` right after it), as the tape is.
@@ -1090,9 +1143,11 @@ pub fn ranker<'a>(
 /// MoE and SWA are the trainer's (off in the job), and `distill` is off without a teacher in
 /// `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
 ///
-/// The decision point is the next `RunStarted` of the entity the model's last job decided on
-/// (as [`meta_scores`]), carrying `base`'s knobs, the model's last hardware and run context,
-/// the heuristic's fields for `base`, and no `pick_*` choice (not taken yet).
+/// The decision point is the next [`RUN_PROPOSED`] of the entity the model's last job decided
+/// on (as [`meta_scores`]), exactly as the act decided in training: the model's last hardware,
+/// run context, dataset size and `base`'s mode, no config knob ([`RunRecord::input`]: `base`'s
+/// knobs are only the defaults the choices are decoded onto), no heuristic field and no
+/// `pick_*` choice (not taken yet).
 ///
 /// `None` when the champion does not load for `champion_spec`, it has no factored act, the
 /// model has no run in `ledger`, or the decision event does not encode.
@@ -1116,11 +1171,10 @@ pub fn propose(
         let _ = mind.observe(e);
     }
     let start = features_from_job(base, last.n_records);
-    let mut r = RunRecord::started(&last.model, last_ts + 1, &start, Some(&last.features()));
+    let mut r = RunRecord::proposed(&RunRecord::started(&last.model, last_ts + 1, &start, None));
     r.entity.clone_from(&last.entity);
     r.hardware = last.hardware;
     r.set_context(last);
-    heuristic(&shadow.outcomes, &shadow.margins, &start).fill(&mut r);
     let entity = last.entity.entity_id();
     mind.observe(&r.event_with(&spec.events, false).ok()?)
         .ok()?;
@@ -1201,16 +1255,19 @@ impl<'a> Shadow<'a> {
         let mut ids: Vec<u64> = history.iter().map(|e| e.entity).collect();
         ids.sort_unstable();
         ids.dedup();
-        // A job's decision points are contiguous at one timestamp: the last job's first one.
+        // A job's decision points (each run's `RunProposed`, then its `RunStarted`) are
+        // contiguous at one timestamp: the last job's first `RunStarted`.
+        let decision = |r: &RunRecord| r.kind == RUN_STARTED || r.kind == RUN_PROPOSED;
         let last = records
             .iter()
             .rposition(|r| r.kind == RUN_STARTED)
             .map(|mut i| {
-                while i > 0
-                    && records[i - 1].kind == RUN_STARTED
-                    && records[i - 1].ts_ms == records[i].ts_ms
+                while i > 0 && decision(&records[i - 1]) && records[i - 1].ts_ms == records[i].ts_ms
                 {
                     i -= 1;
+                }
+                while records[i].kind != RUN_STARTED {
+                    i += 1;
                 }
                 let ts = records
                     .iter()

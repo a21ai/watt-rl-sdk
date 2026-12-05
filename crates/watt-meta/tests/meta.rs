@@ -56,8 +56,12 @@ fn builds_and_every_head_labels() {
     // `next` change menu): one factor per config knob (`pick_arch`, `pick_hidden`,
     // `pick_layers`, `pick_epochs`, `pick_lr`, `pick_moe_experts`, `pick_attn_every`,
     // `pick_distill`, `pick_sim`: category fields appended last, 33 slots: 37 to 70 slots and
-    // 28 to 61 columns; masked out of the input at the decision), 56 700 joint choices.
-    assert_eq!(spec.version_id(), "2acb289e6af89842");
+    // 28 to 61 columns; masked out of the input at the decision), 56 700 joint choices. Then
+    // from 2acb289e6af89842 by the `RunProposed` kind (appended last: the other kind indices
+    // never move) and `next_config` deciding there (was `RunStarted`, whose raw config knobs
+    // were model inputs: the act read its own choice). Slots, columns and outcome heads are
+    // unchanged.
+    assert_eq!(spec.version_id(), "db2f408f7f1eb2b4");
     assert_eq!(spec.explore_eps, Some(0.3));
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (70, 61));
     assert_eq!(
@@ -254,7 +258,7 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // Gen 2 read no text (the run context came later).
     e.emb_dim = 0;
     e.kinds
-        .retain(|k| k != "Beat" && k != "EpochEnd" && k != "RunEnded");
+        .retain(|k| !["Beat", "EpochEnd", "RunEnded", "RunProposed"].contains(&k.as_str()));
     e.fields
         .retain(|f| !later.contains(&f.name.as_str()) && !f.name.starts_with("pick_"));
     let mut slot = 0;
@@ -276,8 +280,10 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // `dataset_span_ms` field; the fixture drops it and the `text` field: Gen 2 read neither).
     // Then from 10a198217a16173d only by today's `schema_hash` (the appended `sim` field,
     // dropped here too). Then from cb3d4af01b599744 only by today's `schema_hash` (the appended
-    // `pick_*` choice fields of the factored `next_config`, dropped here too).
-    assert_eq!(gen2.version_id(), "96b5667c71c2adf0");
+    // `pick_*` choice fields of the factored `next_config`, dropped here too). Then from
+    // 96b5667c71c2adf0 only by today's `schema_hash` (the appended `RunProposed` kind, dropped
+    // here too).
+    assert_eq!(gen2.version_id(), "19454441c61b1166");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),
@@ -469,15 +475,22 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
             .filter(|e| watt::Event::entity(*e) == *entity)
             .collect();
         for (i, (e, l)) in mine.iter().zip(l).enumerate() {
-            if e.kind != Kind::RunStarted {
-                assert!(l.is_none(), "only RunStarted decides");
+            if e.kind != Kind::RunProposed {
+                assert!(l.is_none(), "only RunProposed decides");
                 continue;
             }
             let l = l.as_ref().expect("every synthetic run is finished");
+            // The decision point carries no raw knob: they are on the run's RunStarted, next.
+            assert_eq!(
+                (e.hidden, e.lr, e.arch),
+                (None, None, watt::ledger::Arch::Other)
+            );
+            let started = mine[i + 1];
+            assert_eq!(started.kind, Kind::RunStarted);
             // The synthetic knobs (watt::ledger::synthetic), binned by hand: hidden 32..=512
             // in powers of two (32 is below the smallest bin), 4 layers, 8..=11 epochs (nearest
             // 20), lr 1.8e-3, no MoE / SWA / teacher / simulator.
-            let hidden = format!("H{}", e.hidden.unwrap().max(64));
+            let hidden = format!("H{}", started.hidden.unwrap().max(64));
             let arch = if e.model == "p-b/Beta" {
                 "DeltaNet"
             } else {
@@ -517,6 +530,23 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_elo_gain() {
         }
     }
     assert_eq!(checked, 120, "one label per finished run");
+    // The labels are the ones the act had at `RunStarted` (same choices, reward and propensity
+    // per run, in order): only the decision point moved.
+    let mut before = spec.clone();
+    before.acts[0].kind = "RunStarted".into();
+    let old = watt::labels(&before, &ev, tape.last_ts_ms).unwrap();
+    let decided = |labels: &[(u64, Vec<HeadLabels>)]| -> Vec<(u64, Vec<_>)> {
+        labels
+            .iter()
+            .map(|(id, heads)| {
+                let HeadLabels::FactoredAct(l) = &heads[3] else {
+                    panic!("factored act head")
+                };
+                (*id, l.iter().flatten().cloned().collect())
+            })
+            .collect()
+    };
+    assert_eq!(decided(&labels), decided(&old));
 
     // End to end: the champion rescore scores the factored act by joint IPS over the labelled
     // decisions (the champion's per-factor argmax as one mixed-radix choice).
@@ -734,5 +764,166 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         (count as f64 - expect).abs() < 4.0 * sd,
         "drawn {count} of {n}, propensity {p} (expected {expect:.1} ± {sd:.1})"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The act never reads its own choice. Perturbing one run's raw config knobs (arch, hidden,
+/// layers, epochs, lr, MoE, SWA, simulator training, its GPU cost) leaves every input the act
+/// head reads at that run's decision point (`RunProposed`) and all its outputs bit-identical
+/// (the chosen `pick_*` bins differ, and the act mask zeroes them), while the outcome heads at
+/// the run's `RunStarted` see the config (their outputs move). The old decision point
+/// (`RunStarted`) would have leaked: the act's outputs there move too.
+#[test]
+fn next_config_never_reads_its_own_choice() {
+    use watt::Event;
+    use watt_rl_sdk::mind::{synthetic_champion, Mind};
+    use watt_rl_sdk::schema::export as key;
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let rows = synthetic();
+    let mut perturbed = rows.clone();
+    let target = "p-a-j20";
+    for r in perturbed
+        .iter_mut()
+        .filter(|r| r.job_id.as_deref() == Some(target))
+    {
+        let mut job = TrainJobSpec::from_json(r.job_spec.as_deref().unwrap()).unwrap();
+        let w = job.wt02.as_mut().unwrap();
+        (w.hidden, w.layers, w.epochs, w.lr) = (Some(512), Some(8), Some(60), Some(3.6e-3));
+        (w.moe_experts, w.attn_every, w.sim) = (Some(8), Some(2), Some(true));
+        w.arch = Some("deltanet".into());
+        r.job_spec = Some(job.to_json());
+        r.gpu_minutes = Some(99.0);
+    }
+    let (a, b) = (runs(&rows), runs(&perturbed));
+    assert_eq!(a.len(), b.len());
+    let dir = std::env::temp_dir().join(format!("watt_meta_act_leak_{}", std::process::id()));
+    let (spec, _) = watt_meta::project(&a).build_local(&dir).unwrap();
+    assert_eq!(spec.acts[0].kind, "RunProposed");
+    let mask = [(
+        key::ACT_MASK.to_string(),
+        key::ACT_MASK_DECISION.to_string(),
+    )];
+    let champion = synthetic_champion(&spec, &mask);
+    // The perturbed run's decision point (both streams list it at the same index).
+    let at = a
+        .iter()
+        .position(|e| {
+            e.kind == Kind::RunProposed
+                && e.model == "p-a/Alpha"
+                && rows
+                    .iter()
+                    .any(|r| r.job_id.as_deref() == Some(target) && r.ts_ms == e.ts_ms + 1)
+        })
+        .unwrap();
+    assert_eq!(
+        (b[at].kind, b[at + 1].kind),
+        (Kind::RunProposed, Kind::RunStarted)
+    );
+    let slots = |e: &Run| {
+        let mut x = vec![0f32; spec.events.obs_dim as usize];
+        e.encode(&mut x);
+        x
+    };
+    // Every slot of the decision event but the chosen bins is identical; the choice differs.
+    let picks: Vec<std::ops::Range<usize>> = spec
+        .events
+        .fields
+        .iter()
+        .filter(|f| f.name.starts_with("pick_"))
+        .map(|f| f.slot as usize..(f.slot + f.width) as usize)
+        .collect();
+    let (xa, xb) = (slots(&a[at]), slots(&b[at]));
+    let outside = |x: &[f32]| -> Vec<u32> {
+        (0..x.len())
+            .filter(|i| !picks.iter().any(|r| r.contains(i)))
+            .map(|i| x[i].to_bits())
+            .collect()
+    };
+    assert_eq!(outside(&xa), outside(&xb));
+    assert_ne!(xa, xb, "the chosen bins differ");
+    assert_ne!(
+        slots(&a[at + 1]),
+        slots(&b[at + 1]),
+        "RunStarted carries the config"
+    );
+    assert!(a[..at]
+        .iter()
+        .zip(&b[..at])
+        .all(|(x, y)| slots(x) == slots(y) && x.ts_ms == y.ts_ms));
+
+    let entity = a[at].entity();
+    let step = |ev: &[Run], upto: usize| {
+        let mind = Mind::new(&spec, &spec, &champion, 64).unwrap();
+        for e in &ev[..=upto] {
+            mind.observe(e).unwrap();
+        }
+        let act = mind.act("next_config").unwrap();
+        let mut out = vec![f32::NAN; spec.acts[0].width()];
+        assert!(mind.choose(act, entity, &mut out).is_some());
+        let heads = ["beats_incumbent", "margin"]
+            .map(|h| mind.p(mind.head(h).unwrap(), entity).map(f32::to_bits));
+        (out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), heads)
+    };
+    let bits = |v: &[u32]| v.iter().any(|x| f32::from_bits(*x).is_finite());
+    let (act_a, _) = step(&a, at);
+    let (act_b, _) = step(&b, at);
+    assert!(bits(&act_a));
+    assert_eq!(act_a, act_b, "the act's outputs at RunProposed");
+    let (started_a, heads_a) = step(&a, at + 1);
+    let (started_b, heads_b) = step(&b, at + 1);
+    assert_ne!(
+        heads_a, heads_b,
+        "outcome heads see the config at RunStarted"
+    );
+    assert_ne!(
+        started_a, started_b,
+        "RunStarted as the decision point leaked the choice"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Serving matches training: `propose` steps the champion to a `RunProposed` that carries no
+/// config, so the base job's knobs (only the defaults the choices decode onto) never reach the
+/// act: two bases differing in every factored knob draw the same greedy config.
+#[test]
+fn propose_reads_no_base_knob() {
+    use watt_rl_sdk::meta_rank::propose;
+    use watt_rl_sdk::rng::Rng;
+    use watt_rl_sdk::schema::TrainJobSpec;
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = std::env::temp_dir().join(format!("watt_meta_propose_base_{}", std::process::id()));
+    let (mut spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
+    spec.explore_eps = Some(0.0);
+    let mask = [(
+        watt_rl_sdk::schema::export::ACT_MASK.to_string(),
+        watt_rl_sdk::schema::export::ACT_MASK_DECISION.to_string(),
+    )];
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &mask);
+    let base = |hidden, layers, epochs, lr, arch: &str| {
+        let mut b = TrainJobSpec::wt02_default("p-a", 0);
+        if let Some(w) = b.wt02.as_mut() {
+            (w.hidden, w.layers, w.epochs, w.lr) =
+                (Some(hidden), Some(layers), Some(epochs), Some(lr));
+            w.arch = Some(arch.into());
+        }
+        b
+    };
+    let draw = |b: &TrainJobSpec| {
+        propose(
+            &spec,
+            &spec,
+            &champion,
+            &rows,
+            "p-a/Alpha",
+            b,
+            &mut Rng::from_seed(1),
+        )
+        .expect("a proposal")
+    };
+    let (f1, p1) = draw(&base(128, 4, 40, 1.8e-3, "mingru"));
+    let (f2, p2) = draw(&base(512, 8, 20, 3.6e-3, "deltanet"));
+    assert_eq!((p1, p2), (1.0, 1.0));
+    assert_eq!(f1.to_json(), f2.to_json());
     let _ = std::fs::remove_dir_all(&dir);
 }
