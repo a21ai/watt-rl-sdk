@@ -1774,21 +1774,28 @@ mod plan {
             "a larger candidate"
         );
         assert!(!f0.halting, "halting starts off");
-        // Halting needs loops >= 2 (`REQUIRES`): at the base's loops it collapses to the base.
+        // Halting needs loops >= 2 (`REQUIRES`): at the base's loops 1 the arm turns loops on
+        // at the table's minimum, a distinct job.
         assert!(f0.loops.unwrap_or(1) < 2);
-        assert!(planned.iter().all(|p| !p.features.halting));
-        let mut looped = base.clone();
-        looped.wt02.as_mut().unwrap().loops = Some(2);
-        let planned_looped = plan(&looped, &[], Some(&d));
-        let halt = planned_looped
+        let min = super::canonical::halting_loops_min();
+        let halt = planned
             .iter()
             .find(|p| p.features.halting)
             .expect("halting on");
         let hc = halt.job.wt02.as_ref().unwrap();
         assert_eq!(
-            (hc.halting.as_deref(), hc.vod_head),
-            (Some("pondernet"), true)
+            (hc.halting.as_deref(), hc.vod_head, hc.loops),
+            (Some("pondernet"), true, Some(min))
         );
+        // A base above the minimum keeps its loops.
+        let mut looped = base.clone();
+        looped.wt02.as_mut().unwrap().loops = Some(4);
+        let planned_looped = plan(&looped, &[], Some(&d));
+        let halt = planned_looped
+            .iter()
+            .find(|p| p.features.halting)
+            .expect("halting on");
+        assert_eq!(halt.job.wt02.as_ref().unwrap().loops, Some(4));
         let mut bad = base.clone();
         let bc = bad.wt02.as_mut().unwrap();
         bc.arch = Some("mingru".into());
@@ -2926,15 +2933,18 @@ fn a_not_judged_held_row_omits_its_score_and_stays_off_the_elo_chain() {
 mod canonical {
     use super::plan::dataset;
     use crate::meta::*;
-    use crate::{backbone_reads, TrainJobSpec, Wt02TrainConfig, BACKBONES};
+    use crate::{backbone_reads, Need, TrainJobSpec, Wt02TrainConfig, BACKBONES};
 
     /// `job` sets no field, and passes no flag, its backbone does not read, and breaks no
-    /// `REQUIRES` rule (halting with loops < 2, VoD without halting): it validates.
+    /// `REQUIRES` rule (each checked: halting with loops < 2 or on MinGRU, VoD without halting,
+    /// sim off MinGRU): it validates.
     pub(super) fn assert_reads_only(job: &TrainJobSpec) {
         let c = job.wt02.as_ref().expect("a wt02 job");
         let arch = c.arch.as_deref();
         assert_eq!(c.unread(arch), Vec::<&str>::new(), "{}: {arch:?}", job.name);
-        assert_eq!(c.unmet(), None, "{}", job.name);
+        for r in crate::REQUIRES {
+            assert!(!r.broken(c), "{}: {r:?}", job.name);
+        }
         job.validate().unwrap();
         let args = job.to_cli_args().unwrap();
         for f in Wt02TrainConfig::FIELDS {
@@ -2965,6 +2975,9 @@ mod canonical {
                 c.halting = Some("pondernet".into());
                 c.vod_head = true;
                 c.loops = loops;
+                out.push(j.clone());
+                // And trained in the simulator (sim needs MinGRU, halting DeltaNet).
+                j.wt02.as_mut().unwrap().sim = Some(true);
                 out.push(j);
             }
         }
@@ -3088,24 +3101,72 @@ mod canonical {
         }
     }
 
-    /// train-wt02's refusals, pinned (`REQUIRES`): halting needs loops >= 2 (unset is 1), the
-    /// VoD head needs halting. `validate` refuses them; the canonicaliser drops them.
+    /// The loops minimum halting needs, read from `REQUIRES`.
+    pub(in crate::tests) fn halting_loops_min() -> u8 {
+        crate::REQUIRES
+            .iter()
+            .find_map(|r| match r.needs {
+                Need::AtLeast {
+                    key: "loops", min, ..
+                } if r.key == "halting" => u8::try_from(min).ok(),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// train-wt02's refusals, pinned (`REQUIRES`): halting needs loops >= 2 (unset is 1) and a
+    /// DeltaNet arch, the VoD head needs halting, sim needs MinGRU. `validate` refuses them;
+    /// the canonicaliser turns each need on at its minimum, transitively, never lowering one.
     #[test]
-    fn halting_needs_loops_and_vod_needs_halting() {
-        let job = |loops: Option<u8>, halting: bool, vod: bool| {
+    fn prerequisites_turn_on_at_their_table_minimum() {
+        let min = halting_loops_min();
+        let job = |arch: &str, loops: Option<u8>, halting: bool, vod: bool| {
             let mut j = TrainJobSpec::wt02_default("p", 0);
             let c = j.wt02.as_mut().unwrap();
-            (c.arch, c.loops, c.vod_head) = (Some("deltanet".into()), loops, vod);
+            (c.arch, c.loops, c.vod_head) = (Some(arch.into()), loops, vod);
             c.halting = halting.then(|| "pondernet".to_string());
             (c.halt_max_steps, c.halt_beta) = (Some(4), Some(0.01));
+            (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
             j
         };
-        for loops in [None, Some(1)] {
-            assert_eq!(
-                job(loops, true, true).validate().unwrap_err().field,
-                "halting"
-            );
-            let mut j = job(loops, true, true);
+        for arch in ["deltanet", "auto"] {
+            for loops in [None, Some(1)] {
+                // Halting alone, and the VoD head alone (it turns halting on, which turns
+                // loops on): both refused by hand, both enabled by the planner.
+                for (halting, vod) in [(true, false), (false, true), (true, true)] {
+                    let hand = job(arch, loops, halting, vod);
+                    let e = hand.validate().unwrap_err();
+                    assert!(matches!(e.field.as_str(), "halting" | "vod_head"), "{e}");
+                    for mode in [ArchIs::Free, ArchIs::Binding] {
+                        let mut j = hand.clone();
+                        canonicalise(&mut j, mode).unwrap();
+                        let c = j.wt02.as_ref().unwrap();
+                        assert_eq!(
+                            (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
+                            (Some(arch), Some("pondernet"), Some(min), vod),
+                            "{arch} {loops:?} {halting} {vod} {mode:?}"
+                        );
+                        j.validate().unwrap();
+                    }
+                }
+            }
+            // Above the minimum: never lowered.
+            let mut j = job(arch, Some(4), false, true);
+            drop_unread(&mut j);
+            assert_eq!(j.wt02.as_ref().unwrap().loops, Some(4));
+            // Met: kept as is.
+            let mut kept = job(arch, Some(min), true, true);
+            drop_unread(&mut kept);
+            assert_eq!(kept.to_json(), job(arch, Some(min), true, true).to_json());
+        }
+        // Under `mingru` (stated or unset) halting is refused; a binding arch drops it with its
+        // fields and the VoD head, loops untouched; a free arch (a planner arm) moves to the
+        // first DeltaNet arch the table allows.
+        for arch in [Some("mingru"), None] {
+            let mut hand = job("x", Some(1), true, true);
+            hand.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
+            assert_eq!(hand.validate().unwrap_err().field, "halting");
+            let mut j = hand.clone();
             drop_unread(&mut j);
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
@@ -3113,28 +3174,182 @@ mod canonical {
                     c.halting.as_deref(),
                     c.halt_max_steps,
                     c.halt_beta,
-                    c.vod_head
+                    c.vod_head,
+                    c.loops
                 ),
-                (None, None, None, false),
-                "loops {loops:?}"
+                (None, None, None, false, Some(1))
+            );
+            j.validate().unwrap();
+            let mut j = hand.clone();
+            canonicalise(&mut j, ArchIs::Free).unwrap();
+            let c = j.wt02.as_ref().unwrap();
+            assert_eq!(
+                (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
+                (Some("deltanet"), Some("pondernet"), Some(min), true)
             );
             j.validate().unwrap();
         }
-        job(Some(2), true, true).validate().unwrap();
+        // sim needs MinGRU: refused under DeltaNet by hand; a free arch moves to MinGRU and
+        // drops the DeltaNet fields; a binding one drops sim.
+        for arch in ["deltanet", "auto"] {
+            let mut hand = job(arch, Some(2), false, false);
+            let c = hand.wt02.as_mut().unwrap();
+            (c.sim, c.loop_start) = (Some(true), Some(1));
+            assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
+            let mut j = hand.clone();
+            canonicalise(&mut j, ArchIs::Free).unwrap();
+            assert_reads_only(&j);
+            let c = j.wt02.as_ref().unwrap();
+            assert_eq!(
+                (c.arch.as_deref(), c.sim, c.loop_start),
+                (Some("mingru"), Some(true), None)
+            );
+            let mut j = hand.clone();
+            drop_unread(&mut j);
+            assert_reads_only(&j);
+            assert_eq!(j.wt02.as_ref().unwrap().sim, None);
+        }
+        // halting and sim cannot both hold (their arch sets do not intersect): refused by hand,
+        // a conflict for a free arch, and a binding arch keeps the one it can carry.
+        for arch in ["mingru", "deltanet"] {
+            let mut hand = job(arch, Some(2), true, true);
+            hand.wt02.as_mut().unwrap().sim = Some(true);
+            assert!(hand.validate().is_err());
+            let mut j = hand.clone();
+            assert!(canonicalise(&mut j, ArchIs::Free).is_err(), "{arch}");
+            let mut j = hand.clone();
+            drop_unread(&mut j);
+            assert_reads_only(&j);
+            let c = j.wt02.as_ref().unwrap();
+            assert_eq!(c.sim.is_some(), arch == "mingru");
+            assert_eq!(c.halting.is_some(), arch == "deltanet");
+        }
+    }
+
+    /// Every need's minimum is a value its field takes, in every table that has the field, and
+    /// meets the need.
+    #[test]
+    fn every_requires_minimum_parses_and_meets_its_need() {
+        use crate::{Fields, PpoCabiTrainConfig};
+        fn check(c: &mut impl Fields) {
+            for r in crate::REQUIRES {
+                let ok = match r.needs {
+                    Need::Set { key, on } => c.set_cli(key, on),
+                    Need::AtLeast { key, min, .. } => c.set_cli(key, Some(&min.to_string())),
+                    Need::OneOf { key, values, .. } => values
+                        .iter()
+                        .all(|v| c.set_cli(key, Some(v)) && r.needs.met(c)),
+                };
+                assert!(ok && r.needs.met(c), "{r:?}");
+            }
+        }
+        check(&mut Wt02TrainConfig::empty());
+        check(&mut PpoCabiTrainConfig::empty());
+    }
+
+    /// ppo-cabi's own backbones (`PPO_CABI_BACKBONES`): `mingru` (also unset) and `deltanet`;
+    /// `auto` is refused; DeltaNet's heads, MoE and SWA are dropped under `mingru` and refused
+    /// under a stated one.
+    #[test]
+    fn ppo_cabi_backbones_follow_its_trainer() {
+        let job = |arch: Option<&str>| {
+            let mut j = TrainJobSpec::ppo_cabi(
+                "p",
+                crate::PpoCabiTrainConfig {
+                    lib: "libp.so".into(),
+                    prefix: "p".into(),
+                    ..crate::PpoCabiTrainConfig::default()
+                },
+            );
+            let c = j.ppo_cabi.as_mut().unwrap();
+            c.arch = arch.map(str::to_string);
+            (c.moe_experts, c.moe_top_k, c.deltanet_heads, c.attn_window) =
+                (Some(4), Some(2), Some(2), Some(64));
+            j
+        };
+        assert_eq!(job(Some("auto")).validate().unwrap_err().field, "arch");
+        job(Some("deltanet")).validate().unwrap();
         assert_eq!(
-            job(Some(2), false, true).validate().unwrap_err().field,
-            "vod_head"
+            job(Some("mingru")).validate().unwrap_err().field,
+            "deltanet_heads"
         );
-        let mut j = job(Some(2), false, true);
+        for arch in [None, Some("mingru")] {
+            let mut j = job(arch);
+            drop_unread(&mut j);
+            let c = j.ppo_cabi.as_ref().unwrap();
+            assert_eq!(
+                (c.moe_experts, c.moe_top_k, c.deltanet_heads, c.attn_window),
+                (None, None, None, None)
+            );
+            j.validate().unwrap();
+        }
+        let mut j = job(Some("deltanet"));
         drop_unread(&mut j);
-        assert!(!j.wt02.as_ref().unwrap().vod_head);
-        let mut kept = job(Some(2), true, true);
-        drop_unread(&mut kept);
-        assert_eq!(
-            kept.to_json(),
-            job(Some(2), true, true).to_json(),
-            "met: kept"
-        );
+        assert_eq!(j.to_json(), job(Some("deltanet")).to_json());
+    }
+
+    /// The halting arm is a candidate on every base that can train it: on a loops-1 DeltaNet
+    /// or `auto` base with loops at the table minimum, on a `mingru` base as `deltanet`
+    /// (the first arch the table allows); never the base, and every slot policy reaches it.
+    /// On a `sim` base it conflicts and collapses into the base.
+    #[test]
+    fn the_halting_arm_is_a_distinct_reachable_candidate() {
+        let d = dataset();
+        let min = halting_loops_min();
+        for arch in ["deltanet", "auto", "mingru"] {
+            for loops in [None, Some(1)] {
+                let mut inc = base_job(&d, Some(50_000));
+                let c = inc.wt02.as_mut().unwrap();
+                (c.arch, c.loops) = (Some(arch.into()), loops);
+                drop_unread(&mut inc);
+                let plan = plan_with(&inc, &[], Some(&d), PlanInputs::default());
+                let halt = plan
+                    .iter()
+                    .find(|p| p.job.wt02.as_ref().unwrap().halting.is_some())
+                    .unwrap_or_else(|| panic!("{arch} {loops:?}: a halting candidate"));
+                let c = halt.job.wt02.as_ref().unwrap();
+                let want = if arch == "mingru" { "deltanet" } else { arch };
+                assert_eq!(
+                    (c.arch.as_deref(), c.loops, c.vod_head),
+                    (Some(want), Some(min), true)
+                );
+                assert!(!plan
+                    .iter()
+                    .any(|p| p.job.name != halt.job.name && trains_as(&p.job, &halt.job)));
+                let all = SweepBudget {
+                    max_jobs: plan.len(),
+                    seed: 1,
+                };
+                assert!(select_logged(&plan, all)
+                    .iter()
+                    .any(|p| p.job.name == halt.job.name));
+                // Thompson over a small budget: drawn on some seed, with a positive propensity.
+                let drawn = (0..40).any(|seed| {
+                    let b = SweepBudget { max_jobs: 3, seed };
+                    select_logged(&plan, b)
+                        .iter()
+                        .any(|p| p.job.name == halt.job.name && p.propensity > Some(0.0))
+                });
+                assert!(drawn, "{arch} {loops:?}: Thompson reaches the halting arm");
+            }
+        }
+        let mut sim = base_job(&d, Some(50_000));
+        let c = sim.wt02.as_mut().unwrap();
+        (c.arch, c.sim) = (Some("mingru".into()), Some(true));
+        drop_unread(&mut sim);
+        let inputs = PlanInputs {
+            simulator_available: true,
+            ..PlanInputs::default()
+        };
+        let plan = plan_with(&sim, &[], Some(&d), inputs);
+        assert!(plan
+            .iter()
+            .any(|p| p.job.wt02.as_ref().unwrap().sim.is_some()));
+        for p in &plan {
+            let c = p.job.wt02.as_ref().unwrap();
+            assert!(c.sim.is_none() || c.halting.is_none(), "{}", p.job.name);
+            assert_reads_only(&p.job);
+        }
     }
 
     /// Under `auto` the planner never sweeps hidden or layers: candidates that differ only

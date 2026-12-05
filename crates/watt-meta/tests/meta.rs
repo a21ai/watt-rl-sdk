@@ -745,6 +745,19 @@ fn per_factor_ips_of_a_synthetic_logged_policy_matches_the_true_value() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The loops minimum halting needs, read from `REQUIRES`.
+fn halting_loops_min() -> i128 {
+    watt_rl_sdk::schema::REQUIRES
+        .iter()
+        .find_map(|r| match r.needs {
+            watt_rl_sdk::schema::Need::AtLeast {
+                key: "loops", min, ..
+            } if r.key == "halting" => Some(min),
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// `meta_rank::propose` decodes the champion's factored act into a config whose job packs with
 /// its base, and the propensity it logs is the probability of drawing that config.
 #[test]
@@ -842,8 +855,9 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         .map(|f| (f.field.as_str(), f.choices.len() as f64))
         .collect();
     let mut teacher_arms = [false; 2];
-    // Also from a base with halting + VoD on and loops unset (the trainer's 1): halting needs
-    // loops >= 2 (`REQUIRES`), so every job drops them and no factor's probability moves.
+    // Also from a base with halting + VoD on and loops unset (the trainer's 1): under a drawn
+    // DeltaNet arch halting keeps, with loops turned on at `REQUIRES`' minimum; the drawn arch
+    // is binding, so under `mingru` (which cannot carry it) it is dropped.
     let mut halting_base = base.clone();
     if let Some(w) = halting_base.wt02.as_mut() {
         (w.halting, w.vod_head, w.loops) = (Some("pondernet".into()), true, None);
@@ -856,8 +870,30 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         let (f, p, ps) = draw_on(&uniform, base, seed);
         archs.insert(reads_only_on(base, &f));
         let w = job_from_features(base, &f).wt02.unwrap();
-        assert_eq!((w.halting, w.vod_head), (None, false));
-        let unread = |knob: &str| !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob);
+        let deltanet = matches!(f.arch.as_deref(), Some("deltanet" | "auto"));
+        if std::ptr::eq(base, halting_base) && deltanet {
+            assert_eq!(
+                (w.halting.as_deref(), w.vod_head),
+                (Some("pondernet"), true)
+            );
+            assert_eq!(w.loops.map(i128::from), Some(halting_loops_min()));
+        } else {
+            assert_eq!((w.halting, w.vod_head), (None, false));
+            assert_eq!(
+                w.loops,
+                base.wt02.as_ref().unwrap().loops,
+                "loops untouched"
+            );
+        }
+        // A knob the drawn arch cannot read, or whose `REQUIRES` arch need it does not meet
+        // (`sim` needs MinGRU), is dropped: every choice of it is one config.
+        let unread = |knob: &str| {
+            use watt_rl_sdk::schema::Fields as _;
+            let mut c = watt_rl_sdk::schema::Wt02TrainConfig::empty();
+            c.arch.clone_from(&f.arch);
+            !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob)
+                || (c.set_cli(knob, None) && c.unmet().is_some())
+        };
         // The act-teacher factor reaches the job: `On` trains with it, `Off` sets
         // `wt02.no_act_teacher`.
         let teacher = f.act_teacher.expect("a wt02 base has the knob");
@@ -925,6 +961,30 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     assert!(
         (count as f64 - expect).abs() < 4.0 * sd,
         "drawn {count} of {n}, propensity {p} (expected {expect:.1} ± {sd:.1})"
+    );
+    // From the loops-1 halting base at the spec's ε: the halting config (a DeltaNet arch,
+    // loops at the table minimum) is drawn, and its logged propensity is its canonical draw
+    // frequency (every raw choice that trains it summed).
+    let mut halting: HashMap<String, (usize, f64)> = HashMap::new();
+    for seed in 0..n {
+        let (f, p, _) = draw_on(&spec, halting_base, 5000 + seed);
+        let w = job_from_features(halting_base, &f).wt02.unwrap();
+        if w.halting.is_some() {
+            assert_eq!(w.loops.map(i128::from), Some(halting_loops_min()));
+            let e = halting.entry(key(&f)).or_insert((0, p));
+            e.0 += 1;
+            assert!((e.1 - p).abs() < 1e-12, "one config, one propensity");
+        }
+    }
+    let (count, p) = halting
+        .values()
+        .max_by_key(|(c, _)| *c)
+        .copied()
+        .expect("halting drawn");
+    let (expect, sd) = (p * n as f64, (n as f64 * p * (1.0 - p)).sqrt());
+    assert!(
+        (count as f64 - expect).abs() < 4.0 * sd,
+        "halting drawn {count} of {n}, propensity {p} (expected {expect:.1} ± {sd:.1})"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

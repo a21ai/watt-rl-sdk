@@ -72,6 +72,10 @@ pub trait FieldValue: Sized {
     fn count(&self) -> Option<i128> {
         None
     }
+    /// The value as text, for a string field that is set (`None` otherwise).
+    fn text(&self) -> Option<&str> {
+        None
+    }
     /// Append the JSON value. Only called for values that are written.
     fn write(&self, emit: Emit, out: &mut String);
     /// Parse a JSON value.
@@ -296,6 +300,9 @@ impl FieldValue for String {
     fn is_set(&self) -> bool {
         !self.trim().is_empty()
     }
+    fn text(&self) -> Option<&str> {
+        Some(self)
+    }
     fn write(&self, _: Emit, out: &mut String) {
         push_str(out, self);
     }
@@ -516,6 +523,9 @@ impl<T: FieldValue> FieldValue for Option<T> {
     fn count(&self) -> Option<i128> {
         self.as_ref().and_then(T::count)
     }
+    fn text(&self) -> Option<&str> {
+        self.as_ref().and_then(T::text)
+    }
     fn write(&self, emit: Emit, out: &mut String) {
         match self {
             Some(v) => v.write(emit, out),
@@ -545,7 +555,7 @@ impl<T: FieldValue> FieldValue for Option<T> {
 /// without `..`, so adding a struct field without a table row fails to compile.
 macro_rules! field_table {
     (
-        $ty:ident, $ctx:literal, aliases [$($alias:literal => $canon:literal),* $(,)?] {
+        $ty:ident, $ctx:literal, backbones $backbones:expr, aliases [$($alias:literal => $canon:literal),* $(,)?] {
             $($field:ident : $emit:ident, $cli:expr, $sup:ident;)*
         }
     ) => {
@@ -559,6 +569,9 @@ macro_rules! field_table {
                     support: $crate::field::Support::$sup,
                 }
             ),*];
+
+            /// This mode's backbones and the arch-specific fields each reads.
+            pub const BACKBONES: &'static [$crate::Backbone] = $backbones;
 
             /// JSON context name used in errors (`"wt02"`, `"ppo_cabi"`, ...).
             pub const CONTEXT: &'static str = $ctx;
@@ -681,13 +694,13 @@ macro_rules! field_table {
                 out
             }
 
-            /// Set keys that backbone `arch` does not read ([`$crate::backbone_reads`]).
+            /// Set keys that backbone `arch` does not read ([`Self::BACKBONES`]).
             #[must_use]
             pub fn unread(&self, arch: Option<&str>) -> Vec<&'static str> {
                 let Self { $($field),* } = self;
                 let mut out = Vec::new();
                 $(
-                    if !$crate::backbone_reads(arch, stringify!($field))
+                    if !$crate::backbone_reads_in(Self::BACKBONES, arch, stringify!($field))
                         && $crate::field::FieldValue::is_set($field)
                     {
                         out.push(stringify!($field));
@@ -697,11 +710,11 @@ macro_rules! field_table {
             }
 
             /// Reset every field backbone `arch` does not read to its unset value, so it is
-            /// never rendered ([`$crate::backbone_reads`]).
+            /// never rendered ([`Self::BACKBONES`]).
             pub fn drop_unread(&mut self, arch: Option<&str>) {
                 let Self { $($field),* } = self;
                 $(
-                    if !$crate::backbone_reads(arch, stringify!($field)) {
+                    if !$crate::backbone_reads_in(Self::BACKBONES, arch, stringify!($field)) {
                         *$field = Default::default();
                     }
                 )*
@@ -711,32 +724,47 @@ macro_rules! field_table {
             /// need is not met.
             #[must_use]
             pub fn unmet(&self) -> Option<&'static $crate::Requires> {
-                $crate::REQUIRES.iter().find(|r| self.breaks(r))
+                $crate::Requires::first_broken(self)
             }
+        }
 
-            /// Reset the key of every [`$crate::REQUIRES`] rule this config breaks, and the
-            /// keys that go with it, to their unset values, so none is rendered.
-            pub fn drop_unmet(&mut self) {
-                for r in $crate::REQUIRES {
-                    if self.breaks(r) {
-                        for key in std::iter::once(r.key).chain(r.with.iter().copied()) {
-                            self.reset(key);
-                        }
-                    }
+        impl $crate::Fields for $ty {
+            fn is_set(&self, key: &str) -> bool {
+                let Self { $($field),* } = self;
+                match key {
+                    $(stringify!($field) => $crate::field::FieldValue::is_set($field),)*
+                    _ => false,
                 }
             }
 
-            fn breaks(&self, r: &$crate::Requires) -> bool {
+            fn count(&self, key: &str) -> Option<i128> {
                 let Self { $($field),* } = self;
-                let set = |key: &str| match key {
-                    $(stringify!($field) => $crate::field::FieldValue::is_set($field),)*
-                    _ => false,
-                };
-                let count = |key: &str| match key {
+                match key {
                     $(stringify!($field) => $crate::field::FieldValue::count($field),)*
                     _ => None,
-                };
-                set(r.key) && !r.needs.met(set, count)
+                }
+            }
+
+            fn text(&self, key: &str) -> Option<&str> {
+                let Self { $($field),* } = self;
+                match key {
+                    $(stringify!($field) => $crate::field::FieldValue::text($field),)*
+                    _ => None,
+                }
+            }
+
+            fn set_cli(&mut self, key: &str, value: Option<&str>) -> bool {
+                let Self { $($field),* } = self;
+                match key {
+                    $(stringify!($field) => match $crate::field::FieldValue::parse_cli(value) {
+                        Ok(v) => {
+                            *$field = v;
+                            true
+                        }
+                        Err(_) => false,
+                    },)*
+                    _ => false,
+                }
             }
 
             fn reset(&mut self, key: &str) {

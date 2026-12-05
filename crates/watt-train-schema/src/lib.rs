@@ -157,40 +157,111 @@ pub const BACKBONES: &[Backbone] = &[
     },
 ];
 
-/// Whether a job of backbone `arch` reads config field `key` ([`BACKBONES`]).
+/// ppo-cabi's backbones and the arch-specific fields each reads, as the trainer dispatches
+/// them: `mingru` (its default, also for an unset arch) and `deltanet`, whose heads, Sparse
+/// MoE and hybrid SWA `mingru` ignores. `--arch auto` is refused (not listed).
+pub const PPO_CABI_BACKBONES: &[Backbone] = &[
+    Backbone {
+        arch: "mingru",
+        reads: &[],
+    },
+    Backbone {
+        arch: "deltanet",
+        reads: &[
+            "deltanet_heads",
+            "moe_experts",
+            "moe_top_k",
+            "moe_shared_expert",
+            "attn_every",
+            "attn_window",
+        ],
+    },
+];
+
+/// The arch an unset or empty `--arch` builds (train-wt02 and ppo-cabi).
+pub const DEFAULT_ARCH: &str = "mingru";
+
+/// Whether a wt02 job of backbone `arch` reads config field `key` ([`BACKBONES`]).
 #[must_use]
 pub fn backbone_reads(arch: Option<&str>, key: &str) -> bool {
-    let specific = BACKBONES.iter().any(|b| b.reads.contains(&key));
-    // Unset or empty is train-wt02's `--arch` default.
+    backbone_reads_in(BACKBONES, arch, key)
+}
+
+/// Whether a job of backbone `arch` reads config field `key`, by its mode's backbone table: a
+/// field no backbone lists is read by every backbone; an unknown arch reads no listed field.
+#[must_use]
+pub fn backbone_reads_in(backbones: &[Backbone], arch: Option<&str>, key: &str) -> bool {
+    let specific = backbones.iter().any(|b| b.reads.contains(&key));
     let arch = arch
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .unwrap_or("mingru");
+        .unwrap_or(DEFAULT_ARCH);
     !specific
-        || BACKBONES
+        || backbones
             .iter()
             .any(|b| b.arch.eq_ignore_ascii_case(arch) && b.reads.contains(&key))
 }
 
-/// What a [`Requires`] rule's key needs.
+/// What a [`Requires`] rule's key needs, and the minimum that meets it: the planner turns a
+/// need on at exactly this minimum ([`Requires::resolve`]), `validate` refuses a config without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// Another field set.
-    Set(&'static str),
-    /// An integer field at least `min`; `unset` is the trainer's default when it is not set.
+    /// Another field set; its minimum is the CLI value `on` (`None`: a presence flag).
+    Set {
+        key: &'static str,
+        on: Option<&'static str>,
+    },
+    /// An integer field at least `min` (its minimum); `unset` is the trainer's value when it is
+    /// not set.
     AtLeast {
         key: &'static str,
         min: i128,
         unset: i128,
     },
+    /// A field that is one of `values` (case-insensitive); the first is its minimum. `unset` is
+    /// the trainer's value when it is not set.
+    OneOf {
+        key: &'static str,
+        values: &'static [&'static str],
+        unset: &'static str,
+    },
+}
+
+/// A config's fields by name, as a [`Requires`] rule reads and writes them (generated for
+/// every field table).
+pub trait Fields {
+    fn is_set(&self, key: &str) -> bool;
+    fn count(&self, key: &str) -> Option<i128>;
+    fn text(&self, key: &str) -> Option<&str>;
+    /// Set `key` from a CLI value (`None`: a presence flag); `false` when it does not parse or
+    /// the table has no such key.
+    fn set_cli(&mut self, key: &str, value: Option<&str>) -> bool;
+    /// Reset `key` to its unset value.
+    fn reset(&mut self, key: &str);
 }
 
 impl Need {
-    /// Whether the need holds, given which keys are set and their integer values.
-    pub fn met(self, set: impl Fn(&str) -> bool, count: impl Fn(&str) -> Option<i128>) -> bool {
+    /// The field this need reads.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Set(key) => set(key),
-            Self::AtLeast { key, min, unset } => count(key).unwrap_or(unset) >= min,
+            Self::Set { key, .. } | Self::AtLeast { key, .. } | Self::OneOf { key, .. } => key,
+        }
+    }
+
+    /// Whether the need holds in `c`.
+    pub fn met(self, c: &impl Fields) -> bool {
+        match self {
+            Self::Set { key, .. } => c.is_set(key),
+            Self::AtLeast { key, min, unset } => c.count(key).unwrap_or(unset) >= min,
+            Self::OneOf { key, values, unset } => {
+                let v = c
+                    .text(key)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(unset);
+                values.iter().any(|x| x.eq_ignore_ascii_case(v))
+            }
         }
     }
 }
@@ -206,9 +277,10 @@ pub struct Requires {
     pub why: &'static str,
 }
 
-/// Every [`Requires`] rule, as train-wt02 refuses them (wt02 and `ppo_cabi` share the keys).
-/// `validate` refuses a config that breaks one; the planner's canonicaliser drops the key and
-/// its `with` fields instead (`meta::drop_unread`), so it never emits one.
+/// Every [`Requires`] rule, as train-wt02 refuses them (wt02 and `ppo_cabi` share the keys; a
+/// rule whose key a table lacks never applies). `validate` refuses a config that breaks one;
+/// the planner's canonicaliser ([`Requires::resolve`], `meta::canonicalise`) turns each need
+/// on at its minimum instead, so it never emits one.
 pub const REQUIRES: &[Requires] = &[
     Requires {
         key: "halting",
@@ -221,14 +293,111 @@ pub const REQUIRES: &[Requires] = &[
         why: "PonderNet halting needs loops >= 2 (unset loops is the trainer's 1)",
     },
     Requires {
+        key: "halting",
+        needs: Need::OneOf {
+            key: "arch",
+            values: &["deltanet", "auto"],
+            unset: DEFAULT_ARCH,
+        },
+        with: &["halt_max_steps", "halt_beta", "vod_head"],
+        why: "PonderNet halting needs a DeltaNet backbone (arch deltanet or auto)",
+    },
+    Requires {
         key: "vod_head",
-        needs: Need::Set("halting"),
+        needs: Need::Set {
+            key: "halting",
+            on: Some("pondernet"),
+        },
         with: &[],
         why: "the VoD head needs halting",
     },
+    Requires {
+        key: "sim",
+        needs: Need::OneOf {
+            key: "arch",
+            values: &["mingru"],
+            unset: DEFAULT_ARCH,
+        },
+        with: &[],
+        why: "sim mode trains the MinGRU backbone",
+    },
 ];
 
-field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
+impl Requires {
+    /// Whether `c` breaks this rule: its key is set and its need is not met.
+    pub fn broken(&self, c: &impl Fields) -> bool {
+        c.is_set(self.key) && !self.needs.met(c)
+    }
+
+    /// The first rule `c` breaks.
+    pub fn first_broken(c: &impl Fields) -> Option<&'static Self> {
+        REQUIRES.iter().find(|r| r.broken(c))
+    }
+
+    /// Meet every rule: a set key turns its needs on at their minimum, transitively (halting
+    /// sets loops to 2; the VoD head sets halting, which sets loops), never lowering a value
+    /// that already meets one. A need on a `fixed` key is never changed: a key whose need
+    /// there is unmet is dropped instead, with its `with` fields and every key that needs it.
+    ///
+    /// # Errors
+    /// The rule whose need conflicts with another set key's need on the same field (halting
+    /// needs a DeltaNet arch, sim needs MinGRU): the two value sets do not intersect. `c` is
+    /// then partly resolved and is to be discarded.
+    pub fn resolve(c: &mut impl Fields, fixed: &[&str]) -> Result<(), &'static Self> {
+        // Drop every set key no resolution can keep: a need unmet on a fixed field, or a set
+        // need whose key is itself dropped.
+        while let Some(r) = REQUIRES
+            .iter()
+            .find(|r| c.is_set(r.key) && !feasible(c, r.key, fixed, REQUIRES.len()))
+        {
+            for key in std::iter::once(r.key).chain(r.with.iter().copied()) {
+                c.reset(key);
+            }
+        }
+        // Then turn needs on. Each step sets one field to a value that meets every set key's
+        // rule on it, so a bounded number of steps settles (a chain is at most the table).
+        for _ in 0..=REQUIRES.len() * REQUIRES.len() {
+            let Some(r) = Self::first_broken(c) else {
+                return Ok(());
+            };
+            let ok = match r.needs {
+                Need::Set { key, on } => c.set_cli(key, on),
+                Need::AtLeast { key, min, .. } => c.set_cli(key, Some(&min.to_string())),
+                Need::OneOf { key, values, .. } => {
+                    let allowed = values.iter().find(|v| {
+                        REQUIRES.iter().all(|o| {
+                            !c.is_set(o.key)
+                                || !matches!(o.needs, Need::OneOf { key: k, values: vs, .. }
+                                    if k == key && !vs.iter().any(|x| x.eq_ignore_ascii_case(v)))
+                        })
+                    });
+                    allowed.is_some_and(|v| c.set_cli(key, Some(v)))
+                }
+            };
+            if !ok {
+                return Err(r);
+            }
+        }
+        Self::first_broken(c).map_or(Ok(()), Err)
+    }
+}
+
+/// Whether set key `key` can be kept with the fields in `fixed` unchanged.
+fn feasible(c: &impl Fields, key: &str, fixed: &[&str], depth: usize) -> bool {
+    REQUIRES.iter().filter(|r| r.key == key).all(|r| {
+        let need = r.needs.key();
+        if fixed.contains(&need) {
+            r.needs.met(c)
+        } else {
+            match r.needs {
+                Need::Set { key, .. } => depth > 0 && feasible(c, key, fixed, depth - 1),
+                Need::AtLeast { .. } | Need::OneOf { .. } => true,
+            }
+        }
+    })
+}
+
+field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
     datasets_dir: Skip, Some("--datasets"), Trainer;
     stream: SkipZero, Some("--stream"), Trainer;
     obs_dim: Skip, Some("--obs-dim"), Trainer;
@@ -290,7 +459,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     candidates: Skip, None, Trainer;
 });
 
-field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
+field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, aliases [] {
     lib: Plain, Some("--lib"), Trainer;
     prefix: Plain, Some("--prefix"), Trainer;
     rounds: Skip, Some("--rounds"), Trainer;
@@ -338,7 +507,7 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", aliases [] {
     extra_args: Skip, None, Trainer;
 });
 
-field_table!(LoraSftTrainConfig, "lora_sft", aliases [] {
+field_table!(LoraSftTrainConfig, "lora_sft", backbones &[], aliases [] {
     base_model: Plain, Some("--base-model"), Trainer;
     rank: Skip, Some("--rank"), Trainer;
     alpha: Skip, Some("--alpha"), Trainer;
@@ -354,7 +523,7 @@ field_table!(LoraSftTrainConfig, "lora_sft", aliases [] {
     extra_args: Skip, None, Trainer;
 });
 
-field_table!(GrpoTrainConfig, "grpo", aliases [] {
+field_table!(GrpoTrainConfig, "grpo", backbones &[], aliases [] {
     base_model: Plain, Some("--base-model"), Trainer;
     rank: Skip, Some("--rank"), Trainer;
     alpha: Skip, Some("--alpha"), Trainer;
@@ -549,6 +718,37 @@ fn check_non_negative(ctx: &'static str, field: &str, v: Option<f32>) -> Result<
         }
         _ => Ok(()),
     }
+}
+
+/// A stated arch must be one of the mode's `backbones`, and set no field it does not read (an
+/// unset arch is the trainer's default and is not judged).
+fn check_arch(
+    ctx: &'static str,
+    backbones: &[Backbone],
+    arch: Option<&str>,
+    unread: impl Fn(Option<&str>) -> Vec<&'static str>,
+) -> Result<(), SchemaError> {
+    let Some(arch) = arch.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(());
+    };
+    if !backbones.iter().any(|b| b.arch.eq_ignore_ascii_case(arch)) {
+        let names: Vec<String> = backbones.iter().map(|b| format!("'{}'", b.arch)).collect();
+        return Err(SchemaError::new(
+            ctx,
+            "arch",
+            format!("must be one of {}", names.join(", ")),
+        ));
+    }
+    if let Some(key) = unread(Some(arch)).first() {
+        return Err(SchemaError::new(
+            ctx,
+            key,
+            format!(
+                "arch {arch:?} does not read `{key}` (BACKBONES): drop it or set an arch that does"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn check_loops(ctx: &'static str, v: Option<u8>) -> Result<(), SchemaError> {
@@ -815,30 +1015,11 @@ impl TrainJobSpec {
                     check_non_negative("wt02", "huber_delta", c.huber_delta)?;
                     check_non_negative("wt02", "recency_decay", c.recency_decay)?;
                     check_non_negative("wt02", "ssl_weight", c.ssl_weight)?;
-                    if let Some(arch) = c.arch.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-                        if !matches!(
-                            arch.to_ascii_lowercase().as_str(),
-                            "mingru" | "deltanet" | "auto"
-                        ) {
-                            return fail(
-                                "wt02",
-                                "arch",
-                                "must be 'mingru', 'deltanet' or 'auto' (derived backbone)",
-                            );
-                        }
-                    }
+                    check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {
+                        c.unread(a)
+                    })?;
                     if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
                         return fail("wt02", "event_tokens", "cannot be combined with mm_patch_dim yet (both claim the observation tail)");
-                    }
-                    // Only a stated arch is judged: an unset one is the trainer's default.
-                    if let Some(arch) = c.arch.as_deref() {
-                        if let Some(key) = c.unread(Some(arch)).first() {
-                            return fail(
-                                "wt02",
-                                key,
-                                format!("arch {arch:?} does not read `{key}` (BACKBONES): drop it or set an arch that does"),
-                            );
-                        }
                     }
                     if let Some(r) = c.unmet() {
                         return fail("wt02", r.key, r.why);
@@ -854,6 +1035,12 @@ impl TrainJobSpec {
                 };
                 check_supported("ppo_cabi", &c.not_yet_supported())?;
                 check_loops("ppo_cabi", c.loops)?;
+                check_arch(
+                    "ppo_cabi",
+                    PpoCabiTrainConfig::BACKBONES,
+                    c.arch.as_deref(),
+                    |a| c.unread(a),
+                )?;
                 if let Some(r) = c.unmet() {
                     return fail("ppo_cabi", r.key, r.why);
                 }

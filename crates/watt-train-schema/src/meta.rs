@@ -701,7 +701,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
 
 /// `base` with `f`'s knobs ([`apply_features`]): the job a decoded config trains as (e.g.
 /// `watt_rl_sdk::meta_rank::propose`'s), keeping the base's name, dataset and every field
-/// `f` does not carry.
+/// `f` does not carry. `f`'s arch is binding ([`ArchIs::Binding`]).
 #[must_use]
 pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpec {
     let mut job = base.clone();
@@ -709,11 +709,28 @@ pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpe
     job
 }
 
-/// Write `f`'s knobs into `job`, canonical: every field the job's backbone does not read
-/// ([`crate::BACKBONES`]) dropped ([`drop_unread`]), so two feature sets that differ only in a
-/// knob the arch ignores build the same job. DeltaNet heads follow `hidden`; MoE top-k and the
-/// SWA window follow their block.
+/// `base` with a [`plan_with`] arm's knobs: the arm is the intent, so its prerequisites turn
+/// on at their minimum, the arch included ([`ArchIs::Free`]: the halting arm on a `mingru`
+/// base trains as `deltanet` with loops 2). `None` when the arm conflicts with the base (its
+/// needs and another set knob's on one field do not intersect: halting on a `sim` base).
+#[must_use]
+pub fn job_from_arm(base: &TrainJobSpec, f: &ConfigFeatures) -> Option<TrainJobSpec> {
+    let mut job = base.clone();
+    write_features(&mut job, f);
+    canonicalise(&mut job, ArchIs::Free).ok()?;
+    Some(job)
+}
+
+/// Write `f`'s knobs into `job`, canonical ([`canonicalise`], `f`'s arch binding): every field
+/// the job's backbone does not read dropped, every [`crate::REQUIRES`] need turned on at its
+/// minimum, so two feature sets that differ only in a knob the arch ignores build the same
+/// job. DeltaNet heads follow `hidden`; MoE top-k and the SWA window follow their block.
 pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
+    write_features(job, f);
+    drop_unread(job);
+}
+
+fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
     if let Some(c) = job.wt02.as_mut() {
         if f.distill == Some(false) {
             c.distill_from = None;
@@ -756,23 +773,49 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.attn_every = f.attn_every;
         c.event_tokens = f.event_tokens;
     }
-    drop_unread(job);
 }
 
-/// Drop every config field `job`'s backbone does not read ([`crate::BACKBONES`]) and every
-/// field a [`crate::REQUIRES`] rule's unmet need disables: the one canonicaliser every planner
-/// path ends in ([`apply_features`], [`student_of`]).
-pub fn drop_unread(job: &mut TrainJobSpec) {
+/// How [`canonicalise`] meets a [`crate::REQUIRES`] need on the arch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchIs {
+    /// A [`plan_with`] arm's: the arm is the intent, so an arch need moves the arch to the
+    /// first arch the rule allows ([`job_from_arm`]).
+    Free,
+    /// Chosen (a Meta factor, the base): binding, so a knob whose arch need it does not meet
+    /// is dropped, with every knob that needs it ([`job_from_features`]).
+    Binding,
+}
+
+/// The one canonicaliser every planner path ends in: meet every [`crate::REQUIRES`] rule by
+/// turning its needs on at their minimum (never lowering a value that meets one; an arch need
+/// as `arch` says), then drop every field the job's backbone does not read (its mode's
+/// `BACKBONES`: [`crate::BACKBONES`], [`crate::PPO_CABI_BACKBONES`]).
+///
+/// # Errors
+/// The rule that conflicts with another set knob on one field ([`crate::Requires::resolve`]);
+/// `job` is then partly resolved and is to be discarded.
+pub fn canonicalise(job: &mut TrainJobSpec, arch: ArchIs) -> Result<(), &'static crate::Requires> {
+    let fixed: &[&str] = match arch {
+        ArchIs::Free => &[],
+        ArchIs::Binding => &["arch"],
+    };
     if let Some(c) = job.wt02.as_mut() {
-        let arch = c.arch.clone();
-        c.drop_unread(arch.as_deref());
-        c.drop_unmet();
+        crate::Requires::resolve(c, fixed)?;
+        let a = c.arch.clone();
+        c.drop_unread(a.as_deref());
     }
     if let Some(c) = job.ppo_cabi.as_mut() {
-        let arch = c.arch.clone();
-        c.drop_unread(arch.as_deref());
-        c.drop_unmet();
+        crate::Requires::resolve(c, fixed)?;
+        let a = c.arch.clone();
+        c.drop_unread(a.as_deref());
     }
+    Ok(())
+}
+
+/// [`canonicalise`] with the job's arch binding ([`apply_features`], [`student_of`]). A
+/// binding arch never conflicts: a knob it cannot carry is dropped instead.
+pub fn drop_unread(job: &mut TrainJobSpec) {
+    let _ = canonicalise(job, ArchIs::Binding);
 }
 
 fn round32(h: f64) -> u32 {
@@ -863,13 +906,11 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     let mut t = base.clone();
     t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
     push(t);
-    // Halting on/off where the backbone reads it; with loops < 2 it collapses to the base
-    // ([`crate::REQUIRES`], [`drop_unread`]).
-    if crate::backbone_reads(base.arch.as_deref(), "halting") {
-        let mut t = base.clone();
-        t.halting = !base.halting;
-        push(t);
-    }
+    // Halting on/off: on turns its prerequisites on at their minimum ([`crate::REQUIRES`],
+    // [`job_from_arm`]: loops 2, a DeltaNet arch on a `mingru` base).
+    let mut t = base.clone();
+    t.halting = !base.halting;
+    push(t);
     if let Some(n) = base.n_records {
         let r = crate::recipe::derive_recipe(
             n,
@@ -1079,7 +1120,9 @@ pub fn plan_with(
     dataset: Option<&DatasetEvent>,
     inputs: PlanInputs<'_>,
 ) -> Vec<PlannedJob> {
-    let base = refresh_base(base, dataset, inputs.simulator_available);
+    // The base canonical first (its arch binding): an arm builds on what the base trains as.
+    let mut base = refresh_base(base, dataset, inputs.simulator_available);
+    drop_unread(&mut base);
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);
@@ -1142,18 +1185,22 @@ pub fn plan_with(
         }
         _ => None,
     };
-    // Canonical candidates: each as the job it trains (every knob its backbone does not read
-    // dropped, [`apply_features`]) and that job's features. Candidates that train the same job
+    // Canonical candidates: each as the job it trains ([`canonicalise`]: prerequisites on,
+    // every knob its backbone does not read dropped) and that job's features. Candidates that train the same job
     // are one candidate (the first, with the first tag any of them carries): a sweep never
     // spends two slots on one config, and its propensity ([`select_logged`]) is computed over
     // this deduplicated set.
     let mut jobs: Vec<TrainJobSpec> = Vec::with_capacity(candidates.len());
     let mut canon: Vec<ConfigFeatures> = Vec::with_capacity(candidates.len());
     let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
+    // An arm trains with its prerequisites on ([`job_from_arm`]); one that conflicts with
+    // the base (halting on a `sim` base) collapses to the base.
+    let canon_base = job_from_features(&base, &feats);
     for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
         let job = match &student {
             Some((si, s)) if *si == i => s.clone(),
-            _ => job_from_features(&base, f),
+            _ if *f == feats => canon_base.clone(),
+            _ => job_from_arm(&base, f).unwrap_or_else(|| canon_base.clone()),
         };
         if let Some(k) = jobs.iter().position(|j| trains_as(j, &job)) {
             canon_tags[k] = canon_tags[k].or(*tag);

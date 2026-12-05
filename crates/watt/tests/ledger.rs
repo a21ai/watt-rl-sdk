@@ -1063,6 +1063,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// and its event before every `RunStarted` in the replayed history. Re-pinned again (from first
 /// bits 13_834_979_330_679_111_680.., fnv 0x2357_fc13_23cf_f60d) by the appended
 /// `pick_act_teacher` choice slots (a wider event, so a new champion from `synthetic_champion`).
+/// Re-pinned again (from fnv 0x5c05_153a_a3cf_f60d over 42 scores) by `plan_grid` planning the
+/// halting arm on a `mingru` base too (it trains as DeltaNet with loops 2, `REQUIRES`): one more
+/// candidate per model, the first four scores unchanged.
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -1079,7 +1082,7 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
         assert_eq!(f(&candidates), s, "{m}: ranker == meta_scores");
         bits.extend(s.iter().map(|v| v.to_bits()));
     }
-    assert_eq!(bits.len(), 42);
+    assert_eq!(bits.len(), 45);
     assert_eq!(
         &bits[..4],
         [
@@ -1089,7 +1092,7 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
             13_839_133_745_170_350_080
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x5c05_153a_a3cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x4ef7_4211_3bc5_40af);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
