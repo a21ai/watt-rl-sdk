@@ -1,12 +1,11 @@
 //! Elo on a time axis (`control::elo_timeline`): every experiment as a dot at its
-//! chain-linked Elo, the champion line as steps, lockbox upgrades as markers. Same replay as
-//! [`crate::control::elo_history`], so promoted dots sit exactly on the line.
+//! chain-linked Elo, the champion line as steps, lockbox upgrades as markers. A rendering of
+//! the one Elo fold ([`crate::view::replay`], the same as [`crate::control::elo_history`]), so
+//! promoted dots sit exactly on the line.
 
-use crate::control::{
-    chain_mean, close_group, demoted_keys, head_set_changed, is_live_promotion, promote,
-    rebaseline, row_elo, AnnotationKind, EloHistory, LedgerKind, LedgerRow, Verdict,
-};
+use crate::control::{AnnotationKind, LedgerRow, Verdict};
 use crate::field::wire_object;
+use crate::view::{replay, Replay};
 
 wire_object! {
     /// One experiment row placed on the timeline.
@@ -99,138 +98,18 @@ pub fn elo_timeline(
         .filter(|r| r.project == project && r.model == model)
         .collect();
     let ts = effective_ts(&mine, backfill_until_ms);
-    let demoted = demoted_keys(&mine);
-    let corrected = |r: &LedgerRow| -> Option<Verdict> {
-        mine.iter()
-            .rfind(|c| {
-                c.kind == LedgerKind::Correction
-                    && c.capability == r.capability
-                    && c.corrects_experiment_seq == r.experiment_seq
-                    && c.corrects_run_id
-                        .as_deref()
-                        .is_none_or(|x| r.run_id.as_deref() == Some(x))
-            })
-            .and_then(|c| c.corrected_verdict)
-    };
-    let mut h = EloHistory {
-        project: project.to_string(),
-        model: model.to_string(),
-        points: Vec::new(),
-        annotations: Vec::new(),
-        chains: Vec::new(),
-    };
-    let mut experiments = Vec::new();
-    // (index into `experiments`, lift over the champion when the head has a champion score).
-    let mut judged: Vec<(usize, Option<f64>)> = Vec::new();
-    let mut group: Option<(u64, i64, String)> = None;
-    let mut offset = 0.0f64;
-    for (r, &t) in mine.iter().zip(&ts) {
-        let mut row = (*r).clone();
-        row.ts_ms = t;
-        match row.kind {
-            LedgerKind::Rebaseline if row.head_set.is_some() => {
-                // The previous generation's point first: its chains are what this drops.
-                if group.as_ref().is_some_and(|g| Some(g.0) != row.generation) {
-                    close_group(&mut h, group.take(), offset);
-                }
-                head_set_changed(&mut h, &row, t, &mut offset);
-            }
-            LedgerKind::Rebaseline if row.applies_before_seq.is_none() => {
-                rebaseline(&mut h, &row, t);
-            }
-            LedgerKind::Experiment => {
-                let Some(verdict) = corrected(&row).or(row.verdict) else {
-                    continue;
-                };
-                if is_live_promotion(&row, &demoted) {
-                    for (b, &bt) in mine.iter().zip(&ts) {
-                        if b.kind == LedgerKind::Rebaseline
-                            && b.capability == row.capability
-                            && b.applies_before_seq.is_some()
-                            && b.applies_before_seq == row.experiment_seq
-                        {
-                            let mut b = (*b).clone();
-                            b.ts_ms = bt;
-                            rebaseline(&mut h, &b, t);
-                        }
-                    }
-                    let gen = row.generation.unwrap_or(0);
-                    if group.as_ref().is_some_and(|g| g.0 != gen) {
-                        close_group(&mut h, group.take(), offset);
-                    }
-                    let g =
-                        group.get_or_insert_with(|| (gen, t, row.arch.clone().unwrap_or_default()));
-                    g.1 = g.1.max(t);
-                    promote(&mut h, &row, offset);
-                    let elo = h
-                        .chains
-                        .iter()
-                        .find(|c| c.capability == row.capability)
-                        .map_or(1000.0, |c| c.chained_elo);
-                    experiments.push(TimelineExperiment {
-                        ts_ms: t,
-                        generation: gen,
-                        verdict,
-                        run_id: row.run_id.clone(),
-                        capability: row.capability.clone(),
-                        chained_elo: elo,
-                    });
-                } else if let Some(score) = row.score {
-                    // Follows the gate: the lift over the champion on the same lockbox (its
-                    // rescored score on this row, else the chain's), only on heads the
-                    // champion has; a head without a champion score (judged vs live only)
-                    // adds nothing. Not promoted ⇒ never above the champion line. A job's
-                    // rows then share its worst judged head's lift (below).
-                    let line = chain_mean(&h).map_or(0.0, |m| m + offset);
-                    let lift = h
-                        .chains
-                        .iter()
-                        .find(|c| c.capability == row.capability)
-                        .map(|c| {
-                            let inc = row.incumbent_score.unwrap_or(c.incumbent_score);
-                            row_elo(score, &row) - row_elo(inc, &row)
-                        });
-                    let lift = lift.map(|l| {
-                        if verdict == Verdict::Promoted {
-                            l
-                        } else {
-                            l.min(0.0)
-                        }
-                    });
-                    judged.push((experiments.len(), lift));
-                    let chained_elo = line + lift.unwrap_or(0.0);
-                    experiments.push(TimelineExperiment {
-                        ts_ms: t,
-                        generation: row.generation.unwrap_or(0),
-                        verdict,
-                        run_id: row.run_id.clone(),
-                        capability: row.capability.clone(),
-                        chained_elo,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    // A job's dots sit at its worst judged head (as `decide`: a strict beat on every one).
-    let mut worst: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
-    for (i, lift) in &judged {
-        if let (Some(run), Some(l)) = (experiments[*i].run_id.as_deref(), lift) {
-            let w = worst.entry(run).or_insert(*l);
-            *w = w.min(*l);
-        }
-    }
-    let worst: Vec<(usize, f64)> = judged
+    let Replay { history: h, dots } = replay(project, model, &mine, &ts);
+    let experiments = dots
         .iter()
-        .filter_map(|(i, l)| {
-            let run = experiments[*i].run_id.as_deref()?;
-            Some((*i, worst.get(run)? - l.unwrap_or(0.0)))
+        .map(|d| TimelineExperiment {
+            ts_ms: d.ts_ms,
+            generation: d.row.generation.unwrap_or(0),
+            verdict: d.verdict,
+            run_id: d.row.run_id.clone(),
+            capability: d.row.capability.clone(),
+            chained_elo: d.chained_elo,
         })
         .collect();
-    for (i, d) in worst {
-        experiments[i].chained_elo += d;
-    }
-    close_group(&mut h, group.take(), offset);
     let mut champion_steps = Vec::with_capacity(2 * h.points.len());
     for (i, p) in h.points.iter().enumerate() {
         let end = h
@@ -274,6 +153,7 @@ pub fn elo_timeline(
 mod tests {
     use super::*;
     use crate::control::{elo_history, Direction, LedgerKind, LedgerRow};
+    use crate::view::row_elo;
 
     fn exp(seq: u64, gen: u64, verdict: Verdict, score: f64, ts: i64, run: &str) -> LedgerRow {
         let mut r = LedgerRow::new(LedgerKind::Experiment, "asg-glass", "Squeegee", "alert");

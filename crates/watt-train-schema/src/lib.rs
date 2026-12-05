@@ -10,6 +10,12 @@
 //!   ([`TrainJobSpec::validate`]).
 //!
 //! `None` on an optional field means "use the `watt-train` default". Zero external dependencies.
+//!
+//! The project view: [`view::project_view`]`(project, model, ledger rows, spec)` →
+//! [`view::ProjectView`], the one computed view of a project model (incumbents and live paths
+//! per head, the gate per run, the Elo chain as a fold over the ledger's decisions, the status
+//! summary, the planner's A/B input). Mission Control, the `watt-rl` CLI and Grafana render it;
+//! none recompute it. A plain wire object (`to_json` / strict `from_json`).
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +34,7 @@ pub mod score;
 pub mod spec;
 pub mod timeline;
 mod types;
+pub mod view;
 
 use std::fmt::Write as _;
 

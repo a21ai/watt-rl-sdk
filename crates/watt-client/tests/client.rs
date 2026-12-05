@@ -1357,8 +1357,15 @@ mod cli {
             lines[2].contains("roc_auc") && lines[2].contains("0.6861"),
             "{text}"
         );
+        // --json: Mission Control's view, plus the SDK's ProjectView of the ledger (`view`).
         let (ok, out, _) = cli(&["status", "toy", "--json"], &env);
-        assert!(ok && out.trim() == status);
+        let mc = status.trim().trim_end_matches('}');
+        assert!(
+            ok && out.trim().starts_with(&format!(
+                "{mc},\"view\":{{\"project\":\"toy\",\"model\":\"Gen\""
+            )),
+            "{out}"
+        );
     }
 
     #[test]
