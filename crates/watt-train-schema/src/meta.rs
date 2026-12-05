@@ -920,23 +920,22 @@ pub fn plan_with_law(
     plan_with(base, history, dataset, inputs)
 }
 
-/// [`plan`] with [`PlanInputs`], plus one candidate per [`Feature`] it can build, named
-/// `{base}-c{i}-{suffix}`: MoE always, larger when the base has a hidden width, distill for a
-/// `wt02` base given a teacher checkpoint, `n_records` and a latency budget, sim for a `wt02`
-/// base when [`PlanInputs::simulator_available`].
+/// The base every candidate of a sweep is built on (by [`plan_with`] and by Meta's proposals,
+/// `meta_rank::propose` + [`job_from_features`]): the incumbent's job with everything the
+/// latest `dataset` decides refreshed (manifest url, `val_from_ms`, `obs_dim`, heads,
+/// `act_dim`, `schema_hash`, spec: an older champion's job carries its own, possibly narrower
+/// schema), and `sim` stripped unless a simulator is available (an incumbent trained with
+/// `--sim` cannot pass it on without a published cartridge).
 #[must_use]
-pub fn plan_with(
+pub fn refresh_base(
     base: &TrainJobSpec,
-    history: &[ExperimentOutcome],
     dataset: Option<&DatasetEvent>,
-    inputs: PlanInputs<'_>,
-) -> Vec<PlannedJob> {
+    simulator_available: bool,
+) -> TrainJobSpec {
     let mut base = base.clone();
     if let Some(d) = dataset {
         base.dataset_manifest_url = Some(d.manifest_url.clone());
         if let Some(c) = base.wt02.as_mut() {
-            // Everything the dataset decides, refreshed on an incumbent's base: an older
-            // champion's job carries its own (possibly narrower) schema, heads and spec.
             let fresh = base_job(d, c.latency_budget_us);
             if let Some(f) = fresh.wt02 {
                 c.val_from_ms = f.val_from_ms;
@@ -948,12 +947,26 @@ pub fn plan_with(
             }
         }
     }
-    if !inputs.simulator_available {
-        // An incumbent trained with `--sim` cannot pass it on without a published cartridge.
+    if !simulator_available {
         if let Some(c) = base.wt02.as_mut() {
             c.sim = None;
         }
     }
+    base
+}
+
+/// [`plan`] with [`PlanInputs`], plus one candidate per [`Feature`] it can build, named
+/// `{base}-c{i}-{suffix}`: MoE always, larger when the base has a hidden width, distill for a
+/// `wt02` base given a teacher checkpoint, `n_records` and a latency budget, sim for a `wt02`
+/// base when [`PlanInputs::simulator_available`].
+#[must_use]
+pub fn plan_with(
+    base: &TrainJobSpec,
+    history: &[ExperimentOutcome],
+    dataset: Option<&DatasetEvent>,
+    inputs: PlanInputs<'_>,
+) -> Vec<PlannedJob> {
+    let base = refresh_base(base, dataset, inputs.simulator_available);
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);

@@ -2552,3 +2552,24 @@ fn a_migration_promotion_never_lowers_elo() {
     );
     assert!(g9 >= g8 - 1e-9, "Gen 9 {g9} < Gen 8 {g8}");
 }
+
+/// The A/B chooser rides on the row (omitted when unset, so old rows keep their ids).
+#[test]
+fn ledger_row_chooser_round_trips_and_is_omitted_when_unset() {
+    use crate::control::{LedgerKind, LedgerRow};
+    let mut r = LedgerRow::new(
+        LedgerKind::Experiment,
+        "watt-meta",
+        "Meta",
+        "beats_incumbent",
+    );
+    assert!(!r.to_json().contains("chooser"));
+    r.chooser = Some("meta".into());
+    assert_eq!(
+        LedgerRow::from_json(&r.to_json())
+            .unwrap()
+            .chooser
+            .as_deref(),
+        Some("meta")
+    );
+}

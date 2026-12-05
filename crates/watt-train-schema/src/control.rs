@@ -975,6 +975,10 @@ wire_object! {
         simulator: Option<String>,
         /// The training dataset's time span, last event minus first, in ms. Omitted when unset.
         dataset_span_ms: Option<i64>,
+        /// Which policy chose this candidate in a sweep's A/B split: `meta` (the champion's
+        /// `propose`) or `heuristic` (the planner's ranking); with [`Self::propensity`] it makes
+        /// Meta vs heuristic a paired comparison inside one job. Omitted when unset.
+        chooser: Option<String>,
     }
 }
 
@@ -1294,6 +1298,7 @@ impl LedgerRow {
             trainer_build: None,
             simulator: None,
             dataset_span_ms: None,
+            chooser: None,
         }
     }
 
