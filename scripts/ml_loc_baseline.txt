@@ -5,4 +5,6 @@
 # 16 fields) and ~50 are the ledger-row -> event adapter; the facade has no by-name event
 # loader, so every field is mapped by hand.
 # watt-fleet 148 -> 166: one #[watt(target)] line per logged-policy label field (18).
-crates/watt-fleet 166
+# watt-fleet 166 -> 185: raw placement facts for a learned place_job (native, arch, serving,
+# reason_class fields and the Arch / ReasonClass categories: 19); data schema, no ML plumbing.
+crates/watt-fleet 185

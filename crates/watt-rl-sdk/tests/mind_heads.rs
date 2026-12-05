@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{tenant_id, Act, Head, Mind};
-use watt_rl_sdk::{binary_prob, symexp, EventInput, RuntimePolicy, RuntimeState};
+use watt_rl_sdk::{
+    binary_prob, epsilon_greedy, rank_propose, symexp, EventInput, Rng, RuntimePolicy, RuntimeState,
+};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, FieldType, OutcomeDef, ProjectSpec, Scope};
 
@@ -688,6 +690,69 @@ fn score_candidates_steps_a_scratch_copy() {
             assert_eq!(bits(&scored, r.entity), bits(&untouched, r.entity));
         }
     }
+}
+
+/// `rank_propose` picks the argmax of each offer scored from its own entity's state (ties to
+/// the first), returns the ε-greedy propensity exactly, observes the want, moves nothing
+/// else, and allocates nothing.
+#[test]
+fn rank_propose_scores_each_offer_on_its_own_stream() {
+    assert_installed();
+    let sp = spec(&[], Scope::Entity);
+    let bytes = champion(&[], &[]);
+    let replay = || {
+        let m = Mind::new(&sp, &sp, &bytes, 64).unwrap();
+        for r in (0..30).map(row) {
+            m.observe(&r).unwrap();
+        }
+        m
+    };
+    let (mind, check) = (replay(), replay());
+    let want = Row {
+        entity: 1,
+        ts: 40_000,
+        ..row(0)
+    };
+    let offers: Vec<Row> = (0..5u64)
+        .map(|k| Row {
+            entity: k,
+            ts: 40_001,
+            x: [k as f32 * 0.7 - 1.0, 0.3, -0.2],
+            ..row(0)
+        })
+        .collect();
+    check.observe(&want).unwrap();
+    let scores: Vec<f32> = offers
+        .iter()
+        .map(|o| {
+            let mut s = [0.0f32];
+            check
+                .score_candidates(o.entity, std::slice::from_ref(o), ALERT, &mut s)
+                .unwrap();
+            s[0]
+        })
+        .collect();
+    let best = (0..scores.len()).fold(0, |b, k| if scores[k] > scores[b] { k } else { b });
+    let mut rng = Rng::from_seed(3);
+    let (got, allocs) =
+        count_allocs(|| rank_propose(&mind, Some(&want), &offers, ALERT, 0.0, &mut rng).unwrap());
+    assert_eq!(got, Some((best, 1.0)));
+    assert_eq!(allocs, 0, "rank_propose allocates");
+    // The want was observed (both Minds now read the same), the offers' states never moved.
+    for e in 0..5u64 {
+        assert_eq!(bits(&mind, e), bits(&check, e), "entity {e}");
+    }
+    // With exploration the propensity is the ε-greedy probability of the returned index.
+    let (eps, mut a, mut b) = (0.3, Rng::from_seed(9), Rng::from_seed(9));
+    for _ in 0..50 {
+        let got = rank_propose::<Row>(&mind, None, &offers, ALERT, eps, &mut a).unwrap();
+        assert_eq!(got, epsilon_greedy(best, offers.len(), eps, &mut b));
+    }
+    assert_eq!(
+        rank_propose::<Row>(&mind, None, &[], ALERT, eps, &mut a).unwrap(),
+        None
+    );
+    assert!(rank_propose::<Row>(&mind, None, &offers, Head(2), eps, &mut a).is_err());
 }
 
 fn hier_group_only() -> (Vec<Tensor>, Vec<(String, String)>) {

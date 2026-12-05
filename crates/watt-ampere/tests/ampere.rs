@@ -60,8 +60,10 @@ fn builds_and_every_head_labels() {
     // Training convention (`p_efficiency70`, `p_stealth35`) and the role outputs joined it;
     // then from d6f4a7c190317b72 by `target_only` on the live policy's logged fields; then
     // from 760f3a2166821524 by `.rows(..)` (the fleet row format, so the spec alone syncs the
-    // rows) and `.explore(0.05)` (the act epsilon as data). Tape and heads unchanged.
-    assert_eq!(spec.version_id(), "0da92c99468812dd");
+    // rows) and `.explore(0.05)` (the act epsilon as data); then from 0da92c99468812dd by the
+    // shared FleetEvent's placement fields (`native`, `arch`, `serving`, `reason_class`).
+    // Heads unchanged.
+    assert_eq!(spec.version_id(), "b00bc66b77daff55");
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     for h in watt::label_summary(&spec, &ev, tape.last_ts_ms).unwrap() {
         assert!(h.labelled > 0 && h.warning.is_none(), "{h:?}");
@@ -127,7 +129,7 @@ fn local_from_jsonl_rows_labels_every_head() {
     let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
     assert_eq!(
         out,
-        format!("{} records, spec 0da92c99468812dd", tape().len())
+        format!("{} records, spec b00bc66b77daff55", tape().len())
     );
     assert!(dir.join("tape/spec.json").exists());
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,7 +1,9 @@
 //! The fixture (every kind, the crate docs' row format) loads with the right entities, groups
 //! and the global split; a bad row names its file and line.
 use std::path::PathBuf;
-use watt_fleet::{job, load_jsonl, node, pair, End, FleetEvent, Gpu, Kind, Profile, Role};
+use watt_fleet::{
+    job, load_jsonl, node, pair, Arch, End, FleetEvent, Gpu, Kind, Profile, ReasonClass, Role,
+};
 
 fn fixture() -> PathBuf {
     PathBuf::from(concat!(
@@ -32,6 +34,7 @@ fn every_kind_round_trips() {
             ThermalTrip,
             OwnerStop,
             JobEnded,
+            JobEnded,
             NodeOffline
         ]
     );
@@ -40,7 +43,7 @@ fn every_kind_round_trips() {
     let (o1, o2) = (pair("j1", "n1"), pair("j2", "n1"));
     assert_eq!(
         ids,
-        [n1, n1, n1, n1, j1, n1, o1, o2, j1, j2, n1, n1, n1, j1, n1]
+        [n1, n1, n1, n1, j1, n1, o1, o2, o1, j2, n1, n1, n1, j1, o1, n1]
     );
     let want = Some("n1#7".to_string());
     assert!(ev[5..8].iter().all(|e| e.want == want));
@@ -64,6 +67,26 @@ fn every_kind_round_trips() {
     );
     assert_eq!((ev[6].chosen, ev[7].chosen), (Some(true), Some(false)));
     assert_eq!((ev[13].end, ev[13].job_usd), (Some(End::Done), Some(0.012)));
+    let (q, o, o2) = (&ev[4], &ev[6], &ev[7]);
+    assert_eq!((q.native, q.arch), (Some(true), Some(Arch::MinGru)));
+    assert_eq!(
+        (o.native, o.arch, o.gpu, o.serving, o.gpu_want),
+        (
+            Some(true),
+            Some(Arch::MinGru),
+            Some(Gpu::Cuda),
+            Some(false),
+            Some(Gpu::Cuda)
+        )
+    );
+    assert_eq!((o2.native, o2.serving), (Some(false), Some(true)));
+    // The job's end, mirrored on the pair that ran it.
+    let (ej, ep) = (&ev[13], &ev[14]);
+    assert_eq!(ej.reason_class, Some(ReasonClass::Unknown));
+    assert_eq!(
+        (ep.ts_ms, ep.end, ep.reason_class, ep.job_usd),
+        (ej.ts_ms, ej.end, ej.reason_class, ej.job_usd)
+    );
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
     let [t]: [FleetEvent; 1] = ticks.try_into().unwrap();
     assert_eq!(
@@ -81,7 +104,7 @@ fn bad_row_names_file_and_line() {
     std::fs::write(&bad, format!("{good}\n{{\"kind\":\"AgentStep\",\"ts_ms\":1,\"node\":\"n1\",\"profile\":\"Turbo\"}}\n")).unwrap();
     let e = load_jsonl(std::slice::from_ref(&bad)).unwrap_err();
     assert!(
-        e.starts_with(&format!("{}:18: unknown variant `Turbo`", bad.display())),
+        e.starts_with(&format!("{}:19: unknown variant `Turbo`", bad.display())),
         "{e}"
     );
     let _ = std::fs::remove_dir_all(&dir);
