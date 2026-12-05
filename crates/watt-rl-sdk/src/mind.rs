@@ -304,17 +304,29 @@ impl Champion {
         global: bool,
     ) -> Result<u16, PolicyError> {
         let kind = self.kind(e.kind())?;
-        let n = E::OBS_DIM.min(tape.len());
-        e.encode(&mut tape[..n]);
-        tape[n..].fill(0.0);
-        self.map.gather(tape, obs);
+        if self.map.is_identity() && self.map.dim() == obs.len() && self.tape_dim == obs.len() {
+            let n = E::OBS_DIM.min(obs.len());
+            e.encode(&mut obs[..n]);
+            obs[n..].fill(0.0);
+        } else {
+            let n = E::OBS_DIM.min(tape.len());
+            e.encode(&mut tape[..n]);
+            tape[n..].fill(0.0);
+            self.map.gather(tape, obs);
+        }
         self.mask.apply(obs, kind, global, self.act_mask);
         Ok(kind)
     }
 
     #[inline]
+    fn plan_idx(&self, handle: usize) -> Option<(usize, &Plan)> {
+        let idx = (*self.handle_map.get(handle)?)?;
+        Some((idx, self.plans.get(idx)?))
+    }
+
+    #[inline]
     fn plan(&self, handle: usize) -> Option<&Plan> {
-        self.plans.get((*self.handle_map.get(handle)?)?)
+        self.plan_idx(handle).map(|(_, p)| p)
     }
 }
 
@@ -718,7 +730,7 @@ impl Mind {
                 }
             }
         }
-        self.generation.store(generation, Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Release);
         self.install_ok.fetch_add(1, Ordering::Relaxed);
         self.last_install_ms.store(now_ms(), Ordering::Relaxed);
         Ok(generation)
@@ -785,7 +797,7 @@ impl Mind {
     }
 
     fn step<E: Event>(
-        ch: &Arc<Champion>,
+        ch: &Champion,
         sh: &mut Shard,
         key: u64,
         tenant: u32,
@@ -811,6 +823,30 @@ impl Mind {
         Ok((s, dt_s))
     }
 
+    #[inline]
+    fn encode_ev<'a, E: Event>(
+        ch: &Champion,
+        tape: &mut [f32],
+        obs: &mut [f32],
+        emb: &'a mut Vec<u8>,
+        tenant: u32,
+        dt_s: f32,
+        e: &E,
+    ) -> Result<EventInput<'a>, PolicyError> {
+        let kind = ch.input(e, tape, obs, false)?;
+        emb.clear();
+        let scale = ch.map.text().then(|| e.text()).flatten().map(|(scale, q)| {
+            emb.extend(q.iter().map(|&b| b as u8));
+            scale
+        });
+        Ok(EventInput {
+            stream_id: kind,
+            tenant_id: tenant,
+            dt_s,
+            emb_i8: scale.map(|sc| (sc, emb.as_slice())),
+        })
+    }
+
     fn step_state<E: Event>(
         ch: &Champion,
         io: StepIo<'_>,
@@ -818,18 +854,7 @@ impl Mind {
         cache: &mut [f32],
         e: &E,
     ) -> Result<(), PolicyError> {
-        let kind = ch.input(e, io.tape, io.obs, false)?;
-        io.emb.clear();
-        let scale = ch.map.text().then(|| e.text()).flatten().map(|(scale, q)| {
-            io.emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
-            scale
-        });
-        let ev = EventInput {
-            stream_id: kind,
-            tenant_id: io.tenant,
-            dt_s: io.dt_s,
-            emb_i8: scale.map(|sc| (sc, io.emb.as_slice())),
-        };
+        let ev = Self::encode_ev(ch, io.tape, io.obs, io.emb, io.tenant, io.dt_s, e)?;
         ch.policy
             .step_event(io.obs, &ev, state, io.scratch, |h, out| {
                 if let Some(p) = ch.plans.get(h) {
@@ -854,13 +879,42 @@ impl Mind {
         if e.global() {
             return Ok(());
         }
-        let ch = self.current();
-        ch.kind(e.kind())?;
         let entity = e.entity();
+        let gen = self.generation.load(Ordering::Acquire);
         {
-            let mut sh = lock(&self.shards[Self::shard_of(entity)]);
-            sh.ensure(&ch, self.emb_dim);
-            Self::step(&ch, &mut sh, entity, tenant_id(entity), e)?;
+            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+            let sh = &mut *guard;
+            if sh.generation != gen {
+                let ch = self.current();
+                sh.ensure(&ch, self.emb_dim);
+            }
+            if let Some(ch) = sh.ch.as_deref() {
+                // Validate kind before mutating the slot/clock.
+                ch.kind(e.kind())?;
+            }
+            let (s, dt_s) = sh.slot(entity, e.ts_ms());
+            let Shard {
+                ch,
+                tape,
+                obs,
+                emb,
+                states,
+                cache,
+                scratch,
+                cw,
+                ..
+            } = sh;
+            let ch = ch.as_deref().expect("shard ensured");
+            let cw = *cw;
+            let io = StepIo {
+                tape,
+                obs,
+                emb,
+                scratch,
+                tenant: tenant_id(entity),
+                dt_s,
+            };
+            Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
         }
         self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -887,46 +941,59 @@ impl Mind {
         out: &mut [f32],
     ) -> Result<usize, PolicyError> {
         let h = usize::from(head.0);
-        let ch = self.current();
-        let Some(plan) = ch.plan(h).filter(|p| !matches!(p.out, Out::Choices(_))) else {
+        let gen = self.generation.load(Ordering::Acquire);
+        let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+        let sh = &mut *guard;
+        if sh.generation != gen {
+            let ch = self.current();
+            sh.ensure(&ch, self.emb_dim);
+        }
+        let slot = sh.clock.get(entity);
+        let Shard {
+            ch,
+            tape,
+            obs,
+            emb,
+            states,
+            last_ts,
+            scratch,
+            cand,
+            cand_cache,
+            ..
+        } = sh;
+        let ch = ch.as_deref().expect("shard ensured");
+        let Some((plan_idx, plan)) = ch
+            .plan_idx(h)
+            .filter(|(_, p)| !matches!(p.out, Out::Choices(_)))
+        else {
             return Err(PolicyError::InvalidShape(format!(
                 "head {h} is not an outcome or rank head"
             )));
         };
-        let mut guard = lock(&self.shards[Self::shard_of(entity)]);
-        let sh = &mut *guard;
-        sh.ensure(&ch, self.emb_dim);
-        let slot = sh.clock.get(entity);
-        let Some(state) = sh.cand.first_mut() else {
+        let Some(state) = cand.first_mut() else {
             return Ok(0);
         };
         let (tenant, k) = (tenant_id(entity), candidates.len().min(out.len()));
         for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
             let dt_s = match slot {
                 Some(s) => {
-                    state.copy_from(&sh.states[s]);
-                    gap_s(sh.last_ts[s], c.ts_ms())
+                    state.copy_from(&states[s]);
+                    gap_s(last_ts[s], c.ts_ms())
                 }
                 None => {
                     state.reset();
                     0.0
                 }
             };
-            sh.cand_cache.fill(f32::NAN);
             if ch.map.kind(c.kind()).is_none() {
                 *o = f32::NAN;
                 continue;
             }
-            let io = StepIo {
-                tape: &mut sh.tape,
-                obs: &mut sh.obs,
-                emb: &mut sh.emb,
-                scratch: &mut sh.scratch,
-                tenant,
-                dt_s,
-            };
-            Self::step_state(&ch, io, state, &mut sh.cand_cache, c)?;
-            let v = plan.primary(&sh.cand_cache);
+            let ev = Self::encode_ev(ch, tape, obs, emb, tenant, dt_s, c)?;
+            ch.policy.step_trunk_event(obs, &ev, state)?;
+            let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
+            plan.write(&scratch[..dim], cand_cache);
+            let v = plan.primary(cand_cache);
             *o = if v.is_finite() { v } else { f32::NAN };
         }
         Ok(k)

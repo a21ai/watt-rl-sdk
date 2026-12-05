@@ -396,16 +396,8 @@ impl DeltaNetPolicy {
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         let s_stride = d * d;
 
-        let mut q_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-        let mut k_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-        let mut sk_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-        let mut delta_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-        let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
-        let mut router_logits = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
-        let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
-        let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
-
         if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
+            let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
             let swa_idx = state.swa_slot_map[l];
             let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
             matvec_fma4(
@@ -465,6 +457,10 @@ impl DeltaNetPolicy {
                 &mut state.x[..h_dim],
             );
         } else {
+            let mut q_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
+            let mut k_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
+            let mut sk_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
+            let mut delta_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
             let layer = &self.layers[l];
             matvec_fma4(
                 &layer.w_in,
@@ -521,6 +517,9 @@ impl DeltaNetPolicy {
         }
 
         if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
+            let mut router_logits = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
+            let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
+            let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
             let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
             let (top_k, ff) = (moe.top_k.clamp(1, e_cnt), moe.moe_ff);
             matvec_fma4(

@@ -58,6 +58,27 @@ fn benches(c: &mut Criterion) {
             black_box(w.mind.choose(reply, black_box(e), &mut scores))
         });
     });
+    let mut probs = [0.0f32; 2];
+    let mut rng = watt_rl_sdk::Rng::from_seed(42);
+    g.bench_function("decide", |b| {
+        b.iter(|| {
+            e = (e + 1) % fixture::ENTITIES;
+            black_box(
+                w.mind
+                    .decide(reply, black_box(e), 0.1, &mut rng, &mut probs),
+            )
+        });
+    });
+    let offers: Vec<_> = (0..8i64).map(fixture::row).collect();
+    g.bench_function("rank_8", |b| {
+        b.iter(|| {
+            black_box(
+                w.mind
+                    .rank(booked, None, black_box(&offers), 0.1, &mut rng)
+                    .unwrap(),
+            )
+        });
+    });
     let mut mw = fixture::warm_masked();
     g.bench_function("observe_act_mask", |b| {
         b.iter(|| {
@@ -96,6 +117,9 @@ fn percentiles() -> bool {
     let (booked, spend, reply) = (w.booked, w.spend, w.reply);
     let mut e = 0u64;
     let mut scores = [0.0f32; 2];
+    let mut probs = [0.0f32; 2];
+    let mut rng = watt_rl_sdk::Rng::from_seed(42);
+    let offers: Vec<_> = (0..8i64).map(fixture::row).collect();
     let mut next = w.next;
     let rows = [
         (
@@ -124,6 +148,26 @@ fn percentiles() -> bool {
             measure(BATCH, || {
                 e = (e + 1) % fixture::ENTITIES;
                 black_box(w.mind.choose(reply, black_box(e), &mut scores));
+            }),
+        ),
+        (
+            "decide",
+            measure(BATCH, || {
+                e = (e + 1) % fixture::ENTITIES;
+                black_box(
+                    w.mind
+                        .decide(reply, black_box(e), 0.1, &mut rng, &mut probs),
+                );
+            }),
+        ),
+        (
+            "rank_8",
+            measure(1, || {
+                black_box(
+                    w.mind
+                        .rank(booked, None, black_box(&offers), 0.1, &mut rng)
+                        .unwrap(),
+                );
             }),
         ),
     ];

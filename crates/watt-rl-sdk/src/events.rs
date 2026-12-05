@@ -11,7 +11,7 @@ pub fn dt_features(dt_s: f32) -> [f32; EVENT_DT_FEATURES] {
     let mut out = [0.0f32; EVENT_DT_FEATURES];
     out[0] = l;
     for (k, w) in [1.0f32, 2.0, 4.0, 8.0].into_iter().enumerate() {
-        (out[1 + 2 * k], out[2 + 2 * k]) = ((l * w).sin(), (l * w).cos());
+        (out[1 + 2 * k], out[2 + 2 * k]) = (l * w).sin_cos();
     }
     out
 }
@@ -67,35 +67,44 @@ impl EventEmbeddings {
         Ok(())
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn add_into(&self, x: &mut [f32], ev: &EventInput<'_>) {
         let h = self.hidden;
         let x = &mut x[..h];
-        let add_row = |dst: &mut [f32], row: &[f32], scale: f32| {
+        let add_unit = |dst: &mut [f32], row: &[f32]| {
             for (d, &w) in dst.iter_mut().zip(row) {
-                *d += scale * w;
+                *d += w;
+            }
+        };
+        let add_scaled = |dst: &mut [f32], row: &[f32], scale: f32| {
+            for (d, &w) in dst.iter_mut().zip(row) {
+                *d = scale.mul_add(w, *d);
             }
         };
         let sid = usize::from(ev.stream_id);
         if sid < self.v_type {
-            add_row(x, &self.type_emb[sid * h..(sid + 1) * h], 1.0);
+            add_unit(x, &self.type_emb[sid * h..(sid + 1) * h]);
         }
         if self.v_ent > 0 {
             let b = entity_bucket(ev.tenant_id, self.v_ent);
-            add_row(x, &self.ent_emb[b * h..(b + 1) * h], 1.0);
+            add_unit(x, &self.ent_emb[b * h..(b + 1) * h]);
         }
-        add_row(x, &self.dt_b, 1.0);
+        add_unit(x, &self.dt_b);
         for (i, &f) in dt_features(ev.dt_s).iter().enumerate() {
-            add_row(x, &self.dt_w[i * h..(i + 1) * h], f);
+            if f != 0.0 {
+                add_scaled(x, &self.dt_w[i * h..(i + 1) * h], f);
+            }
         }
         if self.txt_dim > 0 {
             if let Some((scale, q)) = ev.emb_i8 {
                 for (i, &qb) in q.iter().take(self.txt_dim).enumerate() {
-                    add_row(
-                        x,
-                        &self.txt_w[i * h..(i + 1) * h],
-                        f32::from(qb as i8) * scale,
-                    );
+                    if qb != 0 {
+                        add_scaled(
+                            x,
+                            &self.txt_w[i * h..(i + 1) * h],
+                            f32::from(qb as i8) * scale,
+                        );
+                    }
                 }
             }
         }

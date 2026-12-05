@@ -265,9 +265,19 @@ impl ColumnMap {
     }
 
     #[inline]
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.runs.len() == 1 && self.runs[0] == (0, 0, self.dim as u32)
+    }
+
+    #[inline]
     pub fn gather(&self, tape: &[f32], out: &mut [f32]) {
         let n = self.dim.min(out.len());
         let out = &mut out[..n];
+        if self.is_identity() && tape.len() >= n {
+            out.copy_from_slice(&tape[..n]);
+            return;
+        }
         out.fill(0.0);
         let t = tape.len();
         for &(s, c, len) in &self.runs {

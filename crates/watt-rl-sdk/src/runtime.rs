@@ -199,6 +199,26 @@ impl RuntimePolicy {
         Ok(head.num_actions)
     }
 
+    /// Advance `state`'s trunk by one event without projecting heads (`0` allocs).
+    #[inline]
+    pub(crate) fn step_trunk_event(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+    ) -> Result<(), PolicyError> {
+        match (self, state) {
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_event(obs, ev, st),
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event(obs, ev, st),
+            _ => {
+                return Err(PolicyError::InvalidShape(
+                    "RuntimeState variant does not match RuntimePolicy architecture".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Advance `state` by one event and invoke `f(head_idx, head_output)` per head (`0` allocs).
     ///
     /// # Errors
@@ -211,17 +231,22 @@ impl RuntimePolicy {
         scratch: &mut [f32],
         mut f: F,
     ) -> Result<(), PolicyError> {
-        match (self, &mut *state) {
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_event(obs, ev, st),
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event(obs, ev, st),
-            _ => {
-                return Err(PolicyError::InvalidShape(
-                    "RuntimeState variant does not match RuntimePolicy architecture".into(),
-                ))
+        self.step_trunk_event(obs, ev, state)?;
+        let Some(x) = self.features(state) else {
+            return Err(PolicyError::InvalidShape(format!(
+                "head_logits requires MultiHead/DeltaNet + matching state (got {})",
+                self.arch_name()
+            )));
+        };
+        for (h, head) in self.heads().iter().enumerate() {
+            let dim = head.num_actions;
+            if scratch.len() < dim {
+                return Err(PolicyError::InvalidShape(format!(
+                    "logits_out len {} < head {h} dim {dim}",
+                    scratch.len()
+                )));
             }
-        }
-        for h in 0..self.num_heads() {
-            let dim = self.head_logits(h, state, scratch)?;
+            head.project(x, &mut scratch[..dim]);
             f(h, &scratch[..dim]);
         }
         Ok(())

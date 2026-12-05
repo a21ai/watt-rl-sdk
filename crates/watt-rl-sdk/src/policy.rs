@@ -39,8 +39,13 @@ impl From<io::Error> for PolicyError {
 }
 
 #[inline(always)]
+pub(crate) fn exp_neg(x: f32) -> f32 {
+    (-x.min(88.7)).exp()
+}
+
+#[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
-    let z = (-x.abs().min(88.7)).exp();
+    let z = exp_neg(x.abs());
     let inv = 1.0 / (1.0 + z);
     if x >= 0.0 {
         inv
@@ -91,17 +96,22 @@ pub(crate) fn dot4_f32_fma8(
     let ((c0, rem0), (c1, rem1)) = (r0[..n].as_chunks::<8>(), r1[..n].as_chunks::<8>());
     let ((c2, rem2), (c3, rem3)) = (r2[..n].as_chunks::<8>(), r3[..n].as_chunks::<8>());
     let (cx, remx) = x[..n].as_chunks::<8>();
-    let mut s = [[0.0f32; 8]; 4];
+    let (mut s0, mut s1, mut s2, mut s3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
     for ((((a, b), c), d), xv) in c0.iter().zip(c1).zip(c2).zip(c3).zip(cx) {
         for k in 0..8 {
-            let xk = xv[k];
-            s[0][k] = a[k].mul_add(xk, s[0][k]);
-            s[1][k] = b[k].mul_add(xk, s[1][k]);
-            s[2][k] = c[k].mul_add(xk, s[2][k]);
-            s[3][k] = d[k].mul_add(xk, s[3][k]);
+            s0[k] = a[k].mul_add(xv[k], s0[k]);
+        }
+        for k in 0..8 {
+            s1[k] = b[k].mul_add(xv[k], s1[k]);
+        }
+        for k in 0..8 {
+            s2[k] = c[k].mul_add(xv[k], s2[k]);
+        }
+        for k in 0..8 {
+            s3[k] = d[k].mul_add(xv[k], s3[k]);
         }
     }
-    let (mut d0, mut d1, mut d2, mut d3) = (sum8(&s[0]), sum8(&s[1]), sum8(&s[2]), sum8(&s[3]));
+    let (mut d0, mut d1, mut d2, mut d3) = (sum8(&s0), sum8(&s1), sum8(&s2), sum8(&s3));
     for ((((&a, &b), &c), &d), &xv) in rem0.iter().zip(rem1).zip(rem2).zip(rem3).zip(remx) {
         (d0, d1, d2, d3) = (
             a.mul_add(xv, d0),
@@ -116,19 +126,28 @@ pub(crate) fn dot4_f32_fma8(
 #[inline(always)]
 pub(crate) fn dot3_f32_fma8(r0: &[f32], r1: &[f32], r2: &[f32], x: &[f32]) -> (f32, f32, f32) {
     let n = x.len();
-    let ((c0, rem0), (c1, rem1)) = (r0[..n].as_chunks::<16>(), r1[..n].as_chunks::<16>());
-    let ((c2, rem2), (cx, remx)) = (r2[..n].as_chunks::<16>(), x[..n].as_chunks::<16>());
-    let mut s = [[0.0f32; 16]; 3];
+    if n < 16 {
+        let (mut d0, mut d1, mut d2) = (0.0f32, 0.0f32, 0.0f32);
+        for (((&a, &b), &c), &xv) in r0[..n].iter().zip(&r1[..n]).zip(&r2[..n]).zip(&x[..n]) {
+            (d0, d1, d2) = (a.mul_add(xv, d0), b.mul_add(xv, d1), c.mul_add(xv, d2));
+        }
+        return (d0, d1, d2);
+    }
+    let ((c0, rem0), (c1, rem1)) = (r0[..n].as_chunks::<8>(), r1[..n].as_chunks::<8>());
+    let ((c2, rem2), (cx, remx)) = (r2[..n].as_chunks::<8>(), x[..n].as_chunks::<8>());
+    let (mut s0, mut s1, mut s2) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
     for (((a, b), c), xv) in c0.iter().zip(c1).zip(c2).zip(cx) {
-        for k in 0..16 {
-            let xk = xv[k];
-            s[0][k] = a[k].mul_add(xk, s[0][k]);
-            s[1][k] = b[k].mul_add(xk, s[1][k]);
-            s[2][k] = c[k].mul_add(xk, s[2][k]);
+        for k in 0..8 {
+            s0[k] = a[k].mul_add(xv[k], s0[k]);
+        }
+        for k in 0..8 {
+            s1[k] = b[k].mul_add(xv[k], s1[k]);
+        }
+        for k in 0..8 {
+            s2[k] = c[k].mul_add(xv[k], s2[k]);
         }
     }
-    let sum16 = |a: &[f32; 16]| sum8(a[..8].try_into().unwrap()) + sum8(a[8..].try_into().unwrap());
-    let (mut d0, mut d1, mut d2) = (sum16(&s[0]), sum16(&s[1]), sum16(&s[2]));
+    let (mut d0, mut d1, mut d2) = (sum8(&s0), sum8(&s1), sum8(&s2));
     for (((&a, &b), &c), &xv) in rem0.iter().zip(rem1).zip(rem2).zip(remx) {
         (d0, d1, d2) = (a.mul_add(xv, d0), b.mul_add(xv, d1), c.mul_add(xv, d2));
     }

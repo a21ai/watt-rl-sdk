@@ -2,7 +2,7 @@
 //! with `0` heap allocations per step.
 
 use crate::deltanet::ParsedHeader;
-use crate::policy::{dot3_f32_fma8, lerp, matvec_fma4, sigmoid, MinGruState, PolicyError};
+use crate::policy::{dot3_f32_fma8, exp_neg, lerp, matvec_fma4, sigmoid, MinGruState, PolicyError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -16,11 +16,21 @@ pub enum HeadKind {
 }
 
 /// Softmax over the first `n_valid` scores into `out` (`0` allocations).
+#[inline]
 pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
     let n = n_valid.min(scores.len()).min(out.len());
-    out.fill(0.0);
+    out[n..].fill(0.0);
     if n == 0 {
         return;
+    }
+    if n == 2 {
+        let d = scores[0] - scores[1];
+        if d.is_finite() {
+            let p0 = sigmoid(d);
+            out[0] = p0;
+            out[1] = 1.0 - p0;
+            return;
+        }
     }
     let max = scores[..n]
         .iter()
@@ -28,13 +38,17 @@ pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32
         .fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for (o, &v) in out[..n].iter_mut().zip(&scores[..n]) {
-        *o = (v - max).exp();
-        sum += *o;
+        let e = exp_neg(max - v);
+        *o = e;
+        sum += e;
     }
     if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
         for o in &mut out[..n] {
-            *o /= sum;
+            *o *= inv;
         }
+    } else {
+        out[..n].fill(0.0);
     }
 }
 
@@ -253,29 +267,58 @@ impl MultiHeadPolicy {
             let next_slice = &mut state.next_x[..h_dim];
             let (b_h, rest) = bias.split_at(h_dim);
             let (b_g, b_p) = rest.split_at(h_dim);
-            for ((((w_tri, s_slot), nx_slot), &x_val), ((&bh, &bg), &bp)) in inter
-                .chunks_exact(row_triple)
-                .zip(s_slice.iter_mut())
-                .zip(next_slice.iter_mut())
-                .zip(x_slice.iter())
-                .zip(b_h.iter().zip(b_g).zip(b_p))
-            {
+            // Block 8 neurons at a time so dot products and branchless sigmoid/lerp
+            // auto-vectorize cleanly (4-wide NEON / 8-wide AVX2) with 0 heap allocs.
+            let mut j = 0usize;
+            while j + 8 <= h_dim {
+                let (mut vh, mut vg, mut vp) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+                for k in 0..8 {
+                    let w_tri = &inter[(j + k) * row_triple..(j + k + 1) * row_triple];
+                    let (dh, dg, dp) = dot3_f32_fma8(
+                        &w_tri[..h_dim],
+                        &w_tri[h_dim..2 * h_dim],
+                        &w_tri[2 * h_dim..row_triple],
+                        x_slice,
+                    );
+                    vh[k] = dh + b_h[j + k];
+                    vg[k] = dg + b_g[j + k];
+                    vp[k] = dp + b_p[j + k];
+                }
+                for k in 0..8 {
+                    let hidden = vh[k];
+                    let gate_sig = sigmoid(vg[k]);
+                    let hidden_sig = sigmoid(hidden);
+                    let hidden_tilde = if hidden >= 0.0 {
+                        hidden + 0.5
+                    } else {
+                        hidden_sig
+                    };
+                    let s_new = lerp(s_slice[j + k], hidden_tilde, gate_sig);
+                    s_slice[j + k] = s_new;
+                    let proj_sig = sigmoid(vp[k]);
+                    next_slice[j + k] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j + k]);
+                }
+                j += 8;
+            }
+            while j < h_dim {
+                let w_tri = &inter[j * row_triple..(j + 1) * row_triple];
                 let (dh, dg, dp) = dot3_f32_fma8(
                     &w_tri[..h_dim],
                     &w_tri[h_dim..2 * h_dim],
                     &w_tri[2 * h_dim..row_triple],
                     x_slice,
                 );
-                let hidden = dh + bh;
-                let gate_sig = sigmoid(dg + bg);
+                let hidden = dh + b_h[j];
+                let gate_sig = sigmoid(dg + b_g[j]);
                 let hidden_tilde = if hidden >= 0.0 {
                     hidden + 0.5
                 } else {
                     sigmoid(hidden)
                 };
-                *s_slot = lerp(*s_slot, hidden_tilde, gate_sig);
-                let proj_sig = sigmoid(dp + bp);
-                *nx_slot = proj_sig.mul_add(*s_slot, (1.0 - proj_sig) * x_val);
+                s_slice[j] = lerp(s_slice[j], hidden_tilde, gate_sig);
+                let proj_sig = sigmoid(dp + b_p[j]);
+                next_slice[j] = proj_sig.mul_add(s_slice[j], (1.0 - proj_sig) * x_slice[j]);
+                j += 1;
             }
             std::mem::swap(&mut state.x, &mut state.next_x);
         }
