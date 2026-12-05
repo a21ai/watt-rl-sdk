@@ -16,8 +16,9 @@ fn builds_and_every_head_labels() {
     // bca2e5af17d33873 by `beats_incumbent` (replacing `promoted`) and the `Beat` event kind;
     // then from 9c9283c202dfe0bd by the fair baselines: the `heuristic_p_beats` event field
     // (`beats_incumbent`'s live path, was `heuristic_p_beat`) and `heuristic_elo_gain`
-    // (`elo_gain`'s, E[label], replacing `heuristic_elo`).
-    assert_eq!(spec.version_id(), "8ee1e89403d84de8");
+    // (`elo_gain`'s, E[label], replacing `heuristic_elo`); then from 8ee1e89403d84de8 by the
+    // 1 s latency budget (was 50 ms: every full model was a teacher, only students promoted).
+    assert_eq!(spec.version_id(), "f34c93dca1f1f654");
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
     assert_eq!(
         live,

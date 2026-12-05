@@ -51,5 +51,5 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             value("elo_per_gpu_min").sum().until(Kind::RunStarted),
         )
         .propensity("propensity")
-        .latency(ms(50))
+        .latency(ms(1000))
 }
