@@ -57,6 +57,15 @@ pub struct SchemaError {
     pub message: String,
 }
 
+/// `Err` of a [`SchemaError::new`].
+pub(crate) fn fail<T>(
+    context: &'static str,
+    field: &str,
+    message: impl Into<String>,
+) -> Result<T, SchemaError> {
+    Err(SchemaError::new(context, field, message))
+}
+
 impl SchemaError {
     #[must_use]
     pub fn new(context: &'static str, field: &str, message: impl Into<String>) -> Self {
@@ -246,48 +255,6 @@ impl Wt02TrainConfig {
             json::parse(text).map_err(|e| SchemaError::new("wt02", "candidates", e.to_string()))?;
         Vec::<Wt02Overrides>::parse(&v).map_err(|m| SchemaError::new("wt02", "candidates", m))
     }
-
-    /// A config with every field unset: `watt-train` defaults everywhere. Strict parsing
-    /// starts from this, so absent JSON keys stay absent.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            stream: None,
-            hidden: None,
-            layers: None,
-            epochs: None,
-            lr: None,
-            batch_size: None,
-            loops: None,
-            out: None,
-            eval_out: None,
-            ..Self::default()
-        }
-    }
-}
-
-impl PpoCabiTrainConfig {
-    /// A config with every field unset.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self::default()
-    }
-}
-
-impl LoraSftTrainConfig {
-    /// A config with every field unset.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self::default()
-    }
-}
-
-impl GrpoTrainConfig {
-    /// A config with every field unset.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self::default()
-    }
 }
 
 impl TrainMode {
@@ -331,11 +298,7 @@ impl TrainGpuPreference {
 
     fn from_json_value(v: &Value) -> Result<Self, SchemaError> {
         let Value::Obj(fields) = v else {
-            return Err(SchemaError::new(
-                "gpu",
-                "",
-                format!("expected object, got {}", v.kind()),
-            ));
+            return fail("gpu", "", format!("expected object, got {}", v.kind()));
         };
         let mut out = Self::default();
         for (key, val) in fields {
@@ -535,24 +498,11 @@ impl TrainJobSpec {
     /// See [`Self::from_json`].
     pub fn from_json_value(v: &Value) -> Result<Self, SchemaError> {
         let Value::Obj(fields) = v else {
-            return Err(SchemaError::new(
-                "job",
-                "",
-                format!("expected object, got {}", v.kind()),
-            ));
+            return fail("job", "", format!("expected object, got {}", v.kind()));
         };
         let mut out = Self {
-            name: String::new(),
-            mode: TrainMode::Wt02,
-            dataset_manifest_url: None,
-            wt02: None,
-            ppo_cabi: None,
-            lora_sft: None,
-            grpo: None,
-            artifact_paths: Vec::new(),
-            gpu: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
-            capability_manifest: None,
+            ..Self::default()
         };
         let mut saw_mode = false;
         for (key, val) in fields {
@@ -613,7 +563,7 @@ impl TrainJobSpec {
             }
         }
         if !saw_mode {
-            return Err(SchemaError::new("job", "mode", "missing"));
+            return fail("job", "mode", "missing");
         }
         Ok(out)
     }
@@ -685,7 +635,7 @@ impl TrainJobSpec {
 
     fn check_fields(&self) -> Result<(), SchemaError> {
         if self.timeout_secs == 0 {
-            return Err(SchemaError::new("job", "timeout_secs", "must be > 0"));
+            return fail("job", "timeout_secs", "must be > 0");
         }
         let mismatched = [
             ("wt02", self.wt02.is_some(), TrainMode::Wt02),
@@ -696,11 +646,11 @@ impl TrainJobSpec {
         .into_iter()
         .find(|&(_, set, mode)| set && mode != self.mode);
         if let Some((key, _, _)) = mismatched {
-            return Err(SchemaError::new(
+            return fail(
                 "job",
                 key,
                 format!("config given but mode is `{}`", self.mode.as_str()),
-            ));
+            );
         }
         match self.mode {
             TrainMode::Wt02 => {
@@ -717,31 +667,27 @@ impl TrainJobSpec {
                             arch.to_ascii_lowercase().as_str(),
                             "mingru" | "deltanet" | "auto"
                         ) {
-                            return Err(SchemaError::new(
+                            return fail(
                                 "wt02",
                                 "arch",
                                 "must be 'mingru', 'deltanet' or 'auto' (derived backbone)",
-                            ));
+                            );
                         }
                     }
                     if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
-                        return Err(SchemaError::new(
-                            "wt02",
-                            "event_tokens",
-                            "cannot be combined with mm_patch_dim yet (both claim the observation tail)",
-                        ));
+                        return fail("wt02", "event_tokens", "cannot be combined with mm_patch_dim yet (both claim the observation tail)");
                     }
                     if (c.halting.is_some() || c.vod_head)
                         && c.arch.as_deref().is_some_and(|a| a != "deltanet")
                     {
-                        return Err(SchemaError::new(
+                        return fail(
                             "wt02",
                             "halting",
                             "PonderNet halting and the VoD head need arch \"deltanet\"",
-                        ));
+                        );
                     }
                     if c.deltanet_heads == Some(0) {
-                        return Err(SchemaError::new("wt02", "deltanet_heads", "must be >= 1"));
+                        return fail("wt02", "deltanet_heads", "must be >= 1");
                     }
                     if c.arch.as_deref() == Some("auto")
                         && (c.moe_experts.is_some()
@@ -749,51 +695,35 @@ impl TrainJobSpec {
                             || c.attn_every.is_some()
                             || c.attn_window.is_some())
                     {
-                        return Err(SchemaError::new(
-                            "wt02",
-                            "arch",
-                            "\"auto\" sizes MoE and SWA itself: drop moe_*/attn_*, or set arch \"deltanet\"",
-                        ));
+                        return fail("wt02", "arch", "\"auto\" sizes MoE and SWA itself: drop moe_*/attn_*, or set arch \"deltanet\"");
                     }
                 }
             }
             TrainMode::PpoCabi => {
                 let Some(c) = &self.ppo_cabi else {
-                    return Err(SchemaError::new(
-                        "job",
-                        "ppo_cabi",
-                        "required for mode ppo-cabi",
-                    ));
+                    return fail("job", "ppo_cabi", "required for mode ppo-cabi");
                 };
                 check_supported("ppo_cabi", &c.not_yet_supported())?;
                 check_loops("ppo_cabi", c.loops)?;
                 check_non_negative("ppo_cabi", "kl_coef", c.kl_coef)?;
                 if c.lib.trim().is_empty() || c.prefix.trim().is_empty() {
-                    return Err(SchemaError::new(
-                        "ppo_cabi",
-                        "lib",
-                        "lib and prefix are required",
-                    ));
+                    return fail("ppo_cabi", "lib", "lib and prefix are required");
                 }
             }
             TrainMode::LoraSft => {
                 let Some(c) = &self.lora_sft else {
-                    return Err(SchemaError::new(
-                        "job",
-                        "lora_sft",
-                        "required for mode lora-sft",
-                    ));
+                    return fail("job", "lora_sft", "required for mode lora-sft");
                 };
                 if c.base_model.trim().is_empty() {
-                    return Err(SchemaError::new("lora_sft", "base_model", "required"));
+                    return fail("lora_sft", "base_model", "required");
                 }
             }
             TrainMode::Grpo => {
                 let Some(c) = &self.grpo else {
-                    return Err(SchemaError::new("job", "grpo", "required for mode grpo"));
+                    return fail("job", "grpo", "required for mode grpo");
                 };
                 if c.base_model.trim().is_empty() {
-                    return Err(SchemaError::new("grpo", "base_model", "required"));
+                    return fail("grpo", "base_model", "required");
                 }
             }
         }
@@ -812,14 +742,8 @@ impl TrainJobSpec {
         let mut args = Vec::with_capacity(32);
         let (extra, default_out): (&[String], &str) = match self.mode {
             TrainMode::Wt02 => {
-                let empty;
-                let c = match &self.wt02 {
-                    Some(c) => c,
-                    None => {
-                        empty = Wt02TrainConfig::empty();
-                        &empty
-                    }
-                };
+                let empty = Wt02TrainConfig::empty();
+                let c = self.wt02.as_ref().unwrap_or(&empty);
                 if c.datasets_dir.is_none() {
                     let dir = derive_datasets_dir(self.dataset_manifest_url.as_deref())
                         .ok_or_else(|| {
@@ -853,14 +777,12 @@ impl TrainJobSpec {
                     .as_ref()
                     .ok_or_else(|| SchemaError::new("job", "ppo_cabi", "missing"))?;
                 c.push_cli_args(&mut args);
-                (
-                    c.extra_args.as_slice(),
-                    if c.out.is_some() {
-                        ""
-                    } else {
-                        "candidate.wrl6"
-                    },
-                )
+                let out = if c.out.is_some() {
+                    ""
+                } else {
+                    "candidate.wrl6"
+                };
+                (c.extra_args.as_slice(), out)
             }
             TrainMode::LoraSft | TrainMode::Grpo => {
                 if let Some(dir) = derive_datasets_dir(self.dataset_manifest_url.as_deref()) {

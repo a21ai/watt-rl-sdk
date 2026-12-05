@@ -553,6 +553,13 @@ macro_rules! field_table {
             /// JSON context name used in errors (`"wt02"`, `"ppo_cabi"`, ...).
             pub const CONTEXT: &'static str = $ctx;
 
+            /// A config with every field unset: `watt-train` defaults everywhere. Strict
+            /// parsing starts from this, so absent JSON keys stay absent.
+            #[must_use]
+            pub fn empty() -> Self {
+                Self { $($field: Default::default()),* }
+            }
+
             /// Append this config as a JSON object.
             pub fn write_json(&self, out: &mut String) {
                 let Self { $($field),* } = self;

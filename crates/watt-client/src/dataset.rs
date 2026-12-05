@@ -259,30 +259,34 @@ pub(crate) fn is_transient_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
 }
 
-/// Run one `PUT` attempt (`send`) up to 4 times, backing off on `429`/`5xx` and transport
-/// errors. `send`'s outer `Err` (e.g. the body file failed to open) is not retried.
-fn put_with_retry(
+/// Run one request (`send`) until it succeeds, sleeping `backoff_ms[i]` before retry `i + 1`
+/// on `429`/`5xx` and transport errors. `send`'s outer `Err` (e.g. a body file failed to open
+/// or a response failed to read) is returned at once.
+pub(crate) fn with_retry<T>(
     ctx: &str,
-    mut send: impl FnMut() -> Result<Result<ureq::Response, ureq::Error>, String>,
-) -> Result<(), String> {
-    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
+    backoff_ms: &[u64],
+    mut send: impl FnMut() -> Result<Result<T, ureq::Error>, String>,
+) -> Result<T, String> {
     let mut attempt = 0usize;
     loop {
         let err = match send()? {
-            Ok(_) => return Ok(()),
+            Ok(v) => return Ok(v),
             Err(err) => err,
         };
         let retryable = match &err {
             ureq::Error::Status(code, _) => is_transient_status(*code),
             ureq::Error::Transport(_) => true,
         };
-        if !retryable || attempt == BACKOFF_MS.len() {
+        if !retryable || attempt == backoff_ms.len() {
             return Err(crate::auth::format_ureq_error(ctx, err));
         }
-        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+        std::thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
         attempt += 1;
     }
 }
+
+/// Backoff of an R2 `PUT`: 4 attempts.
+const PUT_BACKOFF_MS: [u64; 3] = [200, 600, 1500];
 
 fn put_bytes_with_retry(
     agent: &ureq::Agent,
@@ -291,11 +295,12 @@ fn put_bytes_with_retry(
     content_type: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    put_with_retry(ctx, || {
+    with_retry(ctx, &PUT_BACKOFF_MS, || {
         Ok(agent
             .put(url)
             .set("Content-Type", content_type)
-            .send_bytes(bytes))
+            .send_bytes(bytes)
+            .map(drop))
     })
 }
 
@@ -351,7 +356,7 @@ fn put_file_range_with_retry(
     len: u64,
 ) -> Result<(), String> {
     let len_str = len.to_string();
-    put_with_retry(ctx, || {
+    with_retry(ctx, &PUT_BACKOFF_MS, || {
         let mut file =
             File::open(path).map_err(|e| format!("{ctx}: open {}: {e}", path.display()))?;
         if offset > 0 {
@@ -362,7 +367,8 @@ fn put_file_range_with_retry(
             .put(url)
             .set("Content-Type", content_type)
             .set("Content-Length", &len_str)
-            .send(file.take(len)))
+            .send(file.take(len))
+            .map(drop))
     })
 }
 
@@ -1605,28 +1611,23 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
     let y = (if m <= 2 { y + 1 } else { y }) as u32;
-    let date = [
-        b'0' + ((y / 1000) % 10) as u8,
-        b'0' + ((y / 100) % 10) as u8,
-        b'0' + ((y / 10) % 10) as u8,
-        b'0' + (y % 10) as u8,
-        b'0' + (m / 10),
-        b'0' + (m % 10),
-        b'0' + (d / 10),
-        b'0' + (d % 10),
-    ];
-    let mut full = [0u8; 16];
-    full[..8].copy_from_slice(&date);
-    full[8..].copy_from_slice(&[
-        b'T',
-        b'0' + (hh / 10),
-        b'0' + (hh % 10),
-        b'0' + (mm / 10),
-        b'0' + (mm % 10),
-        b'0' + (ss / 10),
-        b'0' + (ss % 10),
-        b'Z',
-    ]);
+    let mut full = *b"00000000T000000Z";
+    for (range, v) in [
+        (0..4, u64::from(y)),
+        (4..6, u64::from(m)),
+        (6..8, u64::from(d)),
+        (9..11, u64::from(hh)),
+        (11..13, u64::from(mm)),
+        (13..15, u64::from(ss)),
+    ] {
+        let mut v = v;
+        for b in full[range].iter_mut().rev() {
+            *b = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let mut date = [0u8; 8];
+    date.copy_from_slice(&full[..8]);
     (date, full)
 }
 
@@ -2468,5 +2469,20 @@ mod tests {
             h.join().expect("worker thread panicked");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The SigV4 date stamps: civil date and time in UTC, zero-padded.
+    #[test]
+    fn utc_stamps_are_sigv4_dates() {
+        for (secs, full) in [
+            (0, "19700101T000000Z"),
+            (951_782_400, "20000229T000000Z"),
+            (1_700_000_000, "20231114T221320Z"),
+            (4_102_444_799, "20991231T235959Z"),
+        ] {
+            let (date, stamp) = format_utc_stamp_stack(secs);
+            assert_eq!(std::str::from_utf8(&stamp).unwrap(), full);
+            assert_eq!(&date[..], &full.as_bytes()[..8]);
+        }
     }
 }

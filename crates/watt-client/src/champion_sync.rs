@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 
 use crate::auth::{atomic_write_bytes, format_ureq_error, sha256_hex, WattConfig};
-use crate::dataset::{is_transient_status, push_pct_encoded, DatasetTransport, R2Config};
+use crate::dataset::{push_pct_encoded, with_retry, DatasetTransport, R2Config};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
@@ -731,33 +731,17 @@ fn get_bytes_with_retry(
     url: &str,
     ctx: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    const MAX_ATTEMPTS: usize = 3;
-    const BACKOFF_MS: [u64; 2] = [150, 450];
-    let mut attempt = 0usize;
-    loop {
-        match agent.get(url).call() {
-            Ok(resp) => {
-                let mut buf = Vec::new();
-                resp.into_reader()
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("{ctx}: read body: {e}"))?;
-                return Ok(Some(buf));
-            }
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(err) => {
-                let retryable = match &err {
-                    ureq::Error::Status(code, _) => is_transient_status(*code),
-                    ureq::Error::Transport(_) => true,
-                };
-                if retryable && attempt + 1 < MAX_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(format_ureq_error(ctx, err));
-            }
+    with_retry(ctx, &[150, 450], || match agent.get(url).call() {
+        Ok(resp) => {
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("{ctx}: read body: {e}"))?;
+            Ok(Ok(Some(buf)))
         }
-    }
+        Err(ureq::Error::Status(404, _)) => Ok(Ok(None)),
+        Err(err) => Ok(Err(err)),
+    })
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@
 use std::fmt::Write as _;
 
 use crate::field::{wire_enum, wire_object};
-use crate::SchemaError;
+use crate::{fail, SchemaError};
 
 /// Contract version carried by every message (`schema`).
 pub const WIRE_SCHEMA_VERSION: u32 = 1;
@@ -1225,10 +1225,6 @@ impl EloHistory {
 // ---------------------------------------------------------------------------------------------
 // Validation and ids
 // ---------------------------------------------------------------------------------------------
-
-fn fail<T>(ctx: &'static str, field: &str, msg: impl Into<String>) -> Result<T, SchemaError> {
-    Err(SchemaError::new(ctx, field, msg))
-}
 
 fn need<T>(v: Option<&T>, ctx: &'static str, field: &str) -> Result<(), SchemaError> {
     if v.is_some() {

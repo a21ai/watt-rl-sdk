@@ -470,7 +470,6 @@ knobs!(
 impl Default for Wt02TrainConfig {
     fn default() -> Self {
         Self {
-            datasets_dir: None,
             stream: Some(1),
             hidden: Some(64),
             layers: Some(2),
@@ -478,57 +477,9 @@ impl Default for Wt02TrainConfig {
             lr: Some(3e-4),
             batch_size: Some(256),
             loops: Some(1),
-            continuous_head: ContinuousHeadSpec::None,
-            obs_dim: None,
-            act_dim: None,
-            head_names: None,
-            head_weights: None,
-            schema_hash: None,
-            weight_decay: None,
-            anneal_lr: false,
-            huber_delta: None,
-            arch: None,
-            deltanet_heads: None,
-            group_by_tenant: None,
-            pos_weight: None,
-            moe_experts: None,
-            moe_top_k: None,
-            attn_every: None,
-            attn_window: None,
-            moe_shared_expert: None,
-            loop_start: None,
-            loop_end: None,
-            short_conv_k: None,
-            ple_vocab: None,
-            ple_dim: None,
-            mm_patch_dim: None,
-            seq_len: None,
-            stateful: false,
-            recency_decay: None,
-            quantiles: None,
-            ssl_weight: None,
-            event_tokens: false,
-            event_v_ent: None,
-            event_entity: None,
-            ssl_next_event: false,
-            loss_weighting: None,
-            halting: None,
-            halt_max_steps: None,
-            halt_beta: None,
-            vod_head: false,
-            latency_budget_us: None,
-            val_from_ms: None,
-            spec: None,
-            distill_from: None,
-            distill_alpha: None,
-            distill_temp: None,
-            sim: None,
-            no_act_teacher: false,
-            init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),
-            extra_args: Vec::new(),
-            candidates: Vec::new(),
+            ..Self::empty()
         }
     }
 }
@@ -1123,7 +1074,7 @@ impl GrpoTrainConfig {
 }
 
 /// First-class `POST /v1/train/jobs` request payload (zero external deps, `#![forbid(unsafe_code)]`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrainJobSpec {
     pub name: String,
@@ -1170,13 +1121,10 @@ impl TrainJobSpec {
             mode: TrainMode::Wt02,
             dataset_manifest_url: Some(format!("r2://{project}/manifest.json")),
             wt02: Some(wt02),
-            ppo_cabi: None,
-            lora_sft: None,
-            grpo: None,
             artifact_paths: vec!["candidate.wrl6".to_string(), "eval.json".to_string()],
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
-            capability_manifest: None,
+            ..Self::default()
         }
     }
 
@@ -1196,15 +1144,11 @@ impl TrainJobSpec {
         Self {
             name: name.into(),
             mode: TrainMode::PpoCabi,
-            dataset_manifest_url: None,
-            wt02: None,
             ppo_cabi: Some(cfg),
-            lora_sft: None,
-            grpo: None,
             artifact_paths,
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
-            capability_manifest: None,
+            ..Self::default()
         }
     }
 
@@ -1223,10 +1167,7 @@ impl TrainJobSpec {
             name: name.into(),
             mode: TrainMode::LoraSft,
             dataset_manifest_url: Some(dataset_manifest_url.into()),
-            wt02: None,
-            ppo_cabi: None,
             lora_sft: Some(cfg),
-            grpo: None,
             artifact_paths: vec![out],
             gpu: Some(TrainGpuPreference {
                 backend: "any".to_string(),
@@ -1234,7 +1175,7 @@ impl TrainJobSpec {
                 os: None,
             }),
             timeout_secs: 3600,
-            capability_manifest: None,
+            ..Self::default()
         }
     }
 
@@ -1253,9 +1194,6 @@ impl TrainJobSpec {
             name: name.into(),
             mode: TrainMode::Grpo,
             dataset_manifest_url: Some(dataset_manifest_url.into()),
-            wt02: None,
-            ppo_cabi: None,
-            lora_sft: None,
             grpo: Some(cfg),
             artifact_paths: vec![out],
             gpu: Some(TrainGpuPreference {
@@ -1264,7 +1202,7 @@ impl TrainJobSpec {
                 os: None,
             }),
             timeout_secs: 3600,
-            capability_manifest: None,
+            ..Self::default()
         }
     }
 }

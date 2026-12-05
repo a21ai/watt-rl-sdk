@@ -2795,3 +2795,27 @@ fn ledger_row_chooser_round_trips_and_is_omitted_when_unset() {
         Some("meta")
     );
 }
+
+/// `empty()` is generated from the field table: every field unset, and Wt02's `Default` and the
+/// `TrainJobSpec` constructors are built over it (wire output pinned).
+#[test]
+fn empty_configs_and_job_constructors_pin_their_json() {
+    use crate::*;
+    assert_eq!(Wt02TrainConfig::empty().to_json(), "{}");
+    assert_eq!(
+        Wt02TrainConfig::default().to_json(),
+        r#"{"stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"}"#
+    );
+    assert_eq!(PpoCabiTrainConfig::empty(), PpoCabiTrainConfig::default());
+    assert_eq!(LoraSftTrainConfig::empty(), LoraSftTrainConfig::default());
+    assert_eq!(GrpoTrainConfig::empty(), GrpoTrainConfig::default());
+    assert_eq!(
+        TrainJobSpec::grpo("n", "r2://x", GrpoTrainConfig::empty()).to_json(),
+        r#"{"name":"n","mode":"grpo","dataset_manifest_url":"r2://x","grpo":{"base_model":""},"artifact_paths":["adapter_model.safetensors"],"gpu":{"backend":"any","min_vram_gb":8},"timeout_secs":3600}"#
+    );
+    let ppo = TrainJobSpec::ppo_cabi("n", PpoCabiTrainConfig::empty());
+    assert_eq!(
+        (ppo.wt02, ppo.dataset_manifest_url, ppo.timeout_secs),
+        (None, None, 1800)
+    );
+}
