@@ -757,6 +757,112 @@ mod cli {
     }
 
     #[test]
+    fn cartridge_publish_then_check_and_sim_resolve_by_name() {
+        let d = tmp("cli_cartridge_publish");
+        let objects: Objects = Arc::default();
+        let r2 = r2_mock(Arc::clone(&objects));
+        let mut sp = spec();
+        sp.simulator = Some(watt_rl_sdk::schema::spec::SimulatorDef {
+            name: "toy_sim:toy_cabi".into(),
+            reward_terms: Vec::new(),
+            curriculum: Vec::new(),
+        });
+        let served = sp.to_json();
+        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path.starts_with("/v1/projects/toy/spec") {
+                json(200, &served)
+            } else {
+                json(404, "{}")
+            }
+        }));
+        let cache = d.join("cache").display().to_string();
+        let env = [
+            ("WATT_BASE_URL", mc.base.as_str()),
+            ("WATT_API_KEY", "tok"),
+            ("WATT_R2_ENDPOINT", r2.base.as_str()),
+            ("WATT_R2_BUCKET", "bucket"),
+            ("WATT_R2_ACCESS_KEY_ID", "AK"),
+            ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+            ("WATT_CARTRIDGE_CACHE", cache.as_str()),
+        ];
+        let host = watt_client::cartridge::host_triple();
+        let (ok, out, _) = cli(&["cartridge", "check", "toy", "--json"], &env);
+        assert!(!ok && out.contains("`toy_sim` is not published"), "{out}");
+
+        // A stand-in build for this host (right header, not loadable).
+        let mut bytes = if cfg!(target_os = "macos") {
+            vec![0xcf, 0xfa, 0xed, 0xfe]
+        } else {
+            vec![0x7f, b'E', b'L', b'F']
+        };
+        bytes.extend_from_slice(b"not a real library");
+        let lib = d.join("libtoy_sim.so");
+        std::fs::write(&lib, &bytes).unwrap();
+        let lib = lib.display().to_string();
+        let publish = |extra: &[&str]| {
+            let mut a = vec!["cartridge", "publish", lib.as_str(), "--name", "toy_sim"];
+            a.extend_from_slice(extra);
+            a.push("--json");
+            cli(&a, &env)
+        };
+        let (ok, out, err) = publish(&["--version", "1.0"]);
+        assert!(ok, "{out} {err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(s(get(&v, "triple")), host);
+        assert_eq!(s(get(&v, "manifest")), "cartridges/toy_sim/manifest.json");
+        assert!(objects
+            .lock()
+            .unwrap()
+            .contains_key("cartridges/toy_sim/manifest.json"));
+
+        // `check <project>`: resolved by the spec's simulator name, then probed.
+        let (ok, out, _) = cli(&["cartridge", "check", "toy", "--json"], &env);
+        assert!(!ok, "a stand-in library fails to load: {out}");
+        let v = parse(out.trim()).unwrap();
+        let r = get(&v, "resolved");
+        assert_eq!(s(get(r, "library")), "toy_sim");
+        assert_eq!(s(get(r, "prefix")), "toy_cabi");
+        assert_eq!(s(get(r, "version")), "1.0");
+        assert_eq!(get(r, "downloaded"), &Value::Bool(true));
+        assert!(s(get(r, "path")).starts_with(&cache), "{out}");
+        assert_eq!(std::fs::read(s(get(r, "path"))).unwrap(), bytes);
+        let rows = arr(get(&v, "checks"));
+        let row = |name: &str| rows.iter().find(|r| s(get(r, "check")) == name).cloned();
+        assert_eq!(get(&row("resolve").unwrap(), "ok"), &Value::Bool(true));
+        assert_eq!(get(&row("symbols").unwrap(), "ok"), &Value::Bool(false));
+        assert!(
+            row("gate baselines").is_some(),
+            "the served spec is checked: {out}"
+        );
+        // Cached: nothing downloaded the second time.
+        let (_, out, _) = cli(&["cartridge", "check", "toy", "--json"], &env);
+        let v = parse(out.trim()).unwrap();
+        assert_eq!(get(get(&v, "resolved"), "downloaded"), &Value::Bool(false));
+        // `sim <project>` resolves the same way (and fails to load the stand-in).
+        let (ok, out, _) = cli(&["sim", "toy", "--json"], &env);
+        assert!(!ok && out.contains(&cache), "{out}");
+
+        // A new version for another triple drops this host's older build.
+        let other = format!(
+            "{}-{}",
+            std::env::consts::OS,
+            if std::env::consts::ARCH == "x86_64" {
+                "aarch64"
+            } else {
+                "x86_64"
+            }
+        );
+        let (ok, out, err) = publish(&["--version", "2.0", "--triple", &other]);
+        assert!(ok, "{out} {err}");
+        assert!(out.contains(&format!("\"dropped\":[\"{host}\"]")), "{out}");
+        let (ok, out, _) = cli(&["cartridge", "check", "toy", "--json"], &env);
+        assert!(
+            !ok && out.contains(&format!("no build for {host}")) && out.contains(&other),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn champion_pull_verifies_and_installs_from_r2_read_only() {
         use sha2::{Digest, Sha256};
         let d = tmp("cli_champion_pull");
@@ -1268,16 +1374,19 @@ mod cli {
             assert!(one.starts_with(&format!("watt-rl {cmd} ")));
         }
         let (ok, carts, _) = cli(&["cartridge", "--help"], &[]);
-        for sub in ["new", "check", "sim"] {
+        for sub in ["new", "check", "publish", "sim"] {
             assert!(
                 ok && carts.contains(&format!("watt-rl cartridge {sub} ")),
                 "{carts}"
             );
             assert!(all.contains(&format!("watt-rl cartridge {sub} ")));
         }
-        assert_eq!(carts.lines().count(), 6, "{carts}");
+        assert_eq!(carts.lines().count(), 8, "{carts}");
         let (ok, _, err) = cli(&["cartridge", "build"], &[]);
-        assert!(!ok && err.contains("cartridge new|check|sim"), "{err}");
+        assert!(
+            !ok && err.contains("cartridge new|check|publish|sim"),
+            "{err}"
+        );
         let (ok, _, err) = cli(&[], &[]);
         assert!(!ok && err.contains("--help"));
         assert!(!all.contains("backtest"), "MC has no backtest route");

@@ -57,6 +57,8 @@ takes `--json`.
 | Write the dynamics | `src/lib.rs`: `OBS_DIM`, `ACT_SIZES`, `create`, `reset`, `step_ext` | code (by design) |
 | Build | `cargo build --release` in the cartridge crate | CLI (cargo) |
 | Check: symbols, observation width, NaNs, act sizes, determinism; with `--spec`, every outcome head names a live baseline (gate baselines) | `watt-rl cartridge check target/release/libacme_amm.dylib [--spec tape/spec.json]` | CLI (new). A panic becomes a failing `aborted` row. Exits 1 on a fail |
+| Publish a build (per target triple) so nobody builds the simulator locally | `watt-rl cartridge publish <lib> --name <library> [--version V] [--triple T]` (R2 credentials; the library's CI) | CLI (new). Content-addressed blob plus `cartridges/<library>/manifest.json` (one sha256-verified ref per `<os>-<arch>`) |
+| Check / simulate the spec's simulator by name (`.simulator("<library>:<prefix>")`): the published build for this host, verified and cached | `watt-rl cartridge check <project> [--model M]`, `watt-rl sim <project> [--model M]` (or `--spec spec.json` without a lib) | CLI (new). Clear errors for an unpublished library or no build for this triple. Trainers: `watt_client::cartridge::resolve(&spec, &store)` -> `(path, prefix)` |
 | Simulate: reward stats per curriculum level, random policy | `watt-rl cartridge sim --spec tape/spec.json --cartridge <lib>` (= `watt-rl sim`) | CLI |
 | Curriculum: declare it, or change its range | `.curriculum("level", center, lo, hi)` in `project()` | code (by design). `--param0 P` on `sim` and `check` tries one level without changing code |
 | Train on the simulator | `train` (Mission Control plans `ppo-cabi` jobs from the spec) | CLI. Whether the planner emits `ppo-cabi` jobs for a spec with a simulator is decided in Mission Control, not here |
@@ -130,6 +132,10 @@ Ranked by how often a research loop hits the gap, and whether the workaround is 
    (a declared field from the same event's fields), in command-line order, re-encoded as the
    derive does; touched and changed per op. `champion pull` now writes the champion's own
    training spec (`spec_version` of its ledger row), so an older champion loads.
+
+Closed: a spec's simulator resolves by name (`cartridge publish`, then `cartridge check <project>` /
+`sim <project>` fetch the published build for this host from R2, sha256-verified); before, the
+CLI only took a local library path and nobody had the library built.
 
 Closed: 4 (`champion pull`), 5 (`predict`) and 7 (`export --all --format jsonl|csv`). Earlier:
 `cartridge new`, `cartridge check` and `cartridge sim`. Writing a

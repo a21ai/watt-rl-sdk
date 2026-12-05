@@ -1,0 +1,621 @@
+//! Simulator cartridges by name: a spec's `.simulator("<library>:<prefix>")` resolves to a
+//! published shared library, fetched from R2 as data (no local build).
+//!
+//! Publishing convention ([`publish`], `watt-rl cartridge publish`): each build of a library is
+//! uploaded content-addressed (`blobs/sha256/<sha256>`) and recorded per target triple
+//! ([`host_triple`]: `<os>-<arch>`, e.g. `macos-aarch64`, `linux-x86_64`) in
+//! `cartridges/<library>/manifest.json` ([`manifest_key`]):
+//!
+//! ```json
+//! {"schema":1,"name":"<library>","version":"<v>","published_ms":0,
+//!  "artifacts":{"linux-x86_64":{"bucket":null,"key":"blobs/sha256/..","sha256":"..","bytes":0,"kind":"other"}}}
+//! ```
+//!
+//! Resolution ([`resolve`]): parse the spec's simulator name, read the manifest, pick the host
+//! triple's build, download it into [`cache_dir`]`/<sha256>/` and verify its size and SHA-256
+//! (a cached copy is re-hashed before reuse). The caller `dlopen`s the path with the prefix.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use watt_rl_sdk::schema::field::WireObject as _;
+use watt_rl_sdk::schema::json::{self as wjson, Value};
+use watt_rl_sdk::schema::spec::ProjectSpec;
+use watt_rl_sdk::wire::{blob_key, ArtifactKind, ArtifactRef};
+
+use crate::auth::{now_ms, sha256_hex};
+use crate::{ContentStore, WattConfig};
+
+/// The C-ABI prefix when a simulator name carries none (`watt-rl cartridge new`'s default).
+pub const DEFAULT_PREFIX: &str = "watt_env";
+
+/// Manifest format version.
+pub const MANIFEST_SCHEMA: u32 = 1;
+
+/// Where a library's builds are listed: `cartridges/<library>/manifest.json`.
+#[must_use]
+pub fn manifest_key(library: &str) -> String {
+    format!("cartridges/{library}/manifest.json")
+}
+
+/// This host's target triple as cartridges are keyed: `<os>-<arch>` (`std::env::consts`).
+#[must_use]
+pub fn host_triple() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The download cache: `$WATT_CARTRIDGE_CACHE`, else `$XDG_CACHE_HOME/watt/cartridges`, else
+/// `~/.cache/watt/cartridges`. Entries are keyed by sha256 and always re-fetchable.
+#[must_use]
+pub fn cache_dir() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(d) = env("WATT_CARTRIDGE_CACHE") {
+        return PathBuf::from(d);
+    }
+    env("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from(".cache"))
+        .join("watt")
+        .join("cartridges")
+}
+
+/// A library name: ASCII letters, digits, `_`, `-`, `.` (it is an R2 key segment and a file
+/// name), not starting with `.`.
+///
+/// # Errors
+/// An empty or unsafe name.
+pub fn validate_library(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "cartridge library name `{name}`: use letters, digits, `_`, `-`, `.`"
+        ))
+    }
+}
+
+/// `<library>:<prefix>` (a spec's `simulator.name`) as `(library, prefix)`; no `:` means the
+/// default prefix ([`DEFAULT_PREFIX`]).
+///
+/// # Errors
+/// An invalid library name or an empty / non-identifier prefix.
+pub fn parse_simulator(name: &str) -> Result<(String, String), String> {
+    let (lib, prefix) = name.split_once(':').unwrap_or((name, DEFAULT_PREFIX));
+    let (lib, prefix) = (lib.trim(), prefix.trim());
+    validate_library(lib).map_err(|e| format!("simulator `{name}`: {e}"))?;
+    let ident = !prefix.is_empty()
+        && !prefix.starts_with(|c: char| c.is_ascii_digit())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !ident {
+        return Err(format!(
+            "simulator `{name}`: the C-ABI prefix after `:` must be an identifier"
+        ));
+    }
+    Ok((lib.to_string(), prefix.to_string()))
+}
+
+/// A library's published builds (`cartridges/<library>/manifest.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CartridgeManifest {
+    pub name: String,
+    pub version: String,
+    pub published_ms: i64,
+    /// One build per target triple ([`host_triple`]).
+    pub artifacts: BTreeMap<String, ArtifactRef>,
+}
+
+impl CartridgeManifest {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = format!("{{\"schema\":{MANIFEST_SCHEMA},\"name\":");
+        wjson::push_str(&mut out, &self.name);
+        out.push_str(",\"version\":");
+        wjson::push_str(&mut out, &self.version);
+        out.push_str(&format!(
+            ",\"published_ms\":{},\"artifacts\":{{",
+            self.published_ms
+        ));
+        for (i, (triple, art)) in self.artifacts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            wjson::push_str(&mut out, triple);
+            out.push(':');
+            out.push_str(&art.to_json());
+        }
+        out.push_str("}}");
+        out
+    }
+
+    /// Parse and check a manifest: known schema, a valid name, a sha256 key per build.
+    ///
+    /// # Errors
+    /// Malformed JSON or fields.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let bad = |w: &str| format!("cartridge manifest: {w}");
+        let v = wjson::parse(text).map_err(|e| bad(&e.to_string()))?;
+        let Value::Obj(fields) = &v else {
+            return Err(bad("not an object"));
+        };
+        let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        let s = |k: &str| match get(k) {
+            Some(Value::Str(s)) => Ok(s.clone()),
+            _ => Err(bad(&format!("`{k}` must be a string"))),
+        };
+        match get("schema") {
+            Some(Value::Num(n)) if n.parse::<u32>() == Ok(MANIFEST_SCHEMA) => {}
+            _ => {
+                return Err(bad(&format!(
+                    "unknown schema (this client reads {MANIFEST_SCHEMA})"
+                )))
+            }
+        }
+        let name = s("name")?;
+        validate_library(&name).map_err(|e| bad(&e))?;
+        let published_ms = match get("published_ms") {
+            Some(Value::Num(n)) => n.parse().unwrap_or(0),
+            _ => 0,
+        };
+        let Some(Value::Obj(arts)) = get("artifacts") else {
+            return Err(bad("`artifacts` must be an object"));
+        };
+        let mut artifacts = BTreeMap::new();
+        for (triple, art) in arts {
+            let art =
+                ArtifactRef::from_json_value(art).map_err(|e| bad(&format!("{triple}: {e}")))?;
+            let hex = art.sha256.len() == 64
+                && art
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex || art.key != blob_key(&art.sha256) {
+                return Err(bad(&format!("{triple}: not a sha256 blob ref")));
+            }
+            artifacts.insert(triple.clone(), art);
+        }
+        Ok(Self {
+            name,
+            version: s("version")?,
+            published_ms,
+            artifacts,
+        })
+    }
+}
+
+/// Where cartridges are read from (and, for [`publish`], written to): absolute bucket keys.
+pub trait CartridgeSource {
+    /// The object at `key`, `None` when there is none.
+    ///
+    /// # Errors
+    /// Transport errors.
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// Write `bytes` at `key`.
+    ///
+    /// # Errors
+    /// Upload failures, or a read-only source.
+    fn put_object(&self, key: &str, _bytes: &[u8]) -> Result<(), String> {
+        Err(format!(
+            "cannot write `{key}`: publishing needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env)"
+        ))
+    }
+}
+
+impl CartridgeSource for ContentStore {
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        ContentStore::get_object(self, key)
+    }
+
+    fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        ContentStore::put_object(self, key, bytes)
+    }
+}
+
+/// Read-only source through Watt's presigned reads with the API key (no R2 credentials).
+pub struct WattSource {
+    agent: ureq::Agent,
+    project: String,
+    presign_url: String,
+    auth_header: String,
+}
+
+impl WattSource {
+    /// Presigned reads as `project` (the API key's project scope).
+    #[must_use]
+    pub fn new(cfg: &WattConfig, project: &str) -> Self {
+        Self {
+            agent: cfg.agent(),
+            project: project.to_string(),
+            presign_url: format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/')),
+            auth_header: format!("Bearer {}", cfg.api_key),
+        }
+    }
+}
+
+impl CartridgeSource for WattSource {
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        crate::champion_sync::keyless_get(
+            &self.agent,
+            &self.project,
+            &self.presign_url,
+            &self.auth_header,
+            key,
+            true,
+        )
+    }
+}
+
+/// A library's manifest.
+///
+/// # Errors
+/// An unpublished library (with how to publish it), transport errors, a malformed manifest or
+/// one naming another library.
+pub fn fetch_manifest(
+    src: &dyn CartridgeSource,
+    library: &str,
+) -> Result<CartridgeManifest, String> {
+    validate_library(library)?;
+    let key = manifest_key(library);
+    let raw = src.get_object(&key)?.ok_or_else(|| {
+        format!(
+            "simulator library `{library}` is not published (no {key}); its CI publishes each \
+             build with `watt-rl cartridge publish <lib> --name {library}`"
+        )
+    })?;
+    let text = String::from_utf8(raw).map_err(|_| format!("{key} is not UTF-8"))?;
+    let m = CartridgeManifest::from_json(&text)?;
+    if m.name != library {
+        return Err(format!("{key} lists library `{}`", m.name));
+    }
+    Ok(m)
+}
+
+/// A resolved cartridge: the verified local library and how to load it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub path: PathBuf,
+    pub prefix: String,
+    pub library: String,
+    pub version: String,
+    pub triple: String,
+    pub sha256: String,
+    /// Fetched from R2 now (`false`: a verified cached copy).
+    pub downloaded: bool,
+}
+
+/// The spec's simulator library for this host, downloaded and verified: `(path, prefix)` to
+/// `dlopen` with (the `{prefix}_create/_free/_reset/_step` symbols). For trainers running a
+/// spec's simulator (e.g. `ppo-cabi` sim mode).
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve(spec: &ProjectSpec, store: &ContentStore) -> Result<(PathBuf, String), String> {
+    resolve_with(spec, store, &cache_dir()).map(|r| (r.path, r.prefix))
+}
+
+/// [`resolve`] from any source into `cache_root`, with the details.
+///
+/// # Errors
+/// No simulator in the spec, a bad simulator name, an unpublished library, no build for this
+/// triple (listing the published ones), transport errors, or a size/sha256 mismatch.
+pub fn resolve_with(
+    spec: &ProjectSpec,
+    src: &dyn CartridgeSource,
+    cache_root: &Path,
+) -> Result<Resolved, String> {
+    let sim = spec
+        .simulator
+        .as_ref()
+        .ok_or("the spec declares no simulator (.simulator(\"<library>:<prefix>\"))")?;
+    let (library, prefix) = parse_simulator(&sim.name)?;
+    resolve_library(src, &library, &prefix, &host_triple(), cache_root)
+}
+
+/// One library's build for `triple`, downloaded and verified into `cache_root`.
+///
+/// # Errors
+/// See [`resolve_with`].
+pub fn resolve_library(
+    src: &dyn CartridgeSource,
+    library: &str,
+    prefix: &str,
+    triple: &str,
+    cache_root: &Path,
+) -> Result<Resolved, String> {
+    let m = fetch_manifest(src, library)?;
+    let art = m.artifacts.get(triple).ok_or_else(|| {
+        let have: Vec<&str> = m.artifacts.keys().map(String::as_str).collect();
+        format!(
+            "simulator library `{library}` {} has no build for {triple} (published: {})",
+            m.version,
+            if have.is_empty() {
+                "none".to_string()
+            } else {
+                have.join(", ")
+            }
+        )
+    })?;
+    let dir = cache_root.join(&art.sha256);
+    let path = dir.join(format!(
+        "{}{library}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let cached =
+        fs::read(&path).is_ok_and(|b| b.len() as u64 == art.bytes && sha256_hex(&b) == art.sha256);
+    if !cached {
+        let bytes = src
+            .get_object(&art.key)?
+            .ok_or_else(|| format!("`{library}` {triple}: object {} is missing", art.key))?;
+        if bytes.len() as u64 != art.bytes || sha256_hex(&bytes) != art.sha256 {
+            return Err(format!(
+                "`{library}` {triple}: {} does not match the manifest (size or sha256)",
+                art.key
+            ));
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::auth::atomic_write_bytes(&path, &bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(Resolved {
+        path,
+        prefix: prefix.to_string(),
+        library: library.to_string(),
+        version: m.version,
+        triple: triple.to_string(),
+        sha256: art.sha256.clone(),
+        downloaded: !cached,
+    })
+}
+
+/// Which OS a shared library's bytes are built for, from the magic: `linux` (ELF) or `macos`
+/// (Mach-O, thin or fat).
+#[must_use]
+pub fn library_os(bytes: &[u8]) -> Option<&'static str> {
+    match bytes.get(..4)? {
+        [0x7f, b'E', b'L', b'F'] => Some("linux"),
+        [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] => {
+            Some("macos")
+        }
+        _ => None,
+    }
+}
+
+/// What [`publish`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Published {
+    pub manifest: CartridgeManifest,
+    pub artifact: ArtifactRef,
+    pub triple: String,
+    /// Builds of another version dropped from the manifest (a new `version` starts afresh).
+    pub dropped: Vec<String>,
+}
+
+/// Publish one build of `name` for `triple`: upload `bytes` content-addressed, then record it in
+/// `cartridges/<name>/manifest.json`. A `version` other than the manifest's starts a fresh
+/// manifest (other triples' builds of the old version are dropped: publish every triple with the
+/// same version); `None` keeps the manifest's version (`0` for a new one). The manifest is read
+/// back after writing and the merge retried, so concurrent per-triple CI jobs do not lose builds.
+///
+/// # Errors
+/// An invalid name, bytes that are not a shared library for `triple`'s OS, upload failures, or a
+/// manifest that never settles.
+pub fn publish(
+    src: &dyn CartridgeSource,
+    bytes: &[u8],
+    name: &str,
+    version: Option<&str>,
+    triple: &str,
+) -> Result<Published, String> {
+    validate_library(name)?;
+    let os = triple.split('-').next().unwrap_or_default();
+    match library_os(bytes) {
+        Some(lib_os) if lib_os == os => {}
+        Some(lib_os) => {
+            return Err(format!(
+                "this is a {lib_os} library, not one for {triple} (--triple)"
+            ))
+        }
+        None if matches!(os, "linux" | "macos") => {
+            return Err("not a shared library (no ELF or Mach-O header)".into())
+        }
+        None => {}
+    }
+    let sha256 = sha256_hex(bytes);
+    let artifact = ArtifactRef {
+        bucket: None,
+        key: blob_key(&sha256),
+        sha256,
+        bytes: bytes.len() as u64,
+        kind: ArtifactKind::Other,
+    };
+    src.put_object(&artifact.key, bytes)?;
+    let key = manifest_key(name);
+    for attempt in 0..5u64 {
+        let existing = match src.get_object(&key)? {
+            None => None,
+            Some(raw) => Some(CartridgeManifest::from_json(
+                &String::from_utf8(raw).map_err(|_| format!("{key} is not UTF-8"))?,
+            )?),
+        };
+        let mut dropped = Vec::new();
+        let mut m = match existing {
+            Some(m) if version.is_none_or(|v| v == m.version) => m,
+            Some(m) => {
+                dropped = m.artifacts.into_keys().filter(|t| t != triple).collect();
+                CartridgeManifest {
+                    artifacts: BTreeMap::new(),
+                    version: version.unwrap_or_default().to_string(),
+                    ..m
+                }
+            }
+            None => CartridgeManifest {
+                name: name.to_string(),
+                version: version.unwrap_or("0").to_string(),
+                published_ms: 0,
+                artifacts: BTreeMap::new(),
+            },
+        };
+        m.published_ms = now_ms();
+        m.artifacts.insert(triple.to_string(), artifact.clone());
+        src.put_object(&key, m.to_json().as_bytes())?;
+        let back = fetch_manifest(src, name)?;
+        if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) {
+            return Ok(Published {
+                manifest: back,
+                artifact,
+                triple: triple.to_string(),
+                dropped,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+    }
+    Err(format!(
+        "{key} kept changing under concurrent publishes; run the publish again"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Mem(RefCell<BTreeMap<String, Vec<u8>>>);
+
+    impl CartridgeSource for Mem {
+        fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut().insert(key.to_string(), bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    fn elf(tag: u8) -> Vec<u8> {
+        vec![0x7f, b'E', b'L', b'F', tag, 1, 2, 3]
+    }
+    fn macho(tag: u8) -> Vec<u8> {
+        vec![0xcf, 0xfa, 0xed, 0xfe, tag, 1, 2, 3]
+    }
+
+    fn spec(sim: &str) -> ProjectSpec {
+        ProjectSpec {
+            schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
+            project: "p".into(),
+            model: "m".into(),
+            events: watt_rl_sdk::schema::spec::EventSchema {
+                kinds: Vec::new(),
+                fields: Vec::new(),
+                obs_dim: 0,
+                emb_dim: 0,
+                schema_hash: String::new(),
+            },
+            outcomes: Vec::new(),
+            acts: Vec::new(),
+            ranks: Vec::new(),
+            simulator: Some(watt_rl_sdk::schema::spec::SimulatorDef {
+                name: sim.into(),
+                reward_terms: Vec::new(),
+                curriculum: Vec::new(),
+            }),
+            latency_us: None,
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("watt-cart-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn simulator_names() {
+        assert_eq!(
+            parse_simulator("fleet_sim:agent_cabi").unwrap(),
+            ("fleet_sim".into(), "agent_cabi".into())
+        );
+        assert_eq!(
+            parse_simulator("acme-amm").unwrap(),
+            ("acme-amm".into(), DEFAULT_PREFIX.into())
+        );
+        assert!(parse_simulator("../x:p").is_err());
+        assert!(parse_simulator("x:").is_err());
+        assert!(parse_simulator("x:9p").is_err());
+        assert!(parse_simulator("a/b:p").is_err());
+    }
+
+    #[test]
+    fn publish_then_resolve_per_triple() {
+        let src = Mem::default();
+        let p = publish(&src, &elf(1), "sim_lib", Some("1.0"), "linux-x86_64").unwrap();
+        assert!(p.dropped.is_empty());
+        publish(&src, &macho(1), "sim_lib", Some("1.0"), "macos-aarch64").unwrap();
+        let m = fetch_manifest(&src, "sim_lib").unwrap();
+        assert_eq!(m.version, "1.0");
+        assert_eq!(m.artifacts.len(), 2);
+        assert_eq!(CartridgeManifest::from_json(&m.to_json()).unwrap(), m);
+
+        let cache = tmp("resolve");
+        let r = resolve_library(&src, "sim_lib", "agent_cabi", "linux-x86_64", &cache).unwrap();
+        assert!(r.downloaded);
+        assert_eq!(fs::read(&r.path).unwrap(), elf(1));
+        assert!(r.path.starts_with(cache.join(&r.sha256)));
+        let again = resolve_library(&src, "sim_lib", "agent_cabi", "linux-x86_64", &cache).unwrap();
+        assert!(!again.downloaded);
+        // A tampered cache copy is re-fetched.
+        fs::write(&r.path, b"junk").unwrap();
+        let fixed = resolve_library(&src, "sim_lib", "agent_cabi", "linux-x86_64", &cache).unwrap();
+        assert!(fixed.downloaded);
+        assert_eq!(fs::read(&fixed.path).unwrap(), elf(1));
+
+        // A new version starts afresh.
+        let p2 = publish(&src, &elf(2), "sim_lib", Some("1.1"), "linux-x86_64").unwrap();
+        assert_eq!(p2.dropped, vec!["macos-aarch64".to_string()]);
+        let err = resolve_library(&src, "sim_lib", "p", "macos-aarch64", &cache).unwrap_err();
+        assert!(err.contains("no build for macos-aarch64"), "{err}");
+        assert!(err.contains("published: linux-x86_64"), "{err}");
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn clear_errors() {
+        let src = Mem::default();
+        let err = resolve_with(&spec("nope:p"), &src, &tmp("e")).unwrap_err();
+        assert!(err.contains("`nope` is not published"), "{err}");
+        assert!(err.contains("cartridge publish"), "{err}");
+
+        // Corrupt blob bytes are refused.
+        let p = publish(&src, &elf(3), "lib", None, "linux-x86_64").unwrap();
+        assert_eq!(p.manifest.version, "0");
+        src.put_object(&p.artifact.key, b"tampered").unwrap();
+        let err = resolve_library(&src, "lib", "p", "linux-x86_64", &tmp("c")).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+
+        // Wrong OS for the triple, or not a library.
+        let err = publish(&src, &macho(1), "lib", None, "linux-x86_64").unwrap_err();
+        assert!(err.contains("macos library"), "{err}");
+        assert!(publish(&src, b"hello!!!", "lib", None, "linux-x86_64").is_err());
+        assert!(publish(&src, &elf(1), "../x", None, "linux-x86_64").is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_non_blob_refs() {
+        let m = format!(
+            "{{\"schema\":1,\"name\":\"l\",\"version\":\"1\",\"artifacts\":{{\"linux-x86_64\":{{\"bucket\":null,\"key\":\"../etc\",\"sha256\":\"{}\",\"bytes\":1,\"kind\":\"other\"}}}}}}",
+            "a".repeat(64)
+        );
+        assert!(CartridgeManifest::from_json(&m).is_err());
+        assert!(CartridgeManifest::from_json("{\"schema\":2}").is_err());
+    }
+}

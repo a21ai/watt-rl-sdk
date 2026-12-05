@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+pub mod cartridge;
 mod champion_sync;
 mod control_client;
 mod dataset;

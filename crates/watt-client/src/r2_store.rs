@@ -101,6 +101,31 @@ impl ContentStore {
         self.put_bytes(&bytes, kind)
     }
 
+    /// The object at `key` (an absolute bucket key), `None` when there is none. No verification:
+    /// for small named objects (manifests); artifacts go through [`Self::get_bytes`].
+    ///
+    /// # Errors
+    /// Transport errors or an object larger than [`MAX_OBJECT_BYTES`].
+    pub fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.get_raw(key)
+    }
+
+    /// Write `bytes` at `key` (an absolute bucket key), replacing any object there; a
+    /// [`blob_key`] already holding an object of that size is left alone.
+    ///
+    /// # Errors
+    /// Upload failures.
+    pub fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        if key.starts_with("blobs/")
+            && self
+                .r2
+                .head_object_matches(&self.agent, key, bytes.len() as u64)
+        {
+            return Ok(());
+        }
+        self.r2.put_object(&self.agent, key, bytes)
+    }
+
     fn get_raw(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let url = self.r2.presign_url("GET", key, 900);
         match self.agent.get(&url).call() {

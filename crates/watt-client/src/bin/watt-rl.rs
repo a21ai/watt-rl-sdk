@@ -35,9 +35,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("tape map", "--tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']", "write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
-    ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
+    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]", "upload a built cartridge for one target triple (R2 credentials: WATT_R2_* / ~/.config/watt/r2.env): content-addressed blob plus cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}}; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
+    ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
-    ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
+    ("sim", "<project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
     ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec: the tape's, defaults to <dir>/spec.json; the champion reads it by field name with --champion-spec, default <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)"),
     ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
@@ -148,8 +149,12 @@ fn run(args: &[String]) -> Result<String, String> {
             Some("new") => cartridge_new(&rest[1..]),
             Some("check") if std::env::var_os(CHECK_CHILD).is_some() => check_child(&rest[1..]),
             Some("check") => cartridge_check(&rest[1..]),
+            Some("publish") => cartridge_publish(&rest[1..]),
             Some("sim") => sim(&rest[1..]),
-            _ => Err("usage: watt-rl cartridge new|check|sim ...; watt-rl cartridge --help".into()),
+            _ => Err(
+                "usage: watt-rl cartridge new|check|publish|sim ...; watt-rl cartridge --help"
+                    .into(),
+            ),
         },
         Some("bench") => bench(rest),
         Some("audit") => audit(rest),
@@ -4794,14 +4799,26 @@ fn bench(args: &[String]) -> Result<String, String> {
 /// parameter's `lo`, `center` and `hi` (rounded), or `--param0`. Action heads: each act's
 /// choices (each factor's for factored acts), in spec order.
 fn sim(args: &[String]) -> Result<String, String> {
-    let spec = load_spec(args)?;
+    let (spec, resolved) = match opt(args, "--cartridge") {
+        Some(_) => (load_spec(args)?, None),
+        None => {
+            let (spec, _) = spec_for_resolve(args)?;
+            let r = resolve_cartridge(&spec)?;
+            (spec, Some(r))
+        }
+    };
     let sim = spec
         .simulator
         .as_ref()
         .ok_or("the spec declares no simulator (ProjectSpec.simulator)")?;
-    let lib = opt(args, "--cartridge")
-        .ok_or("--cartridge <lib> (the simulator's ppo-cabi cdylib) is required")?;
-    let prefix = opt(args, "--prefix").unwrap_or_else(|| "watt_env".into());
+    let lib = match (&resolved, opt(args, "--cartridge")) {
+        (_, Some(l)) => l,
+        (Some(r), None) => r.path.display().to_string(),
+        (None, None) => return Err("--cartridge <lib> is required".into()),
+    };
+    let prefix = opt(args, "--prefix")
+        .or_else(|| resolved.as_ref().map(|r| r.prefix.clone()))
+        .unwrap_or_else(|| watt_client::cartridge::DEFAULT_PREFIX.into());
     let episodes: u32 = opt_num(args, "--episodes", 100)?;
     let max_steps: u32 = opt_num(args, "--max-steps", 10_000)?;
     let seed: u64 = opt_num(args, "--seed", 0)?;
@@ -4837,9 +4854,12 @@ fn sim(args: &[String]) -> Result<String, String> {
     let terms: Vec<String> = sim.reward_terms.iter().map(|t| js(t)).collect();
     let sizes: Vec<String> = act_sizes.iter().map(i32::to_string).collect();
     Ok(format!(
-        "{{\"simulator\":{},\"cartridge\":{},\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},{}\"levels\":[{}]}}",
+        "{{\"simulator\":{},\"cartridge\":{},{}\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},{}\"levels\":[{}]}}",
         js(&sim.name),
         js(&lib),
+        resolved
+            .as_ref()
+            .map_or(String::new(), |r| format!("\"resolved\":{},", resolved_json(r))),
         sizes.join(","),
         terms.join(","),
         param.map_or("null".into(), |p| js(&p.name)),
@@ -4873,6 +4893,8 @@ const CHECK_CHILD: &str = "WATT_RL_CHECK_CHILD";
 /// cartridge that panics (an abort across `extern "C"`) or crashes becomes a failing row with
 /// its panic message instead of killing the command. `{"pass", "checks": [..]}`.
 fn cartridge_check(args: &[String]) -> Result<String, String> {
+    let (args, resolved) = check_args(args)?;
+    let args = args.as_slice();
     let lib = pos(args, 0)?;
     let exe = std::env::current_exe().map_err(|e| format!("watt-rl: {e}"))?;
     let o = std::process::Command::new(exe)
@@ -4883,6 +4905,21 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("cartridge check: {e}"))?;
     let (mut rows, mut done, mut pass) = (Vec::new(), false, true);
+    if let Some(r) = &resolved {
+        rows.push(check_row(
+            "resolve",
+            true,
+            &format!(
+                "{} {} for {} (sha256 {}, {}), prefix {}",
+                r.library,
+                r.version,
+                r.triple,
+                &r.sha256[..12.min(r.sha256.len())],
+                if r.downloaded { "downloaded" } else { "cached" },
+                r.prefix
+            ),
+        ));
+    }
     let mut last = "load".to_string();
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         let Ok(v) = json::parse(line) else { continue };
@@ -4916,9 +4953,154 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         pass = false;
     }
     Ok(format!(
-        "{{\"cartridge\":{},\"pass\":{pass},\"checks\":[{}]}}",
+        "{{\"cartridge\":{},{}\"pass\":{pass},\"checks\":[{}]}}",
         js(lib),
+        resolved.as_ref().map_or(String::new(), |r| format!(
+            "\"resolved\":{},",
+            resolved_json(r)
+        )),
         rows.join(",")
+    ))
+}
+
+/// Whether a `cartridge check` / `sim` positional names a library file (the old form) rather
+/// than a project.
+fn is_lib_path(a: &str) -> bool {
+    a.contains('/')
+        || a.ends_with(std::env::consts::DLL_SUFFIX)
+        || a.ends_with(".so")
+        || a.ends_with(".dylib")
+        || std::path::Path::new(a).is_file()
+}
+
+/// The spec a cartridge resolves against: `--spec <file>`, else project `<p>`'s from Mission
+/// Control (`GET /v1/projects/{p}/spec?model=M`), saved under the cartridge cache so the check
+/// can read it. `(spec, its file)`.
+fn spec_for_resolve(args: &[String]) -> Result<(ProjectSpec, String), String> {
+    if let Some(path) = opt(args, "--spec") {
+        return Ok((load_spec(args)?, path));
+    }
+    let p = pos(args, 0).map_err(|_| {
+        "name a project (`<project> [--model M]`), --spec <spec.json>, or a built library"
+            .to_string()
+    })?;
+    let text = get(&format!("/v1/projects/{p}/spec{}", model_q(args)))?;
+    let spec = ProjectSpec::from_json(&text).map_err(|e| format!("{p} spec: {e}"))?;
+    if let Some(m) = opt(args, "--model").filter(|m| !spec.model.eq_ignore_ascii_case(m)) {
+        return Err(format!(
+            "Mission Control returned the spec of model `{}`, not `{m}`",
+            spec.model
+        ));
+    }
+    let dir = watt_client::cartridge::cache_dir().join("specs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("{p}-{}.json", spec.model).to_ascii_lowercase());
+    std::fs::write(&path, spec.to_json()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((spec, path.display().to_string()))
+}
+
+/// The spec's simulator library for this host (see `watt_client::cartridge`): read with R2
+/// credentials when set, else through Watt's presigned reads with the API key.
+fn resolve_cartridge(spec: &ProjectSpec) -> Result<watt_client::cartridge::Resolved, String> {
+    use watt_client::cartridge::{cache_dir, resolve_with, WattSource};
+    if spec.simulator.is_none() {
+        return Err("the spec declares no simulator (.simulator(\"<library>:<prefix>\"))".into());
+    }
+    let cache = cache_dir();
+    match watt_client::R2Config::from_env() {
+        Ok(r2) => resolve_with(spec, &watt_client::ContentStore::new(r2), &cache),
+        Err(_) => {
+            let cfg = WattConfig::from_env(Some("watt-rl")).map_err(|e| {
+                format!("resolving the simulator by name reads R2 (WATT_R2_*) or Watt (WATT_API_KEY): {e}; or pass --cartridge <lib>")
+            })?;
+            resolve_with(spec, &WattSource::new(&cfg, &spec.project), &cache).map_err(|e| {
+                format!("{e} (read through Watt's presigned reads; with R2 credentials set, WATT_R2_*, it reads R2 directly)")
+            })
+        }
+    }
+}
+
+fn resolved_json(r: &watt_client::cartridge::Resolved) -> String {
+    format!(
+        "{{\"library\":{},\"version\":{},\"triple\":{},\"sha256\":{},\"prefix\":{},\"path\":{},\"downloaded\":{}}}",
+        js(&r.library),
+        js(&r.version),
+        js(&r.triple),
+        js(&r.sha256),
+        js(&r.prefix),
+        js(&r.path.display().to_string()),
+        r.downloaded
+    )
+}
+
+/// `cartridge check`'s arguments for the probe: unchanged for `<lib>`; for `<project>` or a
+/// lone `--spec`, the resolved library first, plus `--spec` and `--prefix` unless given.
+fn check_args(
+    args: &[String],
+) -> Result<(Vec<String>, Option<watt_client::cartridge::Resolved>), String> {
+    let first = positional(args).first().map(|s| (*s).to_string());
+    if first.as_deref().is_some_and(is_lib_path) {
+        return Ok((args.to_vec(), None));
+    }
+    let (spec, spec_path) = spec_for_resolve(args)?;
+    let r = resolve_cartridge(&spec)?;
+    let mut out = vec![r.path.display().to_string()];
+    let mut dropped = first.is_none();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+        } else if a.starts_with("--") {
+            skip = !matches!(a.as_str(), "--json");
+        } else if !dropped && Some(a) == first.as_ref() {
+            dropped = true;
+            continue;
+        }
+        out.push(a.clone());
+    }
+    if opt(args, "--spec").is_none() {
+        out.extend(["--spec".into(), spec_path]);
+    }
+    if opt(args, "--prefix").is_none() {
+        out.extend(["--prefix".into(), r.prefix.clone()]);
+    }
+    Ok((out, Some(r)))
+}
+
+/// `cartridge publish <lib-path> --name <library> [--version V] [--triple T]`: upload one build
+/// and record it in the library's manifest (`watt_client::cartridge::publish`).
+fn cartridge_publish(args: &[String]) -> Result<String, String> {
+    let path = pos(args, 0)?;
+    let name = opt(args, "--name").ok_or(
+        "--name <library> is required (the `<library>` of .simulator(\"<library>:<prefix>\"))",
+    )?;
+    let triple = opt(args, "--triple").unwrap_or_else(watt_client::cartridge::host_triple);
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let r2 = watt_client::R2Config::from_env().map_err(|e| {
+        format!(
+            "cartridge publish writes R2 directly: set WATT_R2_* or ~/.config/watt/r2.env ({e})"
+        )
+    })?;
+    let store = watt_client::ContentStore::new(r2);
+    let p = watt_client::cartridge::publish(
+        &store,
+        &bytes,
+        &name,
+        opt(args, "--version").as_deref(),
+        &triple,
+    )?;
+    let list = |v: Vec<&String>| v.iter().map(|t| js(t)).collect::<Vec<_>>().join(",");
+    Ok(format!(
+        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}]}}",
+        js(&name),
+        js(&p.manifest.version),
+        js(&p.triple),
+        js(&p.artifact.key),
+        js(&p.artifact.sha256),
+        p.artifact.bytes,
+        js(&watt_client::cartridge::manifest_key(&name)),
+        list(p.manifest.artifacts.keys().collect()),
+        list(p.dropped.iter().collect())
     ))
 }
 

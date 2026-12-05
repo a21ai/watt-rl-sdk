@@ -326,11 +326,13 @@ watt-rl export --tape <dir> --spec <spec.json> [--sample N (10) | --all] [--form
     N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot
 watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics
-watt-rl cartridge check <lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
-    load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
+watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
+    load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
+    upload a built cartridge for one target triple (R2 credentials: WATT_R2_* / ~/.config/watt/r2.env): content-addressed blob plus cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}}; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
 watt-rl cartridge sim (same as sim)
     an alias for sim
-watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
+watt-rl sim <project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
     run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
 watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]
     replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG
@@ -461,8 +463,10 @@ real outcomes only). The CLI writes and checks everything but the dynamics:
 watt-rl cartridge new acme-amm          # crate: cdylib, one CartridgeMultiEnv, export_cabi_env!, tests
 cd acme-amm && cargo test               # edit src/lib.rs: OBS_DIM, ACT_SIZES, create / reset / step_ext
 cargo build --release                   # target/release/libacme_amm.dylib (.so on Linux)
-watt-rl cartridge check target/release/libacme_amm.dylib --spec ../acme/tape/spec.json
-watt-rl cartridge sim --spec ../acme/tape/spec.json --cartridge target/release/libacme_amm.dylib
+watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
+    load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
+    upload a built cartridge for one target triple (R2 credentials: WATT_R2_* / ~/.config/watt/r2.env): content-addressed blob plus cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}}; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
 ```
 
 `cartridge check` prints a pass/fail table and exits 1 on a fail: the four `watt_env_*`
@@ -472,6 +476,34 @@ symbols; per curriculum level (`param0` = the spec's first curriculum parameter'
 replaying bit for bit. It runs the cartridge in a child process, so a panic in `step` is a
 failing `aborted` row with the panic message. The project declares the cartridge with
 `.act(..).simulator("acme-amm").reward_terms(&[..]).curriculum("level", center, lo, hi)`.
+
+**Published cartridges** (no local build). A simulator named `<library>:<prefix>` in the spec
+(`.simulator("acme_sim:amm_cabi")`: the library, then its C-ABI symbol prefix; no `:` means
+`watt_env`) resolves by name. The library's CI publishes each build once per target triple
+(`<os>-<arch>`: `linux-x86_64`, `macos-aarch64`, ...) with R2 credentials:
+
+```sh
+watt-rl cartridge publish target/release/libacme_sim.so --name acme_sim --version 1.4.0
+```
+
+That uploads the bytes content-addressed (`blobs/sha256/<sha256>`) and records them in
+`cartridges/acme_sim/manifest.json`:
+`{"schema":1,"name":"acme_sim","version":"1.4.0","published_ms":..,"artifacts":{"linux-x86_64":{"key":"blobs/sha256/..","sha256":"..","bytes":..,"kind":"other",..}}}`.
+Publish every triple with the same `--version`; a new version drops the older builds of the
+other triples (`--triple T` publishes a build made for another host). Then anyone checks or
+simulates the project's simulator by project name:
+
+```sh
+watt-rl cartridge check acme --model Amm    # spec from Mission Control, build for this host
+watt-rl sim acme --model Amm                # or --spec spec.json; --cartridge <lib> still works
+```
+
+The build is downloaded, size- and sha256-verified, and cached in `~/.cache/watt/cartridges/<sha256>/`
+(`$WATT_CARTRIDGE_CACHE` or `$XDG_CACHE_HOME` move it). Reads use R2 credentials when set, else
+Watt's presigned reads with the API key. Errors name what is missing: an unpublished library,
+or no build for this triple (with the triples that are published). Trainers resolve the same
+way: `watt_client::cartridge::resolve(&spec, &store)` returns the verified library path and
+the prefix to `dlopen` with.
 
 **Try** (`try <project> [--model M] --outcome 'name=<query>' [--reward 'act=<query>']`, operator
 key) trains on an edited copy of the project's spec: it fetches the spec Watt has, replaces that

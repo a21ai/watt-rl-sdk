@@ -589,112 +589,117 @@ impl R2ChampionWatcher {
             DatasetTransport::WattPresign {
                 presign_url,
                 auth_header,
-            } => self.fetch_keyless_opt(presign_url, auth_header, key, absolute),
+            } => keyless_get(
+                &self.agent,
+                &self.project,
+                presign_url,
+                auth_header,
+                key,
+                absolute,
+            ),
         }
     }
+}
 
-    fn fetch_keyless_opt(
-        &self,
-        presign_url: &str,
-        auth_header: &str,
-        key: &str,
-        absolute: bool,
-    ) -> Result<Option<Vec<u8>>, String> {
-        // Primary contract: POST {base_url}/v1/datasets/presign-get
-        //   { "project": "<project>", "keys": ["<key>"] }
-        //   -> { "objects": [{"key": "...", "get_url": "..."}] } (or "urls" map / "url").
-        let presign_get_url = presign_get_endpoint(presign_url);
-        let req = PresignGetBatchReq {
-            project: &self.project,
-            keys: &[key],
-            absolute,
-        };
-        let body = serde_json::to_string(&req)
-            .map_err(|e| format!("champion presign-get encode failed: {e}"))?;
+/// A presigned GET through Watt (`WATT_API_KEY`): `key` under `<project>/`, or an absolute
+/// fleet-bucket key. `None`: no such object.
+pub(crate) fn keyless_get(
+    agent: &ureq::Agent,
+    project: &str,
+    presign_url: &str,
+    auth_header: &str,
+    key: &str,
+    absolute: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    // Primary contract: POST {base_url}/v1/datasets/presign-get
+    //   { "project": "<project>", "keys": ["<key>"] }
+    //   -> { "objects": [{"key": "...", "get_url": "..."}] } (or "urls" map / "url").
+    let presign_get_url = presign_get_endpoint(presign_url);
+    let req = PresignGetBatchReq {
+        project,
+        keys: &[key],
+        absolute,
+    };
+    let body = serde_json::to_string(&req)
+        .map_err(|e| format!("champion presign-get encode failed: {e}"))?;
 
-        match self
-            .agent
-            .post(&presign_get_url)
-            .set("Authorization", auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&body)
-        {
-            Ok(resp) => {
-                let parsed: PresignGetBatchResp = resp
-                    .into_json()
-                    .map_err(|e| format!("champion presign-get json decode failed: {e}"))?;
-                let get_url = parsed
-                    .objects
-                    .into_iter()
-                    .find(|o| o.key == key)
-                    .and_then(|o| o.get_url.or(o.url))
-                    .or_else(|| parsed.urls.get(key).cloned())
-                    .or(parsed.get_url)
-                    .or(parsed.url)
-                    .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
-                get_bytes_with_retry(&self.agent, &get_url, &format!("R2 presigned GET {key}"))
-            }
-            Err(ureq::Error::Status(404, _)) => {
-                // Fallback: GET {presign_url}?project=<p>&key=<k> (supports JSON url, 302 redirect,
-                // or direct 200 byte stream; 404 means object does not exist).
-                self.fetch_keyless_get_fallback(presign_url, auth_header, key)
-            }
-            Err(ureq::Error::Status(405, _)) => {
-                self.fetch_keyless_get_fallback(presign_url, auth_header, key)
-            }
-            Err(e) => Err(format_ureq_error("champion presign-get request failed", e)),
+    match agent
+        .post(&presign_get_url)
+        .set("Authorization", auth_header)
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+    {
+        Ok(resp) => {
+            let parsed: PresignGetBatchResp = resp
+                .into_json()
+                .map_err(|e| format!("champion presign-get json decode failed: {e}"))?;
+            let get_url = parsed
+                .objects
+                .into_iter()
+                .find(|o| o.key == key)
+                .and_then(|o| o.get_url.or(o.url))
+                .or_else(|| parsed.urls.get(key).cloned())
+                .or(parsed.get_url)
+                .or(parsed.url)
+                .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
+            get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"))
         }
+        Err(ureq::Error::Status(404, _)) => {
+            // Fallback: GET {presign_url}?project=<p>&key=<k> (supports JSON url, 302 redirect,
+            // or direct 200 byte stream; 404 means object does not exist).
+            keyless_get_fallback(agent, project, presign_url, auth_header, key)
+        }
+        Err(ureq::Error::Status(405, _)) => {
+            keyless_get_fallback(agent, project, presign_url, auth_header, key)
+        }
+        Err(e) => Err(format_ureq_error("champion presign-get request failed", e)),
     }
+}
 
-    fn fetch_keyless_get_fallback(
-        &self,
-        presign_url: &str,
-        auth_header: &str,
-        key: &str,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let url = format!(
-            "{presign_url}?project={}&key={}",
-            pct_encode_query(&self.project),
-            pct_encode_query(key)
-        );
-        match self
-            .agent
-            .get(&url)
-            .set("Authorization", auth_header)
-            .call()
-        {
-            Ok(resp) => {
-                let is_json = resp
-                    .header("Content-Type")
-                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-                let mut buf = Vec::new();
-                resp.into_reader()
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("read presign fallback body: {e}"))?;
-                if is_json {
-                    if let Ok(parsed) = serde_json::from_slice::<PresignGetBatchResp>(&buf) {
-                        if let Some(get_url) = parsed
-                            .objects
-                            .into_iter()
-                            .find(|o| o.key == key)
-                            .and_then(|o| o.get_url.or(o.url))
-                            .or_else(|| parsed.urls.get(key).cloned())
-                            .or(parsed.get_url)
-                            .or(parsed.url)
-                        {
-                            return get_bytes_with_retry(
-                                &self.agent,
-                                &get_url,
-                                &format!("R2 presigned GET {key}"),
-                            );
-                        }
+fn keyless_get_fallback(
+    agent: &ureq::Agent,
+    project: &str,
+    presign_url: &str,
+    auth_header: &str,
+    key: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let url = format!(
+        "{presign_url}?project={}&key={}",
+        pct_encode_query(project),
+        pct_encode_query(key)
+    );
+    match agent.get(&url).set("Authorization", auth_header).call() {
+        Ok(resp) => {
+            let is_json = resp
+                .header("Content-Type")
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read presign fallback body: {e}"))?;
+            if is_json {
+                if let Ok(parsed) = serde_json::from_slice::<PresignGetBatchResp>(&buf) {
+                    if let Some(get_url) = parsed
+                        .objects
+                        .into_iter()
+                        .find(|o| o.key == key)
+                        .and_then(|o| o.get_url.or(o.url))
+                        .or_else(|| parsed.urls.get(key).cloned())
+                        .or(parsed.get_url)
+                        .or(parsed.url)
+                    {
+                        return get_bytes_with_retry(
+                            agent,
+                            &get_url,
+                            &format!("R2 presigned GET {key}"),
+                        );
                     }
                 }
-                Ok(Some(buf))
             }
-            Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(e) => Err(format_ureq_error("champion presign GET fallback failed", e)),
+            Ok(Some(buf))
         }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(format_ureq_error("champion presign GET fallback failed", e)),
     }
 }
 
