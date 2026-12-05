@@ -270,74 +270,6 @@ fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[
     (used > 0.0).then(|| out.map(|v| v.into_iter().map(|x| x / used).collect()))
 }
 
-/// The pooled-SNIPS bars of an act head whose every origin carries the candidate's
-/// [`ImportanceSums`] (module docs); `None` otherwise (the per-origin deltas then).
-fn pooled_bars(o: &OutcomeEval, shared: bool) -> Option<Vec<Bar>> {
-    let r = &o.origins;
-    if r.is_empty() || r.iter().any(|x| x.candidate_is.is_empty()) {
-        return None;
-    }
-    let lo = r
-        .iter()
-        .filter_map(|x| x.reward_min)
-        .fold(f64::INFINITY, f64::min);
-    let hi = r
-        .iter()
-        .filter_map(|x| x.reward_max)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let (lo, hi) = if lo <= hi {
-        (lo, hi)
-    } else {
-        (f64::NEG_INFINITY, f64::INFINITY)
-    };
-    let side = |f: fn(&RollingOrigin) -> &[ImportanceSums]| {
-        let b: Vec<&[ImportanceSums]> = r.iter().map(f).collect();
-        pseudo_values(&b, lo, hi)
-    };
-    let cand = side(|x| &x.candidate_is)?;
-    let vs = |who, inc: Option<[Vec<f64>; 2]>| {
-        let [il, iu] = inc.unwrap_or_else(|| [Vec::new(), Vec::new()]);
-        let d = |c: &[f64], i: &[f64]| c.iter().zip(i).map(|(c, i)| c - i).collect();
-        Bar {
-            who,
-            lower: d(&cand[0], &iu),
-            upper: d(&cand[1], &il),
-        }
-    };
-    let mut bars = Vec::new();
-    if shared {
-        // A champion score without its sums (an older writer): that bar stays per-origin.
-        bars.push(
-            if r.iter()
-                .all(|x| x.champion.is_none() || !x.champion_is.is_empty())
-            {
-                vs("champion", side(|x| &x.champion_is))
-            } else {
-                paired_bar(o, "champion", |x| x.champion)
-            },
-        );
-    }
-    if o.live.is_some() || r.iter().any(|x| x.live.is_some()) {
-        let live: Vec<Vec<ImportanceSums>> = r
-            .iter()
-            .map(|x| match (x.live_is.is_empty(), x.live) {
-                (false, _) => x.live_is.clone(),
-                (true, Some(v)) => vec![ImportanceSums {
-                    n: x.rows,
-                    sw: x.rows as f64,
-                    sw2: x.rows as f64,
-                    swr: v * x.rows as f64,
-                    unsupported: 0,
-                }],
-                (true, None) => Vec::new(),
-            })
-            .collect();
-        let b: Vec<&[ImportanceSums]> = live.iter().map(Vec::as_slice).collect();
-        bars.push(vs("live", pseudo_values(&b, lo, hi)));
-    }
-    Some(bars)
-}
-
 /// The per-origin paired deltas `candidate - side` over the origins where both are scored.
 fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Option<f64>) -> Bar {
     let d: Vec<f64> = o
@@ -356,24 +288,80 @@ fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Op
 /// (`shared`), live wherever live is scored; empty when the head has no bar at all (no
 /// champion head, no live). Each incumbent is judged on its own: a per-origin
 /// `max(champion, live)` would bias the bar upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so
-/// the noisier the blocks).
+/// the noisier the blocks). An act head whose every origin carries the candidate's
+/// [`ImportanceSums`] is judged on the pooled SNIPS (module docs), else per origin.
 fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
-    let scored = o.champion.is_some() || o.origins.iter().any(|r| r.champion.is_some());
+    let r = &o.origins;
+    let scored = o.champion.is_some() || r.iter().any(|r| r.champion.is_some());
     let shared = scored
         || (eval.champion_sha256.is_some()
             && eval
                 .champion_heads
                 .as_ref()
                 .is_none_or(|h| h.contains(&o.name)));
-    if let Some(bars) = pooled_bars(o, shared) {
-        return (bars, shared);
-    }
+    let lo = r
+        .iter()
+        .filter_map(|x| x.reward_min)
+        .fold(f64::INFINITY, f64::min);
+    let hi = r
+        .iter()
+        .filter_map(|x| x.reward_max)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (lo, hi) = if lo <= hi {
+        (lo, hi)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    let side = |f: fn(&RollingOrigin) -> &[ImportanceSums]| {
+        let b: Vec<&[ImportanceSums]> = r.iter().map(f).collect();
+        pseudo_values(&b, lo, hi)
+    };
+    let cand = (!r.is_empty() && r.iter().all(|x| !x.candidate_is.is_empty()))
+        .then(|| side(|x| &x.candidate_is))
+        .flatten();
+    let vs = |cand: &[Vec<f64>; 2], who, inc: Option<[Vec<f64>; 2]>| {
+        let [il, iu] = inc.unwrap_or_else(|| [Vec::new(), Vec::new()]);
+        let d = |c: &[f64], i: &[f64]| c.iter().zip(i).map(|(c, i)| c - i).collect();
+        Bar {
+            who,
+            lower: d(&cand[0], &iu),
+            upper: d(&cand[1], &il),
+        }
+    };
     let mut bars = Vec::new();
     if shared {
-        bars.push(paired_bar(o, "champion", |r| r.champion));
+        // A champion score without its sums (an older writer): that bar stays per-origin.
+        bars.push(match &cand {
+            Some(c)
+                if r.iter()
+                    .all(|x| x.champion.is_none() || !x.champion_is.is_empty()) =>
+            {
+                vs(c, "champion", side(|x| &x.champion_is))
+            }
+            _ => paired_bar(o, "champion", |x| x.champion),
+        });
     }
-    if o.live.is_some() || o.origins.iter().any(|r| r.live.is_some()) {
-        bars.push(paired_bar(o, "live", |r| r.live));
+    if o.live.is_some() || r.iter().any(|x| x.live.is_some()) {
+        let Some(c) = &cand else {
+            bars.push(paired_bar(o, "live", |x| x.live));
+            return (bars, shared);
+        };
+        let live: Vec<Vec<ImportanceSums>> = r
+            .iter()
+            .map(|x| match (x.live_is.is_empty(), x.live) {
+                (false, _) => x.live_is.clone(),
+                (true, Some(v)) => vec![ImportanceSums {
+                    n: x.rows,
+                    sw: x.rows as f64,
+                    sw2: x.rows as f64,
+                    swr: v * x.rows as f64,
+                    unsupported: 0,
+                }],
+                (true, None) => Vec::new(),
+            })
+            .collect();
+        let b: Vec<&[ImportanceSums]> = live.iter().map(Vec::as_slice).collect();
+        bars.push(vs(c, "live", pseudo_values(&b, lo, hi)));
     }
     (bars, shared)
 }
