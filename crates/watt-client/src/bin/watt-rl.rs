@@ -591,9 +591,13 @@ fn status(args: &[String]) -> Result<String, String> {
         })
         .unwrap_or_default();
     // The planner gate (which ranker plans, and whether Meta beats the heuristic per head).
-    let planner = get(&format!("/v1/projects/{p}/planner{}", model_q(args)))
-        .ok()
-        .filter(|t| t.trim_start().starts_with('{'));
+    let project = json::parse(&v).ok();
+    let planner = get(&format!(
+        "/v1/projects/{p}/planner{}",
+        planner_q(args, p, project.as_ref())
+    ))
+    .ok()
+    .filter(|t| t.trim_start().starts_with('{'));
     let mut extra = Vec::new();
     if !lines.is_empty() {
         let items: Vec<String> = lines.iter().map(|l| js(l)).collect();
@@ -1008,6 +1012,24 @@ fn model_q(args: &[String]) -> String {
     opt(args, "--model").map_or_else(String::new, |m| format!("?model={m}"))
 }
 
+/// `?model=` for `/planner`: `--model`, else project `p`'s own model, so `status` and `planner`
+/// read the same planner state (MC's `/planner` without a model is the fleet default).
+fn planner_q(args: &[String], p: &str, project: Option<&Value>) -> String {
+    let fetched;
+    let project = match project {
+        Some(v) => Some(v),
+        None => {
+            fetched = get(&format!("/v1/projects/{p}"))
+                .ok()
+                .and_then(|t| json::parse(&t).ok());
+            fetched.as_ref()
+        }
+    };
+    opt(args, "--model")
+        .or_else(|| project.and_then(|v| field(v, "model")).and_then(scalar))
+        .map_or_else(String::new, |m| format!("?model={m}"))
+}
+
 /// The ledger rows of a project (wire JSON). The text form shows why failed jobs failed.
 fn runs(args: &[String]) -> Result<String, String> {
     let rows = parse_ledger_rows(&get(&format!(
@@ -1203,7 +1225,10 @@ fn compare(args: &[String]) -> Result<String, String> {
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let Some(ranker) = opt(args, "--set").or_else(|| opt(args, "--use")) else {
-        let gate = get(&format!("/v1/projects/{p}/planner{}", model_q(args)))?;
+        let gate = get(&format!(
+            "/v1/projects/{p}/planner{}",
+            planner_q(args, p, None)
+        ))?;
         return Ok(with_fields(
             &gate,
             &[
