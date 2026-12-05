@@ -28,12 +28,20 @@
 //! `dataset_span_ms` is a number slot. No hand factor and no "changed" flag: hardware and
 //! context effects are the model's to learn.
 //!
+//! Every event also carries its run's config knobs binned as the choices of a factored config
+//! act: `pick_<knob>` (one category per knob, the `Pick*` enums below: the bins, declared once
+//! here and carried into the spec as the fields' variants, each variant naming its value,
+//! [`watt_rl_sdk::meta_rank::choice_value`]). Binning
+//! ([`watt_rl_sdk::meta_rank::bin_knob`]) and decoding (`meta_rank::propose`) read the
+//! variants from the spec, never a list of their own.
+//!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
 //! Control needs no facade); [`Run`] is its [`RunRecord`] as a derived event.
 
 use crate::{Category, Event};
 pub use watt_rl_sdk::meta_rank::{meta_scores, ranker};
 use watt_rl_sdk::meta_rank::{records, RunRecord};
+use watt_rl_sdk::schema::meta::ConfigFeatures;
 use watt_rl_sdk::wire::LedgerRow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
@@ -85,6 +93,87 @@ pub enum NextConfig {
     SameMoreEpochs,
     MoeOn,
     SwaOff,
+}
+
+// The factored config act's bins (`pick_<knob>`). The product of their sizes is the act's
+// joint choice count, at most `spec::MAX_JOINT_CHOICES` (2^16; here 3·7·5·3·3·5·3·2·2 =
+// 56 700).
+// Chosen to cover the live ledger and the derived recipe's range: arch the trainer's three;
+// hidden the recipe's 64..=512 (live 64, 96, 128, 192, 256, 352, 512; 352 bins to 384); layers
+// 1..=8 (live 1..=5, the recipe 4/6/8); epochs and lr the live ladders (20/40/60;
+// 9e-4/1.8e-3/3.6e-3, factor 2 around the default); MoE experts off/2/4/8/16 (live 4, the
+// recipe 4/8; top-k stays 2); SWA off or every 2/4 layers (live 4); distill off/on; simulator
+// training (`--sim`) off/on.
+
+/// `pick_arch`: the trainer's backbone (`auto` derives the recipe, MoE and SWA its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickArch {
+    MinGru,
+    DeltaNet,
+    Auto,
+}
+/// `pick_hidden`: hidden width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickHidden {
+    H64,
+    H96,
+    H128,
+    H192,
+    H256,
+    H384,
+    H512,
+}
+/// `pick_layers`: layer count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickLayers {
+    L1,
+    L2,
+    L4,
+    L6,
+    L8,
+}
+/// `pick_epochs`: training epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickEpochs {
+    E20,
+    E40,
+    E60,
+}
+/// `pick_lr`: learning rate (`Lr18e4` = 1.8e-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickLr {
+    Lr9e4,
+    Lr18e4,
+    Lr36e4,
+}
+/// `pick_moe_experts`: sparse MoE experts (`Moe0` = off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickMoe {
+    Moe0,
+    Moe2,
+    Moe4,
+    Moe8,
+    Moe16,
+}
+/// `pick_attn_every`: one sliding-window-attention layer every N layers (`Swa0` = off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickSwa {
+    Swa0,
+    Swa2,
+    Swa4,
+}
+/// `pick_distill`: distilled from the champion's checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickDistill {
+    Off,
+    On,
+}
+
+/// `pick_sim`: simulator training after the supervised pass (`wt02.sim`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickSim {
+    Off,
+    On,
 }
 
 /// `#[watt(target)]` (on the tape for labels and live paths, no model input column,
@@ -145,7 +234,8 @@ pub struct Run {
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     #[watt(target)]
     pub propensity: Option<f64>,
-    /// The config change from the model's previous run (the `next_config` act's choice).
+    /// The config change from the model's previous run: an input, kept for history (the old
+    /// menu act's choice; `next_config` is factored over the `pick_*` fields now).
     pub next: Option<NextConfig>,
     /// On a job's verdict event, its lockbox margin over the incumbent: the min over its
     /// judged (not failed, not tied) rows of `score` minus the rescored incumbent (else the
@@ -190,6 +280,25 @@ pub struct Run {
     /// [`watt_rl_sdk::meta_rank::CONTEXT_DIM`] wide, an absent identifier's block `0`.
     #[watt(text)]
     pub context: (f32, Vec<i8>),
+    /// The run's config knobs as the factored `next_config` act's choices (module docs): each
+    /// the nearest bin of its knob, `None` for a run without a parsed job. Appended last: the
+    /// other slots never move. As an act's choice fields they are masked out of the model input
+    /// at the decision (`RunStarted`).
+    pub pick_arch: Option<PickArch>,
+    pub pick_hidden: Option<PickHidden>,
+    pub pick_layers: Option<PickLayers>,
+    pub pick_epochs: Option<PickEpochs>,
+    pub pick_lr: Option<PickLr>,
+    pub pick_moe_experts: Option<PickMoe>,
+    pub pick_attn_every: Option<PickSwa>,
+    pub pick_distill: Option<PickDistill>,
+    pub pick_sim: Option<PickSim>,
+}
+
+/// The bin of `f`'s `knob` among `C`'s variants ([`watt_rl_sdk::meta_rank::bin_knob`]).
+fn pick<C: Category>(f: &ConfigFeatures, knob: &str) -> Option<C> {
+    let i = watt_rl_sdk::meta_rank::bin_knob(C::VARIANTS, f, knob)?;
+    C::from_index(u16::try_from(i).ok()?)
 }
 
 /// The variant of `C` named `name` (a [`RunRecord`] category), else `other`.
@@ -199,6 +308,7 @@ fn cat<C: Category>(name: &str, other: C) -> C {
 
 impl From<&RunRecord> for Run {
     fn from(r: &RunRecord) -> Self {
+        let f = r.features();
         Self {
             entity: r.entity.clone(),
             model: r.model.clone(),
@@ -237,6 +347,15 @@ impl From<&RunRecord> for Run {
             trainer_build: r.trainer_build.clone(),
             simulator: r.simulator.clone(),
             context: (watt_rl_sdk::meta_rank::CONTEXT_SCALE, r.context_embedding()),
+            pick_arch: pick(&f, "arch"),
+            pick_hidden: pick(&f, "hidden"),
+            pick_layers: pick(&f, "layers"),
+            pick_epochs: pick(&f, "epochs"),
+            pick_lr: pick(&f, "lr"),
+            pick_moe_experts: pick(&f, "moe_experts"),
+            pick_attn_every: pick(&f, "attn_every"),
+            pick_distill: pick(&f, "distill"),
+            pick_sim: pick(&f, "sim"),
         }
     }
 }

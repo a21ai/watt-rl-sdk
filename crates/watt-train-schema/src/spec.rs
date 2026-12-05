@@ -307,6 +307,10 @@ wire_object! {
     }
 }
 
+/// Most joint choices a factored act may have (the product of its factors' choice counts):
+/// the joint choice is one mixed-radix `u16` index (`act_value`, the champion rescore).
+pub const MAX_JOINT_CHOICES: usize = 1 << 16;
+
 impl ActDef {
     /// Outputs of the act's head: `choices.len()`, or the sum over factors.
     #[must_use]
@@ -527,6 +531,21 @@ impl ProjectSpec {
             } else {
                 for f in &a.factors {
                     check_choices(&a.name, &f.field, &f.choices)?;
+                }
+                // The joint choice is one mixed-radix `u16` index (`act_value`, rescore).
+                let joint = a
+                    .factors
+                    .iter()
+                    .try_fold(1usize, |n, f| n.checked_mul(f.choices.len()));
+                if joint.is_none_or(|n| n > MAX_JOINT_CHOICES) {
+                    return Err(err(
+                        "acts",
+                        format!(
+                            "`{}`: the product of the factors' choice counts must be at most \
+                             {MAX_JOINT_CHOICES} (the joint choice is one u16 index)",
+                            a.name
+                        ),
+                    ));
                 }
             }
             names.push(&a.name);
@@ -1625,6 +1644,14 @@ pub(crate) mod tests {
         let mut b = s.clone();
         b.acts[1].factors[0].choices = vec!["Fax".into()];
         assert!(msg(b).contains("variants"));
+        // The joint choice must fit one u16 index: 2^16 joint choices pass, one more factor
+        // of 2 does not.
+        let mut b = s.clone();
+        b.acts[1].factors = vec![b.acts[1].factors[0].clone(); 16];
+        b.validate().unwrap();
+        let two = b.acts[1].factors[0].clone();
+        b.acts[1].factors.push(two);
+        assert!(msg(b).contains("at most 65536"));
         let mut b = s.clone();
         b.ranks[0].candidate = "Nope".into();
         assert!(msg(b).contains("unknown event kind"));

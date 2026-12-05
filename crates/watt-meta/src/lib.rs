@@ -16,13 +16,22 @@
 //! a model's last run included), and its decision point has seen no sibling's verdict, margin,
 //! `Beat` or curve. A run whose verdict is not in yet has no `RunEnded`: unlabelled (censored).
 
-use watt::ledger::{Kind, NextConfig, Run};
-use watt::{ms, occurs, value, Project};
+use watt::ledger::{
+    Kind, PickArch, PickDistill, PickEpochs, PickHidden, PickLayers, PickLr, PickMoe, PickSim,
+    PickSwa, Run,
+};
+use watt::{factor, ms, occurs, value, Category, Project};
 
 /// Per run (its window ends at its own `RunEnded`): did its candidate beat the incumbent on
-/// the lockbox, by what margin, and which config change to try next. The act is scored off-policy
-/// (IPS) on the runs an exploring planner logged a `propensity` for; the others carry no
-/// propensity and add nothing to its value.
+/// the lockbox, by what margin, and which config to train next.
+///
+/// `next_config` is a factored act over the raw config knobs, one factor each (arch, hidden,
+/// layers, epochs, lr, MoE experts, SWA, distill, simulator training), so Meta learns which combinations win
+/// instead of picking from a 5-way change menu. The choices are the `watt::ledger::Pick*`
+/// bins (carried in the spec as data; each run's `pick_<knob>` is its own knob's nearest bin)
+/// and the reward is the run's Elo gain. It is scored off-policy (joint IPS over the
+/// factors, the mixed-radix joint choice) with the planner's logged joint `propensity`;
+/// `watt_rl_sdk::meta_rank::propose` samples it for the planner and returns that propensity.
 ///
 /// `beats_incumbent` replaced `promoted` (about 1 run in 60 promotes, so its lockbox held no
 /// positive and the head could not be judged). A job beats when every judged (not failed, not
@@ -47,7 +56,23 @@ use watt::{ms, occurs, value, Project};
 /// `explore(0.3)`: the planner's sweep epsilon, read from the spec (`explore_eps`).
 #[must_use]
 pub fn project(runs: &[Run]) -> Project<&[Run]> {
-    use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    fn all<C: Category>() -> Vec<C> {
+        (0..C::VARIANTS.len())
+            .filter_map(|i| C::from_index(u16::try_from(i).ok()?))
+            .collect()
+    }
+    // `arch` first: `propose` samples in this order and MoE / SWA collapse under `auto`.
+    let factors = [
+        factor("pick_arch", &all::<PickArch>()),
+        factor("pick_hidden", &all::<PickHidden>()),
+        factor("pick_layers", &all::<PickLayers>()),
+        factor("pick_epochs", &all::<PickEpochs>()),
+        factor("pick_lr", &all::<PickLr>()),
+        factor("pick_moe_experts", &all::<PickMoe>()),
+        factor("pick_attn_every", &all::<PickSwa>()),
+        factor("pick_distill", &all::<PickDistill>()),
+        factor("pick_sim", &all::<PickSim>()),
+    ];
     Project::new("watt-meta", "Meta")
         .events(runs)
         .outcome(
@@ -72,11 +97,10 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
                 .at(Kind::RunStarted)
                 .live("heuristic_margin"),
         )
-        .act(
+        .factored_act(
             "next_config",
             Kind::RunStarted,
-            "next",
-            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            &factors,
             value("elo_delta").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")

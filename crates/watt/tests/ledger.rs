@@ -715,6 +715,9 @@ fn fnv_bits(h: u64, bits: impl IntoIterator<Item = u64>) -> u64 {
         .fold(h, |h, b| (h ^ b).wrapping_mul(0x0100_0000_01b3))
 }
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+/// Slots of the `pick_*` choice fields appended last to `Run` (the factored `next_config`
+/// act's bins: 3 + 7 + 5 + 3 + 3 + 5 + 3 + 2 + 2).
+const PICK_SLOTS: usize = 33;
 
 #[test]
 fn meta_scores_rank_candidates_with_a_champion() {
@@ -777,7 +780,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// so every run is its model's entity, as before).
 /// Re-pinned again (from first bits 13_848_445_587_529_138_176.., fnv 0x9cc5_3796_a3cf_f60d) by
 /// the `RunEnded` kind (a tenth kind, so a new champion from `synthetic_champion`) and its
-/// event closing every run in the replayed history.
+/// event closing every run in the replayed history. Re-pinned again (from first bits
+/// 13_848_402_822_539_771_904.., fnv 0xcfb2_d022_83cf_f60d) by the `sim` slot and the appended
+/// `pick_*` choice slots of the factored `next_config` act (a wider event, a new champion).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -798,13 +803,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_848_402_822_539_771_904,
-            13_848_275_309_255_720_960,
-            13_848_786_693_831_786_496,
-            13_848_389_605_851_660_288
+            13_834_976_795_574_665_216,
+            13_835_407_243_639_521_280,
+            13_838_145_811_424_215_040,
+            13_839_526_988_081_004_544
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xcfb2_d022_83cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0xab67_8400_63cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -904,7 +909,9 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // Then from (1413, 0x8291_5188_0954_44f2) by the appended `dataset_span_ms` slot (0 here:
     // the synthetic ledger has no run context); with it dropped the old pin still holds.
     // Then from (1413, 0xf667_5e2f_3626_31f2) by the appended `sim` bool slot (false here: no
-    // synthetic job trains with `--sim`); with it dropped the old pin still holds.
+    // synthetic job trains with `--sim`); with it dropped the old pin still holds. Then from
+    // (1413, 0xe59d_489d_26ab_42b2) by the appended `pick_*` choice slots of the factored
+    // `next_config` act (PICK_SLOTS wide): with them dropped the old pins still hold.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -914,9 +921,15 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xe59d_489d_26ab_42b2));
-    assert_eq!((ev.len(), pin(&ev, 1)), (1413, 0xf667_5e2f_3626_31f2));
-    assert_eq!((ev.len(), pin(&ev, 2)), (1413, 0x8291_5188_0954_44f2));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0xb3da_ba11_b1fb_8d72));
+    let old_pins = [
+        0xe59d_489d_26ab_42b2,
+        0xf667_5e2f_3626_31f2,
+        0x8291_5188_0954_44f2,
+    ];
+    for (drop, old) in (PICK_SLOTS..).zip(old_pins) {
+        assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
+    }
     let unended = |ev: &[Run]| -> Vec<Run> {
         ev.iter()
             .filter(|e| e.kind != Kind::RunEnded)
@@ -924,13 +937,16 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             .collect()
     };
     assert_eq!(
-        (unended(&ev).len(), pin(&unended(&ev), 2)),
+        (unended(&ev).len(), pin(&unended(&ev), PICK_SLOTS + 2)),
         (1293, 0x397a_3c83_8aee_6b63)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
     let old = unended(&runs(&flat));
-    assert_eq!((old.len(), pin(&old, 6)), (267, 0xf887_6904_e777_e892));
+    assert_eq!(
+        (old.len(), pin(&old, PICK_SLOTS + 6)),
+        (267, 0xf887_6904_e777_e892)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1695,6 +1711,8 @@ fn run_context_is_a_hashed_text_embedding() {
 
     let (before, ev) = (runs(&base), runs(&rows));
     assert_eq!(before.len(), ev.len());
+    // The `dataset_span_ms` slot: before the appended `sim` bool and `pick_*` choice slots.
+    const SPAN: usize = Run::OBS_DIM - 2 - PICK_SLOTS;
     let slot = |e: &Run| {
         let mut s = vec![0f32; Run::OBS_DIM];
         e.encode(&mut s);
@@ -1710,8 +1728,7 @@ fn run_context_is_a_hashed_text_embedding() {
             (b.entity.as_str(), b.ts_ms, b.kind)
         );
         let (sa, sb) = (slot(a), slot(b));
-        // `dataset_span_ms` is the slot before the appended `sim` bool.
-        let span = Run::OBS_DIM - 2;
+        let span = SPAN;
         assert_eq!(sa[..span], sb[..span]);
         assert_eq!(sa[span + 1..], sb[span + 1..]);
         match b.model.as_str() {

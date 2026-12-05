@@ -44,6 +44,11 @@ wire_object! {
         /// Simulator training (`wt02.sim`, `--sim`): PPO on the act heads against the spec's
         /// published cartridge after the supervised pass ([`Feature::Sim`]).
         sim: bool,
+        /// A `wt02` job distilled from a teacher checkpoint (`distill_from` set); `None` for
+        /// other modes or when unknown. [`apply_features`]: `Some(false)` clears the job's
+        /// teacher, `Some(true)` keeps it (a teacher is never invented). Appended last and
+        /// omitted when `None`.
+        distill: Option<bool>,
     }
 }
 
@@ -95,6 +100,7 @@ impl ConfigFeatures {
             halting: false,
             n_records,
             sim: false,
+            distill: None,
         }
     }
 }
@@ -167,6 +173,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.event_tokens = c.event_tokens;
         f.halting = c.halting.is_some();
         f.sim = c.sim == Some(true);
+        f.distill = Some(c.distill_from.is_some());
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         f.hidden = c.hidden;
@@ -596,9 +603,22 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
     job
 }
 
+/// `base` with `f`'s knobs ([`apply_features`]): the job a decoded config trains as (e.g.
+/// `watt_rl_sdk::meta_rank::propose`'s), keeping the base's name, dataset and every field
+/// `f` does not carry.
+#[must_use]
+pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpec {
+    let mut job = base.clone();
+    apply_features(&mut job, f);
+    job
+}
+
 /// Write `f`'s knobs into `job` (keeping DeltaNet heads consistent with `hidden`).
 pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
     if let Some(c) = job.wt02.as_mut() {
+        if f.distill == Some(false) {
+            c.distill_from = None;
+        }
         c.arch.clone_from(&f.arch);
         c.hidden = f.hidden;
         c.layers = f.layers;

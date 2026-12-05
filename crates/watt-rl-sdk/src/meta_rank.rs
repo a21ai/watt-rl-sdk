@@ -41,16 +41,28 @@
 //! the identifiers reach the model as the event's `text` embedding ([`context_embedding`]), a
 //! deterministic hashed code computed here with no embedder call, so identical identifiers
 //! share an embedding and a change of any one of them is visible at the next `RunStarted`.
+//!
+//! The factored config act. Every record also carries its run's config knobs as the choices of
+//! a factored act: a category field `pick_<knob>` ([`PICK_PREFIX`]) holds the bin of the run's
+//! `<knob>` (`arch`, `hidden`, `layers`, `epochs`, `lr`, `moe_experts`, `attn_every`,
+//! `distill`, `sim`). The bins are data: the field's variants in the spec (declared once, in the
+//! project), each naming its value ([`choice_value`]: `H64` is 64, `Lr18e4` is 1.8e-3, `Moe0`
+//! is off, `Off`/`On`; an arch is its name), and a knob takes the nearest bin ([`bin_knob`]).
+//! [`propose`] runs the champion's factored act head at the model's next decision point,
+//! samples each factor and decodes the chosen bins back into knobs ([`set_knob`]).
 
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
+use crate::rng::Rng;
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
 use watt_train_schema::meta::{
-    expected_elo_gain, expected_label, ledger_runs, outcomes_from_rows, p_label, params_of,
-    rank_candidates, ConfigFeatures, ExperimentOutcome, LedgerRun,
+    expected_elo_gain, expected_label, features_from_job, job_from_features, ledger_runs,
+    outcomes_from_rows, p_label, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome,
+    LedgerRun,
 };
-use watt_train_schema::spec::{EventSchema, ProjectSpec};
+use watt_train_schema::spec::{EventSchema, FieldType, ProjectSpec};
+use watt_train_schema::TrainJobSpec;
 
 /// Event kinds of the ledger stream.
 pub const KINDS: &[&str] = &[
@@ -72,7 +84,8 @@ pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
 pub const MODES: &[&str] = &["Wt02", "PpoCabi", "Other"];
 /// Training hardware.
 pub const HARDWARE: &[&str] = &["Rtx4090", "M3Max", "Other"];
-/// Config changes from a model's previous run (the `next_config` act's choices).
+/// Config changes from a model's previous run (an input kept for history: the old menu act's
+/// choices; the config act is factored over the `pick_<knob>` fields now).
 pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeOn", "SwaOff"];
 
 /// The run-context identifiers, in [`context_embedding`]'s block order.
@@ -225,6 +238,11 @@ pub struct RunRecord {
     pub spec_version: Option<String>,
     pub trainer_build: Option<String>,
     pub simulator: Option<String>,
+    /// The job's `arch` as the trainer names it (`auto` included, which [`ARCHS`] reads as
+    /// `Other`) and whether it distilled from a teacher: with the number knobs above, what the
+    /// `pick_<knob>` choice fields bin ([`Self::features`], [`bin_knob`]). No slots of their own.
+    pub arch_name: Option<String>,
+    pub distill: Option<bool>,
 }
 
 impl RunRecord {
@@ -260,11 +278,36 @@ impl RunRecord {
     /// it).
     #[must_use]
     pub fn features(&self) -> ConfigFeatures {
-        let mut f = ConfigFeatures::unknown("", None);
+        let mut f = ConfigFeatures::unknown(self.mode_name(), None);
         (f.hidden, f.layers, f.lr, f.epochs) = (self.hidden, self.layers, self.lr, self.epochs);
         (f.moe_experts, f.attn_every) = (self.moe_experts, self.attn_every);
         f.sim = self.sim;
+        f.arch.clone_from(&self.arch_name);
+        f.distill = self.distill;
         f
+    }
+
+    /// `""` for a record without a parsed job (no knob is known), else its mode's name.
+    fn mode_name(&self) -> &'static str {
+        if self.arch_name.is_none() && self.distill.is_none() && self.hidden.is_none() {
+            ""
+        } else {
+            self.mode
+        }
+    }
+
+    /// The `pick_<knob>` choice fields of `schema` ([`PICK_PREFIX`]) with this record's bins
+    /// ([`bin_knob`] over each field's variants); a knob it does not know is missing.
+    #[must_use]
+    pub fn picks<'s>(&self, schema: &'s EventSchema) -> Vec<(&'s str, Value<'s>)> {
+        let f = self.features();
+        pick_fields(schema)
+            .map(|(field, knob)| {
+                let v = bin_knob(&field.variants, &f, knob)
+                    .map_or(Value::Missing, |i| Value::Category(&field.variants[i]));
+                (field.name.as_str(), v)
+            })
+            .collect()
     }
 
     /// The `RunStarted` record of config `f` for `model` at `ts_ms` (no heuristic, propensity
@@ -317,6 +360,8 @@ impl RunRecord {
             spec_version: None,
             trainer_build: None,
             simulator: None,
+            arch_name: f.arch.clone(),
+            distill: f.distill,
         }
     }
 
@@ -363,16 +408,193 @@ impl RunRecord {
     /// # Errors
     /// A schema that is not the ledger stream's (see [`DynEvent::new`]).
     pub fn event(&self, schema: &EventSchema) -> Result<DynEvent, String> {
+        self.event_with(schema, true)
+    }
+
+    /// [`Self::event`], with the `pick_<knob>` choice fields ([`Self::picks`]) or without them
+    /// (missing: a decision not taken yet, [`propose`]).
+    fn event_with(&self, schema: &EventSchema, picks: bool) -> Result<DynEvent, String> {
+        let mut values = self.values().to_vec();
+        if picks {
+            values.extend(self.picks(schema));
+        }
         let mut e = DynEvent::new(
             schema,
             self.entity.entity_id(),
             self.ts_ms,
             self.kind,
-            &self.values(),
+            &values,
         )?;
         e.group = self.model.group_id();
         Ok(e.with_text(CONTEXT_SCALE, &self.context_embedding()))
     }
+}
+
+/// Prefix of a factored config act's choice fields: `pick_<knob>` holds the bin of the run's
+/// `<knob>` ([`bin_knob`], [`set_knob`]).
+pub const PICK_PREFIX: &str = "pick_";
+
+/// The category fields of `schema` named `pick_<knob>`, with their knob.
+fn pick_fields(
+    schema: &EventSchema,
+) -> impl Iterator<Item = (&watt_train_schema::spec::FieldSpec, &str)> {
+    schema.fields.iter().filter_map(|f| {
+        let knob = f.name.strip_prefix(PICK_PREFIX)?;
+        (f.ty == FieldType::Category).then_some((f, knob))
+    })
+}
+
+/// The knob value a choice names: `Off` is 0 and `On` 1; else `<letters><digits>[e<k>]` reads
+/// the digits, `e<k>` scaling them by `10^-k` (`H64` = 64, `Moe0` = 0, `Lr18e4` = 1.8e-3).
+/// `None` for a name without digits (an arch: matched by name).
+#[must_use]
+pub fn choice_value(name: &str) -> Option<f64> {
+    match name {
+        "Off" => return Some(0.0),
+        "On" => return Some(1.0),
+        _ => {}
+    }
+    let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let (m, k) = digits.split_once('e').unwrap_or((digits, "0"));
+    let (m, k) = (m.parse::<u32>().ok()?, k.parse::<i32>().ok()?);
+    Some(f64::from(m) * 10f64.powi(-k))
+}
+
+/// A knob of `f` as a factor reads it: the arch by name, `distill` and `sim` as 0/1, an unset MoE or SWA
+/// as 0 (off), the rest as numbers. `None` for an unknown knob, an unset one, and every knob of
+/// a config without a parsed job (empty `mode`).
+fn knob_value<'a>(f: &'a ConfigFeatures, knob: &str) -> Option<Result<&'a str, f64>> {
+    if f.mode.is_empty() {
+        return None;
+    }
+    let n = |x: Option<u32>| x.map(|v| Err(f64::from(v)));
+    match knob {
+        "arch" => f.arch.as_deref().map(Ok),
+        "hidden" => n(f.hidden),
+        "layers" => n(f.layers),
+        "epochs" => n(f.epochs),
+        "lr" => f.lr.map(Err),
+        "moe_experts" => Some(Err(f.moe_experts.map_or(0.0, f64::from))),
+        "attn_every" => Some(Err(f.attn_every.map_or(0.0, f64::from))),
+        "distill" => f.distill.map(|d| Err(if d { 1.0 } else { 0.0 })),
+        "sim" => Some(Err(if f.sim { 1.0 } else { 0.0 })),
+        _ => None,
+    }
+}
+
+/// The index of the choice in `variants` that `f`'s `knob` bins to: an arch by name
+/// ([`variant_index`]'s rule); a number to the choice of value 0 when it is 0 (off), else to the
+/// nearest positive choice in log scale (ties: the first). `None` when the knob is unknown or
+/// unset, or no choice fits.
+#[must_use]
+pub fn bin_knob<S: AsRef<str>>(variants: &[S], f: &ConfigFeatures, knob: &str) -> Option<usize> {
+    let values = || {
+        variants
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((i, choice_value(v.as_ref())?)))
+    };
+    match knob_value(f, knob)? {
+        Ok(name) => {
+            let names: Vec<&str> = variants.iter().map(AsRef::as_ref).collect();
+            variant_index(&names, name).map(usize::from)
+        }
+        Err(x) if !x.is_finite() => None,
+        Err(x) if x <= 0.0 => values().find(|(_, v)| *v == 0.0).map(|(i, _)| i),
+        Err(x) => values()
+            .filter(|(_, v)| *v > 0.0)
+            .map(|(i, v)| (i, (v.ln() - x.ln()).abs()))
+            .fold(None, |best: Option<(usize, f64)>, c| match best {
+                Some(b) if b.1 <= c.1 => Some(b),
+                _ => Some(c),
+            })
+            .map(|(i, _)| i),
+    }
+}
+
+/// Write the knob a choice names into `f` (the inverse of [`bin_knob`]): the arch as the
+/// trainer names it (the choice lower-cased: `DeltaNet` is `deltanet`), a 0 MoE or SWA as unset,
+/// `distill` as `Some(on)`, `sim` as on. `false` (nothing written) for an unknown knob or a choice that
+/// names no value.
+pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
+    if knob == "arch" {
+        f.arch = Some(choice.to_ascii_lowercase());
+        return true;
+    }
+    let Some(v) = choice_value(choice) else {
+        return false;
+    };
+    // Bins are small whole numbers except `lr`.
+    let u = (v >= 0.0 && v <= f64::from(u32::MAX)).then(|| v.round() as u32);
+    match knob {
+        "hidden" => f.hidden = u,
+        "layers" => f.layers = u,
+        "epochs" => f.epochs = u,
+        "lr" => f.lr = Some(v),
+        "moe_experts" => f.moe_experts = u.filter(|n| *n > 0),
+        "attn_every" => f.attn_every = u.filter(|n| *n > 0),
+        "distill" => f.distill = Some(v > 0.0),
+        "sim" => f.sim = v > 0.0,
+        _ => return false,
+    }
+    true
+}
+
+/// Sample a factored act ε-greedily, one factor at a time, with its exact probability.
+///
+/// Factor `j` (`widths[j]` choices, `scores[j]` the head's outputs for them) takes its argmax
+/// with probability `1 − eps` and a uniform choice with probability `eps`, so choice `c` has
+/// `p(c) = (1 − eps)·[c = argmax] + eps / n`. `effective(j, c, picked)` maps a raw choice to the
+/// one the job actually trains as, given the factors already picked (e.g. MoE off under `auto`);
+/// the factor's probability is the sum of `p` over every raw choice with the same effective
+/// choice. Returns the effective choices and their joint probability (the product over factors):
+/// the propensity to log. `eps` is clamped to `0..=1`.
+pub fn sample_factored(
+    scores: &[&[f32]],
+    eps: f64,
+    rng: &mut Rng,
+    mut effective: impl FnMut(usize, usize, &[usize]) -> usize,
+) -> (Vec<usize>, f64) {
+    let eps = if eps.is_finite() {
+        eps.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut picked = Vec::with_capacity(scores.len());
+    let mut joint = 1.0;
+    for (j, s) in scores.iter().enumerate() {
+        let n = s.len();
+        if n == 0 {
+            picked.push(0);
+            continue;
+        }
+        let greedy = argmax(s);
+        let raw = if f64::from(rng.next_f32()) < eps {
+            rng.next_usize(n)
+        } else {
+            greedy
+        };
+        let p = |c: usize| (1.0 - eps) * f64::from(u8::from(c == greedy)) + eps / n as f64;
+        let eff = effective(j, raw, &picked);
+        joint *= (0..n)
+            .filter(|&c| effective(j, c, &picked) == eff)
+            .map(p)
+            .sum::<f64>();
+        picked.push(eff);
+    }
+    (picked, joint)
+}
+
+/// The first index of the largest finite score (0 when none is finite).
+fn argmax(s: &[f32]) -> usize {
+    s.iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .fold(None, |best: Option<(usize, f32)>, (i, &v)| match best {
+            Some(b) if b.1 >= v => Some(b),
+            _ => Some((i, v)),
+        })
+        .map_or(0, |(i, _)| i)
 }
 
 fn change(f: &ConfigFeatures, p: &ConfigFeatures) -> Option<&'static str> {
@@ -855,6 +1077,96 @@ pub fn ranker<'a>(
     Ok(move |c: &[ConfigFeatures]| shadow.scores(c).unwrap_or_else(|_| vec![f64::NAN; c.len()]))
 }
 
+/// The Meta champion's next config for `model` (`<project>/<model>`): its factored act head
+/// (the champion spec's first act with factors) at the model's next decision point, sampled
+/// ε-greedily per factor with `spec.explore_eps` (0 when unset: greedy; [`sample_factored`]),
+/// decoded onto `base`'s knobs ([`set_knob`]; every knob no factor carries stays `base`'s).
+/// Returns the config, which [`job_from_features`]`(base, ..)` turns into the job to train, and
+/// the joint probability of its choices: the `propensity` to log on the job's ledger rows.
+///
+/// A choice the job cannot train as collapses to the one it does, and its probability is
+/// summed over the raw choices that collapse together (so the logged propensity is exactly
+/// the probability of the config that runs, as the ledger will bin it): under `arch: "auto"`
+/// MoE and SWA are the trainer's (off in the job), and `distill` is off without a teacher in
+/// `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
+///
+/// The decision point is the next `RunStarted` of the entity the model's last job decided on
+/// (as [`meta_scores`]), carrying `base`'s knobs, the model's last hardware and run context,
+/// the heuristic's fields for `base`, and no `pick_*` choice (not taken yet).
+///
+/// `None` when the champion does not load for `champion_spec`, it has no factored act, the
+/// model has no run in `ledger`, or the decision event does not encode.
+#[must_use]
+pub fn propose(
+    spec: &ProjectSpec,
+    champion_spec: &ProjectSpec,
+    champion: &[u8],
+    ledger: &[LedgerRow],
+    model: &str,
+    base: &TrainJobSpec,
+    rng: &mut Rng,
+) -> Option<(ConfigFeatures, f64)> {
+    let shadow = Shadow::new(spec, champion_spec, champion, ledger, model).ok()?;
+    let act_def = champion_spec.acts.iter().find(|a| !a.factors.is_empty())?;
+    let (last, last_ts) = shadow.last.as_ref()?;
+    let cap = (shadow.entities + 1) * SHARDS;
+    let mind = Mind::new(spec, champion_spec, champion, cap).ok()?;
+    let act = mind.act(&act_def.name)?;
+    for e in &shadow.history {
+        let _ = mind.observe(e);
+    }
+    let start = features_from_job(base, last.n_records);
+    let mut r = RunRecord::started(&last.model, last_ts + 1, &start, Some(&last.features()));
+    r.entity.clone_from(&last.entity);
+    r.hardware = last.hardware;
+    r.set_context(last);
+    heuristic(&shadow.outcomes, &shadow.margins, &start).fill(&mut r);
+    let entity = last.entity.entity_id();
+    mind.observe(&r.event_with(&spec.events, false).ok()?)
+        .ok()?;
+    let mut out = vec![f32::NAN; act_def.width()];
+    mind.choose(act, entity, &mut out)?;
+    let mut at = 0;
+    let scores: Vec<&[f32]> = act_def
+        .factors
+        .iter()
+        .map(|f| {
+            let s = out.get(at..at + f.choices.len()).unwrap_or(&[]);
+            at += f.choices.len();
+            s
+        })
+        .collect();
+    // The config with factors `0..j` as picked and factor `j` as choice `c`, as it trains.
+    let decode = |picked: &[usize], j: usize, c: usize| {
+        let mut f = start.clone();
+        for (k, def) in act_def.factors.iter().enumerate().take(j + 1) {
+            let choice = if k == j { c } else { picked[k] };
+            if let (Some(knob), Some(name)) =
+                (def.field.strip_prefix(PICK_PREFIX), def.choices.get(choice))
+            {
+                set_knob(&mut f, knob, name);
+            }
+        }
+        features_from_job(&job_from_features(base, &f), start.n_records)
+    };
+    let effective = |j: usize, c: usize, picked: &[usize]| {
+        let def = &act_def.factors[j];
+        def.field
+            .strip_prefix(PICK_PREFIX)
+            .and_then(|knob| bin_knob(&def.choices, &decode(picked, j, c), knob))
+            .unwrap_or(c)
+    };
+    let (picked, propensity) =
+        sample_factored(&scores, spec.explore_eps.unwrap_or(0.0), rng, effective);
+    let n = act_def.factors.len();
+    let features = if n == 0 {
+        start
+    } else {
+        decode(&picked, n - 1, picked[n - 1])
+    };
+    Some((features, propensity))
+}
+
 /// A planned model's history, encoded once, and the heuristic's outcomes.
 struct Shadow<'a> {
     spec: &'a ProjectSpec,
@@ -969,5 +1281,82 @@ impl<'a> Shadow<'a> {
             .iter()
             .map(|&k| if k { it.next() } else { None }.unwrap_or(f64::NAN))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choices_name_their_values_and_knobs_bin_to_the_nearest() {
+        assert_eq!(choice_value("H64"), Some(64.0));
+        assert_eq!(choice_value("Moe0"), Some(0.0));
+        assert_eq!(choice_value("Off"), Some(0.0));
+        assert_eq!(choice_value("On"), Some(1.0));
+        assert!((choice_value("Lr18e4").unwrap() - 1.8e-3).abs() < 1e-15);
+        assert_eq!(choice_value("DeltaNet"), None);
+        let hidden = ["H64", "H96", "H128", "H192", "H256", "H384", "H512"];
+        let lr = ["Lr9e4", "Lr18e4", "Lr36e4"];
+        let moe = ["Moe0", "Moe2", "Moe4", "Moe8", "Moe16"];
+        let arch = ["MinGru", "DeltaNet", "Auto"];
+        let mut f = ConfigFeatures::unknown("wt02", None);
+        (f.hidden, f.lr, f.arch) = (Some(352), Some(2.0e-3), Some("auto".into()));
+        assert_eq!(
+            bin_knob(&hidden, &f, "hidden"),
+            Some(5),
+            "352 is nearer 384 in log scale"
+        );
+        assert_eq!(bin_knob(&lr, &f, "lr"), Some(1));
+        assert_eq!(
+            bin_knob(&moe, &f, "moe_experts"),
+            Some(0),
+            "unset MoE is off"
+        );
+        assert_eq!(bin_knob(&arch, &f, "arch"), Some(2));
+        assert_eq!(bin_knob(&arch, &f, "no_such_knob"), None);
+        // A config without a parsed job has no bins.
+        let unknown = ConfigFeatures::unknown("", None);
+        assert_eq!(bin_knob(&hidden, &unknown, "hidden"), None);
+        // Decoding is the inverse on every bin.
+        for (knob, list) in [
+            ("hidden", &hidden[..]),
+            ("lr", &lr),
+            ("moe_experts", &moe),
+            ("arch", &arch),
+        ] {
+            for (i, c) in list.iter().enumerate() {
+                let mut g = f.clone();
+                assert!(set_knob(&mut g, knob, c));
+                assert_eq!(bin_knob(list, &g, knob), Some(i), "{knob} {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_factors_report_their_exact_probability() {
+        // Factor 1 collapses to choice 0 whenever factor 0 picked 2 (as MoE under `auto`).
+        let (a, b) = ([0.0f32, 3.0, 1.0], [2.0f32, 0.0]);
+        let scores: [&[f32]; 2] = [&a, &b];
+        let eff =
+            |j: usize, c: usize, picked: &[usize]| if j == 1 && picked[0] == 2 { 0 } else { c };
+        let mut rng = Rng::from_seed(3);
+        let n = 200_000;
+        let mut seen: HashMap<Vec<usize>, (usize, f64)> = HashMap::new();
+        for _ in 0..n {
+            let (c, p) = sample_factored(&scores, 0.4, &mut rng, eff);
+            seen.entry(c).or_insert((0, p)).0 += 1;
+        }
+        // (0,1), (1,1) and (2,1) never run: (2, *) collapses to (2, 0).
+        assert_eq!(seen.len(), 5);
+        let total: f64 = seen.values().map(|(_, p)| p).sum();
+        assert!((total - 1.0).abs() < 1e-12, "{total}");
+        for (c, (k, p)) in &seen {
+            let freq = *k as f64 / f64::from(n);
+            assert!(
+                (freq - p).abs() < 4.0 * (p * (1.0 - p) / f64::from(n)).sqrt(),
+                "{c:?}: {freq} vs {p}"
+            );
+        }
     }
 }
