@@ -66,6 +66,7 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Start a sweep | `watt-rl train acme [--model M]` (operator key) | CLI |
+| Candidates per packed job (a sweep budget, not the spec) | one sweep: `watt-rl train acme --candidates N`; persisted per model: `watt-rl planner acme --model M --candidates N` (logged; shown on the `planner:` line of `planner` and `status`) | CLI (new; Mission Control stores it) |
 | Train continuously, no one in the loop | `watt-rl train acme [--model M] --loop [--max N] [--pause S (60)] [--sync CMD | --no-sync] [--json]`: run the project's sync first (`--sync CMD`, default `watt-meta` for watt-meta, so each sweep trains on all rows with a fresh split), submit a sweep, wait until every job has ledger rows, one summary line per sweep (verdicts, champion gen, vs live), submit the next; a running sweep (409) is waited out, other errors back off up to 15 min; Ctrl-C or `--max N` stops | CLI (new) |
 | See what a sweep would run, before starting it | `watt-rl plan acme [--model M]`: rank, feature, arch, size, p_beat, expected Elo gain, GPU minutes, score, propensity (`GET /v1/projects/{p}/plan`) | CLI |
 | Follow jobs, with failure reasons | `watt-rl runs acme [--model M]` | CLI |

@@ -49,8 +49,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
-    ("train", "<project> [--model M] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
-    ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
+    ("train", "<project> [--model M] [--candidates N] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
+    ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
@@ -638,10 +638,13 @@ fn gate_text(v: &Value, names: &[(String, String)], ctx: &Value, out: &mut Strin
     if field(v, "ranker").is_some() {
         let _ = writeln!(
             out,
-            "planner: {}; Meta champion gen {}; Meta beats heuristic: {}",
+            "planner: {}; Meta champion gen {}; Meta beats heuristic: {}{}",
             g("ranker"),
             g("meta_champion_generation"),
-            g("meta_beats_heuristic")
+            g("meta_beats_heuristic"),
+            field(v, "candidates")
+                .and_then(scalar)
+                .map_or_else(String::new, |k| format!("; {k} candidates per packed job"))
         );
     }
     if let Some(Value::Arr(gate)) = field(v, "gate") {
@@ -1031,6 +1034,19 @@ fn get(path: &str) -> Result<String, String> {
     http("GET", path, None, None)
 }
 
+/// `train`'s query: `--model` plus a one-sweep `--candidates N` (candidates per packed job).
+fn train_q(args: &[String]) -> Result<String, String> {
+    let mut q = model_q(args);
+    if let Some(n) = opt(args, "--candidates") {
+        let n: u32 = n.parse().map_err(|_| "--candidates needs a number")?;
+        q.push_str(&format!(
+            "{}candidates={n}",
+            if q.is_empty() { "?" } else { "&" }
+        ));
+    }
+    Ok(q)
+}
+
 fn model_q(args: &[String]) -> String {
     opt(args, "--model").map_or_else(String::new, |m| format!("?model={m}"))
 }
@@ -1261,7 +1277,11 @@ fn compare(args: &[String]) -> Result<String, String> {
 /// with `--use meta|heuristic --reason` `POST` the flip (operator rights; Mission Control logs it with the reason).
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let Some(ranker) = opt(args, "--set").or_else(|| opt(args, "--use")) else {
+    let ranker = opt(args, "--set").or_else(|| opt(args, "--use"));
+    let candidates = opt(args, "--candidates")
+        .map(|n| n.parse::<u32>().map_err(|_| "--candidates needs a number"))
+        .transpose()?;
+    if ranker.is_none() && candidates.is_none() {
         let gate = get(&format!(
             "/v1/projects/{p}/planner{}",
             planner_q(args, p, None)
@@ -1273,18 +1293,29 @@ fn planner(args: &[String]) -> Result<String, String> {
                 gate_ctx_json(META_PROJECT),
             ],
         ));
-    };
-    if ranker != "meta" && ranker != "heuristic" {
-        return Err(format!("--set meta|heuristic, not `{ranker}`"));
     }
-    let model = opt(args, "--model").ok_or("--model is required to flip the planner")?;
-    let reason = opt(args, "--reason").ok_or("--reason is required (it is logged)")?;
-    let body = format!(
-        "{{\"model\":{},\"ranker\":{},\"reason\":{}}}",
-        js(&model),
-        js(&ranker),
-        js(&reason)
-    );
+    if let Some(r) = ranker
+        .as_deref()
+        .filter(|r| *r != "meta" && *r != "heuristic")
+    {
+        return Err(format!("--set meta|heuristic, not `{r}`"));
+    }
+    let model = opt(args, "--model").ok_or("--model is required to change the planner")?;
+    // A ranker flip needs a logged reason; a candidates budget gets a default one.
+    let reason = match (opt(args, "--reason"), &ranker, candidates) {
+        (Some(r), ..) => r,
+        (None, None, Some(n)) => format!("candidates per packed job: {n}"),
+        _ => return Err("--reason is required (it is logged)".into()),
+    };
+    let mut fields = vec![format!("\"model\":{}", js(&model))];
+    if let Some(r) = &ranker {
+        fields.push(format!("\"ranker\":{}", js(r)));
+    }
+    if let Some(n) = candidates {
+        fields.push(format!("\"candidates\":{n}"));
+    }
+    fields.push(format!("\"reason\":{}", js(&reason)));
+    let body = format!("{{{}}}", fields.join(","));
     http(
         "POST",
         &format!("/v1/projects/{p}/planner"),
@@ -1321,7 +1352,7 @@ fn train(args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "--loop") {
         return train_loop(args);
     }
-    let reply = start_sweep("train", pos(args, 0)?, &model_q(args))?;
+    let reply = start_sweep("train", pos(args, 0)?, &train_q(args)?)?;
     // The shadow gate's heads are named by their live paths ([`gate_text`]).
     Ok(if reply.contains("\"meta_shadow\"") {
         with_fields(
@@ -1342,7 +1373,7 @@ fn train(args: &[String]) -> Result<String, String> {
 /// after `--max N` sweeps or on Ctrl-C. Works for any project and model.
 fn train_loop(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let query = model_q(args);
+    let query = train_q(args)?;
     let max: u64 = opt_num(args, "--max", 0)?;
     let pause: u64 = opt_num(args, "--pause", 60)?.max(5);
     let json = args.iter().any(|a| a == "--json");
@@ -1429,7 +1460,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         let started = std::time::Instant::now();
         let rows = loop {
             nap(pause);
-            let rows = get(&format!("/v1/projects/{p}/experiments{query}"))
+            let rows = get(&format!("/v1/projects/{p}/experiments{}", model_q(args)))
                 .ok()
                 .and_then(|t| parse_ledger_rows(&t).ok())
                 .unwrap_or_default();
@@ -1449,7 +1480,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
             }
         };
         done += 1;
-        say(&sweep_summary(p, &query, done, &jobs, &rows, json));
+        say(&sweep_summary(p, &model_q(args), done, &jobs, &rows, json));
     }
     Ok(String::new())
 }
