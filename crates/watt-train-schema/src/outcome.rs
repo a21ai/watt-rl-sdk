@@ -134,6 +134,32 @@ pub enum Measure {
     },
 }
 
+/// Every query operator this build's parser accepts (`occurs(..)`, `.within(..)`, ...): the
+/// capability a trainer stamps so a planner never sends a query it can't parse. A test parses
+/// each one, so an operator removed from the parser fails the build.
+pub const QUERY_OPS: &[&str] = &[
+    "occurs",
+    "value",
+    "within",
+    "over",
+    "between",
+    "until",
+    "at",
+    "unless",
+    "count",
+    "on",
+    "where",
+    "where_",
+    "where_gt",
+    "where_lt",
+    "quantiles",
+    "sum",
+    "mean",
+    "max",
+    "min",
+    "last",
+];
+
 /// A parsed outcome query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {

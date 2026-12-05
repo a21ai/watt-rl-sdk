@@ -408,6 +408,28 @@ fn has_dups(names: &[&str]) -> bool {
     sorted.windows(2).any(|w| w[0] == w[1])
 }
 
+/// What this build of the schema crate reads, as JSON: every spec wire key per object and
+/// every query operator. A trainer stamps it (`watt-train --version --json`) so a planner can
+/// refuse a spec or query the deployed trainer would reject, before any job runs.
+#[must_use]
+pub fn capabilities_json() -> String {
+    let list = |keys: &[&str]| {
+        let items: Vec<String> = keys.iter().map(|k| format!("\"{k}\"")).collect();
+        format!("[{}]", items.join(","))
+    };
+    format!(
+        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{}}}",
+        list(ProjectSpec::KEYS),
+        list(EventSchema::KEYS),
+        list(FieldSpec::KEYS),
+        list(OutcomeDef::KEYS),
+        list(ActDef::KEYS),
+        list(RankDef::KEYS),
+        list(SimulatorDef::KEYS),
+        list(crate::outcome::QUERY_OPS),
+    )
+}
+
 impl ProjectSpec {
     /// Check names, queries and that every pattern refers to a declared kind and field.
     ///
@@ -1956,6 +1978,43 @@ pub(crate) mod tests {
             .reasons
             .iter()
             .any(|r| r.starts_with("node_drop: lockbox underpowered")));
+    }
+
+    #[test]
+    fn capabilities_list_every_key_and_query_op() {
+        let c = capabilities_json();
+        assert!(crate::json::parse(&c).is_ok(), "{c}");
+        assert!(
+            c.contains("\"query_ops\"") && c.contains("\"target_only\""),
+            "{c}"
+        );
+        assert!(
+            ProjectSpec::KEYS.contains(&"outcomes") && FieldSpec::KEYS.contains(&"target_only")
+        );
+        // Every listed operator parses in some query.
+        for op in crate::outcome::QUERY_OPS {
+            let q = match *op {
+                "occurs" | "within" => "occurs(A).within(1h)".to_string(),
+                "value" | "sum" => "value(x).sum().within(1h)".to_string(),
+                "over" => "value(x).sum().over(1h)".to_string(),
+                "between" => "occurs(A).between(1h,2h)".to_string(),
+                "until" => "occurs(A).until(B)".to_string(),
+                "at" => "occurs(A).within(1h).at(B)".to_string(),
+                "unless" => "occurs(A).within(1h).unless(B)".to_string(),
+                "count" => "occurs(A).count().within(1h)".to_string(),
+                "on" => "value(x).on(A).sum().within(1h)".to_string(),
+                "where" => "value(x).where(c==A).sum().within(1h)".to_string(),
+                "where_" | "where_gt" | "where_lt" => {
+                    format!("occurs(A).{op}(y, 1).within(1h)")
+                }
+                "quantiles" => "value(x).sum().within(1h).quantiles(0.5)".to_string(),
+                agg => format!("value(x).{agg}().within(1h)"),
+            };
+            assert!(
+                crate::outcome::Query::parse(&q).is_ok(),
+                "{op}: `{q}` does not parse"
+            );
+        }
     }
 
     #[test]

@@ -745,6 +745,10 @@ macro_rules! wire_object {
         }
 
         impl $name {
+            /// The wire keys this build reads and writes, in declaration order (generated from
+            /// the struct, so it never drifts): a reader rejects any other key.
+            pub const KEYS: &'static [&'static str] = &[$(stringify!($field)),*];
+
             /// Serialize as JSON.
             #[must_use]
             pub fn to_json(&self) -> String {
