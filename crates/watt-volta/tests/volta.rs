@@ -196,3 +196,113 @@ fn placement_labels_read_the_pair_stream() {
         );
     }
 }
+
+/// `node_role` never reads what the live policy logged at the decision. Perturbing a
+/// `RoleStep`'s logged choice and everything the logging policy wrote with it (`role`,
+/// `applied`, `propensity`, `live_role`, every `p_*`) leaves the model input at that
+/// decision and every head's output there bit-identical under the champion's act mask
+/// (`role` is the act's choice field, masked; the rest are `#[watt(target)]`, no input
+/// column). Without the mask `role` is an input and the act's outputs move: the test has teeth.
+#[test]
+fn node_role_never_reads_the_logged_choice_or_propensity() {
+    use watt::Event;
+    use watt_fleet::Role;
+    use watt_rl_sdk::mind::{synthetic_champion, Mind};
+    use watt_rl_sdk::schema::export as key;
+    let (mut rows, ticks) = fleet();
+    // Live-shaped logging: the live model's pick and probabilities ride on every RoleStep.
+    for r in rows.iter_mut().filter(|r| r.kind == Kind::RoleStep) {
+        r.live_role = r.role;
+        (r.p_mine, r.p_embed, r.p_decide, r.p_both_ai, r.p_sandbox) =
+            (Some(0.8), Some(0.05), Some(0.05), Some(0.05), Some(0.05));
+    }
+    let spec = watt_volta::project(&rows, &ticks)
+        .spec::<FleetEvent>(0)
+        .unwrap();
+    let at = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == Kind::RoleStep)
+        .nth(100)
+        .unwrap()
+        .0;
+    let mut perturbed = rows.clone();
+    let p = &mut perturbed[at];
+    assert_ne!(p.role, Some(Role::Sandbox));
+    p.role = Some(Role::Sandbox);
+    p.live_role = Some(Role::Sandbox);
+    p.applied = p.applied.map(|a| !a);
+    p.propensity = Some(0.006);
+    (p.p_mine, p.p_embed, p.p_decide, p.p_both_ai, p.p_sandbox) =
+        (Some(0.006), Some(0.006), Some(0.006), Some(0.006), Some(0.976));
+
+    // The tape slots differ (the labels see the perturbation), only in the perturbed fields.
+    let slots = |e: &FleetEvent| {
+        let mut x = vec![0f32; spec.events.obs_dim as usize];
+        e.encode(&mut x);
+        x
+    };
+    let logged: Vec<std::ops::Range<usize>> = spec
+        .events
+        .fields
+        .iter()
+        .filter(|f| f.name == "role" || f.is_target())
+        .map(|f| f.slot as usize..(f.slot + f.width) as usize)
+        .collect();
+    let outside = |x: &[f32]| -> Vec<u32> {
+        (0..x.len())
+            .filter(|i| !logged.iter().any(|r| r.contains(i)))
+            .map(|i| x[i].to_bits())
+            .collect()
+    };
+    let (xa, xb) = (slots(&rows[at]), slots(&perturbed[at]));
+    assert_ne!(xa, xb, "the perturbation reaches the tape");
+    assert_eq!(outside(&xa), outside(&xb));
+
+    // The model input at the decision: no target field has a column, `role` is masked.
+    let input = spec.input_schema();
+    assert!(input.fields.iter().all(|f| !matches!(
+        f.name.as_str(),
+        "applied" | "chosen" | "propensity" | "live_role"
+    ) && !f.name.starts_with("p_")));
+    let mask = spec.obs_mask(&input);
+    let kind = input.kinds.iter().position(|k| k == "RoleStep").unwrap();
+    let model_input = |x: &[f32]| {
+        let mut obs = vec![0f32; input.dim as usize];
+        watt_rl_sdk::schema::input::ColumnMap::new(&input, &spec.events).gather(x, &mut obs);
+        mask.apply(&mut obs, kind as u16, false, true);
+        obs.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    };
+    assert_eq!(model_input(&xa), model_input(&xb), "input at the decision");
+
+    // Every head's output at the decision, with and without the act mask.
+    let entity = rows[at].entity();
+    let outputs = |ev: &[FleetEvent], extra: &[(String, String)]| {
+        let champion = synthetic_champion(&spec, extra);
+        let mind = Mind::new(&spec, &spec, &champion, 64).unwrap();
+        let mut ticks = ticks.iter().peekable();
+        for e in &ev[..=at] {
+            while let Some(t) = ticks.next_if(|t| t.ts_ms <= e.ts_ms) {
+                mind.observe(t).unwrap();
+            }
+            mind.observe(e).unwrap();
+        }
+        let act = mind.act("node_role").unwrap();
+        let (mut q, mut pi) = ([f32::NAN; 5], [f32::NAN; 5]);
+        assert!(mind.choose(act, entity, &mut q).is_some());
+        assert_eq!(mind.probs(act, entity, &mut pi), Some(5));
+        let heads = ["job_ok", "queue_wait", "node_drop", "place_job"]
+            .map(|h| mind.p(mind.head(h).unwrap(), entity).map(f32::to_bits));
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        (bits(&q), bits(&pi), heads)
+    };
+    let masked = [(key::ACT_MASK.to_string(), key::ACT_MASK_DECISION.to_string())];
+    let a = outputs(&rows, &masked);
+    assert!(a.0.iter().all(|x| f32::from_bits(*x).is_finite()));
+    assert_eq!(a, outputs(&perturbed, &masked), "outputs at the decision");
+    assert_ne!(
+        outputs(&rows, &[]).0,
+        outputs(&perturbed, &[]).0,
+        "unmasked, the logged role would leak"
+    );
+}

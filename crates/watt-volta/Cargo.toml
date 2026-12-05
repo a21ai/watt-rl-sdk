@@ -8,3 +8,6 @@ description = "Volta: the fleet's Outer Loop (Mission Control node roles and job
 [dependencies]
 watt = { path = "../watt" }
 watt-fleet = { path = "../watt-fleet" }
+
+[dev-dependencies]
+watt-rl-sdk = { path = "../watt-rl-sdk" }
