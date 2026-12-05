@@ -9,6 +9,7 @@ pub(crate) fn origins(c: &[f64], ch: Option<&[f64]>, live: Option<&[f64]>) -> Ve
             candidate: c[i],
             champion: ch.map(|v| v[i]),
             live: live.map(|v| v[i]),
+            ..RollingOrigin::default()
         })
         .collect()
 }
@@ -382,4 +383,213 @@ fn each_incumbent_is_a_bar_of_its_own() {
     o[3].live = None;
     let d = decide(&eval(true, Some(&["a"]), vec![head("a", o)]));
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+}
+
+/// A logged act: per decision `(context, logged choice, propensity, reward)`, drawn from
+/// `logger(context) -> per-choice probabilities` and `reward(context, choice)` with a
+/// deterministic generator; context alternates 0, 1.
+fn logged_act(
+    n: usize,
+    logger: impl Fn(usize) -> [f32; 4],
+    reward: impl Fn(usize, u16) -> f32,
+) -> Vec<(usize, crate::score::ActLabel)> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut u = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..n)
+        .map(|i| {
+            let ctx = i % 2;
+            let p = logger(ctx);
+            let draw = u();
+            let mut acc = 0.0;
+            let choice = (0..4u16)
+                .find(|&a| {
+                    acc += f64::from(p[a as usize]);
+                    draw < acc
+                })
+                .unwrap_or(0);
+            let noise = (u() as f32 - 0.5) * 0.4;
+            let label = crate::score::ActLabel {
+                choice,
+                reward: reward(ctx, choice) + noise,
+                propensity: p[choice as usize],
+            };
+            (ctx, label)
+        })
+        .collect()
+}
+
+/// One act head's eval against live, cut into evidence blocks as a writer cuts them: per
+/// block the candidate's SNIPS and live's mean reward (`with_sums`: and their
+/// [`ImportanceSums`]).
+fn act_eval(
+    log: &[(usize, crate::score::ActLabel)],
+    policy: impl Fn(usize) -> u16,
+    with_sums: bool,
+) -> JobEval {
+    use crate::score::{act_live_sums, act_sums, act_value};
+    let ts: Vec<i64> = (0..log.len() as i64).collect();
+    let blocks = evidence_blocks(None, &ts, None);
+    let origins: Vec<RollingOrigin> = blocks
+        .iter()
+        .filter_map(|&(lo, hi)| {
+            let rows: Vec<_> = log[lo as usize..hi as usize].to_vec();
+            let ls: Vec<_> = rows.iter().map(|r| r.1).collect();
+            let cs: Vec<u16> = rows.iter().map(|r| policy(r.0)).collect();
+            let c = act_value(&cs, &ls);
+            let live = ls.iter().map(|l| f64::from(l.reward)).sum::<f64>() / ls.len() as f64;
+            let r = |f: fn(f64, f64) -> f64| ls.iter().map(|l| f64::from(l.reward)).reduce(f);
+            c.is_finite().then(|| RollingOrigin {
+                origin_ms: lo,
+                rows: ls.len() as u64,
+                candidate: c,
+                live: Some(live),
+                candidate_is: if with_sums {
+                    vec![act_sums(&cs, &ls)]
+                } else {
+                    Vec::new()
+                },
+                live_is: if with_sums {
+                    vec![act_live_sums(&ls)]
+                } else {
+                    Vec::new()
+                },
+                reward_min: r(f64::min).filter(|_| with_sums),
+                reward_max: r(f64::max).filter(|_| with_sums),
+                ..RollingOrigin::default()
+            })
+        })
+        .collect();
+    eval(false, None, vec![head("role", origins)])
+}
+
+fn summary(
+    log: &[(usize, crate::score::ActLabel)],
+    policy: impl Fn(usize) -> u16,
+) -> ImportanceSums {
+    let ls: Vec<_> = log.iter().map(|r| r.1).collect();
+    let cs: Vec<u16> = log.iter().map(|r| policy(r.0)).collect();
+    crate::score::act_sums(&cs, &ls)
+}
+
+/// The live failure, rebuilt: a logger 95% greedy on choice 0 and 5% uniform over 4 choices;
+/// a candidate that keeps choice 0 on context 0 and moves context 1 to choice 1, which the
+/// logger almost never takes there (p = 0.0125) and which is worse there (1.0 vs 2.0). Per-block
+/// SNIPS mostly sees only the context-0 rows the candidate shares with the logger (worth 3.0),
+/// so the old per-block deltas call it a win; the pooled SNIPS with its own variance does not.
+#[test]
+fn a_candidate_on_rarely_logged_choices_does_not_promote() {
+    let greedy = |_: usize| [0.9625, 0.0125, 0.0125, 0.0125];
+    let reward = |ctx: usize, a: u16| match (ctx, a) {
+        (0, 0) => 3.0,
+        (0, _) => 2.0,
+        (_, 0) => 2.0,
+        (_, 1) => 1.0,
+        _ => 1.5,
+    };
+    let log = logged_act(1600, greedy, reward);
+    let policy = |ctx: usize| u16::from(ctx == 1);
+    let old = decide(&act_eval(&log, policy, false));
+    assert_eq!(old.kind, DecisionKind::Promote, "{:?}", old.reasons);
+    let new = decide(&act_eval(&log, policy, true));
+    assert_ne!(new.kind, DecisionKind::Promote, "{:?}", new.reasons);
+    let s = summary(&log, policy);
+    // Support is full (every choice has p > 0), the evidence is thin: ESS ≪ n.
+    assert!((s.support() - 1.0).abs() < 1e-12);
+    assert!(s.ess() < 0.6 * s.n as f64, "ess {}", s.ess());
+    eprintln!(
+        "reconstruction: old {:?} | new {:?} {:?} | ESS {:.1} of {}, support {:.3}",
+        old.kind,
+        new.kind,
+        new.reasons,
+        s.ess(),
+        s.n,
+        s.support()
+    );
+}
+
+/// A candidate on frequently logged choices that is truly better is still judged and promotes.
+#[test]
+fn a_well_supported_better_candidate_promotes() {
+    let mixed = |ctx: usize| {
+        if ctx == 0 {
+            [0.9625, 0.0125, 0.0125, 0.0125]
+        } else {
+            [0.5, 0.45, 0.025, 0.025]
+        }
+    };
+    let reward = |ctx: usize, a: u16| match (ctx, a) {
+        (1, 1) => 2.5,
+        (_, 0) => 2.0,
+        _ => 1.0,
+    };
+    let log = logged_act(1600, mixed, reward);
+    let policy = |ctx: usize| u16::from(ctx == 1);
+    let d = decide(&act_eval(&log, policy, true));
+    assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.contains("ESS")),
+        "{:?}",
+        d.reasons
+    );
+}
+
+/// A candidate whose choices a deterministic logger never makes (propensity 1 on choice 0 in
+/// context 1) has no support there: the old per-block SNIPS judges it on the shared rows only;
+/// the identified set straddles 0, so the head is not judged.
+#[test]
+fn unsupported_choices_are_not_judged() {
+    let logger = |ctx: usize| {
+        if ctx == 0 {
+            [0.9625, 0.0125, 0.0125, 0.0125]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
+    };
+    let reward = |ctx: usize, a: u16| match (ctx, a) {
+        (0, 0) => 3.0,
+        (1, 0) => 2.0,
+        _ => 1.0,
+    };
+    let log = logged_act(1600, logger, reward);
+    let policy = |ctx: usize| u16::from(ctx == 1);
+    assert_eq!(
+        decide(&act_eval(&log, policy, false)).kind,
+        DecisionKind::Promote
+    );
+    let d = decide(&act_eval(&log, policy, true));
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.contains("sign open")),
+        "{:?}",
+        d.reasons
+    );
+    let s = summary(&log, policy);
+    assert!((s.support() - 0.5).abs() < 1e-12, "{}", s.support());
+}
+
+/// Pseudo-values pool exactly: their mean is the SNIPS of the union of the blocks.
+#[test]
+fn pooled_pseudo_values_average_to_the_union_snips() {
+    let s = |sw: f64, swr: f64| ImportanceSums {
+        n: 10,
+        sw,
+        sw2: sw * sw,
+        swr,
+        unsupported: 0,
+    };
+    let blocks = [vec![s(2.0, 1.0)], vec![s(0.0, 0.0)], vec![s(8.0, 16.0)]];
+    let b: Vec<&[ImportanceSums]> = blocks.iter().map(Vec::as_slice).collect();
+    let [lo, hi] = pseudo_values(&b, 0.0, 1.0).unwrap();
+    assert_eq!(lo, hi);
+    let mean = lo.iter().sum::<f64>() / 3.0;
+    assert!((mean - 17.0 / 10.0).abs() < 1e-12, "{mean}");
+    assert!(
+        (lo[1] - 1.7).abs() < 1e-12,
+        "an unmatched block's residual is 0"
+    );
 }

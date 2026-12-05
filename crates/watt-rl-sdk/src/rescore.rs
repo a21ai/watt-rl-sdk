@@ -25,10 +25,11 @@
 
 use watt_train_schema::outcome::ValueType;
 use watt_train_schema::score::{
-    act_value, factored_value, ndcg, neg_pinball, outcome_metric, ranks_models, ActLabel,
-    CompiledSpec, FactoredActLabel, HeadLabels, TapeEvent,
+    act_live_sums, act_sums, act_value, factored_live_sums, factored_sums, factored_value, ndcg,
+    neg_pinball, outcome_metric, ranks_models, ActLabel, CompiledSpec, FactoredActLabel,
+    HeadLabels, TapeEvent,
 };
-use watt_train_schema::spec::{head_map, HeadMap, ProjectSpec, NDCG_K};
+use watt_train_schema::spec::{head_map, HeadMap, ImportanceSums, ProjectSpec, NDCG_K};
 
 use crate::event::{Event, FieldDesc};
 use crate::mind::{Act, Head, Mind};
@@ -482,6 +483,78 @@ pub fn champion_scores(
             s.is_finite().then_some(s)
         })
         .collect()
+}
+
+/// Per candidate head, the [`ImportanceSums`] of `rescore`'s choices (the candidate's own, or
+/// the champion's) on an act head's labelled decisions, the decisions [`champion_scores`]
+/// scores (the same `champion_cutoff_ms`): one per factor (a plain act: one), empty for every
+/// other head and where `rescore` predicts nothing. An eval writer puts them, per evidence
+/// block ([`block_labels`]), in `RollingOrigin::candidate_is` / `champion_is`, with
+/// [`live_act_sums`] in `live_is` and [`act_reward_range`] in `reward_min` / `reward_max`; on
+/// the whole lockbox, `ImportanceSums::ess` / `support` per factor are `OutcomeEval::ess` /
+/// `support`.
+#[must_use]
+pub fn act_sums_by_head(
+    rescore: &ChampionRescore,
+    lockbox: &[TapeEvent<'_>],
+    labels: &[HeadLabels],
+    champion_cutoff_ms: Option<i64>,
+) -> Vec<Vec<ImportanceSums>> {
+    let mut labels = labels.to_vec();
+    exclude_champion_training(lockbox, &mut labels, champion_cutoff_ms);
+    let n = lockbox.len();
+    rescore
+        .heads
+        .iter()
+        .zip(&labels)
+        .map(|(preds, l)| match (preds, l) {
+            (Some(h @ HeadPreds::Act { .. }), HeadLabels::Act(y)) => {
+                let (cs, ls): (Vec<u16>, Vec<ActLabel>) = (0..n.min(y.len()))
+                    .filter_map(|i| Some((h.choices(i)?[0], y[i]?)))
+                    .unzip();
+                vec![act_sums(&cs, &ls)]
+            }
+            (Some(h @ HeadPreds::Act { .. }), HeadLabels::FactoredAct(y)) => {
+                let (cs, ls): (Vec<&[u16]>, Vec<&FactoredActLabel>) = (0..n.min(y.len()))
+                    .filter_map(|i| Some((h.choices(i)?, y[i].as_ref()?)))
+                    .unzip();
+                factored_sums(&cs, &ls)
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Per head, the logging policy's [`ImportanceSums`] on an act head's labelled decisions (one
+/// entry: every weight `1`), empty for every other head: `RollingOrigin::live_is`.
+#[must_use]
+pub fn live_act_sums(labels: &[HeadLabels]) -> Vec<Vec<ImportanceSums>> {
+    labels
+        .iter()
+        .map(|l| match l {
+            HeadLabels::Act(y) => {
+                let ls: Vec<ActLabel> = y.iter().flatten().copied().collect();
+                vec![act_live_sums(&ls)]
+            }
+            HeadLabels::FactoredAct(y) => {
+                vec![factored_live_sums(&y.iter().flatten().collect::<Vec<_>>())]
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// The smallest and largest reward among an act head's labelled decisions
+/// (`RollingOrigin::reward_min` / `reward_max`); `None` for another head or no decision.
+#[must_use]
+pub fn act_reward_range(labels: &HeadLabels) -> Option<(f64, f64)> {
+    let r: Vec<f64> = match labels {
+        HeadLabels::Act(y) => y.iter().flatten().map(|l| f64::from(l.reward)).collect(),
+        HeadLabels::FactoredAct(y) => y.iter().flatten().map(|l| f64::from(l.reward)).collect(),
+        _ => return None,
+    };
+    let lo = r.iter().copied().reduce(f64::min)?;
+    Some((lo, r.iter().copied().fold(lo, f64::max)))
 }
 
 /// The rows below `n` with a label in `y` that `keep` accepts, and their labels.

@@ -5,7 +5,7 @@
 //! unread `OutcomeEval::lcb`.
 
 use crate::outcome::{EventAccess, Query, ValueType};
-use crate::spec::{EventSchema, FieldType, ProjectSpec};
+use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
 
 /// A decoded tape event viewed through the spec's slot layout.
 #[derive(Debug, Clone, Copy)]
@@ -626,6 +626,87 @@ fn snips(rows: impl Iterator<Item = (f64, f32)>) -> f64 {
         swr += w * f64::from(r);
     }
     ratio(swr, sw)
+}
+
+/// The [`ImportanceSums`] of a policy's choices on logged decisions, as [`act_value`] weighs
+/// them: `act_value == swr / sw`. A decision whose propensity is not positive and finite is
+/// not judged. `unsupported`: decisions with a logged propensity of `1` (a deterministic
+/// logger) and another choice: the policy chose what the logger never would.
+#[must_use]
+pub fn act_sums(choices: &[u16], logged: &[ActLabel]) -> ImportanceSums {
+    let mut s = ImportanceSums::default();
+    for (c, l) in choices.iter().zip(logged) {
+        if !(l.propensity > 0.0 && l.propensity.is_finite()) {
+            continue;
+        }
+        add_row(&mut s, *c == l.choice, l.propensity, l.reward);
+    }
+    s
+}
+
+/// One judged decision into `s`.
+fn add_row(s: &mut ImportanceSums, matched: bool, p: f32, r: f32) {
+    let w = weight(matched, p);
+    s.n += 1;
+    s.sw += w;
+    s.sw2 += w * w;
+    s.swr += w * f64::from(r);
+    s.unsupported += u64::from(!matched && p >= 1.0);
+}
+
+/// The logging policy's own [`ImportanceSums`] on the decisions [`act_sums`] judges: every
+/// weight `1`, so `swr / sw` is the mean reward (the act's `live` score).
+#[must_use]
+pub fn act_live_sums(logged: &[ActLabel]) -> ImportanceSums {
+    let mut s = ImportanceSums::default();
+    for l in logged
+        .iter()
+        .filter(|l| l.propensity > 0.0 && l.propensity.is_finite())
+    {
+        add_row(&mut s, true, 1.0, l.reward);
+    }
+    s
+}
+
+/// Per factor, the [`ImportanceSums`] of [`factored_value`]'s marginal SNIPS (`V_f = swr_f /
+/// sw_f`) over the decisions with a usable per-factor propensity; `unsupported` per factor
+/// as in [`act_sums`].
+#[must_use]
+pub fn factored_sums<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
+    choices: &[C],
+    logged: &[L],
+) -> Vec<ImportanceSums> {
+    let mut acc: Vec<ImportanceSums> = Vec::new();
+    for (c, l) in choices.iter().zip(logged) {
+        let (c, l) = (c.as_ref(), l.borrow());
+        if !factored_usable(Some(c), l) {
+            continue;
+        }
+        if acc.len() < c.len() {
+            acc.resize(c.len(), ImportanceSums::default());
+        }
+        for (f, ((c, a), p)) in c.iter().zip(&l.choices).zip(&l.propensities).enumerate() {
+            add_row(&mut acc[f], c == a, *p, l.reward);
+        }
+    }
+    acc
+}
+
+/// The logging policy's [`ImportanceSums`] on a factored act's usable decisions (one entry:
+/// every weight `1`, `swr / sw` = [`factored_live_value`]).
+#[must_use]
+pub fn factored_live_sums<L: std::borrow::Borrow<FactoredActLabel>>(
+    logged: &[L],
+) -> ImportanceSums {
+    let mut s = ImportanceSums::default();
+    for l in logged
+        .iter()
+        .map(L::borrow)
+        .filter(|l| factored_usable(None, l))
+    {
+        add_row(&mut s, true, 1.0, l.reward);
+    }
+    s
 }
 
 /// Judged rows of a SNIPS estimate ([`act_value`]): the decisions where the policy's choice is

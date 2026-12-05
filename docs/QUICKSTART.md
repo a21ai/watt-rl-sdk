@@ -389,9 +389,9 @@ watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <ev
 watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]
-    per-capability score deltas of two runs (run or job ids), and which is better
+    per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)
 watt-rl status <project> [--model M]
-    Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only); text: a summary
+    Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only), and per act head of the latest run its off-policy ESS and support; text: a summary
 watt-rl plan <project> [--model M]
     the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score
 watt-rl elo <project> [--model M]

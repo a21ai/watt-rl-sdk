@@ -950,6 +950,12 @@ wire_object! {
         incumbent_score: Option<f64>,
         /// Paired lower confidence bound vs the incumbent, when a gate ran.
         lcb: Option<f64>,
+        /// Act heads: the candidate's effective sample size on the lockbox, the binding
+        /// (smallest) factor's (`OutcomeEval::ess`).
+        ess: Option<f64>,
+        /// Act heads: the candidate's support on the lockbox, the binding factor's
+        /// (`OutcomeEval::support`).
+        support: Option<f64>,
         // rebaseline
         old_lockbox: Option<String>,
         new_lockbox: Option<String>,

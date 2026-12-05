@@ -69,6 +69,9 @@ wire_object! {
         live_name: Option<String>,
         lcb: Option<f64>,
         rows: Option<u64>,
+        /// Act heads: the row's `ess` and `support` ([`LedgerRow::ess`], [`LedgerRow::support`]).
+        ess: Option<f64>,
+        support: Option<f64>,
         metric: Option<String>,
         power: Option<String>,
         reason: Option<String>,
@@ -266,6 +269,8 @@ pub fn project_view(
             live_name: r.live_baseline_name.clone(),
             lcb: r.lcb,
             rows: r.rows,
+            ess: r.ess,
+            support: r.support,
             metric: r.metric.clone(),
             power: None,
             reason: r.reason.clone(),

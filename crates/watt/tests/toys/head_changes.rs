@@ -226,6 +226,7 @@ fn eval_in_job_cut(
                         candidate: bar(ch, lv) + 0.01 * (1 + b % 2) as f64,
                         champion: ch,
                         live: lv,
+                        ..RollingOrigin::default()
                     }
                 })
                 .collect();
@@ -243,6 +244,7 @@ fn eval_in_job_cut(
                 leak_suspected: false,
                 trained_rows: cutoff.map(|_| trained[k]),
                 origins,
+                ..OutcomeEval::default()
             }
         })
         .collect();
@@ -649,6 +651,7 @@ fn single_class_blocks_are_no_paired_unit() {
                     candidate: ch.unwrap() + 0.01 * (1 + (start / 60_000) % 3) as f64 - 0.015,
                     champion: ch,
                     live: None,
+                    ..RollingOrigin::default()
                 }
             })
             .collect()
@@ -736,6 +739,7 @@ fn balanced_bool_head_verdict_is_unchanged() {
                         candidate: ch.unwrap() + edge * (1 + (start / 60_000) % 3) as f64,
                         champion: ch,
                         live: None,
+                        ..RollingOrigin::default()
                     }
                 })
                 .collect()

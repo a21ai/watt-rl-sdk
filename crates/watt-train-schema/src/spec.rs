@@ -1096,6 +1096,7 @@ pub const fn derived_metric(t: ValueType) -> &'static str {
 
 wire_object! {
     /// One outcome's lockbox result in a job's `eval.json`.
+    #[derive(Default)]
     pub struct OutcomeEval ("eval.outcome") {
         name: String,
         /// [`derived_metric`] (higher is better).
@@ -1127,6 +1128,68 @@ wire_object! {
         /// ([`JobEval::lineage_cutoff_ms`]), oldest first: the evidence [`decide`] judges.
         /// Empty (omitted) = not computed: no paired evidence on the head.
         origins: Vec<RollingOrigin>,
+        /// Act heads: the candidate's effective sample size `(Σw)² / Σw²` over the scored rows,
+        /// one per factor (a plain act: one entry), [`ImportanceSums::ess`]. Empty (omitted) =
+        /// not an act head, or an older writer.
+        ess: Vec<f64>,
+        /// Act heads: the candidate's support, the share of its choices the logging policy
+        /// gave positive probability (`docs/FACTOR_DOWN.md` §2), one per factor,
+        /// [`ImportanceSums::support`]. Empty (omitted) = not an act head, or an older writer.
+        support: Vec<f64>,
+    }
+}
+
+wire_object! {
+    /// The importance-sampling sums of one scorer's SNIPS estimate over a set of logged
+    /// decisions (one factor of an act; [`crate::score::act_sums`],
+    /// [`crate::score::factored_sums`]), `w = [choice == logged] / propensity`. Sums, not
+    /// ratios, so [`crate::rolling`] pools blocks exactly (the SNIPS value of a block union is
+    /// `Σ swr / Σ sw`).
+    #[derive(Default)]
+    pub struct ImportanceSums ("eval.importance_sums") {
+        /// Decisions judged (`w` defined: a usable propensity).
+        n: u64,
+        /// `Σ w`.
+        sw: f64,
+        /// `Σ w²`.
+        sw2: f64,
+        /// `Σ w·r`.
+        swr: f64,
+        /// Decisions where the scorer's choice had zero logging probability: the logged choice
+        /// differs and its propensity is `1` (the logger was deterministic there). The value of
+        /// those choices is not identified by the log.
+        unsupported: u64,
+    }
+}
+
+impl ImportanceSums {
+    /// Kish effective sample size `(Σw)² / Σw²`; `0` without a matched decision.
+    #[must_use]
+    pub fn ess(&self) -> f64 {
+        if self.sw2 > 0.0 {
+            self.sw * self.sw / self.sw2
+        } else {
+            0.0
+        }
+    }
+
+    /// The share of the scorer's choices with positive logging probability,
+    /// `1 - unsupported / n`; `NaN` with no decision.
+    #[must_use]
+    pub fn support(&self) -> f64 {
+        1.0 - self.unsupported as f64 / self.n as f64
+    }
+
+    /// Field-wise sum (pooling decisions).
+    #[must_use]
+    pub fn add(&self, o: &Self) -> Self {
+        Self {
+            n: self.n + o.n,
+            sw: self.sw + o.sw,
+            sw2: self.sw2 + o.sw2,
+            swr: self.swr + o.swr,
+            unsupported: self.unsupported + o.unsupported,
+        }
     }
 }
 
@@ -1156,9 +1219,16 @@ wire_object! {
     ///   neighbour). Rare with the bool sizing above, but it still occurs. `watt_rl_sdk::block_labels` returns only the blocks to emit. [`decide`]
     ///   cannot tell such a block from an entry (it carries no class counts), so the writer
     ///   must drop it.
+    /// - Act heads (plain and factored): also `candidate_is` / `champion_is` / `live_is` and
+    ///   `reward_min` / `reward_max` on every entry, from the block's labels
+    ///   (`watt_rl_sdk::act_sums_by_head`, `live_act_sums`, `act_reward_range`). [`decide`]
+    ///   then pools the blocks into one SNIPS with its own variance and bounds the choices
+    ///   the logger never made ([`crate::rolling`]); without them it reads the per-block
+    ///   ratios.
     /// - Older writers emit one entry per dataset-sync window
     ///   ([`crate::rolling::rolling_origins`], cut by `watt_rl_sdk::origin_labels`) instead: the
     ///   same shape, read the same way, usually too few entries to judge a head.
+    #[derive(Default)]
     pub struct RollingOrigin ("eval.rolling_origin") {
         /// Window start (inclusive), ms since the epoch.
         origin_ms: i64,
@@ -1167,6 +1237,20 @@ wire_object! {
         candidate: f64,
         champion: Option<f64>,
         live: Option<f64>,
+        /// Act heads: the candidate's [`ImportanceSums`] on the block's decisions, one per
+        /// factor (a plain act: one). With them [`decide`] judges the pooled SNIPS delta
+        /// ([`crate::rolling`] module docs) instead of the per-block ratios. Empty (omitted) =
+        /// an older writer, or not an act head.
+        candidate_is: Vec<ImportanceSums>,
+        /// The champion's, as `candidate_is` (empty where `champion` is `None`).
+        champion_is: Vec<ImportanceSums>,
+        /// The live path's (the logging policy: every weight `1`, so `sw = sw2 = n`,
+        /// `swr = Σ r`), one entry.
+        live_is: Vec<ImportanceSums>,
+        /// Act heads: the smallest and largest reward among the block's judged decisions. They
+        /// bound the value of unsupported choices ([`ImportanceSums::unsupported`]).
+        reward_min: Option<f64>,
+        reward_max: Option<f64>,
     }
 }
 
@@ -1809,6 +1893,8 @@ pub(crate) mod tests {
             origins: Vec::new(),
             positives: None,
             off_mode: None,
+            ess: Vec::new(),
+            support: Vec::new(),
         };
         let ev = |outcomes: Vec<OutcomeEval>| JobEval {
             schema: 1,
@@ -1951,6 +2037,8 @@ pub(crate) mod tests {
             leak_suspected: false,
             trained_rows: None,
             origins: Vec::new(),
+            ess: Vec::new(),
+            support: Vec::new(),
         }
     }
 

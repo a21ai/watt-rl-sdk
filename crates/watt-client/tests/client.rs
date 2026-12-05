@@ -1586,6 +1586,8 @@ mod cli {
                 origins: Vec::new(),
                 positives: None,
                 off_mode: None,
+                ess: Vec::new(),
+                support: Vec::new(),
             }],
             disagreements: Some(art),
             hardware: None,

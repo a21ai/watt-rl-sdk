@@ -31,6 +31,50 @@
 //! Bayesian bootstrap because the bootstrap's posterior mean exists at `n = 1`: one origin
 //! would decide a head.
 //!
+//! **Act heads: one pooled SNIPS, its own variance, its support.** An act head's value is the
+//! self-normalised IPS (SNIPS) estimate `V = Σ w·r / Σ w`, `w = π(a_logged|x) / μ(a_logged|x)`
+//! (`crate::score::act_value`). A ratio is not additive: the mean of per-block ratios is not the
+//! ratio of the union, and a block that misses a policy's rare, heavy-weight decisions scores
+//! only the decisions it shares with the logger (the self-normaliser `Σ w` shrinks and
+//! re-scales them), so a mean of per-block SNIPS deltas leans toward the logger's value
+//! exactly when the policy's mass sits on rarely logged choices. With the per-block sums
+//! ([`crate::spec::ImportanceSums`] in `RollingOrigin::{candidate,champion,live}_is`) `decide`
+//! judges one SNIPS over all `k` blocks instead, with blocks as the paired units of its
+//! variance:
+//!
+//! - per factor `f` (a plain act has one) and scorer, `V_f = Σ_b swr_bf / Σ_b sw_bf`, and per
+//!   block the linearised (influence-function) pseudo-value
+//!   `P_bf = V_f + (swr_bf - V_f·sw_bf) / (Σ_b sw_bf / k)`; a factored act's `P_b` is the mean
+//!   over factors (`crate::score::factored_value`). The live path's weights are all `1`.
+//! - the paired delta against an incumbent is `d_b = P_b(candidate) - P_b(incumbent)`, into
+//!   the same Jeffreys posterior as every head. `mean(d) = V(candidate) - V(incumbent)`
+//!   exactly (the residuals sum to 0), and `sd(d)² / k` is the delta-method variance of the
+//!   SNIPS difference, `Σ_b (Σ_{i∈b} w_i (r_i - V) / W̄)² / k²` (`W̄ = Σ w / k`): the per-row
+//!   estimator variance `Σ w² (r - V)² / (Σ w)²` plus the between-block covariance (a
+//!   cluster-robust, random-effects variance). Nothing is tuned: low-ESS evidence (a few heavy
+//!   weights, Kish ESS `(Σw)² / Σw²`) lands in a few blocks' residuals and widens the posterior
+//!   by itself, and a block where the policy matched nothing still counts (its residual is 0).
+//!   `k ≥ 3` blocks with unequal `d_b` make it proper, as everywhere.
+//!
+//! **Support.** SNIPS identifies the value of a policy's choices only where the logger could
+//! have made them: `E_μ[w] = Σ_{a: μ(a|x) > 0} π(a|x)`. A decision whose logged propensity is
+//! `1` (the logger was deterministic there) and whose policy choice differs is a choice with
+//! no logged support ([`crate::spec::ImportanceSums::unsupported`]); a randomised decision
+//! (`propensity < 1`) supports every choice. The support of a scorer is `s = 1 - u`, `u` the
+//! unsupported share of its judged decisions. SNIPS (`w = 0` there) estimates the value on the
+//! supported share only; the rest is not identified by the log, so the policy's value is the
+//! identified set `(1 - u)·V + u·[r_min, r_max]` (`r_min`/`r_max`: the smallest and largest
+//! reward judged, `RollingOrigin::reward_min/max`; unbounded without them). The delta posterior
+//! is taken at both ends (the candidate's lower end against the incumbent's upper end, and the
+//! reverse): a **win** needs the lower posterior proper with `E[Δ] > 0`, a **loss** the upper one
+//! proper with `E[Δ] ≤ 0`; a set that straddles 0, or an unbounded one, is no evidence and the
+//! head is not judged. With full support (`u = 0`) both ends are the SNIPS delta: no change.
+//! Rows of rarely logged choices are support, not unsupported mass: their thinness shows in the
+//! ESS and the posterior's width, not in `s`.
+//!
+//! An act head without the sums (an older writer) is judged on its per-block deltas, as every
+//! other head.
+//!
 //! **Evals without blocks.** An eval from a writer that predates blocks carries one origin per
 //! dataset sync ([`rolling_origins`]), usually one or two: too few for a posterior, so its
 //! heads are not judged and the job holds until its trainer emits blocks. `decide` cannot cut
@@ -38,7 +82,10 @@
 //!
 //! [`RollingOrigin`]: crate::spec::RollingOrigin
 
-use crate::spec::{Decision, DecisionKind, JobEval, OutcomeEval, SWEEP_RUNNER_UP_REASON};
+use crate::spec::{
+    Decision, DecisionKind, ImportanceSums, JobEval, OutcomeEval, RollingOrigin,
+    SWEEP_RUNNER_UP_REASON,
+};
 
 /// The posterior of a head's mean paired delta over its rolling origins ([`origin_posterior`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,12 +228,137 @@ where
     best
 }
 
-/// A head's bar: one `(incumbent, paired per-origin deltas)` per incumbent it must beat, each
-/// over the origins where both sides are scored. The champion on a head it has (`shared`), live
-/// wherever live is scored; empty when the head has no bar at all (no champion head, no live).
-/// Each incumbent is judged on its own: a per-origin `max(champion, live)` would bias the bar
-/// upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so the noisier the blocks).
-fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<(&'static str, Vec<f64>)>, bool) {
+/// Why a head with bounds straddling 0 is not judged.
+const OPEN: &str = "choices the logger never made leave its sign open";
+
+/// One incumbent a head must beat, and the paired per-origin deltas against it: `lower` and
+/// `upper` bound the delta (equal unless the candidate or champion made choices the logger
+/// never would: module docs, act heads).
+struct Bar {
+    who: &'static str,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+/// One scorer's per-block pooled-SNIPS pseudo-values, lower and upper (module docs, act
+/// heads): `blocks[b]` its [`ImportanceSums`] per factor in block `b` (empty: not scored
+/// there). `None` when no factor has a matched decision.
+fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[Vec<f64>; 2]> {
+    let k = blocks.len() as f64;
+    let factors = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
+    let mut out = [vec![0.0; blocks.len()], vec![0.0; blocks.len()]];
+    let mut used = 0.0;
+    for f in 0..factors {
+        let at = |b: &[ImportanceSums]| b.get(f).cloned().unwrap_or_default();
+        let t = blocks
+            .iter()
+            .fold(ImportanceSums::default(), |t, b| t.add(&at(b)));
+        if t.sw <= 0.0 {
+            continue;
+        }
+        used += 1.0;
+        let (v, scale) = (t.swr / t.sw, t.sw / k);
+        let u = t.unsupported as f64 / t.n as f64;
+        for (b, sums) in blocks.iter().enumerate() {
+            let x = at(sums);
+            let p = v + (x.swr - v * x.sw) / scale;
+            // An unsupported share `u` of the choices is worth anything in the reward range.
+            let bound = |r: f64| if u > 0.0 { (1.0 - u) * p + u * r } else { p };
+            out[0][b] += bound(rmin);
+            out[1][b] += bound(rmax);
+        }
+    }
+    (used > 0.0).then(|| out.map(|v| v.into_iter().map(|x| x / used).collect()))
+}
+
+/// The pooled-SNIPS bars of an act head whose every origin carries the candidate's
+/// [`ImportanceSums`] (module docs); `None` otherwise (the per-origin deltas then).
+fn pooled_bars(o: &OutcomeEval, shared: bool) -> Option<Vec<Bar>> {
+    let r = &o.origins;
+    if r.is_empty() || r.iter().any(|x| x.candidate_is.is_empty()) {
+        return None;
+    }
+    let lo = r
+        .iter()
+        .filter_map(|x| x.reward_min)
+        .fold(f64::INFINITY, f64::min);
+    let hi = r
+        .iter()
+        .filter_map(|x| x.reward_max)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (lo, hi) = if lo <= hi {
+        (lo, hi)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    let side = |f: fn(&RollingOrigin) -> &[ImportanceSums]| {
+        let b: Vec<&[ImportanceSums]> = r.iter().map(f).collect();
+        pseudo_values(&b, lo, hi)
+    };
+    let cand = side(|x| &x.candidate_is)?;
+    let vs = |who, inc: Option<[Vec<f64>; 2]>| {
+        let [il, iu] = inc.unwrap_or_else(|| [Vec::new(), Vec::new()]);
+        let d = |c: &[f64], i: &[f64]| c.iter().zip(i).map(|(c, i)| c - i).collect();
+        Bar {
+            who,
+            lower: d(&cand[0], &iu),
+            upper: d(&cand[1], &il),
+        }
+    };
+    let mut bars = Vec::new();
+    if shared {
+        // A champion score without its sums (an older writer): that bar stays per-origin.
+        bars.push(
+            if r.iter()
+                .all(|x| x.champion.is_none() || !x.champion_is.is_empty())
+            {
+                vs("champion", side(|x| &x.champion_is))
+            } else {
+                paired_bar(o, "champion", |x| x.champion)
+            },
+        );
+    }
+    if o.live.is_some() || r.iter().any(|x| x.live.is_some()) {
+        let live: Vec<Vec<ImportanceSums>> = r
+            .iter()
+            .map(|x| match (x.live_is.is_empty(), x.live) {
+                (false, _) => x.live_is.clone(),
+                (true, Some(v)) => vec![ImportanceSums {
+                    n: x.rows,
+                    sw: x.rows as f64,
+                    sw2: x.rows as f64,
+                    swr: v * x.rows as f64,
+                    unsupported: 0,
+                }],
+                (true, None) => Vec::new(),
+            })
+            .collect();
+        let b: Vec<&[ImportanceSums]> = live.iter().map(Vec::as_slice).collect();
+        bars.push(vs("live", pseudo_values(&b, lo, hi)));
+    }
+    Some(bars)
+}
+
+/// The per-origin paired deltas `candidate - side` over the origins where both are scored.
+fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Option<f64>) -> Bar {
+    let d: Vec<f64> = o
+        .origins
+        .iter()
+        .filter_map(|r| Some(r.candidate - side(r)?))
+        .collect();
+    Bar {
+        who,
+        lower: d.clone(),
+        upper: d,
+    }
+}
+
+/// A head's bar: one [`Bar`] per incumbent it must beat. The champion on a head it has
+/// (`shared`), live wherever live is scored; empty when the head has no bar at all (no
+/// champion head, no live). Each incumbent is judged on its own: a per-origin
+/// `max(champion, live)` would bias the bar upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so
+/// the noisier the blocks).
+fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
     let scored = o.champion.is_some() || o.origins.iter().any(|r| r.champion.is_some());
     let shared = scored
         || (eval.champion_sha256.is_some()
@@ -194,59 +366,82 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<(&'static str, Vec<f64>)>,
                 .champion_heads
                 .as_ref()
                 .is_none_or(|h| h.contains(&o.name)));
-    let paired = |side: fn(&crate::spec::RollingOrigin) -> Option<f64>| {
-        o.origins
-            .iter()
-            .filter_map(|r| Some(r.candidate - side(r)?))
-            .collect()
-    };
+    if let Some(bars) = pooled_bars(o, shared) {
+        return (bars, shared);
+    }
     let mut bars = Vec::new();
     if shared {
-        bars.push(("champion", paired(|r| r.champion)));
+        bars.push(paired_bar(o, "champion", |r| r.champion));
     }
     if o.live.is_some() || o.origins.iter().any(|r| r.live.is_some()) {
-        bars.push(("live", paired(|r| r.live)));
+        bars.push(paired_bar(o, "live", |r| r.live));
     }
     (bars, shared)
 }
 
 /// A head's verdict against its bar ([`head_bars`]).
 enum HeadVerdict {
-    /// Every incumbent's posterior is proper with `E[Δ] > 0`.
+    /// Every incumbent's lower posterior is proper with `E[Δ] > 0`.
     Win,
-    /// A proper `E[Δ] <= 0` against some incumbent.
+    /// A proper upper `E[Δ] <= 0` against some incumbent.
     Loss,
-    /// No loss, but some incumbent's evidence is too thin for a posterior.
+    /// No loss, but some incumbent's evidence is too thin for a posterior, or its bounds
+    /// leave the sign open.
     Thin,
 }
 
 /// [`HeadVerdict`] of a head, and its evidence per incumbent for the reason: what decided first
 /// (on a loss or a win the binding incumbent, else the thin one).
-fn judge(bars: &[(&'static str, Vec<f64>)]) -> (HeadVerdict, String) {
+fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
     let mut proper = Vec::new();
     let mut thin = Vec::new();
-    for (who, d) in bars {
-        match origin_posterior(d) {
-            Some(p) => proper.push((who, p)),
-            None => thin.push(format!("{} paired evidence blocks vs {who}", d.len())),
+    for b in bars {
+        let (who, n) = (b.who, b.lower.len());
+        match (origin_posterior(&b.lower), origin_posterior(&b.upper)) {
+            (Some(l), Some(u)) if l.mean <= u.mean && (l.mean > 0.0 || u.mean <= 0.0) => {
+                let (m, txt) = if l == u {
+                    let t = format!(
+                        "E[Δ] {:+.4} ± {:.4} vs {who} over {} origins",
+                        l.mean, l.sd, l.origins
+                    );
+                    (l.mean, t)
+                } else if u.mean <= 0.0 {
+                    let t = format!(
+                        "E[Δ] ≤ {:+.4} ± {:.4} vs {who} over {} origins",
+                        u.mean, u.sd, u.origins
+                    );
+                    (u.mean, t)
+                } else {
+                    let t = format!(
+                        "E[Δ] ≥ {:+.4} ± {:.4} vs {who} over {} origins",
+                        l.mean, l.sd, l.origins
+                    );
+                    (l.mean, t)
+                };
+                proper.push((m, txt));
+            }
+            (Some(l), Some(u)) => thin.push(format!(
+                "E[Δ] in [{:+.4}, {:+.4}] vs {who} over {n} origins: {OPEN}",
+                l.mean, u.mean
+            )),
+            (_, Some(u)) if u.mean <= 0.0 => proper.push((
+                u.mean,
+                format!(
+                    "E[Δ] ≤ {:+.4} ± {:.4} vs {who} over {} origins",
+                    u.mean, u.sd, u.origins
+                ),
+            )),
+            _ => thin.push(format!("{n} paired evidence blocks vs {who}")),
         }
     }
-    proper.sort_by(|a, b| a.1.mean.total_cmp(&b.1.mean));
+    proper.sort_by(|a, b| a.0.total_cmp(&b.0));
     let v = match proper.first() {
-        Some((_, p)) if p.mean <= 0.0 => HeadVerdict::Loss,
+        Some((m, _)) if *m <= 0.0 => HeadVerdict::Loss,
         _ if !thin.is_empty() => HeadVerdict::Thin,
         Some(_) => HeadVerdict::Win,
         None => HeadVerdict::Thin,
     };
-    let mut parts: Vec<String> = proper
-        .iter()
-        .map(|(who, p)| {
-            format!(
-                "E[Δ] {:+.4} ± {:.4} vs {who} over {} origins",
-                p.mean, p.sd, p.origins
-            )
-        })
-        .collect();
+    let mut parts: Vec<String> = proper.into_iter().map(|(_, t)| t).collect();
     // What decided first: the binding loss, else the thin evidence.
     if matches!(v, HeadVerdict::Loss) {
         parts.extend(thin);
@@ -254,6 +449,29 @@ fn judge(bars: &[(&'static str, Vec<f64>)]) -> (HeadVerdict, String) {
         parts.splice(0..0, thin);
     }
     (v, parts.join(", "))
+}
+
+/// An act head's candidate support statistics over its evidence blocks, for the reason:
+/// per factor ESS and support, the binding (smallest) of each.
+fn support_note(o: &OutcomeEval) -> Option<String> {
+    let mut t: Vec<ImportanceSums> = Vec::new();
+    for r in &o.origins {
+        if t.len() < r.candidate_is.len() {
+            t.resize(r.candidate_is.len(), ImportanceSums::default());
+        }
+        for (a, x) in t.iter_mut().zip(&r.candidate_is) {
+            *a = a.add(x);
+        }
+    }
+    let min = |f: fn(&ImportanceSums) -> f64| t.iter().map(f).fold(f64::INFINITY, f64::min);
+    (!t.is_empty()).then(|| {
+        format!(
+            "candidate ESS {:.1} of {} decisions, support {:.3}",
+            min(ImportanceSums::ess),
+            t.iter().map(|x| x.n).max().unwrap_or(0),
+            min(ImportanceSums::support)
+        )
+    })
 }
 
 /// The evaluation invariant's verdict on `eval` (module docs), from its
@@ -291,18 +509,23 @@ pub fn decide(eval: &JobEval) -> Decision {
         }
         judged += 1;
         shared_heads += usize::from(shared);
-        match judge(&bars) {
-            (HeadVerdict::Thin, why) => notes.push(format!(
-                "{}: not judged: {why}, too few for a posterior",
+        let (v, why) = judge(&bars);
+        let note = support_note(o).map_or_else(String::new, |n| format!("; {n}"));
+        match v {
+            HeadVerdict::Thin if why.contains(OPEN) => {
+                notes.push(format!("{}: not judged: {why}{note}", o.name));
+            }
+            HeadVerdict::Thin => notes.push(format!(
+                "{}: not judged: {why}, too few for a posterior{note}",
                 o.name
             )),
-            (HeadVerdict::Loss, why) => {
-                reasons.push(format!("{}: {why} is not > 0 on every bar", o.name))
+            HeadVerdict::Loss => {
+                reasons.push(format!("{}: {why} is not > 0 on every bar{note}", o.name));
             }
-            (HeadVerdict::Win, why) => {
+            HeadVerdict::Win => {
                 wins += 1;
                 shared_wins += usize::from(shared);
-                notes.push(format!("{}: {why}", o.name));
+                notes.push(format!("{}: {why}{note}", o.name));
             }
         }
     }
@@ -358,7 +581,7 @@ fn standing(e: &JobEval, o: &OutcomeEval) -> Standing {
         };
     }
     bars.iter()
-        .map(|(_, d)| origin_posterior(d).map(|p| p.mean))
+        .map(|b| origin_posterior(&b.lower).map(|p| p.mean))
         .try_fold(f64::INFINITY, |m, x| Some(m.min(x?)))
         .map_or(Standing::Unjudged, Standing::Judged)
 }

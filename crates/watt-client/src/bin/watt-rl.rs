@@ -46,8 +46,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
-    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
-    ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only); text: a summary"),
+    ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)"),
+    ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only), and per act head of the latest run its off-policy ESS and support; text: a summary"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
@@ -708,7 +708,32 @@ fn vs_live_line(v: &ProjectView) -> Option<String> {
     (!parts.is_empty()).then(|| format!("{} vs live: {}", v.model, parts.join(", ")))
 }
 
-/// `status` text: summary, vs live, A/B, the planner gate, one row per capability.
+/// The latest run's act heads with their off-policy support: effective sample size and the
+/// share of the candidate's choices the logger could have made (`GateHead::ess`, `support`).
+fn support_line(view: &ProjectView) -> Option<String> {
+    let g = view
+        .gates
+        .iter()
+        .rev()
+        .find(|g| g.heads.iter().any(|h| h.ess.is_some()))?;
+    let parts: Vec<String> = g
+        .heads
+        .iter()
+        .filter_map(|h| {
+            let ess = h.ess?;
+            let sup = h.support.map_or("-".into(), |x| sig(x, 3));
+            Some(format!(
+                "{} ESS {} of {} rows, support {sup}",
+                h.head,
+                sig(ess, 4),
+                h.rows.map_or("-".into(), |r| r.to_string())
+            ))
+        })
+        .collect();
+    Some(format!("act support (run {}): {}", g.run, parts.join("; ")))
+}
+
+/// `status` text: summary, vs live, A/B, the planner gate, act support, one row per capability.
 fn status_text(v: &Value, caps: &[Value], out: &mut String) {
     let s = |x: &Value, k: &str| sv(x, k, "-");
     let n = |x: &Value, k: &str, d| s(x, k).parse().map_or_else(|_| "-".into(), |f| sig(f, d));
@@ -731,6 +756,9 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         }
         if let Some(ab) = &view.ab {
             ab_text(ab, out);
+        }
+        if let Some(l) = support_line(view) {
+            let _ = writeln!(out, "{l}");
         }
     }
     if let Some(pl) = field(v, "planner") {
@@ -1112,7 +1140,7 @@ fn compare(args: &[String]) -> Result<String, String> {
     let (p, a, b) = (pos(args, 0)?, pos(args, 1)?, pos(args, 2)?);
     let rows = ledger(p, &model_q(args))?;
     use watt_rl_sdk::wire::Direction;
-    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>)>;
+    type Scores<'a> = BTreeMap<String, (f64, Option<Direction>, Option<&'a str>, [Option<f64>; 2])>;
     let score = |run: &str| -> Result<Scores, String> {
         let mine: Vec<_> = rows
             .iter()
@@ -1131,7 +1159,10 @@ fn compare(args: &[String]) -> Result<String, String> {
             .iter()
             .filter_map(|r| {
                 let lockbox = r.lockbox.as_deref();
-                Some((r.capability.clone(), (r.score?, r.direction, lockbox)))
+                Some((
+                    r.capability.clone(),
+                    (r.score?, r.direction, lockbox, [r.ess, r.support]),
+                ))
             })
             .collect();
         if s.is_empty() {
@@ -1162,7 +1193,7 @@ fn compare(args: &[String]) -> Result<String, String> {
             .map(|r| r.ts_ms)
             .max()
     };
-    let rows = sa.iter().map(|(cap, (va, dir, la))| {
+    let rows = sa.iter().map(|(cap, (va, dir, la, sup_a))| {
         let (vb, lb) = (sb.get(cap).map(|x| x.0), sb.get(cap).and_then(|x| x.2));
         let comparable = vb.is_none() || la == &lb;
         let warning = match (comparable, la, lb) {
@@ -1183,7 +1214,7 @@ fn compare(args: &[String]) -> Result<String, String> {
             _ => "\"a\"",
         });
         format!(
-            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{},\"comparable\":{comparable}{}}}",
+            "{{\"outcome\":{},\"a\":{},\"b\":{},\"delta\":{},\"better\":{better},\"lockbox_a\":{},\"lockbox_b\":{},\"comparable\":{comparable}{}{}}}",
             js(cap),
             num(*va),
             vb.map_or("null".into(), num),
@@ -1191,9 +1222,25 @@ fn compare(args: &[String]) -> Result<String, String> {
             la.map_or("null".into(), js),
             lb.map_or("null".into(), js),
             kv("warning", warning.as_deref()),
+            support_keys(sup_a, sb.get(cap).map(|x| &x.3)),
         )
     });
     Ok(json_list(rows))
+}
+
+/// `compare`'s act-head keys: `ess_a`, `support_a`, `ess_b`, `support_b`, each only when the
+/// run's row has it.
+fn support_keys(a: &[Option<f64>; 2], b: Option<&[Option<f64>; 2]>) -> String {
+    let b = b.copied().unwrap_or_default();
+    [
+        ("ess_a", a[0]),
+        ("support_a", a[1]),
+        ("ess_b", b[0]),
+        ("support_b", b[1]),
+    ]
+    .iter()
+    .filter_map(|(k, v)| Some(format!(",\"{k}\":{}", num((*v)?))))
+    .collect()
 }
 
 /// `,"k":"v"` (`v` as a JSON string), or nothing for `None`.

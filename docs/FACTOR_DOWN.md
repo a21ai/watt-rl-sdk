@@ -244,3 +244,37 @@ reach-back still decides how much evidence an eval gets. `bootstrap` and `score:
 (Mission Control and watt-train call them). Wire fields parsed but unread, for the next pin bump:
 `OutcomeEval.off_mode`, `OutcomeEval.lcb`, `OutcomeEval.trained_rows`, `LedgerRow.off_mode`, the
 views' `power`. The shadow harness lives at commit 64b0766 (`shadow_evals` on re-scored evals).
+
+## §2 act heads: support and the estimator's own variance (2026-12-05)
+
+Trigger: Volta Gen 6 promoted on `node_role` (SNIPS 0.5076 vs live 0.5037), fleet net fell
+$1.85/h → $0.99/h, rolled back after 31 min. Its choices sat where the logger rarely or never
+went; the per-block SNIPS ratios scored mostly the decisions it shared with the logger.
+
+Fix (math in `watt_train_schema::rolling` module docs, no new constant):
+- **Pooled SNIPS.** With `RollingOrigin::{candidate,champion,live}_is` (`ImportanceSums` per
+  factor: `n, Σw, Σw², Σw·r, unsupported`), `decide` judges one SNIPS over all blocks; the
+  per-block deltas are its linearised pseudo-values, so the Jeffreys posterior's mean is the
+  pooled SNIPS delta and its variance the delta-method variance `Σw²(r−V)²/(Σw)²` plus the
+  between-block covariance (cluster-robust). Heavy weights (low ESS) widen it by themselves.
+- **Support.** A decision with logged propensity 1 and another choice is unsupported. The value
+  is then the identified set `(1−u)·V + u·[r_min, r_max]`; win needs the lower end's
+  `E[Δ] > 0`, loss the upper end's `E[Δ] ≤ 0`, a set straddling 0 is not judged.
+- Wire (all omitted when empty/None; a pin-line reader must accept and ignore them):
+  `OutcomeEval.ess: Vec<f64>`, `OutcomeEval.support: Vec<f64>` (per factor, default `[]`);
+  `RollingOrigin.candidate_is / champion_is / live_is: Vec<ImportanceSums>` (default `[]`),
+  `RollingOrigin.reward_min / reward_max: Option<f64>` (default `None`); `ImportanceSums`
+  (`eval.importance_sums`: `n, sw, sw2, swr, unsupported`); `LedgerRow.ess / support:
+  Option<f64>` and `GateHead.ess / support` (default `None`). Writer helpers:
+  `watt_rl_sdk::{act_sums_by_head, live_act_sums, act_reward_range}`.
+
+Real re-score (207 evals from R2, same blocks with and without the sums; decide-Promote):
+
+| Model | Evals | Before | After |
+|---|---|---|---|
+| Watt/Ampere | 29 | 10 | 0 (`action`: pooled E[Δ] −4.98 vs live, ESS 40.8 of 1740) |
+| watt-meta/Meta | 148 | 8 | 11 (3 jobs: `next_config` support 0.000, not judged instead of a per-block "loss") |
+| Watt/Volta | 30 | 2 | 2 (Gen 6 → Hold; `1796459424428002-c6` pooled +0.31 vs live, per-block mean −0.026) |
+
+Gen 6 `node_role`: ESS 54.0 of 245 decisions, support 0.661; E[Δ] ∈ [−0.0058, +0.0100] vs
+champion, [−0.0032, +0.0067] vs live over 11 blocks: not judged, the job holds.
