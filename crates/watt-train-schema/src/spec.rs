@@ -444,16 +444,214 @@ pub fn capabilities_json() -> String {
         format!("[{}]", items.join(","))
     };
     format!(
-        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{}}}",
+        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{}}}",
         list(ProjectSpec::KEYS),
         list(EventSchema::KEYS),
         list(FieldSpec::KEYS),
         list(OutcomeDef::KEYS),
         list(ActDef::KEYS),
+        list(FactorDef::KEYS),
         list(RankDef::KEYS),
         list(SimulatorDef::KEYS),
         list(crate::outcome::QUERY_OPS),
     )
+}
+
+/// The inverse of [`capabilities_json`]: every part of `spec_json` that a trainer stamping
+/// `capabilities` can't parse. Each wire object is checked against its path's key list
+/// (`"spec.act.propensity"` = an act uses `propensity`, which the trainer's `spec.act` lacks);
+/// a path missing from `capabilities` reports the path itself (`"spec.factor"`: that object
+/// kind is unknown there). Every operator called in a query (outcome `query`, act `reward`,
+/// rank `relevance`) that `query_ops` lacks reports as `"query_ops.<op>"`. Order is first
+/// occurrence, without duplicates; empty = the trainer parses the spec.
+///
+/// # Errors
+/// Malformed JSON, a capabilities value that is not an object of string lists, or a spec
+/// whose wire objects are not objects / arrays of objects.
+pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>, String> {
+    let spec = crate::json::parse(spec_json).map_err(|e| format!("spec: {e}"))?;
+    let caps = crate::json::parse(capabilities).map_err(|e| format!("capabilities: {e}"))?;
+    let Value::Obj(entries) = &caps else {
+        return Err(format!(
+            "capabilities: expected object, got {}",
+            caps.kind()
+        ));
+    };
+    let mut lists: Vec<(&str, Vec<&str>)> = Vec::with_capacity(entries.len());
+    for (path, v) in entries {
+        let Value::Arr(items) = v else {
+            return Err(format!(
+                "capabilities.{path}: expected array, got {}",
+                v.kind()
+            ));
+        };
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            let Value::Str(k) = item else {
+                return Err(format!(
+                    "capabilities.{path}: expected strings, got {}",
+                    item.kind()
+                ));
+            };
+            keys.push(k.as_str());
+        }
+        lists.push((path.as_str(), keys));
+    }
+    let mut w = Unsupported {
+        lists,
+        out: Vec::new(),
+    };
+    let top = w.object("spec", &spec)?;
+    if top.supports("events") {
+        if let Some(events) = top.get("events") {
+            let ev = w.object("spec.events", events)?;
+            if ev.supports("fields") {
+                for f in w.array("spec.events.fields", ev.get("fields"))? {
+                    w.object("spec.field", f)?;
+                }
+            }
+        }
+    }
+    if top.supports("outcomes") {
+        for o in w.array("spec.outcomes", top.get("outcomes"))? {
+            let o = w.object("spec.outcome", o)?;
+            w.query_ops(o.get("query").filter(|_| o.supports("query")));
+        }
+    }
+    if top.supports("acts") {
+        for a in w.array("spec.acts", top.get("acts"))? {
+            let a = w.object("spec.act", a)?;
+            w.query_ops(a.get("reward").filter(|_| a.supports("reward")));
+            if a.supports("factors") {
+                for f in w.array("spec.act.factors", a.get("factors"))? {
+                    w.object("spec.factor", f)?;
+                }
+            }
+        }
+    }
+    if top.supports("ranks") {
+        for r in w.array("spec.ranks", top.get("ranks"))? {
+            let r = w.object("spec.rank", r)?;
+            w.query_ops(r.get("relevance").filter(|_| r.supports("relevance")));
+        }
+    }
+    if top.supports("simulator") {
+        if let Some(sim) = top.get("simulator").filter(|v| **v != Value::Null) {
+            w.object("spec.simulator", sim)?;
+        }
+    }
+    Ok(w.out)
+}
+
+/// [`unsupported_by`]'s walk state: the capability lists and the findings so far.
+struct Unsupported<'c> {
+    lists: Vec<(&'c str, Vec<&'c str>)>,
+    out: Vec<String>,
+}
+
+/// One checked wire object: its fields and the keys the trainer reads (`None` = the whole
+/// object kind is unsupported, so nothing under it is descended into).
+struct Checked<'v> {
+    fields: &'v [(String, Value)],
+    supported: Option<Vec<&'v str>>,
+}
+
+impl<'v> Checked<'v> {
+    fn get(&self, key: &str) -> Option<&'v Value> {
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn supports(&self, key: &str) -> bool {
+        self.supported.as_ref().is_some_and(|s| s.contains(&key))
+    }
+}
+
+impl Unsupported<'_> {
+    fn push(&mut self, item: String) {
+        if !self.out.contains(&item) {
+            self.out.push(item);
+        }
+    }
+
+    fn list(&self, path: &str) -> Option<&[&str]> {
+        self.lists
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, k)| k.as_slice())
+    }
+
+    /// Report `v`'s keys that `path`'s list lacks (or `path` itself when it has no list).
+    fn object<'v>(&mut self, path: &str, v: &'v Value) -> Result<Checked<'v>, String> {
+        let Value::Obj(fields) = v else {
+            return Err(format!("{path}: expected object, got {}", v.kind()));
+        };
+        let Some(keys) = self.list(path) else {
+            self.push(path.to_string());
+            return Ok(Checked {
+                fields,
+                supported: None,
+            });
+        };
+        let mut supported = Vec::with_capacity(fields.len());
+        let mut missing = Vec::new();
+        for (k, _) in fields {
+            if keys.contains(&k.as_str()) {
+                supported.push(k.as_str());
+            } else {
+                missing.push(format!("{path}.{k}"));
+            }
+        }
+        for m in missing {
+            self.push(m);
+        }
+        Ok(Checked {
+            fields,
+            supported: Some(supported),
+        })
+    }
+
+    /// The elements of an array-valued key (absent or `null` = none).
+    fn array<'v>(&self, path: &str, v: Option<&'v Value>) -> Result<&'v [Value], String> {
+        match v {
+            None | Some(Value::Null) => Ok(&[]),
+            Some(Value::Arr(items)) => Ok(items),
+            Some(other) => Err(format!("{path}: expected array, got {}", other.kind())),
+        }
+    }
+
+    /// Report every operator called in a query string (an identifier right before `(`, at
+    /// any nesting: `occurs(K.where(..))` calls `occurs` and `where`) that `query_ops` lacks.
+    fn query_ops(&mut self, q: Option<&Value>) {
+        let Some(Value::Str(q)) = q else { return };
+        let ops = self.list("query_ops");
+        let mut found = Vec::new();
+        let b = q.as_bytes();
+        let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        for (i, &c) in b.iter().enumerate() {
+            if c != b'(' {
+                continue;
+            }
+            let mut end = i;
+            while end > 0 && b[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && is_ident(b[start - 1]) {
+                start -= 1;
+            }
+            if start == end {
+                continue;
+            }
+            let op = &q[start..end];
+            match ops {
+                None => found.push("query_ops".to_string()),
+                Some(ops) if !ops.contains(&op) => found.push(format!("query_ops.{op}")),
+                Some(_) => {}
+            }
+        }
+        for f in found {
+            self.push(f);
+        }
+    }
 }
 
 impl ProjectSpec {
@@ -2085,6 +2283,78 @@ pub(crate) mod tests {
             .reasons
             .iter()
             .any(|r| r.starts_with("node_drop: lockbox underpowered")));
+    }
+
+    const BASE_SPEC: &str = r#"{"schema":1,"project":"p","model":"m","events":{"kinds":["A","B"],"fields":[{"name":"amount","ty":"number","slot":0,"width":1}],"obs_dim":1,"emb_dim":0,"schema_hash":"00"},"outcomes":[{"name":"alert","query":"occurs(B.where(amount>1)).within(7d)"}],"acts":[{"name":"reply","kind":"A","field":"","choices":[],"factors":[{"field":"amount","choices":["x"]}],"reward":"value(amount).sum().within(1d)"}],"ranks":[],"simulator":{"name":"s"}}"#;
+
+    #[test]
+    fn unsupported_by_this_build_is_empty() {
+        assert_eq!(unsupported_by(BASE_SPEC, &capabilities_json()), Ok(vec![]));
+        let eps = BASE_SPEC.replacen(r#""ranks":[]"#, r#""ranks":[],"explore_eps":0.1"#, 1);
+        assert_eq!(unsupported_by(&eps, &capabilities_json()), Ok(vec![]));
+    }
+
+    #[test]
+    fn unsupported_by_reports_missing_keys_paths_and_ops() {
+        let caps = capabilities_json();
+        let eps = BASE_SPEC.replacen(r#""ranks":[]"#, r#""ranks":[],"explore_eps":0.1"#, 1);
+        let old = caps.replacen(r#","explore_eps""#, "", 1);
+        assert_ne!(old, caps);
+        assert_eq!(
+            unsupported_by(&eps, &old),
+            Ok(vec!["spec.explore_eps".to_string()])
+        );
+        // Nested query ops (`where` inside `occurs(..)`) count too.
+        let no_where = caps.replacen(r#""where","#, "", 1);
+        assert_eq!(
+            unsupported_by(BASE_SPEC, &no_where),
+            Ok(vec!["query_ops.where".to_string()])
+        );
+        let future = BASE_SPEC.replacen(r#""reply","#, r#""reply","future_knob":3,"#, 1);
+        assert_eq!(
+            unsupported_by(&future, &caps),
+            Ok(vec!["spec.act.future_knob".to_string()])
+        );
+        // A trainer without factored acts: `factors` is an unknown act key, not descended.
+        let start = caps.find(r#","spec.factor":"#).unwrap();
+        let end = start + caps[start..].find(']').unwrap() + 1;
+        let no_factor =
+            format!("{}{}", &caps[..start], &caps[end..]).replacen(r#","factors""#, "", 1);
+        assert_eq!(
+            unsupported_by(BASE_SPEC, &no_factor),
+            Ok(vec!["spec.act.factors".to_string()])
+        );
+        // A whole path missing: that object kind is unsupported.
+        let start = caps.find(r#","spec.simulator":"#).unwrap();
+        let end = start + caps[start..].find(']').unwrap() + 1;
+        let no_sim = format!("{}{}", &caps[..start], &caps[end..]);
+        assert_eq!(
+            unsupported_by(BASE_SPEC, &no_sim),
+            Ok(vec!["spec.simulator".to_string()])
+        );
+        assert!(unsupported_by("{", &caps).is_err());
+        assert!(unsupported_by(BASE_SPEC, "[1]").is_err());
+        assert!(unsupported_by(r#"{"acts":3}"#, &caps).is_err());
+    }
+
+    #[test]
+    fn unsupported_by_every_repo_spec_is_empty() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut specs = Vec::new();
+        for dir in ["crates", "champions", "fixtures/golden"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let p = e.unwrap().path().join("spec.json");
+                if p.is_file() {
+                    specs.push(p);
+                }
+            }
+        }
+        assert!(specs.len() >= 3, "{specs:?}");
+        let caps = capabilities_json();
+        for p in specs {
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(unsupported_by(&text, &caps), Ok(vec![]), "{}", p.display());
+        }
     }
 
     #[test]
