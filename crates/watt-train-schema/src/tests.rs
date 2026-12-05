@@ -2096,3 +2096,23 @@ fn classify_failure_on_watt_meta_reasons() {
         assert_eq!(classify_failure(reason), class, "{reason}");
     }
 }
+
+/// Presigned R2 URLs in failed reasons lose their query; bare signature values are masked.
+#[test]
+fn redact_reason_strips_presigned_secrets() {
+    use crate::control::redact_reason;
+    use std::borrow::Cow;
+    let plain = "failed: watt-train exited with status 1 (see https://x.dev/a?b=1)";
+    assert!(matches!(redact_reason(plain), Cow::Borrowed(_)));
+    let r = "failed: eval in job: fetch champion: GET `https://acct.r2.cloudflarestorage.com/watt-rl-datasets/m/?X-Amz-Algorithm=AWS4&X-Amz-Credential=AKIAXXXX%2F20261204&X-Amz-Signature=deadbeef` (403)";
+    assert_eq!(
+        redact_reason(r),
+        "failed: eval in job: fetch champion: GET `https://acct.r2.cloudflarestorage.com/watt-rl-datasets/m/?<redacted>` (403)"
+    );
+    assert_eq!(
+        redact_reason("sig X-Amz-Signature=abc123&next=1 and x-amz-credential=AKIA/x ok — é"),
+        "sig X-Amz-Signature=<redacted>&next=1 and x-amz-credential=<redacted> ok — é"
+    );
+    let unchanged_url = "https://h/p?x=1 X-Amz-Date=2026";
+    assert_eq!(redact_reason(unchanged_url), unchanged_url);
+}

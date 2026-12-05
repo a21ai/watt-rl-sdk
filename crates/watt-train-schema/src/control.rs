@@ -155,6 +155,60 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
     ),
 ];
 
+/// Where a URL or a query value ends inside free text.
+fn url_end(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'`' | b'"' | b'\'' | b')' | b'>' | b']' | b'}')
+}
+
+/// `reason` with presigned-URL secrets removed, for storing or printing a failed row's text:
+/// an `http(s)://..?..` URL whose query has an `X-Amz-` parameter loses its whole query
+/// (`?<redacted>`), and any other `X-Amz-Signature=` / `X-Amz-Credential=` value becomes
+/// `<redacted>`. Borrowed when nothing matched.
+#[must_use]
+pub fn redact_reason(reason: &str) -> std::borrow::Cow<'_, str> {
+    const MARK: &str = "<redacted>";
+    let lower = reason.to_ascii_lowercase();
+    if !lower.contains("x-amz-") {
+        return std::borrow::Cow::Borrowed(reason);
+    }
+    let (b, lb) = (reason.as_bytes(), lower.as_bytes());
+    let mut out = String::with_capacity(reason.len());
+    let mut i = 0;
+    while i < b.len() {
+        // A presigned URL: keep scheme, host and path, drop the query.
+        if lb[i..].starts_with(b"http://") || lb[i..].starts_with(b"https://") {
+            let end = (i..b.len()).find(|&j| url_end(b[j])).unwrap_or(b.len());
+            let url = &reason[i..end];
+            match url.find('?') {
+                Some(q) if lower[i + q..end].contains("x-amz-") => {
+                    out.push_str(&url[..=q]);
+                    out.push_str(MARK);
+                }
+                _ => out.push_str(url),
+            }
+            i = end;
+            continue;
+        }
+        // A bare signature or credential parameter outside a URL.
+        let key = [&b"x-amz-signature="[..], &b"x-amz-credential="[..]]
+            .into_iter()
+            .find(|k| lb[i..].starts_with(k));
+        if let Some(k) = key {
+            out.push_str(&reason[i..i + k.len()]);
+            out.push_str(MARK);
+            i += k.len();
+            while i < b.len() && b[i] != b'&' && !url_end(b[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let n = reason[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&reason[i..i + n]);
+        i += n;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Whether lowercase `hay` contains `word` with no ASCII letter or digit on either side.
 fn has_word(hay: &str, word: &str) -> bool {
     let alnum = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
