@@ -66,6 +66,7 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Start a sweep | `watt-rl train acme [--model M]` (operator key) | CLI |
+| Train continuously, no one in the loop | `watt-rl train acme [--model M] --loop [--max N] [--pause S (60)] [--json]`: submit a sweep, wait until every job has ledger rows, one summary line per sweep (verdicts, champion gen, vs live), submit the next; a running sweep (409) is waited out, other errors back off up to 15 min; Ctrl-C or `--max N` stops | CLI (new) |
 | See what a sweep would run, before starting it | `watt-rl plan acme [--model M]`: rank, feature, arch, size, p_beat, expected Elo gain, GPU minutes, score, propensity (`GET /v1/projects/{p}/plan`) | CLI |
 | Follow jobs, with failure reasons | `watt-rl runs acme [--model M]` | CLI |
 | Compare two runs, per capability | `watt-rl compare acme <run_a> <run_b>`; it warns when the runs used different lockboxes | CLI |

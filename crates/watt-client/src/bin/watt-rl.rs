@@ -49,7 +49,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
     ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
-    ("train", "<project> [--model M]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs"),
+    ("train", "<project> [--model M] [--loop [--max N] [--pause S (60)]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops)"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT]", "which planner ranks the model's sweeps and the gate (Meta vs heuristic per head); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
@@ -286,7 +286,10 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = !matches!(a.as_str(), "--json" | "--list" | "--random" | "--strict");
+            skip = !matches!(
+                a.as_str(),
+                "--json" | "--list" | "--random" | "--strict" | "--loop"
+            );
         } else {
             out.push(a.as_str());
         }
@@ -1314,6 +1317,9 @@ fn rollback(args: &[String]) -> Result<String, String> {
 /// this is the one way training starts (Watt never retrains on its own). Prints the job ids;
 /// follow them with `watt-rl runs`.
 fn train(args: &[String]) -> Result<String, String> {
+    if args.iter().any(|a| a == "--loop") {
+        return train_loop(args);
+    }
     let reply = start_sweep("train", pos(args, 0)?, &model_q(args))?;
     // The shadow gate's heads are named by their live paths ([`gate_text`]).
     Ok(if reply.contains("\"meta_shadow\"") {
@@ -1327,6 +1333,144 @@ fn train(args: &[String]) -> Result<String, String> {
     } else {
         reply
     })
+}
+
+/// `train --loop`: submit a sweep, wait until every job it started has ledger rows, print one
+/// summary line (text, or one JSON object per line with `--json`), submit the next. A 409 (a
+/// sweep already running) waits; other errors back off (pause x 2^k, at most 15 min). Stops
+/// after `--max N` sweeps or on Ctrl-C. Works for any project and model.
+fn train_loop(args: &[String]) -> Result<String, String> {
+    let p = pos(args, 0)?;
+    let query = model_q(args);
+    let max: u64 = opt_num(args, "--max", 0)?;
+    let pause: u64 = opt_num(args, "--pause", 60)?.max(5);
+    let json = args.iter().any(|a| a == "--json");
+    let say = |line: &str| emit(&format!("{line}\n"));
+    let nap = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
+    let (mut done, mut errors, mut waiting) = (0u64, 0u32, false);
+    // A job that never reports (lost) stops being waited for after this long.
+    const MAX_WAIT_SECS: u64 = 6 * 3600;
+    while max == 0 || done < max {
+        let reply = match http(
+            "POST",
+            &format!("/v1/projects/{p}/train{query}"),
+            Some("{}"),
+            Some("train"),
+        ) {
+            Ok(r) => r,
+            Err(e) if e.contains(": HTTP 409") => {
+                if !waiting && !json {
+                    say(&format!("{p}: a sweep is running; waiting for it to end"));
+                }
+                waiting = true;
+                nap(pause);
+                continue;
+            }
+            Err(e) => {
+                errors += 1;
+                let backoff = (pause << errors.min(6)).min(900);
+                say(&format!("{p}: {} (retry in {backoff}s)", redact_reason(&e)));
+                nap(backoff);
+                continue;
+            }
+        };
+        (errors, waiting) = (0, false);
+        let v = json::parse(&reply).map_err(|e| format!("train reply: {e}"))?;
+        let jobs: Vec<String> = match field(&v, "jobs") {
+            Some(Value::Arr(a)) => a
+                .iter()
+                .filter_map(|j| field(j, "job_id").and_then(scalar))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if jobs.is_empty() {
+            say(&format!(
+                "{p}: the planner started no jobs; retry in {pause}s"
+            ));
+            nap(pause);
+            continue;
+        }
+        if !json {
+            say(&format!(
+                "{p}: sweep {} started: {}",
+                done + 1,
+                jobs.join(", ")
+            ));
+        }
+        let started = std::time::Instant::now();
+        let rows = loop {
+            nap(pause);
+            let rows = get(&format!("/v1/projects/{p}/experiments{query}"))
+                .ok()
+                .and_then(|t| parse_ledger_rows(&t).ok())
+                .unwrap_or_default();
+            let mine: Vec<watt_rl_sdk::wire::LedgerRow> = rows
+                .into_iter()
+                .filter(|r| {
+                    r.job_id
+                        .as_deref()
+                        .is_some_and(|j| jobs.iter().any(|x| x == j))
+                })
+                .collect();
+            let reported = jobs
+                .iter()
+                .all(|j| mine.iter().any(|r| r.job_id.as_deref() == Some(j.as_str())));
+            if reported || started.elapsed().as_secs() > MAX_WAIT_SECS {
+                break mine;
+            }
+        };
+        done += 1;
+        say(&sweep_summary(p, &query, done, &jobs, &rows, json));
+    }
+    Ok(String::new())
+}
+
+/// One finished sweep: verdict counts per head, the champion generation, Meta vs live.
+fn sweep_summary(
+    p: &str,
+    query: &str,
+    n: u64,
+    jobs: &[String],
+    rows: &[watt_rl_sdk::wire::LedgerRow],
+    json: bool,
+) -> String {
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for r in rows {
+        let v = r.verdict.map_or("pending", Verdict::as_str);
+        *counts.entry(v).or_default() += 1;
+    }
+    let gen = get(&format!("/v1/projects/{p}{query}"))
+        .ok()
+        .and_then(|t| json::parse(&t).ok())
+        .and_then(|v| field(&v, "generation").and_then(scalar))
+        .unwrap_or_else(|| "-".into());
+    let vs = vs_live_lines(rows, &[]).join("; ");
+    let verdicts: Vec<String> = counts.iter().map(|(k, c)| format!("{c} {k}")).collect();
+    if json {
+        format!(
+            "{{\"project\":{},\"sweep\":{n},\"jobs\":[{}],\"verdicts\":{{{}}},\"generation\":{},\"vs_live\":{}}}",
+            js(p),
+            jobs.iter().map(|j| js(j)).collect::<Vec<_>>().join(","),
+            counts
+                .iter()
+                .map(|(k, c)| format!("{}:{c}", js(k)))
+                .collect::<Vec<_>>()
+                .join(","),
+            js(&gen),
+            js(&vs)
+        )
+    } else {
+        format!(
+            "{p}: sweep {n} done: {} rows ({}); champion gen {gen}{}",
+            rows.len(),
+            verdicts.join(", "),
+            if vs.is_empty() {
+                String::new()
+            } else {
+                format!("; {vs}")
+            }
+        )
+    }
 }
 
 /// `POST /v1/projects/{p}/train{query}` with the operator key; a 409 is a sweep in flight.
