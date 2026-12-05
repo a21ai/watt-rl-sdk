@@ -1266,6 +1266,53 @@ mod plan {
     }
 
     #[test]
+    fn best_held_teacher_picks_the_best_positive_lcb_under_the_spec() {
+        use crate::control::{LedgerKind, LedgerRow, Verdict};
+        let row = |seq: u64, v: Verdict, spec: &str, lcb: Option<f64>, score: f64| {
+            let mut r = LedgerRow::new(
+                LedgerKind::Experiment,
+                "watt-meta",
+                "Meta",
+                "beats_incumbent",
+            );
+            r.experiment_seq = Some(seq);
+            r.verdict = Some(v);
+            r.spec_version = Some(spec.into());
+            r.lcb = lcb;
+            r.score = Some(score);
+            r
+        };
+        let rows = [
+            row(79, Verdict::Held, "v8", Some(0.154), 0.6175),
+            row(81, Verdict::Rejected, "v8", Some(0.5), 0.9),
+            row(82, Verdict::Held, "v8", Some(0.164), 0.6275),
+            row(70, Verdict::Held, "v7", Some(0.9), 0.95),
+            row(83, Verdict::Held, "v8", Some(-0.1), 0.99),
+        ];
+        let t = crate::meta::best_held_teacher(&rows, "v8").unwrap();
+        assert_eq!(t.experiment_seq, Some(82));
+        assert!(crate::meta::best_held_teacher(&rows, "v9").is_none());
+    }
+
+    #[test]
+    fn plan_never_builds_the_same_job_twice() {
+        let d = dataset();
+        let base = base_job(&d, Some(50_000));
+        let plan = plan_with(&base, &[], Some(&d), PlanInputs::default());
+        for (i, a) in plan.iter().enumerate() {
+            for b in &plan[i + 1..] {
+                let mut x = a.job.clone();
+                x.name.clone_from(&b.job.name);
+                assert_ne!(
+                    x, b.job,
+                    "{} and {} build the same job",
+                    a.job.name, b.job.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn plan_refreshes_dataset_fields_on_an_incumbent_base() {
         let d = dataset();
         let mut old = base_job(&d, Some(50_000));

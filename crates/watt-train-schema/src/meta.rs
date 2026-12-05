@@ -995,7 +995,44 @@ pub fn plan_with(
                 propensity: None,
             })
         })
-        .collect()
+        .fold(Vec::<PlannedJob>::new(), |mut out, p| {
+            // Two feature sets can build the same job (a knob the job does not carry, e.g.
+            // under `--arch auto`): keep the better-ranked one, never spend a slot twice.
+            let same = |q: &PlannedJob| {
+                let mut a = q.job.clone();
+                a.name.clone_from(&p.job.name);
+                a == p.job
+            };
+            if !out.iter().any(same) {
+                out.push(p);
+            }
+            out
+        })
+}
+
+/// The teacher for a latency-bound student when the champion can't be one (no champion yet,
+/// or one on another event schema): the held experiment row of `spec_version` with the best
+/// positive LCB (then score). Mission Control maps it to its checkpoint and `wt02.schema_hash`
+/// for [`PlanInputs::teacher_checkpoint`] / [`PlanInputs::teacher_schema_hash`], so the next
+/// pack reserves a distill slot for it ([`Feature::Distill`]).
+#[must_use]
+pub fn best_held_teacher<'a>(
+    rows: &'a [crate::control::LedgerRow],
+    spec_version: &str,
+) -> Option<&'a crate::control::LedgerRow> {
+    use crate::control::{LedgerKind, Verdict};
+    rows.iter()
+        .filter(|r| {
+            r.kind == LedgerKind::Experiment
+                && r.verdict == Some(Verdict::Held)
+                && r.spec_version.as_deref() == Some(spec_version)
+                && r.lcb.is_some_and(|l| l > 0.0)
+        })
+        .max_by(|a, b| {
+            let k = |r: &crate::control::LedgerRow| (r.lcb.unwrap_or(0.0), r.score.unwrap_or(0.0));
+            let (ka, kb) = (k(a), k(b));
+            ka.0.total_cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+        })
 }
 
 /// How much one sweep may spend (fleet defaults, not per-project knobs).
