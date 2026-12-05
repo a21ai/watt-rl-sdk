@@ -359,14 +359,18 @@ whole rule; watt-train and MC only call it.
    Log `r.map.added` / `r.map.dropped` / `r.unread` in the job log.
 
 **Elo across head-set changes (MC writes the rows).** Project Elo is the mean of the
-per-capability chains plus an offset (0 until a chain is removed). When a new spec version's
-`head_map` against the champion's spec is not `unchanged()`, MC appends, at that point in the
-ledger, one `LedgerKind::Rebaseline` row per changed head:
+per-capability chains plus an offset (0 until a chain is removed). The trigger is a
+**promotion**, not spec ingest (`watt-rl try` posts specs too, and try jobs never promote; the
+chain changes only when the champion's head set does): when MC promotes a candidate (bootstrap
+included) whose spec's `head_map` against the previous champion's spec is not `unchanged()`, it
+writes one `LedgerKind::Rebaseline` row per changed head at `ts_ms` = the promoted row's
+`ts_ms - 1` (so replay stops/starts chains right before the promotion is chained), idempotent
+per (model, promoted generation, head); the first champion writes none:
 
 ```json
-{"schema":1,"kind":"rebaseline","ts_ms":<now>,"project":"<p>","model":"<model>",
+{"schema":1,"kind":"rebaseline","ts_ms":<promoted ts - 1>,"project":"<p>","model":"<model>",
  "capability":"<head>","head_set":"dropped","reason":"outcome set changed",
- "spec_version":"<new spec version>"}
+ "spec_version":"<the promoted candidate's spec version>"}
 ```
 
 with `head_set: "dropped"` for every name in `HeadMap.dropped` and `"added"` for every name in
