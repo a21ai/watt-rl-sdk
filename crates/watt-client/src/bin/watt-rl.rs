@@ -20,7 +20,7 @@ use watt_rl_sdk::schema::spec::{
     top_disagreements, FieldType, JobDisagreements, JobEval, ProjectSpec,
 };
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
-use watt_rl_sdk::wire::{parse_ledger_rows, RollbackRequest, Verdict};
+use watt_rl_sdk::wire::{classify_failure, parse_ledger_rows, RollbackRequest, Verdict};
 
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -377,7 +377,7 @@ fn render(cmd: &str, out: &str) -> String {
     }
     match cmd {
         "planner" => {
-            gate_text(&v, &mut s);
+            gate_text(&v, &live_names_of(&v), &mut s);
             return s;
         }
         "train" => {
@@ -431,16 +431,113 @@ fn render(cmd: &str, out: &str) -> String {
     s
 }
 
+/// The project whose heads the planner gate compares: the Meta model's (`watt-meta`).
+const META_PROJECT: &str = "watt-meta";
+
+/// Each head's live path by name (head, name): the spec's `OutcomeDef.live` (the baseline's
+/// identity, e.g. `heuristic_p_beats`), else the latest of `rows` for that capability carrying
+/// a `live_baseline_name`.
+fn live_names(
+    spec: Option<&ProjectSpec>,
+    rows: &[watt_rl_sdk::wire::LedgerRow],
+) -> Vec<(String, String)> {
+    let mut names: Vec<(String, String)> = spec
+        .into_iter()
+        .flat_map(|s| &s.outcomes)
+        .filter_map(|o| Some((o.name.clone(), o.live.clone()?)))
+        .collect();
+    let mut latest: Vec<&watt_rl_sdk::wire::LedgerRow> = rows
+        .iter()
+        .filter(|r| r.live_baseline_name.is_some())
+        .collect();
+    latest.sort_by_key(|r| std::cmp::Reverse(r.ts_ms));
+    for r in latest {
+        if let (false, Some(n)) = (
+            names.iter().any(|(h, _)| *h == r.capability),
+            &r.live_baseline_name,
+        ) {
+            names.push((r.capability.clone(), n.clone()));
+        }
+    }
+    names
+}
+
+/// [`live_names`] of project `p` from Mission Control: its current spec, and its ledger only
+/// when the spec does not name every head's live path. Empty when neither loads.
+fn fetch_live_names(p: &str) -> Vec<(String, String)> {
+    let spec = get(&format!("/v1/projects/{p}/spec"))
+        .ok()
+        .and_then(|t| ProjectSpec::from_json(&t).ok());
+    let complete = spec
+        .as_ref()
+        .is_some_and(|s| s.outcomes.iter().all(|o| o.live.is_some()));
+    let rows = if complete {
+        Vec::new()
+    } else {
+        get(&format!("/v1/projects/{p}/experiments"))
+            .ok()
+            .and_then(|t| parse_ledger_rows(&t).ok())
+            .unwrap_or_default()
+    };
+    live_names(spec.as_ref(), &rows)
+}
+
+/// `"live_names":{head: name, ..}` for a reply (rendered by [`gate_text`]).
+fn live_names_json(names: &[(String, String)]) -> String {
+    let items: Vec<String> = names
+        .iter()
+        .map(|(h, n)| format!("{}:{}", js(h), js(n)))
+        .collect();
+    format!("\"live_names\":{{{}}}", items.join(","))
+}
+
+/// A reply's `live_names` ([`live_names_json`]).
+fn live_names_of(v: &Value) -> Vec<(String, String)> {
+    match field(v, "live_names") {
+        Some(Value::Obj(f)) => f
+            .iter()
+            .filter_map(|(h, n)| Some((h.clone(), scalar(n)?)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The live path's name for `head` in `names`, else `fallback`.
+fn live_name<'a>(names: &'a [(String, String)], head: &str, fallback: &'a str) -> &'a str {
+    names
+        .iter()
+        .find(|(h, _)| h == head)
+        .map_or(fallback, |(_, n)| n.as_str())
+}
+
+/// A JSON object reply with `extra` fields appended (`body` itself when it is not an object
+/// or there are none).
+fn with_fields(body: &str, extra: &[String]) -> String {
+    let trimmed = body.trim_end();
+    match trimmed.strip_suffix('}') {
+        Some(head) if !extra.is_empty() && trimmed.trim_start().starts_with('{') => {
+            let sep = if head.trim_end().ends_with('{') {
+                ""
+            } else {
+                ","
+            };
+            format!("{head}{sep}{}}}", extra.join(","))
+        }
+        _ => body.to_string(),
+    }
+}
+
 /// `GET /v1/projects/{p}`, plus `vs_live`: [`vs_live_lines`] over its ledger, when any (a
-/// ledger that fails to load just leaves it out).
+/// ledger that fails to load just leaves it out), and the planner gate with its heads' live
+/// names (`live_names`, [`META_PROJECT`]'s).
 fn status(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let v = get(&format!("/v1/projects/{p}"))?;
     // Only rows judged under the current spec (older specs' rows are history).
-    let current = get(&format!("/v1/projects/{p}/spec"))
+    let spec = get(&format!("/v1/projects/{p}/spec"))
         .ok()
-        .and_then(|t| ProjectSpec::from_json(&t).ok())
-        .map(|s| s.version_id());
+        .and_then(|t| ProjectSpec::from_json(&t).ok());
+    let current = spec.as_ref().map(ProjectSpec::version_id);
     let lines = get(&format!("/v1/projects/{p}/experiments"))
         .ok()
         .and_then(|t| parse_ledger_rows(&t).ok())
@@ -448,7 +545,7 @@ fn status(args: &[String]) -> Result<String, String> {
             if let Some(v) = &current {
                 rows.retain(|r| r.spec_version.as_deref() == Some(v.as_str()));
             }
-            vs_live_lines(&rows)
+            vs_live_lines(&rows, &live_names(spec.as_ref(), &rows))
         })
         .unwrap_or_default();
     // The planner gate (which ranker plans, and whether Meta beats the heuristic per head).
@@ -462,25 +559,17 @@ fn status(args: &[String]) -> Result<String, String> {
     }
     if let Some(pl) = planner {
         extra.push(format!("\"planner\":{}", pl.trim()));
+        extra.push(live_names_json(&fetch_live_names(META_PROJECT)));
     }
-    let body = v.trim_end();
-    match body.strip_suffix('}') {
-        Some(head) if !extra.is_empty() => {
-            let sep = if head.trim_end().ends_with('{') {
-                ""
-            } else {
-                ","
-            };
-            Ok(format!("{head}{sep}{}}}", extra.join(",")))
-        }
-        _ => Ok(v),
-    }
+    Ok(with_fields(&v, &extra))
 }
 
 /// The planner gate: `ranker: R; Meta champion gen N; Meta beats heuristic: B` and one line per
-/// head (`head: meta X vs heuristic Y: beat | no beat | <reason>`), from `/planner` or
-/// `/train`'s `meta_shadow`.
-fn gate_text(v: &Value, out: &mut String) {
+/// head (`head: meta X vs <live path> Y: beat | no beat | <reason>`), from `/planner` or
+/// `/train`'s `meta_shadow`. The live path is named per head by `names` ([`live_names`]: the
+/// baseline's identity, e.g. `beats_incumbent: meta 0.71 vs heuristic_p_beats 0.64: beat`),
+/// else "heuristic".
+fn gate_text(v: &Value, names: &[(String, String)], out: &mut String) {
     let g = |k: &str| field(v, k).and_then(scalar).unwrap_or_else(|| "-".into());
     if field(v, "ranker").is_some() {
         let _ = writeln!(
@@ -510,11 +599,12 @@ fn gate_text(v: &Value, out: &mut String) {
                         "no beat".into()
                     }
                 });
+            let head = c("head");
             let _ = writeln!(
                 out,
-                "  {}: meta {} vs heuristic {}: {why}",
-                c("head"),
+                "  {head}: meta {} vs {} {}: {why}",
                 c("meta"),
+                live_name(names, &head, "heuristic"),
                 c("heuristic")
             );
         }
@@ -522,10 +612,12 @@ fn gate_text(v: &Value, out: &mut String) {
 }
 
 /// Per model, the latest judged experiment row of each capability that carries a
-/// `live_baseline`, as one line: `Meta vs heuristic: promoted 0.81 vs 0.74 (+0.07), elo_gain
-/// -0.21 vs -0.30 (+0.09)` (the champion's lockbox `score` vs the live path's on the same
-/// rows; the live path is named by `live_baseline_name`, else "heuristic"). Empty without any.
-fn vs_live_lines(rows: &[watt_rl_sdk::wire::LedgerRow]) -> Vec<String> {
+/// `live_baseline`, as one line: `Meta vs live: beats_incumbent 0.81 vs heuristic_p_beats 0.74
+/// (+0.07), elo_gain -0.21 vs heuristic_elo_gain -0.30 (+0.09)` (the champion's lockbox
+/// `score` vs the live path's on the same rows). Each head's live path is named by `names`
+/// ([`live_names`]: the current spec's `OutcomeDef.live`, the baseline's identity), else by
+/// the row's `live_baseline_name`, else "heuristic". Empty without any.
+fn vs_live_lines(rows: &[watt_rl_sdk::wire::LedgerRow], names: &[(String, String)]) -> Vec<String> {
     use watt_rl_sdk::wire::LedgerKind;
     let mut judged: Vec<&watt_rl_sdk::wire::LedgerRow> = rows
         .iter()
@@ -557,21 +649,22 @@ fn vs_live_lines(rows: &[watt_rl_sdk::wire::LedgerRow]) -> Vec<String> {
     }
     by.into_iter()
         .map(|(model, heads)| {
-            let name = heads
-                .iter()
-                .find_map(|(_, r)| r.live_baseline_name.as_deref())
-                .unwrap_or("heuristic");
             let parts: Vec<String> = heads
                 .iter()
                 .map(|(c, r)| {
+                    let name = live_name(
+                        names,
+                        c,
+                        r.live_baseline_name.as_deref().unwrap_or("heuristic"),
+                    );
                     let (a, b) = (
                         r.score.unwrap_or(f64::NAN),
                         r.live_baseline.unwrap_or(f64::NAN),
                     );
-                    format!("{c} {a:.2} vs {b:.2} ({:+.2})", a - b)
+                    format!("{c} {a:.2} vs {name} {b:.2} ({:+.2})", a - b)
                 })
                 .collect();
-            format!("{model} vs {name}: {}", parts.join(", "))
+            format!("{model} vs live: {}", parts.join(", "))
         })
         .collect()
 }
@@ -599,7 +692,7 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         }
     }
     if let Some(pl) = field(v, "planner") {
-        gate_text(pl, out);
+        gate_text(pl, &live_names_of(v), out);
     }
     let header: Vec<String> = ["capability", "kind", "metric", "lockbox", "mode", "armed"]
         .map(String::from)
@@ -910,6 +1003,16 @@ fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
                 .or((r.verdict == Some(Verdict::Failed)).then_some("(no reason recorded)"))
                 .unwrap_or_default()
                 .to_string();
+            // A failed row's class: recorded, else classified from its reason (older rows).
+            let why = match r.verdict {
+                Some(Verdict::Failed) => {
+                    let class = r.reason_class.unwrap_or_else(|| {
+                        classify_failure(r.reason.as_deref().unwrap_or_default())
+                    });
+                    format!("[{}] {why}", class.as_str())
+                }
+                _ => why,
+            };
             vec![
                 r.experiment_seq.map_or("-".into(), |s| s.to_string()),
                 opt_s(r.run_id.as_deref()),
@@ -1028,12 +1131,16 @@ fn compare(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// `GET /v1/projects/{p}/planner?model=M` (any key), or with `--use meta|heuristic --reason`
-/// `POST` the flip (operator rights; Mission Control logs it with the reason).
+/// `GET /v1/projects/{p}/planner?model=M` (any key; plus the gate heads' `live_names`), or
+/// with `--use meta|heuristic --reason` `POST` the flip (operator rights; Mission Control logs it with the reason).
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let Some(ranker) = opt(args, "--set").or_else(|| opt(args, "--use")) else {
-        return get(&format!("/v1/projects/{p}/planner{}", model_q(args)));
+        let gate = get(&format!("/v1/projects/{p}/planner{}", model_q(args)))?;
+        return Ok(with_fields(
+            &gate,
+            &[live_names_json(&fetch_live_names(META_PROJECT))],
+        ));
     };
     if ranker != "meta" && ranker != "heuristic" {
         return Err(format!("--set meta|heuristic, not `{ranker}`"));
@@ -1079,7 +1186,13 @@ fn rollback(args: &[String]) -> Result<String, String> {
 /// this is the one way training starts (Watt never retrains on its own). Prints the job ids;
 /// follow them with `watt-rl runs`.
 fn train(args: &[String]) -> Result<String, String> {
-    start_sweep("train", pos(args, 0)?, &model_q(args))
+    let reply = start_sweep("train", pos(args, 0)?, &model_q(args))?;
+    // The shadow gate's heads are named by their live paths ([`gate_text`]).
+    Ok(if reply.contains("\"meta_shadow\"") {
+        with_fields(&reply, &[live_names_json(&fetch_live_names(META_PROJECT))])
+    } else {
+        reply
+    })
 }
 
 /// `POST /v1/projects/{p}/train{query}` with the operator key; a 409 is a sweep in flight.
@@ -1161,7 +1274,7 @@ fn train_text(v: &Value, out: &mut String) {
             g("agree"),
             g("meta_beats_heuristic")
         );
-        gate_text(m, out);
+        gate_text(m, &live_names_of(v), out);
     }
     if let Some(f) = field(v, "follow").and_then(scalar) {
         let _ = writeln!(out, "follow: {f}");
@@ -4716,6 +4829,117 @@ mod tests {
         assert_eq!(super::levels(&p(1.0, 0.6, 1.4)).0, [1]);
     }
 
+    /// watt-meta's heads (only names and live paths matter here).
+    fn watt_meta_spec() -> watt_rl_sdk::schema::spec::ProjectSpec {
+        use watt_rl_sdk::schema::spec::{EventSchema, OutcomeDef, ProjectSpec};
+        let outcome = |name: &str, live: &str| OutcomeDef {
+            name: name.into(),
+            query: "occurs(Beat).until(RunStarted).at(RunStarted)".into(),
+            quantiles: Vec::new(),
+            live: Some(live.into()),
+        };
+        ProjectSpec {
+            schema: 1,
+            project: "watt-meta".into(),
+            model: "Meta".into(),
+            events: EventSchema {
+                kinds: Vec::new(),
+                fields: Vec::new(),
+                obs_dim: 0,
+                emb_dim: 0,
+                schema_hash: String::new(),
+            },
+            outcomes: vec![
+                outcome("beats_incumbent", "heuristic_p_beats"),
+                outcome("elo_gain", "heuristic_elo_gain"),
+            ],
+            acts: Vec::new(),
+            ranks: Vec::new(),
+            simulator: None,
+            latency_us: None,
+        }
+    }
+
+    #[test]
+    fn planner_gate_names_each_heads_live_path() {
+        let gate = "{\"ranker\":\"heuristic\",\"meta_champion_generation\":4,\"meta_beats_heuristic\":true,\
+            \"gate\":[{\"head\":\"beats_incumbent\",\"meta\":0.71,\"heuristic\":0.64,\"beat\":true},\
+            {\"head\":\"elo_gain\",\"meta\":-3.5,\"heuristic\":-4.25,\"beat\":false,\"reason\":\"tied on 0/41 nonzero\"},\
+            {\"head\":\"other\",\"meta\":1,\"heuristic\":2,\"beat\":false}]}";
+        let names = super::live_names(Some(&watt_meta_spec()), &[]);
+        let reply = super::with_fields(gate, &[super::live_names_json(&names)]);
+        assert_eq!(
+            super::live_names_of(&super::json::parse(&reply).unwrap()),
+            names
+        );
+        let out = super::render("planner", &reply);
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [
+                "planner: heuristic; Meta champion gen 4; Meta beats heuristic: true",
+                "  beats_incumbent: meta 0.7100 vs heuristic_p_beats 0.6400: beat",
+                "  elo_gain: meta -3.5000 vs heuristic_elo_gain -4.2500: tied on 0/41 nonzero",
+                "  other: meta 1.0000 vs heuristic 2.0000: no beat",
+            ]
+        );
+        // Without names (an older reply): "heuristic" for every head.
+        assert!(super::render("planner", gate)
+            .contains("  beats_incumbent: meta 0.7100 vs heuristic 0.6400: beat"));
+        // Nested under status, the names come from the status reply.
+        let status = super::with_fields(
+            "{\"project\":\"p\",\"capabilities\":[]}",
+            &[
+                format!("\"planner\":{gate}"),
+                super::live_names_json(&names),
+            ],
+        );
+        assert!(super::render("status", &status)
+            .contains("  beats_incumbent: meta 0.7100 vs heuristic_p_beats 0.6400: beat"));
+        assert_eq!(super::with_fields("[1]", &["\"x\":1".into()]), "[1]");
+    }
+
+    #[test]
+    fn runs_show_a_failed_rows_reason_class() {
+        use watt_rl_sdk::wire::{LedgerKind, LedgerRow, ReasonClass, Verdict};
+        let row = |verdict, reason: &str, class| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", "c");
+            r.verdict = Some(verdict);
+            r.reason = Some(reason.into());
+            r.reason_class = class;
+            r
+        };
+        let rows = [
+            row(
+                Verdict::Failed,
+                "CUDA_ERROR_NO_DEVICE",
+                Some(ReasonClass::Infra),
+            ),
+            // An older row without the field: classified from its reason.
+            row(
+                Verdict::Failed,
+                "--spec obs_dim 28 != tape feature width 23",
+                None,
+            ),
+            row(Verdict::Failed, "watt-train exited with status 1", None),
+            row(Verdict::Held, "no-change: same config", None),
+        ];
+        let mut out = String::new();
+        super::runs_table(&rows, &mut out);
+        assert!(out.contains("[infra] CUDA_ERROR_NO_DEVICE"), "{out}");
+        assert!(
+            out.contains("[data] --spec obs_dim 28 != tape feature width 23"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[unknown] watt-train exited with status 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains(" no-change: same config") && !out.contains("] no-change"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn status_prints_meta_vs_the_live_path_per_head() {
         use watt_rl_sdk::wire::{LedgerKind, LedgerRow, Verdict};
@@ -4724,19 +4948,48 @@ mod tests {
             (r.ts_ms, r.score, r.live_baseline, r.verdict) = (ts, Some(score), live, Some(verdict));
             r
         };
-        let rows = [
-            row(1, "promoted", 0.70, Some(0.74), Verdict::Rejected),
-            row(2, "promoted", 0.81, Some(0.74), Verdict::Promoted),
+        let mut rows = [
+            row(1, "beats_incumbent", 0.70, Some(0.74), Verdict::Rejected),
+            row(2, "beats_incumbent", 0.81, Some(0.74), Verdict::Promoted),
             row(2, "elo_gain", -0.21, Some(-0.30), Verdict::Promoted),
-            row(3, "promoted", 0.99, Some(0.10), Verdict::Failed),
+            row(3, "beats_incumbent", 0.99, Some(0.10), Verdict::Failed),
             row(3, "next_config", 0.5, None, Verdict::Held),
         ];
+        // No name anywhere: "heuristic".
         assert_eq!(
-            super::vs_live_lines(&rows),
-            ["Meta vs heuristic: promoted 0.81 vs 0.74 (+0.07), elo_gain -0.21 vs -0.30 (+0.09)"]
+            super::vs_live_lines(&rows, &[]),
+            ["Meta vs live: beats_incumbent 0.81 vs heuristic 0.74 (+0.07), elo_gain -0.21 vs heuristic -0.30 (+0.09)"]
+        );
+        // The rows' `live_baseline_name` (an older baseline), overridden per head by the
+        // current spec's `OutcomeDef.live`: the baseline's identity.
+        for r in &mut rows {
+            r.live_baseline_name = Some("heuristic_p_beat".into());
+        }
+        let mut spec = watt_meta_spec();
+        let from_spec = super::live_names(Some(&spec), &rows);
+        assert_eq!(
+            from_spec,
+            [
+                (
+                    "beats_incumbent".to_string(),
+                    "heuristic_p_beats".to_string()
+                ),
+                ("elo_gain".to_string(), "heuristic_elo_gain".to_string()),
+                ("next_config".to_string(), "heuristic_p_beat".to_string()),
+            ]
+        );
+        assert_eq!(
+            super::vs_live_lines(&rows, &from_spec),
+            ["Meta vs live: beats_incumbent 0.81 vs heuristic_p_beats 0.74 (+0.07), elo_gain -0.21 vs heuristic_elo_gain -0.30 (+0.09)"]
+        );
+        // A head without a live path in the spec falls back to its rows' name.
+        spec.outcomes[1].live = None;
+        assert_eq!(
+            super::vs_live_lines(&rows, &super::live_names(Some(&spec), &rows)),
+            ["Meta vs live: beats_incumbent 0.81 vs heuristic_p_beats 0.74 (+0.07), elo_gain -0.21 vs heuristic_p_beat -0.30 (+0.09)"]
         );
         assert!(
-            super::vs_live_lines(&rows[4..]).is_empty(),
+            super::vs_live_lines(&rows[4..], &from_spec).is_empty(),
             "no live_baseline: no line"
         );
         // Rendered under the summary line; absent without `vs_live`.

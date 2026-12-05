@@ -1,10 +1,12 @@
 //! The meta-optimizer as a Watt-RL project over the Watt ledger (`watt::ledger`).
 //!
-//! Live path = the heuristic planner: each head declares the field holding the heuristic's
-//! causal prediction for the run (`heuristic_p_beat`, `heuristic_elo`), so promotion needs a
-//! strict lockbox beat over it. Those fields are also model inputs (every `Run` field is):
-//! stacking on the heuristic is allowed, since a model that beats the heuristic with its
-//! prediction as an input still beats it on the same rows.
+//! Live path = the heuristic: each head declares the field holding the heuristic's causal
+//! prediction of that head's own label for the run (`heuristic_p_beats`: P(beat the incumbent),
+//! `heuristic_elo_gain`: E[chained Elo gain]; the field name is the baseline's identity), so
+//! promotion needs a strict lockbox beat over it. `heuristic_p_beat` (the planner's
+//! P(promotion)) is a rarer event than a beat and is no head's baseline. Those fields are also
+//! model inputs (every `Run` field is): stacking on the heuristic is allowed, since a model
+//! that beats the heuristic with its prediction as an input still beats it on the same rows.
 
 use watt::ledger::{Kind, NextConfig, Run};
 use watt::{ms, occurs, value, Project};
@@ -31,7 +33,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             occurs(Kind::Beat)
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
-                .live("heuristic_p_beat"),
+                .live("heuristic_p_beats"),
         )
         .outcome(
             "elo_gain",
@@ -39,7 +41,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
                 .sum()
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
-                .live("heuristic_elo"),
+                .live("heuristic_elo_gain"),
         )
         .act(
             "next_config",

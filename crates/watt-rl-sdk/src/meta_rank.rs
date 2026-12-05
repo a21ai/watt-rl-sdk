@@ -8,19 +8,21 @@
 //! row, then its completion: one job-level verdict record and, when the job beat the
 //! incumbent, a `Beat` ([`records`] has the rules). One run per row would end every row's
 //! outcome window at its sibling row's `RunStarted`, so only a job's last row would see the
-//! job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic planner's
-//! prediction for its config (`heuristic_p_beat`, `heuristic_elo`: [`rank_candidates`] over
-//! the outcomes of rows strictly before the job), the live path a Meta model must beat, and
-//! the planner's logged `propensity`.
+//! job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic's causal
+//! predictions for its config, from the outcomes of rows strictly before the job (the live
+//! paths a Meta model must beat; the field name is the baseline's identity), and the planner's
+//! logged `propensity`:
+//! - `heuristic_p_beats`: P(the job beats the incumbent) ([`p_label`] over those jobs, each
+//!   labelled by the `Beat` rule on those rows): `beats_incumbent`'s live path;
+//! - `heuristic_elo_gain`: E[chained Elo gain] ([`expected_elo_gain`]): `elo_gain`'s;
+//! - `heuristic_p_beat`: the planner's `p_beat` ([`rank_candidates`]), P(live promotion). No
+//!   head's live path: it predicts a rarer event than a beat (a held job can beat the
+//!   incumbent), so as `beats_incumbent`'s baseline it under-predicted and flattered Meta. It
+//!   stays an input, being what the planner ranks by.
 //!
 //! A run whose job beat the incumbent on its lockbox (every judged, non-tied row's margin
 //! over the rescored incumbent, else the baseline, is positive) gets its `Beat` record at its
 //! verdict's timestamp, right after the verdict: the `beats_incumbent` head's event.
-//!
-//! Known limitation: `heuristic_p_beat` is the heuristic's `p_beat` from [`rank_candidates`],
-//! which is P(live promotion) (its history's `beat` is a live promotion), not P(beat the
-//! incumbent on the lockbox). As the `beats_incumbent` live path it is a deliberately strict
-//! baseline: it under-predicts beats (a held job can beat the incumbent without promoting).
 //!
 //! [`RunRecord`] is plain data: categories are names from [`KINDS`], [`ARCHS`], [`MODES`],
 //! [`HARDWARE`] and [`NEXT_CONFIGS`]. The facade's `watt::ledger::Run` (a derived event with
@@ -32,8 +34,8 @@ use crate::mind::{Mind, SHARDS};
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, LedgerRow, Verdict};
 use watt_train_schema::meta::{
-    ledger_runs, outcomes_from_rows, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome,
-    LedgerRun,
+    expected_elo_gain, ledger_runs, outcomes_from_rows, p_label, params_of, rank_candidates,
+    ConfigFeatures, ExperimentOutcome, LedgerRun,
 };
 use watt_train_schema::spec::{EventSchema, ProjectSpec};
 
@@ -92,13 +94,17 @@ pub struct RunRecord {
     pub hardware: &'static str,
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
-    /// The heuristic planner's `p_beat` for this run's config, from strictly earlier rows
-    /// (the `beats_incumbent` head's live path; P(live promotion), so a strict baseline for
-    /// beats: see the module docs).
+    /// The heuristic planner's `p_beat` for this run's config (P(live promotion)), from
+    /// strictly earlier rows. An input only: no head's live path (see the module docs).
     pub heuristic_p_beat: Option<f64>,
-    /// The heuristic's expected gain `p_beat · E[gain | beat]` (the `elo_gain` head's live
-    /// path), from strictly earlier rows.
-    pub heuristic_elo: Option<f64>,
+    /// The heuristic's P(the job beats the incumbent on its lockbox) for this run's config:
+    /// [`p_label`] over the outcomes of strictly earlier rows, each labelled by [`job_beats`]
+    /// on those rows (the `beats_incumbent` head's rule and live path).
+    pub heuristic_p_beats: Option<f64>,
+    /// The heuristic's expected chained-Elo gain for this run's config ([`expected_elo_gain`]:
+    /// 0 unless promoted, as the label), from strictly earlier rows: the `elo_gain` head's live
+    /// path.
+    pub heuristic_elo_gain: Option<f64>,
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     pub propensity: Option<f64>,
     /// The config change from the model's previous run, one of [`NEXT_CONFIGS`].
@@ -148,7 +154,8 @@ impl RunRecord {
             moe_experts: f.moe_experts,
             attn_every: f.attn_every,
             heuristic_p_beat: None,
-            heuristic_elo: None,
+            heuristic_p_beats: None,
+            heuristic_elo_gain: None,
             propensity: None,
             next: prev.and_then(|p| change(f, p)),
         }
@@ -156,7 +163,7 @@ impl RunRecord {
 
     /// The field values by name, in the facade `Run`'s field order.
     #[must_use]
-    pub fn values(&self) -> [(&'static str, Value<'static>); 18] {
+    pub fn values(&self) -> [(&'static str, Value<'static>); 19] {
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
@@ -176,7 +183,8 @@ impl RunRecord {
             ("moe_experts", u(self.moe_experts)),
             ("attn_every", u(self.attn_every)),
             ("heuristic_p_beat", n(self.heuristic_p_beat)),
-            ("heuristic_elo", n(self.heuristic_elo)),
+            ("heuristic_p_beats", n(self.heuristic_p_beats)),
+            ("heuristic_elo_gain", n(self.heuristic_elo_gain)),
             ("propensity", n(self.propensity)),
             ("next", self.next.map_or(Value::Missing, Value::Category)),
         ]
@@ -209,13 +217,32 @@ fn change(f: &ConfigFeatures, p: &ConfigFeatures) -> Option<&'static str> {
     })
 }
 
-/// `(p_beat, p_beat · E[gain | beat])` of the heuristic for config `f`.
-fn heuristic(history: &[ExperimentOutcome], f: &ConfigFeatures) -> (f64, f64) {
-    rank_candidates(history, std::slice::from_ref(f))
-        .first()
-        .map_or((f64::NAN, f64::NAN), |s| {
-            (s.p_beat, s.p_beat * s.expected_elo_gain)
-        })
+/// The heuristic's live predictions for one config.
+struct Heuristic {
+    /// [`rank_candidates`]' `p_beat`: P(live promotion).
+    p_beat: f64,
+    /// P(the job beats the incumbent) ([`p_label`] with [`job_beats`]' label).
+    p_beats: f64,
+    /// Expected chained-Elo gain ([`expected_elo_gain`]).
+    elo: f64,
+}
+
+/// The heuristic for config `f` over `history`, whose jobs (by `run_id` = [`run_key`]) beat
+/// the incumbent per `beat_jobs` ([`job_beats`] over the same rows).
+fn heuristic(
+    history: &[ExperimentOutcome],
+    beat_jobs: &HashMap<String, bool>,
+    f: &ConfigFeatures,
+) -> Heuristic {
+    let (p_beat, _) = p_label(history, f, |h| h.beat);
+    let (p_beats, _) = p_label(history, f, |h| {
+        beat_jobs.get(&h.run_id).copied().unwrap_or(false)
+    });
+    Heuristic {
+        p_beat,
+        p_beats,
+        elo: expected_elo_gain(history, f),
+    }
 }
 
 /// Which jobs (by [`run_key`]: a packed job's candidates are separate) beat the incumbent.
@@ -346,7 +373,10 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
     let mut out = Vec::with_capacity(jobs.len() * 3);
     // Each model's last emitted timestamp.
     let mut cursor: HashMap<&str, i64> = HashMap::new();
-    let mut history: (usize, Vec<ExperimentOutcome>) = (0, outcomes_from_rows(&[]));
+    // The outcomes of the rows before an index, and which of their jobs beat the incumbent
+    // (judged on those rows only: a job's later rows are not known yet).
+    let mut history: (usize, Vec<ExperimentOutcome>, HashMap<String, bool>) =
+        (0, outcomes_from_rows(&[]), HashMap::new());
     for job in &jobs {
         let first = &runs[job[0]];
         let lead = job
@@ -357,7 +387,13 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
         let last = &runs[job[job.len() - 1]];
         let before = all.partition_point(|x| x.ts_ms < first.row.ts_ms);
         if before != history.0 {
-            history = (before, outcomes_from_rows(&all[..before]));
+            // `runs` is the experiment rows in time order: its prefix before this job.
+            let judged = runs.partition_point(|r| r.row.ts_ms < first.row.ts_ms);
+            history = (
+                before,
+                outcomes_from_rows(&all[..before]),
+                job_beats(&runs[..judged]),
+            );
         }
         let key = run_key(first.row);
         let mine: Vec<ExperimentOutcome>;
@@ -379,7 +415,7 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             .is_empty()
             .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
             .flatten();
-        let (p_beat, elo) = heuristic(hist, label.as_ref().unwrap_or(&lead.features));
+        let h = heuristic(hist, &history.2, label.as_ref().unwrap_or(&lead.features));
         let rows_of = || job.iter().map(|&i| runs[i].row);
         let at = cursor.entry(first.model.as_str()).or_insert(i64::MIN);
         let start_ts = (first.row.ts_ms - 1).max(*at);
@@ -392,8 +428,9 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
                 .find_map(|r| r.hardware.as_deref())
                 .and_then(|h| pick(HARDWARE, h))
                 .unwrap_or(OTHER),
-            heuristic_p_beat: Some(p_beat).filter(|v| v.is_finite()),
-            heuristic_elo: Some(elo).filter(|v| v.is_finite()),
+            heuristic_p_beat: Some(h.p_beat).filter(|v| v.is_finite()),
+            heuristic_p_beats: Some(h.p_beats).filter(|v| v.is_finite()),
+            heuristic_elo_gain: Some(h.elo).filter(|v| v.is_finite()),
             propensity: rows_of().find_map(|r| r.propensity),
             ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
         };
@@ -482,6 +519,8 @@ struct Shadow<'a> {
     last: Option<(RunRecord, i64)>,
     history: Vec<DynEvent>,
     outcomes: Vec<ExperimentOutcome>,
+    /// Which of `outcomes`' jobs beat the incumbent ([`job_beats`]).
+    beat_jobs: HashMap<String, bool>,
 }
 
 impl<'a> Shadow<'a> {
@@ -512,6 +551,7 @@ impl<'a> Shadow<'a> {
             last,
             history,
             outcomes: outcomes_from_rows(ledger),
+            beat_jobs: job_beats(&ledger_runs(ledger)),
         })
     }
 
@@ -539,8 +579,10 @@ impl<'a> Shadow<'a> {
                 let mut r = RunRecord::started(&name, last_ts + 1, c, Some(&prev));
                 r.hardware = last.hardware;
                 r.gpu_minutes = s.map(|s| s.gpu_minutes);
-                r.heuristic_p_beat = s.map(|s| s.p_beat);
-                r.heuristic_elo = s.map(|s| s.p_beat * s.expected_elo_gain);
+                let h = heuristic(&self.outcomes, &self.beat_jobs, c);
+                r.heuristic_p_beat = Some(h.p_beat).filter(|v| v.is_finite());
+                r.heuristic_p_beats = Some(h.p_beats).filter(|v| v.is_finite());
+                r.heuristic_elo_gain = Some(h.elo).filter(|v| v.is_finite());
                 match r.event(&self.spec.events).map(|e| mind.observe(&e)) {
                     Ok(Ok(())) => mind.p(head, entity).map_or(f64::NAN, f64::from),
                     _ => f64::NAN,

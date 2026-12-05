@@ -227,10 +227,16 @@ same gate that promotes any model.
   the field exists and is a number. `score::live_score(spec, outcome, lockbox events, labels)`
   scores it with the outcome's derived metric (ROC-AUC / negative MAE) on exactly the labelled
   rows the candidate is scored on; `None` when a labelled row lacks the field.
-  `watt::ledger::runs` fills `heuristic_p_beat` and `heuristic_elo` on every `RunStarted`
-  causally: `rank_candidates(outcomes_from_rows(rows strictly before it, minus its own job),
-  [its config])`, `heuristic_elo = p_beat · E[gain | beat]`. watt-meta declares
-  `.live("heuristic_p_beat")` on `promoted` and `.live("heuristic_elo")` on `elo_gain`.
+  `watt::ledger::runs` fills the heuristic's fields on every `RunStarted` causally, from
+  `outcomes_from_rows(rows strictly before it, minus its own job)` and one estimator,
+  `meta::expected_label` (the kernel-weighted mean of a per-job label shrunk toward a prior by
+  4 pseudo-observations): `heuristic_p_beats` = `p_label` with the label "the job beat the
+  incumbent" (the `Beat` rule on those rows), `heuristic_elo_gain` = `expected_elo_gain` (the
+  label `elo_delta`, prior its history mean), and `heuristic_p_beat` = `rank_candidates`'
+  `p_beat` (P(live promotion), an input only). watt-meta declares
+  `.live("heuristic_p_beats")` on `beats_incumbent` and `.live("heuristic_elo_gain")` on
+  `elo_gain`: each baseline predicts its head's own label, and the live field's name is the
+  baseline's identity (the CLI's gate lines name it per head).
   These fields are also model inputs (the live field must be a declared event field, and every
   field is an input): stacking is allowed, since a model that beats the heuristic with the
   heuristic's prediction as an input still beats it on the same rows.

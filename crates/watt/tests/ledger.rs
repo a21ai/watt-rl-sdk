@@ -17,7 +17,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
             occurs(Kind::Beat)
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
-                .live("heuristic_p_beat"),
+                .live("heuristic_p_beats"),
         )
         .outcome(
             "elo_gain",
@@ -25,7 +25,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
                 .sum()
                 .until(Kind::RunStarted)
                 .at(Kind::RunStarted)
-                .live("heuristic_elo"),
+                .live("heuristic_elo_gain"),
         )
         .act(
             "next_config",
@@ -93,7 +93,7 @@ fn ledger_to_events() {
 }
 
 /// `elo_delta` (the `elo_gain` label) is in the heuristic's units: per job it equals
-/// `outcomes_from_rows`' `elo_delta`, the history `heuristic_elo` is ranked from.
+/// `outcomes_from_rows`' `elo_delta`, the history `heuristic_elo_gain` is estimated from.
 #[test]
 fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
     use watt_rl_sdk::planner::outcomes_from_rows;
@@ -178,7 +178,10 @@ fn build_local_spec_and_labels() {
         "IPS-defined on the explored runs only: {explored} of {acts}"
     );
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
-    assert_eq!(live, [Some("heuristic_p_beat"), Some("heuristic_elo")]);
+    assert_eq!(
+        live,
+        [Some("heuristic_p_beats"), Some("heuristic_elo_gain")]
+    );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
     let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
     assert_eq!(counts[0], pos + neg);
@@ -418,8 +421,10 @@ fn one_run_per_job() {
 
 #[test]
 fn heuristic_fields_are_causal() {
-    use watt_rl_sdk::planner::{outcomes_from_rows, rank_candidates};
-    use watt_rl_sdk::wire::Verdict;
+    use watt_rl_sdk::planner::{
+        expected_elo_gain, outcomes_from_rows, p_label, rank_candidates, ExperimentOutcome,
+    };
+    use watt_rl_sdk::wire::{run_key, Direction, Verdict};
     let rows = synthetic();
     let ev = runs(&rows);
     let started = |ev: &[Run]| -> Vec<Run> {
@@ -429,11 +434,32 @@ fn heuristic_fields_are_causal() {
             .collect()
     };
     let a = started(&ev);
+    assert!(a.iter().all(|e| e.heuristic_p_beat.is_some()
+        && e.heuristic_p_beats.is_some()
+        && e.heuristic_elo_gain.is_some()));
+    // The first run has no history: the heuristic's Beta(1, 3) prior, and no expected gain.
+    assert_eq!(a[0].heuristic_p_beat, Some(0.25));
+    assert_eq!(a[0].heuristic_p_beats, Some(0.25));
+    assert_eq!(a[0].heuristic_elo_gain, Some(0.0));
+    // The beat baseline is not the promotion one: holding every promotion (same scores, so the
+    // same beats) moves P(promotion) and leaves P(beat) alone.
+    let mut held = rows.clone();
+    for r in held
+        .iter_mut()
+        .filter(|r| r.verdict == Some(Verdict::Promoted))
+    {
+        r.verdict = Some(Verdict::Held);
+    }
+    let h = started(&runs(&held));
     assert!(a
         .iter()
-        .all(|e| e.heuristic_p_beat.is_some() && e.heuristic_elo.is_some()));
-    // The first run has no history: the heuristic's Beta(1, 3) prior.
-    assert_eq!(a[0].heuristic_p_beat, Some(0.25));
+        .zip(&h)
+        .all(|(x, y)| x.heuristic_p_beats == y.heuristic_p_beats));
+    assert!(a
+        .iter()
+        .zip(&h)
+        .any(|(x, y)| x.heuristic_p_beat != y.heuristic_p_beat));
+    assert!(h.iter().any(|e| e.heuristic_p_beats > e.heuristic_p_beat));
     // Recomputed by hand for one mid run: earlier rows only.
     let mid = &a[60];
     let earlier: Vec<LedgerRow> = rows
@@ -445,9 +471,40 @@ fn heuristic_fields_are_causal() {
     let job =
         watt_rl_sdk::schema::TrainJobSpec::from_json(row.job_spec.as_deref().unwrap()).unwrap();
     let f = watt_rl_sdk::planner::features_from_job(&job, row.rows);
-    let s = rank_candidates(&outcomes_from_rows(&earlier), &[f])[0].clone();
+    let history = outcomes_from_rows(&earlier);
+    let s = rank_candidates(&history, std::slice::from_ref(&f))[0].clone();
     assert_eq!(mid.heuristic_p_beat, Some(s.p_beat));
-    assert_eq!(mid.heuristic_elo, Some(s.p_beat * s.expected_elo_gain));
+    assert_eq!(
+        mid.heuristic_elo_gain,
+        Some(expected_elo_gain(&history, &f))
+    );
+    // P(beat): the same estimator over the same jobs, labelled by the Beat rule on the
+    // earlier rows (every judged row's margin over the incumbent, else the baseline, > 0).
+    let mut beat_jobs: Vec<(String, bool)> = Vec::new();
+    for r in &earlier {
+        let sign = if r.direction == Some(Direction::LowerIsBetter) {
+            -1.0
+        } else {
+            1.0
+        };
+        let Some(m) = r
+            .score
+            .zip(r.incumbent_score.or(r.baseline))
+            .map(|(s, b)| sign * (s - b))
+        else {
+            continue;
+        };
+        if r.verdict == Some(Verdict::Failed) || m == 0.0 || run_key(r).is_empty() {
+            continue;
+        }
+        match beat_jobs.iter_mut().find(|(k, _)| *k == run_key(r)) {
+            Some(slot) => slot.1 &= m > 0.0,
+            None => beat_jobs.push((run_key(r), m > 0.0)),
+        }
+    }
+    let beats = |o: &ExperimentOutcome| beat_jobs.iter().any(|(k, b)| *b && *k == o.run_id);
+    assert!(history.iter().any(beats) && !history.iter().all(beats));
+    assert_eq!(mid.heuristic_p_beats, Some(p_label(&history, &f, beats).0));
     // Rewriting every later verdict moves no earlier run's prediction, only later ones.
     let cut = mid.ts_ms;
     let mut flipped = rows.clone();
@@ -460,8 +517,16 @@ fn heuristic_fields_are_causal() {
         assert_eq!(x.ts_ms, y.ts_ms);
         if x.ts_ms <= cut {
             assert_eq!(
-                (x.heuristic_p_beat, x.heuristic_elo),
-                (y.heuristic_p_beat, y.heuristic_elo),
+                (
+                    x.heuristic_p_beat,
+                    x.heuristic_p_beats,
+                    x.heuristic_elo_gain
+                ),
+                (
+                    y.heuristic_p_beat,
+                    y.heuristic_p_beats,
+                    y.heuristic_elo_gain
+                ),
                 "no peeking at later rows (run at {})",
                 x.ts_ms
             );
@@ -553,7 +618,11 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// `synthetic_champion`. The ranker gives the same scores and plugs into `plan_with`.
 /// Re-pinned when the history gained `Beat` events (the champion replays them): with them
 /// suppressed the old pin (first bits 13_844_148_736_889_978_880.., fnv 0xbc2a_3a04_a3cf_f60d)
-/// still holds, so the new `Kind` variant and head name move no score by themselves.
+/// still holds, so the new `Kind` variant and head name move no score by themselves. Re-pinned
+/// again (from first bits 13_844_149_792_915_062_784.., fnv 0x992c_59c3_83cf_f60d) by the
+/// heuristic baselines: the new `heuristic_p_beats` input (a new slot, so a new champion from
+/// `synthetic_champion`) and `heuristic_elo_gain` replacing `heuristic_elo` (E[label], a new
+/// value on every run).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -574,13 +643,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_844_149_792_915_062_784,
-            13_844_161_724_334_211_072,
-            13_844_450_882_470_543_360,
-            13_844_141_909_502_590_976
+            13_844_159_370_155_261_952,
+            13_844_092_194_719_268_864,
+            13_844_468_623_369_830_400,
+            13_844_152_238_898_937_856
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x992c_59c3_83cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0xdf53_8f57_23cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -662,13 +731,15 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     );
     // runs() pinned: slots, entities, timestamps and kinds (re-pinned when elo_delta moved to
     // chained intelligence-Elo units, the heuristic's units; then for the 27 appended `Beat`
-    // events: the 240 others still hash to 0x7b26_0660_7bd9_e61c).
+    // events: the 240 others still hash to 0x7b26_0660_7bd9_e61c); then from
+    // 0x7491_6952_fb21_2342 by the heuristic baselines: the `heuristic_p_beats` slot and
+    // `heuristic_elo_gain` (E[label]) replacing `heuristic_elo` (p_beat · E[gain | win]).
     let h = ev.iter().fold(FNV, |h, e| {
         let mut s = vec![0f32; Run::OBS_DIM];
         e.encode(&mut s);
         let tail = [e.entity(), e.ts_ms().cast_unsigned(), u64::from(e.kind())];
         fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
     });
-    assert_eq!((ev.len(), h), (267, 0x7491_6952_fb21_2342));
+    assert_eq!((ev.len(), h), (267, 0xf291_7cb5_1bbf_da16));
     let _ = std::fs::remove_dir_all(&dir);
 }

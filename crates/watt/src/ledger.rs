@@ -4,9 +4,11 @@
 //! config, the decision point) 1 ms before its first row, then one job-level verdict.
 //! `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
-//! Every `RunStarted` also carries the heuristic planner's prediction for its config
-//! (`heuristic_p_beat`, `heuristic_elo`: `rank_candidates` over the outcomes of rows strictly
-//! before the job), the live path a Meta model must beat, and the planner's logged `propensity`.
+//! Every `RunStarted` also carries the heuristic's causal predictions for its config, from the
+//! outcomes of rows strictly before the job: `heuristic_p_beats` (P(beat the incumbent)) and
+//! `heuristic_elo_gain` (E[chained Elo gain]), the live paths a Meta model must beat, and
+//! `heuristic_p_beat` (the planner's P(promotion), an input only); and the planner's logged
+//! `propensity`.
 //! A run whose job beat the incumbent also gets a [`Kind::Beat`] event right after its verdict.
 //!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
@@ -75,7 +77,7 @@ pub struct Run {
     pub gpu_minutes: Option<f64>,
     /// On a `Promoted` event, the chained Intelligence-Elo the promotion gained: the row's
     /// `intelligence_elo` minus the same capability's previous live promotion (0 for the first
-    /// and for corrected promotions), the units of `heuristic_elo` (one implementation:
+    /// and for corrected promotions), the units of `heuristic_elo_gain` (one implementation:
     /// [`watt_rl_sdk::planner::chained_elo_gains`]). `None` on every other event.
     pub elo_delta: Option<f64>,
     pub elo_per_gpu_min: Option<f64>,
@@ -85,12 +87,16 @@ pub struct Run {
     pub hardware: Hardware,
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
-    /// The heuristic planner's `p_beat` for this run's config, from strictly earlier rows
-    /// (the `beats_incumbent` head's live path).
+    /// The heuristic planner's `p_beat` for this run's config (P(live promotion)), from
+    /// strictly earlier rows. The planner's own estimate; no head's live path.
     pub heuristic_p_beat: Option<f64>,
-    /// The heuristic's expected gain `p_beat · E[gain | beat]` (the `elo_gain` head's live
-    /// path), from strictly earlier rows.
-    pub heuristic_elo: Option<f64>,
+    /// The heuristic's P(the job beats the incumbent on its lockbox), the same similarity-
+    /// weighted estimate over strictly earlier jobs labelled by the `Beat` rule: the
+    /// `beats_incumbent` head's live path.
+    pub heuristic_p_beats: Option<f64>,
+    /// The heuristic's expected chained-Elo gain (0 unless promoted, as the label), from
+    /// strictly earlier rows: the `elo_gain` head's live path.
+    pub heuristic_elo_gain: Option<f64>,
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     pub propensity: Option<f64>,
     /// The config change from the model's previous run (the `next_config` act's choice).
@@ -123,7 +129,8 @@ impl From<&RunRecord> for Run {
             moe_experts: r.moe_experts,
             attn_every: r.attn_every,
             heuristic_p_beat: r.heuristic_p_beat,
-            heuristic_elo: r.heuristic_elo,
+            heuristic_p_beats: r.heuristic_p_beats,
+            heuristic_elo_gain: r.heuristic_elo_gain,
             propensity: r.propensity,
             next: r.next.and_then(NextConfig::from_name),
         }
