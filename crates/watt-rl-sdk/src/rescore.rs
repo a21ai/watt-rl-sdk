@@ -7,9 +7,24 @@
 //!
 //! ```ignore
 //! let r = champion_rescore(&champion_spec, &champion_bytes, &candidate_spec, &lockbox, &[])?;
-//! let scores = champion_scores(&candidate_spec.compile()?, &r, &lockbox, &labels);
-//! // OutcomeEval.champion = scores[k] for every candidate head k (None = new head).
+//! // Never grade the champion on rows it trained on: drop them for every scorer (paired).
+//! let trained = exclude_champion_training(&lockbox, &mut labels, champion_cutoff_ms);
+//! let scores = champion_scores(&candidate_spec.compile()?, &r, &lockbox, &labels, champion_cutoff_ms);
+//! // OutcomeEval.champion = scores[k] for every candidate head k (None = new head);
+//! // OutcomeEval.trained_rows = Some(trained[k]); the candidate and live are scored on `labels`.
 //! ```
+//!
+//! ## The champion's training cutoff
+//!
+//! A champion trained (train + val) on exactly the records before its dataset's lockbox
+//! cutoff. The tape builder moves that cutoff back to power the lockbox, so a later lockbox
+//! can start before it: the champion would be graded on rows it trained on. `champion_cutoff_ms`
+//! is that cutoff, from the champion's promoted ledger row: its `lockbox` version →
+//! `ContentStore::champion_cutoff_ms` (the sealed manifest's `LockboxManifest::lockbox_from_ms`),
+//! else the row's `ts_ms` (promotion time, a conservative upper bound). Its teachers and
+//! ancestors trained on the same or earlier datasets, each built from the tape so far, so the
+//! champion's own cutoff covers its lineage. The eval records it in
+//! `JobEval::champion_cutoff_ms`.
 
 use watt_train_schema::score::{
     act_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec, HeadLabels, TapeEvent,
@@ -248,6 +263,53 @@ pub fn champion_rescore(
     Ok(ChampionRescore { map, heads, unread })
 }
 
+/// Drop every label at a lockbox event before the champion's training cutoff (`ts_ms <
+/// champion_cutoff_ms`): the champion trained on those rows. Apply it to the labels every scorer
+/// uses (candidate, champion and live) so all are scored on the same rows (paired). A rank
+/// head's candidate set is dropped whole when any of its candidates precedes the cutoff. Returns
+/// per head the labelled rows dropped (`OutcomeEval::trained_rows`); all zero for `None`.
+pub fn exclude_champion_training(
+    lockbox: &[TapeEvent<'_>],
+    labels: &mut [HeadLabels],
+    champion_cutoff_ms: Option<i64>,
+) -> Vec<u64> {
+    let Some(cut) = champion_cutoff_ms else {
+        return vec![0; labels.len()];
+    };
+    let trained = |i: usize| lockbox.get(i).is_some_and(|t| t.event.ts_ms < cut);
+    // Rank sets (group ids) with a candidate before the cutoff.
+    let stale: std::collections::HashSet<u64> = lockbox
+        .iter()
+        .filter(|t| t.event.ts_ms < cut)
+        .filter_map(|t| t.group)
+        .collect();
+    let in_stale = |i: usize| {
+        lockbox
+            .get(i)
+            .and_then(|t| t.group)
+            .is_some_and(|g| stale.contains(&g))
+    };
+    fn drop<T>(v: &mut [Option<T>], gone: impl Fn(usize) -> bool) -> u64 {
+        let mut n = 0u64;
+        for (i, x) in v.iter_mut().enumerate() {
+            if x.is_some() && gone(i) {
+                *x = None;
+                n += 1;
+            }
+        }
+        n
+    }
+    labels
+        .iter_mut()
+        .map(|l| match l {
+            HeadLabels::Outcome(v) => drop(v, trained),
+            HeadLabels::Act(v) => drop(v, trained),
+            HeadLabels::FactoredAct(v) => drop(v, trained),
+            HeadLabels::Rank(v) => drop(v, |i| trained(i) || in_stale(i)),
+        })
+        .collect()
+}
+
 fn argmax(s: &[f32]) -> u16 {
     let i = (0..s.len()).fold(0, |b, i| if s[i] > s[b] { i } else { b });
     u16::try_from(i).unwrap_or(NO_CHOICE)
@@ -261,13 +323,28 @@ fn argmax(s: &[f32]) -> u16 {
 /// `CompiledSpec::rank_sets`, or with a logged `chosen` field the IPS
 /// `CompiledSpec::rank_value` of the champion's argmax picks. `None` for a new head, or a score that is not finite (no
 /// labelled row the champion read).
+///
+/// `champion_cutoff_ms`: the champion's training cutoff (module docs). The champion is never
+/// scored on a row before it, whatever `labels` holds; pass the same value to
+/// [`exclude_champion_training`] on the labels the candidate and live are scored with, so all
+/// are compared on the same rows.
 #[must_use]
 pub fn champion_scores(
     candidate: &CompiledSpec,
     rescore: &ChampionRescore,
     lockbox: &[TapeEvent<'_>],
     labels: &[HeadLabels],
+    champion_cutoff_ms: Option<i64>,
 ) -> Vec<Option<f64>> {
+    let masked;
+    let labels = if champion_cutoff_ms.is_some() {
+        let mut l = labels.to_vec();
+        exclude_champion_training(lockbox, &mut l, champion_cutoff_ms);
+        masked = l;
+        masked.as_slice()
+    } else {
+        labels
+    };
     let types = candidate.outcome_types();
     let spec = &candidate.spec;
     let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());

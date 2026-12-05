@@ -807,6 +807,12 @@ wire_object! {
         /// Paired lower confidence bound of `candidate - max(champion, live)`.
         lcb: Option<f64>,
         leak_suspected: bool,
+        /// Labelled lockbox rows left out because they precede the champion's training cutoff
+        /// ([`JobEval::champion_cutoff_ms`]): the champion trained on them, so neither it nor
+        /// the candidate (nor `live`) is scored there and `rows` / `positives` / `off_mode`
+        /// count only the rest. A head that is then too thin is [`CHAMPION_TRAINED_ON_LOCKBOX`]
+        /// in [`decide`], never a free win. `None` (omitted) = no cutoff applied.
+        trained_rows: Option<u64>,
     }
 }
 
@@ -841,6 +847,13 @@ wire_object! {
         /// ([`crate::score::live_targets`]). A training target only: eval and [`decide`] are
         /// unchanged. Omitted when unset.
         teacher: Option<String>,
+        /// The champion's training cutoff: it trained (train + val) on exactly the records with
+        /// `ts_ms <` this, so every head of this eval (champion, candidate and live alike) is
+        /// scored only on lockbox rows with `ts_ms >=` it (`watt_rl_sdk::exclude_champion_training`).
+        /// Source: the champion's promoted ledger row's `lockbox` →
+        /// `LockboxManifest::lockbox_from_ms` (else that row's `ts_ms`, an upper bound).
+        /// `None` (omitted) = no champion, or no cutoff known.
+        champion_cutoff_ms: Option<i64>,
     }
 }
 
@@ -941,6 +954,10 @@ pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion s
 pub const NO_HEAD_VS_CHAMPION: &str =
     "no head judged against the champion: shared heads were not judged, new heads beat live only";
 
+/// [`decide`]'s note on a head left too thin to judge once the lockbox rows the champion
+/// trained on are excluded ([`OutcomeEval::trained_rows`]).
+pub const CHAMPION_TRAINED_ON_LOCKBOX: &str = "not judged: champion trained on the lockbox";
+
 /// [`decide`]'s reason for not judging a new head with no `live` score.
 pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
 
@@ -956,6 +973,12 @@ pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
 /// champion (`champion_sha256`) is a **new head**. With a `live` score it is judged against
 /// `live` only and noted ([`NEW_HEAD_VS_LIVE`]); without one it is not judged
 /// ([`NEW_HEAD_UNJUDGED`]), like a thin head. A dropped head is simply absent from the eval.
+///
+/// Champion training rows ([`JobEval::champion_cutoff_ms`]): every score is over the lockbox
+/// rows after the champion's training cutoff only. A head those exclusions leave too thin, or
+/// with no champion score although rows were excluded (the champion is not missing the head,
+/// it only scored nothing past its cutoff), is [`CHAMPION_TRAINED_ON_LOCKBOX`]: noted and not
+/// judged, never judged vs live alone.
 #[must_use]
 pub fn decide(eval: &JobEval) -> Decision {
     let mut reasons = Vec::new();
@@ -970,30 +993,49 @@ pub fn decide(eval: &JobEval) -> Decision {
     // Judged heads the champion was rescored on (not new heads judged vs live only).
     let mut vs_champion = 0usize;
     for o in &eval.outcomes {
+        // Rows the champion trained on were excluded: a head too thin after that is noted as
+        // such ("not judged: champion trained on the lockbox"), never a free win.
+        let trained = o.trained_rows.filter(|n| *n > 0);
+        let why = |detail: String| {
+            match trained {
+            Some(n) => format!(
+                "{}: {CHAMPION_TRAINED_ON_LOCKBOX} ({n} labelled rows precede its training cutoff; {detail})",
+                o.name
+            ),
+            None => format!("{}: {detail}", o.name),
+        }
+        };
+        if trained.is_some() && eval.champion_sha256.is_some() && o.champion.is_none() {
+            skipped.push(why(format!(
+                "no champion score on the {} rows after it",
+                o.rows
+            )));
+            continue;
+        }
         // Too few labelled lockbox rows to judge: noted, never failing the job.
         if let Some(p) = o
             .positives
             .filter(|p| (*p).min(o.rows.saturating_sub(*p)) < MIN_CLASS_ROWS)
         {
-            skipped.push(format!(
-                "{}: lockbox underpowered: {p} of {} labels positive, fewer than {MIN_CLASS_ROWS} of one class (not judged)",
-                o.name, o.rows
-            ));
+            skipped.push(why(format!(
+                "lockbox underpowered: {p} of {} labels positive, fewer than {MIN_CLASS_ROWS} of one class (not judged)",
+                o.rows
+            )));
             continue;
         }
         // A near-constant number lockbox: the same rule as a one-class bool head.
         if let Some(n) = o.off_mode.filter(|n| *n < MIN_CLASS_ROWS) {
-            skipped.push(format!(
-                "{}: lockbox underpowered: {n} of {} labels differ from the most common value, fewer than {MIN_CLASS_ROWS} (not judged)",
-                o.name, o.rows
-            ));
+            skipped.push(why(format!(
+                "lockbox underpowered: {n} of {} labels differ from the most common value, fewer than {MIN_CLASS_ROWS} (not judged)",
+                o.rows
+            )));
             continue;
         }
         if o.rows < MIN_JUDGED_ROWS {
-            skipped.push(format!(
-                "{}: {} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)",
-                o.name, o.rows
-            ));
+            skipped.push(why(format!(
+                "{} labelled lockbox rows < {MIN_JUDGED_ROWS} (not judged)",
+                o.rows
+            )));
             continue;
         }
         let new_head = eval.champion_sha256.is_some() && o.champion.is_none();
@@ -1508,6 +1550,7 @@ pub(crate) mod tests {
             live: l,
             lcb: None,
             leak_suspected: false,
+            trained_rows: None,
             positives: None,
             off_mode: None,
         };
@@ -1530,6 +1573,7 @@ pub(crate) mod tests {
             curve: Vec::new(),
             candidate: None,
             teacher: None,
+            champion_cutoff_ms: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -1742,6 +1786,7 @@ pub(crate) mod tests {
             curve: Vec::new(),
             candidate: None,
             teacher: None,
+            champion_cutoff_ms: None,
         }
     }
 
@@ -1757,6 +1802,7 @@ pub(crate) mod tests {
             live,
             lcb: None,
             leak_suspected: false,
+            trained_rows: None,
         }
     }
 

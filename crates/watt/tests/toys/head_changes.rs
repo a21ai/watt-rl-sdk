@@ -9,9 +9,12 @@ use watt_rl_sdk::mind::{synthetic_champion, Mind};
 use watt_rl_sdk::schema::score::{live_score, HeadLabels, SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
     decide, derived_metric, ActDef, DecisionKind, EventSchema, FieldSpec, FieldType, JobEval,
-    OutcomeDef, OutcomeEval, ProjectSpec, Scope, NEW_HEAD_UNJUDGED, NEW_HEAD_VS_LIVE,
+    OutcomeDef, OutcomeEval, ProjectSpec, Scope, CHAMPION_TRAINED_ON_LOCKBOX, MIN_JUDGED_ROWS,
+    NEW_HEAD_UNJUDGED, NEW_HEAD_VS_LIVE,
 };
-use watt_rl_sdk::{champion_rescore, champion_scores, HeadPreds};
+use watt_rl_sdk::{
+    champion_rescore, champion_scores, exclude_champion_training, ChampionRescore, HeadPreds,
+};
 
 use crate::common::{Rng, H};
 
@@ -165,16 +168,28 @@ struct Eval {
 }
 
 fn eval_in_job(champ_spec: &ProjectSpec, champ: &[u8], candidate: &ProjectSpec) -> Eval {
+    eval_in_job_cut(champ_spec, champ, candidate, None)
+}
+
+/// [`eval_in_job`] with the champion's training cutoff: every scorer sees only the lockbox
+/// rows at or after it.
+fn eval_in_job_cut(
+    champ_spec: &ProjectSpec,
+    champ: &[u8],
+    candidate: &ProjectSpec,
+    cutoff: Option<i64>,
+) -> Eval {
     let raws = lockbox();
     let feats = encode(candidate, &raws);
     let lb = tape(candidate, &raws, &feats);
     let end = raws.last().unwrap().ts;
     let compiled = candidate.compile().unwrap();
-    let labels = compiled.tape_labels(&lb, end);
+    let mut labels = compiled.tape_labels(&lb, end);
+    let trained = exclude_champion_training(&lb, &mut labels, cutoff);
     let r = champion_rescore(champ_spec, champ, candidate, &lb, &[]).unwrap();
     assert_eq!(r.unread, 0);
     assert_eq!(r.heads.len(), candidate.head_names().len());
-    let scores = champion_scores(&compiled, &r, &lb, &labels);
+    let scores = champion_scores(&compiled, &r, &lb, &labels, cutoff);
     let types = compiled.outcome_types();
     let slots: Vec<SlotEvent<'_>> = lb.iter().map(|t| t.event).collect();
     let outcomes = candidate
@@ -210,6 +225,7 @@ fn eval_in_job(champ_spec: &ProjectSpec, champ: &[u8], candidate: &ProjectSpec) 
                 live,
                 lcb: None,
                 leak_suspected: false,
+                trained_rows: cutoff.map(|_| trained[k]),
             }
         })
         .collect();
@@ -232,6 +248,7 @@ fn eval_in_job(champ_spec: &ProjectSpec, champ: &[u8], candidate: &ProjectSpec) 
         curve: Vec::new(),
         candidate: None,
         teacher: None,
+        champion_cutoff_ms: cutoff,
     };
     Eval {
         preds: r.heads,
@@ -353,4 +370,130 @@ fn quantile_heads_rescore_on_every_level() {
     let plain = synthetic_champion(&spec, &[]);
     let p = eval_in_job(&spec, &plain, &spec);
     assert!(matches!(p.preds[1], Some(HeadPreds::Value(_))));
+}
+
+/// A later lockbox can start before the champion's training cutoff (the tape builder moves the
+/// lockbox cutoff back to power it). The champion is never scored on the rows it trained on,
+/// the candidate and live are scored on the same remaining rows, and a head left too thin is
+/// "not judged: champion trained on the lockbox", never a free win.
+#[test]
+fn champion_never_scored_on_its_training_rows() {
+    let spec = gen1();
+    let champ = synthetic_champion(&spec, &[]);
+    let raws = lockbox();
+    let feats = encode(&spec, &raws);
+    let lb = tape(&spec, &raws, &feats);
+    let end = raws.last().unwrap().ts;
+    let compiled = spec.compile().unwrap();
+    let full = compiled.tape_labels(&lb, end);
+    // The champion trained on the first half of the lockbox's span.
+    let cut = (raws[0].ts + end) / 2;
+
+    let mut clean = full.clone();
+    let trained = exclude_champion_training(&lb, &mut clean, Some(cut));
+    for (k, (f, c)) in full.iter().zip(&clean).enumerate() {
+        let HeadLabels::Outcome(f) = f else { continue };
+        let HeadLabels::Outcome(c) = c else { continue };
+        let before = (0..lb.len())
+            .filter(|&i| f[i].is_some() && lb[i].event.ts_ms < cut)
+            .count();
+        assert!(
+            before > 0,
+            "the fixture overlaps the champion's training window"
+        );
+        assert_eq!(
+            trained[k], before as u64,
+            "head {k}: every trained row dropped"
+        );
+        for i in 0..lb.len() {
+            let want = if lb[i].event.ts_ms < cut { None } else { f[i] };
+            assert_eq!(c[i], want, "head {k} row {i}");
+        }
+    }
+    assert_eq!(
+        exclude_champion_training(&lb, &mut full.clone(), None),
+        vec![0; full.len()]
+    );
+
+    // A champion that memorized its training rows (perfect there, a coin flip after) gets no
+    // credit for them: scored on the clean rows only, whatever labels it is handed.
+    let r = champion_rescore(&spec, &champ, &spec, &lb, &[]).unwrap();
+    let HeadLabels::Outcome(y) = &full[0] else {
+        panic!("booked is an outcome")
+    };
+    let memorized: Vec<f32> = (0..lb.len())
+        .map(|i| match y[i] {
+            Some(v) if lb[i].event.ts_ms < cut => v,
+            _ => 0.5,
+        })
+        .collect();
+    let mut heads = r.heads.clone();
+    heads[0] = Some(HeadPreds::Value(memorized));
+    let cheat = ChampionRescore {
+        map: r.map.clone(),
+        heads,
+        unread: 0,
+    };
+    let leaky = champion_scores(&compiled, &cheat, &lb, &full, None)[0].unwrap();
+    assert!(
+        leaky > 0.7,
+        "scored on its training rows the cheat wins: {leaky}"
+    );
+    let guarded = champion_scores(&compiled, &cheat, &lb, &full, Some(cut))[0];
+    assert_eq!(
+        guarded,
+        champion_scores(&compiled, &cheat, &lb, &clean, None)[0]
+    );
+    assert!(
+        guarded.is_none_or(|s| (s - 0.5).abs() < 1e-9),
+        "a constant on the clean rows ranks nothing: {guarded:?}"
+    );
+
+    // The eval: same rows for every scorer, the cutoff recorded, the decision on clean rows.
+    let ev = eval_in_job_cut(&spec, &champ, &spec, Some(cut));
+    assert_eq!(ev.eval.champion_cutoff_ms, Some(cut));
+    for (k, o) in ev.eval.outcomes.iter().enumerate() {
+        assert_eq!(
+            o.rows,
+            clean[k].counts().0 as u64,
+            "{}: rows after the cutoff",
+            o.name
+        );
+        assert_eq!(o.trained_rows, Some(trained[k]));
+    }
+    assert_eq!(
+        ev.champion,
+        champion_scores(&compiled, &r, &lb, &clean, None),
+        "champion scored on the candidate's rows"
+    );
+
+    // A cutoff that leaves too few rows: not judged (champion trained on the lockbox), and with
+    // every head skipped the job rejects.
+    let late = end - 5 * 60_000;
+    let ev = eval_in_job_cut(&spec, &champ, &spec, Some(late));
+    assert!(ev.eval.outcomes.iter().all(|o| o.rows < MIN_JUDGED_ROWS));
+    let d = decide(&ev.eval);
+    assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    assert!(
+        d.reasons
+            .iter()
+            .filter(|r| r.contains(CHAMPION_TRAINED_ON_LOCKBOX))
+            .count()
+            >= 2,
+        "{:?}",
+        d.reasons
+    );
+
+    // Rows excluded and no champion score left: never judged vs live alone.
+    let mut e = eval_in_job_cut(&spec, &champ, &spec, Some(cut)).eval;
+    e.outcomes.truncate(1);
+    e.outcomes[0].champion = None;
+    e.outcomes[0].live = Some(0.0);
+    let d = decide(&e);
+    assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    assert!(
+        d.reasons[1].starts_with(&format!("booked: {CHAMPION_TRAINED_ON_LOCKBOX}")),
+        "{:?}",
+        d.reasons
+    );
 }

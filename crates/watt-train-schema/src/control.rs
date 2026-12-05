@@ -1584,6 +1584,31 @@ impl LockboxManifest {
         }
         Ok(())
     }
+
+    /// The lockbox cutoff: the first timestamp of the lockbox, so the dataset it was sealed
+    /// with trained (train + val) on exactly the records with `ts_ms <` this. For a promoted
+    /// model this is its **training cutoff** (`JobEval::champion_cutoff_ms` of a later eval).
+    /// Read from `split_def`'s `lockbox_from=<ms>` (tape builder, since the powered split),
+    /// else the earliest shard name of the tape builder's `<start_ms:015>.wt02` form; `None`
+    /// when neither is present (callers fall back to a conservative upper bound, such as the
+    /// model's promotion time).
+    #[must_use]
+    pub fn lockbox_from_ms(&self) -> Option<i64> {
+        let from_def = self.split_def.split('|').find_map(|part| {
+            let v = part.strip_prefix("lockbox_from=")?;
+            v.split(':').next()?.parse::<i64>().ok()
+        });
+        from_def.or_else(|| {
+            self.shards
+                .iter()
+                .filter_map(|sh| {
+                    let stem = sh.name.split('.').next()?;
+                    (stem.len() == 15 && stem.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| stem.parse::<i64>().ok())?
+                })
+                .min()
+        })
+    }
 }
 
 fn check_refs<'a>(

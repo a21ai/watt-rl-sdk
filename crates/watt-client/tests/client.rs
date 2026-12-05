@@ -986,6 +986,7 @@ mod cli {
                 live: None,
                 lcb: None,
                 leak_suspected: false,
+                trained_rows: None,
                 positives: None,
                 off_mode: None,
             }],
@@ -995,6 +996,7 @@ mod cli {
             curve: Vec::new(),
             candidate: None,
             teacher: None,
+            champion_cutoff_ms: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();

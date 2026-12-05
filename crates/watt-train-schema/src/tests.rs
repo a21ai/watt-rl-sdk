@@ -951,6 +951,20 @@ mod r2_truth {
         let mut dup = m.clone();
         dup.shards[1].name = dup.shards[0].name.clone();
         assert!(dup.validate().is_err());
+
+        // The lockbox cutoff (a champion's training cutoff): split_def first, else the earliest
+        // `<start_ms:015>` shard, else unknown (day-named shards).
+        assert_eq!(m.lockbox_from_ms(), None);
+        let mut hourly = m.clone();
+        hourly.shards = vec![
+            shard("001796425200000.wt02", 'a'),
+            shard("001796421600000.wt02", 'b'),
+        ];
+        assert_eq!(hourly.lockbox_from_ms(), Some(1_796_421_600_000));
+        hourly.split_def =
+            "days(lockbox>=0.15)|lockbox_from=1796436000000:power(entities)|val_from=1796400000000:fraction"
+                .into();
+        assert_eq!(hourly.lockbox_from_ms(), Some(1_796_436_000_000));
         for key in ["/tmp/x", "~/x", "a/../b", "s3://b/k", "C:\\x", ""] {
             let mut r = m.shards[0].artifact.clone();
             r.key = key.into();
@@ -2143,6 +2157,7 @@ mod packed {
                 live: None,
                 lcb: None,
                 leak_suspected: false,
+                trained_rows: None,
                 positives: None,
                 off_mode: None,
             }],
@@ -2152,6 +2167,7 @@ mod packed {
             curve: Vec::new(),
             candidate: Some(cand.into()),
             teacher: None,
+            champion_cutoff_ms: None,
         };
         let evals = [ev("c0", 0.7), ev("c4-moe", 0.8), ev("c9", 0.8)];
         for e in &evals {

@@ -59,7 +59,9 @@ pub use meta::{
 };
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
-pub use rescore::{champion_rescore, champion_scores, ChampionRescore, HeadPreds};
+pub use rescore::{
+    champion_rescore, champion_scores, exclude_champion_training, ChampionRescore, HeadPreds,
+};
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
 pub use runtime::{RuntimePolicy, RuntimeState};
 pub use tape::{

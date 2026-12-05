@@ -268,18 +268,12 @@ impl ContentStore {
         ))
     }
 
-    /// Pull a sealed lockbox by version id into the download cache: every shard is verified
-    /// against its SHA-256 and the version id is re-derived from the cached bytes, so the eval
-    /// runs on exactly the sealed bytes. Returns `(shard name, cache path)` pairs in manifest
-    /// order; no other local copy is made.
+    /// A sealed lockbox's manifest by version id (no shards fetched), validated and checked to
+    /// hold that version.
     ///
     /// # Errors
-    /// Missing manifest, a lockbox larger than the cache bound, verification failures, or a
-    /// version id that does not match the bytes.
-    pub fn fetch_lockbox(
-        &self,
-        version_id: &str,
-    ) -> Result<(LockboxManifest, Vec<(String, PathBuf)>), String> {
+    /// Missing or malformed manifest, or one holding another version.
+    pub fn lockbox_manifest(&self, version_id: &str) -> Result<LockboxManifest, String> {
         let key = lockbox_manifest_key(version_id);
         let raw = self
             .get_raw(&key)?
@@ -293,6 +287,33 @@ impl ContentStore {
                 manifest.version_id
             ));
         }
+        Ok(manifest)
+    }
+
+    /// A champion's training cutoff (`JobEval::champion_cutoff_ms`): the lockbox cutoff of the
+    /// lockbox its promoted ledger row was scored on (`LedgerRow::lockbox`), so it trained on
+    /// exactly the records before it. `None` when that manifest records no cutoff; fall back
+    /// to the row's `ts_ms` (an upper bound).
+    ///
+    /// # Errors
+    /// See [`Self::lockbox_manifest`].
+    pub fn champion_cutoff_ms(&self, lockbox_version_id: &str) -> Result<Option<i64>, String> {
+        Ok(self.lockbox_manifest(lockbox_version_id)?.lockbox_from_ms())
+    }
+
+    /// Pull a sealed lockbox by version id into the download cache: every shard is verified
+    /// against its SHA-256 and the version id is re-derived from the cached bytes, so the eval
+    /// runs on exactly the sealed bytes. Returns `(shard name, cache path)` pairs in manifest
+    /// order; no other local copy is made.
+    ///
+    /// # Errors
+    /// Missing manifest, a lockbox larger than the cache bound, verification failures, or a
+    /// version id that does not match the bytes.
+    pub fn fetch_lockbox(
+        &self,
+        version_id: &str,
+    ) -> Result<(LockboxManifest, Vec<(String, PathBuf)>), String> {
+        let manifest = self.lockbox_manifest(version_id)?;
         let total: u64 = manifest.shards.iter().map(|s| s.artifact.bytes).sum();
         if total > self.cache.max_bytes() {
             return Err(format!(
