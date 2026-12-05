@@ -5565,6 +5565,7 @@ mod tests {
                 fields: Vec::new(),
                 obs_dim: 0,
                 emb_dim: 0,
+                emb_model: None,
                 schema_hash: String::new(),
             },
             outcomes: vec![

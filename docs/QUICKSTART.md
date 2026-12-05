@@ -52,9 +52,18 @@ One struct is your event type. Attributes say which field is which:
 | `#[watt(ts)]` | `i64` ms | Event time; events are in stream order per entity |
 | `#[watt(kind)]` | a `#[derive(Category)]` enum | The event kind; outcomes refer to kinds |
 | `#[watt(group)]` | `u64` / `Option<u64>` | Parent unit (a channel, a market): shared memory and rank candidate sets |
-| `#[watt(text)]` | `&[i8]`, `Vec<i8>`, `(f32, Vec<i8>)`, `Option<_>` | A precomputed int8 embedding |
+| `#[watt(text)]` | `&[i8]`, `Vec<i8>`, `(f32, Vec<i8>)`, `Option<_>` | A precomputed int8 embedding; declare it with `.text(n, "<model>")` (below) |
 | `#[watt(skip)]` | anything | Not model input |
 | *(none)* | numbers, `bool`, a `Category` enum, `Option<_>` of these | Features: numbers → `symlog` (spec `"number"`), `bool` → raw `0`/`1` (spec `"bool"`, filter with `.where_("f", true)`), categories → one-hot (`"category"`), `None` → zeros |
+
+A `#[watt(text)]` field is declared on the project with `.text(n, "<embedding model>")`: the
+spec's `events.emb_dim` is `n` and `events.emb_model` the model, whatever the rows carry, so
+`--print-spec` is the synced spec and a new model is a new spec version. In JSON Lines rows
+the field is a flat array under its name, `"text":[i8 × n]`, the same key for a serde loader
+and `watt::sync_rows`; a row without it encodes no text, a row of another width is refused.
+The writer's encoding: embed with that model (`POST /v1/embeddings`, `dimensions: n`),
+L2-normalize to unit length, then write each value `x` as `round(x · 127)` clamped to
+`[-127, 127]` (scale `1/127`).
 
 `src/lib.rs` (the main example; the toys in `crates/watt/tests/toys/` are the same shapes):
 
@@ -598,7 +607,7 @@ heads:
 ## 8. Serving with `Mind`
 
 `Mind` is the one runtime. Build it from the same spec `sync` posted (rebuilt from your
-project code, no network; `emb_dim` = your `#[watt(text)]` width, `0` without one) and the
+project code, no network; `emb_dim` = your `.text(n, ..)` width, `0` without one) and the
 champion bytes. Resolve heads once; then per event, one `observe` and cache reads.
 
 ```rust

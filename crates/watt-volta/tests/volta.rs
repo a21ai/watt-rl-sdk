@@ -106,8 +106,14 @@ fn spec_is_pinned_and_spec_json_current() {
     // `energy_usd`, `serve_revenue_usd`); then from 9637b130efff3573 by its raw GPU and job
     // size facts (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`);
     // then from 91293652ed96e814 by `reason_class` becoming `#[watt(target)]` (a
-    // pattern-matched class: on the tape for the readout, no model input column).
-    assert_eq!(spec.version_id(), "a04f2262b947bf84");
+    // pattern-matched class: on the tape for the readout, no model input column); then from
+    // a04f2262b947bf84 by `.text(TEXT_DIM, TEXT_MODEL)` (`JobEnded.text`, the redacted end
+    // reason's 128-wide embedding: `emb_dim` 128 and `emb_model` pinned in the spec).
+    assert_eq!(spec.version_id(), "9fecc89e63d8ca85");
+    assert_eq!(
+        (spec.events.emb_dim, spec.events.emb_model.as_deref()),
+        (128, Some(watt_fleet::TEXT_MODEL))
+    );
     let reason = spec.events.fields.iter().find(|f| f.name == "reason_class");
     assert!(reason.unwrap().is_target());
     assert!(spec

@@ -100,6 +100,14 @@ fn every_kind_round_trips() {
         (ep.ts_ms, ep.end, ep.reason_class, ep.job_usd),
         (ej.ts_ms, ej.end, ej.reason_class, ej.job_usd)
     );
+    // The redacted end reason's embedding: 128 i8 values, on both rows.
+    let text = ej.text.as_deref().unwrap();
+    assert_eq!((text.len(), text[0], text[1]), (128, -127, -90));
+    assert_eq!(ep.text, ej.text);
+    assert!(ev
+        .iter()
+        .filter(|e| e.kind != JobEnded)
+        .all(|e| e.text.is_none()));
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
     let [t]: [FleetEvent; 1] = ticks.try_into().unwrap();
     assert_eq!(

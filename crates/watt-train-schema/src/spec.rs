@@ -57,6 +57,10 @@ wire_object! {
         fields: Vec<FieldSpec>,
         obs_dim: u32,
         emb_dim: u32,
+        /// The embedding model that wrote the `text` field's values (`Project::text`): a new
+        /// model is a new spec version, since its slots mean other things. `None` = no text,
+        /// or no model declared.
+        emb_model: Option<String>,
         /// Hex hash of kinds + fields (changes when the encoding changes).
         schema_hash: String,
     }
@@ -1377,6 +1381,7 @@ pub(crate) mod tests {
                 ],
                 obs_dim: 3,
                 emb_dim: 128,
+                emb_model: None,
                 schema_hash: "00ab".into(),
             },
             outcomes: vec![OutcomeDef {

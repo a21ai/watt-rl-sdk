@@ -208,6 +208,12 @@ impl BuiltTape {
             b.kind.push(ev.kind());
             b.slots.extend_from_slice(&slot);
             let (scale, q) = text.unwrap_or((0.0, &[]));
+            if !q.is_empty() && emb_dim != 0 && q.len() != emb_dim {
+                return Err(format!(
+                    "rows carry {}-wide and {emb_dim}-wide text embeddings: one width per event type",
+                    q.len()
+                ));
+            }
             emb_dim = emb_dim.max(q.len());
             b.emb_scale.push(scale);
             b.emb_at.push((b.emb.len(), q.len()));
@@ -224,6 +230,9 @@ impl BuiltTape {
             Some(f) => Some(f(emb_dim)?),
             None => None,
         };
+        // The spec's text width (declared, `Project::text`) is the tape's, with or without text
+        // on these rows.
+        let emb_dim = spec.as_ref().map_or(emb_dim, |s| s.events.emb_dim as usize);
         // Tape order: time, stable (see above).
         let mut order: Vec<usize> = (0..b.ts.len()).collect();
         order.sort_by_key(|&i| b.ts[i]);

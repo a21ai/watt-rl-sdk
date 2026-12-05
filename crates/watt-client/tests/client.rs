@@ -362,6 +362,7 @@ mod cli {
                 ],
                 obs_dim: 3,
                 emb_dim: 0,
+                emb_model: None,
                 schema_hash: "00000000000000aa".into(),
             },
             outcomes: vec![OutcomeDef {
@@ -751,6 +752,7 @@ mod cli {
                 ],
                 obs_dim: 3,
                 emb_dim: 4,
+                emb_model: None,
                 schema_hash: "00000000000000bb".into(),
             },
             outcomes: vec![

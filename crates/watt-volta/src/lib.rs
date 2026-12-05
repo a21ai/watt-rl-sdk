@@ -7,10 +7,12 @@
 //! `job_ok` (the job finished `Done` within 12h: 1, else 0), one unit for paid and training jobs.
 //!
 //! `.explore(0.05)`: the placer's act epsilon, read from the spec (`explore_eps`).
+//! `.text(TEXT_DIM, TEXT_MODEL)`: `JobEnded.text`, the redacted end reason's embedding, and
+//! the model that writes it (`watt_fleet` docs).
 //! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
 //! (`watt::sync_rows_with_stored_spec`) without linking this crate.
 use watt::{hours, minutes, ms, occurs, value, Global, Project, Scope};
-use watt_fleet::{End, FleetEvent as E, Kind as K, ROLES};
+use watt_fleet::{End, FleetEvent as E, Kind as K, ROLES, TEXT_DIM, TEXT_MODEL};
 
 /// Volta's spec over the fleet tape (`fleet`) and Mission Control's fleet ticks (`ticks`).
 #[must_use]
@@ -35,5 +37,6 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'
         .simulator("watt_fleet_sim:node_cabi")
         .latency(ms(20))
         .rows(&["node", "job", "pair"])
+        .text(TEXT_DIM, TEXT_MODEL)
         .explore(0.05)
 }

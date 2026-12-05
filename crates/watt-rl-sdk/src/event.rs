@@ -301,6 +301,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
         fields,
         obs_dim: slot,
         emb_dim: emb_dim as u32,
+        emb_model: None,
         schema_hash: format!("{h:016x}"),
     }
 }

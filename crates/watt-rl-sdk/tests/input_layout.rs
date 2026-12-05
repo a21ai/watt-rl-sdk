@@ -51,6 +51,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
             fields,
             obs_dim: slot,
             emb_dim: 0,
+            emb_model: None,
             schema_hash: String::new(),
         },
         outcomes: outcomes

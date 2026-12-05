@@ -66,8 +66,13 @@ fn builds_and_every_head_labels() {
     // `serve_revenue_usd`); then from c9140b0d3205ac5c by its raw GPU and job size facts
     // (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`); then from
     // e6a95294a3d732c1 by `reason_class` becoming `#[watt(target)]` (a pattern-matched class,
-    // no model input column). Heads unchanged.
-    assert_eq!(spec.version_id(), "e03c706aeb629621");
+    // no model input column); then from e03c706aeb629621 by `.text(TEXT_DIM, TEXT_MODEL)`
+    // (`JobEnded.text`, the redacted end reason's 128-wide embedding). Heads unchanged.
+    assert_eq!(spec.version_id(), "8de102189f071676");
+    assert_eq!(
+        (spec.events.emb_dim, spec.events.emb_model.as_deref()),
+        (128, Some(watt_fleet::TEXT_MODEL))
+    );
     let reason = spec.events.fields.iter().find(|f| f.name == "reason_class");
     assert!(reason.unwrap().is_target());
     assert!(spec
@@ -140,7 +145,7 @@ fn local_from_jsonl_rows_labels_every_head() {
     let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
     assert_eq!(
         out,
-        format!("{} records, spec e03c706aeb629621", tape().len())
+        format!("{} records, spec 8de102189f071676", tape().len())
     );
     assert!(dir.join("tape/spec.json").exists());
     let _ = std::fs::remove_dir_all(&dir);

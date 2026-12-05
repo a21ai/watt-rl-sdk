@@ -121,6 +121,7 @@ fn spec(meta: &[(String, String)]) -> ProjectSpec {
                 .collect(),
             obs_dim: m("obs_dim").parse().unwrap(),
             emb_dim: m("event_txt_dim").parse().unwrap(),
+            emb_model: None,
             schema_hash: String::new(),
         },
         outcomes: Vec::new(),

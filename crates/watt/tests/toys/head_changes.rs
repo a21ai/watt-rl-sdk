@@ -58,6 +58,7 @@ fn gen1() -> ProjectSpec {
             ],
             obs_dim: 4,
             emb_dim: 0,
+            emb_model: None,
             schema_hash: "0001".into(),
         },
         outcomes: vec![

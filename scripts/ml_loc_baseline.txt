@@ -13,4 +13,6 @@
 # layers, params, gpu_vram_mb, display, unified_memory: 6 fields); data schema, no ML plumbing.
 # watt-fleet 194 -> 195: `#[watt(target)]` on `reason_class` (a pattern-matched class: a label
 # and readout, no model input column).
-crates/watt-fleet 195
+# watt-fleet 195 -> 199: `JobEnded.text` (`#[watt(text)]` + field: the redacted end reason's
+# embedding as a model input) and the TEXT_DIM / TEXT_MODEL consts both fleet specs declare.
+crates/watt-fleet 199

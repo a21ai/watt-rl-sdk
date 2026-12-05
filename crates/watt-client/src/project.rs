@@ -48,6 +48,9 @@ pub struct Project<I = (), G = NoGlobal> {
     /// `.rows(..)`: entity keys of the raw row format (`None` = no generic row format).
     row_entities: Option<Vec<String>>,
     explore_eps: Option<f64>,
+    /// `.text(n, model)`: the declared `#[watt(text)]` embedding width and model (`None` =
+    /// the width from the rows, no model).
+    text: Option<(usize, String)>,
     /// [`Project::from_spec`]: the spec as stored, used instead of the event type's schema.
     stored: Option<ProjectSpec>,
     work_dir: PathBuf,
@@ -170,6 +173,7 @@ impl Project<(), NoGlobal> {
             latency_us: None,
             row_entities: None,
             explore_eps: None,
+            text: None,
             stored: None,
             work_dir,
         }
@@ -212,6 +216,7 @@ impl<I, G> Project<I, G> {
             latency_us: self.latency_us,
             row_entities: self.row_entities,
             explore_eps: self.explore_eps,
+            text: self.text,
             stored: self.stored,
             work_dir: self.work_dir,
         };
@@ -404,6 +409,20 @@ impl<I, G> Project<I, G> {
         self
     }
 
+    /// The event type's `#[watt(text)]` embedding: `n` values per row written by embedding
+    /// model `model`. The spec's `events.emb_dim` is `n` whatever the rows carry, so the spec
+    /// version does not depend on the data (`--print-spec` is the synced spec), and
+    /// `events.emb_model` is `model`, so another model is another spec version.
+    ///
+    /// The row writer's contract: L2-normalize the embedding to unit length, then write each
+    /// value `x` as the `i8` `round(x · 127)` clamped to `[-127, 127]` (scale `1/127`). Rows
+    /// without text encode none; rows with text of another width are refused.
+    #[must_use]
+    pub fn text(mut self, n: usize, model: &str) -> Self {
+        self.text = Some((n, model.to_string()));
+        self
+    }
+
     /// Local working directory (tape shards, ledgers).
     #[must_use]
     pub fn work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -411,7 +430,8 @@ impl<I, G> Project<I, G> {
         self
     }
 
-    /// The spec for event type `E` (text width `emb_dim`), validated.
+    /// The spec for event type `E` (text width and model: the declared [`Self::text`],
+    /// else the rows' `emb_dim` and none), validated.
     ///
     /// # Errors
     /// An invalid outcome, act, rank, simulator or name.
@@ -427,11 +447,22 @@ impl<I, G> Project<I, G> {
             spec.validate().map_err(|e| e.to_string())?;
             return Ok(spec.clone());
         }
+        let mut events = match &self.text {
+            Some((want, _)) if emb_dim != 0 && emb_dim != *want => {
+                return Err(format!(
+                    "rows carry {emb_dim}-wide text embeddings; {}/{} declares .text({want}, ..)",
+                    self.project, self.model
+                ));
+            }
+            Some((want, _)) => schema_of::<E>(*want),
+            None => schema_of::<E>(emb_dim),
+        };
+        events.emb_model = self.text.as_ref().map(|(_, m)| m.clone());
         let spec = ProjectSpec {
             schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
             project: self.project.clone(),
             model: self.model.clone(),
-            events: schema_of::<E>(emb_dim),
+            events,
             outcomes: self.outcomes.clone(),
             acts: self.acts.clone(),
             ranks: self.ranks.clone(),

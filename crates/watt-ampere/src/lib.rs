@@ -5,10 +5,12 @@
 //! outcome has a live prediction to declare. Simulator: fleet-sim `AgentEnv` (`agent_cabi`).
 //!
 //! `.explore(0.05)`: the edge agent's act epsilon, read from the spec (`explore_eps`).
+//! `.text(TEXT_DIM, TEXT_MODEL)`: `JobEnded.text`, the redacted end reason's embedding, and
+//! the model that writes it (`watt_fleet` docs).
 //! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
 //! (`watt::sync_rows_with_stored_spec`) without linking this crate.
 use watt::{minutes, ms, occurs, value, Global, Project};
-use watt_fleet::{FleetEvent, Kind, PROFILES};
+use watt_fleet::{FleetEvent, Kind, PROFILES, TEXT_DIM, TEXT_MODEL};
 
 type Fleet<'a> = &'a [FleetEvent];
 
@@ -34,5 +36,6 @@ pub fn project<'a>(fleet: Fleet<'a>, ticks: Fleet<'a>) -> Project<Fleet<'a>, Glo
         .simulator("watt_fleet_sim:agent_cabi")
         .latency(ms(1))
         .rows(&["node", "job", "pair"])
+        .text(TEXT_DIM, TEXT_MODEL)
         .explore(0.05)
 }

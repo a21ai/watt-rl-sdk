@@ -41,8 +41,8 @@
 //! {"kind":"ShieldFired","ts_ms":1780000007000,"node":"n1"}
 //! {"kind":"ThermalTrip","ts_ms":1780000008000,"node":"n1","gpu_temp_c":91}
 //! {"kind":"OwnerStop","ts_ms":1780000009000,"node":"n1","owner_load":0.8}
-//! {"kind":"JobEnded","ts_ms":1780000010000,"job":"j1","end":"Done","run_ms":4000,"wait_ms":2000,"job_usd":0.012,"reason_class":"Unknown"}
-//! {"kind":"JobEnded","ts_ms":1780000010000,"pair":"j1@n1","end":"Done","run_ms":4000,"wait_ms":2000,"job_usd":0.012,"reason_class":"Unknown"}
+//! {"kind":"JobEnded","ts_ms":1780000010000,"job":"j1","end":"Failed","run_ms":4000,"wait_ms":2000,"reason_class":"Infra","text":[12,-3,0,…128 values]}
+//! {"kind":"JobEnded","ts_ms":1780000010000,"pair":"j1@n1","end":"Failed","run_ms":4000,"wait_ms":2000,"reason_class":"Infra","text":[12,-3,0,…128 values]}
 //! {"kind":"NodeOffline","ts_ms":1780000011000,"node":"n1"}
 //! {"kind":"FleetTick","ts_ms":1780000012000,"online_nodes":1,"embed_queue":3,"decide_queue":0,"embed_wait_ms":1500,"decide_wait_ms":0,"sandbox_gpu_queue":0,"net_usd":0.004,"revenue_usd":0.006,"energy_usd":0.0015,"serve_revenue_usd":0.0045,"some_future_field":"ignored"}
 //! ```
@@ -64,11 +64,32 @@
 //!   that ran it (`"pair":"j1@n1"`, same `ts_ms` and fields), because a query reads one
 //!   entity's own stream: the pair's `JobHanded`/`JobOffer` see the end only on the pair.
 //!   Both carry `end` ([`End`]), `reason_class` ([`ReasonClass`], the failure's class from the
-//!   raw end reason: a target for the readout, not a model input), `run_ms`, `wait_ms` and
-//!   `job_usd` (paid jobs).
+//!   raw end reason: a target for the readout, not a model input), `run_ms`, `wait_ms`,
+//!   `job_usd` (paid jobs) and `text`, the redacted end reason's embedding (below).
+//!
+//! # Text (`JobEnded.text`)
+//!
+//! `text` is a flat array of 128 `i8` values, the same key for [`load_jsonl`] and
+//! `watt::sync_rows`. Mission Control's recipe per end reason:
+//!
+//! 1. redact the reason (no ids, paths, hosts or secrets);
+//! 2. embed it with [`TEXT_MODEL`]: `POST /v1/embeddings` with
+//!    `{"model": TEXT_MODEL, "input": <redacted>, "dimensions": 128}`;
+//! 3. L2-normalize the vector to unit length;
+//! 4. write each value `x` as the `i8` `round(x · 127)` clamped to `[-127, 127]` (scale `1/127`).
+//!
+//! Absent or `null` = no text (the row encodes none); another width is refused.
 
 mod jsonl;
 pub use jsonl::load_jsonl;
+
+/// Width of [`FleetEvent::text`] (`i8` values per row).
+pub const TEXT_DIM: usize = 128;
+
+/// The embedding model that writes [`FleetEvent::text`], pinned in each fleet project's spec
+/// (`events.emb_model`): a new model is a new spec version. Placeholder until ops names the
+/// model Mission Control's embeddings endpoint serves.
+pub const TEXT_MODEL: &str = "placeholder-text-embedding-128";
 
 /// What happened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, watt::Category, serde::Deserialize)]
@@ -94,7 +115,7 @@ pub enum Kind {
     /// The job handed to the node (entity = the pair): `wait_ms`.
     JobHanded,
     JobRefused,
-    /// A job finished: `end`, `reason_class`, `run_ms`, `wait_ms`, `job_usd`;
+    /// A job finished: `end`, `reason_class`, `text`, `run_ms`, `wait_ms`, `job_usd`;
     /// written on the job and mirrored on the pair that ran it.
     JobEnded,
     /// Fleet-wide state once per Mission Control tick (global stream).
@@ -253,10 +274,16 @@ pub struct FleetEvent {
     pub serving: Option<bool>,
     /// The class of the end reason (on a `JobEnded`): a pattern match over the reason text
     /// (`classify_failure`), kept for the human readout and as a label, never a model input
-    /// (`#[watt(target)]`). The raw reason would reach a model only as a `#[watt(text)]`
-    /// embedding Mission Control computes (rows sync text as precomputed `i8`).
+    /// (`#[watt(target)]`). The model reads the raw reason as [`Self::text`].
     #[watt(target)]
     pub reason_class: Option<ReasonClass>,
+    /// The redacted end reason as a text embedding (on a `JobEnded`, the job's row and the
+    /// mirrored pair row): `"text":[i8 × 128]`. Mission Control redacts the reason, embeds it
+    /// with [`TEXT_MODEL`] (`POST /v1/embeddings`, `dimensions: 128`), L2-normalizes it to
+    /// unit length and writes each value as `round(x · 127)` clamped to `[-127, 127]` (scale
+    /// `1/127`). A project reading it declares `.text(TEXT_DIM, TEXT_MODEL)`.
+    #[watt(text)]
+    pub text: Option<Vec<i8>>,
     // Decisions: the applied choice (`applied = false` when a shield vetoed the pick), the
     // logging policy's probability of it, and (on a `JobOffer`) whether it was the one handed.
     // `#[watt(target)]`: logged facts of the live policy are labels (act teacher, IPS

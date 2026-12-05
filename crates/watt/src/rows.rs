@@ -144,7 +144,17 @@ pub fn parse_row(spec: &ProjectSpec, fmt: &RowFormat, line: &str) -> Result<DynE
                         _ => Err(bad()),
                     })
                     .collect();
-                text = Some(q?);
+                let q = q?;
+                if q.len() != f.width as usize {
+                    return Err(format!(
+                        "field `{}` is {} i8 values wide (spec {}), got {}",
+                        f.name,
+                        f.width,
+                        spec.version_id(),
+                        q.len()
+                    ));
+                }
+                text = Some(q);
                 continue;
             }
             _ => return Err(bad()),
@@ -315,6 +325,153 @@ mod tests {
             let e = parse_row(&s, fmt, bad).unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");
         }
+    }
+
+    /// An event type with a `#[watt(text)]` embedding (`text`, the rows' key).
+    #[derive(crate::Event)]
+    struct Tx {
+        #[watt(entity)]
+        id: u64,
+        #[watt(ts)]
+        ts_ms: i64,
+        #[watt(kind)]
+        kind: K,
+        x: Option<f32>,
+        #[watt(text)]
+        text: Option<Vec<i8>>,
+    }
+
+    fn text_spec(model: &str) -> Project {
+        Project::new("p", "m")
+            .outcome("o", crate::occurs(K::B).within(1000).at(K::A))
+            .rows(&["user"])
+            .text(128, model)
+    }
+
+    fn emb(n: usize, seed: usize) -> Vec<i8> {
+        (0..n).map(|i| ((i * 37 + seed) % 255) as i8).collect()
+    }
+
+    #[test]
+    fn a_declared_text_width_and_model_are_the_specs() {
+        let s = text_spec("emb-a").spec::<Tx>(0).unwrap();
+        assert_eq!(
+            (s.events.emb_dim, s.events.emb_model.as_deref()),
+            (128, Some("emb-a"))
+        );
+        let text = s.events.fields.iter().find(|f| f.name == "text").unwrap();
+        assert_eq!((text.ty, text.width), (FieldType::Text, 128));
+        // The rows' width does not move the spec; another width is refused.
+        assert_eq!(text_spec("emb-a").spec::<Tx>(128).unwrap(), s);
+        let e = text_spec("emb-a").spec::<Tx>(64).unwrap_err();
+        assert!(e.contains("64-wide") && e.contains(".text(128"), "{e}");
+        // The model is part of the spec version.
+        let v = |m: &str| text_spec(m).spec::<Tx>(0).unwrap().version_id();
+        assert_eq!(v("emb-a"), v("emb-a"));
+        assert_ne!(v("emb-a"), v("emb-b"));
+        // Undeclared: the rows' width, no model, no key in the JSON.
+        let bare = Project::new("p", "m")
+            .outcome("o", crate::occurs(K::B).within(1000).at(K::A))
+            .spec::<Tx>(0)
+            .unwrap();
+        assert_eq!(
+            (bare.events.emb_dim, bare.events.emb_model.as_deref()),
+            (0, None)
+        );
+        assert!(!bare.to_json().contains("emb_model"));
+        assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
+    }
+
+    #[test]
+    fn a_text_row_parses_at_the_declared_width_only() {
+        let s = text_spec("emb-a").spec::<Tx>(0).unwrap();
+        let fmt = s.rows.as_ref().unwrap();
+        let q = emb(128, 3);
+        let row = format!(r#"{{"kind":"A","ts_ms":5,"user":"u1","x":1.5,"text":{q:?}}}"#);
+        let got = parse_row(&s, fmt, &row).unwrap();
+        let want = Tx {
+            id: watt_rl_sdk::fnv1a_64(b"user:u1"),
+            ts_ms: 5,
+            kind: K::A,
+            x: Some(1.5),
+            text: Some(q),
+        };
+        assert_eq!(crate::Event::text(&got), want.text());
+        let plain = parse_row(&s, fmt, r#"{"kind":"A","ts_ms":5,"user":"u1"}"#).unwrap();
+        assert_eq!(crate::Event::text(&plain), None);
+        let narrow = format!(
+            r#"{{"kind":"A","ts_ms":5,"user":"u1","text":{:?}}}"#,
+            emb(64, 0)
+        );
+        let e = parse_row(&s, fmt, &narrow).unwrap_err();
+        assert!(
+            e.contains("128 i8 values wide") && e.contains("got 64"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn text_rows_build_the_same_tape_compiled_and_as_data() {
+        let day = 86_400_000;
+        let mut evs = Vec::new();
+        let mut lines = String::new();
+        for d in 0..6i64 {
+            for u in 0..4i64 {
+                let ts = d * day + u * 1000;
+                let (kind, kn) = if u % 2 == 0 { (K::A, "A") } else { (K::B, "B") };
+                let text = (u < 2).then(|| emb(128, (d * 4 + u) as usize));
+                let mut line = format!(r#"{{"kind":"{kn}","ts_ms":{ts},"user":"u{u}","x":{u}"#);
+                if let Some(q) = &text {
+                    line += &format!(r#","text":{q:?}"#);
+                }
+                lines += &(line + "}\n");
+                evs.push(Tx {
+                    id: watt_rl_sdk::fnv1a_64(format!("user:u{u}").as_bytes()),
+                    ts_ms: ts,
+                    kind,
+                    x: Some(u as f32),
+                    text,
+                });
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("watt_rows_text_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = dir.join("rows.jsonl");
+        std::fs::write(&rows, &lines).unwrap();
+        let (spec_c, tape_c) = text_spec("emb-a")
+            .events(&evs)
+            .build_local(&dir.join("compiled"))
+            .unwrap();
+        let (spec_g, tape_g) =
+            build_rows_local(&spec_c, std::slice::from_ref(&rows), &dir.join("generic")).unwrap();
+        assert_eq!(spec_g, spec_c);
+        assert_eq!((tape_c.emb_dim, tape_g.emb_dim), (128, 128));
+        let files = |sub: &str| {
+            let mut v: Vec<_> = std::fs::read_dir(dir.join(sub))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| {
+                    (
+                        p.file_name().unwrap().to_owned(),
+                        std::fs::read(&p).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let (fc, fg) = (files("compiled"), files("generic"));
+        assert!(fc.len() >= 3);
+        assert!(fc == fg, "tapes differ");
+        // A 64-wide embedding among 128-wide ones is refused on the compiled path too.
+        evs[1].text = Some(emb(64, 0));
+        let e = text_spec("emb-a")
+            .events(&evs)
+            .build_local(&dir.join("bad"))
+            .unwrap_err();
+        assert!(e.contains("64-wide"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
