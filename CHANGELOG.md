@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Leak guard removed** (`score::leak_suspected`, its `decide` and `bootstrap` branches): a
+  near-perfect score (≥ 0.995 AUC on ≥ 50 rows) no longer rejects. Evidence blocks start
+  strictly after the lineage cutoff (score-before-train), so a model is never scored on its
+  training rows, and a near-perfect post-cutoff score is judged by the posterior like any
+  other. `OutcomeEval::leak_suspected` and `LedgerRow::leak_suspected` stay parseable but are
+  unread; drop them at the next pin bump.
+
 - **Dead client API removed** (no caller in this workspace): the `watt_client::train` module
   (`WattTrainClient`, `TrainJobResponse`), `WattControlClient::{fetch_plan, latest_dataset}`,
   `CapabilityRegistry::with_capability` (use `register`) and `VecEnv::drain_stats` (read the

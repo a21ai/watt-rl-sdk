@@ -1116,6 +1116,10 @@ wire_object! {
         /// Paired lower confidence bound of `candidate - max(champion, live)`. Unread by
         /// [`decide`] (the posterior replaces it); dropped at the next pin bump.
         lcb: Option<f64>,
+        /// Unread: score-before-train (blocks strictly after the lineage cutoff,
+        /// [`crate::rolling::evidence_blocks`]) keeps training rows out of the evidence by
+        /// construction, so no score threshold judges a leak. Parsed for older writers;
+        /// dropped at the next pin bump.
         leak_suspected: bool,
         /// Labelled lockbox rows left out because they precede the champion's training cutoff
         /// ([`JobEval::champion_cutoff_ms`]): the champion trained on them, so neither it nor
@@ -1401,7 +1405,7 @@ pub const BOOTSTRAP_REASON: &str = "bootstrap: first champion (no incumbent)";
 /// The single exception to "only the lockbox promotes" (and still lockbox-scored): a project
 /// with **no champion yet** seeds Gen 1 from its eval'd candidates. Returns the index into
 /// `evals` of the one with the highest primary-head (the spec's first outcome) lockbox score,
-/// among those with a finite primary score and no head leak-suspected, and a Promote decision
+/// among those with a finite primary score, and a Promote decision
 /// with [`BOOTSTRAP_REASON`] for MC to ledger. Ties go to the smaller `job_id`. `None` when any
 /// eval carries a champion (Gen 2+ is [`decide`]'s strict beat) or nothing qualifies.
 /// Capabilities stay shadow: this picks the champion, it never flips a capability live.
@@ -1415,8 +1419,7 @@ pub fn bootstrap(evals: &[JobEval]) -> Option<(usize, Decision)> {
     }
     let primary = |e: &JobEval| {
         let p = e.outcomes.first()?;
-        (p.candidate.is_finite() && !e.outcomes.iter().any(|o| o.leak_suspected))
-            .then_some(p.candidate)
+        p.candidate.is_finite().then_some(p.candidate)
     };
     let best = evals
         .iter()
@@ -1976,12 +1979,13 @@ pub(crate) mod tests {
         assert_eq!(sweep[i].job_id, "003", "primary head wins, not the others");
         assert_eq!(d.kind, DecisionKind::Promote);
         assert_eq!(d.reasons, [BOOTSTRAP_REASON]);
-        let mut leaky = sweep.clone();
-        leaky[1].outcomes[1].leak_suspected = true;
+        // `leak_suspected` is unread: post-cutoff evidence only, no score threshold.
+        let mut flagged = sweep.clone();
+        flagged[1].outcomes[1].leak_suspected = true;
         assert_eq!(
-            leaky[bootstrap(&leaky).unwrap().0].job_id,
-            "004",
-            "leak guard"
+            flagged[bootstrap(&flagged).unwrap().0].job_id,
+            "003",
+            "post-cutoff evidence only"
         );
         let tie = [job("b", 0.6, 0.0), job("a", 0.6, 0.0)];
         assert_eq!(

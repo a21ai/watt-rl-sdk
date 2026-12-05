@@ -1,8 +1,7 @@
 //! Labels and lockbox scoring shared by `watt-train` (eval in the job) and the `watt-rl` CLI:
 //! tape events seen through the spec's slot layout, per-head labels from the outcome
-//! evaluator, the derived metrics (act and rank heads by SNIPS) and the leak guard. Promotion
-//! judges these metrics per evidence block ([`crate::rolling`]); [`paired_lcb`] fills only the
-//! unread `OutcomeEval::lcb`.
+//! evaluator and the derived metrics (act and rank heads by SNIPS). Promotion judges these
+//! metrics per evidence block ([`crate::rolling`]); [`paired_lcb`] fills only the unread `OutcomeEval::lcb`.
 
 use crate::outcome::{EventAccess, Query, ValueType};
 use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
@@ -856,16 +855,6 @@ pub fn neg_pinball(preds: &[f32], labels: &[f32], q: f64) -> f64 {
     ratio(-acc, n as f64)
 }
 
-/// Leak guard: an implausibly perfect score on enough rows.
-#[must_use]
-pub fn leak_suspected(t: ValueType, score: f64, rows: usize) -> bool {
-    rows >= 50
-        && match t {
-            ValueType::Bool => score >= 0.995,
-            ValueType::Number => score >= -1e-6,
-        }
-}
-
 /// Paired bootstrap lower bound (5th percentile, 200 deterministic resamples over entities)
 /// of `diff(rows)`, where `diff` scores a row subset (e.g. candidate metric minus baseline
 /// metric). `groups[i]` is row `i`'s entity. Only `OutcomeEval::lcb` holds it, and no rule
@@ -1671,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_lcb_and_leak_guard() {
+    fn metrics_and_lcb() {
         assert!(
             (roc_auc(&[0.1, 0.4, 0.35, 0.8], &[false, false, true, true]) - 0.75).abs() < 1e-12
         );
@@ -1697,8 +1686,6 @@ mod tests {
             },
         ];
         assert!((act_value(&[0, 0], &logged) - 1.0).abs() < 1e-12);
-        assert!(leak_suspected(ValueType::Bool, 0.999, 100));
-        assert!(!leak_suspected(ValueType::Bool, 0.999, 10));
         // Per-row score differences; the bound is over entity resamples of their mean.
         let groups: Vec<u64> = (0..200).map(|i| i / 2).collect();
         let mean =

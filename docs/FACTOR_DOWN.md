@@ -46,7 +46,7 @@ accumulate evidence instead of a reach-back cap.
 | Champion-cutoff exclusion `trained_rows`, `CHAMPION_TRAINED_ON_LOCKBOX` (#47 f68f044) | `spec.rs`, `rescore.rs` | **becomes the rule** (lineage cutoff, incl. teachers) |
 | `NEW_HEAD_VS_LIVE`, `NEW_HEAD_UNJUDGED`, `NO_HEAD_VS_CHAMPION` (0aaedf4 #46), `CHAMPION_UNSCORABLE` (42b5b62 #51) | `spec.rs:955-975`, `decide` 995-1144 (~150) | **delete** → bar per head = best scorable incumbent on that head; unscorable ⇒ no paired delta ⇒ no win. Head-set migration = same rule with bar = live |
 | Sibling leak (074aa55: per-candidate entities) | watt-meta tape | **stays as data layout**; the invariant forbids it generally (siblings share a cutoff) |
-| `leak_suspected` | `score.rs:724` | stays until lineage cutoffs are proven; then delete |
+| `leak_suspected` | `score.rs:724` | **deleted** (bl2 #7): blocks start strictly after the lineage cutoff, so no score threshold; the `OutcomeEval`/`LedgerRow` field is parsed, unread, dropped at the next pin bump |
 | `one_promotion_per_sweep`, `bootstrap` | `spec.rs:1155,1189` (~52) | keep one: "best posterior promotes"; bootstrap = bar is empty |
 
 `decide` + consts + low-power + off_mode + split power: **~330 → ~80**. Tests on these branches shrink too
@@ -150,8 +150,8 @@ permissive than today's `LCB > 0` (the owner's decision 1).
 
 **Shadow harness.** `rolling/tests.rs::shadow` runs on every `decide` call in the
 watt-train-schema tests. It feeds `decide_posterior` the eval as *saturated* evidence (three
-origins whose deltas average the recorded aggregate) and asserts the must-agree cases: a leak
-never promotes; `CHAMPION_UNSCORABLE` never promotes; a loss against the same bar (champion
+origins whose deltas average the recorded aggregate) and asserts the must-agree cases: post-cutoff
+evidence only (`post_cutoff_evidence_only`; a near-perfect score is judged by the posterior); `CHAMPION_UNSCORABLE` never promotes; a loss against the same bar (champion
 scored on the head) rejects; an old promotion with every head judged promotes.
 `shadow_ledgers` (ignored; `WATT_SHADOW_LEDGERS=<dir of watt-rl runs --json>`) replays the
 recorded ledgers.
@@ -204,7 +204,7 @@ c7 (recorded Promoted): old promoted on an aggregate AUC beat with underpowered 
 blocks show losses (E[Δ] −0.040 ± 0.019 over 77 blocks; −0.021 ± 0.029 over 53, −0.033 over 8,
 −10.1 over 8). Volta `1796459424428002` c11: old held on LCB 0; blocks give node_role E[Δ]
 +0.0012 ± 0.079 over 6 (decision 1: E > 0 promotes). Must-agree on real evidence: a loss to the
-bar rejects 160/160 (all on heads with a proper posterior); nothing judged holds 4/4; a leak, an
+bar rejects 160/160 (all on heads with a proper posterior); nothing judged holds 4/4; an
 unscorable champion and an all-judged old win have no instance in the 207 (unit tests only).
 **Switched:** `decide` is the posterior over block evidence, `one_promotion_per_sweep` the best
 posterior. Evals from writers without blocks (per-sync origins) hold until watt-train emits

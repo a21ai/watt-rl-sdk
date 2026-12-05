@@ -234,18 +234,57 @@ fn decide_on_each_bar() {
     assert_eq!(decide(&e).kind, DecisionKind::Reject);
 }
 
-/// A leak rejects whatever the evidence; a hold (#68) is not judged, never a failure; a judged
-/// loss on any head rejects although another head is thin.
+/// Post-cutoff evidence only: no block holds a row at or before the lineage cutoff (the
+/// candidate's training rows), on any head kind, so a model is never scored on what it saw.
 #[test]
-fn a_leak_rejects_and_a_hold_is_not_judged() {
+fn post_cutoff_evidence_only() {
+    let ts: Vec<i64> = (0..2000).map(|i| (i * 7919) % 1000).collect();
+    let class: Vec<bool> = ts.iter().map(|t| t % 3 == 0).collect();
+    for cutoff in [0, 1, 250, 499, 500, 900] {
+        for c in [None, Some(class.as_slice())] {
+            let b = evidence_blocks(Some(cutoff), &ts, c);
+            assert!(!b.is_empty(), "cutoff {cutoff}");
+            assert!(b.iter().all(|(s, _)| *s > cutoff), "cutoff {cutoff}: {b:?}");
+            let seen = ts
+                .iter()
+                .filter(|t| **t <= cutoff && b.iter().any(|(s, e)| (*s..*e).contains(*t)))
+                .count();
+            assert_eq!(seen, 0, "cutoff {cutoff}: a training row in a block");
+        }
+    }
+    assert!(
+        evidence_blocks(Some(999), &ts, None).is_empty(),
+        "nothing after it"
+    );
+}
+
+/// A near-perfect score on post-cutoff blocks is judged by the posterior like any other: a
+/// consistent margin promotes, a zero-variance one is no evidence, and the old writers'
+/// `leak_suspected` flag is unread. A hold (#68) is not judged, never a failure; a judged loss
+/// on any head rejects although another head is thin.
+#[test]
+fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
     use crate::control::{classify_failure, ReasonClass};
     let up = [0.70, 0.72, 0.75, 0.71];
     let base = [0.60, 0.65, 0.62, 0.66];
-    let mut leaky = head("a", origins(&up, Some(&base), None));
-    leaky.leak_suspected = true;
-    let d = decide(&eval(true, Some(&["a"]), vec![leaky]));
-    assert_eq!(d.kind, DecisionKind::Reject);
-    assert!(d.reasons[0].contains("leak"));
+    let perfect = [0.999, 0.998, 1.0, 0.999];
+    let mut flagged = head("a", origins(&perfect, Some(&base), None));
+    flagged.leak_suspected = true;
+    let d = decide(&eval(true, Some(&["a"]), vec![flagged]));
+    assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().all(|r| !r.contains("leak")),
+        "{:?}",
+        d.reasons
+    );
+    let tied = head("a", origins(&[1.0; 4], Some(&[0.9; 4]), None));
+    let d = decide(&eval(true, Some(&["a"]), vec![tied]));
+    assert_eq!(d.kind, DecisionKind::Hold, "zero variance: {:?}", d.reasons);
+    let worse = head("a", origins(&[0.999, 0.5, 0.55, 0.52], Some(&up), None));
+    assert_eq!(
+        decide(&eval(true, Some(&["a"]), vec![worse])).kind,
+        DecisionKind::Reject
+    );
     let thin = || head("thin", origins(&[0.9, 0.8], Some(&[0.5, 0.5]), None));
     let d = decide(&eval(true, Some(&["thin"]), vec![thin()]));
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);

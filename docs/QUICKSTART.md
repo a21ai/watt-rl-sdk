@@ -319,14 +319,15 @@ decision path are scored on the same rows with the derived metric (higher is bet
 the mean return of the policy's choices, and a rank with `.chosen(..)` → `act_value` of its
 top-scored picks, judged on the sets where the pick is the logged one; `watt-rl status` shows
 these names),
-plus a paired lower confidence bound (LCB) of candidate − max(champion, live) and a leak guard.
+plus a paired lower confidence bound (LCB) of candidate − max(champion, live). Every score is
+on rows strictly after the lineage cutoff, so a model is never scored on its training rows.
 Then `spec::decide`:
 
 | Verdict | When |
 |---|---|
 | **Promote** | Strict beat (`candidate > max(champion, live)`) on **every judged** outcome, LCB positive where computed |
 | **Hold** | Beats everywhere, but some LCB is not positive yet |
-| **Reject** | Any judged outcome does not beat, a leak is suspected, a score is not finite, or no outcome could be judged |
+| **Reject** | Any judged outcome does not beat, a score is not finite, or no outcome could be judged |
 
 - An outcome with fewer than **`MIN_JUDGED_ROWS` = 20** labelled lockbox rows is *not
   judged*: it is noted in the reasons (`spend_24h: 12 labelled lockbox rows < 20 (not
@@ -334,7 +335,7 @@ Then `spec::decide`:
 - **Only the lockbox promotes.** There is no manual promote and no project-side eval.
 - **Bootstrap exception:** a project with no champion seeds Gen 1 from its evaluated
   candidates via `spec::bootstrap`: the highest score on the *first* outcome among
-  candidates with a finite score and no suspected leak, ledgered as promoted with reason
+  candidates with a finite score, ledgered as promoted with reason
   `bootstrap: first champion (no incumbent)`. From Gen 2 on the strict beat applies.
 
 ## 7. The `watt-rl` CLI

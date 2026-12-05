@@ -942,7 +942,8 @@ wire_object! {
         metric: Option<String>,
         /// Labelled lockbox rows scored.
         rows: Option<u64>,
-        /// The leak guard flagged an implausibly perfect score.
+        /// Unread (no score-threshold leak rule; score-before-train prevents leaks). Parsed for
+        /// older writers; dropped at the next pin bump.
         leak_suspected: Option<bool>,
         /// What the live decision path is (e.g. `parser OR old 6-head`).
         live_baseline_name: Option<String>,

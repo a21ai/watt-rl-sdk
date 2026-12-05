@@ -478,7 +478,7 @@ fn support_note(o: &OutcomeEval) -> Option<String> {
 /// [`OutcomeEval::origins`]. **Promote** when no judged head loses to an incumbent, one beats
 /// every incumbent it has, and (if the champion has any of the heads) one of the champion's
 /// heads does; **Hold** when nothing loses but the evidence is not there yet (more origins
-/// accumulate it); **Reject** on a loss, a leak, or a champion with no head to judge. A head with
+/// accumulate it); **Reject** on a loss or a champion with no head to judge. A head with
 /// no candidate score has no paired delta (no evidence), like an unscorable incumbent. With
 /// no champion and no live score on any head the bar is empty: any finite candidate promotes
 /// (bootstrap; [`one_promotion_per_sweep`] keeps the best).
@@ -491,10 +491,6 @@ pub fn decide(eval: &JobEval) -> Decision {
         reasons.push("no outcomes scored".to_string());
     }
     for o in &eval.outcomes {
-        if o.leak_suspected {
-            reasons.push(format!("{}: leak suspected", o.name));
-            continue;
-        }
         if !o.candidate.is_finite() && o.origins.is_empty() {
             notes.push(format!("{}: no candidate score", o.name));
             continue;
