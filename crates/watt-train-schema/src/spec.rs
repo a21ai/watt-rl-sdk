@@ -1943,6 +1943,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_head_with_no_candidate_score_round_trips_and_never_fails_the_eval() {
+        // A Volta job failed parsing: an unscorable head was written as `"candidate":null`.
+        let mut thin = head("node_drop", f64::NAN, None, None);
+        thin.positives = Some(0);
+        let e = eval_with(None, vec![head("a", 0.9, None, Some(0.8)), thin]);
+        let back = JobEval::from_json(&e.to_json()).expect("null reads back");
+        assert!(back.outcomes[1].candidate.is_nan());
+        let d = decide(&back);
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert!(d
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("node_drop: lockbox underpowered")));
+    }
+
+    #[test]
     fn decide_new_head_without_live_is_not_judged() {
         let d = decide(&eval_with(
             CH,

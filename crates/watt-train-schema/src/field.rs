@@ -209,6 +209,9 @@ impl FieldValue for f64 {
                 .ok()
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| format!("expected finite number, got {n}")),
+            // `write` emits a non-finite number as `null` (JSON has no NaN): read it back as
+            // NaN, so documents round-trip and a head with no score stays "no finite score".
+            Value::Null => Ok(Self::NAN),
             other => Err(format!("expected number, got {}", other.kind())),
         }
     }
