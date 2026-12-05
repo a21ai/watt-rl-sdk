@@ -148,24 +148,6 @@ impl WattEmbedClient {
         Ok(all)
     }
 
-    /// Resilient variant of [`Self::embed_texts`] that bisects `400`/`422` batches down to
-    /// individual items and returns `None` for any single poisoned text instead of failing the batch.
-    pub fn embed_texts_resilient(
-        &self,
-        texts: &[&str],
-        dimensions: Option<usize>,
-        chunk_size: usize,
-        instruction: Option<&str>,
-    ) -> Result<Vec<Option<EmbedItemResult>>, String> {
-        let step = chunk_size.max(1);
-        let mut all = Vec::with_capacity(texts.len());
-        let inst_owned = instruction.map(str::to_string);
-        for chunk in texts.chunks(step) {
-            self.embed_chunk_bisect_lossy(chunk, dimensions, inst_owned.as_deref(), &mut all)?;
-        }
-        Ok(all)
-    }
-
     fn embed_chunk_bisect(
         &self,
         chunk: &[&str],
@@ -189,39 +171,6 @@ impl WattEmbedClient {
                 let mid = chunk.len() / 2;
                 self.embed_chunk_bisect(&chunk[..mid], dimensions, instruction, out)?;
                 self.embed_chunk_bisect(&chunk[mid..], dimensions, instruction, out)?;
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn embed_chunk_bisect_lossy(
-        &self,
-        chunk: &[&str],
-        dimensions: Option<usize>,
-        instruction: Option<&str>,
-        out: &mut Vec<Option<EmbedItemResult>>,
-    ) -> Result<(), String> {
-        let items = chunk
-            .iter()
-            .map(|&t| EmbedItem::Text(t.to_string()))
-            .collect();
-        let mut req = EmbedRequest::new(items);
-        req.dimensions = dimensions;
-        req.instruction = instruction.map(str::to_string);
-        match self.embed(&req) {
-            Ok(res) => {
-                out.extend(res.into_iter().map(Some));
-                Ok(())
-            }
-            Err(err) if self.bisect_bad_request && is_bad_request_err(&err) => {
-                if chunk.len() == 1 {
-                    out.push(None);
-                    return Ok(());
-                }
-                let mid = chunk.len() / 2;
-                self.embed_chunk_bisect_lossy(&chunk[..mid], dimensions, instruction, out)?;
-                self.embed_chunk_bisect_lossy(&chunk[mid..], dimensions, instruction, out)?;
                 Ok(())
             }
             Err(err) => Err(err),
@@ -448,15 +397,10 @@ mod tests {
         cfg.max_retries = 0;
         let client = WattEmbedClient::new(cfg).with_circuit_breaker(2, Duration::from_secs(60));
 
-        // 1. 422 batch bisection: isolates "POISON" and succeeds on the 3 valid items!
-        let res = client
-            .embed_texts_resilient(&["ok1", "POISON", "ok2", "ok3"], Some(4), 4, None)
-            .expect("resilient batch bisection");
-        assert_eq!(res.len(), 4);
-        assert!(res[0].is_some());
-        assert!(res[1].is_none());
-        assert!(res[2].is_some());
-        assert!(res[3].is_some());
+        // 1. 422 batch bisection: the poisoned text fails the call (no item is dropped).
+        assert!(client
+            .embed_texts(&["ok1", "POISON", "ok2", "ok3"], Some(4), 4, None)
+            .is_err());
         assert!(
             !client.is_circuit_open(),
             "422 must not trip circuit breaker"

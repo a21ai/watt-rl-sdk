@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **No fallbacks** (breaking): an act head missing a judged scorer's importance sums on a
+  block is not judged (`rolling::decide`; no per-origin path, no live sums synthesized from
+  the live mean); `rolling::rolling_origins` removed; `TapeRecordRef::decode` requires the
+  `WT02` magic (`TapeError::BadMagic`); `watt-rl runs` shows only a recorded `reason_class`;
+  the trainer stamp check needs `spec_schema` and `build`; `WattEmbedClient::embed` no
+  longer retries a failed `detect=true` request without detection, and
+  `embed_texts_resilient` (drop poisoned texts as `None`) is gone.
+
 - **The one-time ledger migration is gone**: `control::migrate_retired`, `RETIRED_KEYS`,
   `Migrated`, `Reclassified` and `watt-rl ledger migrate`. The cutover ran; a row still
   carrying a retired key fails a strict parse with `unknown field`.
