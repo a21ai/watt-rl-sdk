@@ -2882,3 +2882,33 @@ fn shared_config_setters_set_their_fields_on_every_config() {
     seq!(LoraSftTrainConfig::default());
     seq!(GrpoTrainConfig::default());
 }
+
+/// #68: an eval that judged no outcome is a held row with `reason_class: not_judged` and no
+/// score (no fake point on the Elo chain); only that combination may omit the score.
+#[test]
+fn a_not_judged_held_row_omits_its_score_and_stays_off_the_elo_chain() {
+    use crate::control::{elo_history, LedgerKind, LedgerRow, ReasonClass, Verdict};
+    let mut r = LedgerRow::new(LedgerKind::Experiment, "acme", "Gen", "turn");
+    r.generation = Some(1);
+    r.experiment_seq = Some(1);
+    r.baseline = Some(0.5);
+    r.direction = Some(crate::control::Direction::HigherIsBetter);
+    r.verdict = Some(Verdict::Held);
+    r.reason = Some("no outcome has 20+ labelled lockbox rows".into());
+    r.reason_class = Some(ReasonClass::NotJudged);
+    r.validate().unwrap();
+    assert_eq!(LedgerRow::from_json(&r.to_json()).unwrap(), r);
+    assert!(elo_history("acme", "Gen", &[r.clone()])
+        .latest()
+        .is_none_or(|p| p.elo == 1000.0));
+    // Without the class, a held row still needs its score; other classes stay failed-only.
+    let mut plain = r.clone();
+    plain.reason_class = None;
+    assert!(plain.validate().is_err());
+    let mut infra = r.clone();
+    infra.reason_class = Some(ReasonClass::Infra);
+    assert!(infra.validate().is_err());
+    let mut no_reason = r;
+    no_reason.reason = None;
+    assert!(no_reason.validate().is_err());
+}

@@ -1293,15 +1293,24 @@ impl LedgerRow {
             );
         }
         let failed = self.kind == LedgerKind::Experiment && self.verdict == Some(Verdict::Failed);
-        if self.reason_class.is_some() && !failed {
-            return fail(C, "reason_class", "set only on failed experiment rows");
+        // An eval that could judge no outcome (a thin lockbox): held with no score, not a
+        // failure and not a point on the Elo chain.
+        let not_judged = self.kind == LedgerKind::Experiment
+            && self.verdict == Some(Verdict::Held)
+            && self.reason_class == Some(ReasonClass::NotJudged);
+        if self.reason_class.is_some() && !failed && !not_judged {
+            return fail(
+                C,
+                "reason_class",
+                "set only on failed experiment rows (or `not_judged` on a held one)",
+            );
         }
         match self.kind {
             LedgerKind::Experiment => {
                 need(self.generation.as_ref(), C, "generation")?;
                 need(self.experiment_seq.as_ref(), C, "experiment_seq")?;
                 need(self.verdict.as_ref(), C, "verdict")?;
-                if self.verdict == Some(Verdict::Failed) {
+                if failed || not_judged {
                     need(self.reason.as_ref(), C, "reason")?;
                 } else {
                     need(self.score.as_ref(), C, "score")?;
