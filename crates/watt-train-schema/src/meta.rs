@@ -407,6 +407,70 @@ fn kernel(a: &ConfigFeatures, b: &ConfigFeatures) -> f64 {
     (-d2 / 2.0).exp()
 }
 
+/// `history` items with their similarity to `candidate` (the config kernel), skipping the
+/// negligible ones (`w < 1e-6`).
+fn similar<'h>(
+    history: &'h [ExperimentOutcome],
+    candidate: &'h ConfigFeatures,
+) -> impl Iterator<Item = (f64, &'h ExperimentOutcome)> + 'h {
+    history
+        .iter()
+        .map(move |h| (kernel(candidate, &h.features), h))
+        .filter(|(w, _)| *w >= 1e-6)
+}
+
+/// Pseudo-observations of the heuristic's prior ([`expected_label`]).
+pub const PRIOR_WEIGHT: f64 = 4.0;
+
+/// The heuristic's one estimator: the expected `label` of a job of config `candidate`, as the
+/// similarity-weighted mean of the label over `history` (`w` = the config kernel) shrunk
+/// toward `prior` by [`PRIOR_WEIGHT`] pseudo-observations, `(4·prior + Σ w·label) / (4 + Σ w)`;
+/// and the evidence `Σ w`. With a 0/1 label and `prior` 1/4 it is the Beta(1, 3) posterior
+/// mean `(1 + Σ w·label) / (4 + Σ w)` ([`p_label`]).
+#[must_use]
+pub fn expected_label(
+    history: &[ExperimentOutcome],
+    candidate: &ConfigFeatures,
+    prior: f64,
+    label: impl Fn(&ExperimentOutcome) -> f64,
+) -> (f64, f64) {
+    let (sw, sy) = similar(history, candidate)
+        .fold((0.0, 0.0), |(sw, sy), (w, h)| (sw + w, sy + w * label(h)));
+    ((PRIOR_WEIGHT * prior + sy) / (PRIOR_WEIGHT + sw), sw)
+}
+
+/// The heuristic's P(`label`) for `candidate`: [`expected_label`] of the 0/1 label with
+/// prior 1/4, i.e. the Beta(1, 3) posterior mean, and the evidence. [`rank_candidates`]'
+/// `p_beat` (label: live promotion, `beat`) and any other binary outcome of past jobs (e.g.
+/// watt-meta's `heuristic_p_beats`: the job beat the incumbent on its lockbox).
+#[must_use]
+pub fn p_label(
+    history: &[ExperimentOutcome],
+    candidate: &ConfigFeatures,
+    label: impl Fn(&ExperimentOutcome) -> bool,
+) -> (f64, f64) {
+    expected_label(history, candidate, 0.25, |h| f64::from(u8::from(label(h))))
+}
+
+/// The heuristic's expected chained-Elo gain of a job of config `candidate`, unconditionally
+/// (the label is 0 unless the job promoted): [`expected_label`] of `elo_delta`, shrunk toward
+/// the history's mean `elo_delta` (0 for an empty history). An estimate of the very label
+/// `outcomes_from_rows` gives every job, so its mean over jobs tracks the realized mean.
+///
+/// Not [`rank_candidates`]' `p_beat · expected_elo_gain`: that multiplies P(live promotion)
+/// under a 1/4 prior by `E[gain | positive gain]` (only wins with `elo_delta > 0`, plus a
+/// median-win prior), so it overstates the expected gain whenever promotions with zero gain
+/// (a capability's first) or few promotions are in the history.
+#[must_use]
+pub fn expected_elo_gain(history: &[ExperimentOutcome], candidate: &ConfigFeatures) -> f64 {
+    let prior = if history.is_empty() {
+        0.0
+    } else {
+        history.iter().map(|h| h.elo_delta).sum::<f64>() / history.len() as f64
+    };
+    expected_label(history, candidate, prior, |h| h.elo_delta).0
+}
+
 /// Rank `candidates` by expected chained-Elo gain per GPU-minute (best first).
 #[must_use]
 pub fn rank_candidates(
@@ -434,27 +498,18 @@ pub fn rank_candidates(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let (mut sw, mut sb, mut sg, mut swin, mut sc, mut scw) =
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            for h in history {
-                let w = kernel(c, &h.features);
-                if w < 1e-6 {
-                    continue;
-                }
-                sw += w;
-                if h.beat {
-                    sb += w;
-                    if h.elo_delta > 0.0 {
-                        sg += w * h.elo_delta;
-                        swin += w;
-                    }
+            let (p_beat, evidence) = p_label(history, c, |h| h.beat);
+            let (mut sg, mut swin, mut sc, mut scw) = (0.0, 0.0, 0.0, 0.0);
+            for (w, h) in similar(history, c) {
+                if h.beat && h.elo_delta > 0.0 {
+                    sg += w * h.elo_delta;
+                    swin += w;
                 }
                 if h.gpu_minutes > 0.0 {
                     sc += w * h.gpu_minutes;
                     scw += w;
                 }
             }
-            let p_beat = (1.0 + sb) / (4.0 + sw);
             let expected_elo_gain = (sg + median_win) / (swin + 1.0);
             let gpu_minutes = if scw > 0.0 { sc / scw } else { mean_cost };
             CandidateScore {
@@ -463,7 +518,7 @@ pub fn rank_candidates(
                 expected_elo_gain,
                 gpu_minutes,
                 score: p_beat * expected_elo_gain / gpu_minutes.max(1.0),
-                evidence: sw,
+                evidence,
             }
         })
         .collect();

@@ -13,10 +13,16 @@ fn builds_and_every_head_labels() {
     );
     // Pinned: grammar additions must not move existing specs. Moved from b052b2f40c42c4e7 by
     // the heuristic live fields, `propensity` and the re-added `next_config` act; then from
-    // bca2e5af17d33873 by `beats_incumbent` (replacing `promoted`) and the `Beat` event kind.
-    assert_eq!(spec.version_id(), "9c9283c202dfe0bd");
+    // bca2e5af17d33873 by `beats_incumbent` (replacing `promoted`) and the `Beat` event kind;
+    // then from 9c9283c202dfe0bd by the fair baselines: the `heuristic_p_beats` event field
+    // (`beats_incumbent`'s live path, was `heuristic_p_beat`) and `heuristic_elo_gain`
+    // (`elo_gain`'s, E[label], replacing `heuristic_elo`).
+    assert_eq!(spec.version_id(), "8ee1e89403d84de8");
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
-    assert_eq!(live, [Some("heuristic_p_beat"), Some("heuristic_elo")]);
+    assert_eq!(
+        live,
+        [Some("heuristic_p_beats"), Some("heuristic_elo_gain")]
+    );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
     let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
     assert!(
