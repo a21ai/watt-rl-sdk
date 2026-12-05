@@ -370,7 +370,7 @@ watt-rl cartridge sim (same as sim)
 watt-rl sim <project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
     run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
 watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]
-    replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG
+    replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per head the champion metric eval writes (champion_rescore + champion_scores: AUC / neg-MAE / neg-pinball / act_value / NDCG), full precision
 watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<model>)]
     download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)
 watt-rl bench --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]

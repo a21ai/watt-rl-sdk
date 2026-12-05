@@ -80,7 +80,9 @@ pub const fn tenant_id(entity: u64) -> u32 {
 /// `max(1, quantiles)`, act its width, rank 1), its input schema
 /// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata such as `scope.{k}`
 /// (an empty `input_schema` entry writes none: a checkpoint from before the key). `memory =
-/// hier` in `extra` adds a group tier (hidden 4, no global tier).
+/// hier` in `extra` adds a group tier (hidden 4, no global tier). `event_tokens = 1` in
+/// `extra` adds event tokens (`event.*`: type, `dt` and, for a spec with a text field, text
+/// terms; no entity term; not with `memory = hier`).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
@@ -126,6 +128,31 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
     }
     let mut tiers = String::new();
+    if extra.iter().any(|(k, v)| k == "event_tokens" && v == "1") {
+        let txt = spec.events.emb_dim as usize;
+        let types = spec.events.kinds.len().max(1);
+        tensors.extend([
+            (
+                "event.type_emb".into(),
+                vec![types, HID],
+                w(types * HID, 0.4, 40),
+            ),
+            ("event.dt.weight".into(), vec![9, HID], w(9 * HID, 0.2, 41)),
+            ("event.dt.bias".into(), vec![HID], w(HID, 0.1, 42)),
+        ]);
+        if txt > 0 {
+            tensors.push((
+                "event.txt.weight".into(),
+                vec![txt, HID],
+                w(txt * HID, 2.0, 43),
+            ));
+        }
+        let _ = write!(
+            tiers,
+            ",\"event_v_type\":\"{types}\",\"event_v_ent\":\"0\",\"event_txt_dim\":\"{txt}\",\
+             \"event_dt_scales\":\"4\""
+        );
+    }
     if extra
         .iter()
         .any(|(k, v)| k == key::MEMORY && v == key::MEMORY_HIER)

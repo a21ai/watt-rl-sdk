@@ -104,7 +104,7 @@ takes `--json`.
 |---|---|---|
 | Latency against the spec's budget | `watt-rl bench --spec tape/spec.json --champion <file\|dir> \| --random [--tape tape]` | CLI |
 | Get the current champion to a local file | `watt-rl champion pull acme [--model M] [--out DIR]`: the champion from R2 (`<project>-<model>/champion/manifest.json`), sha256-verified into a `ChampionStore` directory, with the spec it trained on as `spec.json` (its promoted ledger row's `spec_version`, `GET /v1/projects/{p}/spec?version=`; the current spec, with a warning, when unknown). Read-only | CLI |
-| A champion's scores on local events, next to the labels | `watt-rl predict --tape tape --champion DIR [--entity ID] [--limit N]`; `--summary`: per-head AUC / neg-MAE / act_value / NDCG with the training scorers | CLI |
+| A champion's scores on local events, next to the labels | `watt-rl predict --tape tape --champion DIR [--entity ID] [--limit N]`; `--summary`: per head the champion metric eval writes (`champion_rescore` + `champion_scores`: AUC / neg-MAE / neg-pinball / act_value / NDCG) | CLI |
 | Serve in production | `Mind::new` + `observe` / `p` in the service (QUICKSTART section 8) | code (by design): serving runs inside the product, not the CLI |
 
 ## Missing CLI features, in priority order

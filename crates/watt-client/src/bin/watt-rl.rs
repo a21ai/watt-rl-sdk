@@ -41,7 +41,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "<project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
-    ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec: the tape's, defaults to <dir>/spec.json; the champion reads it by field name with --champion-spec, default <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
+    ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec: the tape's, defaults to <dir>/spec.json; the champion reads it by field name with --champion-spec, default <dir>/spec.json); --summary: per head the champion metric eval writes (champion_rescore + champion_scores: AUC / neg-MAE / neg-pinball / act_value / NDCG), full precision"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)"),
     ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
@@ -2644,6 +2644,9 @@ struct Rec {
     kind: u16,
     ts: i64,
     features: Vec<f32>,
+    /// The record's compact `int8` text embedding (`emb_scale`, `emb`); empty for none.
+    emb_scale: f32,
+    emb: Vec<i8>,
 }
 
 struct Tape {
@@ -3121,6 +3124,8 @@ fn each_record(
         kind: 0,
         ts: 0,
         features: vec![0.0; obs_dim],
+        emb_scale: 0.0,
+        emb: Vec::new(),
     };
     for path in &files {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -3135,6 +3140,11 @@ fn each_record(
             r.global = rec.is_global();
             r.kind = rec.stream_id;
             r.ts = rec.ts_ms;
+            r.emb.clear();
+            if let Some((scale, q)) = rec.emb_i8_raw() {
+                r.emb_scale = scale;
+                r.emb.extend(q.iter().map(|&b| i8::from_ne_bytes([b])));
+            }
             if !f(&r)? {
                 return Ok(());
             }
@@ -3436,23 +3446,9 @@ fn champion_spec(p: &str, model: &str, generation: u64) -> Result<(ProjectSpec, 
 
 /// A head of the champion, resolved once.
 enum PredHead {
-    Outcome(watt_rl_sdk::mind::Head, ValueType, usize),
+    Outcome(watt_rl_sdk::mind::Head, usize),
     Act(watt_rl_sdk::mind::Act, usize),
     Rank(watt_rl_sdk::mind::Head),
-}
-
-/// Per-head `(predictions, labels)` for `predict --summary`.
-#[derive(Default)]
-struct HeadRows {
-    preds: Vec<f32>,
-    ys: Vec<f32>,
-    choices: Vec<u16>,
-    logged: Vec<watt_rl_sdk::schema::score::ActLabel>,
-    /// Factored acts: the champion's choice per factor and the logged decision, per row.
-    factored: Vec<(Vec<u16>, watt_rl_sdk::schema::score::FactoredActLabel)>,
-    groups: Vec<u64>,
-    /// Logged-choice ranks: `(tape position, score)` of every scored candidate.
-    at: Vec<(usize, f32)>,
 }
 
 /// An act's best choice per factor (one for a flat act) from `choose`'s scores, and the
@@ -3481,10 +3477,7 @@ fn act_pred(spec: &ProjectSpec, a: usize, scores: &[f32], probs: &mut [f32]) -> 
 /// through `Mind` (tape order, global events into the global tier) and print, per entity
 /// event, every head's champion output after that event next to the event's label under the
 /// spec (`CompiledSpec::tape_labels`). `--entity ID` keeps one entity's rows, `--limit N`
-/// (100; 0 = all) caps them. `--summary`: per-head metrics instead, the training scorers on the
-/// labelled rows (AUC for bool outcomes, negative MAE for numbers, the SNIPS `act_value` of the
-/// champion's choices for acts, NDCG for ranks; the SNIPS value of its argmax picks for a rank
-/// with a logged `chosen` field).
+/// (100; 0 = all) caps them. `--summary`: [`predict_summary`] instead.
 fn predict(args: &[String]) -> Result<String, String> {
     let args = with_champion_spec(args);
     let t = load(&args)?;
@@ -3492,25 +3485,32 @@ fn predict(args: &[String]) -> Result<String, String> {
         read_champion(&opt(&args, "--champion").ok_or("--champion <file|dir> is required")?)?;
     let spec = &t.spec.spec;
     let champion_spec = champion_spec_arg(&args, spec)?;
-    let mind = watt_rl_sdk::mind::Mind::new(spec, &champion_spec, &bytes, t.entities.len().max(1))
-        .map_err(|e| e.to_string())?;
     let only = opt(&args, "--entity")
         .map(|raw| {
             entity_tenant(&raw)
                 .ok_or_else(|| format!("--entity is the numeric entity id, not `{raw}`"))
         })
         .transpose()?;
-    let summary = args.iter().any(|a| a == "--summary");
+    if args.iter().any(|a| a == "--summary") {
+        return predict_summary(&t, &file, &bytes, &champion_spec, only);
+    }
+    // Room for every entity in every shard: entities hash to shards unevenly, and an evicted
+    // entity would restart from a fresh state (as `champion_rescore` sizes it).
+    let mind = watt_rl_sdk::mind::Mind::new(
+        spec,
+        &champion_spec,
+        &bytes,
+        (t.entities.len() + 1) * watt_rl_sdk::mind::SHARDS,
+    )
+    .map_err(|e| e.to_string())?;
     let limit: usize = opt_num(&args, "--limit", 100)?;
     let names = spec.head_names();
-    let types = t.spec.outcome_types();
     let mut heads = Vec::with_capacity(names.len());
     for (k, name) in names.iter().enumerate() {
         let missing = || format!("the champion has no head `{name}`");
         heads.push(if k < spec.outcomes.len() {
             PredHead::Outcome(
                 mind.head(name).ok_or_else(missing)?,
-                types[k],
                 spec.outcomes[k].quantiles.len(),
             )
         } else if k < spec.outcomes.len() + spec.acts.len() {
@@ -3521,9 +3521,6 @@ fn predict(args: &[String]) -> Result<String, String> {
     }
     let tev = tape_events(&t);
     let labels = t.spec.tape_labels(&tev, t.end_ms);
-    let sets: Vec<Vec<Option<usize>>> = (0..spec.ranks.len())
-        .map(|i| t.spec.rank_sets(i, &tev))
-        .collect();
     let width = spec.acts.iter().map(|a| a.width()).max().unwrap_or(0);
     let qmax = spec
         .outcomes
@@ -3533,66 +3530,15 @@ fn predict(args: &[String]) -> Result<String, String> {
         .unwrap_or(0);
     let (mut scores, mut probs, mut qs) =
         (vec![0.0f32; width], vec![0.0f32; width], vec![0.0f32; qmax]);
-    let mut acc: Vec<HeadRows> = names.iter().map(|_| HeadRows::default()).collect();
     let (mut rows, mut shown, mut replayed) = (String::new(), 0usize, 0usize);
     for (i, r) in t.recs.iter().enumerate() {
-        let ev = SlotRow {
-            entity: u64::from(r.tenant),
-            group: r.group,
-            global: r.global,
-            ts: r.ts,
-            kind: r.kind,
-            features: &r.features,
-        };
-        mind.observe(&ev).map_err(|e| e.to_string())?;
+        mind.observe(&SlotRow { rec: r, ts: r.ts })
+            .map_err(|e| e.to_string())?;
         replayed += 1;
         if r.global || only.is_some_and(|e| e != r.tenant) {
             continue;
         }
-        let entity = ev.entity;
-        if summary {
-            for (k, (h, l)) in heads.iter().zip(&labels).enumerate() {
-                let a = &mut acc[k];
-                match (h, l) {
-                    (PredHead::Outcome(hd, ..), HeadLabels::Outcome(v)) => {
-                        if let (Some(y), Some(p)) = (v[i], mind.p(*hd, entity)) {
-                            a.preds.push(p);
-                            a.ys.push(y);
-                        }
-                    }
-                    (PredHead::Rank(hd), HeadLabels::Rank(v)) => {
-                        let set = sets[k - spec.outcomes.len() - spec.acts.len()][i];
-                        if let (Some(_), Some(p)) = (set, mind.p(*hd, entity)) {
-                            a.at.push((i, p));
-                        }
-                        if let (Some(y), Some(g), Some(p)) = (v[i], set, mind.p(*hd, entity)) {
-                            a.preds.push(p);
-                            a.ys.push(y);
-                            a.groups.push(g as u64);
-                        }
-                    }
-                    (PredHead::Act(act, ai), HeadLabels::Act(v)) => {
-                        if let (Some(y), Some(_)) = (v[i], mind.choose(*act, entity, &mut scores)) {
-                            let _ = mind.probs(*act, entity, &mut probs);
-                            a.choices.push(act_pred(spec, *ai, &scores, &mut probs)[0]);
-                            a.logged.push(y);
-                        }
-                    }
-                    (PredHead::Act(act, ai), HeadLabels::FactoredAct(v)) => {
-                        let Some(y) = &v[i] else { continue };
-                        if mind.choose(*act, entity, &mut scores).is_none() {
-                            continue;
-                        }
-                        let _ = mind.probs(*act, entity, &mut probs);
-                        let best = act_pred(spec, *ai, &scores, &mut probs);
-                        // Per-factor SNIPS (`factored_value`), never the joint index.
-                        a.factored.push((best, y.clone()));
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
+        let entity = u64::from(r.tenant);
         if limit > 0 && shown >= limit {
             continue;
         }
@@ -3610,7 +3556,7 @@ fn predict(args: &[String]) -> Result<String, String> {
         );
         for (k, (h, l)) in heads.iter().zip(&labels).enumerate() {
             let pred = match h {
-                PredHead::Outcome(hd, _, nq) => mind.p(*hd, entity).map(|p| {
+                PredHead::Outcome(hd, nq) => mind.p(*hd, entity).map(|p| {
                     let p = num(f64::from(p));
                     match mind.quantiles(*hd, entity, &mut qs).filter(|_| *nq > 0) {
                         Some(n) => {
@@ -3656,60 +3602,73 @@ fn predict(args: &[String]) -> Result<String, String> {
         }
         rows.push('}');
     }
-    if !summary {
-        return Ok(format!(
-            "{{\"champion\":{},\"events\":{replayed},\"shown\":{shown},\"rows\":[{rows}]}}",
-            js(&file)
-        ));
-    }
-    let mut out = format!(
-        "{{\"champion\":{},\"events\":{replayed},\"heads\":[",
+    Ok(format!(
+        "{{\"champion\":{},\"events\":{replayed},\"shown\":{shown},\"rows\":[{rows}]}}",
         js(&file)
+    ))
+}
+
+/// `predict --summary`: per head, the SDK eval scorer's champion metric on the tape's labelled
+/// rows (`champion_rescore` + `champion_scores`, exactly what eval-in-job writes to
+/// `OutcomeEval.champion`): ROC-AUC for bool outcomes, negative MAE for numbers (mean pinball
+/// for a quantile head the champion exports), the SNIPS `act_value` of the champion's choices
+/// for acts (per-factor `factored_value` for a factored act), NDCG@`NDCG_K` for ranks (the
+/// SNIPS value of its argmax picks with a logged `chosen` field). `only`: labels of that entity
+/// alone. `value` is null for a head the champion does not have.
+fn predict_summary(
+    t: &Tape,
+    file: &str,
+    bytes: &[u8],
+    champion_spec: &ProjectSpec,
+    only: Option<u32>,
+) -> Result<String, String> {
+    use watt_rl_sdk::rescore::HeadPreds;
+    let spec = &t.spec.spec;
+    let tev = tape_events(t);
+    let mut labels = t.spec.tape_labels(&tev, t.end_ms);
+    if let Some(e) = only {
+        let skip = |i: usize| tev[i].tenant != e;
+        for l in &mut labels {
+            match l {
+                HeadLabels::Outcome(v) | HeadLabels::Rank(v) => clear(v, skip),
+                HeadLabels::Act(v) => clear(v, skip),
+                HeadLabels::FactoredAct(v) => clear(v, skip),
+            }
+        }
+    }
+    let text: Vec<Option<(f32, &[i8])>> = t
+        .recs
+        .iter()
+        .map(|r| (!r.emb.is_empty()).then_some((r.emb_scale, r.emb.as_slice())))
+        .collect();
+    let rescore = watt_rl_sdk::champion_rescore(champion_spec, bytes, spec, &tev, &text)?;
+    let scores = watt_rl_sdk::champion_scores(&t.spec, &rescore, &tev, &labels, None);
+    let types = t.spec.outcome_types();
+    let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());
+    let mut out = format!(
+        "{{\"champion\":{},\"events\":{},\"heads\":[",
+        js(file),
+        tev.len() - rescore.unread
     );
-    for (k, (h, a)) in heads.iter().zip(&acc).enumerate() {
-        let (metric, labelled, value) = match h {
-            PredHead::Outcome(_, ty, _) => (
-                if *ty == ValueType::Bool {
-                    "auc"
-                } else {
-                    "neg_mae"
-                },
-                a.ys.len(),
-                watt_rl_sdk::schema::score::outcome_metric(*ty, &a.preds, &a.ys),
-            ),
-            PredHead::Act(_, ai) if !spec.acts[*ai].factors.is_empty() => {
-                let (cs, ls): (Vec<&[u16]>, Vec<_>) =
-                    a.factored.iter().map(|(c, l)| (c.as_slice(), l)).unzip();
-                (
-                    "act_value",
-                    watt_rl_sdk::schema::score::factored_rows(&ls) as usize,
-                    watt_rl_sdk::schema::score::factored_value(&cs, &ls),
-                )
+    for (k, (name, l)) in spec.head_names().iter().zip(&labels).enumerate() {
+        let labelled = match l {
+            HeadLabels::FactoredAct(v) => {
+                let ls: Vec<_> = v.iter().flatten().collect();
+                watt_rl_sdk::schema::score::factored_rows(&ls) as usize
             }
-            PredHead::Act(..) => (
-                "act_value",
-                a.logged.len(),
-                watt_rl_sdk::schema::score::act_value(&a.choices, &a.logged),
-            ),
-            PredHead::Rank(_) => {
-                let r = k - spec.outcomes.len() - spec.acts.len();
-                match (spec.ranks[r].chosen.is_some(), &labels[k]) {
-                    (true, HeadLabels::Rank(v)) => {
-                        // SNIPS value of the champion's argmax pick per set, on the shown rows.
-                        let (mut sc, mut ys) = (vec![f32::NAN; tev.len()], vec![None; tev.len()]);
-                        for &(i, p) in &a.at {
-                            (sc[i], ys[i]) = (p, v[i]);
-                        }
-                        let (value, _) = t.spec.rank_value(r, &tev, &ys, &sc);
-                        ("act_value", a.ys.len(), value)
-                    }
-                    _ => (
-                        "ndcg",
-                        a.ys.len(),
-                        watt_rl_sdk::schema::score::ndcg(&a.preds, &a.ys, &a.groups, 0),
-                    ),
-                }
+            HeadLabels::Outcome(v) | HeadLabels::Rank(v) => v.iter().flatten().count(),
+            HeadLabels::Act(v) => v.iter().flatten().count(),
+        };
+        let metric = if k < n_out {
+            match (&rescore.heads[k], types[k]) {
+                (Some(HeadPreds::Quantiles { .. }), _) => "neg_pinball",
+                (_, ValueType::Bool) => "auc",
+                _ => "neg_mae",
             }
+        } else if k < n_out + n_act || spec.ranks[k - n_out - n_act].chosen.is_some() {
+            "act_value"
+        } else {
+            "ndcg"
         };
         if k > 0 {
             out.push(',');
@@ -3717,24 +3676,38 @@ fn predict(args: &[String]) -> Result<String, String> {
         let _ = write!(
             out,
             "{{\"head\":{},\"metric\":\"{metric}\",\"labelled\":{labelled},\"value\":{}",
-            js(names[k]),
-            num(value)
+            js(name),
+            // Full precision: the value is compared with eval's.
+            scores[k].map_or_else(|| "null".into(), |v| v.to_string())
         );
-        if let PredHead::Act(..) = h {
-            // The logged policy's mean reward, for scale.
-            let mean = if a.factored.is_empty() {
-                a.logged.iter().map(|l| f64::from(l.reward)).sum::<f64>()
-                    / a.logged.len().max(1) as f64
-            } else {
-                let ls: Vec<_> = a.factored.iter().map(|(_, l)| l).collect();
-                watt_rl_sdk::schema::score::factored_live_value(&ls)
-            };
-            let _ = write!(out, ",\"logged_mean_reward\":{}", num(mean));
+        // The logged policy's mean reward, for scale.
+        let mean = match l {
+            HeadLabels::Act(v) => {
+                let r: Vec<f64> = v.iter().flatten().map(|a| f64::from(a.reward)).collect();
+                Some(r.iter().sum::<f64>() / r.len().max(1) as f64)
+            }
+            HeadLabels::FactoredAct(v) => {
+                let ls: Vec<_> = v.iter().flatten().collect();
+                Some(watt_rl_sdk::schema::score::factored_live_value(&ls))
+            }
+            _ => None,
+        };
+        if let Some(m) = mean {
+            let _ = write!(out, ",\"logged_mean_reward\":{}", num(m));
         }
         out.push('}');
     }
     out.push_str("]}");
     Ok(out)
+}
+
+/// `v[i] = None` wherever `skip(i)`.
+fn clear<T>(v: &mut [Option<T>], skip: impl Fn(usize) -> bool) {
+    for (i, x) in v.iter_mut().enumerate() {
+        if skip(i) {
+            *x = None;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------- tape filter
@@ -4756,15 +4729,12 @@ fn tape_map(args: &[String]) -> Result<String, String> {
 
 // ------------------------------------------------------------------------------- bench
 
-/// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`: the slot is copied
-/// as recorded (group id and `GLOBAL` flag included, for hierarchical memory).
+/// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`: the slot and text
+/// embedding are copied as recorded (group id and `GLOBAL` flag included, for hierarchical
+/// memory), at time `ts`.
 struct SlotRow<'a> {
-    entity: u64,
-    group: Option<u64>,
-    global: bool,
+    rec: &'a Rec,
     ts: i64,
-    kind: u16,
-    features: &'a [f32],
 }
 
 impl watt_rl_sdk::event::Event for SlotRow<'_> {
@@ -4773,27 +4743,28 @@ impl watt_rl_sdk::event::Event for SlotRow<'_> {
     // The Mind clamps to the spec's slot width.
     const OBS_DIM: usize = usize::MAX;
     fn entity(&self) -> u64 {
-        self.entity
+        u64::from(self.rec.tenant)
     }
     fn ts_ms(&self) -> i64 {
         self.ts
     }
     fn kind(&self) -> u16 {
-        self.kind
+        self.rec.kind
     }
     fn encode(&self, slot: &mut [f32]) {
-        let n = self.features.len().min(slot.len());
-        slot[..n].copy_from_slice(&self.features[..n]);
+        let f = &self.rec.features;
+        let n = f.len().min(slot.len());
+        slot[..n].copy_from_slice(&f[..n]);
         slot[n..].fill(0.0);
     }
     fn text(&self) -> Option<(f32, &[i8])> {
-        None
+        (!self.rec.emb.is_empty()).then_some((self.rec.emb_scale, self.rec.emb.as_slice()))
     }
     fn group(&self) -> Option<u64> {
-        self.group
+        self.rec.group
     }
     fn global(&self) -> bool {
-        self.global
+        self.rec.global
     }
 }
 
@@ -4829,6 +4800,8 @@ fn bench(args: &[String]) -> Result<String, String> {
                 kind: u16::try_from(i % kinds).unwrap_or(0),
                 ts: 0,
                 features: vec![0.0; dim],
+                emb_scale: 0.0,
+                emb: Vec::new(),
             })
             .collect();
         (spec, recs)
@@ -4849,17 +4822,13 @@ fn bench(args: &[String]) -> Result<String, String> {
         let r = &recs[i % recs.len()];
         let lap = i / recs.len();
         let ev = SlotRow {
-            entity: u64::from(r.tenant),
-            group: r.group,
-            global: r.global,
+            rec: r,
             ts: r.ts + i64::try_from(lap).unwrap_or(0) * 1000,
-            kind: r.kind,
-            features: &r.features,
         };
         let t0 = Instant::now();
         mind.observe(&ev).map_err(|e| e.to_string())?;
         for h in &heads {
-            std::hint::black_box(mind.p(*h, ev.entity));
+            std::hint::black_box(mind.p(*h, u64::from(r.tenant)));
         }
         lat_ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }

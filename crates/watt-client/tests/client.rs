@@ -706,6 +706,237 @@ mod cli {
         );
     }
 
+    /// A spec with a bool, a number, a quantile number and an act head over a tape whose
+    /// records carry text embeddings, and more entities than a `Mind` sized at one state per
+    /// entity holds per shard.
+    fn parity_fixture() -> (PathBuf, ProjectSpec) {
+        let field = |name: &str, ty, slot, width, variants: &[&str]| FieldSpec {
+            name: name.into(),
+            ty,
+            slot,
+            width,
+            variants: variants.iter().map(|v| (*v).to_string()).collect(),
+            target_only: None,
+        };
+        let outcome = |name: &str, query: &str, quantiles: Vec<f64>| OutcomeDef {
+            name: name.into(),
+            query: query.into(),
+            quantiles,
+            live: None,
+            scope: None,
+        };
+        let spec = ProjectSpec {
+            schema: 1,
+            project: "toy".into(),
+            model: "Gen".into(),
+            events: EventSchema {
+                kinds: vec!["Start".into(), "Tick".into(), "Decide".into(), "End".into()],
+                fields: vec![
+                    field("amount", FieldType::Number, 0, 1, &[]),
+                    field("channel", FieldType::Category, 1, 2, &["Sms", "Call"]),
+                    field("note", FieldType::Text, 0, 4, &[]),
+                ],
+                obs_dim: 3,
+                emb_dim: 4,
+                schema_hash: "00000000000000bb".into(),
+            },
+            outcomes: vec![
+                outcome("ends", "occurs(End).within(1d).at(Start)", Vec::new()),
+                outcome(
+                    "total",
+                    "value(amount).sum().within(1d).at(Start)",
+                    Vec::new(),
+                ),
+                outcome(
+                    "total_q",
+                    "value(amount).sum().within(1d).at(Start)",
+                    vec![0.1, 0.5, 0.9],
+                ),
+            ],
+            acts: vec![ActDef {
+                name: "reply".into(),
+                kind: "Decide".into(),
+                field: "channel".into(),
+                choices: vec!["Sms".into(), "Call".into()],
+                factors: Vec::new(),
+                reward: "value(amount).sum().within(1d)".into(),
+                scope: Scope::Entity,
+                propensity: None,
+            }],
+            ranks: Vec::new(),
+            simulator: None,
+            latency_us: None,
+            rows: None,
+            explore_eps: None,
+        };
+        let dir = tmp("cli_predict_parity");
+        std::fs::write(dir.join("spec.json"), spec.to_json()).unwrap();
+        let tape = dir.join("tape");
+        std::fs::create_dir_all(&tape).unwrap();
+        let f = std::fs::File::create(tape.join("2026-12-01.wt02")).unwrap();
+        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
+        let mut rec = Vec::new();
+        // 40 entities, 6 cycles each: Start, Tick, Decide, then End on some cycles only.
+        for c in 0..6i64 {
+            for e in 0..40u64 {
+                let h = (e * 7 + c as u64 * 13) % 11;
+                for (j, kind) in [0u16, 1, 2, 3].into_iter().enumerate() {
+                    if kind == 3 && h.is_multiple_of(3) {
+                        continue;
+                    }
+                    let ts = 1_764_547_200_000 + c * 2 * DAY + j as i64 * 3_600_000 + e as i64;
+                    let amount = ((h + j as u64) % 5) as f32;
+                    let sms = (h + j as u64).is_multiple_of(2);
+                    let features = [
+                        watt_rl_sdk::event::symlog(f64::from(amount)),
+                        f32::from(u8::from(sms)),
+                        f32::from(u8::from(!sms)),
+                    ];
+                    let q: Vec<i8> = (0..4)
+                        .map(|i| ((h as i64 * 29 + i * 17 + j as i64 * 5) % 255 - 127) as i8)
+                        .collect();
+                    TapeRecordBuilder::new(RecordKind::Event, ts)
+                        .stream(kind)
+                        .tenant(watt_rl_sdk::mind::tenant_id(e + 1))
+                        .features(&features)
+                        .emb_i8(0.02, &q)
+                        .encode_into(&mut rec)
+                        .unwrap();
+                    w.write_raw_record(&rec).unwrap();
+                }
+            }
+        }
+        w.finish().unwrap();
+        (dir, spec)
+    }
+
+    /// `predict --summary` is the SDK eval scorer (`champion_rescore` + `champion_scores`, what
+    /// eval-in-job writes as the champion's metric) on the same tape and model, for every head;
+    /// and `predict`'s per-row Mind replay reads the same values at the same events.
+    #[test]
+    fn predict_summary_matches_the_sdk_eval_scorer_on_every_head() {
+        use watt_rl_sdk::rescore::HeadPreds;
+        use watt_rl_sdk::schema::score::{SlotEvent, TapeEvent};
+        use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
+        let (d, spec) = parity_fixture();
+        let bytes = watt_rl_sdk::mind::synthetic_champion(
+            &spec,
+            &[
+                ("quantiles.2".into(), "0.1,0.5,0.9".into()),
+                ("event_tokens".into(), "1".into()),
+            ],
+        );
+        let champ = d.join("champion.safetensors");
+        std::fs::write(&champ, &bytes).unwrap();
+        // The eval side: the tape as eval reads it (features and text), scored by the SDK.
+        let raw = std::fs::read(d.join("tape/2026-12-01.wt02")).unwrap();
+        let mut reader = Wt02ShardReader::new(&raw).unwrap();
+        struct Rec {
+            tenant: u32,
+            kind: u16,
+            ts: i64,
+            features: Vec<f32>,
+            scale: f32,
+            emb: Vec<i8>,
+        }
+        let mut recs = Vec::new();
+        while let Some(r) = reader.next_raw() {
+            let r = TapeRecordRef::decode(r.unwrap()).unwrap();
+            let mut features = vec![0.0; 3];
+            r.copy_features_into(&mut features);
+            let (scale, q) = r.emb_i8_raw().unwrap();
+            recs.push(Rec {
+                tenant: r.tenant_id,
+                kind: r.stream_id,
+                ts: r.ts_ms,
+                features,
+                scale,
+                emb: q.iter().map(|&b| i8::from_ne_bytes([b])).collect(),
+            });
+        }
+        let tev: Vec<TapeEvent<'_>> = recs
+            .iter()
+            .map(|r| TapeEvent {
+                tenant: r.tenant,
+                group: None,
+                global: false,
+                event: SlotEvent {
+                    schema: &spec.events,
+                    kind: r.kind,
+                    ts_ms: r.ts,
+                    features: &r.features,
+                },
+            })
+            .collect();
+        let text: Vec<Option<(f32, &[i8])>> = recs
+            .iter()
+            .map(|r| Some((r.scale, r.emb.as_slice())))
+            .collect();
+        let compiled = spec.compile().unwrap();
+        let end = recs.iter().map(|r| r.ts).max().unwrap();
+        let labels = compiled.tape_labels(&tev, end);
+        let rescore = watt_rl_sdk::champion_rescore(&spec, &bytes, &spec, &tev, &text).unwrap();
+        assert_eq!(rescore.unread, 0);
+        assert!(matches!(
+            rescore.heads[2],
+            Some(HeadPreds::Quantiles { .. })
+        ));
+        let want = watt_rl_sdk::champion_scores(&compiled, &rescore, &tev, &labels, None);
+        // The CLI side.
+        let (tape, spec_path) = paths(&d);
+        let c = champ.display().to_string();
+        let run = |extra: &[&str]| {
+            let mut a = vec![
+                "predict",
+                "--tape",
+                &tape,
+                "--spec",
+                &spec_path,
+                "--champion",
+                &c,
+                "--json",
+            ];
+            a.extend(extra);
+            let (ok, out, err) = cli(&a, &[]);
+            assert!(ok, "{err}");
+            parse(&out).unwrap()
+        };
+        let v = run(&["--summary"]);
+        let heads = arr(get(&v, "heads"));
+        let metrics: Vec<&str> = heads.iter().map(|h| s(get(h, "metric"))).collect();
+        assert_eq!(metrics, ["auc", "neg_mae", "neg_pinball", "act_value"]);
+        for (h, w) in heads.iter().zip(&want) {
+            let (got, w) = (n(get(h, "value")), w.expect("every head is scored"));
+            assert!(
+                (got - w).abs() <= 1e-9,
+                "{}: {got} vs eval {w}",
+                s(get(h, "head"))
+            );
+        }
+        // Per row: the Mind replay reads what eval's rescore read, at the same events.
+        let v = run(&["--limit", "0"]);
+        let rows = arr(get(&v, "rows"));
+        assert_eq!(rows.len(), tev.len());
+        let close = |a: f64, b: f32| (a - f64::from(b)).abs() <= 1e-5 * (1.0 + a.abs());
+        for (i, r) in rows.iter().enumerate() {
+            for (k, name) in ["ends", "total"].iter().enumerate() {
+                let Some(HeadPreds::Value(p)) = &rescore.heads[k] else {
+                    panic!("{name}: a value head")
+                };
+                assert!(close(n(get(r, name)), p[i]), "row {i} {name}");
+            }
+            let Some(HeadPreds::Quantiles { values, .. }) = &rescore.heads[2] else {
+                panic!("total_q: a quantile head")
+            };
+            for (j, q) in arr(get(get(r, "total_q"), "quantiles")).iter().enumerate() {
+                assert!(close(n(q), values[i * 3 + j]), "row {i} total_q[{j}]");
+            }
+            let choice = rescore.heads[3].as_ref().unwrap().choices(i).unwrap()[0];
+            let name = s(get(get(r, "reply"), "choice"));
+            assert_eq!(name, ["Sms", "Call"][usize::from(choice)], "row {i} reply");
+        }
+    }
+
     #[test]
     fn export_all_streams_jsonl_and_csv() {
         let d = fixture("export_all");

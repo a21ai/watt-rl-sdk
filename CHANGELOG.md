@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **`watt-rl predict` read the champion without text** (CLI only; serving and eval were
+  right). Its tape events never passed the record's `int8` text embedding to `Mind`, and its
+  `Mind` held one entity state per entity spread over 16 shards, so unevenly hashed entities
+  were evicted and restarted from a fresh state. On watt-meta's lockbox `beats_incumbent`
+  read AUC 0.29 vs eval's 0.60 (`beats_incumbent_in_flight` 0.60 vs 0.71). Now events carry
+  the text, `Mind` has room for every entity, and `--summary` is the SDK eval scorer itself
+  (`champion_rescore` + `champion_scores`, full-precision values; a quantile head the
+  champion exports is `neg_pinball`, ranks NDCG@`NDCG_K`). `synthetic_champion` gives a
+  spec with a text field event tokens with a text term.
+
 - **Dead kernel API removed** (no behaviour change for any caller in this workspace):
   `DecisionHead::argmax`, `DeltaNetPolicy::{vod, should_deliberate, head_dim}` and the
   `DeltaNetState::{num_layers, hidden, n_heads}` fields. A checkpoint's `vod.*` tensors and
