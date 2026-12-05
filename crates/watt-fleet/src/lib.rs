@@ -270,9 +270,8 @@ pub struct FleetEvent {
     pub unified_memory: Option<bool>,
     /// The node is serving traffic (on a `JobOffer`: the offered node's state).
     pub serving: Option<bool>,
-    /// The class of the end reason (on a `JobEnded`): a pattern match over the reason text
-    /// (`classify_failure`), kept for the human readout and as a label, never a model input
-    /// (`#[watt(target)]`). The model reads the raw reason as [`Self::text`].
+    /// The class of the end reason (on a `JobEnded`): kept for the human readout and as a label,
+    /// never a model input (`#[watt(target)]`). The model reads the raw reason as [`Self::text`].
     #[watt(target)]
     pub reason_class: Option<ReasonClass>,
     /// The redacted end reason as a text embedding (on a `JobEnded`, the job's row and the

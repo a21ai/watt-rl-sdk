@@ -23,7 +23,6 @@ pub mod env;
 pub mod event;
 mod events;
 mod head_ext;
-mod hier;
 mod math;
 pub mod meta_rank;
 pub mod mind;

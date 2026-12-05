@@ -1306,7 +1306,7 @@ pub fn ranker<'a>(
 /// would need a temperature the model does not provide.
 ///
 /// Raw choices whose jobs are the same canonical config ([`job_from_features`]: knobs the
-/// backbone does not read or a `REQUIRES` rule disables are dropped, `distill` is off without a
+/// backbone does not read or constraint enforcement disables are dropped, `distill` is off without a
 /// teacher in `base`, a knob `available` lacks is off: `sim` without a simulator) collapse to
 /// one, its probability summed, so the logged propensity is the draw frequency of the config
 /// that runs. Factors are sampled in the spec's order.
@@ -1477,7 +1477,7 @@ impl<'a> Proposer<'a> {
 
     /// Factor `j`'s raw choice → effective choice given the factors `picked` before it: raw
     /// choice `c` trains as the first choice whose job is the same canonical config (the job's
-    /// backbone and `REQUIRES` canonicaliser, `job_from_features`): a knob the job drops
+    /// backbone and constraint canonicaliser, `job_from_features`): a knob the job drops
     /// (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one.
     fn classes(&self, picked: &[usize]) -> std::sync::Arc<[usize]> {
         let j = picked.len();

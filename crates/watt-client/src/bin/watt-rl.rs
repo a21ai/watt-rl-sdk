@@ -39,7 +39,6 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only), and per act head of the latest run its off-policy ESS and support; text: a summary"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
     ("elo", "<project> [--model M]", "the chain-linked Elo history: project and per-capability Elo per generation, lockbox upgrades and other annotations"),
-    ("live", "<project> [--model M]", "the latest live observation: serving generation, runtime, drift, capability modes, metrics, checks"),
     ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the project's spec (operator rights; edits combine, each checked as the spec build does); its jobs never promote, follow with runs"),
     ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps, the gate (Meta vs heuristic per head, labelled from the Meta model's ProjectView, --json `gate_view`) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
@@ -146,7 +145,6 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("status") => status(rest),
         Some("plan") => plan(rest),
         Some("elo") => elo(rest),
-        Some("live") => live(rest),
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
@@ -2201,30 +2199,6 @@ fn elo(args: &[String]) -> Result<String, String> {
         }
         Err(e) => Err(e),
     }
-}
-
-/// `live` (see [`COMMANDS`]): the latest `LiveObservation`.
-fn live(args: &[String]) -> Result<String, String> {
-    let p = pos(args, 0)?;
-    let none = || {
-        format!(
-            "{p}: no live observation yet (production posts one with each eval report or \
-             champion install)"
-        )
-    };
-    let body = get(&format!("/v1/projects/{p}/live{}", model_q(args))).map_err(|e| {
-        if e.contains(": HTTP 404") {
-            none()
-        } else {
-            e
-        }
-    })?;
-    let body = body.trim();
-    if body.is_empty() || body == "null" {
-        return Err(none());
-    }
-    watt_rl_sdk::wire::LiveObservation::from_json(body).map_err(|e| format!("live: {e}"))?;
-    Ok(body.to_string())
 }
 
 // ------------------------------------------------------------------------------- audit

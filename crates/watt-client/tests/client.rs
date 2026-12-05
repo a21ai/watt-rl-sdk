@@ -254,7 +254,7 @@ fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
 #[test]
 fn control_client_posts_events_spools_offline_and_flushes() {
     use watt_client::{PostOutcome, WattControlClient};
-    use watt_rl_sdk::wire::{RunEvent, RunPhase};
+    use watt_rl_sdk::wire::ChampionInstalled;
     let up = Arc::new(AtomicBool::new(false));
     let bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let (up_bg, bodies_bg) = (Arc::clone(&up), Arc::clone(&bodies));
@@ -263,11 +263,14 @@ fn control_client_posts_events_spools_offline_and_flushes() {
             return json(503, r#"{"ok":false}"#);
         }
         let text = String::from_utf8_lossy(body).to_string();
-        if text.contains("\"run_id\":\"newer\"") {
-            return json(400, r#"{"ok":false,"error":"run.detail: unknown field"}"#);
+        if text.contains("\"host\":\"newer\"") {
+            return json(
+                400,
+                r#"{"ok":false,"error":"champion.detail: unknown field"}"#,
+            );
         }
-        if text.contains("\"run_id\":\"bad\"") {
-            return json(400, r#"{"ok":false,"error":"run.run_id: nope"}"#);
+        if text.contains("\"host\":\"bad\"") {
+            return json(400, r#"{"ok":false,"error":"champion.host: nope"}"#);
         }
         bodies_bg.lock().unwrap().push((path.to_string(), text));
         json(202, r#"{"ok":true}"#)
@@ -275,18 +278,24 @@ fn control_client_posts_events_spools_offline_and_flushes() {
     let dir = tmp("control_client");
     let client = WattControlClient::new(&WattConfig::new(&mock.base, "tok"))
         .with_spool_dir(dir.join("spool"));
-    let run = RunEvent::new(
-        "asg-glass",
-        "Squeegee",
-        "job-1",
-        RunPhase::Started,
-        "train",
-        1,
-    );
+    let ev = |host: &str| ChampionInstalled {
+        schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
+        ts_ms: 1,
+        project: "asg-glass".into(),
+        model: "Squeegee".into(),
+        generation: 1,
+        sha256: "a".repeat(64),
+        artifact: None,
+        arch: Some("mingru".into()),
+        host: Some(host.into()),
+        previous_generation: None,
+        previous_sha256: None,
+        source: Some("local".into()),
+    };
 
     // Watt down: spooled, nothing lost.
     assert!(matches!(
-        client.post_run(&run).unwrap(),
+        client.post_champion_installed(&ev("prod-1")).unwrap(),
         PostOutcome::Spooled(_)
     ));
     assert_eq!(client.flush_spool().unwrap(), 0, "still down: kept");
@@ -294,28 +303,15 @@ fn control_client_posts_events_spools_offline_and_flushes() {
     up.store(true, Ordering::SeqCst);
     assert_eq!(client.flush_spool().unwrap(), 1);
     assert_eq!(client.flush_spool().unwrap(), 0);
-    assert_eq!(bodies.lock().unwrap()[0].0, "/v1/rl/runs");
+    assert_eq!(bodies.lock().unwrap()[0].0, "/v1/rl/champions");
     // A rejected event is an error, not spooled.
-    let bad = RunEvent::new(
-        "asg-glass",
-        "Squeegee",
-        "bad",
-        RunPhase::Started,
-        "train",
-        1,
-    );
-    assert!(client.post_run(&bad).unwrap_err().contains("HTTP 400"));
+    assert!(client
+        .post_champion_installed(&ev("bad"))
+        .unwrap_err()
+        .contains("HTTP 400"));
     // Watt behind the client (unknown field) is version skew: spooled, not dropped.
-    let newer = RunEvent::new(
-        "asg-glass",
-        "Squeegee",
-        "newer",
-        RunPhase::Started,
-        "train",
-        1,
-    );
     assert!(matches!(
-        client.post_run(&newer).unwrap(),
+        client.post_champion_installed(&ev("newer")).unwrap(),
         PostOutcome::Spooled(_)
     ));
     assert_eq!(
@@ -1368,8 +1364,8 @@ mod cli {
         let (ok, all, _) = cli(&["--help"], &[]);
         assert!(ok);
         for cmd in [
-            "timeline", "relabel", "audit", "runs", "compare", "status", "plan", "elo", "live",
-            "try", "train", "rollback",
+            "timeline", "relabel", "audit", "runs", "compare", "status", "plan", "elo", "try",
+            "train", "rollback",
         ] {
             assert!(
                 all.contains(&format!("watt-rl {cmd} ")),
@@ -2393,111 +2389,6 @@ mod cli {
         assert_eq!(out.trim(), hist);
         let (ok, _, err) = cli(&["elo", "toy"], &env);
         assert!(ok && err.contains("computed from the ledger"), "{err}");
-    }
-
-    #[test]
-    fn live_prints_the_latest_observation() {
-        use watt_rl_sdk::wire::{
-            CapabilityMode, CapabilityPulse, Direction, DriftPulse, HealthCheck, HealthStatus,
-            LiveObservation, RuntimeMetric, RuntimeReport,
-        };
-        let obs = LiveObservation {
-            since_ms: Some(1_764_547_200_000),
-            capabilities: vec![CapabilityPulse {
-                id: "alert".into(),
-                mode: CapabilityMode::Shadow,
-                armed: false,
-                recent_proposals: 12,
-                outcome_count: 40,
-                mean_reward: Some(0.25),
-                reward_lcb: Some(0.1),
-                arm_ready: false,
-                last_proposed_ms: 0,
-                last_proposal: None,
-            }],
-            runtime: Some(RuntimeReport {
-                sdk_version: "0.9.6".into(),
-                loaded: true,
-                champion_generation: 7,
-                schema_hash: "0x00aa".into(),
-                obs_dim: 3,
-                total_steps: 1234,
-                active_entities: 56,
-                reloads: 2,
-                val_score: Some(0.71),
-                drift: Some(DriftPulse {
-                    samples_observed: 1000,
-                    nan_or_inf_slots: 0,
-                    dropout_slots: 1,
-                    unexpected_active_slots: 0,
-                    sigma_drift_slots: 0,
-                    max_z_score: 3.2,
-                    worst_slot: 2,
-                    tripped_mask: 0,
-                    alarm: false,
-                }),
-                reward_join: None,
-            }),
-            model_card: None,
-            recent_decisions: Vec::new(),
-            metrics: vec![RuntimeMetric {
-                key: "mind.p99_us".into(),
-                label: "p99 latency".into(),
-                value: 410.0,
-                prev_value: Some(395.0),
-                unit: "us".into(),
-                direction: Direction::LowerIsBetter,
-                primary: true,
-                regime: None,
-            }],
-            checks: vec![HealthCheck {
-                name: "mind.drift".into(),
-                status: HealthStatus::Ok,
-                detail: "no slot tripped".into(),
-            }],
-        };
-        obs.validate().unwrap();
-        let body = obs.to_json();
-        let served = body.clone();
-        let mock = Mock::start(Arc::new(move |_m, path, _b, _base| match path {
-            "/v1/projects/toy/live" => json(200, &served),
-            _ => json(404, "{}"),
-        }));
-        let env = [
-            ("WATT_BASE_URL", mock.base.as_str()),
-            ("WATT_API_KEY", "tok"),
-        ];
-        let (ok, out, err) = cli(&["live", "toy", "--json"], &env);
-        assert!(ok, "{err}");
-        assert_eq!(out.trim(), body);
-        let (ok, text, err) = cli(&["live", "toy"], &env);
-        assert!(ok, "{err}");
-        assert!(
-            text.contains("champion_generation: 7") && text.contains("sdk_version: 0.9.6"),
-            "{text}"
-        );
-        assert!(
-            text.contains("max_z_score: 3.2") && text.contains("worst_slot: 2"),
-            "{text}"
-        );
-        assert!(
-            text.contains("capabilities:") && text.contains("alert") && text.contains("shadow"),
-            "{text}"
-        );
-        assert!(
-            text.contains("metrics:") && text.contains("mind.p99_us") && text.contains("410"),
-            "{text}"
-        );
-        assert!(text.contains("lower_is_better"), "{text}");
-        assert!(
-            text.contains("checks:") && text.contains("no slot tripped"),
-            "{text}"
-        );
-        let (ok, _, err) = cli(&["live", "gone"], &env);
-        assert!(
-            !ok && err.contains("gone: no live observation yet"),
-            "{err}"
-        );
     }
 
     #[test]

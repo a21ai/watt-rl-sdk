@@ -1,20 +1,11 @@
 /// Native training workload mode dispatched by `watt-mc` to `watt-train`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TrainMode {
     /// Supervised / offline RL training directly from `WT02` shards (`mode: "wt02"`).
     #[default]
-    #[cfg_attr(feature = "serde", serde(rename = "wt02"))]
     Wt02,
     /// Online PPO against a C-ABI `cdylib` environment (`mode: "ppo-cabi"`).
-    #[cfg_attr(feature = "serde", serde(rename = "ppo-cabi"))]
     PpoCabi,
-    /// LoRA supervised fine-tuning for LLM checkpoints (`mode: "lora-sft"`).
-    #[cfg_attr(feature = "serde", serde(rename = "lora-sft"))]
-    LoraSft,
-    /// Group Relative Policy Optimization (RLVR) for LLM checkpoints (`mode: "grpo"`).
-    #[cfg_attr(feature = "serde", serde(rename = "grpo"))]
-    Grpo,
 }
 
 impl TrainMode {
@@ -24,22 +15,18 @@ impl TrainMode {
         match self {
             Self::Wt02 => "wt02",
             Self::PpoCabi => "ppo-cabi",
-            Self::LoraSft => "lora-sft",
-            Self::Grpo => "grpo",
         }
     }
 }
 
 /// GPU backend preference for `watt-mc`'s first-class RL placer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrainGpuPreference {
     /// `"any"`, `"metal"`, `"cuda"`, or `"vulkan"` (default `"any"`).
     pub backend: String,
     /// Minimum VRAM in GiB (default `1`).
     pub min_vram_gb: u8,
     /// Optional OS constraint for the placer (`"linux"`, `"macos"`; `None` = any).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub os: Option<String>,
 }
 
@@ -57,7 +44,6 @@ impl Default for TrainGpuPreference {
 /// Continuous-head mode for `Wt02TrainConfig` (`v0.9.0`: unifies boolean single-head and CSV
 /// multi-head specifications into one clean typed enum).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ContinuousHeadSpec {
     /// All discrete cross-entropy heads (`"continuous_head": false`).
     #[default]
@@ -74,7 +60,6 @@ pub const WT02_ALL_STREAMS: u16 = u16::MAX;
 
 /// Typed config for `mode: "wt02"` (`watt-train train-wt02`).
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Wt02TrainConfig {
     /// Optional dataset directory (auto-derived from `r2://<project>/manifest.json` if `None`).
     pub datasets_dir: Option<String>,
@@ -94,226 +79,98 @@ pub struct Wt02TrainConfig {
     pub loops: Option<u8>,
     /// Continuous regression head specification (`None` = discrete, `All` = continuous,
     /// `Csv("0,0,1,0")` = per-head multi-head mix).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub continuous_head: ContinuousHeadSpec,
     /// Optional explicit observation width (`obs_dim`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub obs_dim: Option<u32>,
     /// Optional per-head action dimensions CSV (e.g. `"2,2,2,2"` for joint multi-head `train-wt02`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub act_dim: Option<String>,
     /// Optional per-head names CSV (e.g. `"intro,missed_call,alert,spam"`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub head_names: Option<String>,
     /// Optional per-head loss weights CSV (e.g. `"1.0,1.2,1.5,1.0"`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub head_weights: Option<String>,
     /// Optional hex feature schema hash (e.g. `"0x..."`) embedded into the trained `WMD1` footer.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub schema_hash: Option<String>,
     /// Optional AdamW weight decay coefficient (`--weight-decay`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub weight_decay: Option<f32>,
     /// Linearly / cosine anneal learning rate over training epochs (`--anneal-lr`).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub anneal_lr: bool,
     /// Optional Huber loss delta for continuous regression heads (`--huber-delta`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub huber_delta: Option<f32>,
     /// Optional sequence backbone architecture (`--arch`, e.g. `"mingru"`, `"deltanet"`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub arch: Option<String>,
     /// Optional DeltaNet attention head count (`--deltanet-heads`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub deltanet_heads: Option<u32>,
     /// Group training sequences by `tenant_id` with per-tenant recurrent state resets (`--group-by-tenant`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub group_by_tenant: Option<bool>,
     /// Optional positive-class loss weights for binary discrete heads (`--pos-weight`, per-head or scalar).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub pos_weight: Option<Vec<f32>>,
     /// Optional Sparse MoE FFN expert count (`--moe-experts`, `2..=16`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_experts: Option<u32>,
     /// Optional Sparse MoE FFN active top-K experts per token (`--moe-top-k`, `1..=moe_experts`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_top_k: Option<u32>,
     /// Optional 3:1 Hybrid Sliding-Window Attention stride (`--attn-every`, e.g. `4`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub attn_every: Option<u32>,
     /// Optional Sliding-Window Attention KV window length (`--attn-window`, `1..=256`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub attn_window: Option<u32>,
     /// Enable an always-on shared expert alongside routed Sparse MoE experts (`--moe-shared-expert`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_shared_expert: Option<bool>,
     /// Middle-only looped recurrence start layer inclusive (`--loop-start`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub loop_start: Option<u32>,
     /// Middle-only looped recurrence end layer exclusive (`--loop-end`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub loop_end: Option<u32>,
     /// Short Causal Conv1D kernel width (`--short-conv-k`, `2..=8`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub short_conv_k: Option<u32>,
     /// Per-Layer Lookup Embedding vocabulary size (`--ple-vocab`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub ple_vocab: Option<u32>,
     /// Per-Layer Lookup Embedding inner dimension (`--ple-dim`, default `16`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub ple_dim: Option<u32>,
     /// Encoder-Free Tiny Multimodal hMLP input slice width (`--mm-patch-dim`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub mm_patch_dim: Option<u32>,
-    /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     /// Truncated-BPTT window length (`--seq-len`; `None` = trainer default).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub seq_len: Option<u32>,
     /// Carry recurrent state across windows of one entity (`--stateful`).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub stateful: bool,
     /// Per-day exponential recency weight on samples (`--recency-decay`, `0` = off).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub recency_decay: Option<f32>,
     /// Quantile levels for distributional heads as CSV (`--quantiles`, e.g. `"0.1,0.5,0.9"`).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub quantiles: Option<String>,
     /// Self-supervised next-observation auxiliary loss weight (`--ssl-weight`, `0` = off).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub ssl_weight: Option<f32>,
-    /// Universal event-token input (Bitter-Lesson pilot, `v0.10.0`; not yet in watt-train).
-    #[cfg_attr(feature = "serde", serde(default))]
+    /// Universal event-token input (`--event-tokens`).
     pub event_tokens: bool,
-    /// Entity vocabulary for event tokens (`None` = derived from distinct tenants).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub event_v_ent: Option<u32>,
     /// Include the entity term in event tokens (`--event-entity`; default off: depth-1
     /// tenants such as conversations memorize).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub event_entity: Option<bool>,
     /// Self-supervised next-event pretraining as the main loss.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub ssl_next_event: bool,
     /// Learned per-loss weighting (`"uncertainty"`) instead of hand head weights.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub loss_weighting: Option<String>,
-    /// Learned halting (`"pondernet"`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halting: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halt_max_steps: Option<u8>,
-    /// PonderNet KL weight toward the geometric prior (compute penalty).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halt_beta: Option<f32>,
-    /// Train a value-of-deliberation head.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub vod_head: bool,
     /// Per-step CPU latency budget in microseconds for `arch: "auto"` (derived backbone).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub latency_budget_us: Option<u32>,
     /// Validate on exactly the records with `ts_ms >= val_from_ms` (set by the Dataset
     /// builder; `None` = `watt-train`'s newest-fraction rule).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub val_from_ms: Option<i64>,
     /// The project spec (`r2://.../spec-<version>.json`): labels come from its outcomes
     /// (`outcome::evaluate`), heads and losses from their value types. Staged to a local file
     /// by the job runner.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub spec: Option<String>,
     /// Teacher checkpoint (`r2://...`) to distill this (latency-bound) student from.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub distill_from: Option<String>,
     /// Teacher share of the soft targets (`None` = watt-train's 0.5).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub distill_alpha: Option<f32>,
     /// Softmax temperature of the teacher's targets (`None` = 1).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub distill_temp: Option<f32>,
     /// Simulator training (`--sim`): supervised on the tape for every head, then PPO on the
     /// act heads against the spec's published cartridge (resolved by its `simulator` name).
     /// Opt-in: an unpublished cartridge fails the job; Meta's factored config act chooses it
     /// (`pick_sim`) and the lockbox decides.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub sim: Option<bool>,
     /// Train without the act teacher (`--no-act-teacher`): no imitation of the logged
     /// policy's `p_<choice>` fields ([`crate::score::TEACHER_ACT`]). A planner dimension
     /// (teacher on/off, `ConfigFeatures::act_teacher`), never a hand default: the lockbox
     /// decides. `false` (the trainer's default, teacher on) is omitted on the wire.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "std::ops::Not::not")
-    )]
     pub no_act_teacher: bool,
-    #[cfg_attr(feature = "serde", serde(default))]
+    /// Optional incumbent `<champion.wrl6>` path/artifact for warm-start training.
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
     pub out: Option<String>,
@@ -321,10 +178,6 @@ pub struct Wt02TrainConfig {
     pub extra_args: Vec<String>,
     /// Packed sweep (`--candidates`): train each candidate (this config with its overrides
     /// applied) over the same loaded shards. Empty = an ordinary single-model job (omitted).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Vec::is_empty")
-    )]
     pub candidates: Vec<Wt02Overrides>,
 }
 
@@ -332,7 +185,6 @@ crate::field::wire_object! {
     /// One candidate of a packed job ([`Wt02TrainConfig::candidates`]): the job's config with
     /// these knobs replaced. Absent = the job's value; `0`, `""` or `false` clears it (the
     /// `watt-train` default, or off).
-    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct Wt02Overrides ("wt02.candidates") {
         /// Unique in the job, `[A-Za-z0-9_-]{1,64}`. Names the candidate's artifacts
         /// (`candidate-<name>.wrl6`, `eval-<name>.json` = its training summary,
@@ -353,8 +205,6 @@ crate::field::wire_object! {
         seq_len: Option<u32>,
         event_tokens: Option<bool>,
         deltanet_heads: Option<u32>,
-        halting: Option<String>,
-        vod_head: Option<bool>,
         distill_from: Option<String>,
         latency_budget_us: Option<u32>,
         sim: Option<bool>,
@@ -459,8 +309,6 @@ knobs!(
     seq_len,
     event_tokens,
     deltanet_heads,
-    halting,
-    vod_head,
     distill_from,
     latency_budget_us,
     sim,
@@ -486,304 +334,76 @@ impl Default for Wt02TrainConfig {
 
 /// Typed config for `mode: "ppo-cabi"`.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PpoCabiTrainConfig {
     pub lib: String,
     pub prefix: String,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub rounds: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub steps_per_round: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub loops: Option<u8>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub hidden: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub layers: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub lr: Option<f32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub num_envs: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub horizon: Option<u32>,
     /// Optional KL divergence penalty coefficient against the warm-start policy (`init_from`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub kl_coef: Option<f32>,
     /// Optional incumbent `<champion.wrl6>` path/URL for Stage-2 PPO warm-start & KL anchoring.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub init_from: Option<String>,
     /// Linearly anneal learning rate over PPO updates.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub anneal_lr: bool,
     /// Linearly anneal entropy bonus coefficient over PPO updates.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub anneal_ent_coef: bool,
     /// Use DreamerV3 41-bin Symlog TwoHot distributional critic (`--symlog-critic`).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub symlog_critic: bool,
     /// Optional hybrid discrete + continuous Gaussian action head spec (`--act-spec`, e.g. `"d:4,c:1,c:1"`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub act_spec: Option<String>,
     /// Optional sequence backbone architecture (`--arch`, e.g. `"mingru"`, `"deltanet"`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub arch: Option<String>,
     /// Optional DeltaNet attention head count (`--deltanet-heads`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub deltanet_heads: Option<u32>,
     /// Optional Sparse MoE FFN expert count (`--moe-experts`, `2..=16`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_experts: Option<u32>,
     /// Optional Sparse MoE FFN top-K active experts (`--moe-top-k`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_top_k: Option<u32>,
-    /// Optional 3:1 Hybrid Sliding-Window Attention layer stride (`--attn-every`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub attn_every: Option<u32>,
     /// Optional Sliding-Window Attention KV window length (`--attn-window`, `1..=256`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub attn_window: Option<u32>,
     /// Enable an always-on shared expert alongside routed Sparse MoE experts (`--moe-shared-expert`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub moe_shared_expert: Option<bool>,
     /// Middle-only looped recurrence start layer inclusive (`--loop-start`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub loop_start: Option<u32>,
     /// Middle-only looped recurrence end layer exclusive (`--loop-end`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub loop_end: Option<u32>,
-    /// Short Causal Conv1D kernel width (`--short-conv-k`, `2..=8`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub short_conv_k: Option<u32>,
     /// Per-Layer Lookup Embedding vocabulary size (`--ple-vocab`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub ple_vocab: Option<u32>,
     /// Per-Layer Lookup Embedding inner dimension (`--ple-dim`, default `16`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub ple_dim: Option<u32>,
     /// Encoder-Free Tiny Multimodal hMLP input slice width (`--mm-patch-dim`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub mm_patch_dim: Option<u32>,
     /// Optional number of critic-only warmup updates before policy updates begin.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub critic_warmup_updates: Option<u32>,
-    /// Universal event-token input (Bitter-Lesson pilot, `v0.10.0`; not yet in watt-train).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub event_tokens: bool,
-    /// Entity vocabulary for event tokens (`None` = derived from distinct tenants).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub event_v_ent: Option<u32>,
-    /// Self-supervised next-event pretraining as the main loss.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub ssl_next_event: bool,
-    /// Learned per-loss weighting (`"uncertainty"`) instead of hand head weights.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub loss_weighting: Option<String>,
-    /// Learned halting (`"pondernet"`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halting: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halt_max_steps: Option<u8>,
-    /// PonderNet KL weight toward the geometric prior (compute penalty).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub halt_beta: Option<f32>,
-    /// Train a value-of-deliberation head.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub vod_head: bool,
-    /// Per-step CPU latency budget in microseconds for `arch: "auto"` (derived backbone).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub latency_budget_us: Option<u32>,
-    /// Self-play opponent pool (R2 key of the pool JSONL).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub selfplay_pool: Option<String>,
     /// Optional Ed25519 hex signature of the C-ABI library (`lib`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub lib_sig: Option<String>,
     /// Optional Ed25519 hex public key corresponding to `lib_sig`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub lib_pubkey: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub out: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub eval_out: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub extra_args: Vec<String>,
-}
-
-/// Typed config for `mode: "lora-sft"`.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LoraSftTrainConfig {
-    pub base_model: String,
-    pub rank: Option<u16>,
-    pub alpha: Option<f32>,
-    pub epochs: Option<u32>,
-    pub lr: Option<f32>,
-    /// Optional cap on optimizer steps (cleanly stops at `N` steps, writes artifacts, exits 0).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub max_steps: Option<u32>,
-    /// Optional maximum token sequence length (`--max-seq-len`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub max_seq_len: Option<u32>,
-    /// Optional gradient accumulation steps.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub grad_accum: Option<u32>,
-    /// Optional deterministic dataset shuffle seed.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub shuffle_seed: Option<u64>,
-    /// Optional number of leading samples to skip (resume/streaming cursor).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub skip_samples: Option<u64>,
-    pub out: Option<String>,
-    /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for warm-start chaining.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub init_adapter_url: Option<String>,
-    pub extra_args: Vec<String>,
-}
-
-/// Typed config for `mode: "grpo"`.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct GrpoTrainConfig {
-    pub base_model: String,
-    pub rank: Option<u16>,
-    pub alpha: Option<f32>,
-    pub epochs: Option<u32>,
-    pub lr: Option<f32>,
-    pub group_size: Option<u32>,
-    /// Optional cap on optimizer steps (cleanly stops at `N` steps, writes artifacts, exits 0).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub max_steps: Option<u32>,
-    /// Optional maximum token sequence length (`--max-seq-len`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub max_seq_len: Option<u32>,
-    /// Optional gradient accumulation steps.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub grad_accum: Option<u32>,
-    /// Optional deterministic dataset shuffle seed.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub shuffle_seed: Option<u64>,
-    /// Optional number of leading samples to skip (resume/streaming cursor).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub skip_samples: Option<u64>,
-    pub out: Option<String>,
-    /// Optional prior LoRA adapter URL (`r2://...` or `https://...`) for SFT -> GRPO or
-    /// Gen-N -> Gen-N+1 continuous GRPO chaining.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub init_adapter_url: Option<String>,
     pub extra_args: Vec<String>,
 }
 
 /// First-class `POST /v1/train/jobs` request payload (zero external deps, `#![forbid(unsafe_code)]`).
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrainJobSpec {
     pub name: String,
     pub mode: TrainMode,
     pub dataset_manifest_url: Option<String>,
     pub wt02: Option<Wt02TrainConfig>,
     pub ppo_cabi: Option<PpoCabiTrainConfig>,
-    pub lora_sft: Option<LoraSftTrainConfig>,
-    pub grpo: Option<GrpoTrainConfig>,
     pub artifact_paths: Vec<String>,
     /// GPU placement (`None` = no GPU requirement: Mission Control adds no `--device`).
     pub gpu: Option<TrainGpuPreference>,
     pub timeout_secs: u64,
     /// The project's capability manifest; watt-client attaches it to every submission so
     /// Mission Control upserts the project's model and capabilities.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub capability_manifest: Option<crate::control::CapabilityManifest>,
 }
 
@@ -834,60 +454,6 @@ impl TrainJobSpec {
             artifact_paths,
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
-            ..Self::default()
-        }
-    }
-
-    /// Build a `mode: "lora-sft"` training spec (e.g. `Qwen/Qwen3.5-0.8B`).
-    #[must_use]
-    pub fn lora_sft(
-        name: impl Into<String>,
-        dataset_manifest_url: impl Into<String>,
-        cfg: LoraSftTrainConfig,
-    ) -> Self {
-        let out = cfg
-            .out
-            .clone()
-            .unwrap_or_else(|| "adapter_model.safetensors".to_string());
-        Self {
-            name: name.into(),
-            mode: TrainMode::LoraSft,
-            dataset_manifest_url: Some(dataset_manifest_url.into()),
-            lora_sft: Some(cfg),
-            artifact_paths: vec![out],
-            gpu: Some(TrainGpuPreference {
-                backend: "any".to_string(),
-                min_vram_gb: 4,
-                os: None,
-            }),
-            timeout_secs: 3600,
-            ..Self::default()
-        }
-    }
-
-    /// Build a `mode: "grpo"` RLVR training spec (e.g. `Qwen/Qwen3.5-0.8B`).
-    #[must_use]
-    pub fn grpo(
-        name: impl Into<String>,
-        dataset_manifest_url: impl Into<String>,
-        cfg: GrpoTrainConfig,
-    ) -> Self {
-        let out = cfg
-            .out
-            .clone()
-            .unwrap_or_else(|| "adapter_model.safetensors".to_string());
-        Self {
-            name: name.into(),
-            mode: TrainMode::Grpo,
-            dataset_manifest_url: Some(dataset_manifest_url.into()),
-            grpo: Some(cfg),
-            artifact_paths: vec![out],
-            gpu: Some(TrainGpuPreference {
-                backend: "any".to_string(),
-                min_vram_gb: 8,
-                os: None,
-            }),
-            timeout_secs: 3600,
             ..Self::default()
         }
     }

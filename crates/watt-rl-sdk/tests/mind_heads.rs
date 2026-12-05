@@ -244,7 +244,6 @@ impl Reference {
             tenant_id: tenant,
             dt_s,
             emb_i8: None,
-            fuse: &[],
         };
         let mut scratch = vec![0.0f32; 8];
         let mut raw = Vec::new();
@@ -539,35 +538,6 @@ fn temperature_one_equals_none_and_scales_logits() {
     .is_err());
 }
 
-/// `memory = "hier"` tensors and metadata: a group tier of width `hg`, a global tier of width
-/// `hb` (`0` = none), fusion weights scaled by `fuse`.
-fn hier(hg: usize, hb: usize, fuse: f32) -> (Vec<Tensor>, Vec<(String, String)>) {
-    let mut t = Vec::new();
-    let mut m = vec![(key::MEMORY.to_string(), key::MEMORY_HIER.to_string())];
-    for (tier, n, seed) in [(key::GROUP, hg, 30), (key::GLOBAL, hb, 40)] {
-        m.push((key::tier_hidden(tier), n.to_string()));
-        if n == 0 {
-            continue;
-        }
-        m.push((key::tier_layers(tier), "1".into()));
-        t.push((
-            key::tier_enc_weight(tier),
-            vec![OBS, n],
-            w(OBS * n, 0.8, seed),
-        ));
-        t.push((key::tier_enc_bias(tier), vec![n], w(n, 0.2, seed + 1)));
-        let mw = w(3 * n * n, 0.5, seed + 2);
-        t.push((key::tier_mingru_weight(tier), vec![n, 3 * n], mw));
-        t.push((
-            key::tier_mingru_bias(tier),
-            vec![3 * n],
-            w(3 * n, 0.1, seed + 3),
-        ));
-        t.push((key::fuse_weight(tier), vec![n, H], w(n * H, fuse, seed + 4)));
-    }
-    (t, m)
-}
-
 /// Every head's cached outputs for `e` (alert P, amount, reply scores) as bits.
 fn bits(mind: &Mind, e: u64) -> Option<Vec<u32>> {
     let mut out = [0.0f32; CHOICES];
@@ -578,124 +548,85 @@ fn bits(mind: &Mind, e: u64) -> Option<Vec<u32>> {
 }
 
 #[test]
-fn hierarchical_memory_fuses_previous_tier_outputs() {
+fn observe_global_is_a_noop() {
     let sp = spec(&[], Scope::Entity);
     let plain = Mind::new(&sp, &sp, &champion(&[], &[]), 64).unwrap();
-    // `memory = "entity"` is the default spelled out.
-    let entity_meta = [(key::MEMORY.to_string(), key::MEMORY_ENTITY.to_string())];
-    let entity = Mind::new(&sp, &sp, &champion(&[], &entity_meta), 64).unwrap();
-    // Zero fusion weights: tiers step but add nothing, so every output is the plain one.
-    let (t0, m0) = hier(4, 3, 0.0);
-    let zero = Mind::new(&sp, &sp, &champion(&t0, &m0), 64).unwrap();
-    let (t, m) = hier(4, 3, 1.5);
-    let hier = Mind::new(&sp, &sp, &champion(&t, &m), 64).unwrap();
-    let (tg, mg) = hier_group_only();
-    let group_only = Mind::new(&sp, &sp, &champion(&tg, &mg), 64).unwrap();
-    let mut differs = 0;
-    for i in 0..60 {
-        let mut r = row(i);
-        r.global = i % 6 == 5;
-        r.group = (i % 7 != 3).then_some(r.group.unwrap());
-        for m in [&plain, &entity, &zero, &hier, &group_only] {
-            m.observe(&r).unwrap();
-        }
-        if r.global {
-            // Global events step only the global tier: no entity state appears.
-            assert!(hier.p(ALERT, 1000).is_none());
-            continue;
-        }
-        let e = r.entity;
-        let want = bits(&plain, e).unwrap();
-        assert_eq!(bits(&entity, e).unwrap(), want, "memory=entity at {i}");
-        assert_eq!(bits(&zero, e).unwrap(), want, "zero fusion at {i}");
-        if i == 0 {
-            // The first event: no group or global output yet, so the fused terms are zero.
-            assert_eq!(bits(&hier, e).unwrap(), want);
-            assert_eq!(bits(&group_only, e).unwrap(), want);
-        }
-        differs += usize::from(bits(&hier, e).unwrap() != want);
-    }
-    assert!(differs > 40, "fusion moved {differs} reads");
-    // Without a global tier, observe_global (and a global event through observe) is a no-op.
-    let before = bits(&group_only, 0).unwrap();
+    plain.observe(&row(0)).unwrap();
+    let before = bits(&plain, 0).unwrap();
     let mut g = row(0);
-    group_only.observe_global(&g).unwrap();
-    g.global = true;
-    group_only.observe(&g).unwrap();
     plain.observe_global(&g).unwrap();
-    assert_eq!(bits(&group_only, 0).unwrap(), before);
+    g.global = true;
+    plain.observe(&g).unwrap();
+    assert_eq!(bits(&plain, 0).unwrap(), before);
 }
 
 /// `score_candidates` equals observing each candidate on a fresh replay of the entity's
-/// history, and leaves every state as it was (entity, group and global tiers): plain and
-/// hierarchical champions.
+/// history, and leaves every state as it was.
 #[test]
 fn score_candidates_steps_a_scratch_copy() {
     let sp = spec(&[], Scope::Entity);
-    let (t, m) = hier(4, 3, 1.5);
-    for bytes in [champion(&[], &[]), champion(&t, &m)] {
-        let history: Vec<Row> = (0..40)
-            .map(|i| Row {
-                global: i % 6 == 5,
-                ..row(i)
-            })
-            .collect();
-        let replay = || {
-            let m = Mind::new(&sp, &sp, &bytes, 64).unwrap();
-            for r in &history {
-                m.observe(r).unwrap();
-            }
-            m
-        };
-        let (scored, untouched) = (replay(), replay());
-        let e = 2u64;
-        // A candidate's own entity is ignored: it is stepped as `e`'s next event.
-        let cands: Vec<Row> = (0..4u64)
-            .map(|k| Row {
-                entity: 999,
-                group: Some(100 + k % 2),
-                ts: 50_000 + k as i64,
-                x: [k as f32, -1.0, 0.5],
-                ..row(0)
-            })
-            .collect();
-        let mut out = [0.0f32; 4];
-        assert_eq!(
-            scored.score_candidates(e, &cands, ALERT, &mut out).unwrap(),
-            4
-        );
-        for (k, c) in cands.iter().enumerate() {
-            let copy = replay();
-            copy.observe(&Row { entity: e, ..*c }).unwrap();
-            assert_eq!(copy.p(ALERT, e).unwrap().to_bits(), out[k].to_bits(), "{k}");
+    let bytes = champion(&[], &[]);
+    let history: Vec<Row> = (0..40)
+        .map(|i| Row {
+            global: i % 6 == 5,
+            ..row(i)
+        })
+        .collect();
+    let replay = || {
+        let m = Mind::new(&sp, &sp, &bytes, 64).unwrap();
+        for r in &history {
+            m.observe(r).unwrap();
         }
-        // An unseen entity scores from a fresh state, and no state is created for it.
-        let mut one = [0.0f32];
-        scored
-            .score_candidates(77, &cands[..1], AMOUNT, &mut one)
-            .unwrap();
-        let fresh = replay();
-        fresh
-            .observe(&Row {
-                entity: 77,
-                ..cands[0]
-            })
-            .unwrap();
-        assert_eq!(fresh.p(AMOUNT, 77).unwrap().to_bits(), one[0].to_bits());
-        assert!(
-            scored.p(ALERT, 77).is_none(),
-            "no state for an unseen entity"
-        );
-        // An act head is refused.
-        assert!(scored
-            .score_candidates(e, &cands, Head(2), &mut out)
-            .is_err());
-        // Nothing moved: every later read equals a Mind that never scored.
-        for r in (40..80).map(row) {
-            scored.observe(&r).unwrap();
-            untouched.observe(&r).unwrap();
-            assert_eq!(bits(&scored, r.entity), bits(&untouched, r.entity));
-        }
+        m
+    };
+    let (scored, untouched) = (replay(), replay());
+    let e = 2u64;
+    // A candidate's own entity is ignored: it is stepped as `e`'s next event.
+    let cands: Vec<Row> = (0..4u64)
+        .map(|k| Row {
+            entity: 999,
+            group: Some(100 + k % 2),
+            ts: 50_000 + k as i64,
+            x: [k as f32, -1.0, 0.5],
+            ..row(0)
+        })
+        .collect();
+    let mut out = [0.0f32; 4];
+    assert_eq!(
+        scored.score_candidates(e, &cands, ALERT, &mut out).unwrap(),
+        4
+    );
+    for (k, c) in cands.iter().enumerate() {
+        let copy = replay();
+        copy.observe(&Row { entity: e, ..*c }).unwrap();
+        assert_eq!(copy.p(ALERT, e).unwrap().to_bits(), out[k].to_bits(), "{k}");
+    }
+    // An unseen entity scores from a fresh state, and no state is created for it.
+    let mut one = [0.0f32];
+    scored
+        .score_candidates(77, &cands[..1], AMOUNT, &mut one)
+        .unwrap();
+    let fresh = replay();
+    fresh
+        .observe(&Row {
+            entity: 77,
+            ..cands[0]
+        })
+        .unwrap();
+    assert_eq!(fresh.p(AMOUNT, 77).unwrap().to_bits(), one[0].to_bits());
+    assert!(
+        scored.p(ALERT, 77).is_none(),
+        "no state for an unseen entity"
+    );
+    // An act head is refused.
+    assert!(scored
+        .score_candidates(e, &cands, Head(2), &mut out)
+        .is_err());
+    // Nothing moved: every later read equals a Mind that never scored.
+    for r in (40..80).map(row) {
+        scored.observe(&r).unwrap();
+        untouched.observe(&r).unwrap();
+        assert_eq!(bits(&scored, r.entity), bits(&untouched, r.entity));
     }
 }
 
@@ -762,80 +693,13 @@ fn rank_propose_scores_each_offer_on_its_own_stream() {
     assert!(rank_propose::<Row>(&mind, None, &offers, Head(2), eps, &mut a).is_err());
 }
 
-fn hier_group_only() -> (Vec<Tensor>, Vec<(String, String)>) {
-    hier(4, 0, 1.5)
-}
-
-#[test]
-fn malformed_memory_is_rejected() {
-    let sp = spec(&[], Scope::Entity);
-    let load = |t: &[Tensor], m: &[(String, String)]| Mind::new(&sp, &sp, &champion(t, m), 8);
-    let (t, m) = hier(4, 3, 1.0);
-    assert!(load(&t, &m).is_ok());
-    let set = |m: &[(String, String)], k: String, v: &str| {
-        let mut m = m.to_vec();
-        m.retain(|x| x.0 != k);
-        m.push((k, v.to_string()));
-        m
-    };
-    let err = |t: &[Tensor], m: &[(String, String)]| match load(t, m) {
-        Ok(_) => panic!("accepted"),
-        Err(e) => e.to_string(),
-    };
-    // The retired per-head scope, with or without hier.
-    let e = err(&t, &set(&m, key::RETIRED_SCOPE.to_string() + "2", "global"));
-    assert!(e.contains("retired"), "{e}");
-    assert!(err(
-        &[],
-        &[(key::RETIRED_SCOPE.to_string() + "2", "group".into())]
-    )
-    .contains("retired"));
-    // Bad shapes.
-    let mut bad = t.clone();
-    bad[0] = (
-        key::tier_enc_weight(key::GROUP),
-        vec![OBS + 1, 4],
-        w((OBS + 1) * 4, 1.0, 1),
-    );
-    err(&bad, &m);
-    let mut bad = t.clone();
-    let i = bad
-        .iter()
-        .position(|x| x.0 == key::fuse_weight(key::GLOBAL))
-        .unwrap();
-    bad[i] = (
-        key::fuse_weight(key::GLOBAL),
-        vec![3, H + 1],
-        w(3 * (H + 1), 1.0, 1),
-    );
-    err(&bad, &m);
-    // global.hidden = 0 with global tensors left over.
-    let e = err(&t, &set(&m, key::tier_hidden(key::GLOBAL), "0"));
-    assert!(e.contains("no global tier"), "{e}");
-    let (tg, mg) = hier_group_only();
-    let mut stray = tg.clone();
-    stray.push((key::fuse_weight(key::GLOBAL), vec![3, H], w(3 * H, 1.0, 1)));
-    err(&stray, &mg);
-    // Layers other than 1, missing group tier, unknown memory, tier keys without hier.
-    err(&t, &set(&m, key::tier_layers(key::GROUP), "2"));
-    err(&t, &set(&m, key::tier_layers(key::GLOBAL), "2"));
-    err(&t, &set(&m, key::tier_hidden(key::GROUP), "0"));
-    err(&t, &set(&m, key::MEMORY.to_string(), "flat"));
-    err(&t, &set(&m, key::MEMORY.to_string(), key::MEMORY_ENTITY));
-    err(&tg[..1], &[]);
-}
-
 #[test]
 fn hot_path_with_every_extension_does_not_allocate() {
     assert_installed();
     let mut extra = q_tensors(true);
     extra.push((key::temperature(0), vec![1], vec![1.7]));
     extra.push((key::temperature(2), vec![1], vec![0.8]));
-    let mut meta = quantile_meta(key::MONOTONE_CUMSOFTPLUS);
-    let (t, m) = hier(4, 3, 1.0);
-    extra.extend(t);
-    meta.extend(m);
-    // 64 states: 4 group slots per shard against 997 group ids, so the group map churns.
+    let meta = quantile_meta(key::MONOTONE_CUMSOFTPLUS);
     let mind = Mind::new(
         &spec(&LEVELS, Scope::Group),
         &spec(&LEVELS, Scope::Group),
@@ -918,33 +782,6 @@ fn act_mask_makes_decision_outputs_independent_of_the_choice() {
     // Kind B is no decision event of any act: `b` is read as usual.
     assert!(matches!(row(3).kind, Kind::B));
     assert_ne!(run(-2.0, 3), run(3.5, 3));
-}
-
-#[test]
-fn act_mask_skips_global_records_and_feeds_the_group_tier() {
-    let sp = spec(&[], Scope::Entity);
-    let (t, mut m) = hier(5, 4, 1.0);
-    m.extend(mask_meta());
-    let bytes = champion(&t, &m);
-    let after = |first: Row| {
-        let mind = Mind::new(&sp, &sp, &bytes, 64).unwrap();
-        mind.observe(&first).unwrap();
-        let r = Row {
-            entity: 9,
-            ..row(3)
-        };
-        mind.observe(&r).unwrap();
-        bits(&mind, 9)
-    };
-    // A global kind-A record is not masked: its `b` changes what later entities read.
-    let global = |b| Row {
-        global: true,
-        ..with_choice(1, b)
-    };
-    assert_ne!(after(global(-2.0)), after(global(3.5)));
-    // An entity's kind-A record is masked everywhere, its group tier input included.
-    let ent = |b| with_choice(1, b);
-    assert_eq!(after(ent(-2.0)), after(ent(3.5)));
 }
 
 #[test]

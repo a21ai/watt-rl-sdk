@@ -177,7 +177,7 @@ impl ContentStore {
     /// shard files and `split_def`. Sealing the same content again is a no-op; a different
     /// manifest already at that key is an error (a sealed lockbox never changes).
     ///
-    /// Returns the manifest and its [`ArtifactRef`] (kind `lockbox`) for `EvalReport.lockbox`.
+    /// Returns the manifest and its [`ArtifactRef`] (kind `lockbox`).
     /// With `remove_local`, the local shard files are deleted once every shard is confirmed in
     /// R2 at its size (R2 is the only full copy).
     ///

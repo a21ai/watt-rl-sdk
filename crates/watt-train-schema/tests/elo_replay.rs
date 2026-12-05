@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use watt_train_schema::control::{elo_history, elo_timeline, parse_ledger_rows, LedgerRow};
+use watt_train_schema::control::{elo_history, parse_ledger_rows, LedgerRow};
 use watt_train_schema::view::{project_view, ProjectView};
 
 fn rows() -> Vec<LedgerRow> {
@@ -24,14 +24,12 @@ fn models(rows: &[LedgerRow]) -> Vec<(String, String)> {
 }
 
 #[test]
-fn the_view_reproduces_the_old_timeline_and_chain_exactly() {
+fn the_view_reproduces_the_old_chain_exactly() {
     let rows = rows();
     let golden: Vec<&str> = include_str!("fixtures/elo_replay.golden").lines().collect();
     let pm = models(&rows);
     assert_eq!(golden.len(), 2 * pm.len());
     for (i, (p, m)) in pm.iter().enumerate() {
-        let t = elo_timeline(p, m, &rows, None, 9_999_999_999_999);
-        assert_eq!(t.to_json(), golden[2 * i], "{p}/{m} timeline");
         let h = elo_history(p, m, &rows);
         assert_eq!(h.to_json(), golden[2 * i + 1], "{p}/{m} elo_history");
 
@@ -39,15 +37,6 @@ fn the_view_reproduces_the_old_timeline_and_chain_exactly() {
         assert_eq!(v.history, h, "{p}/{m}: the view's chain is elo_history");
         assert_eq!(v.elo, h.latest().map(|x| x.elo));
         assert_eq!(ProjectView::from_json(&v.to_json()).unwrap(), v);
-        // Every judged row's gate entry carries its timeline dot, bit for bit.
-        let gate_elo: Vec<f64> = v
-            .gates
-            .iter()
-            .flat_map(|g| &g.heads)
-            .filter_map(|h| h.chained_elo)
-            .collect();
-        let dots: Vec<f64> = t.experiments.iter().map(|e| e.chained_elo).collect();
-        assert_eq!(gate_elo, dots, "{p}/{m} gate Elo vs timeline dots");
         for head in &v.heads {
             assert_eq!(
                 head.chained_elo,

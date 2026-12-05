@@ -44,25 +44,6 @@ fn json_round_trips_every_mode() {
     let back = TrainJobSpec::from_json(&ppo.to_json()).unwrap();
     assert_eq!(back.ppo_cabi, ppo.ppo_cabi);
     assert_eq!(back.to_json(), ppo.to_json());
-
-    let lora = TrainJobSpec::lora_sft(
-        "clip",
-        "r2://clip/manifest.json",
-        LoraSftTrainConfig {
-            base_model: "qwen".into(),
-            ..Default::default()
-        },
-    );
-    assert_eq!(TrainJobSpec::from_json(&lora.to_json()).unwrap(), lora);
-    let grpo = TrainJobSpec::grpo(
-        "quant",
-        "r2://quant/manifest.json",
-        GrpoTrainConfig {
-            base_model: "qwen".into(),
-            ..Default::default()
-        },
-    );
-    assert_eq!(TrainJobSpec::from_json(&grpo.to_json()).unwrap(), grpo);
 }
 
 #[test]
@@ -96,11 +77,6 @@ fn unknown_fields_are_rejected_at_every_level() {
             "ppo_cabi",
             "kl",
         ),
-        (
-            r#"{"mode":"grpo","grpo":{"base_model":"q","kl_beta":0.1}}"#,
-            "grpo",
-            "kl_beta",
-        ),
         (r#"{"mode":"wt02","gpu":{"vram":8}}"#, "gpu", "vram"),
     ] {
         let e = TrainJobSpec::from_json(body).unwrap_err();
@@ -132,8 +108,6 @@ fn mission_control_aliases_and_value_shapes_parse() {
     assert_eq!(c.head_names.as_deref(), Some("buy,price"));
     assert_eq!(c.continuous_head, ContinuousHeadSpec::All);
     assert_eq!(c.pos_weight.as_deref(), Some(&[2.0, 1.5][..]));
-    let lora = TrainJobSpec::from_json(r#"{"mode":"lora_sft","lora_sft":{"base_model":"q"}}"#);
-    assert_eq!(lora.unwrap().mode, TrainMode::LoraSft);
 }
 
 #[test]
@@ -180,24 +154,6 @@ fn cli_args_match_mission_control_mapping() {
         "lib_pubkey maps to --pubkey: {joined}"
     );
     assert!(joined.contains("--out candidate.wrl6"));
-
-    let grpo = TrainJobSpec::grpo(
-        "q",
-        "r2://quant/manifest.json",
-        GrpoTrainConfig {
-            base_model: "qwen".into(),
-            ..Default::default()
-        },
-    );
-    let joined = grpo.to_cli_args().unwrap().join(" ");
-    assert!(
-        joined.starts_with("--datasets /datasets/quant --base-model qwen"),
-        "{joined}"
-    );
-    assert!(
-        joined.ends_with("--out adapter.safetensors --eval-out eval.json --device gpu"),
-        "{joined}"
-    );
 }
 
 #[test]
@@ -244,15 +200,6 @@ fn validate_refuses_fields_watt_train_lacks() {
     ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-
-    // ppo-cabi still refuses conv and hybrid attention.
-    let mut ppo = TrainJobSpec::ppo_cabi("s", ppo_cfg());
-    let p = ppo.ppo_cabi.as_mut().unwrap();
-    p.short_conv_k = Some(4);
-    p.attn_every = Some(2);
-    let e = ppo.validate().unwrap_err();
-    assert_eq!(e.context, "ppo_cabi");
-    assert!(e.message.contains("attn_every, short_conv_k"), "{e}");
 }
 
 #[test]
@@ -288,8 +235,6 @@ fn every_struct_field_has_one_table_row() {
     for (fields, n) in [
         (Wt02TrainConfig::FIELDS, Wt02TrainConfig::FIELDS.len()),
         (PpoCabiTrainConfig::FIELDS, PpoCabiTrainConfig::FIELDS.len()),
-        (LoraSftTrainConfig::FIELDS, LoraSftTrainConfig::FIELDS.len()),
-        (GrpoTrainConfig::FIELDS, GrpoTrainConfig::FIELDS.len()),
     ] {
         let mut keys: Vec<_> = fields.iter().map(|f| f.key).collect();
         keys.sort_unstable();
@@ -327,23 +272,6 @@ fn gpu_is_optional_and_drives_device() {
     assert_eq!(wt02_job().artifacts(), ["candidate.wrl6", "eval.json"]);
 }
 
-#[test]
-fn init_adapter_urls_follow_mission_controls_url_rule() {
-    let mut cfg = GrpoTrainConfig {
-        base_model: "qwen".into(),
-        ..Default::default()
-    };
-    cfg.init_adapter_url = Some("https://r2.example/a.safetensors?X-Sig=1&X-Exp=2".into());
-    let job = TrainJobSpec::grpo("q", "r2://quant/manifest.json", cfg.clone());
-    let args = job.to_cli_args().unwrap();
-    let i = args.iter().position(|a| a == "--init-adapter").unwrap();
-    assert!(args[i + 1].contains("&X-Exp"));
-    cfg.init_adapter_url = Some("https://r2.example/../etc".into());
-    assert!(TrainJobSpec::grpo("q", "r2://quant/manifest.json", cfg)
-        .validate()
-        .is_err());
-}
-
 mod control_plane {
     use crate::control::*;
 
@@ -362,19 +290,9 @@ mod control_plane {
                 metric: Some("turn_roc_auc".into()),
                 direction: Direction::HigherIsBetter,
                 anchor: 0.5,
-                ceiling: Some(1.0),
                 primary: true,
-                decided_by: Some("parser OR old 6-head".into()),
                 mode: CapabilityMode::Shadow,
-                live_status: Some(LiveStatus::Shadow),
             }],
-            outcome: Some(OutcomeSpec {
-                name: "booked_measures".into(),
-                metric: "booked_per_lead".into(),
-                direction: Direction::HigherIsBetter,
-                unit: "ratio".into(),
-                horizon_secs: 14 * 86_400,
-            }),
         }
     }
 
@@ -427,12 +345,6 @@ mod control_plane {
         let mut dup = m.clone();
         dup.capabilities.push(dup.capabilities[0].clone());
         assert!(dup.validate().is_err());
-        let mut no_horizon = m.clone();
-        no_horizon.outcome.as_mut().unwrap().horizon_secs = 0;
-        assert_eq!(
-            no_horizon.validate().unwrap_err().field,
-            "outcome.horizon_secs"
-        );
     }
 
     #[test]
@@ -462,58 +374,11 @@ mod control_plane {
 
     #[test]
     fn failed_rows_carry_a_reason_class_and_only_they_do() {
-        // Real failure reasons from the ledger and job logs.
-        for (text, class) in [
-            ("CUDA_ERROR_NO_DEVICE", ReasonClass::Infra),
-            (
-                "train: driver error: cuda_error_no_device (no GPU on node)",
-                ReasonClass::Infra,
-            ),
-            (
-                "CUDA out of memory. Tried to allocate 2.00 GiB",
-                ReasonClass::Infra,
-            ),
-            ("pod OOMKilled", ReasonClass::Infra),
-            ("R2 presign failed: 403", ReasonClass::Infra),
-            ("dataset download timed out after 600s", ReasonClass::Infra),
-            ("instance preempted", ReasonClass::Infra),
-            ("agent lost heartbeat", ReasonClass::Infra),
-            ("No space left on device", ReasonClass::Infra),
-            (
-                "--spec obs_dim 28 != tape feature width 23",
-                ReasonClass::Data,
-            ),
-            ("schema_hash 00ab != dataset 00cd", ReasonClass::Data),
-            ("lockbox manifest not found", ReasonClass::Data),
-            ("champion has 3 heads, the spec 2", ReasonClass::Model),
-            ("loss diverged at epoch 3", ReasonClass::Model),
-            ("NaN loss at step 1200", ReasonClass::Model),
-            ("eval error: head 2", ReasonClass::Model),
-            (
-                "no-change: the planned job equals the incumbent",
-                ReasonClass::Unknown,
-            ),
-            ("watt-train exited with status 1", ReasonClass::Unknown),
-            // Whole words only: no `oom` in `room`, no `nan` in `financial`.
-            ("no room for the financial head", ReasonClass::Unknown),
-            ("", ReasonClass::Unknown),
-        ] {
-            assert_eq!(classify_failure(text), class, "{text}");
-        }
         let mut f = promoted(1, 1, 0.8, "x");
         (f.verdict, f.score) = (Some(Verdict::Failed), None);
         f.reason = Some("CUDA_ERROR_NO_DEVICE".into());
         assert!(!f.to_json().contains("reason_class"), "omitted when unset");
-        f.reason_class = Some(classify_failure("CUDA_ERROR_NO_DEVICE"));
-        for (text, class) in [
-            ("cancelled by operator", ReasonClass::Cancelled),
-            ("job canceled: sweep stopped", ReasonClass::Cancelled),
-            ("timed out after 7200s", ReasonClass::Infra),
-            ("ended without an eval", ReasonClass::Infra), // #72: the platform's
-            ("diverged: loss NaN at step 40", ReasonClass::Model),
-        ] {
-            assert_eq!(classify_failure(text), class, "{text}");
-        }
+        f.reason_class = Some(ReasonClass::Infra);
         assert!(f.validate().is_ok());
         assert!(f.to_json().contains(r#""reason_class":"infra""#));
         assert_eq!(parse_ledger_rows(&f.to_json()).unwrap()[0], f);
@@ -674,10 +539,6 @@ mod control_plane {
         rows.push(on("spend", promoted(6, 8, 0.99, a)));
         let h = elo_history("asg-glass", "Squeegee", &rows);
         assert!((h.points[5].elo - p4).abs() < 1e-9);
-        // The timeline replays the same rule.
-        let t = elo_timeline("asg-glass", "Squeegee", &rows, None, 100_000);
-        let last = t.champion_steps.last().unwrap();
-        assert!((last.chained_elo - p4).abs() < 1e-9);
         assert_eq!(EloHistory::from_json(&h.to_json()).unwrap(), h);
 
         // Wire: the row validates, round-trips and keeps old ids when unset.
@@ -695,82 +556,7 @@ mod control_plane {
     }
 
     #[test]
-    fn project_view_and_metrics_fold_events_and_ledger() {
-        let mut row = promoted(1, 1, 0.9606, "asg-glass/measure_alert@aaaaaaaa");
-        row.live_baseline = Some(0.71);
-        let mut hb = LiveObservation::new(Some(1_799_000_000_000));
-        hb.runtime = Some(RuntimeReport {
-            sdk_version: "0.9.8".into(),
-            loaded: true,
-            champion_generation: 1,
-            schema_hash: "0x0000000000000051".into(),
-            obs_dim: 204,
-            total_steps: 1234,
-            active_entities: 17,
-            reloads: 2,
-            val_score: Some(0.96),
-            drift: Some(DriftPulse {
-                samples_observed: 500,
-                nan_or_inf_slots: 0,
-                dropout_slots: 0,
-                unexpected_active_slots: 0,
-                sigma_drift_slots: 1,
-                max_z_score: 6.5,
-                worst_slot: 28,
-                tripped_mask: 1 << 28,
-                alarm: true,
-            }),
-            reward_join: Some(RewardJoinPulse {
-                decisions_logged: 100,
-                rewards_joined: 80,
-                joined_rate: 0.8,
-            }),
-        });
-        hb.metrics = vec![RuntimeMetric {
-            key: "revenue.forecast_mape".into(),
-            label: "Revenue forecast MAPE".into(),
-            value: 0.12,
-            prev_value: Some(0.14),
-            unit: "ratio".into(),
-            direction: Direction::LowerIsBetter,
-            primary: false,
-            regime: None,
-        }];
-        hb.checks = vec![HealthCheck {
-            name: "runtime.feature_drift".into(),
-            status: HealthStatus::Fail,
-            detail: "1 slot tripped".into(),
-        }];
-        hb.capabilities = vec![CapabilityPulse {
-            id: "measure_alert".into(),
-            mode: CapabilityMode::Shadow,
-            armed: false,
-            recent_proposals: 3,
-            outcome_count: 40,
-            mean_reward: Some(0.2),
-            reward_lcb: Some(0.05),
-            arm_ready: false,
-            last_proposed_ms: 1_799_999_000_000,
-            last_proposal: Some("text customer".into()),
-        }];
-        let mut eval = EvalReport::new(
-            "asg-glass",
-            "Squeegee",
-            "gen1-eval",
-            EvalKind::Lockbox,
-            1_800_000_000_000,
-        );
-        eval.rows = vec![row.clone()];
-        eval.observed = Some(hb.clone());
-        eval.validate().unwrap();
-        assert_eq!(EvalReport::from_json(&eval.to_json()).unwrap(), eval);
-        let mut over = eval.clone();
-        over.observed.as_mut().unwrap().checks = vec![hb.checks[0].clone(); MAX_CHECKS + 1];
-        assert_eq!(over.validate().unwrap_err().field, "checks");
-        let mut foreign = eval.clone();
-        foreign.rows[0].project = "quant".into();
-        assert_eq!(foreign.validate().unwrap_err().field, "rows");
-
+    fn champion_installed_validates_and_round_trips() {
         let mut champ = ChampionInstalled::new(
             "asg-glass",
             "Squeegee",
@@ -779,140 +565,21 @@ mod control_plane {
             1_800_000_100_000,
         );
         champ.host = Some("aspen-006".into());
-        champ.validate().unwrap();
-        assert_eq!(
-            ChampionInstalled::from_json(&champ.to_json()).unwrap(),
-            champ
-        );
-
-        let flip = CapabilityModeChanged {
-            schema: WIRE_SCHEMA_VERSION,
-            ts_ms: 1_800_000_200_000,
-            project: "asg-glass".into(),
-            model: "Squeegee".into(),
-            capability: "measure_alert".into(),
-            write_flag: Some("ENABLE_MEASURE_ALERT_SMS".into()),
-            from_mode: Some(CapabilityMode::Shadow),
-            to_mode: CapabilityMode::Armed,
-            armed: true,
-            from_live_status: Some(LiveStatus::Shadow),
-            to_live_status: Some(LiveStatus::Live),
-            actor: Some("harrison".into()),
-            reason: None,
-        };
-        flip.validate().unwrap();
-        let mut run = RunEvent::new(
-            "asg-glass",
-            "Squeegee",
-            "job-7",
-            RunPhase::Finished,
-            "train",
-            1_799_999_000_000,
-        );
-        run.validate().unwrap();
-        run.config = Some(crate::TrainJobSpec::wt02_default("asg-glass", 1).to_json());
-        run.manifest = Some(manifest());
-        run.artifacts = vec![ArtifactRef {
+        champ.artifact = Some(ArtifactRef {
             bucket: None,
             key: blob_key("abababababababababababababababababababababababababababababababab"),
             sha256: "abababababababababababababababababababababababababababababababab".into(),
             bytes: 1024,
             kind: ArtifactKind::Model,
-        }];
-        let mut local = run.clone();
-        local.artifacts[0].key = "/Users/x/candidate.wrl6".into();
+        });
+        champ.validate().unwrap();
+        assert_eq!(
+            ChampionInstalled::from_json(&champ.to_json()).unwrap(),
+            champ
+        );
+        let mut local = champ.clone();
+        local.artifact.as_mut().unwrap().key = "/Users/x/candidate.wrl6".into();
         assert_eq!(local.validate().unwrap_err().field, "key");
-        run.validate().unwrap();
-        let mut bad_cfg = run.clone();
-        bad_cfg.config = Some(r#"{"mode":"wt02","wt02":{"hiddn":1}}"#.into());
-        assert_eq!(bad_cfg.validate().unwrap_err().field, "hiddn");
-        assert_eq!(RunEvent::from_json(&run.to_json()).unwrap(), run);
-
-        let m = manifest();
-        let rows = [row];
-        let flips = [flip];
-        let v = project_view(
-            "asg-glass",
-            "Squeegee",
-            &ProjectInputs {
-                manifest: Some(&m),
-                last_eval: Some(&eval),
-                champion: Some(&champ),
-                mode_changes: &flips,
-                rows: &rows,
-            },
-        );
-        assert_eq!(v.serving_generation, Some(1));
-        assert_eq!((v.experiments, v.runs), (1, Some(1)));
-        let mut first = rows[0].clone();
-        first.job_id = Some("job-1".into());
-        let mut same_job = first.clone();
-        same_job.capability = "other_head".into();
-        let mut other_job = first.clone();
-        other_job.job_id = Some("job-2".into());
-        let mut failed = first.clone();
-        failed.job_id = None;
-        failed.run_id = Some("job-job-2".into());
-        failed.verdict = Some(Verdict::Failed);
-        let three = [first, same_job, other_job, failed];
-        let counted = project_view(
-            "asg-glass",
-            "Squeegee",
-            &ProjectInputs {
-                rows: &three,
-                ..ProjectInputs::default()
-            },
-        );
-        assert_eq!(
-            (counted.experiments, counted.runs, counted.promoted),
-            (4, Some(2), 2),
-            "rows per head, runs per job"
-        );
-        assert_eq!(
-            v.champion_sha256.as_deref(),
-            Some("abababababababababababababababababababababababababababababababab")
-        );
-        assert_eq!(
-            v.capabilities[0].mode,
-            CapabilityMode::Armed,
-            "latest flip wins"
-        );
-        assert!(v.capabilities[0].armed);
-        assert_eq!(
-            (v.generation, v.generation_name.as_str()),
-            (1, "Squeegee Gen 1")
-        );
-        let c = &v.capabilities[0];
-        assert_eq!(c.beats_live_path, Some(true));
-        assert_eq!(c.outcome_count, 40);
-        assert!(c.primary);
-        assert_eq!(ProjectView::from_json(&v.to_json()).unwrap(), v);
-
-        let text = render_metrics(&[v]);
-        assert_eq!(text.matches("# HELP ").count(), 29);
-        assert!(text.contains(
-            "# HELP watt_rl_runs_total Distinct training jobs in the ledger.
-# TYPE watt_rl_runs_total counter
-"
-        ));
-        assert!(text.contains("watt_rl_capability_armed{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 1
-"));
-        assert!(text.contains("# TYPE watt_rl_project_elo gauge"));
-        assert!(text.contains(
-            "watt_rl_capability_lockbox_score{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 0.9606"
-        ));
-        assert!(text.contains("watt_rl_capability_beats_live_path{"));
-        assert!(text
-            .contains("watt_rl_drift_tripped_slots{project=\"asg-glass\",model=\"Squeegee\"} 1"));
-        assert!(text.contains(
-            "watt_rl_metric{project=\"asg-glass\",model=\"Squeegee\",key=\"revenue.forecast_mape\"} 0.12"
-        ));
-        assert!(text.contains("watt_rl_check_status{project=\"asg-glass\",model=\"Squeegee\",check=\"runtime.feature_drift\"} 2"));
-        assert!(text.contains("watt_rl_last_eval_timestamp_seconds{project=\"asg-glass\",model=\"Squeegee\"} 1800000000"));
-        assert!(
-            text.contains("watt_rl_serving_generation{project=\"asg-glass\",model=\"Squeegee\"} 1")
-        );
-        assert!(!text.contains("heartbeat"));
     }
 
     #[test]
@@ -1029,15 +696,8 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
     ] {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
-    // SSL next-event trains (watt-train 01ec3ab2); halting needs loops >= 2 (`REQUIRES`).
+    // SSL next-event trains (watt-train 01ec3ab2).
     job.wt02.as_mut().unwrap().ssl_next_event = true;
-    job.wt02.as_mut().unwrap().halting = Some("pondernet".into());
-    let e = job.validate().unwrap_err();
-    assert!(
-        e.message.contains("halting") && !e.message.contains("ssl_next_event"),
-        "{e}"
-    );
-    job.wt02.as_mut().unwrap().loops = Some(2);
     job.validate().unwrap();
     // Event tokens and the multimodal tail are exclusive.
     let mut mm = wt02_job();
@@ -1186,70 +846,6 @@ mod meta_optimizer {
 
     fn ranked_feature() -> ConfigFeatures {
         features_from_job(&crate::TrainJobSpec::wt02_default("p", 1), Some(1_000_000))
-    }
-}
-
-mod asg_endpoint_contract {
-    use crate::control::*;
-
-    #[test]
-    fn proposals_eval_samples_and_dashboard_keys() {
-        assert!(is_dashboard_key("measure_alert.would_alert_rate"));
-        assert!(is_dashboard_key("llm.health"));
-        for bad in ["feature_drift", "LLM.health", "a..b", "a.b-c", ""] {
-            assert!(!is_dashboard_key(bad), "{bad:?}");
-        }
-        let mut obs = LiveObservation::new(None);
-        obs.checks.push(HealthCheck {
-            name: "feature_drift".into(),
-            status: HealthStatus::Ok,
-            detail: String::new(),
-        });
-        assert_eq!(obs.validate().unwrap_err().field, "checks.name");
-
-        let mut p = ProposalEvent {
-            schema: WIRE_SCHEMA_VERSION,
-            ts_ms: 1,
-            project: "asg-glass".into(),
-            model: "Squeegee".into(),
-            capability: "measure_alert".into(),
-            proposal_id: "conv-9:alert".into(),
-            entity_ref: Some("conv-9".into()),
-            summary: "Text customer to book a measure".into(),
-            payload: Some("{\"channel\":\"sms\"}".into()),
-            policy_score: Some(0.82),
-            decision_seq: Some(77),
-            mode: CapabilityMode::Shadow,
-        };
-        p.validate().unwrap();
-        assert_eq!(ProposalEvent::from_json(&p.to_json()).unwrap(), p);
-        p.payload = Some("x".repeat(MAX_PROPOSAL_PAYLOAD + 1));
-        assert_eq!(p.validate().unwrap_err().field, "payload");
-
-        let o = ProposalOutcomeEvent {
-            schema: WIRE_SCHEMA_VERSION,
-            ts_ms: 2,
-            project: "asg-glass".into(),
-            model: "Squeegee".into(),
-            capability: "measure_alert".into(),
-            proposal_id: "conv-9:alert".into(),
-            label: Some("approve".into()),
-            reward: Some(1.0),
-            reviewer: Some("ops".into()),
-        };
-        o.validate().unwrap();
-
-        let row = EvalSample {
-            capability: "measure_alert".into(),
-            entity_ref: "conv-9".into(),
-            customer: Some("Acme".into()),
-            prediction: 0.91,
-            label: Some(1.0),
-            baseline: Some(0.0),
-            comparison: Some("model_only".into()),
-            review_url: Some("https://asg.example/review/conv-9".into()),
-        };
-        assert_eq!(EvalSample::from_json(&row.to_json()).unwrap(), row);
     }
 }
 
@@ -1713,34 +1309,6 @@ mod plan {
             planned.iter().any(|p| p.features.hidden > f0.hidden),
             "a larger candidate"
         );
-        assert!(!f0.halting, "halting starts off");
-        // Halting needs loops >= 2 (`REQUIRES`): at the base's loops 1 the arm turns loops on
-        // at the table's minimum, a distinct job.
-        assert!(f0.loops.unwrap_or(1) < 2);
-        let min = super::canonical::halting_loops_min();
-        let halt = planned
-            .iter()
-            .find(|p| p.features.halting)
-            .expect("halting on");
-        let hc = halt.job.wt02.as_ref().unwrap();
-        assert_eq!(
-            (hc.halting.as_deref(), hc.vod_head, hc.loops),
-            (Some("pondernet"), true, Some(min))
-        );
-        // A base above the minimum keeps its loops.
-        let mut looped = base.clone();
-        looped.wt02.as_mut().unwrap().loops = Some(4);
-        let planned_looped = plan(&looped, &[], Some(&d));
-        let halt = planned_looped
-            .iter()
-            .find(|p| p.features.halting)
-            .expect("halting on");
-        assert_eq!(halt.job.wt02.as_ref().unwrap().loops, Some(4));
-        let mut bad = base.clone();
-        let bc = bad.wt02.as_mut().unwrap();
-        bc.arch = Some("mingru".into());
-        bc.halting = Some("pondernet".into());
-        assert_eq!(bad.validate().unwrap_err().field, "halting");
         let curve: Vec<CurvePoint> = (0..100)
             .map(|e| CurvePoint {
                 epoch: e,
@@ -2340,7 +1908,6 @@ mod packed {
         let c = job.wt02.as_mut().unwrap();
         (c.out, c.eval_out) = (None, None);
         c.moe_experts = Some(4);
-        // `c13-moe`'s halting needs loops >= 2 (`REQUIRES`).
         c.loops = Some(2);
         let a = Wt02Overrides {
             hidden: Some(128),
@@ -2349,7 +1916,6 @@ mod packed {
         let b = Wt02Overrides {
             arch: Some("deltanet".into()),
             moe_experts: Some(0),
-            halting: Some("pondernet".into()),
             ..named("c13-moe")
         };
         c.candidates = vec![a, b];
@@ -2362,7 +1928,7 @@ mod packed {
         let job = two();
         let json = job.to_json();
         assert!(
-            json.contains(r#""candidates":[{"name":"c0","hidden":128},{"name":"c13-moe","arch":"deltanet","moe_experts":0,"halting":"pondernet"}]"#),
+            json.contains(r#""candidates":[{"name":"c0","hidden":128},{"name":"c13-moe","arch":"deltanet","moe_experts":0}]"#),
             "{json}"
         );
         assert_eq!(TrainJobSpec::from_json(&json).unwrap(), job);
@@ -2388,10 +1954,7 @@ mod packed {
             (cs[0].name.as_str(), a.hidden, a.moe_experts),
             ("p#c0", Some(128), Some(4))
         );
-        assert_eq!(
-            (b.arch.as_deref(), b.moe_experts, b.halting.as_deref()),
-            (Some("deltanet"), None, Some("pondernet"))
-        );
+        assert_eq!((b.arch.as_deref(), b.moe_experts), (Some("deltanet"), None));
         assert_eq!(
             (b.out.as_deref(), b.eval_out.as_deref()),
             (Some("candidate-c13-moe.wrl6"), Some("eval-c13-moe.json"))
@@ -2646,45 +2209,6 @@ mod packed {
     const GOLDEN_BASE_JOB: &str = r#"{"name":"asg-glass-0123456789abcdef","mode":"wt02","dataset_manifest_url":"r2://asg-glass/datasets/0123456789abcdef/manifest.json","wt02":{"obs_dim":204,"act_dim":"2,2,2,2","head_names":"alert,intro,missed_call,spam","schema_hash":"255","hidden":224,"layers":4,"epochs":14,"lr":0.0018,"batch_size":256,"event_tokens":true,"ssl_next_event":true,"loss_weighting":"uncertainty","latency_budget_us":50000,"val_from_ms":5,"spec":"r2://blobs/sha256/spec","arch":"deltanet","deltanet_heads":7,"attn_every":4,"attn_window":64,"group_by_tenant":true,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
 }
 
-/// watt-meta's real failed reasons (2026-12-04) land in the class ops expects.
-#[test]
-fn classify_failure_on_watt_meta_reasons() {
-    use crate::control::{classify_failure, ReasonClass::*};
-    for (reason, class) in [
-        ("failed: --spec obs_dim 28 != tape feature width 23", Data),
-        ("failed: --arch auto sizes SWA and MoE itself: drop --moe-experts / --moe-top-k / --attn-every / --attn-window, or set them with --arch deltanet", Data),
-        ("failed: watt-train exited with status 1", Unknown),
-        // #76: `--sim` drawn for a spec without a simulator is the config's.
-        ("failed: --sim: the spec declares no simulator", Data),
-        ("failed: eval in job: watt-train eval exited 1: Error: champion has 3 heads, the spec 2", Model),
-        ("failed: read --candidates candidates.json (No such file or directory (os error 2))", Infra),
-        ("open watt-gpu device: no GPU found (adapters: ); and by CUDA: CUDA init: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")", Infra),
-        ("failed: eval in job: fetch champion: GET `https://acct.r2.cloudflarestorage.com/watt-rl-datasets/watt-meta-meta/?X-Amz-Expires=1`", Infra),
-        ("no-change: ", Unknown),
-        (
-            "failed: parse --spec spec.json: SchemaError { ctx: \"spec\", field: \"explore_eps\", message: \"unknown field\" }",
-            Data,
-        ),
-        // #78: a reader rejecting a newer writer's eval key is version skew, the platform's.
-        ("failed: eval in job: job_eval.json: outcomes[0].origins: eval.rolling_origin.candidate_is: unknown field", Infra),
-        ("failed: eval.json: SchemaError { ctx: \"eval.outcome\", field: \"ess\", message: \"unknown field\" }", Infra),
-        ("failed: parse --spec spec.json: unknown field `explore_eps`", Data),
-        // #72: Mission Control's watchdog and lifecycle reasons are the platform's.
-        ("failed: idle watchdog: no events for 1800s", Infra),
-        ("failed: ended without an eval", Infra),
-        // The macOS GPU watchdog, as the trainer prints it.
-        // Captured from a real job (the trainer's last `Error:` line, prefix stripped by MC).
-        ("a command buffer failed: Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity) (the macOS GPU watchdog: WATT_GPU_MAX_BUFFER_MS bounds a command buffer's GPU time, 50 ms now)", Infra),
-        ("watt-gpu: a command buffer estimated at 139 ms was stopped by the GPU watchdog; command buffers are bounded to 50 ms from now on (WATT_GPU_MAX_BUFFER_MS)", Infra),
-        // #68: decide's nothing-judged reasons are not a failure (nor unknown).
-        ("no outcome has 20+ labelled lockbox rows", NotJudged),
-        ("failed: no outcome judged (each needs 20+ labelled lockbox rows and a champion or live score)", NotJudged),
-        ("turn: not judged: champion trained on the lockbox (3 labelled rows precede its training cutoff)", NotJudged),
-    ] {
-        assert_eq!(classify_failure(reason), class, "{reason}");
-    }
-}
-
 /// Presigned R2 URLs in failed reasons lose their query; bare signature values are masked.
 #[test]
 fn redact_reason_strips_presigned_secrets() {
@@ -2867,33 +2391,6 @@ fn ledger_row_chooser_round_trips_and_is_omitted_when_unset() {
     );
 }
 
-/// A failed Meta proposal rides on the sweep's rows as `meta_error` (omitted when unset, so old
-/// rows keep their ids), only beside `chooser = heuristic`: the slot the heuristic filled.
-#[test]
-fn ledger_row_meta_error_round_trips_beside_a_heuristic_chooser_only() {
-    use crate::control::{Direction, LedgerKind, LedgerRow, Verdict};
-    let mut r = LedgerRow::new(LedgerKind::Experiment, "watt-meta", "Meta", "margin");
-    (r.generation, r.experiment_seq, r.verdict) = (Some(1), Some(1), Some(Verdict::Held));
-    (r.score, r.baseline, r.direction) = (Some(0.6), Some(0.5), Some(Direction::HigherIsBetter));
-    r.validate().unwrap();
-    let id = r.compute_row_id();
-    assert!(!r.to_json().contains("meta_error"));
-    r.chooser = Some("heuristic".into());
-    r.meta_error = Some("model has no run in the ledger".into());
-    r.validate().unwrap();
-    let back = LedgerRow::from_json(&r.to_json()).unwrap();
-    assert_eq!(back.meta_error, r.meta_error);
-    r.meta_error = None;
-    r.chooser = None;
-    assert_eq!(r.compute_row_id(), id);
-    for chooser in [None, Some("meta")] {
-        r.chooser = chooser.map(String::from);
-        r.meta_error = Some("x".into());
-        let e = r.validate().unwrap_err().to_string();
-        assert!(e.contains("meta_error"), "{e}");
-    }
-}
-
 /// `empty()` is generated from the field table: every field unset, and Wt02's `Default` and the
 /// `TrainJobSpec` constructors are built over it (wire output pinned).
 #[test]
@@ -2905,12 +2402,6 @@ fn empty_configs_and_job_constructors_pin_their_json() {
         r#"{"stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"}"#
     );
     assert_eq!(PpoCabiTrainConfig::empty(), PpoCabiTrainConfig::default());
-    assert_eq!(LoraSftTrainConfig::empty(), LoraSftTrainConfig::default());
-    assert_eq!(GrpoTrainConfig::empty(), GrpoTrainConfig::default());
-    assert_eq!(
-        TrainJobSpec::grpo("n", "r2://x", GrpoTrainConfig::empty()).to_json(),
-        r#"{"name":"n","mode":"grpo","dataset_manifest_url":"r2://x","grpo":{"base_model":""},"artifact_paths":["adapter_model.safetensors"],"gpu":{"backend":"any","min_vram_gb":8},"timeout_secs":3600}"#
-    );
     let ppo = TrainJobSpec::ppo_cabi("n", PpoCabiTrainConfig::empty());
     assert_eq!(
         (ppo.wt02, ppo.dataset_manifest_url, ppo.timeout_secs),
@@ -2953,18 +2444,15 @@ fn a_not_judged_held_row_omits_its_score_and_stays_off_the_elo_chain() {
 mod canonical {
     use super::plan::dataset;
     use crate::meta::*;
-    use crate::{backbone_reads, Need, TrainJobSpec, Wt02TrainConfig, BACKBONES};
+    use crate::{backbone_reads, TrainJobSpec, Wt02TrainConfig, BACKBONES};
 
-    /// `job` sets no field, and passes no flag, its backbone does not read, and breaks no
-    /// `REQUIRES` rule (each checked: halting with loops < 2 or on MinGRU, VoD without halting,
-    /// sim off MinGRU): it validates.
+    /// `job` sets no field, and passes no flag, its backbone does not read, and meets
+    /// `sim` constraints (`sim` trains MinGRU): it validates.
     pub(super) fn assert_reads_only(job: &TrainJobSpec) {
         let c = job.wt02.as_ref().expect("a wt02 job");
         let arch = c.arch.as_deref();
         assert_eq!(c.unread(arch), Vec::<&str>::new(), "{}: {arch:?}", job.name);
-        for r in crate::REQUIRES {
-            assert!(!r.broken(c), "{}: {r:?}", job.name);
-        }
+        c.check_constraints().unwrap();
         job.validate().unwrap();
         let args = job.to_cli_args().unwrap();
         for f in Wt02TrainConfig::FIELDS {
@@ -2992,11 +2480,9 @@ mod canonical {
                     (Some(4), Some(2), Some(2), Some(64));
                 (c.hidden, c.layers, c.deltanet_heads) = (Some(128), Some(3), Some(2));
                 c.ssl_weight = Some(0.1);
-                c.halting = Some("pondernet".into());
-                c.vod_head = true;
                 c.loops = loops;
                 out.push(j.clone());
-                // And trained in the simulator (sim needs MinGRU, halting DeltaNet).
+                // And trained in the simulator (sim needs MinGRU).
                 j.wt02.as_mut().unwrap().sim = Some(true);
                 out.push(j);
             }
@@ -3005,9 +2491,8 @@ mod canonical {
     }
 
     /// train-wt02's dispatch, pinned: an unset arch is `mingru` (hidden, layers, `ssl_weight`;
-    /// no DeltaNet field); `auto` reads halting/VoD but not hidden, layers, heads, MoE or SWA;
-    /// `deltanet` refuses `ssl_weight`; `validate` refuses a stated arch with a field it does
-    /// not read.
+    /// no DeltaNet field); `auto` does not read hidden, layers, heads, MoE or SWA; `deltanet`
+    /// refuses `ssl_weight`; `validate` refuses a stated arch with a field it does not read.
     #[test]
     fn backbones_follow_train_wt02() {
         let reads = |arch: Option<&str>, key| backbone_reads(arch, key);
@@ -3015,25 +2500,11 @@ mod canonical {
             for key in ["hidden", "layers", "ssl_weight"] {
                 assert!(reads(arch, key), "{arch:?} reads {key}");
             }
-            for key in [
-                "deltanet_heads",
-                "moe_experts",
-                "attn_every",
-                "halting",
-                "vod_head",
-            ] {
+            for key in ["deltanet_heads", "moe_experts", "attn_every"] {
                 assert!(!reads(arch, key), "{arch:?} drops {key}");
             }
         }
-        for key in [
-            "halting",
-            "halt_max_steps",
-            "halt_beta",
-            "vod_head",
-            "loop_start",
-        ] {
-            assert!(reads(Some("auto"), key), "auto reads {key}");
-        }
+        assert!(reads(Some("auto"), "loop_start"), "auto reads loop_start");
         for key in [
             "hidden",
             "layers",
@@ -3046,13 +2517,7 @@ mod canonical {
         ] {
             assert!(!reads(Some("auto"), key), "auto drops {key}");
         }
-        for key in [
-            "hidden",
-            "layers",
-            "deltanet_heads",
-            "moe_experts",
-            "halting",
-        ] {
+        for key in ["hidden", "layers", "deltanet_heads", "moe_experts"] {
             assert!(reads(Some("deltanet"), key), "deltanet reads {key}");
         }
         assert!(!reads(Some("deltanet"), "ssl_weight"));
@@ -3065,14 +2530,14 @@ mod canonical {
             let c = j.wt02.as_mut().unwrap();
             (c.hidden, c.layers, c.ssl_weight, c.deltanet_heads) =
                 (Some(128), Some(3), Some(0.1), Some(2));
-            (c.halting, c.vod_head, c.loops) = (Some("pondernet".into()), true, Some(2));
+            c.loops = Some(2);
             c.moe_experts = Some(4);
             j
         };
         let canon = |arch: Option<&str>| {
             let mut j = base();
             j.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
+            canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
             j.wt02.unwrap()
         };
@@ -3081,15 +2546,8 @@ mod canonical {
             (u.hidden, u.layers, u.ssl_weight),
             (Some(128), Some(3), Some(0.1))
         );
-        assert_eq!(
-            (u.deltanet_heads, u.moe_experts, u.halting),
-            (None, None, None)
-        );
+        assert_eq!((u.deltanet_heads, u.moe_experts), (None, None));
         let a = canon(Some("auto"));
-        assert_eq!(
-            (a.halting.as_deref(), a.vod_head),
-            (Some("pondernet"), true)
-        );
         assert_eq!((a.hidden, a.layers, a.deltanet_heads), (None, None, None));
         assert_eq!(
             (a.moe_experts, a.attn_every, a.ssl_weight),
@@ -3121,103 +2579,18 @@ mod canonical {
         }
     }
 
-    /// The loops minimum halting needs, read from `REQUIRES`.
-    pub(in crate::tests) fn halting_loops_min() -> u8 {
-        crate::REQUIRES
-            .iter()
-            .find_map(|r| match r.needs {
-                Need::AtLeast {
-                    key: "loops", min, ..
-                } if r.key == "halting" => u8::try_from(min).ok(),
-                _ => None,
-            })
-            .unwrap()
-    }
-
-    /// train-wt02's refusals, pinned (`REQUIRES`): halting needs loops >= 2 (unset is 1) and a
-    /// DeltaNet arch, the VoD head needs halting, sim needs MinGRU. `validate` refuses them;
-    /// the canonicaliser turns each need on at its minimum, transitively, never lowering one.
+    /// `sim` trains MinGRU: refused under DeltaNet/auto by hand; a free arch switches to MinGRU
+    /// and drops the DeltaNet fields; a binding arch drops `sim`.
     #[test]
-    fn prerequisites_turn_on_at_their_table_minimum() {
-        let min = halting_loops_min();
-        let job = |arch: &str, loops: Option<u8>, halting: bool, vod: bool| {
-            let mut j = TrainJobSpec::wt02_default("p", 0);
-            let c = j.wt02.as_mut().unwrap();
-            (c.arch, c.loops, c.vod_head) = (Some(arch.into()), loops, vod);
-            c.halting = halting.then(|| "pondernet".to_string());
-            (c.halt_max_steps, c.halt_beta) = (Some(4), Some(0.01));
-            (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
-            j
-        };
+    fn sim_requires_mingru() {
         for arch in ["deltanet", "auto"] {
-            for loops in [None, Some(1)] {
-                // Halting alone, and the VoD head alone (it turns halting on, which turns
-                // loops on): both refused by hand, both enabled by the planner.
-                for (halting, vod) in [(true, false), (false, true), (true, true)] {
-                    let hand = job(arch, loops, halting, vod);
-                    let e = hand.validate().unwrap_err();
-                    assert!(matches!(e.field.as_str(), "halting" | "vod_head"), "{e}");
-                    for binding_arch in [false, true] {
-                        let mut j = hand.clone();
-                        canonicalise(&mut j, binding_arch, Available { simulator: true }).unwrap();
-                        let c = j.wt02.as_ref().unwrap();
-                        assert_eq!(
-                            (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
-                            (Some(arch), Some("pondernet"), Some(min), vod),
-                            "{arch} {loops:?} {halting} {vod} {binding_arch}"
-                        );
-                        j.validate().unwrap();
-                    }
-                }
-            }
-            // Above the minimum: never lowered.
-            let mut j = job(arch, Some(4), false, true);
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
-            assert_eq!(j.wt02.as_ref().unwrap().loops, Some(4));
-            // Met: kept as is.
-            let mut kept = job(arch, Some(min), true, true);
-            let _ = canonicalise(&mut kept, true, Available { simulator: true });
-            assert_eq!(kept.to_json(), job(arch, Some(min), true, true).to_json());
-        }
-        // Under `mingru` (stated or unset) halting is refused; a binding arch drops it with its
-        // fields and the VoD head, loops untouched; a free arch (a planner arm) moves to the
-        // first DeltaNet arch the table allows.
-        for arch in [Some("mingru"), None] {
-            let mut hand = job("x", Some(1), true, true);
-            hand.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
-            assert_eq!(hand.validate().unwrap_err().field, "halting");
-            let mut j = hand.clone();
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
-            let c = j.wt02.as_ref().unwrap();
-            assert_eq!(
-                (
-                    c.halting.as_deref(),
-                    c.halt_max_steps,
-                    c.halt_beta,
-                    c.vod_head,
-                    c.loops
-                ),
-                (None, None, None, false, Some(1))
-            );
-            j.validate().unwrap();
-            let mut j = hand.clone();
-            canonicalise(&mut j, false, Available { simulator: true }).unwrap();
-            let c = j.wt02.as_ref().unwrap();
-            assert_eq!(
-                (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
-                (Some("deltanet"), Some("pondernet"), Some(min), true)
-            );
-            j.validate().unwrap();
-        }
-        // sim needs MinGRU: refused under DeltaNet by hand; a free arch moves to MinGRU and
-        // drops the DeltaNet fields; a binding one drops sim.
-        for arch in ["deltanet", "auto"] {
-            let mut hand = job(arch, Some(2), false, false);
+            let mut hand = TrainJobSpec::wt02_default("p", 0);
             let c = hand.wt02.as_mut().unwrap();
+            (c.arch, c.hidden, c.layers, c.ssl_weight) = (Some(arch.into()), None, None, None);
             (c.sim, c.loop_start) = (Some(true), Some(1));
             assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
             let mut j = hand.clone();
-            canonicalise(&mut j, false, Available { simulator: true }).unwrap();
+            canonicalise(&mut j, false, Available { simulator: true });
             assert_reads_only(&j);
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
@@ -3225,49 +2598,10 @@ mod canonical {
                 (Some("mingru"), Some(true), None)
             );
             let mut j = hand.clone();
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
+            canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
             assert_eq!(j.wt02.as_ref().unwrap().sim, None);
         }
-        // halting and sim cannot both hold (their arch sets do not intersect): refused by hand,
-        // a conflict for a free arch, and a binding arch keeps the one it can carry.
-        for arch in ["mingru", "deltanet"] {
-            let mut hand = job(arch, Some(2), true, true);
-            hand.wt02.as_mut().unwrap().sim = Some(true);
-            assert!(hand.validate().is_err());
-            let mut j = hand.clone();
-            assert!(
-                canonicalise(&mut j, false, Available { simulator: true }).is_err(),
-                "{arch}"
-            );
-            let mut j = hand.clone();
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
-            assert_reads_only(&j);
-            let c = j.wt02.as_ref().unwrap();
-            assert_eq!(c.sim.is_some(), arch == "mingru");
-            assert_eq!(c.halting.is_some(), arch == "deltanet");
-        }
-    }
-
-    /// Every need's minimum is a value its field takes, in every table that has the field, and
-    /// meets the need.
-    #[test]
-    fn every_requires_minimum_parses_and_meets_its_need() {
-        use crate::{Fields, PpoCabiTrainConfig};
-        fn check(c: &mut impl Fields) {
-            for r in crate::REQUIRES {
-                let ok = match r.needs {
-                    Need::Set { key, on } => c.set_cli(key, on),
-                    Need::AtLeast { key, min, .. } => c.set_cli(key, Some(&min.to_string())),
-                    Need::OneOf { key, values, .. } => values
-                        .iter()
-                        .all(|v| c.set_cli(key, Some(v)) && r.needs.met(c)),
-                };
-                assert!(ok && r.needs.met(c), "{r:?}");
-            }
-        }
-        check(&mut Wt02TrainConfig::empty());
-        check(&mut PpoCabiTrainConfig::empty());
     }
 
     /// ppo-cabi's own backbones (`PPO_CABI_BACKBONES`): `mingru` (also unset) and `deltanet`;
@@ -3298,7 +2632,7 @@ mod canonical {
         );
         for arch in [None, Some("mingru")] {
             let mut j = job(arch);
-            let _ = canonicalise(&mut j, true, Available { simulator: true });
+            canonicalise(&mut j, true, Available { simulator: true });
             let c = j.ppo_cabi.as_ref().unwrap();
             assert_eq!(
                 (c.moe_experts, c.moe_top_k, c.deltanet_heads, c.attn_window),
@@ -3307,72 +2641,8 @@ mod canonical {
             j.validate().unwrap();
         }
         let mut j = job(Some("deltanet"));
-        let _ = canonicalise(&mut j, true, Available { simulator: true });
+        canonicalise(&mut j, true, Available { simulator: true });
         assert_eq!(j.to_json(), job(Some("deltanet")).to_json());
-    }
-
-    /// The halting arm is a candidate on every base that can train it: on a loops-1 DeltaNet
-    /// or `auto` base with loops at the table minimum, on a `mingru` base as `deltanet`
-    /// (the first arch the table allows); never the base, and every slot policy reaches it.
-    /// On a `sim` base it conflicts and collapses into the base.
-    #[test]
-    fn the_halting_arm_is_a_distinct_reachable_candidate() {
-        let d = dataset();
-        let min = halting_loops_min();
-        for arch in ["deltanet", "auto", "mingru"] {
-            for loops in [None, Some(1)] {
-                let mut inc = base_job(&d, Some(50_000));
-                let c = inc.wt02.as_mut().unwrap();
-                (c.arch, c.loops) = (Some(arch.into()), loops);
-                let _ = canonicalise(&mut inc, true, Available { simulator: true });
-                let plan = plan_with(&inc, &[], Some(&d), PlanInputs::default());
-                let halt = plan
-                    .iter()
-                    .find(|p| p.job.wt02.as_ref().unwrap().halting.is_some())
-                    .unwrap_or_else(|| panic!("{arch} {loops:?}: a halting candidate"));
-                let c = halt.job.wt02.as_ref().unwrap();
-                let want = if arch == "mingru" { "deltanet" } else { arch };
-                assert_eq!(
-                    (c.arch.as_deref(), c.loops, c.vod_head),
-                    (Some(want), Some(min), true)
-                );
-                assert!(!plan
-                    .iter()
-                    .any(|p| p.job.name != halt.job.name && trains_as(&p.job, &halt.job)));
-                let all = SweepBudget {
-                    max_jobs: plan.len(),
-                    seed: 1,
-                };
-                assert!(select_logged(&plan, all)
-                    .iter()
-                    .any(|p| p.job.name == halt.job.name));
-                // Thompson over a small budget: drawn on some seed, with a positive propensity.
-                let drawn = (0..40).any(|seed| {
-                    let b = SweepBudget { max_jobs: 3, seed };
-                    select_logged(&plan, b)
-                        .iter()
-                        .any(|p| p.job.name == halt.job.name && p.propensity > Some(0.0))
-                });
-                assert!(drawn, "{arch} {loops:?}: Thompson reaches the halting arm");
-            }
-        }
-        let mut sim = base_job(&d, Some(50_000));
-        let c = sim.wt02.as_mut().unwrap();
-        (c.arch, c.sim) = (Some("mingru".into()), Some(true));
-        let _ = canonicalise(&mut sim, true, Available { simulator: true });
-        let inputs = PlanInputs {
-            simulator_available: true,
-            ..PlanInputs::default()
-        };
-        let plan = plan_with(&sim, &[], Some(&d), inputs);
-        assert!(plan
-            .iter()
-            .any(|p| p.job.wt02.as_ref().unwrap().sim.is_some()));
-        for p in &plan {
-            let c = p.job.wt02.as_ref().unwrap();
-            assert!(c.sim.is_none() || c.halting.is_none(), "{}", p.job.name);
-            assert_reads_only(&p.job);
-        }
     }
 
     /// Under `auto` the planner never sweeps hidden or layers: candidates that differ only
@@ -3453,7 +2723,7 @@ mod canonical {
         inc.wt02.as_mut().unwrap().arch = Some("mingru".into());
         let a = features_from_job(&inc, Some(d.n_records));
         let mut b = a.clone();
-        (b.moe_experts, b.attn_every, b.halting) = (Some(8), Some(2), true);
+        (b.moe_experts, b.attn_every) = (Some(8), Some(2));
         assert_ne!(a, b);
         let (ja, jb) = (
             job_from_features(&inc, &a, Available { simulator: true }),
@@ -3464,7 +2734,7 @@ mod canonical {
             features_from_job(&jb, a.n_records),
             features_from_job(&ja, a.n_records)
         );
-        // The planner's SWA toggle and loops/halting knobs on a MinGRU incumbent build the
+        // The planner's SWA toggle on a MinGRU incumbent builds the
         // incumbent's own job: merged into it, never a second slot.
         let plan = plan_with(&inc, &[], Some(&d), PlanInputs::default());
         for (i, p) in plan.iter().enumerate() {

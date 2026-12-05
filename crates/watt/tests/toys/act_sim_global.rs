@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 
-use watt::{minutes, ms, value, Category, Event, Global, Mind, Project, Scope};
+use watt::{minutes, ms, value, Category, Event, Global, Project, Scope};
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::outcome::Query;
 use watt_rl_sdk::schema::score::{act_value, HeadLabels, SlotEvent};
 
-use crate::common::{champion, counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
+use crate::common::{counts, project_loc, read_tape, tape_events, tmp, Rng, Table, MIN};
 
 // ---- project code
 #[derive(Clone, Copy, Debug, PartialEq, Category)]
@@ -216,65 +216,4 @@ fn toy_act_sim_global() {
     );
     assert!(fit > base + 0.5, "value {fit} vs {base}");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The toy's global path through `Mind` with hierarchical memory (`memory = hier`, a global
-/// tier): ticks step the global tier (`observe_global`), trades step their trader, whose trunk
-/// input fuses the last global output. Every head reads the trader's own state.
-#[test]
-fn toy_act_sim_global_mind_hier() {
-    let (trades, ticks) = rows();
-    let dir = tmp("act_mind");
-    let (spec, _) = trader_project(&trades, &ticks).build_local(&dir).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    // Rows in time order; a tick at a decision's millisecond comes after it.
-    let mut tape: Vec<(&Mkt, bool)> = trades.iter().map(|t| (t, false)).collect();
-    tape.extend(ticks.iter().map(|t| (t, true)));
-    tape.sort_by_key(|(r, g)| (r.ts_ms, *g));
-    let side = |mind: &Mind, trader: u64| {
-        let mut out = [0.0f32; 3];
-        mind.choose(mind.act("side").unwrap(), trader, &mut out)
-            .map(|_| out)
-    };
-    let new = |hier| Mind::new(&spec, &spec, &champion(&spec, hier), 16).unwrap();
-    // `hier` sees ticks, `no_ticks` the same champion without them; `plain*` have no memory.
-    let (hier, no_ticks) = (new(Some((4, 4))), new(Some((4, 4))));
-    let (plain, plain_ticks) = (new(None), new(None));
-    let (mut checks, mut differ, mut moved) = (0usize, 0usize, 0usize);
-    for (i, (r, g)) in tape.iter().enumerate() {
-        if *g {
-            hier.observe_global(*r).unwrap();
-            plain_ticks.observe_global(*r).unwrap();
-        } else {
-            for m in [&hier, &no_ticks, &plain, &plain_ticks] {
-                m.observe(*r).unwrap();
-            }
-        }
-        if i < 200 || i % 97 != 0 {
-            continue;
-        }
-        let (a, b) = (side(&hier, 1).unwrap(), side(&hier, 2).unwrap());
-        checks += 1;
-        // (a) The same global context, two traders: their own states differ, so do the scores.
-        differ += usize::from(a != b);
-        // (b) Global ticks change both traders' scores.
-        moved += usize::from(a != side(&no_ticks, 1).unwrap() && b != side(&no_ticks, 2).unwrap());
-    }
-    assert!(checks > 50, "{checks} checks");
-    assert_eq!(
-        (differ, moved),
-        (checks, checks),
-        "traders differ / ticks move them"
-    );
-    assert_eq!(side(&hier, 0), None, "ticks never create an entity state");
-    // (c) Without `memory`, observe_global is a no-op: the replay with and without the ticks
-    // gives identical scores.
-    for t in 1..=3 {
-        assert!(side(&plain, t).is_some());
-        assert_eq!(side(&plain, t), side(&plain_ticks, t), "trader {t}");
-    }
-    println!(
-        "toy_act_sim_global_mind_hier: {checks} checks, traders differ in {differ}, ticks moved \
-         both in {moved}"
-    );
 }

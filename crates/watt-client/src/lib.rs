@@ -27,7 +27,7 @@ pub use champion_sync::{
     ChampionStore, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatchStats, R2ChampionWatcher,
     DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
 };
-pub use control_client::{PostOutcome, WattControlClient};
+pub use control_client::{PostOutcome, ProjectSummary, WattControlClient};
 pub use dataset::{DatasetCache, DatasetShard, R2Config};
 pub use embed::{EmbedItemResult, EmbedRequest, WattEmbedClient};
 pub use llm::{ChatMessage, WattLlmClient};

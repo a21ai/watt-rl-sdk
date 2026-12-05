@@ -51,13 +51,7 @@ const RANK_EVENTS: [(u64, u64, u16); 12] = [
 /// Smallest gap between neighbouring candidate scores of a ranking (orders stable under `TOL`).
 const RANK_GAP: f64 = 1e-3;
 const KINDS: [&str; 2] = ["A", "B"];
-/// `memory = hier` cases carry event tokens: `V_type = KINDS`, `V_ent` buckets, no text.
-const V_ENT: usize = 4;
-/// The tier input width `obs_aug` = features + onehot(stream) + onehot(bucket) + dt9.
-const AUG: usize = OBS + KINDS.len() + V_ENT + 9;
 const REGEN: &str = "WATT_GOLDEN_REGEN";
-/// Committed by `watt-train`, not this generator (`tests/memory_hier_trainer.rs` checks it).
-const TRAINER_CASE: &str = "memory_hier_trainer";
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/golden")
@@ -159,8 +153,6 @@ struct Case {
     v: bool,
     /// `temperature.0` (alert) and `temperature.2` (reply).
     temp: Option<(f32, f32)>,
-    /// `memory = "hier"` with `(group.hidden, global.hidden)`.
-    hier: Option<(usize, usize)>,
     /// `act_mask = "decision"`.
     mask: bool,
     /// A rank head `pick` (`actor.3`, decision `A`, candidate `B`) and [`RANK_EVENTS`].
@@ -176,7 +168,6 @@ const fn case(name: &'static str, about: &'static str) -> Case {
         q: false,
         v: false,
         temp: None,
-        hier: None,
         mask: false,
         rank: false,
     }
@@ -251,49 +242,14 @@ fn cases() -> Vec<Case> {
             )
         },
         Case {
-            hier: Some((6, 0)),
-            ..case(
-                "memory_hier_group",
-                "`memory = hier` with a group tier only (`group.hidden = 6`, `global.hidden = \
-                 0`) and event tokens (`event.type_emb [2,H]`, `event.ent_emb [4,H]`, \
-                 `event.dt.*`; no text): a one-layer MinGRU per group id (`group.enc.*`, \
-                 `group.layers.0.mingru.*`, the entity trunk's cell) whose last output y_grp \
-                 (zeros before the group's first step) is fused into the entity trunk input: \
-                 x_in = enc(obs) + type_emb[kind] + ent_emb[bucket(entity)] + dt9 · \
-                 event.dt.weight + event.dt.bias + y_grp[g] · fuse.group.weight (no bias). \
-                 An entity event fuses the previous y_grp of its group, steps the entity \
-                 trunk and the heads, then steps the group tier on group.enc(x), x = \
-                 [obs | onehot(kind) | onehot(bucket(entity)) | dt9] (obs_aug = 20; dt since \
-                 the entity's previous event). Events without a group (1, 7) add no group \
-                 term and step no group. Every head reads the entity state.",
-            )
-        },
-        Case {
-            hier: Some((6, 4)),
-            ..case(
-                "memory_hier_group_global",
-                "`memory = hier` with a group tier (`group.hidden = 6`) and a global tier \
-                 (`global.hidden = 4`): as `memory_hier_group`, plus y_glb · \
-                 fuse.global.weight in every entity step's x_in (zeros before the first global \
-                 event). Events with `global: true` step only the global tier on \
-                 global.enc(x), x = [obs | onehot(kind) | onehot(bucket(0)) | dt9] with dt \
-                 since the previous global event: no entity, no group, no heads, and they stay \
-                 out of the entities' dt chains.",
-            )
-        },
-        Case {
-            hier: Some((6, 4)),
             mask: true,
             ..case(
                 "act_mask",
-                "`act_mask = decision` on `memory_hier_group_global`'s champion shape: on every \
-                 non-global event of kind `A` (the decision kind of act `reply`, field \
-                 `channel`), the `channel` slots (obs[2..5]) are zeroed before anything reads \
-                 the features: the entity encoder and the group tier's augmented input both \
-                 see the masked obs. `amount` and `urgent` are untouched. Global records are \
-                 never masked (events 2, 6 and 10 are global kind-`A` records and keep their \
-                 channel). Kind `B` events are not masked. `events.json` `obs` is the unmasked \
-                 encoding; apply the mask yourself.",
+                "`act_mask = decision` on `baseline`'s champion shape: on every non-global event of \
+                 kind `A` (the decision kind of act `reply`, field `channel`), the `channel` slots \
+                 (obs[2..5]) are zeroed before the entity encoder reads the features. `amount` and \
+                 `urgent` are untouched. Kind `B` events are not masked. `events.json` `obs` is \
+                 the unmasked encoding; apply the mask yourself.",
             )
         },
         Case {
@@ -336,15 +292,10 @@ fn events(c: &Case) -> Vec<Ev> {
     (0..ORDER.len())
         .map(|i| {
             let n = i as i64;
-            let group = match c.hier {
-                // Groups move over time; events 1 (entity 2 before any group) and 7 carry none.
-                Some(_) if i != 1 && i != 7 => Some(10 + ((i / 3) % 2) as u64),
-                _ => None,
-            };
             Ev {
                 entity: ORDER[i],
-                group,
-                global: c.hier.is_some_and(|(_, hb)| hb > 0) && i % 4 == 2,
+                group: None,
+                global: false,
                 ts: 1_700_000_000_000 + n * 60_000 + n * n * 1000,
                 kind: u16::from(i % 4 == 3),
                 amount: ((i * 37 % 41) as f32 - 20.0) / 4.0,
@@ -466,29 +417,7 @@ fn tensors(c: &Case) -> Vec<Tensor> {
         t.push((key::temperature(0), vec![1], vec![ta]));
         t.push((key::temperature(2), vec![1], vec![tr]));
     }
-    if c.hier.is_some() {
-        t.push(tensor("event.type_emb".into(), vec![KINDS.len(), H], 0.8));
-        t.push(tensor("event.ent_emb".into(), vec![V_ENT, H], 0.8));
-        t.push(tensor("event.dt.weight".into(), vec![9, H], 0.6));
-        t.push(tensor("event.dt.bias".into(), vec![H], 0.4));
-    }
-    for (tier, n) in tiers(c) {
-        t.push(tensor(key::tier_enc_weight(tier), vec![AUG, n], 1.2));
-        t.push(tensor(key::tier_enc_bias(tier), vec![n], 0.4));
-        t.push(tensor(key::tier_mingru_weight(tier), vec![n, 3 * n], 1.0));
-        t.push(tensor(key::tier_mingru_bias(tier), vec![3 * n], 0.4));
-        t.push(tensor(key::fuse_weight(tier), vec![n, H], 0.8));
-    }
     t
-}
-
-/// The tiers of `c` with their widths (none without `memory = "hier"`).
-fn tiers(c: &Case) -> Vec<(&'static str, usize)> {
-    let (hg, hb) = c.hier.unwrap_or_default();
-    [(key::GROUP, hg), (key::GLOBAL, hb)]
-        .into_iter()
-        .filter(|t| t.1 > 0)
-        .collect()
 }
 
 /// `s` for the `rank` case, else nothing.
@@ -532,23 +461,6 @@ fn metadata(c: &Case) -> Vec<(String, String)> {
         let csv: Vec<String> = c.levels.iter().map(ToString::to_string).collect();
         m.push((key::quantiles(1), csv.join(",")));
         m.push((key::quantile_monotone(1), mono.to_string()));
-    }
-    if let Some((hg, hb)) = c.hier {
-        m.push((key::MEMORY.into(), key::MEMORY_HIER.into()));
-        m.push((key::tier_hidden(key::GROUP), hg.to_string()));
-        m.push((key::tier_hidden(key::GLOBAL), hb.to_string()));
-        for (tier, _) in tiers(c) {
-            m.push((key::tier_layers(tier), "1".into()));
-        }
-        for (k, v) in [
-            ("event_tokens", "1".to_string()),
-            ("event_v_type", KINDS.len().to_string()),
-            ("event_v_ent", V_ENT.to_string()),
-            ("event_txt_dim", "0".into()),
-            ("event_dt_scales", "4".into()),
-        ] {
-            m.push((k.into(), v));
-        }
     }
     m
 }
@@ -633,28 +545,9 @@ struct Outputs {
 struct Reference<'a> {
     c: &'a Case,
     t: &'a [Tensor],
-    /// MinGRU state per stream: `(0, entity)` trunk, `(1, group)` / `(2, 0)` tiers.
-    hidden: HashMap<(u8, u64), Vec<f64>>,
-    /// Last output y of each tier stream.
-    y: HashMap<(u8, u64), Vec<f64>>,
+    /// MinGRU state per entity.
+    hidden: HashMap<u64, Vec<f64>>,
     out: HashMap<u64, Outputs>,
-    /// Previous event time per entity (`u64::MAX`: the global chain).
-    last_ts: HashMap<u64, i64>,
-}
-
-/// `fnv1a_64(tenant.to_le_bytes()) % V_ENT`.
-fn bucket(tenant: u64) -> usize {
-    (fnv1a_64(&(tenant as u32).to_le_bytes()) % V_ENT as u64) as usize
-}
-
-/// `[l, sin l, cos l, sin 2l, cos 2l, sin 4l, cos 4l, sin 8l, cos 8l]`, `l = ln(1 + dt_s)`.
-fn dt9(dt_s: f64) -> Vec<f64> {
-    let l = dt_s.max(0.0).ln_1p();
-    let mut v = vec![l];
-    for w in [1.0, 2.0, 4.0, 8.0] {
-        v.extend([(l * w).sin(), (l * w).cos()]);
-    }
-    v
 }
 
 impl<'a> Reference<'a> {
@@ -663,35 +556,7 @@ impl<'a> Reference<'a> {
             c,
             t,
             hidden: HashMap::new(),
-            y: HashMap::new(),
             out: HashMap::new(),
-            last_ts: HashMap::new(),
-        }
-    }
-
-    /// Seconds since chain `key`'s previous event (`0` at its first); records `ts`.
-    fn dt(&mut self, key: u64, ts: i64) -> f64 {
-        let prev = self.last_ts.insert(key, ts);
-        prev.map_or(0.0, |p| (ts - p).max(0) as f64 / 1000.0)
-    }
-
-    /// The tier input `[obs | onehot(kind) | onehot(bucket(tenant)) | dt9]`.
-    fn aug(obs: &[f64], kind: u16, tenant: u64, dt: f64) -> Vec<f64> {
-        let mut x = obs.to_vec();
-        x.extend((0..KINDS.len()).map(|k| f64::from(u8::from(k == usize::from(kind)))));
-        x.extend((0..V_ENT).map(|b| f64::from(u8::from(b == bucket(tenant)))));
-        x.extend(dt9(dt));
-        x
-    }
-
-    /// `x += type_emb[kind] + ent_emb[bucket(entity)] + dt9 · event.dt.weight + event.dt.bias`.
-    fn event_terms(&self, x: &mut [f64], kind: u16, entity: u64, dt: f64) {
-        let (k, b) = (usize::from(kind), bucket(entity));
-        let ty = &self.w("event.type_emb")[k * H..(k + 1) * H];
-        let ent = &self.w("event.ent_emb")[b * H..(b + 1) * H];
-        let d = linear(&dt9(dt), self.w("event.dt.weight"), self.w("event.dt.bias"));
-        for (j, xj) in x.iter_mut().enumerate() {
-            *xj += f64::from(ty[j]) + f64::from(ent[j]) + d[j];
         }
     }
 
@@ -699,22 +564,20 @@ impl<'a> Reference<'a> {
         get(self.t, name).unwrap_or_else(|| panic!("tensor {name}"))
     }
 
-    /// `obs · {prefix}enc.weight + {prefix}enc.bias`.
-    fn enc(&self, prefix: &str, obs: &[f64]) -> Vec<f64> {
-        let (w, b) = (format!("{prefix}enc.weight"), format!("{prefix}enc.bias"));
-        linear(obs, self.w(&w), self.w(&b))
+    /// `obs · enc.weight + enc.bias`.
+    fn enc(&self, obs: &[f64]) -> Vec<f64> {
+        linear(obs, self.w("enc.weight"), self.w("enc.bias"))
     }
 
-    /// One MinGRU step of stream `key` (weights `{prefix}layers.0.mingru.*`) on `x_in`;
-    /// returns the output `y = σ(a_p)·s + (1 − σ(a_p))·x_in`.
-    fn cell(&mut self, key: (u8, u64), prefix: &str, x_in: &[f64]) -> Vec<f64> {
+    /// One MinGRU step of entity `entity` on `x_in`; returns `y = σ(a_p)·s + (1 − σ(a_p))·x_in`.
+    fn cell(&mut self, entity: u64, x_in: &[f64]) -> Vec<f64> {
         let n = x_in.len();
         let pre = linear(
             x_in,
-            self.w(&format!("{prefix}layers.0.mingru.weight")),
-            self.w(&format!("{prefix}layers.0.mingru.bias")),
+            self.w("layers.0.mingru.weight"),
+            self.w("layers.0.mingru.bias"),
         );
-        let s = self.hidden.entry(key).or_insert_with(|| vec![0.0; n]);
+        let s = self.hidden.entry(entity).or_insert_with(|| vec![0.0; n]);
         (0..n)
             .map(|j| {
                 let (h, g, p) = (pre[j], sigmoid(pre[n + j]), sigmoid(pre[2 * n + j]));
@@ -725,50 +588,20 @@ impl<'a> Reference<'a> {
             .collect()
     }
 
-    /// `x += y_key · fuse.{tier}.weight` when tier stream `key` has an output.
-    fn fuse(&self, key: (u8, u64), tier: &str, x: &mut [f64]) -> bool {
-        let Some(y) = self.y.get(&key) else {
-            return false;
-        };
-        let f = linear(y, self.w(&key::fuse_weight(tier)), &[0.0; H]);
-        x.iter_mut().zip(f).for_each(|(a, b)| *a += b);
-        true
-    }
-
-    /// Step `e`; returns `(group term fused, global term fused)`.
-    fn observe(&mut self, e: &Ev) -> (bool, bool) {
+    /// Step `e`.
+    fn observe(&mut self, e: &Ev) {
         let mut obs: Vec<f64> = obs_of(e).iter().map(|&v| f64::from(v)).collect();
         // The act mask: `reply` decides at kind `A` (index 0) on `channel` (slots 2..5).
         if self.c.mask && !e.global && e.kind == 0 {
             obs[2..OBS].fill(0.0);
         }
-        let (hier, global) = (self.c.hier.is_some(), self.c.hier.is_some_and(|t| t.1 > 0));
         if e.global {
-            assert!(global, "global events need a global tier");
-            let dt = self.dt(u64::MAX, e.ts);
-            let x = self.enc("global.", &Self::aug(&obs, e.kind, 0, dt));
-            let y = self.cell((2, 0), "global.", &x);
-            self.y.insert((2, 0), y);
-            return (false, false);
+            return;
         }
-        let mut x_in = self.enc("", &obs);
-        let dt = if hier { self.dt(e.entity, e.ts) } else { 0.0 };
-        if hier {
-            self.event_terms(&mut x_in, e.kind, e.entity, dt);
-        }
-        let grp = hier
-            && e.group
-                .is_some_and(|g| self.fuse((1, g), key::GROUP, &mut x_in));
-        let glb = global && self.fuse((2, 0), key::GLOBAL, &mut x_in);
-        let x = self.cell((0, e.entity), "", &x_in);
+        let x_in = self.enc(&obs);
+        let x = self.cell(e.entity, &x_in);
         let o = self.heads(&x);
         self.out.insert(e.entity, o);
-        if let (true, Some(g)) = (hier, e.group) {
-            let xg = self.enc("group.", &Self::aug(&obs, e.kind, e.entity, dt));
-            let y = self.cell((1, g), "group.", &xg);
-            self.y.insert((1, g), y);
-        }
-        (grp, glb)
     }
 
     fn heads(&self, x: &[f64]) -> Outputs {
@@ -929,15 +762,9 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     // Score of each event's entity right after the event (`rank` case).
     let mut scores = Vec::new();
     let (mut crossed, mut q_differs) = (false, false);
-    // Entity steps with / without a fused group term and with / without a global term.
-    let mut fused = [[false; 2]; 2];
     for (i, e) in evs.iter().enumerate() {
-        let (grp, glb) = r.observe(e);
+        r.observe(e);
         scores.push(r.read(e.entity).and_then(|o| o.score));
-        if !e.global {
-            fused[0][usize::from(grp)] = true;
-            fused[1][usize::from(glb)] = true;
-        }
         let _ = writeln!(s, "  {{\"event\": {i}, \"reads\": [");
         let ents = entities(c);
         for (j, &ent) in ents.iter().enumerate() {
@@ -988,10 +815,10 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     }
     s.push_str("]\n}\n");
     if c.mask {
-        let masked = |g: bool| evs.iter().any(|e| e.global == g && e.kind == 0);
         assert!(
-            masked(false) && masked(true),
-            "act_mask: masked and global A events"
+            evs.iter().any(|e| !e.global && e.kind == 0)
+                && evs.iter().any(|e| !e.global && e.kind != 0),
+            "act_mask: masked A and unmasked B events"
         );
     }
     if c.mono.is_some() {
@@ -999,15 +826,6 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
     }
     if c.q {
         assert!(q_differs, "{}: argmax Q must differ from argmax pi", c.name);
-    }
-    if let Some((_, hb)) = c.hier {
-        assert!(
-            fused[0] == [true; 2],
-            "{}: steps with and without y_grp",
-            c.name
-        );
-        let glb = if hb > 0 { [true; 2] } else { [true, false] };
-        assert!(fused[1] == glb, "{}: steps with and without y_glb", c.name);
     }
     s
 }
@@ -1083,7 +901,7 @@ fn golden_fixtures_are_current() {
     for entry in std::fs::read_dir(fixtures_dir()).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.path().is_dir() && !names.contains(&name.as_str()) && name != TRAINER_CASE {
+        if entry.path().is_dir() && !names.contains(&name.as_str()) {
             stale.push(format!("{name}/ (no such case in the generator)"));
         }
     }
@@ -1295,10 +1113,10 @@ fn mind_matches_golden() {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(fixtures_dir())
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir() && !p.ends_with(TRAINER_CASE))
+        .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
-    assert!(dirs.len() >= 10, "missing golden cases: {dirs:?}");
+    assert!(dirs.len() >= 8, "missing golden cases: {dirs:?}");
     for d in &dirs {
         let worst = check_case(d);
         let name = d.file_name().unwrap().to_string_lossy();

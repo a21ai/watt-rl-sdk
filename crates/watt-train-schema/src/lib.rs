@@ -1,13 +1,12 @@
 //! Shared typed `POST /v1/train/jobs` schema for the Watt SDK, Mission Control and `watt-train`.
 //!
-//! One field table per training mode (`wt02`, `ppo-cabi`, `lora-sft`, `grpo`) generates:
+//! One field table per training mode (`wt02`, `ppo-cabi`) generates:
 //!
 //! - the JSON writer ([`TrainJobSpec::to_json`]),
 //! - a strict parser that rejects unknown keys ([`TrainJobSpec::from_json`]),
 //! - the `watt-train` command line ([`TrainJobSpec::to_cli_args`]) and its reverse
 //!   ([`Wt02TrainConfig::apply_cli_flag`]),
-//! - validation that refuses fields `watt-train` does not implement yet
-//!   ([`TrainJobSpec::validate`]).
+//! - validation ([`TrainJobSpec::validate`]).
 //!
 //! `None` on an optional field means "use the `watt-train` default". Zero external dependencies.
 //!
@@ -32,25 +31,24 @@ pub mod recipe;
 pub mod rolling;
 pub mod score;
 pub mod spec;
-pub mod timeline;
 mod types;
 pub mod view;
 
 use std::fmt::Write as _;
 
-pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue, Support};
+pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue};
 pub use types::{
-    ContinuousHeadSpec, GrpoTrainConfig, LoraSftTrainConfig, PpoCabiTrainConfig,
-    TrainGpuPreference, TrainJobSpec, TrainMode, Wt02Overrides, Wt02TrainConfig, WT02_ALL_STREAMS,
+    ContinuousHeadSpec, PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec, TrainMode,
+    Wt02Overrides, Wt02TrainConfig, WT02_ALL_STREAMS,
 };
 
 use field::field_table;
 use json::{push_key, push_str, Value};
 
-/// A schema violation: wrong type, unknown key, bad value or a field `watt-train` lacks.
+/// A schema violation: wrong type, unknown key or bad value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError {
-    /// Config object (`"job"`, `"wt02"`, `"ppo_cabi"`, `"lora_sft"`, `"grpo"`, `"gpu"`).
+    /// Config object (`"job"`, `"wt02"`, `"ppo_cabi"`, `"gpu"`).
     pub context: &'static str,
     /// Field key (empty for whole-object errors).
     pub field: String,
@@ -102,7 +100,7 @@ pub struct Backbone {
 }
 
 /// The DeltaNet stack's own blocks: heads, Sparse MoE, hybrid SWA, middle-only loop range,
-/// short Conv1D, per-layer lookup embeddings, the multimodal branch, PonderNet + VoD.
+/// short Conv1D, per-layer lookup embeddings, the multimodal branch.
 const DELTANET_FIELDS: &[&str] = &[
     "hidden",
     "layers",
@@ -118,10 +116,6 @@ const DELTANET_FIELDS: &[&str] = &[
     "ple_vocab",
     "ple_dim",
     "mm_patch_dim",
-    "halting",
-    "halt_max_steps",
-    "halt_beta",
-    "vod_head",
 ];
 
 /// Every backbone and the arch-specific config fields it reads (wt02 and `ppo_cabi` share the
@@ -129,8 +123,8 @@ const DELTANET_FIELDS: &[&str] = &[
 /// backbones that list it read it. An unset or empty arch is the trainer's default, `mingru`;
 /// an unknown arch reads none. Every other field is read by every backbone. `auto` is the
 /// derived DeltaNet backbone: its recipe sets `hidden`, `layers`, the heads, MoE and SWA
-/// itself (and refuses the MoE/SWA flags); it reads the halting/VoD fields. `ssl_weight` is
-/// MinGRU-only (DeltaNet and auto refuse it).
+/// itself (and refuses the MoE/SWA flags). `ssl_weight` is MinGRU-only (DeltaNet and auto
+/// refuse it).
 pub const BACKBONES: &[Backbone] = &[
     Backbone {
         arch: "mingru",
@@ -149,10 +143,6 @@ pub const BACKBONES: &[Backbone] = &[
             "ple_vocab",
             "ple_dim",
             "mm_patch_dim",
-            "halting",
-            "halt_max_steps",
-            "halt_beta",
-            "vod_head",
         ],
     },
 ];
@@ -172,7 +162,6 @@ pub const PPO_CABI_BACKBONES: &[Backbone] = &[
             "moe_experts",
             "moe_top_k",
             "moe_shared_expert",
-            "attn_every",
             "attn_window",
         ],
     },
@@ -202,345 +191,134 @@ pub fn backbone_reads_in(backbones: &[Backbone], arch: Option<&str>, key: &str) 
             .any(|b| b.arch.eq_ignore_ascii_case(arch) && b.reads.contains(&key))
 }
 
-/// What a [`Requires`] rule's key needs, and the minimum that meets it: the planner turns a
-/// need on at exactly this minimum ([`Requires::resolve`]), `validate` refuses a config without it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Need {
-    /// Another field set; its minimum is the CLI value `on` (`None`: a presence flag).
-    Set {
-        key: &'static str,
-        on: Option<&'static str>,
-    },
-    /// An integer field at least `min` (its minimum); `unset` is the trainer's value when it is
-    /// not set.
-    AtLeast {
-        key: &'static str,
-        min: i128,
-        unset: i128,
-    },
-    /// A field that is one of `values` (case-insensitive); the first is its minimum. `unset` is
-    /// the trainer's value when it is not set.
-    OneOf {
-        key: &'static str,
-        values: &'static [&'static str],
-        unset: &'static str,
-    },
-}
-
-/// A config's fields by name, as a [`Requires`] rule reads and writes them (generated for
-/// every field table).
-pub trait Fields {
-    fn is_set(&self, key: &str) -> bool;
-    fn count(&self, key: &str) -> Option<i128>;
-    fn text(&self, key: &str) -> Option<&str>;
-    /// Set `key` from a CLI value (`None`: a presence flag); `false` when it does not parse or
-    /// the table has no such key.
-    fn set_cli(&mut self, key: &str, value: Option<&str>) -> bool;
-    /// Reset `key` to its unset value.
-    fn reset(&mut self, key: &str);
-}
-
-impl Need {
-    /// The field this need reads.
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Set { key, .. } | Self::AtLeast { key, .. } | Self::OneOf { key, .. } => key,
-        }
-    }
-
-    /// Whether the need holds in `c`.
-    pub fn met(self, c: &impl Fields) -> bool {
-        match self {
-            Self::Set { key, .. } => c.is_set(key),
-            Self::AtLeast { key, min, unset } => c.count(key).unwrap_or(unset) >= min,
-            Self::OneOf { key, values, unset } => {
-                let v = c
-                    .text(key)
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(unset);
-                values.iter().any(|x| x.eq_ignore_ascii_case(v))
-            }
-        }
-    }
-}
-
-/// A config field the trainer refuses unless another field enables it, and the fields that go
-/// with it (unused once it is gone).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Requires {
-    pub key: &'static str,
-    pub needs: Need,
-    pub with: &'static [&'static str],
-    /// The trainer's refusal.
-    pub why: &'static str,
-}
-
-/// Every [`Requires`] rule, as train-wt02 refuses them (wt02 and `ppo_cabi` share the keys; a
-/// rule whose key a table lacks never applies). `validate` refuses a config that breaks one;
-/// the planner's canonicaliser ([`Requires::resolve`], `meta::canonicalise`) turns each need
-/// on at its minimum instead, so it never emits one.
-pub const REQUIRES: &[Requires] = &[
-    Requires {
-        key: "halting",
-        needs: Need::AtLeast {
-            key: "loops",
-            min: 2,
-            unset: 1,
-        },
-        with: &["halt_max_steps", "halt_beta", "vod_head"],
-        why: "PonderNet halting needs loops >= 2 (unset loops is the trainer's 1)",
-    },
-    Requires {
-        key: "halting",
-        needs: Need::OneOf {
-            key: "arch",
-            values: &["deltanet", "auto"],
-            unset: DEFAULT_ARCH,
-        },
-        with: &["halt_max_steps", "halt_beta", "vod_head"],
-        why: "PonderNet halting needs a DeltaNet backbone (arch deltanet or auto)",
-    },
-    Requires {
-        key: "vod_head",
-        needs: Need::Set {
-            key: "halting",
-            on: Some("pondernet"),
-        },
-        with: &[],
-        why: "the VoD head needs halting",
-    },
-    Requires {
-        key: "sim",
-        needs: Need::OneOf {
-            key: "arch",
-            values: &["mingru"],
-            unset: DEFAULT_ARCH,
-        },
-        with: &[],
-        why: "sim mode trains the MinGRU backbone",
-    },
-];
-
-impl Requires {
-    /// Whether `c` breaks this rule: its key is set and its need is not met.
-    pub fn broken(&self, c: &impl Fields) -> bool {
-        c.is_set(self.key) && !self.needs.met(c)
-    }
-
-    /// The first rule `c` breaks.
-    pub fn first_broken(c: &impl Fields) -> Option<&'static Self> {
-        REQUIRES.iter().find(|r| r.broken(c))
-    }
-
-    /// Meet every rule: a set key turns its needs on at their minimum, transitively (halting
-    /// sets loops to 2; the VoD head sets halting, which sets loops), never lowering a value
-    /// that already meets one. A need on a `fixed` key is never changed: a key whose need
-    /// there is unmet is dropped instead, with its `with` fields and every key that needs it.
-    ///
-    /// # Errors
-    /// The rule whose need conflicts with another set key's need on the same field (halting
-    /// needs a DeltaNet arch, sim needs MinGRU): the two value sets do not intersect. `c` is
-    /// then partly resolved and is to be discarded.
-    pub fn resolve(c: &mut impl Fields, fixed: &[&str]) -> Result<(), &'static Self> {
-        // Drop every set key no resolution can keep: a need unmet on a fixed field, or a set
-        // need whose key is itself dropped.
-        while let Some(r) = REQUIRES
-            .iter()
-            .find(|r| c.is_set(r.key) && !feasible(c, r.key, fixed, REQUIRES.len()))
-        {
-            for key in std::iter::once(r.key).chain(r.with.iter().copied()) {
-                c.reset(key);
-            }
-        }
-        // Then turn needs on. Each step sets one field to a value that meets every set key's
-        // rule on it, so a bounded number of steps settles (a chain is at most the table).
-        for _ in 0..=REQUIRES.len() * REQUIRES.len() {
-            let Some(r) = Self::first_broken(c) else {
-                return Ok(());
-            };
-            let ok = match r.needs {
-                Need::Set { key, on } => c.set_cli(key, on),
-                Need::AtLeast { key, min, .. } => c.set_cli(key, Some(&min.to_string())),
-                Need::OneOf { key, values, .. } => {
-                    let allowed = values.iter().find(|v| {
-                        REQUIRES.iter().all(|o| {
-                            !c.is_set(o.key)
-                                || !matches!(o.needs, Need::OneOf { key: k, values: vs, .. }
-                                    if k == key && !vs.iter().any(|x| x.eq_ignore_ascii_case(v)))
-                        })
-                    });
-                    allowed.is_some_and(|v| c.set_cli(key, Some(v)))
-                }
-            };
-            if !ok {
-                return Err(r);
-            }
-        }
-        Self::first_broken(c).map_or(Ok(()), Err)
-    }
-}
-
-/// Whether set key `key` can be kept with the fields in `fixed` unchanged.
-fn feasible(c: &impl Fields, key: &str, fixed: &[&str], depth: usize) -> bool {
-    REQUIRES.iter().filter(|r| r.key == key).all(|r| {
-        let need = r.needs.key();
-        if fixed.contains(&need) {
-            r.needs.met(c)
-        } else {
-            match r.needs {
-                Need::Set { key, .. } => depth > 0 && feasible(c, key, fixed, depth - 1),
-                Need::AtLeast { .. } | Need::OneOf { .. } => true,
-            }
-        }
-    })
-}
-
 field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
-    datasets_dir: Skip, Some("--datasets"), Trainer;
-    stream: SkipZero, Some("--stream"), Trainer;
-    obs_dim: Skip, Some("--obs-dim"), Trainer;
-    act_dim: Skip, Some("--act-dim"), Trainer;
-    head_names: Skip, Some("--head-names"), Trainer;
-    head_weights: Skip, Some("--head-weights"), Trainer;
-    schema_hash: Skip, Some("--schema-hash"), Trainer;
-    hidden: Skip, Some("--hidden"), Trainer;
-    layers: Skip, Some("--layers"), Trainer;
-    epochs: Skip, Some("--epochs"), Trainer;
-    lr: Skip, Some("--lr"), Trainer;
-    weight_decay: Skip, Some("--weight-decay"), Trainer;
-    anneal_lr: Skip, Some("--anneal-lr"), Trainer;
-    huber_delta: SkipZero, Some("--huber-delta"), Trainer;
-    batch_size: Skip, Some("--batch-size"), Trainer;
-    seq_len: Skip, Some("--seq-len"), Trainer;
-    stateful: Skip, Some("--stateful"), Trainer;
-    recency_decay: SkipZero, Some("--recency-decay"), Trainer;
-    quantiles: Skip, Some("--quantiles"), Trainer;
-    ssl_weight: SkipZero, Some("--ssl-weight"), Trainer;
-    event_tokens: Skip, Some("--event-tokens"), Trainer;
-    event_v_ent: Skip, Some("--event-v-ent"), NotYet;
-    event_entity: Skip, Some("--event-entity"), Trainer;
-    ssl_next_event: Skip, Some("--ssl-next-event"), Trainer;
-    loss_weighting: Skip, Some("--loss-weighting"), Trainer;
-    halting: Skip, Some("--halting"), Trainer;
-    halt_max_steps: Skip, Some("--halt-max-steps"), Trainer;
-    halt_beta: Skip, Some("--halt-beta"), Trainer;
-    vod_head: Skip, Some("--vod-head"), Trainer;
-    latency_budget_us: Skip, Some("--latency-budget-us"), Trainer;
-    val_from_ms: Skip, Some("--val-from-ms"), Trainer;
-    spec: Skip, Some("--spec"), Trainer;
-    distill_from: Skip, Some("--distill-from"), Trainer;
-    distill_alpha: Skip, Some("--distill-alpha"), Trainer;
-    distill_temp: Skip, Some("--distill-temp"), Trainer;
-    sim: Skip, Some("--sim"), Trainer;
-    no_act_teacher: Skip, Some("--no-act-teacher"), Trainer;
-    arch: Skip, Some("--arch"), Trainer;
-    deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
-    moe_experts: SkipZero, Some("--moe-experts"), Trainer;
-    moe_top_k: SkipZero, Some("--moe-top-k"), Trainer;
-    attn_every: SkipZero, Some("--attn-every"), Trainer;
-    attn_window: SkipZero, Some("--attn-window"), Trainer;
-    group_by_tenant: Skip, Some("--group-by-tenant"), Trainer;
-    pos_weight: Skip, Some("--pos-weight"), Trainer;
-    loops: Loops, Some("--loops"), Trainer;
-    continuous_head: Skip, Some("--continuous-head"), Trainer;
-    moe_shared_expert: Skip, Some("--moe-shared-expert"), Trainer;
-    loop_start: Skip, Some("--loop-start"), Trainer;
-    loop_end: Skip, Some("--loop-end"), Trainer;
-    short_conv_k: SkipZero, Some("--short-conv-k"), Trainer;
-    ple_vocab: SkipZero, Some("--ple-vocab"), Trainer;
-    ple_dim: SkipZero, Some("--ple-dim"), Trainer;
-    mm_patch_dim: SkipZero, Some("--mm-patch-dim"), Trainer;
-    init_from: Skip, Some("--init-from"), Trainer;
-    out: Skip, Some("--out"), Trainer;
-    eval_out: Skip, Some("--eval-out"), Trainer;
-    extra_args: Skip, None, Trainer;
-    candidates: Skip, None, Trainer;
+    datasets_dir: Skip, Some("--datasets");
+    stream: SkipZero, Some("--stream");
+    obs_dim: Skip, Some("--obs-dim");
+    act_dim: Skip, Some("--act-dim");
+    head_names: Skip, Some("--head-names");
+    head_weights: Skip, Some("--head-weights");
+    schema_hash: Skip, Some("--schema-hash");
+    hidden: Skip, Some("--hidden");
+    layers: Skip, Some("--layers");
+    epochs: Skip, Some("--epochs");
+    lr: Skip, Some("--lr");
+    weight_decay: Skip, Some("--weight-decay");
+    anneal_lr: Skip, Some("--anneal-lr");
+    huber_delta: SkipZero, Some("--huber-delta");
+    batch_size: Skip, Some("--batch-size");
+    seq_len: Skip, Some("--seq-len");
+    stateful: Skip, Some("--stateful");
+    recency_decay: SkipZero, Some("--recency-decay");
+    quantiles: Skip, Some("--quantiles");
+    ssl_weight: SkipZero, Some("--ssl-weight");
+    event_tokens: Skip, Some("--event-tokens");
+    event_entity: Skip, Some("--event-entity");
+    ssl_next_event: Skip, Some("--ssl-next-event");
+    loss_weighting: Skip, Some("--loss-weighting");
+    latency_budget_us: Skip, Some("--latency-budget-us");
+    val_from_ms: Skip, Some("--val-from-ms");
+    spec: Skip, Some("--spec");
+    distill_from: Skip, Some("--distill-from");
+    distill_alpha: Skip, Some("--distill-alpha");
+    distill_temp: Skip, Some("--distill-temp");
+    sim: Skip, Some("--sim");
+    no_act_teacher: Skip, Some("--no-act-teacher");
+    arch: Skip, Some("--arch");
+    deltanet_heads: Skip, Some("--deltanet-heads");
+    moe_experts: SkipZero, Some("--moe-experts");
+    moe_top_k: SkipZero, Some("--moe-top-k");
+    attn_every: SkipZero, Some("--attn-every");
+    attn_window: SkipZero, Some("--attn-window");
+    group_by_tenant: Skip, Some("--group-by-tenant");
+    pos_weight: Skip, Some("--pos-weight");
+    loops: Loops, Some("--loops");
+    continuous_head: Skip, Some("--continuous-head");
+    moe_shared_expert: Skip, Some("--moe-shared-expert");
+    loop_start: Skip, Some("--loop-start");
+    loop_end: Skip, Some("--loop-end");
+    short_conv_k: SkipZero, Some("--short-conv-k");
+    ple_vocab: SkipZero, Some("--ple-vocab");
+    ple_dim: SkipZero, Some("--ple-dim");
+    mm_patch_dim: SkipZero, Some("--mm-patch-dim");
+    init_from: Skip, Some("--init-from");
+    out: Skip, Some("--out");
+    eval_out: Skip, Some("--eval-out");
+    extra_args: Skip, None;
+    candidates: Skip, None;
 });
 
 field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, aliases [] {
-    lib: Plain, Some("--lib"), Trainer;
-    prefix: Plain, Some("--prefix"), Trainer;
-    rounds: Skip, Some("--rounds"), Trainer;
-    steps_per_round: Skip, Some("--steps-per-round"), Trainer;
-    num_envs: Skip, Some("--num-envs"), Trainer;
-    horizon: Skip, Some("--horizon"), Trainer;
-    hidden: Skip, Some("--hidden"), Trainer;
-    layers: Skip, Some("--layers"), Trainer;
-    loops: Loops, Some("--loops"), Trainer;
-    lr: Skip, Some("--lr"), Trainer;
-    init_from: Skip, Some("--init-from"), Trainer;
-    kl_coef: SkipZero, Some("--kl-coef"), Trainer;
-    anneal_lr: Skip, Some("--anneal-lr"), Trainer;
-    anneal_ent_coef: Skip, Some("--anneal-ent-coef"), Trainer;
-    symlog_critic: Skip, Some("--symlog-critic"), Trainer;
-    act_spec: Skip, Some("--act-spec"), Trainer;
-    critic_warmup_updates: SkipZero, Some("--critic-warmup-updates"), Trainer;
-    event_tokens: Skip, Some("--event-tokens"), NotYet;
-    event_v_ent: Skip, Some("--event-v-ent"), NotYet;
-    ssl_next_event: Skip, Some("--ssl-next-event"), NotYet;
-    loss_weighting: Skip, Some("--loss-weighting"), NotYet;
-    halting: Skip, Some("--halting"), NotYet;
-    halt_max_steps: Skip, Some("--halt-max-steps"), NotYet;
-    halt_beta: Skip, Some("--halt-beta"), NotYet;
-    vod_head: Skip, Some("--vod-head"), NotYet;
-    latency_budget_us: Skip, Some("--latency-budget-us"), NotYet;
-    selfplay_pool: Skip, Some("--selfplay-pool"), NotYet;
-    lib_sig: Skip, Some("--lib-sig"), Trainer;
-    lib_pubkey: Skip, Some("--pubkey"), Trainer;
-    arch: Skip, Some("--arch"), Trainer;
-    deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
-    moe_experts: SkipZero, Some("--moe-experts"), Trainer;
-    moe_top_k: SkipZero, Some("--moe-top-k"), Trainer;
-    attn_every: SkipZero, Some("--attn-every"), NotYet;
-    attn_window: SkipZero, Some("--attn-window"), Trainer;
-    moe_shared_expert: Skip, Some("--moe-shared-expert"), Trainer;
-    loop_start: Skip, Some("--loop-start"), Trainer;
-    loop_end: Skip, Some("--loop-end"), Trainer;
-    short_conv_k: SkipZero, Some("--short-conv-k"), NotYet;
-    ple_vocab: SkipZero, Some("--ple-vocab"), Trainer;
-    ple_dim: SkipZero, Some("--ple-dim"), Trainer;
-    mm_patch_dim: SkipZero, Some("--mm-patch-dim"), Trainer;
-    out: Skip, Some("--out"), Trainer;
-    eval_out: Skip, Some("--eval-out"), Trainer;
-    extra_args: Skip, None, Trainer;
-});
-
-field_table!(LoraSftTrainConfig, "lora_sft", backbones &[], aliases [] {
-    base_model: Plain, Some("--base-model"), Trainer;
-    rank: Skip, Some("--rank"), Trainer;
-    alpha: Skip, Some("--alpha"), Trainer;
-    epochs: Skip, Some("--epochs"), Trainer;
-    lr: Skip, Some("--lr"), Trainer;
-    max_seq_len: SkipZero, Some("--max-seq-len"), Trainer;
-    max_steps: Skip, Some("--max-steps"), Trainer;
-    grad_accum: SkipZero, Some("--grad-accum"), Trainer;
-    shuffle_seed: Skip, Some("--shuffle-seed"), Trainer;
-    skip_samples: SkipZero, Some("--skip-samples"), Trainer;
-    init_adapter_url: Skip, Some("--init-adapter"), Trainer;
-    out: Skip, Some("--out"), Trainer;
-    extra_args: Skip, None, Trainer;
-});
-
-field_table!(GrpoTrainConfig, "grpo", backbones &[], aliases [] {
-    base_model: Plain, Some("--base-model"), Trainer;
-    rank: Skip, Some("--rank"), Trainer;
-    alpha: Skip, Some("--alpha"), Trainer;
-    epochs: Skip, Some("--epochs"), Trainer;
-    lr: Skip, Some("--lr"), Trainer;
-    group_size: Skip, Some("--group-size"), Trainer;
-    max_seq_len: SkipZero, Some("--max-seq-len"), Trainer;
-    max_steps: Skip, Some("--max-steps"), Trainer;
-    grad_accum: SkipZero, Some("--grad-accum"), Trainer;
-    shuffle_seed: Skip, Some("--shuffle-seed"), Trainer;
-    skip_samples: SkipZero, Some("--skip-samples"), Trainer;
-    init_adapter_url: Skip, Some("--init-adapter"), Trainer;
-    out: Skip, Some("--out"), Trainer;
-    extra_args: Skip, None, Trainer;
+    lib: Plain, Some("--lib");
+    prefix: Plain, Some("--prefix");
+    rounds: Skip, Some("--rounds");
+    steps_per_round: Skip, Some("--steps-per-round");
+    num_envs: Skip, Some("--num-envs");
+    horizon: Skip, Some("--horizon");
+    hidden: Skip, Some("--hidden");
+    layers: Skip, Some("--layers");
+    loops: Loops, Some("--loops");
+    lr: Skip, Some("--lr");
+    init_from: Skip, Some("--init-from");
+    kl_coef: SkipZero, Some("--kl-coef");
+    anneal_lr: Skip, Some("--anneal-lr");
+    anneal_ent_coef: Skip, Some("--anneal-ent-coef");
+    symlog_critic: Skip, Some("--symlog-critic");
+    act_spec: Skip, Some("--act-spec");
+    critic_warmup_updates: SkipZero, Some("--critic-warmup-updates");
+    lib_sig: Skip, Some("--lib-sig");
+    lib_pubkey: Skip, Some("--pubkey");
+    arch: Skip, Some("--arch");
+    deltanet_heads: Skip, Some("--deltanet-heads");
+    moe_experts: SkipZero, Some("--moe-experts");
+    moe_top_k: SkipZero, Some("--moe-top-k");
+    attn_window: SkipZero, Some("--attn-window");
+    moe_shared_expert: Skip, Some("--moe-shared-expert");
+    loop_start: Skip, Some("--loop-start");
+    loop_end: Skip, Some("--loop-end");
+    ple_vocab: SkipZero, Some("--ple-vocab");
+    ple_dim: SkipZero, Some("--ple-dim");
+    mm_patch_dim: SkipZero, Some("--mm-patch-dim");
+    out: Skip, Some("--out");
+    eval_out: Skip, Some("--eval-out");
+    extra_args: Skip, None;
 });
 
 impl Wt02TrainConfig {
+    /// Whether `arch` (trimmed, defaulting to [`DEFAULT_ARCH`]) is `mingru`.
+    fn arch_is_mingru(&self) -> bool {
+        let arch = self
+            .arch
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(DEFAULT_ARCH);
+        arch.eq_ignore_ascii_case("mingru")
+    }
+
+    /// Check cross-field constraints (`sim` trains the MinGRU backbone).
+    ///
+    /// # Errors
+    /// [`SchemaError`] when `sim` is enabled with a non-MinGRU `arch`.
+    pub fn check_constraints(&self) -> Result<(), SchemaError> {
+        if self.sim == Some(true) && !self.arch_is_mingru() {
+            return fail("wt02", "sim", "sim mode trains the MinGRU backbone");
+        }
+        Ok(())
+    }
+
+    /// Enforce cross-field constraints: `sim` trains MinGRU, so when `binding_arch` is true
+    /// and `arch` is not MinGRU, drop `sim`; otherwise switch `arch` to `"mingru"`.
+    pub fn enforce_constraints(&mut self, binding_arch: bool) {
+        if self.sim == Some(true) && !self.arch_is_mingru() {
+            if binding_arch {
+                self.sim = None;
+            } else {
+                self.arch = Some("mingru".to_string());
+            }
+        }
+    }
+
     /// [`CANDIDATES_FILE`]'s content: the candidates as a JSON array.
     #[must_use]
     pub fn candidates_json(&self) -> String {
@@ -561,15 +339,12 @@ impl Wt02TrainConfig {
 }
 
 impl TrainMode {
-    /// Parse the wire name (`"wt02"`, `"ppo-cabi"`, `"lora-sft"`, `"grpo"`; Mission Control
-    /// also accepts `"ppo_cabi"` and `"lora_sft"`).
+    /// Parse the wire name (`"wt02"`, `"ppo-cabi"`; Mission Control also accepts `"ppo_cabi"`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "wt02" => Some(Self::Wt02),
             "ppo-cabi" | "ppo_cabi" => Some(Self::PpoCabi),
-            "lora-sft" | "lora_sft" => Some(Self::LoraSft),
-            "grpo" => Some(Self::Grpo),
             _ => None,
         }
     }
@@ -684,22 +459,6 @@ pub fn safe_train_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `init_adapter_url` rule (Mission Control's): `http(s)://` URLs up to 2048 bytes with no
-/// `..` or control bytes (presigned query strings may contain `&`); anything else must pass
-/// [`safe_train_arg`]. Mission Control presigns `r2://` keys itself.
-///
-/// # Errors
-/// Returns a message for an unsafe value.
-pub fn safe_adapter_url(v: &str) -> Result<(), String> {
-    if v.starts_with("https://") || v.starts_with("http://") {
-        if v.len() > 2048 || v.contains("..") || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(format!("unsafe init_adapter_url `{v}`"));
-        }
-        return Ok(());
-    }
-    safe_train_arg(v)
-}
-
 /// `r2://<project>/manifest.json` → `/datasets/<project>` (Mission Control's derivation).
 #[must_use]
 pub fn derive_datasets_dir(manifest_url: Option<&str>) -> Option<String> {
@@ -758,20 +517,6 @@ fn check_loops(ctx: &'static str, v: Option<u8>) -> Result<(), SchemaError> {
     }
 }
 
-fn check_supported(ctx: &'static str, unsupported: &[&'static str]) -> Result<(), SchemaError> {
-    if unsupported.is_empty() {
-        return Ok(());
-    }
-    Err(SchemaError::new(
-        ctx,
-        unsupported[0],
-        format!(
-            "not implemented by watt-train yet: {}; unset it or land the trainer flag first",
-            unsupported.join(", ")
-        ),
-    ))
-}
-
 /// A job nested in a wire object (`meta::PlannedJob::job`): its own JSON.
 impl field::FieldValue for TrainJobSpec {
     fn is_set(&self) -> bool {
@@ -812,14 +557,6 @@ impl TrainJobSpec {
         }
         if let Some(c) = &self.ppo_cabi {
             push_key(&mut out, "ppo_cabi", &mut first);
-            c.write_json(&mut out);
-        }
-        if let Some(c) = &self.lora_sft {
-            push_key(&mut out, "lora_sft", &mut first);
-            c.write_json(&mut out);
-        }
-        if let Some(c) = &self.grpo {
-            push_key(&mut out, "grpo", &mut first);
             c.write_json(&mut out);
         }
         if let Some(m) = &self.capability_manifest {
@@ -882,13 +619,7 @@ impl TrainJobSpec {
                 "ppo_cabi" if *val != Value::Null => {
                     out.ppo_cabi = Some(PpoCabiTrainConfig::from_json_value(val)?);
                 }
-                "lora_sft" if *val != Value::Null => {
-                    out.lora_sft = Some(LoraSftTrainConfig::from_json_value(val)?);
-                }
-                "grpo" if *val != Value::Null => {
-                    out.grpo = Some(GrpoTrainConfig::from_json_value(val)?);
-                }
-                "wt02" | "ppo_cabi" | "lora_sft" | "grpo" => {}
+                "wt02" | "ppo_cabi" => {}
                 "artifact_paths" => {
                     out.artifact_paths = Option::<Vec<String>>::parse(val)
                         .map_err(err)?
@@ -993,8 +724,6 @@ impl TrainJobSpec {
         let mismatched = [
             ("wt02", self.wt02.is_some(), TrainMode::Wt02),
             ("ppo_cabi", self.ppo_cabi.is_some(), TrainMode::PpoCabi),
-            ("lora_sft", self.lora_sft.is_some(), TrainMode::LoraSft),
-            ("grpo", self.grpo.is_some(), TrainMode::Grpo),
         ]
         .into_iter()
         .find(|&(_, set, mode)| set && mode != self.mode);
@@ -1009,7 +738,6 @@ impl TrainJobSpec {
             TrainMode::Wt02 => {
                 if let Some(c) = &self.wt02 {
                     self.check_candidates(c)?;
-                    check_supported("wt02", &c.not_yet_supported())?;
                     check_loops("wt02", c.loops)?;
                     check_non_negative("wt02", "weight_decay", c.weight_decay)?;
                     check_non_negative("wt02", "huber_delta", c.huber_delta)?;
@@ -1021,9 +749,7 @@ impl TrainJobSpec {
                     if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
                         return fail("wt02", "event_tokens", "cannot be combined with mm_patch_dim yet (both claim the observation tail)");
                     }
-                    if let Some(r) = c.unmet() {
-                        return fail("wt02", r.key, r.why);
-                    }
+                    c.check_constraints()?;
                     if c.deltanet_heads == Some(0) {
                         return fail("wt02", "deltanet_heads", "must be >= 1");
                     }
@@ -1033,7 +759,6 @@ impl TrainJobSpec {
                 let Some(c) = &self.ppo_cabi else {
                     return fail("job", "ppo_cabi", "required for mode ppo-cabi");
                 };
-                check_supported("ppo_cabi", &c.not_yet_supported())?;
                 check_loops("ppo_cabi", c.loops)?;
                 check_arch(
                     "ppo_cabi",
@@ -1041,28 +766,9 @@ impl TrainJobSpec {
                     c.arch.as_deref(),
                     |a| c.unread(a),
                 )?;
-                if let Some(r) = c.unmet() {
-                    return fail("ppo_cabi", r.key, r.why);
-                }
                 check_non_negative("ppo_cabi", "kl_coef", c.kl_coef)?;
                 if c.lib.trim().is_empty() || c.prefix.trim().is_empty() {
                     return fail("ppo_cabi", "lib", "lib and prefix are required");
-                }
-            }
-            TrainMode::LoraSft => {
-                let Some(c) = &self.lora_sft else {
-                    return fail("job", "lora_sft", "required for mode lora-sft");
-                };
-                if c.base_model.trim().is_empty() {
-                    return fail("lora_sft", "base_model", "required");
-                }
-            }
-            TrainMode::Grpo => {
-                let Some(c) = &self.grpo else {
-                    return fail("job", "grpo", "required for mode grpo");
-                };
-                if c.base_model.trim().is_empty() {
-                    return fail("grpo", "base_model", "required");
                 }
             }
         }
@@ -1071,8 +777,6 @@ impl TrainJobSpec {
 
     /// The `watt-train <mode>` arguments Mission Control runs for this job, after
     /// [`Self::validate`]-equivalent checks. Every value passes [`safe_train_arg`].
-    ///
-    /// `init_adapter_url` is passed through as given; Mission Control presigns `r2://` URLs.
     ///
     /// # Errors
     /// [`SchemaError`] when the job is invalid or an argument is unsafe.
@@ -1123,31 +827,10 @@ impl TrainJobSpec {
                 };
                 (c.extra_args.as_slice(), out)
             }
-            TrainMode::LoraSft | TrainMode::Grpo => {
-                if let Some(dir) = derive_datasets_dir(self.dataset_manifest_url.as_deref()) {
-                    args.push("--datasets".to_string());
-                    args.push(dir);
-                }
-                let (extra, has_out) = if let Some(c) = &self.lora_sft {
-                    c.push_cli_args(&mut args);
-                    (c.extra_args.as_slice(), c.out.is_some())
-                } else if let Some(c) = &self.grpo {
-                    c.push_cli_args(&mut args);
-                    (c.extra_args.as_slice(), c.out.is_some())
-                } else {
-                    (&[][..], false)
-                };
-                (extra, if has_out { "" } else { "adapter.safetensors" })
-            }
         };
         if !default_out.is_empty() {
             args.push("--out".to_string());
             args.push(default_out.to_string());
-        }
-        if matches!(self.mode, TrainMode::LoraSft | TrainMode::Grpo) {
-            // Mission Control always asks the LLM trainers for an eval report.
-            args.push("--eval-out".to_string());
-            args.push("eval.json".to_string());
         }
         args.extend(extra.iter().cloned());
         // A GPU job never defaults to `--device auto` (silent CPU fallback).
@@ -1160,22 +843,17 @@ impl TrainJobSpec {
                 args.push(gpu.device().to_string());
             }
         }
-        for (i, a) in args.iter().enumerate() {
+        for a in &args {
             if a.starts_with("--") && !extra.contains(a) {
                 continue;
             }
-            let check = if i > 0 && args[i - 1] == "--init-adapter" {
-                safe_adapter_url(a)
-            } else {
-                safe_train_arg(a)
-            };
-            check.map_err(|m| SchemaError::new("job", "args", m))?;
+            safe_train_arg(a).map_err(|m| SchemaError::new("job", "args", m))?;
         }
         Ok(args)
     }
 
     /// Artifacts to collect: `artifact_paths` when given, else the mode's outputs (`out`, plus
-    /// `eval_out` for wt02/ppo-cabi or `eval.json` for lora-sft/grpo), as Mission Control does.
+    /// `eval_out`), as Mission Control does.
     #[must_use]
     pub fn artifacts(&self) -> Vec<String> {
         if !self.artifact_paths.is_empty() {
@@ -1202,16 +880,6 @@ impl TrainJobSpec {
                     "candidate.wrl6",
                 )
             }
-            TrainMode::LoraSft => (
-                self.lora_sft.as_ref().and_then(|c| c.out.clone()),
-                Some("eval.json".to_string()),
-                "adapter.safetensors",
-            ),
-            TrainMode::Grpo => (
-                self.grpo.as_ref().and_then(|c| c.out.clone()),
-                Some("eval.json".to_string()),
-                "adapter.safetensors",
-            ),
         };
         let mut v = vec![out.unwrap_or_else(|| default_out.to_string())];
         v.extend(eval);
@@ -1219,7 +887,7 @@ impl TrainJobSpec {
     }
 
     /// Check the job the way Mission Control will before running it: mode/config match,
-    /// required fields, value ranges, safe arguments, and no fields `watt-train` lacks.
+    /// required fields, value ranges, and safe arguments.
     ///
     /// # Errors
     /// The first [`SchemaError`] found.

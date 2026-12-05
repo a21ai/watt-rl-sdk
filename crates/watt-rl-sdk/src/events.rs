@@ -55,9 +55,6 @@ pub struct EventInput<'a> {
     pub dt_s: f32,
     /// Compact `int8` text embedding `(scale, q)` when the record carries one.
     pub emb_i8: Option<(f32, &'a [u8])>,
-    /// Hierarchical-memory term added to a `MinGRU` trunk's input before layer 0 (`[H]`, or
-    /// empty for none; `DeltaNet` ignores it).
-    pub fuse: &'a [f32],
 }
 
 /// Learned event embeddings of a policy (all `[in, out]`, row-major).
@@ -196,7 +193,6 @@ mod tests {
                 tenant_id: 3,
                 dt_s: 0.0,
                 emb_i8: Some((0.1, &q)),
-                fuse: &[],
             },
         );
         assert!((x[0] - (2.0 + 0.5 + 0.25 + 1.0)).abs() < 1e-6, "{x:?}");
@@ -209,7 +205,6 @@ mod tests {
                 tenant_id: 3,
                 dt_s: 0.0,
                 emb_i8: None,
-                fuse: &[],
             },
         );
         assert!(

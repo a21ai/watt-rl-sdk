@@ -114,7 +114,8 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// champion's own policy (each factor by its softmax), was ε-greedy at the spec's
 /// `explore_eps` (0.3); the stream is unchanged. Then from 62f3c257a6937529 the stream moved
 /// only because retired `heuristic_p_beat` / `heuristic_elo_gain` stay `None` (the sweep is
-/// unchanged).
+/// unchanged). Then from 4ce4789b3e460714 the sweep moved only because `halting` was removed
+/// from `ConfigFeatures` / `plan_grid` (the stream hash is unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -125,7 +126,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0x4ce4_789b_3e46_0714),
+        (0xe040_b02a_bffb_5ef1, 0x25c6_2080_7c88_cf2e),
         "{got:x?}"
     );
 }

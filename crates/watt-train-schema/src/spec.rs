@@ -901,11 +901,8 @@ impl ProjectSpec {
                     metric: Some(metric.to_string()),
                     direction: Direction::HigherIsBetter,
                     anchor,
-                    ceiling: None,
                     primary: i == 0,
-                    decided_by: None,
                     mode: CapabilityMode::Shadow,
-                    live_status: None,
                 }
             })
             .collect();
@@ -916,7 +913,6 @@ impl ProjectSpec {
             display_name: None,
             sdk_version: sdk_version.to_string(),
             capabilities,
-            outcome: None,
         }
     }
 

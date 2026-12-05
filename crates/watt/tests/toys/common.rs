@@ -247,9 +247,8 @@ fn quantile(v: &[f32], q: f64) -> f32 {
 
 /// A synthetic `watt-train` MinGRU safetensors champion for `spec` (the `mind_heads.rs` shape):
 /// obs dim from the spec's slot, one `actor.{k}` per head in spec order (bool 2, number
-/// `max(1, quantiles)`, act its width, rank 1) and, with `hier = Some((Hg, Hb))`, the
-/// `memory = hier` group tier (and global tier when `Hb > 0`).
-pub fn champion(spec: &ProjectSpec, hier: Option<(usize, usize)>) -> Vec<u8> {
+/// `max(1, quantiles)`, act its width, rank 1).
+pub fn champion(spec: &ProjectSpec) -> Vec<u8> {
     use std::fmt::Write as _;
     use watt_rl_sdk::schema::export as key;
     use watt_rl_sdk::schema::outcome::ValueType;
@@ -299,27 +298,7 @@ pub fn champion(spec: &ProjectSpec, hier: Option<(usize, usize)>) -> Vec<u8> {
     }
     let mut schema = String::new();
     watt_rl_sdk::schema::json::push_esc(&mut schema, &spec.input_schema().to_json());
-    let mut extra = vec![(key::INPUT_SCHEMA.to_string(), schema)];
-    if let Some((hg, hb)) = hier {
-        extra.push((key::MEMORY.to_string(), key::MEMORY_HIER.to_string()));
-        for (t, n, seed) in [(key::GROUP, hg, 30), (key::GLOBAL, hb, 40)] {
-            extra.push((key::tier_hidden(t), n.to_string()));
-            if n == 0 {
-                continue;
-            }
-            extra.push((key::tier_layers(t), "1".into()));
-            tensors.push((key::tier_enc_weight(t), vec![obs, n], w(obs * n, 0.8, seed)));
-            tensors.push((key::tier_enc_bias(t), vec![n], w(n, 0.2, seed + 1)));
-            let mw = w(3 * n * n, 0.5, seed + 2);
-            tensors.push((key::tier_mingru_weight(t), vec![n, 3 * n], mw));
-            tensors.push((
-                key::tier_mingru_bias(t),
-                vec![3 * n],
-                w(3 * n, 0.1, seed + 3),
-            ));
-            tensors.push((key::fuse_weight(t), vec![n, HID], w(n * HID, 1.5, seed + 4)));
-        }
-    }
+    let extra = vec![(key::INPUT_SCHEMA.to_string(), schema)];
     let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
     let mut hdr = format!(
         "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{obs}\",\"hidden\":\"{HID}\",\

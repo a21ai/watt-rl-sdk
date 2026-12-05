@@ -708,6 +708,7 @@ pub fn publish(
             .iter()
             .all(|(p, n)| back.obs_dims.get(p) == Some(n));
         if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) && dims_kept {
+            verify_object(src, &artifact)?;
             return Ok(Published {
                 manifest: back,
                 artifact,
@@ -720,6 +721,24 @@ pub fn publish(
     Err(format!(
         "{key} kept changing under concurrent publishes; run the publish again"
     ))
+}
+
+/// Read `art` back and check its size and sha256.
+fn verify_object(src: &dyn CartridgeSource, art: &ArtifactRef) -> Result<(), String> {
+    let back = src
+        .get_object(&art.key)?
+        .ok_or_else(|| format!("read-back: {} is missing after upload", art.key))?;
+    let sha = sha256_hex(&back);
+    if back.len() as u64 != art.bytes || sha != art.sha256 {
+        return Err(format!(
+            "read-back: {} has sha256 {sha} ({} bytes), uploaded {} ({} bytes)",
+            art.key,
+            back.len(),
+            art.sha256,
+            art.bytes
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

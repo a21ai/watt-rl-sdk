@@ -18,16 +18,6 @@ pub enum Emit {
     Loops,
 }
 
-/// Whether `watt-train` implements a field today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Support {
-    /// Implemented by `watt-train`.
-    Trainer,
-    /// Declared in the schema but `watt-train` has no flag yet. Setting it fails
-    /// [`crate::TrainJobSpec::validate`] instead of being dropped silently.
-    NotYet,
-}
-
 /// How a CLI flag takes its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arity {
@@ -47,7 +37,6 @@ pub struct FieldSpec {
     /// `watt-train` flag, or `None` when the field is not passed as a flag.
     pub cli: Option<&'static str>,
     pub emit: Emit,
-    pub support: Support,
 }
 
 /// A CLI rendering of one field.
@@ -67,14 +56,6 @@ pub trait FieldValue: Sized {
     /// `true` when the value is numerically zero.
     fn is_zero(&self) -> bool {
         false
-    }
-    /// The value as a whole number, for an integer field that is set (`None` otherwise).
-    fn count(&self) -> Option<i128> {
-        None
-    }
-    /// The value as text, for a string field that is set (`None` otherwise).
-    fn text(&self) -> Option<&str> {
-        None
     }
     /// Append the JSON value. Only called for values that are written.
     fn write(&self, emit: Emit, out: &mut String);
@@ -129,9 +110,6 @@ macro_rules! impl_int {
             }
             fn is_zero(&self) -> bool {
                 *self == 0
-            }
-            fn count(&self) -> Option<i128> {
-                Some(i128::from(*self))
             }
             fn write(&self, emit: Emit, out: &mut String) {
                 let v = if emit == Emit::Loops { (*self).clamp(1, 4) } else { *self };
@@ -299,9 +277,6 @@ fn csv_of(items: &[Value]) -> Result<String, String> {
 impl FieldValue for String {
     fn is_set(&self) -> bool {
         !self.trim().is_empty()
-    }
-    fn text(&self) -> Option<&str> {
-        Some(self)
     }
     fn write(&self, _: Emit, out: &mut String) {
         push_str(out, self);
@@ -520,12 +495,6 @@ impl<T: FieldValue> FieldValue for Option<T> {
     fn is_zero(&self) -> bool {
         self.as_ref().is_some_and(T::is_zero)
     }
-    fn count(&self) -> Option<i128> {
-        self.as_ref().and_then(T::count)
-    }
-    fn text(&self) -> Option<&str> {
-        self.as_ref().and_then(T::text)
-    }
     fn write(&self, emit: Emit, out: &mut String) {
         match self {
             Some(v) => v.write(emit, out),
@@ -556,7 +525,7 @@ impl<T: FieldValue> FieldValue for Option<T> {
 macro_rules! field_table {
     (
         $ty:ident, $ctx:literal, backbones $backbones:expr, aliases [$($alias:literal => $canon:literal),* $(,)?] {
-            $($field:ident : $emit:ident, $cli:expr, $sup:ident;)*
+            $($field:ident : $emit:ident, $cli:expr;)*
         }
     ) => {
         impl $ty {
@@ -566,7 +535,6 @@ macro_rules! field_table {
                     key: stringify!($field),
                     cli: $cli,
                     emit: $crate::field::Emit::$emit,
-                    support: $crate::field::Support::$sup,
                 }
             ),*];
 
@@ -639,13 +607,13 @@ macro_rules! field_table {
                 Self::from_json_value(&v)
             }
 
-            /// Append the `watt-train` flags for every set field the trainer supports.
+            /// Append the `watt-train` flags for every set field.
             /// Fields without a flag (`extra_args`, ...) are left to the caller.
             pub fn push_cli_args(&self, args: &mut Vec<String>) {
                 let Self { $($field),* } = self;
                 $(
                     let row_flag: Option<&'static str> = $cli;
-                    if let (Some(flag), $crate::field::Support::Trainer) = (row_flag, $crate::field::Support::$sup) {
+                    if let Some(flag) = row_flag {
                         match $crate::field::cli_of($field, $crate::field::Emit::$emit) {
                             $crate::field::CliArg::Skip => {}
                             $crate::field::CliArg::Flag => args.push(flag.to_string()),
@@ -676,21 +644,6 @@ macro_rules! field_table {
                 Ok(0)
             }
 
-            /// Keys that are set but not yet implemented by `watt-train`.
-            #[must_use]
-            pub fn not_yet_supported(&self) -> Vec<&'static str> {
-                let Self { $($field),* } = self;
-                let mut out = Vec::new();
-                $(
-                    if $crate::field::Support::$sup == $crate::field::Support::NotYet
-                        && $crate::field::FieldValue::is_set($field)
-                    {
-                        out.push(stringify!($field));
-                    }
-                )*
-                out
-            }
-
             /// Set keys that backbone `arch` does not read ([`Self::BACKBONES`]).
             #[must_use]
             pub fn unread(&self, arch: Option<&str>) -> Vec<&'static str> {
@@ -715,61 +668,6 @@ macro_rules! field_table {
                         *$field = Default::default();
                     }
                 )*
-            }
-
-            /// The first [`$crate::REQUIRES`] rule this config breaks: its key is set and its
-            /// need is not met.
-            #[must_use]
-            pub fn unmet(&self) -> Option<&'static $crate::Requires> {
-                $crate::Requires::first_broken(self)
-            }
-        }
-
-        impl $crate::Fields for $ty {
-            fn is_set(&self, key: &str) -> bool {
-                let Self { $($field),* } = self;
-                match key {
-                    $(stringify!($field) => $crate::field::FieldValue::is_set($field),)*
-                    _ => false,
-                }
-            }
-
-            fn count(&self, key: &str) -> Option<i128> {
-                let Self { $($field),* } = self;
-                match key {
-                    $(stringify!($field) => $crate::field::FieldValue::count($field),)*
-                    _ => None,
-                }
-            }
-
-            fn text(&self, key: &str) -> Option<&str> {
-                let Self { $($field),* } = self;
-                match key {
-                    $(stringify!($field) => $crate::field::FieldValue::text($field),)*
-                    _ => None,
-                }
-            }
-
-            fn set_cli(&mut self, key: &str, value: Option<&str>) -> bool {
-                let Self { $($field),* } = self;
-                match key {
-                    $(stringify!($field) => match $crate::field::FieldValue::parse_cli(value) {
-                        Ok(v) => {
-                            *$field = v;
-                            true
-                        }
-                        Err(_) => false,
-                    },)*
-                    _ => false,
-                }
-            }
-
-            fn reset(&mut self, key: &str) {
-                let Self { $($field),* } = self;
-                match key {
-                    $(stringify!($field) => *$field = Default::default(),)*
-                    _ => {}
-                }
             }
         }
     };

@@ -32,8 +32,6 @@ wire_object! {
         attn_every: Option<u32>,
         seq_len: Option<u32>,
         event_tokens: bool,
-        /// PonderNet halting + VoD head (DeltaNet).
-        halting: bool,
         /// Training records (dataset size), when known.
         n_records: Option<u64>,
         /// Simulator training (`wt02.sim`, `--sim`): PPO on the act heads against the spec's
@@ -158,7 +156,6 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.attn_every = c.attn_every;
         f.seq_len = c.seq_len;
         f.event_tokens = c.event_tokens;
-        f.halting = c.halting.is_some();
         f.sim = c.sim == Some(true);
         f.distill = Some(c.distill_from.is_some());
         f.act_teacher = Some(!c.no_act_teacher);
@@ -169,14 +166,6 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.lr = c.lr.map(f64::from);
         f.loops = c.loops;
         f.moe_experts = c.moe_experts;
-        f.attn_every = c.attn_every;
-        f.event_tokens = c.event_tokens;
-    } else if let Some(c) = &job.lora_sft {
-        f.lr = c.lr.map(f64::from);
-        f.epochs = c.epochs;
-    } else if let Some(c) = &job.grpo {
-        f.lr = c.lr.map(f64::from);
-        f.epochs = c.epochs;
     }
     f
 }
@@ -293,7 +282,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
 }
 
 /// Normalized numeric vector (absent values are skipped in distances).
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
     [
         lg(f.hidden.map(f64::from)),
         f.layers.map(f64::from),
@@ -305,7 +294,6 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
         f.attn_every.map(|a| f64::from(a.min(1))),
         lg(f.seq_len.map(f64::from)),
         Some(if f.event_tokens { 2.0 } else { 0.0 }),
-        Some(if f.halting { 2.0 } else { 0.0 }),
         f.n_records.filter(|n| *n > 0).map(|n| (n as f64).log10()),
         Some(if f.sim { 2.0 } else { 0.0 }),
         f.distill.map(|d| if d { 2.0 } else { 0.0 }),
@@ -318,7 +306,7 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 15],
+    v: [Option<f64>; 14],
 }
 
 impl<'f> Point<'f> {
@@ -742,8 +730,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
 /// `base` with `f`'s knobs, canonical ([`canonicalise`], `f`'s arch binding): the job a decoded
 /// config trains as (e.g. `watt_rl_sdk::meta_rank::Proposer`'s), keeping the base's name,
 /// dataset and every field `f` does not carry. Every field the job's backbone does not read is
-/// dropped, every [`crate::REQUIRES`] need is turned on at its minimum, and any knob `available`
-/// lacks is off.
+/// dropped, `sim` respects the MinGRU constraint, and any knob `available` lacks is off.
 #[must_use]
 pub fn job_from_features(
     base: &TrainJobSpec,
@@ -752,7 +739,7 @@ pub fn job_from_features(
 ) -> TrainJobSpec {
     let mut job = base.clone();
     write_features(&mut job, f);
-    let _ = canonicalise(&mut job, true, available);
+    canonicalise(&mut job, true, available);
     job
 }
 
@@ -776,8 +763,6 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         if let Some(t) = f.act_teacher {
             c.no_act_teacher = !t;
         }
-        c.halting = f.halting.then(|| "pondernet".to_string());
-        c.vod_head = f.halting;
         c.deltanet_heads = f
             .hidden
             .map(|h| crate::recipe::heads_for(h as usize) as u32);
@@ -796,8 +781,6 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.lr = f.lr.map(|v| v as f32);
         c.loops = f.loops;
         c.moe_experts = f.moe_experts;
-        c.attn_every = f.attn_every;
-        c.event_tokens = f.event_tokens;
     }
 }
 
@@ -811,35 +794,23 @@ pub struct Available {
 }
 
 /// The one canonicaliser every planner path ends in: turn off every knob `available` lacks
-/// (`sim` without a simulator), meet every [`crate::REQUIRES`] rule by turning its needs on at
-/// their minimum (never lowering a value that meets one; when `binding_arch` is true, an arch
-/// need drops the incompatible knob instead of changing the arch), then drop every field the
-/// job's backbone does not read (its mode's `BACKBONES`: [`crate::BACKBONES`],
+/// (`sim` without a simulator), enforce cross-field constraints (`sim` trains MinGRU: drop `sim`
+/// when `binding_arch` is true on a non-MinGRU arch, otherwise switch arch to MinGRU), then drop
+/// every field the job's backbone does not read (its mode's `BACKBONES`: [`crate::BACKBONES`],
 /// [`crate::PPO_CABI_BACKBONES`]).
-///
-/// # Errors
-/// The rule that conflicts with another set knob on one field ([`crate::Requires::resolve`]);
-/// `job` is then partly resolved and is to be discarded.
-pub(crate) fn canonicalise(
-    job: &mut TrainJobSpec,
-    binding_arch: bool,
-    available: Available,
-) -> Result<(), &'static crate::Requires> {
-    let fixed: &[&str] = if binding_arch { &["arch"] } else { &[] };
+pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available: Available) {
     if let Some(c) = job.wt02.as_mut() {
         if !available.simulator {
             c.sim = None;
         }
-        crate::Requires::resolve(c, fixed)?;
+        c.enforce_constraints(binding_arch);
         let a = c.arch.clone();
         c.drop_unread(a.as_deref());
     }
     if let Some(c) = job.ppo_cabi.as_mut() {
-        crate::Requires::resolve(c, fixed)?;
         let a = c.arch.clone();
         c.drop_unread(a.as_deref());
     }
-    Ok(())
 }
 
 fn round32(h: f64) -> u32 {
@@ -914,11 +885,6 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     push(t);
     let mut t = base.clone();
     t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
-    push(t);
-    // Halting on/off: on turns its prerequisites on at their minimum ([`crate::REQUIRES`]:
-    // loops 2, a DeltaNet arch on a `mingru` base).
-    let mut t = base.clone();
-    t.halting = !base.halting;
     push(t);
     if let Some(n) = base.n_records {
         let r = crate::recipe::derive_recipe(
@@ -1122,7 +1088,7 @@ pub fn plan_with(
     // The base canonical first (its arch binding): an arm builds on what the base trains as.
     let available = inputs.available();
     let mut base = refresh_base(base, dataset, inputs.simulator_available);
-    let _ = canonicalise(&mut base, true, available);
+    canonicalise(&mut base, true, available);
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);
@@ -1193,8 +1159,7 @@ pub fn plan_with(
     let mut jobs: Vec<TrainJobSpec> = Vec::with_capacity(candidates.len());
     let mut canon: Vec<ConfigFeatures> = Vec::with_capacity(candidates.len());
     let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
-    // An arm trains with its prerequisites on (free arch); one that conflicts with the base
-    // (halting on a `sim` base) collapses to the base.
+    // An arm trains with its prerequisites on (free arch).
     let canon_base = job_from_features(&base, &feats, available);
     for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
         let job = match &student {
@@ -1203,11 +1168,8 @@ pub fn plan_with(
             _ => {
                 let mut j = base.clone();
                 write_features(&mut j, f);
-                if canonicalise(&mut j, false, available).is_ok() {
-                    j
-                } else {
-                    canon_base.clone()
-                }
+                canonicalise(&mut j, false, available);
+                j
             }
         };
         if let Some(k) = jobs.iter().position(|j| trains_as(j, &job)) {
@@ -1727,7 +1689,7 @@ pub fn student_of(
         c.latency_budget_us = Some(latency_budget_us);
         c.distill_from = Some(teacher_checkpoint.to_string());
     }
-    let _ = canonicalise(&mut s, true, available);
+    canonicalise(&mut s, true, available);
     s
 }
 
@@ -1736,14 +1698,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kernel_distinguishes_distill_and_halting() {
+    fn kernel_distinguishes_distill() {
         let mut base = ConfigFeatures::unknown("wt02", Some(10_000));
         base.arch = Some("deltanet".into());
         base.hidden = Some(128);
         base.layers = Some(2);
         base.loops = Some(2);
         base.distill = Some(false);
-        base.halting = false;
 
         let mut distilled = base.clone();
         distilled.distill = Some(true);
@@ -1753,16 +1714,7 @@ mod tests {
             "distill must separate configs: {k_distill}"
         );
 
-        let mut halting = base.clone();
-        halting.halting = true;
-        let k_halting = Point::of(&base).kernel(&Point::of(&halting));
-        assert!(
-            k_halting < 1.0 && (k_halting - (-2.0_f64).exp()).abs() < 1e-12,
-            "halting must separate configs: {k_halting}"
-        );
-
-        // `rank_candidates` must distinguish a distilled winner from an undistilled loser
-        // (and likewise for halting).
+        // `rank_candidates` must distinguish a distilled winner from an undistilled loser.
         let history = vec![
             ExperimentOutcome {
                 run_id: "d-win".into(),

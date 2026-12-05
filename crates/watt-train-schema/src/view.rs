@@ -432,7 +432,6 @@ fn t95(df: usize) -> f64 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Dot<'a> {
     pub row: &'a LedgerRow,
-    pub ts_ms: i64,
     /// After corrections.
     pub verdict: Verdict,
     pub chained_elo: f64,
@@ -574,7 +573,6 @@ pub(crate) fn replay<'a>(
                     let chained_elo = h.chain(&r.capability).map_or(1000.0, |c| c.chained_elo);
                     dots.push(Dot {
                         row: r,
-                        ts_ms: t,
                         verdict,
                         chained_elo,
                         lift: before.map_or(0.0, |b| chained_elo - b),
@@ -593,7 +591,6 @@ pub(crate) fn replay<'a>(
                     judged.push((dots.len(), lift));
                     dots.push(Dot {
                         row: r,
-                        ts_ms: t,
                         verdict,
                         chained_elo: line + lift.unwrap_or(0.0),
                         lift: 0.0,

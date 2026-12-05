@@ -11,9 +11,16 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use watt_rl_sdk::wire::{CapabilityManifest, ChampionInstalled, DatasetEvent, LedgerRow, RunEvent};
+use watt_rl_sdk::wire::{CapabilityManifest, ChampionInstalled, DatasetEvent, LedgerRow};
 
 use crate::auth::WattConfig;
+
+/// Minimal project/model summary returned by `GET /v1/projects`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub project: String,
+    pub model: String,
+}
 
 /// What happened to one post.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,13 +130,6 @@ impl WattControlClient {
 
     /// # Errors
     /// See [`Self::post_manifest`].
-    pub fn post_run(&self, e: &RunEvent) -> Result<PostOutcome, String> {
-        e.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/runs", e.to_json())
-    }
-
-    /// # Errors
-    /// See [`Self::post_manifest`].
     pub fn post_champion_installed(&self, e: &ChampionInstalled) -> Result<PostOutcome, String> {
         e.validate().map_err(|e| e.to_string())?;
         self.post("/v1/rl/champions", e.to_json())
@@ -200,14 +200,11 @@ impl WattControlClient {
         watt_rl_sdk::wire::parse_ledger_rows(&body).map_err(|e| e.to_string())
     }
 
-    /// Every project model Watt knows (`GET /v1/projects`, one [`ProjectView`] each).
+    /// Every project model Watt knows (`GET /v1/projects`, `{ project, model }` each).
     ///
     /// # Errors
-    /// Transport/HTTP errors or views that fail the strict contract.
-    ///
-    /// [`ProjectView`]: watt_rl_sdk::wire::ProjectView
-    pub fn fetch_projects(&self) -> Result<Vec<watt_rl_sdk::wire::ProjectView>, String> {
-        use watt_rl_sdk::schema::field::WireObject as _;
+    /// Transport/HTTP errors or entries missing `project` / `model` strings.
+    pub fn fetch_projects(&self) -> Result<Vec<ProjectSummary>, String> {
         use watt_rl_sdk::schema::json::{parse, Value};
         let body = self
             .get("/v1/projects", None)?
@@ -218,9 +215,29 @@ impl WattControlClient {
         };
         items
             .iter()
-            .map(watt_rl_sdk::wire::ProjectView::from_json_value)
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())
+            .enumerate()
+            .map(|(i, item)| {
+                let Value::Obj(fields) = item else {
+                    return Err(format!("GET /v1/projects[{i}]: expected a JSON object"));
+                };
+                let str_field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .and_then(|(_, v)| match v {
+                            Value::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            format!("GET /v1/projects[{i}]: missing string field `{name}`")
+                        })
+                };
+                Ok(ProjectSummary {
+                    project: str_field("project")?,
+                    model: str_field("model")?,
+                })
+            })
+            .collect()
     }
 
     /// The ledgers of every project model ([`Self::fetch_projects`] then

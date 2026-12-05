@@ -22,9 +22,6 @@
 //!   [`Mind::advantage`];
 //! - calibration temperature: logits / `T` before sigmoid ([`Mind::p`]) or softmax
 //!   ([`Mind::probs`]);
-//! - hierarchical memory (`memory = "hier"`): a group tier per group id and an optional global
-//!   tier ([`Mind::observe_global`]) whose last outputs are fused into the entity trunk's input;
-//!   every head still reads the entity state;
 //! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
 //!   act's own choice columns are zeroed before anything reads the input.
 //!
@@ -47,11 +44,10 @@ use crate::deltanet::split_safetensors;
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, Monotone};
-use crate::hier::{self, Hier, Tier};
 use crate::math::binary_prob;
 use crate::math::symexp;
 use crate::multihead::DecisionHead;
-use crate::policy::{MinGruState, PolicyError};
+use crate::policy::PolicyError;
 use crate::runtime::{RuntimePolicy, RuntimeState};
 
 /// Number of state shards.
@@ -77,10 +73,9 @@ pub const fn tenant_id(entity: u64) -> u32 {
 /// A synthetic `watt-train` MinGRU champion for `spec` (deterministic weights, hidden 8): obs
 /// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in spec order (bool 2, number
 /// `max(1, quantiles)`, act its width, rank 1), its input schema
-/// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata such as `scope.{k}`
-/// `memory = hier` in `extra` adds a group tier (hidden 4, no global tier). `event_tokens = 1` in
+/// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata. `event_tokens = 1` in
 /// `extra` adds event tokens (`event.*`: type, `dt` and, for a spec with a text field, text
-/// terms; no entity term; not with `memory = hier`).
+/// terms; no entity term).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
@@ -118,7 +113,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         tensors.push(t(key::actor_weight(k), vec![HID, *width], 1.5, 5 + k));
         tensors.push(t(key::actor_bias(k), vec![*width], 0.3, 9 + k));
     }
-    let mut tiers = String::new();
+    let mut extra_meta = String::new();
     if extra.iter().any(|(k, v)| k == "event_tokens" && v == "1") {
         let txt = spec.events.emb_dim as usize;
         let types = spec.events.kinds.len().max(1);
@@ -131,29 +126,9 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
             tensors.push(t("event.txt.weight".into(), vec![txt, HID], 2.0, 43));
         }
         let _ = write!(
-            tiers,
+            extra_meta,
             ",\"event_v_type\":\"{types}\",\"event_v_ent\":\"0\",\"event_txt_dim\":\"{txt}\",\
              \"event_dt_scales\":\"4\""
-        );
-    }
-    if extra
-        .iter()
-        .any(|(k, v)| k == key::MEMORY && v == key::MEMORY_HIER)
-    {
-        const TIER: usize = 4;
-        let g = key::GROUP;
-        tensors.extend([
-            t(key::tier_enc_weight(g), vec![obs, TIER], 0.8, 30),
-            t(key::tier_enc_bias(g), vec![TIER], 0.2, 31),
-            t(key::tier_mingru_weight(g), vec![TIER, 3 * TIER], 0.5, 32),
-            t(key::tier_mingru_bias(g), vec![3 * TIER], 0.1, 33),
-            t(key::fuse_weight(g), vec![TIER, HID], 1.0, 34),
-        ]);
-        let _ = write!(
-            tiers,
-            ",\"{}\":\"{TIER}\",\"{}\":\"1\"",
-            key::tier_hidden(g),
-            key::tier_layers(g)
         );
     }
     let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
@@ -167,7 +142,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
     for (k, v) in extra {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
-    hdr.push_str(&tiers);
+    hdr.push_str(&extra_meta);
     crate::deltanet::serialize_safetensors(hdr, &tensors)
 }
 
@@ -357,8 +332,6 @@ struct Champion {
     cache_width: usize,
     /// Any head carries Q (step the Q/V projections).
     qv: bool,
-    /// `memory = "hier"`: the group / global tiers.
-    hier: Option<Hier>,
     /// `act_mask = "decision"`: zero [`ObsMask::decision`] on entity events.
     act_mask: bool,
     /// Serving tape slots → this champion's input columns, by field name.
@@ -507,8 +480,6 @@ struct Shard {
     obs: Vec<f32>,
     emb: Vec<u8>,
     scratch: Vec<f32>,
-    /// The hierarchical-memory term added to the trunk input (`[H]`; empty without tiers).
-    fuse: Vec<f32>,
     /// [`Mind::score_candidates`]' scratch: a state copied from the entity's per candidate
     /// (one element once built) and its head cache (`[cw]`).
     cand: Vec<RuntimeState>,
@@ -530,7 +501,6 @@ impl Shard {
             obs: Vec::new(),
             emb: Vec::new(),
             scratch: Vec::new(),
-            fuse: Vec::new(),
             cand: Vec::new(),
             cand_cache: Vec::new(),
         }
@@ -561,7 +531,6 @@ impl Shard {
         self.obs = vec![0.0; p.input_dim()];
         self.emb = Vec::with_capacity(emb_dim);
         self.scratch = vec![0.0; width];
-        self.fuse = vec![0.0; if ch.hier.is_some() { p.hidden() } else { 0 }];
         self.cand = vec![p.new_state()];
         self.cand_cache = vec![f32::NAN; self.cw];
     }
@@ -594,7 +563,6 @@ struct StepIo<'a> {
     obs: &'a mut [f32],
     emb: &'a mut Vec<u8>,
     scratch: &'a mut [f32],
-    fuse: &'a [f32],
     tenant: u32,
     dt_s: f32,
 }
@@ -603,68 +571,6 @@ struct StepIo<'a> {
 #[inline]
 fn gap_s(prev_ms: i64, ts_ms: i64) -> f32 {
     ts_ms.saturating_sub(prev_ms).max(0) as f32 / 1000.0
-}
-
-/// Tier states of one champion: group states keyed by group id, or the one global state.
-struct TierShard {
-    generation: u64,
-    cap: usize,
-    clock: Clock,
-    states: Vec<MinGruState>,
-    /// The tier input `x` ([`hier::Aug`]) of the record being stepped.
-    x: Vec<f32>,
-    /// The record in the serving tape layout (global tier only).
-    tape: Vec<f32>,
-    /// The global tier's previous record time (its `dt` chain).
-    last_ts: Option<i64>,
-}
-
-impl TierShard {
-    const fn empty(cap: usize) -> Self {
-        Self {
-            generation: u64::MAX,
-            cap,
-            clock: Clock {
-                slots: HashMap::with_hasher(BuildHasherDefault::new()),
-                keys: Vec::new(),
-                referenced: Vec::new(),
-                hand: 0,
-            },
-            states: Vec::new(),
-            x: Vec::new(),
-            tape: Vec::new(),
-            last_ts: None,
-        }
-    }
-
-    /// (Re)build for `tier` of champion `ch` (every state restarts at zeros).
-    fn ensure(&mut self, ch: &Champion, tier: &Tier) {
-        if self.generation != ch.generation {
-            self.generation = ch.generation;
-            self.clock = Clock::new(self.cap);
-            self.states = (0..self.cap).map(|_| tier.new_state()).collect();
-            self.x = vec![0.0; tier.cell.obs_dim];
-            self.tape = vec![0.0; ch.tape_dim];
-            self.last_ts = None;
-        }
-    }
-
-    /// Step `key`'s tier state on `self.x` (a fresh slot starts at zeros).
-    fn step(&mut self, tier: &Tier, key: u64) {
-        let (s, fresh) = self.clock.slot(key);
-        let st = &mut self.states[s];
-        if fresh {
-            st.reset();
-        }
-        tier.step(&self.x, st);
-    }
-
-    /// `out += y_key · fuse` when `key` has a state (else the term is zero).
-    fn fuse_into(&self, tier: &Tier, key: u64, out: &mut [f32]) {
-        if let Some(s) = self.clock.get(key) {
-            tier.fuse_into(&self.states[s], out);
-        }
-    }
 }
 
 struct Ring {
@@ -678,9 +584,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The global tier's key in its one-slot slab.
-const GLOBAL_KEY: u64 = 0;
-
 /// The one runtime (see the module docs).
 pub struct Mind {
     heads: Vec<HeadMeta>,
@@ -689,10 +592,6 @@ pub struct Mind {
     emb_dim: usize,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
-    /// Group tier states (built only for a `memory = "hier"` champion).
-    groups: Vec<Mutex<TierShard>>,
-    /// The global tier state (built only for a champion with a global tier).
-    global: Mutex<TierShard>,
     ring: Mutex<Ring>,
 }
 
@@ -700,9 +599,9 @@ impl Mind {
     /// A runtime fed events of `serving` (the spec whose tape layout events are encoded in:
     /// the project's current one) serving `champion` (SDK safetensors) trained on
     /// `champion_spec` (the spec of its `spec_version`; the heads come from it), holding at
-    /// most `max_entities` entity states (and as many group tier states). Each event is
-    /// gathered into the champion's input by field name ([`ColumnMap`]); an event of a kind
-    /// the champion does not know is refused by [`Self::observe`].
+    /// most `max_entities` entity states. Each event is gathered into the champion's input by
+    /// field name ([`ColumnMap`]); an event of a kind the champion does not know is refused by
+    /// [`Self::observe`].
     ///
     /// # Errors
     /// A bad checkpoint, or one whose heads or input width do not match `champion_spec`.
@@ -723,10 +622,6 @@ impl Mind {
             tape,
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            groups: (0..SHARDS)
-                .map(|_| Mutex::new(TierShard::empty(cap)))
-                .collect(),
-            global: Mutex::new(TierShard::empty(1)),
             ring: Mutex::new(Ring {
                 buf: Vec::with_capacity(RING),
                 next: 0,
@@ -787,11 +682,6 @@ impl Mind {
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
         let ext = head_ext::parse(&parsed, blob, policy.hidden(), &widths)?;
-        let trunk = match &policy {
-            RuntimePolicy::MultiHead(m) => Some(m),
-            RuntimePolicy::DeltaNet(_) => None,
-        };
-        let hier = hier::parse(&parsed, blob, trunk)?;
         let mut plans = Vec::with_capacity(heads.len());
         let mut off = 0usize;
         for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
@@ -852,7 +742,6 @@ impl Mind {
             tape_dim: tape.obs_dim as usize,
             act_mask: act_mask(&parsed)?,
             qv: plans.iter().any(|p| p.q.is_some()),
-            hier,
             policy,
             generation: 0,
             plans,
@@ -946,9 +835,9 @@ impl Mind {
         ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
     }
 
-    /// Step `key`'s state in `sh` (built for `ch`) with `e` as recurrence unit `tenant`, adding
-    /// `sh.fuse` to the trunk input, and cache every head; returns the slot and `dt` (seconds
-    /// since `key`'s previous event; `0` allocations).
+    /// Step `key`'s state in `sh` (built for `ch`) with `e` as recurrence unit `tenant`, and
+    /// cache every head; returns the slot and `dt` (seconds since `key`'s previous event; `0`
+    /// allocations).
     fn step<E: Event>(
         &self,
         ch: &Arc<Champion>,
@@ -966,7 +855,6 @@ impl Mind {
             cache,
             scratch,
             cw,
-            fuse,
             ..
         } = sh;
         let cw = *cw;
@@ -975,7 +863,6 @@ impl Mind {
             obs,
             emb,
             scratch,
-            fuse,
             tenant,
             dt_s,
         };
@@ -984,8 +871,7 @@ impl Mind {
     }
 
     /// Step `state` with `e` (as recurrence unit `io.tenant`, `io.dt_s` seconds after its
-    /// previous event), adding `io.fuse` to the trunk input, and cache every head into `cache`
-    /// (`0` allocations).
+    /// previous event), and cache every head into `cache` (`0` allocations).
     fn step_state<E: Event>(
         &self,
         ch: &Champion,
@@ -999,7 +885,6 @@ impl Mind {
             obs,
             emb,
             scratch,
-            fuse,
             tenant,
             dt_s,
         } = io;
@@ -1014,7 +899,6 @@ impl Mind {
             tenant_id: tenant,
             dt_s,
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
-            fuse,
         };
         let heads = &self.heads;
         let plans = &ch.plans;
@@ -1035,10 +919,8 @@ impl Mind {
 
     /// Step the event's entity once; every head's output is cached for [`Self::p`] /
     /// [`Self::choose`]. A global event ([`Event::global`]) goes to [`Self::observe_global`].
-    /// With hierarchical memory the entity step reads the previous group / global tier
-    /// outputs, then the event's group tier steps on its [`hier::Aug`] input (the entity's
-    /// bucket and `dt`). With `act_mask = "decision"` the features it reads (trunk and group
-    /// tier) have the event kind's act choice slots zeroed. 0 allocations once built.
+    /// With `act_mask = "decision"` the features it reads have the event kind's act choice slots
+    /// zeroed. 0 allocations once built.
     ///
     /// # Errors
     /// A policy step failure.
@@ -1048,41 +930,15 @@ impl Mind {
         }
         let ch = self.current();
         // Refuse an unknown kind before any state moves.
-        let kind = ch.kind(e.kind())?;
+        ch.kind(e.kind())?;
         let entity = e.entity();
         let ts = e.ts_ms();
         let first = {
-            // Lock order everywhere: entity shard, group shard, global.
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
             sh.ensure(&ch, self.emb_dim);
-            let mut grp = match (&ch.hier, e.group()) {
-                (Some(h), Some(g)) => {
-                    let mut gs = lock(&self.groups[Self::shard_of(g)]);
-                    gs.ensure(&ch, &h.group);
-                    Some((h, g, gs))
-                }
-                _ => None,
-            };
-            if let Some(h) = &ch.hier {
-                sh.fuse.fill(0.0);
-                if let Some((_, g, gs)) = &grp {
-                    gs.fuse_into(&h.group, *g, &mut sh.fuse);
-                }
-                if let Some(t) = &h.global {
-                    let mut gl = lock(&self.global);
-                    gl.ensure(&ch, t);
-                    gl.fuse_into(t, GLOBAL_KEY, &mut sh.fuse);
-                }
-            }
             let tenant = tenant_id(entity);
-            let (s, dt) = self.step(&ch, sh, entity, tenant, e)?;
-            if let Some((h, g, gs)) = &mut grp {
-                let n = h.aug.obs;
-                gs.x[..n].copy_from_slice(&sh.obs[..n]);
-                h.aug.write_tail(&mut gs.x, kind, tenant, dt, ch.text(e));
-                gs.step(&h.group, *g);
-            }
+            let (s, _) = self.step(&ch, sh, entity, tenant, e)?;
             let cache = sh.cache_of(s);
             match (self.heads.first(), ch.plans.first()) {
                 (Some(m), Some(p)) => p.primary(m, cache),
@@ -1108,37 +964,20 @@ impl Mind {
         Ok(())
     }
 
-    /// Step the global tier with `e` (no entity, no heads) on its [`hier::Aug`] input
-    /// (`entity_bucket(0)`, `dt` since the previous global record); a no-op unless the
-    /// champion has a global tier (`global.hidden > 0`). 0 allocations once built.
+    /// Global-event hook (no-op; retained for signature compatibility with callers that route
+    /// global events separately).
     ///
     /// # Errors
-    /// An event kind the champion does not know.
-    pub fn observe_global<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
-        let ch = self.current();
-        let Some((h, t)) = ch.hier.as_ref().and_then(|h| Some((h, h.global.as_ref()?))) else {
-            return Ok(());
-        };
-        let kind = ch.kind(e.kind())?;
-        let mut gl = lock(&self.global);
-        gl.ensure(&ch, t);
-        let ts = e.ts_ms();
-        let dt = gl.last_ts.map_or(0.0, |p| gap_s(p, ts));
-        gl.last_ts = Some(ts);
-        let TierShard { tape, x, .. } = &mut *gl;
-        ch.input(e, tape, &mut x[..h.aug.obs], true)?;
-        h.aug.write_tail(x, kind, 0, dt, ch.text(e));
-        gl.step(t, GLOBAL_KEY);
+    /// Never fails.
+    pub fn observe_global<E: Event>(&self, _e: &E) -> Result<(), PolicyError> {
         Ok(())
     }
 
     /// Score `candidates` for `entity` without advancing its state: each candidate is stepped
     /// from the entity's current state (a fresh one before its first event) on a scratch copy,
     /// as the entity's next event, and `head`'s value as [`Self::p`] reads it goes to `out[k]`
-    /// (NaN when not finite). The entity's state and cache, the sample ring and every tier
-    /// are untouched: with hierarchical memory each candidate reads its group's and the global
-    /// tier's current outputs (exactly what [`Self::observe`] of it would read) and no tier
-    /// steps. A candidate's own `entity()` and `global()` are ignored. Returns how many were
+    /// (NaN when not finite). The entity's state and cache and the sample ring are untouched.
+    /// A candidate's own `entity()` and `global()` are ignored. Returns how many were
     /// scored, `min(candidates.len(), out.len())`. 0 allocations once built.
     ///
     /// # Errors
@@ -1175,7 +1014,6 @@ impl Mind {
             states,
             last_ts,
             scratch,
-            fuse,
             cand,
             cand_cache,
             ..
@@ -1196,20 +1034,6 @@ impl Mind {
                     0.0
                 }
             };
-            if let Some(hr) = &ch.hier {
-                // Lock order everywhere: entity shard, group shard, global.
-                fuse.fill(0.0);
-                if let Some(g) = c.group() {
-                    let mut gs = lock(&self.groups[Self::shard_of(g)]);
-                    gs.ensure(&ch, &hr.group);
-                    gs.fuse_into(&hr.group, g, fuse);
-                }
-                if let Some(t) = &hr.global {
-                    let mut gl = lock(&self.global);
-                    gl.ensure(&ch, t);
-                    gl.fuse_into(t, GLOBAL_KEY, fuse);
-                }
-            }
             cand_cache.fill(f32::NAN);
             if ch.map.kind(c.kind()).is_none() {
                 *o = f32::NAN;
@@ -1220,7 +1044,6 @@ impl Mind {
                 obs: &mut obs[..],
                 emb: &mut *emb,
                 scratch: &mut scratch[..],
-                fuse: &fuse[..],
                 tenant,
                 dt_s,
             };

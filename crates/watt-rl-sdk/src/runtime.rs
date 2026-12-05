@@ -254,8 +254,7 @@ impl RuntimePolicy {
 
     /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
     /// (`scratch` must hold the widest head): the event-token terms when the checkpoint has
-    /// them, plus `ev.fuse` and `loops` (`MinGRU`); a `DeltaNet` without event tokens runs its
-    /// halting schedule ([`DeltaNetPolicy::step_halting`]). `0` heap allocations.
+    /// them, plus `loops` (`MinGRU`). `0` heap allocations.
     ///
     /// # Errors
     /// A state of the wrong architecture or a too-small `scratch`.
@@ -269,11 +268,7 @@ impl RuntimePolicy {
     ) -> Result<(), PolicyError> {
         match (self, &mut *state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                if p.event.is_some() {
-                    p.step_event(obs, ev, st);
-                } else {
-                    p.step_halting(obs, st);
-                }
+                p.step_event(obs, ev, st);
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
                 p.step_event(obs, ev, st);
@@ -304,7 +299,6 @@ mod tests {
             tenant_id: 0,
             dt_s: 0.0,
             emb_i8: None,
-            fuse: &[],
         };
         let mut scratch = [0.0f32; 8];
         pol.step_event(obs, &ev, st, &mut scratch, |h, o| {
@@ -451,25 +445,13 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
-            symlog_critic: false,
-            critic_bins: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
             enc_w: vec![0.1; hidden * obs_dim],
             enc_b: vec![0.05; hidden],
-            mm_proj: None,
             layers: vec![DeltaNetLayer {
                 w_in: vec![0.05; pd * hidden],
                 b_in: vec![0.0; pd],
@@ -478,8 +460,6 @@ mod tests {
             }],
             swa_layers: Vec::new(),
             moe_layers: Vec::new(),
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
             heads: vec![
                 DecisionHead::with_kind(
                     "act0",
@@ -503,7 +483,6 @@ mod tests {
             critic_w: vec![0.1; hidden],
             critic_b: vec![0.25],
             event: None,
-            halting: None,
         };
 
         let schema = crate::deltanet::test_schema(obs_dim);

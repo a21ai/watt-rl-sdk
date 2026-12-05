@@ -1,6 +1,5 @@
 //! `Mind` inference benches: criterion for `observe`, `p` (bool + number heads) and `choose`
-//! on the shared synthetic champion, `observe` / `observe_global` with hierarchical memory
-//! (`*_hier`), then a p50/p99 pass against the latency budgets.
+//! on the shared synthetic champion, then a p50/p99 pass against the latency budgets.
 //!
 //! ```text
 //! cargo bench -p watt-rl-sdk --bench mind                  # full criterion run + percentiles
@@ -67,21 +66,6 @@ fn benches(c: &mut Criterion) {
             mw.mind.observe(black_box(&r)).unwrap();
         });
     });
-    let mut hw = fixture::warm_hier();
-    g.bench_function("observe_hier", |b| {
-        b.iter(|| {
-            let r = fixture::row(hw.next);
-            hw.next += 1;
-            hw.mind.observe(black_box(&r)).unwrap();
-        });
-    });
-    g.bench_function("observe_global_hier", |b| {
-        b.iter(|| {
-            hw.mind
-                .observe_global(black_box(&fixture::row(hw.next)))
-                .unwrap()
-        });
-    });
     g.finish();
 }
 
@@ -113,29 +97,12 @@ fn percentiles() -> bool {
     let mut e = 0u64;
     let mut scores = [0.0f32; 2];
     let mut next = w.next;
-    let hw = fixture::warm_hier();
-    let mut hnext = hw.next;
     let rows = [
         (
             "observe",
             measure(1, || {
                 w.mind.observe(black_box(&fixture::row(next))).unwrap();
                 next += 1;
-            }),
-        ),
-        (
-            "observe_hier",
-            measure(1, || {
-                hw.mind.observe(black_box(&fixture::row(hnext))).unwrap();
-                hnext += 1;
-            }),
-        ),
-        (
-            "observe_global_hier",
-            measure(1, || {
-                hw.mind
-                    .observe_global(black_box(&fixture::row(hnext)))
-                    .unwrap();
             }),
         ),
         (

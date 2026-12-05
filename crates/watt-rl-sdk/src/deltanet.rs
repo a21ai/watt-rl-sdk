@@ -16,8 +16,6 @@ pub const DELTANET_MAX_HEAD_DIM: usize = 64;
 pub const DELTANET_MAX_MOE_EXPERTS: usize = 16;
 /// Maximum Sliding-Window Attention KV ring-buffer length (`1..=256`).
 pub const DELTANET_MAX_ATTN_WINDOW: usize = 256;
-/// Maximum Short Causal Conv1D kernel width (`2..=8`).
-pub const DELTANET_MAX_CONV_K: usize = 8;
 
 #[inline]
 fn sigmoid_exact(x: f32) -> f32 {
@@ -69,7 +67,7 @@ pub struct MoeExpert {
     pub b2: Vec<f32>,
 }
 
-/// Sparse MoE FFN block (`router` + `E` routed experts + optional always-on shared expert, `v0.9.4+`).
+/// Sparse MoE FFN block (`router` + `E` routed experts, `v0.9.4+`).
 #[derive(Debug, Clone)]
 pub struct MoeFfn {
     /// `[n_experts, hidden]` row-major.
@@ -77,51 +75,11 @@ pub struct MoeFfn {
     /// `[n_experts]`.
     pub router_b: Vec<f32>,
     pub experts: Vec<MoeExpert>,
-    /// Optional always-on shared expert (`v0.9.5`: `y_shared + sum_k g_k * y_k`).
-    pub shared: Option<MoeExpert>,
     pub moe_ff: usize,
     pub top_k: usize,
 }
 
-/// Depthwise Short Causal Conv1D layer (`k=2..=8`, pre-mixer residual with SiLU, `v0.9.5`).
-#[derive(Debug, Clone)]
-pub struct Conv1dLayer {
-    /// `[kernel, hidden]` row-major (`w[0]` = oldest tap `t-(k-1)`, `w[k-1]` = current tap `t`).
-    pub weight: Vec<f32>,
-    /// `[hidden]`.
-    pub bias: Vec<f32>,
-    pub kernel: usize,
-}
-
-/// Per-Layer Lookup Embedding (`PLE`) table + projection (`v0.9.5`).
-#[derive(Debug, Clone)]
-pub struct PleLayer {
-    /// `[vocab, dim]` row-major embedding table.
-    pub table: Vec<f32>,
-    /// `[hidden, dim]` row-major (transposed from `[dim, hidden]` at load).
-    pub proj_w: Vec<f32>,
-    /// `[hidden]`.
-    pub proj_b: Vec<f32>,
-    pub vocab: usize,
-    pub dim: usize,
-}
-
-/// Encoder-Free Tiny Multimodal Projection (`hMLP` input branch, `v0.9.5`).
-#[derive(Debug, Clone)]
-pub struct MultimodalProj {
-    pub mm_dim: usize,
-    pub mm_hidden: usize,
-    /// `[mm_hidden, mm_dim]` row-major.
-    pub w1: Vec<f32>,
-    /// `[mm_hidden]`.
-    pub b1: Vec<f32>,
-    /// `[hidden, mm_hidden]` row-major.
-    pub w2: Vec<f32>,
-    /// `[hidden]`.
-    pub b2: Vec<f32>,
-}
-
-/// Reusable zero-allocation recurrent state + SWA KV ring buffers + Conv1D shift buffer + MoE/MM scratch.
+/// Reusable zero-allocation recurrent state + SWA KV ring buffers + MoE scratch.
 #[derive(Debug, Clone)]
 pub struct DeltaNetState {
     /// Associative key-value matrix memory `[num_layers * n_heads * head_dim * head_dim]`.
@@ -144,25 +102,17 @@ pub struct DeltaNetState {
     pub swa_slot_map: Vec<usize>,
     /// Configured sliding-window length (`0` when no SWA layers).
     pub swa_window: usize,
-    /// Per-layer causal Conv1D shift buffer `[num_layers * (conv_k - 1) * hidden]`.
-    pub conv_buf: Vec<f32>,
-    /// Preallocated Conv1D output scratch `[hidden]`.
-    pub conv_tmp: Vec<f32>,
-    /// Configured Conv1D kernel width (`0` when disabled).
-    pub conv_kernel: usize,
     /// Preallocated MoE expert hidden scratch `[moe_ff]`.
     pub moe_hidden: Vec<f32>,
     /// Preallocated MoE expert output scratch `[hidden]`.
     pub moe_out: Vec<f32>,
     /// Preallocated MoE weighted residual accumulator `[hidden]`.
     pub moe_acc: Vec<f32>,
-    /// Preallocated Multimodal hMLP hidden scratch `[mm_hidden]`.
-    pub mm_buf: Vec<f32>,
 }
 
 impl DeltaNetState {
     /// Allocate a zero-initialized [`DeltaNetState`] sized for `(num_layers, hidden, n_heads)`
-    /// (pure DeltaNet without SWA/Conv/MoE/MM scratch).
+    /// (pure DeltaNet without SWA/MoE scratch).
     #[must_use]
     pub fn with_dims(num_layers: usize, hidden: usize, n_heads: usize) -> Self {
         let head_dim = hidden.checked_div(n_heads).unwrap_or(0);
@@ -178,27 +128,21 @@ impl DeltaNetState {
             swa_len: Vec::new(),
             swa_slot_map: vec![usize::MAX; num_layers],
             swa_window: 0,
-            conv_buf: Vec::new(),
-            conv_tmp: Vec::new(),
-            conv_kernel: 0,
             moe_hidden: Vec::new(),
             moe_out: Vec::new(),
             moe_acc: Vec::new(),
-            mm_buf: Vec::new(),
         }
     }
 
     /// Allocate a zero-initialized [`DeltaNetState`] sized for `policy` (including SWA KV ring
-    /// buffers, Conv1D shift buffers, Sparse MoE, and Multimodal scratch so live `step()` performs
-    /// `0` heap allocations).
+    /// buffers and Sparse MoE scratch so live `step()` performs `0` heap allocations).
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
-        let schedule = policy.layer_schedule();
-        let mut st = Self::with_dims(schedule.len(), policy.hidden, policy.n_heads);
+        let mut st = Self::with_dims(policy.num_layers, policy.hidden, policy.n_heads);
         let mut num_swa = 0usize;
-        for (slot, &l) in schedule.iter().enumerate() {
+        for l in 0..policy.num_layers {
             if policy.swa_layers.get(l).is_some_and(Option::is_some) {
-                st.swa_slot_map[slot] = num_swa;
+                st.swa_slot_map[l] = num_swa;
                 num_swa += 1;
             }
         }
@@ -210,32 +154,21 @@ impl DeltaNetState {
             st.swa_len = vec![0usize; num_swa];
             st.swa_window = policy.attn_window;
         }
-        if policy.conv_kernel >= 2 {
-            let taps = policy.conv_kernel - 1;
-            st.conv_buf = vec![0.0f32; schedule.len() * taps * policy.hidden];
-            st.conv_tmp = vec![0.0f32; policy.hidden];
-            st.conv_kernel = policy.conv_kernel;
-        }
         if policy.moe_experts > 0 && policy.moe_ff > 0 {
             st.moe_hidden = vec![0.0f32; policy.moe_ff];
             st.moe_out = vec![0.0f32; policy.hidden];
             st.moe_acc = vec![0.0f32; policy.hidden];
         }
-        if let Some(ref mm) = policy.mm_proj {
-            st.mm_buf = vec![0.0f32; mm.mm_hidden];
-        }
         st
     }
 
-    /// Reset all recurrent matrix states, hidden activations, SWA KV ring buffers, and Conv1D
-    /// shift buffers to empty (`0` allocs).
+    /// Reset all recurrent matrix states, hidden activations, and SWA KV ring buffers (`0` allocs).
     #[inline]
     pub fn reset(&mut self) {
         self.s.fill(0.0);
         self.x.fill(0.0);
         self.swa_pos.fill(0);
         self.swa_len.fill(0);
-        self.conv_buf.fill(0.0);
     }
 
     /// Copy `src`'s recurrent state (what [`Self::reset`] clears, plus the SWA KV rings) into
@@ -248,21 +181,17 @@ impl DeltaNetState {
         self.swa_v.clone_from(&src.swa_v);
         self.swa_pos.clone_from(&src.swa_pos);
         self.swa_len.clone_from(&src.swa_len);
-        self.conv_buf.clone_from(&src.conv_buf);
     }
 }
 
-/// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA, Shared+Routed Sparse MoE FFN, Middle-Only
-/// Looped Recurrence, Short Causal Conv1D, Per-Layer Lookup Embeddings, and Multimodal hMLP branch)
-/// multi-head actor-critic policy (`0` external deps, `0` allocs on step).
+/// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA and Routed Sparse MoE FFN) multi-head
+/// actor-critic policy (`0` external deps, `0` allocs on step).
 #[derive(Debug, Clone)]
 pub struct DeltaNetPolicy {
     pub obs_dim: usize,
     pub hidden: usize,
     pub n_heads: usize,
     pub num_layers: usize,
-    pub symlog_critic: bool,
-    pub critic_bins: usize,
     /// 3:1 Hybrid Sliding-Window Attention stride (`0` = pure DeltaNet; layer `l` is SWA iff `(l + 1) % attn_every == 0`).
     pub attn_every: usize,
     /// Sliding-Window Attention KV window length (`0` when disabled, else `1..=256`).
@@ -273,77 +202,24 @@ pub struct DeltaNetPolicy {
     pub moe_top_k: usize,
     /// Sparse MoE FFN inner dimension (`0` when disabled).
     pub moe_ff: usize,
-    /// Whether each MoE layer also includes an always-on shared expert (`v0.9.5`).
-    pub moe_shared_expert: bool,
-    /// Middle-only looped recurrence start layer (inclusive, `v0.9.5`).
-    pub loop_start: usize,
-    /// Middle-only looped recurrence end layer (exclusive, `v0.9.5`).
-    pub loop_end: usize,
-    /// Middle-only looped recurrence pass count (`<= 1` = disabled, `v0.9.5`).
-    pub loop_count: usize,
-    /// Short Causal Conv1D kernel width (`0` = disabled, else `2..=8`, `v0.9.5`).
-    pub conv_kernel: usize,
-    /// Per-Layer Lookup Embedding vocabulary size (`0` = disabled, `v0.9.5`).
-    pub ple_vocab: usize,
-    /// Per-Layer Lookup Embedding dimension (`0` = disabled, `v0.9.5`).
-    pub ple_dim: usize,
-    /// Multimodal hMLP input slice width (`0` = disabled; splits `obs[obs_dim - mm_dim..obs_dim]`, `v0.9.5`).
-    pub mm_dim: usize,
-    /// Multimodal hMLP inner dimension (`0` = disabled, `v0.9.5`).
-    pub mm_hidden: usize,
-    /// `[hidden, obs_dim - mm_dim]` row-major.
+    /// `[hidden, obs_dim]` row-major.
     pub enc_w: Vec<f32>,
     /// `[hidden]`.
     pub enc_b: Vec<f32>,
-    /// Optional Encoder-Free Tiny Multimodal hMLP branch (`v0.9.5`).
-    pub mm_proj: Option<MultimodalProj>,
     pub layers: Vec<DeltaNetLayer>,
     /// Optional per-layer Sliding-Window Attention weights (`Some` on SWA layers, `None` on DeltaNet layers).
     pub swa_layers: Vec<Option<SwaLayer>>,
     /// Optional per-layer Sparse MoE FFN weights (`Some` on every layer when `moe_experts > 0`).
     pub moe_layers: Vec<Option<MoeFfn>>,
-    /// Optional per-layer Short Causal Conv1D weights (`Some` on every layer when `conv_kernel >= 2`).
-    pub conv_layers: Vec<Option<Conv1dLayer>>,
-    /// Optional per-layer Lookup Embeddings (`Some` on every layer when `ple_vocab > 0`).
-    pub ple_layers: Vec<Option<PleLayer>>,
     /// Multi-head actor projections (`[num_actions, hidden]` row-major).
     pub heads: Vec<DecisionHead>,
-    /// `[critic_bins, hidden]` row-major.
+    /// `[hidden]` scalar critic weights (empty when absent).
     pub critic_w: Vec<f32>,
-    /// `[critic_bins]`.
+    /// `[1]` scalar critic bias (empty when absent).
     pub critic_b: Vec<f32>,
     /// Universal event-token embeddings (`event_tokens="1"`, `v0.10.0`); see
     /// [`crate::events`] and [`Self::step_event`].
     pub event: Option<crate::events::EventEmbeddings>,
-    /// Learned halting (PonderNet, `halting="pondernet"`, `v0.10.0`): the pass count of
-    /// [`Self::step_halting`].
-    pub halting: Option<HaltingHead>,
-}
-
-/// A learned scalar readout `w·x + b` over the trunk state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScalarHead {
-    /// `[hidden]`.
-    pub w: Vec<f32>,
-    pub b: f32,
-    /// Decision threshold carried in metadata (`halt_threshold`).
-    pub threshold: f32,
-}
-
-impl ScalarHead {
-    #[inline]
-    #[must_use]
-    pub fn eval(&self, x: &[f32]) -> f32 {
-        self.w.iter().zip(x).map(|(w, v)| w * v).sum::<f32>() + self.b
-    }
-}
-
-/// PonderNet halting: `λ_n = σ(w·h_n + b)`; stop once `1 − Π(1 − λ_j) ≥ threshold` or after
-/// `max_steps` passes.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HaltingHead {
-    pub head: ScalarHead,
-    pub max_steps: u8,
 }
 
 impl DeltaNetPolicy {
@@ -401,15 +277,6 @@ impl DeltaNetPolicy {
                 "deltanet head_dim ({head_dim}) > max {DELTANET_MAX_HEAD_DIM}"
             )));
         }
-        let symlog_critic = parsed
-            .meta
-            .get("symlog_critic")
-            .is_some_and(|v| v == "true");
-        let critic_bins = parsed
-            .meta
-            .get("critic_bins")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(if symlog_critic { 41 } else { 1 });
         let attn_every = parsed
             .meta
             .get("attn_every")
@@ -461,110 +328,13 @@ impl DeltaNetPolicy {
         } else {
             (0, 0)
         };
-        let moe_shared_expert = moe_experts > 0
-            && parsed
-                .meta
-                .get("moe_shared_expert")
-                .is_some_and(|v| v == "true" || v == "1");
-        let loop_count = parsed
-            .meta
-            .get("loop_count")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let (loop_start, loop_end) = if loop_count > 1 {
-            let ls = parsed
-                .meta
-                .get("loop_start")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let le = parsed
-                .meta
-                .get("loop_end")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(num_layers);
-            if ls >= le || le > num_layers {
-                return Err(PolicyError::InvalidShape(format!(
-                    "deltanet invalid loop range {ls}..{le} for layers={num_layers}"
-                )));
-            }
-            (ls, le)
-        } else {
-            (0, 0)
-        };
-        let conv_kernel = parsed
-            .meta
-            .get("conv_kernel")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        if conv_kernel > 0 && !(2..=DELTANET_MAX_CONV_K).contains(&conv_kernel) {
-            return Err(PolicyError::InvalidShape(format!(
-                "deltanet conv_kernel ({conv_kernel}) must be 0 or in 2..={DELTANET_MAX_CONV_K}"
-            )));
-        }
-        let ple_vocab = parsed
-            .meta
-            .get("ple_vocab")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let ple_dim = if ple_vocab > 0 {
-            let d = parsed
-                .meta
-                .get("ple_dim")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(16);
-            if d == 0 {
-                return Err(PolicyError::InvalidShape(
-                    "deltanet ple_dim must be > 0".into(),
-                ));
-            }
-            d
-        } else {
-            0
-        };
-        let mm_dim = parsed
-            .meta
-            .get("mm_dim")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let (mm_hidden, mm_proj) = if mm_dim > 0 {
-            if mm_dim >= obs_dim {
-                return Err(PolicyError::InvalidShape(format!(
-                    "deltanet mm_dim ({mm_dim}) must be < obs_dim ({obs_dim})"
-                )));
-            }
-            let mh = parsed
-                .meta
-                .get("mm_hidden")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or_else(|| (hidden / 2).max(32));
-            let w1_raw =
-                read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.weight", &[mm_dim, mh])?;
-            let b1 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w1.bias", &[mh])?;
-            let w2_raw =
-                read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.weight", &[mh, hidden])?;
-            let b2 = read_f32_tensor(&parsed.tensors, data_blob, "mm.w2.bias", &[hidden])?;
-            (
-                mh,
-                Some(MultimodalProj {
-                    mm_dim,
-                    mm_hidden: mh,
-                    w1: transpose_2d(&w1_raw, mm_dim, mh),
-                    b1,
-                    w2: transpose_2d(&w2_raw, mh, hidden),
-                    b2,
-                }),
-            )
-        } else {
-            (0, None)
-        };
 
         let proj_dim = 3 * hidden + 2 * n_heads;
-        let tab_dim = obs_dim - mm_dim;
 
         let enc_w_raw =
-            read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[tab_dim, hidden])?;
+            read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[obs_dim, hidden])?;
         let enc_b = read_f32_tensor(&parsed.tensors, data_blob, "enc.bias", &[hidden])?;
-        let enc_w = transpose_2d(&enc_w_raw, tab_dim, hidden);
+        let enc_w = transpose_2d(&enc_w_raw, obs_dim, hidden);
 
         let mut layers = Vec::with_capacity(num_layers);
         let mut swa_layers = if attn_every > 0 {
@@ -573,16 +343,6 @@ impl DeltaNetPolicy {
             Vec::new()
         };
         let mut moe_layers = if moe_experts > 0 {
-            Vec::with_capacity(num_layers)
-        } else {
-            Vec::new()
-        };
-        let mut conv_layers = if conv_kernel >= 2 {
-            Vec::with_capacity(num_layers)
-        } else {
-            Vec::new()
-        };
-        let mut ple_layers = if ple_vocab > 0 {
             Vec::with_capacity(num_layers)
         } else {
             Vec::new()
@@ -704,95 +464,12 @@ impl DeltaNetPolicy {
                         b2,
                     });
                 }
-                let shared = if moe_shared_expert {
-                    let sw1_raw = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.shared.w1.weight"),
-                        &[hidden, moe_ff],
-                    )?;
-                    let sb1 = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.shared.w1.bias"),
-                        &[moe_ff],
-                    )?;
-                    let sw2_raw = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.shared.w2.weight"),
-                        &[moe_ff, hidden],
-                    )?;
-                    let sb2 = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.shared.w2.bias"),
-                        &[hidden],
-                    )?;
-                    Some(MoeExpert {
-                        w1: transpose_2d(&sw1_raw, hidden, moe_ff),
-                        b1: sb1,
-                        w2: transpose_2d(&sw2_raw, moe_ff, hidden),
-                        b2: sb2,
-                    })
-                } else {
-                    None
-                };
                 moe_layers.push(Some(MoeFfn {
                     router_w: transpose_2d(&router_w_raw, hidden, moe_experts),
                     router_b,
                     experts,
-                    shared,
                     moe_ff,
                     top_k: moe_top_k,
-                }));
-            }
-
-            if conv_kernel >= 2 {
-                let weight = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.conv.weight"),
-                    &[conv_kernel, hidden],
-                )?;
-                let bias = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.conv.bias"),
-                    &[hidden],
-                )?;
-                conv_layers.push(Some(Conv1dLayer {
-                    weight,
-                    bias,
-                    kernel: conv_kernel,
-                }));
-            }
-
-            if ple_vocab > 0 {
-                let table = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.ple.table"),
-                    &[ple_vocab, ple_dim],
-                )?;
-                let proj_w_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.ple.proj.weight"),
-                    &[ple_dim, hidden],
-                )?;
-                let proj_b = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.ple.proj.bias"),
-                    &[hidden],
-                )?;
-                ple_layers.push(Some(PleLayer {
-                    table,
-                    proj_w: transpose_2d(&proj_w_raw, ple_dim, hidden),
-                    proj_b,
-                    vocab: ple_vocab,
-                    dim: ple_dim,
                 }));
             }
         }
@@ -805,42 +482,14 @@ impl DeltaNetPolicy {
         }
 
         let (critic_w, critic_b) = if parsed.tensors.contains_key("critic.weight") {
-            let cw_raw = read_f32_tensor(
-                &parsed.tensors,
-                data_blob,
-                "critic.weight",
-                &[hidden, critic_bins],
-            )?;
-            let cb = read_f32_tensor(&parsed.tensors, data_blob, "critic.bias", &[critic_bins])?;
-            (transpose_2d(&cw_raw, hidden, critic_bins), cb)
+            let cw_raw =
+                read_f32_tensor(&parsed.tensors, data_blob, "critic.weight", &[hidden, 1])?;
+            let cb = read_f32_tensor(&parsed.tensors, data_blob, "critic.bias", &[1])?;
+            (transpose_2d(&cw_raw, hidden, 1), cb)
         } else {
             (Vec::new(), Vec::new())
         };
 
-        let meta_f32 = |k: &str, default: f32| -> f32 {
-            parsed
-                .meta
-                .get(k)
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(default)
-        };
-        let halting = if parsed.meta.get("halting").map(String::as_str) == Some("pondernet") {
-            Some(HaltingHead {
-                head: ScalarHead {
-                    w: read_f32_tensor(&parsed.tensors, data_blob, "halt.weight", &[hidden, 1])?,
-                    b: read_f32_tensor(&parsed.tensors, data_blob, "halt.bias", &[1])?[0],
-                    threshold: meta_f32("halt_threshold", 0.5),
-                },
-                max_steps: parsed
-                    .meta
-                    .get("halt_max_steps")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(4)
-                    .clamp(1, 8),
-            })
-        } else {
-            None
-        };
         let event = read_event_tensors(parsed, data_blob, hidden)?;
 
         Ok(Self {
@@ -848,55 +497,31 @@ impl DeltaNetPolicy {
             hidden,
             n_heads,
             num_layers,
-            symlog_critic,
-            critic_bins,
             attn_every,
             attn_window,
             moe_experts,
             moe_top_k,
             moe_ff,
-            moe_shared_expert,
-            loop_start,
-            loop_end,
-            loop_count,
-            conv_kernel,
-            ple_vocab,
-            ple_dim,
-            mm_dim,
-            mm_hidden,
             enc_w,
             enc_b,
-            mm_proj,
             layers,
             swa_layers,
             moe_layers,
-            conv_layers,
-            ple_layers,
             heads,
             critic_w,
             critic_b,
             event,
-            halting,
         })
     }
 
-    /// Advance the shared Gated DeltaNet trunk by ONE step (`ple_id = 0`, `0` heap allocations).
+    /// Advance the shared Gated DeltaNet trunk by ONE step (`0` heap allocations).
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut DeltaNetState) {
-        self.step_trunk_with_ple(obs, 0, state);
-    }
-
-    /// Advance the shared trunk by ONE step with an explicit Per-Layer Lookup Embedding ID
-    /// (`ple_id`, e.g. `tenant_id`), honoring optional Multimodal hMLP input branch, Middle-Only
-    /// Looped Recurrence (`loop_start..loop_end` × `loop_count`), Short Causal Conv1D, 3:1 Hybrid
-    /// SWA, and Shared+Routed Sparse MoE FFN (`0` heap allocations).
-    #[inline]
-    pub fn step_trunk_with_ple(&self, obs: &[f32], ple_id: usize, state: &mut DeltaNetState) {
         self.encode(obs, state);
-        self.run_schedule(ple_id, state);
+        self.run_layers(state);
     }
 
-    /// Linear feature encoder (+ optional Multimodal hMLP branch) into `state.x`.
+    /// Linear feature encoder into `state.x`.
     #[inline]
     fn encode(&self, obs: &[f32], state: &mut DeltaNetState) {
         let h_dim = self.hidden;
@@ -914,49 +539,24 @@ impl DeltaNetPolicy {
             state.x.len() >= h_dim
                 && state.proj.len() >= pd
                 && state.o.len() >= h_dim
-                && state.s.len() >= self.schedule_len() * n_heads * d * d,
+                && state.s.len() >= self.num_layers * n_heads * d * d,
             "DeltaNetState dims smaller than policy dims"
         );
         let obs = &obs[..o_dim];
 
-        // 1. Linear encoder (+ optional Multimodal hMLP branch on obs[obs_dim - mm_dim..obs_dim]).
-        let tab_dim = o_dim.saturating_sub(self.mm_dim);
         matvec_fma4(
             &self.enc_w,
             &self.enc_b,
-            &obs[..tab_dim],
+            obs,
             h_dim,
-            tab_dim,
+            o_dim,
             &mut state.x[..h_dim],
         );
-        if let Some(ref mm) = self.mm_proj {
-            let mm_obs = &obs[tab_dim..o_dim];
-            let mh = mm.mm_hidden;
-            matvec_fma4(
-                &mm.w1,
-                &mm.b1,
-                mm_obs,
-                mh,
-                mm.mm_dim,
-                &mut state.mm_buf[..mh],
-            );
-            for v in &mut state.mm_buf[..mh] {
-                *v = silu_exact(*v);
-            }
-            matvec_fma4_add(
-                &mm.w2,
-                &mm.b2,
-                &state.mm_buf[..mh],
-                h_dim,
-                mh,
-                &mut state.x[..h_dim],
-            );
-        }
     }
 
     /// Advance the trunk by one event (`v0.10.0`): the feature encoder plus the universal
-    /// event-token terms ([`crate::events`]), then the layer schedule. Without event
-    /// embeddings this equals [`Self::step_trunk`] (`0` heap allocations).
+    /// event-token terms ([`crate::events`]), then the layers. Without event embeddings this
+    /// equals [`Self::step_trunk`] (`0` heap allocations).
     #[inline]
     pub fn step_event(
         &self,
@@ -968,68 +568,18 @@ impl DeltaNetPolicy {
         if let Some(e) = &self.event {
             e.add_into(&mut state.x, ev);
         }
-        self.run_schedule(0, state);
+        self.run_layers(state);
     }
 
     #[inline]
-    fn run_schedule(&self, ple_id: usize, state: &mut DeltaNetState) {
-        // Execute the layer schedule. Each schedule slot (every pass of a looped layer is its own
-        // slot) has its own recurrent state, conv taps and attention window (`v0.10.0`), matching
-        // watt-train: pass 2 never reads pass 1's state from later timesteps.
-        let mut slot = 0usize;
-        if self.looping_active() {
-            for l in 0..self.loop_start {
-                self.run_layer(l, slot, ple_id, state);
-                slot += 1;
-            }
-            for _ in 0..self.loop_count {
-                for l in self.loop_start..self.loop_end {
-                    self.run_layer(l, slot, ple_id, state);
-                    slot += 1;
-                }
-            }
-            for l in self.loop_end..self.num_layers {
-                self.run_layer(l, slot, ple_id, state);
-                slot += 1;
-            }
-        } else {
-            for l in 0..self.num_layers {
-                self.run_layer(l, l, ple_id, state);
-            }
+    fn run_layers(&self, state: &mut DeltaNetState) {
+        for l in 0..self.num_layers {
+            self.run_layer(l, state);
         }
     }
 
     #[inline]
-    fn looping_active(&self) -> bool {
-        self.loop_count > 1 && self.loop_start < self.loop_end && self.loop_end <= self.num_layers
-    }
-
-    /// Number of schedule slots (each looped pass counts; `num_layers` without looping).
-    #[must_use]
-    pub fn schedule_len(&self) -> usize {
-        if self.looping_active() {
-            self.num_layers + (self.loop_end - self.loop_start) * (self.loop_count - 1)
-        } else {
-            self.num_layers
-        }
-    }
-
-    /// The layer index run at each schedule slot (`num_layers` long without looping).
-    #[must_use]
-    pub fn layer_schedule(&self) -> Vec<usize> {
-        if !self.looping_active() {
-            return (0..self.num_layers).collect();
-        }
-        let mut out: Vec<usize> = (0..self.loop_start).collect();
-        for _ in 0..self.loop_count {
-            out.extend(self.loop_start..self.loop_end);
-        }
-        out.extend(self.loop_end..self.num_layers);
-        out
-    }
-
-    #[inline]
-    fn run_layer(&self, l: usize, slot: usize, ple_id: usize, state: &mut DeltaNetState) {
+    fn run_layer(&self, l: usize, state: &mut DeltaNetState) {
         let h_dim = self.hidden;
         let n_heads = self.n_heads;
         let d = h_dim / n_heads;
@@ -1046,46 +596,9 @@ impl DeltaNetPolicy {
         let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
         let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
 
-        // A. Optional Per-Layer Lookup Embedding (PLE): x_in += table[ple_id % V] @ proj_w + proj_b
-        if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
-            let id = ple_id % ple.vocab;
-            let emb = &ple.table[id * ple.dim..(id + 1) * ple.dim];
-            matvec_fma4_add(
-                &ple.proj_w,
-                &ple.proj_b,
-                emb,
-                h_dim,
-                ple.dim,
-                &mut state.x[..h_dim],
-            );
-        }
-
-        // B. Optional Short Causal Conv1D (depthwise k=2..=8, pre-mixer residual with SiLU)
-        if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
-            let k = conv.kernel;
-            let taps = k - 1;
-            let buf_base = slot * taps * h_dim;
-            let layer_buf = &mut state.conv_buf[buf_base..buf_base + taps * h_dim];
-            for ch in 0..h_dim {
-                let mut c = conv.bias[ch];
-                for j in 0..taps {
-                    c = conv.weight[j * h_dim + ch].mul_add(layer_buf[j * h_dim + ch], c);
-                }
-                let x_cur = state.x[ch];
-                c = conv.weight[taps * h_dim + ch].mul_add(x_cur, c);
-                state.conv_tmp[ch] = x_cur + silu_exact(c);
-            }
-            // Shift causal history left by 1 and push pre-conv x_in into newest history slot.
-            if taps > 1 {
-                layer_buf.copy_within(h_dim..taps * h_dim, 0);
-            }
-            layer_buf[(taps - 1) * h_dim..taps * h_dim].copy_from_slice(&state.x[..h_dim]);
-            state.x[..h_dim].copy_from_slice(&state.conv_tmp[..h_dim]);
-        }
-
-        // C. Sequence Mixer: 3:1 Hybrid Sliding-Window Attention OR Gated DeltaNet
+        // A. Sequence Mixer: 3:1 Hybrid Sliding-Window Attention OR Gated DeltaNet
         if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-            let swa_idx = state.swa_slot_map[slot];
+            let swa_idx = state.swa_slot_map[l];
             let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
             let qkv_dim = 3 * h_dim;
             matvec_fma4(
@@ -1176,7 +689,7 @@ impl DeltaNetPolicy {
                     sk_buf[i] = 0.0;
                 }
 
-                let s_base = (slot * n_heads + head) * s_stride;
+                let s_base = (l * n_heads + head) * s_stride;
                 let s_mat = &mut state.s[s_base..s_base + s_stride];
 
                 for (i, &ki) in k_buf[..d].iter().enumerate() {
@@ -1224,8 +737,7 @@ impl DeltaNetPolicy {
             );
         }
 
-        // D. Optional Sparse MoE FFN (+ optional always-on Shared Expert):
-        //    x_out = x_mid + y_shared + sum_{k in top_k} g_k * y_k
+        // B. Optional Sparse MoE FFN: x_out = x_mid + sum_{k in top_k} g_k * y_k
         if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
             let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
             let top_k = moe.top_k.clamp(1, e_cnt);
@@ -1275,35 +787,6 @@ impl DeltaNetPolicy {
             let inv_topk = 1.0 / topk_sum.max(1e-12);
 
             state.moe_acc[..h_dim].fill(0.0);
-
-            // Always-on shared expert (if enabled)
-            if let Some(ref sh) = moe.shared {
-                matvec_fma4(
-                    &sh.w1,
-                    &sh.b1,
-                    &state.x[..h_dim],
-                    ff,
-                    h_dim,
-                    &mut state.moe_hidden[..ff],
-                );
-                for v in &mut state.moe_hidden[..ff] {
-                    *v = silu_exact(*v);
-                }
-                matvec_fma4(
-                    &sh.w2,
-                    &sh.b2,
-                    &state.moe_hidden[..ff],
-                    h_dim,
-                    ff,
-                    &mut state.moe_out[..h_dim],
-                );
-                for (acc, &y) in state.moe_acc[..h_dim]
-                    .iter_mut()
-                    .zip(state.moe_out[..h_dim].iter())
-                {
-                    *acc += y;
-                }
-            }
 
             for &e in &topk_idx[..top_k] {
                 let gate = router_probs[e] * inv_topk;
@@ -1356,27 +839,6 @@ impl DeltaNetPolicy {
         };
         head.project(&state.x[..self.hidden], logits_out);
         true
-    }
-
-    /// Advance the trunk one pass, or with a learned halting head (PonderNet) up to its
-    /// `max_steps` (`≤ 8`) passes until the cumulative halt probability `1 − Π(1 − λ_j)`
-    /// meets its threshold. Returns the passes run (`0` heap allocations).
-    pub fn step_halting(&self, obs: &[f32], state: &mut DeltaNetState) -> u8 {
-        let Some(h) = &self.halting else {
-            self.step_trunk(obs, state);
-            return 1;
-        };
-        let max = h.max_steps.clamp(1, 8);
-        let mut not_halted = 1.0f32;
-        for pass in 1..=max {
-            self.step_trunk(obs, state);
-            let lambda = 1.0 / (1.0 + (-h.head.eval(&state.x[..self.hidden])).exp());
-            not_halted *= 1.0 - lambda;
-            if 1.0 - not_halted >= h.head.threshold {
-                return pass;
-            }
-        }
-        max
     }
 }
 
@@ -1813,28 +1275,13 @@ impl DeltaNetPolicy {
         input_schema: &watt_train_schema::input::InputSchema,
     ) -> Vec<u8> {
         let pd = self.proj_dim();
-        let tab_dim = self.obs_dim.saturating_sub(self.mm_dim);
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         tensors.push((
             "enc.weight".into(),
-            vec![tab_dim, self.hidden],
-            transpose_2d(&self.enc_w, self.hidden, tab_dim),
+            vec![self.obs_dim, self.hidden],
+            transpose_2d(&self.enc_w, self.hidden, self.obs_dim),
         ));
         tensors.push(("enc.bias".into(), vec![self.hidden], self.enc_b.clone()));
-        if let Some(ref mm) = self.mm_proj {
-            tensors.push((
-                "mm.w1.weight".into(),
-                vec![mm.mm_dim, mm.mm_hidden],
-                transpose_2d(&mm.w1, mm.mm_hidden, mm.mm_dim),
-            ));
-            tensors.push(("mm.w1.bias".into(), vec![mm.mm_hidden], mm.b1.clone()));
-            tensors.push((
-                "mm.w2.weight".into(),
-                vec![mm.mm_hidden, self.hidden],
-                transpose_2d(&mm.w2, self.hidden, mm.mm_hidden),
-            ));
-            tensors.push(("mm.w2.bias".into(), vec![self.hidden], mm.b2.clone()));
-        }
         for l in 0..self.num_layers {
             if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
                 tensors.push((
@@ -1914,76 +1361,16 @@ impl DeltaNetPolicy {
                         exp.b2.clone(),
                     ));
                 }
-                if let Some(ref sh) = moe.shared {
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w1.weight"),
-                        vec![self.hidden, moe.moe_ff],
-                        transpose_2d(&sh.w1, moe.moe_ff, self.hidden),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w1.bias"),
-                        vec![moe.moe_ff],
-                        sh.b1.clone(),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w2.weight"),
-                        vec![moe.moe_ff, self.hidden],
-                        transpose_2d(&sh.w2, self.hidden, moe.moe_ff),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.shared.w2.bias"),
-                        vec![self.hidden],
-                        sh.b2.clone(),
-                    ));
-                }
-            }
-            if let Some(conv) = self.conv_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.conv.weight"),
-                    vec![conv.kernel, self.hidden],
-                    conv.weight.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.conv.bias"),
-                    vec![self.hidden],
-                    conv.bias.clone(),
-                ));
-            }
-            if let Some(ple) = self.ple_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.ple.table"),
-                    vec![ple.vocab, ple.dim],
-                    ple.table.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.ple.proj.weight"),
-                    vec![ple.dim, self.hidden],
-                    transpose_2d(&ple.proj_w, self.hidden, ple.dim),
-                ));
-                tensors.push((
-                    format!("layers.{l}.ple.proj.bias"),
-                    vec![self.hidden],
-                    ple.proj_b.clone(),
-                ));
             }
         }
         push_actor_tensors(&mut tensors, &self.heads, self.hidden);
         if !self.critic_w.is_empty() {
             tensors.push((
                 "critic.weight".into(),
-                vec![self.hidden, self.critic_bins],
-                transpose_2d(&self.critic_w, self.critic_bins, self.hidden),
+                vec![self.hidden, 1],
+                transpose_2d(&self.critic_w, 1, self.hidden),
             ));
-            tensors.push((
-                "critic.bias".into(),
-                vec![self.critic_bins],
-                self.critic_b.clone(),
-            ));
-        }
-
-        if let Some(h) = &self.halting {
-            tensors.push(("halt.weight".into(), vec![self.hidden, 1], h.head.w.clone()));
-            tensors.push(("halt.bias".into(), vec![1], vec![h.head.b]));
+            tensors.push(("critic.bias".into(), vec![1], self.critic_b.clone()));
         }
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
@@ -1992,13 +1379,8 @@ impl DeltaNetPolicy {
         let mut hdr = String::with_capacity(512);
         let _ = write!(
             hdr,
-            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{}\",\"n_heads\":\"{}\",\"layers\":\"{}\",\"symlog_critic\":\"{}\",\"critic_bins\":\"{}\"",
-            self.obs_dim,
-            self.hidden,
-            self.n_heads,
-            self.num_layers,
-            self.symlog_critic,
-            self.critic_bins
+            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{}\",\"n_heads\":\"{}\",\"layers\":\"{}\"",
+            self.obs_dim, self.hidden, self.n_heads, self.num_layers
         );
         push_input_schema(&mut hdr, input_schema);
         if self.moe_experts > 0 {
@@ -2007,46 +1389,12 @@ impl DeltaNetPolicy {
                 ",\"moe_experts\":\"{}\",\"moe_top_k\":\"{}\",\"moe_ff\":\"{}\"",
                 self.moe_experts, self.moe_top_k, self.moe_ff
             );
-            if self.moe_shared_expert {
-                hdr.push_str(",\"moe_shared_expert\":\"true\"");
-            }
         }
         if self.attn_every > 0 {
             let _ = write!(
                 hdr,
                 ",\"attn_every\":\"{}\",\"attn_window\":\"{}\"",
                 self.attn_every, self.attn_window
-            );
-        }
-        if self.loop_count > 1 {
-            let _ = write!(
-                hdr,
-                ",\"loop_start\":\"{}\",\"loop_end\":\"{}\",\"loop_count\":\"{}\"",
-                self.loop_start, self.loop_end, self.loop_count
-            );
-        }
-        if self.conv_kernel >= 2 {
-            let _ = write!(hdr, ",\"conv_kernel\":\"{}\"", self.conv_kernel);
-        }
-        if self.ple_vocab > 0 {
-            let _ = write!(
-                hdr,
-                ",\"ple_vocab\":\"{}\",\"ple_dim\":\"{}\"",
-                self.ple_vocab, self.ple_dim
-            );
-        }
-        if self.mm_dim > 0 {
-            let _ = write!(
-                hdr,
-                ",\"mm_dim\":\"{}\",\"mm_hidden\":\"{}\"",
-                self.mm_dim, self.mm_hidden
-            );
-        }
-        if let Some(h) = &self.halting {
-            let _ = write!(
-                hdr,
-                ",\"halting\":\"pondernet\",\"halt_max_steps\":\"{}\",\"halt_threshold\":\"{}\"",
-                h.max_steps, h.head.threshold
             );
         }
         push_head_meta(&mut hdr, &self.heads);
@@ -2199,25 +1547,13 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
-            symlog_critic: false,
-            critic_bins: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
-            mm_proj: None,
             layers: vec![DeltaNetLayer {
                 w_in: transpose_2d(&w_in, hidden, pd),
                 b_in: b_in.clone(),
@@ -2226,8 +1562,6 @@ mod tests {
             }],
             swa_layers: Vec::new(),
             moe_layers: Vec::new(),
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
             heads: vec![DecisionHead::with_kind(
                 "act0",
                 HeadKind::Discrete,
@@ -2240,7 +1574,6 @@ mod tests {
             critic_w: transpose_2d(&w_val, hidden, 1),
             critic_b: b_val.clone(),
             event: None,
-            halting: None,
         };
 
         let st_bytes = pol.to_safetensors_bytes(&test_schema(pol.obs_dim));
@@ -2280,217 +1613,6 @@ mod tests {
     }
 
     #[test]
-    fn pondernet_halting_head() {
-        let obs_dim = 6;
-        let hidden = 16;
-        let n_heads = 4;
-        let pd = 3 * hidden + 2 * n_heads;
-        let act_dim = 3;
-
-        // Deterministic pseudo-random weights in watt-train [in, out] layout
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut next_f = || -> f32 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-            (u - 0.5) * 0.4
-        };
-
-        let w_enc: Vec<f32> = (0..obs_dim * hidden).map(|_| next_f()).collect();
-        let b_enc: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let w_in: Vec<f32> = (0..hidden * pd).map(|_| next_f()).collect();
-        let b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
-        let w_out: Vec<f32> = (0..hidden * hidden).map(|_| next_f()).collect();
-        let b_out: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let w_act: Vec<f32> = (0..hidden * act_dim).map(|_| next_f()).collect();
-        let b_act: Vec<f32> = (0..act_dim).map(|_| next_f()).collect();
-        let w_val: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let b_val: Vec<f32> = vec![0.125];
-
-        let pol = DeltaNetPolicy {
-            obs_dim,
-            hidden,
-            n_heads,
-            num_layers: 1,
-            symlog_critic: false,
-            critic_bins: 1,
-            attn_every: 0,
-            attn_window: 0,
-            moe_experts: 0,
-            moe_top_k: 0,
-            moe_ff: 0,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
-            enc_w: transpose_2d(&w_enc, obs_dim, hidden),
-            enc_b: b_enc.clone(),
-            mm_proj: None,
-            layers: vec![DeltaNetLayer {
-                w_in: transpose_2d(&w_in, hidden, pd),
-                b_in: b_in.clone(),
-                w_out: transpose_2d(&w_out, hidden, hidden),
-                b_out: b_out.clone(),
-            }],
-            swa_layers: Vec::new(),
-            moe_layers: Vec::new(),
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
-            heads: vec![DecisionHead::with_kind(
-                "act0",
-                HeadKind::Discrete,
-                act_dim,
-                hidden,
-                transpose_2d(&w_act, hidden, act_dim),
-                b_act.clone(),
-            )
-            .unwrap()],
-            critic_w: transpose_2d(&w_val, hidden, 1),
-            critic_b: b_val.clone(),
-            event: None,
-            halting: None,
-        };
-        let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
-        let run = |p: &DeltaNetPolicy| p.step_halting(&obs, &mut p.new_state());
-        assert_eq!(run(&pol), 1, "no halt head: one pass");
-        let mk = |b: f32| HaltingHead {
-            head: ScalarHead {
-                w: vec![0.0; hidden],
-                b,
-                threshold: 0.5,
-            },
-            max_steps: 4,
-        };
-        let mut sure = pol.clone();
-        sure.halting = Some(mk(6.0));
-        assert_eq!(run(&sure), 1, "confident halt head stops after one pass");
-        let mut unsure = pol.clone();
-        unsure.halting = Some(mk(-6.0));
-        assert_eq!(run(&unsure), 4, "learned cap replaces max_loops");
-        // λ = σ(0) = 0.5 each pass: cumulative 0.5 after one pass meets the 0.5 threshold.
-        let mut half = pol.clone();
-        half.halting = Some(mk(0.0));
-        assert_eq!(run(&half), 1);
-
-        let back = DeltaNetPolicy::from_safetensors_bytes(
-            &sure.to_safetensors_bytes(&test_schema(sure.obs_dim)),
-        )
-        .unwrap();
-        assert_eq!(back.halting, sure.halting);
-    }
-
-    #[test]
-    fn looped_passes_have_their_own_state_like_unrolled_layers() {
-        let obs_dim = 6;
-        let hidden = 16;
-        let n_heads = 4;
-        let pd = 3 * hidden + 2 * n_heads;
-        let act_dim = 3;
-
-        // Deterministic pseudo-random weights in watt-train [in, out] layout
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut next_f = || -> f32 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-            (u - 0.5) * 0.4
-        };
-
-        let w_enc: Vec<f32> = (0..obs_dim * hidden).map(|_| next_f()).collect();
-        let b_enc: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let w_in: Vec<f32> = (0..hidden * pd).map(|_| next_f()).collect();
-        let b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
-        let w_out: Vec<f32> = (0..hidden * hidden).map(|_| next_f()).collect();
-        let b_out: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let w_act: Vec<f32> = (0..hidden * act_dim).map(|_| next_f()).collect();
-        let b_act: Vec<f32> = (0..act_dim).map(|_| next_f()).collect();
-        let w_val: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
-        let b_val: Vec<f32> = vec![0.125];
-
-        let pol = DeltaNetPolicy {
-            obs_dim,
-            hidden,
-            n_heads,
-            num_layers: 1,
-            symlog_critic: false,
-            critic_bins: 1,
-            attn_every: 0,
-            attn_window: 0,
-            moe_experts: 0,
-            moe_top_k: 0,
-            moe_ff: 0,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
-            enc_w: transpose_2d(&w_enc, obs_dim, hidden),
-            enc_b: b_enc.clone(),
-            mm_proj: None,
-            layers: vec![DeltaNetLayer {
-                w_in: transpose_2d(&w_in, hidden, pd),
-                b_in: b_in.clone(),
-                w_out: transpose_2d(&w_out, hidden, hidden),
-                b_out: b_out.clone(),
-            }],
-            swa_layers: Vec::new(),
-            moe_layers: Vec::new(),
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
-            heads: vec![DecisionHead::with_kind(
-                "act0",
-                HeadKind::Discrete,
-                act_dim,
-                hidden,
-                transpose_2d(&w_act, hidden, act_dim),
-                b_act.clone(),
-            )
-            .unwrap()],
-            critic_w: transpose_2d(&w_val, hidden, 1),
-            critic_b: b_val.clone(),
-            event: None,
-            halting: None,
-        };
-        // A 1-layer policy looped twice == a plain 2-layer policy with the layer duplicated.
-        let mut looped = pol.clone();
-        looped.loop_start = 0;
-        looped.loop_end = 1;
-        looped.loop_count = 2;
-        let mut unrolled = pol.clone();
-        unrolled.num_layers = 2;
-        unrolled.layers = vec![pol.layers[0].clone(), pol.layers[0].clone()];
-        assert_eq!(looped.layer_schedule(), vec![0, 0]);
-        assert_eq!(looped.schedule_len(), 2);
-        let mut a = looped.new_state();
-        let mut b = unrolled.new_state();
-        assert_eq!(
-            a.s.len(),
-            b.s.len(),
-            "one recurrent state per schedule slot"
-        );
-        for t in 0..5 {
-            let obs: Vec<f32> = (0..obs_dim)
-                .map(|i| ((i + t) as f32 * 0.37).sin())
-                .collect();
-            looped.step_trunk(&obs, &mut a);
-            unrolled.step_trunk(&obs, &mut b);
-            assert_eq!(a.x, b.x, "step {t}");
-        }
-        assert_eq!(a.s, b.s);
-    }
-
-    #[test]
     fn event_tokens_roundtrip_and_step_event_matches_trunk_without_events() {
         let obs_dim = 6;
         let hidden = 16;
@@ -2498,7 +1620,6 @@ mod tests {
         let pd = 3 * hidden + 2 * n_heads;
         let act_dim = 3;
 
-        // Deterministic pseudo-random weights in watt-train [in, out] layout
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut next_f = || -> f32 {
             seed = seed
@@ -2524,25 +1645,13 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
-            symlog_critic: false,
-            critic_bins: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
-            mm_proj: None,
             layers: vec![DeltaNetLayer {
                 w_in: transpose_2d(&w_in, hidden, pd),
                 b_in: b_in.clone(),
@@ -2551,8 +1660,6 @@ mod tests {
             }],
             swa_layers: Vec::new(),
             moe_layers: Vec::new(),
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
             heads: vec![DecisionHead::with_kind(
                 "act0",
                 HeadKind::Discrete,
@@ -2565,7 +1672,6 @@ mod tests {
             critic_w: transpose_2d(&w_val, hidden, 1),
             critic_b: b_val.clone(),
             event: None,
-            halting: None,
         };
         // Without event embeddings, step_event == step_trunk.
         let obs = [0.3f32, -0.2, 0.1, 0.5, -0.4, 0.2];
@@ -2574,7 +1680,6 @@ mod tests {
             tenant_id: 42,
             dt_s: 61.0,
             emb_i8: None,
-            fuse: &[],
         };
         let mut a = pol.new_state();
         let mut b = pol.new_state();
@@ -2645,7 +1750,6 @@ mod tests {
                     b2: (0..hidden).map(|_| next_f()).collect(),
                 })
                 .collect(),
-            shared: None,
             moe_ff,
             top_k: moe_top_k,
         };
@@ -2655,25 +1759,13 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 2,
-            symlog_critic: false,
-            critic_bins: 1,
             attn_every,
             attn_window,
             moe_experts,
             moe_top_k,
             moe_ff,
-            moe_shared_expert: false,
-            loop_start: 0,
-            loop_end: 0,
-            loop_count: 1,
-            conv_kernel: 0,
-            ple_vocab: 0,
-            ple_dim: 0,
-            mm_dim: 0,
-            mm_hidden: 0,
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
-            mm_proj: None,
             layers: vec![
                 DeltaNetLayer {
                     w_in: (0..pd * hidden).map(|_| next_f()).collect(),
@@ -2693,8 +1785,6 @@ mod tests {
                 }),
             ],
             moe_layers: vec![Some(mk_moe(&mut next_f)), Some(mk_moe(&mut next_f))],
-            conv_layers: Vec::new(),
-            ple_layers: Vec::new(),
             heads: vec![DecisionHead::with_kind(
                 "act0",
                 HeadKind::Discrete,
@@ -2707,7 +1797,6 @@ mod tests {
             critic_w: (0..hidden).map(|_| next_f()).collect(),
             critic_b: vec![0.2],
             event: None,
-            halting: None,
         };
 
         // Round-trip through SafeTensors binary format
@@ -2759,175 +1848,5 @@ mod tests {
         for (a, b) in l1.iter().zip(l2.iter()) {
             assert!((a - b).abs() < 1e-6, "post-reset mismatch: {a} vs {b}");
         }
-    }
-
-    #[test]
-    fn deltanet_v095_all_four_frontier_tricks_roundtrip_and_reset() {
-        let obs_dim = 8;
-        let mm_dim = 3;
-        let tab_dim = obs_dim - mm_dim;
-        let mm_hidden = 16;
-        let hidden = 8;
-        let n_heads = 2;
-        let pd = 3 * hidden + 2 * n_heads;
-        let num_layers = 4; // 3:1 hybrid (layer 3 = SWA), middle-only loop 1..3 x 2
-        let moe_experts = 4;
-        let moe_top_k = 2;
-        let moe_ff = 16;
-        let conv_k = 3;
-        let ple_vocab = 8;
-        let ple_dim = 4;
-
-        let mut seed = 0x1122_3344_5566_7788u64;
-        let mut next_f = || -> f32 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-            (u - 0.5) * 0.25
-        };
-
-        let mk_exp = |next_f: &mut dyn FnMut() -> f32| MoeExpert {
-            w1: (0..moe_ff * hidden).map(|_| next_f()).collect(),
-            b1: (0..moe_ff).map(|_| next_f()).collect(),
-            w2: (0..hidden * moe_ff).map(|_| next_f()).collect(),
-            b2: (0..hidden).map(|_| next_f()).collect(),
-        };
-
-        let mut layers = Vec::new();
-        let mut swa_layers = Vec::new();
-        let mut moe_layers = Vec::new();
-        let mut conv_layers = Vec::new();
-        let mut ple_layers = Vec::new();
-
-        for l in 0..num_layers {
-            if l == 3 {
-                layers.push(DeltaNetLayer::default());
-                swa_layers.push(Some(SwaLayer {
-                    qkv_w: (0..3 * hidden * hidden).map(|_| next_f()).collect(),
-                    qkv_b: (0..3 * hidden).map(|_| next_f()).collect(),
-                    w_out: (0..hidden * hidden).map(|_| next_f()).collect(),
-                    b_out: (0..hidden).map(|_| next_f()).collect(),
-                }));
-            } else {
-                layers.push(DeltaNetLayer {
-                    w_in: (0..pd * hidden).map(|_| next_f()).collect(),
-                    b_in: (0..pd).map(|_| next_f()).collect(),
-                    w_out: (0..hidden * hidden).map(|_| next_f()).collect(),
-                    b_out: (0..hidden).map(|_| next_f()).collect(),
-                });
-                swa_layers.push(None);
-            }
-            moe_layers.push(Some(MoeFfn {
-                router_w: (0..moe_experts * hidden).map(|_| next_f()).collect(),
-                router_b: (0..moe_experts).map(|_| next_f()).collect(),
-                experts: (0..moe_experts).map(|_| mk_exp(&mut next_f)).collect(),
-                shared: Some(mk_exp(&mut next_f)),
-                moe_ff,
-                top_k: moe_top_k,
-            }));
-            conv_layers.push(Some(Conv1dLayer {
-                weight: (0..conv_k * hidden).map(|_| next_f()).collect(),
-                bias: (0..hidden).map(|_| next_f()).collect(),
-                kernel: conv_k,
-            }));
-            ple_layers.push(Some(PleLayer {
-                table: (0..ple_vocab * ple_dim).map(|_| next_f()).collect(),
-                proj_w: (0..hidden * ple_dim).map(|_| next_f()).collect(),
-                proj_b: (0..hidden).map(|_| next_f()).collect(),
-                vocab: ple_vocab,
-                dim: ple_dim,
-            }));
-        }
-
-        let pol = DeltaNetPolicy {
-            obs_dim,
-            hidden,
-            n_heads,
-            num_layers,
-            symlog_critic: false,
-            critic_bins: 1,
-            attn_every: 4,
-            attn_window: 4,
-            moe_experts,
-            moe_top_k,
-            moe_ff,
-            moe_shared_expert: true,
-            loop_start: 1,
-            loop_end: 3,
-            loop_count: 2,
-            conv_kernel: conv_k,
-            ple_vocab,
-            ple_dim,
-            mm_dim,
-            mm_hidden,
-            enc_w: (0..hidden * tab_dim).map(|_| next_f()).collect(),
-            enc_b: (0..hidden).map(|_| next_f()).collect(),
-            mm_proj: Some(MultimodalProj {
-                mm_dim,
-                mm_hidden,
-                w1: (0..mm_hidden * mm_dim).map(|_| next_f()).collect(),
-                b1: (0..mm_hidden).map(|_| next_f()).collect(),
-                w2: (0..hidden * mm_hidden).map(|_| next_f()).collect(),
-                b2: (0..hidden).map(|_| next_f()).collect(),
-            }),
-            layers,
-            swa_layers,
-            moe_layers,
-            conv_layers,
-            ple_layers,
-            heads: vec![DecisionHead::with_kind(
-                "act0",
-                HeadKind::Discrete,
-                3,
-                hidden,
-                (0..3 * hidden).map(|_| next_f()).collect(),
-                (0..3).map(|_| next_f()).collect(),
-            )
-            .unwrap()],
-            critic_w: (0..hidden).map(|_| next_f()).collect(),
-            critic_b: vec![0.1],
-            event: None,
-            halting: None,
-        };
-
-        let bytes = pol.to_safetensors_bytes(&test_schema(pol.obs_dim));
-        let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
-        assert!(loaded.moe_shared_expert);
-        assert_eq!(
-            (loaded.loop_start, loaded.loop_end, loaded.loop_count),
-            (1, 3, 2)
-        );
-        assert_eq!(loaded.conv_kernel, 3);
-        assert_eq!((loaded.ple_vocab, loaded.ple_dim), (8, 4));
-        assert_eq!((loaded.mm_dim, loaded.mm_hidden), (3, 16));
-
-        let mut st1 = pol.new_state();
-        let mut st2 = loaded.new_state();
-        let mut l1 = [0.0f32; 3];
-        let mut l2 = [0.0f32; 3];
-        for step in 0..5 {
-            let obs = [0.1 * step as f32, -0.2, 0.3, 0.4, -0.1, 0.5, -0.6, 0.2];
-            pol.step_trunk_with_ple(&obs, step + 3, &mut st1);
-            loaded.step_trunk_with_ple(&obs, step + 3, &mut st2);
-            pol.head_logits(0, &st1, &mut l1);
-            loaded.head_logits(0, &st2, &mut l2);
-            for (a, b) in l1.iter().zip(l2.iter()) {
-                assert!(
-                    (a - b).abs() < 1e-6,
-                    "v0.9.5 roundtrip mismatch at step {step}: {a} vs {b}"
-                );
-            }
-        }
-
-        // Distinct PLE IDs produce distinct outputs after identical reset
-        st2.reset();
-        let mut st_b = loaded.new_state();
-        let obs = [0.2; 8];
-        loaded.step_trunk_with_ple(&obs, 1, &mut st2);
-        loaded.step_trunk_with_ple(&obs, 5, &mut st_b);
-        loaded.head_logits(0, &st2, &mut l1);
-        loaded.head_logits(0, &st_b, &mut l2);
-        assert!(l1.iter().zip(l2.iter()).any(|(a, b)| (a - b).abs() > 1e-5));
     }
 }

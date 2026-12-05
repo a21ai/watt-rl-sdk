@@ -1138,8 +1138,10 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
         assert_eq!(f(&candidates), s, "{m}: ranker == meta_scores");
         bits.extend(s.iter().map(|v| v.to_bits()));
     }
-    assert_eq!(bits.len(), 45);
-    // Re-pinned after Shadow::scores preferred `beats_incumbent` over retired `elo_gain`.
+    assert_eq!(bits.len(), 42);
+    // Re-pinned after Shadow::scores preferred `beats_incumbent` over retired `elo_gain`, and
+    // fnv re-pinned over 42 scores (first four bits unchanged) after removing the `halting` arm
+    // from `plan_grid`.
     assert_eq!(
         &bits[..4],
         [
@@ -1149,7 +1151,7 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
             4_605_952_916_765_802_496
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 10_863_568_112_918_544_559);
+    assert_eq!(fnv_bits(FNV, bits), 12_067_396_677_461_341_709);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -1678,19 +1680,16 @@ fn a_packed_jobs_decision_points_precede_every_siblings_outcome() {
 /// Dagny's leak test. Perturbing a sibling's verdict, margin (its score) or curve leaves
 /// candidate B's state at its decision point bit-identical: every event up to and including
 /// B's `RunStarted`, in B's entity stream and in its group's (the model's) stream, and every
-/// head and act output of a `memory = hier` Mind (group tier on) stepped through the tape up
-/// to it; later events do change.
+/// head and act output of a Mind stepped through the tape up to it; later events do change.
 #[test]
 fn a_siblings_outcome_never_reaches_a_candidates_decision() {
     use watt_rl_sdk::mind::{synthetic_champion, Mind};
-    use watt_rl_sdk::schema::export as key;
     use watt_rl_sdk::wire::Verdict;
     let rows = packed_synthetic();
     let ev = runs(&rows);
     let dir = tmp("leak");
     let (spec, _) = meta_like(&ev).build_local(&dir).unwrap();
-    let hier = [(key::MEMORY.to_string(), key::MEMORY_HIER.to_string())];
-    let champion = synthetic_champion(&spec, &hier);
+    let champion = synthetic_champion(&spec, &[]);
     // B: the last candidate of Alpha's third packed job; its siblings: c0 and c1.
     let b = ev
         .iter()
@@ -1716,15 +1715,6 @@ fn a_siblings_outcome_never_reaches_a_candidates_decision() {
     };
     let own = |e: &Run| e.entity == b.entity;
     let group = |e: &Run| e.model == b.model;
-    // B's entity's next decision point (the next packed job's c2).
-    let next = |ev: &[Run]| {
-        let i = at(ev);
-        i + 1
-            + ev[i + 1..]
-                .iter()
-                .position(|e| own(e) && e.kind == Kind::RunStarted)
-                .unwrap()
-    };
     // Every head and act output for B at event `upto` (its decision point), the tape replayed
     // in tape order.
     let state_at = |ev: &[Run], upto: usize| -> Vec<u32> {
@@ -1758,7 +1748,6 @@ fn a_siblings_outcome_never_reaches_a_candidates_decision() {
             }
         },
     ];
-    let mut seen = 0;
     for perturb in perturbations {
         let mut changed = rows.clone();
         changed.iter_mut().filter(|r| sibling(r)).for_each(perturb);
@@ -1766,18 +1755,12 @@ fn a_siblings_outcome_never_reaches_a_candidates_decision() {
         assert_eq!(prefix(&other, &own), base.0);
         assert_eq!(prefix(&other, &group), base.1);
         assert_eq!(state(&other), base.2);
-        // Teeth: B's entity's next decision does see the siblings' outcomes, only through
-        // the group tier (they are other entities' events). This champion's tier input is
-        // the model input alone (no stream one-hot), so a verdict kind or a target field is
-        // invisible to it; a curve or an extra `Beat` event is not.
-        seen += usize::from(state_at(&other, next(&other)) != state_at(&ev, next(&ev)));
         assert_ne!(
             format!("{:?}", &other[at(&other)..]),
             format!("{:?}", &ev[at(&ev)..]),
             "the perturbation shows up after B's decision"
         );
     }
-    assert!(seen >= 2, "the group tier carries siblings' curves: {seen}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1962,7 +1945,6 @@ fn an_in_progress_run_stays_unlabelled() {
 /// as the next decision of the last job's first candidate, group tier on.
 #[test]
 fn meta_scores_read_a_packed_history() {
-    use watt_rl_sdk::schema::export as key;
     let mut rows = packed_synthetic();
     let last = rows
         .iter()
@@ -1974,8 +1956,7 @@ fn meta_scores_read_a_packed_history() {
     let ev = runs(&rows);
     let dir = tmp("packed_scores");
     let (spec, _) = meta_like(&ev).build_local(&dir).unwrap();
-    let hier = [(key::MEMORY.to_string(), key::MEMORY_HIER.to_string())];
-    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &hier);
+    let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
     let candidates = grid();
     let alpha = "p-a/Alpha";
     let s = watt::ledger::meta_scores(&spec, &spec, &champion, &rows, alpha, &candidates).unwrap();

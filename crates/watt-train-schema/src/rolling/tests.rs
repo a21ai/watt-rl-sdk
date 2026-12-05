@@ -254,7 +254,6 @@ fn post_cutoff_evidence_only() {
 /// on any head rejects although another head is thin.
 #[test]
 fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
-    use crate::control::{classify_failure, ReasonClass};
     let up = [0.70, 0.72, 0.75, 0.71];
     let base = [0.60, 0.65, 0.62, 0.66];
     let perfect = [0.999, 0.998, 1.0, 0.999];
@@ -293,9 +292,6 @@ fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
         "{:?}",
         d.reasons
     );
-    for r in &d.reasons {
-        assert_eq!(classify_failure(r), ReasonClass::NotJudged, "{r}");
-    }
     let d = decide(&eval(
         true,
         Some(&["thin", "a"]),
