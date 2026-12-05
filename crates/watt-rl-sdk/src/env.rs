@@ -221,16 +221,6 @@ impl<E: Env> VecEnv<E> {
             }
         }
     }
-
-    /// Drain aggregated `(completed_episodes, return_sum, custom_sum)` since the last call.
-    pub fn drain_stats(&mut self) -> (u64, f64, [f64; 4]) {
-        let out = (self.completed_episodes, self.return_sum, self.custom_sum);
-        self.completed_episodes = 0;
-        self.score_sum = 0.0;
-        self.return_sum = 0.0;
-        self.custom_sum = [0.0; 4];
-        out
-    }
 }
 
 /// Safe, zero-boilerplate Self-Play / World-Model Cartridge trait (`v0.9.5`).

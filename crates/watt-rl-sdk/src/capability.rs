@@ -252,16 +252,6 @@ impl<F: CtxFamily, State, P> CapabilityRegistry<F, State, P> {
         self.caps.push(Box::new(cap));
     }
 
-    /// Builder-style registration helper.
-    #[must_use]
-    pub fn with_capability<C>(mut self, cap: C) -> Self
-    where
-        C: OpsCapability<F, State, P> + 'static,
-    {
-        self.register(cap);
-        self
-    }
-
     /// Borrow all registered capabilities in registration order.
     #[inline]
     #[must_use]

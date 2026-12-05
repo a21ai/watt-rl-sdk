@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Dead client API removed** (no caller in this workspace): the `watt_client::train` module
+  (`WattTrainClient`, `TrainJobResponse`), `WattControlClient::{fetch_plan, latest_dataset}`,
+  `CapabilityRegistry::with_capability` (use `register`) and `VecEnv::drain_stats` (read the
+  public counters).
+
 - **`watt-rl predict` read the champion without text** (CLI only; serving and eval were
   right). Its tape events never passed the record's `int8` text embedding to `Mind`, and its
   `Mind` held one entity state per entity spread over 16 shards, so unevenly hashed entities

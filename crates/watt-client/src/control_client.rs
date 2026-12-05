@@ -265,40 +265,6 @@ impl WattControlClient {
         }
     }
 
-    /// The ranked candidate jobs (`GET /v1/projects/{p}/plan`); empty when the model has no
-    /// incumbent yet (start from `meta::base_job`).
-    ///
-    /// # Errors
-    /// Transport failures or a malformed plan.
-    pub fn fetch_plan(
-        &self,
-        project: &str,
-        model: &str,
-    ) -> Result<Vec<watt_rl_sdk::planner::PlannedJob>, String> {
-        match self.get(&format!("/v1/projects/{project}/plan"), Some(model))? {
-            None => Ok(Vec::new()),
-            Some(b) if b.trim().is_empty() || b.trim() == "null" => Ok(Vec::new()),
-            Some(b) => watt_rl_sdk::planner::parse_plan(&b).map_err(|e| e.to_string()),
-        }
-    }
-
-    /// The latest sealed dataset of a model (`GET /v1/projects/{p}/datasets/latest`).
-    ///
-    /// # Errors
-    /// Transport failures or a malformed event.
-    pub fn latest_dataset(
-        &self,
-        project: &str,
-        model: &str,
-    ) -> Result<Option<DatasetEvent>, String> {
-        self.get(
-            &format!("/v1/projects/{project}/datasets/latest"),
-            Some(model),
-        )?
-        .map(|b| DatasetEvent::from_json(&b).map_err(|e| e.to_string()))
-        .transpose()
-    }
-
     /// # Errors
     /// See [`Self::post_manifest`].
     pub fn post_dataset(&self, e: &DatasetEvent) -> Result<PostOutcome, String> {

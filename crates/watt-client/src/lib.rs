@@ -22,7 +22,6 @@ mod project;
 mod r2_store;
 pub mod sim;
 mod tape_builder;
-pub mod train;
 
 pub use auth::WattConfig;
 pub use champion_sync::{
