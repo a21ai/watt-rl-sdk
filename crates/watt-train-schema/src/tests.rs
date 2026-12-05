@@ -1990,6 +1990,103 @@ mod plan {
     }
 
     #[test]
+    fn act_teacher_knob_renders_its_flag_and_is_omitted_when_off() {
+        let (_, inc, _) = watt_meta();
+        let json = inc.to_json();
+        assert!(
+            !json.contains("no_act_teacher"),
+            "default (teacher on) omitted"
+        );
+        assert!(!inc
+            .to_cli_args()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--no-act-teacher"));
+        let mut off = inc.clone();
+        off.wt02.as_mut().unwrap().no_act_teacher = true;
+        off.validate().unwrap();
+        assert!(off
+            .to_cli_args()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--no-act-teacher"));
+        let back = crate::TrainJobSpec::from_json(&off.to_json()).unwrap();
+        assert!(back.wt02.unwrap().no_act_teacher);
+        // A planner dimension: the features read it, applying them writes it back.
+        let f = features_from_job(&off, None);
+        assert_eq!(f.act_teacher, Some(false));
+        assert_eq!(features_from_job(&inc, None).act_teacher, Some(true));
+        let mut on = off.clone();
+        apply_features(&mut on, &features_from_job(&inc, None));
+        assert!(!on.wt02.unwrap().no_act_teacher);
+    }
+
+    /// With an act teacher in the spec every sweep plans both arms (the base config with the
+    /// teacher as the incumbent has it, and flipped), neither favoured: each is reachable.
+    #[test]
+    fn act_teacher_on_and_off_are_both_planned_and_reachable() {
+        let (d, inc, without) = watt_meta();
+        let off = |p: &PlannedJob| p.job.wt02.as_ref().unwrap().no_act_teacher;
+        assert!(
+            without.iter().all(|p| !off(p)),
+            "no act teacher: no off arm"
+        );
+        let inputs = PlanInputs {
+            teacher_checkpoint: Some(WATT_META_CKPT),
+            act_teacher: true,
+            ..PlanInputs::default()
+        };
+        let planned = plan_with(&inc, &[], Some(&d), inputs);
+        let arms: Vec<&PlannedJob> = planned.iter().filter(|p| off(p)).collect();
+        assert_eq!(arms.len(), 1, "exactly one off arm");
+        let arm = arms[0];
+        assert_eq!(arm.features.act_teacher, Some(false));
+        let on = planned
+            .iter()
+            .find(|p| {
+                p.features
+                    == ConfigFeatures {
+                        act_teacher: Some(true),
+                        ..arm.features.clone()
+                    }
+            })
+            .expect("the on arm");
+        assert!(!trains_as(&arm.job, &on.job));
+        assert!(arm
+            .job
+            .to_cli_args()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--no-act-teacher"));
+        // An incumbent trained without the teacher: the flipped arm turns it back on.
+        let mut inc_off = inc.clone();
+        inc_off.wt02.as_mut().unwrap().no_act_teacher = true;
+        let flipped = plan_with(&inc_off, &[], Some(&d), inputs);
+        assert!(flipped.iter().any(|p| !off(p)) && flipped.iter().any(off));
+        // Reachable: a sampled slot (past the top and reserved ones) picks it for some seed.
+        let budget = |seed| SweepBudget {
+            max_jobs: 6,
+            gpu_minutes: f64::INFINITY,
+            min_p_beat: 0.0,
+            explore: Some(Explore {
+                eps: 0.3,
+                temperature: 1.0,
+                seed,
+            }),
+            ..SweepBudget::default()
+        };
+        assert!((0..64).any(|s| select_logged(&planned, budget(s)).iter().any(off)));
+        // It packs: the override carries the knob.
+        let packed = pack(&[on, arm]).expect("packs");
+        let o = &packed.wt02.as_ref().unwrap().candidates[1];
+        assert_eq!(o.no_act_teacher, Some(true));
+        assert!(packed
+            .candidate_jobs()
+            .iter()
+            .any(|j| j.wt02.as_ref().unwrap().no_act_teacher));
+    }
+
+    #[test]
     fn explore_logs_propensities_deterministically_per_seed() {
         let (_, _, planned) = watt_meta();
         let budget = |seed| SweepBudget {

@@ -49,6 +49,10 @@ wire_object! {
         /// teacher, `Some(true)` keeps it (a teacher is never invented). Appended last and
         /// omitted when `None`.
         distill: Option<bool>,
+        /// A `wt02` job trained with the act teacher (imitating the logged policy:
+        /// `wt02.no_act_teacher` off); `None` for other modes or when unknown. Appended last and
+        /// omitted when `None`.
+        act_teacher: Option<bool>,
     }
 }
 
@@ -101,6 +105,7 @@ impl ConfigFeatures {
             n_records,
             sim: false,
             distill: None,
+            act_teacher: None,
         }
     }
 }
@@ -174,6 +179,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.halting = c.halting.is_some();
         f.sim = c.sim == Some(true);
         f.distill = Some(c.distill_from.is_some());
+        f.act_teacher = Some(!c.no_act_teacher);
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         f.hidden = c.hidden;
@@ -386,7 +392,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
 }
 
 /// Normalized numeric vector (absent values are skipped in distances).
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 12] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
     [
         lg(f.hidden.map(f64::from)),
         f.layers.map(f64::from),
@@ -400,6 +406,7 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 12] {
         Some(if f.event_tokens { 2.0 } else { 0.0 }),
         f.n_records.filter(|n| *n > 0).map(|n| (n as f64).log10()),
         Some(if f.sim { 2.0 } else { 0.0 }),
+        f.act_teacher.map(|t| if t { 2.0 } else { 0.0 }),
     ]
 }
 
@@ -631,6 +638,9 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.seq_len = f.seq_len;
         c.event_tokens = f.event_tokens;
         c.sim = f.sim.then_some(true);
+        if let Some(t) = f.act_teacher {
+            c.no_act_teacher = !t;
+        }
         let deltanet = c.arch.as_deref() == Some("deltanet");
         c.halting = (f.halting && deltanet).then(|| "pondernet".to_string());
         c.vod_head = f.halting && deltanet;
@@ -880,6 +890,10 @@ pub struct PlanInputs<'a> {
     /// trainer's target triple (a published build exists); never otherwise, since a missing
     /// cartridge fails the job.
     pub simulator_available: bool,
+    /// The project spec has an act teacher ([`crate::spec::ProjectSpec::has_act_teacher`]):
+    /// every sweep plans both arms, the base config with the teacher as it is and flipped
+    /// (`--no-act-teacher`), so the lockbox decides; neither arm is a default.
+    pub act_teacher: bool,
 }
 
 /// An external candidate scorer for [`PlanInputs::ranker`] (e.g. the Meta model through
@@ -995,6 +1009,17 @@ pub fn plan_with(
         c.arch = Some("auto".to_string());
         c.hidden = Some(round32(f64::from(h) * 2.0));
         add(c, Some(Feature::Larger));
+    }
+    if inputs.act_teacher {
+        if let Some(t) = feats.act_teacher {
+            add(
+                ConfigFeatures {
+                    act_teacher: Some(!t),
+                    ..feats.clone()
+                },
+                None,
+            );
+        }
     }
     if inputs.simulator_available && base.wt02.is_some() {
         add(

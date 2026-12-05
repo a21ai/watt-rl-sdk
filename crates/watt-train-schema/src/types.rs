@@ -304,6 +304,15 @@ pub struct Wt02TrainConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub sim: Option<bool>,
+    /// Train without the act teacher (`--no-act-teacher`): no imitation of the logged
+    /// policy's `p_<choice>` fields ([`crate::score::TEACHER_ACT`]). A planner dimension
+    /// (teacher on/off, `ConfigFeatures::act_teacher`), never a hand default: the lockbox
+    /// decides. `false` (the trainer's default, teacher on) is omitted on the wire.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub no_act_teacher: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub init_from: Option<String>,
     /// Model artifact path (`None` = `candidate.wrl6`).
@@ -349,6 +358,7 @@ crate::field::wire_object! {
         distill_from: Option<String>,
         latency_budget_us: Option<u32>,
         sim: Option<bool>,
+        no_act_teacher: Option<bool>,
     }
 }
 
@@ -453,7 +463,8 @@ knobs!(
     vod_head,
     distill_from,
     latency_budget_us,
-    sim
+    sim,
+    no_act_teacher
 );
 
 impl Default for Wt02TrainConfig {
@@ -512,6 +523,7 @@ impl Default for Wt02TrainConfig {
             distill_alpha: None,
             distill_temp: None,
             sim: None,
+            no_act_teacher: false,
             init_from: None,
             out: Some("candidate.wrl6".to_string()),
             eval_out: Some("eval.json".to_string()),

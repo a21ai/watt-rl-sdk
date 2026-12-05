@@ -115,6 +115,7 @@ field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continu
     distill_alpha: Skip, Some("--distill-alpha"), Trainer;
     distill_temp: Skip, Some("--distill-temp"), Trainer;
     sim: Skip, Some("--sim"), Trainer;
+    no_act_teacher: Skip, Some("--no-act-teacher"), Trainer;
     arch: Skip, Some("--arch"), Trainer;
     deltanet_heads: Skip, Some("--deltanet-heads"), Trainer;
     moe_experts: SkipZero, Some("--moe-experts"), Trainer;

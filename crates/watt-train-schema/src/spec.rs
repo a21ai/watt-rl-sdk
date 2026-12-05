@@ -931,6 +931,23 @@ impl ProjectSpec {
             .collect()
     }
 
+    /// Whether a trainer can imitate the logged policy of an act (the act teacher,
+    /// [`crate::score::TEACHER_ACT`]): some act's choice (or factor choice) has its
+    /// `p_<choice>` field on the events. The planner then sweeps teacher on/off
+    /// (`meta::PlanInputs::act_teacher`).
+    #[must_use]
+    pub fn has_act_teacher(&self) -> bool {
+        self.acts.iter().any(|a| {
+            a.choices
+                .iter()
+                .chain(a.factors.iter().flat_map(|f| &f.choices))
+                .any(|c| {
+                    let p = format!("p_{}", snake_case(c));
+                    self.events.fields.iter().any(|f| f.name == p)
+                })
+        })
+    }
+
     /// Label fields that are model inputs but should be target-only ([`FieldSpec::target_only`],
     /// `#[watt(target)]`): a rank's `chosen`, an act's or rank's `propensity`, and an act's
     /// logged-policy `p_<choice>` fields (snake_case of each choice). Advisory: one message per
@@ -1804,6 +1821,24 @@ pub(crate) mod tests {
             x.target_only = Some(true);
         }
         assert!(s.target_warnings().is_empty());
+    }
+
+    #[test]
+    fn act_teacher_is_an_act_choice_with_its_logged_policy_field() {
+        let mut s = asg_spec();
+        assert!(!s.has_act_teacher(), "no `p_<choice>` field");
+        let c = snake_case(&s.acts[0].choices[0]);
+        s.events.fields.push(FieldSpec {
+            name: format!("p_{c}"),
+            ty: FieldType::Number,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+            target_only: Some(true),
+        });
+        s.events.obs_dim = 4;
+        s.validate().unwrap();
+        assert!(s.has_act_teacher());
     }
 
     #[test]
