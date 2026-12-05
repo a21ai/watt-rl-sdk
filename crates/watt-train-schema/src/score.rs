@@ -107,6 +107,22 @@ impl HeadLabels {
     }
 }
 
+/// Labelled values that differ from the most common labelled value (exact `f32` equality).
+/// `0` for an empty or constant label set; `labelled - 1` when every value is distinct. The
+/// number-head analogue of a bool head's minority class: [`crate::spec::OutcomeEval::off_mode`].
+#[must_use]
+pub fn off_mode(labels: &[Option<f32>]) -> usize {
+    let mut v: Vec<u32> = labels.iter().flatten().map(|x| x.to_bits()).collect();
+    v.sort_unstable();
+    let mut best = 0usize;
+    let mut run = 0usize;
+    for (i, x) in v.iter().enumerate() {
+        run = if i > 0 && v[i - 1] == *x { run + 1 } else { 1 };
+        best = best.max(run);
+    }
+    v.len() - best
+}
+
 /// A tape event with its stream membership, in tape order (the order `sync` wrote: stream
 /// order, global events interleaved by time). "Later" across streams = later tape position.
 #[derive(Debug, Clone, Copy)]
@@ -549,6 +565,15 @@ pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn off_mode_counts_labels_off_the_most_common_value() {
+        use super::off_mode;
+        assert_eq!(off_mode(&[]), 0);
+        assert_eq!(off_mode(&[Some(0.0); 41]), 0);
+        assert_eq!(off_mode(&[Some(0.0), None, Some(0.0), Some(3.0)]), 1);
+        assert_eq!(off_mode(&[Some(1.0), Some(2.0), Some(3.0)]), 2);
+    }
+
     use super::*;
     use crate::spec::tests::asg_spec;
 

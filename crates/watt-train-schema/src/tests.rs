@@ -1988,6 +1988,7 @@ mod packed {
                 lcb: None,
                 leak_suspected: false,
                 positives: None,
+                off_mode: None,
             }],
             disagreements: None,
             hardware: None,

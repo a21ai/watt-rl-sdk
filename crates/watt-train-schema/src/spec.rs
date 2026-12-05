@@ -533,6 +533,11 @@ wire_object! {
         /// Positive labels among `rows` (bool heads). A one-class lockbox can't rank anything:
         /// fewer than [`MIN_CLASS_ROWS`] of either class is "not judged" in [`decide`].
         positives: Option<u64>,
+        /// Number heads: labelled lockbox rows whose label differs from the most common label
+        /// value ([`crate::score::off_mode`]). A near-constant lockbox can't separate models
+        /// (every MAE is the distance to that value): fewer than [`MIN_CLASS_ROWS`] is "not
+        /// judged" in [`decide`], like a one-class bool head. `None` = not computed.
+        off_mode: Option<u64>,
         candidate: f64,
         /// The champion rescored on the same rows.
         champion: Option<f64>,
@@ -655,7 +660,8 @@ pub fn top_disagreements(
 /// Fewest labelled lockbox rows an outcome needs before [`decide`] judges it.
 pub const MIN_JUDGED_ROWS: u64 = 20;
 
-/// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it.
+/// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it, and
+/// fewest labels off the most common value a number outcome needs ([`OutcomeEval::off_mode`]).
 pub const MIN_CLASS_ROWS: u64 = 5;
 
 /// [`decide`]'s note on a new head judged against `live` alone.
@@ -695,6 +701,14 @@ pub fn decide(eval: &JobEval) -> Decision {
         {
             skipped.push(format!(
                 "{}: {p} of {} lockbox labels positive: fewer than {MIN_CLASS_ROWS} of one class (not judged)",
+                o.name, o.rows
+            ));
+            continue;
+        }
+        // A near-constant number lockbox: the same rule as a one-class bool head.
+        if let Some(n) = o.off_mode.filter(|n| *n < MIN_CLASS_ROWS) {
+            skipped.push(format!(
+                "{}: {n} of {} lockbox labels differ from the most common value: fewer than {MIN_CLASS_ROWS} (not judged)",
                 o.name, o.rows
             ));
             continue;
@@ -1045,6 +1059,7 @@ pub(crate) mod tests {
             lcb: None,
             leak_suspected: false,
             positives: None,
+            off_mode: None,
         };
         let ev = |outcomes: Vec<OutcomeEval>| JobEval {
             schema: 1,
@@ -1137,6 +1152,22 @@ pub(crate) mod tests {
             k(vec![one_class]),
             DecisionKind::Reject,
             "two classes: a tie loses"
+        );
+        // A near-constant number lockbox (e.g. 0 of 41 non-zero Elo gains): not judged, so
+        // the other heads alone decide.
+        let mut flat = o("elo_gain", -0.09, None, Some(-5.8));
+        flat.off_mode = Some(0);
+        let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), flat.clone()]));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert!(d.reasons.iter().any(|r| r.contains("elo_gain: 0 of 100")
+            && r.contains("differ from the most common value")
+            && r.contains("not judged")));
+        flat.off_mode = Some(MIN_CLASS_ROWS);
+        flat.candidate = -6.0;
+        assert_eq!(
+            k(vec![o("a", 0.9, Some(0.8), None), flat]),
+            DecisionKind::Reject,
+            "enough spread: judged, and a loss rejects"
         );
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
@@ -1265,6 +1296,7 @@ pub(crate) mod tests {
             metric: "roc_auc".into(),
             rows: 100,
             positives: Some(50),
+            off_mode: None,
             candidate: c,
             champion: ch,
             live,
