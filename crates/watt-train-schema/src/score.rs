@@ -1,7 +1,8 @@
 //! Labels and lockbox scoring shared by `watt-train` (eval in the job) and the `watt-rl` CLI:
 //! tape events seen through the spec's slot layout, per-head labels from the outcome
-//! evaluator and the derived metrics (act and rank heads by SNIPS). Promotion judges these
-//! metrics per evidence block ([`crate::rolling`]); [`paired_lcb`] fills only the unread `OutcomeEval::lcb`.
+//! evaluator, the derived metrics (act and rank heads by SNIPS) and each head's marginal
+//! (constant) predictor score ([`marginal_score`]). Promotion judges these metrics per evidence
+//! block ([`crate::rolling`]); [`paired_lcb`] fills only the unread `OutcomeEval::lcb`.
 
 use crate::outcome::{EventAccess, Query, ValueType};
 use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
@@ -855,6 +856,113 @@ pub fn neg_pinball(preds: &[f32], labels: &[f32], q: f64) -> f64 {
     ratio(-acc, n as f64)
 }
 
+/// The lower empirical `q`-quantile of the finite `labels` (the `⌈q·n⌉`-th smallest): a
+/// minimiser of the mean pinball loss at level `q` (`q = 0.5`: a median, a minimiser of MAE).
+/// `None` without a finite label.
+fn label_quantile(labels: &[f32], q: f64) -> Option<f32> {
+    let mut v: Vec<f32> = labels.iter().copied().filter(|y| y.is_finite()).collect();
+    v.sort_unstable_by(f32::total_cmp);
+    let n = v.len();
+    let k = ((q * n as f64).ceil() as usize).clamp(1, n.max(1));
+    v.get(k - 1).copied()
+}
+
+/// The marginal (constant) predictor's score on head `head` ([`ProjectSpec::head_names`]
+/// order: outcomes, acts, ranks) with the head's own lockbox metric, on the same `labels` the
+/// candidate is scored on (that head's entry of [`CompiledSpec::tape_labels`] of `lockbox`,
+/// after the same cutoff exclusion). The score a model that ignores its inputs gets: the
+/// anchor a first model (no champion) is judged against, in place of a hand-picked constant.
+///
+/// - **bool outcome** (ROC-AUC): the base rate on every row. Every row ties, so ROC-AUC is
+///   `0.5` (ties averaged): that is genuinely the constant predictor's AUC, computed here
+///   through [`outcome_metric`], not hand-coded.
+/// - **number outcome** (`neg_mae`): the labels' median on every row.
+/// - **number outcome with `quantiles`** (mean `neg_pinball` over the levels, as the eval
+///   scores a quantile head): each level's label quantile on every row.
+/// - **act** ([`act_value`] / [`factored_value`]): the logging policy's own value, the mean
+///   reward of its decisions (every weight `1`: [`act_live_sums`] / [`factored_live_value`]),
+///   on the decisions the act's score judges.
+/// - **rank** (NDCG@[`crate::spec::NDCG_K`] over [`CompiledSpec::rank_sets`]): a constant
+///   score on every candidate, through [`ndcg`]. Every candidate ties, and [`ndcg`]'s
+///   deterministic tie order ranks the less relevant first (no credit for constant scores),
+///   so this is the worst-order NDCG a constant model actually receives from the eval, not
+///   the expected NDCG under a random order.
+/// - **rank with `chosen`** (SNIPS of the picks): the logging policy's value, the mean reward
+///   of the logged choices in a candidate set.
+///
+/// `None` when `head` is out of range, `labels` is not that head's kind, or the score is not
+/// finite (no labelled row).
+#[must_use]
+pub fn marginal_score(
+    compiled: &CompiledSpec,
+    head: usize,
+    lockbox: &[TapeEvent<'_>],
+    labels: &HeadLabels,
+) -> Option<f64> {
+    let spec = &compiled.spec;
+    let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());
+    let s = match labels {
+        HeadLabels::Outcome(y) => {
+            let o = spec.outcomes.get(head)?;
+            let ys: Vec<f32> = y.iter().flatten().copied().collect();
+            if ys.is_empty() {
+                return None;
+            }
+            let t = *compiled.outcome_types().get(head)?;
+            match t {
+                ValueType::Number if !o.quantiles.is_empty() => {
+                    let total: f64 = o
+                        .quantiles
+                        .iter()
+                        .map(|&q| {
+                            label_quantile(&ys, q)
+                                .map_or(f64::NAN, |c| neg_pinball(&vec![c; ys.len()], &ys, q))
+                        })
+                        .sum();
+                    total / o.quantiles.len() as f64
+                }
+                ValueType::Number => {
+                    outcome_metric(t, &vec![label_quantile(&ys, 0.5)?; ys.len()], &ys)
+                }
+                ValueType::Bool => {
+                    let rate = ys.iter().filter(|y| **y >= 0.5).count() as f32 / ys.len() as f32;
+                    outcome_metric(t, &vec![rate; ys.len()], &ys)
+                }
+            }
+        }
+        HeadLabels::Act(y) => {
+            spec.acts.get(head.checked_sub(n_out)?)?;
+            let ls: Vec<ActLabel> = y.iter().flatten().copied().collect();
+            let live = act_live_sums(&ls);
+            ratio(live.swr, live.sw)
+        }
+        HeadLabels::FactoredAct(y) => {
+            spec.acts.get(head.checked_sub(n_out)?)?;
+            factored_live_value(&y.iter().flatten().collect::<Vec<_>>())
+        }
+        HeadLabels::Rank(y) => {
+            let rank = head.checked_sub(n_out + n_act)?;
+            let r = spec.ranks.get(rank)?;
+            let sets = compiled.rank_sets(rank, lockbox);
+            let rows: Vec<usize> = (0..y.len().min(sets.len()))
+                .filter(|&i| y[i].is_some() && sets[i].is_some())
+                .collect();
+            let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
+            if r.chosen.is_some() {
+                ratio(ys.iter().map(|&v| f64::from(v)).sum(), ys.len() as f64)
+            } else {
+                let gs: Vec<u64> = rows
+                    .iter()
+                    .filter_map(|&i| sets[i])
+                    .map(|g| g as u64)
+                    .collect();
+                ndcg(&vec![0.0; ys.len()], &ys, &gs, crate::spec::NDCG_K)
+            }
+        }
+    };
+    s.is_finite().then_some(s)
+}
+
 /// Paired bootstrap lower bound (5th percentile, 200 deterministic resamples over entities)
 /// of `diff(rows)`, where `diff` scores a row subset (e.g. candidate metric minus baseline
 /// metric). `groups[i]` is row `i`'s entity. Only `OutcomeEval::lcb` holds it, and no rule
@@ -1551,6 +1659,172 @@ mod tests {
         let (v, rows) = value(&[nan; 9]);
         assert!(v.is_nan() && rows == 0);
         assert!(spec.rank_value(1, &tape, y, &both).0.is_nan());
+    }
+
+    /// The marginal (constant) predictor per head kind, hand-computed, and never better than a
+    /// candidate that learned the labels.
+    #[test]
+    fn marginal_score_is_the_constant_predictor_per_head() {
+        use super::marginal_score;
+        use crate::spec::{FieldSpec, OutcomeDef, RankDef};
+        let mut s = asg_spec();
+        s.events.fields.push(FieldSpec {
+            name: "taken".into(),
+            ty: FieldType::Bool,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+            target_only: None,
+        });
+        s.events.obs_dim = 4;
+        let number = |name: &str, quantiles: Vec<f64>| OutcomeDef {
+            name: name.into(),
+            query: "value(amount).sum().within(1d).at(Inbound)".into(),
+            quantiles,
+            live: None,
+            scope: None,
+        };
+        s.outcomes.push(number("spend", Vec::new()));
+        s.outcomes.push(number("spend_q", vec![0.1, 0.5, 0.9]));
+        let rank = |name: &str, chosen: Option<&str>| RankDef {
+            name: name.into(),
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: chosen.map(String::from),
+            propensity: None,
+        };
+        s.ranks.push(rank("r", None));
+        s.ranks.push(rank("rc", Some("taken")));
+        let spec = s.compile().unwrap();
+        assert_eq!(
+            spec.spec.head_names(),
+            [
+                "measure_alert",
+                "spend",
+                "spend_q",
+                "missed_call_reply",
+                "r",
+                "rc"
+            ]
+        );
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        let some = |v: &[f32]| v.iter().map(|y| Some(*y)).collect::<Vec<_>>();
+
+        // bool: every row ties at the base rate, ROC-AUC 0.5; the labels themselves score 1.
+        let y = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+        let mut yb = some(&y);
+        yb.push(None);
+        let m = marginal_score(&spec, 0, &[], &HeadLabels::Outcome(yb));
+        assert!(near(m, 0.5), "{m:?}");
+        assert!(m.unwrap() < outcome_metric(ValueType::Bool, &y, &y));
+        // number: the median (3) on every row: MAE (2 + 1 + 0 + 1 + 97) / 5.
+        let y = [1.0, 2.0, 3.0, 4.0, 100.0];
+        let m = marginal_score(&spec, 1, &[], &HeadLabels::Outcome(some(&y)));
+        assert!(near(m, -20.2), "{m:?}");
+        assert!(m.unwrap() < outcome_metric(ValueType::Number, &y, &y));
+        // No constant beats the median under MAE.
+        for c in [2.0, 2.9, 3.1, 4.0, 22.0] {
+            assert!(outcome_metric(ValueType::Number, &[c; 5], &y) <= m.unwrap());
+        }
+        // quantiles 0.1 / 0.5 / 0.9 over 1..=10: each level's label quantile (1, 5, 9) on every
+        // row; pinball 0.45, 1.25, 0.45, mean 2.15 / 3.
+        let y: Vec<f32> = (1..=10).map(|v| v as f32).collect();
+        let m = marginal_score(&spec, 2, &[], &HeadLabels::Outcome(some(&y)));
+        assert!(near(m, -2.15 / 3.0), "{m:?}");
+        assert!(m.unwrap() < neg_pinball(&y, &y, 0.5));
+        // act: the logger's value, the mean reward; a policy that always takes the paying
+        // choice scores its reward.
+        let a = |choice, reward| ActLabel {
+            choice,
+            reward,
+            propensity: 0.5,
+        };
+        let logged = [a(0, 1.0), a(1, 0.0), a(0, 1.0), a(1, 0.0)];
+        let m = marginal_score(&spec, 3, &[], &HeadLabels::Act(logged.map(Some).to_vec()));
+        assert!(near(m, 0.5), "{m:?}");
+        assert!(m.unwrap() < act_value(&[0; 4], &logged));
+        // factored act: the logger's value over the decisions with usable propensities.
+        let f = |c: u16, reward, props: Vec<f32>| {
+            Some(FactoredActLabel {
+                choices: vec![c],
+                reward,
+                propensity: 0.5,
+                propensities: props,
+            })
+        };
+        let fl = vec![
+            f(0, 1.0, vec![0.5]),
+            f(1, 0.0, vec![0.5]),
+            f(1, 1.0, Vec::new()),
+        ];
+        let m = marginal_score(&spec, 3, &[], &HeadLabels::FactoredAct(fl));
+        assert!(near(m, 0.5), "{m:?}");
+        // rank: a constant score through `ndcg`, whose tie order ranks the less relevant
+        // first: set 7 rel [1, 0, 0] → DCG 1/log2(4) = 0.5; set 8 rel [0, 2] → 1/log2(3).
+        let schema = &spec.spec.events;
+        static NO: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        let t = |group, kind, ts| TapeEvent {
+            tenant: 1,
+            group: Some(group),
+            global: false,
+            event: SlotEvent {
+                schema,
+                kind,
+                ts_ms: ts,
+                features: &NO,
+            },
+        };
+        let tape = [
+            t(7, 0, 0),
+            t(7, 1, 1),
+            t(7, 1, 2),
+            t(7, 1, 3),
+            t(8, 0, 10),
+            t(8, 1, 11),
+            t(8, 1, 12),
+        ];
+        let rel = [
+            None,
+            Some(1.0),
+            Some(0.0),
+            Some(0.0),
+            None,
+            Some(0.0),
+            Some(2.0),
+        ];
+        let m = marginal_score(&spec, 4, &tape, &HeadLabels::Rank(rel.to_vec()));
+        let want = f64::midpoint(0.5, 1.0 / 3f64.log2());
+        assert!(near(m, want), "{m:?} vs {want}");
+        let sets = spec.rank_sets(0, &tape);
+        let rows: Vec<usize> = (0..7).filter(|&i| rel[i].is_some()).collect();
+        let ys: Vec<f32> = rows.iter().filter_map(|&i| rel[i]).collect();
+        let gs: Vec<u64> = rows
+            .iter()
+            .filter_map(|&i| sets[i])
+            .map(|g| g as u64)
+            .collect();
+        assert!(m.unwrap() < ndcg(&ys, &ys, &gs, crate::spec::NDCG_K));
+        // rank with `chosen`: the logger's value, the mean reward of the logged choices; a
+        // policy that picks set 7's paying choice and avoids set 8's scores its reward.
+        let chosen = [None, None, Some(1.0), None, None, Some(0.0), None];
+        let m = marginal_score(&spec, 5, &tape, &HeadLabels::Rank(chosen.to_vec()));
+        assert!(near(m, 0.5), "{m:?}");
+        let picks = [0.0, 0.1, 0.9, 0.2, 0.0, 0.1, 0.9];
+        assert!(m.unwrap() < spec.rank_value(1, &tape, &chosen, &picks).0);
+        // No labelled row, a head out of range, or labels of another kind: no score.
+        assert_eq!(
+            marginal_score(&spec, 0, &[], &HeadLabels::Outcome(vec![None])),
+            None
+        );
+        assert_eq!(
+            marginal_score(&spec, 9, &[], &HeadLabels::Outcome(some(&[1.0]))),
+            None
+        );
+        assert_eq!(
+            marginal_score(&spec, 0, &[], &HeadLabels::Act(vec![Some(a(0, 1.0))])),
+            None
+        );
     }
 
     #[test]

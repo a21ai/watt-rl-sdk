@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`score::marginal_score(compiled, head, lockbox, labels) -> Option<f64>`**: the marginal
+  (constant) predictor's score on a head with the head's own metric, on the labels the
+  candidate is scored on: the anchor for a first model in place of `0.5` or the candidate's
+  own score. bool: the base rate (ROC-AUC 0.5, through `outcome_metric`); number: the
+  median (`neg_mae`); quantiles: each level's label quantile (mean `neg_pinball`); act and
+  rank with `chosen`: the logger's mean reward; rank: a constant score through `ndcg` (its
+  tie order ranks the less relevant first: the worst-order NDCG a constant model gets).
+
 - **Leak guard removed** (`score::leak_suspected`, its `decide` and `bootstrap` branches): a
   near-perfect score (≥ 0.995 AUC on ≥ 50 rows) no longer rejects. Evidence blocks start
   strictly after the lineage cutoff (score-before-train), so a model is never scored on its
