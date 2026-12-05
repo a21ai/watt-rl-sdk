@@ -125,3 +125,75 @@ cuts: `watt-rl.rs` (5288: the command table + view rendering only, ~-2k plausibl
 6. Mission Control consumes the SDK's `ProjectView`.
 
 Order: §3 ProjectView → §2 evaluation invariant (shadow first, then switch) → §4 Thompson (+ reserved `-sim` slot gone) → §5 planner hand rules → §1 deletions and structural cuts. Every deletion has a test; the grind and the Volta/Ampere loops keep producing data throughout; never publish a spec the live trainer stamp cannot parse.
+
+## §2 switch-over (shadow result, 2026-12-05)
+
+API: `watt_train_schema::rolling` (`decide_posterior`, `origin_posterior`, `rolling_origins`,
+`lineage_cutoff_ms`, `one_promotion_by_posterior`), `watt_rl_sdk::origin_labels`; wire
+`OutcomeEval.origins: Vec<RollingOrigin {origin_ms, rows, candidate, champion?, live?}>` and
+`JobEval.lineage_cutoff_ms` (both omitted when unset). `decide` is unchanged and still gates.
+
+**Posterior.** Per judged head, the paired per-origin deltas `candidate - bar` (bar = `max(champion,
+live)` on a head the champion has, `live` on a head it lacks, empty with neither) under a Normal
+likelihood with the Jeffreys prior `p(μ,σ) ∝ 1/σ`: the mean delta is Student-t(n−1, mean(d),
+sd(d)/√n). There are no prior constants, and it is scale-invariant across metrics. It is proper only
+with n ≥ 2 non-constant deltas and has a mean only with n ≥ 3, so a thin head (or one whose
+windows score every model the same: one-class windows, a constant lockbox) has no evidence and
+neither wins nor loses. A Bayesian bootstrap was rejected because its posterior mean exists at
+n = 1, so a single origin would decide a head. Promote iff E[μ] > 0 on the judged heads with no head
+≤ 0, and on one of the champion's heads when it has any. Hold = no loss, evidence missing. The
+best E[μ] on the primary head wins the sweep. Note: once a head is proper, E[μ] > 0 is the sign of
+the mean delta. The posterior width only gates *whether* a head counts, so this is more
+permissive than today's `LCB > 0` (the owner's decision 1).
+
+**Shadow harness.** `rolling/tests.rs::shadow` runs on every `decide` call in the
+watt-train-schema tests. It feeds `decide_posterior` the eval as *saturated* evidence (three
+origins whose deltas average the recorded aggregate) and asserts the must-agree cases: a leak
+never promotes; `CHAMPION_UNSCORABLE` never promotes; a loss against the same bar (champion
+scored on the head) rejects; an old promotion with every head judged promotes.
+`shadow_ledgers` (ignored; `WATT_SHADOW_LEDGERS=<dir of watt-rl runs --json>`) replays the
+recorded ledgers.
+
+| Data | Jobs | decide vs posterior: promote agree | kind agree | Promotes: recorded / posterior saturated / posterior as recorded |
+|---|---|---|---|---|
+| decide unit cases (43 calls) | 43 | 37 | 34 | – |
+| live, eval-era rows (watt-meta 221, Watt/Ampere 12, Watt/Volta 4) | 237 | 235 | 212 | 6 / 4 / **0** |
+
+On the live rows, the `decide` replay (with `bootstrap` and `one_promotion_per_sweep`) matches the
+recorded promote / no-promote on 231 of 237 jobs. The rest is reconstruction: the ledger keeps no
+`champion_heads` or `trained_rows`.
+
+The other 12 project models' rows are pre-eval backfills (no `rows`/`metric`), so neither rule can
+replay them. "As recorded" means no origins, which is every eval today: the posterior promotes
+nothing, because no head has rolling evidence.
+
+| Case | Old → new | Why |
+|---|---|---|
+| `decide_needs_a_strict_beat_everywhere` (LCB −0.01) | Hold → Promote | old: bootstrap LCB not positive; new: no LCB, E[Δ] > 0 |
+| `…strict_beat…` act 19 rows, `promoted` 1/100 positive; `…underpowered_factored_act` 12 rows; watt-meta `1796447593715002` (14/95) | Promote → Reject | old: floor skips the head; new: saturated evidence judges it and it ties or loses. With real origins these heads are mostly improper (one-class windows, few rows), so no evidence: adapter artifact |
+| `…underpowered_factored_act` every head thin | Reject → Promote | old: no head has 20 rows; new: saturated +8 wins (adapter artifact, same reason) |
+| `decide_new_head_with_live_is_judged_vs_live_only` | Reject → Promote | `champion_heads` unknown: the new rule never infers a new head from a missing score (#51), so no paired delta; old judged it vs live (tie). With `champion_heads` set, new rejects too |
+| watt-meta `1796416567999004` (first champion) | Promote → Reject | old: `bootstrap` ignores live; new: a head with a live score has a bar (the empty bar is only "no champion and no live"), and `next_config` ties live |
+| unscorable champion (2 unit cases, 7 live), LCB with an unjudged head (6 live) | Reject → Hold | neither promotes; new: no paired delta, evidence may come |
+| 10 live | Hold → Reject | old: LCB hold or runner-up with a skipped head; new: a skipped head loses under saturated evidence (adapter artifact) |
+
+**Recommendation: do not switch yet.** First: (1) watt-train emits `origins` and
+`lineage_cutoff_ms` (Mission Control's SDK pin first: strict parsers); (2) Mission Control passes
+`rolling_origins(lineage, dataset cutoffs)` and always sets `champion_heads`; (3) lineage needs
+each job's teacher *model* identity (the ledger's `teacher` is the auxiliary target `live`, not a
+model): a wire field, batched for the pin line; (4) re-run `shadow_ledgers` on a week of evals that
+carry origins and review every Promote/Hold difference. Optional: `LedgerRow.shadow_verdict`
+(wire; not added) for Mission Control to record the shadow decision.
+
+Deleted at the switch, each with its replacement test:
+
+| Delete | Replacement test |
+|---|---|
+| `MIN_JUDGED_ROWS`, `MIN_CLASS_ROWS`/`score::MIN_POWER_ROWS`, decide's underpowered branches | `rolling::tests::the_posterior_needs_three_unequal_deltas`, `decide_posterior_on_each_bar` (thin head) |
+| `score::off_mode`, `OutcomeEval.off_mode`, `LedgerRow.off_mode` | `decide_posterior_on_each_bar` (constant lockbox: improper, hold) |
+| `score::low_power`, `auc_se`, CLI `watt-rl.rs` low-power print | print `OriginPosterior` mean ± sd; `the_posterior_needs_three_unequal_deltas` |
+| tape_builder `MAX_SPLIT_FRACTION`, `powered_days`, split fractions (`watt-client/src/tape_builder.rs`) | `origins_start_at_the_lineage_cutoff`, `head_changes::champion_never_scored_on_its_training_rows` (origin windows) |
+| `NEW_HEAD_VS_LIVE`, `NEW_HEAD_UNJUDGED`, `NO_HEAD_VS_CHAMPION`, `CHAMPION_UNSCORABLE` + branches | `decide_posterior_on_each_bar` (migration vs live, unscorable champion holds, no bar rejects) |
+| `CHAMPION_TRAINED_ON_LOCKBOX`, `OutcomeEval.trained_rows` | `the_lineage_cutoff_is_inherited_through_teachers_and_champions` + origin windows |
+| `decide`, `one_promotion_per_sweep`, `bootstrap`, `OutcomeEval.lcb`, `score::paired_lcb` | `decide_posterior_on_each_bar` (bootstrap), `the_best_posterior_promotes_once_per_sweep` |
+| the `#[cfg(test)]` shadow hook in `decide`, `rolling/tests.rs` shadow harness | – (shadow ends) |

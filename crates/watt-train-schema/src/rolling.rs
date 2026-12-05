@@ -109,11 +109,13 @@ where
 /// (no champion head and no live score anywhere). The second value: whether the bar includes
 /// the champion (the champion has the head).
 fn head_deltas(eval: &JobEval, o: &OutcomeEval) -> Option<(Vec<f64>, bool)> {
-    let shared = eval.champion_sha256.is_some()
-        && eval
-            .champion_heads
-            .as_ref()
-            .is_none_or(|h| h.contains(&o.name));
+    let scored = o.champion.is_some() || o.origins.iter().any(|r| r.champion.is_some());
+    let shared = scored
+        || (eval.champion_sha256.is_some()
+            && eval
+                .champion_heads
+                .as_ref()
+                .is_none_or(|h| h.contains(&o.name)));
     if shared {
         let d = o
             .origins
@@ -137,7 +139,8 @@ fn head_deltas(eval: &JobEval, o: &OutcomeEval) -> Option<(Vec<f64>, bool)> {
 /// [`OutcomeEval::origins`]. **Promote** when no judged head's expected improvement is `<= 0`,
 /// one is `> 0`, and (if the champion has any of the heads) one of the champion's heads is;
 /// **Hold** when nothing loses but the evidence is not there yet (more origins accumulate it);
-/// **Reject** on a loss, a leak, a non-finite score, or a champion with no head to judge. With
+/// **Reject** on a loss, a leak, or a champion with no head to judge. A head with no candidate
+/// score has no paired delta (no evidence), like an unscorable incumbent. With
 /// no champion and no live score on any head the bar is empty: any finite candidate promotes
 /// (bootstrap; [`one_promotion_by_posterior`] keeps the best).
 #[must_use]
@@ -153,8 +156,8 @@ pub fn decide_posterior(eval: &JobEval) -> Decision {
             reasons.push(format!("{}: leak suspected", o.name));
             continue;
         }
-        if !o.candidate.is_finite() {
-            reasons.push(format!("{}: no finite score", o.name));
+        if !o.candidate.is_finite() && o.origins.is_empty() {
+            notes.push(format!("{}: no candidate score", o.name));
             continue;
         }
         let Some((deltas, shared)) = head_deltas(eval, o) else {
@@ -197,8 +200,11 @@ pub fn decide_posterior(eval: &JobEval) -> Decision {
         if eval.champion_sha256.is_some() {
             reasons.push("no head has a bar against the champion".to_string());
             DecisionKind::Reject
-        } else {
+        } else if eval.outcomes.iter().any(|o| o.candidate.is_finite()) {
             DecisionKind::Promote
+        } else {
+            reasons.push("no finite score".to_string());
+            DecisionKind::Reject
         }
     } else if wins > 0 && (shared_heads == 0 || shared_wins > 0) {
         DecisionKind::Promote
@@ -244,171 +250,4 @@ pub fn one_promotion_by_posterior(evals: &[JobEval], decisions: &mut [Decision])
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spec::RollingOrigin;
-
-    fn origins(c: &[f64], ch: Option<&[f64]>, live: Option<&[f64]>) -> Vec<RollingOrigin> {
-        (0..c.len())
-            .map(|i| RollingOrigin {
-                origin_ms: i as i64,
-                rows: 10,
-                candidate: c[i],
-                champion: ch.map(|v| v[i]),
-                live: live.map(|v| v[i]),
-            })
-            .collect()
-    }
-
-    fn eval(champion: bool, heads: Option<&[&str]>, outcomes: Vec<OutcomeEval>) -> JobEval {
-        let mut e = crate::spec::tests::eval_with(champion.then_some("c"), outcomes);
-        e.champion_heads = heads.map(|h| h.iter().map(|s| (*s).to_string()).collect());
-        e
-    }
-
-    fn head(name: &str, o: Vec<RollingOrigin>) -> OutcomeEval {
-        let mut h = crate::spec::tests::head(name, 0.7, None, None);
-        h.live = o.iter().find_map(|r| r.live);
-        h.champion = o.iter().find_map(|r| r.champion);
-        h.origins = o;
-        h
-    }
-
-    #[test]
-    fn the_posterior_needs_three_unequal_deltas() {
-        assert_eq!(origin_posterior(&[0.1, 0.2]), None);
-        assert_eq!(
-            origin_posterior(&[0.0, 0.0, 0.0, 0.0]),
-            None,
-            "constant: improper"
-        );
-        let p = origin_posterior(&[0.1, 0.2, 0.3]).unwrap();
-        assert!((p.mean - 0.2).abs() < 1e-12 && p.sd.is_infinite());
-        let p = origin_posterior(&[0.1, 0.2, 0.3, 0.4, f64::NAN]).unwrap();
-        assert_eq!(p.origins, 4);
-        // t_3 at scale s/√n: var = s²/n · 3/1.
-        let s2 = (0.15f64.powi(2) + 0.05f64.powi(2)) * 2.0 / 3.0;
-        assert!((p.sd - (s2 / 4.0 * 3.0).sqrt()).abs() < 1e-12);
-    }
-
-    #[test]
-    fn origins_start_at_the_lineage_cutoff() {
-        assert_eq!(
-            rolling_origins(Some(50), &[90, 10, 50, 70, 90]),
-            vec![50, 70, 90]
-        );
-        assert_eq!(rolling_origins(None, &[3, 1, 2]), vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn the_lineage_cutoff_is_inherited_through_teachers_and_champions() {
-        // student <- teacher (cutoff 90) <- its champion (cutoff 120); the student's own is 100.
-        let cut = |m: &str| match m {
-            "student" => Some(100),
-            "teacher" => Some(90),
-            "old-champion" => Some(120),
-            _ => None,
-        };
-        let parents = |m: &str| -> Vec<String> {
-            match m {
-                "student" => vec!["teacher".into()],
-                "teacher" => vec!["old-champion".into(), "student".into()],
-                _ => vec![],
-            }
-        };
-        assert_eq!(lineage_cutoff_ms("student", cut, parents), Some(120));
-        assert_eq!(lineage_cutoff_ms("nobody", cut, |_| Vec::new()), None);
-    }
-
-    #[test]
-    fn decide_posterior_on_each_bar() {
-        let up = [0.70, 0.72, 0.75, 0.71];
-        let base = [0.60, 0.65, 0.62, 0.66];
-        // Shared head, beats max(champion, live) at every origin: promote.
-        let e = eval(
-            true,
-            Some(&["a"]),
-            vec![head("a", origins(&up, Some(&base), Some(&base)))],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Promote);
-        // Loses on average: reject.
-        let e = eval(
-            true,
-            Some(&["a"]),
-            vec![head("a", origins(&base, Some(&up), None))],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Reject);
-        // Champion unscorable on its head (no champion score at any origin), the new head beats
-        // live: no paired delta vs the champion, so hold, never a migration.
-        let e = eval(
-            true,
-            Some(&["a"]),
-            vec![
-                head("a", origins(&up, None, Some(&base))),
-                head("b", origins(&up, None, Some(&base))),
-            ],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Hold);
-        // Head-set migration (no head in common): the bar is live.
-        let e = eval(
-            true,
-            Some(&["old"]),
-            vec![head("b", origins(&up, None, Some(&base)))],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Promote);
-        // A thin head (two origins) neither wins nor loses; the other head decides.
-        let e = eval(
-            true,
-            Some(&["a", "thin"]),
-            vec![
-                head("a", origins(&up, Some(&base), None)),
-                head("thin", origins(&[0.1, 0.2], Some(&[0.9, 0.9]), None)),
-            ],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Promote);
-        // A constant lockbox (every model scores the same): no evidence, hold.
-        let e = eval(
-            true,
-            Some(&["a"]),
-            vec![head("a", origins(&base, Some(&base), None))],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Hold);
-        // No origins at all (a pre-rolling eval): hold.
-        let e = eval(true, Some(&["a"]), vec![head("a", Vec::new())]);
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Hold);
-        // Bootstrap: no champion and no live anywhere, an empty bar.
-        let e = eval(false, None, vec![head("a", origins(&up, None, None))]);
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Promote);
-        // A champion with no head to judge (no shared head, no live): reject.
-        let e = eval(
-            true,
-            Some(&["old"]),
-            vec![head("b", origins(&up, None, None))],
-        );
-        assert_eq!(decide_posterior(&e).kind, DecisionKind::Reject);
-    }
-
-    #[test]
-    fn the_best_posterior_promotes_once_per_sweep() {
-        let base = [0.60, 0.65, 0.62, 0.66];
-        let small = [0.61, 0.67, 0.62, 0.68];
-        let big = [0.70, 0.72, 0.75, 0.71];
-        let mut a = eval(
-            true,
-            Some(&["a"]),
-            vec![head("a", origins(&small, Some(&base), None))],
-        );
-        let mut b = eval(
-            true,
-            Some(&["a"]),
-            vec![head("a", origins(&big, Some(&base), None))],
-        );
-        a.job_id = "A".into();
-        b.job_id = "B".into();
-        let evals = [a, b];
-        let mut d: Vec<Decision> = evals.iter().map(decide_posterior).collect();
-        assert!(d.iter().all(|d| d.kind == DecisionKind::Promote));
-        assert_eq!(one_promotion_by_posterior(&evals, &mut d), Some(1));
-        assert_eq!(d[0].kind, DecisionKind::Hold);
-    }
-}
+pub(crate) mod tests;

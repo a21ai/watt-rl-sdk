@@ -1498,7 +1498,10 @@ pub fn decide(eval: &JobEval) -> Decision {
     };
     reasons.extend(notes);
     reasons.extend(skipped);
-    Decision { kind, reasons }
+    let d = Decision { kind, reasons };
+    #[cfg(test)]
+    crate::rolling::tests::shadow(eval, &d);
+    d
 }
 
 /// The reason a sweep's runner-up carries ([`one_promotion_per_sweep`]).
