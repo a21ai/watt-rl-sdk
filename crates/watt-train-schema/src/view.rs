@@ -607,19 +607,17 @@ pub fn intelligence_elo(
             return (1000.0 + 200.0 * (base_gap / score_gap.max(EPS)).log2()).clamp(0.0, 4000.0);
         }
     }
-    let ratio = match direction {
-        Direction::HigherIsBetter if baseline > EPS && score > EPS => score / baseline,
-        Direction::LowerIsBetter if baseline > EPS && score > EPS => baseline / score,
-        Direction::HigherIsBetter => {
-            return (1000.0 + 200.0 * ((score - baseline) / baseline.abs().max(1.0)))
-                .clamp(0.0, 4000.0)
-        }
-        Direction::LowerIsBetter => {
-            return (1000.0 + 200.0 * ((baseline - score) / baseline.abs().max(1.0)))
-                .clamp(0.0, 4000.0)
-        }
+    // (the better, the worse) of score and baseline when score is better.
+    let (hi, lo) = match direction {
+        Direction::HigherIsBetter => (score, baseline),
+        Direction::LowerIsBetter => (baseline, score),
     };
-    (1000.0 + 200.0 * ratio.max(EPS).log2()).clamp(0.0, 4000.0)
+    let steps = if baseline > EPS && score > EPS {
+        (hi / lo).max(EPS).log2()
+    } else {
+        (hi - lo) / baseline.abs().max(1.0)
+    };
+    (1000.0 + 200.0 * steps).clamp(0.0, 4000.0)
 }
 
 pub(crate) fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
@@ -663,19 +661,6 @@ pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
         })
 }
 
-/// Replay ledger rows (append order) into the chain-linked Elo history of `(project, model)`.
-///
-/// A capability's Elo at a new generation is its chained Elo plus `Elo(candidate) -
-/// Elo(incumbent)`, both against the candidate row's anchor and on the same lockbox (a
-/// rebaseline row re-scores the incumbent on a new lockbox without moving Elo). Project Elo is
-/// the mean of the chains; a capability first promoted after the project has a line enters at
-/// the current project level. Corrections demote promoted rows. Rows of other projects or
-/// models are ignored.
-///
-/// Head-set changes ([`LedgerRow::head_set`] rebaseline rows): the capability's chain is
-/// removed and an offset is re-solved so the project Elo does not move (project Elo = mean of
-/// the chains + offset, offset `0` until a chain is removed); a later new chain enters at the
-/// last point's Elo minus the offset, so neither a drop nor an add moves the project line.
 /// Experiment rows (any order) in time order (stable), each with whether it is a live
 /// (uncorrected) promotion and the Elo it gained: for a live promotion its chain lift from the
 /// fold over the rows in time order ([`replay`]: its capability's chained Elo after it minus before, from the scores, so a
@@ -720,6 +705,19 @@ pub fn promotion_lifts(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
         .collect()
 }
 
+/// Replay ledger rows (append order) into the chain-linked Elo history of `(project, model)`.
+///
+/// A capability's Elo at a new generation is its chained Elo plus `Elo(candidate) -
+/// Elo(incumbent)`, both against the candidate row's anchor and on the same lockbox (a
+/// rebaseline row re-scores the incumbent on a new lockbox without moving Elo). Project Elo is
+/// the mean of the chains; a capability first promoted after the project has a line enters at
+/// the current project level. Corrections demote promoted rows. Rows of other projects or
+/// models are ignored.
+///
+/// Head-set changes ([`LedgerRow::head_set`] rebaseline rows): the capability's chain is
+/// removed and an offset is re-solved so the project Elo does not move (project Elo = mean of
+/// the chains + offset, offset `0` until a chain is removed); a later new chain enters at the
+/// last point's Elo minus the offset, so neither a drop nor an add moves the project line.
 #[must_use]
 pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory {
     let mine = of(project, model, rows);

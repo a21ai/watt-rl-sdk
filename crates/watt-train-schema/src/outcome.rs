@@ -58,22 +58,19 @@ struct Dur(i64);
 
 impl fmt::Display for Dur {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_dur(self.0, f)
-    }
-}
-
-fn fmt_dur(ms: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    for (unit, m) in [
-        ("d", 86_400_000),
-        ("h", 3_600_000),
-        ("m", 60_000),
-        ("s", 1_000),
-    ] {
-        if ms != 0 && ms % m == 0 {
-            return write!(f, "{}{unit}", ms / m);
+        let ms = self.0;
+        for (unit, m) in [
+            ("d", 86_400_000),
+            ("h", 3_600_000),
+            ("m", 60_000),
+            ("s", 1_000),
+        ] {
+            if ms != 0 && ms % m == 0 {
+                return write!(f, "{}{unit}", ms / m);
+            }
         }
+        write!(f, "{ms}ms")
     }
-    write!(f, "{ms}ms")
 }
 
 /// Comparison of a field predicate.
@@ -108,6 +105,23 @@ pub enum Agg {
     Min,
     Last,
 }
+
+/// Each aggregate's name in the grammar.
+const AGGS: [(&str, Agg); 5] = [
+    ("sum", Agg::Sum),
+    ("mean", Agg::Mean),
+    ("max", Agg::Max),
+    ("min", Agg::Min),
+    ("last", Agg::Last),
+];
+
+/// Each comparison's operator, matched in this order (`==` before a bare `>`).
+const CMPS: [(&str, Cmp); 4] = [
+    ("==", Cmp::Eq),
+    ("!=", Cmp::Ne),
+    (">", Cmp::Gt),
+    ("<", Cmp::Lt),
+];
 
 /// Which future events count.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,14 +271,8 @@ impl Query {
                 }
                 // A head option, not part of the labels (callers may note it).
                 ("quantiles", _) => {}
-                (a @ ("sum" | "mean" | "max" | "min" | "last"), Measure::Value { agg, .. }) => {
-                    *agg = match a {
-                        "sum" => Agg::Sum,
-                        "mean" => Agg::Mean,
-                        "max" => Agg::Max,
-                        "min" => Agg::Min,
-                        _ => Agg::Last,
-                    };
+                (a, Measure::Value { agg, .. }) if AGGS.iter().any(|(n, _)| *n == a) => {
+                    *agg = AGGS.iter().find(|(n, _)| *n == a).map_or(Agg::Sum, |x| x.1);
                 }
                 (other, _) => return Err(format!("`.{other}(..)` does not apply here")),
             }
@@ -403,15 +411,9 @@ fn preds(inner: &str) -> Result<Vec<Pred>, String> {
     inner
         .split(',')
         .map(|p| {
-            let (op, cmp) = [
-                ("==", Cmp::Eq),
-                ("!=", Cmp::Ne),
-                (">", Cmp::Gt),
-                ("<", Cmp::Lt),
-            ]
-            .into_iter()
-            .find(|(op, _)| p.contains(op))
-            .ok_or_else(|| format!("predicate `{p}` needs ==, !=, > or <"))?;
+            let (op, cmp) = (CMPS.into_iter())
+                .find(|(op, _)| p.contains(op))
+                .ok_or_else(|| format!("predicate `{p}` needs ==, !=, > or <"))?;
             let (f, v) = p.split_once(op).ok_or("predicate")?;
             Ok(Pred {
                 field: ident(f)?,
@@ -444,12 +446,10 @@ impl Pattern {
 
 impl fmt::Display for Pred {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let op = match self.cmp {
-            Cmp::Eq => "==",
-            Cmp::Ne => "!=",
-            Cmp::Gt => ">",
-            Cmp::Lt => "<",
-        };
+        let op = CMPS
+            .iter()
+            .find(|(_, c)| *c == self.cmp)
+            .map_or("", |x| x.0);
         write!(f, "{}{op}{}", self.field, self.value)
     }
 }
@@ -491,29 +491,13 @@ impl fmt::Display for Query {
                 if let Some(k) = on {
                     write!(f, ".on({k})")?;
                 }
-                let agg = match agg {
-                    Agg::Sum => "sum",
-                    Agg::Mean => "mean",
-                    Agg::Max => "max",
-                    Agg::Min => "min",
-                    Agg::Last => "last",
-                };
+                let agg = AGGS.iter().find(|(_, a)| a == agg).map_or("", |x| x.0);
                 write!(f, "{}.{agg}()", Where(preds))?;
             }
         }
         match &self.window {
-            Window::Within(d) => {
-                f.write_str(".within(")?;
-                fmt_dur(*d, f)?;
-                f.write_str(")")?;
-            }
-            Window::Between(o, d) => {
-                f.write_str(".between(")?;
-                fmt_dur(*o, f)?;
-                f.write_str(",")?;
-                fmt_dur(*d, f)?;
-                f.write_str(")")?;
-            }
+            Window::Within(d) => write!(f, ".within({})", Dur(*d))?,
+            Window::Between(o, d) => write!(f, ".between({},{})", Dur(*o), Dur(*d))?,
             Window::Until(p) => write!(f, ".until({p})")?,
         }
         if matches!(self.measure, Measure::Occurs { count: true, .. }) {

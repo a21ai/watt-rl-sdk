@@ -157,25 +157,14 @@ impl ProjectSpec {
     /// See [`ProjectSpec::validate`].
     pub fn compile(&self) -> Result<CompiledSpec, crate::SchemaError> {
         self.validate()?;
-        let parse = |q: &String| {
-            Query::parse(q).map_err(|m| crate::SchemaError::new("spec", "outcomes", m))
+        let all = |qs: &mut dyn Iterator<Item = &String>| {
+            qs.map(|q| Query::parse(q).map_err(|m| crate::SchemaError::new("spec", "outcomes", m)))
+                .collect::<Result<Vec<_>, _>>()
         };
         Ok(CompiledSpec {
-            outcomes: self
-                .outcomes
-                .iter()
-                .map(|o| parse(&o.query))
-                .collect::<Result<_, _>>()?,
-            rewards: self
-                .acts
-                .iter()
-                .map(|a| parse(&a.reward))
-                .collect::<Result<_, _>>()?,
-            relevance: self
-                .ranks
-                .iter()
-                .map(|r| parse(&r.relevance))
-                .collect::<Result<_, _>>()?,
+            outcomes: all(&mut self.outcomes.iter().map(|o| &o.query))?,
+            rewards: all(&mut self.acts.iter().map(|a| &a.reward))?,
+            relevance: all(&mut self.ranks.iter().map(|r| &r.relevance))?,
             spec: self.clone(),
         })
     }
@@ -297,6 +286,7 @@ impl CompiledSpec {
         scores: &[f32],
     ) -> (f64, u64) {
         /// One candidate set: its size, the policy's pick and the logged choice.
+        #[derive(Default)]
         struct Set {
             n: u16,
             best: Option<(u16, f32)>,
@@ -311,11 +301,7 @@ impl CompiledSpec {
             let Some(d) = d else { continue };
             let j = *index.entry(d).or_insert(sets.len());
             if j == sets.len() {
-                sets.push(Set {
-                    n: 0,
-                    best: None,
-                    logged: None,
-                });
+                sets.push(Set::default());
             }
             let s = &mut sets[j];
             let k = s.n;
@@ -496,16 +482,8 @@ pub fn outcome_metric(t: ValueType, preds: &[f32], labels: &[f32]) -> f64 {
             let l: Vec<bool> = labels.iter().map(|y| *y >= 0.5).collect();
             roc_auc(preds, &l)
         }
-        ValueType::Number => {
-            let (mut n, mut acc) = (0usize, 0.0f64);
-            for (p, y) in preds.iter().zip(labels) {
-                if p.is_finite() && y.is_finite() {
-                    n += 1;
-                    acc += f64::from((p - y).abs());
-                }
-            }
-            ratio(-acc, n as f64)
-        }
+        // Negative MAE: the median's pinball loss is half the absolute error (exact in binary).
+        ValueType::Number => 2.0 * neg_pinball(preds, labels, 0.5),
     }
 }
 
@@ -762,14 +740,11 @@ pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>
 /// act's `live` score on the candidate's rows. `NaN` when none is usable.
 #[must_use]
 pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> f64 {
-    let (mut n, mut s) = (0u64, 0.0f64);
-    for l in logged {
-        let l = l.borrow();
-        if factored_usable(None, l) {
-            n += 1;
-            s += f64::from(l.reward);
-        }
-    }
+    let usable = logged
+        .iter()
+        .map(L::borrow)
+        .filter(|l| factored_usable(None, l));
+    let (n, s) = usable.fold((0u64, 0.0f64), |(n, s), l| (n + 1, s + f64::from(l.reward)));
     ratio(s, n as f64)
 }
 

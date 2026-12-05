@@ -1241,13 +1241,6 @@ impl EloHistory {
 // Validation and ids
 // ---------------------------------------------------------------------------------------------
 
-fn need<T>(v: Option<&T>, ctx: &'static str, field: &str) -> Result<(), SchemaError> {
-    if v.is_some() {
-        return Ok(());
-    }
-    fail(ctx, field, "required for this kind")
-}
-
 fn check_schema(ctx: &'static str, v: u32) -> Result<(), SchemaError> {
     if v == WIRE_SCHEMA_VERSION {
         return Ok(());
@@ -1282,6 +1275,13 @@ impl LedgerRow {
     /// The first missing or invalid field.
     pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "ledger_row";
+        macro_rules! need {
+            ($($f:ident),+) => {$(
+                if self.$f.is_none() {
+                    return fail(C, stringify!($f), "required for this kind");
+                }
+            )+};
+        }
         check_schema(C, self.schema)?;
         non_empty(C, "project", &self.project)?;
         non_empty(C, "model", &self.model)?;
@@ -1307,19 +1307,16 @@ impl LedgerRow {
         }
         match self.kind {
             LedgerKind::Experiment => {
-                need(self.generation.as_ref(), C, "generation")?;
-                need(self.experiment_seq.as_ref(), C, "experiment_seq")?;
-                need(self.verdict.as_ref(), C, "verdict")?;
+                need!(generation, experiment_seq, verdict);
                 if failed || not_judged {
-                    need(self.reason.as_ref(), C, "reason")?;
+                    need!(reason);
                 } else {
-                    need(self.score.as_ref(), C, "score")?;
+                    need!(score);
                 }
-                need(self.baseline.as_ref(), C, "baseline")?;
-                need(self.direction.as_ref(), C, "direction")?;
+                need!(baseline, direction);
             }
             LedgerKind::Rebaseline if self.head_set.is_some() => {
-                need(self.reason.as_ref(), C, "reason")?;
+                need!(reason);
                 if self.applies_before_seq.is_some() {
                     return fail(
                         C,
@@ -1329,23 +1326,16 @@ impl LedgerRow {
                 }
             }
             LedgerKind::Rebaseline => {
-                need(self.new_lockbox.as_ref(), C, "new_lockbox")?;
-                need(self.incumbent_score_new.as_ref(), C, "incumbent_score_new")?;
+                need!(new_lockbox, incumbent_score_new);
                 if !self.incumbent_score_new.is_some_and(f64::is_finite) {
                     return fail(C, "incumbent_score_new", "must be finite");
                 }
             }
             LedgerKind::Rollback => {
-                need(self.generation.as_ref(), C, "generation")?;
-                need(self.reason.as_ref(), C, "reason")?;
+                need!(generation, reason);
             }
             LedgerKind::Correction => {
-                need(
-                    self.corrects_experiment_seq.as_ref(),
-                    C,
-                    "corrects_experiment_seq",
-                )?;
-                need(self.corrected_verdict.as_ref(), C, "corrected_verdict")?;
+                need!(corrects_experiment_seq, corrected_verdict);
             }
         }
         Ok(())
@@ -1452,31 +1442,19 @@ impl LiveObservation {
                 );
             }
         }
-        for m in &self.metrics {
-            if !is_dashboard_key(&m.key) {
-                return fail(
-                    "observation",
-                    "metrics.key",
-                    format!(
-                        "`{}` is not `<scope>.<name>` (lowercase, digits, `_`)",
-                        m.key
-                    ),
-                );
-            }
+        let metrics = self
+            .metrics
+            .iter()
+            .map(|m| ("metrics.key", &m.key, "<scope>.<name>"));
+        let checks = (self.checks.iter()).map(|c| ("checks.name", &c.name, "<subsystem>.<check>"));
+        match metrics.chain(checks).find(|(_, k, _)| !is_dashboard_key(k)) {
+            Some((field, k, shape)) => fail(
+                "observation",
+                field,
+                format!("`{k}` is not `{shape}` (lowercase, digits, `_`)"),
+            ),
+            None => Ok(()),
         }
-        for c in &self.checks {
-            if !is_dashboard_key(&c.name) {
-                return fail(
-                    "observation",
-                    "checks.name",
-                    format!(
-                        "`{}` is not `<subsystem>.<check>` (lowercase, digits, `_`)",
-                        c.name
-                    ),
-                );
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1632,28 +1610,20 @@ impl DatasetEvent {
     /// # Errors
     /// Wrong header, empty ids, counts that do not add up, or bad artifact refs.
     pub fn validate(&self) -> Result<(), SchemaError> {
-        header("dataset", self.schema, &self.project, &self.model)?;
-        non_empty("dataset", "version_id", &self.version_id)?;
-        non_empty("dataset", "lockbox_version_id", &self.lockbox_version_id)?;
+        const C: &str = "dataset";
+        header(C, self.schema, &self.project, &self.model)?;
+        non_empty(C, "version_id", &self.version_id)?;
+        non_empty(C, "lockbox_version_id", &self.lockbox_version_id)?;
         if !self.manifest_url.starts_with("r2://") {
-            return fail("dataset", "manifest_url", "must be an r2:// URL");
+            return fail(C, "manifest_url", "must be an r2:// URL");
         }
         if self.n_train + self.n_val + self.n_lockbox != self.n_records {
-            return fail(
-                "dataset",
-                "n_records",
-                "must equal n_train + n_val + n_lockbox",
-            );
+            return fail(C, "n_records", "must equal n_train + n_val + n_lockbox");
         }
         if self.n_lockbox == 0 || self.heads.is_empty() {
-            return fail(
-                "dataset",
-                "heads",
-                "a dataset needs heads and a non-empty lockbox",
-            );
+            return fail(C, "heads", "a dataset needs heads and a non-empty lockbox");
         }
-        check_refs(std::slice::from_ref(&self.manifest))?;
-        check_refs(std::slice::from_ref(&self.lockbox))?;
+        check_refs([&self.manifest, &self.lockbox])?;
         self.capability_manifest
             .as_ref()
             .map_or(Ok(()), CapabilityManifest::validate)
@@ -1817,13 +1787,6 @@ pub use crate::view::{elo_history, incumbents, intelligence_elo};
 // Read models
 // ---------------------------------------------------------------------------------------------
 
-fn better_than(a: f64, b: f64, d: Direction) -> bool {
-    match d {
-        Direction::HigherIsBetter => a > b,
-        Direction::LowerIsBetter => a < b,
-    }
-}
-
 /// Inputs to [`project_view`]: the latest stored event of each kind plus the ledger.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProjectInputs<'a> {
@@ -1885,29 +1848,18 @@ pub fn project_view(project: &str, model: &str, inputs: &ProjectInputs<'_>) -> P
             live_status: entry
                 .and_then(|e| e.live_status)
                 .or_else(|| row.and_then(|r| r.live_status)),
-            mode: flip.map_or_else(
-                || {
-                    pulse.map_or_else(
-                        || entry.map_or(CapabilityMode::Shadow, |e| e.mode),
-                        |p| p.mode,
-                    )
-                },
-                |m| m.to_mode,
-            ),
-            armed: flip.map_or_else(
-                || {
-                    pulse.map_or_else(
-                        || entry.is_some_and(|e| e.mode == CapabilityMode::Armed),
-                        |p| p.armed,
-                    )
-                },
-                |m| m.armed,
-            ),
+            mode: (flip.map(|m| m.to_mode).or(pulse.map(|p| p.mode)))
+                .unwrap_or_else(|| entry.map_or(CapabilityMode::Shadow, |e| e.mode)),
+            armed: (flip.map(|m| m.armed).or(pulse.map(|p| p.armed)))
+                .unwrap_or_else(|| entry.is_some_and(|e| e.mode == CapabilityMode::Armed)),
             lockbox_score,
             lockbox: view.head(id).and_then(|h| h.lockbox.clone()),
             live_baseline,
             beats_live_path: match (lockbox_score, live_baseline) {
-                (Some(s), Some(b)) => Some(better_than(s, b, direction)),
+                (Some(s), Some(b)) => Some(match direction {
+                    Direction::HigherIsBetter => s > b,
+                    Direction::LowerIsBetter => s < b,
+                }),
                 _ => None,
             },
             generation: row.and_then(|r| r.generation),
@@ -1991,11 +1943,12 @@ fn label(out: &mut String, k: &str, v: &str) {
     out.push('"');
 }
 
-/// One sample line; nothing for `None` or a non-finite value.
+/// One sample line of `watt_rl_<name>`; nothing for `None` or a non-finite value.
 fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: Option<f64>) {
     let Some(v) = v.filter(|v| v.is_finite()) else {
         return;
     };
+    out.push_str("watt_rl_");
     out.push_str(name);
     out.push('{');
     for (i, (k, val)) in labels.iter().enumerate() {
@@ -2039,17 +1992,8 @@ watt_rl_reward_join_rate gauge Share of logged decisions with a joined reward.
 watt_rl_metric gauge Project metric from the latest live observation (label key).
 watt_rl_check_status gauge Health check: 0 ok, 1 warn, 2 fail, -1 skip (label check).";
 
-/// Prometheus text exposition for `GET /metrics` (VictoriaMetrics scrapes it).
-///
-/// Series (labels `project`, `model`, and `capability` where per-capability):
-/// `watt_rl_project_elo`, `watt_rl_champion_generation`, `watt_rl_ledger_rows_total`, `watt_rl_runs_total`,
-/// `watt_rl_promotions_total`, `watt_rl_serving_generation`,
-/// `watt_rl_champion_installed_timestamp_seconds`, `watt_rl_last_eval_timestamp_seconds`,
-/// `watt_rl_capability_elo`, `watt_rl_capability_lockbox_score`,
-/// `watt_rl_capability_live_baseline`, `watt_rl_capability_beats_live_path`,
-/// `watt_rl_capability_armed`, `watt_rl_capability_arm_ready`, `watt_rl_capability_outcomes`,
-/// `watt_rl_capability_mean_reward`, `watt_rl_capability_reward_lcb`,
-/// `watt_rl_capability_last_proposed_timestamp_seconds`.
+/// Prometheus text exposition for `GET /metrics` (VictoriaMetrics scrapes it): every series of
+/// [`METRICS_HELP`], labels `project`, `model`, and `capability` where per-capability.
 #[must_use]
 pub fn render_metrics(views: &[ProjectView]) -> String {
     let mut out = String::with_capacity(512 + views.len() * 1024);
@@ -2059,62 +2003,41 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
     }
     let mut s = |name: &str, l: &[(&str, &str)], v: Option<f64>| sample(&mut out, name, l, v);
     let b = |x: bool| Some(if x { 1.0 } else { 0.0 });
+    let n = |x: u64| Some(x as f64);
     let secs = |ms: i64| ms as f64 / 1000.0;
     for v in views {
         let pm = [("project", v.project.as_str()), ("model", v.model.as_str())];
-        s("watt_rl_project_elo", &pm, v.elo);
-        s(
-            "watt_rl_champion_generation",
-            &pm,
-            Some(v.generation as f64),
-        );
-        s("watt_rl_ledger_rows_total", &pm, Some(v.experiments as f64));
-        s("watt_rl_runs_total", &pm, v.runs.map(|n| n as f64));
-        s("watt_rl_promotions_total", &pm, Some(v.promoted as f64));
-        s(
-            "watt_rl_serving_generation",
-            &pm,
-            v.serving_generation.map(|g| g as f64),
-        );
+        s("project_elo", &pm, v.elo);
+        s("champion_generation", &pm, n(v.generation));
+        s("ledger_rows_total", &pm, n(v.experiments));
+        s("runs_total", &pm, v.runs.and_then(n));
+        s("promotions_total", &pm, n(v.promoted));
+        s("serving_generation", &pm, v.serving_generation.and_then(n));
         let installed = v.champion_installed_ms.map(secs);
-        s(
-            "watt_rl_champion_installed_timestamp_seconds",
-            &pm,
-            installed,
-        );
-        s(
-            "watt_rl_last_eval_timestamp_seconds",
-            &pm,
-            v.last_eval_ms.map(secs),
-        );
+        s("champion_installed_timestamp_seconds", &pm, installed);
+        s("last_eval_timestamp_seconds", &pm, v.last_eval_ms.map(secs));
         if let Some(rt) = &v.runtime {
-            s("watt_rl_runtime_loaded", &pm, b(rt.loaded));
-            s(
-                "watt_rl_runtime_total_steps",
-                &pm,
-                Some(rt.total_steps as f64),
-            );
-            s(
-                "watt_rl_runtime_active_entities",
-                &pm,
-                Some(rt.active_entities as f64),
-            );
-            s("watt_rl_runtime_reloads", &pm, Some(rt.reloads as f64));
-            s("watt_rl_runtime_val_score", &pm, rt.val_score);
+            s("runtime_loaded", &pm, b(rt.loaded));
+            s("runtime_total_steps", &pm, n(rt.total_steps));
+            s("runtime_active_entities", &pm, n(rt.active_entities));
+            s("runtime_reloads", &pm, n(rt.reloads));
+            s("runtime_val_score", &pm, rt.val_score);
             if let Some(d) = &rt.drift {
-                let tripped = f64::from(d.tripped_mask.count_ones());
-                s("watt_rl_drift_max_z", &pm, Some(d.max_z_score));
-                s("watt_rl_drift_tripped_slots", &pm, Some(tripped));
+                s("drift_max_z", &pm, Some(d.max_z_score));
+                s(
+                    "drift_tripped_slots",
+                    &pm,
+                    n(d.tripped_mask.count_ones().into()),
+                );
             }
-            let join = rt.reward_join.as_ref().map(|j| j.joined_rate);
-            s("watt_rl_reward_join_rate", &pm, join);
+            s(
+                "reward_join_rate",
+                &pm,
+                rt.reward_join.as_ref().map(|j| j.joined_rate),
+            );
         }
         for m in &v.metrics {
-            s(
-                "watt_rl_metric",
-                &[pm[0], pm[1], ("key", &m.key)],
-                Some(m.value),
-            );
+            s("metric", &[pm[0], pm[1], ("key", &m.key)], Some(m.value));
         }
         for c in &v.checks {
             let code = match c.status {
@@ -2124,41 +2047,29 @@ pub fn render_metrics(views: &[ProjectView]) -> String {
                 HealthStatus::Skip => -1.0,
             };
             s(
-                "watt_rl_check_status",
+                "check_status",
                 &[pm[0], pm[1], ("check", &c.name)],
                 Some(code),
             );
         }
         for c in &v.capabilities {
             let l = [pm[0], pm[1], ("capability", c.id.as_str())];
-            s("watt_rl_capability_elo", &l, c.chained_elo);
-            s("watt_rl_capability_lockbox_score", &l, c.lockbox_score);
-            s("watt_rl_capability_live_baseline", &l, c.live_baseline);
+            s("capability_elo", &l, c.chained_elo);
+            s("capability_lockbox_score", &l, c.lockbox_score);
+            s("capability_live_baseline", &l, c.live_baseline);
             s(
-                "watt_rl_capability_beats_live_path",
+                "capability_beats_live_path",
                 &l,
                 c.beats_live_path.and_then(b),
             );
-            s("watt_rl_capability_armed", &l, b(c.armed));
-            s(
-                "watt_rl_capability_recent_proposals",
-                &l,
-                Some(c.recent_proposals as f64),
-            );
-            s("watt_rl_capability_arm_ready", &l, b(c.arm_ready));
-            s(
-                "watt_rl_capability_outcomes",
-                &l,
-                Some(c.outcome_count as f64),
-            );
-            s("watt_rl_capability_mean_reward", &l, c.mean_reward);
-            s("watt_rl_capability_reward_lcb", &l, c.reward_lcb);
+            s("capability_armed", &l, b(c.armed));
+            s("capability_recent_proposals", &l, n(c.recent_proposals));
+            s("capability_arm_ready", &l, b(c.arm_ready));
+            s("capability_outcomes", &l, n(c.outcome_count));
+            s("capability_mean_reward", &l, c.mean_reward);
+            s("capability_reward_lcb", &l, c.reward_lcb);
             let last = (c.last_proposed_ms > 0).then(|| c.last_proposed_ms as f64 / 1000.0);
-            s(
-                "watt_rl_capability_last_proposed_timestamp_seconds",
-                &l,
-                last,
-            );
+            s("capability_last_proposed_timestamp_seconds", &l, last);
         }
     }
     out
