@@ -253,7 +253,7 @@ impl EpisodeExporter {
                 return Ok(true);
             }
             RecordKind::Decision => {}
-            RecordKind::Checkpoint => return Ok(false),
+            RecordKind::Checkpoint | RecordKind::AppliedAction => return Ok(false),
         }
 
         if rec.num_actions() != self.num_heads {

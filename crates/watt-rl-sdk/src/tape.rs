@@ -190,6 +190,14 @@ pub enum RecordKind {
     Reward = 2,
     /// Persisted `MinGruState` (`h_t`) recurrent checkpoint.
     Checkpoint = 3,
+    /// The action actually executed after the caller's safety shield, joined to its
+    /// `Decision` by `decision_seq` (`HAS_DECISION_SEQ`); the applied action is in `actions`.
+    ///
+    /// Wire form: kind byte `3` (`Checkpoint`) plus [`record_flags::APPLIED_ACTION`]. Readers
+    /// built before this kind existed decode it as a `Checkpoint` (which every one of them
+    /// skips) instead of failing with [`TapeError::InvalidKind`]; current readers decode it
+    /// back to `AppliedAction`. The in-memory discriminant `4` is never written.
+    AppliedAction = 4,
 }
 
 impl RecordKind {
@@ -201,7 +209,19 @@ impl RecordKind {
             1 => Some(Self::Decision),
             2 => Some(Self::Reward),
             3 => Some(Self::Checkpoint),
+            4 => Some(Self::AppliedAction),
             _ => None,
+        }
+    }
+
+    /// Kind byte as written on the wire (`AppliedAction` travels as `Checkpoint` +
+    /// [`record_flags::APPLIED_ACTION`]).
+    #[inline]
+    #[must_use]
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Self::AppliedAction => Self::Checkpoint as u8,
+            k => k as u8,
         }
     }
 }
@@ -232,6 +252,13 @@ pub mod record_flags {
     pub const HAS_GROUP: u16 = 1 << 10;
     /// Bit 11: Record belongs to the project-wide global stream (`tenant_id` is ignored).
     pub const GLOBAL: u16 = 1 << 11;
+    /// Bit 12: Record carries the primary head's softmax probabilities
+    /// (`len:u16 | probs:[f32; len]`), after every other trailer (so older readers, which
+    /// stop after the trailers they know, never see it). Logging only.
+    pub const HAS_PROBS: u16 = 1 << 12;
+    /// Bit 13: Wire marker for [`super::RecordKind::AppliedAction`] (kind byte `3`). Set and
+    /// cleared by the encoders from `kind`; never set it by hand.
+    pub const APPLIED_ACTION: u16 = 1 << 13;
 }
 
 /// Errors decoding a universal `CF_TAPE` binary record.
@@ -363,8 +390,16 @@ fn write_wt02_body(
     actions: &[i32],
     hidden: &[f32],
 ) -> usize {
+    // `APPLIED_ACTION` is derived from `kind`; `HAS_PROBS` is set only by the encoder that
+    // writes the probs trailer, so a flag copied from a decoded record never dangles.
+    let flags = flags & !(record_flags::APPLIED_ACTION | record_flags::HAS_PROBS);
+    let flags = if kind == RecordKind::AppliedAction {
+        flags | record_flags::APPLIED_ACTION
+    } else {
+        flags
+    };
     dst[0] = TAPE_ENVELOPE_VERSION;
-    dst[1] = kind as u8;
+    dst[1] = kind.wire_byte();
     dst[2..4].copy_from_slice(&flags.to_le_bytes());
     dst[4..12].copy_from_slice(&ts_ms.to_le_bytes());
     dst[12..16].copy_from_slice(&tenant_id.to_le_bytes());
@@ -710,6 +745,60 @@ pub fn encode_record_slices_with_seq(
     Ok(())
 }
 
+/// [`encode_record_slices_with_seq`] plus a trailing primary-head softmax (`HAS_PROBS`:
+/// `len:u16 | probs:[f32; len]`) for logging (`0` heap allocations once `buf` has capacity).
+///
+/// An empty `probs` writes exactly what [`encode_record_slices_with_seq`] writes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn encode_record_slices_with_seq_probs(
+    kind: RecordKind,
+    flags: u16,
+    ts_ms: i64,
+    tenant_id: u32,
+    stream_id: u16,
+    schema_hash: u64,
+    decision_seq: u64,
+    features: &[f32],
+    actions: &[i32],
+    hidden: &[f32],
+    probs: &[f32],
+    reward: f32,
+    buf: &mut Vec<u8>,
+) -> Result<(), TapeError> {
+    let np = u16::try_from(probs.len()).map_err(|_| TapeError::LengthOverflow)?;
+    encode_record_slices_with_seq(
+        kind,
+        flags,
+        ts_ms,
+        tenant_id,
+        stream_id,
+        schema_hash,
+        decision_seq,
+        features,
+        actions,
+        hidden,
+        reward,
+        buf,
+    )?;
+    if np > 0 {
+        append_probs_trailer(buf, probs, np);
+    }
+    Ok(())
+}
+
+/// Append the `HAS_PROBS` trailer to a magic-prefixed record that has no `HAS_CONT_TARGETS` /
+/// `HAS_GROUP` trailer (the probs trailer must come after them), setting the flag in place.
+#[inline]
+fn append_probs_trailer(buf: &mut Vec<u8>, probs: &[f32], np: u16) {
+    let at = buf.len();
+    buf.resize(at + 2 + probs.len() * 4, 0);
+    buf[at..at + 2].copy_from_slice(&np.to_le_bytes());
+    write_f32_le_slice(&mut buf[at + 2..], probs);
+    let flags = u16::from_le_bytes([buf[6], buf[7]]) | record_flags::HAS_PROBS;
+    buf[6..8].copy_from_slice(&flags.to_le_bytes());
+}
+
 /// Zero-allocation canonical `WT02` record builder (`v0.9.0`), unifying all optional trailing
 /// fields (`schema_hash`, `emb_i8`, `logits`, `decision_seq`) behind one stack-allocated struct.
 #[derive(Debug, Clone, Copy)]
@@ -981,6 +1070,7 @@ pub struct TapeRecordRef<'a> {
     decision_seq: Option<u64>,
     cont_targets_bytes: &'a [u8],
     group_id: Option<u64>,
+    probs_bytes: &'a [u8],
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
     hidden_bytes: &'a [u8],
@@ -1013,8 +1103,14 @@ impl<'a> TapeRecordRef<'a> {
         if ver != TAPE_ENVELOPE_VERSION {
             return Err(TapeError::UnsupportedVersion(ver));
         }
-        let kind = RecordKind::from_u8(bytes[1]).ok_or(TapeError::InvalidKind(bytes[1]))?;
         let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let kind = match RecordKind::from_u8(bytes[1]) {
+            Some(RecordKind::Checkpoint) if (flags & record_flags::APPLIED_ACTION) != 0 => {
+                RecordKind::AppliedAction
+            }
+            Some(k) => k,
+            None => return Err(TapeError::InvalidKind(bytes[1])),
+        };
         let ts_ms = i64::from_le_bytes([
             bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
         ]);
@@ -1131,9 +1227,23 @@ impl<'a> TapeRecordRef<'a> {
                 .get(cursor..cursor + 8)
                 .and_then(|s| s.try_into().ok())
                 .ok_or(TapeError::Truncated)?;
+            cursor += 8;
             Some(u64::from_le_bytes(b))
         } else {
             None
+        };
+        let probs_bytes = if (flags & record_flags::HAS_PROBS) != 0 {
+            let n: [u8; 2] = bytes
+                .get(cursor..cursor + 2)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(TapeError::Truncated)?;
+            cursor += 2;
+            let pbytes = u16::from_le_bytes(n) as usize * 4;
+            bytes
+                .get(cursor..cursor + pbytes)
+                .ok_or(TapeError::Truncated)?
+        } else {
+            &bytes[0..0]
         };
 
         Ok(Self {
@@ -1150,6 +1260,7 @@ impl<'a> TapeRecordRef<'a> {
             decision_seq,
             cont_targets_bytes,
             group_id,
+            probs_bytes,
             feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
             act_bytes: &bytes[end_feat..end_act],
             hidden_bytes: &bytes[end_act..end_hid],
@@ -1168,6 +1279,77 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn group_id(&self) -> Option<u64> {
         self.group_id
+    }
+
+    /// Number of logged primary-head softmax probabilities (`0` when `HAS_PROBS` is absent).
+    #[inline]
+    #[must_use]
+    pub const fn num_probs(&self) -> usize {
+        self.probs_bytes.len() / 4
+    }
+
+    /// Logged primary-head softmax probabilities, zero-copy (`None` for records written
+    /// without `HAS_PROBS`, including every record written before it existed).
+    #[inline]
+    #[must_use]
+    pub fn probs(&self) -> Option<impl ExactSizeIterator<Item = f32> + 'a> {
+        if (self.flags & record_flags::HAS_PROBS) == 0 {
+            return None;
+        }
+        Some(
+            self.probs_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b)),
+        )
+    }
+
+    /// Read logged probability `idx` with `0` allocations.
+    #[inline]
+    #[must_use]
+    pub fn prob(&self, idx: usize) -> Option<f32> {
+        let off = idx.checked_mul(4)?;
+        let b = self.probs_bytes.get(off..off + 4)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Copy logged probabilities into `dst` (`0` allocations); returns the count copied.
+    #[inline]
+    pub fn copy_probs_into(&self, dst: &mut [f32]) -> usize {
+        let chunks = self.probs_bytes.as_chunks::<4>().0;
+        let n = dst.len().min(chunks.len());
+        for (slot, &b) in dst[..n].iter_mut().zip(&chunks[..n]) {
+            *slot = f32::from_le_bytes(b);
+        }
+        n
+    }
+
+    /// `true` for a [`RecordKind::AppliedAction`] record.
+    #[inline]
+    #[must_use]
+    pub fn is_applied_action(&self) -> bool {
+        self.kind == RecordKind::AppliedAction
+    }
+
+    /// For an [`RecordKind::AppliedAction`] record, the `decision_seq` of the `Decision` it
+    /// applies to (`None` for every other kind).
+    #[inline]
+    #[must_use]
+    pub fn applied_decision_seq(&self) -> Option<u64> {
+        if self.is_applied_action() {
+            self.decision_seq
+        } else {
+            None
+        }
+    }
+
+    /// For an [`RecordKind::AppliedAction`] record, copy the executed action into `dst`
+    /// (`0` allocations) and return the count copied (`None` for every other kind).
+    #[inline]
+    pub fn copy_applied_action_into(&self, dst: &mut [i32]) -> Option<usize> {
+        self.is_applied_action()
+            .then(|| self.copy_actions_into(dst))
     }
 
     /// `true` when the record is in the project-wide global stream (`GLOBAL`; ignore
@@ -2242,5 +2424,145 @@ mod tests {
             .encode_into(&mut buf)
             .unwrap();
         assert_eq!(TapeRecordRef::decode(&buf).unwrap().group_id(), None);
+    }
+
+    #[test]
+    fn probs_trailer_is_invisible_to_old_readers_and_old_records_have_none() {
+        let obs = [1.0f32, 2.0];
+        let probs = [0.25f32, 0.5, 0.25];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        encode_record_slices_with_seq(
+            RecordKind::Decision,
+            0,
+            7,
+            1,
+            2,
+            0xab,
+            42,
+            &obs,
+            &[1],
+            &[0.5],
+            0.0,
+            &mut old,
+        )
+        .unwrap();
+        encode_record_slices_with_seq_probs(
+            RecordKind::Decision,
+            0,
+            7,
+            1,
+            2,
+            0xab,
+            42,
+            &obs,
+            &[1],
+            &[0.5],
+            &probs,
+            0.0,
+            &mut new,
+        )
+        .unwrap();
+        // Old-format record: no probs.
+        let o = TapeRecordRef::decode(&old).unwrap();
+        assert!(o.probs().is_none());
+        assert_eq!((o.num_probs(), o.prob(0)), (0, None));
+        // New record = old bytes (bar the HAS_PROBS flag bit) + trailer, so a reader that stops
+        // after the trailers it knows sees exactly the old record.
+        assert_eq!(new.len(), old.len() + 2 + probs.len() * 4);
+        let mut stripped = new[..old.len()].to_vec();
+        let f = u16::from_le_bytes([stripped[6], stripped[7]]) & !record_flags::HAS_PROBS;
+        stripped[6..8].copy_from_slice(&f.to_le_bytes());
+        assert_eq!(stripped, old);
+        let n = TapeRecordRef::decode(&new).unwrap();
+        assert_eq!(n.probs().unwrap().collect::<Vec<_>>(), probs);
+        assert_eq!((n.decision_seq(), n.action(0)), (Some(42), Some(1)));
+        let mut dst = [0.0f32; 8];
+        assert_eq!(n.copy_probs_into(&mut dst), 3);
+        assert_eq!(n.prob(1), Some(0.5));
+        let flags = n.flags;
+        assert_eq!(
+            TapeRecordRef::decode(&new[..new.len() - 1]).err(),
+            Some(TapeError::Truncated)
+        );
+        // Empty probs writes the old bytes exactly.
+        encode_record_slices_with_seq_probs(
+            RecordKind::Decision,
+            0,
+            7,
+            1,
+            2,
+            0xab,
+            42,
+            &obs,
+            &[1],
+            &[0.5],
+            &[],
+            0.0,
+            &mut new,
+        )
+        .unwrap();
+        assert_eq!(new, old);
+        // A HAS_PROBS flag copied from a decoded record never dangles on re-encode.
+        let mut again = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Decision, 7)
+            .flags(flags)
+            .features(&obs)
+            .encode_into(&mut again)
+            .unwrap();
+        assert!(TapeRecordRef::decode(&again).unwrap().probs().is_none());
+    }
+
+    #[test]
+    fn applied_action_travels_as_flagged_checkpoint() {
+        let mut buf = Vec::new();
+        TapeRecordBuilder::new(RecordKind::AppliedAction, 99)
+            .tenant(3)
+            .stream(1)
+            .actions(&[2, 0])
+            .decision_seq(17)
+            .encode_into(&mut buf)
+            .unwrap();
+        assert_eq!(buf[5], RecordKind::Checkpoint as u8);
+        let r = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(r.kind, RecordKind::AppliedAction);
+        assert!(r.is_applied_action());
+        assert_eq!(r.applied_decision_seq(), Some(17));
+        let mut a = [0i32; 2];
+        assert_eq!(r.copy_applied_action_into(&mut a), Some(2));
+        assert_eq!(a, [2, 0]);
+        // Decoding to owned and re-encoding (kind + copied flags) keeps the kind.
+        let owned = TapeRecord::decode(&buf).unwrap();
+        assert_eq!(owned.kind, RecordKind::AppliedAction);
+        let mut again = Vec::new();
+        TapeRecordBuilder::new(owned.kind, owned.ts_ms)
+            .flags(owned.flags)
+            .actions(&owned.actions)
+            .encode_into(&mut again)
+            .unwrap();
+        assert_eq!(
+            TapeRecordRef::decode(&again).unwrap().kind,
+            RecordKind::AppliedAction
+        );
+        // A genuine Checkpoint (and a stray APPLIED_ACTION flag on another kind) stays itself.
+        TapeRecordBuilder::new(RecordKind::Checkpoint, 99)
+            .encode_into(&mut buf)
+            .unwrap();
+        let c = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(
+            (c.kind, c.applied_decision_seq()),
+            (RecordKind::Checkpoint, None)
+        );
+        TapeRecordBuilder::new(RecordKind::Decision, 99)
+            .flags(record_flags::APPLIED_ACTION)
+            .decision_seq(5)
+            .encode_into(&mut buf)
+            .unwrap();
+        let d = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(
+            (d.kind, d.applied_decision_seq()),
+            (RecordKind::Decision, None)
+        );
+        assert_eq!(d.copy_applied_action_into(&mut a), None);
     }
 }

@@ -742,3 +742,143 @@ fn v086_multistream_filtered_warmup_and_step_keyed_loops_zero_alloc() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn step_keyed_logs_primary_softmax_and_applied_action_round_trips() {
+    use watt_rl_sdk::tape::{record_flags, TapeRecordRef};
+    use watt_rl_sdk::{export::ExportOptions, EpisodeExporter, TapeKey};
+
+    let base = std::env::temp_dir().join(format!("watt_probs_applied_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let wt02_dir = base.join("wt02");
+    let store = ChampionStore::open_with_filename(base.join("champ"), "champion.wrl6").unwrap();
+    let mut champ = make_test_wrl6(0.3);
+    stamp_wmd1_for_codec::<TestCodec, [f32; 4]>(&mut champ, 0.5).unwrap();
+    atomic_write_bytes(store.champion_path(), &champ).unwrap();
+    let mut managed = ManagedEngine::new(store, TestCodec, Vec::new(), 1, EpisodeReset::Continuous)
+        .with_tenant_id(9)
+        .with_wt02_sink(DailyWt02Sink::open(&wt02_dir).unwrap());
+    assert!(managed.poll_reload_wt02(&wt02_dir, 4).unwrap());
+
+    // Greedy decode is unchanged and the softmax comes from the same logits.
+    let ref_policy = MultiHeadPolicy::from_bytes(&champ).unwrap();
+    let mut ref_state = ref_policy.new_state();
+    let day_ts = 1_764_547_200_000i64;
+    let mut act = [0i32];
+    let mut seqs = Vec::new();
+    let mut logged_probs = Vec::new();
+    for i in 0..6i64 {
+        let obs = [0.3 * i as f32, -0.5, 1.0 - 0.2 * i as f32, 0.25];
+        let res = managed.step_keyed(5, &obs, day_ts + i * 1000, &mut act);
+        assert!(!res.cold_start);
+        ref_policy.step_trunk(&obs, &mut ref_state);
+        let mut ref_logits = [0.0f32; 3];
+        ref_policy.head_logits(0, &ref_state, &mut ref_logits);
+        let ref_act = ref_logits
+            .iter()
+            .enumerate()
+            .fold(0, |b, (k, &v)| if v > ref_logits[b] { k } else { b });
+        assert_eq!(act[0], ref_act as i32, "greedy decode unchanged");
+        let p = managed.last_probs();
+        assert_eq!(p.len(), 3);
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(p.iter().all(|&v| v > 0.0 && v <= 1.0));
+        let argmax = p
+            .iter()
+            .enumerate()
+            .fold(0, |b, (k, &v)| if v > p[b] { k } else { b });
+        assert_eq!(
+            argmax as i32, act[0],
+            "argmax(probs) must be the chosen action"
+        );
+        seqs.push(res.decision_seq);
+        logged_probs.push(p.to_vec());
+    }
+
+    // Warm step_keyed (with probs) and log_applied_action stay 0-alloc.
+    let (res, allocs) = watt_alloc_count::count(|| {
+        managed.step_keyed(5, &[0.1, 0.2, 0.3, 0.4], day_ts + 7000, &mut act)
+    });
+    assert_eq!(allocs, 0, "warm step_keyed with probs must allocate 0");
+    seqs.push(res.decision_seq);
+    logged_probs.push(managed.last_probs().to_vec());
+    let shielded = [(act[0] + 1) % 3];
+    let (r, allocs) = watt_alloc_count::count(|| {
+        managed.log_applied_action(res.decision_seq, day_ts + 7001, &shielded)
+    });
+    r.unwrap();
+    assert_eq!(allocs, 0, "warm log_applied_action must allocate 0");
+    managed
+        .log_correlated_reward(res.decision_seq, day_ts + 7002, 1.0, false)
+        .unwrap();
+    managed.flush_sink().unwrap();
+
+    // Read the shard back.
+    let shard = fs::read(wt02_dir.join("20251201.wt02")).unwrap();
+    let mut decisions = 0usize;
+    let mut applied = 0usize;
+    let mut rewards = 0usize;
+    for raw in Wt02ShardReader::new(&shard).unwrap() {
+        let rec = raw.unwrap();
+        match rec.kind {
+            RecordKind::Decision => {
+                let i = decisions;
+                assert_eq!(rec.decision_seq(), Some(seqs[i]));
+                assert_eq!(rec.applied_decision_seq(), None);
+                let got: Vec<f32> = rec.probs().unwrap().collect();
+                assert_eq!(got, logged_probs[i]);
+                assert_eq!(rec.num_probs(), 3);
+                decisions += 1;
+            }
+            RecordKind::AppliedAction => {
+                assert!(rec.is_applied_action());
+                assert_eq!(rec.applied_decision_seq(), Some(res.decision_seq));
+                let mut a = [0i32; 4];
+                assert_eq!(rec.copy_applied_action_into(&mut a), Some(1));
+                assert_eq!(a[0], shielded[0]);
+                assert_eq!(rec.num_features(), 0);
+                assert!(rec.probs().is_none());
+                assert_eq!(rec.ts_ms, day_ts + 7001);
+                assert_eq!(rec.schema_hash(), TestCodec::schema_hash());
+                applied += 1;
+            }
+            RecordKind::Reward => rewards += 1,
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+    assert_eq!((decisions, applied, rewards), (7, 1, 1));
+
+    // On the wire the applied action is a Checkpoint (kind byte 3) + APPLIED_ACTION, which
+    // readers predating the kind skip; the exporter skips it (and still exports decisions).
+    let mut rdr = Wt02ShardReader::new(&shard).unwrap();
+    let mut exporter = EpisodeExporter::create_with_options(
+        base.join("export"),
+        4,
+        1,
+        ExportOptions {
+            join_delayed_rewards: true,
+            ..ExportOptions::default()
+        },
+    )
+    .unwrap();
+    let mut seq = 0u64;
+    while let Some(raw) = rdr.next_raw() {
+        let raw = raw.unwrap();
+        let rec = TapeRecordRef::decode(raw).unwrap();
+        if rec.kind == RecordKind::AppliedAction {
+            assert_eq!(raw[4 + 1], RecordKind::Checkpoint as u8);
+            assert_ne!(rec.flags & record_flags::APPLIED_ACTION, 0);
+        }
+        seq += 1;
+        let used = exporter
+            .push_record_bytes(TapeKey::from_ts_ms(rec.ts_ms, seq), raw)
+            .unwrap();
+        match rec.kind {
+            RecordKind::Decision => assert!(used),
+            RecordKind::AppliedAction => assert!(!used, "exporter must skip AppliedAction"),
+            _ => {}
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

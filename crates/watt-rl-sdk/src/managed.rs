@@ -27,8 +27,9 @@ use crate::monitor::{
 use crate::multihead::HeadKind;
 use crate::policy::{fast_exp_neg_accurate, MinGruState, PolicyError};
 use crate::tape::{
-    encode_record_slices_with_seq, read_recent_wt02_records_filtered, record_flags, DailyWt02Sink,
-    RecordKind, TapeRecordRef,
+    encode_record_slices_with_seq, encode_record_slices_with_seq_probs,
+    read_recent_wt02_records_filtered, record_flags, DailyWt02Sink, RecordKind, TapeRecordBuilder,
+    TapeRecordRef,
 };
 use crate::ttc::LoopedStepConfig;
 
@@ -247,6 +248,9 @@ where
     lineage_log: Option<LineageLog>,
     prev_hidden_buf: Vec<f32>,
     logits_scratch: Vec<f32>,
+    /// Primary-head softmax of the last [`Self::step_keyed`] (`probs_scratch[..probs_len]`).
+    probs_scratch: Vec<f32>,
+    probs_len: usize,
     head_summaries_scratch: Vec<HeadSummary>,
     next_seq: u64,
     total_steps: u64,
@@ -291,6 +295,8 @@ where
             lineage_log: None,
             prev_hidden_buf: Vec::new(),
             logits_scratch: Vec::with_capacity(64),
+            probs_scratch: Vec::with_capacity(64),
+            probs_len: 0,
             head_summaries_scratch: Vec::with_capacity(16),
             next_seq: 1,
             total_steps: 0,
@@ -531,6 +537,9 @@ where
                 if self.logits_scratch.len() < max_act {
                     self.logits_scratch.resize(max_act, 0.0);
                 }
+                if self.probs_scratch.len() < max_act {
+                    self.probs_scratch.resize(max_act, 0.0);
+                }
                 self.reload_obs_monitor(wt02_dir, loaded_recs.as_deref().unwrap_or(&[]));
                 return Ok(true);
             }
@@ -563,6 +572,9 @@ where
         self.prev_hidden_buf.resize(h_len, 0.0);
         if self.logits_scratch.len() < max_act {
             self.logits_scratch.resize(max_act, 0.0);
+        }
+        if self.probs_scratch.len() < max_act {
+            self.probs_scratch.resize(max_act, 0.0);
         }
         self.reload_obs_monitor(wt02_dir, &recs);
         self.engine = Some(eng);
@@ -632,6 +644,7 @@ where
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.total_steps += 1;
+        self.probs_len = 0;
 
         if let Some(eng) = self.engine.as_mut() {
             self.last_obs_in_engine = true;
@@ -754,6 +767,7 @@ where
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.total_steps += 1;
+        self.probs_len = 0;
 
         if let Some(eng) = self.engine.as_mut() {
             self.last_obs_in_engine = true;
@@ -874,6 +888,7 @@ where
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.total_steps += 1;
+        self.probs_len = 0;
 
         self.last_obs_in_engine = false;
         self.obs_buf.fill(0.0);
@@ -895,6 +910,7 @@ where
                 policy.step_trunk(&self.obs_buf, state);
             }
             let written = decode_greedy_actions(policy, state, out_actions);
+            self.probs_len = primary_softmax(policy, state, &mut self.probs_scratch);
             let drift = if let Some(mon) = self.obs_monitor.as_mut() {
                 let d = mon.observe(&self.obs_buf);
                 self.last_drift = d;
@@ -924,7 +940,7 @@ where
                 );
             }
             if let Some(sink) = self.sink.as_mut() {
-                if encode_record_slices_with_seq(
+                if encode_record_slices_with_seq_probs(
                     RecordKind::Decision,
                     0,
                     ts_ms,
@@ -935,6 +951,7 @@ where
                     &self.obs_buf,
                     &out_actions[..written],
                     &state.hidden,
+                    &self.probs_scratch[..self.probs_len],
                     0.0,
                     &mut self.wt02_buf,
                 )
@@ -979,6 +996,40 @@ where
                 drift: DriftReport::default(),
             }
         }
+    }
+
+    /// Primary-head softmax probabilities computed by the last [`Self::step_keyed`] from the
+    /// same logits its greedy argmax used (`0` allocations). Empty during cold-start, when the
+    /// primary head is not a discrete head with `>= 2` choices, or after any other step method.
+    #[inline]
+    #[must_use]
+    pub fn last_probs(&self) -> &[f32] {
+        &self.probs_scratch[..self.probs_len]
+    }
+
+    /// Log the action actually executed for `decision_seq` (e.g. after the caller's safety
+    /// shield overrode the policy's greedy action) as a [`RecordKind::AppliedAction`] record
+    /// on the owned [`DailyWt02Sink`] (`0` allocations once the scratch buffer is warm).
+    ///
+    /// Logging only: it never touches policy state. No-op without a sink.
+    pub fn log_applied_action(
+        &mut self,
+        decision_seq: u64,
+        ts_ms: i64,
+        applied: &[i32],
+    ) -> io::Result<()> {
+        let Some(sink) = self.sink.as_mut() else {
+            return Ok(());
+        };
+        TapeRecordBuilder::new(RecordKind::AppliedAction, ts_ms)
+            .tenant(self.tenant_id)
+            .stream(u16::from(self.stream_id))
+            .schema_hash(C::schema_hash())
+            .actions(applied)
+            .decision_seq(decision_seq)
+            .encode_into(&mut self.wt02_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        sink.append_raw(ts_ms, &self.wt02_buf)
     }
 
     /// Log a delayed realized reward correlated to `decision_seq` directly onto the owned
@@ -1198,6 +1249,50 @@ fn decode_greedy_actions(
             1
         }
     }
+}
+
+/// Numerically stable softmax of the primary head (head `0`, whose argmax is `out_actions[0]`)
+/// into `out`, from the same logits the greedy decode used. Returns the count written (`0` when
+/// head `0` is not discrete with `>= 2` choices or `out` is too small).
+#[inline]
+fn primary_softmax(policy: &VerifiedPolicy, state: &MinGruState, out: &mut [f32]) -> usize {
+    let n = match policy {
+        VerifiedPolicy::MultiHead(mh) => {
+            let Some(head) = mh.heads.first() else {
+                return 0;
+            };
+            let n = head.num_actions;
+            if head.kind != HeadKind::Discrete || n < 2 || out.len() < n {
+                return 0;
+            }
+            head.project(&state.x, &mut out[..n]);
+            n
+        }
+        VerifiedPolicy::MinGru(_) => {
+            let logits = state.logits();
+            let n = logits.len();
+            if n < 2 || out.len() < n {
+                return 0;
+            }
+            out[..n].copy_from_slice(logits);
+            n
+        }
+    };
+    let p = &mut out[..n];
+    let max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return 0;
+    }
+    let mut sum = 0.0f32;
+    for v in p.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    let inv = 1.0 / sum;
+    for v in p.iter_mut() {
+        *v *= inv;
+    }
+    n
 }
 
 #[inline]
