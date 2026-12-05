@@ -201,7 +201,7 @@ fn pick(list: &'static [&'static str], name: &str) -> Option<&'static str> {
 }
 
 /// One event of the ledger stream, as plain data (the fields of `watt::ledger::Run`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RunRecord {
     /// The decision's entity: the model (`<project>/<model>`) for an unpacked job, the model's
     /// candidate `<model>#<candidate>` for a packed job's candidate ([`records`]).
@@ -424,10 +424,6 @@ impl RunRecord {
             layers: f.layers,
             lr: f.lr,
             epochs: f.epochs,
-            gpu_minutes: None,
-            elo_delta: None,
-            elo_per_gpu_min: None,
-            score: None,
             arch: f
                 .arch
                 .as_deref()
@@ -437,29 +433,12 @@ impl RunRecord {
             hardware: OTHER,
             moe_experts: f.moe_experts,
             attn_every: f.attn_every,
-            heuristic_p_beat: None,
-            heuristic_p_beats: None,
-            heuristic_elo_gain: None,
-            propensity: None,
             next: prev.and_then(|p| change(f, p)),
-            margin: None,
-            heuristic_margin: None,
-            epoch: None,
-            train_loss: None,
-            val_metric: None,
-            wall_ms: None,
-            dataset_span_ms: None,
             sim: f.sim,
-            node: None,
-            device: None,
-            spec_version: None,
-            trainer_build: None,
-            simulator: None,
             arch_name: f.arch.clone(),
             distill: f.distill,
             act_teacher: f.act_teacher,
-            pick_propensities: None,
-            candidate_draw: None,
+            ..Self::default()
         }
     }
 

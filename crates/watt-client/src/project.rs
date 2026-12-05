@@ -55,7 +55,7 @@ pub struct Project<I = (), G = NoGlobal> {
 
 /// What [`Project::outcome`] takes: a query (text, or the `watt` builder), for number
 /// outcomes the quantile levels to predict, and the live path's prediction field (`.live(..)`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OutcomeQuery {
     pub query: String,
     pub quantiles: Vec<f64>,
@@ -67,12 +67,7 @@ pub struct OutcomeQuery {
 
 impl From<&str> for OutcomeQuery {
     fn from(q: &str) -> Self {
-        Self {
-            query: q.to_string(),
-            quantiles: Vec::new(),
-            live: None,
-            scope: None,
-        }
+        q.to_string().into()
     }
 }
 
@@ -80,9 +75,7 @@ impl From<String> for OutcomeQuery {
     fn from(query: String) -> Self {
         Self {
             query,
-            quantiles: Vec::new(),
-            live: None,
-            scope: None,
+            ..Self::default()
         }
     }
 }
@@ -273,10 +266,8 @@ impl<I, G> Project<I, G> {
             kind: variant(decision).to_string(),
             field: field.to_string(),
             choices: choices.iter().map(|c| variant(*c).to_string()).collect(),
-            factors: Vec::new(),
             reward: reward.to_string(),
-            scope: Scope::Entity,
-            propensity: None,
+            ..ActDef::default()
         });
         self.last_rank = false;
         self
@@ -295,12 +286,9 @@ impl<I, G> Project<I, G> {
         self.acts.push(ActDef {
             name: name.into(),
             kind: variant(decision).to_string(),
-            field: String::new(),
-            choices: Vec::new(),
             factors: factors.to_vec(),
             reward: reward.to_string(),
-            scope: Scope::Entity,
-            propensity: None,
+            ..ActDef::default()
         });
         self.last_rank = false;
         self
@@ -360,8 +348,7 @@ impl<I, G> Project<I, G> {
             decision: variant(decision).to_string(),
             candidate: variant(candidate).to_string(),
             relevance: relevance.to_string(),
-            chosen: None,
-            propensity: None,
+            ..RankDef::default()
         });
         self.last_rank = true;
         self
@@ -397,11 +384,7 @@ impl<I, G> Project<I, G> {
 
     /// The simulator being declared (an unnamed one fails validation).
     fn sim(&mut self) -> &mut SimulatorDef {
-        self.simulator.get_or_insert_with(|| SimulatorDef {
-            name: String::new(),
-            reward_terms: Vec::new(),
-            curriculum: Vec::new(),
-        })
+        self.simulator.get_or_insert_with(SimulatorDef::default)
     }
 
     /// Per-event CPU latency budget (milliseconds); sizes the backbone.

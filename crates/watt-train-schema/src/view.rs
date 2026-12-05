@@ -745,17 +745,26 @@ fn head_set_changed(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: &mut 
         _ => 0.0,
     };
     h.annotations.push(EloAnnotation {
-        ts_ms,
-        generation: st.generation,
-        kind: AnnotationKind::CapabilityDropped,
         capability: Some(st.capability),
         old_lockbox: st.lockbox,
+        ..note(ts_ms, st.generation, AnnotationKind::CapabilityDropped)
+    });
+}
+
+/// An annotation of `kind` with every optional field unset.
+fn note(ts_ms: i64, generation: u64, kind: AnnotationKind) -> EloAnnotation {
+    EloAnnotation {
+        ts_ms,
+        generation,
+        kind,
+        capability: None,
+        old_lockbox: None,
         new_lockbox: None,
         linked: None,
         entry_elo: None,
         from: None,
         to: None,
-    });
+    }
 }
 
 fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
@@ -766,16 +775,11 @@ fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
         return;
     };
     h.annotations.push(EloAnnotation {
-        ts_ms,
-        generation: st.generation,
-        kind: AnnotationKind::LockboxUpgraded,
         capability: Some(r.capability.clone()),
         old_lockbox: st.lockbox.clone().or_else(|| r.old_lockbox.clone()),
         new_lockbox: Some(new.clone()),
         linked: Some(true),
-        entry_elo: None,
-        from: None,
-        to: None,
+        ..note(ts_ms, st.generation, AnnotationKind::LockboxUpgraded)
     });
     st.incumbent_score = score;
     st.lockbox = Some(new.clone());
@@ -790,16 +794,11 @@ fn promote(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: f64) {
         if let (Some(old), Some(new)) = (&st.lockbox, &r.lockbox) {
             if old != new {
                 h.annotations.push(EloAnnotation {
-                    ts_ms,
-                    generation: gen,
-                    kind: AnnotationKind::LockboxUpgraded,
                     capability: Some(r.capability.clone()),
                     old_lockbox: Some(old.clone()),
                     new_lockbox: Some(new.clone()),
                     linked: Some(false),
-                    entry_elo: None,
-                    from: None,
-                    to: None,
+                    ..note(ts_ms, gen, AnnotationKind::LockboxUpgraded)
                 });
             }
         }
@@ -827,16 +826,9 @@ fn promote(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: f64) {
     let chained_elo = match h.points.last() {
         Some(p) => {
             h.annotations.push(EloAnnotation {
-                ts_ms,
-                generation: gen,
-                kind: AnnotationKind::CapabilityAdded,
                 capability: Some(r.capability.clone()),
-                old_lockbox: None,
-                new_lockbox: None,
-                linked: None,
                 entry_elo: Some(p.elo),
-                from: None,
-                to: None,
+                ..note(ts_ms, gen, AnnotationKind::CapabilityAdded)
             });
             // A new head enters at the project level and steps up by its strict lift over its
             // live baseline on the same lockbox (never down: a promotion never lowers a chain).
@@ -864,16 +856,9 @@ fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>, offset: f6
     if let Some(prev) = h.points.last() {
         if prev.arch != arch {
             h.annotations.push(EloAnnotation {
-                ts_ms,
-                generation,
-                kind: AnnotationKind::ArchChanged,
-                capability: None,
-                old_lockbox: None,
-                new_lockbox: None,
-                linked: None,
-                entry_elo: None,
                 from: Some(prev.arch.clone()),
                 to: Some(arch.clone()),
+                ..note(ts_ms, generation, AnnotationKind::ArchChanged)
             });
         }
     }

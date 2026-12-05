@@ -2,7 +2,7 @@
 //! and promote a project's one model. Built by `watt_client::Project` from the derived
 //! `Event` schema and the declared outcomes; no hyperparameters exist here.
 
-use crate::field::{wire_enum, wire_object, CliArg, Emit, FieldValue};
+use crate::field::{wire_enum, wire_object};
 use crate::json::Value;
 use crate::outcome::{Query, ValueType};
 
@@ -183,6 +183,7 @@ impl EventSchema {
 
 wire_object! {
     /// A declared outcome: one model head.
+    #[derive(Default)]
     pub struct OutcomeDef ("spec.outcome") {
         name: String,
         /// [`Query`] text form.
@@ -212,71 +213,22 @@ impl OutcomeDef {
     }
 }
 
-/// Which stream an act's reward (or a scoped outcome's query) reads after the decision event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Scope {
-    /// The deciding entity's own later events (the default; omitted on the wire).
-    #[default]
-    Entity,
-    /// Later events (tape order) of any entity sharing the decision's `#[watt(group)]` id.
-    Group,
-    /// Later events (tape order) of the project-wide global stream (`Project::global`).
-    Global,
-}
-
-impl Scope {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Entity => "entity",
-            Self::Group => "group",
-            Self::Global => "global",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        [Self::Entity, Self::Group, Self::Global]
-            .into_iter()
-            .find(|v| v.as_str() == s)
-    }
-}
-
-impl FieldValue for Scope {
-    fn absent() -> Option<Self> {
-        Some(Self::Entity)
-    }
-    fn omit(&self) -> bool {
-        *self == Self::Entity
-    }
-    fn is_set(&self) -> bool {
-        true
-    }
-    fn write(&self, _: Emit, out: &mut String) {
-        out.push('"');
-        out.push_str(self.as_str());
-        out.push('"');
-    }
-    fn parse(v: &Value) -> Result<Self, String> {
-        match v {
-            Value::Str(s) => {
-                Self::parse(s).ok_or_else(|| format!("unknown scope `{s}` (entity, group, global)"))
-            }
-            other => Err(format!("expected string, got {}", other.kind())),
-        }
-    }
-    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
-        let s = s.ok_or("flag needs a value")?;
-        Self::parse(s).ok_or_else(|| format!("unknown scope `{s}`"))
-    }
-    fn cli(&self, _: Emit) -> CliArg {
-        CliArg::Value(self.as_str().to_string())
+wire_enum! {
+    /// Which stream an act's reward (or a scoped outcome's query) reads after the decision event.
+    pub enum Scope (default Entity) {
+        /// The deciding entity's own later events (the default; omitted on the wire).
+        Entity = "entity",
+        /// Later events (tape order) of any entity sharing the decision's `#[watt(group)]` id.
+        Group = "group",
+        /// Later events (tape order) of the project-wide global stream (`Project::global`).
+        Global = "global",
     }
 }
 
 wire_object! {
     /// One factor of a factored (multi-discrete) act: the decision event's category `field`
     /// holds the factor's choice taken.
+    #[derive(Default)]
     pub struct FactorDef ("spec.factor") {
         field: String,
         choices: Vec<String>,
@@ -294,6 +246,7 @@ wire_object! {
 wire_object! {
     /// A declared action: one head with one output per choice, trained on the realized reward
     /// of the choice taken (recorded in the tape).
+    #[derive(Default)]
     pub struct ActDef ("spec.act") {
         name: String,
         /// Decision events: the kind whose `field` holds the choice taken.
@@ -348,6 +301,13 @@ impl ActDef {
             .try_fold(1u64, |n, f| n.checked_mul(f.choices.len() as u64))
     }
 
+    /// Every choice name: the single-discrete choices, then each factor's.
+    fn all_choices(&self) -> impl Iterator<Item = &String> {
+        self.choices
+            .iter()
+            .chain(self.factors.iter().flat_map(|f| &f.choices))
+    }
+
     /// Outputs of the act's head: `choices.len()`, or the sum over factors.
     #[must_use]
     pub fn width(&self) -> usize {
@@ -371,6 +331,7 @@ wire_object! {
     /// the others are unlabelled, and the head is scored by the IPS policy value of picking
     /// the argmax-score candidate per set ([`crate::score::CompiledSpec::rank_value`], metric
     /// [`RankDef::metric`]).
+    #[derive(Default)]
     pub struct RankDef ("spec.rank") {
         name: String,
         decision: String,
@@ -412,6 +373,7 @@ wire_object! {
     /// Simulator mode: a hand-written environment (a CABI cartridge named `name`) that
     /// responds to the project's acts. Optional: it accelerates and grounds training; promotion
     /// still happens only on real (lockbox + live) outcomes.
+    #[derive(Default)]
     pub struct SimulatorDef ("spec.simulator") {
         name: String,
         /// Reward terms the env reports per step (`watt sim` breaks reward down by term).
@@ -914,40 +876,29 @@ impl ProjectSpec {
     #[must_use]
     pub fn manifest(&self, sdk_version: &str) -> crate::control::CapabilityManifest {
         use crate::control::{CapabilityEntry, CapabilityManifest, CapabilityMode, Direction};
-        let metric_of = |name: &str| -> (&'static str, f64) {
-            match self.outcomes.iter().find(|o| o.name == name) {
-                Some(o) => match Query::parse(&o.query).map(|q| q.value_type()) {
-                    Ok(ValueType::Number) => (derived_metric(ValueType::Number), 0.0),
-                    _ => (derived_metric(ValueType::Bool), 0.5),
-                },
-                None if self.acts.iter().any(|a| a.name == name) => ("act_value", 0.0),
-                None => (
-                    self.ranks
-                        .iter()
-                        .find(|r| r.name == name)
-                        .map_or(RANK_METRIC, RankDef::metric),
-                    0.0,
-                ),
+        // (kind, derived metric, anchor) of a head.
+        let head = |name: &str| -> (&'static str, &'static str, f64) {
+            if let Some(o) = self.outcomes.iter().find(|o| o.name == name) {
+                return match Query::parse(&o.query).map(|q| q.value_type()) {
+                    Ok(ValueType::Number) => ("outcome", derived_metric(ValueType::Number), 0.0),
+                    _ => ("outcome", derived_metric(ValueType::Bool), 0.5),
+                };
             }
-        };
-        let kind_of = |name: &str| {
-            if self.outcomes.iter().any(|o| o.name == name) {
-                "outcome"
-            } else if self.acts.iter().any(|a| a.name == name) {
-                "act"
-            } else {
-                "rank"
+            if self.acts.iter().any(|a| a.name == name) {
+                return ("act", "act_value", 0.0);
             }
+            let r = self.ranks.iter().find(|r| r.name == name);
+            ("rank", r.map_or(RANK_METRIC, RankDef::metric), 0.0)
         };
         let capabilities = self
             .head_names()
             .into_iter()
             .enumerate()
             .map(|(i, name)| {
-                let (metric, anchor) = metric_of(name);
+                let (kind, metric, anchor) = head(name);
                 CapabilityEntry {
                     id: name.to_string(),
-                    kind: kind_of(name).into(),
+                    kind: kind.into(),
                     write_flag: format!("ARM_{}", name.to_ascii_uppercase()),
                     head: Some(name.to_string()),
                     metric: Some(metric.to_string()),
@@ -989,14 +940,9 @@ impl ProjectSpec {
     /// (`meta::PlanInputs::act_teacher`).
     #[must_use]
     pub fn has_act_teacher(&self) -> bool {
-        self.acts.iter().any(|a| {
-            a.choices
-                .iter()
-                .chain(a.factors.iter().flat_map(|f| &f.choices))
-                .any(|c| {
-                    let p = format!("p_{}", snake_case(c));
-                    self.events.fields.iter().any(|f| f.name == p)
-                })
+        self.acts.iter().flat_map(ActDef::all_choices).any(|c| {
+            let p = format!("p_{}", snake_case(c));
+            self.events.fields.iter().any(|f| f.name == p)
         })
     }
 
@@ -1016,11 +962,7 @@ impl ProjectSpec {
                     wanted.push((p.clone(), format!("act `{}` factor propensity", a.name)));
                 }
             }
-            let choices = a
-                .choices
-                .iter()
-                .chain(a.factors.iter().flat_map(|f| &f.choices));
-            for c in choices {
+            for c in a.all_choices() {
                 let p = format!("p_{}", snake_case(c));
                 wanted.push((p, format!("act `{}` logged policy output", a.name)));
             }

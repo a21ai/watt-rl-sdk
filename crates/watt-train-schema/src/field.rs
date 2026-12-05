@@ -842,7 +842,7 @@ pub(crate) use wire_object;
 macro_rules! wire_enum {
     (
         $(#[$meta:meta])*
-        pub enum $name:ident { $( $(#[$vmeta:meta])* $variant:ident = $s:literal, )* }
+        pub enum $name:ident $( (default $def:ident) )? { $( $(#[$vmeta:meta])* $variant:ident = $s:literal, )* }
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -863,7 +863,22 @@ macro_rules! wire_enum {
             }
         }
 
+        $( impl Default for $name {
+            fn default() -> Self {
+                Self::$def
+            }
+        } )?
+
         impl $crate::field::FieldValue for $name {
+            $(
+                /// An omitted key is the default variant, and the default is omitted.
+                fn absent() -> Option<Self> {
+                    Some(Self::$def)
+                }
+                fn omit(&self) -> bool {
+                    *self == Self::$def
+                }
+            )?
             fn is_set(&self) -> bool {
                 true
             }

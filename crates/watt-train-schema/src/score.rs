@@ -504,12 +504,17 @@ pub fn outcome_metric(t: ValueType, preds: &[f32], labels: &[f32]) -> f64 {
                     acc += f64::from((p - y).abs());
                 }
             }
-            if n == 0 {
-                f64::NAN
-            } else {
-                -acc / n as f64
-            }
+            ratio(-acc, n as f64)
         }
+    }
+}
+
+/// `num / den`, `NaN` unless `den > 0` (an empty mean).
+fn ratio(num: f64, den: f64) -> f64 {
+    if den > 0.0 {
+        num / den
+    } else {
+        f64::NAN
     }
 }
 
@@ -681,11 +686,7 @@ fn snips(rows: impl Iterator<Item = (f64, f32)>) -> f64 {
         sw += w;
         swr += w * f64::from(r);
     }
-    if sw > 0.0 {
-        swr / sw
-    } else {
-        f64::NAN
-    }
+    ratio(swr, sw)
 }
 
 /// Judged rows of a SNIPS estimate ([`act_value`]): the decisions where the policy's choice is
@@ -753,11 +754,7 @@ pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>
         n += 1;
         s += swr / sw;
     }
-    if n == 0 {
-        f64::NAN
-    } else {
-        s / f64::from(n)
-    }
+    ratio(s, f64::from(n))
 }
 
 /// The logging policy's own value over the decisions with a usable per-factor propensity: its
@@ -773,11 +770,7 @@ pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L
             s += f64::from(l.reward);
         }
     }
-    if n == 0 {
-        f64::NAN
-    } else {
-        s / n as f64
-    }
+    ratio(s, n as f64)
 }
 
 /// Judged rows of a factored act ([`factored_value`]): the decisions with a usable per-factor
@@ -827,11 +820,7 @@ pub fn ndcg(scores: &[f32], rel: &[f32], groups: &[u64], k: usize) -> f64 {
         sum += dcg(&ranked) / best;
         count += 1;
     }
-    if count == 0 {
-        f64::NAN
-    } else {
-        sum / count as f64
-    }
+    ratio(sum, count as f64)
 }
 
 /// Negative mean pinball loss of quantile-`q` predictions (higher is better): the derived
@@ -846,11 +835,7 @@ pub fn neg_pinball(preds: &[f32], labels: &[f32], q: f64) -> f64 {
             n += 1;
         }
     }
-    if n == 0 {
-        f64::NAN
-    } else {
-        -acc / n as f64
-    }
+    ratio(-acc, n as f64)
 }
 
 /// Leak guard: an implausibly perfect score on enough rows.
@@ -875,13 +860,7 @@ pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 
         .map(|e| (0..groups.len()).filter(|&i| groups[i] == *e).collect())
         .collect();
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut next = || crate::meta::splitmix(&mut state);
     let mut stats: Vec<f64> = Vec::with_capacity(200);
     let mut rows: Vec<usize> = Vec::with_capacity(groups.len());
     for _ in 0..200 {

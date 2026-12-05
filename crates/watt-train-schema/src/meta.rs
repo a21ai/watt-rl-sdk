@@ -21,6 +21,7 @@ use crate::TrainJobSpec;
 
 wire_object! {
     /// Numeric/categorical description of one training config.
+    #[derive(Default)]
     pub struct ConfigFeatures ("meta.features") {
         mode: String,
         arch: Option<String>,
@@ -90,22 +91,8 @@ impl ConfigFeatures {
     pub fn unknown(mode: &str, n_records: Option<u64>) -> Self {
         Self {
             mode: mode.to_string(),
-            arch: None,
-            hidden: None,
-            layers: None,
-            lr: None,
-            batch_size: None,
-            epochs: None,
-            loops: None,
-            moe_experts: None,
-            attn_every: None,
-            seq_len: None,
-            event_tokens: false,
-            halting: false,
             n_records,
-            sim: false,
-            distill: None,
-            act_teacher: None,
+            ..Self::default()
         }
     }
 }
@@ -1272,7 +1259,7 @@ impl Default for SweepBudget {
 }
 
 /// splitmix64 (the deterministic generator [`crate::score::paired_lcb`] uses too).
-fn splitmix(state: &mut u64) -> u64 {
+pub(crate) fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
