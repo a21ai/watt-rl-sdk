@@ -49,7 +49,7 @@ pub struct MoeFfn {
     pub top_k: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DeltaNetState {
     pub s: Vec<f32>,
     pub x: Vec<f32>,
@@ -75,15 +75,8 @@ impl DeltaNetState {
             x: vec![0.0; hidden],
             proj: vec![0.0; 3 * hidden + 2 * n_heads],
             o: vec![0.0; hidden],
-            swa_k: Vec::new(),
-            swa_v: Vec::new(),
-            swa_pos: Vec::new(),
-            swa_len: Vec::new(),
             swa_slot_map: vec![usize::MAX; num_layers],
-            swa_window: 0,
-            moe_hidden: Vec::new(),
-            moe_out: Vec::new(),
-            moe_acc: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -392,25 +385,32 @@ impl DeltaNetPolicy {
     #[inline]
     fn run_layer(&self, l: usize, state: &mut DeltaNetState) {
         let (h_dim, n_heads, pd) = (self.hidden, self.n_heads, self.proj_dim());
-        let d = h_dim / n_heads;
+        let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
-        let s_stride = d * d;
 
-        if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
+        // Parameter-free Pre-RMSNorm into scratch `state.o[..h_dim]` (0 allocs); residual stays on `state.x`.
+        let x = &state.x[..h_dim];
+        let inv_rms = 1.0 / (dot_f32_fma8(x, x) / (h_dim as f32) + 1e-6_f32).sqrt();
+        for (dst, &v) in state.o[..h_dim].iter_mut().zip(x) {
+            *dst = v * inv_rms;
+        }
+
+        let (w_out, b_out) = if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
             let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
-            let swa_idx = state.swa_slot_map[l];
-            let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
+            let (swa_idx, w_cap) = (
+                state.swa_slot_map[l],
+                state.swa_window.min(DELTANET_MAX_ATTN_WINDOW),
+            );
             matvec_fma4(
                 &swa.qkv_w,
                 &swa.qkv_b,
-                &state.x[..h_dim],
+                &state.o[..h_dim],
                 3 * h_dim,
                 h_dim,
                 &mut state.proj[..3 * h_dim],
             );
             let q_all = &state.proj[..h_dim];
-            let ring_base = swa_idx * w_cap * h_dim;
-            let slot = state.swa_pos[swa_idx];
+            let (ring_base, slot) = (swa_idx * w_cap * h_dim, state.swa_pos[swa_idx]);
             let dst = ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim;
             state.swa_k[dst.clone()].copy_from_slice(&state.proj[h_dim..2 * h_dim]);
             state.swa_v[dst].copy_from_slice(&state.proj[2 * h_dim..3 * h_dim]);
@@ -448,24 +448,19 @@ impl DeltaNetPolicy {
                     }
                 }
             }
-            matvec_fma4_add(
-                &swa.w_out,
-                &swa.b_out,
-                &state.o[..h_dim],
-                h_dim,
-                h_dim,
-                &mut state.x[..h_dim],
-            );
+            (&swa.w_out, &swa.b_out)
         } else {
-            let mut q_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-            let mut k_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-            let mut sk_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
-            let mut delta_buf = [0.0f32; DELTANET_MAX_HEAD_DIM];
+            let (mut q_buf, mut k_buf, mut sk_buf, mut delta_buf) = (
+                [0.0f32; DELTANET_MAX_HEAD_DIM],
+                [0.0f32; DELTANET_MAX_HEAD_DIM],
+                [0.0f32; DELTANET_MAX_HEAD_DIM],
+                [0.0f32; DELTANET_MAX_HEAD_DIM],
+            );
             let layer = &self.layers[l];
             matvec_fma4(
                 &layer.w_in,
                 &layer.b_in,
-                &state.x[..h_dim],
+                &state.o[..h_dim],
                 pd,
                 h_dim,
                 &mut state.proj[..pd],
@@ -506,15 +501,16 @@ impl DeltaNetPolicy {
                     }
                 }
             }
-            matvec_fma4_add(
-                &layer.w_out,
-                &layer.b_out,
-                &state.o[..h_dim],
-                h_dim,
-                h_dim,
-                &mut state.x[..h_dim],
-            );
-        }
+            (&layer.w_out, &layer.b_out)
+        };
+        matvec_fma4_add(
+            w_out,
+            b_out,
+            &state.o[..h_dim],
+            h_dim,
+            h_dim,
+            &mut state.x[..h_dim],
+        );
 
         if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
             let mut router_logits = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
@@ -1195,11 +1191,14 @@ mod tests {
             }
         }
 
-        // proj = x @ w_in + b_in
+        // Pre-RMSNorm: x_norm = x / sqrt(mean(x^2) + 1e-6); proj = x_norm @ w_in + b_in
+        let ms = x.iter().map(|&v| v * v).sum::<f32>() / (hidden as f32);
+        let inv_rms = 1.0 / (ms + 1e-6_f32).sqrt();
+        let x_norm: Vec<f32> = x.iter().map(|&v| v * inv_rms).collect();
         let mut proj = b_in.to_vec();
         for k in 0..hidden {
             for c in 0..pd {
-                proj[c] += x[k] * w_in[k * pd + c];
+                proj[c] += x_norm[k] * w_in[k * pd + c];
             }
         }
 
