@@ -1,9 +1,4 @@
-//! R2 Champion Registry Watcher & Hot-Reload Attachment (`ChampionWatcher::attach`).
-//!
-//! Polls `r2://<project>/champion/manifest.json` via [`WattTransport`], verifies `sha256` and
-//! `size_bytes`, persists the verified checkpoint + `champion_manifest.json` atomically via
-//! [`ChampionStore`], installs self-describing checkpoints into a live [`Mind`], and reports
-//! `ChampionInstalled` to Watt.
+//! R2 champion registry watcher & hot-reload attachment (`ChampionWatcher::attach`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,63 +16,39 @@ use crate::control_client::WattControlClient;
 use crate::dataset::R2Config;
 use crate::r2_store::{ContentStore, WattTransport};
 
-/// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
-
-/// File name of the last verified remote manifest persisted next to the local champion
-/// (`<ChampionStore::dir()>/champion_manifest.json`).
 pub const LOCAL_CHAMPION_MANIFEST_FILENAME: &str = "champion_manifest.json";
 
-/// Local champion directory the [`R2ChampionWatcher`] installs into: the checkpoint
-/// (`champion.wrl6`) plus `champion_manifest.json` carrying the exact remote manifest.
 #[derive(Debug, Clone)]
 pub struct ChampionStore {
     dir: PathBuf,
 }
 
 impl ChampionStore {
-    /// Open (creating) a champion directory.
-    ///
-    /// # Errors
-    /// The directory cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> std::io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }
-
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-
     #[must_use]
     pub fn champion_path(&self) -> PathBuf {
         self.dir.join("champion.wrl6")
     }
-
     #[must_use]
     pub fn manifest_path(&self) -> PathBuf {
         self.dir.join(LOCAL_CHAMPION_MANIFEST_FILENAME)
     }
-
-    /// Last verified manifest on disk when it matches the exact checkpoint bytes on disk.
     #[must_use]
     pub fn installed_manifest(&self) -> Option<ChampionManifest> {
-        let local_sha = std::fs::read(self.champion_path())
-            .ok()
-            .map(|b| sha256_hex(&b))?;
-        let src = std::fs::read_to_string(self.manifest_path()).ok()?;
-        let m = ChampionManifest::from_json(&src).ok()?;
+        let local_sha = sha256_hex(&std::fs::read(self.champion_path()).ok()?);
+        let m = ChampionManifest::from_json(&std::fs::read_to_string(self.manifest_path()).ok()?)
+            .ok()?;
         local_sha.eq_ignore_ascii_case(&m.sha256).then_some(m)
     }
-
-    /// Atomically install verified checkpoint `bytes` and persist `manifest` (weights first,
-    /// then `champion_manifest.json`). Preserves `manifest.generation` verbatim, including on
-    /// rollbacks.
-    ///
-    /// # Errors
-    /// I/O failures writing the checkpoint or manifest file.
     pub fn install_verified_champion(
         &self,
         bytes: &[u8],
@@ -89,14 +60,13 @@ impl ChampionStore {
     }
 }
 
-/// Result of one [`R2ChampionWatcher::poll_once`] check.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChampionSyncOutcome {
-    /// No `champion/manifest.json` exists yet in R2 (`404`).
     NoRemoteManifest,
-    /// Local champion already matches the remote generation & `sha256` (zero download).
-    UpToDate { generation: u64, sha256: String },
-    /// Downloaded, verified (`sha256` + size), and atomically installed into [`ChampionStore`].
+    UpToDate {
+        generation: u64,
+        sha256: String,
+    },
     Updated {
         local_generation: u64,
         manifest: Box<ChampionManifest>,
@@ -104,13 +74,8 @@ pub enum ChampionSyncOutcome {
 }
 
 type OnErrorHook = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// Alias for [`R2ChampionWatcher`].
 pub type ChampionWatcher = R2ChampionWatcher;
 
-/// Watcher that polls `r2://<project>/champion/manifest.json` via [`WattTransport`], verifies
-/// `sha256` and size, and atomically installs new (or rolled-back) champions into
-/// [`ChampionStore`] and optionally a live [`Mind`] via [`Self::attach`].
 pub struct R2ChampionWatcher {
     project: String,
     store: ChampionStore,
@@ -121,25 +86,22 @@ pub struct R2ChampionWatcher {
 }
 
 impl R2ChampionWatcher {
-    /// Construct a watcher using a unified [`WattTransport`].
     #[must_use]
     pub fn from_transport(
         transport: WattTransport,
         project: impl Into<String>,
         store: ChampionStore,
     ) -> Self {
-        let last_manifest = store.installed_manifest();
+        let last_manifest = Arc::new(Mutex::new(store.installed_manifest()));
         Self {
             project: project.into().trim().trim_matches('/').to_string(),
             store,
             transport,
             poll_interval: Duration::from_secs(DEFAULT_CHAMPION_POLL_INTERVAL_SECS),
             on_error: None,
-            last_manifest: Arc::new(Mutex::new(last_manifest)),
+            last_manifest,
         }
     }
-
-    /// Construct a **keyless** watcher using `WATT_API_KEY` + `{base_url}/v1/datasets/presign-get`.
     #[must_use]
     pub fn from_watt_config(
         cfg: &WattConfig,
@@ -148,101 +110,69 @@ impl R2ChampionWatcher {
     ) -> Self {
         Self::from_transport(WattTransport::Presigned(cfg.clone()), project, store)
     }
-
-    /// Construct a direct S3v4 watcher using local [`R2Config`] credentials.
     #[must_use]
     pub fn from_r2_config(r2: R2Config, project: impl Into<String>, store: ChampionStore) -> Self {
         Self::from_transport(WattTransport::Direct(ContentStore::new(r2)), project, store)
     }
-
-    /// Override the background poll interval (default `60s`).
     #[must_use]
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval.max(Duration::from_millis(50));
         self
     }
-
-    /// Route background `poll_once` errors into a structured logger (e.g. `tracing::warn!`)
-    /// instead of `eprintln!`.
     #[must_use]
-    pub fn with_on_error<F>(mut self, on_error: F) -> Self
-    where
-        F: Fn(&str) + Send + Sync + 'static,
-    {
+    pub fn with_on_error<F: Fn(&str) + Send + Sync + 'static>(mut self, on_error: F) -> Self {
         self.on_error = Some(Arc::new(on_error));
         self
     }
-
-    /// Last verified champion manifest (persisted across restarts).
     #[must_use]
     pub fn last_manifest(&self) -> Option<ChampionManifest> {
         self.last_manifest.lock().ok().and_then(|g| g.clone())
     }
-
-    /// Path of the persisted manifest (`<store dir>/champion_manifest.json`).
     #[must_use]
     pub fn local_manifest_path(&self) -> PathBuf {
         self.store.manifest_path()
     }
-
-    /// Perform one synchronous check against `r2://<project>/champion/manifest.json`.
-    ///
-    /// - Returns [`ChampionSyncOutcome::NoRemoteManifest`] if the remote manifest returns `404`.
-    /// - Returns [`ChampionSyncOutcome::UpToDate`] without downloading the checkpoint when the
-    ///   local manifest already matches the remote `generation` and `sha256`.
-    /// - On any different generation or `sha256` (including rollbacks): downloads
-    ///   `blob_key` (if present) or `artifact_key`, verifies **both `sha256` and `size_bytes`**,
-    ///   and only then atomically installs into [`ChampionStore`].
-    /// - On any network error, corrupt hash, or size mismatch, returns `Err` and **never**
-    ///   modifies the live incumbent on disk.
     pub fn poll_once(&self) -> Result<ChampionSyncOutcome, String> {
-        self.poll_once_inner().map(|(outcome, _)| outcome)
+        self.poll_once_inner().map(|(o, _)| o)
     }
 
     fn poll_once_inner(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
-        let Some(manifest_bytes) =
-            self.transport
-                .get_object(&self.project, CHAMPION_MANIFEST_KEY, false)?
+        let Some(raw) = self
+            .transport
+            .get_object(&self.project, CHAMPION_MANIFEST_KEY, false)?
         else {
             return Ok((ChampionSyncOutcome::NoRemoteManifest, None));
         };
-        let manifest_str = std::str::from_utf8(&manifest_bytes)
+        let text = std::str::from_utf8(&raw)
             .map_err(|e| format!("remote champion manifest is not UTF-8: {e}"))?;
-        let manifest = ChampionManifest::from_json(manifest_str)?;
+        let manifest = ChampionManifest::from_json(text)?;
         manifest.validate()?;
-
-        let local = self.last_manifest();
-        if let Some(ref cur) = local {
-            if cur.generation == manifest.generation
-                && cur.sha256.eq_ignore_ascii_case(&manifest.sha256)
-            {
-                if cur != &manifest || !self.local_manifest_path().exists() {
-                    let _ = atomic_write_bytes(
-                        &self.local_manifest_path(),
-                        manifest.to_json().as_bytes(),
-                    );
-                    if let Ok(mut g) = self.last_manifest.lock() {
-                        *g = Some(manifest.clone());
-                    }
+        if let Some(cur) = self.last_manifest().filter(|c| {
+            c.generation == manifest.generation && c.sha256.eq_ignore_ascii_case(&manifest.sha256)
+        }) {
+            if cur != manifest || !self.local_manifest_path().exists() {
+                let _ =
+                    atomic_write_bytes(&self.local_manifest_path(), manifest.to_json().as_bytes());
+                if let Ok(mut g) = self.last_manifest.lock() {
+                    *g = Some(manifest.clone());
                 }
-                return Ok((
-                    ChampionSyncOutcome::UpToDate {
-                        generation: manifest.generation,
-                        sha256: manifest.sha256,
-                    },
-                    None,
-                ));
             }
+            return Ok((
+                ChampionSyncOutcome::UpToDate {
+                    generation: manifest.generation,
+                    sha256: manifest.sha256,
+                },
+                None,
+            ));
         }
-
-        let (key, absolute) = manifest
+        let (key, abs) = manifest
             .blob_key
             .as_deref()
             .map_or((manifest.artifact_key.as_str(), false), |b| (b, true));
-        let Some(bytes) = self.transport.get_object(&self.project, key, absolute)? else {
-            return Err(format!("remote champion artifact `{key}` not found (404)"));
-        };
-
+        let bytes = self
+            .transport
+            .get_object(&self.project, key, abs)?
+            .ok_or_else(|| format!("remote champion artifact `{key}` not found (404)"))?;
         let got_sha = sha256_hex(&bytes);
         if !got_sha.eq_ignore_ascii_case(&manifest.sha256) {
             return Err(format!(
@@ -251,16 +181,13 @@ impl R2ChampionWatcher {
             ));
         }
         manifest.verify_size(&bytes)?;
-
         let local_generation = self
             .store
             .install_verified_champion(&bytes, &manifest)
             .map_err(|e| format!("ChampionStore atomic install failed: {e}"))?;
-
         if let Ok(mut g) = self.last_manifest.lock() {
             *g = Some(manifest.clone());
         }
-
         Ok((
             ChampionSyncOutcome::Updated {
                 local_generation,
@@ -269,10 +196,6 @@ impl R2ChampionWatcher {
             Some(bytes),
         ))
     }
-
-    /// Attach this watcher to a live [`Mind`]: every verified self-describing champion downloaded
-    /// (or recovered from disk on restart) is swapped into `mind` lock-free via [`Mind::install`]
-    /// and reported to Watt as [`ChampionInstalled`] (when `control` is `Some`).
     #[must_use]
     pub fn attach(
         self,
@@ -281,56 +204,47 @@ impl R2ChampionWatcher {
         model: String,
         control: Option<Arc<WattControlClient>>,
     ) -> ChampionWatchHandle {
-        self.attach_with(mind, project, model, control, |m, bytes| m.install(bytes))
+        self.attach_with(mind, project, model, control, |m, b| m.install(b))
     }
-
-    /// Same as [`Self::attach`], warming up the newly installed champion with recent events
-    /// via [`Mind::install_with_warmup`] before the lock-free pointer swap.
     #[must_use]
-    pub fn attach_with_warmup<E, F>(
+    pub fn attach_with_warmup<
+        E: Event + Send + Sync + 'static,
+        F: Fn() -> Vec<E> + Send + Sync + 'static,
+    >(
         self,
         mind: Arc<Mind>,
         project: String,
         model: String,
         control: Option<Arc<WattControlClient>>,
         warmup: F,
-    ) -> ChampionWatchHandle
-    where
-        E: Event + Send + Sync + 'static,
-        F: Fn() -> Vec<E> + Send + Sync + 'static,
-    {
-        self.attach_with(mind, project, model, control, move |m, bytes| {
-            let events = warmup();
-            m.install_with_warmup(bytes, &events)
+    ) -> ChampionWatchHandle {
+        self.attach_with(mind, project, model, control, move |m, b| {
+            m.install_with_warmup(b, &warmup())
         })
     }
-
-    fn attach_with<I>(
+    fn attach_with<I: Fn(&Mind, &[u8]) -> Result<u64, PolicyError> + Send + 'static>(
         self,
         mind: Arc<Mind>,
         project: String,
         model: String,
         control: Option<Arc<WattControlClient>>,
         install: I,
-    ) -> ChampionWatchHandle
-    where
-        I: Fn(&Mind, &[u8]) -> Result<u64, PolicyError> + Send + 'static,
-    {
+    ) -> ChampionWatchHandle {
         let last: Mutex<Option<(u64, String)>> = Mutex::new(None);
-        self.spawn_with_bytes_callback(move |manifest, _path, bytes| {
+        self.spawn_with_bytes_callback(move |m, _path, bytes| {
             let mut prev = last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if prev
                 .as_ref()
-                .is_some_and(|(g, sha)| *g == manifest.generation && *sha == manifest.sha256)
+                .is_some_and(|(g, s)| *g == m.generation && *s == m.sha256)
             {
                 return;
             }
             if let Err(e) = install(&mind, bytes) {
                 eprintln!(
                     "watt mind {project}: champion gen {} refused: {e}",
-                    manifest.generation
+                    m.generation
                 );
                 return;
             }
@@ -338,90 +252,75 @@ impl R2ChampionWatcher {
                 let mut ev = ChampionInstalled::new(
                     &project,
                     &model,
-                    manifest.generation,
-                    &manifest.sha256,
+                    m.generation,
+                    &m.sha256,
                     crate::auth::now_ms(),
                 );
-                let mut art = manifest.artifact_ref(None);
-                if manifest.blob_key.is_none() {
+                let mut art = m.artifact_ref(None);
+                if m.blob_key.is_none() {
                     art.key = format!("{project}/{}", art.key);
                 }
                 ev.artifact = Some(art);
                 ev.previous_generation = prev.as_ref().map(|(g, _)| *g);
                 ev.previous_sha256 = prev.as_ref().map(|(_, s)| s.clone());
-                ev.source = Some(manifest.source.clone());
+                ev.source = Some(m.source.clone());
                 ev.host = std::env::var("HOSTNAME").ok();
                 if let Err(e) = c.post_champion_installed(&ev) {
                     eprintln!("watt mind {project}: ChampionInstalled: {e}");
                 }
             }
-            *prev = Some((manifest.generation, manifest.sha256.clone()));
+            *prev = Some((m.generation, m.sha256.clone()));
         })
     }
-
-    /// Spawn a background poll loop invoking `on_update(&manifest, &champion_path, &bytes)` on
-    /// each verified hot-reload (and once on startup when a persisted local champion + matching
-    /// manifest exist and the first poll did not install a new one).
     #[must_use]
-    pub fn spawn_with_bytes_callback<F>(self, on_update: F) -> ChampionWatchHandle
-    where
-        F: Fn(&ChampionManifest, &Path, &[u8]) + Send + 'static,
-    {
+    pub fn spawn_with_bytes_callback<F: Fn(&ChampionManifest, &Path, &[u8]) + Send + 'static>(
+        self,
+        on_update: F,
+    ) -> ChampionWatchHandle {
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let last_manifest = Arc::clone(&self.last_manifest);
-        let interval = self.poll_interval;
-        let project = self.project.clone();
-        let champion_path = self.store.champion_path();
-
+        let (stop_bg, last_manifest) = (Arc::clone(&stop), Arc::clone(&self.last_manifest));
+        let (interval, project, path) = (
+            self.poll_interval,
+            self.project.clone(),
+            self.store.champion_path(),
+        );
         let join = thread::Builder::new()
             .name(format!("watt-champion-watch-{project}"))
             .spawn(move || {
-                let mut first_poll = true;
-                loop {
+                let mut first = true;
+                while !stop_bg.load(Ordering::Acquire) {
                     let res = self.poll_once_inner();
-                    let installed =
-                        matches!(res, Ok((ChampionSyncOutcome::Updated { .. }, Some(_))));
-                    if first_poll && !installed {
-                        if let (Some(m), Ok(bytes)) =
-                            (self.last_manifest(), std::fs::read(&champion_path))
-                        {
+                    let updated = matches!(res, Ok((ChampionSyncOutcome::Updated { .. }, Some(_))));
+                    if std::mem::take(&mut first) && !updated {
+                        if let (Some(m), Ok(bytes)) = (self.last_manifest(), std::fs::read(&path)) {
                             if sha256_hex(&bytes).eq_ignore_ascii_case(&m.sha256) {
-                                on_update(&m, &champion_path, &bytes);
+                                on_update(&m, &path, &bytes);
                             }
                         }
                     }
-                    first_poll = false;
                     match res {
                         Ok((ChampionSyncOutcome::Updated { manifest, .. }, Some(bytes))) => {
-                            on_update(&manifest, &champion_path, &bytes);
+                            on_update(&manifest, &path, &bytes)
                         }
                         Ok(_) => {}
-                        Err(e) => {
-                            if let Some(ref hook) = self.on_error {
-                                hook(&e);
-                            } else {
-                                eprintln!(
-                                    "watt-client: champion watcher ({project}) poll error: {e}"
-                                );
-                            }
-                        }
+                        Err(e) => match &self.on_error {
+                            Some(hook) => hook(&e),
+                            None => eprintln!(
+                                "watt-client: champion watcher ({project}) poll error: {e}"
+                            ),
+                        },
                     }
                     let deadline = Instant::now() + interval;
-                    while Instant::now() < deadline {
-                        if stop_bg.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        thread::sleep(rem.min(Duration::from_millis(200)));
-                    }
-                    if stop_bg.load(Ordering::Acquire) {
-                        return;
+                    while Instant::now() < deadline && !stop_bg.load(Ordering::Acquire) {
+                        thread::sleep(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(200)),
+                        );
                     }
                 }
             })
             .expect("spawn watt-champion-watch thread");
-
         ChampionWatchHandle {
             stop,
             last_manifest,
@@ -430,7 +329,6 @@ impl R2ChampionWatcher {
     }
 }
 
-/// Handle to a running background [`R2ChampionWatcher`] thread.
 pub struct ChampionWatchHandle {
     stop: Arc<AtomicBool>,
     last_manifest: Arc<Mutex<Option<ChampionManifest>>>,
@@ -438,13 +336,11 @@ pub struct ChampionWatchHandle {
 }
 
 impl ChampionWatchHandle {
-    /// Last verified champion manifest (persisted across restarts).
     #[must_use]
     pub fn last_manifest(&self) -> Option<ChampionManifest> {
         self.last_manifest.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Signal the background thread to stop and wait for it to exit cleanly (as dropping does).
     pub fn stop(self) {}
 }
 

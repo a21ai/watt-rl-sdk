@@ -1,27 +1,16 @@
-//! Content-addressed Dataset Cache backed by **Cloudflare R2** (`$0.00` egress,
-//! `$0.015/GB-mo` storage, zero load on prod k8s / `watt-mc` servers) with a
-//! bounded local NVMe LRU cache on every sandbox node.
-//!
-//! Security & hygiene invariants:
-//! - Refuses any shard whose name contains `"lockbox"` so sealed lockbox splits
-//!   can never be uploaded to shared storage.
-//! - Verifies SHA-256 on every downloaded shard before linking into the cache.
-//! - Automatically evicts oldest-accessed shards when local cache exceeds `max_bytes`.
+//! Cloudflare R2 (S3v4) presigning, retries, dataset manifests, and bounded local LRU cache.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Cloudflare R2 (S3v4-compatible) bucket configuration.
 #[derive(Debug, Clone)]
 pub struct R2Config {
-    /// e.g. `https://<account_id>.r2.cloudflarestorage.com`
     pub endpoint: String,
     pub bucket: String,
     pub access_key_id: String,
@@ -29,27 +18,16 @@ pub struct R2Config {
 }
 
 impl R2Config {
-    /// Load from `WATT_R2_ENDPOINT`, `WATT_R2_BUCKET`, `WATT_R2_ACCESS_KEY_ID`,
-    /// `WATT_R2_SECRET_ACCESS_KEY`, automatically falling back to `~/.config/watt/r2.env`
-    /// if any env var is unset.
+    /// Load `WATT_R2_*` from env, falling back to `~/.config/watt/r2.env`.
     pub fn from_env() -> Result<Self, String> {
-        let env_var = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        let file_map = default_r2_env_path()
-            .map(|p| load_r2_env_file(&p))
+        let file = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .map(|h| load_r2_env_file(&PathBuf::from(h).join(".config/watt/r2.env")))
             .unwrap_or_default();
         let get = |k: &str| {
-            env_var(k)
-                .or_else(|| {
-                    file_map
-                        .iter()
-                        .find(|(fk, _)| fk == k)
-                        .map(|(_, fv)| fv.clone())
-                })
+            crate::auth::env_var(k)
+                .or_else(|| file.iter().find(|(fk, _)| fk == k).map(|(_, v)| v.clone()))
                 .ok_or_else(|| format!("missing R2 config `{k}` (not in env or r2.env)"))
         };
         Ok(Self {
@@ -59,8 +37,6 @@ impl R2Config {
             secret_access_key: get("WATT_R2_SECRET_ACCESS_KEY")?,
         })
     }
-
-    /// Generate an S3v4 presigned URL (`GET` or `PUT`) valid for `expires_secs` (zero proxy load!).
     #[must_use]
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> String {
         self.presign_at(
@@ -72,13 +48,6 @@ impl R2Config {
             &mut |_| {},
         )
     }
-
-    /// A presigned `PUT` of `object_key` that signs `x-amz-checksum-sha256` (base64 of the
-    /// SHA-256 `sha256_hex`), so R2 verifies the content at write time. The uploader must send
-    /// that header, `x-amz-checksum-sha256: <base64>`, with exactly that value.
-    ///
-    /// # Errors
-    /// `sha256_hex` is not 64 hex characters.
     pub fn presign_put_checksum(
         &self,
         object_key: &str,
@@ -86,19 +55,16 @@ impl R2Config {
         expires_secs: u64,
     ) -> Result<String, String> {
         let b64 = sha256_checksum_b64(sha256_hex)?;
-        let checksum = std::str::from_utf8(&b64).unwrap_or("");
+        let cs = std::str::from_utf8(&b64).unwrap_or("");
         Ok(self.presign_at(
             "PUT",
             object_key,
             expires_secs,
-            Some(checksum),
+            Some(cs),
             unix_now(),
             &mut |_| {},
         ))
     }
-
-    /// The one SigV4 query presigner: `checksum` (base64 SHA-256) adds `x-amz-checksum-sha256`
-    /// as a signed header; `canonical` sees every byte of the canonical request.
     fn presign_at(
         &self,
         method: &str,
@@ -109,131 +75,61 @@ impl R2Config {
         canonical: &mut dyn FnMut(&[u8]),
     ) -> String {
         let (date_buf, full_buf) = format_utc_stamp_stack(now);
-        let date_stamp = std::str::from_utf8(&date_buf).unwrap_or("19700101");
-        let amz_date = std::str::from_utf8(&full_buf).unwrap_or("19700101T000000Z");
-        let region = "auto";
-        let service = "s3";
+        let ds = std::str::from_utf8(&date_buf).unwrap_or("19700101");
+        let amz = std::str::from_utf8(&full_buf).unwrap_or("19700101T000000Z");
         let host = self
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://");
-        // S3v4 canonical URI: every key byte except unreserved characters and `/` is
-        // percent-encoded, in the signed path AND the request URL (e.g. `@` in lockbox ids).
-        let mut clean_key = String::with_capacity(object_key.len() + 8);
-        for (i, seg) in object_key.trim_start_matches('/').split('/').enumerate() {
-            if i > 0 {
-                clean_key.push('/');
-            }
-            push_pct_encoded(&mut clean_key, seg);
-        }
-        let expires = expires_secs.clamp(60, 86_400);
-        let signed_headers = if checksum.is_some() {
+        let key = object_key
+            .trim_start_matches('/')
+            .split('/')
+            .map(pct_encoded)
+            .collect::<Vec<_>>()
+            .join("/");
+        let exp = expires_secs.clamp(60, 86_400);
+        let hdrs = if checksum.is_some() {
             "host;x-amz-checksum-sha256"
         } else {
             "host"
         };
-
-        // Build canonical_qs once into a single pre-sized buffer.
-        let mut canonical_qs = String::with_capacity(192 + self.access_key_id.len());
-        canonical_qs.push_str("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=");
-        push_pct_encoded(&mut canonical_qs, &self.access_key_id);
-        canonical_qs.push_str("%2F");
-        canonical_qs.push_str(date_stamp);
-        canonical_qs.push_str("%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=");
-        canonical_qs.push_str(amz_date);
-        canonical_qs.push_str("&X-Amz-Expires=");
-        let _ = write!(&mut canonical_qs, "{expires}");
-        canonical_qs.push_str("&X-Amz-SignedHeaders=");
-        push_pct_encoded(&mut canonical_qs, signed_headers);
-
-        // Hash canonical request directly without allocating an intermediate String.
-        let mut hasher = Sha256::new();
-        let mut feed = |b: &[u8]| {
-            hasher.update(b);
-            canonical(b);
-        };
-        feed(method.as_bytes());
-        feed(b"\n/");
-        feed(self.bucket.as_bytes());
-        feed(b"/");
-        feed(clean_key.as_bytes());
-        feed(b"\n");
-        feed(canonical_qs.as_bytes());
-        feed(b"\nhost:");
-        feed(host.as_bytes());
-        if let Some(c) = checksum {
-            feed(b"\nx-amz-checksum-sha256:");
-            feed(c.as_bytes());
-        }
-        feed(b"\n\n");
-        feed(signed_headers.as_bytes());
-        feed(b"\nUNSIGNED-PAYLOAD");
-        let mut req_hex = [0u8; 64];
-        let _ = hex::encode_to_slice(hasher.finalize(), &mut req_hex);
-
-        // Build string-to-sign on the stack (fixed max size: 22 + 16 + 1 + 29 + 1 + 64 = 133 bytes).
-        let mut sts = [0u8; 160];
-        let mut slen = 0usize;
-        let mut push_sts = |b: &[u8]| {
-            sts[slen..slen + b.len()].copy_from_slice(b);
-            slen += b.len();
-        };
-        push_sts(b"AWS4-HMAC-SHA256\n");
-        push_sts(amz_date.as_bytes());
-        push_sts(b"\n");
-        push_sts(date_stamp.as_bytes());
-        push_sts(b"/auto/s3/aws4_request\n");
-        push_sts(&req_hex);
-
-        let sig_bytes = sign_v4_stack(
+        let ak = pct_encoded(&self.access_key_id);
+        let sh = pct_encoded(hdrs);
+        let qs = format!("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ak}%2F{ds}%2Fauto%2Fs3%2Faws4_request&X-Amz-Date={amz}&X-Amz-Expires={exp}&X-Amz-SignedHeaders={sh}");
+        let ex = checksum.map_or_else(String::new, |c| format!("\nx-amz-checksum-sha256:{c}"));
+        let b = &self.bucket;
+        let canon =
+            format!("{method}\n/{b}/{key}\n{qs}\nhost:{host}{ex}\n\n{hdrs}\nUNSIGNED-PAYLOAD");
+        canonical(canon.as_bytes());
+        let rh = hex::encode(Sha256::digest(canon.as_bytes()));
+        let sts = format!("AWS4-HMAC-SHA256\n{amz}\n{ds}/auto/s3/aws4_request\n{rh}");
+        let sig = hex::encode(sign_v4_stack(
             &self.secret_access_key,
-            date_stamp.as_bytes(),
-            region.as_bytes(),
-            service.as_bytes(),
-            &sts[..slen],
-        );
-        let mut sig_hex = [0u8; 64];
-        let _ = hex::encode_to_slice(sig_bytes, &mut sig_hex);
-        let sig = std::str::from_utf8(&sig_hex).unwrap_or("");
-        let (endpoint, bucket) = (&self.endpoint, &self.bucket);
-        format!("{endpoint}/{bucket}/{clean_key}?{canonical_qs}&X-Amz-Signature={sig}")
+            ds.as_bytes(),
+            b"auto",
+            b"s3",
+            sts.as_bytes(),
+        ));
+        format!("{}/{b}/{key}?{qs}&X-Amz-Signature={sig}", self.endpoint)
     }
-
-    /// Upload `bytes` to `object_key` using an S3v4 presigned `PUT` URL with transient retry
-    /// (`429`/`5xx` and transport errors) and full HTTP error body reporting.
-    pub fn put_object(
-        &self,
-        agent: &ureq::Agent,
-        object_key: &str,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        let url = self.presign_url("PUT", object_key, 900);
+    pub fn put_object(&self, agent: &ureq::Agent, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let url = self.presign_url("PUT", key, 900);
         put_bytes_with_retry(
             agent,
             &url,
-            &format!("R2 PUT {object_key}"),
+            &format!("R2 PUT {key}"),
             "application/octet-stream",
             &[],
             bytes,
         )
     }
-
-    /// Check whether `object_key` already exists in R2 with the exact `expected_bytes` size
-    /// via an S3v4 presigned `HEAD` URL.
-    pub fn head_object_matches(
-        &self,
-        agent: &ureq::Agent,
-        object_key: &str,
-        expected_bytes: u64,
-    ) -> bool {
-        let url = self.presign_url("HEAD", object_key, 300);
-        match agent.head(&url).call() {
-            Ok(resp) => resp
-                .header("Content-Length")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .is_some_and(|len| len == expected_bytes),
-            Err(_) => false,
-        }
+    pub fn head_object_matches(&self, agent: &ureq::Agent, key: &str, expected_bytes: u64) -> bool {
+        let url = self.presign_url("HEAD", key, 300);
+        agent.head(&url).call().ok().is_some_and(|r| {
+            r.header("Content-Length")
+                .and_then(|s| s.trim().parse().ok())
+                == Some(expected_bytes)
+        })
     }
 }
 
@@ -241,16 +137,12 @@ pub(crate) fn is_transient_status(code: u16) -> bool {
     code == 429 || (500..600).contains(&code)
 }
 
-/// Run one request (`send`) until it succeeds, sleeping `backoff_ms[i]` before retry `i + 1`
-/// on `429`/`5xx` and transport errors. `send`'s outer `Err` (e.g. a body file failed to open
-/// or a response failed to read) is returned at once.
 pub(crate) fn with_retry<T>(
     ctx: &str,
     backoff_ms: &[u64],
     mut send: impl FnMut() -> Result<Result<T, ureq::Error>, String>,
 ) -> Result<T, String> {
-    let mut attempt = 0usize;
-    loop {
+    for attempt in 0..=backoff_ms.len() {
         let err = match send()? {
             Ok(v) => return Ok(v),
             Err(err) => err,
@@ -263,15 +155,10 @@ pub(crate) fn with_retry<T>(
             return Err(crate::auth::format_ureq_error(ctx, err));
         }
         std::thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
-        attempt += 1;
     }
+    unreachable!()
 }
 
-/// Backoff of an R2 `PUT`: 4 attempts.
-const PUT_BACKOFF_MS: [u64; 3] = [200, 600, 1500];
-
-/// `PUT bytes` to a presigned `url` with transient retry; `headers` (e.g. ones the URL was
-/// signed with) are set after `Content-Type`, so they may override it.
 pub(crate) fn put_bytes_with_retry(
     agent: &ureq::Agent,
     url: &str,
@@ -280,61 +167,46 @@ pub(crate) fn put_bytes_with_retry(
     headers: &[(&str, &str)],
     bytes: &[u8],
 ) -> Result<(), String> {
-    with_retry(ctx, &PUT_BACKOFF_MS, || {
-        let req = agent.put(url).set("Content-Type", content_type);
-        let req = headers.iter().fold(req, |r, (k, v)| r.set(k, v));
+    with_retry(ctx, &[200, 600, 1500], || {
+        let req = headers.iter().fold(
+            agent.put(url).set("Content-Type", content_type),
+            |r, (k, v)| r.set(k, v),
+        );
         Ok(req.send_bytes(bytes).map(drop))
     })
 }
 
-/// Lowercase hex SHA-256 of a serialized manifest and its dataset hash prefix (the first 8
-/// digest bytes, little-endian).
 pub(crate) fn manifest_digest(bytes: &[u8]) -> (String, u64) {
     let raw: [u8; 32] = Sha256::digest(bytes).into();
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&raw[..8]);
-    (hex::encode(raw), u64::from_le_bytes(prefix))
-}
-
-fn default_r2_env_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("watt")
-            .join("r2.env"),
-    )
+    let prefix = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+    (hex::encode(raw), prefix)
 }
 
 fn load_r2_env_file(path: &Path) -> Vec<(String, String)> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        let Some((k, v)) = body.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let mut val = v.trim();
-        if val.len() >= 2
-            && ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-        {
-            val = &val[1..val.len() - 1];
-        }
-        if !key.is_empty() && !val.is_empty() {
-            out.push((key.to_string(), val.to_string()));
-        }
-    }
-    out
+    text.lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                return None;
+            }
+            let (k, v) = t
+                .strip_prefix("export ")
+                .unwrap_or(t)
+                .trim()
+                .split_once('=')?;
+            let (key, mut val) = (k.trim(), v.trim());
+            if val.len() >= 2
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+            {
+                val = &val[1..val.len() - 1];
+            }
+            (!key.is_empty() && !val.is_empty()).then(|| (key.to_string(), val.to_string()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -350,19 +222,14 @@ pub struct DatasetManifest {
     pub project: String,
     pub version: u32,
     pub updated_ms: i64,
-    /// Must be explicitly `true` before uploading to shared R2 buckets so prod
-    /// projects cannot accidentally upload raw PII.
     #[serde(default)]
     pub pii_scrubbed: bool,
-    /// Human-readable audit tag describing the scrubber applied (e.g. `"no-pii-v1"`).
     #[serde(default)]
     pub scrub_policy: String,
-    /// Content-addressed daily `.wt02` shards.
     pub shards: Vec<DatasetShard>,
 }
 
 impl DatasetManifest {
-    /// Enforce both PII-scrub attestation and sealed-lockbox exclusion before R2 upload.
     pub fn validate_for_upload(&self) -> Result<(), String> {
         if !self.pii_scrubbed {
             return Err(format!(
@@ -370,14 +237,12 @@ impl DatasetManifest {
                 self.project
             ));
         }
-        for shard in &self.shards {
-            DatasetCache::validate_shard_name(&shard.name)?;
-        }
-        Ok(())
+        self.shards
+            .iter()
+            .try_for_each(|s| DatasetCache::validate_shard_name(&s.name))
     }
 }
 
-/// Bounded local NVMe LRU cache for content-addressed dataset shards.
 #[derive(Debug, Clone)]
 pub struct DatasetCache {
     root: PathBuf,
@@ -393,15 +258,13 @@ impl DatasetCache {
         }
     }
 
-    /// Rejects sealed lockbox files so they can never be uploaded to shared buckets.
     pub fn validate_shard_name(name: &str) -> Result<(), String> {
-        let lower = name.to_ascii_lowercase();
-        if name.is_empty()
-            || lower.contains("lockbox")
+        let bad = name.is_empty()
+            || name.to_ascii_lowercase().contains("lockbox")
             || name.contains("..")
             || name.starts_with('/')
-            || name.contains('\\')
-        {
+            || name.contains('\\');
+        if bad {
             return Err(format!(
                 "refusing shard `{name}`: sealed lockbox or unsafe path is not allowed in shared datasets"
             ));
@@ -409,19 +272,16 @@ impl DatasetCache {
         Ok(())
     }
 
-    /// The size bound (bytes).
     #[must_use]
     pub const fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
 
-    /// Path of a content-addressed shard on disk (`<root>/blobs/<sha256>`).
     #[must_use]
     pub fn blob_path(&self, sha256: &str) -> PathBuf {
         self.root.join("blobs").join(sha256)
     }
 
-    /// Insert verified bytes into the LRU cache, evicting oldest blobs if over `max_bytes`.
     pub fn put_verified(&self, expected_sha256: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let got = crate::auth::sha256_hex(bytes);
         if !got.eq_ignore_ascii_case(expected_sha256) {
@@ -431,7 +291,6 @@ impl DatasetCache {
         }
         let dst = self.blob_path(expected_sha256);
         if let Err(e) = crate::auth::atomic_write_bytes(&dst, bytes) {
-            // Content-addressed: if another writer beat us to the exact same sha256 blob, succeed.
             if !dst.exists() {
                 return Err(format!("write shard: {e}"));
             }
@@ -440,29 +299,24 @@ impl DatasetCache {
         Ok(dst)
     }
 
-    /// Evict oldest-modified blobs until total cache size is `<= max_bytes`.
     pub fn evict_lru(&self) {
-        let blobs = self.root.join("blobs");
-        let Ok(rd) = fs::read_dir(&blobs) else {
+        let Ok(rd) = fs::read_dir(self.root.join("blobs")) else {
             return;
         };
         let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total = 0u64;
         for entry in rd.flatten() {
             let p = entry.path();
-            // Never evict in-flight temp/part downloads from concurrent workers.
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if fname.starts_with('.') || fname.ends_with(".tmp") || fname.ends_with(".part") {
-                    continue;
-                }
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|f| f.starts_with('.') || f.ends_with(".tmp") || f.ends_with(".part"))
+            {
+                continue;
             }
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let sz = meta.len();
-                    total = total.saturating_add(sz);
-                    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                    items.push((p, sz, mtime));
-                }
+            if let Some(meta) = entry.metadata().ok().filter(fs::Metadata::is_file) {
+                let sz = meta.len();
+                total = total.saturating_add(sz);
+                items.push((p, sz, meta.modified().unwrap_or(UNIX_EPOCH)));
             }
         }
         if total <= self.max_bytes {
@@ -480,8 +334,7 @@ impl DatasetCache {
     }
 }
 
-#[inline]
-fn hmac_sha256_stack(key: &[u8], data: &[u8]) -> [u8; 32] {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("hmac accepts any key size");
     mac.update(data);
     mac.finalize().into_bytes().into()
@@ -493,8 +346,6 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `x-amz-checksum-sha256`'s value: the standard base64 (padded) of a 32-byte SHA-256 given
-/// as 64 hex characters.
 fn sha256_checksum_b64(sha256_hex: &str) -> Result<[u8; 44], String> {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut raw = [0u8; 33];
@@ -512,71 +363,50 @@ fn sha256_checksum_b64(sha256_hex: &str) -> Result<[u8; 44], String> {
 }
 
 fn sign_v4_stack(secret: &str, date: &[u8], region: &[u8], service: &[u8], sts: &[u8]) -> [u8; 32] {
-    let sb = secret.as_bytes();
-    let k_date = if sb.len() <= 252 {
-        let mut key_buf = [0u8; 256];
-        key_buf[0..4].copy_from_slice(b"AWS4");
-        key_buf[4..4 + sb.len()].copy_from_slice(sb);
-        hmac_sha256_stack(&key_buf[..4 + sb.len()], date)
-    } else {
-        let mut key_vec = Vec::with_capacity(4 + sb.len());
-        key_vec.extend_from_slice(b"AWS4");
-        key_vec.extend_from_slice(sb);
-        hmac_sha256_stack(&key_vec, date)
-    };
-    let k_region = hmac_sha256_stack(&k_date, region);
-    let k_service = hmac_sha256_stack(&k_region, service);
-    let k_signing = hmac_sha256_stack(&k_service, b"aws4_request");
-    hmac_sha256_stack(&k_signing, sts)
+    let k_date = hmac_sha256(&[b"AWS4", secret.as_bytes()].concat(), date);
+    let k_region = hmac_sha256(&k_date, region);
+    let k_service = hmac_sha256(&k_region, service);
+    hmac_sha256(&hmac_sha256(&k_service, b"aws4_request"), sts)
+}
+
+fn pct_encoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_pct_encoded(&mut out, s);
+    out
 }
 
 pub(crate) fn push_pct_encoded(out: &mut String, s: &str) {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(HEX_UPPER[(b >> 4) as usize] as char);
-            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
 }
 
-#[inline]
 fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hh = (rem / 3600) as u8;
-    let mm = ((rem % 3600) / 60) as u8;
-    let ss = (rem % 60) as u8;
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
-    let y = (if m <= 2 { y + 1 } else { y }) as u32;
-    let mut full = *b"00000000T000000Z";
-    for (range, v) in [
-        (0..4, u64::from(y)),
-        (4..6, u64::from(m)),
-        (6..8, u64::from(d)),
-        (9..11, u64::from(hh)),
-        (11..13, u64::from(mm)),
-        (13..15, u64::from(ss)),
-    ] {
-        let mut v = v;
-        for b in full[range].iter_mut().rev() {
-            *b = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-    }
-    let mut date = [0u8; 8];
-    date.copy_from_slice(&full[..8]);
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = (yoe as i64 + era * 400 + i64::from(m <= 2)) as u64;
+    let s = format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    );
+    let full: [u8; 16] = s.as_bytes().try_into().expect("16-byte stamp");
+    let date: [u8; 8] = full[..8].try_into().expect("8-byte date");
     (date, full)
 }
 
