@@ -1,11 +1,7 @@
 //! Minimal strict JSON reader and writer helpers (zero external deps).
-//!
-//! The reader builds a small [`Value`] tree. Numbers keep their source text so integer fields
-//! (`u64` seeds) parse exactly. Duplicate object keys are rejected.
 
 use std::fmt::Write as _;
 
-/// Parsed JSON value. Numbers keep their raw source text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -17,7 +13,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// Short type name for error messages.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
@@ -31,7 +26,6 @@ impl Value {
     }
 }
 
-/// JSON syntax error with byte offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonError {
     pub offset: usize,
@@ -52,10 +46,6 @@ impl std::error::Error for JsonError {}
 
 const MAX_DEPTH: u32 = 64;
 
-/// Parse one complete JSON document. Trailing non-whitespace is an error.
-///
-/// # Errors
-/// Returns [`JsonError`] on any syntax error, duplicate object key or nesting deeper than 64.
 pub fn parse(input: &str) -> Result<Value, JsonError> {
     let mut p = Parser {
         b: input.as_bytes(),
@@ -85,13 +75,17 @@ impl Parser<'_> {
     }
 
     fn ws(&mut self) {
-        while let Some(&c) = self.b.get(self.i) {
-            if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
-                self.i += 1;
-            } else {
-                break;
-            }
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
         }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+            self.i += 1;
+        }
+        self.i - start
     }
 
     fn lit(&mut self, word: &'static [u8], v: Value) -> Result<Value, JsonError> {
@@ -123,37 +117,22 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Value, JsonError> {
         let start = self.i;
-        if self.b.get(self.i) == Some(&b'-') {
-            self.i += 1;
-        }
+        self.i += usize::from(self.b.get(self.i) == Some(&b'-'));
         let int_start = self.i;
-        while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-            self.i += 1;
-        }
-        let int_len = self.i - int_start;
+        let int_len = self.digits();
         if int_len == 0 || (int_len > 1 && self.b[int_start] == b'0') {
             return Err(self.err("invalid number"));
         }
         if self.b.get(self.i) == Some(&b'.') {
             self.i += 1;
-            let f = self.i;
-            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-            if self.i == f {
+            if self.digits() == 0 {
                 return Err(self.err("invalid fraction"));
             }
         }
         if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
             self.i += 1;
-            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            let e = self.i;
-            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-            if self.i == e {
+            self.i += usize::from(matches!(self.b.get(self.i), Some(b'+' | b'-')));
+            if self.digits() == 0 {
                 return Err(self.err("invalid exponent"));
             }
         }
@@ -161,9 +140,10 @@ impl Parser<'_> {
     }
 
     fn hex4(&mut self) -> Result<u32, JsonError> {
-        let Some(h) = self.b.get(self.i..self.i + 4) else {
-            return Err(self.err("short \\u escape"));
-        };
+        let h = self
+            .b
+            .get(self.i..self.i + 4)
+            .ok_or_else(|| self.err("short \\u escape"))?;
         let mut v = 0u32;
         for &c in h {
             let d = match c {
@@ -179,14 +159,11 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
-        self.i += 1; // opening quote
+        self.i += 1;
         let mut out = String::new();
         loop {
             let run = self.i;
-            while let Some(&c) = self.b.get(self.i) {
-                if c == b'"' || c == b'\\' || c < 0x20 {
-                    break;
-                }
+            while matches!(self.b.get(self.i), Some(&c) if c != b'"' && c != b'\\' && c >= 0x20) {
                 self.i += 1;
             }
             out.push_str(&self.src[run..self.i]);
@@ -198,9 +175,10 @@ impl Parser<'_> {
                 }
                 Some(b'\\') => {
                     self.i += 1;
-                    let Some(&e) = self.b.get(self.i) else {
-                        return Err(self.err("unterminated escape"));
-                    };
+                    let &e = self
+                        .b
+                        .get(self.i)
+                        .ok_or_else(|| self.err("unterminated escape"))?;
                     self.i += 1;
                     match e {
                         b'"' => out.push('"'),
@@ -226,10 +204,9 @@ impl Parser<'_> {
                             } else {
                                 hi
                             };
-                            let Some(ch) = char::from_u32(cp) else {
-                                return Err(self.err("invalid code point"));
-                            };
-                            out.push(ch);
+                            out.push(
+                                char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?,
+                            );
                         }
                         _ => return Err(self.err("invalid escape")),
                     }
@@ -298,7 +275,6 @@ impl Parser<'_> {
     }
 }
 
-/// Append `s` JSON-escaped (no surrounding quotes).
 pub fn push_esc(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -315,14 +291,12 @@ pub fn push_esc(out: &mut String, s: &str) {
     }
 }
 
-/// Append `"s"` with escaping.
 pub fn push_str(out: &mut String, s: &str) {
     out.push('"');
     push_esc(out, s);
     out.push('"');
 }
 
-/// Append `,"key":` (or `"key":` when `first`).
 pub fn push_key(out: &mut String, key: &str, first: &mut bool) {
     if !*first {
         out.push(',');
@@ -333,7 +307,6 @@ pub fn push_key(out: &mut String, key: &str, first: &mut bool) {
     out.push_str("\":");
 }
 
-/// Append `v` as compact JSON (numbers keep their source text, so a round trip is exact).
 pub fn push_value(out: &mut String, v: &Value) {
     match v {
         Value::Null => out.push_str("null"),
@@ -352,12 +325,10 @@ pub fn push_value(out: &mut String, v: &Value) {
         }
         Value::Obj(fields) => {
             out.push('{');
-            let mut first = true;
-            for (k, x) in fields {
-                if !first {
+            for (i, (k, x)) in fields.iter().enumerate() {
+                if i > 0 {
                     out.push(',');
                 }
-                first = false;
                 push_str(out, k);
                 out.push(':');
                 push_value(out, x);

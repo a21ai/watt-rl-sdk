@@ -1,6 +1,5 @@
-//! The project spec (`POST /v1/rl/specs`): everything Watt needs to label, train, evaluate
-//! and promote a project's one model. Built by `watt_client::Project` from the derived
-//! `Event` schema and the declared outcomes; no hyperparameters exist here.
+//! Project spec (`POST /v1/rl/specs`): everything Watt needs to label, train, evaluate, and
+//! promote a project's model.
 
 use crate::field::{wire_enum, wire_object};
 use crate::json::Value;
@@ -8,41 +7,25 @@ use crate::outcome::{Query, ValueType};
 
 wire_enum! {
     pub enum FieldType {
-        /// `symlog(x)` in one slot.
         Number = "number",
-        /// One-hot over `variants`.
         Category = "category",
-        /// Precomputed `i8` embedding (the tape's `emb`).
         Text = "text",
-        /// Exactly `0.0` / `1.0` in one slot (no `symlog`).
         Bool = "bool",
     }
 }
 
 wire_object! {
-    /// One field of the derived event slot.
     pub struct FieldSpec ("spec.field") {
         name: String,
         ty: FieldType,
-        /// First feature slot (Number, Bool, Category).
         slot: u32,
-        /// Slots used (1 for Number and Bool, variant count for Category, embedding width for
-        /// Text).
         width: u32,
         variants: Vec<String>,
-        /// `Some(true)`: a target, not an input (`#[watt(target)]`: a label, a live baseline or
-        /// a logged fact of the live policy such as its `p_<choice>`, a propensity or a rank's
-        /// `chosen`). Its slots are written to the tape, so labels, propensities, `chosen` and
-        /// teachers read them, but it has no column in the model input
-        /// ([`crate::input::InputSchema`]): adding one never widens a model. `None` (omitted
-        /// on the wire, so existing specs keep their `version_id`) = an input; `Some(false)`
-        /// is rejected: omit it instead.
         target_only: Option<bool>,
     }
 }
 
 impl FieldSpec {
-    /// [`Self::target_only`]: a target, never a model input.
     #[must_use]
     pub fn is_target(&self) -> bool {
         self.target_only == Some(true)
@@ -50,24 +33,16 @@ impl FieldSpec {
 }
 
 wire_object! {
-    /// The derived event schema of a project's tape.
     pub struct EventSchema ("spec.schema") {
-        /// Kind names; the tape's `stream_id` indexes this list.
         kinds: Vec<String>,
         fields: Vec<FieldSpec>,
         obs_dim: u32,
         emb_dim: u32,
-        /// The embedding model that wrote the `text` field's values (`Project::text`): a new
-        /// model is a new spec version, since its slots mean other things. `None` = no text,
-        /// or no model declared.
         emb_model: Option<String>,
-        /// Hex hash of kinds + fields (changes when the encoding changes).
         schema_hash: String,
     }
 }
 
-/// `snake_case` of a variant name: `BothAi` -> `both_ai`, `Efficiency70` -> `efficiency70`
-/// (an underscore before each upper-case letter after the first; digits stay attached).
 fn snake_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for (i, c) in s.chars().enumerate() {
@@ -79,22 +54,19 @@ fn snake_case(s: &str) -> String {
     out
 }
 
-/// `` `a`, `b` ``: the valid names an error lists.
 fn names<'a>(xs: impl Iterator<Item = &'a str>) -> String {
     xs.map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ")
 }
 
 impl EventSchema {
-    /// `k` is a declared kind.
-    ///
-    /// # Errors
-    /// An unknown kind, with the valid ones.
     pub fn check_kind(&self, k: &str) -> Result<(), String> {
         if self.kinds.iter().any(|x| x == k) {
             return Ok(());
         }
-        let valid = names(self.kinds.iter().map(String::as_str));
-        Err(format!("unknown event kind `{k}` (kinds: {valid})"))
+        Err(format!(
+            "unknown event kind `{k}` (kinds: {})",
+            names(self.kinds.iter().map(String::as_str))
+        ))
     }
 
     fn check_preds(&self, preds: &[crate::outcome::Pred]) -> Result<(), String> {
@@ -138,22 +110,12 @@ impl EventSchema {
         self.check_preds(&p.preds)
     }
 
-    /// Parse an event pattern (`Kind` or `Kind.where(field==v,amount>4)`, the outcome query
-    /// grammar's) and check it as [`Self::check_query`] checks the patterns in a query.
-    ///
-    /// # Errors
-    /// A malformed pattern, or an unknown kind or field, or a filter that does not fit its field.
     pub fn check_pattern_text(&self, s: &str) -> Result<crate::outcome::Pattern, String> {
         let p = crate::outcome::Pattern::parse(s.trim())?;
         self.check_pattern(&p)?;
         Ok(p)
     }
 
-    /// Parse `q` and check it against this schema, as spec validation does: every kind and
-    /// field is declared, filters fit their field's type, `value(..)` reads a number field.
-    ///
-    /// # Errors
-    /// A malformed query, or the first mismatch (listing the valid kinds, fields or variants).
     pub fn check_query(&self, q: &str) -> Result<Query, String> {
         use crate::outcome::{Measure, Window};
         let q = Query::parse(q)?;
@@ -186,31 +148,17 @@ impl EventSchema {
 }
 
 wire_object! {
-    /// A declared outcome: one model head.
     #[derive(Default)]
     pub struct OutcomeDef ("spec.outcome") {
         name: String,
-        /// [`Query`] text form.
         query: String,
-        /// Number outcomes only: calibrated quantile levels the head predicts (each in `(0, 1)`,
-        /// strictly increasing). Empty = the derived default (median). Scored by pinball loss.
         quantiles: Vec<f64>,
-        /// Number field on each scored event holding the live decision path's prediction of
-        /// this outcome (a heuristic baseline: a probability for bool outcomes, a value for
-        /// number outcomes). `watt-train` scores it with [`crate::score::live_score`] into
-        /// [`OutcomeEval::live`], so [`decide`] needs a strict beat over it. `None` = no live
-        /// path.
         live: Option<String>,
-        /// The stream the query reads after the decision event: `None` = the entity's own
-        /// (omitted on the wire, so existing specs keep their `version_id`); `Group` / `Global`
-        /// = a fleet head (later events of the decision's group / the global stream, strictly
-        /// after the decision's timestamp). `Some(Entity)` is rejected: omit it instead.
         scope: Option<Scope>,
     }
 }
 
 impl OutcomeDef {
-    /// [`Self::scope`], `Entity` when unset.
     #[must_use]
     pub fn stream(&self) -> Scope {
         self.scope.unwrap_or_default()
@@ -218,86 +166,41 @@ impl OutcomeDef {
 }
 
 wire_enum! {
-    /// Which stream an act's reward (or a scoped outcome's query) reads after the decision event.
     pub enum Scope (default Entity) {
-        /// The deciding entity's own later events (the default; omitted on the wire).
         Entity = "entity",
-        /// Later events (tape order) of any entity sharing the decision's `#[watt(group)]` id.
         Group = "group",
-        /// Later events (tape order) of the project-wide global stream (`Project::global`).
         Global = "global",
     }
 }
 
 wire_object! {
-    /// One factor of a factored (multi-discrete) act: the decision event's category `field`
-    /// holds the factor's choice taken.
     #[derive(Default)]
     pub struct FactorDef ("spec.factor") {
         field: String,
         choices: Vec<String>,
-        /// Number field on the decision event holding the logging policy's probability of this
-        /// factor's choice taken (given the factors drawn before it, for a policy that samples
-        /// them in order). The factored act is scored by per-factor IPS
-        /// ([`crate::score::factored_value`]), which needs one per factor: a decision missing a
-        /// declared field is not judged. `None` = a deterministic factor (propensity 1) when
-        /// the act declares no `propensity` either, else no per-factor propensity (not judged).
-        /// Omitted when unset.
         propensity: Option<String>,
     }
 }
 
 wire_object! {
-    /// A declared action: one head with one output per choice, trained on the realized reward
-    /// of the choice taken (recorded in the tape).
     #[derive(Default)]
     pub struct ActDef ("spec.act") {
         name: String,
-        /// Decision events: the kind whose `field` holds the choice taken.
         kind: String,
-        /// Single-discrete acts: the category field holding the choice (`""` when factored).
         field: String,
-        /// Single-discrete acts: the choices (empty when factored).
         choices: Vec<String>,
-        /// Factored (multi-discrete) acts: one choice per factor, taken jointly; the head
-        /// outputs every factor's choices concatenated ([`ActDef::width`]). Empty = single.
         factors: Vec<FactorDef>,
-        /// Reward [`Query`] evaluated at the decision event over the [`Scope`] stream.
         reward: String,
         scope: Scope,
-        /// Number field on the decision event holding the logging policy's probability of the
-        /// choice taken (`None` = a deterministic hand rule, propensity 1). Needed for
-        /// unbiased off-policy scoring of `choose()`.
         propensity: Option<String>,
     }
 }
 
-/// Most joint choices a factored act may have (the product of its factors' choice counts):
-/// every value of the joint choice's mixed-radix index, a `u32` on the tape and in the
-/// trainer's labels, champion rescore and act head (`index = Σ_f choice_f · Π_{g>f} n_g`,
-/// factors in `ActDef::factors` order, the last fastest).
 pub const MAX_JOINT_CHOICES: u64 = 1 << u32::BITS;
-
-/// Most joint choices a trainer without [`WIDE_JOINT_INDEX`] takes: it stores the joint index
-/// as a `u16`. A spec with more needs a trainer that advertises the feature
-/// ([`unsupported_by`] reports `"features.joint_index_u32"`).
-pub const NARROW_JOINT_CHOICES: u64 = 1 << u16::BITS;
-
-/// The capability feature ([`capabilities_json_with`]'s `"features"` list) of a trainer that
-/// stores a factored act's joint index as a `u32` ([`MAX_JOINT_CHOICES`]).
-///
-/// For Watt Training, what advertising it promises: every place the trainer encodes, stores or
-/// decodes the joint choice of a factored act (the tape's act label column, the label and
-/// propensity tables keyed by it, the act head's joint argmax / rescore, any checkpoint field
-/// holding it) uses `u32` (not `u16`), with the mixed-radix order of [`MAX_JOINT_CHOICES`]; the
-/// spec validation limit is [`MAX_JOINT_CHOICES`]; and its `--version --json` stamp's
-/// `spec_schema` is `capabilities_json_with(&[WIDE_JOINT_INDEX])`, so its `features` list
-/// carries `"joint_index_u32"`. Per-factor scoring (`score::factored_value`) is unchanged.
+const NARROW_JOINT_CHOICES: u64 = 1 << u16::BITS;
 pub const WIDE_JOINT_INDEX: &str = "joint_index_u32";
 
 impl ActDef {
-    /// The product of the factors' choice counts (`1` for a single-discrete act); `None` when
-    /// it overflows `u64`.
     #[must_use]
     pub fn joint_choices(&self) -> Option<u64> {
         self.factors
@@ -305,14 +208,12 @@ impl ActDef {
             .try_fold(1u64, |n, f| n.checked_mul(f.choices.len() as u64))
     }
 
-    /// Every choice name: the single-discrete choices, then each factor's.
     fn all_choices(&self) -> impl Iterator<Item = &String> {
         self.choices
             .iter()
             .chain(self.factors.iter().flat_map(|f| &f.choices))
     }
 
-    /// Outputs of the act's head: `choices.len()`, or the sum over factors.
     #[must_use]
     pub fn width(&self) -> usize {
         if self.factors.is_empty() {
@@ -324,35 +225,18 @@ impl ActDef {
 }
 
 wire_object! {
-    /// A declared ranking: at a `decision` event the model scores the candidate set, i.e. the
-    /// later `candidate` events with the decision's `#[watt(group)]` id, up to that group's next
-    /// decision (`CompiledSpec::rank_sets`). Each candidate's label is
-    /// its `relevance` [`Query`] evaluated at the candidate event (its own entity's future).
-    /// Derived loss: listwise; derived metric: [`RANK_METRIC`] at [`NDCG_K`] per group.
-    ///
-    /// With `chosen` (a logged choice: off-policy decisions such as "which job a node takes"),
-    /// only the candidate the logging policy picked is labelled (its relevance is the reward),
-    /// the others are unlabelled, and the head is scored by the IPS policy value of picking
-    /// the argmax-score candidate per set ([`crate::score::CompiledSpec::rank_value`], metric
-    /// [`RankDef::metric`]).
     #[derive(Default)]
     pub struct RankDef ("spec.rank") {
         name: String,
         decision: String,
         candidate: String,
         relevance: String,
-        /// Bool field on candidate events marking the one the logging policy chose (`None` =
-        /// every candidate is labelled, scored by NDCG).
         chosen: Option<String>,
-        /// Number field on the chosen candidate holding the logging policy's probability of
-        /// that choice (`None` = a deterministic rule, propensity 1). Needs `chosen`.
         propensity: Option<String>,
     }
 }
 
 impl RankDef {
-    /// Derived lockbox metric: [`RANK_METRIC`], or `act_value` (the SNIPS policy value, the
-    /// acts' estimator) for a rank with a logged `chosen` field.
     #[must_use]
     pub const fn metric(&self) -> &'static str {
         if self.chosen.is_some() {
@@ -364,7 +248,6 @@ impl RankDef {
 }
 
 wire_object! {
-    /// One curriculum parameter of a simulator: a prior the planner samples around.
     pub struct ParamPrior ("spec.param") {
         name: String,
         center: f64,
@@ -374,38 +257,20 @@ wire_object! {
 }
 
 wire_object! {
-    /// Simulator mode: a hand-written environment (a CABI cartridge named `name`) that
-    /// responds to the project's acts. Optional: it accelerates and grounds training; promotion
-    /// still happens only on real (lockbox + live) outcomes.
     #[derive(Default)]
     pub struct SimulatorDef ("spec.simulator") {
         name: String,
-        /// Reward terms the env reports per step (`watt sim` breaks reward down by term).
         reward_terms: Vec<String>,
-        /// Planner-sweepable env parameters.
         curriculum: Vec<ParamPrior>,
     }
 }
 
-/// Cutoff of the derived ranking metric (a protocol constant, not a knob).
 pub const NDCG_K: usize = 10;
-
-/// Derived lockbox metric of a rank head (higher is better).
 pub const RANK_METRIC: &str = "ndcg";
 
 wire_object! {
-    /// How raw JSON Lines rows map onto the tape's recurrence units, so a spec alone turns rows
-    /// into a tape (`watt::sync_rows`, no compiled event type). A row is one JSON object with
-    /// `kind` (a kind name), `ts_ms` (integer Unix milliseconds), every schema field by name
-    /// (categories as variant names; absent or `null` = missing; unknown keys ignored), and:
-    ///
-    /// - the entity: at most one of `entities` as `"<key>":"<id>"`, hashed as the string
-    ///   `"<key>:<id>"` (a number id is its decimal text); no entity key = a global record;
-    /// - the group: `"<group>":"<id>"`, hashed as `"<id>"` (the derive's string group).
     pub struct RowFormat ("spec.rows") {
-        /// Entity id keys (namespaces), e.g. `["node", "job", "pair"]`.
         entities: Vec<String>,
-        /// The group id key (the event type's `#[watt(group)]` field name).
         group: Option<String>,
     }
 }
@@ -420,17 +285,12 @@ wire_object! {
         acts: Vec<ActDef>,
         ranks: Vec<RankDef>,
         simulator: Option<SimulatorDef>,
-        /// Per-event CPU latency budget (microseconds); sizes the backbone.
         latency_us: Option<u32>,
-        /// The raw row format ([`RowFormat`]); `None` = rows need the project's compiled loader.
         rows: Option<RowFormat>,
-        /// Exploration rate in `0..=1` of the serving loops (an act's epsilon) and the planner
-        /// (a sweep's epsilon); they read it here instead of constants. `None` = their default.
         explore_eps: Option<f64>,
     }
 }
 
-/// `<path>: expected <what>, got <kind of v>`.
 fn expected(path: &str, what: &str, v: &Value) -> String {
     format!("{path}: expected {what}, got {}", v.kind())
 }
@@ -441,97 +301,81 @@ fn has_dups(names: &[&str]) -> bool {
     sorted.windows(2).any(|w| w[0] == w[1])
 }
 
-/// What this build of the schema crate reads, as JSON: every spec wire key per object, every
-/// query operator, and `wire_fields`: every wire key per wire object, flat
-/// ([`crate::control::wire_paths`]; compare with [`crate::control::wire_compat`]). A trainer stamps it (`watt-train --version --json`) so a planner can
-/// refuse a spec or query the deployed trainer would reject, before any job runs. Its
-/// `features` list is empty: [`capabilities_json_with`] for a trainer with features.
 #[must_use]
 pub fn capabilities_json() -> String {
     capabilities_json_with(&[])
 }
 
-/// [`capabilities_json`] with `features`: what the trainer itself implements beyond parsing
-/// (e.g. [`WIDE_JOINT_INDEX`]), which the schema crate can't vouch for, so a trainer opts in.
 #[must_use]
 pub fn capabilities_json_with(features: &[&str]) -> String {
-    let list = |keys: &[&str]| {
-        let items: Vec<String> = keys.iter().map(|k| format!("\"{k}\"")).collect();
-        format!("[{}]", items.join(","))
-    };
-    format!(
-        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{},\"features\":{},\"wire_fields\":{}}}",
-        list(ProjectSpec::KEYS),
-        list(EventSchema::KEYS),
-        list(FieldSpec::KEYS),
-        list(OutcomeDef::KEYS),
-        list(ActDef::KEYS),
-        list(FactorDef::KEYS),
-        list(RankDef::KEYS),
-        list(SimulatorDef::KEYS),
-        list(crate::outcome::QUERY_OPS),
-        list(features),
-        list(&crate::control::wire_paths().iter().map(String::as_str).collect::<Vec<_>>()),
-    )
+    let paths = crate::control::wire_paths();
+    let wire: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let entries: [(&str, &[&str]); 11] = [
+        ("spec", ProjectSpec::KEYS),
+        ("spec.events", EventSchema::KEYS),
+        ("spec.field", FieldSpec::KEYS),
+        ("spec.outcome", OutcomeDef::KEYS),
+        ("spec.act", ActDef::KEYS),
+        ("spec.factor", FactorDef::KEYS),
+        ("spec.rank", RankDef::KEYS),
+        ("spec.simulator", SimulatorDef::KEYS),
+        ("query_ops", crate::outcome::QUERY_OPS),
+        ("features", features),
+        ("wire_fields", &wire),
+    ];
+    let body: Vec<String> = entries
+        .into_iter()
+        .map(|(k, vs)| {
+            let items: Vec<String> = vs.iter().map(|v| format!("\"{v}\"")).collect();
+            format!("\"{k}\":[{}]", items.join(","))
+        })
+        .collect();
+    format!("{{{}}}", body.join(","))
 }
 
-/// The inverse of [`capabilities_json`]: every part of `spec_json` that a trainer stamping
-/// `capabilities` can't parse. Each wire object is checked against its path's key list
-/// (`"spec.act.propensity"` = an act uses `propensity`, which the trainer's `spec.act` lacks);
-/// a path missing from `capabilities` reports the path itself (`"spec.factor"`: that object
-/// kind is unknown there). Every operator called in a query (outcome `query`, act `reward`,
-/// rank `relevance`) that `query_ops` lacks reports as `"query_ops.<op>"`. A factored act
-/// with more than [`NARROW_JOINT_CHOICES`] joint choices on a trainer whose `features` lack
-/// [`WIDE_JOINT_INDEX`] (a stamp without `features` included) reports as
-/// `"features.joint_index_u32"`. Order is first
-/// occurrence, without duplicates; empty = the trainer parses the spec.
-///
-/// # Errors
-/// Malformed JSON, a capabilities value that is not an object of string lists, or a spec
-/// whose wire objects are not objects / arrays of objects.
 pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>, String> {
     let spec = crate::json::parse(spec_json).map_err(|e| format!("spec: {e}"))?;
     let caps = crate::json::parse(capabilities).map_err(|e| format!("capabilities: {e}"))?;
     let Value::Obj(entries) = &caps else {
         return Err(expected("capabilities", "object", &caps));
     };
-    let mut lists: Vec<(&str, Vec<&str>)> = Vec::with_capacity(entries.len());
+    let mut lists = Vec::with_capacity(entries.len());
     for (path, v) in entries {
-        let path_of = || format!("capabilities.{path}");
         let Value::Arr(items) = v else {
-            return Err(expected(&path_of(), "array", v));
+            return Err(expected(&format!("capabilities.{path}"), "array", v));
         };
-        let keys = items.iter().map(|item| match item {
-            Value::Str(k) => Ok(k.as_str()),
-            _ => Err(expected(&path_of(), "strings", item)),
-        });
-        lists.push((path.as_str(), keys.collect::<Result<_, _>>()?));
+        let keys = items
+            .iter()
+            .map(|item| match item {
+                Value::Str(k) => Ok(k.as_str()),
+                _ => Err(expected(&format!("capabilities.{path}"), "strings", item)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        lists.push((path.as_str(), keys));
     }
     let mut w = Unsupported {
         lists,
         out: Vec::new(),
     };
     let top = w.object("spec", &spec)?;
-    if top.supports("events") {
-        if let Some(events) = top.get("events") {
-            let ev = w.object("spec.events", events)?;
-            if ev.supports("fields") {
-                for f in w.array("spec.events.fields", ev.get("fields"))? {
-                    w.object("spec.field", f)?;
-                }
+    if let Some(events) = top.supported_val("events") {
+        let ev = w.object("spec.events", events)?;
+        if ev.supports("fields") {
+            for f in w.array("spec.events.fields", ev.get("fields"))? {
+                w.object("spec.field", f)?;
             }
         }
     }
     if top.supports("outcomes") {
         for o in w.array("spec.outcomes", top.get("outcomes"))? {
             let o = w.object("spec.outcome", o)?;
-            w.query_ops(o.get("query").filter(|_| o.supports("query")));
+            w.query_ops(o.supported_val("query"));
         }
     }
     if top.supports("acts") {
         for a in w.array("spec.acts", top.get("acts"))? {
             let a = w.object("spec.act", a)?;
-            w.query_ops(a.get("reward").filter(|_| a.supports("reward")));
+            w.query_ops(a.supported_val("reward"));
             if a.supports("factors") {
                 let mut joint = 1u64;
                 for f in w.array("spec.act.factors", a.get("factors"))? {
@@ -542,8 +386,12 @@ pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>
                     };
                     joint = joint.saturating_mul(n);
                 }
-                if joint > NARROW_JOINT_CHOICES {
-                    w.feature(WIDE_JOINT_INDEX);
+                if joint > NARROW_JOINT_CHOICES
+                    && !w
+                        .list("features")
+                        .is_some_and(|f| f.contains(&WIDE_JOINT_INDEX))
+                {
+                    w.push(format!("features.{WIDE_JOINT_INDEX}"));
                 }
             }
         }
@@ -551,25 +399,23 @@ pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>
     if top.supports("ranks") {
         for r in w.array("spec.ranks", top.get("ranks"))? {
             let r = w.object("spec.rank", r)?;
-            w.query_ops(r.get("relevance").filter(|_| r.supports("relevance")));
+            w.query_ops(r.supported_val("relevance"));
         }
     }
-    if top.supports("simulator") {
-        if let Some(sim) = top.get("simulator").filter(|v| **v != Value::Null) {
-            w.object("spec.simulator", sim)?;
-        }
+    if let Some(sim) = top
+        .supported_val("simulator")
+        .filter(|v| **v != Value::Null)
+    {
+        w.object("spec.simulator", sim)?;
     }
     Ok(w.out)
 }
 
-/// [`unsupported_by`]'s walk state: the capability lists and the findings so far.
 struct Unsupported<'c> {
     lists: Vec<(&'c str, Vec<&'c str>)>,
     out: Vec<String>,
 }
 
-/// One checked wire object: its fields and the keys the trainer reads (`None` = the whole
-/// object kind is unsupported, so nothing under it is descended into).
 struct Checked<'v> {
     fields: &'v [(String, Value)],
     supported: Option<Vec<&'v str>>,
@@ -581,6 +427,9 @@ impl<'v> Checked<'v> {
     }
     fn supports(&self, key: &str) -> bool {
         self.supported.as_ref().is_some_and(|s| s.contains(&key))
+    }
+    fn supported_val(&self, key: &str) -> Option<&'v Value> {
+        self.supports(key).then(|| self.get(key)).flatten()
     }
 }
 
@@ -598,7 +447,6 @@ impl Unsupported<'_> {
             .map(|(_, k)| k.as_slice())
     }
 
-    /// Report `v`'s keys that `path`'s list lacks (or `path` itself when it has no list).
     fn object<'v>(&mut self, path: &str, v: &'v Value) -> Result<Checked<'v>, String> {
         let Value::Obj(fields) = v else {
             return Err(expected(path, "object", v));
@@ -628,14 +476,6 @@ impl Unsupported<'_> {
         })
     }
 
-    /// Report `"features.<name>"` when the `features` list lacks `name` (or there is none).
-    fn feature(&mut self, name: &str) {
-        if !self.list("features").is_some_and(|f| f.contains(&name)) {
-            self.push(format!("features.{name}"));
-        }
-    }
-
-    /// The elements of an array-valued key (absent or `null` = none).
     fn array<'v>(&self, path: &str, v: Option<&'v Value>) -> Result<&'v [Value], String> {
         match v {
             None | Some(Value::Null) => Ok(&[]),
@@ -644,33 +484,31 @@ impl Unsupported<'_> {
         }
     }
 
-    /// Report every operator called in a query string (an identifier right before `(`, at
-    /// any nesting: `occurs(K.where(..))` calls `occurs` and `where`) that `query_ops` lacks.
     fn query_ops(&mut self, q: Option<&Value>) {
         let Some(Value::Str(q)) = q else { return };
         let ops = self.list("query_ops");
-        let mut found = Vec::new();
         let b = q.as_bytes();
-        let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut found = Vec::new();
         for (i, &c) in b.iter().enumerate() {
             if c != b'(' {
                 continue;
             }
-            let mut end = i;
-            while end > 0 && b[end - 1].is_ascii_whitespace() {
-                end -= 1;
-            }
-            let mut start = end;
-            while start > 0 && is_ident(b[start - 1]) {
-                start -= 1;
-            }
+            let end = b[..i]
+                .iter()
+                .rposition(|x| !x.is_ascii_whitespace())
+                .map_or(0, |p| p + 1);
+            let start = b[..end]
+                .iter()
+                .rposition(|x| !(x.is_ascii_alphanumeric() || *x == b'_'))
+                .map_or(0, |p| p + 1);
             if start == end {
                 continue;
             }
-            let op = &q[start..end];
             match ops {
                 None => found.push("query_ops".to_string()),
-                Some(ops) if !ops.contains(&op) => found.push(format!("query_ops.{op}")),
+                Some(ops) if !ops.contains(&&q[start..end]) => {
+                    found.push(format!("query_ops.{}", &q[start..end]))
+                }
                 Some(_) => {}
             }
         }
@@ -681,19 +519,16 @@ impl Unsupported<'_> {
 }
 
 impl ProjectSpec {
-    /// Check names, queries and that every pattern refers to a declared kind and field.
-    ///
-    /// # Errors
-    /// The first problem found.
     pub fn validate(&self) -> Result<(), crate::SchemaError> {
-        fn err(f: &str, m: impl Into<String>) -> crate::SchemaError {
-            crate::SchemaError::new("spec", f, m.into())
-        }
+        let err = |f: &str, m: String| crate::SchemaError::new("spec", f, m);
         if self.project.is_empty() || self.model.is_empty() {
-            return Err(err("project", "project and model are required"));
+            return Err(err("project", "project and model are required".into()));
         }
         if self.outcomes.is_empty() && self.acts.is_empty() && self.ranks.is_empty() {
-            return Err(err("outcomes", "declare at least one outcome, act or rank"));
+            return Err(err(
+                "outcomes",
+                "declare at least one outcome, act or rank".into(),
+            ));
         }
         let field = |name: &str| self.events.fields.iter().find(|f| f.name == name);
         let typed = |name: &str, ty: FieldType| field(name).is_some_and(|f| f.ty == ty);
@@ -703,41 +538,38 @@ impl ProjectSpec {
                 .check_query(q)
                 .map_err(|m| err(&format!("{ctx}[{name}]"), m))
         };
-        // Non-empty choices that are variants of a category field.
         let check_choices = |act: &str, f: &str, choices: &[String]| {
             let ok = !choices.is_empty()
                 && field(f).is_some_and(|fs| {
                     fs.ty == FieldType::Category && choices.iter().all(|c| fs.variants.contains(c))
                 });
-            if ok {
-                Ok(())
-            } else {
-                Err(err(
+            ok.then_some(()).ok_or_else(|| {
+                err(
                     "acts",
                     format!("`{act}` choices must be variants of category field `{f}`"),
-                ))
-            }
+                )
+            })
         };
-        let mut names: Vec<&str> = Vec::new();
+        let mut names = Vec::new();
         for o in &self.outcomes {
             let q = check_query("outcomes", &o.name, &o.query)?;
+            let bad = |m: String| err(&format!("outcomes[{}]", o.name), m);
             let qs = &o.quantiles;
-            let bad = |m: &str| err(&format!("outcomes[{}]", o.name), m);
             if !qs.is_empty() && q.value_type() != ValueType::Number {
-                return Err(bad("quantiles need a number outcome"));
+                return Err(bad("quantiles need a number outcome".into()));
             }
             if qs.iter().any(|q| !(*q > 0.0 && *q < 1.0)) || qs.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(bad("quantiles must be in (0, 1) and strictly increasing"));
+                return Err(bad(
+                    "quantiles must be in (0, 1) and strictly increasing".into()
+                ));
             }
             if o.scope == Some(Scope::Entity) {
-                return Err(bad("scope `entity` is the default: omit it"));
+                return Err(bad("scope `entity` is the default: omit it".into()));
             }
-            if let Some(l) = &o.live {
-                if !typed(l, FieldType::Number) {
-                    return Err(bad(&format!("live field `{l}` must be a number field")));
-                }
+            if let Some(l) = o.live.as_deref().filter(|l| !typed(l, FieldType::Number)) {
+                return Err(bad(format!("live field `{l}` must be a number field")));
             }
-            names.push(&o.name);
+            names.push(o.name.as_str());
         }
         for a in &self.acts {
             check_query("acts", &a.name, &a.reward)?;
@@ -745,28 +577,30 @@ impl ProjectSpec {
             if a.factors.is_empty() {
                 check_choices(&a.name, &a.field, &a.choices)?;
             } else if !a.choices.is_empty() || !a.field.is_empty() {
-                let n = &a.name;
                 return Err(err(
                     "acts",
-                    format!("`{n}`: a factored act has no top-level field/choices"),
+                    format!(
+                        "`{}`: a factored act has no top-level field/choices",
+                        a.name
+                    ),
                 ));
             } else {
                 for f in &a.factors {
                     check_choices(&a.name, &f.field, &f.choices)?;
-                    if let Some(p) = &f.propensity {
-                        if !typed(p, FieldType::Number) {
-                            return Err(err(
-                                "acts",
-                                format!(
-                                    "`{}`: factor `{}` propensity field `{p}` must be a number \
-                                     field",
-                                    a.name, f.field
-                                ),
-                            ));
-                        }
+                    if let Some(p) = f
+                        .propensity
+                        .as_deref()
+                        .filter(|p| !typed(p, FieldType::Number))
+                    {
+                        return Err(err(
+                            "acts",
+                            format!(
+                                "`{}`: factor `{}` propensity field `{p}` must be a number field",
+                                a.name, f.field
+                            ),
+                        ));
                     }
                 }
-                // The joint choice is one mixed-radix `u32` index (MAX_JOINT_CHOICES).
                 if a.joint_choices().is_none_or(|n| n > MAX_JOINT_CHOICES) {
                     return Err(err(
                         "acts",
@@ -785,14 +619,12 @@ impl ProjectSpec {
             check_kind("ranks", &r.candidate)?;
             check_query("ranks", &r.name, &r.relevance)?;
             let bad = |m: String| err(&format!("ranks[{}]", r.name), m);
-            if let Some(c) = &r.chosen {
-                if !typed(c, FieldType::Bool) {
-                    return Err(bad(format!("chosen field `{c}` must be a bool field")));
-                }
+            if let Some(c) = r.chosen.as_deref().filter(|c| !typed(c, FieldType::Bool)) {
+                return Err(bad(format!("chosen field `{c}` must be a bool field")));
             }
             if let Some(p) = &r.propensity {
                 if r.chosen.is_none() {
-                    return Err(bad("propensity needs a chosen field".to_string()));
+                    return Err(bad("propensity needs a chosen field".into()));
                 }
                 if !typed(p, FieldType::Number) {
                     return Err(bad(format!(
@@ -803,17 +635,26 @@ impl ProjectSpec {
             names.push(&r.name);
         }
         if let Some(sim) = &self.simulator {
-            let bad = |m: &str| err("simulator", m);
             if sim.name.is_empty() {
-                return Err(bad("a simulator needs a name"));
+                return Err(err("simulator", "a simulator needs a name".into()));
             }
             if self.acts.is_empty() {
-                return Err(bad("a simulator responds to acts: declare at least one"));
+                return Err(err(
+                    "simulator",
+                    "a simulator responds to acts: declare at least one".into(),
+                ));
             }
-            let mut terms: Vec<&str> = sim.reward_terms.iter().map(String::as_str).collect();
-            terms.extend(sim.curriculum.iter().map(|p| p.name.as_str()));
+            let terms: Vec<&str> = sim
+                .reward_terms
+                .iter()
+                .map(String::as_str)
+                .chain(sim.curriculum.iter().map(|p| p.name.as_str()))
+                .collect();
             if terms.iter().any(|t| t.is_empty()) || has_dups(&terms) {
-                return Err(bad("reward terms and parameters need unique names"));
+                return Err(err(
+                    "simulator",
+                    "reward terms and parameters need unique names".into(),
+                ));
             }
             if let Some(p) = sim
                 .curriculum
@@ -829,52 +670,50 @@ impl ProjectSpec {
         if has_dups(&names) {
             return Err(err(
                 "outcomes",
-                "outcome, act and rank names must be unique",
+                "outcome, act and rank names must be unique".into(),
             ));
         }
-        if let Some(e) = self.explore_eps {
-            if !(0.0..=1.0).contains(&e) {
-                return Err(err("explore_eps", format!("{e} is not in 0..=1")));
-            }
+        if let Some(e) = self.explore_eps.filter(|e| !(0.0..=1.0).contains(e)) {
+            return Err(err("explore_eps", format!("{e} is not in 0..=1")));
         }
         if let Some(r) = &self.rows {
-            let mut keys: Vec<&str> = r.entities.iter().map(String::as_str).collect();
-            keys.extend(r.group.as_deref());
-            let reserved =
-                |k: &str| k.is_empty() || k == "kind" || k == "ts_ms" || field(k).is_some();
-            if r.entities.is_empty() || keys.iter().any(|k| reserved(k)) || has_dups(&keys) {
+            let keys: Vec<&str> = r
+                .entities
+                .iter()
+                .map(String::as_str)
+                .chain(r.group.as_deref())
+                .collect();
+            let bad_key =
+                |k: &&str| k.is_empty() || *k == "kind" || *k == "ts_ms" || field(k).is_some();
+            if r.entities.is_empty() || keys.iter().any(bad_key) || has_dups(&keys) {
                 return Err(err(
                     "rows",
-                    "entity and group keys: at least one entity, unique, non-empty, not `kind`, \
-                     `ts_ms` or a field name",
+                    "entity and group keys: at least one entity, unique, non-empty, not `kind`, `ts_ms` or a field name"
+                        .into(),
                 ));
             }
         }
-        match self
+        if let Some(f) = self
             .events
             .fields
             .iter()
             .find(|f| f.target_only == Some(false))
         {
-            Some(f) => Err(err(
+            return Err(err(
                 "events",
                 format!(
                     "field `{}`: target_only false is the default: omit it",
                     f.name
                 ),
-            )),
-            None => Ok(()),
+            ));
         }
+        Ok(())
     }
 
-    /// The capability manifest Watt shows for this spec: one shadow capability per head, the
-    /// first primary, scored by its derived metric. Arming stays the project's product code
-    /// (`OpsCapability`), never the spec.
     #[must_use]
     pub fn manifest(&self, sdk_version: &str) -> crate::control::CapabilityManifest {
         use crate::control::{CapabilityEntry, CapabilityManifest, CapabilityMode, Direction};
-        // (kind, derived metric, anchor) of a head.
-        let head = |name: &str| -> (&'static str, &'static str, f64) {
+        let head = |name: &str| {
             if let Some(o) = self.outcomes.iter().find(|o| o.name == name) {
                 return match Query::parse(&o.query).map(|q| q.value_type()) {
                     Ok(ValueType::Number) => ("outcome", derived_metric(ValueType::Number), 0.0),
@@ -916,7 +755,6 @@ impl ProjectSpec {
         }
     }
 
-    /// Head order of the model: outcomes, then acts, then ranks, as declared.
     #[must_use]
     pub fn head_names(&self) -> Vec<&str> {
         self.outcomes
@@ -927,10 +765,6 @@ impl ProjectSpec {
             .collect()
     }
 
-    /// Whether a trainer can imitate the logged policy of an act (the act teacher,
-    /// [`crate::score::TEACHER_ACT`]): some act's choice (or factor choice) has its
-    /// `p_<choice>` field on the events. The planner then sweeps teacher on/off
-    /// (`meta::PlanInputs::act_teacher`).
     #[must_use]
     pub fn has_act_teacher(&self) -> bool {
         self.acts.iter().flat_map(ActDef::all_choices).any(|c| {
@@ -939,101 +773,86 @@ impl ProjectSpec {
         })
     }
 
-    /// Label fields that are model inputs but should be target-only ([`FieldSpec::target_only`],
-    /// `#[watt(target)]`): a rank's `chosen`, an act's or rank's `propensity`, and an act's
-    /// logged-policy `p_<choice>` fields (snake_case of each choice). Advisory: one message per
-    /// field; empty = clean. (An act's own choice field is covered by the act mask.)
     #[must_use]
     pub fn target_warnings(&self) -> Vec<String> {
-        let mut wanted: Vec<(String, String)> = Vec::new();
-        for a in &self.acts {
-            if let Some(p) = &a.propensity {
-                wanted.push((p.clone(), format!("act `{}` propensity", a.name)));
-            }
-            for f in &a.factors {
-                if let Some(p) = &f.propensity {
-                    wanted.push((p.clone(), format!("act `{}` factor propensity", a.name)));
-                }
-            }
-            for c in a.all_choices() {
-                let p = format!("p_{}", snake_case(c));
-                wanted.push((p, format!("act `{}` logged policy output", a.name)));
-            }
-        }
-        for r in &self.ranks {
-            let fields = [(&r.chosen, "chosen"), (&r.propensity, "propensity")];
-            for (f, what) in fields {
-                if let Some(f) = f {
-                    wanted.push((f.clone(), format!("rank `{}` {what}", r.name)));
-                }
-            }
-        }
         let mut out = Vec::new();
-        for (name, why) in wanted {
-            let input = self
+        let mut check = |name: &str, why: String| {
+            if self
                 .events
                 .fields
                 .iter()
-                .any(|f| f.name == name && !f.is_target());
-            let msg = format!("field `{name}` ({why}) is a model input: mark it #[watt(target)]");
-            if input && !out.contains(&msg) {
-                out.push(msg);
+                .any(|f| f.name == name && !f.is_target())
+            {
+                let msg =
+                    format!("field `{name}` ({why}) is a model input: mark it #[watt(target)]");
+                if !out.contains(&msg) {
+                    out.push(msg);
+                }
+            }
+        };
+        for a in &self.acts {
+            if let Some(p) = &a.propensity {
+                check(p, format!("act `{}` propensity", a.name));
+            }
+            for f in &a.factors {
+                if let Some(p) = &f.propensity {
+                    check(p, format!("act `{}` factor propensity", a.name));
+                }
+            }
+            for c in a.all_choices() {
+                check(
+                    &format!("p_{}", snake_case(c)),
+                    format!("act `{}` logged policy output", a.name),
+                );
+            }
+        }
+        for r in &self.ranks {
+            for (f, what) in [(&r.chosen, "chosen"), (&r.propensity, "propensity")] {
+                if let Some(f) = f {
+                    check(f, format!("rank `{}` {what}", r.name));
+                }
             }
         }
         out
     }
 
-    /// Content id of the spec (`fnv1a` of its canonical JSON, hex).
     #[must_use]
     pub fn version_id(&self) -> String {
         format!("{:016x}", crate::hash::fnv1a_64(self.to_json().as_bytes()))
     }
 }
 
-/// Which champion head serves each head of a candidate spec, for rescoring the champion when
-/// the head set changed (`watt-rl try --drop-head` / `--add-outcome`, a sync that adds or drops
-/// an outcome). Built by [`head_map`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadMap {
-    /// Per candidate head ([`ProjectSpec::head_names`] order): the champion's head index (in
-    /// its own `head_names` order) with the same name, the same kind (outcome / act / rank) and
-    /// the same type; `None` = a new head (no champion score).
     pub shared: Vec<Option<usize>>,
-    /// Candidate heads with `shared == None`, in candidate order.
     pub added: Vec<String>,
-    /// Champion heads the candidate does not share, in champion order: removed, or kept by
-    /// name with a changed kind, value type or act choices (such a head is in `added` too).
     pub dropped: Vec<String>,
 }
 
 impl HeadMap {
-    /// Same head set: every candidate head shared and nothing dropped.
     #[must_use]
     pub fn unchanged(&self) -> bool {
         self.added.is_empty() && self.dropped.is_empty()
     }
 }
 
-/// A head's identity for [`head_map`]: what must match for the champion's prediction to be
-/// scored on the candidate's labels. A changed query, decision kind or reward is fine (the
-/// champion is rescored on the candidate's labels); a changed value type, outcome scope,
-/// choice set or rank `chosen` field is not (each is a different estimand).
 #[derive(Debug, PartialEq, Eq)]
 enum HeadSig<'a> {
-    /// Value type (`None`: the query does not parse, never shared) and stream: a changed
-    /// scope is another estimand (the entity's future vs the fleet's).
     Outcome(Option<ValueType>, Scope),
-    /// Single-discrete: one choice list; factored: one per factor.
     Act(Vec<&'a [String]>),
-    /// The rank's `chosen` field.
     Rank(Option<&'a str>),
 }
 
 impl ProjectSpec {
     fn head_sigs(&self) -> Vec<(&str, HeadSig<'_>)> {
         let outcomes = self.outcomes.iter().map(|o| {
-            let t = Query::parse(&o.query).ok().map(|q| q.value_type());
-            (o.name.as_str(), HeadSig::Outcome(t, o.stream()))
+            (
+                o.name.as_str(),
+                HeadSig::Outcome(
+                    Query::parse(&o.query).ok().map(|q| q.value_type()),
+                    o.stream(),
+                ),
+            )
         });
         let acts = self.acts.iter().map(|a| {
             let c = if a.factors.is_empty() {
@@ -1051,17 +870,16 @@ impl ProjectSpec {
     }
 }
 
-/// Map `candidate`'s heads onto `champion`'s (see [`HeadMap`]): a head is shared when the
-/// champion has a head of the same name and kind whose value type and scope (outcomes),
-/// choices (acts, per factor) or `chosen` field (ranks) are the same.
 #[must_use]
 pub fn head_map(champion: &ProjectSpec, candidate: &ProjectSpec) -> HeadMap {
-    let old = champion.head_sigs();
-    let new = candidate.head_sigs();
-    let ok = |s: &HeadSig<'_>| !matches!(s, HeadSig::Outcome(None, _));
+    let (old, new) = (champion.head_sigs(), candidate.head_sigs());
     let shared: Vec<Option<usize>> = new
         .iter()
-        .map(|(n, s)| old.iter().position(|(m, t)| m == n && t == s && ok(s)))
+        .map(|(n, s)| {
+            (!matches!(s, HeadSig::Outcome(None, _)))
+                .then(|| old.iter().position(|(m, t)| m == n && t == s))
+                .flatten()
+        })
         .collect();
     let added = new
         .iter()
@@ -1082,78 +900,43 @@ pub fn head_map(champion: &ProjectSpec, candidate: &ProjectSpec) -> HeadMap {
     }
 }
 
-/// Derived lockbox metric of an outcome (higher is better for all of them).
 #[must_use]
 pub const fn derived_metric(t: ValueType) -> &'static str {
     match t {
         ValueType::Bool => "roc_auc",
-        // Scored as negative MAE so every metric is higher-is-better.
         ValueType::Number => "neg_mae",
     }
 }
 
 wire_object! {
-    /// One outcome's lockbox result in a job's `eval.json`.
     #[derive(Default)]
     pub struct OutcomeEval ("eval.outcome") {
         name: String,
-        /// [`derived_metric`] (higher is better).
         metric: String,
-        /// Labelled lockbox rows scored.
         rows: u64,
-        /// Positive labels among `rows` (bool heads).
         positives: Option<u64>,
         candidate: f64,
-        /// The champion rescored on the same rows.
         champion: Option<f64>,
-        /// The live decision path (hand rules / recorded actions) on the same rows.
         live: Option<f64>,
-        /// Per-block evidence (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`], [`RollingOrigin`]):
-        /// this head scored on each evidence block after the eval's lineage cutoff
-        /// ([`JobEval::lineage_cutoff_ms`]), oldest first: the evidence [`decide`] judges.
-        /// Empty (omitted) = not computed: no paired evidence on the head.
         origins: Vec<RollingOrigin>,
-        /// Act heads: the candidate's effective sample size `(Σw)² / Σw²` over the scored rows,
-        /// one per factor (a plain act: one entry), [`ImportanceSums::ess`]. Empty (omitted) =
-        /// not an act head.
         ess: Vec<f64>,
-        /// Act heads: the candidate's support, the share of its choices the logging policy
-        /// gave positive probability (`docs/FACTOR_DOWN.md` §2), one per factor,
-        /// [`ImportanceSums::support`]. Empty (omitted) = not an act head.
         support: Vec<f64>,
-        /// The constant (marginal) predictor's score on the same lockbox rows, by the head's
-        /// own metric ([`crate::score::marginal_score`], after the same champion-training
-        /// exclusion as `candidate`): the ledger's `baseline` (a first model's anchor).
-        /// `None` (omitted) = no marginal score (`marginal_score` is `None`).
         marginal: Option<f64>,
     }
 }
 
 wire_object! {
-    /// The importance-sampling sums of one scorer's SNIPS estimate over a set of logged
-    /// decisions (one factor of an act; [`crate::score::act_sums`],
-    /// [`crate::score::factored_sums`]), `w = [choice == logged] / propensity`. Sums, not
-    /// ratios, so [`crate::rolling`] pools blocks exactly (the SNIPS value of a block union is
-    /// `Σ swr / Σ sw`).
     #[derive(Default)]
     pub struct ImportanceSums ("eval.importance_sums") {
-        /// Decisions judged (`w` defined: a usable propensity).
         n: u64,
-        /// `Σ w`.
         sw: f64,
-        /// `Σ w²`.
         sw2: f64,
-        /// `Σ w·r`.
         swr: f64,
-        /// Decisions where the scorer's choice had zero logging probability: the logged choice
-        /// differs and its propensity is `1` (the logger was deterministic there). The value of
-        /// those choices is not identified by the log.
         unsupported: u64,
     }
 }
 
 impl ImportanceSums {
-    /// Kish effective sample size `(Σw)² / Σw²`; `0` without a matched decision.
     #[must_use]
     pub fn ess(&self) -> f64 {
         if self.sw2 > 0.0 {
@@ -1163,14 +946,11 @@ impl ImportanceSums {
         }
     }
 
-    /// The share of the scorer's choices with positive logging probability,
-    /// `1 - unsupported / n`; `NaN` with no decision.
     #[must_use]
     pub fn support(&self) -> f64 {
         1.0 - self.unsupported as f64 / self.n as f64
     }
 
-    /// Field-wise sum (pooling decisions).
     #[must_use]
     pub fn add(&self, o: &Self) -> Self {
         Self {
@@ -1184,66 +964,22 @@ impl ImportanceSums {
 }
 
 wire_object! {
-    /// One head's scores on one evidence block (`docs/FACTOR_DOWN.md` §2, score-before-train:
-    /// every model here trained only on rows before the eval's lineage cutoff, and this block
-    /// lies after it). The unit [`decide`] pairs.
-    ///
-    /// Contract for the eval writer:
-    /// - Blocks: [`crate::rolling::evidence_blocks`] of the head's labelled rows strictly after
-    ///   `max(lineage_cutoff_ms, champion_cutoff_ms)`, contiguous in time (`n`: the head's rows
-    ///   after the cutoff). Any head but a bool one: `⌊√n⌋` labelled rows each. A bool head
-    ///   (ROC-AUC): `min(⌊√n⌋, n_minority)` blocks of `⌊n / blocks⌋` rows (`n_minority`: the
-    ///   rarer class's rows among the `n`; pass each row's class to `evidence_blocks`), so
-    ///   each block expects both classes. Timestamps never split; a short remainder joins the
-    ///   last block. `watt_rl_sdk::block_labels` cuts the labels per block; one entry per
-    ///   block, oldest first, `origin_ms` = the block start.
-    /// - Scores: the head's own metric ([`derived_metric`], the same function as the
-    ///   aggregate `OutcomeEval` scores) over the labelled rows in the block only, for the
-    ///   candidate, the champion and the live path on the same rows (paired).
-    /// - A block with no finite candidate score is omitted. `champion` / `live` are `None`
-    ///   where that scorer has no finite score in the block.
-    /// - A block whose labels cannot rank models is omitted
-    ///   ([`crate::score::ranks_models`]: on a bool head (ROC-AUC), a block whose labelled
-    ///   rows hold one class; every model scores `0.5` there, a zero delta with no evidence).
-    ///   It is no paired unit; the other blocks keep their cut (never merged into a
-    ///   neighbour). Rare with the bool sizing above, but it still occurs. `watt_rl_sdk::block_labels` returns only the blocks to emit. [`decide`]
-    ///   cannot tell such a block from an entry (it carries no class counts), so the writer
-    ///   must drop it.
-    /// - Act heads (plain and factored): also `candidate_is` / `champion_is` / `live_is` and
-    ///   `reward_min` / `reward_max` on every entry, from the block's labels
-    ///   (`watt_rl_sdk::act_sums_by_head`, `live_act_sums`, `act_reward_range`). [`decide`]
-    ///   then pools the blocks into one SNIPS with its own variance and bounds the choices
-    ///   the logger never made ([`crate::rolling`]); an act head missing a scorer's sums on a
-    ///   block where it is scored is not judged.
     #[derive(Default)]
     pub struct RollingOrigin ("eval.rolling_origin") {
-        /// Window start (inclusive), ms since the epoch.
         origin_ms: i64,
-        /// Labelled rows of the head in the window.
         rows: u64,
         candidate: f64,
         champion: Option<f64>,
         live: Option<f64>,
-        /// Act heads: the candidate's [`ImportanceSums`] on the block's decisions, one per
-        /// factor (a plain act: one). With them [`decide`] judges the pooled SNIPS delta
-        /// ([`crate::rolling`] module docs) instead of the per-block ratios. Empty (omitted) =
-        /// not an act head.
         candidate_is: Vec<ImportanceSums>,
-        /// The champion's, as `candidate_is` (empty where `champion` is `None`).
         champion_is: Vec<ImportanceSums>,
-        /// The live path's (the logging policy: every weight `1`, so `sw = sw2 = n`,
-        /// `swr = Σ r`), one entry.
         live_is: Vec<ImportanceSums>,
-        /// Act heads: the smallest and largest reward among the block's judged decisions. They
-        /// bound the value of unsupported choices ([`ImportanceSums::unsupported`]).
         reward_min: Option<f64>,
         reward_max: Option<f64>,
     }
 }
 
 wire_object! {
-    /// What the eval stage of a Watt training job writes (`eval.json`); Mission Control writes
-    /// the job's ledger rows and decides from it.
     pub struct JobEval ("eval.job") {
         schema: u32,
         project: String,
@@ -1253,47 +989,19 @@ wire_object! {
         spec_version: String,
         dataset_version: String,
         seed: u64,
-        /// Recorded before the lockbox was released (invariant 4).
         model_sha256: String,
         champion_sha256: Option<String>,
         lockbox_version_id: String,
         outcomes: Vec<OutcomeEval>,
-        /// Top confident-disagreement rows (`watt-rl audit`), an R2 artifact.
         disagreements: Option<crate::control::ArtifactRef>,
-        /// For the meta-optimizer's ledger rows.
         hardware: Option<String>,
         gpu_minutes: Option<f64>,
         curve: Vec<crate::control::CurvePoint>,
-        /// The packed candidate this eval scores (`job_eval-<name>.json`; `eval-<name>.json` is
-        /// its training summary); `None` (omitted) for a single-model job.
         candidate: Option<String>,
-        /// The auxiliary training target, if any: [`crate::score::TEACHER_LIVE`] when the
-        /// trainer imitated the outcomes' live baselines early in training
-        /// ([`crate::score::live_targets`]). A training target only: eval and [`decide`] are
-        /// unchanged. Omitted when unset.
         teacher: Option<String>,
-        /// The champion's training cutoff: it trained (train + val) on exactly the records with
-        /// `ts_ms <` this, so every head of this eval (champion, candidate and live alike) is
-        /// scored only on lockbox rows with `ts_ms >=` it (`watt_rl_sdk::exclude_champion_training`).
-        /// Source: the champion's promoted ledger row's `lockbox` →
-        /// `LockboxManifest::lockbox_from_ms` (else that row's `ts_ms`, an upper bound).
-        /// `None` (omitted) = no champion, or no cutoff known.
         champion_cutoff_ms: Option<i64>,
-        /// The champion's own head names (from the spec it trained on: its manifest's
-        /// `spec_version`). [`decide`] tells a head-set migration (no name in common: judged
-        /// vs live) from a champion that shares heads but came back unscored (no paired
-        /// evidence, never a win) by name, never by whether a score came back. `None`
-        /// (omitted) with a champion and no champion score anywhere is unscorable too.
         champion_heads: Option<Vec<String>>,
-        /// The rolling-origin lineage cutoff ([`crate::rolling::lineage_cutoff_ms`]): the max
-        /// training cutoff over the candidate, its teachers and its champion, inherited through
-        /// their teachers and champions. Every [`OutcomeEval::origins`] window starts at or
-        /// after it. `None` (omitted) = not computed.
         lineage_cutoff_ms: Option<i64>,
-        /// The model identity (a model name or champion sha256) of the teacher the candidate
-        /// distilled from, if any ([`Self::teacher`] is the training target, e.g. `live`, not a
-        /// model): a lineage parent for [`crate::rolling::lineage_cutoff_ms`]. Omitted when
-        /// unset.
         teacher_model: Option<String>,
     }
 }
@@ -1301,13 +1009,11 @@ wire_object! {
 wire_enum! {
     pub enum DecisionKind {
         Promote = "promote",
-        /// Beats everywhere but a confidence bound is not yet positive.
         Hold = "hold",
         Reject = "reject",
     }
 }
 
-/// [`decide`]'s verdict with one reason per failing outcome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
     pub kind: DecisionKind,
@@ -1315,21 +1021,17 @@ pub struct Decision {
 }
 
 wire_object! {
-    /// One lockbox row the candidate gets confidently wrong.
     pub struct DisagreementRow ("eval.disagreement") {
-        /// The tape record: `<shard key>#<record index>`.
         event_ref: String,
         entity: u64,
         ts_ms: i64,
         label: f64,
-        /// The candidate's prediction (probability, value or choice score) for the label.
         score: f64,
         confidence: f64,
     }
 }
 
 wire_object! {
-    /// One head's top disagreements, worst first ([`top_disagreements`]).
     pub struct EvalDisagreements ("eval.disagreements") {
         head: String,
         rows: Vec<DisagreementRow>,
@@ -1337,20 +1039,16 @@ wire_object! {
 }
 
 wire_object! {
-    /// The R2 artifact next to `eval.json` that [`JobEval::disagreements`] points at.
     pub struct JobDisagreements ("eval.job_disagreements") {
         schema: u32,
         job_id: String,
         heads: Vec<EvalDisagreements>,
-        /// The packed candidate (`disagreements-<name>.json`); omitted for a single model.
         candidate: Option<String>,
     }
 }
 
-/// Most rows [`top_disagreements`] keeps per head.
 pub const MAX_DISAGREEMENTS: usize = 200;
 
-/// `|score - label| * confidence`, the disagreement rank (non-finite ranks last).
 #[must_use]
 pub fn disagreement(r: &DisagreementRow) -> f64 {
     let d = (r.score - r.label).abs() * r.confidence;
@@ -1361,8 +1059,6 @@ pub fn disagreement(r: &DisagreementRow) -> f64 {
     }
 }
 
-/// The top `n` (at most [`MAX_DISAGREEMENTS`]) rows of `head` by [`disagreement`], worst first;
-/// ties keep lockbox order. What `watt-train eval` writes and `watt-rl audit` reads.
 #[must_use]
 pub fn top_disagreements(
     head: &str,
@@ -1379,19 +1075,9 @@ pub fn top_disagreements(
 
 pub use crate::rolling::{decide, one_promotion_per_sweep};
 
-/// The reason a sweep's runner-up carries ([`one_promotion_per_sweep`]).
 pub const SWEEP_RUNNER_UP_REASON: &str = "a better candidate of the same sweep promoted";
-
-/// [`bootstrap`]'s reason on the promoted ledger row.
 pub const BOOTSTRAP_REASON: &str = "bootstrap: first champion (no incumbent)";
 
-/// The single exception to "only the lockbox promotes" (and still lockbox-scored): a project
-/// with **no champion yet** seeds Gen 1 from its eval'd candidates. Returns the index into
-/// `evals` of the one with the highest primary-head (the spec's first outcome) lockbox score,
-/// among those with a finite primary score, and a Promote decision
-/// with [`BOOTSTRAP_REASON`] for MC to ledger. Ties go to the smaller `job_id`. `None` when any
-/// eval carries a champion (Gen 2+ is [`decide`]'s strict beat) or nothing qualifies.
-/// Capabilities stay shadow: this picks the champion, it never flips a capability live.
 #[must_use]
 pub fn bootstrap(evals: &[JobEval]) -> Option<(usize, Decision)> {
     if evals
@@ -1400,14 +1086,15 @@ pub fn bootstrap(evals: &[JobEval]) -> Option<(usize, Decision)> {
     {
         return None;
     }
-    let primary = |e: &JobEval| {
-        let p = e.outcomes.first()?;
-        p.candidate.is_finite().then_some(p.candidate)
-    };
     let best = evals
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| Some((i, primary(e)?)))
+        .filter_map(|(i, e)| {
+            e.outcomes
+                .first()
+                .filter(|p| p.candidate.is_finite())
+                .map(|p| (i, p.candidate))
+        })
         .max_by(|(i, a), (j, b)| {
             a.total_cmp(b)
                 .then_with(|| evals[*j].job_id.cmp(&evals[*i].job_id))

@@ -1,103 +1,18 @@
-//! One evaluation invariant (`docs/FACTOR_DOWN.md` §2): the promotion rule [`decide`]
-//! (re-exported as `crate::spec::decide`).
-//!
-//! **Score-before-train, block evidence.** A model is scored only on rows after its lineage
-//! cutoff ([`lineage_cutoff_ms`]: the max training cutoff over itself, its teachers and its
-//! champion, inherited through theirs), per evidence block: the head's labelled lockbox rows
-//! after the cutoff in contiguous time blocks of `⌊√n⌋` rows, on a bool head
-//! `min(⌊√n⌋, n_minority)` equal blocks so each expects both classes ([`evidence_blocks`],
-//! [`RollingOrigin`]).
-//!
-//! **One decision rule** ([`decide`]). Per head the bar is every scorable incumbent, each
-//! judged on its own: the champion on a head it has, live wherever live is scored, so live alone
-//! on a head the champion lacks (a head-set migration), nothing without either (bootstrap: an
-//! empty bar). The evidence against one incumbent is the paired per-origin delta
-//! `candidate - incumbent` over the origins where both are scored. A head wins iff the posterior
-//! expected paired improvement is `> 0` against every incumbent (the binding one: the smallest);
-//! it loses on `<= 0` against any. Never a per-origin `max(champion, live)`: the max of two noisy
-//! estimates biases the bar upward. Promote iff a judged head wins and none loses (and, when the
-//! champion shares heads, one of those wins). No floor, cap or p-threshold: a head too thin for
-//! a proper posterior against an incumbent neither wins nor loses.
-//!
-//! **The posterior.** Normal deltas with unknown mean and variance under the Jeffreys prior
-//! `p(μ, σ) ∝ 1/σ` (no prior constant: it is the scale-invariant reference prior, so a metric's
-//! units do not matter). The marginal posterior of the mean delta is Student-t with `n - 1`
-//! degrees of freedom, centre `mean(d)`, scale `sd(d)/√n`. It is proper only with `n ≥ 2`
-//! deltas that are not all equal, and has a mean only with `n ≥ 3`; otherwise the head has no
-//! evidence. Zero-variance deltas (a constant lockbox: every model scores the same) are
-//! improper, so "no win" falls out instead of an off-mode rule. A block whose labels cannot
-//! rank models (one class on a bool head's ROC-AUC) is no unit at all: its writer omits it
-//! ([`crate::score::ranks_models`], [`RollingOrigin`]), so it adds no zero delta. Chosen over a
-//! Bayesian bootstrap because the bootstrap's posterior mean exists at `n = 1`: one origin
-//! would decide a head.
-//!
-//! **Act heads: one pooled SNIPS, its own variance, its support.** An act head's value is the
-//! self-normalised IPS (SNIPS) estimate `V = Σ w·r / Σ w`, `w = π(a_logged|x) / μ(a_logged|x)`
-//! (`crate::score::act_value`). A ratio is not additive: the mean of per-block ratios is not the
-//! ratio of the union, and a block that misses a policy's rare, heavy-weight decisions scores
-//! only the decisions it shares with the logger (the self-normaliser `Σ w` shrinks and
-//! re-scales them), so a mean of per-block SNIPS deltas leans toward the logger's value
-//! exactly when the policy's mass sits on rarely logged choices. With the per-block sums
-//! ([`crate::spec::ImportanceSums`] in `RollingOrigin::{candidate,champion,live}_is`) `decide`
-//! judges one SNIPS over all `k` blocks instead, with blocks as the paired units of its
-//! variance:
-//!
-//! - per factor `f` (a plain act has one) and scorer, `V_f = Σ_b swr_bf / Σ_b sw_bf`, and per
-//!   block the linearised (influence-function) pseudo-value
-//!   `P_bf = V_f + (swr_bf - V_f·sw_bf) / (Σ_b sw_bf / k)`; a factored act's `P_b` is the mean
-//!   over factors (`crate::score::factored_value`). The live path's weights are all `1`.
-//! - the paired delta against an incumbent is `d_b = P_b(candidate) - P_b(incumbent)`, into
-//!   the same Jeffreys posterior as every head. `mean(d) = V(candidate) - V(incumbent)`
-//!   exactly (the residuals sum to 0), and `sd(d)² / k` is the delta-method variance of the
-//!   SNIPS difference, `Σ_b (Σ_{i∈b} w_i (r_i - V) / W̄)² / k²` (`W̄ = Σ w / k`): the per-row
-//!   estimator variance `Σ w² (r - V)² / (Σ w)²` plus the between-block covariance (a
-//!   cluster-robust, random-effects variance). Nothing is tuned: low-ESS evidence (a few heavy
-//!   weights, Kish ESS `(Σw)² / Σw²`) lands in a few blocks' residuals and widens the posterior
-//!   by itself, and a block where the policy matched nothing still counts (its residual is 0).
-//!   `k ≥ 3` blocks with unequal `d_b` make it proper, as everywhere.
-//!
-//! **Support.** SNIPS identifies the value of a policy's choices only where the logger could
-//! have made them: `E_μ[w] = Σ_{a: μ(a|x) > 0} π(a|x)`. A decision whose logged propensity is
-//! `1` (the logger was deterministic there) and whose policy choice differs is a choice with
-//! no logged support ([`crate::spec::ImportanceSums::unsupported`]); a randomised decision
-//! (`propensity < 1`) supports every choice. The support of a scorer is `s = 1 - u`, `u` the
-//! unsupported share of its judged decisions. SNIPS (`w = 0` there) estimates the value on the
-//! supported share only; the rest is not identified by the log, so the policy's value is the
-//! identified set `(1 - u)·V + u·[r_min, r_max]` (`r_min`/`r_max`: the smallest and largest
-//! reward judged, `RollingOrigin::reward_min/max`; unbounded without them). The delta posterior
-//! is taken at both ends (the candidate's lower end against the incumbent's upper end, and the
-//! reverse): a **win** needs the lower posterior proper with `E[Δ] > 0`, a **loss** the upper one
-//! proper with `E[Δ] ≤ 0`; a set that straddles 0, or an unbounded one, is no evidence and the
-//! head is not judged. With full support (`u = 0`) both ends are the SNIPS delta: no change.
-//! Rows of rarely logged choices are support, not unsupported mass: their thinness shows in the
-//! ESS and the posterior's width, not in `s`.
-//!
-//! An act head (one whose blocks carry the candidate's sums) needs the sums of every scorer it
-//! is judged against on every block where that scorer is scored: a block without them leaves
-//! the head not judged, naming the scorer and the blocks ([`decide`]); never a per-block
-//! fallback. A head without sums on any block (not an act head, a rank with a logged choice) is
-//! judged on its per-block deltas.
-//!
-//! [`RollingOrigin`]: crate::spec::RollingOrigin
+//! Score-before-train block evidence and the promotion rule [`decide`].
 
 use crate::spec::{
     Decision, DecisionKind, ImportanceSums, JobEval, OutcomeEval, RollingOrigin,
     SWEEP_RUNNER_UP_REASON,
 };
 
-/// The posterior of a head's mean paired delta over its rolling origins ([`origin_posterior`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OriginPosterior {
-    /// Paired origins (deltas).
     pub origins: usize,
-    /// Posterior expected improvement `E[μ]` (= the mean delta).
     pub mean: f64,
-    /// Posterior standard deviation of `μ` (infinite at 3 origins: t with 2 degrees of freedom).
     pub sd: f64,
 }
 
-/// The Jeffreys-prior posterior of the mean of `deltas` (module docs); `None` when it is
-/// improper or has no mean (fewer than 3 finite deltas, or all equal).
+/// Jeffreys-prior posterior of the mean of `deltas`; `None` when fewer than 3 finite or zero variance.
 #[must_use]
 pub fn origin_posterior(deltas: &[f64]) -> Option<OriginPosterior> {
     let d: Vec<f64> = deltas.iter().copied().filter(|x| x.is_finite()).collect();
@@ -107,7 +22,7 @@ pub fn origin_posterior(deltas: &[f64]) -> Option<OriginPosterior> {
     }
     let nf = n as f64;
     let mean = d.iter().sum::<f64>() / nf;
-    let ss = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+    let ss: f64 = d.iter().map(|x| (x - mean).powi(2)).sum();
     if ss <= 0.0 {
         return None;
     }
@@ -124,25 +39,6 @@ pub fn origin_posterior(deltas: &[f64]) -> Option<OriginPosterior> {
     })
 }
 
-/// The evidence blocks of one head (`docs/FACTOR_DOWN.md` §2): its labelled rows strictly
-/// after `lineage_cutoff_ms` (all of them when `None`), sorted by time and cut into contiguous
-/// blocks of equal row counts. `n`: those rows.
-///
-/// - Any head but a bool one (`class: None`): `⌊√n⌋` rows per block, the standard
-///   block-bootstrap length: the block count and the rows per block both grow with the
-///   evidence, with no constant.
-/// - A bool head (ROC-AUC; `class: Some(c)`, `c[i]` the class of row `labelled_row_ts[i]`,
-///   the same length): `min(⌊√n⌋, n_minority)` blocks of `⌊n / blocks⌋` rows (`n_minority`:
-///   the rarer class's rows among the `n`), so each block expects at least one row of each
-///   class (a one-class block ranks nothing). A balanced head gets `⌊√n⌋` blocks; one class
-///   only, no blocks.
-///
-/// A block never splits rows with the same timestamp (it runs on to the last of them), and a
-/// remainder short of a block's rows joins the last block. Each block is `[start_ms, end_ms)`:
-/// `start_ms` its first row's time, `end_ms` the next block's `start_ms` (the last: its last
-/// row's time + 1), so the blocks tile time from the first row on and
-/// `watt_rl_sdk::origin_labels` with the starts cuts the labels block by block. One
-/// [`crate::spec::RollingOrigin`] per block.
 #[must_use]
 pub fn evidence_blocks(
     lineage_cutoff_ms: Option<i64>,
@@ -167,8 +63,7 @@ pub fn evidence_blocks(
             }
         }
     };
-    let mut starts: Vec<usize> = Vec::new();
-    let mut i = 0;
+    let (mut starts, mut i) = (Vec::new(), 0);
     while i < n {
         starts.push(i);
         i += k;
@@ -181,25 +76,21 @@ pub fn evidence_blocks(
     }
     (0..starts.len())
         .map(|b| {
-            let end = starts.get(b + 1).map_or(ts[n - 1] + 1, |&j| ts[j]);
-            (ts[starts[b]], end)
+            (
+                ts[starts[b]],
+                starts.get(b + 1).map_or(ts[n - 1] + 1, |&j| ts[j]),
+            )
         })
         .collect()
 }
 
-/// The rolling-origin lineage cutoff of `model`: the max training cutoff over `model` and every
-/// model reachable through `parents` (its teachers and the champion it was judged against, and
-/// theirs, transitively). `cutoff(m)`: `m`'s own training cutoff (its dataset's
-/// `lockbox_from_ms`), `None` when unknown. Cycles are visited once.
 pub fn lineage_cutoff_ms<C, P, I>(model: &str, mut cutoff: C, mut parents: P) -> Option<i64>
 where
     C: FnMut(&str) -> Option<i64>,
     P: FnMut(&str) -> I,
     I: IntoIterator<Item = String>,
 {
-    let mut seen: Vec<String> = Vec::new();
-    let mut stack = vec![model.to_string()];
-    let mut best = None;
+    let (mut seen, mut stack, mut best) = (Vec::new(), vec![model.to_string()], None);
     while let Some(m) = stack.pop() {
         if seen.contains(&m) {
             continue;
@@ -211,55 +102,38 @@ where
     best
 }
 
-/// Why a head with bounds straddling 0 is not judged.
 const OPEN: &str = "choices the logger never made leave its sign open";
 
-/// One incumbent a head must beat, and the paired per-origin deltas against it: `lower` and
-/// `upper` bound the delta (equal unless the candidate or champion made choices the logger
-/// never would: module docs, act heads).
 struct Bar {
     who: &'static str,
-    /// The head's evidence blocks (its origins), paired or not: a block where either side
-    /// has no finite score adds no delta.
     blocks: usize,
     lower: Vec<f64>,
     upper: Vec<f64>,
 }
 
-/// One scorer's per-block pooled-SNIPS pseudo-values, lower and upper (module docs, act
-/// heads): `blocks[b]` its [`ImportanceSums`] per factor in block `b` (empty: not scored
-/// there). `None` when no factor has a matched or unsupported decision.
 fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[Vec<f64>; 2]> {
     let k = blocks.len() as f64;
-    let mut out = [vec![0.0; blocks.len()], vec![0.0; blocks.len()]];
-    let mut used = 0.0;
+    let (mut out, mut used) = ([vec![0.0; blocks.len()], vec![0.0; blocks.len()]], 0.0);
     for (f, t) in factor_totals(blocks.iter().copied())
         .into_iter()
         .enumerate()
     {
-        let at = |b: &[ImportanceSums]| b.get(f).cloned().unwrap_or_default();
         if t.n == 0 {
             continue;
         }
         if t.sw <= 0.0 {
             if t.unsupported > 0 {
                 used += 1.0;
-                for x in &mut out[0] {
-                    *x += rmin;
-                }
-                for x in &mut out[1] {
-                    *x += rmax;
-                }
+                out[0].iter_mut().for_each(|x| *x += rmin);
+                out[1].iter_mut().for_each(|x| *x += rmax);
             }
             continue;
         }
         used += 1.0;
-        let (v, scale) = (t.swr / t.sw, t.sw / k);
-        let u = t.unsupported as f64 / t.n as f64;
+        let (v, scale, u) = (t.swr / t.sw, t.sw / k, t.unsupported as f64 / t.n as f64);
         for (b, sums) in blocks.iter().enumerate() {
-            let x = at(sums);
+            let x = sums.get(f).cloned().unwrap_or_default();
             let p = v + (x.swr - v * x.sw) / scale;
-            // An unsupported share `u` of the choices is worth anything in the reward range.
             let bound = |r: f64| if u > 0.0 { (1.0 - u) * p + u * r } else { p };
             out[0][b] += bound(rmin);
             out[1][b] += bound(rmax);
@@ -268,7 +142,6 @@ fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[
     (used > 0.0).then(|| out.map(|v| v.into_iter().map(|x| x / used).collect()))
 }
 
-/// The per-origin paired deltas `candidate - side` over the origins where both are scored.
 fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Option<f64>) -> Bar {
     let d: Vec<f64> = o
         .origins
@@ -283,17 +156,10 @@ fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Op
     }
 }
 
-/// A head's bar: one [`Bar`] per incumbent it must beat. The champion on a head it has
-/// (`shared`), live wherever live is scored; empty when the head has no bar at all (no
-/// champion head, no live). Each incumbent is judged on its own: a per-origin
-/// `max(champion, live)` would bias the bar upward (`E[max(X, Y)] ≥ max(E[X], E[Y])`, more so
-/// the noisier the blocks). An act head (any origin carries the candidate's [`ImportanceSums`])
-/// is judged on the pooled SNIPS (module docs), and `Err` names the scorer and blocks missing
-/// their sums; any other head per origin.
 fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Result<Vec<Bar>, String>, bool) {
     let r = &o.origins;
-    let scored = o.champion.is_some() || r.iter().any(|r| r.champion.is_some());
-    let shared = scored
+    let shared = o.champion.is_some()
+        || r.iter().any(|r| r.champion.is_some())
         || (eval.champion_sha256.is_some()
             && eval
                 .champion_heads
@@ -313,8 +179,7 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Result<Vec<Bar>, String>, bool
         (f64::NEG_INFINITY, f64::INFINITY)
     };
     let side = |f: fn(&RollingOrigin) -> &[ImportanceSums]| {
-        let b: Vec<&[ImportanceSums]> = r.iter().map(f).collect();
-        pseudo_values(&b, lo, hi)
+        pseudo_values(&r.iter().map(f).collect::<Vec<_>>(), lo, hi)
     };
     let act = r.iter().any(|x| !x.candidate_is.is_empty());
     let live_scored = o.live.is_some() || r.iter().any(|x| x.live.is_some());
@@ -370,36 +235,30 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Result<Vec<Bar>, String>, bool
     (Ok(bars), shared)
 }
 
-/// A head's verdict against its bar ([`head_bars`]).
 enum HeadVerdict {
-    /// Every incumbent's lower posterior is proper with `E[Δ] > 0`.
     Win,
-    /// A proper upper `E[Δ] <= 0` against some incumbent.
     Loss,
-    /// No loss, but some incumbent's evidence is too thin for a posterior, or its bounds
-    /// leave the sign open.
     Thin,
 }
 
-/// [`HeadVerdict`] of a head, and its evidence per incumbent for the reason: what decided first
-/// (on a loss or a win the binding incumbent, else the thin one).
 fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
-    let mut proper = Vec::new();
-    let mut thin = Vec::new();
+    let (mut proper, mut thin) = (Vec::new(), Vec::new());
     for b in bars {
         let (who, n) = (b.who, b.lower.len());
         let txt = |op: &str, p: OriginPosterior| {
-            let (m, sd, k) = (p.mean, p.sd, p.origins);
             (
-                m,
-                format!("E[Δ] {op}{m:+.4} ± {sd:.4} vs {who} over {k} origins"),
+                p.mean,
+                format!(
+                    "E[Δ] {op}{:+.4} ± {:.4} vs {who} over {} origins",
+                    p.mean, p.sd, p.origins
+                ),
             )
         };
         match (origin_posterior(&b.lower), origin_posterior(&b.upper)) {
             (Some(l), Some(u)) if l == u => proper.push(txt("", l)),
             (Some(l), Some(u)) if 0.0 < l.mean && l.mean <= u.mean => proper.push(txt("≥ ", l)),
             (l, Some(u)) if u.mean <= 0.0 && l.is_none_or(|l| l.mean <= u.mean) => {
-                proper.push(txt("≤ ", u));
+                proper.push(txt("≤ ", u))
             }
             (Some(l), Some(u)) => thin.push(format!(
                 "E[Δ] in [{:+.4}, {:+.4}] vs {who} over {n} origins: {OPEN}",
@@ -420,7 +279,6 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
         None => HeadVerdict::Thin,
     };
     let mut parts: Vec<String> = proper.into_iter().map(|(_, t)| t).collect();
-    // What decided first: the binding loss, else the thin evidence.
     if matches!(v, HeadVerdict::Loss) {
         parts.extend(thin);
     } else {
@@ -429,12 +287,11 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
     (v, parts.join(", "))
 }
 
-/// Why `deltas` (one bar's paired per-block deltas) have no posterior ([`origin_posterior`]),
-/// from the data: they don't vary, too few of the head's `blocks` carry a finite paired delta
-/// (either side unscored or non-finite there), or there are too few blocks.
 fn no_posterior(who: &str, blocks: usize, deltas: &[f64]) -> String {
-    let n = blocks.max(deltas.len());
-    let k = deltas.iter().filter(|x| x.is_finite()).count();
+    let (n, k) = (
+        blocks.max(deltas.len()),
+        deltas.iter().filter(|x| x.is_finite()).count(),
+    );
     if k >= 3 {
         format!("{n} blocks vs {who}, but their paired deltas don't vary (no posterior)")
     } else if k < n {
@@ -446,7 +303,6 @@ fn no_posterior(who: &str, blocks: usize, deltas: &[f64]) -> String {
     }
 }
 
-/// Per factor, one scorer's [`ImportanceSums`] pooled over `blocks` (each: one entry per factor).
 fn factor_totals<'a>(blocks: impl Iterator<Item = &'a [ImportanceSums]>) -> Vec<ImportanceSums> {
     let mut t: Vec<ImportanceSums> = Vec::new();
     for b in blocks {
@@ -460,8 +316,6 @@ fn factor_totals<'a>(blocks: impl Iterator<Item = &'a [ImportanceSums]>) -> Vec<
     t
 }
 
-/// An act head's candidate support statistics over its evidence blocks, for the reason:
-/// per factor ESS and support, the binding (smallest) of each.
 fn support_note(o: &OutcomeEval) -> Option<String> {
     let t = factor_totals(o.origins.iter().map(|r| r.candidate_is.as_slice()));
     let min = |f: fn(&ImportanceSums) -> f64| t.iter().map(f).fold(f64::INFINITY, f64::min);
@@ -475,18 +329,9 @@ fn support_note(o: &OutcomeEval) -> Option<String> {
     })
 }
 
-/// The evaluation invariant's verdict on `eval` (module docs), from its
-/// [`OutcomeEval::origins`]. **Promote** when no judged head loses to an incumbent, one beats
-/// every incumbent it has, and (if the champion has any of the heads) one of the champion's
-/// heads does; **Hold** when nothing loses but the evidence is not there yet (more origins
-/// accumulate it); **Reject** on a loss or a champion with no head to judge. A head with
-/// no candidate score has no paired delta (no evidence), like an unscorable incumbent. With
-/// no champion and no live score on any head the bar is empty: any finite candidate promotes
-/// (bootstrap; [`one_promotion_per_sweep`] keeps the best).
 #[must_use]
 pub fn decide(eval: &JobEval) -> Decision {
-    let mut reasons = Vec::new();
-    let mut notes = Vec::new();
+    let (mut reasons, mut notes) = (Vec::new(), Vec::new());
     let (mut wins, mut shared_wins, mut shared_heads, mut judged) = (0, 0, 0, 0);
     if eval.outcomes.is_empty() {
         reasons.push("no outcomes scored".to_string());
@@ -520,7 +365,7 @@ pub fn decide(eval: &JobEval) -> Decision {
         match v {
             HeadVerdict::Thin => notes.push(format!("{}: not judged: {why}{note}", o.name)),
             HeadVerdict::Loss => {
-                reasons.push(format!("{}: {why} is not > 0 on every bar{note}", o.name));
+                reasons.push(format!("{}: {why} is not > 0 on every bar{note}", o.name))
             }
             HeadVerdict::Win => {
                 wins += 1;
@@ -555,14 +400,10 @@ pub fn decide(eval: &JobEval) -> Decision {
     Decision { kind, reasons }
 }
 
-/// A head's standing for [`one_promotion_per_sweep`].
 #[derive(Clone, Copy)]
 enum Standing {
-    /// Judged: a proper posterior against every incumbent; the binding (smallest) `E[Δ]`.
     Judged(f64),
-    /// An empty bar (bootstrap): the mean candidate score over its origins (else its aggregate).
     Bootstrap(f64),
-    /// Not judged: some incumbent's evidence is too thin, or no candidate score.
     Unjudged,
 }
 
@@ -588,20 +429,6 @@ fn standing(e: &JobEval, o: &OutcomeEval) -> Standing {
         .map_or(Standing::Unjudged, Standing::Judged)
 }
 
-/// One promotion per sweep under [`decide`]: of the `Promote`s, the best promotes, compared
-/// head by head in spec order (the outcome order of the evals, first seen first). On each head:
-///
-/// - judged for both (a proper posterior against every incumbent): the higher binding `E[Δ]`
-///   (the smallest over its incumbents) wins;
-/// - judged for one only: that one wins iff its binding `E[Δ] > 0` (evidence of a win beats
-///   no evidence); otherwise the head is skipped;
-/// - an empty bar for both (bootstrap): the higher mean candidate score over its origins
-///   (else its aggregate score) wins;
-/// - anything else (unjudged for both, or a bar for one and none for the other): skipped.
-///
-/// A tie moves on to the next head. Only when every head ties or is skipped: the smaller
-/// `job_id`, then `candidate`. Every other `Promote` becomes `Hold` with
-/// [`crate::spec::SWEEP_RUNNER_UP_REASON`]. Returns the winner's index.
 pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
     use std::cmp::Ordering;
     let promotes: Vec<usize> = (0..evals.len().min(decisions.len()))

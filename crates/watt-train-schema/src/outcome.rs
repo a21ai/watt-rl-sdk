@@ -1,36 +1,7 @@
-//! Outcomes: declarative queries over an entity's **future** events, and the one evaluator
-//! that turns them into labels (the only label path; `watt-train` and the SDK share it).
-//!
-//! Text form (what the Rust builder writes, what `watt outcome try` takes):
-//!
-//! ```text
-//! occurs(JobBooked).within(7d)                         bool
-//! occurs(Msg.where(channel==Sms)).within(2h).count()   number
-//! value(amount).sum().over(1d)                         number (sum | mean | max | min | last)
-//! value(amount).sum().until(Close)                     window ends at the next Close
-//! occurs(Reply).between(1h,1d)                         window [t+1h, t+1d]
-//! ... .at(Inbound)                                     label only Inbound events
-//! occurs(JobBooked).within(7d).unless(Declined)        0 if a Declined is anywhere in the window
-//! occurs(Msg).where_(channel, Sms)                     the builder's filter calls also parse:
-//! occurs(Msg).where_(vip, true).where_gt(amount, 4)    `where_(f, v)`, `where_gt`, `where_lt`
-//! value(amount).on(Purchase).sum().over(1d)            sum only Purchase events' amount
-//! value(amount).where(channel==Sms).sum().over(1d)     ... or only events matching the filter
-//! ```
-//!
-//! Names may be quoted or Rust paths (`"amount"`, `Kind::Inbound`); `.over(d)` is `.within(d)`;
-//! durations are `24h` or `hours(24)`; `.quantiles(..)` (a head option) is ignored.
-//! `value(f).on(K)` takes `K` or `K.where(..)`, and `value(f)` the same filter calls as
-//! `occurs(..)`; without them `value(f)` aggregates `f` over every event in the window.
-//! [`Query`]'s `Display` is the canonical form (`occurs(Msg.where(channel==Sms))...`).
-//!
-//! "Future" is a later **stream position** of the same entity: event `j > i`, never
-//! `j == i`, even at the same millisecond. A label whose window is not fully inside the tape
-//! is masked unless it is already decided (a bool that has occurred).
+//! Declarative outcome queries over future events and their evaluator.
 
 use std::fmt::{self, Write as _};
 
-/// Durations: `24h` (units `ms`, `s`, `m`, `h`, `d`) or the Rust builder's `hours(24)`
-/// (`ms`, `secs`, `minutes`, `hours`, `days`).
 fn parse_dur(s: &str) -> Result<i64, String> {
     let s = s.trim();
     let (n, unit) = match s.strip_suffix(')').and_then(|x| x.split_once('(')) {
@@ -53,27 +24,24 @@ fn parse_dur(s: &str) -> Result<i64, String> {
     }
 }
 
-/// A duration in the grammar's spelling (`20d`, `90m`).
 struct Dur(i64);
 
 impl fmt::Display for Dur {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = self.0;
         for (unit, m) in [
             ("d", 86_400_000),
             ("h", 3_600_000),
             ("m", 60_000),
             ("s", 1_000),
         ] {
-            if ms != 0 && ms % m == 0 {
-                return write!(f, "{}{unit}", ms / m);
+            if self.0 != 0 && self.0 % m == 0 {
+                return write!(f, "{}{unit}", self.0 / m);
             }
         }
-        write!(f, "{ms}ms")
+        write!(f, "{}ms", self.0)
     }
 }
 
-/// Comparison of a field predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmp {
     Eq,
@@ -82,7 +50,6 @@ pub enum Cmp {
     Lt,
 }
 
-/// `field op value` (`value` is a category variant name or a number).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pred {
     pub field: String,
@@ -90,7 +57,6 @@ pub struct Pred {
     pub value: String,
 }
 
-/// An event pattern: a kind, optionally narrowed by field predicates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pattern {
     pub kind: String,
@@ -106,7 +72,6 @@ pub enum Agg {
     Last,
 }
 
-/// Each aggregate's name in the grammar.
 const AGGS: [(&str, Agg); 5] = [
     ("sum", Agg::Sum),
     ("mean", Agg::Mean),
@@ -115,7 +80,6 @@ const AGGS: [(&str, Agg); 5] = [
     ("last", Agg::Last),
 ];
 
-/// Each comparison's operator, matched in this order (`==` before a bare `>`).
 const CMPS: [(&str, Cmp); 4] = [
     ("==", Cmp::Eq),
     ("!=", Cmp::Ne),
@@ -123,23 +87,19 @@ const CMPS: [(&str, Cmp); 4] = [
     ("<", Cmp::Lt),
 ];
 
-/// Which future events count.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Window {
-    /// `(t, t + d]`.
     Within(i64),
-    /// `[t + off, t + off + d]`.
     Between(i64, i64),
-    /// Up to (and excluding) the next event matching the pattern.
     Until(Pattern),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Measure {
-    /// Did a matching event occur (bool), or how many (`count`, number).
-    Occurs { pattern: Pattern, count: bool },
-    /// Aggregate of a numeric field over the window events of kind `on` (any kind when `None`)
-    /// that match `preds`.
+    Occurs {
+        pattern: Pattern,
+        count: bool,
+    },
     Value {
         field: String,
         agg: Agg,
@@ -148,9 +108,6 @@ pub enum Measure {
     },
 }
 
-/// Every query operator this build's parser accepts (`occurs(..)`, `.within(..)`, ...): the
-/// capability a trainer stamps so a planner never sends a query it can't parse. A test parses
-/// each one, so an operator removed from the parser fails the build.
 pub const QUERY_OPS: &[&str] = &[
     "occurs",
     "value",
@@ -174,18 +131,14 @@ pub const QUERY_OPS: &[&str] = &[
     "last",
 ];
 
-/// A parsed outcome query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     pub measure: Measure,
     pub window: Window,
-    /// Only events of this pattern get a label (decision points); `None` = every event.
     pub at: Option<Pattern>,
-    /// Bool outcomes: `0` when a matching event is in the window (a human decline wins).
     pub unless: Option<Pattern>,
 }
 
-/// Value type of an outcome; it derives the head, the loss and the lockbox metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Bool,
@@ -201,7 +154,6 @@ impl Query {
         }
     }
 
-    /// The window's length from the event (`None` for `.until(..)`).
     #[must_use]
     pub const fn window_ms(&self) -> Option<i64> {
         match self.window {
@@ -211,13 +163,8 @@ impl Query {
         }
     }
 
-    /// Parse the text form (see the module docs).
-    ///
-    /// # Errors
-    /// A malformed query.
     pub fn parse(src: &str) -> Result<Self, String> {
-        let calls = split_calls(src)?;
-        let mut it = calls.into_iter();
+        let mut it = split_calls(src)?.into_iter();
         let (head, arg) = it.next().ok_or("empty query")?;
         let mut measure = match head.as_str() {
             "occurs" => Measure::Occurs {
@@ -247,7 +194,7 @@ impl Query {
                 ("until", _) => window = Some(Window::Until(Pattern::parse(&arg)?)),
                 ("at", _) => at = Some(Pattern::parse(&arg)?),
                 ("unless", Measure::Occurs { count: false, .. }) => {
-                    unless = Some(Pattern::parse(&arg)?);
+                    unless = Some(Pattern::parse(&arg)?)
                 }
                 ("count", Measure::Occurs { count, .. }) => *count = true,
                 ("on", Measure::Value { on, preds, .. }) => {
@@ -269,7 +216,6 @@ impl Query {
                         ps.push(filter(op, &arg)?);
                     }
                 }
-                // A head option, not part of the labels (callers may note it).
                 ("quantiles", _) => {}
                 (a, Measure::Value { agg, .. }) if AGGS.iter().any(|(n, _)| *n == a) => {
                     *agg = AGGS.iter().find(|(n, _)| *n == a).map_or(Agg::Sum, |x| x.1);
@@ -288,15 +234,11 @@ impl Query {
     }
 }
 
-/// A name as written in Rust: quotes and a `Type::` path are dropped.
 fn unquote(s: &str) -> &str {
     let s = s.trim().trim_matches(|c| c == '"' || c == '\'');
     s.rsplit("::").next().unwrap_or(s)
 }
 
-/// Why a head's labels cannot train it, if they cannot: no labels, or a bool head (one with
-/// `positives`) whose labels are all one class. `q` (an outcome's query) adds the likely cause:
-/// a window longer than the tape span (`span_ms`), or an `.unless(..)` veto.
 #[must_use]
 pub fn label_warning(
     q: Option<&Query>,
@@ -335,23 +277,19 @@ fn ident(s: &str) -> Result<String, String> {
     if s.is_empty()
         || !s
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
     {
         return Err(format!("bad name `{s}`"));
     }
     Ok(s.to_string())
 }
 
-/// `a(x).b(y).c()` → `[(a, x), (b, y), (c, "")]`, respecting nested parentheses.
 fn split_calls(src: &str) -> Result<Vec<(String, String)>, String> {
     let s: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
+    let (mut out, mut i) = (Vec::new(), 0);
     while i < b.len() {
-        if b[i] == b'.' {
-            i += 1;
-        }
+        i += usize::from(b[i] == b'.');
         let start = i;
         while i < b.len() && b[i] != b'(' {
             i += 1;
@@ -359,9 +297,7 @@ fn split_calls(src: &str) -> Result<Vec<(String, String)>, String> {
         if i >= b.len() {
             return Err(format!("expected `(` after `{}`", &s[start..]));
         }
-        let name = s[start..i].to_string();
-        let mut depth = 0i32;
-        let arg_start = i + 1;
+        let (name, arg_start, mut depth) = (s[start..i].to_string(), i + 1, 0i32);
         loop {
             match b.get(i) {
                 Some(b'(') => depth += 1,
@@ -382,7 +318,6 @@ fn split_calls(src: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// The builder's filter calls: `where_(field, value)`, `where_gt(field, n)`, `where_lt(field, n)`.
 fn filter(op: &str, arg: &str) -> Result<Pred, String> {
     let (f, v) = arg
         .split_once(',')
@@ -406,12 +341,12 @@ fn filter(op: &str, arg: &str) -> Result<Pred, String> {
     })
 }
 
-/// `field==v,field2>3` (the inside of `.where(..)`).
 fn preds(inner: &str) -> Result<Vec<Pred>, String> {
     inner
         .split(',')
         .map(|p| {
-            let (op, cmp) = (CMPS.into_iter())
+            let (op, cmp) = CMPS
+                .into_iter()
                 .find(|(op, _)| p.contains(op))
                 .ok_or_else(|| format!("predicate `{p}` needs ==, !=, > or <"))?;
             let (f, v) = p.split_once(op).ok_or("predicate")?;
@@ -425,10 +360,6 @@ fn preds(inner: &str) -> Result<Vec<Pred>, String> {
 }
 
 impl Pattern {
-    /// `Kind` or `Kind.where(field==v,field2>3)`.
-    ///
-    /// # Errors
-    /// A malformed pattern.
     pub fn parse(s: &str) -> Result<Self, String> {
         let (kind, preds) = match s.find(".where(") {
             Some(p) => (
@@ -454,20 +385,17 @@ impl fmt::Display for Pred {
     }
 }
 
-/// `.where(a==b,c>1)`, or nothing without predicates.
 struct Where<'a>(&'a [Pred]);
 
 impl fmt::Display for Where<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, p) in self.0.iter().enumerate() {
-            f.write_str(if i == 0 { ".where(" } else { "," })?;
-            write!(f, "{p}")?;
+            write!(f, "{}{p}", if i == 0 { ".where(" } else { "," })?;
         }
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            f.write_str(")")
+        if !self.0.is_empty() {
+            f.write_str(")")?;
         }
+        Ok(())
     }
 }
 
@@ -513,21 +441,13 @@ impl fmt::Display for Query {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Evaluation
-// ---------------------------------------------------------------------------------------------
-
-/// What the evaluator needs from an event (implemented over decoded tape records).
 pub trait EventAccess {
     fn kind(&self) -> &str;
     fn ts_ms(&self) -> i64;
-    /// A category field's variant name.
     fn category(&self, field: &str) -> Option<&str>;
-    /// A numeric field's raw value.
     fn number(&self, field: &str) -> Option<f64>;
 }
 
-/// A bool predicate value: `true`/`false` (bool fields read as `1.0`/`0.0`).
 #[must_use]
 pub fn bool_value(s: &str) -> Option<f64> {
     match s {
@@ -537,29 +457,21 @@ pub fn bool_value(s: &str) -> Option<f64> {
     }
 }
 
-/// A numeric predicate value (`true`/`false` read as `1`/`0`).
-fn pred_number(s: &str) -> Option<f64> {
-    s.parse::<f64>().ok().or_else(|| bool_value(s))
-}
-
 impl Pattern {
-    /// Does `e` match?
     #[must_use]
     pub fn matches<E: EventAccess>(&self, e: &E) -> bool {
         e.kind() == self.kind && preds_match(&self.preds, e)
     }
 }
 
-/// Does `e` satisfy every predicate?
 fn preds_match<E: EventAccess>(preds: &[Pred], e: &E) -> bool {
     preds.iter().all(|p| {
         if let Some(c) = e.category(&p.field) {
-            match p.cmp {
-                Cmp::Eq => c == p.value,
-                Cmp::Ne => c != p.value,
-                _ => false,
-            }
-        } else if let (Some(x), Some(v)) = (e.number(&p.field), pred_number(&p.value)) {
+            matches!((p.cmp, c == p.value), (Cmp::Eq, true) | (Cmp::Ne, false))
+        } else if let (Some(x), Some(v)) = (
+            e.number(&p.field),
+            p.value.parse::<f64>().ok().or_else(|| bool_value(&p.value)),
+        ) {
             match p.cmp {
                 Cmp::Eq => (x - v).abs() < 1e-9,
                 Cmp::Ne => (x - v).abs() >= 1e-9,
@@ -573,10 +485,6 @@ fn preds_match<E: EventAccess>(preds: &[Pred], e: &E) -> bool {
 }
 
 impl Query {
-    /// Labels for every event of one entity's stream (in stream order): `out[i]` is the
-    /// outcome of event `i`, `None` when undefined (not a decision point, or the window is not
-    /// fully inside the tape and the answer is not yet decided). `tape_end_ms` is the last
-    /// timestamp the tape covers (for every entity).
     pub fn evaluate<E: EventAccess>(
         &self,
         events: &[E],
@@ -588,36 +496,29 @@ impl Query {
         }
     }
 
-    /// The label of event `e` given the events that follow it (`future`, in stream order):
-    /// the one-event form of [`Self::evaluate`]. Scoped rewards pass another stream's later
-    /// events as `future`.
     pub fn label_at<E: EventAccess>(&self, e: &E, future: &[E], tape_end_ms: i64) -> Option<f32> {
         if self.at.as_ref().is_some_and(|p| !p.matches(e)) {
             return None;
         }
         let t = e.ts_ms();
-        // Window bounds over later stream positions j > i.
-        let (lo, hi, complete) = match &self.window {
+        let (lo, hi, complete, until_stop) = match &self.window {
             Window::Within(d) => (
                 i64::MIN,
                 t.saturating_add(*d),
                 tape_end_ms >= t.saturating_add(*d),
+                None,
             ),
             Window::Between(o, d) => {
                 let hi = t.saturating_add(*o).saturating_add(*d);
-                (t.saturating_add(*o), hi, tape_end_ms >= hi)
+                (t.saturating_add(*o), hi, tape_end_ms >= hi, None)
             }
             Window::Until(p) => {
                 let end = future
                     .iter()
                     .find(|x| p.matches(*x))
                     .map(EventAccess::ts_ms);
-                (i64::MIN, end.unwrap_or(i64::MAX), end.is_some())
+                (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
             }
-        };
-        let until_stop = match &self.window {
-            Window::Until(p) => Some(p),
-            _ => None,
         };
         let window = future
             .iter()
@@ -639,7 +540,6 @@ impl Query {
                 } else if hit && self.unless.is_none() {
                     Some(1.0)
                 } else {
-                    // With a veto pattern a hit is final only once the window is complete.
                     complete.then_some(f32::from(u8::from(hit)))
                 }
             }
@@ -659,11 +559,12 @@ impl Query {
                 if !complete {
                     return None;
                 }
-                let (mut n, mut acc, mut last) = (0usize, 0.0f64, None);
-                let (mut mx, mut mn) = (f64::NEG_INFINITY, f64::INFINITY);
-                let mine =
-                    |x: &&E| on.as_ref().is_none_or(|k| x.kind() == k) && preds_match(preds, *x);
-                for v in window.filter(mine).filter_map(|x| x.number(field)) {
+                let (mut n, mut acc, mut last, mut mx, mut mn) =
+                    (0usize, 0.0f64, None, f64::NEG_INFINITY, f64::INFINITY);
+                for v in window
+                    .filter(|x| on.as_ref().is_none_or(|k| x.kind() == k) && preds_match(preds, *x))
+                    .filter_map(|x| x.number(field))
+                {
                     n += 1;
                     acc += v;
                     mx = mx.max(v);

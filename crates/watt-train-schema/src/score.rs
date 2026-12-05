@@ -1,24 +1,16 @@
-//! Labels and lockbox scoring shared by `watt-train` (eval in the job) and the `watt-rl` CLI:
-//! tape events seen through the spec's slot layout, per-head labels from the outcome
-//! evaluator, the derived metrics (act and rank heads by SNIPS) and each head's marginal
-//! (constant) predictor score ([`marginal_score`]). Promotion judges these metrics per evidence
-//! block ([`crate::rolling`]).
+//! Labels and lockbox scoring shared by `watt-train` and `watt-rl`.
 
 use crate::outcome::{EventAccess, Query, ValueType};
 use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
 
-/// A decoded tape event viewed through the spec's slot layout.
 #[derive(Debug, Clone, Copy)]
 pub struct SlotEvent<'a> {
     pub schema: &'a EventSchema,
-    /// The tape's `stream_id`.
     pub kind: u16,
     pub ts_ms: i64,
-    /// The tape's features (the derived slot).
     pub features: &'a [f32],
 }
 
-/// Inverse of the slot's `symlog`.
 #[must_use]
 pub fn symexp(y: f64) -> f64 {
     y.signum() * (y.abs().exp() - 1.0)
@@ -41,8 +33,12 @@ impl EventAccess for SlotEvent<'_> {
             .iter()
             .find(|f| f.name == field && f.ty == FieldType::Category)?;
         let s = f.slot as usize;
-        let w = &self.features.get(s..s + f.width as usize)?;
-        let (i, v) = w.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        let (i, v) = self
+            .features
+            .get(s..s + f.width as usize)?
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
         (*v > 0.5)
             .then(|| f.variants.get(i).map(String::as_str))
             .flatten()
@@ -55,51 +51,36 @@ impl EventAccess for SlotEvent<'_> {
             .find(|f| f.name == field && matches!(f.ty, FieldType::Number | FieldType::Bool))?;
         let y = f64::from(*self.features.get(f.slot as usize)?);
         match f.ty {
-            // Bool slots are raw 0/1: no symlog to invert.
             FieldType::Bool => Some(if y > 0.5 { 1.0 } else { 0.0 }),
             _ => Some(symexp(y)).filter(|v| v.is_finite()),
         }
     }
 }
 
-/// The label of an act head at one decision event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActLabel {
-    /// Index into `ActDef::choices` of the choice taken.
     pub choice: u16,
     pub reward: f32,
-    /// Probability the logging policy gave the taken choice (`1` for a deterministic rule).
     pub propensity: f32,
 }
 
-/// The label of a factored act at one decision event: the joint choice taken and its reward.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoredActLabel {
-    /// Per factor (`ActDef::factors` order), the index into that factor's `choices`.
     pub choices: Vec<u16>,
     pub reward: f32,
-    /// Probability the logging policy gave the joint choice taken.
     pub propensity: f32,
-    /// Per factor (`ActDef::factors` order), the logging policy's probability of that factor's
-    /// choice taken (`FactorDef::propensity`; `1` for a deterministic factor). Empty when the
-    /// decision has no usable per-factor propensity: [`factored_value`] does not judge it.
     pub propensities: Vec<f32>,
 }
 
-/// One head's labels, one entry per event (`None` = no label at that event).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeadLabels {
     Outcome(Vec<Option<f32>>),
     Act(Vec<Option<ActLabel>>),
     FactoredAct(Vec<Option<FactoredActLabel>>),
-    /// Relevance of each candidate event (`None` at every other event). The candidate set of a
-    /// decision is the candidates sharing its group id (`TapeEvent::group`). With
-    /// `RankDef::chosen`, only the logged choice is labelled (its relevance is the reward).
     Rank(Vec<Option<f32>>),
 }
 
 impl HeadLabels {
-    /// Whether event `i` has a label.
     #[must_use]
     pub fn labelled(&self, i: usize) -> bool {
         match self {
@@ -109,8 +90,6 @@ impl HeadLabels {
         }
     }
 
-    /// `(labelled, positives)`: events with a label, and of those the values above 0.5 (the
-    /// positives of a bool outcome; `0` for acts).
     #[must_use]
     pub fn counts(&self) -> (usize, usize) {
         match self {
@@ -124,20 +103,14 @@ impl HeadLabels {
     }
 }
 
-/// A tape event with its stream membership, in tape order (the order `sync` wrote: stream
-/// order, global events interleaved by time). "Later" across streams = later tape position.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeEvent<'a> {
-    /// The tape's `tenant_id` (ignored when `global`).
     pub tenant: u32,
-    /// `TapeRecordRef::group_id`.
     pub group: Option<u64>,
-    /// `TapeRecordRef::is_global`.
     pub global: bool,
     pub event: SlotEvent<'a>,
 }
 
-/// A spec with its queries parsed once.
 #[derive(Debug, Clone)]
 pub struct CompiledSpec {
     pub spec: ProjectSpec,
@@ -147,10 +120,6 @@ pub struct CompiledSpec {
 }
 
 impl ProjectSpec {
-    /// Validate and parse every query once.
-    ///
-    /// # Errors
-    /// See [`ProjectSpec::validate`].
     pub fn compile(&self) -> Result<CompiledSpec, crate::SchemaError> {
         self.validate()?;
         let all = |qs: &mut dyn Iterator<Item = &String>| {
@@ -166,8 +135,6 @@ impl ProjectSpec {
     }
 }
 
-/// Read a declared propensity field as a finite positive `f32`, or default to `1.0` when
-/// undeclared (`None`).
 fn read_propensity(event: &SlotEvent<'_>, field: Option<&str>) -> Option<f32> {
     match field {
         Some(f) => event
@@ -178,7 +145,6 @@ fn read_propensity(event: &SlotEvent<'_>, field: Option<&str>) -> Option<f32> {
     }
 }
 
-/// Events of one stream: tape positions and the events, both in tape order.
 #[derive(Default)]
 struct Stream<'a> {
     pos: Vec<usize>,
@@ -190,47 +156,34 @@ impl<'a> Stream<'a> {
         self.pos.push(i);
         self.ev.push(e);
     }
-    /// The events after tape position `i`.
     fn after(&self, i: usize) -> &[SlotEvent<'a>] {
         &self.ev[self.pos.partition_point(|&p| p <= i)..]
     }
 }
 
 impl CompiledSpec {
-    /// Value type of each outcome head (acts and ranks are separate).
     #[must_use]
     pub fn outcome_types(&self) -> Vec<ValueType> {
         self.outcomes.iter().map(Query::value_type).collect()
     }
 
-    /// Labels of every head ([`ProjectSpec::head_names`] order) for ONE stream's events in
-    /// stream order: every query, whatever its act's or outcome's [`crate::spec::Scope`], reads
-    /// this stream.
-    /// Use [`Self::tape_labels`] for group/global scopes. `tape_end_ms` is the last timestamp
-    /// the tape covers.
     #[must_use]
     pub fn labels(&self, events: &[SlotEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
         self.heads(events, |i, _| Some(&events[i + 1..]), tape_end_ms)
     }
 
-    /// Labels of every head for a whole tape (all entities and the global stream, tape order);
-    /// entry `i` of each head is tape event `i`'s. Ranks read the event's own stream (its
-    /// entity, or the global stream); outcomes and acts read their scope's stream: the
-    /// entity's, the decision's group (`None` without a group id), or the global stream (a
-    /// scoped outcome only events strictly after the decision's timestamp).
     #[must_use]
     pub fn tape_labels(&self, tape: &[TapeEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
         use std::collections::HashMap;
-        let mut streams: Vec<Stream<'_>> = Vec::new();
-        let mut own: Vec<usize> = Vec::with_capacity(tape.len());
-        let mut by_key: HashMap<(bool, u32), usize> = HashMap::new();
-        let mut groups: HashMap<u64, Stream<'_>> = HashMap::new();
+        let (mut streams, mut own) = (Vec::<Stream<'_>>::new(), Vec::with_capacity(tape.len()));
+        let (mut by_key, mut groups) = (HashMap::new(), HashMap::<u64, Stream<'_>>::new());
         for (i, t) in tape.iter().enumerate() {
-            let key = (t.global, if t.global { 0 } else { t.tenant });
-            let s = *by_key.entry(key).or_insert_with(|| {
-                streams.push(Stream::default());
-                streams.len() - 1
-            });
+            let s = *by_key
+                .entry((t.global, if t.global { 0 } else { t.tenant }))
+                .or_insert_with(|| {
+                    streams.push(Stream::default());
+                    streams.len() - 1
+                });
             streams[s].push(i, t.event);
             own.push(s);
             if let (Some(g), false) = (t.group, t.global) {
@@ -250,21 +203,16 @@ impl CompiledSpec {
         )
     }
 
-    /// Candidate sets of rank head `rank` (index into `spec.ranks`): for each candidate event,
-    /// the tape position of the decision that opened its set, i.e. the latest earlier decision
-    /// with the same group id (`None` elsewhere, or with no such decision). These are the
-    /// lists the listwise loss and [`ndcg`] group by.
     #[must_use]
     pub fn rank_sets(&self, rank: usize, tape: &[TapeEvent<'_>]) -> Vec<Option<usize>> {
         let Some(r) = self.spec.ranks.get(rank) else {
             return vec![None; tape.len()];
         };
-        let mut open: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut open = std::collections::HashMap::new();
         tape.iter()
             .enumerate()
             .map(|(i, t)| {
-                let g = t.group?;
-                let kind = t.event.kind();
+                let (g, kind) = (t.group?, t.event.kind());
                 if kind == r.decision {
                     open.insert(g, i);
                 }
@@ -275,17 +223,6 @@ impl CompiledSpec {
             .collect()
     }
 
-    /// SNIPS policy value of logged-choice rank head `rank` (index into `spec.ranks`, a rank
-    /// with `RankDef::chosen`): per candidate set ([`Self::rank_sets`]) with a labelled chosen
-    /// candidate, the policy picks the candidate with the largest finite `scores[i]` (first on
-    /// ties); the value is [`act_value`] over those sets (weight `1 / propensity` where the
-    /// pick is the logged choice), the propensity read from the chosen candidate's
-    /// `RankDef::propensity` field (`1` when undeclared; sets lacking a finite positive
-    /// propensity when declared are skipped, as for acts).
-    ///
-    /// `labels` is the head's [`HeadLabels::Rank`] and `scores` the policy's score per tape
-    /// position (both indexed like `tape`). Returns `(value, rows)`, `rows` = [`act_rows`]
-    /// (the matched sets: what the eval reports as judged rows). `(NaN, 0)` without a set.
     #[must_use]
     pub fn rank_value(
         &self,
@@ -294,34 +231,29 @@ impl CompiledSpec {
         labels: &[Option<f32>],
         scores: &[f32],
     ) -> (f64, u64) {
-        /// One candidate set: its size, the policy's pick and the logged choice.
         #[derive(Default)]
-        struct Set {
-            n: u16,
-            best: Option<(u16, f32)>,
-            logged: Option<ActLabel>,
-        }
+        struct Set(u16, Option<(u16, f32)>, Option<ActLabel>);
         let Some(r) = self.spec.ranks.get(rank) else {
             return (f64::NAN, 0);
         };
-        let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        let mut sets: Vec<Set> = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        let mut sets = Vec::<Set>::new();
         for (i, d) in self.rank_sets(rank, tape).into_iter().enumerate() {
             let Some(d) = d else { continue };
-            let j = *index.entry(d).or_insert(sets.len());
-            if j == sets.len() {
+            let j = *index.entry(d).or_insert_with(|| {
                 sets.push(Set::default());
-            }
-            let s = &mut sets[j];
-            let k = s.n;
-            s.n = s.n.saturating_add(1);
+                sets.len() - 1
+            });
+            let Set(n, best, logged) = &mut sets[j];
+            let k = *n;
+            *n = n.saturating_add(1);
             if let Some(&v) = scores.get(i).filter(|v| v.is_finite()) {
-                if s.best.is_none_or(|(_, b)| v > b) {
-                    s.best = Some((k, v));
+                if best.is_none_or(|(_, b)| v > b) {
+                    *best = Some((k, v));
                 }
             }
             if let Some(reward) = labels.get(i).copied().flatten() {
-                s.logged =
+                *logged =
                     read_propensity(&tape[i].event, r.propensity.as_deref()).map(|propensity| {
                         ActLabel {
                             choice: k,
@@ -333,12 +265,11 @@ impl CompiledSpec {
         }
         let (choices, logged): (Vec<u16>, Vec<ActLabel>) = sets
             .iter()
-            .filter_map(|s| Some((s.best.map_or(u16::MAX, |b| b.0), s.logged?)))
+            .filter_map(|Set(_, best, l)| Some((best.map_or(u16::MAX, |b| b.0), (*l)?)))
             .unzip();
         (act_value(&choices, &logged), act_rows(&choices, &logged))
     }
 
-    /// Every head's labels; `future(i, scope)` is what follows event `i` in `scope`'s stream.
     fn heads<'s, 'e: 's>(
         &self,
         events: &[SlotEvent<'e>],
@@ -346,40 +277,32 @@ impl CompiledSpec {
         end: i64,
     ) -> Vec<HeadLabels> {
         use crate::spec::Scope;
-        let own = |i: usize| future(i, Scope::Entity);
         let mut out = Vec::with_capacity(self.spec.head_names().len());
         for (o, q) in self.spec.outcomes.iter().zip(&self.outcomes) {
             let scope = o.stream();
-            // A fleet head's window starts strictly after the decision's timestamp: another
-            // stream's events at the same ms (the tape orders global after entity) are input
-            // to the decision, never its label. Streams are in time order.
-            let after = |i: usize| {
-                let f = future(i, scope)?;
-                Some(if scope == Scope::Entity {
-                    f
-                } else {
-                    let t = events[i].ts_ms;
-                    &f[f.partition_point(|x| x.ts_ms <= t)..]
-                })
-            };
             out.push(HeadLabels::Outcome(
                 (0..events.len())
-                    .map(|i| q.label_at(&events[i], after(i)?, end))
+                    .map(|i| {
+                        let f = future(i, scope)?;
+                        let f = if scope == Scope::Entity {
+                            f
+                        } else {
+                            &f[f.partition_point(|x| x.ts_ms <= events[i].ts_ms)..]
+                        };
+                        q.label_at(&events[i], f, end)
+                    })
                     .collect(),
             ));
         }
         for (a, q) in self.spec.acts.iter().zip(&self.rewards) {
-            let reward = |i: usize| -> Option<(f32, f32)> {
+            let reward = |i: usize| {
                 let e = &events[i];
-                if e.kind() != a.kind {
-                    return None;
-                }
+                (e.kind() == a.kind).then_some(())?;
                 let r = q.label_at(e, future(i, a.scope)?, end)?;
-                // Undeclared propensity defaults to 1.0 (deterministic logger); when declared,
-                // a missing, non-finite or non-positive propensity becomes 0.0 so IPS skips the
-                // row instead of treating it as a deterministic weight-1 decision.
-                let p = read_propensity(e, a.propensity.as_deref()).unwrap_or(0.0);
-                Some((r, p))
+                Some((
+                    r,
+                    read_propensity(e, a.propensity.as_deref()).unwrap_or(0.0),
+                ))
             };
             let pick = |e: &SlotEvent<'_>, field: &str, choices: &[String]| {
                 let taken = e.category(field)?;
@@ -409,16 +332,11 @@ impl CompiledSpec {
                                 .iter()
                                 .map(|f| pick(e, &f.field, &f.choices))
                                 .collect::<Option<_>>()?;
-                            // An undeclared factor propensity is a deterministic factor (1)
-                            // only when the act logs no joint propensity either.
                             let propensities = a
                                 .factors
                                 .iter()
-                                .map(|f| match &f.propensity {
-                                    Some(field) => e
-                                        .number(field)
-                                        .map(|p| p as f32)
-                                        .filter(|p| p.is_finite() && *p > 0.0),
+                                .map(|f| match f.propensity.as_deref() {
+                                    Some(field) => read_propensity(e, Some(field)),
                                     None => a.propensity.is_none().then_some(1.0),
                                 })
                                 .collect::<Option<Vec<f32>>>()
@@ -435,14 +353,13 @@ impl CompiledSpec {
             });
         }
         for (r, q) in self.spec.ranks.iter().zip(&self.relevance) {
-            // A logged-choice rank labels the chosen candidate only.
             let chosen =
                 |e: &SlotEvent<'_>| r.chosen.as_deref().is_none_or(|c| e.number(c) == Some(1.0));
             out.push(HeadLabels::Rank(
                 (0..events.len())
                     .map(|i| {
                         (events[i].kind() == r.candidate && chosen(&events[i]))
-                            .then(|| q.label_at(&events[i], own(i)?, end))
+                            .then(|| q.label_at(&events[i], future(i, Scope::Entity)?, end))
                             .flatten()
                     })
                     .collect(),
@@ -452,18 +369,13 @@ impl CompiledSpec {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Metrics (higher is better)
-// ---------------------------------------------------------------------------------------------
-
 /// ROC-AUC with ties averaged (`0.5` when a class is missing).
 #[must_use]
 pub fn roc_auc(scores: &[f32], labels: &[bool]) -> f64 {
     let n = scores.len().min(labels.len());
     let mut idx: Vec<usize> = (0..n).filter(|&i| scores[i].is_finite()).collect();
     idx.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]));
-    let (mut rank_sum, mut pos) = (0.0f64, 0u64);
-    let mut i = 0usize;
+    let (mut rank_sum, mut pos, mut i) = (0.0f64, 0u64, 0usize);
     while i < idx.len() {
         let mut j = i + 1;
         while j < idx.len() && scores[idx[j]] == scores[idx[i]] {
@@ -480,44 +392,30 @@ pub fn roc_auc(scores: &[f32], labels: &[bool]) -> f64 {
     }
     let neg = idx.len() as u64 - pos;
     if pos == 0 || neg == 0 {
-        return 0.5;
+        0.5
+    } else {
+        (rank_sum - (pos * (pos + 1)) as f64 / 2.0) / (pos * neg) as f64
     }
-    (rank_sum - (pos * (pos + 1)) as f64 / 2.0) / (pos * neg) as f64
 }
 
-/// Whether `labels` can rank models under the derived metric of a head of type `t` (`None`:
-/// not an outcome head): a bool outcome's ROC-AUC needs both classes among the labelled rows
-/// (one class: every model scores `0.5`, no ranking information); any other head needs one
-/// labelled row. Derived from the labels, never a row count.
 #[must_use]
 pub fn ranks_models(t: Option<ValueType>, labels: &HeadLabels) -> bool {
     match (t, labels) {
         (Some(ValueType::Bool), HeadLabels::Outcome(l)) => {
-            let (mut pos, mut neg) = (false, false);
-            for y in l.iter().flatten() {
-                pos |= *y >= 0.5;
-                neg |= *y < 0.5;
-            }
-            pos && neg
+            l.iter().flatten().any(|y| *y >= 0.5) && l.iter().flatten().any(|y| *y < 0.5)
         }
         _ => labels.counts().0 > 0,
     }
 }
 
-/// The derived metric of an outcome head over paired `(prediction, label)` rows.
 #[must_use]
 pub fn outcome_metric(t: ValueType, preds: &[f32], labels: &[f32]) -> f64 {
     match t {
-        ValueType::Bool => {
-            let l: Vec<bool> = labels.iter().map(|y| *y >= 0.5).collect();
-            roc_auc(preds, &l)
-        }
-        // Negative MAE: the median's pinball loss is half the absolute error (exact in binary).
+        ValueType::Bool => roc_auc(preds, &labels.iter().map(|y| *y >= 0.5).collect::<Vec<_>>()),
         ValueType::Number => 2.0 * neg_pinball(preds, labels, 0.5),
     }
 }
 
-/// `num / den`, `NaN` unless `den > 0` (an empty mean).
 fn ratio(num: f64, den: f64) -> f64 {
     if den > 0.0 {
         num / den
@@ -526,13 +424,6 @@ fn ratio(num: f64, den: f64) -> f64 {
     }
 }
 
-/// The live decision path's lockbox score of outcome `outcome` (index into `spec.outcomes`),
-/// for `OutcomeEval.live`: its `live` field's values on `events`, scored against `labels` (that
-/// head's labels, one per event, from [`CompiledSpec::labels`] / [`CompiledSpec::tape_labels`])
-/// with the outcome's derived metric (ROC-AUC for bool, negative MAE for number) on exactly the
-/// labelled rows the candidate is scored on. `None` when the outcome declares no `live` field,
-/// no row is labelled, or a labelled row lacks a finite live value (the live path is then not
-/// defined on the candidate's rows).
 #[must_use]
 pub fn live_score(
     spec: &CompiledSpec,
@@ -545,32 +436,17 @@ pub fn live_score(
     let (mut preds, mut ys) = (Vec::new(), Vec::new());
     for (e, y) in events.iter().zip(labels) {
         if let Some(y) = y {
-            let p = e.number(field).filter(|p| p.is_finite())?;
-            preds.push(p as f32);
+            preds.push(e.number(field).filter(|p| p.is_finite())? as f32);
             ys.push(*y);
         }
     }
     (!ys.is_empty()).then(|| outcome_metric(t, &preds, &ys))
 }
 
-/// [`crate::spec::JobEval::teacher`] for a job that imitated the live baselines. The field is
-/// a comma-separated list of the teachers a job actually used: [`TEACHER_LIVE`] (outcome
-/// `.live(..)` fields), [`TEACHER_ACT`] (the logged policy's `p_<choice>` fields), e.g.
-/// `"live,act"`; a teacher dropped as degenerate (a near-uniform or state-independent logged
-/// policy) is left out.
 pub const TEACHER_LIVE: &str = "live";
-
-/// [`crate::spec::JobEval::teacher`] entry for the act teacher (see [`TEACHER_LIVE`]).
 pub const TEACHER_ACT: &str = "act";
-
-/// Share of training steps over which the live-baseline imitation weight anneals to 0.
 pub const LIVE_TEACHER_ANNEAL: f64 = 0.3;
 
-/// Per-event live-baseline target of outcome `outcome` for warm-start imitation: its `live`
-/// field's finite value at each event the outcome scores (its `.at(..)` events, labelled or
-/// not; every event without `.at`) (a probability clamped to `[0, 1]` for a bool outcome,
-/// the value for a number one), `None` where absent. A **training target only**, never a model
-/// input (invariant 10). `None` when the outcome declares no `live` field.
 #[must_use]
 pub fn live_targets(
     spec: &CompiledSpec,
@@ -584,7 +460,6 @@ pub fn live_targets(
         events
             .iter()
             .map(|e| {
-                // Only the outcome's own decision points (`.at(..)`), labelled or not.
                 if q.at.as_ref().is_some_and(|p| !p.matches(e)) {
                     return None;
                 }
@@ -595,36 +470,16 @@ pub fn live_targets(
     )
 }
 
-/// Weight of the live-baseline imitation loss at `step` of `total` steps: `1` at the start,
-/// falling linearly to `0` at [`LIVE_TEACHER_ANNEAL`] of training and `0` after, so a model
-/// starts near rule level and then learns the real outcomes on top. Derived: no knob.
 #[must_use]
 pub fn live_teacher_weight(step: u64, total: u64) -> f32 {
     let end = total as f64 * LIVE_TEACHER_ANNEAL;
     if end <= 0.0 {
-        return 0.0;
+        0.0
+    } else {
+        (1.0 - step as f64 / end).max(0.0) as f32
     }
-    (1.0 - step as f64 / end).max(0.0) as f32
 }
 
-/// Self-normalized IPS (SNIPS) estimate of the mean reward of a policy's choices on logged
-/// decisions: `Σ w·r / Σ w`, `w = [choice == taken] / propensity` (the importance weight
-/// `π(a|x) / μ(a|x)` of a deterministic policy). Consistent, and a weighted mean of the matched
-/// rows' rewards, so it stays inside their range however small a logged propensity is, and it
-/// is invariant to a common scale on the weights (plain IPS, `Σ w·r / n`, is `mean(w)` times
-/// it: a policy that matches the low-propensity rows inflates plain IPS by its weight mass,
-/// not its reward). `NaN` when no row matches.
-#[must_use]
-pub fn act_value(choices: &[u16], logged: &[ActLabel]) -> f64 {
-    snips(
-        choices
-            .iter()
-            .zip(logged)
-            .map(|(c, l)| (weight(*c == l.choice, l.propensity), l.reward)),
-    )
-}
-
-/// One importance weight `[matched] / p` (`0` unless matched with a positive finite `p`).
 fn weight(matched: bool, p: f32) -> f64 {
     if matched && p > 0.0 && p.is_finite() {
         1.0 / f64::from(p)
@@ -633,33 +488,6 @@ fn weight(matched: bool, p: f32) -> f64 {
     }
 }
 
-/// `Σ w·r / Σ w` over `(w, r)` rows; `NaN` when `Σ w` is 0.
-fn snips(rows: impl Iterator<Item = (f64, f32)>) -> f64 {
-    let (mut sw, mut swr) = (0.0f64, 0.0f64);
-    for (w, r) in rows {
-        sw += w;
-        swr += w * f64::from(r);
-    }
-    ratio(swr, sw)
-}
-
-/// The [`ImportanceSums`] of a policy's choices on logged decisions, as [`act_value`] weighs
-/// them: `act_value == swr / sw`. A decision whose propensity is not positive and finite is
-/// not judged. `unsupported`: decisions with a logged propensity of `1` (a deterministic
-/// logger) and another choice: the policy chose what the logger never would.
-#[must_use]
-pub fn act_sums(choices: &[u16], logged: &[ActLabel]) -> ImportanceSums {
-    let mut s = ImportanceSums::default();
-    for (c, l) in choices.iter().zip(logged) {
-        if !(l.propensity > 0.0 && l.propensity.is_finite()) {
-            continue;
-        }
-        add_row(&mut s, *c == l.choice, l.propensity, l.reward);
-    }
-    s
-}
-
-/// One judged decision into `s`.
 fn add_row(s: &mut ImportanceSums, matched: bool, p: f32, r: f32) {
     let w = weight(matched, p);
     s.n += 1;
@@ -669,8 +497,23 @@ fn add_row(s: &mut ImportanceSums, matched: bool, p: f32, r: f32) {
     s.unsupported += u64::from(!matched && p >= 1.0);
 }
 
-/// The logging policy's own [`ImportanceSums`] on the decisions [`act_sums`] judges: every
-/// weight `1`, so `swr / sw` is the mean reward (the act's `live` score).
+#[must_use]
+pub fn act_value(choices: &[u16], logged: &[ActLabel]) -> f64 {
+    let s = act_sums(choices, logged);
+    ratio(s.swr, s.sw)
+}
+
+#[must_use]
+pub fn act_sums(choices: &[u16], logged: &[ActLabel]) -> ImportanceSums {
+    let mut s = ImportanceSums::default();
+    for (c, l) in choices.iter().zip(logged) {
+        if l.propensity > 0.0 && l.propensity.is_finite() {
+            add_row(&mut s, *c == l.choice, l.propensity, l.reward);
+        }
+    }
+    s
+}
+
 #[must_use]
 pub fn act_live_sums(logged: &[ActLabel]) -> ImportanceSums {
     live_sums(
@@ -681,24 +524,18 @@ pub fn act_live_sums(logged: &[ActLabel]) -> ImportanceSums {
     )
 }
 
-/// The logging policy's sums over the judged decisions' `rewards`: every weight `1`.
 fn live_sums(rewards: impl Iterator<Item = f32>) -> ImportanceSums {
     let mut s = ImportanceSums::default();
-    for r in rewards {
-        add_row(&mut s, true, 1.0, r);
-    }
+    rewards.for_each(|r| add_row(&mut s, true, 1.0, r));
     s
 }
 
-/// Per factor, the [`ImportanceSums`] of [`factored_value`]'s marginal SNIPS (`V_f = swr_f /
-/// sw_f`) over the decisions with a usable per-factor propensity; `unsupported` per factor
-/// as in [`act_sums`].
 #[must_use]
 pub fn factored_sums<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
     choices: &[C],
     logged: &[L],
 ) -> Vec<ImportanceSums> {
-    let mut acc: Vec<ImportanceSums> = Vec::new();
+    let mut acc = Vec::new();
     for (c, l) in choices.iter().zip(logged) {
         let (c, l) = (c.as_ref(), l.borrow());
         if !factored_usable(Some(c), l) {
@@ -714,8 +551,6 @@ pub fn factored_sums<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
     acc
 }
 
-/// The logging policy's [`ImportanceSums`] on a factored act's usable decisions (one entry:
-/// every weight `1`, `swr / sw` = [`factored_live_value`]).
 #[must_use]
 pub fn factored_live_sums<L: std::borrow::Borrow<FactoredActLabel>>(
     logged: &[L],
@@ -729,8 +564,6 @@ pub fn factored_live_sums<L: std::borrow::Borrow<FactoredActLabel>>(
     )
 }
 
-/// Judged rows of a SNIPS estimate ([`act_value`]): the decisions where the policy's choice is
-/// the logged one with a positive propensity (the only ones that carry weight).
 #[must_use]
 pub fn act_rows(choices: &[u16], logged: &[ActLabel]) -> u64 {
     choices
@@ -740,8 +573,6 @@ pub fn act_rows(choices: &[u16], logged: &[ActLabel]) -> u64 {
         .count() as u64
 }
 
-/// A decision a factored act judges: one positive, finite propensity per logged factor
-/// choice, and `choices` (when given) one choice per factor.
 fn factored_usable(choices: Option<&[u16]>, logged: &FactoredActLabel) -> bool {
     let f = logged.choices.len();
     f > 0
@@ -753,45 +584,24 @@ fn factored_usable(choices: Option<&[u16]>, logged: &FactoredActLabel) -> bool {
             .all(|p| p.is_finite() && *p > 0.0)
 }
 
-/// Per-factor (marginal) SNIPS value of a policy on a factored act's logged decisions: the
-/// mean over factors `f` of `V_f = Σ_i w_{i,f} r_i / Σ_i w_{i,f}`, `w_{i,f} = [π_f(x_i) ==
-/// a_{i,f}] / p_f(a_{i,f} | x_i)`, the value of setting factor `f` by the policy while the
-/// other factors follow the logging policy (consistent for a logging policy that draws its
-/// factors independently, or in order with `p_f` the probability given the factors drawn
-/// before it). Each factor matches about `1/|choices_f|` of the decisions, so the estimate has
-/// rows where the joint estimate (one match in `Π|choices_f|`) has none. A factor the policy
-/// never matches has no `V_f` and is left out of the mean. The logging policy's own value is
-/// the mean reward on the same rows ([`factored_live_value`]).
-///
-/// Over the decisions with a usable per-factor propensity (the others are not judged,
-/// [`factored_rows`]); like every head it is scored per evidence block
-/// ([`crate::rolling::evidence_blocks`]), the paired deltas `decide` judges.
-/// `choices[i]` is the policy's choice per factor at `logged[i]`. `NaN` when no factor
-/// matches a usable row.
 #[must_use]
 pub fn factored_value<C: AsRef<[u16]>, L: std::borrow::Borrow<FactoredActLabel>>(
     choices: &[C],
     logged: &[L],
 ) -> f64 {
-    let (mut n, mut s) = (0u32, 0.0f64);
-    for t in factored_sums(choices, logged).iter().filter(|t| t.sw > 0.0) {
-        n += 1;
-        s += t.swr / t.sw;
-    }
+    let (n, s) = factored_sums(choices, logged)
+        .iter()
+        .filter(|t| t.sw > 0.0)
+        .fold((0u32, 0.0f64), |(n, s), t| (n + 1, s + t.swr / t.sw));
     ratio(s, f64::from(n))
 }
 
-/// The logging policy's own value over the decisions with a usable per-factor propensity: its
-/// importance weights `π/μ` are all 1, so its (SN)IPS value is the mean reward. The factored
-/// act's `live` score on the candidate's rows. `NaN` when none is usable.
 #[must_use]
 pub fn factored_live_value<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> f64 {
     let s = factored_live_sums(logged);
     ratio(s.swr, s.sw)
 }
 
-/// Judged rows of a factored act ([`factored_value`]): the decisions with a usable per-factor
-/// propensity (`OutcomeEval::rows`).
 #[must_use]
 pub fn factored_rows<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> u64 {
     logged
@@ -800,11 +610,6 @@ pub fn factored_rows<L: std::borrow::Borrow<FactoredActLabel>>(logged: &[L]) -> 
         .count() as u64
 }
 
-/// Mean NDCG@`k` (`k == 0` = whole list) over candidate groups: rows sharing `groups[i]` form
-/// one list ranked by `scores` descending. Gain is the relevance itself (clamped at 0), so
-/// count/amount relevances need no exponent; tied scores rank the less relevant row first (no
-/// credit for constant scores). Groups with no positive relevance are skipped; `NaN` when no
-/// group counts.
 #[must_use]
 pub fn ndcg(scores: &[f32], rel: &[f32], groups: &[u64], k: usize) -> f64 {
     let n = scores.len().min(rel.len()).min(groups.len());
@@ -827,12 +632,10 @@ pub fn ndcg(scores: &[f32], rel: &[f32], groups: &[u64], k: usize) -> f64 {
         }
         let mut ranked = g.to_vec();
         ranked.sort_by(|a, b| {
-            let (sa, sb) = (scores[*a], scores[*b]);
-            let (sa, sb) = (
-                if sa.is_finite() { sa } else { f32::MIN },
-                if sb.is_finite() { sb } else { f32::MIN },
-            );
-            sb.total_cmp(&sa).then(rel[*a].total_cmp(&rel[*b]))
+            let fin = |x: f32| if x.is_finite() { x } else { f32::MIN };
+            fin(scores[*b])
+                .total_cmp(&fin(scores[*a]))
+                .then(rel[*a].total_cmp(&rel[*b]))
         });
         sum += dcg(&ranked) / best;
         count += 1;
@@ -840,57 +643,30 @@ pub fn ndcg(scores: &[f32], rel: &[f32], groups: &[u64], k: usize) -> f64 {
     ratio(sum, count as f64)
 }
 
-/// Negative mean pinball loss of quantile-`q` predictions (higher is better): the derived
-/// metric of one level of a number outcome with `quantiles`.
 #[must_use]
 pub fn neg_pinball(preds: &[f32], labels: &[f32], q: f64) -> f64 {
-    let (mut n, mut acc) = (0usize, 0.0f64);
-    for (p, y) in preds.iter().zip(labels) {
-        if p.is_finite() && y.is_finite() {
+    neg_pinball_iter(preds.iter().copied().zip(labels.iter().copied()), q)
+}
+
+fn neg_pinball_iter(pairs: impl Iterator<Item = (f32, f32)>, q: f64) -> f64 {
+    let (n, acc) = pairs.filter(|(p, y)| p.is_finite() && y.is_finite()).fold(
+        (0usize, 0.0f64),
+        |(n, acc), (p, y)| {
             let d = f64::from(y - p);
-            acc += (q * d).max((q - 1.0) * d);
-            n += 1;
-        }
-    }
+            (n + 1, acc + (q * d).max((q - 1.0) * d))
+        },
+    );
     ratio(-acc, n as f64)
 }
 
-/// The lower empirical `q`-quantile of the finite `labels` (the `⌈q·n⌉`-th smallest): a
-/// minimiser of the mean pinball loss at level `q` (`q = 0.5`: a median, a minimiser of MAE).
-/// `None` without a finite label.
 fn label_quantile(labels: &[f32], q: f64) -> Option<f32> {
     let mut v: Vec<f32> = labels.iter().copied().filter(|y| y.is_finite()).collect();
     v.sort_unstable_by(f32::total_cmp);
     let n = v.len();
-    let k = ((q * n as f64).ceil() as usize).clamp(1, n.max(1));
-    v.get(k - 1).copied()
+    v.get(((q * n as f64).ceil() as usize).clamp(1, n.max(1)) - 1)
+        .copied()
 }
 
-/// The marginal (constant) predictor's score on head `head` ([`ProjectSpec::head_names`]
-/// order: outcomes, acts, ranks) with the head's own lockbox metric, on the same `labels` the
-/// candidate is scored on (that head's entry of [`CompiledSpec::tape_labels`] of `lockbox`,
-/// after the same cutoff exclusion). The score a model that ignores its inputs gets: the
-/// anchor a first model (no champion) is judged against, in place of a hand-picked constant.
-///
-/// - **bool outcome** (ROC-AUC): the base rate on every row. Every row ties, so ROC-AUC is
-///   `0.5` (ties averaged): that is genuinely the constant predictor's AUC, computed here
-///   through [`outcome_metric`], not hand-coded.
-/// - **number outcome** (`neg_mae`): the labels' median on every row.
-/// - **number outcome with `quantiles`** (mean `neg_pinball` over the levels, as the eval
-///   scores a quantile head): each level's label quantile on every row.
-/// - **act** ([`act_value`] / [`factored_value`]): the logging policy's own value, the mean
-///   reward of its decisions (every weight `1`: [`act_live_sums`] / [`factored_live_value`]),
-///   on the decisions the act's score judges.
-/// - **rank** (NDCG@[`crate::spec::NDCG_K`] over [`CompiledSpec::rank_sets`]): a constant
-///   score on every candidate, through [`ndcg`]. Every candidate ties, and [`ndcg`]'s
-///   deterministic tie order ranks the less relevant first (no credit for constant scores),
-///   so this is the worst-order NDCG a constant model actually receives from the eval, not
-///   the expected NDCG under a random order.
-/// - **rank with `chosen`** (SNIPS of the picks): the logging policy's value, the mean reward
-///   of the logged choices in a candidate set.
-///
-/// `None` when `head` is out of range, `labels` is not that head's kind, or the score is not
-/// finite (no labelled row).
 #[must_use]
 pub fn marginal_score(
     compiled: &CompiledSpec,
@@ -900,6 +676,11 @@ pub fn marginal_score(
 ) -> Option<f64> {
     let spec = &compiled.spec;
     let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());
+    let const_pinball = |ys: &[f32], q: f64| {
+        label_quantile(ys, q).map_or(f64::NAN, |c| {
+            neg_pinball_iter(ys.iter().map(|&y| (c, y)), q)
+        })
+    };
     let s = match labels {
         HeadLabels::Outcome(y) => {
             let o = spec.outcomes.get(head)?;
@@ -907,32 +688,21 @@ pub fn marginal_score(
             if ys.is_empty() {
                 return None;
             }
-            let t = *compiled.outcome_types().get(head)?;
-            match t {
+            match *compiled.outcome_types().get(head)? {
                 ValueType::Number if !o.quantiles.is_empty() => {
-                    let total: f64 = o
-                        .quantiles
+                    o.quantiles
                         .iter()
-                        .map(|&q| {
-                            label_quantile(&ys, q)
-                                .map_or(f64::NAN, |c| neg_pinball(&vec![c; ys.len()], &ys, q))
-                        })
-                        .sum();
-                    total / o.quantiles.len() as f64
+                        .map(|&q| const_pinball(&ys, q))
+                        .sum::<f64>()
+                        / o.quantiles.len() as f64
                 }
-                ValueType::Number => {
-                    outcome_metric(t, &vec![label_quantile(&ys, 0.5)?; ys.len()], &ys)
-                }
-                ValueType::Bool => {
-                    let rate = ys.iter().filter(|y| **y >= 0.5).count() as f32 / ys.len() as f32;
-                    outcome_metric(t, &vec![rate; ys.len()], &ys)
-                }
+                ValueType::Number => 2.0 * const_pinball(&ys, 0.5),
+                ValueType::Bool => 0.5,
             }
         }
         HeadLabels::Act(y) => {
             spec.acts.get(head.checked_sub(n_out)?)?;
-            let ls: Vec<ActLabel> = y.iter().flatten().copied().collect();
-            let live = act_live_sums(&ls);
+            let live = act_live_sums(&y.iter().flatten().copied().collect::<Vec<_>>());
             ratio(live.swr, live.sw)
         }
         HeadLabels::FactoredAct(y) => {
@@ -943,18 +713,14 @@ pub fn marginal_score(
             let rank = head.checked_sub(n_out + n_act)?;
             let r = spec.ranks.get(rank)?;
             let sets = compiled.rank_sets(rank, lockbox);
-            let rows: Vec<usize> = (0..y.len().min(sets.len()))
-                .filter(|&i| y[i].is_some() && sets[i].is_some())
-                .collect();
-            let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
+            let (ys, gs): (Vec<f32>, Vec<u64>) = y
+                .iter()
+                .zip(&sets)
+                .filter_map(|(v, g)| Some(((*v)?, (*g)? as u64)))
+                .unzip();
             if r.chosen.is_some() {
                 ratio(ys.iter().map(|&v| f64::from(v)).sum(), ys.len() as f64)
             } else {
-                let gs: Vec<u64> = rows
-                    .iter()
-                    .filter_map(|&i| sets[i])
-                    .map(|g| g as u64)
-                    .collect();
                 ndcg(&vec![0.0; ys.len()], &ys, &gs, crate::spec::NDCG_K)
             }
         }

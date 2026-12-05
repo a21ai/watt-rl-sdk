@@ -1,15 +1,4 @@
-//! One computed project view: [`project_view`] folds a project model's ledger rows and its
-//! current spec into a [`ProjectView`] (incumbents and live paths per head, the gate per run,
-//! the Elo chain, the status summary and the planner's A/B input). Mission Control serves it,
-//! the `watt-rl` CLI prints it and Grafana plots it; none of them recompute a part of it.
-//!
-//! Elo is one fold over the ledger's decisions ([`replay`]): a promoted row moves its head's
-//! chain, every other judged row is placed against the line it was judged under, and a run's
-//! rows share one decision. [`elo_history`] (the chain) and [`crate::timeline::elo_timeline`]
-//! (the same fold on a time axis) are views of it; nothing re-derives the gate.
-//!
-//! Wire: [`ProjectView::to_json`] / [`ProjectView::from_json`] (strict, like every wire object
-//! here); keys are the field names below, omitted when `None` or empty.
+//! Computed project view: folds a model's ledger rows and current spec into a [`ProjectView`].
 
 use std::collections::HashMap;
 
@@ -21,8 +10,6 @@ use crate::field::wire_object;
 use crate::spec::ProjectSpec;
 
 wire_object! {
-    /// A lockbox score vs the live decision path's on the same rows, from the latest judged
-    /// row of a head under the current spec that has a live baseline.
     pub struct VsLive ("view.vs_live") {
         score: f64,
         live: f64,
@@ -30,54 +17,37 @@ wire_object! {
 }
 
 wire_object! {
-    /// One head: its incumbent (the champion's live promotion) and its live decision path.
     pub struct HeadView ("view.head") {
         head: String,
-        /// The live path's name: the spec's `OutcomeDef.live`, else the latest row's
-        /// `live_baseline_name`. `None` = unnamed (renderers say "heuristic").
         live_name: Option<String>,
-        /// The incumbent's generation, lockbox score and live baseline; `None` without one.
         generation: Option<u64>,
         score: Option<f64>,
         live_baseline: Option<f64>,
-        /// Where the head's Elo chain stands.
         lockbox: Option<String>,
         chained_elo: Option<f64>,
-        /// The serving champion vs live: the champion's score on that row (its own `score` on
-        /// its promotion, else the row's `incumbent_score`). The planner gate ("Meta beats the
-        /// heuristic") reads this.
         champion_vs_live: Option<VsLive>,
-        /// The latest judged candidate (the row's own `score`) vs live: that run's readout.
         candidate_vs_live: Option<VsLive>,
     }
 }
 
 wire_object! {
-    /// One head of a run's gate: what the ledger recorded for it ([`crate::spec::decide`]'s
-    /// output as Mission Control wrote it) and where the Elo fold placed it.
     pub struct GateHead ("view.gate.head") {
         head: String,
-        /// After corrections.
         verdict: Option<Verdict>,
         score: Option<f64>,
-        /// The incumbent rescored on the same lockbox.
         champion: Option<f64>,
         live: Option<f64>,
-        /// The row's live baseline name.
         live_name: Option<String>,
         rows: Option<u64>,
-        /// Act heads: the row's `ess` and `support` ([`LedgerRow::ess`], [`LedgerRow::support`]).
         ess: Option<f64>,
         support: Option<f64>,
         metric: Option<String>,
         reason: Option<String>,
-        /// The row's chain-linked Elo ([`replay`]); `None` when not judged.
         chained_elo: Option<f64>,
     }
 }
 
 wire_object! {
-    /// One run's gate ([`run_key`]: a job, or a packed job's candidate), heads in ledger order.
     pub struct RunGate ("view.gate") {
         run: String,
         run_id: Option<String>,
@@ -86,18 +56,12 @@ wire_object! {
         seq: Option<u64>,
         generation: Option<u64>,
         ts_ms: i64,
-        /// The spec the run was judged under.
         spec_version: Option<String>,
         heads: Vec<GateHead>,
     }
 }
 
 wire_object! {
-    /// Meta vs the heuristic inside one sweep ([`LedgerRow::chooser`]): per sweep
-    /// ([`ab_readout`]), the mean `head` lockbox score of Meta's picks minus the heuristic's,
-    /// over the last [`AB_JOBS`] sweeps (by latest row) whose rows carry both choosers and a
-    /// score; the mean of those paired differences and its 95% t-interval (`lo`/`hi` null with
-    /// one sweep). `jobs` counts paired sweeps.
     pub struct AbReadout ("view.ab") {
         head: String,
         delta: f64,
@@ -108,48 +72,32 @@ wire_object! {
 }
 
 wire_object! {
-    /// Everything known about one project model from its ledger and current spec
-    /// ([`project_view`]).
     pub struct ProjectView ("view") {
         project: String,
         model: String,
-        /// The current spec's `version_id`; `None` without a spec.
         spec_version: Option<String>,
-        /// The champion: the newest incumbent generation, `<Model> Gen N`, its arch.
         generation: u64,
         generation_name: String,
         arch: Option<String>,
-        /// Project Elo: the chain's latest point.
         elo: Option<f64>,
-        /// Experiment ledger rows (one per judged head per job, plus failed-job rows).
         experiments: u64,
-        /// Distinct runs ([`run_key`]; a row with no id counts alone).
         runs: u64,
-        /// Distinct live promotions: one per (generation, run).
         promoted: u64,
-        /// The spec's heads in order, then every other head with ledger rows.
         heads: Vec<HeadView>,
-        /// One per run, in ledger order.
         gates: Vec<RunGate>,
         history: EloHistory,
-        /// The planner's A/B input on the spec's primary head (current-spec rows).
         ab: Option<AbReadout>,
     }
 }
 
-/// How many of the latest sweeps with both choosers [`AbReadout`] pairs.
 pub const AB_JOBS: usize = 20;
 
-/// `(project, model)`'s rows in append order.
 fn of<'a>(project: &str, model: &str, rows: &'a [LedgerRow]) -> Vec<&'a LedgerRow> {
     rows.iter()
         .filter(|r| r.project == project && r.model == model)
         .collect()
 }
 
-/// Fold `(project, model)`'s `rows` (append order; other models' rows are ignored) and its
-/// current `spec` into its [`ProjectView`]. Without a spec every row counts as current and
-/// heads come from the ledger alone.
 #[must_use]
 pub fn project_view(
     project: &str,
@@ -158,13 +106,12 @@ pub fn project_view(
     spec: Option<&ProjectSpec>,
 ) -> ProjectView {
     let mine = of(project, model, rows);
-    let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
     let Replay {
         history,
         dots,
         incumbents: inc,
         live_promotions,
-    } = replay(project, model, &mine, &ts);
+    } = replay(project, model, &mine);
     let generation = inc.iter().filter_map(|r| r.generation).max().unwrap_or(0);
     let current = spec.map(ProjectSpec::version_id);
     let in_spec = |r: &LedgerRow| {
@@ -209,19 +156,18 @@ pub fn project_view(
             let vs_live = |pick: &dyn Fn(&LedgerRow) -> Option<f64>| {
                 experiments
                     .iter()
-                    .filter(|r| r.capability == head && in_spec(r))
                     .filter(|r| {
-                        matches!(
-                            r.verdict,
-                            Some(Verdict::Promoted | Verdict::Rejected | Verdict::Held)
-                        )
+                        r.capability == head
+                            && in_spec(r)
+                            && matches!(
+                                r.verdict,
+                                Some(Verdict::Promoted | Verdict::Rejected | Verdict::Held)
+                            )
                     })
-                    .filter_map(|r| Some((r, pick(r)?, r.live_baseline?)))
-                    .max_by_key(|(r, ..)| r.ts_ms)
+                    .filter_map(|r| Some((r.ts_ms, pick(r)?, r.live_baseline?)))
+                    .max_by_key(|(t, ..)| *t)
                     .map(|(_, score, live)| VsLive { score, live })
             };
-            // A corrected promotion is not the incumbent: it reports the score it was judged
-            // against, like any other non-incumbent row.
             let champion_vs_live = vs_live(&|r| {
                 let own = champion.is_some_and(|c| {
                     c.ts_ms == r.ts_ms
@@ -234,7 +180,6 @@ pub fn project_view(
                     r.incumbent_score
                 }
             });
-            let candidate_vs_live = vs_live(&|r| r.score);
             HeadView {
                 head: head.to_string(),
                 live_name,
@@ -244,7 +189,7 @@ pub fn project_view(
                 lockbox: chain.and_then(|c| c.lockbox.clone()),
                 chained_elo: chain.map(|c| c.chained_elo),
                 champion_vs_live,
-                candidate_vs_live,
+                candidate_vs_live: vs_live(&|r| r.score),
             }
         })
         .collect();
@@ -270,10 +215,10 @@ pub fn project_view(
             reason: r.reason.clone(),
             chained_elo: dot.map(|d| d.chained_elo),
         };
-        // A row with no run id is a run of its own.
-        match gates.iter_mut().find(|g| !run.is_empty() && g.run == run) {
-            Some(g) => g.heads.push(head),
-            None => gates.push(RunGate {
+        if let Some(g) = gates.iter_mut().find(|g| !run.is_empty() && g.run == run) {
+            g.heads.push(head);
+        } else {
+            gates.push(RunGate {
                 run,
                 run_id: r.run_id.clone(),
                 job_id: r.job_id.clone(),
@@ -283,18 +228,18 @@ pub fn project_view(
                 ts_ms: r.ts_ms,
                 spec_version: r.spec_version.clone(),
                 heads: vec![head],
-            }),
+            });
         }
     }
-    let mut promoted: Vec<(Option<u64>, String)> = live_promotions
+    let mut promoted: Vec<_> = live_promotions
         .iter()
         .map(|r| (r.generation, run_key(r)))
         .collect();
     promoted.sort_unstable();
     promoted.dedup();
     let ab = spec.and_then(|s| s.outcomes.first()).and_then(|o| {
-        let current: Vec<&LedgerRow> = experiments.iter().copied().filter(|r| in_spec(r)).collect();
-        ab_readout(&current, &o.name, AB_JOBS)
+        let cur: Vec<&LedgerRow> = experiments.iter().copied().filter(|r| in_spec(r)).collect();
+        ab_readout(&cur, &o.name, AB_JOBS)
     });
     ProjectView {
         project: project.to_string(),
@@ -318,13 +263,11 @@ pub fn project_view(
 }
 
 impl ProjectView {
-    /// The head named `head`.
     #[must_use]
     pub fn head(&self, head: &str) -> Option<&HeadView> {
         self.heads.iter().find(|h| h.head == head)
     }
 
-    /// The first gate entry (ledger order) of run `seq` on `head`, with its run.
     #[must_use]
     pub fn gate(&self, seq: u64, head: &str) -> Option<(&RunGate, &GateHead)> {
         self.gates
@@ -334,11 +277,6 @@ impl ProjectView {
     }
 }
 
-/// [`AbReadout`] of `rows` on `head` (rows of other heads, kinds, or without a finite score or
-/// a `meta`/`heuristic` chooser are skipped), over the last `last` sweeps. A sweep is its
-/// [`LedgerRow::candidate_set`] (every job planned in one sweep carries the same set, and an
-/// A/B sweep gives each pick its own `job_id`), else its `job_id`, else its `experiment_seq`.
-/// `None` without a sweep carrying both choosers.
 #[must_use]
 pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbReadout> {
     #[derive(PartialEq)]
@@ -347,7 +285,6 @@ pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbRead
         Job(&'a str),
         Seq(u64),
     }
-    // (sweep, latest ts, [meta sum, n], [heuristic sum, n]).
     let mut jobs: Vec<(Sweep, i64, [f64; 2], [f64; 2])> = Vec::new();
     for r in rows {
         if r.kind != LedgerKind::Experiment || r.capability != head {
@@ -374,9 +311,8 @@ pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbRead
             jobs.push((job, r.ts_ms, [0.0; 2], [0.0; 2]));
             jobs.len() - 1
         });
-        let j = &mut jobs[i];
-        j.1 = j.1.max(r.ts_ms);
-        let side = if meta { &mut j.2 } else { &mut j.3 };
+        jobs[i].1 = jobs[i].1.max(r.ts_ms);
+        let side = if meta { &mut jobs[i].2 } else { &mut jobs[i].3 };
         side[0] += score;
         side[1] += 1.0;
     }
@@ -409,8 +345,6 @@ pub fn ab_readout(rows: &[&LedgerRow], head: &str, last: usize) -> Option<AbRead
     })
 }
 
-/// The two-sided 95% Student-t critical value for `df` degrees of freedom (exact table to 30,
-/// then the normal value plus its first-order correction).
 fn t95(df: usize) -> f64 {
     const T: [f64; 30] = [
         12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
@@ -424,52 +358,24 @@ fn t95(df: usize) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The Elo fold
-// ---------------------------------------------------------------------------------------------
-
-/// One experiment row as [`replay`] placed it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Dot<'a> {
-    pub row: &'a LedgerRow,
-    /// After corrections.
-    pub verdict: Verdict,
-    pub chained_elo: f64,
-    /// A live promotion's chain lift: its capability's chained Elo after it minus before (`0`
-    /// for the capability's first promotion and for every other row).
-    pub lift: f64,
+struct Dot<'a> {
+    row: &'a LedgerRow,
+    verdict: Verdict,
+    chained_elo: f64,
+    lift: f64,
 }
 
-/// [`replay`]'s output.
-pub(crate) struct Replay<'a> {
-    pub history: EloHistory,
-    pub dots: Vec<Dot<'a>>,
-    pub incumbents: Vec<&'a LedgerRow>,
-    pub live_promotions: Vec<&'a LedgerRow>,
+struct Replay<'a> {
+    history: EloHistory,
+    dots: Vec<Dot<'a>>,
+    incumbents: Vec<&'a LedgerRow>,
+    live_promotions: Vec<&'a LedgerRow>,
 }
 
-/// The one Elo fold over `(project, model)`'s rows `mine` (append order; `ts[i]` is row `i`'s
-/// time, which only labels points): the chain ([`elo_history`]) and one [`Dot`] per experiment
-/// row with a verdict that is a live promotion (on its head's chain) or carries a score.
-///
-/// A judged row that did not promote sits at the line it was judged under plus its lift over
-/// the incumbent on the same lockbox (the incumbent rescored on that row, else the chain's
-/// score), only on heads the chain has, never above the line unless promoted. The ledger's
-/// decision is per run: a run's rows all sit at its worst judged head's lift.
-///
-/// A rollback row ([`LedgerKind::Rollback`], `generation` = the target) puts the chains back
-/// where they stood when the newest generation at or below the target last served, and adds a
-/// point for it at the rollback's time; a later rollback forward (a restore) puts back the
-/// state the rollback left, so the line, the chains and every later dot follow the serving
-/// generation. A rollback to the serving generation moves nothing.
-pub(crate) fn replay<'a>(
-    project: &str,
-    model: &str,
-    mine: &[&'a LedgerRow],
-    ts: &[i64],
-) -> Replay<'a> {
+fn replay<'a>(project: &str, model: &str, mine: &[&'a LedgerRow]) -> Replay<'a> {
     let demoted = demoted_keys(mine);
-    let corrected = |r: &LedgerRow| -> Option<Verdict> {
+    let corrected = |r: &LedgerRow| {
         mine.iter()
             .rfind(|c| {
                 c.kind == LedgerKind::Correction
@@ -488,21 +394,15 @@ pub(crate) fn replay<'a>(
         annotations: Vec::new(),
         chains: Vec::new(),
     };
-    let mut dots: Vec<Dot<'a>> = Vec::new();
-    let mut incumbents: Vec<&'a LedgerRow> = Vec::new();
-    let mut live_promotions: Vec<&'a LedgerRow> = Vec::new();
-    // (index into `dots`, lift over the incumbent when the head has a chain).
+    let (mut dots, mut incumbents, mut live_promotions) =
+        (Vec::new(), Vec::new(), Vec::<&'a LedgerRow>::new());
     let mut judged: Vec<(usize, Option<f64>)> = Vec::new();
-    // (generation, ts_ms, arch) of the open group.
     let mut group: Option<(u64, i64, String)> = None;
-    let mut offset = 0.0f64;
-    // The serving generation, and the fold's state as each generation last served.
-    let mut serving: Option<u64> = None;
-    let mut served: Vec<Served> = Vec::new();
-    for (&r, &t) in mine.iter().zip(ts) {
+    let (mut offset, mut serving, mut served) = (0.0f64, None::<u64>, Vec::<Served>::new());
+    for &r in mine {
+        let t = r.ts_ms;
         match r.kind {
             LedgerKind::Rollback => {
-                // Every capability goes back to its best live promotion at or below the target.
                 incumbents.clear();
                 for &p in live_promotions
                     .iter()
@@ -528,11 +428,9 @@ pub(crate) fn replay<'a>(
                 h.chains.clone_from(&s.chains);
                 offset = s.offset;
                 serving = Some(s.generation);
-                let arch = s.arch.clone();
-                push_point(&mut h, s.generation, t, arch, offset);
+                push_point(&mut h, s.generation, t, s.arch.clone(), offset);
             }
             LedgerKind::Rebaseline if r.head_set.is_some() => {
-                // The previous generation's point first: its chains are what this drops.
                 if group.as_ref().is_some_and(|g| Some(g.0) != r.generation) {
                     close_group(&mut h, group.take(), offset);
                 }
@@ -552,7 +450,6 @@ pub(crate) fn replay<'a>(
                             && b.applies_before_seq.is_some()
                             && b.applies_before_seq == r.experiment_seq
                     }) {
-                        // A backfill is annotated where the change happened, not when written.
                         rebaseline(&mut h, b, t);
                     }
                     let gen = r.generation.unwrap_or(0);
@@ -580,8 +477,8 @@ pub(crate) fn replay<'a>(
                 } else if let Some(score) = r.score {
                     let line = chain_mean(&h).map_or(0.0, |m| m + offset);
                     let lift = h.chain(&r.capability).map(|c| {
-                        let inc = r.incumbent_score.unwrap_or(c.incumbent_score);
-                        let l = row_elo(score, r) - row_elo(inc, r);
+                        let l = row_elo(score, r)
+                            - row_elo(r.incumbent_score.unwrap_or(c.incumbent_score), r);
                         if verdict == Verdict::Promoted {
                             l
                         } else {
@@ -604,8 +501,10 @@ pub(crate) fn replay<'a>(
     let mut worst: HashMap<&str, f64> = HashMap::new();
     for (i, lift) in &judged {
         if let (Some(run), Some(l)) = (dots[*i].row.run_id.as_deref(), lift) {
-            let w = worst.entry(run).or_insert(*l);
-            *w = w.min(*l);
+            worst
+                .entry(run)
+                .and_modify(|w| *w = w.min(*l))
+                .or_insert(*l);
         }
     }
     for (i, l) in &judged {
@@ -626,17 +525,7 @@ pub(crate) fn replay<'a>(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Elo chain
-// ---------------------------------------------------------------------------------------------
-
-/// Standardized Intelligence Elo (`1000.0` = `baseline`).
-///
-/// - With a finite `ceiling`: `1000 + 200·log2(gap(baseline) / gap(score))`, so halving the
-///   remaining gap to the ceiling adds 200.
-/// - Without: `1000 + 200·log2(score/baseline)` (inverted for lower-is-better).
-///
-/// Clamped to `0..=4000`; non-finite inputs give `1000`.
+/// Standardized Intelligence Elo (`1000.0` = `baseline`), clamped to `0..=4000`.
 #[must_use]
 pub fn intelligence_elo(
     score: f64,
@@ -657,7 +546,6 @@ pub fn intelligence_elo(
             return (1000.0 + 200.0 * (base_gap / score_gap.max(EPS)).log2()).clamp(0.0, 4000.0);
         }
     }
-    // (the better, the worse) of score and baseline when score is better.
     let (hi, lo) = match direction {
         Direction::HigherIsBetter => (score, baseline),
         Direction::LowerIsBetter => (baseline, score),
@@ -679,11 +567,10 @@ pub(crate) fn row_elo(score: f64, anchor: &LedgerRow) -> f64 {
     )
 }
 
-pub(crate) type DemotedKey = (String, u64, Option<String>);
+type DemotedKey = (String, u64, Option<String>);
 
-/// Corrections in force: `(capability, seq, optional run_id)`.
-pub(crate) fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
-    let mut demoted: Vec<DemotedKey> = Vec::new();
+fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
+    let mut demoted = Vec::new();
     for r in rows.iter().filter(|r| r.kind == LedgerKind::Correction) {
         let Some(seq) = r.corrects_experiment_seq else {
             continue;
@@ -698,7 +585,7 @@ pub(crate) fn demoted_keys(rows: &[&LedgerRow]) -> Vec<DemotedKey> {
     demoted
 }
 
-pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
+fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
     r.kind == LedgerKind::Experiment
         && r.verdict == Some(Verdict::Promoted)
         && r.score.is_some()
@@ -711,15 +598,8 @@ pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
         })
 }
 
-/// Experiment rows (any order) in time order (stable), each with whether it is a live
-/// (uncorrected) promotion and the Elo it gained: for a live promotion its chain lift from the
-/// fold over the rows in time order ([`replay`]: its capability's chained Elo after it minus before, from the scores, so a
-/// row without an `intelligence_elo` stamp gains what its scores say), `0` for every other row
-/// and a capability's first promotion. The one definition of a run's Elo gain: the planner's
-/// `elo_delta` target (`meta::outcomes_from_rows`, `meta::ledger_runs`).
 #[must_use]
 pub fn promotion_lifts(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
-    // Time order (stable): a ledger listed newest first folds as it was appended.
     let mut all: Vec<&LedgerRow> = rows.iter().collect();
     all.sort_by_key(|r| r.ts_ms);
     let demoted = demoted_keys(&all);
@@ -736,8 +616,7 @@ pub fn promotion_lifts(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
             .copied()
             .filter(|r| r.project == project && r.model == model)
             .collect();
-        let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
-        for d in replay(project, model, &mine, &ts).dots {
+        for d in replay(project, model, &mine).dots {
             lifts.insert(std::ptr::from_ref(d.row), d.lift);
         }
     }
@@ -755,24 +634,9 @@ pub fn promotion_lifts(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
         .collect()
 }
 
-/// Replay ledger rows (append order) into the chain-linked Elo history of `(project, model)`.
-///
-/// A capability's Elo at a new generation is its chained Elo plus `Elo(candidate) -
-/// Elo(incumbent)`, both against the candidate row's anchor and on the same lockbox (a
-/// rebaseline row re-scores the incumbent on a new lockbox without moving Elo). Project Elo is
-/// the mean of the chains; a capability first promoted after the project has a line enters at
-/// the current project level. Corrections demote promoted rows. Rows of other projects or
-/// models are ignored.
-///
-/// Head-set changes ([`LedgerRow::head_set`] rebaseline rows): the capability's chain is
-/// removed and an offset is re-solved so the project Elo does not move (project Elo = mean of
-/// the chains + offset, offset `0` until a chain is removed); a later new chain enters at the
-/// last point's Elo minus the offset, so neither a drop nor an add moves the project line.
 #[must_use]
 pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory {
-    let mine = of(project, model, rows);
-    let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
-    replay(project, model, &mine, &ts).history
+    replay(project, model, &of(project, model, rows)).history
 }
 
 fn chain_mean(h: &EloHistory) -> Option<f64> {
@@ -780,18 +644,13 @@ fn chain_mean(h: &EloHistory) -> Option<f64> {
         .then(|| h.chains.iter().map(|c| c.chained_elo).sum::<f64>() / h.chains.len() as f64)
 }
 
-/// A head-set change row: remove the capability's chain (annotated
-/// [`AnnotationKind::CapabilityDropped`]) and re-solve `offset` so the project Elo stays put.
 fn head_set_changed(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: &mut f64) {
     let Some(i) = h.chains.iter().position(|c| c.capability == r.capability) else {
         return;
     };
     let before = chain_mean(h).map(|m| m + *offset);
     let st = h.chains.remove(i);
-    *offset = match (before, chain_mean(h)) {
-        (Some(b), Some(m)) => b - m,
-        _ => 0.0,
-    };
+    *offset = before.zip(chain_mean(h)).map_or(0.0, |(b, m)| b - m);
     h.annotations.push(EloAnnotation {
         capability: Some(st.capability),
         old_lockbox: st.lockbox,
@@ -799,7 +658,6 @@ fn head_set_changed(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: &mut 
     });
 }
 
-/// An annotation of `kind` with every optional field unset.
 fn note(ts_ms: i64, generation: u64, kind: AnnotationKind) -> EloAnnotation {
     EloAnnotation {
         ts_ms,
@@ -827,10 +685,8 @@ fn rebaseline(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64) {
     st.lockbox = Some(new.clone());
 }
 
-/// `offset`: the project Elo's offset over the chain mean (see [`elo_history`]).
 fn promote(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: f64) {
-    let score = r.score.unwrap_or(0.0);
-    let gen = r.generation.unwrap_or(0);
+    let (score, gen) = (r.score.unwrap_or(0.0), r.generation.unwrap_or(0));
     let cand = row_elo(score, r);
     if let Some(st) = h.chains.iter_mut().find(|c| c.capability == r.capability) {
         if let (Some(old), Some(new)) = (&st.lockbox, &r.lockbox) {
@@ -844,14 +700,11 @@ fn promote(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: f64) {
                 });
             }
         }
-        // Lift on one lockbox: vs the incumbent rescored in this eval, else the chain's score
-        // when the lockbox is unchanged; an unlinked lockbox change alone moves nothing. A
-        // promotion never lowers a chain: a promoted head that scores below its incumbent
-        // was not judged (a strict beat on every judged head promotes), so it adds no Elo.
-        let same_lockbox = match (&st.lockbox, &r.lockbox) {
-            (Some(old), Some(new)) => old == new,
-            _ => true,
-        };
+        let same_lockbox = st
+            .lockbox
+            .as_ref()
+            .zip(r.lockbox.as_ref())
+            .is_none_or(|(a, b)| a == b);
         let lift = match r.incumbent_score {
             Some(inc) => cand - row_elo(inc, r),
             None if same_lockbox => cand - row_elo(st.incumbent_score, r),
@@ -872,8 +725,6 @@ fn promote(h: &mut EloHistory, r: &LedgerRow, ts_ms: i64, offset: f64) {
                 entry_elo: Some(p.elo),
                 ..note(ts_ms, gen, AnnotationKind::CapabilityAdded)
             });
-            // A new head enters at the project level and steps up by its strict lift over its
-            // live baseline on the same lockbox (never down: a promotion never lowers a chain).
             let lift = r.live_baseline.map_or(0.0, |live| cand - row_elo(live, r));
             p.elo - offset + lift.max(0.0)
         }
@@ -895,19 +746,16 @@ fn close_group(h: &mut EloHistory, group: Option<(u64, i64, String)>, offset: f6
     if h.chains.is_empty() {
         return;
     }
-    if let Some(prev) = h.points.last() {
-        if prev.arch != arch {
-            h.annotations.push(EloAnnotation {
-                from: Some(prev.arch.clone()),
-                to: Some(arch.clone()),
-                ..note(ts_ms, generation, AnnotationKind::ArchChanged)
-            });
-        }
+    if let Some(prev) = h.points.last().filter(|p| p.arch != arch) {
+        h.annotations.push(EloAnnotation {
+            from: Some(prev.arch.clone()),
+            to: Some(arch.clone()),
+            ..note(ts_ms, generation, AnnotationKind::ArchChanged)
+        });
     }
     push_point(h, generation, ts_ms, arch, offset);
 }
 
-/// A point at the chains' current mean plus `offset`.
 fn push_point(h: &mut EloHistory, generation: u64, ts_ms: i64, arch: String, offset: f64) {
     let elo = chain_mean(h).unwrap_or(0.0) + offset;
     h.points.push(EloPoint {
@@ -927,7 +775,6 @@ fn push_point(h: &mut EloHistory, generation: u64, ts_ms: i64, arch: String, off
     });
 }
 
-/// The fold's state as one generation last served ([`replay`]'s rollbacks).
 struct Served {
     generation: u64,
     chains: Vec<CapabilityChain>,
@@ -935,7 +782,6 @@ struct Served {
     arch: String,
 }
 
-/// Keep the current state as `generation`'s (replacing an older one).
 fn keep_served(served: &mut Vec<Served>, generation: u64, h: &EloHistory, offset: f64) {
     let s = Served {
         generation,
@@ -943,18 +789,16 @@ fn keep_served(served: &mut Vec<Served>, generation: u64, h: &EloHistory, offset
         offset,
         arch: h.points.last().map(|p| p.arch.clone()).unwrap_or_default(),
     };
-    match served.iter_mut().find(|x| x.generation == generation) {
-        Some(x) => *x = s,
-        None => served.push(s),
+    if let Some(x) = served.iter_mut().find(|x| x.generation == generation) {
+        *x = s;
+    } else {
+        served.push(s);
     }
 }
 
-/// Current incumbent row per capability (latest non-demoted promotion by generation, then seq).
 #[must_use]
 pub fn incumbents<'a>(project: &str, model: &str, rows: &'a [LedgerRow]) -> Vec<&'a LedgerRow> {
-    let mine = of(project, model, rows);
-    let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
-    replay(project, model, &mine, &ts).incumbents
+    replay(project, model, &of(project, model, rows)).incumbents
 }
 
 fn take_newer<'a>(out: &mut Vec<&'a LedgerRow>, r: &'a LedgerRow) {
