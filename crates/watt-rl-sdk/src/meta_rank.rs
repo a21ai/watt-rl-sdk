@@ -6,8 +6,9 @@
 //! packed job's candidates are separate runs by [`run_key`] `<job>#<candidate>`, each its own
 //! entity `<model>#<candidate>` with the model as group. A run is one `RunStarted` record (the
 //! config, the decision point) 1 ms before its job's first row, then its completion: one
-//! run-level verdict record and, when the run beat the incumbent, a `Beat` ([`records`] has
-//! the rules); all of a job's `RunStarted`s precede its candidates' completions. One run per
+//! run-level verdict record, when the run beat the incumbent a `Beat`, and its close, a
+//! `RunEnded` (where outcome windows end; [`records`] has the rules); all of a job's
+//! `RunStarted`s precede its candidates' completions. One run per
 //! row would end every row's outcome window at its sibling row's `RunStarted`, so only a job's
 //! last row would see the job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic's causal
 //! predictions for its config, from the outcomes of rows strictly before the job (the live
@@ -56,6 +57,7 @@ pub const KINDS: &[&str] = &[
     // Appended: the indices of the kinds above never move.
     "Beat",
     "EpochEnd",
+    "RunEnded",
 ];
 /// Model architectures.
 pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
@@ -68,6 +70,11 @@ pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeO
 
 /// The decision-point kind.
 pub const RUN_STARTED: &str = "RunStarted";
+/// The run-close kind: one per finished run, on its own entity, right after its last own
+/// record (its verdict, else its `Beat`), at the verdict's timestamp. Outcome windows close
+/// here (`until(RunEnded)`), so every finished run is labelled from its own outcome alone,
+/// whether or not its entity ever runs again; a run with no verdict yet has none (censored).
+pub const RUN_ENDED: &str = "RunEnded";
 const OTHER: &str = "Other";
 
 /// The variant of `list` named `name` ([`variant_index`]'s matching rule).
@@ -391,9 +398,10 @@ fn strength(kind: &str) -> usize {
 /// else `Rejected`, else `Evaluated`, else `RunFailed`) carrying the `score` of the first row
 /// with that verdict, and, when `Promoted`, `elo_delta` = the run's chained Elo gain summed
 /// over its rows (exactly [`outcomes_from_rows`]' per-job `elo_delta`); then `Beat` when the
-/// run beat the incumbent. So every outcome window (until the entity's next `RunStarted`)
-/// holds its whole run's verdict, instead of only the run's last row seeing it. The verdict
-/// record also carries the run's `margin` ([`job_margins`]).
+/// run beat the incumbent; then its close, a [`RUN_ENDED`] record at the verdict's timestamp
+/// (no Elo, score or margin). So every outcome window (until the run's own `RunEnded`) holds
+/// its whole run's verdict, instead of only the run's last row seeing it. The verdict record
+/// also carries the run's `margin` ([`job_margins`]).
 ///
 /// Entities and the decision point. Each run is its own entity: the model (`<project>/<model>`)
 /// for an unpacked job, `<model>#<candidate>` for a packed job's candidate, and every record
@@ -402,8 +410,8 @@ fn strength(kind: &str) -> usize {
 /// of their `RunStarted` records come first, at one timestamp (the job's first row − 1, or the
 /// model's last emitted timestamp when that is later), before any sibling's curve, verdict or
 /// `Beat`: no decision point, in its entity's stream or its group's, has seen a sibling's
-/// outcome. Each candidate's window still closes at its own entity's next `RunStarted`, so its
-/// labels are its own run's. (One stream per model serialized the candidates: a later
+/// outcome. Each candidate's window closes at its own run's `RunEnded`, so its labels are its
+/// own run's, also for a candidate name that never recurs and for a model's last run. (One stream per model serialized the candidates: a later
 /// candidate's decision point followed its sibling's verdict, a leak.) An unpacked model's
 /// stream is exactly one entity, as before.
 ///
@@ -601,8 +609,18 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
                 wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
                 ..started.clone()
             }));
+            // The run's close, after its last own record (stable sort below keeps it there).
+            let ended = RunRecord {
+                kind: RUN_ENDED,
+                elo_delta: None,
+                elo_per_gpu_min: None,
+                score: None,
+                margin: None,
+                ..done.clone()
+            };
             completions.push(done);
             completions.extend(beat);
+            completions.push(ended);
             // Every decision point of the job before any of its completions.
             out.push(started);
         }

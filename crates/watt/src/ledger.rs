@@ -15,7 +15,8 @@
 //! planner's P(promotion)); and the planner's logged `propensity`. None of them is a model
 //! input (`#[watt(target)]`).
 //! A run's verdict carries its lockbox `margin`; when it is positive (the run beat the
-//! incumbent) a [`Kind::Beat`] event follows right after the verdict. A run with a training
+//! incumbent) a [`Kind::Beat`] event follows right after the verdict, and then the run's close,
+//! [`Kind::RunEnded`] (where outcome windows end). A run with a training
 //! curve has one [`Kind::EpochEnd`] per curve point strictly between its `RunStarted` and its
 //! verdict (which moves up to `points + 1` ms past its last row to make room): raw in-flight
 //! signal, never visible at its own decision point.
@@ -43,8 +44,14 @@ pub enum Kind {
     /// indices never move.
     Beat,
     /// One point of the run's training curve (`LedgerRow::curve`), strictly between its
-    /// `RunStarted` and its verdict: the run in flight. Appended last.
+    /// `RunStarted` and its verdict: the run in flight. Appended after `Beat`.
     EpochEnd,
+    /// The run's close: right after its last own event (its verdict, else its `Beat`), on its
+    /// own entity at the verdict's timestamp, carrying no Elo, score or margin. Outcome windows
+    /// end here (`until(RunEnded)`), so every finished run is labelled from its own outcome,
+    /// whether or not its entity runs again; a run whose verdict is not in yet has none and
+    /// stays unlabelled. Appended last: the other indices never move.
+    RunEnded,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum Arch {

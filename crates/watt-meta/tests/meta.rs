@@ -37,8 +37,11 @@ fn builds_and_every_head_labels() {
     // `heuristic_p_beat` (the planner's P(promotion)) becoming `target_only` too: no heuristic
     // field is a model input (27 to 26 columns, slots unchanged). The per-candidate entities
     // (`<model>#<candidate>`, the model as `#[watt(group)]`: one decision point per job) are
-    // not in the spec (an entity / group id has no slot) and move nothing by themselves.
-    assert_eq!(spec.version_id(), "97a675df6d1b0ff3");
+    // not in the spec (an entity / group id has no slot) and move nothing by themselves. Then
+    // from 97a675df6d1b0ff3 by the `RunEnded` kind (appended last: the other kind indices never
+    // move) and every window closing at it (`until(RunEnded)`, was `until(RunStarted)`: a
+    // candidate name that never recurred and a model's last run were never labelled).
+    assert_eq!(spec.version_id(), "fcee3764c6b03717");
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 26));
     assert!(
         spec.target_warnings().is_empty(),
@@ -83,7 +86,7 @@ fn off_mode(labels: &[(u64, Vec<HeadLabels>)], head: usize) -> (usize, usize) {
 
 /// The old `elo_gain` head next to `margin`, on the same events.
 fn both(runs: &[Run]) -> Project<&[Run]> {
-    let until = |v: watt::Outcome| v.until(Kind::RunStarted).at(Kind::RunStarted);
+    let until = |v: watt::Outcome| v.until(Kind::RunEnded).at(Kind::RunStarted);
     Project::new("meta-both", "Both")
         .events(runs)
         .outcome(
@@ -119,15 +122,9 @@ fn margin_is_dense_where_elo_gain_is_not() {
             _ => 0,
         })
         .sum();
-    // (An entity's last run has no next run: its window never closes, so it is unlabelled.)
-    let closed = |i: usize| {
-        ev[i + 1..]
-            .iter()
-            .any(|n| n.entity == ev[i].entity && n.kind == Kind::RunStarted)
-    };
-    let beats = (0..ev.len())
-        .filter(|&i| ev[i].kind == Kind::Beat && closed(i))
-        .count();
+    // Every finished run closes at its own `RunEnded` (an entity's last run included), so
+    // every `Beat` is in exactly one labelled window.
+    let beats = ev.iter().filter(|e| e.kind == Kind::Beat).count();
     assert!(beats > 0);
     assert_eq!(positive, beats);
     let _ = std::fs::remove_dir_all(&dir);
@@ -152,14 +149,15 @@ fn in_flight_head_labels_every_epoch_with_its_runs_beat() {
             .collect();
         for (i, (e, l)) in mine.iter().zip(l).enumerate() {
             let rest = &mine[i + 1..];
-            let next = rest.iter().position(|n| n.kind == Kind::RunStarted);
-            match (e.kind, next) {
+            // Every run here is finished: each `EpochEnd` has its run's `RunEnded` ahead.
+            let end = rest.iter().position(|n| n.kind == Kind::RunEnded);
+            match (e.kind, end) {
                 (Kind::EpochEnd, Some(n)) => {
                     let beat = rest[..n].iter().any(|n| n.kind == Kind::Beat);
                     assert_eq!(*l, Some(f32::from(u8::from(beat))));
                     checked += 1;
                 }
-                (Kind::EpochEnd, None) => {}
+                (Kind::EpochEnd, None) => panic!("an EpochEnd outside a finished run"),
                 _ => assert_eq!(*l, None, "only EpochEnd is its decision point"),
             }
         }
@@ -218,7 +216,8 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         "wall_ms",
     ];
     let e = &mut gen2.events;
-    e.kinds.retain(|k| k != "Beat" && k != "EpochEnd");
+    e.kinds
+        .retain(|k| k != "Beat" && k != "EpochEnd" && k != "RunEnded");
     e.fields.retain(|f| !later.contains(&f.name.as_str()));
     let mut slot = 0;
     for f in e
@@ -233,8 +232,10 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     e.obs_dim = slot;
     gen2.validate().unwrap();
     assert_eq!((gen2.events.obs_dim, gen2.input_schema().dim), (29, 29));
-    // Pinned: the fixture spec itself must not drift.
-    assert_eq!(gen2.version_id(), "26ca3c54116f9fe9");
+    // Pinned: the fixture spec itself must not drift. Moved from 26ca3c54116f9fe9 only by
+    // today's `schema_hash` it copies (the appended `RunEnded` kind); kinds, slots and heads
+    // are unchanged.
+    assert_eq!(gen2.version_id(), "8cd64737f29da270");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),

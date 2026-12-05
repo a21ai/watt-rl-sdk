@@ -5311,7 +5311,7 @@ mod tests {
         use watt_rl_sdk::schema::spec::{EventSchema, OutcomeDef, ProjectSpec};
         let outcome = |name: &str, live: &str| OutcomeDef {
             name: name.into(),
-            query: "occurs(Beat).until(RunStarted).at(RunStarted)".into(),
+            query: "occurs(Beat).until(RunEnded).at(RunStarted)".into(),
             quantiles: Vec::new(),
             live: Some(live.into()),
             scope: None,

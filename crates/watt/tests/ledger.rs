@@ -7,7 +7,7 @@ use watt::ledger::{runs, synthetic, Arch, Hardware, Kind, NextConfig, Run};
 use watt::{ms, occurs, value, HeadLabels, Project};
 use watt_rl_sdk::wire::{parse_ledger_rows, LedgerRow};
 
-/// A project over training runs: one window per run (until the model's next run).
+/// A project over training runs: one window per run (until its own `RunEnded`).
 fn per_run(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
     Project::new("runs-test", "Runs")
@@ -15,7 +15,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
         .outcome(
             "beats_incumbent",
             occurs(Kind::Beat)
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::RunStarted)
                 .live("heuristic_p_beats"),
         )
@@ -23,7 +23,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
             "elo_gain",
             value("elo_delta")
                 .sum()
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::RunStarted)
                 .live("heuristic_elo_gain"),
         )
@@ -32,7 +32,7 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
             Kind::RunStarted,
             "next",
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
         .latency(ms(50))
@@ -65,12 +65,31 @@ fn ledger_to_events() {
         .map(|r| r.curve.len())
         .sum();
     assert!(epochs > 0);
-    assert_eq!(ev.len(), 2 * 120 + beats + epochs);
+    // Per run: RunStarted, its curve, its verdict, its Beat (if any), its RunEnded.
+    assert_eq!(ev.len(), 3 * 120 + beats + epochs);
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms));
     // Each Beat right after its verdict, at the same timestamp, adding no Elo.
     for (i, e) in ev.iter().enumerate().filter(|(_, e)| e.kind == Kind::Beat) {
         assert_eq!((ev[i - 1].kind, ev[i - 1].ts_ms), (Kind::Promoted, e.ts_ms));
         assert_eq!((e.elo_delta, e.elo_per_gpu_min), (None, None));
+    }
+    // Each RunEnded right after its run's verdict (or that verdict's Beat), at the verdict's
+    // timestamp, on the same entity, carrying no label value.
+    let ended: Vec<usize> = (0..ev.len())
+        .filter(|&i| ev[i].kind == Kind::RunEnded)
+        .collect();
+    assert_eq!(ended.len(), 120);
+    for i in ended {
+        let (e, p) = (&ev[i], &ev[i - 1]);
+        assert!(!matches!(
+            p.kind,
+            Kind::RunStarted | Kind::EpochEnd | Kind::RunEnded
+        ));
+        assert_eq!((p.entity.as_str(), p.ts_ms), (e.entity.as_str(), e.ts_ms));
+        assert_eq!(
+            (e.elo_delta, e.elo_per_gpu_min, e.score, e.margin),
+            (None, None, None, None)
+        );
     }
     let started: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::RunStarted).collect();
     assert_eq!(started.len(), 120);
@@ -109,7 +128,12 @@ fn elo_delta_is_chained_intelligence_elo_like_the_heuristic() {
     let outcomes = outcomes_from_rows(&rows);
     let done: Vec<&Run> = ev
         .iter()
-        .filter(|e| !matches!(e.kind, Kind::RunStarted | Kind::Beat | Kind::EpochEnd))
+        .filter(|e| {
+            !matches!(
+                e.kind,
+                Kind::RunStarted | Kind::Beat | Kind::EpochEnd | Kind::RunEnded
+            )
+        })
         .collect();
     assert_eq!(done.len(), outcomes.len(), "one job per row");
     let mut by_ts: Vec<&LedgerRow> = rows.iter().collect();
@@ -290,7 +314,7 @@ fn beat_is_every_judged_row_over_the_incumbent() {
     let verdicts: Vec<(i64, Option<f64>, bool)> = ev
         .iter()
         .enumerate()
-        .filter(|(_, e)| !matches!(e.kind, Kind::RunStarted | Kind::Beat))
+        .filter(|(_, e)| !matches!(e.kind, Kind::RunStarted | Kind::Beat | Kind::RunEnded))
         .map(|(i, e)| (e.ts_ms - 1_000, e.score, beat_after(i)))
         .collect();
     let beat: Vec<(i64, Option<f64>)> = verdicts
@@ -364,25 +388,28 @@ fn one_run_per_job() {
     );
     assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms), "monotonic");
     let kinds: Vec<Kind> = ev.iter().map(|e| e.kind).collect();
-    use Kind::{Beat, Held, Promoted, Rejected, RunFailed, RunStarted as S};
+    use Kind::{Beat, Held, Promoted, Rejected, RunEnded as E, RunFailed, RunStarted as S};
     assert_eq!(
         kinds,
         [
-            S, Promoted, Beat, S, Promoted, S, Held, Beat, S, S, Held, Beat, Held, Beat, S,
-            RunFailed, S, Rejected
+            S, Promoted, Beat, E, S, Promoted, E, S, Held, Beat, E, S, S, Held, Beat, E, Held,
+            Beat, E, S, RunFailed, E, S, Rejected, E
         ]
     );
     // The completion is at the job's last row; a packed job's candidates both start 1 ms
-    // before their rows, before either verdict.
+    // before their rows, before either verdict; each run closes at its verdict's timestamp.
     let ts: Vec<i64> = ev.iter().map(|e| e.ts_ms - 1_000).collect();
     assert_eq!(
         ts,
-        [-1, 0, 0, 9, 12, 19, 20, 20, 29, 29, 30, 30, 30, 30, 39, 40, 49, 50]
+        [
+            -1, 0, 0, 0, 9, 12, 12, 19, 20, 20, 20, 29, 29, 30, 30, 30, 30, 30, 30, 39, 40, 40, 49,
+            50, 50
+        ]
     );
     let entities: Vec<&str> = ev.iter().map(|e| e.entity.as_str()).collect();
     assert_eq!(
-        &entities[8..14],
-        ["p/M#x", "p/M#y", "p/M#x", "p/M#x", "p/M#y", "p/M#y"]
+        &entities[11..19],
+        ["p/M#x", "p/M#y", "p/M#x", "p/M#x", "p/M#x", "p/M#y", "p/M#y", "p/M#y"]
     );
     assert!(
         ev.iter().all(|e| e.model == "p/M"),
@@ -395,8 +422,8 @@ fn one_run_per_job() {
         let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
         assert_eq!(e.elo_delta, Some(o.elo_delta), "{job}");
     }
-    assert_eq!(ev[4].elo_delta, Some(10.0));
-    assert_eq!((ev[4].score, ev[6].score), (Some(0.8), Some(0.75)));
+    assert_eq!(ev[5].elo_delta, Some(10.0));
+    assert_eq!((ev[5].score, ev[8].score), (Some(0.8), Some(0.75)));
     // Labels: per job (the spec of the same project over the synthetic ledger).
     let dir = tmp("per_job");
     let (spec, _) = per_run(&runs(&synthetic())).build_local(&dir).unwrap();
@@ -410,9 +437,9 @@ fn one_run_per_job() {
             .map(|(l, _)| l)
             .collect()
     };
-    let last_open = None; // j5: no later run, no Beat: its window is still open.
-                          // x and y: no later run of their entities, so their windows stay open too; a beat is
-                          // already final (an `occurs` hit), a sum is not.
+    // Every run is finished, so every window is closed by its own RunEnded: j5 (the model's
+    // last run) and x, y (candidate names that never recur) are labelled from their own
+    // outcomes too.
     assert_eq!(
         at_started(0),
         [
@@ -422,7 +449,7 @@ fn one_run_per_job() {
             Some(1.0),
             Some(1.0),
             Some(0.0),
-            last_open
+            Some(0.0)
         ]
     );
     // The encoded slot rounds 10 to 10.000001.
@@ -431,7 +458,7 @@ fn one_run_per_job() {
         .map(|g| g.map(|g| (g * 1e3).round() / 1e3))
         .collect();
     let zero = Some(0.0);
-    assert_eq!(gain, [zero, Some(10.0), zero, None, None, zero, None]);
+    assert_eq!(gain, [zero, Some(10.0), zero, zero, zero, zero, zero]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -610,7 +637,7 @@ fn margin_is_positive_exactly_when_the_job_beats() {
         for (i, e) in ev.iter().enumerate() {
             let beat_next = ev.get(i + 1).is_some_and(|n| n.kind == Kind::Beat);
             match e.kind {
-                Kind::RunStarted | Kind::Beat | Kind::EpochEnd => {
+                Kind::RunStarted | Kind::Beat | Kind::EpochEnd | Kind::RunEnded => {
                     assert_eq!(e.margin, None, "{e:?}");
                 }
                 Kind::RunFailed => assert_eq!(e.margin, None, "a failed job is unlabelled"),
@@ -748,6 +775,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// the model as group (one decision point per job) move no score by themselves: with
 /// `heuristic_p_beat` still an input the old pin holds (the synthetic ledger has no packed job,
 /// so every run is its model's entity, as before).
+/// Re-pinned again (from first bits 13_848_445_587_529_138_176.., fnv 0x9cc5_3796_a3cf_f60d) by
+/// the `RunEnded` kind (a tenth kind, so a new champion from `synthetic_champion`) and its
+/// event closing every run in the replayed history.
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -768,13 +798,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_848_445_587_529_138_176,
-            13_848_316_721_330_388_992,
-            13_848_809_490_444_451_840,
-            13_848_432_307_490_258_944
+            13_848_402_822_539_771_904,
+            13_848_275_309_255_720_960,
+            13_848_786_693_831_786_496,
+            13_848_389_605_851_660_288
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x9cc5_3796_a3cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0xcfb2_d022_83cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -862,7 +892,9 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // from 0xf291_7cb5_1bbf_da16 by the appended `margin` (on verdicts) and `heuristic_margin`
     // slots; then from 0xf887_6904_e777_e892 by the synthetic ledger's curves (1026 `EpochEnd`
     // events, verdicts up to `points + 1` ms later) and the 4 appended `EpochEnd` slots: with
-    // the curves cleared and those 4 slots dropped the old pin still holds.
+    // the curves cleared and those 4 slots dropped the old pin still holds; then from
+    // (1293, 0x397a_3c83_8aee_6b63) by the 120 appended `RunEnded` events (one per run, after
+    // its verdict / `Beat`, at the verdict's timestamp): without them the old pin still holds.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -872,10 +904,20 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1293, 0x397a_3c83_8aee_6b63));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1413, 0x8291_5188_0954_44f2));
+    let unended = |ev: &[Run]| -> Vec<Run> {
+        ev.iter()
+            .filter(|e| e.kind != Kind::RunEnded)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        (unended(&ev).len(), pin(&unended(&ev), 0)),
+        (1293, 0x397a_3c83_8aee_6b63)
+    );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
-    let old = runs(&flat);
+    let old = unended(&runs(&flat));
     assert_eq!((old.len(), pin(&old, 4)), (267, 0xf887_6904_e777_e892));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -905,7 +947,7 @@ fn run_spans(ev: &[Run]) -> Vec<(&Run, Vec<&Run>, &Run)> {
     for e in ev {
         match e.kind {
             Kind::RunStarted => open.push((e.entity.as_str(), e, Vec::new())),
-            Kind::Beat => {}
+            Kind::Beat | Kind::RunEnded => {}
             k => {
                 let i = open.iter().position(|o| o.0 == e.entity).unwrap();
                 if k == Kind::EpochEnd {
@@ -1054,7 +1096,7 @@ fn a_jobs_curve_is_emitted_once_per_run() {
         .filter(|e| (19_999..=20_010).contains(&e.ts_ms))
         .map(|e| (e.kind, e.ts_ms))
         .collect();
-    use Kind::{EpochEnd as E, Held, RunStarted as S};
+    use Kind::{EpochEnd as E, Held, RunEnded, RunStarted as S};
     assert_eq!(
         packed,
         [
@@ -1067,7 +1109,9 @@ fn a_jobs_curve_is_emitted_once_per_run() {
             (E, 20_002),
             (E, 20_002),
             (Held, 20_003),
-            (Held, 20_003)
+            (RunEnded, 20_003),
+            (Held, 20_003),
+            (RunEnded, 20_003)
         ]
     );
 }
@@ -1137,20 +1181,20 @@ fn a_runs_curve_is_never_seen_at_its_own_decision() {
 /// The watt-meta heads (`crates/watt-meta`), over these events.
 fn meta_like(runs: &[Run]) -> Project<&[Run]> {
     use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
-    let until = |v: watt::Outcome| v.until(Kind::RunStarted);
+    let until = |v: watt::Outcome| v.until(Kind::RunEnded);
     Project::new("meta-like", "Meta")
         .events(runs)
         .outcome(
             "beats_incumbent",
             occurs(Kind::Beat)
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::RunStarted)
                 .live("heuristic_p_beats"),
         )
         .outcome(
             "beats_incumbent_in_flight",
             occurs(Kind::Beat)
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::EpochEnd)
                 .live("heuristic_p_beats"),
         )
@@ -1165,7 +1209,7 @@ fn meta_like(runs: &[Run]) -> Project<&[Run]> {
             Kind::RunStarted,
             "next",
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
         .latency(ms(1000))
@@ -1365,12 +1409,30 @@ fn a_siblings_outcome_never_reaches_a_candidates_decision() {
 /// run, holding only its own events): on the packed fixture every labelled decision point's
 /// `beats_incumbent` is whether its own run beat, its `margin` its own verdict's margin (0 when
 /// failed), every `EpochEnd` carries its own run's beat, and `next_config`'s reward is its own
-/// run's Elo per GPU-minute. Unlabelled are exactly the runs whose entity has no later
-/// decision point (a model's or a candidate's last run).
+/// run's Elo per GPU-minute. Every finished run is labelled (its window closes at its own
+/// `RunEnded`), a model's and a candidate's last run included.
 #[test]
 fn per_candidate_labels_are_their_own_runs() {
-    let ev = runs(&packed_synthetic());
-    let dir = tmp("per_candidate_labels");
+    per_candidate_labels(&packed_synthetic(), 0, "per_candidate_labels");
+}
+
+/// The same with candidate names that never recur (each packed job's own `c<k>-d<day>`): each
+/// candidate entity has exactly one run, and every one of them is labelled.
+#[test]
+fn non_recurring_candidates_are_labelled() {
+    let mut rows = packed_synthetic();
+    for r in &mut rows {
+        if let Some(c) = r.candidate.take() {
+            r.candidate = Some(format!("{c}-d{}", r.generation.unwrap()));
+        }
+    }
+    per_candidate_labels(&rows, 0, "non_recurring_labels");
+}
+
+/// The per-run label checks over `rows`' stream; `open` runs (no `RunEnded`) unlabelled.
+fn per_candidate_labels(rows: &[LedgerRow], want_open: usize, name: &str) {
+    let ev = runs(rows);
+    let dir = tmp(name);
     let (spec, tape) = meta_like(&ev).build_local(&dir).unwrap();
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     let [beats, flight, margin] = [0, 1, 2].map(|h| aligned(&labels, &ev, h));
@@ -1395,10 +1457,10 @@ fn per_candidate_labels_are_their_own_runs() {
         let i = pos(s);
         let closed = ev[pos(done)..]
             .iter()
-            .any(|e| e.entity == s.entity && e.kind == Kind::RunStarted);
+            .any(|e| e.entity == s.entity && e.kind == Kind::RunEnded);
         let beat = ev[pos(done)..]
             .iter()
-            .take_while(|e| e.entity != s.entity || e.kind != Kind::RunStarted)
+            .take_while(|e| e.entity != s.entity || e.kind != Kind::RunEnded)
             .any(|e| e.entity == s.entity && e.kind == Kind::Beat);
         let b = Some(f32::from(u8::from(beat)));
         if !closed {
@@ -1427,11 +1489,94 @@ fn per_candidate_labels_are_their_own_runs() {
         }
     }
     assert!(rewarded > 20, "{rewarded}");
-    // Open: each model's last unpacked run (3), and Alpha's and Gamma's last packed job's
-    // three candidates (no later packed job of theirs: unpacked days are the model's entity).
     println!("{labelled} labelled runs, {open} open");
     assert!(labelled > 100, "{labelled}");
-    assert_eq!(open, 3 + 2 * 3);
+    assert_eq!(open, want_open);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The label count at `RunStarted` before `RunEnded`: the same heads closing at the entity's
+/// next `RunStarted` (on the same stream; `RunEnded` carries no value, so only the closing
+/// event differs).
+fn meta_like_next_start(runs: &[Run]) -> Project<&[Run]> {
+    Project::new("meta-like", "Meta")
+        .events(runs)
+        .outcome(
+            "margin",
+            value("margin")
+                .sum()
+                .until(Kind::RunStarted)
+                .at(Kind::RunStarted)
+                .live("heuristic_margin"),
+        )
+        .latency(ms(1000))
+}
+
+/// On the live-shaped packed fixture `RunEnded` labels exactly the runs the next-`RunStarted`
+/// window left open (each model's last unpacked run, 3, and Alpha's and Gamma's last packed
+/// job's 3 candidates each: no later packed job of theirs), and moves no label it already had.
+#[test]
+fn run_ended_labels_exactly_the_previously_open_runs() {
+    let ev = runs(&packed_synthetic());
+    let dir = tmp("run_ended_counts");
+    let (spec, tape) = meta_like(&ev).build_local(&dir).unwrap();
+    let (old, _) = meta_like_next_start(&ev)
+        .build_local(&dir.join("old"))
+        .unwrap();
+    let now = aligned(&watt::labels(&spec, &ev, tape.last_ts_ms).unwrap(), &ev, 2);
+    let was = aligned(&watt::labels(&old, &ev, tape.last_ts_ms).unwrap(), &ev, 0);
+    let runs_n = ev.iter().filter(|e| e.kind == Kind::RunStarted).count();
+    let (before, after) = (was.iter().flatten().count(), now.iter().flatten().count());
+    println!("margin-labelled runs: {before} before, {after} after, of {runs_n}");
+    assert_eq!(after, runs_n, "every finished run is labelled");
+    assert_eq!(after - before, 3 + 2 * 3);
+    for (n, w) in now.iter().zip(&was) {
+        if w.is_some() {
+            assert_eq!(n, w, "a label the old window had is unchanged");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose verdict is not in yet (its stream cut before its `RunEnded`: in progress) is
+/// unlabelled by every head (censored), and no other run's label moves.
+#[test]
+fn an_in_progress_run_stays_unlabelled() {
+    let full = runs(&packed_synthetic());
+    // In progress: Alpha's last packed job's c1, cut after its first `EpochEnd`.
+    let target = "p-a/Alpha#c1";
+    let start = full
+        .iter()
+        .rposition(|e| e.entity == target && e.kind == Kind::RunStarted)
+        .unwrap();
+    let cut = start
+        + full[start..]
+            .iter()
+            .position(|e| e.entity == target && e.kind == Kind::EpochEnd)
+            .unwrap();
+    let ev: Vec<Run> = full
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i <= cut || e.entity != target)
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert!(!ev[cut + 1..].iter().any(|e| e.entity == target));
+    let dir = tmp("in_progress");
+    let (spec, tape) = meta_like(&ev).build_local(&dir).unwrap();
+    let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
+    let [beats, flight, margin] = [0, 1, 2].map(|h| aligned(&labels, &ev, h));
+    // Its decision point and its in-flight epoch: no label (no `Beat` yet, so `occurs` is
+    // undecided, and a sum needs the closed window).
+    assert_eq!(
+        (beats[start], margin[start], flight[cut]),
+        (None, None, None)
+    );
+    // Every other run is still fully labelled.
+    let others = (0..ev.len())
+        .filter(|&i| ev[i].kind == Kind::RunStarted && i != start)
+        .count();
+    assert_eq!(margin.iter().flatten().count(), others);
+    assert_eq!(beats.iter().flatten().count(), others);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

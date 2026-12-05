@@ -10,14 +10,16 @@
 //! model (docs/INPUT_LAYOUT.md).
 //!
 //! Each run is its own entity (a packed job's candidates are `<model>#<candidate>`, the model
-//! the group) and all of a job's decision points precede its candidates' outcomes, so the
-//! `until(RunStarted)` windows below are per run: a candidate's labels are its own run's, and
-//! its decision point has seen no sibling's verdict, margin, `Beat` or curve.
+//! the group) and all of a job's decision points precede its candidates' outcomes. The windows
+//! below close at the run's own `RunEnded` (right after its verdict and `Beat`), so every
+//! finished run is labelled from its own outcome alone (a candidate name that never recurs and
+//! a model's last run included), and its decision point has seen no sibling's verdict, margin,
+//! `Beat` or curve. A run whose verdict is not in yet has no `RunEnded`: unlabelled (censored).
 
 use watt::ledger::{Kind, NextConfig, Run};
 use watt::{ms, occurs, value, Project};
 
-/// Per run (its window ends at its entity's next run): did its candidate beat the incumbent on
+/// Per run (its window ends at its own `RunEnded`): did its candidate beat the incumbent on
 /// the lockbox, by what margin, and which config change to try next. The act is scored off-policy
 /// (IPS) on the runs an exploring planner logged a `propensity` for; the others carry no
 /// propensity and add nothing to its value.
@@ -49,14 +51,14 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         .outcome(
             "beats_incumbent",
             occurs(Kind::Beat)
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::RunStarted)
                 .live("heuristic_p_beats"),
         )
         .outcome(
             "beats_incumbent_in_flight",
             occurs(Kind::Beat)
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::EpochEnd)
                 .live("heuristic_p_beats"),
         )
@@ -64,7 +66,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             "margin",
             value("margin")
                 .sum()
-                .until(Kind::RunStarted)
+                .until(Kind::RunEnded)
                 .at(Kind::RunStarted)
                 .live("heuristic_margin"),
         )
@@ -73,7 +75,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
             Kind::RunStarted,
             "next",
             &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
-            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
         .latency(ms(1000))
