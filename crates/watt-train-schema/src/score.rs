@@ -1,6 +1,8 @@
 //! Labels and lockbox scoring shared by `watt-train` (eval in the job) and the `watt-rl` CLI:
 //! tape events seen through the spec's slot layout, per-head labels from the outcome
-//! evaluator, the derived metrics, a paired bootstrap LCB and the leak guard.
+//! evaluator, the derived metrics (act and rank heads by SNIPS) and the leak guard. Promotion
+//! judges these metrics per evidence block ([`crate::rolling`]); [`paired_lcb`] fills only the
+//! unread `OutcomeEval::lcb`.
 
 use crate::outcome::{EventAccess, Query, ValueType};
 use crate::spec::{EventSchema, FieldType, ProjectSpec};
@@ -661,7 +663,8 @@ fn factored_usable(choices: Option<&[u16]>, logged: &FactoredActLabel) -> bool {
 /// the mean reward on the same rows ([`factored_live_value`]).
 ///
 /// Over the decisions with a usable per-factor propensity (the others are not judged,
-/// [`factored_rows`]); a paired bootstrap ([`paired_lcb`]) recomputes it per resample.
+/// [`factored_rows`]); like every head it is scored per evidence block
+/// ([`crate::rolling::evidence_blocks`]), the paired deltas `decide` judges.
 /// `choices[i]` is the policy's choice per factor at `logged[i]`. `NaN` when no factor
 /// matches a usable row.
 #[must_use]
@@ -784,7 +787,8 @@ pub fn leak_suspected(t: ValueType, score: f64, rows: usize) -> bool {
 
 /// Paired bootstrap lower bound (5th percentile, 200 deterministic resamples over entities)
 /// of `diff(rows)`, where `diff` scores a row subset (e.g. candidate metric minus baseline
-/// metric). `groups[i]` is row `i`'s entity.
+/// metric). `groups[i]` is row `i`'s entity. Only `OutcomeEval::lcb` holds it, and no rule
+/// reads that: `decide` is the posterior over block evidence ([`crate::rolling`]).
 pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 {
     let mut ents: Vec<u64> = groups.to_vec();
     ents.sort_unstable();
