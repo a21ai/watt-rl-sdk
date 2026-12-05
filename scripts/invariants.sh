@@ -15,7 +15,7 @@ bad() {
 
 # Project crates (Watt-RL projects on the facade, not SDK code): their source may name
 # projects; each has the per-project ML-LOC budget below.
-PROJECTS='crates/watt-meta crates/watt-volta crates/watt-ampere'
+PROJECTS='crates/watt-meta crates/watt-fleet crates/watt-volta crates/watt-ampere'
 
 # SDK source without test code: `tests.rs`, `tests/` and everything after the first
 # `#[cfg(test)]` may use realistic fixtures. Prints `file:line:text`.
