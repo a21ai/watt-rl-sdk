@@ -2712,6 +2712,10 @@ fn classify_failure_on_watt_meta_reasons() {
             "failed: parse --spec spec.json: SchemaError { ctx: \"spec\", field: \"explore_eps\", message: \"unknown field\" }",
             Data,
         ),
+        // #78: a reader rejecting a newer writer's eval key is version skew, the platform's.
+        ("failed: eval in job: job_eval.json: outcomes[0].origins: eval.rolling_origin.candidate_is: unknown field", Infra),
+        ("failed: eval.json: SchemaError { ctx: \"eval.outcome\", field: \"ess\", message: \"unknown field\" }", Infra),
+        ("failed: parse --spec spec.json: unknown field `explore_eps`", Data),
         // #72: Mission Control's watchdog and lifecycle reasons are the platform's.
         ("failed: idle watchdog: no events for 1800s", Infra),
         ("failed: ended without an eval", Infra),
@@ -2932,8 +2936,9 @@ fn migrate_retired_rows_strips_the_keys_and_keeps_the_stored_row_id() {
     );
     let err = LedgerRow::from_json(&old).unwrap_err().to_string();
     assert!(err.contains("unknown field"), "{err}");
-    let (one, stripped) = migrate_retired(&old, false).unwrap();
-    assert_eq!(stripped, [1, 1, 0, 1, 0]);
+    let m = migrate_retired(&old, false).unwrap();
+    let one = m.json;
+    assert_eq!(m.stripped, [1, 1, 0, 1, 0]);
     let back = LedgerRow::from_json(&one).unwrap();
     assert_eq!(back, r, "every other key verbatim, row_id included");
     assert_ne!(back.compute_row_id(), "00000000deadbeef");
@@ -2943,10 +2948,13 @@ fn migrate_retired_rows_strips_the_keys_and_keeps_the_stored_row_id() {
         "re-serialises without the retired keys"
     );
     // An exported array; idempotent.
-    let (all, stripped) = migrate_retired(&format!("[{old},{one}]"), false).unwrap();
-    assert_eq!(stripped, [1, 1, 0, 1, 0]);
+    let m = migrate_retired(&format!("[{old},{one}]"), false).unwrap();
+    assert_eq!(m.stripped, [1, 1, 0, 1, 0]);
+    assert!(m.reclassified.is_empty());
+    let all = m.json;
     assert_eq!(parse_ledger_rows(&all).unwrap(), [r.clone(), r]);
-    assert_eq!(migrate_retired(&all, false).unwrap(), (all, [0; 5]));
+    let again = migrate_retired(&all, false).unwrap();
+    assert_eq!((again.json, again.stripped), (all, [0; 5]));
     for keys in [
         LedgerRow::KEYS,
         crate::spec::OutcomeEval::KEYS,
@@ -2957,6 +2965,47 @@ fn migrate_retired_rows_strips_the_keys_and_keeps_the_stored_row_id() {
     ] {
         assert!(!keys.iter().any(|k| RETIRED_KEYS.contains(k)), "{keys:?}");
     }
+}
+
+/// #78: a failed row stored with the class it was written with (`data`: `unknown field`) is
+/// reclassified by the migration from its stored reason (eval-artifact skew is `infra`); its
+/// `row_id` is kept and every other key is verbatim. Idempotent.
+#[test]
+fn migrate_retired_reclassifies_failed_rows_from_their_reason() {
+    use crate::control::{
+        migrate_retired, Direction, LedgerKind, LedgerRow, ReasonClass, Reclassified, Verdict,
+    };
+    let reason = "eval in job: job_eval.json: outcomes[0].origins: eval.rolling_origin.candidate_is: unknown field";
+    let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", "margin");
+    (r.generation, r.experiment_seq, r.verdict) = (Some(1), Some(3), Some(Verdict::Failed));
+    (r.baseline, r.direction) = (Some(0.5), Some(Direction::HigherIsBetter));
+    (r.job_id, r.reason) = (Some("1796483281948003".into()), Some(reason.into()));
+    r.reason_class = Some(ReasonClass::Data);
+    r.row_id = Some("00000000feedf00d".into());
+    let old = r.to_json().replacen('{', "{\"lcb\":0.01,", 1);
+    let m = migrate_retired(&old, false).unwrap();
+    assert_eq!(
+        m.reclassified,
+        [Reclassified {
+            row_id: Some("00000000feedf00d".into()),
+            job_id: Some("1796483281948003".into()),
+            from: "data".into(),
+            to: ReasonClass::Infra,
+            reason: reason.into(),
+        }]
+    );
+    let back = LedgerRow::from_json(&m.json).unwrap();
+    r.reason_class = Some(ReasonClass::Infra);
+    assert_eq!(back, r, "row_id and every other key kept");
+    assert!(migrate_retired(&m.json, false)
+        .unwrap()
+        .reclassified
+        .is_empty());
+    // No stored class: left as is (classified on read); an eval.json is never reclassified.
+    r.reason_class = None;
+    let m = migrate_retired(&r.to_json(), false).unwrap();
+    assert!(m.reclassified.is_empty());
+    assert_eq!(m.json, r.to_json());
 }
 
 /// A failed Meta proposal rides on the sweep's rows as `meta_error` (omitted when unset, so old
@@ -3735,4 +3784,118 @@ fn outcome_eval_marginal_is_omitted_unset_and_round_trips() {
     e.marginal = Some(0.5);
     let back = OutcomeEval::from_json(&e.to_json()).unwrap();
     assert_eq!(back.marginal, Some(0.5));
+}
+
+/// #78: the wire contract is generated from `wire_object!`: every invocation in the crate is in
+/// `WIRE_OBJECTS` (paths unique), and its keys are the struct's fields, `candidate_is` included.
+#[test]
+fn wire_fields_list_every_wire_object_and_field() {
+    use crate::control::{wire_fields_json, wire_paths, WIRE_OBJECTS};
+    use crate::spec::RollingOrigin;
+    // Every `wire_object!` in the crate's sources, by the path its struct declares.
+    let mut declared = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (i, _) in text.match_indices("wire_object! {") {
+                let rest = &text[i..];
+                let at = rest.find("pub struct ").unwrap() + "pub struct ".len();
+                let decl = &rest[at..rest[at..].find('{').unwrap() + at];
+                if let Some((_, path)) = decl.split_once("(\"") {
+                    declared.push(path.split('"').next().unwrap().to_string());
+                }
+            }
+        }
+    }
+    let mut listed: Vec<String> = WIRE_OBJECTS.iter().map(|(p, _)| p.to_string()).collect();
+    let n = listed.len();
+    listed.sort();
+    listed.dedup();
+    assert_eq!(listed.len(), n, "wire paths are unique");
+    declared.sort();
+    assert_eq!(declared, listed, "every wire_object! is in WIRE_OBJECTS");
+
+    let v = crate::json::parse(&wire_fields_json()).unwrap();
+    let crate::json::Value::Obj(objs) = v else {
+        panic!("an object")
+    };
+    let (_, keys) = objs
+        .iter()
+        .find(|(k, _)| k == "eval.rolling_origin")
+        .unwrap();
+    let crate::json::Value::Arr(keys) = keys else {
+        panic!("a list")
+    };
+    let keys: Vec<&str> = keys
+        .iter()
+        .map(|k| match k {
+            crate::json::Value::Str(s) => s.as_str(),
+            _ => panic!("strings"),
+        })
+        .collect();
+    assert_eq!(keys, RollingOrigin::KEYS);
+    for k in [
+        "origin_ms",
+        "rows",
+        "candidate",
+        "champion",
+        "live",
+        "candidate_is",
+        "champion_is",
+        "live_is",
+    ] {
+        assert!(keys.contains(&k), "{k}: {keys:?}");
+    }
+    assert!(wire_paths().contains(&"eval.rolling_origin.candidate_is".to_string()));
+}
+
+/// #78: `wire_compat(writer, reader)` names what the writer writes that the reader rejects; a
+/// reader ahead of the writer passes; a stamp carries the same list as `wire_fields`.
+#[test]
+fn wire_compat_flags_a_writer_ahead_of_its_reader() {
+    use crate::control::{wire_compat, wire_fields_json};
+    let this = wire_fields_json();
+    assert_eq!(wire_compat(&this, &this), Ok(()));
+    // The #78 skew: the trainer writes `candidate_is`, Mission Control predates it.
+    let old_reader = this.replacen("\"candidate_is\",", "", 1);
+    assert_ne!(old_reader, this);
+    assert_eq!(
+        wire_compat(&this, &old_reader),
+        Err(vec!["eval.rolling_origin.candidate_is".to_string()])
+    );
+    // Readers ahead are fine: the writer is a subset.
+    assert_eq!(wire_compat(&old_reader, &this), Ok(()));
+    let small = r#"{"eval.rolling_origin":["origin_ms","candidate"]}"#;
+    assert_eq!(wire_compat(small, &this), Ok(()));
+    assert_eq!(
+        wire_compat(r#"{"eval.new_thing":["a"]}"#, &this),
+        Err(vec!["eval.new_thing (object)".to_string()])
+    );
+    // The stamp's flat `wire_fields`, bare or under `spec_schema`, reads as the same contract.
+    let caps = crate::spec::capabilities_json();
+    let stamp = format!("{{\"build\":\"b\",\"spec_schema\":{caps}}}");
+    assert_eq!(wire_compat(&stamp, &this), Ok(()));
+    assert_eq!(wire_compat(&this, &caps), Ok(()));
+    assert_eq!(
+        wire_compat(&stamp, &old_reader),
+        Err(vec!["eval.rolling_origin.candidate_is".to_string()])
+    );
+    // An older stamp without `wire_fields`: unknown, never a pass.
+    let older = r#"{"build":"b","spec_schema":{"spec":["schema"],"query_ops":[],"features":[]}}"#;
+    let err = wire_compat(&this, older).unwrap_err();
+    assert!(
+        err[0].contains("reader") && err[0].contains("unknown"),
+        "{err:?}"
+    );
+    // The stamp key keeps the stamp an object of string lists (older parsers read it).
+    assert_eq!(
+        crate::spec::unsupported_by(r#"{"schema":1}"#, &caps),
+        Ok(Vec::new())
+    );
 }

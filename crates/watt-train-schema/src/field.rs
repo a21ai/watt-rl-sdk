@@ -860,6 +860,10 @@ macro_rules! wire_object {
             /// the struct, so it never drifts): a reader rejects any other key.
             pub const KEYS: &'static [&'static str] = &[$(stringify!($field)),*];
 
+            /// The wire path a reader's errors name this object by (`eval.rolling_origin`):
+            /// the key of its [`KEYS`](Self::KEYS) in `control::wire_fields_json`.
+            pub const WIRE: &'static str = $ctx;
+
             /// Serialize as JSON.
             #[must_use]
             pub fn to_json(&self) -> String {

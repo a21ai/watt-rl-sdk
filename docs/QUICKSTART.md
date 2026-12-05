@@ -390,7 +390,7 @@ watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <ev
 watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl ledger migrate --in <file> --out <file> [--eval]
-    one-time migration of an exported ledger (a row or an array of rows; --eval: one eval.json) written before the retired wire keys were dropped (off_mode, lcb, trained_rows, leak_suspected, power): strips exactly those, keeps every other key and the stored row_id verbatim, checks the result parses strictly, writes it to --out; per key, how many rows carried it. Local files only: Mission Control's store is rewritten by ops
+    one-time migration of an exported ledger (a row or an array of rows; --eval: one eval.json) written before the retired wire keys were dropped (off_mode, lcb, trained_rows, leak_suspected, power): strips exactly those, keeps every other key and the stored row_id verbatim, checks the result parses strictly, writes it to --out; per key, how many rows carried it. A failed row with a stored reason_class gets it recomputed from its reason by the current classifier (row_id kept), each listed under reclassified (from, to, job_id, reason). Local files only: Mission Control's store is rewritten by ops
 watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)
 watt-rl status <project> [--model M]
@@ -415,6 +415,10 @@ watt-rl spec check <spec.json> [--platform P (linux-x86_64)]
     whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push
 watt-rl spec build <project-crate-dir> [--out FILE] [--push]
     the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push
+watt-rl schema fields
+    the wire keys this build reads and writes, per wire object (eval.rolling_origin, ledger_row, ...), generated from the wire types; --json: {"<path>": [keys]} for schema compat. The trainer stamp carries the same list as spec_schema.wire_fields
+watt-rl schema compat <writer.json> <reader.json>
+    whether the reader accepts every wire key the writer writes (each a schema fields --json document or a capability stamp with wire_fields; readers roll out first): exit 1 with each <path>.<key> the reader rejects, or when a side is unknown (a stamp without wire_fields)
 watt-rl version
     this binary's git sha and build date (also --version)
 watt-rl self-update

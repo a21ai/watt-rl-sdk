@@ -236,6 +236,9 @@ const OPEN: &str = "choices the logger never made leave its sign open";
 /// never would: module docs, act heads).
 struct Bar {
     who: &'static str,
+    /// The head's evidence blocks (its origins), paired or not: a block where either side
+    /// has no finite score adds no delta.
+    blocks: usize,
     lower: Vec<f64>,
     upper: Vec<f64>,
 }
@@ -279,6 +282,7 @@ fn paired_bar(o: &OutcomeEval, who: &'static str, side: fn(&RollingOrigin) -> Op
         .collect();
     Bar {
         who,
+        blocks: o.origins.len(),
         lower: d.clone(),
         upper: d,
     }
@@ -324,6 +328,7 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<Bar>, bool) {
         let d = |c: &[f64], i: &[f64]| c.iter().zip(i).map(|(c, i)| c - i).collect();
         Bar {
             who,
+            blocks: r.len(),
             lower: d(&cand[0], &iu),
             upper: d(&cand[1], &il),
         }
@@ -401,7 +406,11 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
                 "E[Δ] in [{:+.4}, {:+.4}] vs {who} over {n} origins: {OPEN}",
                 l.mean, u.mean
             )),
-            _ => thin.push(format!("{n} paired evidence blocks vs {who}")),
+            (l, _) => thin.push(no_posterior(
+                who,
+                b.blocks,
+                if l.is_none() { &b.lower } else { &b.upper },
+            )),
         }
     }
     proper.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -419,6 +428,23 @@ fn judge(bars: &[Bar]) -> (HeadVerdict, String) {
         parts.splice(0..0, thin);
     }
     (v, parts.join(", "))
+}
+
+/// Why `deltas` (one bar's paired per-block deltas) have no posterior ([`origin_posterior`]),
+/// from the data: they don't vary, too few of the head's `blocks` carry a finite paired delta
+/// (either side unscored or non-finite there), or there are too few blocks.
+fn no_posterior(who: &str, blocks: usize, deltas: &[f64]) -> String {
+    let n = blocks.max(deltas.len());
+    let k = deltas.iter().filter(|x| x.is_finite()).count();
+    if k >= 3 {
+        format!("{n} blocks vs {who}, but their paired deltas don't vary (no posterior)")
+    } else if k < n {
+        format!(
+            "only {k} of {n} blocks vs {who} carry finite paired scores, too few for a posterior"
+        )
+    } else {
+        format!("{n} paired evidence blocks vs {who}, too few for a posterior")
+    }
 }
 
 /// Per factor, one scorer's [`ImportanceSums`] pooled over `blocks` (each: one entry per factor).
@@ -484,13 +510,7 @@ pub fn decide(eval: &JobEval) -> Decision {
         let (v, why) = judge(&bars);
         let note = support_note(o).map_or_else(String::new, |n| format!("; {n}"));
         match v {
-            HeadVerdict::Thin if why.contains(OPEN) => {
-                notes.push(format!("{}: not judged: {why}{note}", o.name));
-            }
-            HeadVerdict::Thin => notes.push(format!(
-                "{}: not judged: {why}, too few for a posterior{note}",
-                o.name
-            )),
+            HeadVerdict::Thin => notes.push(format!("{}: not judged: {why}{note}", o.name)),
             HeadVerdict::Loss => {
                 reasons.push(format!("{}: {why} is not > 0 on every bar{note}", o.name));
             }

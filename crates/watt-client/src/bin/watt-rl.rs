@@ -46,7 +46,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
-    ("ledger migrate", "--in <file> --out <file> [--eval]", "one-time migration of an exported ledger (a row or an array of rows; --eval: one eval.json) written before the retired wire keys were dropped (off_mode, lcb, trained_rows, leak_suspected, power): strips exactly those, keeps every other key and the stored row_id verbatim, checks the result parses strictly, writes it to --out; per key, how many rows carried it. Local files only: Mission Control's store is rewritten by ops"),
+    ("ledger migrate", "--in <file> --out <file> [--eval]", "one-time migration of an exported ledger (a row or an array of rows; --eval: one eval.json) written before the retired wire keys were dropped (off_mode, lcb, trained_rows, leak_suspected, power): strips exactly those, keeps every other key and the stored row_id verbatim, checks the result parses strictly, writes it to --out; per key, how many rows carried it. A failed row with a stored reason_class gets it recomputed from its reason by the current classifier (row_id kept), each listed under reclassified (from, to, job_id, reason). Local files only: Mission Control's store is rewritten by ops"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)"),
     ("status", "<project> [--model M]", "Mission Control's live view plus the SDK's ProjectView of the model (--json `view`: heads with champion, live path and Meta vs live, the gate per run, the Elo chain), with the A/B readout: Meta - heuristic on the primary head over the last 20 sweeps with both choosers (paired per sweep, 95% t-interval; current spec only), and per act head of the latest run its off-policy ESS and support; text: a summary"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs (what train would submit): feature, arch, size, p_beat, expected Elo gain, GPU minutes, score"),
@@ -59,6 +59,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note"),
     ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push"),
+    ("schema fields", "", "the wire keys this build reads and writes, per wire object (eval.rolling_origin, ledger_row, ...), generated from the wire types; --json: {\"<path>\": [keys]} for schema compat. The trainer stamp carries the same list as spec_schema.wire_fields"),
+    ("schema compat", "<writer.json> <reader.json>", "whether the reader accepts every wire key the writer writes (each a schema fields --json document or a capability stamp with wire_fields; readers roll out first): exit 1 with each <path>.<key> the reader rejects, or when a side is unknown (a stamp without wire_fields)"),
     ("version", "", "this binary's git sha and build date (also --version)"),
     ("self-update", "", "point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases"),
 ];
@@ -195,6 +197,13 @@ fn run(args: &[String]) -> Result<String, String> {
             ),
         },
         Some("planner") => planner(rest),
+        Some("schema") => match rest.first().map(String::as_str) {
+            Some("fields") => Ok(watt_rl_sdk::wire::wire_fields_json()),
+            Some("compat") => schema_compat(&rest[1..]),
+            _ => Err(
+                "usage: watt-rl schema fields | schema compat <writer.json> <reader.json>".into(),
+            ),
+        },
         Some("--version" | "version") => Ok(version()),
         Some("self-update") => self_update(),
         _ => Err(USAGE.to_string()),
@@ -402,6 +411,20 @@ fn render(cmd: &str, out: &str) -> String {
             );
             if let Some(t) = field(&v, "trainer") {
                 trainer_text(t, true, &mut s);
+            }
+        }
+        "schema" if has("compatible") => {
+            s.push_str("compatible: the reader accepts every key the writer writes\n")
+        }
+        "schema" => {
+            if let Value::Obj(objs) = &v {
+                for (path, keys) in objs {
+                    let keys: Vec<String> = match keys {
+                        Value::Arr(k) => k.iter().filter_map(scalar).collect(),
+                        _ => Vec::new(),
+                    };
+                    let _ = writeln!(s, "{path}: {}", keys.join(", "));
+                }
             }
         }
         "data" => data_text(&v, &mut s),
@@ -1079,8 +1102,8 @@ fn ledger_migrate(args: &[String]) -> Result<String, String> {
     let dst = opt(args, "--out").ok_or("--out <file> is required")?;
     let text = std::fs::read_to_string(&src).map_err(|e| format!("{src}: {e}"))?;
     let eval = args.iter().any(|a| a == "--eval");
-    let (out, stripped) =
-        watt_rl_sdk::wire::migrate_retired(&text, eval).map_err(|e| format!("{src}: {e}"))?;
+    let m = watt_rl_sdk::wire::migrate_retired(&text, eval).map_err(|e| format!("{src}: {e}"))?;
+    let out = m.json;
     let rows = if eval {
         1
     } else {
@@ -1089,13 +1112,40 @@ fn ledger_migrate(args: &[String]) -> Result<String, String> {
     std::fs::write(&dst, &out).map_err(|e| format!("{dst}: {e}"))?;
     let counts = watt_rl_sdk::wire::RETIRED_KEYS
         .iter()
-        .zip(stripped)
+        .zip(m.stripped)
         .map(|(k, n)| format!("{}:{n}", js(k)));
+    let opt_js = |s: &Option<String>| s.as_deref().map_or_else(|| "null".into(), js);
+    let reclassified = m.reclassified.iter().map(|r| {
+        json_obj([
+            format!("\"row_id\":{}", opt_js(&r.row_id)),
+            format!("\"job_id\":{}", opt_js(&r.job_id)),
+            format!("\"from\":{}", js(&r.from)),
+            format!("\"to\":{}", js(r.to.as_str())),
+            format!("\"reason\":{}", js(&redact_reason(&r.reason))),
+        ])
+    });
     Ok(json_obj([
         format!("\"rows\":{rows}"),
         format!("\"out\":{}", js(&dst)),
         format!("\"stripped\":{}", json_obj(counts)),
+        format!("\"reclassified\":{}", json_list(reclassified)),
     ]))
+}
+
+/// `schema compat <writer> <reader>`: [`watt_rl_sdk::wire::wire_compat`]; an error (exit 1)
+/// lists what the reader would reject.
+fn schema_compat(args: &[String]) -> Result<String, String> {
+    let read = |i| {
+        let path = pos(args, i)?;
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    };
+    match watt_rl_sdk::wire::wire_compat(&read(0)?, &read(1)?) {
+        Ok(()) => Ok("{\"compatible\":true}".into()),
+        Err(missing) => Err(format!(
+            "the reader rejects what the writer writes (roll the reader out first): {}",
+            missing.join(", ")
+        )),
+    }
 }
 
 /// Project `p`'s ledger rows (`GET /v1/projects/{p}/experiments{q}`).

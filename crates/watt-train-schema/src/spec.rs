@@ -441,8 +441,9 @@ fn has_dups(names: &[&str]) -> bool {
     sorted.windows(2).any(|w| w[0] == w[1])
 }
 
-/// What this build of the schema crate reads, as JSON: every spec wire key per object and
-/// every query operator. A trainer stamps it (`watt-train --version --json`) so a planner can
+/// What this build of the schema crate reads, as JSON: every spec wire key per object, every
+/// query operator, and `wire_fields`: every wire key per wire object, flat
+/// ([`crate::control::wire_paths`]; compare with [`crate::control::wire_compat`]). A trainer stamps it (`watt-train --version --json`) so a planner can
 /// refuse a spec or query the deployed trainer would reject, before any job runs. Its
 /// `features` list is empty: [`capabilities_json_with`] for a trainer with features.
 #[must_use]
@@ -459,7 +460,7 @@ pub fn capabilities_json_with(features: &[&str]) -> String {
         format!("[{}]", items.join(","))
     };
     format!(
-        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{},\"features\":{}}}",
+        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{},\"features\":{},\"wire_fields\":{}}}",
         list(ProjectSpec::KEYS),
         list(EventSchema::KEYS),
         list(FieldSpec::KEYS),
@@ -470,6 +471,7 @@ pub fn capabilities_json_with(features: &[&str]) -> String {
         list(SimulatorDef::KEYS),
         list(crate::outcome::QUERY_OPS),
         list(features),
+        list(&crate::control::wire_paths().iter().map(String::as_str).collect::<Vec<_>>()),
     )
 }
 
@@ -1918,9 +1920,9 @@ pub(crate) mod tests {
         );
         let err = JobEval::from_json(&old).unwrap_err().to_string();
         assert!(err.contains("unknown field"), "{err}");
-        let (migrated, stripped) = crate::control::migrate_retired(&old, true).unwrap();
-        assert_eq!(stripped, [1, 1, 1, 1, 0]);
-        assert_eq!(JobEval::from_json(&migrated).unwrap(), e);
+        let m = crate::control::migrate_retired(&old, true).unwrap();
+        assert_eq!(m.stripped, [1, 1, 1, 1, 0]);
+        assert_eq!(JobEval::from_json(&m.json).unwrap(), e);
 
         let row = |i: u64, label: f64, score: f64, confidence: f64| DisagreementRow {
             event_ref: format!("shard-0#{i}"),

@@ -80,7 +80,7 @@ wire_enum! {
 /// Case-insensitive patterns of each [`ReasonClass`], checked in this order (the first class
 /// with a matching pattern wins: a download timeout while fetching a dataset is `infra`). A
 /// pattern in `<>` matches as a whole word only (`<oom>` is not in `room`, `<nan>` not in
-/// `financial`).
+/// `financial`); a pattern of parts joined by `&` matches when every part does.
 const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
     // First: a cancel is never a failure, whatever else the text mentions.
     (
@@ -142,6 +142,10 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "fetch champion",
             "no such file or directory",
             "os error 2)",
+            // A reader (Mission Control) rejecting a writer's newer eval key (`job_eval.json:
+            // ..: eval.rolling_origin.candidate_is: unknown field`, #78): version skew between
+            // trainer and reader, not the job's data. `parse --spec .. unknown field` stays data.
+            "eval.json&unknown field",
         ],
     ),
     (
@@ -258,12 +262,14 @@ pub fn classify_failure(text: &str) -> ReasonClass {
     FAILURE_PATTERNS
         .iter()
         .find(|(_, pats)| {
-            pats.iter().any(
-                |p| match p.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
-                    Some(word) => has_word(&hay, word),
-                    None => hay.contains(p),
-                },
-            )
+            pats.iter().any(|p| {
+                p.split('&').all(
+                    |p| match p.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
+                        Some(word) => has_word(&hay, word),
+                        None => hay.contains(p),
+                    },
+                )
+            })
         })
         .map_or(ReasonClass::Unknown, |(class, _)| *class)
 }
@@ -1819,19 +1825,42 @@ pub use crate::view::{elo_history, incumbents, intelligence_elo};
 /// until [`migrate_retired`] rewrites it once.
 pub const RETIRED_KEYS: [&str; 5] = ["off_mode", "lcb", "trained_rows", "leak_suspected", "power"];
 
+/// A failed row whose stored [`LedgerRow::reason_class`] [`migrate_retired`] recomputed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reclassified {
+    pub row_id: Option<String>,
+    pub job_id: Option<String>,
+    /// The stored class, as stored.
+    pub from: String,
+    /// [`classify_failure`] of the stored `reason`.
+    pub to: ReasonClass,
+    pub reason: String,
+}
+
+/// What [`migrate_retired`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migrated {
+    /// The migrated JSON.
+    pub json: String,
+    /// How many objects carried each of the [`RETIRED_KEYS`].
+    pub stripped: [usize; RETIRED_KEYS.len()],
+    /// The failed rows whose `reason_class` changed, in input order.
+    pub reclassified: Vec<Reclassified>,
+}
+
 /// One-time migration of stored ledger rows (one row or an array, as [`parse_ledger_rows`]
 /// takes them), or with `eval` of one `eval.json` ([`crate::spec::JobEval`], its `outcomes`):
-/// drops exactly the [`RETIRED_KEYS`] and keeps every other key and value verbatim. `row_id` is
-/// the stored idempotency key and is kept, never recomputed, so a migrated row's `row_id` no
-/// longer equals [`LedgerRow::compute_row_id`] (the hash of its old text); nothing checks it
-/// on read. Returns the migrated JSON and how many objects carried each retired key.
+/// drops exactly the [`RETIRED_KEYS`] and keeps every other key and value verbatim, except on a
+/// `failed` row with a stored `reason_class` and `reason`: the class is recomputed from the
+/// reason with the current [`classify_failure`] (a row keeps the class it was written with,
+/// so a new pattern reaches old rows only here; a row without a stored class is classified on
+/// read). `row_id` is the stored idempotency key and is kept, never recomputed, so a migrated
+/// row's `row_id` no longer equals [`LedgerRow::compute_row_id`] (the hash of its old text);
+/// nothing checks it on read.
 ///
 /// # Errors
 /// The text is not JSON, or the migrated rows (eval) do not parse strictly.
-pub fn migrate_retired(
-    text: &str,
-    eval: bool,
-) -> Result<(String, [usize; RETIRED_KEYS.len()]), SchemaError> {
+pub fn migrate_retired(text: &str, eval: bool) -> Result<Migrated, SchemaError> {
     use crate::json::Value;
     let mut v =
         crate::json::parse(text).map_err(|e| SchemaError::new("migrate", "", e.to_string()))?;
@@ -1848,22 +1877,63 @@ pub fn migrate_retired(
         one => vec![one],
     };
     let mut stripped = [0; RETIRED_KEYS.len()];
+    let mut reclassified = Vec::new();
     for o in &mut objs {
         if let Value::Obj(fields) = o {
             fields.retain(|(k, _)| {
                 let i = RETIRED_KEYS.iter().position(|r| r == k);
                 i.inspect(|&i| stripped[i] += 1).is_none()
             });
+            if !eval {
+                reclassify(fields, &mut reclassified);
+            }
         }
     }
-    let mut out = String::with_capacity(text.len());
-    crate::json::push_value(&mut out, &v);
+    let mut json = String::with_capacity(text.len());
+    crate::json::push_value(&mut json, &v);
     if eval {
-        crate::spec::JobEval::from_json(&out)?;
+        crate::spec::JobEval::from_json(&json)?;
     } else {
-        parse_ledger_rows(&out)?;
+        parse_ledger_rows(&json)?;
     }
-    Ok((out, stripped))
+    Ok(Migrated {
+        json,
+        stripped,
+        reclassified,
+    })
+}
+
+/// [`migrate_retired`] on one stored row: a `failed` row's stored `reason_class`, recomputed
+/// from its stored `reason`.
+fn reclassify(fields: &mut [(String, crate::json::Value)], out: &mut Vec<Reclassified>) {
+    use crate::json::Value;
+    let s = |fields: &[(String, Value)], key: &str| {
+        fields.iter().find_map(|(k, v)| match v {
+            Value::Str(s) if k == key => Some(s.clone()),
+            _ => None,
+        })
+    };
+    if s(fields, "verdict").as_deref() != Some(Verdict::Failed.as_str()) {
+        return;
+    }
+    let Some(reason) = s(fields, "reason") else {
+        return;
+    };
+    let to = classify_failure(&reason);
+    let Some((_, Value::Str(class))) = fields.iter_mut().find(|(k, _)| k == "reason_class") else {
+        return;
+    };
+    if class == to.as_str() {
+        return;
+    }
+    let from = std::mem::replace(class, to.as_str().to_string());
+    out.push(Reclassified {
+        row_id: s(fields, "row_id"),
+        job_id: s(fields, "job_id"),
+        from,
+        to,
+        reason,
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2164,3 +2234,225 @@ pub use crate::json::push_str as push_json_str;
 pub use crate::timeline::{
     elo_timeline, ChampionStep, EloTimeline, LockboxUpgrade, TimelineExperiment,
 };
+
+// ---------------------------------------------------------------------------------------------
+// The wire contract: which keys this build reads (readers roll out first, #78)
+// ---------------------------------------------------------------------------------------------
+
+/// `&[(T::WIRE, T::KEYS), ..]` of wire object types.
+macro_rules! wire_objects {
+    ($($t:ty),* $(,)?) => { &[$((<$t>::WIRE, <$t>::KEYS)),*] };
+}
+
+/// Every strict wire object of this crate (one `wire_object!` each) as `(path, keys)`: the
+/// path a reader's errors name it by and the keys this build accepts there, both generated by
+/// the macro. A test checks every `wire_object!` in the crate is listed.
+pub const WIRE_OBJECTS: &[(&str, &[&str])] = wire_objects![
+    CapabilityEntry,
+    OutcomeSpec,
+    CapabilityManifest,
+    DriftPulse,
+    RewardJoinPulse,
+    RuntimeReport,
+    HeadCard,
+    FeatureCard,
+    ModelCardReport,
+    HeadChoice,
+    DriverAttribution,
+    DecisionSample,
+    RuntimeMetric,
+    HealthCheck,
+    CapabilityPulse,
+    ArtifactRef,
+    LockboxShard,
+    LockboxManifest,
+    CurvePoint,
+    RunEvent,
+    DatasetEvent,
+    LiveObservation,
+    EvalReport,
+    ChampionInstalled,
+    ProposalEvent,
+    ProposalOutcomeEvent,
+    EvalSample,
+    CapabilityModeChanged,
+    LedgerRow,
+    RollbackRequest,
+    PromotionCapability,
+    PromotionEvent,
+    CapabilityElo,
+    EloPoint,
+    EloAnnotation,
+    CapabilityChain,
+    EloHistory,
+    CapabilityView,
+    ProjectView,
+    crate::input::InputField,
+    crate::input::InputSchema,
+    crate::meta::ConfigFeatures,
+    crate::meta::ExperimentOutcome,
+    crate::meta::CandidateScore,
+    crate::meta::PlannedJob,
+    crate::score::EventRef,
+    crate::score::LabelCorrection,
+    crate::spec::FieldSpec,
+    crate::spec::EventSchema,
+    crate::spec::OutcomeDef,
+    crate::spec::FactorDef,
+    crate::spec::ActDef,
+    crate::spec::RankDef,
+    crate::spec::ParamPrior,
+    crate::spec::SimulatorDef,
+    crate::spec::RowFormat,
+    crate::spec::ProjectSpec,
+    crate::spec::OutcomeEval,
+    crate::spec::ImportanceSums,
+    crate::spec::RollingOrigin,
+    crate::spec::JobEval,
+    crate::spec::DisagreementRow,
+    crate::spec::EvalDisagreements,
+    crate::spec::JobDisagreements,
+    crate::timeline::TimelineExperiment,
+    crate::timeline::ChampionStep,
+    crate::timeline::LockboxUpgrade,
+    crate::timeline::EloTimeline,
+    crate::Wt02Overrides,
+    crate::view::VsLive,
+    crate::view::HeadView,
+    crate::view::GateHead,
+    crate::view::RunGate,
+    crate::view::AbReadout,
+    crate::view::ProjectView,
+];
+
+/// The wire keys this build accepts, per wire object ([`WIRE_OBJECTS`]), as JSON:
+/// `{"eval.rolling_origin":["origin_ms",..],"ledger_row":[..],..}` (`watt-rl schema fields`).
+/// A reader serving it and a writer printing it can be compared with [`wire_compat`] before a
+/// writer ships.
+#[must_use]
+pub fn wire_fields_json() -> String {
+    let mut out = String::with_capacity(16 * 1024);
+    out.push('{');
+    for (i, (path, keys)) in WIRE_OBJECTS.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, path);
+        out.push_str(":[");
+        for (j, k) in keys.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, k);
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
+/// [`WIRE_OBJECTS`] flat, one `<path>.<key>` per key (`eval.rolling_origin.candidate_is`, the
+/// path a strict reader's error names): the capability stamp's `wire_fields`
+/// ([`crate::spec::capabilities_json`]), a list of strings so an older stamp parser that reads
+/// every stamp key as a string list still reads it.
+#[must_use]
+pub fn wire_paths() -> Vec<String> {
+    WIRE_OBJECTS
+        .iter()
+        .flat_map(|(path, keys)| keys.iter().map(move |k| format!("{path}.{k}")))
+        .collect()
+}
+
+/// `(path, keys)` per wire object of one side of [`wire_compat`].
+type WireFields = Vec<(String, Vec<String>)>;
+
+/// The wire fields in `doc`: a [`wire_fields_json`] object, or a capability stamp (bare or
+/// under `spec_schema`) carrying `wire_fields` ([`wire_paths`] or a [`wire_fields_json`]
+/// object). A stamp without `wire_fields` is an older build: unknown.
+fn wire_fields_of(side: &str, doc: &str) -> Result<WireFields, String> {
+    use crate::json::Value;
+    let v = crate::json::parse(doc).map_err(|e| format!("{side}: {e}"))?;
+    let strings = |at: &str, v: &Value| match v {
+        Value::Arr(items) => items
+            .iter()
+            .map(|x| match x {
+                Value::Str(s) => Ok(s.clone()),
+                o => Err(format!("{side}: {at}: expected strings, got {}", o.kind())),
+            })
+            .collect::<Result<Vec<_>, _>>(),
+        o => Err(format!("{side}: {at}: expected array, got {}", o.kind())),
+    };
+    let grouped = |v: &Value| match v {
+        Value::Obj(fields) => fields
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), strings(k, v)?)))
+            .collect::<Result<WireFields, String>>(),
+        o => Err(format!("{side}: expected object, got {}", o.kind())),
+    };
+    let Value::Obj(fields) = &v else {
+        return Err(format!("{side}: expected object, got {}", v.kind()));
+    };
+    let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v);
+    if let Some(inner @ Value::Obj(_)) = get("spec_schema") {
+        let mut s = String::new();
+        crate::json::push_value(&mut s, inner);
+        return wire_fields_of(side, &s);
+    }
+    match get("wire_fields") {
+        Some(list @ Value::Arr(_)) => {
+            let mut out: WireFields = Vec::new();
+            for p in strings("wire_fields", list)? {
+                let (path, key) = p
+                    .rsplit_once('.')
+                    .ok_or_else(|| format!("{side}: wire_fields: `{p}` is not <path>.<key>"))?;
+                match out.iter_mut().find(|(o, _)| o == path) {
+                    Some((_, keys)) => keys.push(key.to_string()),
+                    None => out.push((path.to_string(), vec![key.to_string()])),
+                }
+            }
+            Ok(out)
+        }
+        Some(o) => grouped(o),
+        // A stamp's own keys (no wire object's path).
+        None if ["query_ops", "features", "build", "trainer"]
+            .iter()
+            .any(|k| get(k).is_some()) =>
+        {
+            Err(format!(
+                "{side}: a stamp without wire_fields (an older build): unknown, check by build"
+            ))
+        }
+        None => grouped(&v),
+    }
+}
+
+/// Whether a reader accepts everything a writer writes (#78: readers roll out first, then
+/// writers). `writer` and `reader` are each a [`wire_fields_json`] document or a capability
+/// stamp carrying `wire_fields`. `Ok` when every wire object and key of the writer is one the
+/// reader accepts (a reader ahead of the writer is fine); else every difference, in the
+/// writer's order: `<path>.<key>` for a key the reader rejects, `<path> (object)` for a wire
+/// object the reader has no parser for. A document that can't be read (or a stamp without
+/// `wire_fields`: unknown) is one `Err` entry naming its side; ship-all refuses on any `Err`.
+///
+/// # Errors
+/// The differences, or why a side could not be read.
+pub fn wire_compat(writer: &str, reader: &str) -> Result<(), Vec<String>> {
+    let w = wire_fields_of("writer", writer).map_err(|e| vec![e])?;
+    let r = wire_fields_of("reader", reader).map_err(|e| vec![e])?;
+    let mut missing = Vec::new();
+    for (path, keys) in &w {
+        match r.iter().find(|(p, _)| p == path) {
+            None => missing.push(format!("{path} (object)")),
+            Some((_, accepted)) => missing.extend(
+                keys.iter()
+                    .filter(|k| !accepted.contains(k))
+                    .map(|k| format!("{path}.{k}")),
+            ),
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}

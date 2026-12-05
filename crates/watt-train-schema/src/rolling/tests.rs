@@ -278,6 +278,14 @@ fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
     let tied = head("a", origins(&[1.0; 4], Some(&[0.9; 4]), None));
     let d = decide(&eval(true, Some(&["a"]), vec![tied]));
     assert_eq!(d.kind, DecisionKind::Hold, "zero variance: {:?}", d.reasons);
+    assert!(
+        d.reasons.contains(
+            &"a: not judged: 4 blocks vs champion, but their paired deltas don't vary (no posterior)"
+                .to_string()
+        ),
+        "{:?}",
+        d.reasons
+    );
     let worse = head("a", origins(&[0.999, 0.5, 0.55, 0.52], Some(&up), None));
     assert_eq!(
         decide(&eval(true, Some(&["a"]), vec![worse])).kind,
@@ -286,6 +294,14 @@ fn a_near_perfect_score_is_judged_by_the_posterior_and_a_hold_is_not_judged() {
     let thin = || head("thin", origins(&[0.9, 0.8], Some(&[0.5, 0.5]), None));
     let d = decide(&eval(true, Some(&["thin"]), vec![thin()]));
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+    assert!(
+        d.reasons.contains(
+            &"thin: not judged: 2 paired evidence blocks vs champion, too few for a posterior"
+                .to_string()
+        ),
+        "{:?}",
+        d.reasons
+    );
     for r in &d.reasons {
         assert_eq!(classify_failure(r), ReasonClass::NotJudged, "{r}");
     }
@@ -420,6 +436,26 @@ fn each_incumbent_is_a_bar_of_its_own() {
     o[3].live = None;
     let d = decide(&eval(true, Some(&["a"]), vec![head("a", o)]));
     assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.starts_with(
+            "a: not judged: only 2 of 4 blocks vs live carry finite paired scores, too few for a posterior"
+        )),
+        "{:?}",
+        d.reasons
+    );
+    // Many blocks, but the champion's score is non-finite on all but two: the same cause.
+    let mut o = origins(&up, Some(&base), None);
+    for x in &mut o[2..] {
+        x.champion = Some(f64::NAN);
+    }
+    let d = decide(&eval(true, Some(&["a"]), vec![head("a", o)]));
+    assert!(
+        d.reasons
+            .iter()
+            .any(|r| r.contains("only 2 of 4 blocks vs champion")),
+        "{:?}",
+        d.reasons
+    );
 }
 
 /// A logged act: per decision `(context, logged choice, propensity, reward)`, drawn from
