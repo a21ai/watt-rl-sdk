@@ -7,4 +7,6 @@
 # watt-fleet 148 -> 166: one #[watt(target)] line per logged-policy label field (18).
 # watt-fleet 166 -> 185: raw placement facts for a learned place_job (native, arch, serving,
 # reason_class fields and the Arch / ReasonClass categories: 19); data schema, no ML plumbing.
-crates/watt-fleet 185
+# watt-fleet 185 -> 188: raw money over the tick (revenue_usd, energy_usd, serve_revenue_usd:
+# 3 fields); data schema, no ML plumbing.
+crates/watt-fleet 188
