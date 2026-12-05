@@ -500,12 +500,12 @@ fn champion_never_scored_on_its_training_rows() {
     );
 
     // A cutoff that leaves too few rows: not judged (champion trained on the lockbox), and with
-    // every head skipped the job rejects.
+    // every head skipped nothing was judged: the job holds (no evidence, #68).
     let late = end - 5 * 60_000;
     let ev = eval_in_job_cut(&spec, &champ, &spec, Some(late));
     assert!(ev.eval.outcomes.iter().all(|o| o.rows < MIN_JUDGED_ROWS));
     let d = decide(&ev.eval);
-    assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
     assert!(
         d.reasons
             .iter()
@@ -522,7 +522,7 @@ fn champion_never_scored_on_its_training_rows() {
     e.outcomes[0].champion = None;
     e.outcomes[0].live = Some(0.0);
     let d = decide(&e);
-    assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
     assert!(
         d.reasons
             .iter()

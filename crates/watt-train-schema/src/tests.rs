@@ -2609,6 +2609,10 @@ fn classify_failure_on_watt_meta_reasons() {
             "failed: parse --spec spec.json: SchemaError { ctx: \"spec\", field: \"explore_eps\", message: \"unknown field\" }",
             Data,
         ),
+        // #68: decide's nothing-judged reasons are not a failure (nor unknown).
+        ("no outcome has 20+ labelled lockbox rows", NotJudged),
+        ("failed: no outcome judged (each needs 20+ labelled lockbox rows and a champion or live score)", NotJudged),
+        ("turn: not judged: champion trained on the lockbox (3 labelled rows precede its training cutoff)", NotJudged),
     ] {
         assert_eq!(classify_failure(reason), class, "{reason}");
     }

@@ -1336,7 +1336,9 @@ pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
 /// leak or a non-finite score rejects. With no champion and no live path, any finite score
 /// promotes (a project's very first model). A project with no champion at all seeds Gen 1
 /// through [`bootstrap`] instead. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox
-/// rows are noted and skipped; if every outcome is skipped the job rejects.
+/// rows are noted and skipped; if every outcome is skipped nothing was judged and the job
+/// **Hold**s (no evidence yet: never a loss, and [`crate::control::classify_failure`] classes
+/// the reason [`crate::control::ReasonClass::NotJudged`], never a failure).
 ///
 /// Head-set changes ([`head_map`]): a head with no `champion` score while the job has a
 /// champion (`champion_sha256`) is a **new head**. With a `live` score it is judged against
@@ -1488,9 +1490,13 @@ pub fn decide(eval: &JobEval) -> Decision {
             format!("no outcome has {MIN_JUDGED_ROWS}+ labelled lockbox rows")
         });
     }
+    // Nothing judged (every outcome thin, underpowered or without a bar) is no evidence yet:
+    // Hold, never a loss and never a failure. A loss on any judged head still rejects.
     let kind = if reasons.is_empty() {
         DecisionKind::Promote
-    } else if hold && reasons.iter().all(|r| r.contains("LCB")) {
+    } else if (scored == 0 && !eval.outcomes.is_empty())
+        || (hold && reasons.iter().all(|r| r.contains("LCB")))
+    {
         DecisionKind::Hold
     } else {
         DecisionKind::Reject
@@ -2102,7 +2108,8 @@ pub(crate) mod tests {
             "an unlabelled head is skipped"
         );
         assert!(d.reasons[0].contains("not judged"));
-        assert_eq!(k(vec![empty]), DecisionKind::Reject);
+        // Nothing judged is no evidence (#68): Hold, never a loss.
+        assert_eq!(k(vec![empty]), DecisionKind::Hold);
         let mut thin = o("act", 0.0, None, Some(0.0));
         thin.rows = MIN_JUDGED_ROWS - 1;
         let d = decide(&ev(vec![o("a", 0.9, Some(0.8), None), thin.clone()]));
@@ -2372,12 +2379,12 @@ pub(crate) mod tests {
         ));
         assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
         not_judged(&d, 12);
-        // A winning factored score alone does not promote.
+        // A winning factored score alone does not promote (not judged: Hold, #68).
         let d = decide(&eval_with(
             CH,
             vec![factored(12, 9.0, Some(1.0), Some(1.0))],
         ));
-        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+        assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
         not_judged(&d, 12);
         // No usable row (no per-factor propensity, or the champion scored nothing: `None`):
         // not judged, never a new head judged vs live.
@@ -2652,6 +2659,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// #68: a lockbox too thin to judge any head is no evidence yet: Hold (never Reject, and
+    /// its reason never classes as a failure); a loss on any judged head still rejects.
+    #[test]
+    fn nothing_judged_holds_and_a_judged_loss_rejects() {
+        use crate::control::{classify_failure, ReasonClass};
+        let thin = |name: &str| {
+            let mut h = head(name, 0.9, Some(0.5), Some(0.5));
+            (h.rows, h.positives) = (MIN_JUDGED_ROWS - 1, None);
+            h
+        };
+        let mut underpowered = head("b", 0.9, Some(0.5), None);
+        underpowered.positives = Some(1);
+        let mut new_head = head("new", 0.9, None, None);
+        new_head.rows = 100;
+        for (champion, outs) in [
+            (CH, vec![thin("a"), underpowered.clone()]),
+            (None, vec![thin("a")]),
+            (CH, vec![thin("a"), new_head]),
+        ] {
+            let d = decide(&eval_with(champion, outs));
+            assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+            let first = &d.reasons[0];
+            assert!(first.starts_with("no outcome"), "{:?}", d.reasons);
+            assert_eq!(classify_failure(first), ReasonClass::NotJudged, "{first}");
+        }
+        let d = decide(&eval_with(
+            CH,
+            vec![thin("a"), head("c", 0.4, Some(0.5), None)],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+    }
+
     #[test]
     fn decide_new_head_without_live_is_not_judged() {
         let d = decide(&eval_with(
@@ -2675,9 +2714,9 @@ pub(crate) mod tests {
             ],
         ));
         assert_eq!(d.kind, DecisionKind::Promote);
-        // Only new heads and none judged: reject, saying why.
+        // Only new heads and none judged: hold (no evidence, #68), saying why.
         let d = decide(&eval_with(CH, vec![head("new", 0.9, None, None)]));
-        assert_eq!(d.kind, DecisionKind::Reject);
+        assert_eq!(d.kind, DecisionKind::Hold);
         assert!(
             d.reasons.iter().any(|r| r.starts_with("no outcome judged")),
             "{:?}",

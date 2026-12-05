@@ -68,6 +68,10 @@ wire_enum! {
         /// Stopped on purpose (an operator cancel, a stopped sweep, a test job): not a failure,
         /// left out of failure rates.
         Cancelled = "cancelled",
+        /// Not judged: the lockbox was too thin or underpowered to judge any head
+        /// ([`crate::spec::decide`] holds). No evidence yet, not a failure: such a job belongs
+        /// in `held`, and is left out of failure rates.
+        NotJudged = "not_judged",
         /// None of the above.
         Unknown = "unknown",
     }
@@ -87,6 +91,17 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "cancel by",
             "stopped by operator",
             "aborted by operator",
+        ],
+    ),
+    // Before `model` ("not judged: champion trained on the lockbox" names the champion):
+    // [`crate::spec::decide`]'s nothing-judged reasons are no evidence, never a failure.
+    (
+        ReasonClass::NotJudged,
+        &[
+            "not judged",
+            "no outcome judged",
+            "no outcome has",
+            "lockbox underpowered",
         ],
     ),
     (

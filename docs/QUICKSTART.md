@@ -657,8 +657,8 @@ CLOCK eviction at `max_entities`. On your own champion: `watt-rl bench --spec sp
 | Symptom | Cause and fix |
 |---|---|
 | A head has 0 labels, or a bool head is all one class (a `warning` in `relabel`, `outcome try`, `label_summary`) | The window is longer than the tape span: a label whose window does not fit before the tape end is masked (only already-occurred bools survive). Shorten the window or use `.until(K::X)`. All 0 with `.unless(K::Z)`: a `Z` is somewhere in every window (order is ignored); use `.until(K::Z)` for "before Z". Check with `watt-rl outcome try`. |
-| Job ledger reason `<outcome>: N labelled lockbox rows < 20 (not judged)` | Too few labels in the lockbox (the newest ~15% of the tape). Not a failure by itself; if every outcome is not judged the job rejects. More data or a denser `.at(..)`. |
-| `no outcome has 20+ labelled lockbox rows` | Same, for all outcomes. |
+| Job ledger reason `<outcome>: N labelled lockbox rows < 20 (not judged)` | Too few labels in the lockbox (the newest ~15% of the tape). Not a failure by itself. More data or a denser `.at(..)`. |
+| `no outcome has 20+ labelled lockbox rows` | Same, for all outcomes: nothing was judged, so the job is held (no evidence yet), never rejected or failed (reason class `not_judged`). |
 | `N shard(s) of events: need at least 3 (train, val, lockbox)` | The tape spans too little time to split. Supply more history. |
 | `WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/watt-rl.key not found` | Put your key at `~/.config/watt/watt-rl.key` (ask ops for one). |
 | `missing R2 config \`WATT_R2_…\` (not in env or r2.env)` | Add the key to the env or `~/.config/watt/r2.env`. |
