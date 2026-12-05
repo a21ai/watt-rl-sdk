@@ -274,14 +274,46 @@ pub fn exclude_champion_training(
     labels: &mut [HeadLabels],
     champion_cutoff_ms: Option<i64>,
 ) -> Vec<u64> {
-    let Some(cut) = champion_cutoff_ms else {
-        return vec![0; labels.len()];
-    };
-    let trained = |i: usize| lockbox.get(i).is_some_and(|t| t.event.ts_ms < cut);
-    // Rank sets (group ids) with a candidate before the cutoff.
+    match champion_cutoff_ms {
+        Some(cut) => mask_rows(lockbox, labels, |ts| ts < cut),
+        None => vec![0; labels.len()],
+    }
+}
+
+/// `labels` cut to each rolling-origin window `[origins_ms[i], origins_ms[i + 1])` (the last
+/// open-ended; [`watt_train_schema::rolling::rolling_origins`]): one label set per origin, every
+/// label outside the window dropped (a rank set whole when any candidate is outside). Score the
+/// candidate, champion and live on each to fill `OutcomeEval::origins`
+/// ([`watt_train_schema::spec::RollingOrigin`]); rows before `origins_ms[0]` (the lineage
+/// cutoff) are in no window.
+#[must_use]
+pub fn origin_labels(
+    lockbox: &[TapeEvent<'_>],
+    labels: &[HeadLabels],
+    origins_ms: &[i64],
+) -> Vec<Vec<HeadLabels>> {
+    (0..origins_ms.len())
+        .map(|i| {
+            let (lo, hi) = (origins_ms[i], origins_ms.get(i + 1).copied());
+            let mut l = labels.to_vec();
+            mask_rows(lockbox, &mut l, |ts| ts < lo || hi.is_some_and(|h| ts >= h));
+            l
+        })
+        .collect()
+}
+
+/// Drop every label at a lockbox event whose `ts_ms` is `out`, and every rank set with a
+/// candidate there. Returns per head the labelled rows dropped.
+fn mask_rows(
+    lockbox: &[TapeEvent<'_>],
+    labels: &mut [HeadLabels],
+    out: impl Fn(i64) -> bool,
+) -> Vec<u64> {
+    let gone = |i: usize| lockbox.get(i).is_some_and(|t| out(t.event.ts_ms));
+    // Rank sets (group ids) with a candidate outside.
     let stale: std::collections::HashSet<u64> = lockbox
         .iter()
-        .filter(|t| t.event.ts_ms < cut)
+        .filter(|t| out(t.event.ts_ms))
         .filter_map(|t| t.group)
         .collect();
     let in_stale = |i: usize| {
@@ -303,10 +335,10 @@ pub fn exclude_champion_training(
     labels
         .iter_mut()
         .map(|l| match l {
-            HeadLabels::Outcome(v) => drop(v, trained),
-            HeadLabels::Act(v) => drop(v, trained),
-            HeadLabels::FactoredAct(v) => drop(v, trained),
-            HeadLabels::Rank(v) => drop(v, |i| trained(i) || in_stale(i)),
+            HeadLabels::Outcome(v) => drop(v, gone),
+            HeadLabels::Act(v) => drop(v, gone),
+            HeadLabels::FactoredAct(v) => drop(v, gone),
+            HeadLabels::Rank(v) => drop(v, |i| gone(i) || in_stale(i)),
         })
         .collect()
 }

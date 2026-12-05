@@ -13,7 +13,8 @@ use watt_rl_sdk::schema::spec::{
     NEW_HEAD_UNJUDGED, NEW_HEAD_VS_LIVE,
 };
 use watt_rl_sdk::{
-    champion_rescore, champion_scores, exclude_champion_training, ChampionRescore, HeadPreds,
+    champion_rescore, champion_scores, exclude_champion_training, origin_labels, ChampionRescore,
+    HeadPreds,
 };
 
 use crate::common::{Rng, H};
@@ -228,6 +229,7 @@ fn eval_in_job_cut(
                 lcb: None,
                 leak_suspected: false,
                 trained_rows: cutoff.map(|_| trained[k]),
+                origins: Vec::new(),
             }
         })
         .collect();
@@ -252,6 +254,7 @@ fn eval_in_job_cut(
         teacher: None,
         champion_cutoff_ms: cutoff,
         champion_heads: None,
+        lineage_cutoff_ms: None,
     };
     Eval {
         preds: r.heads,
@@ -417,6 +420,31 @@ fn champion_never_scored_on_its_training_rows() {
         exclude_champion_training(&lb, &mut full.clone(), None),
         vec![0; full.len()]
     );
+
+    // Rolling origins since that cutoff: the windows partition the rows after it, each label
+    // lands in exactly the window holding its event, and none before the cutoff survives.
+    let mid = (cut + end) / 2;
+    let windows = origin_labels(&lb, &full, &[cut, mid]);
+    assert_eq!(windows.len(), 2);
+    for (k, f) in full.iter().enumerate() {
+        let HeadLabels::Outcome(f) = f else { continue };
+        for i in 0..lb.len() {
+            let ts = lb[i].event.ts_ms;
+            let got: Vec<Option<f32>> = windows
+                .iter()
+                .map(|w| match &w[k] {
+                    HeadLabels::Outcome(v) => v[i],
+                    _ => None,
+                })
+                .collect();
+            let want = match ts {
+                t if t < cut => [None, None],
+                t if t < mid => [f[i], None],
+                _ => [None, f[i]],
+            };
+            assert_eq!(got, want, "head {k} row {i}");
+        }
+    }
 
     // A champion that memorized its training rows (perfect there, a coin flip after) gets no
     // credit for them: scored on the clean rows only, whatever labels it is handed.

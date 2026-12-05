@@ -2326,6 +2326,7 @@ mod packed {
                 lcb: None,
                 leak_suspected: false,
                 trained_rows: None,
+                origins: Vec::new(),
                 positives: None,
                 off_mode: None,
             }],
@@ -2337,6 +2338,7 @@ mod packed {
             teacher: None,
             champion_cutoff_ms: None,
             champion_heads: None,
+            lineage_cutoff_ms: None,
         };
         let evals = [ev("c0", 0.7), ev("c4-moe", 0.8), ev("c9", 0.8)];
         for e in &evals {

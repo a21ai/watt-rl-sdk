@@ -1118,6 +1118,37 @@ wire_object! {
         /// count only the rest. A head that is then too thin is [`CHAMPION_TRAINED_ON_LOCKBOX`]
         /// in [`decide`], never a free win. `None` (omitted) = no cutoff applied.
         trained_rows: Option<u64>,
+        /// Rolling-origin scores (`docs/FACTOR_DOWN.md` §2, [`crate::rolling`]): this head scored
+        /// on each origin window since the eval's lineage cutoff ([`JobEval::lineage_cutoff_ms`]),
+        /// oldest first. Empty (omitted) = not computed; [`crate::rolling::decide_posterior`]
+        /// then has no paired evidence on the head. Shadow only: [`decide`] ignores it.
+        origins: Vec<RollingOrigin>,
+    }
+}
+
+wire_object! {
+    /// One head's scores on one rolling-origin window (score-before-train: every model here
+    /// trained only on rows before the eval's lineage cutoff, and this window lies after it).
+    ///
+    /// Contract for the eval writer:
+    /// - Windows: `[origin_ms, next origin_ms)`, the last open-ended. The origins are
+    ///   [`crate::rolling::rolling_origins`] of the lineage cutoff and the dataset cutoffs
+    ///   Mission Control has seen (each sync's `LockboxManifest::lockbox_from_ms`); no row
+    ///   before the lineage cutoff is in any window.
+    /// - Scores: the head's own metric ([`derived_metric`], the same function as the
+    ///   aggregate `OutcomeEval` scores) over the labelled rows in the window only, for the
+    ///   candidate, the champion and the live path on the same rows (paired).
+    ///   `watt_rl_sdk::origin_labels` cuts the labels per window.
+    /// - A window with no labelled row, or no finite candidate score, is omitted. `champion` /
+    ///   `live` are `None` where that scorer has no finite score in the window.
+    pub struct RollingOrigin ("eval.rolling_origin") {
+        /// Window start (inclusive), ms since the epoch.
+        origin_ms: i64,
+        /// Labelled rows of the head in the window.
+        rows: u64,
+        candidate: f64,
+        champion: Option<f64>,
+        live: Option<f64>,
     }
 }
 
@@ -1165,6 +1196,11 @@ wire_object! {
         /// [`CHAMPION_UNSCORABLE`]) by name, never by whether a score came back. `None`
         /// (omitted) with a champion and no champion score anywhere is unscorable too.
         champion_heads: Option<Vec<String>>,
+        /// The rolling-origin lineage cutoff ([`crate::rolling::lineage_cutoff_ms`]): the max
+        /// training cutoff over the candidate, its teachers and its champion, inherited through
+        /// their teachers and champions. Every [`OutcomeEval::origins`] window starts at or
+        /// after it. `None` (omitted) = not computed.
+        lineage_cutoff_ms: Option<i64>,
     }
 }
 
@@ -1952,6 +1988,7 @@ pub(crate) mod tests {
             lcb: None,
             leak_suspected: false,
             trained_rows: None,
+            origins: Vec::new(),
             positives: None,
             off_mode: None,
         };
@@ -1976,6 +2013,7 @@ pub(crate) mod tests {
             teacher: None,
             champion_cutoff_ms: None,
             champion_heads: None,
+            lineage_cutoff_ms: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -2168,7 +2206,7 @@ pub(crate) mod tests {
         assert!(bootstrap(&[]).is_none());
     }
 
-    fn eval_with(champion: Option<&str>, outcomes: Vec<OutcomeEval>) -> JobEval {
+    pub(crate) fn eval_with(champion: Option<&str>, outcomes: Vec<OutcomeEval>) -> JobEval {
         JobEval {
             schema: 1,
             project: "asg-glass".into(),
@@ -2190,10 +2228,11 @@ pub(crate) mod tests {
             teacher: None,
             champion_cutoff_ms: None,
             champion_heads: None,
+            lineage_cutoff_ms: None,
         }
     }
 
-    fn head(name: &str, c: f64, ch: Option<f64>, live: Option<f64>) -> OutcomeEval {
+    pub(crate) fn head(name: &str, c: f64, ch: Option<f64>, live: Option<f64>) -> OutcomeEval {
         OutcomeEval {
             name: name.into(),
             metric: "roc_auc".into(),
@@ -2206,6 +2245,7 @@ pub(crate) mod tests {
             lcb: None,
             leak_suspected: false,
             trained_rows: None,
+            origins: Vec::new(),
         }
     }
 

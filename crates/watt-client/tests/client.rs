@@ -1095,6 +1095,7 @@ mod cli {
                 lcb: None,
                 leak_suspected: false,
                 trained_rows: None,
+                origins: Vec::new(),
                 positives: None,
                 off_mode: None,
             }],
@@ -1106,6 +1107,7 @@ mod cli {
             teacher: None,
             champion_cutoff_ms: None,
             champion_heads: None,
+            lineage_cutoff_ms: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();
