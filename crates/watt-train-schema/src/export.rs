@@ -172,6 +172,9 @@ pub const INPUT_SCHEMA: &str = "input_schema";
 pub const ACT_MASK: &str = "act_mask";
 /// [`ACT_MASK`] value: zero each act's choice slots on its decision events.
 pub const ACT_MASK_DECISION: &str = "decision";
+/// Metadata: the checkpoint's serialized [`crate::input::ObsMask`] (`ObsMask::to_json()`:
+/// `[[[start,end],...],...]`, indexed by model kind; omitted when empty).
+pub const OBS_MASK: &str = "obs_mask";
 
 /// [`quantile_monotone`] value: sort the raw outputs ascending.
 pub const MONOTONE_SORT: &str = "sort";
@@ -198,5 +201,6 @@ mod tests {
         assert_eq!(super::fuse_weight(super::GROUP), "fuse.group.weight");
         assert_eq!(super::tier_hidden(super::GLOBAL), "global.hidden");
         assert_eq!(super::tier_layers(super::GROUP), "group.layers");
+        assert_eq!(super::OBS_MASK, "obs_mask");
     }
 }

@@ -1047,67 +1047,11 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
 }
 
 mod meta_optimizer {
-    use crate::control::*;
     use crate::meta::*;
-
-    fn run(id: &str, hidden: u32, minutes: u64) -> RunEvent {
-        let mut job = crate::TrainJobSpec::wt02_default("asg-glass", 1);
-        job.wt02.as_mut().unwrap().hidden = Some(hidden);
-        let mut r = RunEvent::new("asg-glass", "Squeegee", id, RunPhase::Finished, "train", 1);
-        r.config = Some(job.to_json());
-        r.duration_secs = Some(minutes * 60);
-        r
-    }
-
-    fn promo(id: &str, ts: i64, outcome: PromotionOutcome, elo: f64) -> PromotionEvent {
-        PromotionEvent {
-            schema: WIRE_SCHEMA_VERSION,
-            ts_ms: ts,
-            project: "asg-glass".into(),
-            model: "Squeegee".into(),
-            run_id: id.into(),
-            job_id: None,
-            outcome,
-            verdict: Verdict::Held,
-            generation: 1,
-            display_name: "Squeegee Gen 1".into(),
-            arch: "deltanet".into(),
-            project_elo: elo,
-            champion: None,
-            capabilities: Vec::new(),
-            capability_elos: Vec::new(),
-            manifest: None,
-        }
-    }
 
     #[test]
     fn ledger_history_ranks_configs_like_past_wins_first() {
         // Wide models won twice; narrow ones never did.
-        let runs = vec![
-            run("a", 384, 30),
-            run("b", 384, 30),
-            run("c", 64, 30),
-            run("d", 64, 30),
-            run("e", 384, 30),
-        ];
-        let proms = vec![
-            promo("a", 1, PromotionOutcome::Promoted, 1100.0),
-            promo("c", 2, PromotionOutcome::RejectedDidNotBeatChampion, 1100.0),
-            promo("b", 3, PromotionOutcome::Promoted, 1140.0),
-            promo("d", 4, PromotionOutcome::RejectedDidNotBeatChampion, 1140.0),
-        ];
-        let hist = outcomes_from_events(&runs, &proms);
-        assert_eq!(hist.len(), 5);
-        let b = hist.iter().find(|h| h.run_id == "b").unwrap();
-        assert!(
-            b.beat && (b.elo_delta - 40.0).abs() < 1e-9,
-            "Elo delta vs the previous promotion"
-        );
-        assert!(
-            !hist.iter().find(|h| h.run_id == "e").unwrap().beat,
-            "unmatched run = no win"
-        );
-
         let wide = features_from_job(
             &{
                 let mut j = crate::TrainJobSpec::wt02_default("asg-glass", 1);
@@ -1118,6 +1062,21 @@ mod meta_optimizer {
         );
         let mut narrow = wide.clone();
         narrow.hidden = Some(64);
+        let exp =
+            |id: &str, features: &ConfigFeatures, beat: bool, elo_delta: f64| ExperimentOutcome {
+                run_id: id.into(),
+                features: features.clone(),
+                beat,
+                elo_delta,
+                gpu_minutes: 30.0,
+            };
+        let hist = vec![
+            exp("a", &wide, true, 0.0),
+            exp("b", &wide, true, 40.0),
+            exp("c", &narrow, false, 0.0),
+            exp("d", &narrow, false, 0.0),
+            exp("e", &wide, false, 0.0),
+        ];
         let ranked = rank_candidates(&hist, &[narrow, wide]);
         assert_eq!(ranked[0].index, 1, "the config like past wins ranks first");
         assert!(ranked[0].p_beat > ranked[1].p_beat);
@@ -1717,8 +1676,8 @@ mod plan {
             Some("alert,intro,missed_call,spam")
         );
         assert_eq!(c.act_dim.as_deref(), Some("2,2,2,2"));
-        assert_eq!(c.event_tokens, wt02_supports("event_tokens"));
-        assert!(c.ssl_next_event == wt02_supports("ssl_next_event"));
+        assert!(c.event_tokens);
+        assert!(c.ssl_next_event);
         assert_eq!(
             job.dataset_manifest_url.as_deref(),
             Some(dataset().manifest_url.as_str())
@@ -1846,10 +1805,10 @@ mod plan {
         assert_eq!(back, planned);
         assert!(parse_plan("[{\"job\":{},\"x\":1}]").is_err());
 
-        let picked = select(&planned, SweepBudget::default());
+        let picked = select_logged(&planned, SweepBudget::default());
         assert!(!picked.is_empty() && picked.len() <= 4);
         // No spend cap (the deleted 240 GPU-minute budget): K slots, K picks.
-        let one = select(
+        let one = select_logged(
             &planned,
             SweepBudget {
                 max_jobs: 1,
@@ -1862,7 +1821,7 @@ mod plan {
         twin.job.name.push_str("-twin");
         let dup = [planned[0].clone(), twin, planned[1].clone()];
         let free = SweepBudget::default();
-        let picked = select(&dup, free);
+        let picked = select_logged(&dup, free);
         assert_eq!(picked.len(), 2, "a byte-identical job runs once");
         assert_eq!(picked[1].job.name, planned[1].job.name);
         for (i, a) in picked.iter().enumerate() {
@@ -1940,8 +1899,8 @@ mod plan {
             (s.distill_from.as_deref(), s.latency_budget_us),
             (Some(ckpt), Some(50_000))
         );
-        let sweeps: Vec<Vec<&PlannedJob>> = (0..64)
-            .map(|seed| select(&planned, SweepBudget { max_jobs: 4, seed }))
+        let sweeps: Vec<Vec<PlannedJob>> = (0..64)
+            .map(|seed| select_logged(&planned, SweepBudget { max_jobs: 4, seed }))
             .collect();
         for f in Feature::ALL {
             let hit = sweeps
@@ -2075,13 +2034,11 @@ mod plan {
                     .any(|p| sim(&p.job) && p.features.sim));
             }
         }
-        // An arm, a decoded config and a student with `sim` on: off without a simulator.
+        // A decoded config and a student with `sim` on: off without a simulator.
         let mut f = features_from_job(&inc, Some(d.n_records));
         f.sim = true;
-        assert!(!sim(&job_from_arm(&inc, &f, none).unwrap()));
         assert!(!sim(&job_from_features(&inc, &f, none)));
         let on = Available { simulator: true };
-        assert!(sim(&job_from_arm(&inc, &f, on).unwrap()));
         assert!(sim(&job_from_features(&inc, &f, on)));
         assert!(!sim(&student_of(
             &sim_inc,
@@ -2149,9 +2106,8 @@ mod plan {
         let f = features_from_job(&off, None);
         assert_eq!(f.act_teacher, Some(false));
         assert_eq!(features_from_job(&inc, None).act_teacher, Some(true));
-        let mut on = off.clone();
-        apply_features(
-            &mut on,
+        let on = job_from_features(
+            &off,
             &features_from_job(&inc, None),
             Available { simulator: true },
         );
@@ -2228,9 +2184,7 @@ mod plan {
             "same seed, same picks"
         );
         assert_eq!(a.len(), 4);
-        let refs: Vec<&PlannedJob> = select(&planned, budget(7));
-        for (r, l) in refs.iter().zip(&a) {
-            assert_eq!((&r.job, r.propensity), (&l.job, None));
+        for l in &a {
             let p = l.propensity.unwrap();
             assert!(p > 0.0 && p <= 1.0, "{p}");
         }
@@ -2253,7 +2207,7 @@ mod plan {
         let (mut freq, mut logged) = (vec![0.0; planned.len()], vec![0.0; planned.len()]);
         for seed in 0..n {
             let b = budget(seed);
-            for p in select(&planned, b) {
+            for p in select_logged(&planned, b) {
                 let i = planned.iter().position(|q| q.job == p.job).unwrap();
                 freq[i] += 0.25 / n as f64;
             }
@@ -2287,7 +2241,7 @@ mod plan {
         let hits = |i: usize| {
             (0..1000)
                 .filter(|&seed| {
-                    select(&planned, SweepBudget { max_jobs: 4, seed })
+                    select_logged(&planned, SweepBudget { max_jobs: 4, seed })
                         .iter()
                         .any(|p| p.job == planned[i].job)
                 })
@@ -2426,7 +2380,6 @@ mod packed {
         job.check_candidates(w).unwrap();
         // watt-train implements `--candidates` (a256d44c): packed jobs validate.
         job.validate().unwrap();
-        assert!(wt02_supports("candidates"));
 
         let cs = job.candidate_jobs();
         assert_eq!(cs.len(), 2);
@@ -2626,7 +2579,7 @@ mod packed {
     fn pack_folds_the_watt_meta_selection() {
         let (d, _, planned) = watt_meta();
         assert!(d.n_records < PACK_BELOW_RECORDS);
-        assert_eq!(should_pack(&d), wt02_supports("candidates"));
+        assert!(should_pack(&d));
         let mut big = d.clone();
         big.n_records = PACK_BELOW_RECORDS;
         assert!(!should_pack(&big));
@@ -3119,7 +3072,7 @@ mod canonical {
         let canon = |arch: Option<&str>| {
             let mut j = base();
             j.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
             j.wt02.unwrap()
         };
@@ -3204,14 +3157,14 @@ mod canonical {
                     let hand = job(arch, loops, halting, vod);
                     let e = hand.validate().unwrap_err();
                     assert!(matches!(e.field.as_str(), "halting" | "vod_head"), "{e}");
-                    for mode in [ArchIs::Free, ArchIs::Binding] {
+                    for binding_arch in [false, true] {
                         let mut j = hand.clone();
-                        canonicalise(&mut j, mode, Available { simulator: true }).unwrap();
+                        canonicalise(&mut j, binding_arch, Available { simulator: true }).unwrap();
                         let c = j.wt02.as_ref().unwrap();
                         assert_eq!(
                             (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
                             (Some(arch), Some("pondernet"), Some(min), vod),
-                            "{arch} {loops:?} {halting} {vod} {mode:?}"
+                            "{arch} {loops:?} {halting} {vod} {binding_arch}"
                         );
                         j.validate().unwrap();
                     }
@@ -3219,11 +3172,11 @@ mod canonical {
             }
             // Above the minimum: never lowered.
             let mut j = job(arch, Some(4), false, true);
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             assert_eq!(j.wt02.as_ref().unwrap().loops, Some(4));
             // Met: kept as is.
             let mut kept = job(arch, Some(min), true, true);
-            drop_unread(&mut kept);
+            let _ = canonicalise(&mut kept, true, Available { simulator: true });
             assert_eq!(kept.to_json(), job(arch, Some(min), true, true).to_json());
         }
         // Under `mingru` (stated or unset) halting is refused; a binding arch drops it with its
@@ -3234,7 +3187,7 @@ mod canonical {
             hand.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
             assert_eq!(hand.validate().unwrap_err().field, "halting");
             let mut j = hand.clone();
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
                 (
@@ -3248,7 +3201,7 @@ mod canonical {
             );
             j.validate().unwrap();
             let mut j = hand.clone();
-            canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).unwrap();
+            canonicalise(&mut j, false, Available { simulator: true }).unwrap();
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
                 (c.arch.as_deref(), c.halting.as_deref(), c.loops, c.vod_head),
@@ -3264,7 +3217,7 @@ mod canonical {
             (c.sim, c.loop_start) = (Some(true), Some(1));
             assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
             let mut j = hand.clone();
-            canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).unwrap();
+            canonicalise(&mut j, false, Available { simulator: true }).unwrap();
             assert_reads_only(&j);
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(
@@ -3272,7 +3225,7 @@ mod canonical {
                 (Some("mingru"), Some(true), None)
             );
             let mut j = hand.clone();
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
             assert_eq!(j.wt02.as_ref().unwrap().sim, None);
         }
@@ -3284,11 +3237,11 @@ mod canonical {
             assert!(hand.validate().is_err());
             let mut j = hand.clone();
             assert!(
-                canonicalise(&mut j, ArchIs::Free, Available { simulator: true }).is_err(),
+                canonicalise(&mut j, false, Available { simulator: true }).is_err(),
                 "{arch}"
             );
             let mut j = hand.clone();
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
             let c = j.wt02.as_ref().unwrap();
             assert_eq!(c.sim.is_some(), arch == "mingru");
@@ -3345,7 +3298,7 @@ mod canonical {
         );
         for arch in [None, Some("mingru")] {
             let mut j = job(arch);
-            drop_unread(&mut j);
+            let _ = canonicalise(&mut j, true, Available { simulator: true });
             let c = j.ppo_cabi.as_ref().unwrap();
             assert_eq!(
                 (c.moe_experts, c.moe_top_k, c.deltanet_heads, c.attn_window),
@@ -3354,7 +3307,7 @@ mod canonical {
             j.validate().unwrap();
         }
         let mut j = job(Some("deltanet"));
-        drop_unread(&mut j);
+        let _ = canonicalise(&mut j, true, Available { simulator: true });
         assert_eq!(j.to_json(), job(Some("deltanet")).to_json());
     }
 
@@ -3371,7 +3324,7 @@ mod canonical {
                 let mut inc = base_job(&d, Some(50_000));
                 let c = inc.wt02.as_mut().unwrap();
                 (c.arch, c.loops) = (Some(arch.into()), loops);
-                drop_unread(&mut inc);
+                let _ = canonicalise(&mut inc, true, Available { simulator: true });
                 let plan = plan_with(&inc, &[], Some(&d), PlanInputs::default());
                 let halt = plan
                     .iter()
@@ -3406,7 +3359,7 @@ mod canonical {
         let mut sim = base_job(&d, Some(50_000));
         let c = sim.wt02.as_mut().unwrap();
         (c.arch, c.sim) = (Some("mingru".into()), Some(true));
-        drop_unread(&mut sim);
+        let _ = canonicalise(&mut sim, true, Available { simulator: true });
         let inputs = PlanInputs {
             simulator_available: true,
             ..PlanInputs::default()

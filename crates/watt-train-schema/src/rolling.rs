@@ -228,7 +228,7 @@ struct Bar {
 
 /// One scorer's per-block pooled-SNIPS pseudo-values, lower and upper (module docs, act
 /// heads): `blocks[b]` its [`ImportanceSums`] per factor in block `b` (empty: not scored
-/// there). `None` when no factor has a matched decision.
+/// there). `None` when no factor has a matched or unsupported decision.
 fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[Vec<f64>; 2]> {
     let k = blocks.len() as f64;
     let mut out = [vec![0.0; blocks.len()], vec![0.0; blocks.len()]];
@@ -238,7 +238,19 @@ fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[
         .enumerate()
     {
         let at = |b: &[ImportanceSums]| b.get(f).cloned().unwrap_or_default();
+        if t.n == 0 {
+            continue;
+        }
         if t.sw <= 0.0 {
+            if t.unsupported > 0 {
+                used += 1.0;
+                for x in &mut out[0] {
+                    *x += rmin;
+                }
+                for x in &mut out[1] {
+                    *x += rmax;
+                }
+            }
             continue;
         }
         used += 1.0;

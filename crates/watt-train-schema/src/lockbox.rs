@@ -10,19 +10,13 @@ use crate::hash::{fnv1a_extend, FNV_OFFSET};
 /// Streaming FNV-1a 64 over the lockbox content. Each record is length-prefixed so record
 /// boundaries are part of the identity.
 #[derive(Debug, Clone, Copy)]
-pub struct LockboxHasher {
+struct LockboxHasher {
     h: u64,
-}
-
-impl Default for LockboxHasher {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl LockboxHasher {
     #[must_use]
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self { h: FNV_OFFSET }
     }
 
@@ -32,32 +26,21 @@ impl LockboxHasher {
     }
 
     /// Add one record (length-prefixed).
-    pub fn record(&mut self, rec: &[u8]) {
+    fn record(&mut self, rec: &[u8]) {
         self.bytes(&(rec.len() as u64).to_le_bytes());
         self.bytes(rec);
     }
 
     /// Add the split definition (e.g. `"last_14_days"`, `"lockbox_days=14"`).
-    pub fn split_def(&mut self, def: &str) {
+    fn split_def(&mut self, def: &str) {
         self.bytes(b"\x00split\x00");
         self.bytes(def.as_bytes());
     }
 
     #[must_use]
-    pub const fn finish(&self) -> u64 {
+    const fn finish(&self) -> u64 {
         self.h
     }
-}
-
-/// Content hash of sealed lockbox records plus the split definition.
-#[must_use]
-pub fn lockbox_hash_records(records: &[&[u8]], split_def: &str) -> u64 {
-    let mut h = LockboxHasher::new();
-    for r in records {
-        h.record(r);
-    }
-    h.split_def(split_def);
-    h.finish()
 }
 
 /// Content hash of sealed lockbox shard files (hashed in file-name order, streamed) plus the
@@ -115,18 +98,26 @@ pub fn lockbox_version_id(project: &str, capability: &str, hash: u64) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{lockbox_hash_records, lockbox_version_id};
+    use super::{lockbox_version_id, LockboxHasher};
 
     #[test]
     fn lockbox_hash_tracks_content_split_and_record_boundaries() {
+        let hash = |records: &[&[u8]], split_def: &str| {
+            let mut h = LockboxHasher::new();
+            for r in records {
+                h.record(r);
+            }
+            h.split_def(split_def);
+            h.finish()
+        };
         let a: [&[u8]; 2] = [b"ab", b"c"];
         let b: [&[u8]; 2] = [b"ab", b"d"];
         let joined: [&[u8]; 1] = [b"abc"];
-        let h = lockbox_hash_records(&a, "14d");
-        assert_eq!(h, lockbox_hash_records(&a, "14d"));
-        assert_ne!(h, lockbox_hash_records(&b, "14d"));
-        assert_ne!(h, lockbox_hash_records(&a, "7d"));
-        assert_ne!(h, lockbox_hash_records(&joined, "14d"));
+        let h = hash(&a, "14d");
+        assert_eq!(h, hash(&a, "14d"));
+        assert_ne!(h, hash(&b, "14d"));
+        assert_ne!(h, hash(&a, "7d"));
+        assert_ne!(h, hash(&joined, "14d"));
         assert_eq!(
             lockbox_version_id("p", "cap", 0xdead_beef_0000_0000),
             "p/cap@deadbeef"

@@ -98,7 +98,9 @@ pub fn elo_timeline(
         .filter(|r| r.project == project && r.model == model)
         .collect();
     let ts = effective_ts(&mine, backfill_until_ms);
-    let Replay { history: h, dots } = replay(project, model, &mine, &ts);
+    let Replay {
+        history: h, dots, ..
+    } = replay(project, model, &mine, &ts);
     let experiments = dots
         .iter()
         .map(|d| TimelineExperiment {

@@ -573,9 +573,6 @@ macro_rules! field_table {
             /// This mode's backbones and the arch-specific fields each reads.
             pub const BACKBONES: &'static [$crate::Backbone] = $backbones;
 
-            /// JSON context name used in errors (`"wt02"`, `"ppo_cabi"`, ...).
-            pub const CONTEXT: &'static str = $ctx;
-
             /// A config with every field unset: `watt-train` defaults everywhere. Strict
             /// parsing starts from this, so absent JSON keys stay absent.
             #[must_use]

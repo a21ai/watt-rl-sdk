@@ -4,8 +4,7 @@
 //! server-side over stored events, and the SDK can run it locally.
 //!
 //! - Inputs: [`ConfigFeatures`] from `RunEvent.config` (the canonical `TrainJobSpec`, see
-//!   [`features_from_job`]); outcomes from finished `RunEvent`s joined with `PromotionEvent`s
-//!   on `run_id` ([`outcomes_from_events`]).
+//!   [`features_from_job`]); outcomes from ledger rows ([`outcomes_from_rows`]).
 //! - Model (baseline): a Gaussian kernel over normalized config features, within the same
 //!   training mode, gives each past experiment a weight. Then:
 //!   - `P(beat)`, `E[gain | beat]` (over past wins) and GPU minutes are kernel-weighted means
@@ -13,9 +12,7 @@
 //!
 //!   `score = P(beat) · E[gain | beat] / max(GPU minutes, 1)`.
 
-use crate::control::{
-    DatasetEvent, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent, RunPhase,
-};
+use crate::control::{DatasetEvent, LedgerRow};
 use crate::field::wire_object;
 use crate::TrainJobSpec;
 
@@ -43,7 +40,7 @@ wire_object! {
         /// published cartridge after the supervised pass (Meta's `pick_sim` knob).
         sim: bool,
         /// A `wt02` job distilled from a teacher checkpoint (`distill_from` set); `None` for
-        /// other modes or when unknown. [`apply_features`]: `Some(false)` clears the job's
+        /// other modes or when unknown. [`job_from_features`]: `Some(false)` clears the job's
         /// teacher, `Some(true)` keeps it (a teacher is never invented). Appended last and
         /// omitted when `None`.
         distill: Option<bool>,
@@ -233,54 +230,6 @@ pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
         .collect()
 }
 
-/// Join finished train runs (with a parseable `config`) to promotions by `run_id`. The Elo
-/// delta of a promotion is its `project_elo` minus the previous promotion's for the same
-/// model (promotions in time order). GPU minutes come from `duration_secs`.
-#[must_use]
-pub fn outcomes_from_events(
-    runs: &[RunEvent],
-    promotions: &[PromotionEvent],
-) -> Vec<ExperimentOutcome> {
-    let mut proms: Vec<&PromotionEvent> = promotions.iter().collect();
-    proms.sort_by_key(|p| p.ts_ms);
-    let mut deltas: Vec<(&str, bool, f64)> = Vec::with_capacity(proms.len());
-    let mut last_elo: Vec<(String, f64)> = Vec::new();
-    for p in proms {
-        let key = format!("{}/{}", p.project, p.model);
-        let promoted = p.outcome == PromotionOutcome::Promoted;
-        let prev = last_elo.iter().find(|(k, _)| *k == key).map(|(_, e)| *e);
-        let delta = if promoted {
-            prev.map_or(0.0, |e| p.project_elo - e)
-        } else {
-            0.0
-        };
-        if promoted {
-            match last_elo.iter_mut().find(|(k, _)| *k == key) {
-                Some(slot) => slot.1 = p.project_elo,
-                None => last_elo.push((key, p.project_elo)),
-            }
-        }
-        deltas.push((p.run_id.as_str(), promoted, delta));
-    }
-    runs.iter()
-        .filter(|r| r.kind == "train" && r.phase == RunPhase::Finished)
-        .filter_map(|r| {
-            let job = TrainJobSpec::from_json(r.config.as_deref()?).ok()?;
-            let (beat, elo_delta) = deltas
-                .iter()
-                .find(|(id, _, _)| *id == r.run_id)
-                .map_or((false, 0.0), |(_, b, d)| (*b, *d));
-            Some(ExperimentOutcome {
-                run_id: r.run_id.clone(),
-                features: features_from_job(&job, None),
-                beat,
-                elo_delta,
-                gpu_minutes: r.duration_secs.map_or(0.0, |s| s as f64 / 60.0),
-            })
-        })
-        .collect()
-}
-
 /// [`ExperimentOutcome`]s from Mission Control's own ledger rows (experiment rows with a
 /// `job_spec`), one per job: `beat` when any of the job's rows is a live (uncorrected)
 /// promotion, `elo_delta` the sum over those rows of their chain lifts
@@ -344,7 +293,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
 }
 
 /// Normalized numeric vector (absent values are skipped in distances).
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
     [
         lg(f.hidden.map(f64::from)),
         f.layers.map(f64::from),
@@ -356,8 +305,10 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
         f.attn_every.map(|a| f64::from(a.min(1))),
         lg(f.seq_len.map(f64::from)),
         Some(if f.event_tokens { 2.0 } else { 0.0 }),
+        Some(if f.halting { 2.0 } else { 0.0 }),
         f.n_records.filter(|n| *n > 0).map(|n| (n as f64).log10()),
         Some(if f.sim { 2.0 } else { 0.0 }),
+        f.distill.map(|d| if d { 2.0 } else { 0.0 }),
         f.act_teacher.map(|t| if t { 2.0 } else { 0.0 }),
     ]
 }
@@ -367,7 +318,7 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 13],
+    v: [Option<f64>; 15],
 }
 
 impl<'f> Point<'f> {
@@ -399,7 +350,7 @@ impl<'f> Point<'f> {
 
 /// A history with its configs' kernel coordinates, computed once: every fit and estimate over
 /// the same history (a ranking's candidates, a ledger job's runs) reads them instead of
-/// recomputing each config's per pair. Bit-identical to [`fit_priors`] / [`expected_label`].
+/// recomputing each config's per pair. Bit-identical to [`fit_prior`] / [`expected_label`].
 pub struct Similarity<'h> {
     history: &'h [ExperimentOutcome],
     points: Vec<Point<'h>>,
@@ -453,15 +404,6 @@ impl Prior {
     }
 }
 
-impl CandidateScore {
-    /// `α + β` of the candidate's Beta posterior of `p_beat`: the fitted prior weight plus the
-    /// evidence (`0` + evidence for a score without a prior).
-    #[must_use]
-    pub fn concentration(&self) -> f64 {
-        self.prior_weight.unwrap_or(0.0) + self.evidence
-    }
-}
-
 /// The empirical-Bayes (hierarchical) prior of `label` on the project's own ledger: each
 /// candidate's estimate ([`expected_label`]) shrinks toward the ledger's pooled mean of the
 /// label, by the weight that best predicts every past outcome from the others (leave-one-out
@@ -476,18 +418,12 @@ pub fn fit_prior(
     vague: Prior,
     label: impl Fn(&ExperimentOutcome) -> Option<f64>,
 ) -> Prior {
-    fit_priors(history, &[(vague, &label)])[0]
+    Similarity::new(history).fit_priors(&[(vague, &label)])[0]
 }
 
-/// A label for [`fit_priors`]: its vague prior and the label (`None`: the outcome does not
-/// count).
+/// A label for [`Similarity::fit_priors`]: its vague prior and the label (`None`: the outcome does
+/// not count).
 pub type LabelPrior<'a> = (Prior, &'a dyn Fn(&ExperimentOutcome) -> Option<f64>);
-
-/// [`fit_prior`] of several labels over one pass of pairwise kernel evaluations.
-#[must_use]
-pub fn fit_priors(history: &[ExperimentOutcome], labels: &[LabelPrior<'_>]) -> Vec<Prior> {
-    Similarity::new(history).fit_priors(labels)
-}
 
 /// [`Similarity::fit_priors_from`]'s leave-one-out sums, carried from one history to the
 /// next: a ledger replay fits every job's history, each the previous one plus the outcomes
@@ -503,7 +439,7 @@ pub struct LooSums {
 }
 
 impl Similarity<'_> {
-    /// [`fit_priors`] over this history.
+    /// Fit empirical-Bayes priors of several labels over one pass of pairwise kernel evaluations.
     #[must_use]
     pub fn fit_priors(&self, labels: &[LabelPrior<'_>]) -> Vec<Prior> {
         self.fit_priors_from(labels, &mut LooSums::default())
@@ -588,7 +524,7 @@ impl Similarity<'_> {
     }
 }
 
-/// [`fit_priors`]' fit of one label from its leave-one-out sums `(Σw, Σw·y, y)`.
+/// [`Similarity::fit_priors`]' fit of one label from its leave-one-out sums `(Σw, Σw·y, y)`.
 fn fit_weight(vague: Prior, loo: &[(f64, f64, f64)]) -> Prior {
     if loo.is_empty() {
         return vague;
@@ -753,14 +689,6 @@ pub fn rank_candidates(
 // Plan: candidate jobs around the incumbent, ranked (`GET /v1/projects/{p}/plan`, `Job::sweep`)
 // ---------------------------------------------------------------------------------------------
 
-/// Whether `watt-train` implements the `wt02` field `key`.
-#[must_use]
-pub fn wt02_supports(key: &str) -> bool {
-    crate::Wt02TrainConfig::FIELDS
-        .iter()
-        .any(|f| f.key == key && f.support == crate::Support::Trainer)
-}
-
 /// The first job for a project with no incumbent: everything derived from the dataset
 /// ([`crate::recipe::derive_recipe`]) and the latency budget. No per-project knobs.
 ///
@@ -803,20 +731,19 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         c.latency_budget_us = latency_budget_us;
         c.val_from_ms = Some(dataset.val_from_ms);
         c.spec.clone_from(&dataset.spec_ref);
-        c.event_tokens = wt02_supports("event_tokens");
-        c.ssl_next_event = wt02_supports("ssl_next_event");
-        if wt02_supports("loss_weighting") {
-            c.loss_weighting = Some("uncertainty".to_string());
-        }
+        c.event_tokens = true;
+        c.ssl_next_event = true;
+        c.loss_weighting = Some("uncertainty".to_string());
         // PonderNet + VoD start off (no gain on the pilot); the planner tries them on.
     }
     job
 }
 
-/// `base` with `f`'s knobs ([`apply_features`]): the job a decoded config trains as (e.g.
-/// `watt_rl_sdk::meta_rank::Proposer`'s), keeping the base's name, dataset and every field
-/// `f` does not carry. `f`'s arch is binding ([`ArchIs::Binding`]); a knob `available` lacks
-/// is off.
+/// `base` with `f`'s knobs, canonical ([`canonicalise`], `f`'s arch binding): the job a decoded
+/// config trains as (e.g. `watt_rl_sdk::meta_rank::Proposer`'s), keeping the base's name,
+/// dataset and every field `f` does not carry. Every field the job's backbone does not read is
+/// dropped, every [`crate::REQUIRES`] need is turned on at its minimum, and any knob `available`
+/// lacks is off.
 #[must_use]
 pub fn job_from_features(
     base: &TrainJobSpec,
@@ -824,34 +751,9 @@ pub fn job_from_features(
     available: Available,
 ) -> TrainJobSpec {
     let mut job = base.clone();
-    apply_features(&mut job, f, available);
-    job
-}
-
-/// `base` with a [`plan_with`] arm's knobs: the arm is the intent, so its prerequisites turn
-/// on at their minimum, the arch included ([`ArchIs::Free`]: the halting arm on a `mingru`
-/// base trains as `deltanet` with loops 2). `None` when the arm conflicts with the base (its
-/// needs and another set knob's on one field do not intersect: halting on a `sim` base).
-#[must_use]
-pub fn job_from_arm(
-    base: &TrainJobSpec,
-    f: &ConfigFeatures,
-    available: Available,
-) -> Option<TrainJobSpec> {
-    let mut job = base.clone();
     write_features(&mut job, f);
-    canonicalise(&mut job, ArchIs::Free, available).ok()?;
-    Some(job)
-}
-
-/// Write `f`'s knobs into `job`, canonical ([`canonicalise`], `f`'s arch binding): every field
-/// the job's backbone does not read dropped, every [`crate::REQUIRES`] need turned on at its
-/// minimum, so two feature sets that differ only in a knob the arch ignores build the same
-/// job. DeltaNet heads follow `hidden`; MoE top-k and the SWA window follow their block.
-/// A knob `available` lacks is off.
-pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures, available: Available) {
-    write_features(job, f);
-    let _ = canonicalise(job, ArchIs::Binding, available);
+    let _ = canonicalise(&mut job, true, available);
+    job
 }
 
 fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
@@ -899,17 +801,6 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
     }
 }
 
-/// How [`canonicalise`] meets a [`crate::REQUIRES`] need on the arch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchIs {
-    /// A [`plan_with`] arm's: the arm is the intent, so an arch need moves the arch to the
-    /// first arch the rule allows ([`job_from_arm`]).
-    Free,
-    /// Chosen (a Meta factor, the base): binding, so a knob whose arch need it does not meet
-    /// is dropped, with every knob that needs it ([`job_from_features`]).
-    Binding,
-}
-
 /// What the project can train against, as Mission Control decides it ([`PlanInputs::available`]:
 /// the spec names a simulator and its cartridge is published and fits): [`canonicalise`] turns
 /// off every knob that needs what is absent, on every planner path.
@@ -921,22 +812,20 @@ pub struct Available {
 
 /// The one canonicaliser every planner path ends in: turn off every knob `available` lacks
 /// (`sim` without a simulator), meet every [`crate::REQUIRES`] rule by turning its needs on at
-/// their minimum (never lowering a value that meets one; an arch need as `arch` says), then
-/// drop every field the job's backbone does not read (its mode's `BACKBONES`:
-/// [`crate::BACKBONES`], [`crate::PPO_CABI_BACKBONES`]).
+/// their minimum (never lowering a value that meets one; when `binding_arch` is true, an arch
+/// need drops the incompatible knob instead of changing the arch), then drop every field the
+/// job's backbone does not read (its mode's `BACKBONES`: [`crate::BACKBONES`],
+/// [`crate::PPO_CABI_BACKBONES`]).
 ///
 /// # Errors
 /// The rule that conflicts with another set knob on one field ([`crate::Requires::resolve`]);
 /// `job` is then partly resolved and is to be discarded.
-pub fn canonicalise(
+pub(crate) fn canonicalise(
     job: &mut TrainJobSpec,
-    arch: ArchIs,
+    binding_arch: bool,
     available: Available,
 ) -> Result<(), &'static crate::Requires> {
-    let fixed: &[&str] = match arch {
-        ArchIs::Free => &[],
-        ArchIs::Binding => &["arch"],
-    };
+    let fixed: &[&str] = if binding_arch { &["arch"] } else { &[] };
     if let Some(c) = job.wt02.as_mut() {
         if !available.simulator {
             c.sim = None;
@@ -951,13 +840,6 @@ pub fn canonicalise(
         c.drop_unread(a.as_deref());
     }
     Ok(())
-}
-
-/// [`canonicalise`] with the job's arch binding, every knob it has kept (no [`Available`]
-/// gate: the job's own knobs, e.g. a base [`refresh_base`] already gated). A binding arch never
-/// conflicts: a knob it cannot carry is dropped instead.
-pub fn drop_unread(job: &mut TrainJobSpec) {
-    let _ = canonicalise(job, ArchIs::Binding, Available { simulator: true });
 }
 
 fn round32(h: f64) -> u32 {
@@ -1033,8 +915,8 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     let mut t = base.clone();
     t.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 });
     push(t);
-    // Halting on/off: on turns its prerequisites on at their minimum ([`crate::REQUIRES`],
-    // [`job_from_arm`]: loops 2, a DeltaNet arch on a `mingru` base).
+    // Halting on/off: on turns its prerequisites on at their minimum ([`crate::REQUIRES`]:
+    // loops 2, a DeltaNet arch on a `mingru` base).
     let mut t = base.clone();
     t.halting = !base.halting;
     push(t);
@@ -1145,8 +1027,8 @@ pub struct PlanInputs<'a> {
     /// neither (or unknown `n_records`), no student is planned: [`student_of`] needs a budget.
     pub latency_budget_us: Option<u32>,
     /// Rank with this scorer instead of [`rank_candidates`]' score (the heuristic stays the
-    /// default). `p_beat`, `evidence` and `gpu_minutes` stay the heuristic's, so [`select`]'s
-    /// posterior draw keeps the heuristic's spread around the ranker's score.
+    /// default). `p_beat`, `evidence` and `gpu_minutes` stay the heuristic's, so
+    /// [`select_logged`]'s posterior draw keeps the heuristic's spread around the ranker's score.
     pub ranker: Option<Ranker<'a>>,
     /// The spec's simulator cartridge can be trained against: every sweep plans both arms, the
     /// base with `sim` as it is and flipped, so the lockbox decides; neither arm is a default.
@@ -1240,7 +1122,7 @@ pub fn plan_with(
     // The base canonical first (its arch binding): an arm builds on what the base trains as.
     let available = inputs.available();
     let mut base = refresh_base(base, dataset, inputs.simulator_available);
-    let _ = canonicalise(&mut base, ArchIs::Binding, available);
+    let _ = canonicalise(&mut base, true, available);
     let latency = base.wt02.as_ref().and_then(|c| c.latency_budget_us);
     let feats = features_from_job(&base, dataset.map(|d| d.n_records));
     let mut candidates = plan_grid(&feats, latency);
@@ -1272,8 +1154,8 @@ pub fn plan_with(
         }
     }
     // With a simulator every sweep plans both arms, the base with `sim` as it is and flipped,
-    // neither favoured. A sim arm trains with its prerequisites ([`job_from_arm`]: MinGRU on a
-    // DeltaNet base); one that conflicts with the base collapses to it and dedupes.
+    // neither favoured. A sim arm trains with its prerequisites (MinGRU on a DeltaNet base);
+    // one that conflicts with the base collapses to it and dedupes.
     if inputs.simulator_available {
         add(
             ConfigFeatures {
@@ -1311,14 +1193,22 @@ pub fn plan_with(
     let mut jobs: Vec<TrainJobSpec> = Vec::with_capacity(candidates.len());
     let mut canon: Vec<ConfigFeatures> = Vec::with_capacity(candidates.len());
     let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
-    // An arm trains with its prerequisites on ([`job_from_arm`]); one that conflicts with
-    // the base (halting on a `sim` base) collapses to the base.
+    // An arm trains with its prerequisites on (free arch); one that conflicts with the base
+    // (halting on a `sim` base) collapses to the base.
     let canon_base = job_from_features(&base, &feats, available);
     for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
         let job = match &student {
             Some((si, s)) if *si == i => s.clone(),
             _ if *f == feats => canon_base.clone(),
-            _ => job_from_arm(&base, f, available).unwrap_or_else(|| canon_base.clone()),
+            _ => {
+                let mut j = base.clone();
+                write_features(&mut j, f);
+                if canonicalise(&mut j, false, available).is_ok() {
+                    j
+                } else {
+                    canon_base.clone()
+                }
+            }
         };
         if let Some(k) = jobs.iter().position(|j| trains_as(j, &job)) {
             canon_tags[k] = canon_tags[k].or(*tag);
@@ -1450,17 +1340,20 @@ fn gamma(shape: f64, state: &mut u64) -> f64 {
 }
 
 /// One draw of `p`'s value from the planner's posterior: its `p_beat` drawn from its Beta
-/// posterior `Beta(p·n, (1 - p)·n)` (`n` = [`CandidateScore::concentration`]: prior weight plus
-/// evidence), the score scaled by the draw's ratio to the mean. With the heuristic's score
-/// (`p_beat · gain / minutes`) that is exactly `θ · gain / minutes`; with an external ranker
-/// ([`PlanInputs::ranker`]) its score is the mean and the evidence its relative spread. A
-/// non-finite score never wins a slot a finite one can fill.
+/// posterior `Beta(p·n, (1 - p)·n)` (`n` = prior weight plus evidence), the score scaled by the
+/// draw's ratio to the mean. With the heuristic's score (`p_beat · gain / minutes`) that is
+/// exactly `θ · gain / minutes`; with an external ranker ([`PlanInputs::ranker`]) its score is
+/// the mean and the evidence its relative spread. A non-finite score never wins a slot a finite
+/// one can fill.
 fn draw_value(p: &PlannedJob, state: &mut u64) -> f64 {
     let s = p.score.score;
     if !s.is_finite() {
         return f64::NEG_INFINITY;
     }
-    let (q, n) = (p.score.p_beat, p.score.concentration());
+    let (q, n) = (
+        p.score.p_beat,
+        p.score.prior_weight.unwrap_or(0.0) + p.score.evidence,
+    );
     let (a, b) = (q * n, (1.0 - q) * n);
     if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
         return s;
@@ -1488,27 +1381,19 @@ pub fn draw_count(k: usize, n: usize) -> usize {
     ((1.0 - p0) / p0.powi(3)).ceil() as usize
 }
 
-/// The jobs one sweep runs: Thompson sampling. Each candidate's value is drawn from the
-/// planner's posterior ([`draw_value`], per GPU-minute: the cost model), and the `K` =
-/// [`SweepBudget::max_jobs`] best distinct ones run (candidates whose jobs train the same model,
-/// equal but for names and artifacts, are one: the first of them runs, with their summed
-/// probability). No slot is reserved, no
-/// candidate filtered by a threshold and no spend capped: a weak or costly candidate is drawn
-/// less often, never excluded. In `planned` order.
-#[must_use]
-pub fn select(planned: &[PlannedJob], budget: SweepBudget) -> Vec<&PlannedJob> {
-    pick(planned, budget)
-        .picks
-        .into_iter()
-        .map(|(i, _)| &planned[i])
-        .collect()
-}
-
-/// [`select`]'s jobs with [`PlannedJob::propensity`] set: the probability that one of the
-/// sweep's slots, chosen uniformly, holds the job (`E[1{job ∈ S} / |S|]` over the posterior
-/// draws of the picked set `S`; it sums to 1 over the candidates, so a knob's marginal is a
-/// probability). Estimated by [`draw_count`] draws from the same posterior, the realized one
-/// included (so a picked job's is `> 0`); exact when every candidate runs.
+/// The jobs one sweep runs (Thompson sampling) with [`PlannedJob::propensity`] set: each
+/// candidate's value is drawn from the planner's posterior ([`draw_value`], per GPU-minute: the
+/// cost model), and the `K` = [`SweepBudget::max_jobs`] best distinct ones run (candidates whose
+/// jobs train the same model, equal but for names and artifacts, are one: the first of them runs,
+/// with their summed probability). No slot is reserved, no candidate filtered by a threshold and
+/// no spend capped: a weak or costly candidate is drawn less often, never excluded. In `planned`
+/// order.
+///
+/// [`PlannedJob::propensity`] is the probability that one of the sweep's slots, chosen uniformly,
+/// holds the job (`E[1{job ∈ S} / |S|]` over the posterior draws of the picked set `S`; it sums
+/// to 1 over the candidates, so a knob's marginal is a probability). Estimated by [`draw_count`]
+/// draws from the same posterior, the realized one included (so a picked job's is `> 0`); exact
+/// when every candidate runs.
 #[must_use]
 pub fn select_logged(planned: &[PlannedJob], budget: SweepBudget) -> Vec<PlannedJob> {
     pick(planned, budget)
@@ -1574,7 +1459,7 @@ struct Picked {
 }
 
 /// Per candidate, its class's first member: candidates whose jobs train the same model
-/// ([`trains_as`]) are one class, one slot per class ([`select`]).
+/// ([`trains_as`]) are one class, one slot per class ([`select_logged`]).
 #[must_use]
 pub fn sweep_classes(planned: &[PlannedJob]) -> Vec<usize> {
     (0..planned.len())
@@ -1586,7 +1471,7 @@ pub fn sweep_classes(planned: &[PlannedJob]) -> Vec<usize> {
         .collect()
 }
 
-/// One posterior draw of the heuristic's picks ([`select`]'s Thompson draw): every
+/// One posterior draw of the heuristic's picks ([`select_logged`]'s Thompson draw): every
 /// candidate's value drawn from `state` ([`draw_value`], in `planned` order), then the best
 /// `slots` distinct classes (`class` from [`sweep_classes`]) whose class `skip` does not name.
 /// Returns the winning members (index order of the draw, not sorted). [`select_logged`]'s
@@ -1663,12 +1548,10 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
 /// on K nodes than packing saves.
 pub const PACK_BELOW_RECORDS: u64 = 200_000;
 
-/// Whether Mission Control packs `dataset`'s sweep: fewer than [`PACK_BELOW_RECORDS`] records
-/// and a `watt-train` that implements `--candidates` (the `candidates` row of the wt02 field
-/// table is `Trainer`).
+/// Whether Mission Control packs `dataset`'s sweep: fewer than [`PACK_BELOW_RECORDS`] records.
 #[must_use]
 pub fn should_pack(dataset: &DatasetEvent) -> bool {
-    dataset.n_records < PACK_BELOW_RECORDS && wt02_supports("candidates")
+    dataset.n_records < PACK_BELOW_RECORDS
 }
 
 /// `(job, candidate)` of a planner name `<job>-c<i>[-<feature>]`; `(name, None)` otherwise.
@@ -1727,7 +1610,7 @@ pub(crate) fn trains_as(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
     norm(a) == norm(b)
 }
 
-/// Fold selected jobs (e.g. [`select`]'s) into one packed job `<job>-packed`: the first is the
+/// Fold selected jobs (e.g. [`select_logged`]'s) into one packed job `<job>-packed`: the first is the
 /// base, every job becomes a candidate (its overrides against the base; the first has none, so
 /// the base trains as itself) named by its planner suffix (`c0`, `c13-moe`, else `c<k>`), and
 /// the timeout is the sum. `None` when they cannot be packed: fewer than 2 or more than
@@ -1844,6 +1727,60 @@ pub fn student_of(
         c.latency_budget_us = Some(latency_budget_us);
         c.distill_from = Some(teacher_checkpoint.to_string());
     }
-    let _ = canonicalise(&mut s, ArchIs::Binding, available);
+    let _ = canonicalise(&mut s, true, available);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_distinguishes_distill_and_halting() {
+        let mut base = ConfigFeatures::unknown("wt02", Some(10_000));
+        base.arch = Some("deltanet".into());
+        base.hidden = Some(128);
+        base.layers = Some(2);
+        base.loops = Some(2);
+        base.distill = Some(false);
+        base.halting = false;
+
+        let mut distilled = base.clone();
+        distilled.distill = Some(true);
+        let k_distill = Point::of(&base).kernel(&Point::of(&distilled));
+        assert!(
+            k_distill < 1.0 && (k_distill - (-2.0_f64).exp()).abs() < 1e-12,
+            "distill must separate configs: {k_distill}"
+        );
+
+        let mut halting = base.clone();
+        halting.halting = true;
+        let k_halting = Point::of(&base).kernel(&Point::of(&halting));
+        assert!(
+            k_halting < 1.0 && (k_halting - (-2.0_f64).exp()).abs() < 1e-12,
+            "halting must separate configs: {k_halting}"
+        );
+
+        // `rank_candidates` must distinguish a distilled winner from an undistilled loser
+        // (and likewise for halting).
+        let history = vec![
+            ExperimentOutcome {
+                run_id: "d-win".into(),
+                features: distilled.clone(),
+                beat: true,
+                elo_delta: 40.0,
+                gpu_minutes: 5.0,
+            },
+            ExperimentOutcome {
+                run_id: "b-lose".into(),
+                features: base.clone(),
+                beat: false,
+                elo_delta: 0.0,
+                gpu_minutes: 5.0,
+            },
+        ];
+        let ranked = rank_candidates(&history, &[base.clone(), distilled]);
+        assert_eq!(ranked[0].index, 1);
+        assert!(ranked[0].p_beat > ranked[1].p_beat);
+    }
 }

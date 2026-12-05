@@ -159,8 +159,12 @@ pub fn project_view(
 ) -> ProjectView {
     let mine = of(project, model, rows);
     let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
-    let Replay { history, dots } = replay(project, model, &mine, &ts);
-    let inc = incumbents(project, model, rows);
+    let Replay {
+        history,
+        dots,
+        incumbents: inc,
+        live_promotions,
+    } = replay(project, model, &mine, &ts);
     let generation = inc.iter().filter_map(|r| r.generation).max().unwrap_or(0);
     let current = spec.map(ProjectSpec::version_id);
     let in_spec = |r: &LedgerRow| {
@@ -282,10 +286,8 @@ pub fn project_view(
             }),
         }
     }
-    let demoted = demoted_keys(&mine);
-    let mut promoted: Vec<(Option<u64>, String)> = experiments
+    let mut promoted: Vec<(Option<u64>, String)> = live_promotions
         .iter()
-        .filter(|r| is_live_promotion(r, &demoted))
         .map(|r| (r.generation, run_key(r)))
         .collect();
     promoted.sort_unstable();
@@ -443,6 +445,8 @@ pub(crate) struct Dot<'a> {
 pub(crate) struct Replay<'a> {
     pub history: EloHistory,
     pub dots: Vec<Dot<'a>>,
+    pub incumbents: Vec<&'a LedgerRow>,
+    pub live_promotions: Vec<&'a LedgerRow>,
 }
 
 /// The one Elo fold over `(project, model)`'s rows `mine` (append order; `ts[i]` is row `i`'s
@@ -486,6 +490,8 @@ pub(crate) fn replay<'a>(
         chains: Vec::new(),
     };
     let mut dots: Vec<Dot<'a>> = Vec::new();
+    let mut incumbents: Vec<&'a LedgerRow> = Vec::new();
+    let mut live_promotions: Vec<&'a LedgerRow> = Vec::new();
     // (index into `dots`, lift over the incumbent when the head has a chain).
     let mut judged: Vec<(usize, Option<f64>)> = Vec::new();
     // (generation, ts_ms, arch) of the open group.
@@ -497,6 +503,14 @@ pub(crate) fn replay<'a>(
     for (&r, &t) in mine.iter().zip(ts) {
         match r.kind {
             LedgerKind::Rollback => {
+                // Every capability goes back to its best live promotion at or below the target.
+                incumbents.clear();
+                for &p in live_promotions
+                    .iter()
+                    .filter(|p| p.generation <= r.generation)
+                {
+                    take_newer(&mut incumbents, p);
+                }
                 let (Some(to), Some(from)) = (r.generation, serving) else {
                     continue;
                 };
@@ -531,6 +545,8 @@ pub(crate) fn replay<'a>(
                     continue;
                 };
                 if is_live_promotion(r, &demoted) {
+                    live_promotions.push(r);
+                    take_newer(&mut incumbents, r);
                     for b in mine.iter().filter(|b| {
                         b.kind == LedgerKind::Rebaseline
                             && b.capability == r.capability
@@ -605,7 +621,12 @@ pub(crate) fn replay<'a>(
             dots[*i].chained_elo += w - l.unwrap_or(0.0);
         }
     }
-    Replay { history: h, dots }
+    Replay {
+        history: h,
+        dots,
+        incumbents,
+        live_promotions,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -935,24 +956,8 @@ fn keep_served(served: &mut Vec<Served>, generation: u64, h: &EloHistory, offset
 #[must_use]
 pub fn incumbents<'a>(project: &str, model: &str, rows: &'a [LedgerRow]) -> Vec<&'a LedgerRow> {
     let mine = of(project, model, rows);
-    let demoted = demoted_keys(&mine);
-    let mut out: Vec<&LedgerRow> = Vec::new();
-    for (i, r) in mine.iter().enumerate() {
-        if r.kind == LedgerKind::Rollback {
-            // Every capability goes back to its best live promotion at or below the target.
-            let to = r.generation;
-            out.clear();
-            for p in mine[..i]
-                .iter()
-                .filter(|p| is_live_promotion(p, &demoted) && p.generation <= to)
-            {
-                take_newer(&mut out, p);
-            }
-        } else if is_live_promotion(r, &demoted) {
-            take_newer(&mut out, r);
-        }
-    }
-    out
+    let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
+    replay(project, model, &mine, &ts).incumbents
 }
 
 fn take_newer<'a>(out: &mut Vec<&'a LedgerRow>, r: &'a LedgerRow) {

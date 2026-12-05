@@ -205,6 +205,82 @@ impl ObsMask {
     pub fn is_empty(&self) -> bool {
         self.decision.iter().all(Vec::is_empty)
     }
+
+    /// Serialize as `[[[start,end],...],...]`, indexed by model kind
+    /// ([`crate::export::OBS_MASK`]).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("[");
+        for (i, ranges) in self.decision.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            for (j, r) in ranges.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "[{},{}]", r.start, r.end);
+            }
+            out.push(']');
+        }
+        out.push(']');
+        out
+    }
+
+    /// Parse [`Self::to_json`] (`[[[start,end],...],...]`), validating non-negative integer
+    /// bounds with `start <= end`.
+    ///
+    /// # Errors
+    /// Malformed JSON, wrong structure/types, negative or non-integer bounds, or `start > end`.
+    pub fn from_json(src: &str) -> Result<Self, String> {
+        use crate::json::{parse, Value};
+        let root = parse(src).map_err(|e| format!("obs_mask: {e}"))?;
+        let Value::Arr(kinds) = root else {
+            return Err(format!("obs_mask: expected array, got {}", root.kind()));
+        };
+        let bound = |v: &Value| -> Result<usize, String> {
+            match v {
+                Value::Num(n) => n
+                    .parse::<usize>()
+                    .map_err(|_| format!("obs_mask: expected non-negative integer, got {n}")),
+                other => Err(format!("obs_mask: expected integer, got {}", other.kind())),
+            }
+        };
+        let mut decision = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let Value::Arr(ranges) = kind else {
+                return Err(format!(
+                    "obs_mask: expected kind range array, got {}",
+                    kind.kind()
+                ));
+            };
+            let mut out = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let Value::Arr(pair) = range else {
+                    return Err(format!(
+                        "obs_mask: expected [start, end], got {}",
+                        range.kind()
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(format!(
+                        "obs_mask: expected [start, end] of length 2, got {}",
+                        pair.len()
+                    ));
+                }
+                let start = bound(&pair[0])?;
+                let end = bound(&pair[1])?;
+                if start > end {
+                    return Err(format!("obs_mask: range start {start} > end {end}"));
+                }
+                out.push(start..end);
+            }
+            decision.push(out);
+        }
+        Ok(Self { decision })
+    }
 }
 
 /// [`ColumnMap::kind`]'s "the model does not know this kind".
@@ -424,5 +500,37 @@ mod tests {
         m.apply(&mut x, 1, false, false);
         m.apply(&mut x, 0, false, true);
         assert_eq!(x, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn obs_mask_json_roundtrips_and_rejects_bad_bounds() {
+        let empty = ObsMask::default();
+        assert_eq!(empty.to_json(), "[]");
+        assert_eq!(ObsMask::from_json(&empty.to_json()).unwrap(), empty);
+
+        let m = ObsMask {
+            decision: vec![vec![], vec![0..2, 4..5], vec![2..2]],
+        };
+        let json = m.to_json();
+        assert_eq!(json, "[[],[[0,2],[4,5]],[[2,2]]]");
+        assert_eq!(ObsMask::from_json(&json).unwrap(), m);
+
+        for bad in [
+            "",
+            "{}",
+            "[1]",
+            "[[1]]",
+            "[[[0]]]",
+            "[[[0,1,2]]]",
+            "[[[\"0\",1]]]",
+            "[[[-1,2]]]",
+            "[[[0.5,2]]]",
+            "[[[3,2]]]",
+        ] {
+            assert!(
+                ObsMask::from_json(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 }

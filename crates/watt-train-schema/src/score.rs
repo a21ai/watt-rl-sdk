@@ -166,6 +166,18 @@ impl ProjectSpec {
     }
 }
 
+/// Read a declared propensity field as a finite positive `f32`, or default to `1.0` when
+/// undeclared (`None`).
+fn read_propensity(event: &SlotEvent<'_>, field: Option<&str>) -> Option<f32> {
+    match field {
+        Some(f) => event
+            .number(f)
+            .map(|p| p as f32)
+            .filter(|p| p.is_finite() && *p > 0.0),
+        None => Some(1.0),
+    }
+}
+
 /// Events of one stream: tape positions and the events, both in tape order.
 #[derive(Default)]
 struct Stream<'a> {
@@ -268,7 +280,8 @@ impl CompiledSpec {
     /// candidate, the policy picks the candidate with the largest finite `scores[i]` (first on
     /// ties); the value is [`act_value`] over those sets (weight `1 / propensity` where the
     /// pick is the logged choice), the propensity read from the chosen candidate's
-    /// `RankDef::propensity` field (`1` when undeclared or missing, as for acts).
+    /// `RankDef::propensity` field (`1` when undeclared; sets lacking a finite positive
+    /// propensity when declared are skipped, as for acts).
     ///
     /// `labels` is the head's [`HeadLabels::Rank`] and `scores` the policy's score per tape
     /// position (both indexed like `tape`). Returns `(value, rows)`, `rows` = [`act_rows`]
@@ -308,15 +321,14 @@ impl CompiledSpec {
                 }
             }
             if let Some(reward) = labels.get(i).copied().flatten() {
-                let p = r
-                    .propensity
-                    .as_deref()
-                    .and_then(|f| tape[i].event.number(f));
-                s.logged = Some(ActLabel {
-                    choice: k,
-                    reward,
-                    propensity: p.map_or(1.0, |p| p as f32),
-                });
+                s.logged =
+                    read_propensity(&tape[i].event, r.propensity.as_deref()).map(|propensity| {
+                        ActLabel {
+                            choice: k,
+                            reward,
+                            propensity,
+                        }
+                    });
             }
         }
         let (choices, logged): (Vec<u16>, Vec<ActLabel>) = sets
@@ -363,8 +375,11 @@ impl CompiledSpec {
                     return None;
                 }
                 let r = q.label_at(e, future(i, a.scope)?, end)?;
-                let p = a.propensity.as_deref().and_then(|f| e.number(f));
-                Some((r, p.map_or(1.0, |p| p as f32)))
+                // Undeclared propensity defaults to 1.0 (deterministic logger); when declared,
+                // a missing, non-finite or non-positive propensity becomes 0.0 so IPS skips the
+                // row instead of treating it as a deterministic weight-1 decision.
+                let p = read_propensity(e, a.propensity.as_deref()).unwrap_or(0.0);
+                Some((r, p))
             };
             let pick = |e: &SlotEvent<'_>, field: &str, choices: &[String]| {
                 let taken = e.category(field)?;
@@ -1911,136 +1926,174 @@ mod tests {
         ];
         assert!((act_value(&[0, 0], &logged) - 1.0).abs() < 1e-12);
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Label corrections (researcher tooling): latest wins
-// ---------------------------------------------------------------------------------------------
-
-crate::field::wire_object! {
-    /// Points at one tape event: the `n`-th event of `kind` at `ts_ms` of an entity.
-    pub struct EventRef ("event_ref") {
-        tenant_id: u32,
-        ts_ms: i64,
-        kind: String,
-        n: u32,
-    }
-}
-
-crate::field::wire_object! {
-    /// A human relabel (`watt-rl relabel`): Mission Control appends it to
-    /// `<project>/corrections/<YYYY-MM-DD>/<seq>.jsonl.zst`; labelling applies it latest-wins.
-    pub struct LabelCorrection ("label_correction") {
-        schema: u32,
-        ts_ms: i64,
-        project: String,
-        model: String,
-        target: EventRef,
-        /// Outcome (head) name.
-        outcome: String,
-        value: f64,
-        reason: String,
-        author: String,
-    }
-}
-
-impl EventRef {
-    /// The ref of event `i` of one entity's events (`tenant_id` given by the caller).
-    #[must_use]
-    pub fn of<E: EventAccess>(tenant_id: u32, events: &[E], i: usize) -> Self {
-        let e = &events[i];
-        let n = events[..i]
-            .iter()
-            .filter(|x| x.ts_ms() == e.ts_ms() && x.kind() == e.kind())
-            .count();
-        Self {
-            tenant_id,
-            ts_ms: e.ts_ms(),
-            kind: e.kind().to_string(),
-            n: u32::try_from(n).unwrap_or(u32::MAX),
-        }
-    }
-}
-
-/// Apply corrections to one entity's labels (`labels[h]` in [`ProjectSpec::head_names`]
-/// order, outcome heads only); corrections are applied in `ts_ms` order, so the latest wins.
-pub fn apply_corrections<E: EventAccess>(
-    spec: &ProjectSpec,
-    tenant_id: u32,
-    events: &[E],
-    labels: &mut [HeadLabels],
-    corrections: &[LabelCorrection],
-) {
-    let mut mine: Vec<&LabelCorrection> = corrections
-        .iter()
-        .filter(|c| c.target.tenant_id == tenant_id)
-        .collect();
-    if mine.is_empty() {
-        return;
-    }
-    mine.sort_by_key(|c| c.ts_ms);
-    let names = spec.head_names();
-    for c in mine {
-        let Some(h) = names.iter().position(|n| *n == c.outcome) else {
-            continue;
-        };
-        let Some(HeadLabels::Outcome(l)) = labels.get_mut(h) else {
-            continue;
-        };
-        if let Some(i) = (0..events.len()).find(|&i| EventRef::of(tenant_id, events, i) == c.target)
-        {
-            l[i] = Some(c.value as f32);
-        }
-    }
-}
-
-#[cfg(test)]
-mod correction_tests {
-    use super::*;
-    use crate::spec::tests::asg_spec;
 
     #[test]
-    fn a_relabel_overrides_the_derived_label_latest_wins() {
-        let spec = asg_spec().compile().unwrap();
+    fn declared_propensity_skips_missing_or_non_positive_rows_for_act_and_rank() {
+        use crate::spec::{FieldSpec, RankDef};
+        // Plain act declaring `propensity: Some("amount")`: missing, zero, negative and non-finite
+        // propensities must yield `0.0` (excluded from IPS) instead of silently substituting `1.0`.
+        let mut s = asg_spec();
+        s.acts[0].propensity = Some("amount".into());
+        let spec = s.compile().unwrap();
         let schema = &spec.spec.events;
-        static F: [f32; 3] = [1.0, 0.0, 0.0];
-        let ev = |kind, ts| SlotEvent {
-            schema,
-            kind,
-            ts_ms: ts,
-            features: &F,
+        let symlog = |x: f32| x.signum() * (1.0 + x.abs()).ln();
+        let f_ok = [1.0, 0.0, symlog(0.5)];
+        let f_zero = [1.0, 0.0, 0.0];
+        let f_neg = [1.0, 0.0, symlog(-0.5)];
+        let f_nan = [1.0, 0.0, f32::NAN];
+        let f_inf = [1.0, 0.0, f32::INFINITY];
+        let f_short = [1.0, 0.0]; // slot 2 (amount) absent
+        fn ev<'a>(
+            schema: &'a EventSchema,
+            kind: u16,
+            ts_ms: i64,
+            features: &'a [f32],
+        ) -> SlotEvent<'a> {
+            SlotEvent {
+                schema,
+                kind,
+                ts_ms,
+                features,
+            }
+        }
+        let events = [
+            ev(schema, 1, 0, &f_ok),
+            ev(schema, 1, 1, &f_zero),
+            ev(schema, 1, 2, &f_neg),
+            ev(schema, 1, 3, &f_nan),
+            ev(schema, 1, 4, &f_inf),
+            ev(schema, 1, 5, &f_short),
+            ev(schema, 4, 100, &f_zero), // Reply within 1d so every Outbound has reward 1.0
+        ];
+        let HeadLabels::Act(act) = &spec.labels(&events, 2 * 86_400_000)[1] else {
+            panic!("act head")
         };
-        let events = [ev(0, 0), ev(2, 1_000)];
-        let mut labels = spec.labels(&events, 30 * 86_400_000);
-        assert_eq!(labels[0], HeadLabels::Outcome(vec![Some(1.0), None]));
-        let target = EventRef::of(7, &events, 0);
-        assert_eq!(target.kind, "Inbound");
-        let c = |ts, v: f64| LabelCorrection {
-            schema: 1,
-            ts_ms: ts,
-            project: "p".into(),
-            model: "m".into(),
-            target: target.clone(),
-            outcome: "measure_alert".into(),
-            value: v,
-            reason: "operator".into(),
-            author: "ops@example".into(),
-        };
-        apply_corrections(
-            &spec.spec,
-            7,
-            &events,
-            &mut labels,
-            &[c(20, 1.0), c(10, 0.0)],
-        );
         assert_eq!(
-            labels[0],
-            HeadLabels::Outcome(vec![Some(1.0), None]),
-            "latest (ts 20) wins"
+            act[0].map(|l| (l.choice, l.reward, (l.propensity - 0.5).abs() < 1e-5)),
+            Some((0, 1.0, true))
         );
-        apply_corrections(&spec.spec, 7, &events, &mut labels, &[c(30, 0.0)]);
-        assert_eq!(labels[0], HeadLabels::Outcome(vec![Some(0.0), None]));
-        let w = c(1, 0.0);
-        assert_eq!(LabelCorrection::from_json(&w.to_json()).unwrap(), w);
+        let bad_logged: Vec<ActLabel> = act[1..6]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let l = label.expect("decision still labelled for reward");
+                assert_eq!(
+                    l.propensity,
+                    0.0,
+                    "invalid propensity at index {} must not default to 1.0",
+                    i + 1
+                );
+                l
+            })
+            .collect();
+        let picks = vec![0u16; bad_logged.len()];
+        assert!(act_value(&picks, &bad_logged).is_nan());
+        assert_eq!(act_rows(&picks, &bad_logged), 0);
+        assert_eq!(act_sums(&picks, &bad_logged).n, 0);
+        assert_eq!(act_live_sums(&bad_logged).n, 0);
+        // Undeclared propensity (`None`) still defaults to `1.0`.
+        let mut undef = s.clone();
+        undef.acts[0].propensity = None;
+        let HeadLabels::Act(default_act) =
+            &undef.compile().unwrap().labels(&events, 2 * 86_400_000)[1]
+        else {
+            panic!("act head")
+        };
+        assert!(default_act[..6]
+            .iter()
+            .all(|l| l.is_some_and(|x| (x.propensity - 1.0).abs() < 1e-6)));
+
+        // Logged-choice rank declaring `propensity: Some("amount")`: sets whose chosen candidate
+        // has missing/zero/negative/non-finite propensity are skipped, never given `1.0`.
+        let mut rspec = asg_spec();
+        rspec.events.fields.push(FieldSpec {
+            name: "taken".into(),
+            ty: FieldType::Bool,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+            target_only: None,
+        });
+        rspec.events.obs_dim = 4;
+        rspec.ranks.push(RankDef {
+            name: "r".into(),
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+            chosen: Some("taken".into()),
+            propensity: Some("amount".into()),
+        });
+        let compiled = rspec.compile().unwrap();
+        let rschema = &compiled.spec.events;
+        let r_no = [1.0, 0.0, 0.0, 0.0];
+        let r_ok = [1.0, 0.0, symlog(0.5), 1.0];
+        let r_zero = [1.0, 0.0, 0.0, 1.0];
+        let r_neg = [1.0, 0.0, symlog(-0.25), 1.0];
+        let r_nan = [1.0, 0.0, f32::NAN, 1.0];
+        let r_short = [1.0, 0.0]; // amount and taken absent on event; test via direct rank_value
+        fn te<'a>(
+            schema: &'a EventSchema,
+            tenant: u32,
+            group: Option<u64>,
+            kind: u16,
+            ts_ms: i64,
+            features: &'a [f32],
+        ) -> TapeEvent<'a> {
+            TapeEvent {
+                tenant,
+                group,
+                global: false,
+                event: SlotEvent {
+                    schema,
+                    kind,
+                    ts_ms,
+                    features,
+                },
+            }
+        }
+        // Four bad sets (zero, negative, NaN, missing slot) and one valid set (p = 0.5, reward 1).
+        let bad_tape = [
+            te(rschema, 1, Some(1), 0, 0, &r_no),
+            te(rschema, 11, Some(1), 1, 1, &r_zero),
+            te(rschema, 2, Some(2), 0, 10, &r_no),
+            te(rschema, 21, Some(2), 1, 11, &r_neg),
+            te(rschema, 3, Some(3), 0, 20, &r_no),
+            te(rschema, 31, Some(3), 1, 21, &r_nan),
+            te(rschema, 4, Some(4), 0, 30, &r_no),
+            te(rschema, 41, Some(4), 1, 31, &r_short),
+        ];
+        let bad_labels = [
+            None,
+            Some(1.0),
+            None,
+            Some(1.0),
+            None,
+            Some(1.0),
+            None,
+            Some(1.0),
+        ];
+        let scores = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        let (v, rows) = compiled.rank_value(0, &bad_tape, &bad_labels, &scores);
+        assert!(v.is_nan() && rows == 0, "all bad sets skipped: {v} {rows}");
+
+        // Mix one valid set (reward 2.0, p = 0.5) with a zero-propensity set (reward 100.0):
+        // the bad set must be skipped so value is 2.0 over 1 row.
+        let mixed_tape = [
+            te(rschema, 1, Some(1), 0, 0, &r_no),
+            te(rschema, 11, Some(1), 1, 1, &r_zero),
+            te(rschema, 2, Some(2), 0, 10, &r_no),
+            te(rschema, 21, Some(2), 1, 11, &r_ok),
+        ];
+        let mixed_labels = [None, Some(100.0), None, Some(2.0)];
+        let mixed_scores = [0.0, 1.0, 0.0, 1.0];
+        let (v, rows) = compiled.rank_value(0, &mixed_tape, &mixed_labels, &mixed_scores);
+        assert!((v - 2.0).abs() < 1e-5 && rows == 1, "{v} {rows}");
+
+        // Undeclared rank propensity defaults to `1.0`.
+        let mut r_undef = rspec;
+        r_undef.ranks[0].propensity = None;
+        let compiled_undef = r_undef.compile().unwrap();
+        let (v, rows) = compiled_undef.rank_value(0, &mixed_tape, &mixed_labels, &mixed_scores);
+        assert!((v - 51.0).abs() < 1e-5 && rows == 2, "{v} {rows}");
     }
 }

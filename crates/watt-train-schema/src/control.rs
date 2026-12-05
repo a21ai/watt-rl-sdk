@@ -2172,8 +2172,6 @@ pub const WIRE_OBJECTS: &[(&str, &[&str])] = wire_objects![
     crate::meta::ExperimentOutcome,
     crate::meta::CandidateScore,
     crate::meta::PlannedJob,
-    crate::score::EventRef,
-    crate::score::LabelCorrection,
     crate::spec::FieldSpec,
     crate::spec::EventSchema,
     crate::spec::OutcomeDef,

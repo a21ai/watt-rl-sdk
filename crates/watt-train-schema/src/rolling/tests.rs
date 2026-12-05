@@ -695,3 +695,109 @@ fn pooled_pseudo_values_average_to_the_union_snips() {
         "an unmatched block's residual is 0"
     );
 }
+
+/// A multi-factor act where one factor is 100% unsupported (`sw == 0`, `unsupported > 0`) must
+/// bound that factor with `[rmin, rmax]` rather than silently dropping it from the factor average;
+/// otherwise a candidate that beats live on factor 0 promotes despite zero support on factor 1.
+#[test]
+fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
+    let f0_cand = [
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 30.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 28.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 32.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 29.0,
+            unsupported: 0,
+        },
+    ];
+    let f1_unsupported = ImportanceSums {
+        n: 10,
+        sw: 0.0,
+        sw2: 0.0,
+        swr: 0.0,
+        unsupported: 10,
+    };
+    let live_sums = [
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 20.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 19.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 21.0,
+            unsupported: 0,
+        },
+        ImportanceSums {
+            n: 10,
+            sw: 10.0,
+            sw2: 10.0,
+            swr: 20.0,
+            unsupported: 0,
+        },
+    ];
+    let cand_blocks: Vec<Vec<ImportanceSums>> = f0_cand
+        .iter()
+        .map(|f0| vec![f0.clone(), f1_unsupported.clone()])
+        .collect();
+    let cand_refs: Vec<&[ImportanceSums]> = cand_blocks.iter().map(Vec::as_slice).collect();
+    let [lo, hi] = pseudo_values(&cand_refs, 0.0, 3.2).unwrap();
+    // Factor 0 mean is 2.975, factor 1 is bounded by [0.0, 3.2]: average is [1.4875, 3.0875].
+    let lo_mean = lo.iter().sum::<f64>() / 4.0;
+    let hi_mean = hi.iter().sum::<f64>() / 4.0;
+    assert!((lo_mean - (2.975 + 0.0) / 2.0).abs() < 1e-12, "{lo_mean}");
+    assert!((hi_mean - (2.975 + 3.2) / 2.0).abs() < 1e-12, "{hi_mean}");
+
+    let origins: Vec<RollingOrigin> = (0..4)
+        .map(|i| RollingOrigin {
+            origin_ms: i as i64,
+            rows: 10,
+            candidate: f0_cand[i].swr / f0_cand[i].sw,
+            live: Some(live_sums[i].swr / live_sums[i].sw),
+            candidate_is: vec![f0_cand[i].clone(), f1_unsupported.clone()],
+            live_is: vec![live_sums[i].clone(), live_sums[i].clone()],
+            reward_min: Some(0.0),
+            reward_max: Some(3.2),
+            ..RollingOrigin::default()
+        })
+        .collect();
+    let d = decide(&eval(false, None, vec![head("act", origins)]));
+    assert_eq!(d.kind, DecisionKind::Hold, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.contains("sign open")),
+        "{:?}",
+        d.reasons
+    );
+}
