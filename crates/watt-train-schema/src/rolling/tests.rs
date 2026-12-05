@@ -73,6 +73,36 @@ fn the_lineage_cutoff_is_inherited_through_teachers_and_champions() {
     assert_eq!(lineage_cutoff_ms("nobody", cut, |_| Vec::new()), None);
 }
 
+/// `teacher_model` (the teacher's model identity, not the `teacher` training target) rides on
+/// `JobEval` and `LedgerRow`, omitted when unset, and is the lineage parent a caller follows.
+#[test]
+fn teacher_model_round_trips_and_is_a_lineage_parent() {
+    use crate::control::{LedgerKind, LedgerRow};
+    let mut e = eval(false, None, Vec::new());
+    assert!(!e.to_json().contains("teacher_model"));
+    e.teacher = Some(crate::score::TEACHER_LIVE.into());
+    e.teacher_model = Some("p/teacher".into());
+    assert_eq!(JobEval::from_json(&e.to_json()).unwrap(), e);
+    let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "student", "h");
+    assert!(!r.to_json().contains("teacher_model"));
+    r.teacher_model.clone_from(&e.teacher_model);
+    let back = LedgerRow::from_json(&r.to_json()).unwrap();
+    assert_eq!(back, r);
+    let rows = [back];
+    let parents = |m: &str| -> Vec<String> {
+        rows.iter()
+            .filter(|r| r.model == m)
+            .filter_map(|r| r.teacher_model.clone())
+            .collect()
+    };
+    let cut = |m: &str| match m {
+        "student" => Some(100),
+        "p/teacher" => Some(150),
+        _ => None,
+    };
+    assert_eq!(lineage_cutoff_ms("student", cut, parents), Some(150));
+}
+
 #[test]
 fn decide_posterior_on_each_bar() {
     let up = [0.70, 0.72, 0.75, 0.71];

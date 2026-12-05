@@ -107,14 +107,14 @@ pub enum NextConfig {
 }
 
 // The factored config act's bins (`pick_<knob>`). The product of their sizes is the act's
-// joint choice count, at most `spec::MAX_JOINT_CHOICES` (2^16; here 3·7·5·3·3·5·3·2·2 =
-// 56 700).
+// joint choice count, at most `spec::MAX_JOINT_CHOICES` (2^32; here 3·7·5·3·3·5·3·2·2·2 =
+// 113 400: past 2^16, so a trainer must advertise `spec::WIDE_JOINT_INDEX`).
 // Chosen to cover the live ledger and the derived recipe's range: arch the trainer's three;
 // hidden the recipe's 64..=512 (live 64, 96, 128, 192, 256, 352, 512; 352 bins to 384); layers
 // 1..=8 (live 1..=5, the recipe 4/6/8); epochs and lr the live ladders (20/40/60;
 // 9e-4/1.8e-3/3.6e-3, factor 2 around the default); MoE experts off/2/4/8/16 (live 4, the
 // recipe 4/8; top-k stays 2); SWA off or every 2/4 layers (live 4); distill off/on; simulator
-// training (`--sim`) off/on.
+// training (`--sim`) off/on; the act teacher (`wt02.no_act_teacher` flipped) off/on.
 
 /// `pick_arch`: the trainer's backbone (`auto` derives the recipe, MoE and SWA its own).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
@@ -183,6 +183,13 @@ pub enum PickDistill {
 /// `pick_sim`: simulator training after the supervised pass (`wt02.sim`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
 pub enum PickSim {
+    Off,
+    On,
+}
+
+/// `pick_act_teacher`: trained with the act teacher (`On` = `wt02.no_act_teacher` false).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
+pub enum PickActTeacher {
     Off,
     On,
 }
@@ -328,6 +335,11 @@ pub struct Run {
     pub pick_distill_p: Option<f64>,
     #[watt(target)]
     pub pick_sim_p: Option<f64>,
+    /// The act-teacher knob's choice and its propensity, appended after every field above (the
+    /// other slots never move): an input and a target, like the other `pick_<knob>` pairs.
+    pub pick_act_teacher: Option<PickActTeacher>,
+    #[watt(target)]
+    pub pick_act_teacher_p: Option<f64>,
 }
 
 /// The bin of `f`'s `knob` among `C`'s variants ([`watt_rl_sdk::meta_rank::bin_knob`]).
@@ -402,6 +414,8 @@ impl From<&RunRecord> for Run {
             pick_attn_every_p: rec.pick_propensity("attn_every", PickSwa::VARIANTS),
             pick_distill_p: rec.pick_propensity("distill", PickDistill::VARIANTS),
             pick_sim_p: rec.pick_propensity("sim", PickSim::VARIANTS),
+            pick_act_teacher: pick(&f, "act_teacher"),
+            pick_act_teacher_p: rec.pick_propensity("act_teacher", PickActTeacher::VARIANTS),
         }
     }
 }

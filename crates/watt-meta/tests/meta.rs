@@ -67,9 +67,13 @@ fn builds_and_every_head_labels() {
     // Then from fc6f99456acee2cf by the next_config reward: `margin` (the dense form of Elo
     // gain: the job's lockbox margin over the incumbent, closed at RunEnded; owner's reward,
     // was elo_delta, zero except on promotions).
-    assert_eq!(spec.version_id(), "27fa61e57e5a8a0c");
+    // Then from 27fa61e57e5a8a0c by the `pick_act_teacher` factor (the act teacher off/on,
+    // `wt02.no_act_teacher`; a category field and its `pick_act_teacher_p` propensity target,
+    // appended last: 79 to 82 slots, 61 to 63 columns), 113 400 joint choices: past the u16
+    // joint index, so the trainer must advertise `spec::WIDE_JOINT_INDEX`.
+    assert_eq!(spec.version_id(), "d98033b1f9da75a7");
     assert_eq!(spec.explore_eps, Some(0.3));
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (79, 61));
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (82, 63));
     for f in &spec.acts[0].factors {
         assert_eq!(
             f.propensity.as_deref(),
@@ -295,8 +299,10 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // `pick_*` choice fields of the factored `next_config`, dropped here too). Then from
     // 96b5667c71c2adf0 only by today's `schema_hash` (the appended `RunProposed` kind, dropped
     // here too). Then from 19454441c61b1166 only by today's `schema_hash` (the appended
-    // `pick_<knob>_p` per-factor propensity fields, dropped here too).
-    assert_eq!(gen2.version_id(), "4cd1e573815d7f0c");
+    // `pick_<knob>_p` per-factor propensity fields, dropped here too). Then from
+    // 4cd1e573815d7f0c only by today's `schema_hash` (the appended `pick_act_teacher` and
+    // `pick_act_teacher_p` fields, dropped here too).
+    assert_eq!(gen2.version_id(), "0480146cbaaa57ed");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),
@@ -461,12 +467,13 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
             "pick_moe_experts",
             "pick_attn_every",
             "pick_distill",
-            "pick_sim"
+            "pick_sim",
+            "pick_act_teacher"
         ]
     );
     assert!(act.field.is_empty() && act.choices.is_empty());
     let sizes: Vec<usize> = act.factors.iter().map(|f| f.choices.len()).collect();
-    assert_eq!(sizes.iter().product::<usize>(), 56_700);
+    assert_eq!(sizes.iter().product::<usize>(), 113_400);
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     let mut checked = 0;
     for (entity, heads) in &labels {
@@ -492,7 +499,8 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
             assert_eq!(started.kind, Kind::RunStarted);
             // The synthetic knobs (watt::ledger::synthetic), binned by hand: hidden 32..=512
             // in powers of two (32 is below the smallest bin), 4 layers, 8..=11 epochs (nearest
-            // 20), lr 1.8e-3, no MoE / SWA / teacher / simulator.
+            // 20), lr 1.8e-3, no MoE / SWA / teacher / simulator, the act teacher on (the
+            // wt02 default: `no_act_teacher` false).
             let hidden = format!("H{}", started.hidden.unwrap().max(64));
             let arch = if e.model == "p-b/Beta" {
                 "DeltaNet"
@@ -500,7 +508,7 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
                 "MinGru"
             };
             let want = [
-                arch, &hidden, "L4", "E20", "Lr18e4", "Moe0", "Swa0", "Off", "Off",
+                arch, &hidden, "L4", "E20", "Lr18e4", "Moe0", "Swa0", "Off", "Off", "On",
             ];
             let got: Vec<&str> = act
                 .factors
@@ -557,7 +565,9 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
     // End to end: the champion rescore scores the factored act by per-factor IPS over the
     // decisions with per-factor propensities. Odd days log Meta's per-knob propensities
     // (`LedgerRow::propensities`), days 0 mod 4 a deterministic slot (joint propensity 1:
-    // every factor 1), days 2 mod 4 nothing per factor (not judged).
+    // every factor 1), days 2 mod 4 nothing per factor (not judged). The logged vectors have
+    // the first 9 knobs only (`meta_rank::LOGGED_KNOBS`, before `act_teacher`): that knob reads
+    // 1 (the proposal kept the base's teacher).
     use watt_rl_sdk::schema::score::{factored_rows, factored_value, SlotEvent, TapeEvent};
     let logged = [0.9, 0.5, 0.8, 1.0, 0.7, 1.0, 1.0, 1.0, 0.6];
     let mut rows = synthetic();
@@ -607,10 +617,11 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
             );
             none += 1;
         } else if e.propensity == Some(1.0) {
-            assert_eq!(l.propensities, vec![1.0; 9]);
+            assert_eq!(l.propensities, vec![1.0; 10]);
             fixed += 1;
         } else {
-            for (got, want) in l.propensities.iter().zip(logged) {
+            assert_eq!(l.propensities.len(), 10);
+            for (got, want) in l.propensities.iter().zip(logged.iter().chain([&1.0])) {
                 assert!((f64::from(*got) - want).abs() < 1e-4, "{got} vs {want}");
             }
             meta += 1;
@@ -807,9 +818,18 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         .iter()
         .map(|f| (f.field.as_str(), f.choices.len() as f64))
         .collect();
+    let mut teacher_arms = [false; 2];
     for seed in 0..8 {
         let (f, p, ps) = draw(&uniform, seed);
         let auto = f.arch.as_deref() == Some("auto");
+        // The act-teacher factor reaches the job: `On` trains with it, `Off` sets
+        // `wt02.no_act_teacher`.
+        let teacher = f.act_teacher.expect("a wt02 base has the knob");
+        teacher_arms[usize::from(teacher)] = true;
+        assert_eq!(
+            job_from_features(&base, &f).wt02.unwrap().no_act_teacher,
+            !teacher
+        );
         // Per factor: 1/n, or 1 for a factor that collapses (distill, MoE / SWA under auto).
         for (knob, q) in watt_rl_sdk::meta_rank::KNOBS.iter().zip(&ps) {
             let field = format!("pick_{knob}");
@@ -843,6 +863,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         let (a, b) = (planned(base.clone()), planned(job));
         assert!(pack(&[&a, &b]).is_some(), "{f:?}");
     }
+    assert_eq!(teacher_arms, [true; 2], "both act-teacher arms drawn");
 
     // The spec's ε (0.3): the logged propensity is each config's draw frequency.
     assert_eq!(spec.explore_eps, Some(0.3));

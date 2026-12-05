@@ -17,8 +17,8 @@
 //! `Beat` or curve. A run whose verdict is not in yet has no `RunEnded`: unlabelled (censored).
 
 use watt::ledger::{
-    Kind, PickArch, PickDistill, PickEpochs, PickHidden, PickLayers, PickLr, PickMoe, PickSim,
-    PickSwa, Run,
+    Kind, PickActTeacher, PickArch, PickDistill, PickEpochs, PickHidden, PickLayers, PickLr,
+    PickMoe, PickSim, PickSwa, Run,
 };
 use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 
@@ -26,7 +26,7 @@ use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 /// the lockbox, by what margin, and which config to train next.
 ///
 /// `next_config` is a factored act over the raw config knobs, one factor each (arch, hidden,
-/// layers, epochs, lr, MoE experts, SWA, distill, simulator training), so Meta learns which combinations win
+/// layers, epochs, lr, MoE experts, SWA, distill, simulator training, act teacher), so Meta learns which combinations win
 /// instead of picking from a 5-way change menu. The choices are the `watt::ledger::Pick*`
 /// bins (carried in the spec as data; each run's `pick_<knob>` is its own knob's nearest bin)
 /// and the reward is the run's Elo gain. It is scored off-policy by per-factor IPS
@@ -77,6 +77,7 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
         factor("pick_attn_every", &all::<PickSwa>()),
         factor("pick_distill", &all::<PickDistill>()),
         factor("pick_sim", &all::<PickSim>()),
+        factor("pick_act_teacher", &all::<PickActTeacher>()),
     ]
     // Each factor's propensity is its `pick_<knob>_p` field (per-factor IPS).
     .map(|f| {

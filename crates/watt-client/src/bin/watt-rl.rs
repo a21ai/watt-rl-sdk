@@ -6141,6 +6141,30 @@ mod tests {
             }
             TrainerCheck::Unstamped { note, .. } => panic!("{note}"),
         }
+        // A factored act past 2^16 joint choices (17 factors of 2): unsupported by a stamp
+        // without the `joint_index_u32` feature (one predating `features`, as the live
+        // cb5b2f53c5b2, or with an empty list), parsed by one that advertises it.
+        let factor = r#"{"field":"f","choices":["a","b"]}"#;
+        let act = format!(
+            r#","acts":[{{"name":"pick","kind":"K","field":"","choices":[],"factors":[{}],"reward":"value(x).sum().within(1d)"}}]"#,
+            vec![factor; 17].join(",")
+        );
+        let wide = format!("{}{act}}}", spec.strip_suffix('}').unwrap());
+        let stamped = |caps: &str| {
+            let stamp = format!("{{\"build\":\"b\",\"spec_schema\":{caps}}}");
+            match super::trainer_check_of(&wide, "linux-x86_64".into(), Ok(stamp)).unwrap() {
+                TrainerCheck::Stamped { missing, .. } => missing,
+                TrainerCheck::Unstamped { note, .. } => panic!("{note}"),
+            }
+        };
+        let pre_features = &caps[..caps.find(r#","features":"#).unwrap()];
+        for c in [format!("{pre_features}}}"), caps.clone()] {
+            assert_eq!(stamped(&c), ["features.joint_index_u32"], "{c}");
+        }
+        let wide_caps = watt_rl_sdk::schema::spec::capabilities_json_with(&[
+            watt_rl_sdk::schema::spec::WIDE_JOINT_INDEX,
+        ]);
+        assert_eq!(stamped(&wide_caps), Vec::<String>::new());
         // No stamp yet (404), or a stamp without `spec_schema`: pushed unchecked.
         let gone = Err("GET x: HTTP 404: {\"ok\":false,\"error\":\"the current train/linux-x86_64 release has no capability stamp\"}".to_string());
         for stamp in [gone, Ok("{\"build\":\"x\"}".into())] {

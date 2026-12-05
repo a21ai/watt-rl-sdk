@@ -1108,6 +1108,7 @@ mod cli {
             champion_cutoff_ms: None,
             champion_heads: None,
             lineage_cutoff_ms: None,
+            teacher_model: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();

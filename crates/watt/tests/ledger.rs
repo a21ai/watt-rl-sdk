@@ -771,7 +771,7 @@ fn per_factor_propensities_from_meta_or_the_heuristic_candidate_set() {
     wider.hidden = own.hidden.map(|h| h * 2);
     faster.lr = own.lr.map(|l| l * 2.0);
     let (q_wider, q_faster) = (0.3, 0.7 - p);
-    let set = |own_q: f64| {
+    let set_of = |own: &watt_rl_sdk::planner::ConfigFeatures, own_q: f64| {
         format!(
             "[{{\"name\":\"own\",\"features\":{},\"selected\":true,\"propensity\":{own_q}}},\
              {{\"name\":\"wider\",\"features\":{},\"selected\":false,\"propensity\":{q_wider}}},\
@@ -783,6 +783,7 @@ fn per_factor_propensities_from_meta_or_the_heuristic_candidate_set() {
             wider.to_json()
         )
     };
+    let set = |own_q: f64| set_of(&own, own_q);
     rows[heur].candidate_set = Some(set(p));
     // A run that filled a later slot (its draw probability is not the logged first draw's).
     rows[later].candidate_set = Some(set(p / 2.0));
@@ -813,6 +814,7 @@ fn per_factor_propensities_from_meta_or_the_heuristic_candidate_set() {
             e.pick_attn_every_p,
             e.pick_distill_p,
             e.pick_sim_p,
+            e.pick_act_teacher_p,
         ]
         .map(Option::unwrap)
     };
@@ -829,11 +831,25 @@ fn per_factor_propensities_from_meta_or_the_heuristic_candidate_set() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
     assert!(close(h[1], p + q_faster), "{h:?}");
     assert!(close(h[4], p + q_wider), "{h:?}");
-    for k in [0, 2, 3, 5, 6, 7, 8] {
+    for k in [0, 2, 3, 5, 6, 7, 8, 9] {
         assert!(close(h[k], 1.0), "{k}: {h:?}");
     }
-    assert_eq!(at(meta).to_vec(), logged);
-    assert_eq!(at(fixed), [1.0; 9]);
+    // Meta's 9 logged knobs predate `act_teacher` (`meta_rank::LOGGED_KNOBS`): it reads 1.
+    assert_eq!(at(meta).to_vec(), [&logged[..], &[1.0]].concat());
+    assert_eq!(at(fixed), [1.0; 10]);
+    // A candidate set logged before `act_teacher` (its own candidate without the knob, the
+    // others with it): still the run's slot, the same marginals.
+    let mut unrecorded = own.clone();
+    unrecorded.act_teacher = None;
+    assert_ne!(unrecorded.to_json(), own.to_json());
+    rows[heur].candidate_set = Some(set_of(&unrecorded, p));
+    let ev = runs(&rows);
+    let again = ev
+        .iter()
+        .find(|e| e.kind == Kind::RunProposed && e.ts_ms == rows[heur].ts_ms - 1)
+        .map(props)
+        .unwrap();
+    assert_eq!(again, h);
 }
 
 /// The planner grid around a mid-size `mingru` base (the shadow-ranking tests' candidates).
@@ -861,6 +877,9 @@ const PICK_SLOTS: usize = 33;
 /// Slots of the `pick_<knob>_p` per-factor propensity fields appended after them (one number
 /// per knob, targets).
 const PICK_P_SLOTS: usize = 9;
+/// Slots of the `pick_act_teacher` choice (2) and its `pick_act_teacher_p` propensity (1),
+/// appended after every field above.
+const ACT_TEACHER_SLOTS: usize = 3;
 
 #[test]
 fn meta_scores_rank_candidates_with_a_champion() {
@@ -928,7 +947,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// `pick_*` choice slots of the factored `next_config` act (a wider event, a new champion).
 /// Re-pinned again (from first bits 13_834_976_795_574_665_216.., fnv 0xab67_8400_63cf_f60d)
 /// by the `RunProposed` kind (an eleventh kind, so a new champion from `synthetic_champion`)
-/// and its event before every `RunStarted` in the replayed history.
+/// and its event before every `RunStarted` in the replayed history. Re-pinned again (from first
+/// bits 13_834_979_330_679_111_680.., fnv 0x2357_fc13_23cf_f60d) by the appended
+/// `pick_act_teacher` choice slots (a wider event, so a new champion from `synthetic_champion`).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -949,13 +970,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_834_979_330_679_111_680,
-            13_835_408_570_784_415_744,
-            13_838_147_416_668_241_920,
-            13_839_528_878_940_356_608
+            13_834_487_068_371_189_760,
+            13_835_159_713_399_963_648,
+            13_837_834_217_989_341_184,
+            13_839_133_745_170_350_080
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x2357_fc13_23cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x5c05_153a_a3cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -1069,7 +1090,9 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // slots (`heuristic_p_beat`, `heuristic_p_beats`, `heuristic_elo_gain`, `heuristic_margin`)
     // carry new values (the model input columns are the same fields as before). They sit in
     // every event, so each pin below moved with them (its old value is the one named in this
-    // chain); what each drop recovers is unchanged.
+    // chain); what each drop recovers is unchanged. Then from (1533, 0xdbf1_124b_22c7_22b1) by
+    // the appended `pick_act_teacher` choice and `pick_act_teacher_p` slots
+    // (ACT_TEACHER_SLOTS): with them dropped every old pin still holds.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -1079,9 +1102,11 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xdbf1_124b_22c7_22b1));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xddcc_8fc2_7c00_2fff));
+    let ev_p = ACT_TEACHER_SLOTS;
+    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0xdbf1_124b_22c7_22b1));
     assert_eq!(
-        (ev.len(), pin(&ev, PICK_P_SLOTS)),
+        (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
         (1533, 0x7e01_7290_4a60_49cf)
     );
     let ev: Vec<Run> = ev
@@ -1090,7 +1115,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .cloned()
         .collect();
     assert_eq!(
-        (ev.len(), pin(&ev, PICK_P_SLOTS)),
+        (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
         (1413, 0xa5cd_02b3_bce4_226d)
     );
     let old_pins = [
@@ -1098,7 +1123,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         0x9d97_f2c7_2fb1_93bd,
         0x7b01_af78_6535_40f9,
     ];
-    for (drop, old) in (PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
+    for (drop, old) in (ev_p + PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
         assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
     }
     let unended = |ev: &[Run]| -> Vec<Run> {
@@ -1110,7 +1135,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     assert_eq!(
         (
             unended(&ev).len(),
-            pin(&unended(&ev), PICK_SLOTS + PICK_P_SLOTS + 2)
+            pin(&unended(&ev), ev_p + PICK_SLOTS + PICK_P_SLOTS + 2)
         ),
         (1293, 0x7ded_bc9e_5def_1705)
     );
@@ -1121,7 +1146,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .filter(|e| e.kind != Kind::RunProposed)
         .collect();
     assert_eq!(
-        (old.len(), pin(&old, PICK_SLOTS + PICK_P_SLOTS + 6)),
+        (old.len(), pin(&old, ev_p + PICK_SLOTS + PICK_P_SLOTS + 6)),
         (267, 0x2bac_4298_935e_7ce9)
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1899,9 +1924,9 @@ fn run_context_is_a_hashed_text_embedding() {
 
     let (before, ev) = (runs(&base), runs(&rows));
     assert_eq!(before.len(), ev.len());
-    // The `dataset_span_ms` slot: before the appended `sim` bool, `pick_*` choice and
-    // `pick_*_p` propensity slots.
-    const SPAN: usize = Run::OBS_DIM - 2 - PICK_SLOTS - PICK_P_SLOTS;
+    // The `dataset_span_ms` slot: before the appended `sim` bool, `pick_*` choice,
+    // `pick_*_p` propensity and act-teacher slots.
+    const SPAN: usize = Run::OBS_DIM - 2 - PICK_SLOTS - PICK_P_SLOTS - ACT_TEACHER_SLOTS;
     let slot = |e: &Run| {
         let mut s = vec![0f32; Run::OBS_DIM];
         e.encode(&mut s);

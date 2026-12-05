@@ -46,7 +46,7 @@
 //! The factored config act. Every record also carries its run's config knobs as the choices of
 //! a factored act: a category field `pick_<knob>` ([`PICK_PREFIX`]) holds the bin of the run's
 //! `<knob>` (`arch`, `hidden`, `layers`, `epochs`, `lr`, `moe_experts`, `attn_every`,
-//! `distill`, `sim`). The bins are data: the field's variants in the spec (declared once, in the
+//! `distill`, `sim`, `act_teacher`). The bins are data: the field's variants in the spec (declared once, in the
 //! project), each naming its value ([`choice_value`]: `H64` is 64, `Lr18e4` is 1.8e-3, `Moe0`
 //! is off, `Off`/`On`; an arch is its name), and a knob takes the nearest bin ([`bin_knob`]).
 //! The act decides at `RunProposed`, which carries the chosen bins (its choice fields, masked
@@ -94,8 +94,9 @@ pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeO
 
 /// The config knobs a factored config act can choose (`pick_<knob>`, [`bin_knob`],
 /// [`set_knob`]), in the planner's order: the order of `LedgerRow::propensities` and of
-/// [`RunRecord::pick_propensities`].
-pub const KNOBS: [&str; 9] = [
+/// [`RunRecord::pick_propensities`]. Knobs are only ever appended: the first
+/// [`LOGGED_KNOBS`] are the ones every logged propensity vector and candidate set carries.
+pub const KNOBS: [&str; 10] = [
     "arch",
     "hidden",
     "layers",
@@ -105,7 +106,13 @@ pub const KNOBS: [&str; 9] = [
     "attn_every",
     "distill",
     "sim",
+    "act_teacher",
 ];
+
+/// The knobs of the first logged `LedgerRow::propensities` and candidate sets (`KNOBS[..9]`).
+/// A knob appended after them (`act_teacher`) was never chosen by a run that logged fewer:
+/// its config kept the base's value, so its probability is 1 there ([`RunRecord::pick_propensity`]).
+pub const LOGGED_KNOBS: usize = 9;
 
 /// Suffix of a factor's propensity field: `pick_<knob>_p` holds the chooser's probability of
 /// the run's `pick_<knob>` choice (the factor's `FactorDef::propensity`, a target field).
@@ -274,6 +281,9 @@ pub struct RunRecord {
     /// `pick_<knob>` choice fields bin ([`Self::features`], [`bin_knob`]). No slots of their own.
     pub arch_name: Option<String>,
     pub distill: Option<bool>,
+    /// Whether a `wt02` job trained with the act teacher (`ConfigFeatures::act_teacher`): what
+    /// `pick_act_teacher` bins. No slot of its own.
+    pub act_teacher: Option<bool>,
     /// Per knob ([`KNOBS`] order), the chooser's probability of the run's `pick_<knob>` choice
     /// (given the knobs drawn before it): the factored config act's per-factor propensities,
     /// encoded as the `pick_<knob>_p` fields ([`Self::pick_propensity`]; [`records`] has the
@@ -325,6 +335,7 @@ impl RunRecord {
         f.sim = self.sim;
         f.arch.clone_from(&self.arch_name);
         f.distill = self.distill;
+        f.act_teacher = self.act_teacher;
         f
     }
 
@@ -369,7 +380,7 @@ impl RunRecord {
         let own = bin_knob(variants, &self.features(), knob)?;
         let p: f64 = draw
             .iter()
-            .filter(|(_, c)| bin_knob(variants, c, knob) == Some(own))
+            .filter(|(_, c)| bin_knob(variants, c, knob) == Some(own) || unrecorded(c, knob))
             .map(|(q, _)| q)
             .sum();
         Some(p.min(1.0)).filter(ok)
@@ -446,6 +457,7 @@ impl RunRecord {
             simulator: None,
             arch_name: f.arch.clone(),
             distill: f.distill,
+            act_teacher: f.act_teacher,
             pick_propensities: None,
             candidate_draw: None,
         }
@@ -557,6 +569,16 @@ impl RunRecord {
 /// `<knob>` ([`bin_knob`], [`set_knob`]).
 pub const PICK_PREFIX: &str = "pick_";
 
+/// Whether candidate config `c` predates `knob` ([`LOGGED_KNOBS`]): an appended knob it does not
+/// record, so its planner never varied it and the candidate stands for the run's own bin.
+fn unrecorded(c: &ConfigFeatures, knob: &str) -> bool {
+    KNOBS
+        .iter()
+        .position(|k| *k == knob)
+        .is_some_and(|i| i >= LOGGED_KNOBS)
+        && knob_value(c, knob).is_none()
+}
+
 /// The category fields of `schema` named `pick_<knob>`, with their knob.
 fn pick_fields(
     schema: &EventSchema,
@@ -583,7 +605,7 @@ pub fn choice_value(name: &str) -> Option<f64> {
     Some(f64::from(m) * 10f64.powi(-k))
 }
 
-/// A knob of `f` as a factor reads it: the arch by name, `distill` and `sim` as 0/1, an unset MoE or SWA
+/// A knob of `f` as a factor reads it: the arch by name, `distill`, `sim` and `act_teacher` as 0/1, an unset MoE or SWA
 /// as 0 (off), the rest as numbers. `None` for an unknown knob, an unset one, and every knob of
 /// a config without a parsed job (empty `mode`).
 fn knob_value<'a>(f: &'a ConfigFeatures, knob: &str) -> Option<Result<&'a str, f64>> {
@@ -601,6 +623,7 @@ fn knob_value<'a>(f: &'a ConfigFeatures, knob: &str) -> Option<Result<&'a str, f
         "attn_every" => Some(Err(f.attn_every.map_or(0.0, f64::from))),
         "distill" => f.distill.map(|d| Err(if d { 1.0 } else { 0.0 })),
         "sim" => Some(Err(if f.sim { 1.0 } else { 0.0 })),
+        "act_teacher" => f.act_teacher.map(|t| Err(if t { 1.0 } else { 0.0 })),
         _ => None,
     }
 }
@@ -637,7 +660,7 @@ pub fn bin_knob<S: AsRef<str>>(variants: &[S], f: &ConfigFeatures, knob: &str) -
 
 /// Write the knob a choice names into `f` (the inverse of [`bin_knob`]): the arch as the
 /// trainer names it (the choice lower-cased: `DeltaNet` is `deltanet`), a 0 MoE or SWA as unset,
-/// `distill` as `Some(on)`, `sim` as on. `false` (nothing written) for an unknown knob or a choice that
+/// `distill` and `act_teacher` as `Some(on)`, `sim` as on. `false` (nothing written) for an unknown knob or a choice that
 /// names no value.
 pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
     if knob == "arch" {
@@ -658,6 +681,7 @@ pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
         "attn_every" => f.attn_every = u.filter(|n| *n > 0),
         "distill" => f.distill = Some(v > 0.0),
         "sim" => f.sim = v > 0.0,
+        "act_teacher" => f.act_teacher = Some(v > 0.0),
         _ => return false,
     }
     true
@@ -956,17 +980,23 @@ pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
 
 /// A run's logged per-knob propensities ([`RunRecord::pick_propensities`]): the first row's
 /// `LedgerRow::propensities` with one probability in `(0, 1]` per [`KNOBS`] entry (Meta's
-/// [`propose`]), else every knob `1` when its logged joint `propensity` is 1 (a deterministic
+/// [`propose`]; a vector of at least [`LOGGED_KNOBS`], logged before the knobs after it, reads
+/// 1 for each of them: that propose kept the base's value), else every knob `1` when its logged joint `propensity` is 1 (a deterministic
 /// slot: every factor's probability is 1). `None` otherwise (an exploring heuristic slot reads
 /// [`candidate_draw`]; a run that logged nothing is not judged).
 fn logged_pick_propensities<'r>(
     rows: impl Iterator<Item = &'r LedgerRow> + Clone,
 ) -> Option<Vec<f64>> {
     let valid = |p: &Vec<f64>| {
-        p.len() == KNOBS.len() && p.iter().all(|x| x.is_finite() && *x > 0.0 && *x <= 1.0)
+        (LOGGED_KNOBS..=KNOBS.len()).contains(&p.len())
+            && p.iter().all(|x| x.is_finite() && *x > 0.0 && *x <= 1.0)
     };
     rows.clone()
         .find_map(|r| r.propensities.clone().filter(valid))
+        .map(|mut p| {
+            p.resize(KNOBS.len(), 1.0);
+            p
+        })
         .or_else(|| {
             let p = rows.clone().find_map(|r| r.propensity)?;
             ((p - 1.0).abs() < 1e-12).then(|| vec![1.0; KNOBS.len()])
@@ -1006,7 +1036,9 @@ fn candidate_draw(
         };
         if matches!(get("selected"), Some(Value::Bool(true)))
             && (q - p).abs() <= 1e-9
-            && KNOBS.iter().all(|k| knob_value(&c, k) == knob_value(f, k))
+            && KNOBS
+                .iter()
+                .all(|k| knob_value(&c, k) == knob_value(f, k) || unrecorded(&c, k))
         {
             own = true;
         }
@@ -1590,6 +1622,61 @@ mod tests {
                 assert_eq!(bin_knob(list, &g, knob), Some(i), "{knob} {c}");
             }
         }
+    }
+
+    /// `act_teacher` bins and decodes as `Off`/`On` (unset off a non-wt02 config); a logged
+    /// propensity vector predating it ([`LOGGED_KNOBS`]) reads 1 for it, and a candidate that
+    /// does not record it stands for the run's own bin.
+    #[test]
+    fn act_teacher_is_an_appended_knob() {
+        let bins = ["Off", "On"];
+        let mut f = ConfigFeatures::unknown("wt02", None);
+        assert_eq!(bin_knob(&bins, &f, "act_teacher"), None, "unknown");
+        for (i, c) in bins.iter().enumerate() {
+            assert!(set_knob(&mut f, "act_teacher", c));
+            assert_eq!(f.act_teacher, Some(i == 1));
+            assert_eq!(bin_knob(&bins, &f, "act_teacher"), Some(i));
+        }
+        assert_eq!(KNOBS[LOGGED_KNOBS..], ["act_teacher"]);
+        // Logged propensities: 10 as they are, 9 padded with 1, fewer not per-knob.
+        let row = |p: Vec<f64>| {
+            let mut r = LedgerRow::new(
+                watt_train_schema::control::LedgerKind::Experiment,
+                "p",
+                "m",
+                "c",
+            );
+            r.propensities = Some(p);
+            r
+        };
+        let ten: Vec<f64> = (1..=10).map(|i| f64::from(i) / 10.0).collect();
+        let got = |p: Vec<f64>| logged_pick_propensities(std::iter::once(&row(p)));
+        assert_eq!(got(ten.clone()), Some(ten.clone()));
+        let mut nine = ten[..9].to_vec();
+        assert_eq!(got(nine.clone()), Some([&nine[..], &[1.0]].concat()));
+        nine.pop();
+        assert_eq!(got(nine), None);
+        // A candidate set before the knob: the candidate stands for the run's own bin.
+        let mut own = f.clone();
+        (own.act_teacher, own.hidden) = (Some(false), Some(128));
+        let mut old = own.clone();
+        old.act_teacher = None;
+        assert!(unrecorded(&old, "act_teacher") && !unrecorded(&own, "act_teacher"));
+        assert!(
+            !unrecorded(&old, "distill"),
+            "a first-logged knob is always recorded"
+        );
+        let mut r = RunRecord::started("p/m", 0, &own, None);
+        r.candidate_draw = Some(vec![(0.25, old), (0.5, own.clone())].into());
+        assert_eq!(r.pick_propensity("act_teacher", &bins), Some(0.75));
+        let mut on = own;
+        on.act_teacher = Some(true);
+        r.candidate_draw = Some(vec![(0.25, on)].into());
+        assert_eq!(
+            r.pick_propensity("act_teacher", &bins),
+            None,
+            "no candidate shares it"
+        );
     }
 
     #[test]

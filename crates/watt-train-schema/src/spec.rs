@@ -316,10 +316,38 @@ wire_object! {
 }
 
 /// Most joint choices a factored act may have (the product of its factors' choice counts):
-/// the joint choice is one mixed-radix `u16` index (`act_value`, the champion rescore).
-pub const MAX_JOINT_CHOICES: usize = 1 << 16;
+/// every value of the joint choice's mixed-radix index, a `u32` on the tape and in the
+/// trainer's labels, champion rescore and act head (`index = Σ_f choice_f · Π_{g>f} n_g`,
+/// factors in `ActDef::factors` order, the last fastest).
+pub const MAX_JOINT_CHOICES: u64 = 1 << u32::BITS;
+
+/// Most joint choices a trainer without [`WIDE_JOINT_INDEX`] takes: it stores the joint index
+/// as a `u16`. A spec with more needs a trainer that advertises the feature
+/// ([`unsupported_by`] reports `"features.joint_index_u32"`).
+pub const NARROW_JOINT_CHOICES: u64 = 1 << u16::BITS;
+
+/// The capability feature ([`capabilities_json_with`]'s `"features"` list) of a trainer that
+/// stores a factored act's joint index as a `u32` ([`MAX_JOINT_CHOICES`]).
+///
+/// For Watt Training, what advertising it promises: every place the trainer encodes, stores or
+/// decodes the joint choice of a factored act (the tape's act label column, the label and
+/// propensity tables keyed by it, the act head's joint argmax / rescore, any checkpoint field
+/// holding it) uses `u32` (not `u16`), with the mixed-radix order of [`MAX_JOINT_CHOICES`]; the
+/// spec validation limit is [`MAX_JOINT_CHOICES`]; and its `--version --json` stamp's
+/// `spec_schema` is `capabilities_json_with(&[WIDE_JOINT_INDEX])`, so its `features` list
+/// carries `"joint_index_u32"`. Per-factor scoring (`score::factored_value`) is unchanged.
+pub const WIDE_JOINT_INDEX: &str = "joint_index_u32";
 
 impl ActDef {
+    /// The product of the factors' choice counts (`1` for a single-discrete act); `None` when
+    /// it overflows `u64`.
+    #[must_use]
+    pub fn joint_choices(&self) -> Option<u64> {
+        self.factors
+            .iter()
+            .try_fold(1u64, |n, f| n.checked_mul(f.choices.len() as u64))
+    }
+
     /// Outputs of the act's head: `choices.len()`, or the sum over factors.
     #[must_use]
     pub fn width(&self) -> usize {
@@ -444,15 +472,23 @@ fn has_dups(names: &[&str]) -> bool {
 
 /// What this build of the schema crate reads, as JSON: every spec wire key per object and
 /// every query operator. A trainer stamps it (`watt-train --version --json`) so a planner can
-/// refuse a spec or query the deployed trainer would reject, before any job runs.
+/// refuse a spec or query the deployed trainer would reject, before any job runs. Its
+/// `features` list is empty: [`capabilities_json_with`] for a trainer with features.
 #[must_use]
 pub fn capabilities_json() -> String {
+    capabilities_json_with(&[])
+}
+
+/// [`capabilities_json`] with `features`: what the trainer itself implements beyond parsing
+/// (e.g. [`WIDE_JOINT_INDEX`]), which the schema crate can't vouch for, so a trainer opts in.
+#[must_use]
+pub fn capabilities_json_with(features: &[&str]) -> String {
     let list = |keys: &[&str]| {
         let items: Vec<String> = keys.iter().map(|k| format!("\"{k}\"")).collect();
         format!("[{}]", items.join(","))
     };
     format!(
-        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{}}}",
+        "{{\"spec\":{},\"spec.events\":{},\"spec.field\":{},\"spec.outcome\":{},\"spec.act\":{},\"spec.factor\":{},\"spec.rank\":{},\"spec.simulator\":{},\"query_ops\":{},\"features\":{}}}",
         list(ProjectSpec::KEYS),
         list(EventSchema::KEYS),
         list(FieldSpec::KEYS),
@@ -462,6 +498,7 @@ pub fn capabilities_json() -> String {
         list(RankDef::KEYS),
         list(SimulatorDef::KEYS),
         list(crate::outcome::QUERY_OPS),
+        list(features),
     )
 }
 
@@ -470,7 +507,10 @@ pub fn capabilities_json() -> String {
 /// (`"spec.act.propensity"` = an act uses `propensity`, which the trainer's `spec.act` lacks);
 /// a path missing from `capabilities` reports the path itself (`"spec.factor"`: that object
 /// kind is unknown there). Every operator called in a query (outcome `query`, act `reward`,
-/// rank `relevance`) that `query_ops` lacks reports as `"query_ops.<op>"`. Order is first
+/// rank `relevance`) that `query_ops` lacks reports as `"query_ops.<op>"`. A factored act
+/// with more than [`NARROW_JOINT_CHOICES`] joint choices on a trainer whose `features` lack
+/// [`WIDE_JOINT_INDEX`] (a stamp without `features` included) reports as
+/// `"features.joint_index_u32"`. Order is first
 /// occurrence, without duplicates; empty = the trainer parses the spec.
 ///
 /// # Errors
@@ -531,8 +571,17 @@ pub fn unsupported_by(spec_json: &str, capabilities: &str) -> Result<Vec<String>
             let a = w.object("spec.act", a)?;
             w.query_ops(a.get("reward").filter(|_| a.supports("reward")));
             if a.supports("factors") {
+                let mut joint = 1u64;
                 for f in w.array("spec.act.factors", a.get("factors"))? {
-                    w.object("spec.factor", f)?;
+                    let f = w.object("spec.factor", f)?;
+                    let n = match f.get("choices") {
+                        Some(Value::Arr(c)) => c.len() as u64,
+                        _ => 1,
+                    };
+                    joint = joint.saturating_mul(n);
+                }
+                if joint > NARROW_JOINT_CHOICES {
+                    w.feature(WIDE_JOINT_INDEX);
                 }
             }
         }
@@ -615,6 +664,13 @@ impl Unsupported<'_> {
             fields,
             supported: Some(supported),
         })
+    }
+
+    /// Report `"features.<name>"` when the `features` list lacks `name` (or there is none).
+    fn feature(&mut self, name: &str) {
+        if !self.list("features").is_some_and(|f| f.contains(&name)) {
+            self.push(format!("features.{name}"));
+        }
     }
 
     /// The elements of an array-valued key (absent or `null` = none).
@@ -750,17 +806,13 @@ impl ProjectSpec {
                         }
                     }
                 }
-                // The joint choice is one mixed-radix `u16` index (`act_value`, rescore).
-                let joint = a
-                    .factors
-                    .iter()
-                    .try_fold(1usize, |n, f| n.checked_mul(f.choices.len()));
-                if joint.is_none_or(|n| n > MAX_JOINT_CHOICES) {
+                // The joint choice is one mixed-radix `u32` index (MAX_JOINT_CHOICES).
+                if a.joint_choices().is_none_or(|n| n > MAX_JOINT_CHOICES) {
                     return Err(err(
                         "acts",
                         format!(
                             "`{}`: the product of the factors' choice counts must be at most \
-                             {MAX_JOINT_CHOICES} (the joint choice is one u16 index)",
+                             {MAX_JOINT_CHOICES} (the joint choice is one u32 index)",
                             a.name
                         ),
                     ));
@@ -1218,6 +1270,11 @@ wire_object! {
         /// their teachers and champions. Every [`OutcomeEval::origins`] window starts at or
         /// after it. `None` (omitted) = not computed.
         lineage_cutoff_ms: Option<i64>,
+        /// The model identity (a model name or champion sha256) of the teacher the candidate
+        /// distilled from, if any ([`Self::teacher`] is the training target, e.g. `live`, not a
+        /// model): a lineage parent for [`crate::rolling::lineage_cutoff_ms`]. Omitted when
+        /// unset.
+        teacher_model: Option<String>,
     }
 }
 
@@ -1951,14 +2008,18 @@ pub(crate) mod tests {
         let mut b = s.clone();
         b.acts[1].factors[0].choices = vec!["Fax".into()];
         assert!(msg(b).contains("variants"));
-        // The joint choice must fit one u16 index: 2^16 joint choices pass, one more factor
-        // of 2 does not.
+        // The joint choice must fit one u32 index: past the old u16 limit (2^16 · 2) and 2^32
+        // joint choices pass, one more factor of 2 does not.
         let mut b = s.clone();
-        b.acts[1].factors = vec![b.acts[1].factors[0].clone(); 16];
-        b.validate().unwrap();
         let two = b.acts[1].factors[0].clone();
+        b.acts[1].factors = vec![two.clone(); 17];
+        assert_eq!(b.acts[1].joint_choices(), Some(2 * NARROW_JOINT_CHOICES));
+        b.validate().unwrap();
+        b.acts[1].factors = vec![two.clone(); 32];
+        assert_eq!(b.acts[1].joint_choices(), Some(MAX_JOINT_CHOICES));
+        b.validate().unwrap();
         b.acts[1].factors.push(two);
-        assert!(msg(b).contains("at most 65536"));
+        assert!(msg(b).contains("at most 4294967296"));
         let mut b = s.clone();
         b.ranks[0].candidate = "Nope".into();
         assert!(msg(b).contains("unknown event kind"));
@@ -2052,6 +2113,7 @@ pub(crate) mod tests {
             champion_cutoff_ms: None,
             champion_heads: None,
             lineage_cutoff_ms: None,
+            teacher_model: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -2267,6 +2329,7 @@ pub(crate) mod tests {
             champion_cutoff_ms: None,
             champion_heads: None,
             lineage_cutoff_ms: None,
+            teacher_model: None,
         }
     }
 
@@ -2506,6 +2569,38 @@ pub(crate) mod tests {
         assert!(unsupported_by("{", &caps).is_err());
         assert!(unsupported_by(BASE_SPEC, "[1]").is_err());
         assert!(unsupported_by(r#"{"acts":3}"#, &caps).is_err());
+    }
+
+    /// More than 2^16 joint choices need a trainer advertising `joint_index_u32`; at most
+    /// 2^16 pass a stamp without it (or without any `features` list, as stamps before it).
+    #[test]
+    fn unsupported_by_gates_wide_joint_index_on_the_trainer_feature() {
+        let factor = r#"{"field":"amount","choices":["x","y"]}"#;
+        let with = |n: usize| {
+            let fs = vec![factor; n].join(",");
+            BASE_SPEC.replacen(
+                r#"[{"field":"amount","choices":["x"]}]"#,
+                &format!("[{fs}]"),
+                1,
+            )
+        };
+        let (narrow, wide) = (with(16), with(17));
+        assert_ne!(narrow, BASE_SPEC);
+        let caps = capabilities_json();
+        let start = caps.find(r#","features":"#).unwrap();
+        let old = format!("{}}}", &caps[..start]);
+        let u32_caps = capabilities_json_with(&[WIDE_JOINT_INDEX]);
+        assert!(
+            u32_caps.contains(r#""features":["joint_index_u32"]"#),
+            "{u32_caps}"
+        );
+        for c in [&caps, &old, &u32_caps] {
+            assert_eq!(unsupported_by(&narrow, c), Ok(vec![]), "{c}");
+        }
+        let want = Ok(vec!["features.joint_index_u32".to_string()]);
+        assert_eq!(unsupported_by(&wide, &old), want);
+        assert_eq!(unsupported_by(&wide, &caps), want);
+        assert_eq!(unsupported_by(&wide, &u32_caps), Ok(vec![]));
     }
 
     #[test]

@@ -1000,6 +1000,11 @@ wire_object! {
         /// job derives its per-factor propensities from [`Self::candidate_set`] instead.
         /// Omitted when unset.
         propensities: Option<Vec<f64>>,
+        /// The model identity (a model name or champion sha256) of the teacher the job
+        /// distilled from ([`crate::spec::JobEval::teacher_model`]; [`Self::teacher`] is the
+        /// training target, e.g. `live`, not a model): a lineage parent for
+        /// [`crate::rolling::lineage_cutoff_ms`]. Omitted when unset.
+        teacher_model: Option<String>,
     }
 }
 

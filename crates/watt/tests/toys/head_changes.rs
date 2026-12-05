@@ -255,6 +255,7 @@ fn eval_in_job_cut(
         champion_cutoff_ms: cutoff,
         champion_heads: None,
         lineage_cutoff_ms: None,
+        teacher_model: None,
     };
     Eval {
         preds: r.heads,
