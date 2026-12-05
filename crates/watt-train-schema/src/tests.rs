@@ -879,6 +879,14 @@ mod control_plane {
         assert_eq!(ProjectView::from_json(&v.to_json()).unwrap(), v);
 
         let text = render_metrics(&[v]);
+        assert_eq!(text.matches("# HELP ").count(), 29);
+        assert!(text.contains(
+            "# HELP watt_rl_runs_total Distinct training jobs in the ledger.
+# TYPE watt_rl_runs_total counter
+"
+        ));
+        assert!(text.contains("watt_rl_capability_armed{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 1
+"));
         assert!(text.contains("# TYPE watt_rl_project_elo gauge"));
         assert!(text.contains(
             "watt_rl_capability_lockbox_score{project=\"asg-glass\",model=\"Squeegee\",capability=\"measure_alert\"} 0.9606"

@@ -27,6 +27,7 @@
 use std::fmt::Write as _;
 
 use crate::field::{wire_enum, wire_object};
+use crate::SchemaError;
 
 /// Contract version carried by every message (`schema`).
 pub const WIRE_SCHEMA_VERSION: u32 = 1;
@@ -260,7 +261,9 @@ wire_enum! {
 
 wire_enum! {
     /// Ledger row kind.
+    #[derive(Default)]
     pub enum LedgerKind {
+        #[default]
         Experiment = "experiment",
         Rebaseline = "rebaseline",
         Correction = "correction",
@@ -618,7 +621,9 @@ pub fn lockbox_manifest_key(version_id: &str) -> String {
 
 wire_enum! {
     /// Phase of a training/sweep/eval run.
+    #[derive(Default)]
     pub enum RunPhase {
+        #[default]
         Started = "started",
         Finished = "finished",
         Failed = "failed",
@@ -628,8 +633,10 @@ wire_enum! {
 
 wire_enum! {
     /// What an [`EvalReport`] reports.
+    #[derive(Default)]
     pub enum EvalKind {
         /// A lockbox eval (candidate and/or re-scored incumbent).
+        #[default]
         Lockbox = "lockbox",
         /// The incumbent re-scored on a new lockbox version.
         Rebaseline = "rebaseline",
@@ -638,6 +645,7 @@ wire_enum! {
 
 wire_object! {
     /// A run started or ended (training job, sweep trial, local eval run).
+    #[derive(Default)]
     pub struct RunEvent ("run") {
         schema: u32,
         ts_ms: i64,
@@ -743,6 +751,7 @@ pub const MAX_CHECKS: usize = 128;
 wire_object! {
     /// A project-run lockbox eval or rebaseline: its ledger rows, plus live observations since
     /// the last report.
+    #[derive(Default)]
     pub struct EvalReport ("eval") {
         schema: u32,
         ts_ms: i64,
@@ -767,6 +776,7 @@ wire_object! {
 
 wire_object! {
     /// Production actually loaded a champion (posted by the champion watcher).
+    #[derive(Default)]
     pub struct ChampionInstalled ("champion") {
         schema: u32,
         ts_ms: i64,
@@ -872,6 +882,7 @@ wire_object! {
 wire_object! {
     /// One append-only ledger v2 row. Which fields are required depends on `kind`
     /// ([`LedgerRow::validate`]).
+    #[derive(Default)]
     pub struct LedgerRow ("ledger_row") {
         schema: u32,
         kind: LedgerKind,
@@ -1017,7 +1028,7 @@ impl RollbackRequest {
 
     /// # Errors
     /// A wrong schema version or an empty model or reason.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "rollback";
         check_schema(C, self.schema)?;
         non_empty(C, "model", &self.model)?;
@@ -1210,36 +1221,29 @@ impl EloHistory {
 // Validation and ids
 // ---------------------------------------------------------------------------------------------
 
-fn need<T>(v: Option<&T>, ctx: &'static str, field: &str) -> Result<(), crate::SchemaError> {
+fn fail<T>(ctx: &'static str, field: &str, msg: impl Into<String>) -> Result<T, SchemaError> {
+    Err(SchemaError::new(ctx, field, msg))
+}
+
+fn need<T>(v: Option<&T>, ctx: &'static str, field: &str) -> Result<(), SchemaError> {
     if v.is_some() {
-        Ok(())
-    } else {
-        Err(crate::SchemaError::new(
-            ctx,
-            field,
-            "required for this kind",
-        ))
+        return Ok(());
     }
+    fail(ctx, field, "required for this kind")
 }
 
-fn check_schema(ctx: &'static str, v: u32) -> Result<(), crate::SchemaError> {
+fn check_schema(ctx: &'static str, v: u32) -> Result<(), SchemaError> {
     if v == WIRE_SCHEMA_VERSION {
-        Ok(())
-    } else {
-        Err(crate::SchemaError::new(
-            ctx,
-            "schema",
-            format!("unsupported version {v}"),
-        ))
+        return Ok(());
     }
+    fail(ctx, "schema", format!("unsupported version {v}"))
 }
 
-fn non_empty(ctx: &'static str, field: &str, v: &str) -> Result<(), crate::SchemaError> {
+fn non_empty(ctx: &'static str, field: &str, v: &str) -> Result<(), SchemaError> {
     if v.trim().is_empty() {
-        Err(crate::SchemaError::new(ctx, field, "must not be empty"))
-    } else {
-        Ok(())
+        return fail(ctx, field, "must not be empty");
     }
+    Ok(())
 }
 
 impl LedgerRow {
@@ -1249,67 +1253,10 @@ impl LedgerRow {
         Self {
             schema: WIRE_SCHEMA_VERSION,
             kind,
-            row_id: None,
-            ts_ms: 0,
             project: project.to_string(),
             model: model.to_string(),
             capability: capability.to_string(),
-            run_id: None,
-            generation: None,
-            experiment_seq: None,
-            verdict: None,
-            arch: None,
-            score: None,
-            baseline: None,
-            ceiling: None,
-            direction: None,
-            metric_desc: None,
-            job_id: None,
-            live_baseline: None,
-            live_status: None,
-            notes: None,
-            lockbox: None,
-            intelligence_elo: None,
-            metric: None,
-            rows: None,
-            leak_suspected: None,
-            live_baseline_name: None,
-            incumbent_score: None,
-            lcb: None,
-            old_lockbox: None,
-            new_lockbox: None,
-            incumbent_generation: None,
-            incumbent_score_old: None,
-            incumbent_score_new: None,
-            applies_before_seq: None,
-            source: None,
-            corrects_experiment_seq: None,
-            corrects_run_id: None,
-            corrected_verdict: None,
-            reason: None,
-            dataset_version: None,
-            spec_version: None,
-            seed: None,
-            model_sha256: None,
-            job_spec: None,
-            hardware: None,
-            gpu_minutes: None,
-            curve: Vec::new(),
-            candidate: None,
-            propensity: None,
-            candidate_set: None,
-            head_set: None,
-            reason_class: None,
-            teacher: None,
-            positives: None,
-            off_mode: None,
-            node: None,
-            device: None,
-            trainer_build: None,
-            simulator: None,
-            dataset_span_ms: None,
-            chooser: None,
-            propensities: None,
+            ..Self::default()
         }
     }
 
@@ -1317,25 +1264,21 @@ impl LedgerRow {
     ///
     /// # Errors
     /// The first missing or invalid field.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "ledger_row";
         check_schema(C, self.schema)?;
         non_empty(C, "project", &self.project)?;
         non_empty(C, "model", &self.model)?;
         if self.curve.len() > MAX_CURVE_POINTS {
-            return Err(crate::SchemaError::new(
+            return fail(
                 C,
                 "curve",
                 format!("at most {MAX_CURVE_POINTS} points (thin_curve)"),
-            ));
+            );
         }
         let failed = self.kind == LedgerKind::Experiment && self.verdict == Some(Verdict::Failed);
         if self.reason_class.is_some() && !failed {
-            return Err(crate::SchemaError::new(
-                C,
-                "reason_class",
-                "set only on failed experiment rows",
-            ));
+            return fail(C, "reason_class", "set only on failed experiment rows");
         }
         match self.kind {
             LedgerKind::Experiment => {
@@ -1353,22 +1296,18 @@ impl LedgerRow {
             LedgerKind::Rebaseline if self.head_set.is_some() => {
                 need(self.reason.as_ref(), C, "reason")?;
                 if self.applies_before_seq.is_some() {
-                    return Err(crate::SchemaError::new(
+                    return fail(
                         C,
                         "applies_before_seq",
                         "a head-set change applies where it is written (no backfill)",
-                    ));
+                    );
                 }
             }
             LedgerKind::Rebaseline => {
                 need(self.new_lockbox.as_ref(), C, "new_lockbox")?;
                 need(self.incumbent_score_new.as_ref(), C, "incumbent_score_new")?;
                 if !self.incumbent_score_new.is_some_and(f64::is_finite) {
-                    return Err(crate::SchemaError::new(
-                        C,
-                        "incumbent_score_new",
-                        "must be finite",
-                    ));
+                    return fail(C, "incumbent_score_new", "must be finite");
                 }
             }
             LedgerKind::Rollback => {
@@ -1410,7 +1349,7 @@ impl CapabilityManifest {
     /// # Errors
     /// Wrong schema version, empty project/model, duplicate capability ids, or more than one
     /// primary capability.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "manifest";
         check_schema(C, self.schema)?;
         non_empty(C, "project", &self.project)?;
@@ -1418,29 +1357,17 @@ impl CapabilityManifest {
         for (i, c) in self.capabilities.iter().enumerate() {
             non_empty(C, "capabilities.id", &c.id)?;
             if self.capabilities[..i].iter().any(|o| o.id == c.id) {
-                return Err(crate::SchemaError::new(
-                    C,
-                    "capabilities",
-                    format!("duplicate id `{}`", c.id),
-                ));
+                return fail(C, "capabilities", format!("duplicate id `{}`", c.id));
             }
         }
         if let Some(o) = &self.outcome {
             non_empty(C, "outcome.name", &o.name)?;
             if o.horizon_secs == 0 {
-                return Err(crate::SchemaError::new(
-                    C,
-                    "outcome.horizon_secs",
-                    "must be > 0",
-                ));
+                return fail(C, "outcome.horizon_secs", "must be > 0");
             }
         }
         if self.capabilities.iter().filter(|c| c.primary).count() > 1 {
-            return Err(crate::SchemaError::new(
-                C,
-                "capabilities",
-                "more than one primary",
-            ));
+            return fail(C, "capabilities", "more than one primary");
         }
         Ok(())
     }
@@ -1482,7 +1409,7 @@ impl LiveObservation {
 
     /// # Errors
     /// A list over its bound.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         for (field, len, max) in [
             (
                 "recent_decisions",
@@ -1493,35 +1420,35 @@ impl LiveObservation {
             ("checks", self.checks.len(), MAX_CHECKS),
         ] {
             if len > max {
-                return Err(crate::SchemaError::new(
+                return fail(
                     "observation",
                     field,
                     format!("{len} entries, at most {max}"),
-                ));
+                );
             }
         }
         for m in &self.metrics {
             if !is_dashboard_key(&m.key) {
-                return Err(crate::SchemaError::new(
+                return fail(
                     "observation",
                     "metrics.key",
                     format!(
                         "`{}` is not `<scope>.<name>` (lowercase, digits, `_`)",
                         m.key
                     ),
-                ));
+                );
             }
         }
         for c in &self.checks {
             if !is_dashboard_key(&c.name) {
-                return Err(crate::SchemaError::new(
+                return fail(
                     "observation",
                     "checks.name",
                     format!(
                         "`{}` is not `<subsystem>.<check>` (lowercase, digits, `_`)",
                         c.name
                     ),
-                ));
+                );
             }
         }
         Ok(())
@@ -1538,14 +1465,10 @@ impl ArtifactRef {
     /// # Errors
     /// A bad SHA-256, or a key that looks like a local path or URL (leading `/`, `~`, `..`,
     /// `\\`, a scheme), or is empty.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "artifact";
         if !is_sha256_hex(&self.sha256) {
-            return Err(crate::SchemaError::new(
-                C,
-                "sha256",
-                "must be 64 lowercase hex digits",
-            ));
+            return fail(C, "sha256", "must be 64 lowercase hex digits");
         }
         let k = self.key.as_str();
         if k.is_empty()
@@ -1556,11 +1479,7 @@ impl ArtifactRef {
             || k.contains("://")
             || k.bytes().any(|b| b < 0x20)
         {
-            return Err(crate::SchemaError::new(
-                C,
-                "key",
-                format!("`{k}` is not an R2 object key"),
-            ));
+            return fail(C, "key", format!("`{k}` is not an R2 object key"));
         }
         if let Some(b) = &self.bucket {
             if b.is_empty()
@@ -1568,11 +1487,7 @@ impl ArtifactRef {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
             {
-                return Err(crate::SchemaError::new(
-                    C,
-                    "bucket",
-                    format!("`{b}` is not an R2 bucket name"),
-                ));
+                return fail(C, "bucket", format!("`{b}` is not an R2 bucket name"));
             }
         }
         Ok(())
@@ -1583,7 +1498,7 @@ impl LockboxManifest {
     /// # Errors
     /// Wrong schema, empty ids, no shards, a version id not of the form
     /// `<project>/<capability>@<hash8>`, duplicate shard names or a bad shard ref.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         const C: &str = "lockbox";
         check_schema(C, self.schema)?;
         non_empty(C, "project", &self.project)?;
@@ -1595,27 +1510,15 @@ impl LockboxManifest {
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return Err(crate::SchemaError::new(
-                C,
-                "version_id",
-                format!("expected `{prefix}<hash8>`"),
-            ));
+            return fail(C, "version_id", format!("expected `{prefix}<hash8>`"));
         }
         if self.shards.is_empty() {
-            return Err(crate::SchemaError::new(
-                C,
-                "shards",
-                "a sealed lockbox has at least one shard",
-            ));
+            return fail(C, "shards", "a sealed lockbox has at least one shard");
         }
         for (i, sh) in self.shards.iter().enumerate() {
             non_empty(C, "shards.name", &sh.name)?;
             if self.shards[..i].iter().any(|o| o.name == sh.name) {
-                return Err(crate::SchemaError::new(
-                    C,
-                    "shards",
-                    format!("duplicate shard `{}`", sh.name),
-                ));
+                return fail(C, "shards", format!("duplicate shard `{}`", sh.name));
             }
             sh.artifact.validate()?;
         }
@@ -1648,18 +1551,11 @@ impl LockboxManifest {
     }
 }
 
-fn check_refs<'a>(
-    refs: impl IntoIterator<Item = &'a ArtifactRef>,
-) -> Result<(), crate::SchemaError> {
+fn check_refs<'a>(refs: impl IntoIterator<Item = &'a ArtifactRef>) -> Result<(), SchemaError> {
     refs.into_iter().try_for_each(ArtifactRef::validate)
 }
 
-fn header(
-    ctx: &'static str,
-    schema: u32,
-    project: &str,
-    model: &str,
-) -> Result<(), crate::SchemaError> {
+fn header(ctx: &'static str, schema: u32, project: &str, model: &str) -> Result<(), SchemaError> {
     check_schema(ctx, schema)?;
     non_empty(ctx, "project", project)?;
     non_empty(ctx, "model", model)
@@ -1683,22 +1579,13 @@ impl RunEvent {
             run_id: run_id.to_string(),
             phase,
             kind: kind.to_string(),
-            job_id: None,
-            mode: None,
-            duration_secs: None,
-            config: None,
-            artifacts: Vec::new(),
-            result: Vec::new(),
-            detail: None,
-            sweep_id: None,
-            dataset_version: None,
-            manifest: None,
+            ..Self::default()
         }
     }
 
     /// # Errors
     /// Wrong schema version or empty project/model/run_id.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("run", self.schema, &self.project, &self.model)?;
         non_empty("run", "run_id", &self.run_id)?;
         if self.kind == "train" {
@@ -1708,11 +1595,7 @@ impl RunEvent {
         }
         check_refs(&self.artifacts)?;
         if self.result.len() > MAX_METRICS {
-            return Err(crate::SchemaError::new(
-                "run",
-                "result",
-                format!("at most {MAX_METRICS} metrics"),
-            ));
+            return fail("run", "result", format!("at most {MAX_METRICS} metrics"));
         }
         self.manifest
             .as_ref()
@@ -1723,30 +1606,26 @@ impl RunEvent {
 impl DatasetEvent {
     /// # Errors
     /// Wrong header, empty ids, counts that do not add up, or bad artifact refs.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("dataset", self.schema, &self.project, &self.model)?;
         non_empty("dataset", "version_id", &self.version_id)?;
         non_empty("dataset", "lockbox_version_id", &self.lockbox_version_id)?;
         if !self.manifest_url.starts_with("r2://") {
-            return Err(crate::SchemaError::new(
-                "dataset",
-                "manifest_url",
-                "must be an r2:// URL",
-            ));
+            return fail("dataset", "manifest_url", "must be an r2:// URL");
         }
         if self.n_train + self.n_val + self.n_lockbox != self.n_records {
-            return Err(crate::SchemaError::new(
+            return fail(
                 "dataset",
                 "n_records",
                 "must equal n_train + n_val + n_lockbox",
-            ));
+            );
         }
         if self.n_lockbox == 0 || self.heads.is_empty() {
-            return Err(crate::SchemaError::new(
+            return fail(
                 "dataset",
                 "heads",
                 "a dataset needs heads and a non-empty lockbox",
-            ));
+            );
         }
         check_refs(std::slice::from_ref(&self.manifest))?;
         check_refs(std::slice::from_ref(&self.lockbox))?;
@@ -1766,34 +1645,21 @@ impl EvalReport {
             model: model.to_string(),
             run_id: run_id.to_string(),
             kind,
-            rows: Vec::new(),
-            lockbox: None,
-            candidate: None,
-            outputs: Vec::new(),
-            observed: None,
-            manifest: None,
+            ..Self::default()
         }
     }
 
     /// # Errors
     /// Wrong header, a row for another project/model, an invalid row, a row of the wrong kind
     /// (corrections go to `/v1/rl/ledger`), or an observation over its bounds.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("eval", self.schema, &self.project, &self.model)?;
         for r in &self.rows {
             if r.project != self.project || r.model != self.model {
-                return Err(crate::SchemaError::new(
-                    "eval",
-                    "rows",
-                    "row for another project/model",
-                ));
+                return fail("eval", "rows", "row for another project/model");
             }
             if r.kind == LedgerKind::Correction {
-                return Err(crate::SchemaError::new(
-                    "eval",
-                    "rows",
-                    "corrections go to /v1/rl/ledger",
-                ));
+                return fail("eval", "rows", "corrections go to /v1/rl/ledger");
             }
             r.validate()?;
         }
@@ -1822,35 +1688,25 @@ impl ChampionInstalled {
             model: model.to_string(),
             generation,
             sha256: sha256.to_string(),
-            artifact: None,
-            arch: None,
-            host: None,
-            previous_generation: None,
-            previous_sha256: None,
-            source: None,
-            observed: None,
+            ..Self::default()
         }
     }
 
     /// # Errors
     /// Wrong header, empty sha256, or an observation over its bounds.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("champion", self.schema, &self.project, &self.model)?;
         if !is_sha256_hex(&self.sha256) {
-            return Err(crate::SchemaError::new(
-                "champion",
-                "sha256",
-                "must be 64 lowercase hex digits",
-            ));
+            return fail("champion", "sha256", "must be 64 lowercase hex digits");
         }
         if let Some(a) = &self.artifact {
             a.validate()?;
             if a.sha256 != self.sha256 {
-                return Err(crate::SchemaError::new(
+                return fail(
                     "champion",
                     "artifact",
                     "sha256 differs from the loaded bytes",
-                ));
+                );
             }
         }
         self.observed
@@ -1862,7 +1718,7 @@ impl ChampionInstalled {
 impl ProposalEvent {
     /// # Errors
     /// Wrong header, empty ids, or an oversized payload.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("proposal", self.schema, &self.project, &self.model)?;
         non_empty("proposal", "capability", &self.capability)?;
         non_empty("proposal", "proposal_id", &self.proposal_id)?;
@@ -1871,11 +1727,8 @@ impl ProposalEvent {
             .as_ref()
             .is_some_and(|p| p.len() > MAX_PROPOSAL_PAYLOAD)
         {
-            return Err(crate::SchemaError::new(
-                "proposal",
-                "payload",
-                format!("larger than {MAX_PROPOSAL_PAYLOAD} bytes; store it in R2 instead"),
-            ));
+            let msg = format!("larger than {MAX_PROPOSAL_PAYLOAD} bytes; store it in R2 instead");
+            return fail("proposal", "payload", msg);
         }
         Ok(())
     }
@@ -1884,7 +1737,7 @@ impl ProposalEvent {
 impl ProposalOutcomeEvent {
     /// # Errors
     /// Wrong header or empty ids.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("proposal_outcome", self.schema, &self.project, &self.model)?;
         non_empty("proposal_outcome", "capability", &self.capability)?;
         non_empty("proposal_outcome", "proposal_id", &self.proposal_id)
@@ -1894,7 +1747,7 @@ impl ProposalOutcomeEvent {
 impl CapabilityModeChanged {
     /// # Errors
     /// Wrong header or empty capability.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         header("capability_mode", self.schema, &self.project, &self.model)?;
         non_empty("capability_mode", "capability", &self.capability)
     }
@@ -1903,10 +1756,8 @@ impl CapabilityModeChanged {
 impl PromotionEvent {
     /// # Errors
     /// Wrong schema version or empty project/model.
-    pub fn validate(&self) -> Result<(), crate::SchemaError> {
-        check_schema("promotion", self.schema)?;
-        non_empty("promotion", "project", &self.project)?;
-        non_empty("promotion", "model", &self.model)?;
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        header("promotion", self.schema, &self.project, &self.model)?;
         check_refs(&self.champion)?;
         self.manifest
             .as_ref()
@@ -1918,10 +1769,10 @@ impl PromotionEvent {
 ///
 /// # Errors
 /// The first syntax, schema or validation error.
-pub fn parse_ledger_rows(text: &str) -> Result<Vec<LedgerRow>, crate::SchemaError> {
+pub fn parse_ledger_rows(text: &str) -> Result<Vec<LedgerRow>, SchemaError> {
     use crate::field::WireObject;
-    let v = crate::json::parse(text)
-        .map_err(|e| crate::SchemaError::new("ledger_row", "", e.to_string()))?;
+    let v =
+        crate::json::parse(text).map_err(|e| SchemaError::new("ledger_row", "", e.to_string()))?;
     let rows = match &v {
         crate::json::Value::Arr(items) => items
             .iter()
@@ -2116,10 +1967,11 @@ fn label(out: &mut String, k: &str, v: &str) {
     out.push('"');
 }
 
-fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: f64) {
-    if !v.is_finite() {
+/// One sample line; nothing for `None` or a non-finite value.
+fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: Option<f64>) {
+    let Some(v) = v.filter(|v| v.is_finite()) else {
         return;
-    }
+    };
     out.push_str(name);
     out.push('{');
     for (i, (k, val)) in labels.iter().enumerate() {
@@ -2130,6 +1982,38 @@ fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: f64) {
     }
     let _ = writeln!(out, "}} {v}");
 }
+
+/// `# HELP` / `# TYPE` of every series, one `<name> <type> <help>` per line.
+const METRICS_HELP: &str = "\
+watt_rl_project_elo gauge Chain-linked project Elo of the current generation.
+watt_rl_champion_generation gauge Current champion generation.
+watt_rl_ledger_rows_total counter Experiment ledger rows (one per judged head per job).
+watt_rl_runs_total counter Distinct training jobs in the ledger.
+watt_rl_promotions_total counter Promoted experiment rows in the ledger.
+watt_rl_serving_generation gauge Generation production actually loaded.
+watt_rl_champion_installed_timestamp_seconds gauge Unix time production last loaded a champion.
+watt_rl_last_eval_timestamp_seconds gauge Unix time of the last eval report.
+watt_rl_capability_elo gauge Chained Elo of the capability's champion.
+watt_rl_capability_lockbox_score gauge Champion lockbox score.
+watt_rl_capability_live_baseline gauge Shipping decision path on the same lockbox.
+watt_rl_capability_beats_live_path gauge 1 when the champion beats the live path.
+watt_rl_capability_recent_proposals gauge Proposals in the latest observation window.
+watt_rl_capability_armed gauge 1 when the capability's write flag is armed.
+watt_rl_capability_arm_ready gauge 1 when outcomes clear the arm-readiness gate.
+watt_rl_capability_outcomes gauge Resolved proposal outcomes.
+watt_rl_capability_mean_reward gauge Mean observed reward.
+watt_rl_capability_reward_lcb gauge Reward lower confidence bound.
+watt_rl_capability_last_proposed_timestamp_seconds gauge Unix time of the last proposal.
+watt_rl_runtime_loaded gauge 1 when the serving runtime has a champion loaded.
+watt_rl_runtime_total_steps counter Decisions stepped by the serving runtime.
+watt_rl_runtime_active_entities gauge Entities with live recurrent state.
+watt_rl_runtime_reloads counter Champion hot reloads.
+watt_rl_runtime_val_score gauge Validation score of the loaded champion.
+watt_rl_drift_max_z gauge Largest feature z-score drift.
+watt_rl_drift_tripped_slots gauge Feature slots past the drift threshold.
+watt_rl_reward_join_rate gauge Share of logged decisions with a joined reward.
+watt_rl_metric gauge Project metric from the latest live observation (label key).
+watt_rl_check_status gauge Health check: 0 ok, 1 warn, 2 fail, -1 skip (label check).";
 
 /// Prometheus text exposition for `GET /metrics` (VictoriaMetrics scrapes it).
 ///
@@ -2145,301 +2029,112 @@ fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], v: f64) {
 #[must_use]
 pub fn render_metrics(views: &[ProjectView]) -> String {
     let mut out = String::with_capacity(512 + views.len() * 1024);
-    let help: &[(&str, &str, &str)] = &[
-        (
-            "watt_rl_project_elo",
-            "gauge",
-            "Chain-linked project Elo of the current generation.",
-        ),
-        (
-            "watt_rl_champion_generation",
-            "gauge",
-            "Current champion generation.",
-        ),
-        (
-            "watt_rl_ledger_rows_total",
-            "counter",
-            "Experiment ledger rows (one per judged head per job).",
-        ),
-        (
-            "watt_rl_runs_total",
-            "counter",
-            "Distinct training jobs in the ledger.",
-        ),
-        (
-            "watt_rl_promotions_total",
-            "counter",
-            "Promoted experiment rows in the ledger.",
-        ),
-        (
-            "watt_rl_serving_generation",
-            "gauge",
-            "Generation production actually loaded.",
-        ),
-        (
-            "watt_rl_champion_installed_timestamp_seconds",
-            "gauge",
-            "Unix time production last loaded a champion.",
-        ),
-        (
-            "watt_rl_last_eval_timestamp_seconds",
-            "gauge",
-            "Unix time of the last eval report.",
-        ),
-        (
-            "watt_rl_capability_elo",
-            "gauge",
-            "Chained Elo of the capability's champion.",
-        ),
-        (
-            "watt_rl_capability_lockbox_score",
-            "gauge",
-            "Champion lockbox score.",
-        ),
-        (
-            "watt_rl_capability_live_baseline",
-            "gauge",
-            "Shipping decision path on the same lockbox.",
-        ),
-        (
-            "watt_rl_capability_beats_live_path",
-            "gauge",
-            "1 when the champion beats the live path.",
-        ),
-        (
-            "watt_rl_capability_recent_proposals",
-            "gauge",
-            "Proposals in the latest observation window.",
-        ),
-        (
-            "watt_rl_capability_armed",
-            "gauge",
-            "1 when the capability's write flag is armed.",
-        ),
-        (
-            "watt_rl_capability_arm_ready",
-            "gauge",
-            "1 when outcomes clear the arm-readiness gate.",
-        ),
-        (
-            "watt_rl_capability_outcomes",
-            "gauge",
-            "Resolved proposal outcomes.",
-        ),
-        (
-            "watt_rl_capability_mean_reward",
-            "gauge",
-            "Mean observed reward.",
-        ),
-        (
-            "watt_rl_capability_reward_lcb",
-            "gauge",
-            "Reward lower confidence bound.",
-        ),
-        (
-            "watt_rl_capability_last_proposed_timestamp_seconds",
-            "gauge",
-            "Unix time of the last proposal.",
-        ),
-        (
-            "watt_rl_runtime_loaded",
-            "gauge",
-            "1 when the serving runtime has a champion loaded.",
-        ),
-        (
-            "watt_rl_runtime_total_steps",
-            "counter",
-            "Decisions stepped by the serving runtime.",
-        ),
-        (
-            "watt_rl_runtime_active_entities",
-            "gauge",
-            "Entities with live recurrent state.",
-        ),
-        (
-            "watt_rl_runtime_reloads",
-            "counter",
-            "Champion hot reloads.",
-        ),
-        (
-            "watt_rl_runtime_val_score",
-            "gauge",
-            "Validation score of the loaded champion.",
-        ),
-        (
-            "watt_rl_drift_max_z",
-            "gauge",
-            "Largest feature z-score drift.",
-        ),
-        (
-            "watt_rl_drift_tripped_slots",
-            "gauge",
-            "Feature slots past the drift threshold.",
-        ),
-        (
-            "watt_rl_reward_join_rate",
-            "gauge",
-            "Share of logged decisions with a joined reward.",
-        ),
-        (
-            "watt_rl_metric",
-            "gauge",
-            "Project metric from the latest live observation (label key).",
-        ),
-        (
-            "watt_rl_check_status",
-            "gauge",
-            "Health check: 0 ok, 1 warn, 2 fail, -1 skip (label check).",
-        ),
-    ];
-    for (name, ty, text) in help {
+    for (name, rest) in METRICS_HELP.lines().filter_map(|l| l.split_once(' ')) {
+        let (ty, text) = rest.split_once(' ').unwrap_or_default();
         let _ = writeln!(out, "# HELP {name} {text}\n# TYPE {name} {ty}");
     }
+    let mut s = |name: &str, l: &[(&str, &str)], v: Option<f64>| sample(&mut out, name, l, v);
+    let b = |x: bool| Some(if x { 1.0 } else { 0.0 });
+    let secs = |ms: i64| ms as f64 / 1000.0;
     for v in views {
         let pm = [("project", v.project.as_str()), ("model", v.model.as_str())];
-        if let Some(e) = v.elo {
-            sample(&mut out, "watt_rl_project_elo", &pm, e);
-        }
-        sample(
-            &mut out,
+        s("watt_rl_project_elo", &pm, v.elo);
+        s(
             "watt_rl_champion_generation",
             &pm,
-            v.generation as f64,
+            Some(v.generation as f64),
         );
-        sample(
-            &mut out,
-            "watt_rl_ledger_rows_total",
+        s("watt_rl_ledger_rows_total", &pm, Some(v.experiments as f64));
+        s("watt_rl_runs_total", &pm, v.runs.map(|n| n as f64));
+        s("watt_rl_promotions_total", &pm, Some(v.promoted as f64));
+        s(
+            "watt_rl_serving_generation",
             &pm,
-            v.experiments as f64,
+            v.serving_generation.map(|g| g as f64),
         );
-        if let Some(n) = v.runs {
-            sample(&mut out, "watt_rl_runs_total", &pm, n as f64);
-        }
-        sample(&mut out, "watt_rl_promotions_total", &pm, v.promoted as f64);
-        if let Some(g) = v.serving_generation {
-            sample(&mut out, "watt_rl_serving_generation", &pm, g as f64);
-        }
-        if let Some(ts) = v.champion_installed_ms {
-            sample(
-                &mut out,
-                "watt_rl_champion_installed_timestamp_seconds",
-                &pm,
-                ts as f64 / 1000.0,
-            );
-        }
-        if let Some(ts) = v.last_eval_ms {
-            sample(
-                &mut out,
-                "watt_rl_last_eval_timestamp_seconds",
-                &pm,
-                ts as f64 / 1000.0,
-            );
-        }
+        let installed = v.champion_installed_ms.map(secs);
+        s(
+            "watt_rl_champion_installed_timestamp_seconds",
+            &pm,
+            installed,
+        );
+        s(
+            "watt_rl_last_eval_timestamp_seconds",
+            &pm,
+            v.last_eval_ms.map(secs),
+        );
         if let Some(rt) = &v.runtime {
-            sample(
-                &mut out,
-                "watt_rl_runtime_loaded",
-                &pm,
-                if rt.loaded { 1.0 } else { 0.0 },
-            );
-            sample(
-                &mut out,
+            s("watt_rl_runtime_loaded", &pm, b(rt.loaded));
+            s(
                 "watt_rl_runtime_total_steps",
                 &pm,
-                rt.total_steps as f64,
+                Some(rt.total_steps as f64),
             );
-            sample(
-                &mut out,
+            s(
                 "watt_rl_runtime_active_entities",
                 &pm,
-                rt.active_entities as f64,
+                Some(rt.active_entities as f64),
             );
-            sample(&mut out, "watt_rl_runtime_reloads", &pm, rt.reloads as f64);
-            if let Some(s) = rt.val_score {
-                sample(&mut out, "watt_rl_runtime_val_score", &pm, s);
-            }
+            s("watt_rl_runtime_reloads", &pm, Some(rt.reloads as f64));
+            s("watt_rl_runtime_val_score", &pm, rt.val_score);
             if let Some(d) = &rt.drift {
-                sample(&mut out, "watt_rl_drift_max_z", &pm, d.max_z_score);
-                sample(
-                    &mut out,
-                    "watt_rl_drift_tripped_slots",
-                    &pm,
-                    f64::from(d.tripped_mask.count_ones()),
-                );
+                let tripped = f64::from(d.tripped_mask.count_ones());
+                s("watt_rl_drift_max_z", &pm, Some(d.max_z_score));
+                s("watt_rl_drift_tripped_slots", &pm, Some(tripped));
             }
-            if let Some(j) = &rt.reward_join {
-                sample(&mut out, "watt_rl_reward_join_rate", &pm, j.joined_rate);
-            }
+            let join = rt.reward_join.as_ref().map(|j| j.joined_rate);
+            s("watt_rl_reward_join_rate", &pm, join);
         }
         for m in &v.metrics {
-            let l = [
-                ("project", v.project.as_str()),
-                ("model", v.model.as_str()),
-                ("key", m.key.as_str()),
-            ];
-            sample(&mut out, "watt_rl_metric", &l, m.value);
+            s(
+                "watt_rl_metric",
+                &[pm[0], pm[1], ("key", &m.key)],
+                Some(m.value),
+            );
         }
         for c in &v.checks {
-            let l = [
-                ("project", v.project.as_str()),
-                ("model", v.model.as_str()),
-                ("check", c.name.as_str()),
-            ];
             let code = match c.status {
                 HealthStatus::Ok => 0.0,
                 HealthStatus::Warn => 1.0,
                 HealthStatus::Fail => 2.0,
                 HealthStatus::Skip => -1.0,
             };
-            sample(&mut out, "watt_rl_check_status", &l, code);
+            s(
+                "watt_rl_check_status",
+                &[pm[0], pm[1], ("check", &c.name)],
+                Some(code),
+            );
         }
         for c in &v.capabilities {
-            let l = [
-                ("project", v.project.as_str()),
-                ("model", v.model.as_str()),
-                ("capability", c.id.as_str()),
-            ];
-            let b = |x: bool| if x { 1.0 } else { 0.0 };
-            if let Some(e) = c.chained_elo {
-                sample(&mut out, "watt_rl_capability_elo", &l, e);
-            }
-            if let Some(s) = c.lockbox_score {
-                sample(&mut out, "watt_rl_capability_lockbox_score", &l, s);
-            }
-            if let Some(s) = c.live_baseline {
-                sample(&mut out, "watt_rl_capability_live_baseline", &l, s);
-            }
-            if let Some(x) = c.beats_live_path {
-                sample(&mut out, "watt_rl_capability_beats_live_path", &l, b(x));
-            }
-            sample(&mut out, "watt_rl_capability_armed", &l, b(c.armed));
-            sample(
-                &mut out,
+            let l = [pm[0], pm[1], ("capability", c.id.as_str())];
+            s("watt_rl_capability_elo", &l, c.chained_elo);
+            s("watt_rl_capability_lockbox_score", &l, c.lockbox_score);
+            s("watt_rl_capability_live_baseline", &l, c.live_baseline);
+            s(
+                "watt_rl_capability_beats_live_path",
+                &l,
+                c.beats_live_path.and_then(b),
+            );
+            s("watt_rl_capability_armed", &l, b(c.armed));
+            s(
                 "watt_rl_capability_recent_proposals",
                 &l,
-                c.recent_proposals as f64,
+                Some(c.recent_proposals as f64),
             );
-            sample(&mut out, "watt_rl_capability_arm_ready", &l, b(c.arm_ready));
-            sample(
-                &mut out,
+            s("watt_rl_capability_arm_ready", &l, b(c.arm_ready));
+            s(
                 "watt_rl_capability_outcomes",
                 &l,
-                c.outcome_count as f64,
+                Some(c.outcome_count as f64),
             );
-            if let Some(r) = c.mean_reward {
-                sample(&mut out, "watt_rl_capability_mean_reward", &l, r);
-            }
-            if let Some(r) = c.reward_lcb {
-                sample(&mut out, "watt_rl_capability_reward_lcb", &l, r);
-            }
-            if c.last_proposed_ms > 0 {
-                sample(
-                    &mut out,
-                    "watt_rl_capability_last_proposed_timestamp_seconds",
-                    &l,
-                    c.last_proposed_ms as f64 / 1000.0,
-                );
-            }
+            s("watt_rl_capability_mean_reward", &l, c.mean_reward);
+            s("watt_rl_capability_reward_lcb", &l, c.reward_lcb);
+            let last = (c.last_proposed_ms > 0).then(|| c.last_proposed_ms as f64 / 1000.0);
+            s(
+                "watt_rl_capability_last_proposed_timestamp_seconds",
+                &l,
+                last,
+            );
         }
     }
     out
