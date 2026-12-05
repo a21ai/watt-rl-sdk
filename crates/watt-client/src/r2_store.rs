@@ -50,16 +50,8 @@ impl ContentStore {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(std::time::Duration::from_secs(15))
                 .timeout_read(std::time::Duration::from_secs(600))
+                .user_agent(crate::auth::USER_AGENT)
                 .build(),
-            cache: default_cache(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_agent(r2: R2Config, agent: ureq::Agent) -> Self {
-        Self {
-            r2,
-            agent,
             cache: default_cache(),
         }
     }
@@ -80,9 +72,7 @@ impl ContentStore {
         let sha256 = sha256_hex(bytes);
         let key = blob_key(&sha256);
         let len = bytes.len() as u64;
-        if !self.r2.head_object_matches(&self.agent, &key, len) {
-            self.r2.put_object(&self.agent, &key, bytes)?;
-        }
+        self.put_object(&key, bytes)?;
         Ok(ArtifactRef {
             bucket: None,
             key,
@@ -127,28 +117,27 @@ impl ContentStore {
     }
 
     fn get_raw(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let url = self.r2.presign_url("GET", key, 900);
-        match self.agent.get(&url).call() {
-            Ok(resp) => {
-                let mut out = Vec::new();
-                resp.into_reader()
-                    .take(MAX_OBJECT_BYTES + 1)
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("R2 GET {key}: read: {e}"))?;
-                if out.len() as u64 > MAX_OBJECT_BYTES {
-                    return Err(format!(
-                        "R2 GET {key}: larger than {MAX_OBJECT_BYTES} bytes"
-                    ));
+        const GET_BACKOFF_MS: [u64; 3] = [200, 600, 1500];
+        crate::dataset::with_retry(&format!("R2 GET {key}"), &GET_BACKOFF_MS, || {
+            let url = self.r2.presign_url("GET", key, 900);
+            match self.agent.get(&url).call() {
+                Ok(resp) => {
+                    let mut out = Vec::new();
+                    resp.into_reader()
+                        .take(MAX_OBJECT_BYTES + 1)
+                        .read_to_end(&mut out)
+                        .map_err(|e| format!("R2 GET {key}: read: {e}"))?;
+                    if out.len() as u64 > MAX_OBJECT_BYTES {
+                        return Err(format!(
+                            "R2 GET {key}: larger than {MAX_OBJECT_BYTES} bytes"
+                        ));
+                    }
+                    Ok(Ok(Some(out)))
                 }
-                Ok(Some(out))
+                Err(ureq::Error::Status(404, _)) => Ok(Ok(None)),
+                Err(e) => Ok(Err(e)),
             }
-            Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(ureq::Error::Status(code, resp)) => Err(format!(
-                "R2 GET {key}: HTTP {code}: {}",
-                resp.into_string().unwrap_or_default()
-            )),
-            Err(e) => Err(format!("R2 GET {key}: {e}")),
-        }
+        })
     }
 
     /// Download an artifact and verify its size and SHA-256.
@@ -204,17 +193,6 @@ impl ContentStore {
     ) -> Result<(LockboxManifest, ArtifactRef), String> {
         let sealed = self.seal_lockbox_inner(project, capability, shard_paths, split_def)?;
         if remove_local {
-            for sh in &sealed.0.shards {
-                if !self
-                    .r2
-                    .head_object_matches(&self.agent, &sh.artifact.key, sh.artifact.bytes)
-                {
-                    return Err(format!(
-                        "sealed shard `{}` not confirmed in R2; keeping local copies",
-                        sh.name
-                    ));
-                }
-            }
             for p in shard_paths {
                 fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
             }

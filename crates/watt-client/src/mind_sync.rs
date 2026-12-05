@@ -56,7 +56,9 @@ pub fn watch_champion(
                 now,
             );
             let mut art = manifest.artifact_ref(None);
-            art.key = format!("{project}/{}", art.key);
+            if manifest.blob_key.is_none() {
+                art.key = format!("{project}/{}", art.key);
+            }
             ev.artifact = Some(art);
             ev.previous_generation = prev.as_ref().map(|(g, _)| *g);
             ev.previous_sha256 = prev.as_ref().map(|(_, s)| s.clone());

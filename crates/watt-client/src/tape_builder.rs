@@ -111,50 +111,11 @@ impl BuiltTape {
         format!("{}-{}", self.project, self.model).to_ascii_lowercase()
     }
 
-    /// Build the tape of `events` (in stream order) under `dir`, replacing earlier shards.
+    /// Build the tape of `events` plus `global` events under `dir`, extending the split for
+    /// power using `spec_for(emb_dim)`. Returns `(spec, tape)`.
     ///
     /// # Errors
-    /// No events, I/O, or too few days to split.
-    pub fn build<'a, E: Event + 'a>(
-        project: &str,
-        model: &str,
-        events: impl IntoIterator<Item = &'a E>,
-        dir: &Path,
-    ) -> Result<Self, String> {
-        Self::build_with_global(project, model, events, std::iter::empty(), dir)
-    }
-
-    /// [`Self::build`] plus `global` events: the project-wide stream (market ticks, fleet
-    /// state), written with the `GLOBAL` flag and `tenant_id` 0. The tape is in time order
-    /// (stable: each entity's stream order is kept, and at the same millisecond an entity event
-    /// precedes a global one, so a context event never leaks into an earlier decision).
-    /// `#[watt(group)]` ids are written as `HAS_GROUP`.
-    ///
-    /// # Errors
-    /// No (entity) events, I/O, or too few days to split.
-    pub fn build_with_global<'a, E: Event + 'a>(
-        project: &str,
-        model: &str,
-        events: impl IntoIterator<Item = &'a E>,
-        global: impl IntoIterator<Item = &'a E>,
-        dir: &Path,
-    ) -> Result<Self, String> {
-        Self::build_inner(
-            project,
-            model,
-            events,
-            global,
-            dir,
-            None::<fn(usize) -> Result<ProjectSpec, String>>,
-        )
-        .map(|(t, _)| t)
-    }
-
-    /// [`Self::build_with_global`] with the split extended for power (module docs, step 2):
-    /// `spec_for(emb_dim)` gives the project spec whose labels decide it. Returns the spec too.
-    ///
-    /// # Errors
-    /// As [`Self::build_with_global`], or an invalid spec.
+    /// No events, I/O, too few shards to split, or an invalid spec.
     pub fn build_powered<'a, E: Event + 'a>(
         project: &str,
         model: &str,
@@ -260,7 +221,8 @@ impl BuiltTape {
             || watt_rl_sdk::event::schema_of::<E>(emb_dim).schema_hash,
             |s| s.events.schema_hash.clone(),
         );
-        let schema_hash = u64::from_str_radix(&schema_hash, 16).unwrap_or(0);
+        let schema_hash = u64::from_str_radix(&schema_hash, 16)
+            .map_err(|e| format!("invalid schema_hash `{schema_hash}`: {e}"))?;
         let mut per_day: BTreeMap<i64, u64> = BTreeMap::new();
         // Each written event's bucket, in tape order.
         let mut bucket_of: Vec<i64> = Vec::with_capacity(order.len());
@@ -394,11 +356,12 @@ impl BuiltTape {
                 let name = p
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or_default()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?
                     .to_string();
-                FilePartitionRef::sealed(name, p)
+                Ok(FilePartitionRef::sealed(name, p))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let report = publisher.sync_file_partitions(&self.r2_name(), SCRUB_POLICY, &parts)?;
         let manifest_json = serde_json::to_vec(&report.manifest)
             .map_err(|e| format!("serialize dataset manifest: {e}"))?;
@@ -462,7 +425,8 @@ impl DupeKey {
         k.clear();
         k.push(u8::from(global));
         k.extend_from_slice(&entity.to_le_bytes());
-        k.extend_from_slice(&group.map_or(0, |g| g ^ 1).to_le_bytes());
+        k.push(u8::from(group.is_some()));
+        k.extend_from_slice(&group.unwrap_or(0).to_le_bytes());
         k.extend_from_slice(&kind.to_le_bytes());
         k.extend_from_slice(&ts_ms.to_le_bytes());
         for f in slot {

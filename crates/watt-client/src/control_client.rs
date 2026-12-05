@@ -44,7 +44,7 @@ impl WattControlClient {
     #[must_use]
     pub fn new(cfg: &WattConfig) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(cfg.timeout).build(),
+            agent: cfg.agent(),
             base_url: cfg.base_url.clone(),
             auth_header: format!("Bearer {}", cfg.api_key),
             spool_dir: crate::auth::local_state_dir().join("spool"),
@@ -241,7 +241,7 @@ impl WattControlClient {
         let mut url = format!("{}{path}", self.base_url);
         if let Some(m) = model {
             url.push_str("?model=");
-            url.push_str(m);
+            crate::dataset::push_pct_encoded(&mut url, m);
         }
         match self
             .agent
@@ -257,11 +257,7 @@ impl WattControlClient {
                     .map_err(|e| format!("GET {url}: read: {e}"))
             }
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(ureq::Error::Status(code, resp)) => Err(format!(
-                "GET {url}: HTTP {code}: {}",
-                resp.into_string().unwrap_or_default()
-            )),
-            Err(e) => Err(format!("GET {url}: {e}")),
+            Err(e) => Err(crate::auth::format_ureq_error(&format!("GET {url}"), e)),
         }
     }
 

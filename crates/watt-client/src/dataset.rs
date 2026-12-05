@@ -1262,7 +1262,12 @@ impl DatasetCache {
     /// Rejects sealed lockbox files so they can never be uploaded to shared buckets.
     pub fn validate_shard_name(name: &str) -> Result<(), String> {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("lockbox") || name.contains("..") || name.starts_with('/') {
+        if name.is_empty()
+            || lower.contains("lockbox")
+            || name.contains("..")
+            || name.starts_with('/')
+            || name.contains('\\')
+        {
             return Err(format!(
                 "refusing shard `{name}`: sealed lockbox or unsafe path is not allowed in shared datasets"
             ));

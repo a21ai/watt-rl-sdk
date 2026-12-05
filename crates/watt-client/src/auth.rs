@@ -6,10 +6,9 @@ use std::time::Duration;
 /// Default Watt Mission Control base URL.
 pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
 /// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
-pub const USER_AGENT: &str = "watt-client/0.9.5 (area21.io)";
+pub const USER_AGENT: &str = concat!("watt-client/", env!("CARGO_PKG_VERSION"), " (area21.io)");
 
-/// Local Watt state directory (`AREA21_LINEAGE_DIR` if set, else `~/.area21/lineage`): holds
-/// the control-plane spool.
+/// Local Watt state directory (`AREA21_LINEAGE_DIR` if set, else `~/.area21/lineage`).
 #[must_use]
 pub fn local_state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AREA21_LINEAGE_DIR") {
@@ -17,14 +16,10 @@ pub fn local_state_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     home.join(".area21").join("lineage")
 }
 
-/// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename` (creating
-/// parent directories if needed). Never leaves half-written files on disk.
 /// Wall-clock milliseconds since the Unix epoch (`0` before 1970).
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -38,6 +33,8 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// Atomically write `bytes` to `path` via a sibling temporary file + `fs::rename` (creating
+/// parent directories if needed). Never leaves half-written files on disk.
 pub(crate) fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -159,7 +156,10 @@ impl WattConfig {
     #[must_use]
     pub fn agent(&self) -> ureq::Agent {
         let ua = match &self.service_name {
-            Some(svc) if !svc.is_empty() => format!("watt-client/0.9.5 ({svc}; area21.io)"),
+            Some(svc) if !svc.is_empty() => format!(
+                "watt-client/{} ({svc}; area21.io)",
+                env!("CARGO_PKG_VERSION")
+            ),
             _ => USER_AGENT.to_string(),
         };
         ureq::AgentBuilder::new()
@@ -176,35 +176,23 @@ fn env_key(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn read_key_env_file(var: &str) -> Option<String> {
-    let path = std::env::var(var).ok()?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let text = std::fs::read_to_string(trimmed).ok()?;
-    let key = text.trim();
-    if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
-    }
+    let path = env_key(var)?;
+    read_trimmed(std::path::Path::new(&path))
 }
 
 fn read_key_file(service_name: Option<&str>) -> Option<String> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
+    let home = std::env::var("HOME").ok()?;
     let dir = PathBuf::from(home).join(".config").join("watt");
     let candidate = match service_name {
         Some(svc) => dir.join(format!("{svc}.key")),
         None => dir.join("api.key"),
     };
-    let text = std::fs::read_to_string(candidate).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    read_trimmed(&candidate)
 }
