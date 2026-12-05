@@ -220,10 +220,10 @@ pub struct Run {
     pub lr: Option<f64>,
     pub epochs: Option<u32>,
     pub gpu_minutes: Option<f64>,
-    /// On a `Promoted` event, the chained Intelligence-Elo the promotion gained: the row's
-    /// `intelligence_elo` minus the same capability's previous live promotion (0 for the first
-    /// and for corrected promotions), the units of `heuristic_elo_gain` (one implementation:
-    /// [`watt_rl_sdk::planner::chained_elo_gains`]). `None` on every other event.
+    /// On a `Promoted` event, the Elo the promotion gained: its chain lift in the project
+    /// view's fold (0 for a capability's first and for corrected promotions), the units of
+    /// `heuristic_elo_gain` (one implementation:
+    /// [`watt_rl_sdk::schema::view::promotion_lifts`]). `None` on every other event.
     #[watt(target)]
     pub elo_delta: Option<f64>,
     #[watt(target)]

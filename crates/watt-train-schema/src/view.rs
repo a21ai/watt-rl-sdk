@@ -410,6 +410,9 @@ pub(crate) struct Dot<'a> {
     /// After corrections.
     pub verdict: Verdict,
     pub chained_elo: f64,
+    /// A live promotion's chain lift: its capability's chained Elo after it minus before (`0`
+    /// for the capability's first promotion and for every other row).
+    pub lift: f64,
 }
 
 /// [`replay`]'s output.
@@ -489,6 +492,7 @@ pub(crate) fn replay<'a>(
                     let g =
                         group.get_or_insert_with(|| (gen, t, r.arch.clone().unwrap_or_default()));
                     g.1 = g.1.max(t);
+                    let before = h.chain(&r.capability).map(|c| c.chained_elo);
                     promote(&mut h, r, t, offset);
                     let chained_elo = h.chain(&r.capability).map_or(1000.0, |c| c.chained_elo);
                     dots.push(Dot {
@@ -496,6 +500,7 @@ pub(crate) fn replay<'a>(
                         ts_ms: t,
                         verdict,
                         chained_elo,
+                        lift: before.map_or(0.0, |b| chained_elo - b),
                     });
                 } else if let Some(score) = r.score {
                     let line = chain_mean(&h).map_or(0.0, |m| m + offset);
@@ -514,6 +519,7 @@ pub(crate) fn replay<'a>(
                         ts_ms: t,
                         verdict,
                         chained_elo: line + lift.unwrap_or(0.0),
+                        lift: 0.0,
                     });
                 }
             }
@@ -641,6 +647,50 @@ pub(crate) fn is_live_promotion(r: &LedgerRow, demoted: &[DemotedKey]) -> bool {
 /// removed and an offset is re-solved so the project Elo does not move (project Elo = mean of
 /// the chains + offset, offset `0` until a chain is removed); a later new chain enters at the
 /// last point's Elo minus the offset, so neither a drop nor an add moves the project line.
+/// Experiment rows (any order) in time order (stable), each with whether it is a live
+/// (uncorrected) promotion and the Elo it gained: for a live promotion its chain lift from the
+/// fold over the rows in time order ([`replay`]: its capability's chained Elo after it minus before, from the scores, so a
+/// row without an `intelligence_elo` stamp gains what its scores say), `0` for every other row
+/// and a capability's first promotion. The one definition of a run's Elo gain: the planner's
+/// `elo_delta` target (`meta::outcomes_from_rows`, `meta::ledger_runs`).
+#[must_use]
+pub fn promotion_lifts(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
+    // Time order (stable): a ledger listed newest first folds as it was appended.
+    let mut all: Vec<&LedgerRow> = rows.iter().collect();
+    all.sort_by_key(|r| r.ts_ms);
+    let demoted = demoted_keys(&all);
+    let mut lifts: HashMap<*const LedgerRow, f64> = HashMap::new();
+    let mut models: Vec<(&str, &str)> = all
+        .iter()
+        .map(|r| (r.project.as_str(), r.model.as_str()))
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    for (project, model) in models {
+        let mine: Vec<&LedgerRow> = all
+            .iter()
+            .copied()
+            .filter(|r| r.project == project && r.model == model)
+            .collect();
+        let ts: Vec<i64> = mine.iter().map(|r| r.ts_ms).collect();
+        for d in replay(project, model, &mine, &ts).dots {
+            lifts.insert(std::ptr::from_ref(d.row), d.lift);
+        }
+    }
+    all.into_iter()
+        .filter(|r| r.kind == LedgerKind::Experiment)
+        .map(|r| {
+            let live = is_live_promotion(r, &demoted);
+            let lift = if live {
+                lifts.get(&std::ptr::from_ref(r)).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            (r, live, lift)
+        })
+        .collect()
+}
+
 #[must_use]
 pub fn elo_history(project: &str, model: &str, rows: &[LedgerRow]) -> EloHistory {
     let mine = of(project, model, rows);

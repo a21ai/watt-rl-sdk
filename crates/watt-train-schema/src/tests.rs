@@ -1628,11 +1628,15 @@ mod plan {
         };
         let mut no_job = row("x", "promoted", 1, Verdict::Rejected, None);
         no_job.job_spec = None;
+        // `b` beats `a` on its lockbox (0.7 vs the incumbent rescored at 0.6) and carries no
+        // `intelligence_elo` stamp: its gain is the fold's chain lift, not 0.
+        let mut b = row("b", "promoted", 20, Verdict::Promoted, None);
+        (b.score, b.incumbent_score) = (Some(0.7), Some(0.6));
         let rows = vec![
             no_job,
             row("a", "promoted", 10, Verdict::Promoted, Some(1067.0)),
             row("a", "elo_gain", 11, Verdict::Rejected, None),
-            row("b", "promoted", 20, Verdict::Promoted, Some(1080.5)),
+            b,
             row("c", "promoted", 30, Verdict::Rejected, None),
         ];
         let o = outcomes_from_rows(&rows);
@@ -1640,10 +1644,21 @@ mod plan {
             .iter()
             .map(|x| (x.run_id.as_str(), x.beat, x.elo_delta))
             .collect();
+        let lifts = crate::view::promotion_lifts(&rows);
+        let lift_b = lifts.iter().find(|(r, _, _)| r.ts_ms == 20).unwrap().2;
+        assert!(lift_b > 0.0, "{lift_b}");
+        // The planner's target is the view's chain lift per promotion: `a` is the capability's
+        // first (0), `b` the unstamped lift.
         assert_eq!(
             got,
-            [("a", true, 0.0), ("b", true, 13.5), ("c", false, 0.0)]
+            [("a", true, 0.0), ("b", true, lift_b), ("c", false, 0.0)]
         );
+        // The lift is the chain's own step: the chain after `b` minus after `a`.
+        let at = |n: usize| {
+            let h = crate::view::elo_history("watt-meta", "Meta", &rows[..n]);
+            h.chain("promoted").unwrap().chained_elo
+        };
+        assert!((at(4) - at(3) - lift_b).abs() < 1e-9);
         assert_eq!(o[0].gpu_minutes, 3.0);
         // Backfilled rows carry only an arch label.
         let mut backfill = row("old", "promoted", 40, Verdict::Rejected, None);

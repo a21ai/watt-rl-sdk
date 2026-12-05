@@ -14,8 +14,7 @@
 //!   `score = P(beat) · E[gain | beat] / max(GPU minutes, 1)`.
 
 use crate::control::{
-    DatasetEvent, Direction, LedgerKind, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent,
-    RunPhase,
+    DatasetEvent, Direction, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent, RunPhase,
 };
 use crate::field::wire_object;
 use crate::TrainJobSpec;
@@ -214,9 +213,9 @@ pub struct LedgerRun<'a> {
     /// `score` minus the re-scored incumbent (else `baseline`), positive = better: the lockbox
     /// score gain, not Elo.
     pub gain: Option<f64>,
-    /// Chained Intelligence-Elo gained by this row ([`chained_elo_gains`], the units of
-    /// [`outcomes_from_rows`] and the heuristic's `expected_elo_gain`): its `intelligence_elo`
-    /// minus the same capability's previous live promotion when it is a live promotion, else 0.
+    /// Elo gained by this row ([`crate::view::promotion_lifts`], the units of
+    /// [`outcomes_from_rows`] and the heuristic's `expected_elo_gain`): a live promotion's chain
+    /// lift in the project view's fold, else 0.
     pub elo_gain: f64,
 }
 
@@ -225,7 +224,7 @@ pub struct LedgerRun<'a> {
 #[must_use]
 pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
     let mut last: Vec<(String, ConfigFeatures)> = Vec::new();
-    chained_elo_gains(rows)
+    crate::view::promotion_lifts(rows)
         .into_iter()
         .map(|(row, _, elo_gain)| {
             let model = format!("{}/{}", row.project, row.model);
@@ -311,52 +310,15 @@ pub fn outcomes_from_events(
         .collect()
 }
 
-/// Experiment rows (any order) in time order (stable), each with whether it is a live
-/// (uncorrected) promotion and the chained Intelligence-Elo it gained: its `intelligence_elo`
-/// minus the same `<project>/<model>/<capability>`'s previous live promotion (0 for the first,
-/// for rows that are not live promotions, and for rows without `intelligence_elo`). The one
-/// definition of a run's Elo gain: [`outcomes_from_rows`] sums it per job, [`ledger_runs`]
-/// carries it per row (`watt::ledger`'s `elo_delta`).
-#[must_use]
-pub fn chained_elo_gains(rows: &[LedgerRow]) -> Vec<(&LedgerRow, bool, f64)> {
-    let demoted = crate::control::demoted_keys(&rows.iter().collect::<Vec<_>>());
-    let mut sorted: Vec<&LedgerRow> = rows
-        .iter()
-        .filter(|r| r.kind == LedgerKind::Experiment)
-        .collect();
-    sorted.sort_by_key(|r| r.ts_ms);
-    let mut last_elo: Vec<(String, f64)> = Vec::new();
-    sorted
-        .into_iter()
-        .map(|r| {
-            let live = crate::control::is_live_promotion(r, &demoted);
-            let delta = match (live, r.intelligence_elo) {
-                (true, Some(e)) => {
-                    let key = format!("{}/{}/{}", r.project, r.model, r.capability);
-                    let prev = last_elo.iter_mut().find(|(k, _)| *k == key);
-                    let d = prev.as_ref().map_or(0.0, |(_, p)| e - *p);
-                    match prev {
-                        Some(slot) => slot.1 = e,
-                        None => last_elo.push((key, e)),
-                    }
-                    d
-                }
-                _ => 0.0,
-            };
-            (r, live, delta)
-        })
-        .collect()
-}
-
 /// [`ExperimentOutcome`]s from Mission Control's own ledger rows (experiment rows with a
 /// `job_spec`), one per job: `beat` when any of the job's rows is a live (uncorrected)
-/// promotion, `elo_delta` the sum over those rows of `intelligence_elo` minus the same
-/// capability's previous live promotion (0 for the first), `gpu_minutes` from the rows.
+/// promotion, `elo_delta` the sum over those rows of their chain lifts
+/// ([`crate::view::promotion_lifts`]), `gpu_minutes` from the rows.
 /// Rows without a parseable `job_spec` are skipped. Order: the job's first row in time.
 #[must_use]
 pub fn outcomes_from_rows(rows: &[LedgerRow]) -> Vec<ExperimentOutcome> {
     let mut out: Vec<ExperimentOutcome> = Vec::new();
-    for (r, live, delta) in chained_elo_gains(rows) {
+    for (r, live, delta) in crate::view::promotion_lifts(rows) {
         // The job when recorded; else the arch label backfilled rows carry
         // (`mingru-h384-l3-loops2`).
         let features = r

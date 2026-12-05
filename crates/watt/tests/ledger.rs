@@ -405,7 +405,8 @@ fn one_run_per_job() {
         // First promotions: chained gain 0.
         row("j0", "a", 0, Verdict::Promoted, 0.8, Some(1000.0)),
         row("j0", "b", 0, Verdict::Promoted, 0.8, Some(1000.0)),
-        // Head `b` lands later and loses: the job holds no beat, but `a` promoted (+10).
+        // Head `b` lands later and loses: the job holds no beat, but `a` promoted: +20, its
+        // chain lift from the scores (0.8 over the incumbent's 0.7), whatever the stamp says.
         row("j1", "a", 10, Verdict::Promoted, 0.8, Some(1010.0)),
         row("j1", "b", 12, Verdict::Rejected, 0.6, Some(990.0)),
         // Both heads win, neither promotes: Held, beats.
@@ -467,7 +468,12 @@ fn one_run_per_job() {
         let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
         assert_eq!(e.elo_delta, Some(o.elo_delta), "{job}");
     }
-    assert_eq!(ev[7].elo_delta, Some(10.0));
+    assert_eq!(ev[7].elo_delta, Some(20.0));
+    let lift = watt_rl_sdk::schema::view::promotion_lifts(&rows)
+        .into_iter()
+        .find(|(r, _, _)| r.job_id.as_deref() == Some("j1") && r.capability == "a")
+        .map(|(_, _, l)| l);
+    assert_eq!(lift, Some(20.0));
     assert_eq!((ev[7].score, ev[11].score), (Some(0.8), Some(0.75)));
     // Labels: per job (the spec of the same project over the synthetic ledger).
     let dir = tmp("per_job");
@@ -497,13 +503,13 @@ fn one_run_per_job() {
             Some(0.0)
         ]
     );
-    // The encoded slot rounds 10 to 10.000001.
+    // The encoded slot rounds the f32 gain; compare at 1e-3.
     let gain: Vec<Option<f32>> = at_started(1)
         .iter()
         .map(|g| g.map(|g| (g * 1e3).round() / 1e3))
         .collect();
     let zero = Some(0.0);
-    assert_eq!(gain, [zero, Some(10.0), zero, zero, zero, zero, zero]);
+    assert_eq!(gain, [zero, Some(20.0), zero, zero, zero, zero, zero]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

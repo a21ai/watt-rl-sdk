@@ -1791,7 +1791,6 @@ pub fn parse_ledger_rows(text: &str) -> Result<Vec<LedgerRow>, SchemaError> {
     Ok(rows)
 }
 
-pub(crate) use crate::view::{demoted_keys, is_live_promotion};
 pub use crate::view::{elo_history, incumbents, intelligence_elo};
 
 // ---------------------------------------------------------------------------------------------
