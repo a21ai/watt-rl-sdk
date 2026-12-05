@@ -2202,15 +2202,16 @@ mod cli {
                     thread::sleep(Duration::from_millis(1500));
                     json(200, TRAIN_REPLY)
                 }
-                "accepted" => json(
-                    202,
-                    &format!(r#"{{"request_id":"{id}","status":"submitting"}}"#),
-                ),
                 "busy" => json(
                     409,
-                    &format!(r#"{{"error":"request_id {id} is being submitted"}}"#),
+                    r#"{"ok":false,"error":"this request is being submitted; retry it for its answer"}"#,
                 ),
-                _ => json(200, TRAIN_REPLY),
+                "lane" => json(
+                    409,
+                    r#"{"ok":false,"error":"a sweep is running for toy/Gen"}"#,
+                ),
+                // Mission Control answers a submitted sweep with 202 (final, and replayed).
+                _ => json(202, TRAIN_REPLY),
             }
         }));
         let env = [
@@ -2240,8 +2241,9 @@ mod cli {
         assert_eq!(s.ids[0], s.ids[1]);
         assert_eq!(s.sweeps.len(), 1);
 
-        // Being submitted (202, then a 409 naming the id): waited out, then the reply.
-        state.lock().unwrap().script = vec!["accepted", "busy"];
+        // Being submitted (409 "being submitted", twice): polled with the same id, then the
+        // 202 reply.
+        state.lock().unwrap().script = vec!["busy", "busy"];
         let (ok, out, err) = cli(&train, &env);
         assert!(ok, "{err}");
         assert_eq!(out.trim(), TRAIN_REPLY);
@@ -2249,6 +2251,19 @@ mod cli {
         assert_eq!(s.ids.len(), 3, "{:?}", s.ids);
         assert!(s.ids.iter().all(|i| *i == s.ids[0]));
         assert_eq!(s.sweeps.len(), 1);
+
+        // Any other 409 is final: no poll, the command fails once.
+        state.lock().unwrap().script = vec!["lane"];
+        let (ok, out, err) = cli(&train, &env);
+        assert!(
+            !ok && format!("{out}{err}").contains("already running"),
+            "{out}{err}"
+        );
+        assert_eq!(
+            state.lock().unwrap().ids.len(),
+            1,
+            "a final 409 is not retried"
+        );
     }
 
     /// `train --loop` on a two-model project (#66): the sweep for `--model B` is done once its

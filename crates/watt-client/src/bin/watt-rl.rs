@@ -1629,6 +1629,9 @@ fn train_loop(args: &[String]) -> Result<String, String> {
                 r
             }
             Err(e) if e.contains(": HTTP 409") => {
+                // Final for this id (lane busy, or nothing planned): the next try is a new
+                // submission with a new id.
+                pending_rid = None;
                 if !waiting && !json {
                     say(&format!("{p}: a sweep is running; waiting for it to end"));
                 }
@@ -1776,9 +1779,10 @@ fn request_id() -> String {
 /// `POST /v1/projects/{p}/train{query}` with the operator key and body `{"request_id": rid}`:
 /// Mission Control answers a repeated `rid` with the first submission's reply, so a timeout,
 /// a transport error or a gateway 502/503/504/524 is retried with the same `rid` (3 times;
-/// the POST waits `WATT_TRAIN_TIMEOUT_SECS`, default 120 s). "This `rid` is being submitted"
-/// (HTTP 202, or a 409 naming `request_id` or "being submitted") is waited out, polling with
-/// the same `rid` until the reply arrives (at most 15 min). Any other 409 is a sweep in flight.
+/// the POST waits `WATT_TRAIN_TIMEOUT_SECS`, default 120 s). Any 2xx (Mission Control's 202
+/// included) is the sweep reply, fresh or replayed. A 409 saying "being submitted" (still
+/// planning) is polled with the same `rid` (at most 15 min); any other 409 is final: the lane is
+/// busy, or the plan was refused or empty.
 fn start_sweep(cmd: &str, p: &str, query: &str, rid: &str) -> Result<String, String> {
     let path = format!("/v1/projects/{p}/train{query}");
     let body = format!("{{\"request_id\":{}}}", js(rid));
@@ -1791,11 +1795,9 @@ fn start_sweep(cmd: &str, p: &str, query: &str, rid: &str) -> Result<String, Str
     let (mut lost, mut wait) = (0u32, 1u64);
     loop {
         let in_progress = match http_status("POST", &path, Some(&body), Some(cmd), Some(timeout)) {
-            Ok((202, _)) => true,
             Ok((_, reply)) => return Ok(reply),
             Err(e) if e.contains(": HTTP 409") => {
-                let low = e.to_ascii_lowercase();
-                if !(low.contains("request_id") || low.contains("being submitted")) {
+                if !e.to_ascii_lowercase().contains("being submitted") {
                     return Err(format!(
                         "a sweep is already running for {p}: follow it with `watt-rl runs {p}` ({e})"
                     ));
