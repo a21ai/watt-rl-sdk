@@ -18,7 +18,7 @@ use watt_rl_sdk::schema::json::{self, Value};
 use watt_rl_sdk::schema::outcome::{label_warning, EventAccess, Query, ValueType};
 use watt_rl_sdk::schema::score::{CompiledSpec, HeadLabels, SlotEvent, TapeEvent};
 use watt_rl_sdk::schema::spec::{
-    top_disagreements, FieldType, JobDisagreements, JobEval, ProjectSpec,
+    top_disagreements, EventSchema, FieldType, JobDisagreements, JobEval, ProjectSpec,
 };
 use watt_rl_sdk::schema::view::{project_view, AbReadout, ProjectView};
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
@@ -197,13 +197,26 @@ fn run(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// `init <project>` / `cartridge new <name>` (`cartridge`) `[--dir D] [--sdk-path P | --sdk-rev
-/// R]`: scaffold a project or a cartridge crate; the files written and the commands to run next.
+/// `init <project>` / `cartridge new <name>`: scaffold a project or a cartridge crate.
 fn scaffold(args: &[String], cartridge: bool) -> Result<String, String> {
     use watt_client::init;
     let name = pos(args, 0)?;
     let dir = opt(args, "--dir").unwrap_or_else(|| name.to_string());
-    let sdk = sdk_source(args)?;
+    // `--sdk-path P` (a checkout's `crates/watt`) or `--sdk-rev R`, else this version's release.
+    let sdk = match (opt(args, "--sdk-path"), opt(args, "--sdk-rev")) {
+        (Some(_), Some(_)) => return Err("give --sdk-path or --sdk-rev, not both".into()),
+        (Some(p), None) => {
+            let abs = std::fs::canonicalize(&p).map_err(|e| format!("--sdk-path {p}: {e}"))?;
+            if !abs.join("Cargo.toml").is_file() {
+                return Err(format!(
+                    "--sdk-path {p}: no Cargo.toml (point it at crates/watt)"
+                ));
+            }
+            init::SdkSource::Path(abs.display().to_string())
+        }
+        (None, Some(r)) => init::SdkSource::Rev(r),
+        (None, None) => init::SdkSource::release(),
+    };
     let path = std::path::Path::new(&dir);
     let lib = init::cartridge_lib(name);
     let (files, next) = if cartridge {
@@ -234,25 +247,6 @@ fn scaffold(args: &[String], cartridge: bool) -> Result<String, String> {
         json_list(files.iter().map(|f| js(f))),
         json_list(next.map(|c| js(&c))),
     ))
-}
-
-/// `--sdk-path P` (a checkout's `crates/watt`) or `--sdk-rev R`, else this version's release.
-fn sdk_source(args: &[String]) -> Result<watt_client::init::SdkSource, String> {
-    use watt_client::init::SdkSource;
-    Ok(match (opt(args, "--sdk-path"), opt(args, "--sdk-rev")) {
-        (Some(_), Some(_)) => return Err("give --sdk-path or --sdk-rev, not both".into()),
-        (Some(p), None) => {
-            let abs = std::fs::canonicalize(&p).map_err(|e| format!("--sdk-path {p}: {e}"))?;
-            if !abs.join("Cargo.toml").is_file() {
-                return Err(format!(
-                    "--sdk-path {p}: no Cargo.toml (point it at crates/watt)"
-                ));
-            }
-            SdkSource::Path(abs.display().to_string())
-        }
-        (None, Some(r)) => SdkSource::Rev(r),
-        (None, None) => SdkSource::release(),
-    })
 }
 
 fn init_text(v: &Value, out: &mut String) {
@@ -288,21 +282,12 @@ fn opt_num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Res
 
 /// Indices of the positional arguments: every `--flag` takes one value, except these.
 fn positional_at(args: &[String]) -> Vec<usize> {
-    const BOOL: [&str; 8] = [
-        "--json",
-        "--list",
-        "--random",
-        "--strict",
-        "--loop",
-        "--no-sync",
-        "--push",
-        "--force",
-    ];
+    const BOOL: &str = "--json --list --random --strict --loop --no-sync --push --force";
     let mut skip = false;
     let mut at = |a: &String| {
         let flag = a.starts_with("--");
         let positional = !skip && !flag;
-        skip = !skip && flag && !BOOL.contains(&a.as_str());
+        skip = !skip && flag && !BOOL.split(' ').any(|b| b == a);
         positional
     };
     (0..args.len()).filter(|&i| at(&args[i])).collect()
@@ -328,8 +313,7 @@ fn js(s: &str) -> String {
     out
 }
 
-/// A JSON number to 6 significant digits (tape values are f32 through `symlog`: `12`, not
-/// `11.999999`; integer parts are never rounded), `null` when not finite.
+/// A JSON number to 6 significant digits (f32 tape values: `12`, not `11.999999`).
 fn num(v: f64) -> String {
     sig(v, 6)
 }
@@ -377,8 +361,7 @@ fn iso(ms: i64) -> String {
 
 // ------------------------------------------------------------------------------- text output
 
-/// Text form of a command's JSON result: `runs` as a ledger table, everything else through the
-/// generic renderer (objects as `key: value`, arrays of objects as tables).
+/// Text form of a command's JSON result (the generic renderer unless a command has its own).
 fn render(cmd: &str, out: &str) -> String {
     let Ok(v) = json::parse(out) else {
         return format!("{out}\n");
@@ -386,8 +369,7 @@ fn render(cmd: &str, out: &str) -> String {
     let mut s = String::new();
     let has = |k| field(&v, k).is_some();
     match cmd {
-        "init" => init_text(&v, &mut s),
-        "cartridge" if has("files") => init_text(&v, &mut s),
+        "init" | "cartridge" if has("files") => init_text(&v, &mut s),
         "cartridge" if has("checks") => check_text(&v, &mut s),
         "runs" => match parse_ledger_rows(out) {
             Ok(rows) => runs_table(&rows, &mut s),
@@ -428,7 +410,8 @@ fn render(cmd: &str, out: &str) -> String {
             status_text(&v, arr(&v, "capabilities"), &mut s);
         }
         "relabel" | "timeline" if matches!(field(&v, "edits"), Some(Value::Arr(_))) => {
-            s.push_str(&edits_line(arr(&v, "edits")));
+            let edits: Vec<String> = arr(&v, "edits").iter().map(edit_text).collect();
+            let _ = writeln!(s, "edited: {}", edits.join("; "));
             let rest = match &v {
                 Value::Obj(f) => f.iter().filter(|(k, _)| k != "edits").cloned().collect(),
                 _ => Vec::new(),
@@ -448,8 +431,7 @@ fn render(cmd: &str, out: &str) -> String {
 /// The project whose heads the planner gate compares: the Meta model's (`watt-meta`).
 const META_PROJECT: &str = "watt-meta";
 
-/// The SDK's [`ProjectView`] of project `p` (model `model`, else its spec's): its current spec
-/// and ledger from Mission Control, folded by [`project_view`]. `None` when neither loads.
+/// The SDK's [`ProjectView`] of `p` from its spec and ledger; `None` when neither loads.
 fn fetch_view(p: &str, model: Option<&str>) -> Option<ProjectView> {
     let q = model_query(model);
     let spec = get(&format!("/v1/projects/{p}/spec{q}"))
@@ -463,9 +445,7 @@ fn fetch_view(p: &str, model: Option<&str>) -> Option<ProjectView> {
     Some(project_view(p, &model, &rows, spec.as_ref()))
 }
 
-/// `"view":{..}` ([`fetch_view`] of `p`), and the view's model: the planner's default, so
-/// `status` and `planner` read the same planner state (`/planner` without a model is the fleet
-/// default).
+/// `"view":{..}` ([`fetch_view`]), and the view's model: the planner's default.
 fn view_field(p: &str, model: Option<&str>) -> (Option<String>, Vec<String>) {
     let view = fetch_view(p, model);
     let field = view
@@ -475,8 +455,7 @@ fn view_field(p: &str, model: Option<&str>) -> (Option<String>, Vec<String>) {
     (view.map(|v| v.model), field)
 }
 
-/// `"gate_view":{..}`: [`META_PROJECT`]'s view, whose heads the planner gate compares; `None`
-/// for that project itself (its `view` is the gate's).
+/// `"gate_view":{..}`: [`META_PROJECT`]'s view; `None` for that project itself.
 fn gate_view_field(p: &str) -> Option<String> {
     (p != META_PROJECT)
         .then(|| fetch_view(META_PROJECT, None))
@@ -492,8 +471,7 @@ fn views_of(v: &Value) -> (Option<ProjectView>, Option<ProjectView>) {
     (view, gate)
 }
 
-/// A judged row's low-power note ([`watt_rl_sdk::schema::score::low_power`]), when its
-/// lockbox is too thin to trust a win or a loss.
+/// A judged row's low-power note, when its lockbox is too thin to trust.
 fn row_power(r: &watt_rl_sdk::wire::LedgerRow) -> Option<String> {
     watt_rl_sdk::schema::score::low_power(
         r.metric.as_deref()?,
@@ -509,8 +487,7 @@ fn short(v: &str) -> &str {
     v.get(..8).unwrap_or(v)
 }
 
-/// A JSON object reply with `extra` fields appended (`body` itself when it is not an object
-/// or there are none).
+/// A JSON object reply with `extra` fields appended (`body` itself otherwise).
 fn with_fields(body: &str, extra: &[String]) -> String {
     let trimmed = body.trim_end();
     match trimmed.strip_suffix('}') {
@@ -526,8 +503,7 @@ fn with_fields(body: &str, extra: &[String]) -> String {
     }
 }
 
-/// One line for a [`TrainerCheck`] reply (`pushed`: of a `spec push`): the deployed trainer
-/// parses the spec, lacks parts of it, or there is no stamp to check against.
+/// One line for a [`TrainerCheck`] reply (`pushed`: of a `spec push`).
 fn trainer_text(v: &Value, pushed: bool, out: &mut String) {
     let g = |k: &str| sv(v, k, "");
     if g("stamped") != "true" {
@@ -568,18 +544,15 @@ fn ab_text(ab: &AbReadout, out: &mut String) {
     );
 }
 
-/// `GET /v1/projects/{p}` (Mission Control's live view of the model), plus the SDK's
-/// [`ProjectView`] of it (`view`) and the planner gate (`planner`, with `gate_view`).
+/// `status` (see [`COMMANDS`]): Mission Control's view plus `view`, `planner`, `gate_view`.
 fn status(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    // The model's own view (`--model`; a project with several models answers its first).
     let v = get(&format!("/v1/projects/{p}{}", model_q(args)))?;
     let model = opt(args, "--model").or_else(|| {
         let v = json::parse(&v).ok()?;
         field(&v, "model").and_then(scalar)
     });
     let (model, mut extra) = view_field(p, model.as_deref());
-    // The planner gate (which ranker plans, and whether Meta beats the heuristic per head).
     let planner = get(&format!(
         "/v1/projects/{p}/planner{}",
         model_query(model.as_deref())
@@ -593,12 +566,8 @@ fn status(args: &[String]) -> Result<String, String> {
     Ok(with_fields(&v, &extra))
 }
 
-/// The planner gate: `ranker: R; Meta champion gen N; Meta beats heuristic: B` and one line per
-/// head (`head: meta X vs <live path> Y: beat | no beat | <reason>`), from `/planner` or
-/// `/train`'s `meta_shadow`. Each entry is labelled by its own row in `gate` (the Meta model's
-/// [`ProjectView`]: the row's live baseline name, e.g. `beats_incumbent: meta 0.71 vs
-/// heuristic_p_beats 0.64: beat`, and the spec it was judged under), else by the head's live
-/// path, else "heuristic".
+/// The planner gate: a summary line, then per head `head: meta X vs <live path> Y: <why>`, each
+/// labelled by its own row in `gate` (the Meta model's view), else the head's live path.
 fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
     let g = |k: &str| sv(v, k, "-");
     if field(v, "ranker").is_some() {
@@ -667,10 +636,7 @@ fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
     }
 }
 
-/// `<model> vs live: beats_incumbent 0.81 vs heuristic_p_beats 0.74 (+0.07), ..`: per head of
-/// the view, its latest judged row under the current spec that has a live baseline
-/// ([`HeadView::champion_vs_live`](watt_rl_sdk::schema::view::HeadView::champion_vs_live): the champion's lockbox `score` vs the live path's on the same rows),
-/// named by the head's live path, else "heuristic". `None` without any.
+/// `<model> vs live: head 0.81 vs <live path> 0.74 (+0.07), ..`; `None` without any.
 fn vs_live_line(v: &ProjectView) -> Option<String> {
     let parts: Vec<String> = v
         .heads
@@ -694,8 +660,7 @@ fn vs_live_line(v: &ProjectView) -> Option<String> {
     (!parts.is_empty()).then(|| format!("{} vs live: {}", v.model, parts.join(", ")))
 }
 
-/// `status` text: one summary line, the `<model> vs <live path>` line of the view, the A/B
-/// readout and the planner gate, one row per capability (`--json` has every field).
+/// `status` text: summary, vs live, A/B, the planner gate, one row per capability.
 fn status_text(v: &Value, caps: &[Value], out: &mut String) {
     let s = |x: &Value, k: &str| sv(x, k, "-");
     let n = |x: &Value, k: &str, d| s(x, k).parse().map_or_else(|_| "-".into(), |f| sig(f, d));
@@ -828,8 +793,7 @@ fn strs(v: &Value, key: &str) -> Vec<String> {
     arr(v, key).iter().filter_map(scalar).collect()
 }
 
-/// Columns are every key in first-seen order; nested values are shown as compact JSON. A
-/// row's `warning` is a line under the table, named by the row's first cell.
+/// Columns in first-seen key order; a row's `warning` goes under the table.
 fn table(rows: &[Value], indent: usize, out: &mut String) {
     let mut cols: Vec<&str> = Vec::new();
     for r in rows {
@@ -886,9 +850,8 @@ fn grid<S: AsRef<str>>(header: &[S], cells: &[Vec<String>], indent: usize, out: 
 
 // ------------------------------------------------------------------------------- Watt APIs
 
-/// One key for every command (`WATT_API_KEY` → `WATT_API_KEY_FILE` → `~/.config/watt/watt-rl.key`);
-/// `train`, `try` and `rollback` (`operator: Some(command)`) need `ml_operator` on it
-/// (`WATT_OPERATOR_KEY` optionally overrides the key for those three).
+/// One key for every command; `operator: Some(cmd)` needs `ml_operator` (`WATT_OPERATOR_KEY`
+/// overrides the key for those).
 fn http(
     method: &str,
     path: &str,
@@ -896,7 +859,6 @@ fn http(
     operator: Option<&str>,
 ) -> Result<String, String> {
     let mut cfg = WattConfig::from_env(Some("watt-rl"))?;
-    // Optional override for the action commands only.
     if let Some(k) = operator
         .and(std::env::var("WATT_OPERATOR_KEY").ok())
         .filter(|k| !k.trim().is_empty())
@@ -935,7 +897,10 @@ fn http(
         Err(e) => Err(format!("{method} {url}: {e}")),
     }
     .map_err(|e| match operator {
-        Some(cmd) if e.contains(": HTTP 403") => operator_key(cmd),
+        Some(cmd) if e.contains(": HTTP 403") => format!(
+            "{cmd}: this key lacks ml_operator (~/.config/watt/watt-rl.key) — ask ops to set it via \
+             /v1/keys/ml-operator"
+        ),
         _ => e,
     })
 }
@@ -948,9 +913,7 @@ fn version() -> String {
     )
 }
 
-/// Re-point the shared install (`$WATT_RL_LINK`, default `/opt/homebrew/bin/watt-rl`) at the
-/// newest `watt-rl-<sha>` in `~/.area21/bin/watt-rl-releases` (`scripts/release-cli.sh` puts
-/// each wip/next build there), so every agent runs the same binary.
+/// Re-point `$WATT_RL_LINK` at the newest `~/.area21/bin/watt-rl-releases/watt-rl-<sha>`.
 fn self_update() -> Result<String, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
     let dir = std::path::Path::new(&home).join(".area21/bin/watt-rl-releases");
@@ -977,13 +940,6 @@ fn self_update() -> Result<String, String> {
         js(&link),
         js(&newest.display().to_string())
     ))
-}
-
-fn operator_key(cmd: &str) -> String {
-    format!(
-        "{cmd}: this key lacks ml_operator (~/.config/watt/watt-rl.key) — ask ops to set it via \
-         /v1/keys/ml-operator"
-    )
 }
 
 fn get(path: &str) -> Result<String, String> {
@@ -1041,16 +997,15 @@ fn json_list(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(","))
 }
 
+/// `{a,b,..}` of `"key":value` texts.
+fn json_obj(items: impl IntoIterator<Item = String>) -> String {
+    format!("{{{}}}", items.into_iter().collect::<Vec<_>>().join(","))
+}
+
 fn runs_table(rows: &[watt_rl_sdk::wire::LedgerRow], out: &mut String) {
-    let header = [
-        "seq",
-        "run_id",
-        "job_id",
-        "capability",
-        "verdict",
-        "score",
-        "reason",
-    ];
+    let header: Vec<&str> = "seq run_id job_id capability verdict score reason"
+        .split(' ')
+        .collect();
     let opt_s = |v: Option<&str>| v.unwrap_or("-").to_string();
     let cells: Vec<Vec<String>> = rows
         .iter()
@@ -1195,8 +1150,7 @@ fn kv(k: &str, v: Option<&str>) -> String {
     v.map_or_else(String::new, |v| format!(",\"{k}\":{}", js(v)))
 }
 
-/// `GET /v1/projects/{p}/planner?model=M` (any key; plus the gate heads' `live_names`), or
-/// with `--use meta|heuristic --reason` `POST` the flip (operator rights; Mission Control logs it with the reason).
+/// `planner` (see [`COMMANDS`]): the gate, or with `--set` / `--candidates` `POST` the change.
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let ranker = opt(args, "--set").or_else(|| opt(args, "--use"));
@@ -1225,15 +1179,13 @@ fn planner(args: &[String]) -> Result<String, String> {
         (None, None, Some(n)) => format!("candidates per packed job: {n}"),
         _ => return Err("--reason is required (it is logged)".into()),
     };
-    let mut fields = vec![format!("\"model\":{}", js(&model))];
-    if let Some(r) = &ranker {
-        fields.push(format!("\"ranker\":{}", js(r)));
-    }
-    if let Some(n) = candidates {
-        fields.push(format!("\"candidates\":{n}"));
-    }
-    fields.push(format!("\"reason\":{}", js(&reason)));
-    let body = format!("{{{}}}", fields.join(","));
+    let body = format!(
+        "{{\"model\":{}{}{},\"reason\":{}}}",
+        js(&model),
+        kv("ranker", ranker.as_deref()),
+        candidates.map_or_else(String::new, |n| format!(",\"candidates\":{n}")),
+        js(&reason)
+    );
     http(
         "POST",
         &format!("/v1/projects/{p}/planner"),
@@ -1242,9 +1194,7 @@ fn planner(args: &[String]) -> Result<String, String> {
     )
 }
 
-/// Point the model's champion back to an earlier generation (`POST /v1/projects/{p}/rollback`,
-/// [`RollbackRequest`]). Mission Control accepts it from an operator key only and ledgers a
-/// `rollback` row with the reason.
+/// `rollback` (see [`COMMANDS`]): `POST /v1/projects/{p}/rollback` ([`RollbackRequest`]).
 fn rollback(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let generation: u64 = pos(args, 1)?
@@ -1262,11 +1212,7 @@ fn rollback(args: &[String]) -> Result<String, String> {
     )
 }
 
-/// Store a project spec (`POST /v1/rl/specs`, operator rights), strictly parsed and validated
-/// first, then checked against the deployed trainer's capability stamp ([`trainer_check`]): a
-/// spec it can't parse is refused unless `--force`. Watt keeps every version;
-/// `GET /v1/projects/{p}/spec?model=M` serves the latest, which
-/// `watt::sync_rows_with_stored_spec` builds the next tape with.
+/// `spec push` (see [`COMMANDS`]): refused when the trainer stamp lacks parts, unless `--force`.
 fn spec_push(spec: &ProjectSpec, args: &[String]) -> Result<String, String> {
     let wire = spec.to_json();
     let check = trainer_check(&wire, args)?;
@@ -1300,9 +1246,6 @@ fn checked_spec(text: &str) -> Result<ProjectSpec, String> {
     Ok(spec)
 }
 
-/// The trainer platform whose capability stamp a spec is checked against by default.
-const TRAIN_PLATFORM: &str = "linux-x86_64";
-
 /// What [`trainer_check`] found.
 enum TrainerCheck {
     /// The deployed trainer stamped its capabilities: its `build` and the spec parts it lacks
@@ -1323,16 +1266,13 @@ impl TrainerCheck {
                 platform,
                 build,
                 missing,
-            } => {
-                let items: Vec<String> = missing.iter().map(|m| js(m)).collect();
-                format!(
-                    "{{\"platform\":{},\"stamped\":true,\"build\":{},\"ok\":{},\"unsupported\":[{}]}}",
-                    js(platform),
-                    js(build),
-                    missing.is_empty(),
-                    items.join(",")
-                )
-            }
+            } => format!(
+                "{{\"platform\":{},\"stamped\":true,\"build\":{},\"ok\":{},\"unsupported\":{}}}",
+                js(platform),
+                js(build),
+                missing.is_empty(),
+                json_list(missing.iter().map(|m| js(m)))
+            ),
             Self::Unstamped { platform, note } => format!(
                 "{{\"platform\":{},\"stamped\":false,\"note\":{}}}",
                 js(platform),
@@ -1342,16 +1282,9 @@ impl TrainerCheck {
     }
 }
 
-/// Check `spec_json` against Mission Control's train capability stamp
-/// (`GET /v1/train/capabilities?platform=P`, `--platform`, default [`TRAIN_PLATFORM`]: the
-/// deployed trainer's `--version --json`, whose `spec_schema` is the schema crate's
-/// `capabilities_json()`). A missing endpoint or stamp is [`TrainerCheck::Unstamped`], not an
-/// error: the spec is pushed unchecked.
-///
-/// # Errors
-/// A stamp whose `spec_schema` is malformed.
+/// Check `spec_json` against the trainer stamp (`/v1/train/capabilities?platform=P`).
 fn trainer_check(spec_json: &str, args: &[String]) -> Result<TrainerCheck, String> {
-    let platform = opt(args, "--platform").unwrap_or_else(|| TRAIN_PLATFORM.into());
+    let platform = opt(args, "--platform").unwrap_or_else(|| "linux-x86_64".into());
     let stamp = get(&format!("/v1/train/capabilities?platform={platform}"));
     trainer_check_of(spec_json, platform, stamp)
 }
@@ -1376,8 +1309,7 @@ fn trainer_check_of(
     let Ok(v) = json::parse(&text) else {
         return unstamped("the stamp is not JSON");
     };
-    // The stamp nests the capabilities under `spec_schema`; a bare capabilities object (its
-    // `spec` key list at the top) is accepted too.
+    // The stamp nests the capabilities under `spec_schema`; a bare capabilities object is accepted.
     let caps = match field(&v, "spec_schema") {
         Some(c @ Value::Obj(_)) => c,
         _ if matches!(field(&v, "spec"), Some(Value::Arr(_))) => &v,
@@ -1398,9 +1330,7 @@ fn trainer_check_of(
     })
 }
 
-/// The project file's spec: `cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec`
-/// (a `watt::rows_main` / `watt::main` binary), validated; `--out FILE` writes it, `--push`
-/// stores it ([`spec_push`]), otherwise it is printed.
+/// `spec build` (see [`COMMANDS`]): the spec a project crate prints with `--print-spec`.
 fn spec_build(args: &[String]) -> Result<String, String> {
     let dir = pos(args, 0)?;
     let manifest = std::path::Path::new(dir).join("Cargo.toml");
@@ -1428,10 +1358,7 @@ fn spec_build(args: &[String]) -> Result<String, String> {
     Ok(spec.to_json())
 }
 
-/// Start a training sweep: `POST /v1/projects/{p}/train[?model=M]`. Mission Control plans it
-/// (`meta::plan_with`, the champion as teacher), preflights the inputs and submits the jobs;
-/// this is the one way training starts (Watt never retrains on its own). Prints the job ids;
-/// follow them with `watt-rl runs`.
+/// `train` (see [`COMMANDS`]): `POST /v1/projects/{p}/train`, the one way training starts.
 fn train(args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "--loop") {
         return train_loop(args);
@@ -1455,13 +1382,8 @@ fn train(args: &[String]) -> Result<String, String> {
         render("train", &reply)
     });
     let v = json::parse(&reply).map_err(|e| format!("train reply: {e}"))?;
-    follow_jobs(sweep_jobs(&v), follow_poll(args)?, json);
+    follow_jobs(sweep_jobs(&v), opt_num(args, "--pause", 5u64)?.max(1), json);
     Ok(String::new())
-}
-
-/// `--follow`'s poll interval: `--pause S` when given (at least 1 s), else 5 s.
-fn follow_poll(args: &[String]) -> Result<u64, String> {
-    Ok(opt_num(args, "--pause", 5u64)?.max(1))
 }
 
 /// The jobs a sweep reply started: `(job_id, name, candidate names)`.
@@ -1494,8 +1416,7 @@ struct FollowJob {
     done: bool,
 }
 
-/// One event `--follow` prints: `kind` is `node`, `stage`, `eval` or `status`; `t` the
-/// seconds since the job was submitted.
+/// One event `--follow` prints (`node`, `stage`, `eval`, `status`); `t`: seconds since submit.
 struct FollowEvent {
     label: String,
     kind: &'static str,
@@ -1506,30 +1427,12 @@ struct FollowEvent {
 /// Mission Control's train-job statuses that end a job.
 const JOB_TERMINAL: [&str; 5] = ["succeeded", "failed", "cancelled", "canceled", "error"];
 /// Stage order for stages reached in the same millisecond (Mission Control's `STAGES`).
-const JOB_STAGES: [&str; 9] = [
-    "submitted",
-    "node_assigned",
-    "prep_started",
-    "data_ready",
-    "train_started",
-    "train_done",
-    "released",
-    "evaled",
-    "ended",
-];
+const JOB_STAGES: &str =
+    "submitted node_assigned prep_started data_ready train_started train_done released evaled ended";
 
 impl FollowJob {
-    fn label(&self) -> String {
-        if self.name.is_empty() {
-            self.id.clone()
-        } else {
-            format!("{} {}", self.id, self.name)
-        }
-    }
-
-    /// The events in `GET /v1/train/jobs/{id}`'s reply not printed before, in order: the
-    /// node, each stage reached (`stages`: name to epoch ms), each new eval line of
-    /// `stdout_tail`, then the final status once the job ended (which stops following it).
+    /// The events of a `/v1/train/jobs/{id}` reply not printed before, in order; a final
+    /// status ends the job.
     fn update(&mut self, v: &Value) -> Vec<FollowEvent> {
         let mut out = Vec::new();
         let ms_of = |x: &Value| scalar(x).and_then(|n| n.parse::<i64>().ok());
@@ -1542,9 +1445,9 @@ impl FollowJob {
         };
         let rank = |k: &str| {
             JOB_STAGES
-                .iter()
-                .position(|s| *s == k)
-                .unwrap_or(JOB_STAGES.len())
+                .split(' ')
+                .position(|s| s == k)
+                .unwrap_or(usize::MAX)
         };
         stages.sort_by(|a, b| a.1.cmp(&b.1).then(rank(&a.0).cmp(&rank(&b.0))));
         let t0 = stages
@@ -1553,7 +1456,7 @@ impl FollowJob {
             .or(stages.first())
             .map(|s| s.1);
         let secs = |ms: i64| t0.map(|t| (ms - t + 500).div_euclid(1000));
-        let label = self.label();
+        let label = format!("{} {}", self.id, self.name).trim_end().to_string();
         let ev = |label: &str, kind, text, t| FollowEvent {
             label: label.into(),
             kind,
@@ -1635,9 +1538,7 @@ impl FollowEvent {
     }
 }
 
-/// `--follow`: poll `GET /v1/train/jobs/{id}` for every job every `poll` seconds and print
-/// each new event once (text, or one JSON object per line with `--json`), until every job
-/// ended (or six hours passed). A failed poll is retried on the next round.
+/// `--follow`: print each job's new events every `poll` seconds until all end (at most 6 h).
 fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, json: bool) {
     let started = Instant::now();
     while jobs.iter().any(|j| !j.done) && started.elapsed().as_secs() <= 6 * 3600 {
@@ -1661,11 +1562,7 @@ fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, json: bool) {
     }
 }
 
-/// `train --loop`: submit a sweep, wait until every job it started has ledger rows, print one
-/// summary line (text, or one JSON object per line with `--json`), rest `--pause S`, submit the
-/// next. A 409 (a
-/// sweep already running) waits; other errors back off (pause x 2^k, at most 15 min). Stops
-/// after `--max N` sweeps or on Ctrl-C. Works for any project and model.
+/// `train --loop` (see [`COMMANDS`]): a 409 waits; other errors back off (at most 15 min).
 fn train_loop(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let query = train_q(args)?;
@@ -1676,8 +1573,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
     let follow_poll = pause.min(5);
     let say = |line: &str| emit(&format!("{line}\n"));
     let nap = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
-    // The project's sync before each sweep: the dataset follows the source (watt-meta: the
-    // ledger, which every sweep grows), so each sweep trains on all rows with a fresh split.
+    // The project's sync before each sweep, so each trains on all rows with a fresh split.
     let sync_cmd = if args.iter().any(|a| a == "--no-sync") {
         None
     } else {
@@ -1746,9 +1642,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         if follow {
             follow_jobs(sweep_jobs(&v), follow_poll, json);
         }
-        // Poll the ledger (at most every 30 s: `--pause` is the rest between sweeps, often an
-        // hour) until every job has a row: an eval row's `job_id`, or a failed row's
-        // `run_id: "job-<id>"`. A ledger error is said, not swallowed.
+        // Poll the ledger (at most every 30 s) until every job has a row ([`row_job`]).
         let started = std::time::Instant::now();
         let mut said = false;
         let rows = loop {
@@ -1823,14 +1717,10 @@ fn sweep_summary(
     let vs = vs.join("; ");
     if json {
         let jobs = json_list(jobs.iter().map(|j| js(j)));
-        let counts: Vec<String> = counts
-            .iter()
-            .map(|(k, c)| format!("{}:{c}", js(k)))
-            .collect();
+        let counts = json_obj(counts.iter().map(|(k, c)| format!("{}:{c}", js(k))));
         format!(
-            "{{\"project\":{},\"sweep\":{n},\"jobs\":{jobs},\"verdicts\":{{{}}},\"generation\":{},\"vs_live\":{}}}",
+            "{{\"project\":{},\"sweep\":{n},\"jobs\":{jobs},\"verdicts\":{counts},\"generation\":{},\"vs_live\":{}}}",
             js(p),
-            counts.join(","),
             js(&gen),
             js(&vs)
         )
@@ -1859,8 +1749,7 @@ fn start_sweep(cmd: &str, p: &str, query: &str) -> Result<String, String> {
     })
 }
 
-/// `train`'s reply: one line per job, the refused candidates with their reason, the follow
-/// command.
+/// `train`'s reply: one row per job, the refused candidates, the follow command.
 fn train_text(v: &Value, out: &mut String) {
     let header = ["job_id", "feature", "arch", "hidden", "name"];
     let jobs = arr(v, "jobs");
@@ -1918,13 +1807,7 @@ fn train_text(v: &Value, out: &mut String) {
     }
 }
 
-/// Train on an edited copy of the project's spec: `GET /v1/projects/{p}/spec`, apply the
-/// [`spec_edits`] (an outcome's query, an act's reward, a curriculum parameter, the latency
-/// budget, an added or dropped head) with [`apply_edits`], which checks them as the spec build
-/// does, store it (`POST /v1/rl/specs`, id `spec.version_id()`) and
-/// start a sweep labelled by it (`POST /v1/projects/{p}/train?model=M&spec=<id>`). Mission
-/// Control names those jobs `…-try` and caps them at Hold: they never promote. To adopt the
-/// edit, change the project code and sync.
+/// `try` (see [`COMMANDS`]): a sweep on the stored edited spec; its jobs cap at Hold.
 fn try_spec(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let edits = spec_edits(args)?;
@@ -1942,12 +1825,12 @@ fn try_spec(args: &[String]) -> Result<String, String> {
         "{{\"spec\":{},\"diff\":[{}],\"reply\":{reply},\"note\":{}}}",
         js(&id),
         diff.join(","),
-        js(TRY_NOTE)
+        js(
+            "try jobs never promote (capped at Hold); to adopt the edit, change the project code \
+            and sync"
+        )
     ))
 }
-
-const TRY_NOTE: &str = "try jobs never promote (capped at Hold); to adopt the edit, change \
-                        the project code and sync";
 
 /// `try`: the spec diff, `train`'s reply, the note.
 fn try_text(v: &Value, out: &mut String) {
@@ -1997,15 +1880,16 @@ enum Edit {
     DropHead(String),
 }
 
-/// The spec edits in `args`, in command-line order. `--quantiles` belongs to the one
-/// `--add-outcome`.
+/// `name=value` of a flag's value, both trimmed.
+fn named(flag: &str, v: &str) -> Result<(String, String), String> {
+    let (name, rest) = v
+        .split_once('=')
+        .ok_or_else(|| format!("{flag} `{v}`: write it as name=<value>"))?;
+    Ok((name.trim().to_string(), rest.trim().to_string()))
+}
+
+/// The spec edits in `args`, in order; `--quantiles` goes with the one `--add-outcome`.
 fn spec_edits(args: &[String]) -> Result<Vec<Edit>, String> {
-    let named = |flag: &str, v: &str| -> Result<(String, String), String> {
-        let (name, rest) = v
-            .split_once('=')
-            .ok_or_else(|| format!("{flag} `{v}`: write it as name=<value>"))?;
-        Ok((name.trim().to_string(), rest.trim().to_string()))
-    };
     let nums = |flag: &str, v: &str| -> Result<Vec<f64>, String> {
         v.split(',')
             .map(|x| {
@@ -2061,10 +1945,7 @@ fn spec_edits(args: &[String]) -> Result<Vec<Edit>, String> {
     Ok(edits)
 }
 
-/// Apply `edits` to `spec` in order, each checked as the spec build checks it (queries in
-/// canonical form, then [`ProjectSpec::validate`] on the result). Returns the diff, one JSON
-/// object per edit: `{"head","kind","old","new"}` (`old` null for an added outcome, `new` null
-/// for a dropped head). An edit that changes nothing is an error.
+/// Apply and check `edits` in order; one `{"head","kind","old","new"}` each; a no-op errors.
 fn apply_edits(spec: &mut ProjectSpec, edits: &[Edit]) -> Result<Vec<String>, String> {
     use watt_rl_sdk::schema::spec::OutcomeDef;
     let p = spec.project.clone();
@@ -2202,9 +2083,7 @@ fn apply_edits(spec: &mut ProjectSpec, edits: &[Edit]) -> Result<Vec<String>, St
 
 // ------------------------------------------------------------------------------- plan, elo, live
 
-/// `plan <project> [--model M]`: the planner's ranked candidates
-/// (`GET /v1/projects/{p}/plan?model=`, `meta::plan_to_json`), checked with `parse_plan`;
-/// `--json` is Mission Control's body as is (`[]` when there is no plan).
+/// `plan` (see [`COMMANDS`]): Mission Control's body as is, checked with `parse_plan`.
 fn plan(args: &[String]) -> Result<String, String> {
     let body = get(&format!(
         "/v1/projects/{}/plan{}",
@@ -2219,8 +2098,7 @@ fn plan(args: &[String]) -> Result<String, String> {
     Ok(body.to_string())
 }
 
-/// `plan` text: one row per candidate in Mission Control's (ranked) order, ending with the
-/// job name (`train` prints the same names).
+/// `plan` text: one row per candidate in Mission Control's ranked order.
 fn plan_text(out_json: &str, out: &mut String) {
     let Ok(plan) = watt_rl_sdk::planner::parse_plan(out_json) else {
         return;
@@ -2270,10 +2148,7 @@ fn when(ms: i64) -> String {
     iso(ms).get(..16).unwrap_or_default().replace('T', " ")
 }
 
-/// `elo <project> [--model M]`: the chain-linked Elo history
-/// (`GET /v1/projects/{p}/elo?model=`, [`EloHistory`](watt_rl_sdk::wire::EloHistory)). A
-/// Mission Control without the route (404) gets the same chain from [`fetch_view`] (the
-/// replay Mission Control itself runs).
+/// `elo` (see [`COMMANDS`]); without the route (404) the chain comes from [`fetch_view`].
 fn elo(args: &[String]) -> Result<String, String> {
     use watt_rl_sdk::wire::EloHistory;
     let p = pos(args, 0)?;
@@ -2294,8 +2169,7 @@ fn elo(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// `elo` text: one row per promoted generation (project Elo, then one column per
-/// capability), the annotations that moved the reference, and where each chain stands.
+/// `elo` text: one row per promoted generation, the annotations, each chain.
 fn elo_text(out_json: &str, out: &mut String) {
     use watt_rl_sdk::wire::{AnnotationKind, EloHistory};
     let Ok(h) = EloHistory::from_json(out_json) else {
@@ -2382,8 +2256,7 @@ fn elo_text(out_json: &str, out: &mut String) {
     }
 }
 
-/// `live <project> [--model M]`: the latest live observation production posted
-/// (`GET /v1/projects/{p}/live?model=`, [`LiveObservation`](watt_rl_sdk::wire::LiveObservation)).
+/// `live` (see [`COMMANDS`]): the latest `LiveObservation`.
 fn live(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let none = || {
@@ -2458,11 +2331,10 @@ fn live_text(out_json: &str, out: &mut String) {
         }
     }
     let section = |title: &str, header: &[&str], cells: Vec<Vec<String>>, out: &mut String| {
-        if cells.is_empty() {
-            return;
+        if !cells.is_empty() {
+            let _ = writeln!(out, "{title}:");
+            grid(header, &cells, 2, out);
         }
-        let _ = writeln!(out, "{title}:");
-        grid(header, &cells, 2, out);
     };
     let caps = o
         .capabilities
@@ -2514,10 +2386,7 @@ fn live_text(out_json: &str, out: &mut String) {
 
 // ------------------------------------------------------------------------------- audit
 
-/// A job's top lockbox disagreements ([`JobDisagreements`]): from Mission Control
-/// (`--job <id>`: `GET /v1/train/jobs/{id}/disagreements`) or from the verified R2 artifact a
-/// local `eval.json` points at (`--eval <file>`, `WATT_R2_*`). Rows are worst first by
-/// `|score - label| * confidence`; `--outcome` keeps one head, `--top K` rows per head.
+/// `audit` (see [`COMMANDS`]): from Mission Control (`--job`) or an `eval.json` (`--eval`).
 fn audit(args: &[String]) -> Result<String, String> {
     let top: usize = opt_num(args, "--top", 20)?;
     let outcome = opt(args, "--outcome");
@@ -2526,8 +2395,7 @@ fn audit(args: &[String]) -> Result<String, String> {
     let body = if let Some(job) = job.filter(|_| opt(args, "--eval").is_none()) {
         // `runs` shows run ids as `job-<id>`.
         let job = job.strip_prefix("job-").unwrap_or(&job);
-        // A packed job's candidate: a run id `<run>#<candidate>` (its job id from the
-        // project's ledger, when `audit <project> <run>`) or `--candidate NAME`.
+        // A packed job's candidate: a run id `<run>#<candidate>` or `--candidate NAME`.
         let mapped;
         let (job, cand) = match job.split_once('#') {
             Some((j, c)) => {
@@ -2577,7 +2445,6 @@ fn audit(args: &[String]) -> Result<String, String> {
             &std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?,
         )
         .map_err(|e| format!("{path}: {e}"))?;
-        // Its reference, fetched below.
         eval.disagreements
             .as_ref()
             .ok_or_else(|| {
@@ -2588,8 +2455,7 @@ fn audit(args: &[String]) -> Result<String, String> {
             })?
             .to_json()
     };
-    // A packed candidate's artifact may come back as its reference (`job_eval-<c>.json`'s
-    // field), as `--eval`'s does: fetch and sha256-verify it from R2.
+    // A packed candidate's artifact may come back as its reference: fetch it from R2.
     let body = match watt_rl_sdk::wire::ArtifactRef::from_json(&body) {
         Ok(art) => {
             let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
@@ -2663,7 +2529,7 @@ fn load_spec(args: &[String]) -> Result<ProjectSpec, String> {
 }
 
 /// One tape record, decoded.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Rec {
     tenant: u32,
     group: Option<u64>,
@@ -2682,9 +2548,10 @@ struct Tape {
     recs: Vec<Rec>,
     /// Record indices per tenant, in stream order.
     entities: BTreeMap<u32, Vec<usize>>,
-    start_ms: i64,
     end_ms: i64,
-    /// Spec edits (`--outcome`, `--reward`, `--add-outcome`, ...) applied to the spec ([`apply_edits`]'s diff).
+    /// The tape's time span.
+    span: i64,
+    /// [`apply_edits`]'s diff of the spec edits applied.
     edits: Vec<String>,
 }
 
@@ -2704,19 +2571,20 @@ fn load(args: &[String]) -> Result<Tape, String> {
     }
     let start_ms = recs.iter().map(|r| r.ts).min().unwrap_or(i64::MAX);
     let end_ms = recs.iter().map(|r| r.ts).max().unwrap_or(i64::MIN);
+    let span = end_ms.saturating_sub(start_ms).max(0);
     Ok(Tape {
         spec,
         recs,
         entities,
-        start_ms,
         end_ms,
+        span,
         edits,
     })
 }
 
-fn slot<'a>(t: &'a Tape, r: &'a Rec) -> SlotEvent<'a> {
+fn slot<'a>(schema: &'a EventSchema, r: &'a Rec) -> SlotEvent<'a> {
     SlotEvent {
-        schema: &t.spec.spec.events,
+        schema,
         kind: r.kind,
         ts_ms: r.ts,
         features: &r.features,
@@ -2724,7 +2592,9 @@ fn slot<'a>(t: &'a Tape, r: &'a Rec) -> SlotEvent<'a> {
 }
 
 fn slots<'a>(t: &'a Tape, idx: &[usize]) -> Vec<SlotEvent<'a>> {
-    idx.iter().map(|&i| slot(t, &t.recs[i])).collect()
+    idx.iter()
+        .map(|&i| slot(&t.spec.spec.events, &t.recs[i]))
+        .collect()
 }
 
 /// The tape as [`CompiledSpec::tape_labels`] reads it.
@@ -2735,7 +2605,7 @@ fn tape_events(t: &Tape) -> Vec<TapeEvent<'_>> {
             tenant: r.tenant,
             group: r.group,
             global: r.global,
-            event: slot(t, r),
+            event: slot(&t.spec.spec.events, r),
         })
         .collect()
 }
@@ -2763,26 +2633,21 @@ fn data(args: &[String]) -> Result<String, String> {
         .values()
         .map(|e| e.windows(2).filter(|w| same(w)).count())
         .sum();
-    let counts: Vec<String> = kinds
-        .iter()
-        .zip(&per_kind)
-        .map(|(k, c)| format!("{}:{c}", js(k)))
-        .collect();
+    let counts = json_obj(
+        kinds
+            .iter()
+            .zip(&per_kind)
+            .map(|(k, c)| format!("{}:{c}", js(k))),
+    );
     Ok(format!(
-        "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{{{}}},\"schema_hash\":{}}}",
+        "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{counts},\"schema_hash\":{}}}",
         t.recs.len(),
         t.entities.len(),
         days.len(),
         dupes,
         t.end_ms,
-        counts.join(","),
         js(&t.spec.spec.events.schema_hash)
     ))
-}
-
-/// The tape's time span.
-fn span(t: &Tape) -> i64 {
-    t.end_ms.saturating_sub(t.start_ms).max(0)
 }
 
 /// An act label's choice names (one per factor for a factored act).
@@ -2802,8 +2667,7 @@ fn choice_names(spec: &ProjectSpec, act: usize, idx: &[u16]) -> String {
     }
 }
 
-/// Head `k`'s label of event `i` as JSON (`None`: unlabelled): a number, or an act's
-/// `{"choice"|"choices":<names>,"reward":r}`.
+/// Head `k`'s label of event `i` as JSON: a number, or an act's choice(s) and reward.
 fn label_json(spec: &ProjectSpec, k: usize, l: &HeadLabels, i: usize) -> Option<String> {
     let act = k.wrapping_sub(spec.outcomes.len());
     let pick = |key: &str, idx: &[u16], reward: f32| {
@@ -2848,23 +2712,12 @@ fn timeline(args: &[String]) -> Result<String, String> {
         }
         row + "}"
     });
-    Ok(with_edits(&t, "events", json_list(rows)))
-}
-
-/// A local result under `--outcome` / `--reward` edits: `{"edits":[..],"<key>":result}`;
-/// without edits, `result` as it is.
-fn with_edits(t: &Tape, key: &str, result: String) -> String {
-    if t.edits.is_empty() {
-        result
+    let rows = json_list(rows);
+    Ok(if t.edits.is_empty() {
+        rows
     } else {
-        format!("{{\"edits\":[{}],{}:{result}}}", t.edits.join(","), js(key))
-    }
-}
-
-/// The one-line header of an edited spec: `edited: head (kind): old -> new; ..`.
-fn edits_line(edits: &[Value]) -> String {
-    let parts: Vec<String> = edits.iter().map(edit_text).collect();
-    format!("edited: {}\n", parts.join("; "))
+        format!("{{\"edits\":[{}],\"events\":{rows}}}", t.edits.join(","))
+    })
 }
 
 fn outcome_try(args: &[String]) -> Result<String, String> {
@@ -2908,7 +2761,7 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
         f64::NAN
     };
     let positives = (q.value_type() == ValueType::Bool).then_some(pos);
-    let warning = label_warning(Some(&q), defined, positives, span(&t));
+    let warning = label_warning(Some(&q), defined, positives, t.span);
     let warning = kv("warning", warning.as_deref());
     Ok(format!(
         "{{\"query\":{},\"value_type\":\"{:?}\",\"labelled\":{defined},\"events\":{total},\"coverage\":{},\"mean\":{}{warning}{note},\"samples\":[{}]}}",
@@ -2920,9 +2773,7 @@ fn outcome_try(args: &[String]) -> Result<String, String> {
     ))
 }
 
-/// Labels of every head rebuilt from the tape under the current spec (the same
-/// `CompiledSpec::tape_labels` `watt-train` runs, scopes included), with no retraining:
-/// labelled rows per head, coverage, and per value type the positives / mean / per-choice counts.
+/// `relabel` (see [`COMMANDS`]): every head's labels as `watt-train` builds them.
 fn relabel(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
     let tape = tape_events(&t);
@@ -2967,19 +2818,14 @@ fn relabel(args: &[String]) -> Result<String, String> {
                     }
                 }
                 let r = rewards(&mut v.iter().flatten().map(|a| a.reward));
-                let per = act
-                    .choices
-                    .iter()
-                    .zip(&counts)
-                    .map(|(c, n)| format!("{}:{n}", js(c)));
-                let (m, per) = (
-                    mean(r.iter().sum(), r.len()),
-                    per.collect::<Vec<_>>().join(","),
+                let per = json_obj(
+                    act.choices
+                        .iter()
+                        .zip(&counts)
+                        .map(|(c, n)| format!("{}:{n}", js(c))),
                 );
-                let _ = write!(
-                    h,
-                    ",\"type\":\"act\",\"mean_reward\":{m},\"choices\":{{{per}}}"
-                );
+                let m = mean(r.iter().sum(), r.len());
+                let _ = write!(h, ",\"type\":\"act\",\"mean_reward\":{m},\"choices\":{per}");
                 r.len()
             }
             HeadLabels::FactoredAct(v) => {
@@ -2995,7 +2841,7 @@ fn relabel(args: &[String]) -> Result<String, String> {
             .outcomes
             .get(i)
             .and_then(|o| Query::parse(&o.query).ok());
-        let w = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), span(&t));
+        let w = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), t.span);
         h.push_str(&kv("warning", w.as_deref()));
         h.push('}');
         heads.push(h);
@@ -3006,15 +2852,15 @@ fn relabel(args: &[String]) -> Result<String, String> {
         format!("\"edits\":[{}],", t.edits.join(","))
     };
     Ok(format!(
-        "{{{edits}\"spec_version\":{},\"events\":{n},\"tape_end_ms\":{},\"heads\":[{}]}}",
+        "{{{edits}\"spec_version\":{},\"events\":{n},\"tape_end_ms\":{},\"heads\":{}}}",
         js(&spec.version_id()),
         t.end_ms,
-        heads.join(",")
+        json_list(heads)
     ))
 }
 
 /// One name per feature slot (`?` for a slot no field claims).
-fn feature_names(schema: &watt_rl_sdk::schema::spec::EventSchema) -> Vec<String> {
+fn feature_names(schema: &EventSchema) -> Vec<String> {
     let mut names = vec!["?".to_string(); schema.obs_dim as usize];
     for f in &schema.fields {
         let slot_names = match f.ty {
@@ -3034,18 +2880,12 @@ fn feature_names(schema: &watt_rl_sdk::schema::spec::EventSchema) -> Vec<String>
     names
 }
 
-/// A record's fields decoded by the spec, in field order (`None` = not set): numbers, bools
-/// (`true`/`false`) and category variant names, unquoted. Text fields are left out.
+/// A record's non-text fields decoded by the spec (`None` = not set), `(value, is a string)`.
 fn decoded_fields<'a>(
     spec: &'a ProjectSpec,
     r: &'a Rec,
 ) -> impl Iterator<Item = (&'a str, Option<(String, bool)>)> + 'a {
-    let e = SlotEvent {
-        schema: &spec.events,
-        kind: r.kind,
-        ts_ms: r.ts,
-        features: &r.features,
-    };
+    let e = slot(&spec.events, r);
     spec.events
         .fields
         .iter()
@@ -3114,30 +2954,7 @@ fn csv_cell(s: &str, out: &mut String) {
     }
 }
 
-/// One `export --format csv` row: entity, ts_ms, ts, kind, global, group, one column per field
-/// (empty when not set), one per feature slot.
-fn record_csv(spec: &ProjectSpec, r: &Rec, out: &mut String) {
-    let _ = write!(out, "{},{},{},", r.tenant, r.ts, iso(r.ts));
-    csv_cell(kind_name(spec, r.kind), out);
-    let _ = write!(out, ",{},", r.global);
-    if let Some(g) = r.group {
-        let _ = write!(out, "{g}");
-    }
-    for (_, v) in decoded_fields(spec, r) {
-        out.push(',');
-        if let Some((s, _)) = v {
-            csv_cell(&s, out);
-        }
-    }
-    for x in &r.features {
-        out.push(',');
-        out.push_str(&num(f64::from(*x)));
-    }
-    out.push('\n');
-}
-
-/// Call `f` on every record of the tape in `dir`, shard by shard in name order, without
-/// holding more than one shard; `f` returns `false` to stop.
+/// Call `f` on every record of the tape in `dir`, one shard in memory at a time; `false` stops.
 fn each_record(
     dir: &str,
     obs_dim: usize,
@@ -3145,14 +2962,8 @@ fn each_record(
 ) -> Result<(), String> {
     let files = tape_files(dir)?;
     let mut r = Rec {
-        tenant: 0,
-        group: None,
-        global: false,
-        kind: 0,
-        ts: 0,
         features: vec![0.0; obs_dim],
-        emb_scale: 0.0,
-        emb: Vec::new(),
+        ..Rec::default()
     };
     for path in &files {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -3180,14 +2991,7 @@ fn each_record(
     Ok(())
 }
 
-/// `export`: `--sample N` records spread evenly over the tape (or `--all`), every field decoded
-/// by the spec (numbers un-`symlog`ged, categories as variant names) next to the raw slot
-/// (`features`, one name per slot in `feature_names`: `f(symlog)`, a bool `f`, `f=Variant` per
-/// category variant; an act's own choice field is an input feature like any other). Without
-/// `--all` / `--format` the `{"feature_names","records"}` object is the reply (text or `--json`);
-/// with them it is streamed shard by shard to `--out FILE` or stdout: `json` is that object,
-/// `jsonl` a `{"feature_names":[..]}` line then one record per line, `csv` a header row then
-/// one row per record. With `--out`, prints a summary; on stdout the records are the output.
+/// `export` (see [`COMMANDS`]): buffered without `--all` / `--format`, else streamed.
 fn export(args: &[String]) -> Result<String, String> {
     let buffered = !args.iter().any(|a| a == "--all" || a == "--format");
     let spec = load_spec(args)?;
@@ -3242,8 +3046,8 @@ fn export(args: &[String]) -> Result<String, String> {
             buf.push('\n');
         }
         _ => {
-            let quoted: Vec<String> = names.iter().map(|n| js(n)).collect();
-            let _ = write!(buf, "{{\"feature_names\":[{}]", quoted.join(","));
+            let quoted = json_list(names.iter().map(|n| js(n)));
+            let _ = write!(buf, "{{\"feature_names\":{quoted}");
             buf.push_str(if format == "json" {
                 ",\"records\":["
             } else {
@@ -3251,7 +3055,6 @@ fn export(args: &[String]) -> Result<String, String> {
             });
         }
     }
-    // Small writes go through `buf`, flushed every 64 KiB.
     let mut written = 0usize;
     let mut i = 0usize;
     each_record(&dir, obs_dim, |r| {
@@ -3259,7 +3062,24 @@ fn export(args: &[String]) -> Result<String, String> {
         i += 1;
         if keep {
             match format.as_str() {
-                "csv" => record_csv(&spec, r, &mut buf),
+                "csv" => {
+                    let _ = write!(buf, "{},{},{},", r.tenant, r.ts, iso(r.ts));
+                    csv_cell(kind_name(&spec, r.kind), &mut buf);
+                    let _ = write!(buf, ",{},", r.global);
+                    if let Some(g) = r.group {
+                        let _ = write!(buf, "{g}");
+                    }
+                    for (_, v) in decoded_fields(&spec, r) {
+                        buf.push(',');
+                        if let Some((s, _)) = v {
+                            csv_cell(&s, &mut buf);
+                        }
+                    }
+                    for x in &r.features {
+                        let _ = write!(buf, ",{}", num(f64::from(*x)));
+                    }
+                    buf.push('\n');
+                }
                 "jsonl" => {
                     record_json(&spec, r, &mut buf);
                     buf.push('\n');
@@ -3297,15 +3117,13 @@ fn export(args: &[String]) -> Result<String, String> {
             js(&p),
             js(&format)
         )),
-        // The records were the output.
         None => std::process::exit(0),
     }
 }
 
 // ------------------------------------------------------------------------------- champion
 
-/// `--champion <file|dir>`: the checkpoint file and its bytes (a `ChampionStore` directory,
-/// such as `champion pull` writes, resolves to its checkpoint).
+/// `--champion <file|dir>`: the checkpoint file and its bytes.
 fn read_champion(path: &str) -> Result<(String, Vec<u8>), String> {
     let file = if std::path::Path::new(path).is_dir() {
         watt_client::ChampionStore::open(path)
@@ -3318,9 +3136,7 @@ fn read_champion(path: &str) -> Result<(String, Vec<u8>), String> {
     Ok((file.display().to_string(), bytes))
 }
 
-/// The spec the champion trained on (its input layout and heads, docs/INPUT_LAYOUT.md):
-/// `--champion-spec <spec.json>`, else `<champion dir>/spec.json` (what `champion pull`
-/// writes), else `tape` (the champion trained on the tape's own spec).
+/// The champion's spec: `--champion-spec`, else `<champion dir>/spec.json`, else `tape`.
 fn champion_spec_arg(args: &[String], tape: &ProjectSpec) -> Result<ProjectSpec, String> {
     let Some(path) = opt(args, "--champion-spec").or_else(|| champion_dir_spec(args)) else {
         return Ok(tape.clone());
@@ -3344,14 +3160,7 @@ fn with_champion_spec(args: &[String]) -> Vec<String> {
     out
 }
 
-/// `champion pull <project> [--model M] [--out DIR]`: the project's spec from Mission Control
-/// (`GET /v1/projects/{p}/spec`) and its current champion from R2
-/// (`<project>-<model>/champion/manifest.json`, lowercased, then the checkpoint it names),
-/// sha256-verified and installed into a `ChampionStore` at `DIR` (default
-/// `champions/<project>-<model>`) with, as `DIR/spec.json`, the spec the champion trained on
-/// ([`champion_spec`]; the current spec, with a warning, when that is unknown). Read-only on R2: an
-/// up-to-date `DIR` downloads nothing. R2 credentials: `WATT_R2_*` / `~/.config/watt/r2.env`,
-/// else Watt's presigned reads with the API key.
+/// `champion pull` (see [`COMMANDS`]): champion and its spec ([`champion_spec`]) into `DIR`.
 fn champion_pull(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let spec = remote_spec(p, args)?;
@@ -3404,8 +3213,7 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     let spec_path = std::path::Path::new(&dir).join("spec.json");
     std::fs::write(&spec_path, spec.to_json())
         .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-    // The checkpoint must load against its own spec and serve the project's current tape
-    // layout (`bench` / `predict` load it the same way).
+    // The checkpoint must load against its own spec and serve the current tape layout.
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let loads = watt_rl_sdk::mind::Mind::new(&current, &spec, &bytes, 1).map(|_| ());
     let mut out = format!(
@@ -3437,10 +3245,7 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// The spec the champion of generation `generation` trained on: the `spec_version` of its live
-/// promoted ledger row (`incumbents` over `/v1/projects/{p}/experiments?model=`; a row of that
-/// generation first, else the newest), served by `GET /v1/projects/{p}/spec?version=<id>`, with
-/// that id. `Err`: why it could not be had.
+/// The spec (and id) of the champion of `generation`, from its live promoted ledger row.
 fn champion_spec(p: &str, model: &str, generation: u64) -> Result<(ProjectSpec, String), String> {
     let rows = ledger(p, &format!("?model={model}"))?;
     let mut live = watt_rl_sdk::wire::incumbents(p, model, &rows);
@@ -3500,11 +3305,7 @@ fn act_pred(spec: &ProjectSpec, a: usize, scores: &[f32], probs: &mut [f32]) -> 
     best
 }
 
-/// `predict --tape <dir> --spec <spec.json> --champion <file|dir>`: replay the whole tape
-/// through `Mind` (tape order, global events into the global tier) and print, per entity
-/// event, every head's champion output after that event next to the event's label under the
-/// spec (`CompiledSpec::tape_labels`). `--entity ID` keeps one entity's rows, `--limit N`
-/// (100; 0 = all) caps them. `--summary`: [`predict_summary`] instead.
+/// `predict` (see [`COMMANDS`]): the whole tape through `Mind`, outputs next to labels.
 fn predict(args: &[String]) -> Result<String, String> {
     let args = with_champion_spec(args);
     let t = load(&args)?;
@@ -3521,8 +3322,7 @@ fn predict(args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "--summary") {
         return predict_summary(&t, &file, &bytes, &champion_spec, only);
     }
-    // Room for every entity in every shard: entities hash to shards unevenly, and an evicted
-    // entity would restart from a fresh state (as `champion_rescore` sizes it).
+    // Room for every entity in every shard (as `champion_rescore` sizes it): no evictions.
     let mind = watt_rl_sdk::mind::Mind::new(
         spec,
         &champion_spec,
@@ -3599,21 +3399,21 @@ fn predict(args: &[String]) -> Result<String, String> {
                     let _ = mind.probs(*act, entity, &mut probs);
                     let best = act_pred(spec, *ai, &scores, &mut probs);
                     let def = &spec.acts[*ai];
-                    let p: Vec<String> = choice_lists(def)
-                        .into_iter()
-                        .flatten()
-                        .zip(&probs)
-                        .map(|(c, x)| format!("{}:{}", js(c), num(f64::from(*x))))
-                        .collect();
+                    let p = json_obj(
+                        choice_lists(def)
+                            .into_iter()
+                            .flatten()
+                            .zip(&probs)
+                            .map(|(c, x)| format!("{}:{}", js(c), num(f64::from(*x)))),
+                    );
                     let key = if def.factors.is_empty() {
                         "choice"
                     } else {
                         "choices"
                     };
                     format!(
-                        "{{\"{key}\":{},\"probs\":{{{}}}}}",
-                        choice_names(spec, *ai, &best),
-                        p.join(",")
+                        "{{\"{key}\":{},\"probs\":{p}}}",
+                        choice_names(spec, *ai, &best)
                     )
                 }),
             };
@@ -3635,13 +3435,7 @@ fn predict(args: &[String]) -> Result<String, String> {
     ))
 }
 
-/// `predict --summary`: per head, the SDK eval scorer's champion metric on the tape's labelled
-/// rows (`champion_rescore` + `champion_scores`, exactly what eval-in-job writes to
-/// `OutcomeEval.champion`): ROC-AUC for bool outcomes, negative MAE for numbers (mean pinball
-/// for a quantile head the champion exports), the SNIPS `act_value` of the champion's choices
-/// for acts (per-factor `factored_value` for a factored act), NDCG@`NDCG_K` for ranks (the
-/// SNIPS value of its argmax picks with a logged `chosen` field). `only`: labels of that entity
-/// alone. `value` is null for a head the champion does not have.
+/// `predict --summary`: per head the metric eval-in-job writes; `only`: one entity's labels.
 fn predict_summary(
     t: &Tape,
     file: &str,
@@ -3809,8 +3603,7 @@ fn check_out(tape: &str, out: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Make `out` the destination of a rewritten tape: created, its earlier `.wt02` shards removed,
-/// the spec copied in as `spec.json`.
+/// Make `out` a rewritten tape's destination: created, old shards removed, spec copied in.
 fn clear_out(out: &str, spec_path: &str) -> Result<std::path::PathBuf, String> {
     let dst = std::path::PathBuf::from(out);
     std::fs::create_dir_all(&dst).map_err(|e| format!("create {out}: {e}"))?;
@@ -3843,15 +3636,7 @@ fn write_shard(
 /// The steps of `tape filter`, in the order they run.
 const FILTER_STEPS: [&str; 6] = ["dedupe", "where", "drop_entity", "since", "until", "sample"];
 
-/// `tape filter`: a cleaned copy of a tape. Each shard's kept records are copied byte for byte
-/// into a shard of the same name under `--out` (its time bucket unchanged; a shard left empty
-/// is not written; earlier `.wt02` files there are replaced), with `spec.json`. Steps, in order:
-/// `--dedupe` (the tape builder's [`watt_client::DupeKey`]: the first of exact duplicates
-/// stays), `--where` / `--kind` (a record matching any pattern stays), `--drop-entity`,
-/// `--since` (inclusive), `--until` (exclusive), `--sample N` / `--fraction F` (N, or a share F
-/// of the remaining entities, each with its whole stream, ranked by a `--seed`ed hash). Global
-/// records are never dropped by entity or sampling. Reports records in, kept and dropped per
-/// step.
+/// `tape filter` (see [`COMMANDS`]); global records are never dropped by entity or sampling.
 fn tape_filter(args: &[String]) -> Result<String, String> {
     let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
     let spec = load_spec(args)?;
@@ -4048,17 +3833,8 @@ fn tape_filter(args: &[String]) -> Result<String, String> {
 const LOG_EPS: f64 = 1e-9;
 
 /// The flags of `tape map`, each taking one value; they run in command-line order.
-const MAP_OPS: [&str; 9] = [
-    "--clamp",
-    "--winsorize",
-    "--scale",
-    "--log",
-    "--symlog",
-    "--fill",
-    "--rename-kind",
-    "--merge-kinds",
-    "--derive",
-];
+const MAP_OPS: &str =
+    "--clamp --winsorize --scale --log --symlog --fill --rename-kind --merge-kinds --derive";
 
 /// The field a value op rewrites: a field index, on records of one kind (`Kind.field`) or all.
 #[derive(Clone, Copy)]
@@ -4116,7 +3892,7 @@ const DERIVE_FNS: [(&str, usize); 4] = [("min", 2), ("max", 2), ("abs", 1), ("lo
 struct ExprParser<'a> {
     s: &'a [u8],
     i: usize,
-    schema: &'a watt_rl_sdk::schema::spec::EventSchema,
+    schema: &'a EventSchema,
 }
 
 impl ExprParser<'_> {
@@ -4250,7 +4026,7 @@ impl ExprParser<'_> {
 }
 
 /// Parse a `--derive` expression; it must use all of its text.
-fn parse_expr(text: &str, schema: &watt_rl_sdk::schema::spec::EventSchema) -> Result<Expr, String> {
+fn parse_expr(text: &str, schema: &EventSchema) -> Result<Expr, String> {
     let mut p = ExprParser {
         s: text.as_bytes(),
         i: 0,
@@ -4264,7 +4040,7 @@ fn parse_expr(text: &str, schema: &watt_rl_sdk::schema::spec::EventSchema) -> Re
 }
 
 /// `number fields: `a`, `b`` (the names a field error lists), for the given types.
-fn fields_of(schema: &watt_rl_sdk::schema::spec::EventSchema, tys: &[FieldType]) -> String {
+fn fields_of(schema: &EventSchema, tys: &[FieldType]) -> String {
     let names: Vec<String> = schema
         .fields
         .iter()
@@ -4317,7 +4093,7 @@ enum MapVal {
 
 /// `[Kind.]field` of a value op, checked against the field types the op takes.
 fn map_target(
-    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    schema: &EventSchema,
     flag: &str,
     text: &str,
     tys: &[FieldType],
@@ -4356,7 +4132,7 @@ fn map_target(
     Ok(MapTarget { field, kind })
 }
 
-fn kind_index(schema: &watt_rl_sdk::schema::spec::EventSchema, k: &str) -> Option<u16> {
+fn kind_index(schema: &EventSchema, k: &str) -> Option<u16> {
     schema
         .kinds
         .iter()
@@ -4381,25 +4157,17 @@ fn num_pair(flag: &str, v: &str, default: Option<f64>) -> Result<(f64, f64), Str
 }
 
 /// The `tape map` ops in command-line order, checked against the spec.
-fn map_ops(
-    args: &[String],
-    schema: &watt_rl_sdk::schema::spec::EventSchema,
-) -> Result<Vec<MapOp>, String> {
+fn map_ops(args: &[String], schema: &EventSchema) -> Result<Vec<MapOp>, String> {
     use FieldType::{Bool, Category, Number};
     let mut ops = Vec::new();
     for (i, a) in args.iter().enumerate() {
-        let Some(&flag) = MAP_OPS.iter().find(|f| **f == a) else {
+        let Some(flag) = MAP_OPS.split(' ').find(|f| f == a) else {
             continue;
         };
         let v = args
             .get(i + 1)
             .ok_or_else(|| format!("{flag} needs a value"))?
             .clone();
-        let split = |v: &str| {
-            v.split_once('=')
-                .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-                .ok_or_else(|| format!("{flag} needs <name>=<value>, not `{v}`"))
-        };
         let kind_of = |k: &str| {
             schema
                 .check_kind(k)
@@ -4416,7 +4184,7 @@ fn map_ops(
                 },
             ),
             "--clamp" | "--winsorize" | "--scale" => {
-                let (f, rest) = split(&v)?;
+                let (f, rest) = named(flag, &v)?;
                 let t = map_target(schema, flag, &f, &[Number])?;
                 let k = match flag {
                     "--clamp" => {
@@ -4444,7 +4212,7 @@ fn map_ops(
                 (Some(t), k)
             }
             "--fill" => {
-                let (f, val) = split(&v)?;
+                let (f, val) = named(flag, &v)?;
                 let t = map_target(schema, flag, &f, &[Number, Category])?;
                 let field = &schema.fields[t.field];
                 let k = if field.ty == Number {
@@ -4473,7 +4241,7 @@ fn map_ops(
                 (Some(t), k)
             }
             "--rename-kind" | "--merge-kinds" => {
-                let (from, to) = split(&v)?;
+                let (from, to) = named(flag, &v)?;
                 let from: Vec<&str> = from.split(',').map(str::trim).collect();
                 if flag == "--rename-kind" && from.len() != 1 {
                     return Err(
@@ -4485,7 +4253,7 @@ fn map_ops(
                 (None, MapKind::Kinds(from, kind_of(&to)?))
             }
             _ => {
-                let (f, e) = split(&v)?;
+                let (f, e) = named(flag, &v)?;
                 let t = map_target(schema, flag, &f, &[Number, Bool])?;
                 let e = parse_expr(&e, schema).map_err(|err| format!("--derive `{v}`: {err}"))?;
                 (Some(t), MapKind::Derive(e))
@@ -4502,7 +4270,10 @@ fn map_ops(
         });
     }
     if ops.is_empty() {
-        return Err(format!("give at least one op: {}", MAP_OPS.join(", ")));
+        return Err(format!(
+            "give at least one op: {}",
+            MAP_OPS.replace(' ', ", ")
+        ));
     }
     Ok(ops)
 }
@@ -4518,14 +4289,8 @@ fn round_sig6(x: f64) -> f64 {
     (x * scale).round() / scale
 }
 
-/// Decode a slot's fields (numbers to 6 significant digits, [`round_sig6`]; text fields as an
-/// empty category).
-fn map_decode(
-    schema: &watt_rl_sdk::schema::spec::EventSchema,
-    features: &[f32],
-    kind: u16,
-    vals: &mut Vec<MapVal>,
-) {
+/// Decode a slot's fields ([`round_sig6`]; text fields as an empty category).
+fn map_decode(schema: &EventSchema, features: &[f32], kind: u16, vals: &mut Vec<MapVal>) {
     let e = SlotEvent {
         schema,
         kind,
@@ -4547,10 +4312,9 @@ fn map_decode(
     }));
 }
 
-/// Apply `ops` to one record's kind and values; `dirty` marks the fields to re-encode. With
-/// `count`, each op tallies the records it touched and the values it changed.
+/// Apply `ops` to one record; `dirty` marks fields to re-encode; `count` tallies per op.
 fn map_apply(
-    schema: &watt_rl_sdk::schema::spec::EventSchema,
+    schema: &EventSchema,
     ops: &mut [MapOp],
     kind: &mut u16,
     vals: &mut [MapVal],
@@ -4596,8 +4360,7 @@ fn map_apply(
             }
             _ => old,
         };
-        // Changed: the slot it encodes to differs (`5.0000003` decoded from `symlog(5)` and
-        // clamped to `5` is the same slot).
+        // Changed: the slot it encodes to differs.
         let changed = match (old, new, schema.fields[t.field].ty) {
             (MapVal::Num(a), MapVal::Num(b), FieldType::Bool) => (a > 0.5) != (b > 0.5),
             (MapVal::Num(a), MapVal::Num(b), _) => {
@@ -4614,44 +4377,9 @@ fn map_apply(
     }
 }
 
-/// Re-encode the dirty fields into `features` with the derive's encoding
-/// ([`watt_rl_sdk::event::write_value`]).
-fn map_encode(
-    schema: &watt_rl_sdk::schema::spec::EventSchema,
-    vals: &[MapVal],
-    dirty: &[bool],
-    features: &mut [f32],
-) -> Result<(), String> {
-    use watt_rl_sdk::event::{write_value, Value as V};
-    for ((f, v), _) in schema.fields.iter().zip(vals).zip(dirty).filter(|x| *x.1) {
-        let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
-        let out = features
-            .get_mut(lo..hi)
-            .ok_or_else(|| format!("field `{}` is outside the slot", f.name))?;
-        let v = match (f.ty, *v) {
-            (FieldType::Bool, MapVal::Num(x)) => V::Bool(x > 0.5),
-            (_, MapVal::Num(x)) => V::Number(x),
-            (_, MapVal::Cat(Some(i))) => V::Category(&f.variants[i]),
-            (_, MapVal::Cat(None)) => V::Missing,
-        };
-        write_value(f, v, out)?;
-    }
-    Ok(())
-}
-
-/// `tape map`: a copy of a tape with values rewritten, so massaging data needs no code. Ops run
-/// per record in command-line order: `--clamp f=lo,hi`, `--winsorize f=p_lo,p_hi` (percentiles
-/// of the tape's values at that point, one extra streamed pass each), `--scale f=factor[,offset]`,
-/// `--log f` (`ln(max(x, 1e-9))`), `--symlog f`, `--fill f=value` (a missing value: a category
-/// with no variant set, a number whose slot is `0`, the same as the value `0`),
-/// `--rename-kind Old=New`, `--merge-kinds A,B=Target` and `--derive 'f=<expr>'` (fields of the
-/// same event only; `f` must be declared in the spec). A field is `name` (every record) or
-/// `Kind.name` (that kind's records). Numbers are decoded from their slot (`symexp`, to 6
-/// significant digits as `export` shows them, [`round_sig6`]), rewritten,
-/// and re-encoded as the derive does (`symlog`; bools `0`/`1`, categories one-hot), so `--log` /
-/// `--symlog` apply to the decoded value. Untouched records are copied byte for byte, into the
-/// same shard names as the source, with `spec.json`.
+/// `tape map` (see [`COMMANDS`]); untouched records are copied byte for byte.
 fn tape_map(args: &[String]) -> Result<String, String> {
+    use watt_rl_sdk::event::Value as V;
     let spec_path = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
     let spec = load_spec(args)?;
     let schema = &spec.events;
@@ -4717,7 +4445,19 @@ fn tape_map(args: &[String]) -> Result<String, String> {
                     put(raw)?;
                     continue;
                 }
-                map_encode(schema, &vals, &dirty, &mut features)?;
+                for ((f, v), _) in schema.fields.iter().zip(&vals).zip(&dirty).filter(|x| *x.1) {
+                    let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
+                    let out = features
+                        .get_mut(lo..hi)
+                        .ok_or_else(|| format!("field `{}` is outside the slot", f.name))?;
+                    let v = match (f.ty, *v) {
+                        (FieldType::Bool, MapVal::Num(x)) => V::Bool(x > 0.5),
+                        (_, MapVal::Num(x)) => V::Number(x),
+                        (_, MapVal::Cat(Some(i))) => V::Category(&f.variants[i]),
+                        (_, MapVal::Cat(None)) => V::Missing,
+                    };
+                    watt_rl_sdk::event::write_value(f, v, out)?;
+                }
                 watt_rl_sdk::tape::rewrite_record(raw, kind, &features, &mut buf)
                     .map_err(|e| e.to_string())?;
                 rewritten += 1;
@@ -4726,39 +4466,33 @@ fn tape_map(args: &[String]) -> Result<String, String> {
             Ok(())
         })?;
     }
-    let ops_json: Vec<String> = ops
-        .iter()
-        .map(|o| {
-            let mut s = format!(
-                "{{\"op\":\"{}\",\"arg\":{},\"touched\":{},\"changed\":{}",
-                &o.flag[2..],
-                js(&o.arg),
-                o.touched,
-                o.changed
-            );
-            if let MapKind::Winsorize(_, _, Some((lo, hi))) = o.kind {
-                let _ = write!(s, ",\"lo\":{},\"hi\":{}", num(lo), num(hi));
-            }
-            if matches!(o.kind, MapKind::Derive(_)) {
-                let _ = write!(s, ",\"nonfinite\":{}", o.nonfinite);
-            }
-            s.push('}');
-            s
-        })
-        .collect();
+    let ops_json = json_list(ops.iter().map(|o| {
+        let mut s = format!(
+            "{{\"op\":\"{}\",\"arg\":{},\"touched\":{},\"changed\":{}",
+            &o.flag[2..],
+            js(&o.arg),
+            o.touched,
+            o.changed
+        );
+        if let MapKind::Winsorize(_, _, Some((lo, hi))) = o.kind {
+            let _ = write!(s, ",\"lo\":{},\"hi\":{}", num(lo), num(hi));
+        }
+        if matches!(o.kind, MapKind::Derive(_)) {
+            let _ = write!(s, ",\"nonfinite\":{}", o.nonfinite);
+        }
+        s.push('}');
+        s
+    }));
     Ok(format!(
-        "{{\"out\":{},\"records\":{n},\"rewritten\":{rewritten},\"shards\":{},\"ops\":[{}]}}",
+        "{{\"out\":{},\"records\":{n},\"rewritten\":{rewritten},\"shards\":{},\"ops\":{ops_json}}}",
         js(&out),
         files.len(),
-        ops_json.join(",")
     ))
 }
 
 // ------------------------------------------------------------------------------- bench
 
-/// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`: the slot and text
-/// embedding are copied as recorded (group id and `GLOBAL` flag included, for hierarchical
-/// memory), at time `ts`.
+/// A tape record as an [`watt_rl_sdk::event::Event`] for `Mind::observe`, at time `ts`.
 struct SlotRow<'a> {
     rec: &'a Rec,
     ts: i64,
@@ -4795,9 +4529,7 @@ impl watt_rl_sdk::event::Event for SlotRow<'_> {
     }
 }
 
-/// `Mind` latency on the local champion (or `--random`: a synthetic one of the spec's shape):
-/// `observe` + reading every outcome head, per event, over `--events N` events (the tape's,
-/// cycled, or synthetic zero slots over 64 entities). p50/p99 against the spec's `latency_us`.
+/// `bench` (see [`COMMANDS`]): the tape cycled, or zero slots over 64 entities.
 fn bench(args: &[String]) -> Result<String, String> {
     let args = &with_champion_spec(args);
     let (file, bytes) = if args.iter().any(|a| a == "--random") {
@@ -4822,13 +4554,9 @@ fn bench(args: &[String]) -> Result<String, String> {
         let recs = (0..64usize)
             .map(|i| Rec {
                 tenant: u32::try_from(i).unwrap_or(0),
-                group: None,
-                global: false,
                 kind: u16::try_from(i % kinds).unwrap_or(0),
-                ts: 0,
                 features: vec![0.0; dim],
-                emb_scale: 0.0,
-                emb: Vec::new(),
+                ..Rec::default()
             })
             .collect();
         (spec, recs)
@@ -4879,11 +4607,7 @@ fn bench(args: &[String]) -> Result<String, String> {
 
 // ------------------------------------------------------------------------------- sim
 
-/// Run the spec's simulator (a `watt-train ppo-cabi` cartridge: `{prefix}_create/_free/_reset/
-/// _step`) for `--episodes N` episodes per curriculum level under a uniform-random policy and
-/// print reward stats. The ABI passes one `param0`, so the levels are the first curriculum
-/// parameter's `lo`, `center` and `hi` (rounded), or `--param0`. Action heads: each act's
-/// choices (each factor's for factored acts), in spec order.
+/// `sim` (see [`COMMANDS`]): reward stats of a uniform-random policy per curriculum level.
 fn sim(args: &[String]) -> Result<String, String> {
     let (spec, spec_path, resolved) = match opt(args, "--cartridge") {
         Some(_) => (
@@ -4943,25 +4667,20 @@ fn sim(args: &[String]) -> Result<String, String> {
             r.cut
         ));
     }
-    let terms: Vec<String> = sim.reward_terms.iter().map(|t| js(t)).collect();
-    let sizes: Vec<String> = act_sizes.iter().map(i32::to_string).collect();
     Ok(format!(
-        "{{\"simulator\":{},\"cartridge\":{},{}\"policy\":\"uniform_random\",\"act_sizes\":[{}],\"reward_terms\":[{}],\"param\":{},{}\"levels\":[{}]}}",
+        "{{\"simulator\":{},\"cartridge\":{},{}\"policy\":\"uniform_random\",\"act_sizes\":{},\"reward_terms\":{},\"param\":{},{}\"levels\":{}}}",
         js(&sim.name),
         js(&lib),
-        resolved
-            .as_ref()
-            .map_or(String::new(), |r| format!("\"resolved\":{},", resolved_json(r))),
-        sizes.join(","),
-        terms.join(","),
+        resolved_field(resolved.as_ref()),
+        json_list(act_sizes.iter().map(i32::to_string)),
+        json_list(sim.reward_terms.iter().map(|t| js(t))),
         param.map_or("null".into(), |p| js(&p.name)),
         warning.map_or(String::new(), |w| format!("\"warning\":{},", js(&w))),
-        rows.join(",")
+        json_list(rows)
     ))
 }
 
-/// Action heads of a spec's acts: each act's choices (each factor's for a factored act), in
-/// spec order.
+/// Action heads of a spec's acts (each factor's for a factored act), in spec order.
 fn act_sizes(spec: &ProjectSpec) -> Vec<i32> {
     let lists = spec.acts.iter().flat_map(choice_lists);
     lists
@@ -4997,9 +4716,7 @@ fn sim_spec_path(path: &str) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
 }
 
-/// `cartridge check <lib> ...`: run the probe ([`check_child`]) in a child process, so a
-/// cartridge that panics (an abort across `extern "C"`) or crashes becomes a failing row with
-/// its panic message instead of killing the command. `{"pass", "checks": [..]}`.
+/// `cartridge check`: the probe ([`check_child`]) runs in a child, so a crash is a failing row.
 fn cartridge_check(args: &[String]) -> Result<String, String> {
     let (args, resolved) = check_args(args)?;
     let args = args.as_slice();
@@ -5066,30 +4783,15 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         pass = false;
     }
     Ok(format!(
-        "{{\"cartridge\":{},{}{}\"pass\":{pass},\"checks\":[{}]}}",
+        "{{\"cartridge\":{},{}{}\"pass\":{pass},\"checks\":{}}}",
         js(lib),
-        resolved.as_ref().map_or(String::new(), |r| format!(
-            "\"resolved\":{},",
-            resolved_json(r)
-        )),
+        resolved_field(resolved.as_ref()),
         obs_width.map_or(String::new(), |n| format!("\"obs_width\":{n},")),
-        rows.join(",")
+        json_list(rows)
     ))
 }
 
-/// Whether a `cartridge check` / `sim` positional names a library file (the old form) rather
-/// than a project.
-fn is_lib_path(a: &str) -> bool {
-    a.contains('/')
-        || a.ends_with(std::env::consts::DLL_SUFFIX)
-        || a.ends_with(".so")
-        || a.ends_with(".dylib")
-        || std::path::Path::new(a).is_file()
-}
-
-/// The spec a cartridge resolves against: `--spec <file>`, else project `<p>`'s from Mission
-/// Control (`GET /v1/projects/{p}/spec?model=M`), saved under the cartridge cache so the check
-/// can read it. `(spec, its file)`.
+/// `--spec <file>`, else `<p>`'s spec from Mission Control, saved in the cache.
 fn spec_for_resolve(args: &[String]) -> Result<(ProjectSpec, String), String> {
     if let Some(path) = opt(args, "--spec") {
         return Ok((load_spec(args)?, path));
@@ -5119,8 +4821,7 @@ fn remote_spec(p: &str, args: &[String]) -> Result<ProjectSpec, String> {
     }
 }
 
-/// The spec's simulator library for this host (see `watt_client::cartridge`): read with R2
-/// credentials when set, else through Watt's presigned reads with the API key.
+/// The spec's simulator library for this host, from R2 or Watt's presigned reads.
 fn resolve_cartridge(spec: &ProjectSpec) -> Result<watt_client::cartridge::Resolved, String> {
     use watt_client::cartridge::{cache_dir, resolve_with, WattSource};
     if spec.simulator.is_none() {
@@ -5140,9 +4841,10 @@ fn resolve_cartridge(spec: &ProjectSpec) -> Result<watt_client::cartridge::Resol
     }
 }
 
-fn resolved_json(r: &watt_client::cartridge::Resolved) -> String {
-    format!(
-        "{{\"library\":{},\"version\":{},\"triple\":{},\"sha256\":{},\"prefix\":{},\"path\":{},\"downloaded\":{}}}",
+/// `"resolved":{..},`, or nothing.
+fn resolved_field(r: Option<&watt_client::cartridge::Resolved>) -> String {
+    r.map_or_else(String::new, |r| format!(
+        "\"resolved\":{{\"library\":{},\"version\":{},\"triple\":{},\"sha256\":{},\"prefix\":{},\"path\":{},\"downloaded\":{}}},",
         js(&r.library),
         js(&r.version),
         js(&r.triple),
@@ -5150,16 +4852,23 @@ fn resolved_json(r: &watt_client::cartridge::Resolved) -> String {
         js(&r.prefix),
         js(&r.path.display().to_string()),
         r.downloaded
-    )
+    ))
 }
 
-/// `cartridge check`'s arguments for the probe: unchanged for `<lib>`; for `<project>` or a
-/// lone `--spec`, the resolved library first, plus `--spec` and `--prefix` unless given.
+/// The probe's args: `<lib>` as is; else the resolved library, plus `--spec`/`--prefix`.
 fn check_args(
     args: &[String],
 ) -> Result<(Vec<String>, Option<watt_client::cartridge::Resolved>), String> {
     let at = positional_at(args).first().copied();
-    if at.is_some_and(|i| is_lib_path(&args[i])) {
+    // A library file (the old form) rather than a project.
+    let lib = |a: &str| {
+        a.contains('/')
+            || [std::env::consts::DLL_SUFFIX, ".so", ".dylib"]
+                .iter()
+                .any(|x| a.ends_with(x))
+            || std::path::Path::new(a).is_file()
+    };
+    if at.is_some_and(|i| lib(&args[i])) {
         return Ok((args.to_vec(), None));
     }
     let (spec, spec_path) = spec_for_resolve(args)?;
@@ -5176,9 +4885,8 @@ fn check_args(
     Ok((out, Some(r)))
 }
 
-/// `cartridge publish <lib-path> --name <library> [--version V] [--triple T] [--spec S ...]`:
-/// upload one build and record it in the library's manifest (`watt_client::cartridge::publish`),
-/// with the observation width each `--spec`'s prefix writes ([`publish_obs_dims`]).
+/// `cartridge publish` (see [`COMMANDS`]); each `--spec` records its prefix's obs width
+/// ([`publish_obs_dims`]).
 fn cartridge_publish(args: &[String]) -> Result<String, String> {
     let path = pos(args, 0)?;
     let name = opt(args, "--name").ok_or(
@@ -5202,9 +4910,9 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
             (publish(&src)?, "presigned")
         }
     };
-    let list = |v: Vec<&String>| v.iter().map(|t| js(t)).collect::<Vec<_>>().join(",");
+    let list = |v: Vec<&String>| json_list(v.iter().map(|t| js(t)));
     Ok(format!(
-        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":[{}],\"dropped\":[{}],\"upload\":{},\"obs_dims\":{{{}}}}}",
+        "{{\"library\":{},\"version\":{},\"triple\":{},\"key\":{},\"sha256\":{},\"bytes\":{},\"manifest\":{},\"triples\":{},\"dropped\":{},\"upload\":{},\"obs_dims\":{}}}",
         js(&name),
         js(&p.manifest.version),
         js(&p.triple),
@@ -5215,12 +4923,7 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
         list(p.manifest.artifacts.keys().collect()),
         list(p.dropped.iter().collect()),
         js(upload),
-        p.manifest
-            .obs_dims
-            .iter()
-            .map(|(k, n)| format!("{}:{n}", js(k)))
-            .collect::<Vec<_>>()
-            .join(",")
+        json_obj(p.manifest.obs_dims.iter().map(|(k, n)| format!("{}:{n}", js(k))))
     ))
 }
 
@@ -5274,9 +4977,7 @@ fn publish_obs_dims(
     Ok(dims)
 }
 
-/// Whether every outcome head that declares a live path (`OutcomeDef.live`) has its baseline: a
-/// number field in the event schema. A head with no live path is noted as not gated vs live
-/// (it is judged against the champion only), never a failure.
+/// Every live path names a number field; a head without one is "not gated vs live".
 fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
     use watt_rl_sdk::schema::spec::FieldType;
     let has_number = |f: &str| {
@@ -5421,9 +5122,7 @@ fn check_text(v: &Value, out: &mut String) {
     out.push_str(if pass { "PASS\n" } else { "FAIL\n" });
 }
 
-/// The cartridge ABI passes one `i32 param0`: the levels are the parameter's `lo`, `center`
-/// and `hi`, each rounded to the nearest integer, duplicates dropped. A warning when rounding
-/// merges distinct values (`0.005, 0.02, 0.08` all become `0`).
+/// The parameter's `lo`, `center`, `hi` as `i32` `param0`s; a warning when rounding merges them.
 fn levels(p: &watt_rl_sdk::schema::spec::ParamPrior) -> (Vec<i32>, Option<String>) {
     let vals = [p.lo, p.center, p.hi];
     let mut levels: Vec<i32> = vals.iter().map(|v| v.round() as i32).collect();
@@ -5468,6 +5167,7 @@ mod cabi {
     type StepFn = unsafe extern "C" fn(*mut c_void, *const i32, *mut f32, *mut f32, *mut u8);
 
     /// A loaded cartridge library: its four entry points (never unloaded).
+    #[derive(Clone)]
     pub struct Lib {
         create: CreateFn,
         free: FreeFn,
@@ -5479,9 +5179,7 @@ mod cabi {
     /// One env instance of a [`Lib`].
     pub struct Cartridge {
         env: *mut c_void,
-        free: FreeFn,
-        reset: ResetFn,
-        step: StepFn,
+        lib: Lib,
         obs_dim: usize,
         heads: usize,
         actions: Vec<i32>,
@@ -5508,8 +5206,7 @@ mod cabi {
         pub fn open(lib: &str, prefix: &str) -> Result<Self, String> {
             let c = |s: &str| CString::new(s).map_err(|_| format!("`{s}` contains NUL"));
             let path = c(lib)?;
-            // SAFETY: loading a project's own cartridge, as `watt-train ppo-cabi` does; the
-            // symbols are cast to the documented ABI.
+            // SAFETY: a project's own cartridge, as `watt-train ppo-cabi` loads it; the documented ABI.
             unsafe {
                 let h = dlopen(path.as_ptr(), RTLD_NOW);
                 if h.is_null() {
@@ -5556,9 +5253,7 @@ mod cabi {
             }
             Ok(Cartridge {
                 env,
-                free: self.free,
-                reset: self.reset,
-                step: self.step,
+                lib: self.clone(),
                 obs_dim,
                 heads: heads.min(MAX_HEADS),
                 actions: vec![0; MAX_HEADS],
@@ -5569,7 +5264,7 @@ mod cabi {
     impl Drop for Cartridge {
         fn drop(&mut self) {
             // SAFETY: `env` came from `create` and is freed once.
-            unsafe { (self.free)(self.env) }
+            unsafe { (self.lib.free)(self.env) }
         }
     }
 
@@ -5583,7 +5278,7 @@ mod cabi {
         fn reset(&mut self, _rng: &mut Rng, obs: &mut [f32]) {
             assert!(obs.len() >= self.obs_dim + OBS_SLACK);
             // SAFETY: `obs` holds `obs_dim + OBS_SLACK` floats.
-            unsafe { (self.reset)(self.env, obs.as_mut_ptr()) }
+            unsafe { (self.lib.reset)(self.env, obs.as_mut_ptr()) }
         }
         fn step(&mut self, actions: &[i32], _rng: &mut Rng, obs: &mut [f32]) -> (f32, bool, bool) {
             assert!(obs.len() >= self.obs_dim + OBS_SLACK);
@@ -5593,7 +5288,7 @@ mod cabi {
             let (mut reward, mut done) = (0.0f32, 0u8);
             // SAFETY: as in `reset`; `self.actions` holds `MAX_HEADS` entries.
             unsafe {
-                (self.step)(
+                (self.lib.step)(
                     self.env,
                     self.actions.as_ptr(),
                     obs.as_mut_ptr(),
