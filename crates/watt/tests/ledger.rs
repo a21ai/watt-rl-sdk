@@ -519,6 +519,7 @@ fn heuristic_fields_are_causal() {
         expected_elo_gain, expected_label, fit_prior, outcomes_from_rows, p_label, rank_candidates,
         ExperimentOutcome, Prior,
     };
+    use watt_rl_sdk::schema::view::intelligence_elo;
     use watt_rl_sdk::wire::{run_key, Direction, Verdict};
     let rows = synthetic();
     let ev = runs(&rows);
@@ -589,16 +590,20 @@ fn heuristic_fields_are_causal() {
     let mut beat_jobs: Vec<(String, bool)> = Vec::new();
     // And each job's margin: the min over those rows.
     let mut margins: Vec<(String, f64)> = Vec::new();
+    // In Elo points on the row's own anchor (#64), the project view's scale-free conversion.
+    let elo = |x: f64, r: &LedgerRow| {
+        intelligence_elo(
+            x,
+            r.baseline.unwrap_or(0.0),
+            r.ceiling,
+            r.direction.unwrap_or(Direction::HigherIsBetter),
+        )
+    };
     for r in &earlier {
-        let sign = if r.direction == Some(Direction::LowerIsBetter) {
-            -1.0
-        } else {
-            1.0
-        };
         let Some(m) = r
             .score
             .zip(r.incumbent_score.or(r.baseline))
-            .map(|(s, b)| sign * (s - b))
+            .map(|(s, b)| elo(s, r) - elo(b, r))
         else {
             continue;
         };
@@ -643,7 +648,15 @@ fn heuristic_fields_are_causal() {
         .unwrap();
     assert_eq!(o[at].heuristic_margin, mid.heuristic_margin);
     let done = verdict_of(&o, mid);
-    assert_eq!(o[done].margin.map(|m| (m * 1e6).round()), Some(290_000.0));
+    // Elo of 0.99 over the incumbent on the row's anchor: moved from 290_000 (0.99 - 0.70 in
+    // raw score) by #64.
+    let inc = row.incumbent_score.or(row.baseline).unwrap();
+    let want = (elo(0.99, row) - elo(inc, row)) * 1e6;
+    assert_eq!(
+        o[done].margin.map(|m| (m * 1e6).round()),
+        Some(want.round())
+    );
+    assert_eq!(want.round(), 100_014_721.0);
     // Rewriting every later verdict moves no earlier run's prediction, only later ones.
     let cut = mid.ts_ms;
     let mut flipped = rows.clone();
@@ -686,7 +699,7 @@ fn heuristic_fields_are_causal() {
 /// it is positive; it is the min over the job's judged rows; only verdicts carry it.
 #[test]
 fn margin_is_positive_exactly_when_the_job_beats() {
-    use watt_rl_sdk::wire::Verdict;
+    use watt_rl_sdk::wire::{Direction, Verdict};
     let check = |ev: &[Run]| {
         for (i, e) in ev.iter().enumerate() {
             let beat_next = ev.get(i + 1).is_some_and(|n| n.kind == Kind::Beat);
@@ -707,13 +720,29 @@ fn margin_is_positive_exactly_when_the_job_beats() {
         positive.count(),
         ev.iter().filter(|e| e.kind == Kind::Beat).count()
     );
-    // A two-capability job that wins one head (+0.03) and loses the other (-0.02): no `Beat`,
-    // margin = the loss. Both winning: the smaller win.
+    // A two-capability job that wins one head (0.73 over 0.70) and loses the other (0.68): no
+    // `Beat`, margin = the loss. Both winning (0.73, 0.75): the smaller win. Each in Elo points
+    // on the row's anchor (#64; were the raw -0.02 and +0.03).
     let promoted = rows
         .iter()
         .find(|r| r.verdict == Some(Verdict::Promoted))
         .unwrap();
-    for (second, want) in [(0.68, -0.02), (0.75, 0.03)] {
+    let inc = promoted.incumbent_score.or(promoted.baseline).unwrap();
+    assert!((inc - 0.70).abs() < 1e-12, "{inc}");
+    let at = |x: f64| {
+        watt_rl_sdk::schema::view::intelligence_elo(
+            x,
+            promoted.baseline.unwrap_or(0.0),
+            promoted.ceiling,
+            promoted.direction.unwrap_or(Direction::HigherIsBetter),
+        )
+    };
+    let elo = |x: f64| at(x) - at(inc);
+    for (second, want, pin) in [
+        (0.68, elo(0.68), -8_364_035.0),
+        (0.75, elo(0.73), 12_108_308.0),
+    ] {
+        assert_eq!((want * 1e6).round(), pin);
         let mut a = promoted.clone();
         a.score = Some(0.73);
         let mut b = a.clone();
@@ -726,6 +755,84 @@ fn margin_is_positive_exactly_when_the_job_beats() {
         assert!((done.margin.unwrap() - want).abs() < 1e-9, "{done:?}");
         assert_eq!(ev.iter().any(|e| e.kind == Kind::Beat), want > 0.0);
     }
+}
+
+/// #64: `margin` is in Elo points on each row's own anchor, so heads scoring in different units
+/// share one scale. An AUC head (0.62 over 0.60) and a summed-dollar act head ($240 over $239)
+/// land within an order of magnitude of each other (raw: 0.02 against 1.0, the dollars 50x),
+/// and the larger relative gain (the AUC's) is the larger margin. A lower-is-better head beats
+/// exactly when its score drops; a job's margin is the min over its heads, so one losing head
+/// is the job's loss even when another head wins by more in raw units.
+#[test]
+fn margin_is_one_elo_scale_across_head_units() {
+    use watt_rl_sdk::wire::{Direction, Verdict};
+    let template = synthetic()
+        .into_iter()
+        .find(|r| r.verdict == Some(Verdict::Promoted))
+        .unwrap();
+    let head = |cap: &str, dir: Direction, base: f64, inc: f64, score: f64| {
+        let mut r = template.clone();
+        r.capability = cap.into();
+        r.direction = Some(dir);
+        r.ceiling = None;
+        r.baseline = Some(base);
+        r.incumbent_score = Some(inc);
+        r.score = Some(score);
+        r
+    };
+    let auc = |score| head("auc", Direction::HigherIsBetter, 0.55, 0.60, score);
+    let usd = |score| head("act_value", Direction::HigherIsBetter, 200.0, 239.0, score);
+    let rmse = |score| head("rmse", Direction::LowerIsBetter, 0.40, 0.32, score);
+    // One job's margin and whether it beat.
+    let job = |heads: Vec<LedgerRow>| {
+        let rows: Vec<LedgerRow> = heads
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                r.ts_ms += i as i64;
+                r
+            })
+            .collect();
+        let ev = runs(&rows);
+        let m = ev.iter().find_map(|e| e.margin).unwrap();
+        (m, ev.iter().any(|e| e.kind == Kind::Beat))
+    };
+    let (m_auc, beat_auc) = job(vec![auc(0.62)]);
+    let (m_usd, beat_usd) = job(vec![usd(240.0)]);
+    assert!(beat_auc && beat_usd && m_auc > 0.0 && m_usd > 0.0);
+    assert!(
+        m_usd < m_auc,
+        "the dollar head dominates: {m_usd} vs {m_auc}"
+    );
+    assert!(m_auc < 10.0 * m_usd, "not one scale: {m_auc} vs {m_usd}");
+    // 200·log2(0.62/0.60) and 200·log2(240/239).
+    assert!(
+        (m_auc - 200.0 * (0.62f64 / 0.60).log2()).abs() < 1e-9,
+        "{m_auc}"
+    );
+    assert!(
+        (m_usd - 200.0 * (240f64 / 239.0).log2()).abs() < 1e-9,
+        "{m_usd}"
+    );
+    // Lower is better: a drop beats, a rise loses.
+    let (m, beat) = job(vec![rmse(0.30)]);
+    assert!(beat && m > 0.0, "{m}");
+    let (m, beat) = job(vec![rmse(0.34)]);
+    assert!(!beat && m < 0.0, "{m}");
+    // The min over a job's heads: the AUC wins, the dollars lose by $1: the job lost, by the
+    // dollar head's Elo loss; both winning, the smaller Elo win (the dollars').
+    let (m_lost, _) = job(vec![usd(238.0)]);
+    let (m, beat) = job(vec![auc(0.62), usd(238.0)]);
+    assert!(
+        !beat && m < 0.0 && (m - m_lost).abs() < 1e-12,
+        "{m} vs {m_lost}"
+    );
+    let (m, beat) = job(vec![auc(0.62), usd(240.0)]);
+    assert!(beat && (m - m_usd).abs() < 1e-12, "{m} vs {m_usd}");
+    // ... and a losing lower-is-better head sinks a job whose dollar head won.
+    let (m_rmse, _) = job(vec![rmse(0.34)]);
+    let (m, beat) = job(vec![usd(240.0), rmse(0.34)]);
+    assert!(!beat && (m - m_rmse).abs() < 1e-12, "{m} vs {m_rmse}");
 }
 
 #[test]
@@ -1098,7 +1205,13 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // every event, so each pin below moved with them (its old value is the one named in this
     // chain); what each drop recovers is unchanged. Then from (1533, 0xdbf1_124b_22c7_22b1) by
     // the appended `pick_act_teacher` choice and `pick_act_teacher_p` slots
-    // (ACT_TEACHER_SLOTS): with them dropped every old pin still holds.
+    // (ACT_TEACHER_SLOTS): with them dropped every old pin still holds. Then by #64: `margin`
+    // and `heuristic_margin` are Elo points on the row's anchor, not raw score differences.
+    // Those slots sit in every event (not at the tail), so every pin below moved: from
+    // (1533, 0xddcc_8fc2_7c00_2fff), (1533, 0xdbf1_124b_22c7_22b1), (1533, 0x7e01_7290_4a60_49cf),
+    // (1413, 0xa5cd_02b3_bce4_226d), (1413, 0xa4e5_648e_cc4a_90a9 / 0x9d97_f2c7_2fb1_93bd /
+    // 0x7b01_af78_6535_40f9), (1293, 0x7ded_bc9e_5def_1705) and (267, 0x2bac_4298_935e_7ce9),
+    // in order. What each drop recovers is unchanged.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -1108,12 +1221,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xddcc_8fc2_7c00_2fff));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xded8_4fa8_a948_e3c0));
     let ev_p = ACT_TEACHER_SLOTS;
-    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0xdbf1_124b_22c7_22b1));
+    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0x5375_80dc_2ff6_5342));
     assert_eq!(
         (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1533, 0x7e01_7290_4a60_49cf)
+        (1533, 0x1195_56c4_2c73_ed30)
     );
     let ev: Vec<Run> = ev
         .iter()
@@ -1122,12 +1235,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1413, 0xa5cd_02b3_bce4_226d)
+        (1413, 0x3f86_499f_458b_9308)
     );
     let old_pins = [
-        0xa4e5_648e_cc4a_90a9,
-        0x9d97_f2c7_2fb1_93bd,
-        0x7b01_af78_6535_40f9,
+        0x715c_ee6c_e9b1_2242,
+        0xedd8_40a9_c69d_2fd0,
+        0x44de_087d_d777_7bba,
     ];
     for (drop, old) in (ev_p + PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
         assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
@@ -1143,7 +1256,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             unended(&ev).len(),
             pin(&unended(&ev), ev_p + PICK_SLOTS + PICK_P_SLOTS + 2)
         ),
-        (1293, 0x7ded_bc9e_5def_1705)
+        (1293, 0x42b1_e7bc_b497_c0be)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
@@ -1153,7 +1266,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (old.len(), pin(&old, ev_p + PICK_SLOTS + PICK_P_SLOTS + 6)),
-        (267, 0x2bac_4298_935e_7ce9)
+        (267, 0xe838_fd90_ac96_0e2a)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1717,10 +1830,11 @@ fn per_candidate_labels(rows: &[LedgerRow], want_open: usize, name: &str) {
         }
         labelled += 1;
         assert_eq!(beats[i], b);
-        // (The encoded slot rounds: 0.02 reads back as 0.020000001.)
+        // (The encoded slot rounds to f32, relative to the margin's size: Elo points, #64,
+        // -35.017341.. reads back as -35.017345.)
         let m = done.margin.unwrap_or(0.0);
         assert!(
-            (f64::from(margin[i].unwrap()) - m).abs() < 1e-6,
+            (f64::from(margin[i].unwrap()) - m).abs() < 1e-6 * m.abs().max(1.0),
             "{:?} vs {m}",
             margin[i]
         );

@@ -14,7 +14,7 @@
 //!   `score = P(beat) · E[gain | beat] / max(GPU minutes, 1)`.
 
 use crate::control::{
-    DatasetEvent, Direction, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent, RunPhase,
+    DatasetEvent, LedgerRow, PromotionEvent, PromotionOutcome, RunEvent, RunPhase,
 };
 use crate::field::wire_object;
 use crate::TrainJobSpec;
@@ -197,8 +197,10 @@ pub struct LedgerRun<'a> {
     pub features: ConfigFeatures,
     /// Features of the same model's previous run that had a job.
     pub prev: Option<ConfigFeatures>,
-    /// `score` minus the re-scored incumbent (else `baseline`), positive = better: the lockbox
-    /// score gain, not Elo.
+    /// The lockbox margin over the re-scored incumbent (else `baseline`) in Elo points on the
+    /// row's own anchor ([`crate::view::intelligence_elo`]), positive = better. Elo, not raw
+    /// score: heads score in their own units (an AUC near 0.6, a summed act value in the
+    /// hundreds), and a label mixing them is dominated by the largest unit (#64).
     pub gain: Option<f64>,
     /// Elo gained by this row ([`crate::view::promotion_lifts`], the units of
     /// [`outcomes_from_rows`] and the heuristic's `expected_elo_gain`): a live promotion's chain
@@ -228,15 +230,10 @@ pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
                 _ => {}
             }
             let features = features.unwrap_or_else(|| ConfigFeatures::unknown("", row.rows));
-            let sign = if row.direction == Some(Direction::LowerIsBetter) {
-                -1.0
-            } else {
-                1.0
-            };
             let gain = row
                 .score
                 .zip(row.incumbent_score.or(row.baseline))
-                .map(|(s, b)| sign * (s - b));
+                .map(|(s, b)| crate::view::row_elo(s, row) - crate::view::row_elo(b, row));
             LedgerRun {
                 row,
                 model,
