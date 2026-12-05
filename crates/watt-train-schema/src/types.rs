@@ -484,102 +484,6 @@ impl Default for Wt02TrainConfig {
     }
 }
 
-impl Wt02TrainConfig {
-    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
-    #[inline]
-    #[must_use]
-    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
-        self.arch = Some(arch.into());
-        self
-    }
-
-    /// Train on every stream (`"stream":null`, `v0.9.6`).
-    #[must_use]
-    pub const fn with_all_streams(mut self) -> Self {
-        self.stream = None;
-        self
-    }
-
-    /// Set an optional stream filter (`None` = every stream, `v0.9.6`).
-    #[must_use]
-    pub const fn with_stream(mut self, stream: Option<u16>) -> Self {
-        self.stream = stream;
-        self
-    }
-
-    /// Set single-head boolean `continuous_head` mode.
-    #[inline]
-    #[must_use]
-    pub fn with_continuous_head(mut self, continuous: bool) -> Self {
-        self.continuous_head = if continuous {
-            ContinuousHeadSpec::All
-        } else {
-            ContinuousHeadSpec::None
-        };
-        self
-    }
-
-    /// Set multi-head `continuous_head` CSV specification (e.g. `"0,0,1,0"` or `"price,margin"`).
-    #[inline]
-    #[must_use]
-    pub fn with_continuous_heads(mut self, csv: impl Into<String>) -> Self {
-        self.continuous_head = ContinuousHeadSpec::Csv(csv.into());
-        self
-    }
-}
-
-/// `const` builder setters shared by config types: `name(args) { field = value, .. }`.
-macro_rules! setters {
-    ([$($ty:ty),+] $body:tt) => { $( setters!(@one $ty $body); )+ };
-    (@one $ty:ty {
-        $( $(#[$m:meta])* $name:ident($($arg:ident: $t:ty),+) { $($field:ident = $val:expr),+ } )*
-    }) => {
-        impl $ty {
-            $(
-                $(#[$m])*
-                #[inline]
-                #[must_use]
-                pub const fn $name(mut self, $($arg: $t),+) -> Self {
-                    $(self.$field = $val;)+
-                    self
-                }
-            )*
-        }
-    };
-}
-
-setters!([Wt02TrainConfig, PpoCabiTrainConfig] {
-    /// Enable or disable learning-rate annealing (`anneal_lr`).
-    with_anneal_lr(anneal_lr: bool) { anneal_lr = anneal_lr }
-    /// Set DeltaNet attention head count (`deltanet_heads`).
-    with_deltanet_heads(heads: u32) { deltanet_heads = Some(heads) }
-    /// Set Sparse MoE FFN expert count (`moe_experts`, `2..=16`).
-    with_moe_experts(experts: u32) { moe_experts = Some(experts) }
-    /// Set Sparse MoE FFN top-K active experts (`moe_top_k`).
-    with_moe_top_k(top_k: u32) { moe_top_k = Some(top_k) }
-    /// Set 3:1 Hybrid Sliding-Window Attention layer stride (`attn_every`).
-    with_attn_every(attn_every: u32) { attn_every = Some(attn_every) }
-    /// Set Sliding-Window Attention KV window length (`attn_window`, `1..=256`).
-    with_attn_window(attn_window: u32) { attn_window = Some(attn_window) }
-    /// Enable or disable always-on shared MoE expert (`moe_shared_expert`).
-    with_moe_shared_expert(enabled: bool) { moe_shared_expert = Some(enabled) }
-    /// Set middle-only looped recurrence range `loop_start..loop_end`.
-    with_loop_range(start: u32, end: u32) { loop_start = Some(start), loop_end = Some(end) }
-    /// Set Short Causal Conv1D kernel width (`short_conv_k`, `2..=8`).
-    with_short_conv_k(k: u32) { short_conv_k = Some(k) }
-    /// Set Per-Layer Lookup Embedding vocabulary & dimension (`ple_vocab`, `ple_dim`).
-    with_ple(vocab: u32, dim: u32) { ple_vocab = Some(vocab), ple_dim = Some(dim) }
-    /// Set Encoder-Free Tiny Multimodal hMLP input slice width (`mm_patch_dim`).
-    with_mm_patch_dim(dim: u32) { mm_patch_dim = Some(dim) }
-});
-
-setters!([LoraSftTrainConfig, GrpoTrainConfig] {
-    with_max_seq_len(max_seq_len: u32) { max_seq_len = Some(max_seq_len) }
-    with_grad_accum(grad_accum: u32) { grad_accum = Some(grad_accum) }
-    with_shuffle_seed(seed: u64) { shuffle_seed = Some(seed) }
-    with_skip_samples(skip: u64) { skip_samples = Some(skip) }
-});
-
 /// Typed config for `mode: "ppo-cabi"`.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -762,29 +666,6 @@ pub struct PpoCabiTrainConfig {
     pub extra_args: Vec<String>,
 }
 
-impl PpoCabiTrainConfig {
-    /// Set sequence backbone architecture (`arch`, e.g. `"mingru"`, `"deltanet"`).
-    #[inline]
-    #[must_use]
-    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
-        self.arch = Some(arch.into());
-        self
-    }
-
-    /// Attach Ed25519 cartridge signature (`lib_pubkey`, `lib_sig`).
-    #[inline]
-    #[must_use]
-    pub fn with_lib_signature(
-        mut self,
-        pubkey_hex: impl Into<String>,
-        sig_hex: impl Into<String>,
-    ) -> Self {
-        self.lib_pubkey = Some(pubkey_hex.into());
-        self.lib_sig = Some(sig_hex.into());
-        self
-    }
-}
-
 /// Typed config for `mode: "lora-sft"`.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -907,13 +788,6 @@ pub struct TrainJobSpec {
 }
 
 impl TrainJobSpec {
-    /// Same as [`Self::wt02_default`] with an optional stream filter: `None` trains on every
-    /// stream (`"stream":null`, `v0.9.6`).
-    #[must_use]
-    pub fn wt02_for_stream(project: impl Into<String>, stream: Option<u16>) -> Self {
-        Self::wt02_default(project, stream.unwrap_or(WT02_ALL_STREAMS))
-    }
-
     /// Build a zero-boilerplate `mode: "wt02"` training spec for `project` & `stream`
     /// ([`WT02_ALL_STREAMS`] disables the stream filter).
     #[must_use]
