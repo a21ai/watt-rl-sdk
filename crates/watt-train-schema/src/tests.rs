@@ -2383,6 +2383,10 @@ fn classify_failure_on_watt_meta_reasons() {
         ("open watt-gpu device: no GPU found (adapters: ); and by CUDA: CUDA init: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")", Infra),
         ("failed: eval in job: fetch champion: GET `https://acct.r2.cloudflarestorage.com/watt-rl-datasets/watt-meta-meta/?X-Amz-Expires=1`", Infra),
         ("no-change: ", Unknown),
+        (
+            "failed: parse --spec spec.json: SchemaError { ctx: \"spec\", field: \"explore_eps\", message: \"unknown field\" }",
+            Data,
+        ),
     ] {
         assert_eq!(classify_failure(reason), class, "{reason}");
     }

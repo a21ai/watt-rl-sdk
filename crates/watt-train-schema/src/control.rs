@@ -134,6 +134,10 @@ const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
             "no lockbox",
             // A trainer flag conflict (`--arch auto sizes SWA and MoE itself: drop --moe-..`).
             "--arch",
+            // A spec the deployed trainer cannot parse (a newer key or op: deploy order).
+            "schemaerror",
+            "unknown field",
+            "parse --spec",
         ],
     ),
     (
