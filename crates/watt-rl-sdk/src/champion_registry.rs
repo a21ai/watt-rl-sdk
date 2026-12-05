@@ -98,6 +98,15 @@ pub struct ChampionManifest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub blob_key: Option<String>,
+    /// `version_id` of the spec the champion trained on (its promoted ledger row's
+    /// `spec_version`): the champion's input layout is that spec's `input_schema()`
+    /// (docs/INPUT_LAYOUT.md). A loader fetches the spec by it
+    /// (`GET /v1/projects/{p}/spec?version=..`) and builds `Mind::new(serving, &it, ..)`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub spec_version: Option<String>,
 }
 
 impl Default for ChampionManifest {
@@ -116,6 +125,7 @@ impl Default for ChampionManifest {
             arch: None,
             loops: None,
             blob_key: None,
+            spec_version: None,
         }
     }
 }
@@ -263,10 +273,15 @@ impl ChampionManifest {
         if let Some(l) = self.loops {
             let _ = write!(out, ",\"loops\":{l}");
         }
-        if let Some(b) = &self.blob_key {
-            out.push_str(",\"blob_key\":\"");
-            watt_train_schema::json::push_esc(&mut out, b);
-            out.push('"');
+        for (k, v) in [
+            ("blob_key", &self.blob_key),
+            ("spec_version", &self.spec_version),
+        ] {
+            if let Some(v) = v {
+                let _ = write!(out, ",\"{k}\":\"");
+                watt_train_schema::json::push_esc(&mut out, v);
+                out.push('"');
+            }
         }
         out.push('}');
         out
@@ -322,6 +337,7 @@ impl ChampionManifest {
                     }
                 }
                 "blob_key" => m.blob_key = opt_str(v)?,
+                "spec_version" => m.spec_version = opt_str(v)?,
                 "notes" => m.notes = opt_str(v)?,
                 "model_name" => m.model_name = opt_str(v)?,
                 "arch" => m.arch = opt_str(v)?,
@@ -353,6 +369,7 @@ mod tests {
             arch: Some("mingru".to_string()),
             loops: Some(2),
             blob_key: None,
+            spec_version: Some("00ab12cd34ef5678".to_string()),
         };
         assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
         manifest.validate().unwrap();

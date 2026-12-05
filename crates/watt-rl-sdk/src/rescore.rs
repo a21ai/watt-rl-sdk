@@ -1,9 +1,9 @@
 //! Rescore the champion on a candidate's lockbox when the two specs differ (eval in the job
 //! after a head-set change: `watt-rl try --drop-head` / `--add-outcome`, a sync that adds or
 //! drops an outcome). The champion was trained on its own spec, so it is loaded with that spec
-//! (never the candidate's: "champion has 3 heads, the spec 2"), fed the lockbox re-encoded for
-//! its own event schema, and its predictions are mapped onto the candidate's heads with
-//! [`head_map`]. A new head has no champion prediction; `decide` judges it against `live`.
+//! (never the candidate's: "champion has 3 heads, the spec 2"), fed the candidate's lockbox
+//! gathered by field name into its own input layout ([`Mind::new`]), and its predictions are
+//! mapped onto the candidate's heads with [`head_map`]. A new head has no champion prediction; `decide` judges it against `live`.
 //!
 //! ```ignore
 //! let r = champion_rescore(&champion_spec, &champion_bytes, &candidate_spec, &lockbox, &[])?;
@@ -11,14 +11,12 @@
 //! // OutcomeEval.champion = scores[k] for every candidate head k (None = new head).
 //! ```
 
-use watt_train_schema::outcome::EventAccess;
 use watt_train_schema::score::{
-    act_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec, HeadLabels, SlotEvent,
-    TapeEvent,
+    act_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec, HeadLabels, TapeEvent,
 };
-use watt_train_schema::spec::{head_map, FieldType, HeadMap, ProjectSpec, NDCG_K};
+use watt_train_schema::spec::{head_map, HeadMap, ProjectSpec, NDCG_K};
 
-use crate::event::{DynEvent, Value};
+use crate::event::{Event, FieldDesc};
 use crate::mind::{Act, Head, Mind};
 
 /// The champion's predictions for one candidate head, one entry per lockbox event.
@@ -66,11 +64,41 @@ pub struct ChampionRescore {
     pub unread: usize,
 }
 
-/// One champion field fed from the candidate's tape: the field's name in both schemas.
-struct Feed<'a> {
-    name: &'a str,
-    ty: FieldType,
-    variants: &'a [String],
+/// One lockbox record as an [`Event`] in the candidate's tape layout.
+struct Row<'a> {
+    t: &'a TapeEvent<'a>,
+    entity: u64,
+    text: Option<(f32, &'a [i8])>,
+}
+
+impl Event for Row<'_> {
+    const FIELDS: &'static [FieldDesc] = &[];
+    const KINDS: &'static [&'static str] = &[];
+    const OBS_DIM: usize = usize::MAX;
+    fn entity(&self) -> u64 {
+        self.entity
+    }
+    fn ts_ms(&self) -> i64 {
+        self.t.event.ts_ms
+    }
+    fn kind(&self) -> u16 {
+        self.t.event.kind
+    }
+    fn encode(&self, slot: &mut [f32]) {
+        let f = self.t.event.features;
+        let n = f.len().min(slot.len());
+        slot[..n].copy_from_slice(&f[..n]);
+        slot[n..].fill(0.0);
+    }
+    fn text(&self) -> Option<(f32, &[i8])> {
+        self.text
+    }
+    fn group(&self) -> Option<u64> {
+        self.t.group
+    }
+    fn global(&self) -> bool {
+        self.t.global
+    }
 }
 
 /// Which champion head serves a candidate head.
@@ -91,11 +119,11 @@ enum Serve {
 /// - `text`: per lockbox event the tape's `(scale, emb)` of the text field, or empty for none;
 ///   used only when the champion's schema has a text field of that width.
 ///
-/// Each event is re-encoded for the champion's schema by field name through
-/// [`DynEvent`]: a field of the same name and type is carried over (a category only when the
-/// champion has that variant), any other champion field is [`Value::Missing`], and candidate
-/// fields the champion does not know are skipped. An event of a kind the champion does not
-/// know is not observed ([`ChampionRescore::unread`]). Predictions are read after each event,
+/// Each event is gathered into the champion's input by field name
+/// ([`watt_train_schema::input::ColumnMap`]): a field of the same name and type is carried
+/// over (category columns by variant name), any other champion input is missing (`0`), and
+/// candidate fields the champion does not know are dropped. An event of a kind the champion
+/// does not know is not observed ([`ChampionRescore::unread`]). Predictions are read after each event,
 /// as the candidate's are (the outcome label of event `i` is about what follows it).
 ///
 /// # Errors
@@ -114,30 +142,12 @@ pub fn champion_rescore(
     // Every lockbox entity's state must survive the whole replay: entities hash to SHARDS shards
     // unevenly, so room for all of them in every shard (a lockbox is small).
     let mind = Mind::new(
+        candidate_spec,
         champion_spec,
         champion,
         (tenants.len() + 1) * crate::mind::SHARDS,
     )
     .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
-
-    let old = &champion_spec.events;
-    let new = &candidate_spec.events;
-    let feeds: Vec<Feed<'_>> = old
-        .fields
-        .iter()
-        .filter(|f| f.ty != FieldType::Text)
-        .filter(|f| new.fields.iter().any(|g| g.name == f.name && g.ty == f.ty))
-        .map(|f| Feed {
-            name: &f.name,
-            ty: f.ty,
-            variants: &f.variants,
-        })
-        .collect();
-    let emb_width = old
-        .fields
-        .iter()
-        .find(|f| f.ty == FieldType::Text)
-        .map(|f| f.width as usize);
 
     let names = candidate_spec.head_names();
     let n_out = candidate_spec.outcomes.len();
@@ -195,24 +205,14 @@ pub fn champion_rescore(
         .max()
         .unwrap_or(0);
     let mut scores = vec![0.0f32; width];
-    let mut values: Vec<(&str, Value<'_>)> = Vec::with_capacity(feeds.len());
     let mut unread = 0usize;
     for (i, t) in lockbox.iter().enumerate() {
-        let ev = &t.event;
-        values.clear();
-        values.extend(feeds.iter().map(|f| (f.name, carry(f, ev))));
         let entity = if t.global { 0 } else { u64::from(t.tenant) };
-        let Ok(mut e) = DynEvent::new(old, entity, ev.ts_ms, ev.kind(), &values) else {
-            unread += 1;
-            continue;
+        let e = Row {
+            t,
+            entity,
+            text: text.get(i).copied().flatten(),
         };
-        e.group = t.group;
-        e.global = t.global;
-        if let (Some(w), Some(Some((scale, q)))) = (emb_width, text.get(i)) {
-            if q.len() == w {
-                e = e.with_text(*scale, q);
-            }
-        }
         if mind.observe(&e).is_err() {
             unread += 1;
             continue;
@@ -246,21 +246,6 @@ pub fn champion_rescore(
         }
     }
     Ok(ChampionRescore { map, heads, unread })
-}
-
-/// The candidate's value of champion field `f` at `ev`, as the champion encodes it.
-fn carry<'a>(f: &Feed<'a>, ev: &SlotEvent<'a>) -> Value<'a> {
-    match f.ty {
-        FieldType::Number => ev.number(f.name).map_or(Value::Missing, Value::Number),
-        FieldType::Bool => ev
-            .number(f.name)
-            .map_or(Value::Missing, |x| Value::Bool(x > 0.5)),
-        FieldType::Category => ev
-            .category(f.name)
-            .and_then(|c| f.variants.iter().find(|v| *v == c))
-            .map_or(Value::Missing, |v| Value::Category(v)),
-        FieldType::Text => Value::Missing,
-    }
 }
 
 fn argmax(s: &[f32]) -> u16 {

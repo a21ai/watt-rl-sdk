@@ -161,7 +161,7 @@ fn row(i: i64, entities: u64) -> Row {
 
 #[test]
 fn handles_heads_hot_swap_and_ring() {
-    let mind = Mind::new(&spec(), &champion(8, 0.8), 64).unwrap();
+    let mind = Mind::new(&spec(), &spec(), &champion(8, 0.8), 64).unwrap();
     let alert = mind.head("alert").unwrap();
     let reply = mind.act("reply").unwrap();
     assert!(mind.head("reply").is_none() && mind.act("alert").is_none());
@@ -177,14 +177,14 @@ fn handles_heads_hot_swap_and_ring() {
     mind.observe(&r).unwrap();
     assert!((mind.p(alert, 1).unwrap() - p1).abs() > 1e-7);
     // Hot swap restarts state.
-    let g = mind.install(&champion(8, -0.8), None).unwrap();
+    let g = mind.install(&spec(), &champion(8, -0.8), None).unwrap();
     assert_eq!(mind.generation(), g);
     mind.observe(&row(1, 10)).unwrap();
     assert!(mind.p(alert, 2).is_none(), "states restart on install");
     // A champion whose heads do not match the spec is refused.
     let mut bad = spec();
     bad.acts.clear();
-    assert!(Mind::new(&bad, &champion(8, 0.8), 64).is_err());
+    assert!(Mind::new(&bad, &bad, &champion(8, 0.8), 64).is_err());
     let mut samples = Vec::new();
     mind.drain(&mut samples);
     assert_eq!(samples.len(), 3);
@@ -197,7 +197,7 @@ fn handles_heads_hot_swap_and_ring() {
 #[test]
 fn bounded_slab_evicts() {
     // 16 shards × 1 slot.
-    let mind = Mind::new(&spec(), &champion(8, 0.8), 16).unwrap();
+    let mind = Mind::new(&spec(), &spec(), &champion(8, 0.8), 16).unwrap();
     let alert = mind.head("alert").unwrap();
     for i in 0..1000 {
         mind.observe(&row(i, 1000)).unwrap();
@@ -210,7 +210,7 @@ fn bounded_slab_evicts() {
 fn zero_allocations_and_latency_after_warmup() {
     assert_installed();
     let hidden = 64;
-    let mind = Mind::new(&spec(), &champion(hidden, 0.8), 4096).unwrap();
+    let mind = Mind::new(&spec(), &spec(), &champion(hidden, 0.8), 4096).unwrap();
     let alert = mind.head("alert").unwrap();
     let reply = mind.act("reply").unwrap();
     let entities = 256u64;

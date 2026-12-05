@@ -1,7 +1,7 @@
 //! `Mind`: the one runtime. A project resolves handles once, then per event:
 //!
 //! ```ignore
-//! let mind = Mind::new(&spec, &champion_bytes, 65_536)?;
+//! let mind = Mind::new(&spec, &champion_spec, &champion_bytes, 65_536)?;
 //! let alert = mind.head("measure_alert").unwrap();
 //! mind.observe(&row)?;                         // one step, every head cached
 //! let p = mind.p(alert, row.entity());         // cache read
@@ -26,19 +26,22 @@
 //!   tier ([`Mind::observe_global`]) whose last outputs are fused into the entity trunk's input;
 //!   every head still reads the entity state;
 //! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
-//!   act's own choice slots are zeroed before anything reads the features.
+//!   act's own choice columns are zeroed before anything reads the input.
 //!
-//! Target-only fields (`#[watt(target)]`, `FieldSpec::target_only`) are never inputs: their
-//! slots are zeroed on every event (entity and global, any champion) before anything reads
-//! the features, by the spec's [`ObsMask`], the same mask `watt-train` applies.
+//! Tape layout vs model input (docs/INPUT_LAYOUT.md): events are encoded in the *serving*
+//! spec's tape layout, then gathered by field name into the champion's input layout
+//! ([`ColumnMap`], built once per champion from the spec the champion trained on), so a
+//! champion keeps serving while later specs add, drop or reorder fields. Target-only fields
+//! (`#[watt(target)]`) have no input column.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use watt_train_schema::export as key;
+use watt_train_schema::input::{ColumnMap, InputSchema, ObsMask};
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::{ObsMask, ProjectSpec};
+use watt_train_schema::spec::{EventSchema, ProjectSpec};
 
 use crate::deltanet::split_safetensors;
 use crate::event::Event;
@@ -73,14 +76,16 @@ pub const fn tenant_id(entity: u64) -> u32 {
 }
 
 /// A synthetic `watt-train` MinGRU champion for `spec` (deterministic weights, hidden 8): obs
-/// dim from the spec's slot, one `actor.{k}` per head in spec order (bool 2, number
-/// `max(1, quantiles)`, act its width, rank 1), plus `extra` metadata such as `scope.{k}`.
+/// dim from the spec's model input ([`ProjectSpec::input_schema`]), one `actor.{k}` per head in spec order (bool 2, number
+/// `max(1, quantiles)`, act its width, rank 1), its input schema
+/// ([`watt_train_schema::export::INPUT_SCHEMA`]), plus `extra` metadata such as `scope.{k}`
+/// (an empty `input_schema` entry writes none: a checkpoint from before the key).
 /// For latency checks (`watt-rl bench --random`) and tests; its predictions mean nothing.
 #[must_use]
 pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec<u8> {
     use std::fmt::Write as _;
     const HID: usize = 8;
-    let obs = spec.events.obs_dim as usize;
+    let obs = spec.input_schema().dim as usize;
     let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
         (0..n)
             .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)
@@ -126,7 +131,17 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         spec.head_names().join(","),
         kinds.join(",")
     );
-    for (k, v) in extra {
+    let legacy = extra
+        .iter()
+        .any(|(k, v)| k == key::INPUT_SCHEMA && v.is_empty());
+    if !legacy {
+        hdr.push_str(",\"");
+        hdr.push_str(key::INPUT_SCHEMA);
+        hdr.push_str("\":\"");
+        watt_train_schema::json::push_esc(&mut hdr, &spec.input_schema().to_json());
+        hdr.push('"');
+    }
+    for (k, v) in extra.iter().filter(|(k, _)| k != key::INPUT_SCHEMA) {
         let _ = write!(hdr, ",\"{k}\":\"{v}\"");
     }
     crate::deltanet::serialize_safetensors(hdr, &tensors)
@@ -146,7 +161,7 @@ enum Out {
 }
 
 /// A head as the spec declares it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct HeadMeta {
     name: String,
     out: Out,
@@ -322,6 +337,51 @@ struct Champion {
     hier: Option<Hier>,
     /// `act_mask = "decision"`: zero [`ObsMask::decision`] on entity events.
     act_mask: bool,
+    /// Serving tape slots → this champion's input columns, by field name.
+    map: ColumnMap,
+    /// The act mask on this champion's input layout.
+    mask: ObsMask,
+    /// Serving tape slot width (the scratch an event is encoded into before [`Self::map`]).
+    tape_dim: usize,
+}
+
+impl Champion {
+    /// The champion's kind index of serving kind `k`.
+    #[inline]
+    fn kind(&self, k: u16) -> Result<u16, PolicyError> {
+        self.map.kind(k).ok_or_else(|| {
+            PolicyError::InvalidShape(format!("event kind {k} is not one the champion knows"))
+        })
+    }
+
+    /// The tape's text embedding when the champion reads it.
+    #[inline]
+    fn text<'e, E: Event>(&self, e: &'e E) -> Option<(f32, &'e [i8])> {
+        if self.map.text() {
+            e.text()
+        } else {
+            None
+        }
+    }
+
+    /// Encode `e` in the serving tape layout into `tape`, gather the champion's input into
+    /// `obs` and apply its act mask; returns the champion's kind index (`0` allocations).
+    #[inline]
+    fn input<E: Event>(
+        &self,
+        e: &E,
+        tape: &mut [f32],
+        obs: &mut [f32],
+        global: bool,
+    ) -> Result<u16, PolicyError> {
+        let kind = self.kind(e.kind())?;
+        let n = E::OBS_DIM.min(tape.len());
+        e.encode(&mut tape[..n]);
+        tape[n..].fill(0.0);
+        self.map.gather(tape, obs);
+        self.mask.apply(obs, kind, global, self.act_mask);
+        Ok(kind)
+    }
 }
 
 /// The champion's `act_mask` metadata: `true` for `"decision"`, `false` when absent.
@@ -423,6 +483,8 @@ struct Shard {
     last_ts: Vec<i64>,
     /// `cap × cw` head outputs.
     cache: Vec<f32>,
+    /// The event in the serving tape layout, then the champion's input ([`Champion::map`]).
+    tape: Vec<f32>,
     obs: Vec<f32>,
     emb: Vec<u8>,
     scratch: Vec<f32>,
@@ -445,6 +507,7 @@ impl Shard {
             states: Vec::new(),
             last_ts: Vec::new(),
             cache: Vec::new(),
+            tape: Vec::new(),
             obs: Vec::new(),
             emb: Vec::new(),
             scratch: Vec::new(),
@@ -475,6 +538,7 @@ impl Shard {
         self.states = (0..cap).map(|_| p.new_state(1)).collect();
         self.last_ts = vec![0; cap];
         self.cache = vec![f32::NAN; cap * self.cw];
+        self.tape = vec![0.0; ch.tape_dim];
         self.obs = vec![0.0; p.input_dim()];
         self.emb = Vec::with_capacity(emb_dim);
         self.scratch = vec![0.0; width];
@@ -507,6 +571,7 @@ impl Shard {
 
 /// A shard's step buffers and the step's recurrence unit and gap ([`Mind::step_state`]).
 struct StepIo<'a> {
+    tape: &'a mut [f32],
     obs: &'a mut [f32],
     emb: &'a mut Vec<u8>,
     scratch: &'a mut [f32],
@@ -529,6 +594,8 @@ struct TierShard {
     states: Vec<MinGruState>,
     /// The tier input `x` ([`hier::Aug`]) of the record being stepped.
     x: Vec<f32>,
+    /// The record in the serving tape layout (global tier only).
+    tape: Vec<f32>,
     /// The global tier's previous record time (its `dt` chain).
     last_ts: Option<i64>,
 }
@@ -546,6 +613,7 @@ impl TierShard {
             },
             states: Vec::new(),
             x: Vec::new(),
+            tape: Vec::new(),
             last_ts: None,
         }
     }
@@ -557,6 +625,7 @@ impl TierShard {
             self.clock = Clock::new(self.cap);
             self.states = (0..self.cap).map(|_| tier.new_state()).collect();
             self.x = vec![0.0; tier.cell.obs_dim];
+            self.tape = vec![0.0; ch.tape_dim];
             self.last_ts = None;
         }
     }
@@ -596,11 +665,9 @@ const GLOBAL_KEY: u64 = 0;
 /// The one runtime (see the module docs).
 pub struct Mind {
     heads: Vec<HeadMeta>,
-    obs_dim: usize,
+    /// The serving spec's event schema: the tape layout events are encoded in.
+    tape: EventSchema,
     emb_dim: usize,
-    /// The spec's model-input mask: target-only slots always, plus per kind the choice slots
-    /// of every act deciding at it when the champion has `act_mask = "decision"`.
-    mask: ObsMask,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
     /// Group tier states (built only for a `memory = "hier"` champion).
@@ -611,16 +678,46 @@ pub struct Mind {
 }
 
 impl Mind {
-    /// A runtime for `spec` serving `champion` (SDK safetensors or WRL6), holding at most
-    /// `max_entities` entity states (and as many group tier states).
+    /// A runtime fed events of `serving` (the spec whose tape layout events are encoded in:
+    /// the project's current one) serving `champion` (SDK safetensors or WRL6) trained on
+    /// `champion_spec` (the spec of its `spec_version`; the heads come from it), holding at
+    /// most `max_entities` entity states (and as many group tier states). Each event is
+    /// gathered into the champion's input by field name ([`ColumnMap`]); an event of a kind
+    /// the champion does not know is refused by [`Self::observe`].
     ///
     /// # Errors
-    /// A bad checkpoint or one whose heads/input do not match the spec.
+    /// A bad checkpoint, or one whose heads or input width do not match `champion_spec`.
     pub fn new(
-        spec: &ProjectSpec,
+        serving: &ProjectSpec,
+        champion_spec: &ProjectSpec,
         champion: &[u8],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
+        let heads = Self::heads_of(champion_spec)?;
+        let tape = serving.events.clone();
+        let mut first = Self::build(&heads, champion_spec, &tape, champion, None)?;
+        first.generation = 1;
+        let cap = max_entities.div_ceil(SHARDS).max(1);
+        Ok(Self {
+            heads,
+            emb_dim: tape.emb_dim as usize,
+            tape,
+            champion: RwLock::new(Arc::new(first)),
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
+            groups: (0..SHARDS)
+                .map(|_| Mutex::new(TierShard::empty(cap)))
+                .collect(),
+            global: Mutex::new(TierShard::empty(1)),
+            ring: Mutex::new(Ring {
+                buf: Vec::with_capacity(RING),
+                next: 0,
+                len: 0,
+            }),
+        })
+    }
+
+    /// The heads `spec` declares, in model order.
+    fn heads_of(spec: &ProjectSpec) -> Result<Vec<HeadMeta>, PolicyError> {
         let bad = |m: String| PolicyError::InvalidShape(m);
         let mut heads = Vec::new();
         for o in &spec.outcomes {
@@ -651,47 +748,29 @@ impl Mind {
                 levels: Vec::new(),
             });
         }
-        let obs_dim = spec.events.obs_dim as usize;
-        let mask = spec.obs_mask();
-        let mut first = Self::build(&heads, champion, obs_dim, None)?;
-        first.generation = 1;
-        let cap = max_entities.div_ceil(SHARDS).max(1);
-        Ok(Self {
-            heads,
-            obs_dim,
-            emb_dim: spec.events.emb_dim as usize,
-            mask,
-            champion: RwLock::new(Arc::new(first)),
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            groups: (0..SHARDS)
-                .map(|_| Mutex::new(TierShard::empty(cap)))
-                .collect(),
-            global: Mutex::new(TierShard::empty(1)),
-            ring: Mutex::new(Ring {
-                buf: Vec::with_capacity(RING),
-                next: 0,
-                len: 0,
-            }),
-        })
+        Ok(heads)
     }
 
-    fn load(bytes: &[u8], obs_dim: usize, loops: Option<u8>) -> Result<RuntimePolicy, PolicyError> {
-        let (mut p, _) = RuntimePolicy::from_bytes_verified(bytes, 0, obs_dim, false)?;
+    fn load(bytes: &[u8], loops: Option<u8>) -> Result<RuntimePolicy, PolicyError> {
+        let (mut p, _) = RuntimePolicy::from_bytes_verified(bytes, 0, 0, false)?;
         if let (RuntimePolicy::MultiHead(m), Some(n)) = (&mut p, loops) {
             m.loops = n.max(1);
         }
         Ok(p)
     }
 
-    /// Load, check against the spec heads and plan a champion (generation `0`).
+    /// Load, check against the heads and input layout of `spec` (the champion's own), map the
+    /// serving `tape` onto its input and plan a champion (generation `0`).
     fn build(
         heads: &[HeadMeta],
+        spec: &ProjectSpec,
+        tape: &EventSchema,
         bytes: &[u8],
-        obs_dim: usize,
         loops: Option<u8>,
     ) -> Result<Champion, PolicyError> {
-        let policy = Self::load(bytes, obs_dim, loops)?;
+        let policy = Self::load(bytes, loops)?;
         Self::check(heads, &policy)?;
+        let input = Self::input_schema(spec, bytes, policy.input_dim())?;
         let widths: Vec<usize> = (0..heads.len())
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
@@ -756,6 +835,9 @@ impl Mind {
             off += width;
         }
         Ok(Champion {
+            map: ColumnMap::new(&input, tape),
+            mask: spec.obs_mask(&input),
+            tape_dim: tape.obs_dim as usize,
             act_mask: act_mask(bytes)?,
             qv: plans.iter().any(|p| p.q.is_some()),
             hier,
@@ -764,6 +846,24 @@ impl Mind {
             plans,
             cache_width: off.max(1),
         })
+    }
+
+    /// The champion's input layout: the schema its checkpoint carries, else (a checkpoint
+    /// written before) its own spec's ([`EventSchema::input_schema_for`]).
+    fn input_schema(
+        spec: &ProjectSpec,
+        bytes: &[u8],
+        input_dim: usize,
+    ) -> Result<InputSchema, PolicyError> {
+        let bad = PolicyError::InvalidShape;
+        match crate::meta::checkpoint_input_schema(bytes)? {
+            Some(s) if s.dim as usize == input_dim => Ok(s),
+            Some(s) => Err(bad(format!(
+                "checkpoint input_schema is {} wide, its input {input_dim}",
+                s.dim
+            ))),
+            None => spec.events.input_schema_for(input_dim).map_err(bad),
+        }
     }
 
     fn check(heads: &[HeadMeta], p: &RuntimePolicy) -> Result<(), PolicyError> {
@@ -797,13 +897,26 @@ impl Mind {
         )
     }
 
-    /// Swap in a new champion (every entity state restarts; replay recent events with
-    /// [`Self::warm`]). `loops` is the champion manifest's loop count for WRL6 checkpoints.
+    /// Swap in a new champion trained on `champion_spec` (every entity state restarts; replay
+    /// recent events with [`Self::warm`]). Its input layout may differ from the serving
+    /// champion's (it is gathered by name); its heads must be the same. `loops` is the champion
+    /// manifest's loop count for WRL6 checkpoints.
     ///
     /// # Errors
-    /// A bad checkpoint or one that does not match the spec.
-    pub fn install(&self, bytes: &[u8], loops: Option<u8>) -> Result<u64, PolicyError> {
-        let mut ch = Self::build(&self.heads, bytes, self.obs_dim, loops)?;
+    /// A bad checkpoint, one that does not match `champion_spec`, or a changed head set (build
+    /// a new `Mind` for that).
+    pub fn install(
+        &self,
+        champion_spec: &ProjectSpec,
+        bytes: &[u8],
+        loops: Option<u8>,
+    ) -> Result<u64, PolicyError> {
+        if Self::heads_of(champion_spec)? != self.heads {
+            return Err(PolicyError::InvalidShape(
+                "the new champion's heads differ from the serving ones: build a new Mind".into(),
+            ));
+        }
+        let mut ch = Self::build(&self.heads, champion_spec, &self.tape, bytes, loops)?;
         let mut w = self
             .champion
             .write()
@@ -858,6 +971,7 @@ impl Mind {
     ) -> Result<(usize, f32), PolicyError> {
         let (s, dt_s) = sh.slot(key, e.ts_ms());
         let Shard {
+            tape,
             obs,
             emb,
             states,
@@ -869,6 +983,7 @@ impl Mind {
         } = sh;
         let cw = *cw;
         let io = StepIo {
+            tape,
             obs,
             emb,
             scratch,
@@ -892,6 +1007,7 @@ impl Mind {
         e: &E,
     ) -> Result<(), PolicyError> {
         let StepIo {
+            tape,
             obs,
             emb,
             scratch,
@@ -899,16 +1015,14 @@ impl Mind {
             tenant,
             dt_s,
         } = io;
-        let n = E::OBS_DIM.min(obs.len());
-        e.encode(&mut obs[..n]);
-        self.mask.apply(obs, e.kind(), false, ch.act_mask);
+        let kind = ch.input(e, tape, obs, false)?;
         emb.clear();
-        let scale = e.text().map(|(scale, q)| {
+        let scale = ch.text(e).map(|(scale, q)| {
             emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
             scale
         });
         let ev = EventInput {
-            stream_id: e.kind(),
+            stream_id: kind,
             tenant_id: tenant,
             dt_s,
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
@@ -945,6 +1059,8 @@ impl Mind {
             return self.observe_global(e);
         }
         let ch = self.current();
+        // Refuse an unknown kind before any state moves.
+        let kind = ch.kind(e.kind())?;
         let entity = e.entity();
         let ts = e.ts_ms();
         let first = {
@@ -976,7 +1092,7 @@ impl Mind {
             if let Some((h, g, gs)) = &mut grp {
                 let n = h.aug.obs;
                 gs.x[..n].copy_from_slice(&sh.obs[..n]);
-                h.aug.write_tail(&mut gs.x, e.kind(), tenant, dt, e.text());
+                h.aug.write_tail(&mut gs.x, kind, tenant, dt, ch.text(e));
                 gs.step(&h.group, *g);
             }
             let cache = sh.cache_of(s);
@@ -1009,21 +1125,21 @@ impl Mind {
     /// champion has a global tier (`global.hidden > 0`). 0 allocations once built.
     ///
     /// # Errors
-    /// None today (kept for symmetry with [`Self::observe`]).
+    /// An event kind the champion does not know.
     pub fn observe_global<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let ch = self.current();
         let Some((h, t)) = ch.hier.as_ref().and_then(|h| Some((h, h.global.as_ref()?))) else {
             return Ok(());
         };
+        let kind = ch.kind(e.kind())?;
         let mut gl = lock(&self.global);
         gl.ensure(&ch, t);
         let ts = e.ts_ms();
         let dt = gl.last_ts.map_or(0.0, |p| gap_s(p, ts));
         gl.last_ts = Some(ts);
-        let n = E::OBS_DIM.min(h.aug.obs);
-        e.encode(&mut gl.x[..n]);
-        self.mask.apply(&mut gl.x[..n], e.kind(), true, ch.act_mask);
-        h.aug.write_tail(&mut gl.x, e.kind(), 0, dt, e.text());
+        let TierShard { tape, x, .. } = &mut *gl;
+        ch.input(e, tape, &mut x[..h.aug.obs], true)?;
+        h.aug.write_tail(x, kind, 0, dt, ch.text(e));
         gl.step(t, GLOBAL_KEY);
         Ok(())
     }
@@ -1065,6 +1181,7 @@ impl Mind {
         sh.ensure(&ch, self.emb_dim);
         let slot = sh.clock.get(entity);
         let Shard {
+            tape,
             obs,
             emb,
             states,
@@ -1106,7 +1223,12 @@ impl Mind {
                 }
             }
             cand_cache.fill(f32::NAN);
+            if ch.map.kind(c.kind()).is_none() {
+                *o = f32::NAN;
+                continue;
+            }
             let io = StepIo {
+                tape: &mut tape[..],
                 obs: &mut obs[..],
                 emb: &mut *emb,
                 scratch: &mut scratch[..],

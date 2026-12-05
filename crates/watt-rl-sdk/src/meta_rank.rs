@@ -606,23 +606,28 @@ fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
 /// ([`rank_candidates`] over [`outcomes_from_rows`]`(ledger)`), its hardware and the change from
 /// its last run.
 ///
-/// State isolation: this builds its own `Mind` from `spec` and the champion bytes (never the
+/// `spec` is the ledger stream's current spec (events are encoded in its layout);
+/// `champion_spec` the spec the champion trained on (its `spec_version`): the champion reads
+/// the events by field name ([`Mind::new`]), so fields added since it trained never break it.
+///
+/// State isolation: this builds its own `Mind` from the specs and the champion bytes (never the
 /// serving one), replays the history once on a shadow entity (`<model>#shadow0`) and scores
 /// every candidate from that state with [`Mind::score_candidates`] (a scratch copy per
 /// candidate): candidates never see each other, repeated calls agree, and serving state is
 /// untouched. O(history + candidates) steps.
 ///
 /// # Errors
-/// A champion that does not load for `spec`, or a spec whose event schema is not the ledger
-/// stream's (watt-meta's).
+/// A champion that does not load for `champion_spec`, or a spec whose event schema is not the
+/// ledger stream's (watt-meta's).
 pub fn meta_scores(
     spec: &ProjectSpec,
+    champion_spec: &ProjectSpec,
     champion: &[u8],
     ledger: &[LedgerRow],
     model: &str,
     candidates: &[ConfigFeatures],
 ) -> Result<Vec<f64>, String> {
-    Shadow::new(spec, champion, ledger, model)?.scores(candidates)
+    Shadow::new(spec, champion_spec, champion, ledger, model)?.scores(candidates)
 }
 
 /// [`meta_scores`] as a planner ranker: `ledger` and `model` are read once; each call scores
@@ -633,17 +638,19 @@ pub fn meta_scores(
 /// As [`meta_scores`], checked once here.
 pub fn ranker<'a>(
     spec: &'a ProjectSpec,
+    champion_spec: &'a ProjectSpec,
     champion: &'a [u8],
     ledger: &[LedgerRow],
     model: &str,
 ) -> Result<impl Fn(&[ConfigFeatures]) -> Vec<f64> + 'a, String> {
-    let shadow = Shadow::new(spec, champion, ledger, model)?;
+    let shadow = Shadow::new(spec, champion_spec, champion, ledger, model)?;
     Ok(move |c: &[ConfigFeatures]| shadow.scores(c).unwrap_or_else(|_| vec![f64::NAN; c.len()]))
 }
 
 /// A planned model's history, encoded once, and the heuristic's outcomes.
 struct Shadow<'a> {
     spec: &'a ProjectSpec,
+    champion_spec: &'a ProjectSpec,
     champion: &'a [u8],
     /// The last `RunStarted` record and the history's last timestamp.
     last: Option<(RunRecord, i64)>,
@@ -656,12 +663,13 @@ struct Shadow<'a> {
 impl<'a> Shadow<'a> {
     fn new(
         spec: &'a ProjectSpec,
+        champion_spec: &'a ProjectSpec,
         champion: &'a [u8],
         ledger: &[LedgerRow],
         model: &str,
     ) -> Result<Self, String> {
         // Fail early on a champion that does not load.
-        Mind::new(spec, champion, SHARDS).map_err(|e| e.to_string())?;
+        Mind::new(spec, champion_spec, champion, SHARDS).map_err(|e| e.to_string())?;
         let records = records_of(ledger, Some(model));
         let history = records
             .iter()
@@ -677,6 +685,7 @@ impl<'a> Shadow<'a> {
             });
         Ok(Self {
             spec,
+            champion_spec,
             champion,
             last,
             history,
@@ -687,7 +696,8 @@ impl<'a> Shadow<'a> {
 
     fn scores(&self, candidates: &[ConfigFeatures]) -> Result<Vec<f64>, String> {
         // One entity: a slot per shard is enough.
-        let mind = Mind::new(self.spec, self.champion, SHARDS).map_err(|e| e.to_string())?;
+        let mind = Mind::new(self.spec, self.champion_spec, self.champion, SHARDS)
+            .map_err(|e| e.to_string())?;
         let head = ["elo_gain", "margin", "promoted"]
             .into_iter()
             .find_map(|h| mind.head(h));
@@ -696,13 +706,12 @@ impl<'a> Shadow<'a> {
         };
         let prev = last.features();
         let scored = rank_candidates(&self.outcomes, candidates);
-        // The history once on one shadow entity, then every candidate from its state.
+        // The history once on one shadow entity, then every candidate from its state. Events
+        // the champion cannot read (a kind added after it trained) are skipped, as in rescore.
         let name = format!("{}#shadow0", last.model);
         let entity = name.entity_id();
         for e in &self.history {
-            if mind.observe(&Rekeyed(e, entity)).is_err() {
-                return Ok(vec![f64::NAN; candidates.len()]);
-            }
+            let _ = mind.observe(&Rekeyed(e, entity));
         }
         let events: Vec<Option<DynEvent>> = candidates
             .iter()

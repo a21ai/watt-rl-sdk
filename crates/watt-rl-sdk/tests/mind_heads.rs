@@ -277,7 +277,13 @@ const REPLY: Act = Act(2);
 fn absent_keys_are_byte_identical_to_the_plain_path() {
     let bytes = champion(&[], &[]);
     // The spec declares quantiles and a group scope, but the export carries neither.
-    let mind = Mind::new(&spec(&LEVELS, Scope::Group), &bytes, 64).unwrap();
+    let mind = Mind::new(
+        &spec(&LEVELS, Scope::Group),
+        &spec(&LEVELS, Scope::Group),
+        &bytes,
+        64,
+    )
+    .unwrap();
     let mut reference = Reference::new(&bytes);
     let mut out = [0.0f32; CHOICES];
     for i in 0..40 {
@@ -310,7 +316,13 @@ fn absent_keys_are_byte_identical_to_the_plain_path() {
 fn quantile_heads_match_the_reference_and_are_monotone() {
     for mono in [key::MONOTONE_SORT, key::MONOTONE_CUMSOFTPLUS] {
         let bytes = champion(&[], &quantile_meta(mono));
-        let mind = Mind::new(&spec(&LEVELS, Scope::Entity), &bytes, 64).unwrap();
+        let mind = Mind::new(
+            &spec(&LEVELS, Scope::Entity),
+            &spec(&LEVELS, Scope::Entity),
+            &bytes,
+            64,
+        )
+        .unwrap();
         let mut reference = Reference::new(&bytes);
         let mut unsorted_seen = false;
         for i in 0..60 {
@@ -356,8 +368,20 @@ fn quantile_heads_match_the_reference_and_are_monotone() {
     }
     // Exported levels must equal the spec's.
     let bytes = champion(&[], &quantile_meta(key::MONOTONE_SORT));
-    assert!(Mind::new(&spec(&[0.2, 0.5, 0.8], Scope::Entity), &bytes, 8).is_err());
-    assert!(Mind::new(&spec(&[], Scope::Entity), &bytes, 8).is_err());
+    assert!(Mind::new(
+        &spec(&[0.2, 0.5, 0.8], Scope::Entity),
+        &spec(&[0.2, 0.5, 0.8], Scope::Entity),
+        &bytes,
+        8
+    )
+    .is_err());
+    assert!(Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &bytes,
+        8
+    )
+    .is_err());
 }
 
 #[test]
@@ -365,7 +389,13 @@ fn q_and_v_heads_match_the_reference() {
     for with_v in [true, false] {
         let extra = q_tensors(with_v);
         let bytes = champion(&extra, &[]);
-        let mind = Mind::new(&spec(&[], Scope::Entity), &bytes, 64).unwrap();
+        let mind = Mind::new(
+            &spec(&[], Scope::Entity),
+            &spec(&[], Scope::Entity),
+            &bytes,
+            64,
+        )
+        .unwrap();
         let mut reference = Reference::new(&bytes);
         let (qw, qb) = (&extra[0].2, &extra[1].2);
         let mut out = [0.0f32; CHOICES];
@@ -414,7 +444,13 @@ fn q_and_v_heads_match_the_reference() {
     // Q only on act heads, V only with Q.
     let mut bad = q_tensors(true);
     bad.drain(..2);
-    assert!(Mind::new(&spec(&[], Scope::Entity), &champion(&bad, &[]), 8).is_err());
+    assert!(Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &champion(&bad, &[]),
+        8
+    )
+    .is_err());
 }
 
 #[test]
@@ -425,10 +461,28 @@ fn temperature_one_equals_none_and_scales_logits() {
             (key::temperature(2), vec![1], vec![t]),
         ]
     };
-    let plain = Mind::new(&spec(&[], Scope::Entity), &champion(&[], &[]), 64).unwrap();
-    let one = Mind::new(&spec(&[], Scope::Entity), &champion(&temp(1.0), &[]), 64).unwrap();
+    let plain = Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &champion(&[], &[]),
+        64,
+    )
+    .unwrap();
+    let one = Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &champion(&temp(1.0), &[]),
+        64,
+    )
+    .unwrap();
     let bytes = champion(&temp(2.5), &[]);
-    let hot = Mind::new(&spec(&[], Scope::Entity), &bytes, 64).unwrap();
+    let hot = Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &bytes,
+        64,
+    )
+    .unwrap();
     let mut reference = Reference::new(&bytes);
     let (mut a, mut b, mut c) = ([0.0f32; CHOICES], [0.0f32; CHOICES], [0.0f32; CHOICES]);
     for i in 0..40 {
@@ -457,9 +511,21 @@ fn temperature_one_equals_none_and_scales_logits() {
     }
     // Number heads have no logits to scale.
     let bad = vec![(key::temperature(1), vec![1], vec![2.0])];
-    assert!(Mind::new(&spec(&[], Scope::Entity), &champion(&bad, &[]), 8).is_err());
+    assert!(Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &champion(&bad, &[]),
+        8
+    )
+    .is_err());
     let zero = temp(0.0);
-    assert!(Mind::new(&spec(&[], Scope::Entity), &champion(&zero, &[]), 8).is_err());
+    assert!(Mind::new(
+        &spec(&[], Scope::Entity),
+        &spec(&[], Scope::Entity),
+        &champion(&zero, &[]),
+        8
+    )
+    .is_err());
 }
 
 /// `memory = "hier"` tensors and metadata: a group tier of width `hg`, a global tier of width
@@ -503,17 +569,17 @@ fn bits(mind: &Mind, e: u64) -> Option<Vec<u32>> {
 #[test]
 fn hierarchical_memory_fuses_previous_tier_outputs() {
     let sp = spec(&[], Scope::Entity);
-    let plain = Mind::new(&sp, &champion(&[], &[]), 64).unwrap();
+    let plain = Mind::new(&sp, &sp, &champion(&[], &[]), 64).unwrap();
     // `memory = "entity"` is the default spelled out.
     let entity_meta = [(key::MEMORY.to_string(), key::MEMORY_ENTITY.to_string())];
-    let entity = Mind::new(&sp, &champion(&[], &entity_meta), 64).unwrap();
+    let entity = Mind::new(&sp, &sp, &champion(&[], &entity_meta), 64).unwrap();
     // Zero fusion weights: tiers step but add nothing, so every output is the plain one.
     let (t0, m0) = hier(4, 3, 0.0);
-    let zero = Mind::new(&sp, &champion(&t0, &m0), 64).unwrap();
+    let zero = Mind::new(&sp, &sp, &champion(&t0, &m0), 64).unwrap();
     let (t, m) = hier(4, 3, 1.5);
-    let hier = Mind::new(&sp, &champion(&t, &m), 64).unwrap();
+    let hier = Mind::new(&sp, &sp, &champion(&t, &m), 64).unwrap();
     let (tg, mg) = hier_group_only();
-    let group_only = Mind::new(&sp, &champion(&tg, &mg), 64).unwrap();
+    let group_only = Mind::new(&sp, &sp, &champion(&tg, &mg), 64).unwrap();
     let mut differs = 0;
     for i in 0..60 {
         let mut r = row(i);
@@ -564,7 +630,7 @@ fn score_candidates_steps_a_scratch_copy() {
             })
             .collect();
         let replay = || {
-            let m = Mind::new(&sp, &bytes, 64).unwrap();
+            let m = Mind::new(&sp, &sp, &bytes, 64).unwrap();
             for r in &history {
                 m.observe(r).unwrap();
             }
@@ -629,7 +695,7 @@ fn hier_group_only() -> (Vec<Tensor>, Vec<(String, String)>) {
 #[test]
 fn malformed_memory_is_rejected() {
     let sp = spec(&[], Scope::Entity);
-    let load = |t: &[Tensor], m: &[(String, String)]| Mind::new(&sp, &champion(t, m), 8);
+    let load = |t: &[Tensor], m: &[(String, String)]| Mind::new(&sp, &sp, &champion(t, m), 8);
     let (t, m) = hier(4, 3, 1.0);
     assert!(load(&t, &m).is_ok());
     let set = |m: &[(String, String)], k: String, v: &str| {
@@ -696,7 +762,13 @@ fn hot_path_with_every_extension_does_not_allocate() {
     extra.extend(t);
     meta.extend(m);
     // 64 states: 4 group slots per shard against 997 group ids, so the group map churns.
-    let mind = Mind::new(&spec(&LEVELS, Scope::Group), &champion(&extra, &meta), 64).unwrap();
+    let mind = Mind::new(
+        &spec(&LEVELS, Scope::Group),
+        &spec(&LEVELS, Scope::Group),
+        &champion(&extra, &meta),
+        64,
+    )
+    .unwrap();
     let row = |i: i64| Row {
         group: Some((i as u64 * 7919) % 997),
         global: i % 7 == 3,
@@ -743,8 +815,8 @@ fn with_choice(i: i64, b: f32) -> Row {
 #[test]
 fn act_mask_on_vs_off_differs_on_decision_events() {
     let sp = spec(&[], Scope::Entity);
-    let off = Mind::new(&sp, &champion(&[], &[]), 64).unwrap();
-    let on = Mind::new(&sp, &champion(&[], &mask_meta()), 64).unwrap();
+    let off = Mind::new(&sp, &sp, &champion(&[], &[]), 64).unwrap();
+    let on = Mind::new(&sp, &sp, &champion(&[], &mask_meta()), 64).unwrap();
     // Row 1 is kind A (`reply`'s decision kind) with a non-zero `b`.
     let r = row(1);
     assert!(matches!(r.kind, Kind::A) && r.x[1] != 0.0);
@@ -752,7 +824,7 @@ fn act_mask_on_vs_off_differs_on_decision_events() {
     on.observe(&r).unwrap();
     assert_ne!(bits(&off, r.entity), bits(&on, r.entity));
     // Masking == zeroing `b` by hand on the unmasked champion.
-    let zeroed = Mind::new(&sp, &champion(&[], &[]), 64).unwrap();
+    let zeroed = Mind::new(&sp, &sp, &champion(&[], &[]), 64).unwrap();
     zeroed.observe(&with_choice(1, 0.0)).unwrap();
     assert_eq!(bits(&zeroed, r.entity), bits(&on, r.entity));
 }
@@ -762,7 +834,7 @@ fn act_mask_makes_decision_outputs_independent_of_the_choice() {
     let sp = spec(&[], Scope::Entity);
     let bytes = champion(&[], &mask_meta());
     let run = |b: f32, i: i64| {
-        let m = Mind::new(&sp, &bytes, 64).unwrap();
+        let m = Mind::new(&sp, &sp, &bytes, 64).unwrap();
         m.observe(&with_choice(i, b)).unwrap();
         bits(&m, row(i).entity)
     };
@@ -781,7 +853,7 @@ fn act_mask_skips_global_records_and_feeds_the_group_tier() {
     m.extend(mask_meta());
     let bytes = champion(&t, &m);
     let after = |first: Row| {
-        let mind = Mind::new(&sp, &bytes, 64).unwrap();
+        let mind = Mind::new(&sp, &sp, &bytes, 64).unwrap();
         mind.observe(&first).unwrap();
         let r = Row {
             entity: 9,
@@ -805,7 +877,7 @@ fn act_mask_skips_global_records_and_feeds_the_group_tier() {
 fn act_mask_absent_is_byte_identical_and_bad_values_are_rejected() {
     let sp = spec(&[], Scope::Entity);
     let bytes = champion(&[], &[]);
-    let mind = Mind::new(&sp, &bytes, 64).unwrap();
+    let mind = Mind::new(&sp, &sp, &bytes, 64).unwrap();
     let mut reference = Reference::new(&bytes);
     for i in 0..20 {
         let r = row(i);
@@ -815,6 +887,6 @@ fn act_mask_absent_is_byte_identical_and_bad_values_are_rejected() {
         assert_eq!(p.to_bits(), binary_prob(&s.raw[0]).to_bits());
     }
     let bad = [(key::ACT_MASK.to_string(), "choice".to_string())];
-    let err = Mind::new(&sp, &champion(&[], &bad), 8).err().unwrap();
+    let err = Mind::new(&sp, &sp, &champion(&[], &bad), 8).err().unwrap();
     assert!(err.to_string().contains("act_mask `choice`"), "{err}");
 }

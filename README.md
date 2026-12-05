@@ -99,7 +99,9 @@ LCB (else *Hold*). The first champion of a project is bootstrapped from the best
 ## 6. Serve with `Mind`
 
 ```rust
-let mind = watt::Mind::new(&spec, &champion_bytes, 65_536)?;
+// `spec`: today's (events are encoded in it); `champion_spec`: the one the champion trained
+// on. The champion reads events by field name (docs/INPUT_LAYOUT.md).
+let mind = watt::Mind::new(&spec, &champion_spec, &champion_bytes, 65_536)?;
 let booked = mind.head("booked_4h").unwrap();      // resolve once
 mind.observe(&row)?;                               // ~3 µs p50, 0 allocs
 let p = mind.p(booked, row.thread);                // ~8 ns cache read

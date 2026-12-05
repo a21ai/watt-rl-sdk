@@ -1186,7 +1186,7 @@ fn check_case(dir: &Path) -> f32 {
     let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
     let utf8 = |f: &str| String::from_utf8(read(f)).unwrap();
     let spec = ProjectSpec::from_json(&utf8("spec.json")).unwrap();
-    let mind = Mind::new(&spec, &read("champion.safetensors"), 64).unwrap();
+    let mind = Mind::new(&spec, &spec, &read("champion.safetensors"), 64).unwrap();
     let events: Vec<Ev> = items(&json::parse(&utf8("events.json")).unwrap())
         .iter()
         .map(parse_event)

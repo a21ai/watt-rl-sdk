@@ -332,11 +332,11 @@ watt-rl cartridge sim (same as sim)
     an alias for sim
 watt-rl sim --spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]
     run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats
-watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]
+watt-rl predict --tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]
     replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG
 watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<model>)]
     download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)
-watt-rl bench --spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]
+watt-rl bench --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
 watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]
     a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)
@@ -514,19 +514,28 @@ champion bytes. Resolve heads once; then per event, one `observe` and cache read
 ```rust
 use std::sync::Arc;
 use acme_alerts::{project, Msg};
-use watt::Mind;
+use watt::{Mind, ProjectSpec};
 use watt_client::mind_sync::watch_champion;
 use watt_client::{ChampionStore, R2ChampionWatcher};
 
 let spec = project(&[]).spec::<Msg>(0)?;
 let store = ChampionStore::open("champion").map_err(|e| e.to_string())?;
 let bytes = std::fs::read(store.champion_path()).map_err(|e| e.to_string())?;
-let mind = Arc::new(Mind::new(&spec, &bytes, 65_536).map_err(|e| e.to_string())?);
+// The spec the champion trained on (`champion pull` writes it next to the checkpoint): its
+// heads, and its input layout when the checkpoint predates the embedded `input_schema`.
+// Events are encoded in `spec` (today's) and read by field name (docs/INPUT_LAYOUT.md).
+let champion_spec = ProjectSpec::from_json(&std::fs::read_to_string("champion/spec.json")
+    .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+let mind = Arc::new(Mind::new(&spec, &champion_spec, &bytes, 65_536).map_err(|e| e.to_string())?);
 
 // Hot reload: each promoted champion is verified, swapped in (readers keep serving),
 // and reported to Watt. Entity states restart on a swap; replay recent events with `warm`.
 let watcher = R2ChampionWatcher::from_env(Some("acme-alerts"), "acme-alerts", store)?;
-let _watch = watch_champion(mind.clone(), watcher, "acme-alerts".into(), "Alert".into(), None);
+// Each new champion is installed with the spec of its manifest's `spec_version`.
+let fetch_spec = |m: &watt_rl_sdk::ChampionManifest| -> Result<ProjectSpec, String> {
+    todo!("GET /v1/projects/acme-alerts/spec?version={:?}", m.spec_version)
+};
+let _watch = watch_champion(mind.clone(), watcher, "acme-alerts".into(), "Alert".into(), None, fetch_spec);
 
 let booked = mind.head("booked_4h").ok_or("no head")?;
 let spend = mind.head("spend_24h").ok_or("no head")?;
@@ -580,5 +589,5 @@ CLOCK eviction at `max_entities`. On your own champion: `watt-rl bench --spec sp
 | `N shard(s) of events: need at least 3 (train, val, lockbox)` | The tape spans too little time to split. Supply more history. |
 | `WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/watt-rl.key not found` | Put your key at `~/.config/watt/watt-rl.key` (ask ops for one). |
 | `missing R2 config \`WATT_R2_…\` (not in env or r2.env)` | Add the key to the env or `~/.config/watt/r2.env`. |
-| `Mind::new` / `install` refuses the champion (shape or schema hash mismatch) | The event type or declarations changed since that champion trained: the spec (and `schema_hash`, see `watt-rl data`) differs. Sync the new spec and serve the champion trained on it. |
+| `Mind::new` / `install` refuses the champion (head or input width mismatch) | It was given the wrong *champion* spec: pass the spec the champion trained on (`champion pull` writes it as `spec.json`; Watt serves it by the champion's `spec_version`). Spec changes since it trained (added, removed or reordered fields) never need a retrain: it reads events by field name (docs/INPUT_LAYOUT.md). A changed head set needs a new `Mind`, not `install`. |
 | `... is not a number field`, `quantiles ... increasing`, `needs a name` | Declaration errors, reported at spec time (`build_local`, `sync`, `spec`). |

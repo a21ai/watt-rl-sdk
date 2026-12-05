@@ -136,7 +136,75 @@ impl PolicyMetadata {
         }
         buf.extend_from_slice(&self.to_bytes());
     }
+}
 
+/// Split a `WRL6` payload (footer already stripped) into `(payload, input schema JSON)` at its
+/// [`watt_train_schema::export::INPUT_SCHEMA_TRAILER`] (`None`: no trailer).
+#[must_use]
+pub fn split_input_trailer(payload: &[u8]) -> (&[u8], Option<&[u8]>) {
+    use watt_train_schema::export::INPUT_SCHEMA_TRAILER as MAGIC;
+    let n = payload.len();
+    if n < 8 || payload[n - 4..] != MAGIC {
+        return (payload, None);
+    }
+    let len = u32::from_le_bytes([
+        payload[n - 8],
+        payload[n - 7],
+        payload[n - 6],
+        payload[n - 5],
+    ]);
+    let Some(start) = (n - 8).checked_sub(len as usize) else {
+        return (payload, None);
+    };
+    (&payload[..start], Some(&payload[start..n - 8]))
+}
+
+/// Add (or replace) the input schema trailer of a `WRL6` checkpoint `buf` (its `WMD1` footer,
+/// when present, stays last).
+pub fn append_input_trailer(buf: &mut Vec<u8>, schema: &watt_train_schema::input::InputSchema) {
+    let footer = PolicyMetadata::strip_from(buf).map(|(p, m)| (p.len(), m));
+    if let Some((len, _)) = footer {
+        buf.truncate(len);
+    }
+    let keep = split_input_trailer(buf).0.len();
+    buf.truncate(keep);
+    let json = schema.to_json();
+    buf.extend_from_slice(json.as_bytes());
+    buf.extend_from_slice(&u32::try_from(json.len()).unwrap_or(u32::MAX).to_le_bytes());
+    buf.extend_from_slice(&watt_train_schema::export::INPUT_SCHEMA_TRAILER);
+    if let Some((_, m)) = footer {
+        m.append_to(buf);
+    }
+}
+
+/// The input schema a checkpoint carries ([`watt_train_schema::export::INPUT_SCHEMA`]:
+/// safetensors metadata, or a `WRL6` trailer), validated; `None` for one written before.
+///
+/// # Errors
+/// A malformed or invalid embedded schema, or an unreadable safetensors header.
+pub fn checkpoint_input_schema(
+    bytes: &[u8],
+) -> Result<Option<watt_train_schema::input::InputSchema>, crate::policy::PolicyError> {
+    use crate::policy::PolicyError;
+    use watt_train_schema::input::InputSchema;
+    let payload = PolicyMetadata::strip_from(bytes).map_or(bytes, |(p, _)| p);
+    let bad = |e: String| PolicyError::InvalidShape(format!("checkpoint input_schema: {e}"));
+    let json: Option<String> = if payload.starts_with(&crate::multihead::POLICY_V6_MAGIC) {
+        match split_input_trailer(payload).1 {
+            None => None,
+            Some(b) => Some(String::from_utf8(b.to_vec()).map_err(|e| bad(e.to_string()))?),
+        }
+    } else {
+        let (h, _) = crate::deltanet::split_safetensors(payload)?;
+        h.meta.get(watt_train_schema::export::INPUT_SCHEMA).cloned()
+    };
+    let Some(json) = json else { return Ok(None) };
+    let s = InputSchema::from_json(&json).map_err(|e| bad(e.to_string()))?;
+    s.validate().map_err(bad)?;
+    Ok(Some(s))
+}
+
+impl PolicyMetadata {
     /// Trained recurrent loop depth encoded in `flags` (`1..=8`, returning `1` when unset/legacy).
     #[inline]
     #[must_use]

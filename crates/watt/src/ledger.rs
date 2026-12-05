@@ -68,6 +68,13 @@ pub enum NextConfig {
     SwaOff,
 }
 
+/// `#[watt(target)]` (on the tape for labels and live paths, no model input column,
+/// docs/INPUT_LAYOUT.md): a run's verdict results (`elo_delta`, `elo_per_gpu_min`, `score`,
+/// `margin`: the heads' labels and the act's reward; a verdict still reaches the model as its
+/// event kind, `Promoted` / `Rejected` / `Held` / `Beat`), the heuristic's per-head live paths
+/// (`heuristic_p_beats`, `heuristic_elo_gain`, `heuristic_margin`: the baselines a model is
+/// judged against, not inputs it may copy) and the planner's logged `propensity`. The config,
+/// hardware, curve points and the planner's `heuristic_p_beat` (no head's baseline) are inputs.
 #[derive(Debug, Clone, Event)]
 pub struct Run {
     #[watt(entity)]
@@ -86,8 +93,11 @@ pub struct Run {
     /// `intelligence_elo` minus the same capability's previous live promotion (0 for the first
     /// and for corrected promotions), the units of `heuristic_elo_gain` (one implementation:
     /// [`watt_rl_sdk::planner::chained_elo_gains`]). `None` on every other event.
+    #[watt(target)]
     pub elo_delta: Option<f64>,
+    #[watt(target)]
     pub elo_per_gpu_min: Option<f64>,
+    #[watt(target)]
     pub score: Option<f64>,
     pub arch: Arch,
     pub mode: Mode,
@@ -100,11 +110,14 @@ pub struct Run {
     /// The heuristic's P(the job beats the incumbent on its lockbox), the same similarity-
     /// weighted estimate over strictly earlier jobs labelled by the `Beat` rule: the
     /// `beats_incumbent` head's live path.
+    #[watt(target)]
     pub heuristic_p_beats: Option<f64>,
     /// The heuristic's expected chained-Elo gain (0 unless promoted, as `elo_delta`), from
     /// strictly earlier rows: the live path of an `elo_gain` head.
+    #[watt(target)]
     pub heuristic_elo_gain: Option<f64>,
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
+    #[watt(target)]
     pub propensity: Option<f64>,
     /// The config change from the model's previous run (the `next_config` act's choice).
     pub next: Option<NextConfig>,
@@ -113,10 +126,12 @@ pub struct Run {
     /// baseline), direction-signed, so `> 0` exactly when a [`Kind::Beat`] follows. `None` on
     /// every other event and for a job with no judged row (failed). Appended after `next`: the
     /// other slots never move.
+    #[watt(target)]
     pub margin: Option<f64>,
     /// The heuristic's expected `margin` (the same similarity-weighted estimate over strictly
     /// earlier jobs, 0 for one without a margin as its label, shrunk toward their mean): the
     /// `margin` head's live path.
+    #[watt(target)]
     pub heuristic_margin: Option<f64>,
     /// On an [`Kind::EpochEnd`] only (`None` elsewhere): the curve point's epoch, train loss,
     /// mean derived val metric over heads (higher is better) and wall time since training

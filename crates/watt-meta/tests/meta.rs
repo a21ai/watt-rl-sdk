@@ -29,8 +29,18 @@ fn builds_and_every_head_labels() {
     // (appended after `next`: the other slots never move); then from e5a08da8ee35f729 by the
     // `EpochEnd` kind with its four curve slots (`epoch`, `train_loss`, `val_metric`,
     // `wall_ms`, appended after `heuristic_margin`) and the `beats_incumbent_in_flight` head
-    // (the beat judged at every `EpochEnd`).
-    assert_eq!(spec.version_id(), "b1a8f78c6a668ee7");
+    // (the beat judged at every `EpochEnd`); then from b1a8f78c6a668ee7 by `target_only` on the
+    // label, live-path and propensity fields (`elo_delta`, `elo_per_gpu_min`, `score`,
+    // `heuristic_p_beats`, `heuristic_elo_gain`, `propensity`, `margin`, `heuristic_margin`):
+    // on the tape, no model input column (docs/INPUT_LAYOUT.md). The tape layout (slots) is
+    // unchanged; the model input shrinks from 35 to 27 columns.
+    assert_eq!(spec.version_id(), "db0dc64649a846d9");
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (35, 27));
+    assert!(
+        spec.target_warnings().is_empty(),
+        "{:?}",
+        spec.target_warnings()
+    );
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
     assert_eq!(
         live,
@@ -152,4 +162,204 @@ fn in_flight_head_labels_every_epoch_with_its_runs_beat() {
     }
     assert!(checked > 900, "{checked}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (d) A Gen-2-shaped Meta champion (pinned fixture): trained on the 29-slot ledger stream (no
+/// `margin` / `heuristic_margin`, no curve fields, no `Beat` / `EpochEnd` kinds, no targets),
+/// a checkpoint from before the embedded input schema. On today's tape (35 slots, 27 model
+/// inputs) it loads, serves bit-identically on the fields it knows, refuses only the kinds it
+/// never saw, rescores, and ranks planner candidates.
+#[test]
+fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
+    use watt::ledger::NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    use watt::{occurs, Event};
+    use watt_rl_sdk::mind::{synthetic_champion, Mind};
+    use watt_rl_sdk::schema::score::{SlotEvent, TapeEvent};
+
+    let rows = synthetic();
+    let ev = runs(&rows);
+    let dir = std::env::temp_dir().join(format!("watt_meta_gen2_{}", std::process::id()));
+    let (now, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
+    let until = |v: watt::Outcome| v.until(Kind::RunStarted).at(Kind::RunStarted);
+    let (mut gen2, _) = Project::new("watt-meta", "Meta")
+        .events(&ev[..])
+        .outcome(
+            "promoted",
+            occurs(Kind::Promoted)
+                .until(Kind::RunStarted)
+                .at(Kind::RunStarted)
+                .live("heuristic_p_beat"),
+        )
+        .outcome(
+            "elo_gain",
+            until(value("elo_delta").sum()).live("heuristic_elo_gain"),
+        )
+        .act(
+            "next_config",
+            Kind::RunStarted,
+            "next",
+            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+        )
+        .propensity("propensity")
+        .build_local(&dir)
+        .unwrap();
+    // The Gen-2 stream: today's minus what came after, every field an input.
+    let later = [
+        "margin",
+        "heuristic_margin",
+        "epoch",
+        "train_loss",
+        "val_metric",
+        "wall_ms",
+    ];
+    let e = &mut gen2.events;
+    e.kinds.retain(|k| k != "Beat" && k != "EpochEnd");
+    e.fields.retain(|f| !later.contains(&f.name.as_str()));
+    let mut slot = 0;
+    for f in e
+        .fields
+        .iter_mut()
+        .filter(|f| f.width > 0 && f.name != "text")
+    {
+        f.target_only = None;
+        f.slot = slot;
+        slot += f.width;
+    }
+    e.obs_dim = slot;
+    gen2.validate().unwrap();
+    assert_eq!((gen2.events.obs_dim, gen2.input_schema().dim), (29, 29));
+    // Pinned: the fixture spec itself must not drift.
+    assert_eq!(gen2.version_id(), "26ca3c54116f9fe9");
+    let legacy = (
+        watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
+        String::new(),
+    );
+    let champion = synthetic_champion(&gen2, &[legacy]);
+
+    // Reference: the champion on its own 29-slot layout, slots copied by name by hand.
+    let old_slots = |r: &Run| -> Option<(u16, Vec<f32>)> {
+        let mut x = vec![0.0f32; now.events.obs_dim as usize];
+        r.encode(&mut x);
+        let k = gen2
+            .events
+            .kinds
+            .iter()
+            .position(|k| *k == now.events.kinds[usize::from(r.kind())])?;
+        let mut y = vec![0.0f32; 29];
+        for f in &gen2.events.fields {
+            let g = now.events.fields.iter().find(|g| g.name == f.name).unwrap();
+            let (a, b, w) = (f.slot as usize, g.slot as usize, f.width as usize);
+            y[a..a + w].copy_from_slice(&x[b..b + w]);
+        }
+        Some((u16::try_from(k).unwrap(), y))
+    };
+    let old = Mind::new(&gen2, &gen2, &champion, 64).unwrap();
+    let new = Mind::new(&now, &gen2, &champion, 64).unwrap();
+    let heads = ["promoted", "elo_gain"].map(|h| (old.head(h).unwrap(), new.head(h).unwrap()));
+    let acts = (
+        old.act("next_config").unwrap(),
+        new.act("next_config").unwrap(),
+    );
+    let (mut served, mut refused) = (0, 0);
+    let (mut a, mut b) = ([0.0f32; 5], [0.0f32; 5]);
+    for r in &ev {
+        let Some((kind, slots)) = old_slots(r) else {
+            assert!(
+                new.observe(r).is_err(),
+                "{:?} is a kind Gen 2 never saw",
+                r.kind
+            );
+            refused += 1;
+            continue;
+        };
+        let o = watt_rl_sdk::event::DynEvent::new(
+            &gen2.events,
+            r.entity(),
+            r.ts_ms,
+            &gen2.events.kinds[usize::from(kind)],
+            &[],
+        )
+        .unwrap();
+        old.observe(&Slots(o, slots)).unwrap();
+        new.observe(r).unwrap();
+        for (ho, hn) in heads {
+            let (po, pn) = (old.p(ho, r.entity()), new.p(hn, r.entity()));
+            assert_eq!(po.map(f32::to_bits), pn.map(f32::to_bits));
+        }
+        assert_eq!(
+            old.choose(acts.0, r.entity(), &mut a),
+            new.choose(acts.1, r.entity(), &mut b)
+        );
+        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        served += 1;
+    }
+    assert!(
+        served > 100 && refused > 0,
+        "served {served}, refused {refused}"
+    );
+
+    // Rescored on today's lockbox: shared heads by name, today's heads are new.
+    let feats: Vec<Vec<f32>> = ev
+        .iter()
+        .map(|r| {
+            let mut x = vec![0.0f32; now.events.obs_dim as usize];
+            r.encode(&mut x);
+            x
+        })
+        .collect();
+    let lockbox: Vec<TapeEvent<'_>> = ev
+        .iter()
+        .zip(&feats)
+        .map(|(r, x)| TapeEvent {
+            tenant: watt_rl_sdk::mind::tenant_id(r.entity()),
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &now.events,
+                kind: r.kind(),
+                ts_ms: r.ts_ms,
+                features: x,
+            },
+        })
+        .collect();
+    let rs = watt_rl_sdk::rescore::champion_rescore(&gen2, &champion, &now, &lockbox, &[]).unwrap();
+    assert_eq!(rs.unread, refused);
+    assert_eq!(
+        rs.map.added,
+        ["beats_incumbent", "beats_incumbent_in_flight", "margin"]
+    );
+    assert!(rs.heads[3].is_some(), "next_config is shared");
+
+    // The planner's Meta ranking on today's stream.
+    let mut cand = watt_rl_sdk::planner::ConfigFeatures::unknown("wt02", Some(90_000));
+    (cand.arch, cand.hidden, cand.layers) = (Some("mingru".into()), Some(128), Some(4));
+    let s = watt::ledger::meta_scores(&now, &gen2, &champion, &rows, "p-a/Alpha", &[cand]).unwrap();
+    assert!(s[0].is_finite(), "{s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Gen-2-layout event: `DynEvent` metadata with its 29 slots.
+struct Slots(watt_rl_sdk::event::DynEvent, Vec<f32>);
+
+impl watt::Event for Slots {
+    const FIELDS: &'static [watt_rl_sdk::event::FieldDesc] = &[];
+    const KINDS: &'static [&'static str] = &[];
+    const OBS_DIM: usize = usize::MAX;
+    fn entity(&self) -> u64 {
+        self.0.entity
+    }
+    fn ts_ms(&self) -> i64 {
+        self.0.ts_ms
+    }
+    fn kind(&self) -> u16 {
+        self.0.kind
+    }
+    fn encode(&self, slot: &mut [f32]) {
+        slot.fill(0.0);
+        slot[..self.1.len()].copy_from_slice(&self.1);
+    }
+    fn text(&self) -> Option<(f32, &[i8])> {
+        None
+    }
 }

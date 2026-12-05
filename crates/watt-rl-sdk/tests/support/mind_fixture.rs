@@ -269,7 +269,7 @@ pub fn warm_masked() -> Warm {
 }
 
 fn warm_with(bytes: &[u8]) -> Warm {
-    let mind = Mind::new(&spec(), bytes, 4096).unwrap();
+    let mind = Mind::new(&spec(), &spec(), bytes, 4096).unwrap();
     let booked = mind.head("booked").unwrap();
     let spend = mind.head("spend").unwrap();
     let reply = mind.act("reply").unwrap();

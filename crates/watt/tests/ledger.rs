@@ -691,7 +691,7 @@ fn meta_scores_rank_candidates_with_a_champion() {
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
     let candidates = grid();
     let alpha = "p-a/Alpha";
-    let s = watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates).unwrap();
+    let s = watt::ledger::meta_scores(&spec, &spec, &champion, &rows, alpha, &candidates).unwrap();
     assert_eq!(s.len(), candidates.len());
     assert!(s.iter().all(|v| v.is_finite()), "{s:?}");
     assert!(
@@ -699,18 +699,20 @@ fn meta_scores_rank_candidates_with_a_champion() {
         "candidates score differently: {s:?}"
     );
     // Isolated and repeatable: same answer again, and one candidate alone scores the same.
-    let again = watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates).unwrap();
+    let again =
+        watt::ledger::meta_scores(&spec, &spec, &champion, &rows, alpha, &candidates).unwrap();
     assert_eq!(again, s);
-    let alone =
-        watt::ledger::meta_scores(&spec, &champion, &rows, alpha, &candidates[3..4]).unwrap();
+    let alone = watt::ledger::meta_scores(&spec, &spec, &champion, &rows, alpha, &candidates[3..4])
+        .unwrap();
     assert!((alone[0] - s[3]).abs() < 1e-6, "{} vs {}", alone[0], s[3]);
     // No history (an unknown model, or no rows): NaN (a Ranker ranks it last).
     for (rows, model) in [(&rows[..], "p-x/None"), (&[][..], alpha)] {
-        let none = watt::ledger::meta_scores(&spec, &champion, rows, model, &candidates).unwrap();
+        let none =
+            watt::ledger::meta_scores(&spec, &spec, &champion, rows, model, &candidates).unwrap();
         assert!(none.iter().all(|v| v.is_nan()));
     }
     // A champion that does not load is an error, not NaN.
-    assert!(watt::ledger::meta_scores(&spec, b"junk", &rows, alpha, &candidates).is_err());
+    assert!(watt::ledger::meta_scores(&spec, &spec, b"junk", &rows, alpha, &candidates).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -729,7 +731,11 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// wider event, so a new champion from `synthetic_champion`). Re-pinned again (from first bits
 /// 13_844_158_527_267_930_112.., fnv 0xdc9d_25fd_23cf_f60d) by the `EpochEnd` kind and its
 /// four appended slots (`epoch`, `train_loss`, `val_metric`, `wall_ms`: a wider event, a new
-/// champion) and the synthetic ledger's curves (EpochEnd events in every history).
+/// champion) and the synthetic ledger's curves (EpochEnd events in every history). Re-pinned
+/// again (from first bits 13_844_172_921_313_951_744.., fnv 0xc848_518a_43cf_f60d) by the
+/// label / live-path / propensity fields of `Run` becoming `#[watt(target)]`: the model input
+/// shrinks from 35 to 27 columns (docs/INPUT_LAYOUT.md), so a new champion from
+/// `synthetic_champion`.
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -741,8 +747,8 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     let candidates = grid();
     let mut bits = Vec::new();
     for m in ["p-a/Alpha", "p-b/Beta", "p-c/Gamma"] {
-        let s = watt::ledger::meta_scores(&spec, &champion, &rows, m, &candidates).unwrap();
-        let f = watt::ledger::ranker(&spec, &champion, &rows, m).unwrap();
+        let s = watt::ledger::meta_scores(&spec, &spec, &champion, &rows, m, &candidates).unwrap();
+        let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, m).unwrap();
         assert_eq!(f(&candidates), s, "{m}: ranker == meta_scores");
         bits.extend(s.iter().map(|v| v.to_bits()));
     }
@@ -750,15 +756,15 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_844_172_921_313_951_744,
-            13_844_104_331_223_105_536,
-            13_844_483_181_161_480_192,
-            13_844_165_783_615_176_704
+            13_846_885_670_439_616_512,
+            13_846_798_509_983_924_224,
+            13_847_390_061_198_311_424,
+            13_846_873_672_985_346_048
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xc848_518a_43cf_f60d);
+    assert_eq!(fnv_bits(FNV, bits), 0x5870_9342_c3cf_f60d);
     // Plugged into the planner: the order is the Meta champion's.
-    let f = watt::ledger::ranker(&spec, &champion, &rows, "p-a/Alpha").unwrap();
+    let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
     if let Some(w) = base.wt02.as_mut() {
         (w.hidden, w.layers) = (Some(128), Some(4));

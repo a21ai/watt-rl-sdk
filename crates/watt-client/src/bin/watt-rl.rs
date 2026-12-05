@@ -38,9 +38,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("cartridge check", "<lib> [--spec <spec.json>] [--prefix P (watt_env)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a built cartridge: the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "--spec <spec.json> --cartridge <lib> [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
-    ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec defaults to <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
+    ("predict", "--tape <dir> --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] [--entity ID] [--limit N (100; 0 = all)] [--summary]", "replay the tape through the champion: every head's output per event next to its label (--spec: the tape's, defaults to <dir>/spec.json; the champion reads it by field name with --champion-spec, default <dir>/spec.json); --summary: per-head AUC / neg-MAE / act_value / NDCG"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)"),
-    ("bench", "--spec <spec.json> --champion <file|dir> | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
+    ("bench", "--spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]", "Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason (why a job failed, a bootstrap, ...)"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (run or job ids), and which is better"),
@@ -3123,6 +3123,22 @@ fn read_champion(path: &str) -> Result<(String, Vec<u8>), String> {
     Ok((file.display().to_string(), bytes))
 }
 
+/// The spec the champion trained on (its input layout and heads, docs/INPUT_LAYOUT.md):
+/// `--champion-spec <spec.json>`, else `<champion dir>/spec.json` (what `champion pull`
+/// writes), else `tape` (the champion trained on the tape's own spec).
+fn champion_spec_arg(args: &[String], tape: &ProjectSpec) -> Result<ProjectSpec, String> {
+    let path = opt(args, "--champion-spec").or_else(|| {
+        let dir = opt(args, "--champion")?;
+        let p = std::path::Path::new(&dir).join("spec.json");
+        p.is_file().then(|| p.display().to_string())
+    });
+    let Some(path) = path else {
+        return Ok(tape.clone());
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    ProjectSpec::from_json(&text).map_err(|e| format!("{path}: {e}"))
+}
+
 /// `args` plus `--spec <dir>/spec.json` when `--spec` is not given and `--champion` is a
 /// directory holding one (what `champion pull` writes).
 fn with_champion_spec(args: &[String]) -> Vec<String> {
@@ -3191,22 +3207,24 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
         .last_manifest()
         .ok_or("champion manifest missing after the pull")?;
     // The spec the champion trained on, else (with a warning) the project's current one.
-    let (spec, spec_version, warning) = match champion_spec(p, &spec.model, m.generation) {
+    let current = spec;
+    let (spec, spec_version, warning) = match champion_spec(p, &current.model, m.generation) {
         Ok((s, v)) => (s, Some(v), None),
         Err(w) => {
             let w = format!("{w}; wrote the project's current spec instead");
             if !args.iter().any(|a| a == "--json") {
                 eprintln!("warning: {w}");
             }
-            (spec, None, Some(w))
+            (current.clone(), None, Some(w))
         }
     };
     let spec_path = std::path::Path::new(&dir).join("spec.json");
     std::fs::write(&spec_path, spec.to_json())
         .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-    // The checkpoint must serve this spec (`bench` / `predict` load it the same way).
+    // The checkpoint must load against its own spec and serve the project's current tape
+    // layout (`bench` / `predict` load it the same way).
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let loads = watt_rl_sdk::mind::Mind::new(&spec, &bytes, 1).map(|_| ());
+    let loads = watt_rl_sdk::mind::Mind::new(&current, &spec, &bytes, 1).map(|_| ());
     let mut out = format!(
         "{{\"project\":{},\"model\":{},\"generation\":{},\"sha256\":{},\"bytes\":{},\"path\":{},\"spec\":{},\"spec_version\":{},\"dir\":{},\"source\":{},\"from\":{},\"published\":\"{}\",\"lockbox_score\":{},\"downloaded\":{downloaded},\"loads\":{}",
         js(p),
@@ -3331,7 +3349,8 @@ fn predict(args: &[String]) -> Result<String, String> {
     let (file, bytes) =
         read_champion(&opt(&args, "--champion").ok_or("--champion <file|dir> is required")?)?;
     let spec = &t.spec.spec;
-    let mind = watt_rl_sdk::mind::Mind::new(spec, &bytes, t.entities.len().max(1))
+    let champion_spec = champion_spec_arg(&args, spec)?;
+    let mind = watt_rl_sdk::mind::Mind::new(spec, &champion_spec, &bytes, t.entities.len().max(1))
         .map_err(|e| e.to_string())?;
     let only = opt(&args, "--entity")
         .map(|raw| {
@@ -4722,7 +4741,9 @@ fn bench(args: &[String]) -> Result<String, String> {
     if recs.is_empty() {
         return Err("no events to replay".into());
     }
-    let mind = watt_rl_sdk::mind::Mind::new(&spec, &bytes, 4096).map_err(|e| e.to_string())?;
+    let champion_spec = champion_spec_arg(args, &spec)?;
+    let mind = watt_rl_sdk::mind::Mind::new(&spec, &champion_spec, &bytes, 4096)
+        .map_err(|e| e.to_string())?;
     let heads: Vec<_> = spec
         .outcomes
         .iter()

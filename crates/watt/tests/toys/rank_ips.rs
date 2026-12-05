@@ -254,30 +254,29 @@ fn toy_rank_ips_targets_are_not_inputs() {
     assert_eq!(w.len(), 2, "{w:?}");
     assert!(w[0].contains("`taken`") && w[1].contains("`p`"), "{w:?}");
 
-    // The mask zeroes exactly the target slots, on every kind, entity or global.
-    let mask = spec.obs_mask();
+    // Targets take no input column: the model input is `quality` (and the other inputs) only,
+    // gathered by name from the tape, which keeps every field.
+    let input = spec.input_schema();
+    assert!(input
+        .fields
+        .iter()
+        .all(|f| f.name != "p" && f.name != "taken"));
+    assert!(input.fields.iter().any(|f| f.name == "quality"));
+    let map = watt_rl_sdk::schema::input::ColumnMap::new(&input, &spec.events);
     let job = rows.iter().find(|r| r.taken).unwrap();
     let mut x = vec![0.0f32; spec.events.obs_dim as usize];
-    for kind in 0..spec.events.kinds.len() as u16 {
-        for global in [false, true] {
-            for act_mask in [false, true] {
-                job.encode(&mut x);
-                assert!(
-                    x[field("p").slot as usize] > 0.0 && x[field("taken").slot as usize] == 1.0
-                );
-                let q = x[field("quality").slot as usize];
-                mask.apply(&mut x, kind, global, act_mask);
-                assert_eq!(x[field("p").slot as usize], 0.0);
-                assert_eq!(x[field("taken").slot as usize], 0.0);
-                assert_eq!(x[field("quality").slot as usize], q);
-            }
-        }
-    }
+    job.encode(&mut x);
+    assert!(x[field("p").slot as usize] > 0.0 && x[field("taken").slot as usize] == 1.0);
+    let mut cols = vec![9.0f32; input.dim as usize];
+    map.gather(&x, &mut cols);
+    let q = input.fields.iter().find(|f| f.name == "quality").unwrap();
+    assert_eq!(cols[q.col as usize], x[field("quality").slot as usize]);
+    assert_eq!(input.dim + 2, spec.events.obs_dim);
 
     // Served: identical with the targets filled or zeroed, different with an input zeroed.
     let bytes = champion(&spec, None);
     let run = |edit: &dyn Fn(&Ev) -> Ev| -> Vec<u32> {
-        let mind = Mind::new(&spec, &bytes, 1024).unwrap();
+        let mind = Mind::new(&spec, &spec, &bytes, 1024).unwrap();
         let head = mind.head("take").unwrap();
         rows.iter()
             .take(2000)

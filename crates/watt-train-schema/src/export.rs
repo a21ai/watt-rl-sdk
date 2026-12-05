@@ -39,17 +39,22 @@
 //!   metadata [`tier_hidden`]`(t)` = `H_t` (`global.hidden = 0` or absent: no global tier and no
 //!   `global.*` / `fuse.global.*`) and [`tier_layers`]`(t)` = `"1"`. [`MEMORY`] absent or
 //!   [`MEMORY_ENTITY`]: none of these keys exist and the champion serves as before.
+//! - **Input layout** (docs/INPUT_LAYOUT.md): the checkpoint's input (`obs_dim`) is the model
+//!   input schema of the spec it trained on (`ProjectSpec::input_schema()`): every non-target,
+//!   non-text field, packed. A `#[watt(target)]` field (labels, live baselines, logged
+//!   `p_<choice>`, propensities, `chosen`) has no column. Train on
+//!   `ColumnMap::new(&spec.input_schema(), &tape_schema).gather(record_features, input)`.
+//!   Store the schema in the checkpoint: metadata [`INPUT_SCHEMA`] = `InputSchema::to_json()`
+//!   (safetensors), or for a `WRL6` payload the [`INPUT_SCHEMA_TRAILER`] block. A checkpoint
+//!   without it (written before) reads its layout from the spec of its `spec_version`
+//!   (`EventSchema::input_schema_for`: a checkpoint whose input is the whole tape slot,
+//!   `events.obs_dim`, reads the slot layout with the target slots left `0`).
 //! - **Act mask** (champion-wide): metadata [`ACT_MASK`] = [`ACT_MASK_DECISION`] zeroes, on
 //!   every non-global event whose kind is an act's decision `kind`, that act's own choice
-//!   slots (its `field`, or every factor field) in the event features before anything reads
-//!   them (entity encoder, event tokens, the tier input). Other fields are untouched. Absent:
-//!   no mask; any other value is rejected.
-//! - **Target-only fields** (spec-wide, not metadata): every field with `target_only`
-//!   (`#[watt(target)]`: the live policy's logged `p_<choice>`, propensities, `chosen`, ...) is
-//!   zeroed on every event, entity and global, of every kind, before anything reads the
-//!   features. Train with the same mask: build `ProjectSpec::obs_mask()` once and call
-//!   `ObsMask::apply(features, stream_id, global, act_mask)` on each record's features
-//!   (the labels still read the unmasked tape).
+//!   columns (its `field`, or every factor field) in the model input before anything reads
+//!   them (entity encoder, event tokens, the tier input): `ProjectSpec::obs_mask(&input)` then
+//!   `ObsMask::apply(input, kind, global, act_mask)`. Other fields are untouched. Absent: no
+//!   mask; any other value is rejected.
 //! - **Retired:** per-head `scope.{k}` ([`RETIRED_SCOPE`]); `ActDef.scope` names only the stream
 //!   the reward query reads. `Mind` rejects a champion carrying it.
 
@@ -161,6 +166,14 @@ pub fn tier_mingru_bias(t: &str) -> String {
 pub fn fuse_weight(t: &str) -> String {
     format!("fuse.{t}.weight")
 }
+
+/// Metadata: the model's input schema, `InputSchema::to_json()` of
+/// [`crate::input::InputSchema`] (docs/INPUT_LAYOUT.md). Loaders prefer it over the spec.
+pub const INPUT_SCHEMA: &str = "input_schema";
+
+/// `WRL6` checkpoints (no metadata map): the [`INPUT_SCHEMA`] JSON as a trailer after the
+/// payload and before the `WMD1` footer: `payload ++ json ++ u32 LE len(json) ++ b"WIS1"`.
+pub const INPUT_SCHEMA_TRAILER: [u8; 4] = *b"WIS1";
 
 /// Metadata: the act mask ([`ACT_MASK_DECISION`]; absent = no mask).
 pub const ACT_MASK: &str = "act_mask";

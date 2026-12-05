@@ -77,6 +77,8 @@ impl RuntimePolicy {
                 )));
             }
             let policy = if payload.len() >= 4 && payload[0..4] == POLICY_V6_MAGIC {
+                // The input schema trailer (if any) is not part of the WRL6 payload.
+                let payload = crate::meta::split_input_trailer(payload).0;
                 Self::MultiHead(MultiHeadPolicy::from_bytes(payload)?)
             } else if is_mingru_safetensors(payload) {
                 Self::MultiHead(MultiHeadPolicy::from_safetensors_bytes(payload)?)

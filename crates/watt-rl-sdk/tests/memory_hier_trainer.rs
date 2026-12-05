@@ -10,7 +10,7 @@ use std::path::Path;
 use watt_rl_sdk::event::{Event, FieldDesc};
 use watt_rl_sdk::mind::Mind;
 use watt_train_schema::json::{self, Value};
-use watt_train_schema::spec::{ActDef, EventSchema, ProjectSpec, Scope};
+use watt_train_schema::spec::{ActDef, EventSchema, FieldSpec, FieldType, ProjectSpec, Scope};
 
 #[path = "support/champion.rs"]
 mod support;
@@ -108,7 +108,17 @@ fn spec(meta: &[(String, String)]) -> ProjectSpec {
         model: "Gen".into(),
         events: EventSchema {
             kinds: Rec::KINDS.iter().map(|s| (*s).to_string()).collect(),
-            fields: Vec::new(),
+            // One number field per slot: the model reads its input by field name.
+            fields: (0..m("obs_dim").parse::<u32>().unwrap())
+                .map(|i| FieldSpec {
+                    name: format!("f{i}"),
+                    ty: FieldType::Number,
+                    slot: i,
+                    width: 1,
+                    variants: Vec::new(),
+                    target_only: None,
+                })
+                .collect(),
             obs_dim: m("obs_dim").parse().unwrap(),
             emb_dim: m("event_txt_dim").parse().unwrap(),
             schema_hash: String::new(),
@@ -142,7 +152,7 @@ fn mind_matches_the_trainer_hier_fixture() {
         .map(|(k, v)| (k.clone(), nums(field(v, "shape")), nums(field(v, "data"))))
         .collect();
     let sp = spec(&meta);
-    let mind = Mind::new(&sp, &safetensors(&meta, &tensors), 64).unwrap();
+    let mind = Mind::new(&sp, &sp, &safetensors(&meta, &tensors), 64).unwrap();
     let acts = [mind.act("alert").unwrap(), mind.act("kind").unwrap()];
     let (mut worst, mut checked, mut globals) = (0.0f32, 0, 0);
     let mut out = [0.0f32; 4];

@@ -389,7 +389,7 @@ whole rule; watt-train and MC only call it.
 2. Decode the lockbox once with the candidate's spec (as today) and compute the candidate's
    labels (`CompiledSpec::tape_labels`).
 3. Call `champion_rescore(&champion_spec, &champion, &candidate_spec, &lockbox, &texts)` (never
-   `Mind::new(&candidate_spec, &champion)`), then `champion_scores(&compiled, &r, &lockbox,
+   `Mind::new(&candidate_spec, &candidate_spec, &champion)`), then `champion_scores(&compiled, &r, &lockbox,
    &labels)`.
 4. Fill `OutcomeEval.champion = scores[k]` only for shared heads (`None` for new heads); `live`,
    `lcb`, `rows`, `positives` exactly as before (the LCB vs the champion only where `champion`

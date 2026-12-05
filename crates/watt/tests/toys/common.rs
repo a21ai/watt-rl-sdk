@@ -254,7 +254,7 @@ pub fn champion(spec: &ProjectSpec, hier: Option<(usize, usize)>) -> Vec<u8> {
     use watt_rl_sdk::schema::export as key;
     use watt_rl_sdk::schema::outcome::ValueType;
     const HID: usize = 8;
-    let obs = spec.events.obs_dim as usize;
+    let obs = spec.input_schema().dim as usize;
     let w = |n: usize, scale: f32, seed: usize| -> Vec<f32> {
         (0..n)
             .map(|i| (((i * 37 + seed * 11) % 17) as f32 / 17.0 - 0.5) * scale)

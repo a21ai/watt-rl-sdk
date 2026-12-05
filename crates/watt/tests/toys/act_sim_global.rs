@@ -236,7 +236,7 @@ fn toy_act_sim_global_mind_hier() {
         mind.choose(mind.act("side").unwrap(), trader, &mut out)
             .map(|_| out)
     };
-    let new = |hier| Mind::new(&spec, &champion(&spec, hier), 16).unwrap();
+    let new = |hier| Mind::new(&spec, &spec, &champion(&spec, hier), 16).unwrap();
     // `hier` sees ticks, `no_ticks` the same champion without them; `plain*` have no memory.
     let (hier, no_ticks) = (new(Some((4, 4))), new(Some((4, 4))));
     let (plain, plain_ticks) = (new(None), new(None));

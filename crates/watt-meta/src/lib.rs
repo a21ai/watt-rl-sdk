@@ -4,9 +4,10 @@
 //! prediction of that head's own label for the run (`heuristic_p_beats`: P(beat the incumbent),
 //! `heuristic_margin`: E[lockbox margin]; the field name is the baseline's identity), so
 //! promotion needs a strict lockbox beat over it. `heuristic_p_beat` (the planner's
-//! P(promotion)) is a rarer event than a beat and is no head's baseline. Those fields are also
-//! model inputs (every `Run` field is): stacking on the heuristic is allowed, since a model
-//! that beats the heuristic with its prediction as an input still beats it on the same rows.
+//! P(promotion)) is a rarer event than a beat and is no head's baseline, so it stays a model
+//! input; the live paths, the verdict results (labels) and the planner's `propensity` are
+//! `#[watt(target)]` (`watt::ledger::Run`): on the tape, never model inputs, so adding one
+//! never widens the model (docs/INPUT_LAYOUT.md).
 
 use watt::ledger::{Kind, NextConfig, Run};
 use watt::{ms, occurs, value, Project};

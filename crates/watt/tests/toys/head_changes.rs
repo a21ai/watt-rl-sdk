@@ -256,7 +256,7 @@ fn toy_head_changes() {
     // (a) `spend` dropped: the old failure was loading the champion with this spec.
     let mut a = gen1();
     a.outcomes.remove(1);
-    let err = Mind::new(&a, &champ, 64).err().unwrap().to_string();
+    let err = Mind::new(&a, &a, &champ, 64).err().unwrap().to_string();
     assert!(err.contains("champion has 3 heads"), "{err}");
     let ev = eval_in_job(&champ_spec, &champ, &a);
     assert_eq!(ev.champion.len(), 2);

@@ -10,7 +10,8 @@
 //! - `#[watt(group)]` → the event's parent unit (an integer or string id, or `Option` of one).
 //! - `#[watt(target)]` on a number/bool/category field → encoded into its slot and written to
 //!   the tape like any field (labels, propensities, rank `chosen`, teachers read it), but never
-//!   a model input: `FieldSpec::target_only`, zeroed by `ObsMask` in training and in `Mind`.
+//!   a model input: `FieldSpec::target_only`, no column in the model input
+//!   (`ProjectSpec::input_schema`, docs/INPUT_LAYOUT.md).
 //!
 //! `encode` writes into a caller slot with 0 allocations; the same code feeds the tape
 //! (`Project::sync`) and the runtime (`Mind::observe`).
@@ -249,7 +250,7 @@ pub struct FieldDesc {
     pub width: usize,
     pub variants: fn() -> &'static [&'static str],
     /// `#[watt(target)]`: written to the tape, never a model input
-    /// ([`FieldSpec::target_only`], zeroed by [`watt_train_schema::spec::ObsMask`]).
+    /// ([`FieldSpec::target_only`]: no column in [`watt_train_schema::input::InputSchema`]).
     pub target: bool,
 }
 
