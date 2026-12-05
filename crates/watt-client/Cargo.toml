@@ -13,7 +13,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
 watt-rl-sdk = { path = "../watt-rl-sdk" }
 zstd = { version = "0.13", default-features = false }
 
