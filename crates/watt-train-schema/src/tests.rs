@@ -1390,6 +1390,57 @@ mod plan {
     }
 
     #[test]
+    fn every_sampled_slot_carries_its_own_draw_distribution() {
+        use crate::meta::{
+            candidate_set_json, candidate_sets_json, select_logged, Explore, SweepBudget,
+        };
+        let d = dataset();
+        let plan = plan_with(&base_job(&d, None), &[], Some(&d), PlanInputs::default());
+        let budget = SweepBudget {
+            max_jobs: 8,
+            gpu_minutes: f64::INFINITY,
+            min_p_beat: 0.0,
+            explore: Some(Explore {
+                eps: 0.3,
+                temperature: 1.0,
+                seed: 7,
+            }),
+            ..SweepBudget::default()
+        };
+        let picks = select_logged(&plan, budget);
+        let sets = candidate_sets_json(&plan, budget);
+        assert_eq!(sets.len(), picks.len());
+        for ((name, doc), p) in sets.iter().zip(&picks) {
+            assert_eq!(name, &p.job.name);
+            let v = crate::json::parse(doc).unwrap();
+            let crate::json::Value::Arr(items) = v else {
+                panic!("array")
+            };
+            let key = |c: &crate::json::Value, k: &str| match c {
+                crate::json::Value::Obj(f) => {
+                    f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+                }
+                _ => None,
+            };
+            let mine = items
+                .iter()
+                .find(|c| key(c, "name") == Some(crate::json::Value::Str(name.clone())));
+            let q = mine.and_then(|c| match key(c, "propensity") {
+                Some(crate::json::Value::Num(n)) => n.parse::<f64>().ok(),
+                _ => None,
+            });
+            match p.propensity {
+                // A sampled slot: its own document gives exactly its logged propensity.
+                Some(lp) if lp < 1.0 => assert!((q.unwrap() - lp).abs() < 1e-9, "{name}"),
+                // A deterministic slot: no propensity in its document.
+                _ => assert!(q.is_none(), "{name}"),
+            }
+        }
+        // The sweep-wide document is unchanged (the first draw).
+        assert!(candidate_set_json(&plan, budget).starts_with('['));
+    }
+
+    #[test]
     fn a_sixteen_slot_sweep_selects_distinct_configs_and_packs() {
         use crate::meta::{pack, select_logged, trains_as, SweepBudget};
         let d = dataset();

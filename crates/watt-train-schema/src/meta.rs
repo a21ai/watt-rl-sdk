@@ -1241,8 +1241,38 @@ pub fn select_logged(planned: &[PlannedJob], budget: SweepBudget) -> Vec<Planned
 /// propensity for the slot it filled is [`select_logged`]'s.
 #[must_use]
 pub fn candidate_set_json(planned: &[PlannedJob], budget: SweepBudget) -> String {
-    use crate::field::WireObject;
     let picked = pick(planned, budget);
+    set_json(planned, &picked, picked.first_draw.as_deref())
+}
+
+/// Per pick (its job name), the candidate set as drawn for that pick's slot: the
+/// [`candidate_set_json`] document with `propensity` = the distribution that slot was sampled
+/// from (omitted for a deterministic slot: the top candidate and reserved features). The
+/// row of each heuristic-chosen candidate carries its own document, so every sampled slot is
+/// judgeable off-policy (per-factor marginals), not only the first. Same seed, same picks as
+/// [`select_logged`].
+#[must_use]
+pub fn candidate_sets_json(planned: &[PlannedJob], budget: SweepBudget) -> Vec<(String, String)> {
+    let picked = pick(planned, budget);
+    picked
+        .picks
+        .iter()
+        .map(|&(i, _)| {
+            let draw = picked
+                .draws
+                .iter()
+                .find(|(q, _)| *q == i)
+                .map(|(_, d)| d.as_slice());
+            (
+                planned[i].job.name.clone(),
+                set_json(planned, &picked, draw),
+            )
+        })
+        .collect()
+}
+
+fn set_json(planned: &[PlannedJob], picked: &Picked, draw: Option<&[(usize, f64)]>) -> String {
+    use crate::field::WireObject;
     let mut out = String::from("[");
     for (i, p) in planned.iter().enumerate() {
         if i > 0 {
@@ -1260,9 +1290,9 @@ pub fn candidate_set_json(planned: &[PlannedJob], budget: SweepBudget) -> String
         } else {
             "false"
         });
-        if let Some(first) = &picked.first_draw {
+        if let Some(d) = draw {
             if !picked.fixed.contains(&i) {
-                let q = first.iter().find(|(j, _)| *j == i).map_or(0.0, |(_, q)| *q);
+                let q = d.iter().find(|(j, _)| *j == i).map_or(0.0, |(_, q)| *q);
                 out.push_str(&format!(",\"propensity\":{q}"));
             }
         }
@@ -1280,6 +1310,8 @@ struct Picked {
     fixed: Vec<usize>,
     /// The first sampled slot's draw distribution (exploring only).
     first_draw: Option<Vec<(usize, f64)>>,
+    /// Every sampled slot's draw distribution, keyed by the index it drew.
+    draws: Vec<(usize, Vec<(usize, f64)>)>,
 }
 
 fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
@@ -1319,6 +1351,7 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
         }
     }
     let mut first_draw = None;
+    let mut draws = Vec::new();
     if let Some(ex) = budget.explore {
         let mut state = ex.seed;
         while out.len() < budget.max_jobs {
@@ -1340,7 +1373,9 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
                     break;
                 }
             }
-            first_draw.get_or_insert_with(|| eligible.iter().copied().zip(probs.clone()).collect());
+            let dist: Vec<(usize, f64)> = eligible.iter().copied().zip(probs.clone()).collect();
+            first_draw.get_or_insert_with(|| dist.clone());
+            draws.push((eligible[k], dist));
             spent += planned[eligible[k]].score.gpu_minutes;
             out.push((eligible[k], Some(probs[k])));
         }
@@ -1351,6 +1386,7 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
         picks: out,
         fixed,
         first_draw,
+        draws,
     }
 }
 
