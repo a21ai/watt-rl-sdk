@@ -495,6 +495,15 @@ mod control_plane {
         f.reason = Some("CUDA_ERROR_NO_DEVICE".into());
         assert!(!f.to_json().contains("reason_class"), "omitted when unset");
         f.reason_class = Some(classify_failure("CUDA_ERROR_NO_DEVICE"));
+        for (text, class) in [
+            ("cancelled by operator", ReasonClass::Cancelled),
+            ("job canceled: sweep stopped", ReasonClass::Cancelled),
+            ("timed out after 7200s", ReasonClass::Infra),
+            ("ended without an eval", ReasonClass::Unknown),
+            ("diverged: loss NaN at step 40", ReasonClass::Model),
+        ] {
+            assert_eq!(classify_failure(text), class, "{text}");
+        }
         assert!(f.validate().is_ok());
         assert!(f.to_json().contains(r#""reason_class":"infra""#));
         assert_eq!(parse_ledger_rows(&f.to_json()).unwrap()[0], f);

@@ -62,6 +62,9 @@ wire_enum! {
         Data = "data",
         /// The model: diverged, NaN / inf loss, eval error, champion load or shape.
         Model = "model",
+        /// Stopped on purpose (an operator cancel, a stopped sweep, a test job): not a failure,
+        /// left out of failure rates.
+        Cancelled = "cancelled",
         /// None of the above.
         Unknown = "unknown",
     }
@@ -72,6 +75,17 @@ wire_enum! {
 /// pattern in `<>` matches as a whole word only (`<oom>` is not in `room`, `<nan>` not in
 /// `financial`).
 const FAILURE_PATTERNS: &[(ReasonClass, &[&str])] = &[
+    // First: a cancel is never a failure, whatever else the text mentions.
+    (
+        ReasonClass::Cancelled,
+        &[
+            "cancelled",
+            "canceled",
+            "cancel by",
+            "stopped by operator",
+            "aborted by operator",
+        ],
+    ),
     (
         ReasonClass::Infra,
         &[
