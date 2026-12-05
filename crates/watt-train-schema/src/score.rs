@@ -574,8 +574,15 @@ pub fn low_power(
     }
 }
 
-/// [`crate::spec::JobEval::teacher`] for a job that imitated the live baselines.
+/// [`crate::spec::JobEval::teacher`] for a job that imitated the live baselines. The field is
+/// a comma-separated list of the teachers a job actually used: [`TEACHER_LIVE`] (outcome
+/// `.live(..)` fields), [`TEACHER_ACT`] (the logged policy's `p_<choice>` fields), e.g.
+/// `"live,act"`; a teacher dropped as degenerate (a near-uniform or state-independent logged
+/// policy) is left out.
 pub const TEACHER_LIVE: &str = "live";
+
+/// [`crate::spec::JobEval::teacher`] entry for the act teacher (see [`TEACHER_LIVE`]).
+pub const TEACHER_ACT: &str = "act";
 
 /// Share of training steps over which the live-baseline imitation weight anneals to 0.
 pub const LIVE_TEACHER_ANNEAL: f64 = 0.3;
