@@ -1133,9 +1133,13 @@ wire_object! {
     ///
     /// Contract for the eval writer:
     /// - Blocks: [`crate::rolling::evidence_blocks`] of the head's labelled rows strictly after
-    ///   `max(lineage_cutoff_ms, champion_cutoff_ms)`: contiguous in time, `⌊√n⌋` labelled rows
-    ///   each (`n`: the head's rows after the cutoff). `watt_rl_sdk::block_labels` cuts the
-    ///   labels per block; one entry per block, oldest first, `origin_ms` = the block start.
+    ///   `max(lineage_cutoff_ms, champion_cutoff_ms)`, contiguous in time (`n`: the head's rows
+    ///   after the cutoff). Any head but a bool one: `⌊√n⌋` labelled rows each. A bool head
+    ///   (ROC-AUC): `min(⌊√n⌋, n_minority)` blocks of `⌊n / blocks⌋` rows (`n_minority`: the
+    ///   rarer class's rows among the `n`; pass each row's class to `evidence_blocks`), so
+    ///   each block expects both classes. Timestamps never split; a short remainder joins the
+    ///   last block. `watt_rl_sdk::block_labels` cuts the labels per block; one entry per
+    ///   block, oldest first, `origin_ms` = the block start.
     /// - Scores: the head's own metric ([`derived_metric`], the same function as the
     ///   aggregate `OutcomeEval` scores) over the labelled rows in the block only, for the
     ///   candidate, the champion and the live path on the same rows (paired).
@@ -1145,7 +1149,7 @@ wire_object! {
     ///   ([`crate::score::ranks_models`]: on a bool head (ROC-AUC), a block whose labelled
     ///   rows hold one class; every model scores `0.5` there, a zero delta with no evidence).
     ///   It is no paired unit; the other blocks keep their cut (never merged into a
-    ///   neighbour). `watt_rl_sdk::block_labels` returns only the blocks to emit. [`decide`]
+    ///   neighbour). Rare with the bool sizing above, but it still occurs. `watt_rl_sdk::block_labels` returns only the blocks to emit. [`decide`]
     ///   cannot tell such a block from an entry (it carries no class counts), so the writer
     ///   must drop it.
     /// - Older writers emit one entry per dataset-sync window

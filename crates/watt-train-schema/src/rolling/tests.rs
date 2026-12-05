@@ -58,22 +58,25 @@ fn evidence_blocks_are_root_n_rows_after_the_cutoff() {
     // 10 rows after the cutoff (and 2 at or before it): blocks of ⌊√10⌋ = 3, the remainder
     // (1 row) joins the last block.
     let ts: Vec<i64> = (0..12).rev().collect();
-    let b = evidence_blocks(Some(1), &ts);
+    let b = evidence_blocks(Some(1), &ts, None);
     assert_eq!(b, vec![(2, 5), (5, 8), (8, 12)]);
     // No cutoff: every row; 16 rows, blocks of 4.
     let ts: Vec<i64> = (0..16).collect();
-    assert_eq!(evidence_blocks(None, &ts).len(), 4);
+    assert_eq!(evidence_blocks(None, &ts, None).len(), 4);
     // Ties never split: a block runs on to the last row of its timestamp.
     assert_eq!(
-        evidence_blocks(None, &[1, 1, 1, 1, 2, 3, 4, 5, 6]),
+        evidence_blocks(None, &[1, 1, 1, 1, 2, 3, 4, 5, 6], None),
         vec![(1, 2), (2, 7)]
     );
     // A remainder that is a whole block stays one: 4 rows, blocks of 2.
-    assert_eq!(evidence_blocks(None, &[1, 2, 3, 4]), vec![(1, 3), (3, 5)]);
-    assert!(evidence_blocks(Some(10), &[1, 10]).is_empty());
+    assert_eq!(
+        evidence_blocks(None, &[1, 2, 3, 4], None),
+        vec![(1, 3), (3, 5)]
+    );
+    assert!(evidence_blocks(Some(10), &[1, 10], None).is_empty());
     // Every row after the cutoff is in exactly one block.
     let ts: Vec<i64> = (0..500).map(|i| (i * 7919) % 1000).collect();
-    let b = evidence_blocks(Some(100), &ts);
+    let b = evidence_blocks(Some(100), &ts, None);
     let n = ts.iter().filter(|t| **t > 100).count();
     let inside: usize = b
         .iter()
@@ -81,6 +84,35 @@ fn evidence_blocks_are_root_n_rows_after_the_cutoff() {
         .sum();
     assert_eq!(inside, n);
     assert!(b.windows(2).all(|w| w[0].1 == w[1].0));
+}
+
+/// A bool head's blocks expect both classes: `min(⌊√n⌋, n_minority)` equal blocks. 3%
+/// positives over 900 rows: 27 blocks of 33 rows, each holding a positive; the `⌊√n⌋ = 30`-row
+/// cut leaves blocks with one class (no ranking information).
+#[test]
+fn bool_head_blocks_expect_both_classes() {
+    let ts: Vec<i64> = (0..900).collect();
+    let class: Vec<bool> = (0..900).map(|i| i % 33 == 16 && i < 33 * 27).collect();
+    assert_eq!(class.iter().filter(|c| **c).count(), 27);
+    let classes = |b: &[(i64, i64)]| -> Vec<usize> {
+        b.iter()
+            .map(|(s, e)| (*s..*e).filter(|&t| class[t as usize]).count())
+            .collect()
+    };
+    let b = evidence_blocks(None, &ts, Some(&class));
+    assert_eq!(b.len(), 27);
+    assert!(classes(&b).iter().all(|&p| p >= 1), "{:?}", classes(&b));
+    let old = evidence_blocks(None, &ts, None);
+    assert_eq!(old.len(), 30);
+    assert!(classes(&old).iter().filter(|&&p| p == 0).count() >= 3);
+    // Balanced: ⌊√n⌋ blocks, the same cut as ⌊√n⌋ rows when n is a square.
+    let half: Vec<bool> = (0..900).map(|i| i % 2 == 0).collect();
+    assert_eq!(evidence_blocks(None, &ts, Some(&half)), old);
+    // One class: no block can rank models.
+    assert!(evidence_blocks(None, &ts, Some(&[false; 900])).is_empty());
+    // Only rows after the cutoff count, classes included: 2 positives after it, 2 blocks.
+    let late: Vec<bool> = (0..900).map(|i| i < 50 || i == 600 || i == 800).collect();
+    assert_eq!(evidence_blocks(Some(99), &ts, Some(&late)).len(), 2);
 }
 
 #[test]
@@ -253,6 +285,54 @@ fn the_best_posterior_promotes_once_per_sweep() {
     assert!(d.iter().all(|d| d.kind == DecisionKind::Promote));
     assert_eq!(one_promotion_per_sweep(&evals, &mut d), Some(1));
     assert_eq!(d[0].kind, DecisionKind::Hold);
+}
+
+/// The sweep ranks head by head in spec order over judged heads: a primary head unjudged for
+/// every candidate passes to the next judged head, not to the name; a head judged for one
+/// candidate only counts for it when its `E[Δ] > 0`; a full tie falls back to the name.
+#[test]
+fn the_sweep_ranks_by_the_first_judged_head() {
+    let base = [0.60, 0.65, 0.62, 0.66];
+    let small = [0.61, 0.67, 0.62, 0.68];
+    let big = [0.70, 0.72, 0.75, 0.71];
+    let thin = || head("p", origins(&[0.9, 0.8], Some(&[0.5, 0.5]), None));
+    let job = |id: &str, heads: Vec<OutcomeEval>| {
+        let mut e = eval(true, Some(&["p", "s"]), heads);
+        e.job_id = id.into();
+        e
+    };
+    let sweep = |evals: &[JobEval]| {
+        let mut d: Vec<Decision> = evals.iter().map(decide).collect();
+        assert!(d.iter().all(|d| d.kind == DecisionKind::Promote), "{d:?}");
+        let w = one_promotion_per_sweep(evals, &mut d);
+        assert_eq!(
+            d.iter().filter(|d| d.kind == DecisionKind::Promote).count(),
+            1
+        );
+        w
+    };
+    // Primary unjudged for both: the second head decides (B has the bigger E[Δ]).
+    let a = job(
+        "A",
+        vec![thin(), head("s", origins(&small, Some(&base), None))],
+    );
+    let b = job(
+        "B",
+        vec![thin(), head("s", origins(&big, Some(&base), None))],
+    );
+    assert_eq!(sweep(&[a.clone(), b.clone()]), Some(1));
+    // Primary judged (a win) for C only: C wins on it, whatever the second head says.
+    let c = job(
+        "C",
+        vec![
+            head("p", origins(&small, Some(&base), None)),
+            head("s", origins(&[0.9, 0.8], Some(&[0.5, 0.5]), None)),
+        ],
+    );
+    assert_eq!(sweep(&[b.clone(), c]), Some(1));
+    // Every judged head ties: the name (smaller job_id).
+    let b2 = job("A2", b.outcomes.clone());
+    assert_eq!(sweep(&[b, b2]), Some(1));
 }
 
 /// The bar is each incumbent on its own, never a per-block `max(champion, live)`: noisy blocks

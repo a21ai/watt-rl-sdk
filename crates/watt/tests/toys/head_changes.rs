@@ -470,18 +470,28 @@ fn champion_never_scored_on_its_training_rows() {
     }
 
     // Evidence blocks since that cutoff: each head's labelled rows strictly after it, in
-    // ⌊√n⌋-row blocks; every such label lands in exactly one block, none at or before the
+    // ⌊√n⌋-row blocks (a bool head: min(⌊√n⌋, n_minority) blocks); every such label lands in exactly one block, none at or before the
     // cutoff, and the blocks returned are those whose labels rank models (both classes on
     // the bool head).
     let types = compiled.outcome_types();
     for (k, f) in full.iter().enumerate() {
         let HeadLabels::Outcome(f) = f else { continue };
-        let ts: Vec<i64> = (0..lb.len())
-            .filter(|&i| f[i].is_some())
-            .map(|i| lb[i].event.ts_ms)
-            .collect();
-        let cut_blocks = evidence_blocks(Some(cut), &ts);
+        let rows: Vec<usize> = (0..lb.len()).filter(|&i| f[i].is_some()).collect();
+        let ts: Vec<i64> = rows.iter().map(|&i| lb[i].event.ts_ms).collect();
+        let class: Vec<bool> = rows.iter().map(|&i| f[i] >= Some(0.5)).collect();
+        let bool_head = types.get(k) == Some(&ValueType::Bool);
+        let cut_blocks = evidence_blocks(Some(cut), &ts, bool_head.then_some(&class[..]));
         let n = ts.iter().filter(|&&t| t > cut).count();
+        let pos = rows
+            .iter()
+            .filter(|&&i| lb[i].event.ts_ms > cut && f[i] >= Some(0.5))
+            .count();
+        if bool_head && (pos == 0 || pos == n) {
+            // One class after the cutoff: no block can rank models, so none is cut.
+            assert!(cut_blocks.is_empty(), "head {k}: one class, no blocks");
+            assert!(block_labels(&compiled, &lb, &full, k, Some(cut)).is_empty());
+            continue;
+        }
         assert!(n >= 9 && cut_blocks.len() >= 3, "head {k}: three blocks");
         let blocks = block_labels(&compiled, &lb, &full, k, Some(cut));
         let block_of = |t: i64| cut_blocks.iter().find(|b| (b.0..b.1).contains(&t));
@@ -674,4 +684,66 @@ fn single_class_blocks_are_no_paired_unit() {
         "{:?}",
         d.reasons
     );
+}
+
+/// A balanced bool head (`n_minority ≥ ⌊√n⌋`) gets `⌊√n⌋` blocks: the verdict on them is the
+/// verdict on the `⌊√n⌋`-row cut, for a candidate ahead of the champion and one behind it.
+#[test]
+fn balanced_bool_head_verdict_is_unchanged() {
+    use watt_rl_sdk::schema::score::ranks_models;
+    let spec = gen1();
+    let champ = synthetic_champion(&spec, &[]);
+    let raws = lockbox();
+    let feats = encode(&spec, &raws);
+    let lb = tape(&spec, &raws, &feats);
+    let compiled = spec.compile().unwrap();
+    let full = compiled.tape_labels(&lb, raws.last().unwrap().ts);
+    let r = champion_rescore(&spec, &champ, &spec, &lb, &[]).unwrap();
+    let booked = 0;
+    let HeadLabels::Outcome(y) = &full[booked] else {
+        panic!("booked is an outcome")
+    };
+    let rows: Vec<usize> = (0..lb.len()).filter(|&i| y[i].is_some()).collect();
+    let pos = rows.iter().filter(|&&i| y[i] >= Some(0.5)).count();
+    assert!(pos.min(rows.len() - pos) >= rows.len().isqrt(), "balanced");
+    // The ⌊√n⌋-row cut (the rule before bool sizing), cut and filtered as block_labels does.
+    let ts: Vec<i64> = rows.iter().map(|&i| lb[i].event.ts_ms).collect();
+    let old = evidence_blocks(None, &ts, None);
+    let mut starts: Vec<i64> = old.iter().map(|b| b.0).collect();
+    starts.push(old.last().unwrap().1);
+    let mut cut = origin_labels(&lb, &full, &starts);
+    cut.pop();
+    let t = compiled.outcome_types().get(booked).copied();
+    let old: Vec<_> = old
+        .into_iter()
+        .zip(cut)
+        .filter(|(_, l)| ranks_models(t, &l[booked]))
+        .collect();
+    let new = block_labels(&compiled, &lb, &full, booked, None);
+    let mut ev = eval_in_job(&spec, &champ, &spec).eval;
+    ev.outcomes.truncate(1);
+    let mut kinds = Vec::new();
+    for edge in [0.01, -0.01] {
+        let origins = |blocks: &[((i64, i64), Vec<HeadLabels>)]| -> Vec<RollingOrigin> {
+            blocks
+                .iter()
+                .map(|((start, _), l)| {
+                    let ch = champion_scores(&compiled, &r, &lb, l, None)[booked];
+                    RollingOrigin {
+                        origin_ms: *start,
+                        rows: l[booked].counts().0 as u64,
+                        candidate: ch.unwrap() + edge * (1 + (start / 60_000) % 3) as f64,
+                        champion: ch,
+                        live: None,
+                    }
+                })
+                .collect()
+        };
+        ev.outcomes[0].origins = origins(&old);
+        let before = decide(&ev).kind;
+        ev.outcomes[0].origins = origins(&new);
+        assert_eq!(decide(&ev).kind, before, "edge {edge}");
+        kinds.push(before);
+    }
+    assert_eq!(kinds, [DecisionKind::Promote, DecisionKind::Reject]);
 }

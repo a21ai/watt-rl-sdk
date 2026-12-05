@@ -4,7 +4,8 @@
 //! **Score-before-train, block evidence.** A model is scored only on rows after its lineage
 //! cutoff ([`lineage_cutoff_ms`]: the max training cutoff over itself, its teachers and its
 //! champion, inherited through theirs), per evidence block: the head's labelled lockbox rows
-//! after the cutoff in contiguous time blocks of `⌊√n⌋` rows ([`evidence_blocks`],
+//! after the cutoff in contiguous time blocks of `⌊√n⌋` rows, on a bool head
+//! `min(⌊√n⌋, n_minority)` equal blocks so each expects both classes ([`evidence_blocks`],
 //! [`RollingOrigin`]).
 //!
 //! **One decision rule** ([`decide`]). Per head the bar is every scorable incumbent, each
@@ -95,37 +96,62 @@ pub fn rolling_origins(lineage_cutoff_ms: Option<i64>, cutoffs: &[i64]) -> Vec<i
 
 /// The evidence blocks of one head (`docs/FACTOR_DOWN.md` §2): its labelled rows strictly
 /// after `lineage_cutoff_ms` (all of them when `None`), sorted by time and cut into contiguous
-/// blocks of `⌊√n⌋` rows (`n`: those rows), the standard block-bootstrap length: the block
-/// count and the rows per block both grow with the evidence, with no constant. A block never
-/// splits rows with the same timestamp (it runs on to the last of them), and a remainder short
-/// of `⌊√n⌋` rows joins the last block. Each block is `[start_ms, end_ms)`: `start_ms` its first
-/// row's time, `end_ms` the next block's `start_ms` (the last: its last row's time + 1), so the
-/// blocks tile time from the first row on and `watt_rl_sdk::origin_labels` with the starts
-/// cuts the labels block by block. One [`crate::spec::RollingOrigin`] per block.
+/// blocks of equal row counts. `n`: those rows.
+///
+/// - Any head but a bool one (`class: None`): `⌊√n⌋` rows per block, the standard
+///   block-bootstrap length: the block count and the rows per block both grow with the
+///   evidence, with no constant.
+/// - A bool head (ROC-AUC; `class: Some(c)`, `c[i]` the class of row `labelled_row_ts[i]`,
+///   the same length): `min(⌊√n⌋, n_minority)` blocks of `⌊n / blocks⌋` rows (`n_minority`:
+///   the rarer class's rows among the `n`), so each block expects at least one row of each
+///   class (a one-class block ranks nothing). A balanced head gets `⌊√n⌋` blocks; one class
+///   only, no blocks.
+///
+/// A block never splits rows with the same timestamp (it runs on to the last of them), and a
+/// remainder short of a block's rows joins the last block. Each block is `[start_ms, end_ms)`:
+/// `start_ms` its first row's time, `end_ms` the next block's `start_ms` (the last: its last
+/// row's time + 1), so the blocks tile time from the first row on and
+/// `watt_rl_sdk::origin_labels` with the starts cuts the labels block by block. One
+/// [`crate::spec::RollingOrigin`] per block.
 #[must_use]
-pub fn evidence_blocks(lineage_cutoff_ms: Option<i64>, labelled_row_ts: &[i64]) -> Vec<(i64, i64)> {
-    let mut ts: Vec<i64> = labelled_row_ts
-        .iter()
-        .copied()
-        .filter(|t| lineage_cutoff_ms.is_none_or(|c| *t > c))
-        .collect();
+pub fn evidence_blocks(
+    lineage_cutoff_ms: Option<i64>,
+    labelled_row_ts: &[i64],
+    class: Option<&[bool]>,
+) -> Vec<(i64, i64)> {
+    let after = |t: &i64| lineage_cutoff_ms.is_none_or(|c| *t > c);
+    let mut ts: Vec<i64> = labelled_row_ts.iter().copied().filter(after).collect();
     ts.sort_unstable();
-    let k = ts.len().isqrt();
+    let n = ts.len();
+    let k = match class {
+        None => n.isqrt(),
+        Some(c) => {
+            let pos = labelled_row_ts
+                .iter()
+                .zip(c)
+                .filter(|(t, y)| after(t) && **y)
+                .count();
+            match n.isqrt().min(pos.min(n - pos)) {
+                0 => return Vec::new(),
+                blocks => n / blocks,
+            }
+        }
+    };
     let mut starts: Vec<usize> = Vec::new();
     let mut i = 0;
-    while i < ts.len() {
+    while i < n {
         starts.push(i);
         i += k;
-        while i < ts.len() && ts[i] == ts[i - 1] {
+        while i < n && ts[i] == ts[i - 1] {
             i += 1;
         }
     }
-    if starts.len() > 1 && ts.len() - starts[starts.len() - 1] < k {
+    if starts.len() > 1 && n - starts[starts.len() - 1] < k {
         starts.pop();
     }
     (0..starts.len())
         .map(|b| {
-            let end = starts.get(b + 1).map_or(ts[ts.len() - 1] + 1, |&j| ts[j]);
+            let end = starts.get(b + 1).map_or(ts[n - 1] + 1, |&j| ts[j]);
             (ts[starts[b]], end)
         })
         .collect()
@@ -186,8 +212,8 @@ fn head_bars(eval: &JobEval, o: &OutcomeEval) -> (Vec<(&'static str, Vec<f64>)>,
 
 /// A head's verdict against its bar ([`head_bars`]).
 enum HeadVerdict {
-    /// Every incumbent's posterior is proper with `E[Δ] > 0`; the binding (smallest) `E[Δ]`.
-    Win(f64),
+    /// Every incumbent's posterior is proper with `E[Δ] > 0`.
+    Win,
     /// A proper `E[Δ] <= 0` against some incumbent.
     Loss,
     /// No loss, but some incumbent's evidence is too thin for a posterior.
@@ -209,7 +235,7 @@ fn judge(bars: &[(&'static str, Vec<f64>)]) -> (HeadVerdict, String) {
     let v = match proper.first() {
         Some((_, p)) if p.mean <= 0.0 => HeadVerdict::Loss,
         _ if !thin.is_empty() => HeadVerdict::Thin,
-        Some((_, p)) => HeadVerdict::Win(p.mean),
+        Some(_) => HeadVerdict::Win,
         None => HeadVerdict::Thin,
     };
     let mut parts: Vec<String> = proper
@@ -273,7 +299,7 @@ pub fn decide(eval: &JobEval) -> Decision {
             (HeadVerdict::Loss, why) => {
                 reasons.push(format!("{}: {why} is not > 0 on every bar", o.name))
             }
-            (HeadVerdict::Win(_), why) => {
+            (HeadVerdict::Win, why) => {
                 wins += 1;
                 shared_wins += usize::from(shared);
                 notes.push(format!("{}: {why}", o.name));
@@ -306,38 +332,87 @@ pub fn decide(eval: &JobEval) -> Decision {
     Decision { kind, reasons }
 }
 
-/// One promotion per sweep under [`decide`]: of the `Promote`s, the best posterior
-/// promotes: the highest binding expected improvement (the smallest over its incumbents) on the
-/// primary head (the spec's first outcome);
-/// with an empty bar (bootstrap), the highest mean primary score over its origins (else its
-/// aggregate score). Ties: the smaller `job_id`, then `candidate`. Every other `Promote`
-/// becomes `Hold` with [`crate::spec::SWEEP_RUNNER_UP_REASON`]. Returns the winner's index.
-pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
-    let key = |e: &JobEval| {
-        let Some(o) = e.outcomes.first() else {
-            return f64::NEG_INFINITY;
-        };
-        let (bars, _) = head_bars(e, o);
-        if !bars.is_empty() {
-            return match judge(&bars).0 {
-                HeadVerdict::Win(m) => m,
-                HeadVerdict::Loss | HeadVerdict::Thin => f64::NEG_INFINITY,
-            };
-        }
-        if o.origins.is_empty() {
+/// A head's standing for [`one_promotion_per_sweep`].
+#[derive(Clone, Copy)]
+enum Standing {
+    /// Judged: a proper posterior against every incumbent; the binding (smallest) `E[Δ]`.
+    Judged(f64),
+    /// An empty bar (bootstrap): the mean candidate score over its origins (else its aggregate).
+    Bootstrap(f64),
+    /// Not judged: some incumbent's evidence is too thin, or no candidate score.
+    Unjudged,
+}
+
+fn standing(e: &JobEval, o: &OutcomeEval) -> Standing {
+    let (bars, _) = head_bars(e, o);
+    if bars.is_empty() {
+        let s = if o.origins.is_empty() {
             o.candidate
         } else {
             o.origins.iter().map(|r| r.candidate).sum::<f64>() / o.origins.len() as f64
-        }
-    };
-    let winner = (0..evals.len().min(decisions.len()))
+        };
+        return if s.is_finite() {
+            Standing::Bootstrap(s)
+        } else {
+            Standing::Unjudged
+        };
+    }
+    bars.iter()
+        .map(|(_, d)| origin_posterior(d).map(|p| p.mean))
+        .try_fold(f64::INFINITY, |m, x| Some(m.min(x?)))
+        .map_or(Standing::Unjudged, Standing::Judged)
+}
+
+/// One promotion per sweep under [`decide`]: of the `Promote`s, the best promotes, compared
+/// head by head in spec order (the outcome order of the evals, first seen first). On each head:
+///
+/// - judged for both (a proper posterior against every incumbent): the higher binding `E[Δ]`
+///   (the smallest over its incumbents) wins;
+/// - judged for one only: that one wins iff its binding `E[Δ] > 0` (evidence of a win beats
+///   no evidence); otherwise the head is skipped;
+/// - an empty bar for both (bootstrap): the higher mean candidate score over its origins
+///   (else its aggregate score) wins;
+/// - anything else (unjudged for both, or a bar for one and none for the other): skipped.
+///
+/// A tie moves on to the next head. Only when every head ties or is skipped: the smaller
+/// `job_id`, then `candidate`. Every other `Promote` becomes `Hold` with
+/// [`crate::spec::SWEEP_RUNNER_UP_REASON`]. Returns the winner's index.
+pub fn one_promotion_per_sweep(evals: &[JobEval], decisions: &mut [Decision]) -> Option<usize> {
+    use std::cmp::Ordering;
+    let promotes: Vec<usize> = (0..evals.len().min(decisions.len()))
         .filter(|&i| decisions[i].kind == DecisionKind::Promote)
-        .max_by(|&i, &j| {
-            key(&evals[i])
-                .total_cmp(&key(&evals[j]))
-                .then_with(|| evals[j].job_id.cmp(&evals[i].job_id))
-                .then_with(|| evals[j].candidate.cmp(&evals[i].candidate))
-        })?;
+        .collect();
+    let mut heads: Vec<&str> = Vec::new();
+    for o in promotes.iter().flat_map(|&i| &evals[i].outcomes) {
+        if !heads.contains(&o.name.as_str()) {
+            heads.push(&o.name);
+        }
+    }
+    let at = |e: &JobEval, h: &str| {
+        e.outcomes
+            .iter()
+            .find(|o| o.name == h)
+            .map_or(Standing::Unjudged, |o| standing(e, o))
+    };
+    let better = |a: &JobEval, b: &JobEval| {
+        heads
+            .iter()
+            .map(|h| match (at(a, h), at(b, h)) {
+                (Standing::Judged(x), Standing::Judged(y))
+                | (Standing::Bootstrap(x), Standing::Bootstrap(y)) => x.total_cmp(&y),
+                (Standing::Judged(x), _) if x > 0.0 => Ordering::Greater,
+                (_, Standing::Judged(y)) if y > 0.0 => Ordering::Less,
+                _ => Ordering::Equal,
+            })
+            .find(|c| c.is_ne())
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.job_id.cmp(&a.job_id))
+            .then_with(|| b.candidate.cmp(&a.candidate))
+    };
+    let winner = promotes
+        .iter()
+        .copied()
+        .max_by(|&i, &j| better(&evals[i], &evals[j]))?;
     for (i, d) in decisions.iter_mut().enumerate() {
         if i != winner && d.kind == DecisionKind::Promote {
             d.kind = DecisionKind::Hold;

@@ -23,6 +23,7 @@
 //! conservative upper bound); it covers its teachers and ancestors too. The eval records it in
 //! `JobEval::champion_cutoff_ms`.
 
+use watt_train_schema::outcome::ValueType;
 use watt_train_schema::score::{
     act_value, factored_value, ndcg, neg_pinball, outcome_metric, ranks_models, ActLabel,
     CompiledSpec, FactoredActLabel, HeadLabels, TapeEvent,
@@ -297,16 +298,17 @@ pub fn origin_labels(
 }
 
 /// Head `head`'s evidence blocks ([`watt_train_schema::rolling::evidence_blocks`] of its
-/// labelled rows' times after `lineage_cutoff_ms`), each with `labels` cut to it as
-/// [`origin_labels`] cuts a window: score the candidate, champion and live on each block's
-/// labels exactly as on the whole lockbox and keep head `head`'s scores, one
+/// labelled rows after `lineage_cutoff_ms`; on a bool head with each row's class, so the
+/// block count is `min(⌊√n⌋, n_minority)`), each with `labels` cut to it as [`origin_labels`]
+/// cuts a window: score the candidate, champion and live on each block's labels exactly as on
+/// the whole lockbox and keep head `head`'s scores, one
 /// `RollingOrigin { origin_ms: start, rows: the head's labelled rows in the block, .. }` per
 /// block returned. `spec` is the candidate's (head `head` indexes its heads, outcomes first).
 ///
-/// A block whose labels cannot rank models under the head's metric
+/// A block whose labels still cannot rank models under the head's metric
 /// ([`watt_train_schema::score::ranks_models`]: one class on a bool head's ROC-AUC) is cut but
 /// not returned: it is no paired unit (every model scores `0.5` there, a zero delta that pulls
-/// the posterior to `0`). The other blocks keep their `⌊√n⌋` cut.
+/// the posterior to `0`). The other blocks keep their cut.
 #[must_use]
 pub fn block_labels(
     spec: &CompiledSpec,
@@ -315,19 +317,26 @@ pub fn block_labels(
     head: usize,
     lineage_cutoff_ms: Option<i64>,
 ) -> Vec<((i64, i64), Vec<HeadLabels>)> {
-    let ts: Vec<i64> = labels.get(head).map_or_else(Vec::new, |l| {
-        (0..lockbox.len())
-            .filter(|&i| l.labelled(i))
-            .map(|i| lockbox[i].event.ts_ms)
-            .collect()
+    let t = spec.outcome_types().get(head).copied();
+    let rows: Vec<usize> = labels.get(head).map_or_else(Vec::new, |l| {
+        (0..lockbox.len()).filter(|&i| l.labelled(i)).collect()
     });
-    let blocks = watt_train_schema::rolling::evidence_blocks(lineage_cutoff_ms, &ts);
+    let ts: Vec<i64> = rows.iter().map(|&i| lockbox[i].event.ts_ms).collect();
+    let class: Option<Vec<bool>> = match (t, labels.get(head)) {
+        (Some(ValueType::Bool), Some(HeadLabels::Outcome(y))) => Some(
+            rows.iter()
+                .map(|&i| y[i].is_some_and(|v| v >= 0.5))
+                .collect(),
+        ),
+        _ => None,
+    };
+    let blocks =
+        watt_train_schema::rolling::evidence_blocks(lineage_cutoff_ms, &ts, class.as_deref());
     let starts: Vec<i64> = blocks.iter().map(|b| b.0).collect();
     let mut cut = origin_labels(lockbox, labels, &starts);
     if let (Some(last), Some(&(_, end))) = (cut.last_mut(), blocks.last()) {
         mask_rows(lockbox, last, |t| t >= end);
     }
-    let t = spec.outcome_types().get(head).copied();
     blocks
         .into_iter()
         .zip(cut)
