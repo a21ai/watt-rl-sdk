@@ -297,8 +297,8 @@ pub struct Wt02TrainConfig {
     pub distill_temp: Option<f32>,
     /// Simulator training (`--sim`): supervised on the tape for every head, then PPO on the
     /// act heads against the spec's published cartridge (resolved by its `simulator` name).
-    /// Opt-in: an unpublished cartridge fails the job, so the planner sweeps it as a
-    /// candidate ([`crate::meta::Feature::Sim`]) and the lockbox decides.
+    /// Opt-in: an unpublished cartridge fails the job; Meta's factored config act chooses it
+    /// (`pick_sim`) and the lockbox decides.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

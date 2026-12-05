@@ -1389,55 +1389,60 @@ mod plan {
         }
     }
 
-    #[test]
-    fn every_sampled_slot_carries_its_own_draw_distribution() {
-        use crate::meta::{
-            candidate_set_json, candidate_sets_json, select_logged, Explore, SweepBudget,
+    /// `(name, selected, propensity)` per candidate of a [`candidate_set_json`] document.
+    fn set_items(doc: &str) -> Vec<(String, bool, Option<f64>)> {
+        use crate::json::Value;
+        let Value::Arr(items) = crate::json::parse(doc).unwrap() else {
+            panic!("array")
         };
+        items
+            .iter()
+            .map(|it| {
+                let Value::Obj(f) = it else { panic!("object") };
+                let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+                assert!(get("features").is_some() && get("score").is_some());
+                let Some(Value::Str(name)) = get("name") else {
+                    panic!("name")
+                };
+                let q = match get("propensity") {
+                    Some(Value::Num(q)) => q.parse::<f64>().ok(),
+                    _ => None,
+                };
+                (
+                    name.clone(),
+                    matches!(get("selected"), Some(Value::Bool(true))),
+                    q,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_pick_carries_the_sweeps_candidate_set() {
         let d = dataset();
         let plan = plan_with(&base_job(&d, None), &[], Some(&d), PlanInputs::default());
         let budget = SweepBudget {
             max_jobs: 8,
-            gpu_minutes: f64::INFINITY,
-            min_p_beat: 0.0,
-            explore: Some(Explore {
-                eps: 0.3,
-                temperature: 1.0,
-                seed: 7,
-            }),
-            ..SweepBudget::default()
+            seed: 7,
         };
         let picks = select_logged(&plan, budget);
         let sets = candidate_sets_json(&plan, budget);
         assert_eq!(sets.len(), picks.len());
-        for ((name, doc), p) in sets.iter().zip(&picks) {
+        let doc = candidate_set_json(&plan, budget);
+        for ((name, d), p) in sets.iter().zip(&picks) {
             assert_eq!(name, &p.job.name);
-            let v = crate::json::parse(doc).unwrap();
-            let crate::json::Value::Arr(items) = v else {
-                panic!("array")
-            };
-            let key = |c: &crate::json::Value, k: &str| match c {
-                crate::json::Value::Obj(f) => {
-                    f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
-                }
-                _ => None,
-            };
-            let mine = items
-                .iter()
-                .find(|c| key(c, "name") == Some(crate::json::Value::Str(name.clone())));
-            let q = mine.and_then(|c| match key(c, "propensity") {
-                Some(crate::json::Value::Num(n)) => n.parse::<f64>().ok(),
-                _ => None,
-            });
-            match p.propensity {
-                // A sampled slot: its own document gives exactly its logged propensity.
-                Some(lp) if lp < 1.0 => assert!((q.unwrap() - lp).abs() < 1e-9, "{name}"),
-                // A deterministic slot: no propensity in its document.
-                _ => assert!(q.is_none(), "{name}"),
-            }
+            // Every slot is drawn from the same posterior: one document.
+            assert_eq!(d, &doc);
+            let mine = set_items(d)
+                .into_iter()
+                .find(|(n, _, _)| n == name)
+                .unwrap();
+            assert!(mine.1, "{name} selected");
+            assert!(
+                (mine.2.unwrap() - p.propensity.unwrap()).abs() < 1e-12,
+                "{name}"
+            );
         }
-        // The sweep-wide document is unchanged (the first draw).
-        assert!(candidate_set_json(&plan, budget).starts_with('['));
     }
 
     #[test]
@@ -1448,8 +1453,6 @@ mod plan {
         let plan = plan_with(&base, &[], Some(&d), PlanInputs::default());
         let budget = SweepBudget {
             max_jobs: 16,
-            gpu_minutes: f64::INFINITY,
-            min_p_beat: 0.0,
             ..SweepBudget::default()
         };
         let picked = select_logged(&plan, budget);
@@ -1770,26 +1773,20 @@ mod plan {
 
         let picked = select(&planned, SweepBudget::default());
         assert!(!picked.is_empty() && picked.len() <= 4);
+        // No spend cap (the deleted 240 GPU-minute budget): K slots, K picks.
         let one = select(
             &planned,
             SweepBudget {
-                max_jobs: 4,
-                gpu_minutes: 0.0,
+                max_jobs: 1,
                 ..SweepBudget::default()
             },
         );
-        assert_eq!(one.len(), 1, "always the top candidate");
+        assert_eq!(one.len(), 1);
 
         let mut twin = planned[0].clone();
         twin.job.name.push_str("-twin");
         let dup = [planned[0].clone(), twin, planned[1].clone()];
-        let free = SweepBudget {
-            max_jobs: 4,
-            gpu_minutes: f64::INFINITY,
-            min_p_beat: 0.0,
-            reserve_features: false,
-            explore: None,
-        };
+        let free = SweepBudget::default();
         let picked = select(&dup, free);
         assert_eq!(picked.len(), 2, "a byte-identical job runs once");
         assert_eq!(picked[1].job.name, planned[1].job.name);
@@ -1828,28 +1825,21 @@ mod plan {
         (d, inc, planned)
     }
 
+    /// Every [`Feature`] candidate is planned and valid, but none has a reserved slot (the
+    /// deleted `reserve_features`): Thompson draws each like any other candidate, so across
+    /// sweeps each is sometimes picked and sometimes not.
     #[test]
-    fn select_reserves_distill_moe_and_larger() {
+    fn features_are_planned_but_never_reserved() {
         let (d, mut inc, planned) = watt_meta();
         let ckpt = WATT_META_CKPT;
         let inputs = PlanInputs {
             teacher_checkpoint: Some(ckpt),
             ..PlanInputs::default()
         };
-        let picked = select(&planned, SweepBudget::default());
-        assert_eq!(picked.len(), 4);
-        assert_eq!(picked[0], &planned[0], "the top candidate");
-        for p in &picked {
-            p.job.validate().unwrap();
-            let c = p.job.wt02.as_ref().unwrap();
-            println!(
-                "{} arch={:?} hidden={:?} moe={:?}/{:?} distill_from={:?}",
-                p.job.name, c.arch, c.hidden, c.moe_experts, c.moe_top_k, c.distill_from
-            );
-        }
         let get = |f: Feature| {
-            let p = picked.iter().find(|p| Feature::of(&p.job) == Some(f));
-            let p = p.unwrap_or_else(|| panic!("{f:?} selected"));
+            let p = planned.iter().find(|p| Feature::of(&p.job) == Some(f));
+            let p = p.unwrap_or_else(|| panic!("{f:?} planned"));
+            p.job.validate().unwrap();
             assert!(p.job.name.ends_with(&format!("-{}", f.suffix())));
             p.job.wt02.clone().unwrap()
         };
@@ -1879,13 +1869,17 @@ mod plan {
             (s.distill_from.as_deref(), s.latency_budget_us),
             (Some(ckpt), Some(50_000))
         );
-        // Off: plain score order; without a checkpoint or budget, no student.
-        let off = SweepBudget {
-            reserve_features: false,
-            ..SweepBudget::default()
-        };
-        let plain: Vec<_> = planned.iter().take(4).collect();
-        assert_eq!(select(&planned, off), plain);
+        let sweeps: Vec<Vec<&PlannedJob>> = (0..64)
+            .map(|seed| select(&planned, SweepBudget { max_jobs: 4, seed }))
+            .collect();
+        for f in Feature::ALL {
+            let hit = sweeps
+                .iter()
+                .filter(|s| s.iter().any(|p| Feature::of(&p.job) == Some(f)))
+                .count();
+            assert!(0 < hit && hit < sweeps.len(), "{f:?}: {hit} of 64");
+        }
+        // Without a checkpoint or budget, no student.
         inc.wt02.as_mut().unwrap().latency_budget_us = None;
         let none = plan_with(&inc, &[], Some(&d), inputs);
         assert!(none
@@ -1893,100 +1887,46 @@ mod plan {
             .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
     }
 
+    /// The reserved `-sim` candidate is gone: the planner never proposes `sim`, even with a
+    /// simulator; it is Meta's `pick_sim` knob (watt-meta's factored `next_config`), chosen with
+    /// its logged propensity. A sim job (Meta's) still trains, packs and keeps its root.
     #[test]
-    fn sim_is_swept_once_when_a_simulator_is_available() {
+    fn sim_is_never_planned_meta_chooses_it() {
         let (d, inc, without) = watt_meta();
-        // No simulator: no sim candidate, and no job carries `--sim`.
-        assert!(without
-            .iter()
-            .all(|p| Feature::of(&p.job) != Some(Feature::Sim)));
-        assert!(without
-            .iter()
-            .all(|p| p.job.wt02.as_ref().unwrap().sim.is_none() && !p.features.sim));
+        let sim = |p: &PlannedJob| p.job.wt02.as_ref().unwrap().sim.is_some() || p.features.sim;
+        assert!(!without.iter().any(sim));
         // An incumbent trained with `--sim` does not pass it on without a simulator.
         let mut sim_inc = inc.clone();
         sim_inc.wt02.as_mut().unwrap().sim = Some(true);
         let stripped = plan_with(&sim_inc, &[], Some(&d), PlanInputs::default());
-        assert!(stripped
-            .iter()
-            .all(|p| p.job.wt02.as_ref().unwrap().sim.is_none()));
-
+        assert!(!stripped.iter().any(sim));
         let inputs = PlanInputs {
             teacher_checkpoint: Some(WATT_META_CKPT),
             simulator_available: true,
             ..PlanInputs::default()
         };
         let planned = plan_with(&inc, &[], Some(&d), inputs);
-        let sims: Vec<_> = planned
-            .iter()
-            .filter(|p| Feature::of(&p.job) == Some(Feature::Sim))
-            .collect();
-        assert_eq!(sims.len(), 1, "exactly one sim candidate");
-        let s = sims[0];
-        assert!(s.job.name.starts_with("watt-meta-g3-c") && s.job.name.ends_with("-sim"));
-        assert!(s.features.sim);
-        // The base config with `sim` on, nothing else changed.
-        let mut base = s.job.wt02.clone().unwrap();
-        assert_eq!(base.sim, Some(true));
-        base.sim = None;
-        let c0 = planned
-            .iter()
-            .find(|p| {
-                p.features
-                    == ConfigFeatures {
-                        sim: false,
-                        ..s.features.clone()
-                    }
-            })
-            .unwrap();
-        assert_eq!(&base, c0.job.wt02.as_ref().unwrap());
+        assert!(!planned.iter().any(sim), "no reserved sim candidate");
+        // Meta's sim proposal on the base: `job_from_features` with `sim` on.
+        let c0 = &planned[0];
+        let mut f = c0.features.clone();
+        f.sim = true;
+        let mut s = c0.clone();
+        s.job = job_from_features(&c0.job, &f);
+        s.job.name = format!("{}-c99", root_name(&c0.job.name));
+        s.features = f;
         assert!(!trains_as(&s.job, &c0.job), "sim trains a different model");
-        // Every other candidate trains without the simulator.
-        assert_eq!(
-            planned
-                .iter()
-                .filter(|p| p.job.wt02.as_ref().unwrap().sim.is_some())
-                .count(),
-            1
-        );
-        // The job's argv carries `--sim`; the plain base's does not.
         s.job.validate().unwrap();
-        let args = s.job.to_cli_args().unwrap();
-        assert!(args.iter().any(|a| a == "--sim"), "{args:?}");
+        assert!(s.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
         assert!(!c0.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
-        // The job JSON roundtrips the knob.
         let back = crate::TrainJobSpec::from_json(&s.job.to_json()).unwrap();
         assert_eq!(back.wt02.unwrap().sim, Some(true));
-        // Reserved: every sweep tries it once.
-        let picked = select(
-            &planned,
-            SweepBudget {
-                max_jobs: 6,
-                ..SweepBudget::default()
-            },
-        );
-        assert!(picked
-            .iter()
-            .any(|p| Feature::of(&p.job) == Some(Feature::Sim)));
-        // It packs: the candidate's override is `sim`, its argv carries `--sim`.
-        let packed = pack(&[c0, s]).expect("packs");
-        let w = packed.wt02.as_ref().unwrap();
-        let o = w
-            .candidates
-            .iter()
-            .find(|o| o.name.ends_with("-sim"))
-            .unwrap();
+        let packed = pack(&[c0, &s]).expect("packs");
+        let o = &packed.wt02.as_ref().unwrap().candidates[1];
         assert_eq!(o.sim, Some(true));
-        let unpacked = packed.candidate_jobs();
-        assert!(unpacked
-            .iter()
-            .any(|j| j.wt02.as_ref().unwrap().sim == Some(true)));
-        assert!(unpacked
-            .iter()
-            .any(|j| j.wt02.as_ref().unwrap().sim.is_none()));
-        // Named by its config: the root strips the `-sim` suffix.
-        assert_eq!(root_name(&s.job.name), "watt-meta-g3");
-        assert_eq!(Feature::of_name("job#c7-sim"), Some(Feature::Sim));
+        // Old `-sim` names keep their root; no feature is read from them.
+        assert_eq!(root_name("watt-meta-g3-c7-sim"), "watt-meta-g3");
+        assert_eq!(Feature::of_name("job#c7-sim"), None);
     }
 
     #[test]
@@ -2063,18 +2003,8 @@ mod plan {
         inc_off.wt02.as_mut().unwrap().no_act_teacher = true;
         let flipped = plan_with(&inc_off, &[], Some(&d), inputs);
         assert!(flipped.iter().any(|p| !off(p)) && flipped.iter().any(off));
-        // Reachable: a sampled slot (past the top and reserved ones) picks it for some seed.
-        let budget = |seed| SweepBudget {
-            max_jobs: 6,
-            gpu_minutes: f64::INFINITY,
-            min_p_beat: 0.0,
-            explore: Some(Explore {
-                eps: 0.3,
-                temperature: 1.0,
-                seed,
-            }),
-            ..SweepBudget::default()
-        };
+        // Reachable: Thompson draws it for some seed (no reserved slot crowds it out).
+        let budget = |seed| SweepBudget { max_jobs: 4, seed };
         assert!((0..64).any(|s| select_logged(&planned, budget(s)).iter().any(off)));
         // It packs: the override carries the knob.
         let packed = pack(&[on, arm]).expect("packs");
@@ -2086,44 +2016,27 @@ mod plan {
             .any(|j| j.wt02.as_ref().unwrap().no_act_teacher));
     }
 
+    /// Thompson sampling replaces fixed ε / `Explore { eps, temperature }`: picks are
+    /// deterministic per seed, every pick logs a Monte-Carlo slot probability in `(0, 1]`, the
+    /// candidate set carries every candidate's (summing to 1), and the logged probabilities
+    /// match the picks' empirical frequency across seeds.
     #[test]
-    fn explore_logs_propensities_deterministically_per_seed() {
+    fn thompson_logs_monte_carlo_propensities_per_seed() {
         let (_, _, planned) = watt_meta();
-        let budget = |seed| SweepBudget {
-            max_jobs: 8,
-            gpu_minutes: f64::INFINITY,
-            min_p_beat: 0.0,
-            explore: Some(Explore {
-                eps: 0.3,
-                temperature: 0.05,
-                seed,
-            }),
-            ..SweepBudget::default()
-        };
+        let budget = |seed| SweepBudget { max_jobs: 4, seed };
         let a = select_logged(&planned, budget(7));
         assert_eq!(
             a,
             select_logged(&planned, budget(7)),
             "same seed, same picks"
         );
-        assert_eq!(a.len(), 8);
+        assert_eq!(a.len(), 4);
         let refs: Vec<&PlannedJob> = select(&planned, budget(7));
-        assert_eq!(refs.len(), a.len());
         for (r, l) in refs.iter().zip(&a) {
             assert_eq!((&r.job, r.propensity), (&l.job, None));
             let p = l.propensity.unwrap();
             assert!(p > 0.0 && p <= 1.0, "{p}");
         }
-        // The top candidate and the reserved features are deterministic (propensity 1).
-        assert_eq!(a[0].job, planned[0].job);
-        assert_eq!(a[0].propensity, Some(1.0));
-        // Sim is planned only with a simulator (`PlanInputs::simulator_available`).
-        for f in Feature::ALL.into_iter().filter(|f| *f != Feature::Sim) {
-            let r = a.iter().find(|p| Feature::of(&p.job) == Some(f)).unwrap();
-            assert_eq!(r.propensity, Some(1.0), "{f:?}");
-        }
-        let sampled = a.iter().filter(|p| p.propensity < Some(1.0)).count();
-        assert!(sampled > 0, "some slots are drawn");
         let seeds: Vec<_> = (0..16)
             .map(|s| select_logged(&planned, budget(s)))
             .collect();
@@ -2132,46 +2045,100 @@ mod plan {
             "other seeds pick differently"
         );
 
-        // The candidate set: every candidate, the first draw's distribution sums to 1.
-        let set = candidate_set_json(&planned, budget(7));
-        let crate::json::Value::Arr(items) = crate::json::parse(&set).unwrap() else {
-            panic!("array")
-        };
+        let items = set_items(&candidate_set_json(&planned, budget(7)));
         assert_eq!(items.len(), planned.len());
-        let (mut sum, mut carried, mut selected) = (0.0, 0, 0);
-        for it in &items {
-            let crate::json::Value::Obj(f) = it else {
-                panic!("object")
-            };
-            let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v);
-            assert!(get("name").is_some() && get("features").is_some() && get("score").is_some());
-            if let Some(crate::json::Value::Num(q)) = get("propensity") {
-                sum += q.parse::<f64>().unwrap();
-                carried += 1;
+        let sum: f64 = items.iter().map(|(_, _, q)| q.unwrap()).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        assert_eq!(items.iter().filter(|(_, s, _)| *s).count(), a.len());
+
+        // Empirical slot frequency over many sweeps vs the mean logged probability.
+        let n = 400u64;
+        let (mut freq, mut logged) = (vec![0.0; planned.len()], vec![0.0; planned.len()]);
+        for seed in 0..n {
+            let b = budget(seed);
+            for p in select(&planned, b) {
+                let i = planned.iter().position(|q| q.job == p.job).unwrap();
+                freq[i] += 0.25 / n as f64;
             }
-            if matches!(get("selected"), Some(crate::json::Value::Bool(true))) {
-                selected += 1;
+            for (l, (_, _, q)) in logged
+                .iter_mut()
+                .zip(set_items(&candidate_set_json(&planned, b)))
+            {
+                *l += q.unwrap() / n as f64;
             }
         }
-        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
-        assert_eq!(
-            carried,
-            planned.len() - 4,
-            "all but the 4 deterministic slots"
-        );
-        assert_eq!(selected, a.len());
-
-        // Greedy (explore off): no propensities anywhere; the plan round-trips them.
-        let greedy = SweepBudget {
-            explore: None,
-            ..budget(7)
-        };
-        assert!(select_logged(&planned, greedy)
-            .iter()
-            .all(|p| p.propensity.is_none()));
-        assert!(!candidate_set_json(&planned, greedy).contains("propensity"));
+        for (i, (f, l)) in freq.iter().zip(&logged).enumerate() {
+            assert!((f - l).abs() < 0.02, "{i}: empirical {f} vs logged {l}");
+        }
         assert!(!plan_to_json(&planned).contains("propensity"));
         assert_eq!(parse_plan(&plan_to_json(&a)).unwrap(), a);
+    }
+
+    /// `min_p_beat` (0.05) and the GPU-minute budget are gone: an unlikely or costly candidate
+    /// is drawn less often, never excluded.
+    #[test]
+    fn no_candidate_is_filtered_by_a_threshold_or_spend_cap() {
+        let (_, _, mut planned) = watt_meta();
+        let last = planned.len() - 1;
+        // Below the deleted 0.05 floor.
+        planned[last].score.p_beat = 0.04;
+        planned[last].score.score = planned[0].score.score * 0.04 / planned[0].score.p_beat;
+        let (twin, costly) = (1, 2);
+        planned[costly].score = planned[twin].score.clone();
+        planned[costly].score.gpu_minutes *= 2.0;
+        planned[costly].score.score /= 2.0;
+        let hits = |i: usize| {
+            (0..1000)
+                .filter(|&seed| {
+                    select(&planned, SweepBudget { max_jobs: 4, seed })
+                        .iter()
+                        .any(|p| p.job == planned[i].job)
+                })
+                .count()
+        };
+        let (weak, cheap, dear) = (hits(last), hits(twin), hits(costly));
+        assert!(weak > 0, "p_beat 0.04 is still drawn");
+        assert!(dear > 0 && dear < cheap, "costly {dear} vs cheap {cheap}");
+    }
+
+    /// The grind always gets data: a valid non-empty sweep on an empty ledger and on fixture
+    /// ledgers, for every sweep size.
+    #[test]
+    fn the_planner_always_returns_a_valid_non_empty_sweep() {
+        let d = dataset();
+        let (_, inc, _) = watt_meta();
+        let wins = |beat: bool| ExperimentOutcome {
+            run_id: "r".into(),
+            features: features_from_job(&inc, Some(250)),
+            beat,
+            elo_delta: if beat { 30.0 } else { 0.0 },
+            gpu_minutes: 12.0,
+        };
+        let ledgers: [Vec<ExperimentOutcome>; 3] = [
+            Vec::new(),
+            vec![wins(true), wins(false), wins(false)],
+            (0..40).map(|i| wins(i % 7 == 0)).collect(),
+        ];
+        for history in &ledgers {
+            for base in [base_job(&d, None), inc.clone()] {
+                let planned = plan_with(&base, history, Some(&d), PlanInputs::default());
+                assert!(!planned.is_empty());
+                for k in 1..=planned.len() + 2 {
+                    let picked = select_logged(
+                        &planned,
+                        SweepBudget {
+                            max_jobs: k,
+                            seed: 3,
+                        },
+                    );
+                    assert_eq!(picked.len(), k.min(planned.len()), "k={k}");
+                    for p in &picked {
+                        p.job.validate().unwrap();
+                        assert!(p.propensity.is_some_and(|q| q > 0.0));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2465,7 +2432,14 @@ mod packed {
         big.n_records = PACK_BELOW_RECORDS;
         assert!(!should_pack(&big));
 
-        let picked = select(&planned, SweepBudget::default());
+        // The top candidate and one of each feature (a sweep Thompson can draw).
+        let picked: Vec<&PlannedJob> = std::iter::once(&planned[0])
+            .chain(
+                Feature::ALL
+                    .iter()
+                    .filter_map(|f| planned.iter().find(|p| Feature::of(&p.job) == Some(*f))),
+            )
+            .collect();
         assert_eq!(picked.len(), 4);
         let job = pack(&picked).expect("packable");
         assert_eq!(job.name, "watt-meta-g3-packed");
