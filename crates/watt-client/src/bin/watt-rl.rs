@@ -3585,8 +3585,8 @@ fn act_pred(spec: &ProjectSpec, a: usize, scores: &[f32], probs: &mut [f32]) -> 
 /// event, every head's champion output after that event next to the event's label under the
 /// spec (`CompiledSpec::tape_labels`). `--entity ID` keeps one entity's rows, `--limit N`
 /// (100; 0 = all) caps them. `--summary`: per-head metrics instead, the training scorers on the
-/// labelled rows (AUC for bool outcomes, negative MAE for numbers, the IPS `act_value` of the
-/// champion's choices for acts, NDCG for ranks; the IPS value of its argmax picks for a rank
+/// labelled rows (AUC for bool outcomes, negative MAE for numbers, the SNIPS `act_value` of the
+/// champion's choices for acts, NDCG for ranks; the SNIPS value of its argmax picks for a rank
 /// with a logged `chosen` field).
 fn predict(args: &[String]) -> Result<String, String> {
     let args = with_champion_spec(args);
@@ -3692,7 +3692,7 @@ fn predict(args: &[String]) -> Result<String, String> {
                         }
                         let _ = mind.probs(*act, entity, &mut probs);
                         let best = act_pred(spec, *ai, &scores, &mut probs);
-                        // Per-factor IPS (`factored_value`), never the joint index.
+                        // Per-factor SNIPS (`factored_value`), never the joint index.
                         a.factored.push((best, y.clone()));
                     }
                     _ => {}
@@ -3812,7 +3812,7 @@ fn predict(args: &[String]) -> Result<String, String> {
                 let r = k - spec.outcomes.len() - spec.acts.len();
                 match (spec.ranks[r].chosen.is_some(), &labels[k]) {
                     (true, HeadLabels::Rank(v)) => {
-                        // IPS value of the champion's argmax pick per set, on the shown rows.
+                        // SNIPS value of the champion's argmax pick per set, on the shown rows.
                         let (mut sc, mut ys) = (vec![f32::NAN; tev.len()], vec![None; tev.len()]);
                         for &(i, p) in &a.at {
                             (sc[i], ys[i]) = (p, v[i]);

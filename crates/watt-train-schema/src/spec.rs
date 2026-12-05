@@ -386,7 +386,7 @@ wire_object! {
 }
 
 impl RankDef {
-    /// Derived lockbox metric: [`RANK_METRIC`], or `act_value` (the IPS policy value, the
+    /// Derived lockbox metric: [`RANK_METRIC`], or `act_value` (the SNIPS policy value, the
     /// acts' estimator) for a rank with a logged `chosen` field.
     #[must_use]
     pub const fn metric(&self) -> &'static str {

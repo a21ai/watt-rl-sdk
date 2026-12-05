@@ -352,10 +352,10 @@ fn argmax(s: &[f32]) -> u16 {
 /// candidate's `labels` (`CompiledSpec::tape_labels` of the same `lockbox`): what eval-in-job
 /// writes to `OutcomeEval.champion`. Outcomes: `outcome_metric` (ROC-AUC / negative MAE) on the
 /// labelled rows; acts: `act_value` of the champion's choices on the labelled decisions, a
-/// factored act the per-factor IPS `factored_value` of its per-factor argmax choices (on the
+/// factored act the per-factor SNIPS `factored_value` of its per-factor argmax choices (on the
 /// decisions with a usable per-factor propensity: score the candidate with the same function,
 /// `rows` = `factored_rows`, `live` = `factored_live_value`); ranks: `ndcg@NDCG_K` over
-/// `CompiledSpec::rank_sets`, or with a logged `chosen` field the IPS
+/// `CompiledSpec::rank_sets`, or with a logged `chosen` field the SNIPS
 /// `CompiledSpec::rank_value` of the champion's argmax picks. `None` for a new head, or a score that is not finite (no
 /// labelled row the champion read).
 ///

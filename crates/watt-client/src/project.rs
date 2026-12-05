@@ -324,7 +324,7 @@ impl<I, G> Project<I, G> {
 
     /// The bool field on the last declared rank's candidate events marking the one the
     /// logging policy chose. Only that candidate is labelled (its relevance is the reward),
-    /// and the rank is scored by the IPS policy value of picking the top-scored candidate,
+    /// and the rank is scored by the SNIPS policy value of picking the top-scored candidate,
     /// not NDCG: a model can't win by copying the logger. Pair with `.propensity(..)`.
     #[must_use]
     pub fn chosen(mut self, field: &str) -> Self {

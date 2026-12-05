@@ -233,8 +233,13 @@ fn node_role_never_reads_the_logged_choice_or_propensity() {
     p.live_role = Some(Role::Sandbox);
     p.applied = p.applied.map(|a| !a);
     p.propensity = Some(0.006);
-    (p.p_mine, p.p_embed, p.p_decide, p.p_both_ai, p.p_sandbox) =
-        (Some(0.006), Some(0.006), Some(0.006), Some(0.006), Some(0.976));
+    (p.p_mine, p.p_embed, p.p_decide, p.p_both_ai, p.p_sandbox) = (
+        Some(0.006),
+        Some(0.006),
+        Some(0.006),
+        Some(0.006),
+        Some(0.976),
+    );
 
     // The tape slots differ (the labels see the perturbation), only in the perturbed fields.
     let slots = |e: &FleetEvent| {
@@ -296,7 +301,10 @@ fn node_role_never_reads_the_logged_choice_or_propensity() {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         (bits(&q), bits(&pi), heads)
     };
-    let masked = [(key::ACT_MASK.to_string(), key::ACT_MASK_DECISION.to_string())];
+    let masked = [(
+        key::ACT_MASK.to_string(),
+        key::ACT_MASK_DECISION.to_string(),
+    )];
     let a = outputs(&rows, &masked);
     assert!(a.0.iter().all(|x| f32::from_bits(*x).is_finite()));
     assert_eq!(a, outputs(&perturbed, &masked), "outputs at the decision");
