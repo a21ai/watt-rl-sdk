@@ -1124,9 +1124,83 @@ mod meta_optimizer {
         );
         let cold = rank_candidates(&[], &[ranked_feature()]);
         assert!(
-            (cold[0].p_beat - 0.25).abs() < 1e-9,
-            "Beta(1,3) prior with no evidence"
+            (cold[0].p_beat - 0.5).abs() < 1e-9,
+            "empty ledger: the vague Beta(1, 1), not a hand-set Beta(1, 3)"
         );
+        // No win measured: the gain is the vague constant 1 (not a hand median of 20), so the
+        // score ranks P(beat) per minute; no cost logged: minutes are the vague 1 (not 30).
+        assert_eq!((cold[0].expected_elo_gain, cold[0].gpu_minutes), (1.0, 1.0));
+        assert_eq!(cold[0].prior_weight, Some(2.0));
+    }
+
+    fn outcome(id: &str, hidden: u32, beat: bool, elo: f64, minutes: f64) -> ExperimentOutcome {
+        let mut f = ranked_feature();
+        f.hidden = Some(hidden);
+        ExperimentOutcome {
+            run_id: id.into(),
+            features: f,
+            beat,
+            elo_delta: elo,
+            gpu_minutes: minutes,
+        }
+    }
+
+    /// PRIOR_WEIGHT 4, Beta(1, 3), median win 20 and mean cost 30 are gone: each prior is fitted
+    /// on the ledger (empirical Bayes), the vague one only for an empty ledger.
+    #[test]
+    fn priors_are_fitted_on_the_ledger() {
+        let label = |h: &ExperimentOutcome| Some(f64::from(u8::from(h.beat)));
+        assert_eq!(fit_prior(&[], Prior::UNIFORM, label), Prior::UNIFORM);
+        // Config predicts the outcome (wide wins, narrow fails): little shrinkage.
+        let split: Vec<ExperimentOutcome> = (0..20)
+            .map(|i| {
+                outcome(
+                    &format!("s{i}"),
+                    if i % 2 == 0 { 512 } else { 32 },
+                    i % 2 == 0,
+                    0.0,
+                    1.0,
+                )
+            })
+            .collect();
+        // Config says nothing (every config wins half the time): strong shrinkage to the pool.
+        let noise: Vec<ExperimentOutcome> = (0..20)
+            .map(|i| {
+                outcome(
+                    &format!("n{i}"),
+                    if i % 4 < 2 { 512 } else { 32 },
+                    i % 2 == 0,
+                    0.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let (ps, pn) = (
+            fit_prior(&split, Prior::UNIFORM, label),
+            fit_prior(&noise, Prior::UNIFORM, label),
+        );
+        assert!(ps.weight < pn.weight, "{ps:?} vs {pn:?}");
+        assert!((ps.mean - 0.5).abs() < 1e-9 && (pn.mean - 0.5).abs() < 1e-9);
+        // A ledger of failures pulls the pooled mean toward 0 (no hand 1/4).
+        let fails: Vec<ExperimentOutcome> = (0..30)
+            .map(|i| outcome(&format!("f{i}"), 64, false, 0.0, 1.0))
+            .collect();
+        let pf = fit_prior(&fails, Prior::UNIFORM, label);
+        assert!((pf.mean - 1.0 / 32.0).abs() < 1e-9, "{pf:?}");
+        // Wins and costs: the fitted means, not 20 and 30.
+        let mut hist = fails.clone();
+        hist.push(outcome("w1", 64, true, 40.0, 7.0));
+        hist.push(outcome("w2", 64, true, 60.0, 7.0));
+        let r = rank_candidates(&hist, &[ranked_feature()])[0].clone();
+        assert!(
+            r.expected_elo_gain > 30.0 && r.expected_elo_gain < 60.0,
+            "{r:?}"
+        );
+        assert!(
+            (r.gpu_minutes - 1.0).abs() > 1e-6 && r.gpu_minutes < 7.0,
+            "{r:?}"
+        );
+        assert!(r.prior_weight.is_some_and(|w| w > 0.0));
     }
 
     fn ranked_feature() -> ConfigFeatures {

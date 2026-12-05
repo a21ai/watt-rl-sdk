@@ -15,9 +15,9 @@
 //! predictions for its config, from the outcomes of rows strictly before the job (the live
 //! paths a Meta model must beat; the field name is the baseline's identity), and the planner's
 //! logged `propensity`:
-//! - `heuristic_p_beats`: P(the job beats the incumbent) ([`p_label`] over those jobs, each
+//! - `heuristic_p_beats`: P(the job beats the incumbent) ([`p_label`](watt_train_schema::meta::p_label) over those jobs, each
 //!   labelled by the `Beat` rule on those rows): `beats_incumbent`'s live path;
-//! - `heuristic_elo_gain`: E[chained Elo gain] ([`expected_elo_gain`]);
+//! - `heuristic_elo_gain`: E[chained Elo gain] ([`expected_elo_gain`](watt_train_schema::meta::expected_elo_gain));
 //! - `heuristic_margin`: E[the job's lockbox margin] ([`expected_label`] over those jobs'
 //!   [`job_margins`], 0 for a job without one, prior their mean): `margin`'s;
 //! - `heuristic_p_beat`: the planner's `p_beat` ([`rank_candidates`]), P(live promotion). No
@@ -60,9 +60,9 @@ use crate::rng::Rng;
 use std::collections::HashMap;
 use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Verdict};
 use watt_train_schema::meta::{
-    expected_elo_gain, expected_label, features_from_job, job_from_features, ledger_runs,
-    outcomes_from_rows, p_label, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome,
-    LedgerRun,
+    expected_label, features_from_job, fit_priors, job_from_features, ledger_runs,
+    outcomes_from_rows, params_of, rank_candidates, ConfigFeatures, ExperimentOutcome, LedgerRun,
+    Prior,
 };
 use watt_train_schema::spec::{EventSchema, FieldType, ProjectSpec};
 use watt_train_schema::TrainJobSpec;
@@ -226,10 +226,10 @@ pub struct RunRecord {
     /// strictly earlier rows. An input only: no head's live path (see the module docs).
     pub heuristic_p_beat: Option<f64>,
     /// The heuristic's P(the job beats the incumbent on its lockbox) for this run's config:
-    /// [`p_label`] over the outcomes of strictly earlier rows, each labelled by [`job_margins`]
+    /// [`p_label`](watt_train_schema::meta::p_label) over the outcomes of strictly earlier rows, each labelled by [`job_margins`]
     /// on those rows (the `beats_incumbent` head's rule and live path).
     pub heuristic_p_beats: Option<f64>,
-    /// The heuristic's expected chained-Elo gain for this run's config ([`expected_elo_gain`]:
+    /// The heuristic's expected chained-Elo gain for this run's config ([`expected_elo_gain`](watt_train_schema::meta::expected_elo_gain):
     /// 0 unless promoted, as the label), from strictly earlier rows (an input; the live path of
     /// an `elo_gain` head).
     pub heuristic_elo_gain: Option<f64>,
@@ -767,9 +767,9 @@ fn change(f: &ConfigFeatures, p: &ConfigFeatures) -> Option<&'static str> {
 struct Heuristic {
     /// [`rank_candidates`]' `p_beat`: P(live promotion).
     p_beat: f64,
-    /// P(the job beats the incumbent) ([`p_label`] with [`job_margins`]' `> 0`).
+    /// P(the job beats the incumbent) ([`p_label`](watt_train_schema::meta::p_label) with [`job_margins`]' `> 0`).
     p_beats: f64,
-    /// Expected chained-Elo gain ([`expected_elo_gain`]).
+    /// Expected chained-Elo gain ([`expected_elo_gain`](watt_train_schema::meta::expected_elo_gain)).
     elo: f64,
     /// Expected lockbox margin over the incumbent.
     margin: f64,
@@ -791,28 +791,42 @@ impl Heuristic {
 ///
 /// The expected margin is the one estimator ([`expected_label`]) of the job's margin, 0 for a
 /// job without one (a failed job: its `margin` head label is 0, as the tape reads a missing
-/// number), shrunk toward the history's mean (0 for none), as `heuristic_elo_gain` is toward
-/// the mean Elo gain.
+/// number), shrunk toward its empirical-Bayes prior ([`fit_prior`], vague: 0), as
+/// `heuristic_elo_gain` is.
 fn heuristic(
     history: &[ExperimentOutcome],
     margins: &HashMap<String, f64>,
     f: &ConfigFeatures,
 ) -> Heuristic {
-    let (p_beat, _) = p_label(history, f, |h| h.beat);
-    let (p_beats, _) = p_label(history, f, |h| {
-        margins.get(&h.run_id).is_some_and(|m| *m > 0.0)
-    });
+    let beats = |h: &ExperimentOutcome| margins.get(&h.run_id).is_some_and(|m| *m > 0.0);
     let label = |h: &ExperimentOutcome| margins.get(&h.run_id).copied().unwrap_or(0.0);
-    let prior = if history.is_empty() {
-        0.0
-    } else {
-        history.iter().map(label).sum::<f64>() / history.len() as f64
+    let one = |b: bool| f64::from(u8::from(b));
+    let (beat_l, beats_l) = (
+        |h: &ExperimentOutcome| Some(one(h.beat)),
+        |h: &ExperimentOutcome| Some(one(beats(h))),
+    );
+    let (elo_l, margin_l) = (
+        |h: &ExperimentOutcome| Some(h.elo_delta),
+        |h: &ExperimentOutcome| Some(label(h)),
+    );
+    // One kernel pass for the four priors (the same fits as `p_label` / `expected_elo_gain`).
+    let [p1, p2, p3, p4] = fit_priors(
+        history,
+        &[
+            (Prior::UNIFORM, &beat_l),
+            (Prior::UNIFORM, &beats_l),
+            (Prior::vague(0.0), &elo_l),
+            (Prior::vague(0.0), &margin_l),
+        ],
+    )[..] else {
+        unreachable!("four labels, four priors")
     };
+    let e = |prior, l: &dyn Fn(&ExperimentOutcome) -> f64| expected_label(history, f, prior, l).0;
     Heuristic {
-        p_beat,
-        p_beats,
-        elo: expected_elo_gain(history, f),
-        margin: expected_label(history, f, prior, label).0,
+        p_beat: e(p1, &|h| one(h.beat)),
+        p_beats: e(p2, &|h| one(beats(h))),
+        elo: e(p3, &|h| h.elo_delta),
+        margin: e(p4, &label),
     }
 }
 

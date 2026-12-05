@@ -8,10 +8,8 @@
 //!   on `run_id` ([`outcomes_from_events`]).
 //! - Model (baseline): a Gaussian kernel over normalized config features, within the same
 //!   training mode, gives each past experiment a weight. Then:
-//!   - `P(beat) = (1 + Σ w·beat) / (4 + Σ w)`, a Beta(1, 3) prior, since most experiments fail;
-//!   - `E[gain | beat]` is the kernel-weighted Elo delta of past wins, shrunk toward the
-//!     median win;
-//!   - GPU minutes are the kernel-weighted neighbour cost.
+//!   - `P(beat)`, `E[gain | beat]` (over past wins) and GPU minutes are kernel-weighted means
+//!     shrunk toward an empirical-Bayes prior fitted on the ledger itself ([`fit_prior`]);
 //!
 //!   `score = P(beat) · E[gain | beat] / max(GPU minutes, 1)`.
 
@@ -81,6 +79,9 @@ wire_object! {
         score: f64,
         /// Effective number of similar past experiments (`Σ w`).
         evidence: f64,
+        /// The fitted prior's weight of `p_beat` ([`fit_prior`]), so `p_beat`'s posterior is
+        /// `Beta(p·n, (1 - p)·n)` with `n` = it plus `evidence`. Appended last.
+        prior_weight: Option<f64>,
     }
 }
 
@@ -439,107 +440,240 @@ fn similar<'h>(
         .filter(|(w, _)| *w >= 1e-6)
 }
 
-/// Pseudo-observations of the heuristic's prior ([`expected_label`]).
-pub const PRIOR_WEIGHT: f64 = 4.0;
+/// The heuristic's prior for one label: the mean of its pseudo-observations and their weight
+/// ([`fit_prior`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prior {
+    pub mean: f64,
+    pub weight: f64,
+}
 
-impl CandidateScore {
-    /// `α + β` of the candidate's Beta posterior of `p_beat`: prior weight plus evidence.
+impl Prior {
+    /// The vague prior of a 0/1 label, `Beta(1, 1)` (uniform): only for an empty ledger.
+    pub const UNIFORM: Self = Self {
+        mean: 0.5,
+        weight: 2.0,
+    };
+
+    /// The vague prior of a number label: one pseudo-observation at `mean`. Only for an empty
+    /// ledger: zero for a gain (no evidence of any), one for a gain or cost no run measured
+    /// yet (a constant, so the score ranks by the other factors).
     #[must_use]
-    pub fn concentration(&self) -> f64 {
-        PRIOR_WEIGHT + self.evidence
+    pub const fn vague(mean: f64) -> Self {
+        Self { mean, weight: 1.0 }
     }
 }
 
-/// The heuristic's one estimator: the expected `label` of a job of config `candidate`, as the
+impl CandidateScore {
+    /// `α + β` of the candidate's Beta posterior of `p_beat`: the fitted prior weight plus the
+    /// evidence (`0` + evidence for a score without a prior).
+    #[must_use]
+    pub fn concentration(&self) -> f64 {
+        self.prior_weight.unwrap_or(0.0) + self.evidence
+    }
+}
+
+/// The empirical-Bayes (hierarchical) prior of `label` on the project's own ledger: each
+/// candidate's estimate ([`expected_label`]) shrinks toward the ledger's pooled mean of the
+/// label, by the weight that best predicts every past outcome from the others (leave-one-out
+/// squared error, minimized by golden-section search over `t = w / (1 + w)` in `(0, 1)` to
+/// machine precision). The pooled mean is itself shrunk toward `vague` (its weight in
+/// pseudo-observations: the hyperprior). Outcomes whose label is `None` or not finite do not
+/// count; with none left, `vague` is the prior (the only use of a fixed value). O(n²) kernel
+/// evaluations.
+#[must_use]
+pub fn fit_prior(
+    history: &[ExperimentOutcome],
+    vague: Prior,
+    label: impl Fn(&ExperimentOutcome) -> Option<f64>,
+) -> Prior {
+    fit_priors(history, &[(vague, &label)])[0]
+}
+
+/// A label for [`fit_priors`]: its vague prior and the label (`None`: the outcome does not
+/// count).
+pub type LabelPrior<'a> = (Prior, &'a dyn Fn(&ExperimentOutcome) -> Option<f64>);
+
+/// [`fit_prior`] of several labels over one pass of pairwise kernel evaluations.
+#[must_use]
+pub fn fit_priors(history: &[ExperimentOutcome], labels: &[LabelPrior<'_>]) -> Vec<Prior> {
+    let n = history.len();
+    let ys: Vec<Vec<Option<f64>>> = labels
+        .iter()
+        .map(|(_, l)| {
+            history
+                .iter()
+                .map(|h| l(h).filter(|y| y.is_finite()))
+                .collect()
+        })
+        .collect();
+    // Per label and outcome: the kernel mass and weighted label sum of the others.
+    let mut loo = vec![vec![(0.0f64, 0.0f64); n]; labels.len()];
+    for i in 0..n {
+        for j in i + 1..n {
+            let k = kernel(&history[i].features, &history[j].features);
+            if k < 1e-6 {
+                continue;
+            }
+            for (y, acc) in ys.iter().zip(&mut loo) {
+                if let (Some(yi), Some(yj)) = (y[i], y[j]) {
+                    acc[i].0 += k;
+                    acc[i].1 += k * yj;
+                    acc[j].0 += k;
+                    acc[j].1 += k * yi;
+                }
+            }
+        }
+    }
+    labels
+        .iter()
+        .zip(&ys)
+        .zip(&loo)
+        .map(|(((vague, _), y), acc)| {
+            let pts: Vec<(f64, f64, f64)> = y
+                .iter()
+                .zip(acc)
+                .filter_map(|(y, (w, s))| Some((*w, *s, (*y)?)))
+                .collect();
+            fit_weight(*vague, &pts)
+        })
+        .collect()
+}
+
+/// [`fit_priors`]' fit of one label from its leave-one-out sums `(Σw, Σw·y, y)`.
+fn fit_weight(vague: Prior, loo: &[(f64, f64, f64)]) -> Prior {
+    if loo.is_empty() {
+        return vague;
+    }
+    let sum: f64 = loo.iter().map(|(_, _, y)| y).sum();
+    let mean = (vague.weight * vague.mean + sum) / (vague.weight + loo.len() as f64);
+    let weight = |t: f64| t / (1.0 - t);
+    let err = |t: f64| {
+        let pw = weight(t);
+        loo.iter()
+            .map(|(w, s, y)| {
+                let d = pw + w;
+                let p = if d > 0.0 { (pw * mean + s) / d } else { mean };
+                (y - p) * (y - p)
+            })
+            .sum::<f64>()
+    };
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    let (mut a, mut b) = (0.0f64, 1.0f64);
+    let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
+    let (mut fc, mut fd) = (err(c), err(d));
+    while b - a > f64::EPSILON {
+        if fc <= fd {
+            (b, d, fd) = (d, c, fc);
+            c = b - g * (b - a);
+            fc = err(c);
+        } else {
+            (a, c, fc) = (c, d, fd);
+            d = a + g * (b - a);
+            fd = err(d);
+        }
+    }
+    Prior {
+        mean,
+        weight: weight((a + b) / 2.0),
+    }
+}
+
+/// The heuristic's one estimator: the expected `label` of a job of config `candidate`, the
 /// similarity-weighted mean of the label over `history` (`w` = the config kernel) shrunk
-/// toward `prior` by [`PRIOR_WEIGHT`] pseudo-observations, `(4·prior + Σ w·label) / (4 + Σ w)`;
-/// and the evidence `Σ w`. With a 0/1 label and `prior` 1/4 it is the Beta(1, 3) posterior
-/// mean `(1 + Σ w·label) / (4 + Σ w)` ([`p_label`]).
+/// toward `prior`, `(prior.weight · prior.mean + Σ w·label) / (prior.weight + Σ w)`; and the
+/// evidence `Σ w`. With a 0/1 label it is the Beta posterior mean ([`p_label`]).
 #[must_use]
 pub fn expected_label(
     history: &[ExperimentOutcome],
     candidate: &ConfigFeatures,
-    prior: f64,
+    prior: Prior,
     label: impl Fn(&ExperimentOutcome) -> f64,
 ) -> (f64, f64) {
-    let (sw, sy) = similar(history, candidate)
-        .fold((0.0, 0.0), |(sw, sy), (w, h)| (sw + w, sy + w * label(h)));
-    ((PRIOR_WEIGHT * prior + sy) / (PRIOR_WEIGHT + sw), sw)
+    estimate(history, candidate, prior, |h| Some(label(h)))
 }
 
-/// The heuristic's P(`label`) for `candidate`: [`expected_label`] of the 0/1 label with
-/// prior 1/4, i.e. the Beta(1, 3) posterior mean, and the evidence. [`rank_candidates`]'
-/// `p_beat` (label: live promotion, `beat`) and any other binary outcome of past jobs (e.g.
-/// watt-meta's `heuristic_p_beats`: the job beat the incumbent on its lockbox).
+/// [`expected_label`] over the outcomes whose label is `Some`.
+fn estimate(
+    history: &[ExperimentOutcome],
+    candidate: &ConfigFeatures,
+    prior: Prior,
+    label: impl Fn(&ExperimentOutcome) -> Option<f64>,
+) -> (f64, f64) {
+    let (sw, sy) = similar(history, candidate)
+        .filter_map(|(w, h)| Some((w, label(h).filter(|y| y.is_finite())?)))
+        .fold((0.0, 0.0), |(sw, sy), (w, y)| (sw + w, sy + w * y));
+    let d = prior.weight + sw;
+    let mean = if d > 0.0 {
+        (prior.weight * prior.mean + sy) / d
+    } else {
+        prior.mean
+    };
+    (mean, sw)
+}
+
+/// A 0/1 label as a number.
+fn indicator(b: bool) -> f64 {
+    f64::from(u8::from(b))
+}
+
+/// The heuristic's P(`label`) for `candidate`: [`expected_label`] of the 0/1 label under its
+/// [`fit_prior`] (vague [`Prior::UNIFORM`]), and the evidence. [`rank_candidates`]' `p_beat`
+/// (label: live promotion, `beat`) and any other binary outcome of past jobs (e.g. watt-meta's
+/// `heuristic_p_beats`: the job beat the incumbent on its lockbox).
 #[must_use]
 pub fn p_label(
     history: &[ExperimentOutcome],
     candidate: &ConfigFeatures,
     label: impl Fn(&ExperimentOutcome) -> bool,
 ) -> (f64, f64) {
-    expected_label(history, candidate, 0.25, |h| f64::from(u8::from(label(h))))
+    let prior = fit_prior(history, Prior::UNIFORM, |h| Some(indicator(label(h))));
+    expected_label(history, candidate, prior, |h| indicator(label(h)))
 }
 
 /// The heuristic's expected chained-Elo gain of a job of config `candidate`, unconditionally
-/// (the label is 0 unless the job promoted): [`expected_label`] of `elo_delta`, shrunk toward
-/// the history's mean `elo_delta` (0 for an empty history). An estimate of the very label
-/// `outcomes_from_rows` gives every job, so its mean over jobs tracks the realized mean.
+/// (the label is 0 unless the job promoted): [`expected_label`] of `elo_delta` under its
+/// [`fit_prior`] (vague: zero gain). An estimate of the very label `outcomes_from_rows` gives
+/// every job, so its mean over jobs tracks the realized mean.
 ///
 /// Not [`rank_candidates`]' `p_beat · expected_elo_gain`: that multiplies P(live promotion)
-/// under a 1/4 prior by `E[gain | positive gain]` (only wins with `elo_delta > 0`, plus a
-/// median-win prior), so it overstates the expected gain whenever promotions with zero gain
-/// (a capability's first) or few promotions are in the history.
+/// by `E[gain | positive gain]` (only wins with `elo_delta > 0`).
 #[must_use]
 pub fn expected_elo_gain(history: &[ExperimentOutcome], candidate: &ConfigFeatures) -> f64 {
-    let prior = if history.is_empty() {
-        0.0
-    } else {
-        history.iter().map(|h| h.elo_delta).sum::<f64>() / history.len() as f64
-    };
+    let prior = fit_prior(history, Prior::vague(0.0), |h| Some(h.elo_delta));
     expected_label(history, candidate, prior, |h| h.elo_delta).0
 }
 
-/// Rank `candidates` by expected chained-Elo gain per GPU-minute (best first).
+/// Rank `candidates` by expected chained-Elo gain per GPU-minute (best first). Every
+/// estimate's prior is fitted on `history` ([`fit_prior`]): P(beat) (vague `Beta(1, 1)`), the
+/// gain of a win (over wins with `elo_delta > 0`; vague: a constant 1 until a win is measured,
+/// so the score ranks P(beat) / minutes) and GPU minutes (vague: a constant 1 until a cost is
+/// logged).
 #[must_use]
 pub fn rank_candidates(
     history: &[ExperimentOutcome],
     candidates: &[ConfigFeatures],
 ) -> Vec<CandidateScore> {
-    let mut wins: Vec<f64> = history
-        .iter()
-        .filter(|h| h.beat && h.elo_delta > 0.0)
-        .map(|h| h.elo_delta)
-        .collect();
-    wins.sort_by(f64::total_cmp);
-    let median_win = wins.get(wins.len() / 2).copied().unwrap_or(20.0);
-    let costs: Vec<f64> = history
-        .iter()
-        .map(|h| h.gpu_minutes)
-        .filter(|m| *m > 0.0)
-        .collect();
-    let mean_cost = if costs.is_empty() {
-        30.0
-    } else {
-        costs.iter().sum::<f64>() / costs.len() as f64
+    let beat = |h: &ExperimentOutcome| Some(indicator(h.beat));
+    let win = |h: &ExperimentOutcome| (h.beat && h.elo_delta > 0.0).then_some(h.elo_delta);
+    let cost = |h: &ExperimentOutcome| (h.gpu_minutes > 0.0).then_some(h.gpu_minutes);
+    let [p_prior, win_prior, cost_prior] = fit_priors(
+        history,
+        &[
+            (Prior::UNIFORM, &beat),
+            (Prior::vague(1.0), &win),
+            (Prior::vague(1.0), &cost),
+        ],
+    )[..] else {
+        unreachable!("three labels, three priors")
     };
     let mut out: Vec<CandidateScore> = candidates
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let (p_beat, evidence) = p_label(history, c, |h| h.beat);
-            let (mut sg, mut swin, mut sc, mut scw) = (0.0, 0.0, 0.0, 0.0);
-            for (w, h) in similar(history, c) {
-                if h.beat && h.elo_delta > 0.0 {
-                    sg += w * h.elo_delta;
-                    swin += w;
-                }
-                if h.gpu_minutes > 0.0 {
-                    sc += w * h.gpu_minutes;
-                    scw += w;
-                }
-            }
-            let expected_elo_gain = (sg + median_win) / (swin + 1.0);
-            let gpu_minutes = if scw > 0.0 { sc / scw } else { mean_cost };
+            let (p_beat, evidence) = estimate(history, c, p_prior, beat);
+            let expected_elo_gain = estimate(history, c, win_prior, win).0;
+            let gpu_minutes = estimate(history, c, cost_prior, cost).0;
             CandidateScore {
                 index: i as u64,
                 p_beat,
@@ -547,6 +681,7 @@ pub fn rank_candidates(
                 gpu_minutes,
                 score: p_beat * expected_elo_gain / gpu_minutes.max(1.0),
                 evidence,
+                prior_weight: Some(p_prior.weight),
             }
         })
         .collect();

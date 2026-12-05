@@ -510,8 +510,8 @@ fn one_run_per_job() {
 #[test]
 fn heuristic_fields_are_causal() {
     use watt_rl_sdk::planner::{
-        expected_elo_gain, expected_label, outcomes_from_rows, p_label, rank_candidates,
-        ExperimentOutcome,
+        expected_elo_gain, expected_label, fit_prior, outcomes_from_rows, p_label, rank_candidates,
+        ExperimentOutcome, Prior,
     };
     use watt_rl_sdk::wire::{run_key, Direction, Verdict};
     let rows = synthetic();
@@ -527,10 +527,10 @@ fn heuristic_fields_are_causal() {
         && e.heuristic_p_beats.is_some()
         && e.heuristic_elo_gain.is_some()
         && e.heuristic_margin.is_some()));
-    // The first run has no history: the heuristic's Beta(1, 3) prior, no expected gain or
-    // margin.
-    assert_eq!(a[0].heuristic_p_beat, Some(0.25));
-    assert_eq!(a[0].heuristic_p_beats, Some(0.25));
+    // The first run has no history: the vague prior (Beta(1, 1), the only fixed one: an
+    // empty ledger has nothing to fit), no expected gain or margin.
+    assert_eq!(a[0].heuristic_p_beat, Some(0.5));
+    assert_eq!(a[0].heuristic_p_beats, Some(0.5));
     assert_eq!(a[0].heuristic_elo_gain, Some(0.0));
     assert_eq!(a[0].heuristic_margin, Some(0.0));
     // The beat baseline is not the promotion one: holding every promotion (same scores, so the
@@ -612,14 +612,14 @@ fn heuristic_fields_are_causal() {
     assert!(history.iter().any(beats) && !history.iter().all(beats));
     assert_eq!(mid.heuristic_p_beats, Some(p_label(&history, &f, beats).0));
     // E[margin]: the same estimator over the same jobs (0 without a margin, as the head's
-    // label), prior their mean.
+    // label), prior fitted on them (empirical Bayes).
     let margin_of = |o: &ExperimentOutcome| margins.iter().find(|(k, _)| *k == o.run_id);
     assert!(
         history.iter().any(|o| margin_of(o).is_none()),
         "failed jobs carry no margin"
     );
     let label = |o: &ExperimentOutcome| margin_of(o).map_or(0.0, |m| m.1);
-    let prior = history.iter().map(label).sum::<f64>() / history.len() as f64;
+    let prior = fit_prior(&history, Prior::vague(0.0), |o| Some(label(o)));
     assert_eq!(
         mid.heuristic_margin,
         Some(expected_label(&history, &f, prior, label).0)
@@ -1064,7 +1064,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // still holds (no other event moved). Then from (1533, 0xdc3a_b028_88e6_8c72) by the 9
     // appended `pick_<knob>_p` per-factor propensity slots (missing here: the synthetic ledger
     // logs no per-factor propensity and no joint propensity of 1): with them dropped every old
-    // pin still holds.
+    // pin still holds. Then from (1533, 0x7967_0e3b_7a18_bb96) by the empirical-Bayes heuristic
+    // (`meta::fit_prior`, replacing PRIOR_WEIGHT 4 / Beta(1, 3)): the target-only heuristic
+    // slots (`heuristic_p_beat`, `heuristic_p_beats`, `heuristic_elo_gain`, `heuristic_margin`)
+    // carry new values (the model input columns are the same fields as before). They sit in
+    // every event, so each pin below moved with them (its old value is the one named in this
+    // chain); what each drop recovers is unchanged.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -1074,10 +1079,10 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0x7967_0e3b_7a18_bb96));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xdbf1_124b_22c7_22b1));
     assert_eq!(
         (ev.len(), pin(&ev, PICK_P_SLOTS)),
-        (1533, 0xdc3a_b028_88e6_8c72)
+        (1533, 0x7e01_7290_4a60_49cf)
     );
     let ev: Vec<Run> = ev
         .iter()
@@ -1086,12 +1091,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (ev.len(), pin(&ev, PICK_P_SLOTS)),
-        (1413, 0xb3da_ba11_b1fb_8d72)
+        (1413, 0xa5cd_02b3_bce4_226d)
     );
     let old_pins = [
-        0xe59d_489d_26ab_42b2,
-        0xf667_5e2f_3626_31f2,
-        0x8291_5188_0954_44f2,
+        0xa4e5_648e_cc4a_90a9,
+        0x9d97_f2c7_2fb1_93bd,
+        0x7b01_af78_6535_40f9,
     ];
     for (drop, old) in (PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
         assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
@@ -1107,7 +1112,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             unended(&ev).len(),
             pin(&unended(&ev), PICK_SLOTS + PICK_P_SLOTS + 2)
         ),
-        (1293, 0x397a_3c83_8aee_6b63)
+        (1293, 0x7ded_bc9e_5def_1705)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
@@ -1117,7 +1122,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (old.len(), pin(&old, PICK_SLOTS + PICK_P_SLOTS + 6)),
-        (267, 0xf887_6904_e777_e892)
+        (267, 0x2bac_4298_935e_7ce9)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

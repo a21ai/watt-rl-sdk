@@ -769,6 +769,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
                 gpu_minutes: 0.0,
                 score: 0.0,
                 evidence: 0.0,
+                prior_weight: None,
             },
             propensity: None,
         }
