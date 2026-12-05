@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -80,19 +80,6 @@ impl R2Config {
     /// Generate an S3v4 presigned URL (`GET` or `PUT`) valid for `expires_secs` (zero proxy load!).
     #[must_use]
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> String {
-        self.presign(method, Some(object_key), "", expires_secs)
-    }
-
-    /// S3v4 query presigning shared by objects (`object_key: Some`) and bucket-level requests
-    /// (`None`, e.g. listing). `extra_qs` is already canonical (sorted, percent-encoded) and
-    /// sorts after the `X-Amz-*` parameters (lowercase keys).
-    fn presign(
-        &self,
-        method: &str,
-        object_key: Option<&str>,
-        extra_qs: &str,
-        expires_secs: u64,
-    ) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -107,17 +94,13 @@ impl R2Config {
             .trim_start_matches("http://");
         // S3v4 canonical URI: every key byte except unreserved characters and `/` is
         // percent-encoded, in the signed path AND the request URL (e.g. `@` in lockbox ids).
-        let clean_key = object_key.map(|k| {
-            let mut e = String::with_capacity(k.len() + 8);
-            for seg in k.trim_start_matches('/').split('/').enumerate() {
-                if seg.0 > 0 {
-                    e.push('/');
-                }
-                push_pct_encoded(&mut e, seg.1);
+        let mut clean_key = String::with_capacity(object_key.len() + 8);
+        for (i, seg) in object_key.trim_start_matches('/').split('/').enumerate() {
+            if i > 0 {
+                clean_key.push('/');
             }
-            e
-        });
-        let clean_key = clean_key.as_deref();
+            push_pct_encoded(&mut clean_key, seg);
+        }
         let expires = expires_secs.clamp(60, 86_400);
 
         // Build canonical_qs once into a single pre-sized buffer.
@@ -131,27 +114,21 @@ impl R2Config {
         canonical_qs.push_str("&X-Amz-Expires=");
         let _ = write!(&mut canonical_qs, "{expires}");
         canonical_qs.push_str("&X-Amz-SignedHeaders=host");
-        if !extra_qs.is_empty() {
-            canonical_qs.push('&');
-            canonical_qs.push_str(extra_qs);
-        }
 
         // Hash canonical request directly without allocating an intermediate String.
         let mut hasher = Sha256::new();
         hasher.update(method.as_bytes());
         hasher.update(b"\n/");
         hasher.update(self.bucket.as_bytes());
-        if let Some(k) = clean_key {
-            hasher.update(b"/");
-            hasher.update(k.as_bytes());
-        }
+        hasher.update(b"/");
+        hasher.update(clean_key.as_bytes());
         hasher.update(b"\n");
         hasher.update(canonical_qs.as_bytes());
         hasher.update(b"\nhost:");
         hasher.update(host.as_bytes());
         hasher.update(b"\n\nhost\nUNSIGNED-PAYLOAD");
-        let req_digest: [u8; 32] = hasher.finalize().into();
-        let req_hex = hex_encode_32(&req_digest);
+        let mut req_hex = [0u8; 64];
+        let _ = hex::encode_to_slice(hasher.finalize(), &mut req_hex);
 
         // Build string-to-sign on the stack (fixed max size: 22 + 16 + 1 + 29 + 1 + 64 = 133 bytes).
         let mut sts = [0u8; 160];
@@ -174,29 +151,11 @@ impl R2Config {
             service.as_bytes(),
             &sts[..slen],
         );
-        let sig_hex = hex_encode_32(&sig_bytes);
-
-        let mut url = String::with_capacity(
-            self.endpoint.len()
-                + 2
-                + self.bucket.len()
-                + clean_key.map_or(0, str::len)
-                + 1
-                + canonical_qs.len()
-                + 81,
-        );
-        url.push_str(&self.endpoint);
-        url.push('/');
-        url.push_str(&self.bucket);
-        if let Some(k) = clean_key {
-            url.push('/');
-            url.push_str(k);
-        }
-        url.push('?');
-        url.push_str(&canonical_qs);
-        url.push_str("&X-Amz-Signature=");
-        url.push_str(std::str::from_utf8(&sig_hex).unwrap_or(""));
-        url
+        let mut sig_hex = [0u8; 64];
+        let _ = hex::encode_to_slice(sig_bytes, &mut sig_hex);
+        let sig = std::str::from_utf8(&sig_hex).unwrap_or("");
+        let (endpoint, bucket) = (&self.endpoint, &self.bucket);
+        format!("{endpoint}/{bucket}/{clean_key}?{canonical_qs}&X-Amz-Signature={sig}")
     }
 
     /// Upload `bytes` to `object_key` using an S3v4 presigned `PUT` URL with transient retry
@@ -296,8 +255,33 @@ pub const R2_DEFAULT_PUT_TIMEOUT_SECS: u64 = 300;
 /// Default bounded concurrent worker threads for multi-shard R2 `PUT` batches.
 pub const R2_DEFAULT_MAX_CONCURRENT_PUTS: usize = 8;
 
-fn is_transient_put_status(code: u16) -> bool {
+pub(crate) fn is_transient_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
+}
+
+/// Run one `PUT` attempt (`send`) up to 4 times, backing off on `429`/`5xx` and transport
+/// errors. `send`'s outer `Err` (e.g. the body file failed to open) is not retried.
+fn put_with_retry(
+    ctx: &str,
+    mut send: impl FnMut() -> Result<Result<ureq::Response, ureq::Error>, String>,
+) -> Result<(), String> {
+    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
+    let mut attempt = 0usize;
+    loop {
+        let err = match send()? {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        let retryable = match &err {
+            ureq::Error::Status(code, _) => is_transient_status(*code),
+            ureq::Error::Transport(_) => true,
+        };
+        if !retryable || attempt == BACKOFF_MS.len() {
+            return Err(crate::auth::format_ureq_error(ctx, err));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+        attempt += 1;
+    }
 }
 
 fn put_bytes_with_retry(
@@ -307,30 +291,12 @@ fn put_bytes_with_retry(
     content_type: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    const MAX_ATTEMPTS: usize = 4;
-    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
-    let mut attempt = 0usize;
-    loop {
-        match agent
+    put_with_retry(ctx, || {
+        Ok(agent
             .put(url)
             .set("Content-Type", content_type)
-            .send_bytes(bytes)
-        {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                let retryable = match &err {
-                    ureq::Error::Status(code, _) => is_transient_put_status(*code),
-                    ureq::Error::Transport(_) => true,
-                };
-                if retryable && attempt + 1 < MAX_ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(crate::auth::format_ureq_error(ctx, err));
-            }
-        }
-    }
+            .send_bytes(bytes))
+    })
 }
 
 /// Stream SHA-256 over a byte range `[offset, offset + len)` of `path` using a 64 KiB
@@ -361,9 +327,16 @@ fn stream_sha256_range(path: &Path, offset: u64, len: u64) -> Result<String, Str
             path.display()
         ));
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    let hex_buf = hex_encode_32(&digest);
-    Ok(std::str::from_utf8(&hex_buf).unwrap_or("").to_string())
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Lowercase hex SHA-256 of a serialized manifest and its dataset hash prefix (the first 8
+/// digest bytes, little-endian).
+fn manifest_digest(bytes: &[u8]) -> (String, u64) {
+    let raw: [u8; 32] = Sha256::digest(bytes).into();
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&raw[..8]);
+    (hex::encode(raw), u64::from_le_bytes(prefix))
 }
 
 /// Stream a byte range `[offset, offset + len)` from `path` directly to a presigned `PUT` URL
@@ -377,39 +350,20 @@ fn put_file_range_with_retry(
     offset: u64,
     len: u64,
 ) -> Result<(), String> {
-    const MAX_ATTEMPTS: usize = 4;
-    const BACKOFF_MS: [u64; 3] = [200, 600, 1500];
     let len_str = len.to_string();
-    let mut attempt = 0usize;
-    loop {
+    put_with_retry(ctx, || {
         let mut file =
             File::open(path).map_err(|e| format!("{ctx}: open {}: {e}", path.display()))?;
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| format!("{ctx}: seek {} to {offset}: {e}", path.display()))?;
         }
-        let reader = file.take(len);
-        match agent
+        Ok(agent
             .put(url)
             .set("Content-Type", content_type)
             .set("Content-Length", &len_str)
-            .send(reader)
-        {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                let retryable = match &err {
-                    ureq::Error::Status(code, _) => is_transient_put_status(*code),
-                    ureq::Error::Transport(_) => true,
-                };
-                if retryable && attempt + 1 < MAX_ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(crate::auth::format_ureq_error(ctx, err));
-            }
-        }
-    }
+            .send(file.take(len)))
+    })
 }
 
 /// Canonical R2 dataset shard publisher supporting BOTH keyless `WATT_API_KEY` uploads
@@ -429,11 +383,7 @@ impl R2Publisher {
             .timeout(std::time::Duration::from_secs(R2_DEFAULT_PUT_TIMEOUT_SECS))
             .user_agent(crate::auth::USER_AGENT)
             .build();
-        Self {
-            transport: DatasetTransport::Direct(r2),
-            agent,
-            max_concurrency: R2_DEFAULT_MAX_CONCURRENT_PUTS,
-        }
+        Self::with_agent(r2, agent)
     }
 
     #[must_use]
@@ -551,68 +501,22 @@ impl R2Publisher {
         content_type: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
-        put_bytes_with_retry(
-            &self.agent,
-            put_url,
-            &format!("R2 presigned PUT {key}"),
-            content_type,
-            bytes,
-        )
+        let ctx = format!("R2 presigned PUT {key}");
+        put_bytes_with_retry(&self.agent, put_url, &ctx, content_type, bytes)
     }
 
-    /// Execute a batch of `(put_url, key, content_type, payload)` PUTs using bounded
-    /// `std::thread::scope` concurrency (up to `self.max_concurrency` workers for `len > 1`).
+    /// Execute a batch of `(put_url, key, content_type, payload)` PUTs on [`Self::run_pool`].
     fn put_batch_concurrent(&self, jobs: &[(&str, &str, &str, &[u8])]) -> Result<(), String> {
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        if jobs.len() == 1 || self.max_concurrency <= 1 {
-            for &(url, key, ct, bytes) in jobs {
-                self.put_presigned_url(url, key, ct, bytes)?;
-            }
-            return Ok(());
-        }
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Mutex;
-
-        let next_idx = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let workers = self.max_concurrency.min(jobs.len());
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= jobs.len() {
-                        break;
-                    }
-                    let (url, key, ct, bytes) = jobs[idx];
-                    if let Err(e) = self.put_presigned_url(url, key, ct, bytes) {
-                        failed.store(true, Ordering::Relaxed);
-                        if let Ok(mut guard) = first_err.lock() {
-                            if guard.is_none() {
-                                *guard = Some(e);
-                            }
-                        }
-                        break;
-                    }
-                });
-            }
-        });
-
-        if let Some(err) = first_err.into_inner().ok().flatten() {
-            return Err(err);
-        }
-        Ok(())
+        let put = |i: usize| {
+            let (url, key, ct, bytes) = jobs[i];
+            self.put_presigned_url(url, key, ct, bytes)
+        };
+        self.run_pool(jobs.len(), put, |_| {}).1.map_or(Ok(()), Err)
     }
 
     /// Execute a batch of streaming file-range `(put_url, key, content_type, path, offset, len)`
-    /// PUTs with `O(1)` RAM per worker using bounded `std::thread::scope` concurrency, invoking
-    /// `on_complete(job_idx)` as each PUT finishes and returning `(succeeded_indices, first_err)`.
+    /// PUTs with `O(1)` RAM per worker on [`Self::run_pool`], invoking `on_complete(job_idx)` as
+    /// each PUT finishes and returning `(succeeded_indices, first_err)`.
     fn put_file_batch_concurrent_tracked<F>(
         &self,
         jobs: &[(&str, &str, &str, &Path, u64, u64)],
@@ -621,62 +525,54 @@ impl R2Publisher {
     where
         F: Fn(usize) + Sync,
     {
-        if jobs.is_empty() {
-            return (Vec::new(), None);
-        }
-        if jobs.len() == 1 || self.max_concurrency <= 1 {
-            let mut succeeded = Vec::with_capacity(jobs.len());
-            for (idx, &(url, key, ct, path, offset, len)) in jobs.iter().enumerate() {
-                if let Err(e) = put_file_range_with_retry(
-                    &self.agent,
-                    url,
-                    &format!("R2 streaming PUT {key}"),
-                    ct,
-                    path,
-                    offset,
-                    len,
-                ) {
+        let put = |i: usize| {
+            let (url, key, ct, path, offset, len) = jobs[i];
+            let ctx = format!("R2 streaming PUT {key}");
+            put_file_range_with_retry(&self.agent, url, &ctx, ct, path, offset, len)
+        };
+        self.run_pool(jobs.len(), put, on_complete)
+    }
+
+    /// Run jobs `0..n` with `put` on up to `self.max_concurrency` scoped threads (inline for one
+    /// job or one worker), calling `on_complete(i)` after each success. No new job starts after
+    /// the first failure. Returns the succeeded indices and the first error.
+    fn run_pool(
+        &self,
+        n: usize,
+        put: impl Fn(usize) -> Result<(), String> + Sync,
+        on_complete: impl Fn(usize) + Sync,
+    ) -> (Vec<usize>, Option<String>) {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+        if n <= 1 || self.max_concurrency <= 1 {
+            let mut succeeded = Vec::with_capacity(n);
+            for i in 0..n {
+                if let Err(e) = put(i) {
                     return (succeeded, Some(e));
                 }
-                succeeded.push(idx);
-                on_complete(idx);
+                succeeded.push(i);
+                on_complete(i);
             }
             return (succeeded, None);
         }
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Mutex;
-
         let next_idx = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let succeeded: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(jobs.len()));
-        let workers = self.max_concurrency.min(jobs.len());
-
+        let succeeded: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(n));
         std::thread::scope(|scope| {
-            for _ in 0..workers {
+            for _ in 0..self.max_concurrency.min(n) {
                 scope.spawn(|| loop {
                     if failed.load(Ordering::Relaxed) {
                         break;
                     }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= jobs.len() {
+                    if idx >= n {
                         break;
                     }
-                    let (url, key, ct, path, offset, len) = jobs[idx];
-                    if let Err(e) = put_file_range_with_retry(
-                        &self.agent,
-                        url,
-                        &format!("R2 streaming PUT {key}"),
-                        ct,
-                        path,
-                        offset,
-                        len,
-                    ) {
+                    if let Err(e) = put(idx) {
                         failed.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = first_err.lock() {
-                            if guard.is_none() {
-                                *guard = Some(e);
-                            }
+                            guard.get_or_insert(e);
                         }
                         break;
                     }
@@ -687,10 +583,8 @@ impl R2Publisher {
                 });
             }
         });
-
         let ok_indices = succeeded.into_inner().unwrap_or_default();
-        let err = first_err.into_inner().ok().flatten();
-        (ok_indices, err)
+        (ok_indices, first_err.into_inner().ok().flatten())
     }
 
     /// Publish `(name, bytes)` shards to R2 in one call:
@@ -731,9 +625,7 @@ impl R2Publisher {
         let mut digests: Vec<String> = Vec::with_capacity(shards.len());
         for &(name, bytes) in shards {
             DatasetCache::validate_shard_name(name)?;
-            let digest_bytes: [u8; 32] = Sha256::digest(bytes).into();
-            let digest_hex = hex_encode_32(&digest_bytes);
-            let digest = std::str::from_utf8(&digest_hex).unwrap_or("").to_string();
+            let digest = crate::auth::sha256_hex(bytes);
             let r2_key = format!("{project}/{name}");
             manifest.append_shard(
                 DatasetShard {
@@ -750,19 +642,7 @@ impl R2Publisher {
 
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| format!("serialize dataset manifest: {e}"))?;
-        let manifest_digest_raw: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-        let manifest_digest_hex = hex_encode_32(&manifest_digest_raw);
-        let manifest_sha256 = std::str::from_utf8(&manifest_digest_hex).unwrap_or("");
-        let dataset_hash_prefix = u64::from_le_bytes([
-            manifest_digest_raw[0],
-            manifest_digest_raw[1],
-            manifest_digest_raw[2],
-            manifest_digest_raw[3],
-            manifest_digest_raw[4],
-            manifest_digest_raw[5],
-            manifest_digest_raw[6],
-            manifest_digest_raw[7],
-        ]);
+        let (manifest_sha256, dataset_hash_prefix) = manifest_digest(&manifest_bytes);
 
         let mut uploaded = 0usize;
         let mut deduped = 0usize;
@@ -806,7 +686,7 @@ impl R2Publisher {
                 }
                 req_objs.push(PresignObjectReq {
                     key: "manifest.json",
-                    sha256: manifest_sha256,
+                    sha256: &manifest_sha256,
                     bytes: manifest_bytes.len() as u64,
                     content_type: "application/json",
                     overwrite: true,
@@ -876,6 +756,9 @@ impl R2Publisher {
         })
     }
 }
+
+/// A chunk to upload: `(shard_name, sha256, path, offset, len, overwrite)`.
+type PendingUpload = (String, String, PathBuf, u64, u64, bool);
 
 /// One entry persisted in the local `published.json` sealed-partition ledger.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -976,15 +859,18 @@ impl IncrementalDataset {
     ///   (also rejecting if `published.json` is an existing directory).
     pub fn open(ledger_path: impl AsRef<Path>, publisher: R2Publisher) -> std::io::Result<Self> {
         let p = ledger_path.as_ref();
+        let dir_err = |d: &Path| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "IncrementalDataset ledger_path `{}` is an existing directory, expected a file",
+                    d.display()
+                ),
+            )
+        };
         let file_path = if p.is_file() || p.extension().is_some_and(|e| e == "json") {
             if p.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "IncrementalDataset ledger_path `{}` is an existing directory, expected a file",
-                        p.display()
-                    ),
-                ));
+                return Err(dir_err(p));
             }
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -996,13 +882,7 @@ impl IncrementalDataset {
             fs::create_dir_all(p)?;
             let fp = p.join("published.json");
             if fp.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "IncrementalDataset ledger_path `{}` is an existing directory, expected a file",
-                        fp.display()
-                    ),
-                ));
+                return Err(dir_err(&fp));
             }
             fp
         };
@@ -1057,17 +937,12 @@ impl IncrementalDataset {
             .map_err(|e| format!("parse {}: {e}", self.ledger_path.display()))
     }
 
-    /// Atomically persist `published.json` via unique temp file + `rename`.
+    /// Atomically persist `published.json` ([`crate::auth::atomic_write_bytes`]).
     fn save_ledger(&self, ledger: &BTreeMap<String, PublishedEntry>) -> Result<(), String> {
         let ledger_bytes =
             serde_json::to_vec_pretty(ledger).map_err(|e| format!("serialize ledger: {e}"))?;
-        let tmp_path = unique_tmp_path(&self.ledger_path, "ledger");
-        if let Err(e) = fs::write(&tmp_path, &ledger_bytes) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write {}: {e}", tmp_path.display()));
-        }
-        fs::rename(&tmp_path, &self.ledger_path)
-            .map_err(|e| format!("rename {}: {e}", self.ledger_path.display()))
+        crate::auth::atomic_write_bytes(&self.ledger_path, &ledger_bytes)
+            .map_err(|e| format!("write {}: {e}", self.ledger_path.display()))
     }
 
     /// Streaming `O(1)`-RAM incremental sync for large on-disk file partitions (`500 MB–2 GB+`).
@@ -1109,8 +984,7 @@ impl IncrementalDataset {
         let mut uploaded = 0usize;
         let mut deduped_via_head = 0usize;
         let mut active_shards: Vec<DatasetShard> = Vec::with_capacity(partitions.len());
-        // (shard_name, sha256, path, offset, len, overwrite)
-        let mut pending_uploads: Vec<(String, String, PathBuf, u64, u64, bool)> = Vec::new();
+        let mut pending_uploads: Vec<PendingUpload> = Vec::new();
 
         for p in partitions {
             // Fast 0-disk-I/O skip for already-sealed whole files.
@@ -1275,111 +1149,131 @@ impl IncrementalDataset {
 
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| format!("serialize dataset manifest: {e}"))?;
-        let manifest_digest_raw: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-        let manifest_digest_hex = hex_encode_32(&manifest_digest_raw);
-        let manifest_sha256 = std::str::from_utf8(&manifest_digest_hex).unwrap_or("");
-        let dataset_hash_prefix = u64::from_le_bytes([
-            manifest_digest_raw[0],
-            manifest_digest_raw[1],
-            manifest_digest_raw[2],
-            manifest_digest_raw[3],
-            manifest_digest_raw[4],
-            manifest_digest_raw[5],
-            manifest_digest_raw[6],
-            manifest_digest_raw[7],
-        ]);
+        let (manifest_sha256, dataset_hash_prefix) = manifest_digest(&manifest_bytes);
 
-        let wave_size = self.presign_wave_size.max(1);
         let total_pending = pending_uploads.len();
-        let progress_done = std::sync::atomic::AtomicUsize::new(0);
+        let progress_done = AtomicUsize::new(0);
         let stderr_progress = self.stderr_progress;
+        let tick = |verb: &str, name: &str, len: u64| {
+            let done = progress_done.fetch_add(1, Ordering::Relaxed) + 1;
+            if stderr_progress {
+                let size = format_bytes_human(len);
+                eprintln!("[watt-client] {verb} chunk {done}/{total_pending} ({name}, {size})");
+            }
+        };
+        // A pending chunk already in R2 (or just uploaded): into the ledger.
+        let mark = |ledger: &mut BTreeMap<String, PublishedEntry>, w: &PendingUpload| {
+            let (name, sha256, _, _, bytes, overwrite) = w;
+            let (sha256, bytes, sealed) = (sha256.clone(), *bytes, !*overwrite);
+            ledger.insert(
+                name.clone(),
+                PublishedEntry {
+                    sha256,
+                    bytes,
+                    sealed,
+                },
+            );
+        };
+        let agent = &self.publisher.agent;
+
+        // Presign & upload shard chunks in small waves so X-Amz-Expires=600 stays fresh and
+        // `published.json` is atomically checkpointed after every wave.
+        for wave in pending_uploads.chunks(self.presign_wave_size.max(1)) {
+            // (put URL, index into `wave`) of the chunks to upload.
+            let mut put_jobs: Vec<(String, usize)> = Vec::new();
+            let mut wave_ledger_dirty = false;
+            match &self.publisher.transport {
+                DatasetTransport::Direct(r2) => {
+                    for (i, w) in wave.iter().enumerate() {
+                        let r2_key = format!("{project}/{}", w.0);
+                        if r2.head_object_matches(agent, &r2_key, w.4) {
+                            deduped_via_head += 1;
+                            mark(&mut ledger, w);
+                            wave_ledger_dirty = true;
+                            tick("deduped", &w.0, w.4);
+                        } else {
+                            put_jobs.push((r2.presign_url("PUT", &r2_key, 900), i));
+                        }
+                    }
+                }
+                DatasetTransport::WattPresign {
+                    presign_url,
+                    auth_header,
+                } => {
+                    let req_objs: Vec<PresignObjectReq<'_>> = wave
+                        .iter()
+                        .map(|(name, sha, _, _, len, overwrite)| PresignObjectReq {
+                            key: name,
+                            sha256: sha,
+                            bytes: *len,
+                            content_type: "application/octet-stream",
+                            overwrite: *overwrite,
+                        })
+                        .collect();
+                    let resp = self.publisher.request_presign(
+                        presign_url,
+                        auth_header,
+                        project,
+                        &req_objs,
+                    )?;
+                    for obj in resp.objects {
+                        let key = obj.key;
+                        let i = wave
+                            .iter()
+                            .position(|w| w.0 == key)
+                            .ok_or_else(|| format!("presign returned unknown key `{key}`"))?;
+                        match (obj.status.as_str(), obj.put_url) {
+                            ("exists", _) => {
+                                deduped_via_head += 1;
+                                mark(&mut ledger, &wave[i]);
+                                wave_ledger_dirty = true;
+                                tick("deduped", &key, wave[i].4);
+                            }
+                            ("upload", Some(url)) => put_jobs.push((url, i)),
+                            ("upload", None) => {
+                                return Err(format!(
+                                    "presign returned status=upload for `{key}` without put_url"
+                                ));
+                            }
+                            (status, _) => {
+                                return Err(format!(
+                                    "presign returned unexpected status `{status}` for `{key}`"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let job_refs: Vec<(&str, &str, &str, &Path, u64, u64)> = put_jobs
+                .iter()
+                .map(|(url, i)| {
+                    let (name, _, path, off, len, _) = &wave[*i];
+                    let ct = "application/octet-stream";
+                    (url.as_str(), name.as_str(), ct, path.as_path(), *off, *len)
+                })
+                .collect();
+            let (ok_jobs, wave_err) =
+                self.publisher
+                    .put_file_batch_concurrent_tracked(&job_refs, |j| {
+                        tick("uploaded", job_refs[j].1, job_refs[j].5);
+                    });
+            for j in ok_jobs {
+                mark(&mut ledger, &wave[put_jobs[j].1]);
+                uploaded += 1;
+                wave_ledger_dirty = true;
+            }
+            if wave_ledger_dirty {
+                self.save_ledger(&ledger)?;
+            }
+            if let Some(err) = wave_err {
+                return Err(err);
+            }
+        }
 
         let manifest_url = match &self.publisher.transport {
             DatasetTransport::Direct(r2) => {
-                for wave in pending_uploads.chunks(wave_size) {
-                    let mut put_jobs: Vec<(String, usize)> = Vec::new();
-                    let mut wave_ledger_dirty = false;
-                    for (local_idx, (name, sha, _path, _offset, len, overwrite)) in
-                        wave.iter().enumerate()
-                    {
-                        let r2_key = format!("{project}/{name}");
-                        if r2.head_object_matches(&self.publisher.agent, &r2_key, *len) {
-                            deduped_via_head += 1;
-                            ledger.insert(
-                                name.clone(),
-                                PublishedEntry {
-                                    sha256: sha.clone(),
-                                    bytes: *len,
-                                    sealed: !*overwrite,
-                                },
-                            );
-                            wave_ledger_dirty = true;
-                            let done = progress_done
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            if stderr_progress {
-                                eprintln!(
-                                    "[watt-client] deduped chunk {done}/{total_pending} ({name}, {})",
-                                    format_bytes_human(*len)
-                                );
-                            }
-                        } else {
-                            let url = r2.presign_url("PUT", &r2_key, 900);
-                            put_jobs.push((url, local_idx));
-                        }
-                    }
-                    let job_refs: Vec<(&str, &str, &str, &Path, u64, u64)> = put_jobs
-                        .iter()
-                        .map(|(url, local_idx)| {
-                            let (name, _sha, path, off, len, _overwrite) = &wave[*local_idx];
-                            (
-                                url.as_str(),
-                                name.as_str(),
-                                "application/octet-stream",
-                                path.as_path(),
-                                *off,
-                                *len,
-                            )
-                        })
-                        .collect();
-                    let (ok_jobs, wave_err) = self.publisher.put_file_batch_concurrent_tracked(
-                        &job_refs,
-                        |job_idx| {
-                            let done = progress_done
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            if stderr_progress {
-                                let (_, key, _, _, _, len) = job_refs[job_idx];
-                                eprintln!(
-                                    "[watt-client] uploaded chunk {done}/{total_pending} ({key}, {})",
-                                    format_bytes_human(len)
-                                );
-                            }
-                        },
-                    );
-                    for job_idx in ok_jobs {
-                        let (_, local_idx) = &put_jobs[job_idx];
-                        let (name, sha, _path, _off, len, overwrite) = &wave[*local_idx];
-                        ledger.insert(
-                            name.clone(),
-                            PublishedEntry {
-                                sha256: sha.clone(),
-                                bytes: *len,
-                                sealed: !*overwrite,
-                            },
-                        );
-                        uploaded += 1;
-                        wave_ledger_dirty = true;
-                    }
-                    if wave_ledger_dirty {
-                        self.save_ledger(&ledger)?;
-                    }
-                    if let Some(err) = wave_err {
-                        return Err(err);
-                    }
-                }
                 let manifest_key = format!("{project}/manifest.json");
-                r2.put_object(&self.publisher.agent, &manifest_key, &manifest_bytes)?;
+                r2.put_object(agent, &manifest_key, &manifest_bytes)?;
                 if stderr_progress {
                     eprintln!(
                         "[watt-client] uploaded manifest.json ({} shards)",
@@ -1392,118 +1286,10 @@ impl IncrementalDataset {
                 presign_url,
                 auth_header,
             } => {
-                // 1. Presign & upload shard chunks in small waves so X-Amz-Expires=600 stays fresh
-                //    and `published.json` is atomically checkpointed after every wave.
-                for wave in pending_uploads.chunks(wave_size) {
-                    let mut req_objs = Vec::with_capacity(wave.len());
-                    for (name, sha, _path, _off, len, overwrite) in wave {
-                        req_objs.push(PresignObjectReq {
-                            key: name,
-                            sha256: sha,
-                            bytes: *len,
-                            content_type: "application/octet-stream",
-                            overwrite: *overwrite,
-                        });
-                    }
-                    let resp = self.publisher.request_presign(
-                        presign_url,
-                        auth_header,
-                        project,
-                        &req_objs,
-                    )?;
-                    let mut shard_jobs: Vec<(&str, &str, &str, &Path, u64, u64)> = Vec::new();
-                    let mut job_local_indices: Vec<usize> = Vec::new();
-                    let mut wave_ledger_dirty = false;
-                    for obj in &resp.objects {
-                        let local_idx = wave
-                            .iter()
-                            .position(|(n, _, _, _, _, _)| n == &obj.key)
-                            .ok_or_else(|| format!("presign returned unknown key `{}`", obj.key))?;
-                        let (name, sha, path, offset, len, overwrite) = &wave[local_idx];
-                        if obj.status == "exists" {
-                            deduped_via_head += 1;
-                            ledger.insert(
-                                name.clone(),
-                                PublishedEntry {
-                                    sha256: sha.clone(),
-                                    bytes: *len,
-                                    sealed: !*overwrite,
-                                },
-                            );
-                            wave_ledger_dirty = true;
-                            let done = progress_done
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            if stderr_progress {
-                                eprintln!(
-                                    "[watt-client] deduped chunk {done}/{total_pending} ({name}, {})",
-                                    format_bytes_human(*len)
-                                );
-                            }
-                        } else if obj.status == "upload" {
-                            let url = obj.put_url.as_deref().ok_or_else(|| {
-                                format!(
-                                    "presign returned status=upload for `{}` without put_url",
-                                    obj.key
-                                )
-                            })?;
-                            shard_jobs.push((
-                                url,
-                                obj.key.as_str(),
-                                "application/octet-stream",
-                                path.as_path(),
-                                *offset,
-                                *len,
-                            ));
-                            job_local_indices.push(local_idx);
-                        } else {
-                            return Err(format!(
-                                "presign returned unexpected status `{}` for `{}`",
-                                obj.status, obj.key
-                            ));
-                        }
-                    }
-                    let (ok_jobs, wave_err) = self.publisher.put_file_batch_concurrent_tracked(
-                        &shard_jobs,
-                        |job_idx| {
-                            let done = progress_done
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            if stderr_progress {
-                                let (_, key, _, _, _, len) = shard_jobs[job_idx];
-                                eprintln!(
-                                    "[watt-client] uploaded chunk {done}/{total_pending} ({key}, {})",
-                                    format_bytes_human(len)
-                                );
-                            }
-                        },
-                    );
-                    for job_idx in ok_jobs {
-                        let local_idx = job_local_indices[job_idx];
-                        let (name, sha, _path, _off, len, overwrite) = &wave[local_idx];
-                        ledger.insert(
-                            name.clone(),
-                            PublishedEntry {
-                                sha256: sha.clone(),
-                                bytes: *len,
-                                sealed: !*overwrite,
-                            },
-                        );
-                        uploaded += 1;
-                        wave_ledger_dirty = true;
-                    }
-                    if wave_ledger_dirty {
-                        self.save_ledger(&ledger)?;
-                    }
-                    if let Some(err) = wave_err {
-                        return Err(err);
-                    }
-                }
-
-                // 2. Presign & upload `manifest.json` FRESH after all shard waves succeed!
+                // Presign & upload `manifest.json` FRESH after all shard waves succeed.
                 let manifest_req = [PresignObjectReq {
                     key: "manifest.json",
-                    sha256: manifest_sha256,
+                    sha256: &manifest_sha256,
                     bytes: manifest_bytes.len() as u64,
                     content_type: "application/json",
                     overwrite: true,
@@ -1789,19 +1575,7 @@ fn sign_v4_stack(secret: &str, date: &[u8], region: &[u8], service: &[u8], sts: 
     hmac_sha256_stack(&k_signing, sts)
 }
 
-#[inline]
-fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for i in 0..32 {
-        let b = bytes[i];
-        out[i * 2] = HEX[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
-    }
-    out
-}
-
-fn push_pct_encoded(out: &mut String, s: &str) {
+pub(crate) fn push_pct_encoded(out: &mut String, s: &str) {
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -1841,15 +1615,9 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
         b'0' + (d / 10),
         b'0' + (d % 10),
     ];
-    let full = [
-        date[0],
-        date[1],
-        date[2],
-        date[3],
-        date[4],
-        date[5],
-        date[6],
-        date[7],
+    let mut full = [0u8; 16];
+    full[..8].copy_from_slice(&date);
+    full[8..].copy_from_slice(&[
         b'T',
         b'0' + (hh / 10),
         b'0' + (hh % 10),
@@ -1858,7 +1626,7 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
         b'0' + (ss / 10),
         b'0' + (ss % 10),
         b'Z',
-    ];
+    ]);
     (date, full)
 }
 

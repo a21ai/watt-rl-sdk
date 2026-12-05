@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 
 use crate::auth::{atomic_write_bytes, format_ureq_error, sha256_hex, WattConfig};
-use crate::dataset::{DatasetTransport, R2Config};
+use crate::dataset::{is_transient_status, push_pct_encoded, DatasetTransport, R2Config};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
@@ -172,6 +172,19 @@ struct PresignGetBatchResp {
     url: Option<String>,
 }
 
+impl PresignGetBatchResp {
+    /// The GET URL for `key`: its object entry, else the `urls` map, else a bare URL.
+    fn url_for(self, key: &str) -> Option<String> {
+        self.objects
+            .into_iter()
+            .find(|o| o.key == key)
+            .and_then(|o| o.get_url.or(o.url))
+            .or_else(|| self.urls.get(key).cloned())
+            .or(self.get_url)
+            .or(self.url)
+    }
+}
+
 /// Result of one [`R2ChampionWatcher::poll_once`] check.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChampionSyncOutcome {
@@ -283,9 +296,7 @@ impl R2ChampionWatcher {
                 local_generation,
                 local_sha256,
                 last_manifest,
-                reloads: 0,
-                consecutive_errors: 0,
-                last_error: None,
+                ..ChampionWatchStats::default()
             })),
         }
     }
@@ -301,11 +312,7 @@ impl R2ChampionWatcher {
     /// `expected_schema_hash` before installing into [`ChampionStore`].
     #[must_use]
     pub fn with_expected_schema_hash(mut self, schema_hash: u64) -> Self {
-        self.expected_schema_hash = if schema_hash == 0 {
-            None
-        } else {
-            Some(schema_hash)
-        };
+        self.expected_schema_hash = (schema_hash != 0).then_some(schema_hash);
         self
     }
 
@@ -392,7 +399,7 @@ impl R2ChampionWatcher {
     }
 
     fn poll_once_inner(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
-        let Some(manifest_bytes) = self.fetch_object_opt(CHAMPION_MANIFEST_KEY)? else {
+        let Some(manifest_bytes) = self.fetch_object_at(CHAMPION_MANIFEST_KEY, false)? else {
             return Ok((ChampionSyncOutcome::NoRemoteManifest, None));
         };
         let manifest_str = std::str::from_utf8(&manifest_bytes)
@@ -570,10 +577,6 @@ impl R2ChampionWatcher {
         }
     }
 
-    fn fetch_object_opt(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        self.fetch_object_at(key, false)
-    }
-
     /// `key` under `<project>/`, or an absolute fleet-bucket key.
     fn fetch_object_at(&self, key: &str, absolute: bool) -> Result<Option<Vec<u8>>, String> {
         match &self.transport {
@@ -634,22 +637,13 @@ pub(crate) fn keyless_get(
                 .into_json()
                 .map_err(|e| format!("champion presign-get json decode failed: {e}"))?;
             let get_url = parsed
-                .objects
-                .into_iter()
-                .find(|o| o.key == key)
-                .and_then(|o| o.get_url.or(o.url))
-                .or_else(|| parsed.urls.get(key).cloned())
-                .or(parsed.get_url)
-                .or(parsed.url)
+                .url_for(key)
                 .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
             get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"))
         }
-        Err(ureq::Error::Status(404, _)) => {
-            // Fallback: GET {presign_url}?project=<p>&key=<k> (supports JSON url, 302 redirect,
-            // or direct 200 byte stream; 404 means object does not exist).
-            keyless_get_fallback(agent, project, presign_url, auth_header, key)
-        }
-        Err(ureq::Error::Status(405, _)) => {
+        // Fallback: GET {presign_url}?project=<p>&key=<k> (supports JSON url, 302 redirect, or
+        // direct 200 byte stream; 404 means object does not exist).
+        Err(ureq::Error::Status(404 | 405, _)) => {
             keyless_get_fallback(agent, project, presign_url, auth_header, key)
         }
         Err(e) => Err(format_ureq_error("champion presign-get request failed", e)),
@@ -663,11 +657,10 @@ fn keyless_get_fallback(
     auth_header: &str,
     key: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    let url = format!(
-        "{presign_url}?project={}&key={}",
-        pct_encode_query(project),
-        pct_encode_query(key)
-    );
+    let mut url = format!("{presign_url}?project=");
+    push_pct_encoded(&mut url, project);
+    url.push_str("&key=");
+    push_pct_encoded(&mut url, key);
     match agent.get(&url).set("Authorization", auth_header).call() {
         Ok(resp) => {
             let is_json = resp
@@ -677,24 +670,12 @@ fn keyless_get_fallback(
             resp.into_reader()
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("read presign fallback body: {e}"))?;
-            if is_json {
-                if let Ok(parsed) = serde_json::from_slice::<PresignGetBatchResp>(&buf) {
-                    if let Some(get_url) = parsed
-                        .objects
-                        .into_iter()
-                        .find(|o| o.key == key)
-                        .and_then(|o| o.get_url.or(o.url))
-                        .or_else(|| parsed.urls.get(key).cloned())
-                        .or(parsed.get_url)
-                        .or(parsed.url)
-                    {
-                        return get_bytes_with_retry(
-                            agent,
-                            &get_url,
-                            &format!("R2 presigned GET {key}"),
-                        );
-                    }
-                }
+            let get_url = is_json
+                .then(|| serde_json::from_slice::<PresignGetBatchResp>(&buf).ok())
+                .flatten()
+                .and_then(|parsed| parsed.url_for(key));
+            if let Some(get_url) = get_url {
+                return get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"));
             }
             Ok(Some(buf))
         }
@@ -723,13 +704,8 @@ impl ChampionWatchHandle {
         self.stats.lock().ok().and_then(|g| g.last_manifest.clone())
     }
 
-    /// Signal the background thread to stop and wait for it to exit cleanly.
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
+    /// Signal the background thread to stop and wait for it to exit cleanly (as dropping does).
+    pub fn stop(self) {}
 }
 
 impl Drop for ChampionWatchHandle {
@@ -748,10 +724,6 @@ fn presign_get_endpoint(presign_url: &str) -> String {
     } else {
         format!("{trimmed}-get")
     }
-}
-
-fn is_transient_status(code: u16) -> bool {
-    matches!(code, 429 | 500 | 502 | 503 | 504)
 }
 
 fn get_bytes_with_retry(
@@ -786,22 +758,6 @@ fn get_bytes_with_retry(
             }
         }
     }
-}
-
-fn pct_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1393,5 +1349,81 @@ mod tests {
         assert_eq!(*fired2.lock().unwrap(), 1);
         handle2.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// presign-get answering 404/405 falls back to `GET {presign}?project=&key=` (both
+    /// percent-encoded); a JSON answer there is followed to its URL, a byte answer is the object.
+    #[test]
+    fn keyless_get_falls_back_to_query_presign_on_404_and_405() {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_srv = base.clone();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let srv = thread::spawn(move || {
+            for (i, stream) in listener.incoming().take(5).enumerate() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let mut rd = BufReader::new(stream.try_clone().unwrap());
+                rd.read_line(&mut line).unwrap();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    rd.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if h == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                rd.read_exact(&mut body).unwrap();
+                let target = line.split(' ').nth(1).unwrap().to_string();
+                seen_srv.lock().unwrap().push(target.clone());
+                let (status, ct, payload) = match (i, target.as_str()) {
+                    (0, _) => ("404 Not Found", "text/plain", String::new()),
+                    (1, _) => (
+                        "200 OK",
+                        "application/octet-stream",
+                        "raw-bytes".to_string(),
+                    ),
+                    (2, _) => ("405 Method Not Allowed", "text/plain", String::new()),
+                    (3, _) => (
+                        "200 OK",
+                        "application/json",
+                        format!("{{\"url\":\"{base_srv}/obj\"}}"),
+                    ),
+                    _ => ("200 OK", "application/octet-stream", "via-url".to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let agent = ureq::AgentBuilder::new().build();
+        let presign = format!("{base}/v1/datasets/presign");
+        let get = |key: &str| keyless_get(&agent, "my proj", &presign, "Bearer k", key, false);
+        assert_eq!(
+            get("champion/m@1.json").unwrap(),
+            Some(b"raw-bytes".to_vec())
+        );
+        assert_eq!(get("champion/m@1.json").unwrap(), Some(b"via-url".to_vec()));
+        srv.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let fallback = "/v1/datasets/presign?project=my%20proj&key=champion%2Fm%401.json";
+        assert_eq!(
+            *seen,
+            [
+                "/v1/datasets/presign-get",
+                fallback,
+                "/v1/datasets/presign-get",
+                fallback,
+                "/obj"
+            ]
+        );
     }
 }
