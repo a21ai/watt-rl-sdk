@@ -992,6 +992,7 @@ mod cli {
             gpu_minutes: None,
             curve: Vec::new(),
             candidate: None,
+            teacher: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();

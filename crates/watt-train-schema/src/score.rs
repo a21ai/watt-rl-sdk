@@ -504,6 +504,47 @@ pub fn live_score(
     (!ys.is_empty()).then(|| outcome_metric(t, &preds, &ys))
 }
 
+/// [`crate::spec::JobEval::teacher`] for a job that imitated the live baselines.
+pub const TEACHER_LIVE: &str = "live";
+
+/// Share of training steps over which the live-baseline imitation weight anneals to 0.
+pub const LIVE_TEACHER_ANNEAL: f64 = 0.3;
+
+/// Per-event live-baseline target of outcome `outcome` for warm-start imitation: its `live`
+/// field's finite value at each event (a probability clamped to `[0, 1]` for a bool outcome,
+/// the value for a number one), `None` where absent. A **training target only**, never a model
+/// input (invariant 10). `None` when the outcome declares no `live` field.
+#[must_use]
+pub fn live_targets(
+    spec: &CompiledSpec,
+    outcome: usize,
+    events: &[SlotEvent<'_>],
+) -> Option<Vec<Option<f32>>> {
+    let field = spec.spec.outcomes.get(outcome)?.live.as_deref()?;
+    let bool_head = spec.outcomes.get(outcome)?.value_type() == ValueType::Bool;
+    Some(
+        events
+            .iter()
+            .map(|e| {
+                let v = e.number(field).filter(|v| v.is_finite())? as f32;
+                Some(if bool_head { v.clamp(0.0, 1.0) } else { v })
+            })
+            .collect(),
+    )
+}
+
+/// Weight of the live-baseline imitation loss at `step` of `total` steps: `1` at the start,
+/// falling linearly to `0` at [`LIVE_TEACHER_ANNEAL`] of training and `0` after, so a model
+/// starts near rule level and then learns the real outcomes on top. Derived: no knob.
+#[must_use]
+pub fn live_teacher_weight(step: u64, total: u64) -> f32 {
+    let end = total as f64 * LIVE_TEACHER_ANNEAL;
+    if end <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - step as f64 / end).max(0.0) as f32
+}
+
 /// Inverse-propensity estimate of the mean reward of a policy's choices on logged decisions:
 /// `Σ [choice == taken] · reward / propensity / n` (unbiased for the policy's value).
 #[must_use]
@@ -646,6 +687,92 @@ pub fn paired_lcb(groups: &[u64], mut diff: impl FnMut(&[usize]) -> f64) -> f64 
 
 #[cfg(test)]
 mod tests {
+    /// Reference recipe for the trainer's live-baseline warm start, on a 3-weight logistic
+    /// model: a strong rule `p = σ(2x)` on every row, labels `σ(2x + 2z)` on some. With 12
+    /// labels, imitating the rule (weight [`live_teacher_weight`]) lands at least near rule
+    /// level; with 3000 labels the model learns `z` and beats the rule. (On this linear toy 12
+    /// labels alone also suffice; the warm start matters for deep heads, in the trainer.)
+    #[test]
+    fn live_teacher_warm_start_reaches_then_beats_the_rule() {
+        use super::{live_teacher_weight, roc_auc};
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unif = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let sig = |v: f64| 1.0 / (1.0 + (-v).exp());
+        let mut rows = |n: usize| -> Vec<(f64, f64, f64, bool)> {
+            (0..n)
+                .map(|_| {
+                    let (x, z) = (unif() * 4.0 - 2.0, unif() * 4.0 - 2.0);
+                    (x, z, sig(2.0 * x), unif() < sig(2.0 * x + 2.0 * z))
+                })
+                .collect()
+        };
+        let test = rows(4000);
+        let unlabelled = rows(2000);
+        let auc = |w: &[f64; 3]| {
+            let s: Vec<f32> = test
+                .iter()
+                .map(|r| (w[0] * r.0 + w[1] * r.1 + w[2]) as f32)
+                .collect();
+            let y: Vec<bool> = test.iter().map(|r| r.3).collect();
+            roc_auc(&s, &y)
+        };
+        let rule = {
+            let s: Vec<f32> = test.iter().map(|r| r.2 as f32).collect();
+            roc_auc(&s, &test.iter().map(|r| r.3).collect::<Vec<_>>())
+        };
+        // SGD on BCE(label) for labelled rows + w(step)·BCE(rule p) for every row.
+        let train = |labelled: &[(f64, f64, f64, bool)], teacher: bool| {
+            let (mut w, steps, lr) = ([0.0f64; 3], 4000u64, 0.05);
+            let all: Vec<_> = labelled.iter().chain(&unlabelled).collect();
+            for step in 0..steps {
+                let tw = if teacher {
+                    f64::from(live_teacher_weight(step, steps))
+                } else {
+                    0.0
+                };
+                let mut g = [0.0f64; 3];
+                for (k, r) in all.iter().enumerate() {
+                    let p = sig(w[0] * r.0 + w[1] * r.1 + w[2]);
+                    let mut e = tw * (p - r.2) / all.len() as f64;
+                    if k < labelled.len() {
+                        e += (p - f64::from(u8::from(r.3))) / labelled.len() as f64;
+                    }
+                    for (gi, xi) in g.iter_mut().zip([r.0, r.1, 1.0]) {
+                        *gi += e * xi;
+                    }
+                }
+                for (wi, gi) in w.iter_mut().zip(g) {
+                    *wi -= lr * gi * 10.0;
+                }
+            }
+            auc(&w)
+        };
+        let few = rows(12);
+        let (warm, cold) = (train(&few, true), train(&few, false));
+        let many = train(&rows(3000), true);
+        eprintln!("rule {rule:.3} warm(12) {warm:.3} cold(12) {cold:.3} warm(3000) {many:.3}");
+        assert!(warm >= rule - 0.05, "warm {warm} vs rule {rule}");
+        assert!(
+            many > rule + 0.02,
+            "with signal the model beats the rule: {many} vs {rule}"
+        );
+    }
+
+    #[test]
+    fn live_teacher_weight_anneals_to_zero_at_30_percent() {
+        use super::live_teacher_weight as w;
+        assert!((w(0, 1000) - 1.0).abs() < 1e-6);
+        assert!((w(150, 1000) - 0.5).abs() < 1e-6);
+        assert_eq!(w(300, 1000), 0.0);
+        assert_eq!(w(900, 1000), 0.0);
+        assert_eq!(w(0, 0), 0.0);
+    }
+
     #[test]
     fn off_mode_counts_labels_off_the_most_common_value() {
         use super::off_mode;
@@ -917,6 +1044,22 @@ mod tests {
         let labels = [Some(1.0), Some(0.0), Some(1.0), Some(0.0), None];
         let auc = live_score(&spec, 0, &events, &labels).unwrap();
         assert!((auc - 1.0).abs() < 1e-9, "{auc}");
+        // Warm-start targets: the live value on every event, labelled or not.
+        let t = super::live_targets(&spec, 0, &events).unwrap();
+        let want = [0.9f32, 0.2, 0.6, 0.4, 0.7];
+        assert!(
+            t.iter()
+                .zip(want)
+                .all(|(a, b)| (a.unwrap() - b).abs() < 1e-5),
+            "{t:?}"
+        );
+        assert_eq!(
+            asg_spec()
+                .compile()
+                .ok()
+                .and_then(|c| super::live_targets(&c, 0, &events)),
+            None
+        );
         // A number outcome scores negative MAE on the same rows.
         let mut n = s.clone();
         n.outcomes[0].query = "value(amount).sum().within(7d).at(Inbound)".into();

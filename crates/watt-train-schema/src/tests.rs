@@ -2008,6 +2008,7 @@ mod packed {
             gpu_minutes: None,
             curve: Vec::new(),
             candidate: Some(cand.into()),
+            teacher: None,
         };
         let evals = [ev("c0", 0.7), ev("c4-moe", 0.8), ev("c9", 0.8)];
         for e in &evals {
