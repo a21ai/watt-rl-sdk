@@ -1662,7 +1662,8 @@ fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, json: bool) {
 }
 
 /// `train --loop`: submit a sweep, wait until every job it started has ledger rows, print one
-/// summary line (text, or one JSON object per line with `--json`), submit the next. A 409 (a
+/// summary line (text, or one JSON object per line with `--json`), rest `--pause S`, submit the
+/// next. A 409 (a
 /// sweep already running) waits; other errors back off (pause x 2^k, at most 15 min). Stops
 /// after `--max N` sweeps or on Ctrl-C. Works for any project and model.
 fn train_loop(args: &[String]) -> Result<String, String> {
@@ -1745,29 +1746,49 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         if follow {
             follow_jobs(sweep_jobs(&v), follow_poll, json);
         }
+        // Poll the ledger (at most every 30 s: `--pause` is the rest between sweeps, often an
+        // hour) until every job has a row: an eval row's `job_id`, or a failed row's
+        // `run_id: "job-<id>"`. A ledger error is said, not swallowed.
         let started = std::time::Instant::now();
+        let mut said = false;
         let rows = loop {
-            nap(pause);
-            let rows = ledger(p, &model_q(args)).unwrap_or_default();
-            let mine: Vec<watt_rl_sdk::wire::LedgerRow> = rows
-                .into_iter()
-                .filter(|r| {
-                    r.job_id
-                        .as_deref()
-                        .is_some_and(|j| jobs.iter().any(|x| x == j))
-                })
-                .collect();
+            let mine: Vec<watt_rl_sdk::wire::LedgerRow> = match ledger(p, &model_q(args)) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|r| row_job(r).is_some_and(|j| jobs.iter().any(|x| x == j)))
+                    .collect(),
+                Err(e) => {
+                    if !std::mem::replace(&mut said, true) {
+                        say(&format!("{p}: {} (retrying)", redact_reason(&e)));
+                    }
+                    Vec::new()
+                }
+            };
             let reported = jobs
                 .iter()
-                .all(|j| mine.iter().any(|r| r.job_id.as_deref() == Some(j.as_str())));
+                .all(|j| mine.iter().any(|r| row_job(r) == Some(j.as_str())));
             if reported || started.elapsed().as_secs() > MAX_WAIT_SECS {
                 break mine;
             }
+            nap(pause.min(30));
         };
         done += 1;
         say(&sweep_summary(p, &model_q(args), done, &jobs, &rows, json));
+        if max == 0 || done < max {
+            if !json {
+                say(&format!("{p}: next sweep in {pause}s"));
+            }
+            nap(pause);
+        }
     }
     Ok(String::new())
+}
+
+/// The job a ledger row belongs to: its `job_id`, else a failed row's `run_id: "job-<id>"`.
+fn row_job(r: &watt_rl_sdk::wire::LedgerRow) -> Option<&str> {
+    r.job_id
+        .as_deref()
+        .or_else(|| r.run_id.as_deref().and_then(|id| id.strip_prefix("job-")))
 }
 
 /// One finished sweep: verdict counts per head, the champion generation, Meta vs live.

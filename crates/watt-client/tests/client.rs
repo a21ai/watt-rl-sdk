@@ -1905,6 +1905,148 @@ mod cli {
         assert_eq!(lines[6], "follow: watt-rl runs toy --model Gen");
     }
 
+    /// `train --loop` on a two-model project (#66): the sweep for `--model B` is done once its
+    /// job has a row in B's ledger (beside A's rows), even when the rows land after the job
+    /// ended and `--pause` is long: the ledger is polled, `--pause` is the rest between sweeps.
+    /// The loop prints the summary, rests, resubmits, and stops at `--max`. A single-model
+    /// project's failed job (a `run_id: "job-<id>"` row, no `job_id`) ends its sweep too.
+    #[test]
+    fn train_loop_ends_each_sweep_of_a_multi_model_project() {
+        use watt_rl_sdk::wire::{Direction, LedgerKind, LedgerRow, Verdict};
+        #[derive(Default)]
+        struct State {
+            posts: Vec<String>,
+            rows: Vec<LedgerRow>,
+            // Jobs whose row lands on the next ledger read (after the job ended).
+            landing: Vec<(String, String)>,
+            reads: Vec<String>,
+        }
+        let row = |model: &str, job: &str, failed: bool| {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "acme", model, "cap");
+            r.generation = Some(2);
+            r.experiment_seq = Some(1);
+            r.baseline = Some(0.5);
+            r.direction = Some(Direction::HigherIsBetter);
+            if failed {
+                r.run_id = Some(format!("job-{job}"));
+                r.verdict = Some(Verdict::Failed);
+                r.reason = Some("exit 1".into());
+            } else {
+                r.run_id = Some(format!("{job}#c0"));
+                r.job_id = Some(job.into());
+                r.candidate = Some("c0".into());
+                r.verdict = Some(Verdict::Held);
+                r.score = Some(0.5);
+            }
+            r
+        };
+        let state: Arc<Mutex<State>> = Arc::default();
+        state.lock().unwrap().rows.push(row("A", "1", false));
+        let st = Arc::clone(&state);
+        let mock = Mock::start(Arc::new(move |m, path, _b, _base| {
+            let mut s = st.lock().unwrap();
+            let (route, model) = path.split_once("?model=").unwrap_or((path, ""));
+            match (m, route) {
+                ("op:POST", "/v1/projects/acme/train") => {
+                    let id = format!("{}", 3001 + s.posts.len());
+                    s.posts.push(path.to_string());
+                    // Every sweep for B also grows A's ledger (another loop runs on A).
+                    let a = row("A", &format!("9{id}"), false);
+                    s.rows.push(a);
+                    s.landing.push((model.to_string(), id.clone()));
+                    let name = format!("acme-{}", model.to_lowercase());
+                    json(
+                        200,
+                        &format!(
+                            r#"{{"ok":true,"jobs":[{{"job_id":"{id}","name":"{name}"}}],"refused":[]}}"#
+                        ),
+                    )
+                }
+                ("op:GET", r) if r.starts_with("/v1/train/jobs/") => json(
+                    200,
+                    r#"{"status":"succeeded","stages":{"submitted":1000,"ended":6000},"stdout_tail":""}"#,
+                ),
+                ("op:GET", "/v1/projects/acme/experiments") => {
+                    s.reads.push(path.to_string());
+                    let shown: Vec<String> = s
+                        .rows
+                        .iter()
+                        .filter(|r| model.is_empty() || r.model == model)
+                        .map(LedgerRow::to_json)
+                        .collect();
+                    // The job's row lands after this read.
+                    for (m, id) in std::mem::take(&mut s.landing) {
+                        let r = row(if m.is_empty() { "A" } else { &m }, &id, m.is_empty());
+                        s.rows.push(r);
+                    }
+                    json(200, &format!("[{}]", shown.join(",")))
+                }
+                ("op:GET", "/v1/projects/acme") => json(200, r#"{"generation":2}"#),
+                _ => json(404, "{}"),
+            }
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let args = [
+            "train",
+            "acme",
+            "--model",
+            "B",
+            "--loop",
+            "--no-sync",
+            "--pause",
+            "5",
+            "--follow",
+            "--max",
+            "2",
+        ];
+        let (ok, text, err) = cli(&args, &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 7, "{text}");
+        assert_eq!(lines[0], "acme: sweep 1 started: 3001", "{text}");
+        assert_eq!(lines[1], "3001 acme-b: succeeded +5s", "{text}");
+        assert!(
+            lines[2].starts_with("acme: sweep 1 done: 1 rows (1 held); champion gen 2"),
+            "{text}"
+        );
+        assert_eq!(lines[3], "acme: next sweep in 5s", "{text}");
+        assert_eq!(lines[4], "acme: sweep 2 started: 3002", "{text}");
+        assert_eq!(lines[5], "3002 acme-b: succeeded +5s", "{text}");
+        assert!(
+            lines[6].starts_with("acme: sweep 2 done: 1 rows (1 held); champion gen 2"),
+            "{text}"
+        );
+        let seen = state.lock().unwrap();
+        assert_eq!(seen.posts, ["/v1/projects/acme/train?model=B"; 2]);
+        // B's ledger is read (twice per sweep: before and after the row landed).
+        assert_eq!(seen.reads, ["/v1/projects/acme/experiments?model=B"; 4]);
+        drop(seen);
+
+        // A single-model project: the job fails (a `job-<id>` row); --json: one summary object.
+        let args = [
+            "train",
+            "acme",
+            "--loop",
+            "--no-sync",
+            "--pause",
+            "5",
+            "--max",
+            "1",
+            "--json",
+        ];
+        let (ok, out, err) = cli(&args, &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1, "{out}");
+        let v = parse(lines[0]).unwrap();
+        assert_eq!(n(get(&v, "sweep")), 1.0);
+        assert_eq!(s(&arr(get(&v, "jobs"))[0]), "3003", "{out}");
+        assert_eq!(n(get(get(&v, "verdicts"), "failed")), 1.0, "{out}");
+    }
+
     /// `train --follow`: each job's events streamed as its status grows over polls (node,
     /// stages with +seconds since submit, eval lines, the final status), each printed once and
     /// in order; a job stops being polled once it ended; presigned URLs are redacted.
