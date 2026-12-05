@@ -2163,3 +2163,92 @@ fn redact_reason_strips_presigned_secrets() {
     let unchanged_url = "https://h/p?x=1 X-Amz-Date=2026";
     assert_eq!(redact_reason(unchanged_url), unchanged_url);
 }
+
+/// #26: watt-meta's Gen 2 promotion (rows as ledgered) must not lower project Elo: the
+/// dropped head re-solves the offset, the new head enters at the project level, and the
+/// not-judged `elo_gain` (worse than its incumbent, on a new lockbox) adds nothing.
+#[test]
+fn a_promotion_never_lowers_project_elo() {
+    use crate::control::{elo_history, HeadSetChange, LedgerKind, LedgerRow, Verdict};
+    let exp = |seq: u64, cap: &str, gen: u64, score: f64, inc: Option<f64>, lb: &str, ts: i64| {
+        let mut r = LedgerRow::new(LedgerKind::Experiment, "watt-meta", "Meta", cap);
+        r.experiment_seq = Some(seq);
+        r.generation = Some(gen);
+        r.verdict = Some(Verdict::Promoted);
+        r.score = Some(score);
+        r.incumbent_score = inc;
+        r.metric = Some(
+            if cap == "elo_gain" {
+                "neg_mae"
+            } else {
+                "roc_auc"
+            }
+            .into(),
+        );
+        r.lockbox = Some(lb.into());
+        r.ts_ms = ts;
+        r
+    };
+    let head = |cap: &str, change: HeadSetChange, ts: i64| {
+        let mut r = LedgerRow::new(LedgerKind::Rebaseline, "watt-meta", "Meta", cap);
+        r.generation = Some(2);
+        r.head_set = Some(change);
+        r.reason = Some("outcome set changed".into());
+        r.ts_ms = ts;
+        r
+    };
+    let rows = [
+        exp(8, "promoted", 1, 0.686, None, "watt-meta/Meta@c64a2c33", 1),
+        exp(
+            8,
+            "elo_gain",
+            1,
+            -0.0555,
+            None,
+            "watt-meta/Meta@c64a2c33",
+            1,
+        ),
+        head("promoted", HeadSetChange::Dropped, 9),
+        head("beats_incumbent", HeadSetChange::Added, 9),
+        exp(
+            84,
+            "beats_incumbent",
+            2,
+            0.689,
+            None,
+            "watt-meta/Meta@65b62268",
+            10,
+        ),
+        exp(
+            84,
+            "elo_gain",
+            2,
+            -0.168,
+            Some(-0.0916),
+            "watt-meta/Meta@65b62268",
+            10,
+        ),
+    ];
+    let h = elo_history("watt-meta", "Meta", &rows);
+    let elo: Vec<f64> = h.points.iter().map(|p| p.elo).collect();
+    assert_eq!(elo.len(), 2, "{elo:?}");
+    assert!(
+        elo[1] >= elo[0] - 1e-9,
+        "Gen 2 {} < Gen 1 {}",
+        elo[1],
+        elo[0]
+    );
+    // A real same-lockbox lift still moves the line up.
+    let mut up = rows.to_vec();
+    up.push(exp(
+        90,
+        "beats_incumbent",
+        3,
+        0.75,
+        Some(0.689),
+        "watt-meta/Meta@65b62268",
+        20,
+    ));
+    let h3 = elo_history("watt-meta", "Meta", &up);
+    assert!(h3.points[2].elo > h3.points[1].elo, "{:?}", h3.points);
+}

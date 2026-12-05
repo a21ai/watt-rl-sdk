@@ -2098,7 +2098,20 @@ pub(crate) fn promote(h: &mut EloHistory, r: &LedgerRow, offset: f64) {
                 });
             }
         }
-        st.chained_elo += cand - row_elo(st.incumbent_score, r);
+        // Lift on one lockbox: vs the incumbent rescored in this eval, else the chain's score
+        // when the lockbox is unchanged; an unlinked lockbox change alone moves nothing. A
+        // promotion never lowers a chain: a promoted head that scores below its incumbent
+        // was not judged (a strict beat on every judged head promotes), so it adds no Elo.
+        let same_lockbox = match (&st.lockbox, &r.lockbox) {
+            (Some(old), Some(new)) => old == new,
+            _ => true,
+        };
+        let lift = match r.incumbent_score {
+            Some(inc) => cand - row_elo(inc, r),
+            None if same_lockbox => cand - row_elo(st.incumbent_score, r),
+            None => 0.0,
+        };
+        st.chained_elo += lift.max(0.0);
         st.incumbent_score = score;
         if r.lockbox.is_some() {
             st.lockbox.clone_from(&r.lockbox);
