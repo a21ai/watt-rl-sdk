@@ -4880,6 +4880,14 @@ fn check_child(args: &[String]) -> Result<String, String> {
         plan.obs_dim = Some(spec.events.obs_dim as usize);
         let (ok, detail) = gate_baselines(&spec);
         row("gate baselines", ok, &detail);
+        // Advisory (never fails the check): label fields the model would read as inputs.
+        let warn = spec.target_warnings();
+        let detail = if warn.is_empty() {
+            "every logged label field is target-only".to_string()
+        } else {
+            format!("warning: {}", warn.join("; "))
+        };
+        row("target fields", true, &detail);
         match spec.simulator.as_ref().map(|s| s.curriculum.first()) {
             None => row(
                 "simulator",

@@ -95,18 +95,21 @@ impl Event for Ev {
             ty: FieldType::Number,
             width: 1,
             variants: <f32 as EventField>::variants,
+            target: false,
         },
         FieldDesc {
             name: "urgent",
             ty: FieldType::Bool,
             width: 1,
             variants: <bool as EventField>::variants,
+            target: false,
         },
         FieldDesc {
             name: "channel",
             ty: FieldType::Category,
             width: CHOICES,
             variants: || Channel::VARIANTS,
+            target: false,
         },
     ];
     const KINDS: &'static [&'static str] = &KINDS;

@@ -51,12 +51,14 @@ impl Event for Row {
             ty: FieldType::Number,
             width: 1,
             variants: <f32 as EventField>::variants,
+            target: false,
         },
         FieldDesc {
             name: "channel",
             ty: FieldType::Category,
             width: 2,
             variants: || Channel::VARIANTS,
+            target: false,
         },
     ];
     const KINDS: &'static [&'static str] = Kind::VARIANTS;

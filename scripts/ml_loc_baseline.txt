@@ -4,4 +4,5 @@
 #
 # 16 fields) and ~50 are the ledger-row -> event adapter; the facade has no by-name event
 # loader, so every field is mapped by hand.
-crates/watt-fleet 148
+# watt-fleet 148 -> 166: one #[watt(target)] line per logged-policy label field (18).
+crates/watt-fleet 166

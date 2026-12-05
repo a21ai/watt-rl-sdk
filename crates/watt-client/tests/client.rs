@@ -340,6 +340,7 @@ mod cli {
             slot,
             width,
             variants: variants.iter().map(|v| (*v).to_string()).collect(),
+            target_only: None,
         };
         ProjectSpec {
             schema: 1,
@@ -2622,6 +2623,7 @@ mod cli {
             slot,
             width: 1,
             variants: Vec::new(),
+            target_only: None,
         };
         wide.events
             .fields

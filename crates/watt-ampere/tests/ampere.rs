@@ -57,8 +57,10 @@ fn builds_and_every_head_labels() {
     );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
     // Moved from 708fe726fd77a099: the shared FleetEvent's `p_<choice>` names follow the Watt
-    // Training convention (`p_efficiency70`, `p_stealth35`) and the role outputs joined it.
-    assert_eq!(spec.version_id(), "d6f4a7c190317b72");
+    // Training convention (`p_efficiency70`, `p_stealth35`) and the role outputs joined it;
+    // then from d6f4a7c190317b72 by `target_only` on the live policy's logged fields.
+    assert_eq!(spec.version_id(), "760f3a2166821524");
+    assert_eq!(spec.target_warnings(), Vec::<String>::new());
     for h in watt::label_summary(&spec, &ev, tape.last_ts_ms).unwrap() {
         assert!(h.labelled > 0 && h.warning.is_none(), "{h:?}");
     }
@@ -123,7 +125,7 @@ fn local_from_jsonl_rows_labels_every_head() {
     let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
     assert_eq!(
         out,
-        format!("{} records, spec d6f4a7c190317b72", tape().len())
+        format!("{} records, spec 760f3a2166821524", tape().len())
     );
     assert!(dir.join("tape/spec.json").exists());
     let _ = std::fs::remove_dir_all(&dir);

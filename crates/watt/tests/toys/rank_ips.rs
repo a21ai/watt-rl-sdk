@@ -4,14 +4,17 @@
 //! The logging policy prefers the worst job. Plain NDCG labels every candidate (untaken jobs
 //! read as pay 0), so it rewards a model that copies the logger; the IPS policy value of a
 //! logged-choice rank recovers what a better policy would actually earn.
+//!
+//! The logged `p` and `taken` are `#[watt(target)]`: on the tape (the labels and the IPS value
+//! read them) but never model inputs, so a model cannot copy the logger's pick.
 
 use std::collections::HashMap;
 
-use watt::{hours, ms, value, Category, Event, Project};
+use watt::{hours, ms, value, Category, Event, Mind, Project};
 use watt_rl_sdk::schema::outcome::EventAccess;
 use watt_rl_sdk::schema::score::ndcg;
 
-use crate::common::{counts, outcome, project_loc, read_tape, tape_events, tmp, Rng, H};
+use crate::common::{champion, counts, outcome, project_loc, read_tape, tape_events, tmp, Rng, H};
 
 // ---- project code
 #[derive(Clone, Copy, Debug, PartialEq, Category)]
@@ -31,7 +34,9 @@ struct Ev {
     #[watt(kind)]
     kind: Node,
     quality: f32,
+    #[watt(target)]
     p: f32,
+    #[watt(target)]
     taken: bool,
     pay: f32,
 }
@@ -124,6 +129,17 @@ fn toy_rank_ips() {
     assert_eq!(spec.ranks[0].propensity.as_deref(), Some("p"));
     assert_eq!(spec.ranks[0].metric(), "act_value");
     let recs = read_tape(&spec, &tape);
+    // Target-only fields keep their values on the tape.
+    let slot = |f: &str| {
+        spec.events
+            .fields
+            .iter()
+            .find(|x| x.name == f)
+            .unwrap()
+            .slot as usize
+    };
+    assert!(recs.iter().any(|r| r.feats[slot("p")] > 0.0));
+    assert!(recs.iter().any(|r| r.feats[slot("taken")] > 0.5));
     let tev = tape_events(&spec, &recs);
     let compiled = spec.compile().unwrap();
     let labels = compiled.tape_labels(&tev, tape.last_ts_ms);
@@ -210,4 +226,82 @@ fn toy_rank_ips() {
         "ndcg copy {ndcg_copy} vs best {ndcg_best}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `p` and `taken` are not model inputs: the spec marks them target-only (and warns about
+/// neither), the observation mask zeroes them on every kind, and the served model's outputs
+/// are bit-identical whether they are filled or zeroed (while zeroing an input changes them).
+#[test]
+fn toy_rank_ips_targets_are_not_inputs() {
+    let rows = rows();
+    let spec = jobs_project(&rows).spec::<Ev>(0).unwrap();
+    let field = |f: &str| spec.events.fields.iter().find(|x| x.name == f).unwrap();
+    assert!(field("p").is_target() && field("taken").is_target());
+    assert!(!field("quality").is_target() && field("quality").target_only.is_none());
+    assert!(
+        spec.target_warnings().is_empty(),
+        "{:?}",
+        spec.target_warnings()
+    );
+    assert!(spec.to_json().contains("\"target_only\":true"));
+
+    // Unmarked, the same spec warns about both label fields.
+    let mut unmarked = spec.clone();
+    for f in &mut unmarked.events.fields {
+        f.target_only = None;
+    }
+    let w = unmarked.target_warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("`taken`") && w[1].contains("`p`"), "{w:?}");
+
+    // The mask zeroes exactly the target slots, on every kind, entity or global.
+    let mask = spec.obs_mask();
+    let job = rows.iter().find(|r| r.taken).unwrap();
+    let mut x = vec![0.0f32; spec.events.obs_dim as usize];
+    for kind in 0..spec.events.kinds.len() as u16 {
+        for global in [false, true] {
+            for act_mask in [false, true] {
+                job.encode(&mut x);
+                assert!(
+                    x[field("p").slot as usize] > 0.0 && x[field("taken").slot as usize] == 1.0
+                );
+                let q = x[field("quality").slot as usize];
+                mask.apply(&mut x, kind, global, act_mask);
+                assert_eq!(x[field("p").slot as usize], 0.0);
+                assert_eq!(x[field("taken").slot as usize], 0.0);
+                assert_eq!(x[field("quality").slot as usize], q);
+            }
+        }
+    }
+
+    // Served: identical with the targets filled or zeroed, different with an input zeroed.
+    let bytes = champion(&spec, None);
+    let run = |edit: &dyn Fn(&Ev) -> Ev| -> Vec<u32> {
+        let mind = Mind::new(&spec, &bytes, 1024).unwrap();
+        let head = mind.head("take").unwrap();
+        rows.iter()
+            .take(2000)
+            .map(|r| {
+                let e = edit(r);
+                mind.observe(&e).unwrap();
+                mind.p(head, e.entity()).unwrap_or(f32::NAN).to_bits()
+            })
+            .collect()
+    };
+    let copy = |r: &Ev| Ev { node: r.node, ..*r };
+    let filled = run(&copy);
+    let zeroed = run(&|r: &Ev| Ev {
+        p: 0.0,
+        taken: false,
+        ..copy(r)
+    });
+    assert_eq!(
+        filled, zeroed,
+        "a target-only field moved the model's output"
+    );
+    let input_zeroed = run(&|r: &Ev| Ev {
+        quality: 0.0,
+        ..copy(r)
+    });
+    assert_ne!(filled, input_zeroed, "the check cannot see an input change");
 }

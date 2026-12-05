@@ -96,7 +96,9 @@ fn spec_is_pinned_and_spec_json_current() {
             "place_job"
         ]
     );
-    assert_eq!(spec.version_id(), "aef76df4db64c758");
+    // Moved from aef76df4db64c758 by `target_only` on the live policy's logged fields.
+    assert_eq!(spec.version_id(), "c4660af2badd7372");
+    assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(
         file.trim_end(),
@@ -115,6 +117,11 @@ fn synthetic_fleet_builds_and_outcomes_label() {
     let summary = watt::label_summary(&spec, &rows, tape.last_ts_ms).unwrap();
     for s in summary.iter().take(3) {
         assert!(s.labelled > 0 && s.warning.is_none(), "{s:?}");
+    }
+    // The act (IPS propensity) and the rank (logged `chosen` + propensity) still label from
+    // target-only fields: on the tape, only masked out of the model's input.
+    for s in &summary[3..] {
+        assert!(s.labelled > 0, "{s:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

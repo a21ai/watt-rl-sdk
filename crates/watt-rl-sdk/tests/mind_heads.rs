@@ -56,6 +56,7 @@ const fn num(name: &'static str) -> FieldDesc {
         ty: FieldType::Number,
         width: 1,
         variants: <f32 as EventField>::variants,
+        target: false,
     }
 }
 

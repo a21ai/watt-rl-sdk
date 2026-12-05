@@ -30,6 +30,68 @@ wire_object! {
         /// Text).
         width: u32,
         variants: Vec<String>,
+        /// `Some(true)`: a target, not an input (`#[watt(target)]`: a logged fact of the live
+        /// policy such as its `p_<choice>`, a propensity or a rank's `chosen`). Its slots are
+        /// written to the tape, so labels, propensities, `chosen` and teachers read them, but
+        /// [`ObsMask`] zeroes them in the model's observation on every event. `None` (omitted
+        /// on the wire, so existing specs keep their `version_id`) = an input; `Some(false)`
+        /// is rejected: omit it instead.
+        target_only: Option<bool>,
+    }
+}
+
+impl FieldSpec {
+    /// [`Self::target_only`]: a target, never a model input.
+    #[must_use]
+    pub fn is_target(&self) -> bool {
+        self.target_only == Some(true)
+    }
+
+    /// The field's feature slots clamped to `obs_dim` (empty for a text field, which is not
+    /// in the slot).
+    fn slots(&self, obs_dim: usize) -> std::ops::Range<usize> {
+        if self.ty == FieldType::Text {
+            return 0..0;
+        }
+        let (lo, hi) = (self.slot as usize, (self.slot + self.width) as usize);
+        lo.min(obs_dim)..hi.min(obs_dim)
+    }
+}
+
+/// What the model must not see: the feature slots zeroed in an event's observation before
+/// anything reads it (entity encoder, event tokens, group / global tier inputs). The one
+/// definition of "model input" shared by `watt-train` (training batches), `Mind` (serving) and
+/// every path that replays a tape through a champion (predict, rescore, meta rank). Built by
+/// [`ProjectSpec::obs_mask`]; [`Self::apply`] allocates nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ObsMask {
+    /// Slots of every target-only field ([`FieldSpec::is_target`]): zeroed on every event,
+    /// entity and global, every kind, whatever the champion.
+    pub targets: Vec<std::ops::Range<usize>>,
+    /// Per event kind (`stream_id`): the choice slots of every act deciding at that kind (its
+    /// `field`, or every factor field). Zeroed only on non-global events and only when the
+    /// champion has `act_mask = "decision"` ([`crate::export::ACT_MASK`]).
+    pub decision: Vec<Vec<std::ops::Range<usize>>>,
+}
+
+impl ObsMask {
+    /// Zero the slots of `obs` (one event's derived features as the tape stores them) that
+    /// are not model inputs: [`Self::targets`] always, plus [`Self::decision`]`[kind]` when
+    /// `act_mask` and the event is not global. Out-of-range slots are ignored.
+    pub fn apply(&self, obs: &mut [f32], kind: u16, global: bool, act_mask: bool) {
+        let n = obs.len();
+        let decision = (act_mask && !global)
+            .then(|| self.decision.get(usize::from(kind)))
+            .flatten();
+        for r in self.targets.iter().chain(decision.into_iter().flatten()) {
+            obs[r.start.min(n)..r.end.min(n)].fill(0.0);
+        }
+    }
+
+    /// No slot is ever masked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.decision.iter().all(Vec::is_empty)
     }
 }
 
@@ -44,6 +106,19 @@ wire_object! {
         /// Hex hash of kinds + fields (changes when the encoding changes).
         schema_hash: String,
     }
+}
+
+/// `snake_case` of a variant name: `BothAi` -> `both_ai`, `Efficiency70` -> `efficiency70`
+/// (an underscore before each upper-case letter after the first; digits stay attached).
+fn snake_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, c) in s.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
 }
 
 /// `` `a`, `b` ``: the valid names an error lists.
@@ -510,6 +585,20 @@ impl ProjectSpec {
                 "outcome, act and rank names must be unique".into(),
             ));
         }
+        if let Some(f) = self
+            .events
+            .fields
+            .iter()
+            .find(|f| f.target_only == Some(false))
+        {
+            return Err(err(
+                "events",
+                format!(
+                    "field `{}`: target_only false is the default: omit it",
+                    f.name
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -586,6 +675,75 @@ impl ProjectSpec {
             .chain(self.acts.iter().map(|a| a.name.as_str()))
             .chain(self.ranks.iter().map(|r| r.name.as_str()))
             .collect()
+    }
+
+    /// The model-input mask of this spec's events ([`ObsMask`]): every target-only field's
+    /// slots, and per kind the choice slots of the acts deciding at it. Build it once; apply
+    /// it to every event's features before a model reads them (training and serving alike).
+    #[must_use]
+    pub fn obs_mask(&self) -> ObsMask {
+        let ev = &self.events;
+        let obs_dim = ev.obs_dim as usize;
+        let mut decision = vec![Vec::new(); ev.kinds.len()];
+        for a in &self.acts {
+            let Some(k) = ev.kinds.iter().position(|x| *x == a.kind) else {
+                continue;
+            };
+            let own =
+                |f: &&FieldSpec| f.name == a.field || a.factors.iter().any(|x| x.field == f.name);
+            decision[k].extend(ev.fields.iter().filter(own).map(|f| f.slots(obs_dim)));
+        }
+        let targets = ev.fields.iter().filter(|f| f.is_target());
+        ObsMask {
+            targets: targets
+                .map(|f| f.slots(obs_dim))
+                .filter(|r| !r.is_empty())
+                .collect(),
+            decision,
+        }
+    }
+
+    /// Label fields that are model inputs but should be target-only ([`FieldSpec::target_only`],
+    /// `#[watt(target)]`): a rank's `chosen`, an act's or rank's `propensity`, and an act's
+    /// logged-policy `p_<choice>` fields (snake_case of each choice). Advisory: one message per
+    /// field; empty = clean. (An act's own choice field is covered by the act mask.)
+    #[must_use]
+    pub fn target_warnings(&self) -> Vec<String> {
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for a in &self.acts {
+            if let Some(p) = &a.propensity {
+                wanted.push((p.clone(), format!("act `{}` propensity", a.name)));
+            }
+            let choices = a
+                .choices
+                .iter()
+                .chain(a.factors.iter().flat_map(|f| &f.choices));
+            for c in choices {
+                let p = format!("p_{}", snake_case(c));
+                wanted.push((p, format!("act `{}` logged policy output", a.name)));
+            }
+        }
+        for r in &self.ranks {
+            let fields = [(&r.chosen, "chosen"), (&r.propensity, "propensity")];
+            for (f, what) in fields {
+                if let Some(f) = f {
+                    wanted.push((f.clone(), format!("rank `{}` {what}", r.name)));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (name, why) in wanted {
+            let input = self
+                .events
+                .fields
+                .iter()
+                .any(|f| f.name == name && !f.is_target());
+            let msg = format!("field `{name}` ({why}) is a model input: mark it #[watt(target)]");
+            if input && !out.contains(&msg) {
+                out.push(msg);
+            }
+        }
+        out
     }
 
     /// Content id of the spec (`fnv1a` of its canonical JSON, hex).
@@ -1045,6 +1203,7 @@ pub(crate) mod tests {
             slot,
             width,
             variants: variants.iter().map(|s| (*s).to_string()).collect(),
+            target_only: None,
         };
         ProjectSpec {
             schema: 1,
@@ -1096,6 +1255,7 @@ pub(crate) mod tests {
             slot: 3,
             width: 1,
             variants: Vec::new(),
+            target_only: None,
         });
         s.events.obs_dim = 4;
         s.outcomes[0].query = "occurs(JobBooked).within(7d).at(Inbound.where(urgent==true))".into();
@@ -1187,6 +1347,98 @@ pub(crate) mod tests {
         let mut bad = asg_spec();
         bad.acts[0].name = "measure_alert".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn target_only_is_omitted_unset_and_roundtrips() {
+        let base = asg_spec();
+        let id = base.version_id();
+        assert!(!base.to_json().contains("target_only"));
+        let mut s = asg_spec();
+        s.events.fields[1].target_only = Some(true);
+        s.validate().unwrap();
+        let json = s.to_json();
+        assert!(json.contains("\"target_only\":true"), "{json}");
+        assert_ne!(s.version_id(), id);
+        assert_eq!(ProjectSpec::from_json(&json).unwrap(), s);
+        assert!(s.events.fields[1].is_target() && !s.events.fields[0].is_target());
+        s.events.fields[1].target_only = Some(false);
+        assert!(s.validate().unwrap_err().message.contains("omit"));
+    }
+
+    #[test]
+    fn obs_mask_zeroes_targets_everywhere_and_choices_on_decisions() {
+        let mut s = asg_spec();
+        // No targets, act mask off: nothing changes.
+        let x0 = [1.0f32, 2.0, 3.0];
+        let mut x = x0;
+        s.obs_mask().apply(&mut x, 1, false, false);
+        assert_eq!(x, x0);
+        // The act's choice (`channel`, slots 0..2) only on its decision kind, entity events,
+        // with the act mask.
+        let m = s.obs_mask();
+        assert_eq!(m.decision[1], vec![0..2]);
+        assert!(m.targets.is_empty() && !m.is_empty());
+        for (kind, global, act_mask, want) in [
+            (1, false, true, [0.0, 0.0, 3.0]),
+            (1, true, true, x0),
+            (1, false, false, x0),
+            (0, false, true, x0),
+        ] {
+            let mut x = x0;
+            m.apply(&mut x, kind, global, act_mask);
+            assert_eq!(x, want, "kind {kind} global {global} act_mask {act_mask}");
+        }
+        // A target (`amount`, slot 2): every kind, entity or global, with or without act mask.
+        s.events.fields[1].target_only = Some(true);
+        let m = s.obs_mask();
+        assert_eq!(m.targets, vec![2..3]);
+        for kind in 0..5 {
+            for global in [false, true] {
+                let mut x = x0;
+                m.apply(&mut x, kind, global, false);
+                assert_eq!(x, [1.0, 2.0, 0.0]);
+            }
+        }
+        // Short buffers and unknown kinds are fine.
+        let mut short = [5.0f32];
+        m.apply(&mut short, 99, false, true);
+        assert_eq!(short, [5.0]);
+    }
+
+    #[test]
+    fn target_warnings_name_unmarked_label_fields() {
+        assert_eq!(snake_case("BothAi"), "both_ai");
+        assert_eq!(snake_case("Efficiency70"), "efficiency70");
+        let f = |name: &str, slot| FieldSpec {
+            name: name.into(),
+            ty: FieldType::Number,
+            slot,
+            width: 1,
+            variants: Vec::new(),
+            target_only: None,
+        };
+        let mut s = asg_spec();
+        assert!(s.target_warnings().is_empty());
+        s.events.fields.push(f("prop", 3));
+        s.events.fields.push(f("p_sms", 4));
+        s.events.obs_dim = 5;
+        s.acts[0].propensity = Some("prop".into());
+        s.validate().unwrap();
+        let w = s.target_warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].contains("`prop`") && w[0].contains("propensity"),
+            "{w:?}"
+        );
+        assert!(
+            w[1].contains("`p_sms`") && w[1].contains("logged policy"),
+            "{w:?}"
+        );
+        for x in &mut s.events.fields[3..] {
+            x.target_only = Some(true);
+        }
+        assert!(s.target_warnings().is_empty());
     }
 
     #[test]
@@ -1300,6 +1552,7 @@ pub(crate) mod tests {
             slot: 3,
             width: 1,
             variants: Vec::new(),
+            target_only: None,
         });
         b.ranks[0].chosen = Some("taken".into());
         b.ranks[0].propensity = Some("amount".into());

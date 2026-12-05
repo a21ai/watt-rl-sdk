@@ -27,15 +27,18 @@
 //!   every head still reads the entity state;
 //! - act mask (`act_mask = "decision"`): on an entity event of an act's decision kind, that
 //!   act's own choice slots are zeroed before anything reads the features.
+//!
+//! Target-only fields (`#[watt(target)]`, `FieldSpec::target_only`) are never inputs: their
+//! slots are zeroed on every event (entity and global, any champion) before anything reads
+//! the features, by the spec's [`ObsMask`], the same mask `watt-train` applies.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use watt_train_schema::export as key;
 use watt_train_schema::outcome::{Query, ValueType};
-use watt_train_schema::spec::{FieldType, ProjectSpec};
+use watt_train_schema::spec::{ObsMask, ProjectSpec};
 
 use crate::deltanet::split_safetensors;
 use crate::event::Event;
@@ -317,7 +320,7 @@ struct Champion {
     qv: bool,
     /// `memory = "hier"`: the group / global tiers.
     hier: Option<Hier>,
-    /// `act_mask = "decision"`: zero [`Mind::masks`] on entity events.
+    /// `act_mask = "decision"`: zero [`ObsMask::decision`] on entity events.
     act_mask: bool,
 }
 
@@ -595,9 +598,9 @@ pub struct Mind {
     heads: Vec<HeadMeta>,
     obs_dim: usize,
     emb_dim: usize,
-    /// Per event kind: the feature slots of every act deciding at that kind (its `field` or
-    /// factor fields), zeroed when the champion has `act_mask = "decision"`.
-    masks: Vec<Vec<Range<usize>>>,
+    /// The spec's model-input mask: target-only slots always, plus per kind the choice slots
+    /// of every act deciding at it when the champion has `act_mask = "decision"`.
+    mask: ObsMask,
     champion: RwLock<Arc<Champion>>,
     shards: Vec<Mutex<Shard>>,
     /// Group tier states (built only for a `memory = "hier"` champion).
@@ -649,19 +652,7 @@ impl Mind {
             });
         }
         let obs_dim = spec.events.obs_dim as usize;
-        let ev = &spec.events;
-        let mut masks = vec![Vec::new(); ev.kinds.len()];
-        for a in &spec.acts {
-            let Some(k) = ev.kinds.iter().position(|x| *x == a.kind) else {
-                continue;
-            };
-            let names: Vec<&str> = a.factors.iter().map(|f| f.field.as_str()).collect();
-            masks[k].extend(ev.fields.iter().filter_map(|f| {
-                let own = f.name == a.field || names.contains(&f.name.as_str());
-                let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
-                (own && f.ty != FieldType::Text).then(|| lo.min(obs_dim)..hi.min(obs_dim))
-            }));
-        }
+        let mask = spec.obs_mask();
         let mut first = Self::build(&heads, champion, obs_dim, None)?;
         first.generation = 1;
         let cap = max_entities.div_ceil(SHARDS).max(1);
@@ -669,7 +660,7 @@ impl Mind {
             heads,
             obs_dim,
             emb_dim: spec.events.emb_dim as usize,
-            masks,
+            mask,
             champion: RwLock::new(Arc::new(first)),
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
             groups: (0..SHARDS)
@@ -910,11 +901,7 @@ impl Mind {
         } = io;
         let n = E::OBS_DIM.min(obs.len());
         e.encode(&mut obs[..n]);
-        if ch.act_mask {
-            for r in self.masks.get(usize::from(e.kind())).into_iter().flatten() {
-                obs[r.clone()].fill(0.0);
-            }
-        }
+        self.mask.apply(obs, e.kind(), false, ch.act_mask);
         emb.clear();
         let scale = e.text().map(|(scale, q)| {
             emb.extend(q.iter().map(|b| b.to_le_bytes()[0]));
@@ -1033,7 +1020,9 @@ impl Mind {
         let ts = e.ts_ms();
         let dt = gl.last_ts.map_or(0.0, |p| gap_s(p, ts));
         gl.last_ts = Some(ts);
-        e.encode(&mut gl.x[..E::OBS_DIM.min(h.aug.obs)]);
+        let n = E::OBS_DIM.min(h.aug.obs);
+        e.encode(&mut gl.x[..n]);
+        self.mask.apply(&mut gl.x[..n], e.kind(), true, ch.act_mask);
         h.aug.write_tail(&mut gl.x, e.kind(), 0, dt, e.text());
         gl.step(t, GLOBAL_KEY);
         Ok(())

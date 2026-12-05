@@ -8,6 +8,9 @@
 //! - `#[watt(entity)]`, `#[watt(ts)]`, `#[watt(kind)]` → the recurrence unit, the timestamp
 //!   and the event kind (a `Category`).
 //! - `#[watt(group)]` → the event's parent unit (an integer or string id, or `Option` of one).
+//! - `#[watt(target)]` on a number/bool/category field → encoded into its slot and written to
+//!   the tape like any field (labels, propensities, rank `chosen`, teachers read it), but never
+//!   a model input: `FieldSpec::target_only`, zeroed by `ObsMask` in training and in `Mind`.
 //!
 //! `encode` writes into a caller slot with 0 allocations; the same code feeds the tape
 //! (`Project::sync`) and the runtime (`Mind::observe`).
@@ -245,6 +248,9 @@ pub struct FieldDesc {
     pub ty: FieldType,
     pub width: usize,
     pub variants: fn() -> &'static [&'static str],
+    /// `#[watt(target)]`: written to the tape, never a model input
+    /// ([`FieldSpec::target_only`], zeroed by [`watt_train_schema::spec::ObsMask`]).
+    pub target: bool,
 }
 
 /// The spec's event schema of `E` (`emb_dim` from the data's embeddings).
@@ -269,6 +275,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
             slot,
             width: f.width as u32,
             variants: (f.variants)().iter().map(|s| (*s).to_string()).collect(),
+            target_only: f.target.then_some(true),
         });
         slot += f.width as u32;
     }
@@ -279,6 +286,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
             slot: 0,
             width: emb_dim as u32,
             variants: Vec::new(),
+            target_only: None,
         });
     }
     EventSchema {
@@ -546,12 +554,14 @@ pub(crate) mod tests {
                 ty: <f32 as EventField>::TYPE,
                 width: <f32 as EventField>::WIDTH,
                 variants: <f32 as EventField>::variants,
+                target: false,
             },
             FieldDesc {
                 name: "channel",
                 ty: FieldType::Category,
                 width: 2,
                 variants: || Channel::VARIANTS,
+                target: false,
             },
         ];
         const KINDS: &'static [&'static str] = Kind::VARIANTS;

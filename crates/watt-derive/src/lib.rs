@@ -12,6 +12,7 @@
 //!     channel: Channel,                  // category → one-hot
 //!     #[watt(text)]   emb: &'a [i8],     // precomputed embedding
 //!     #[watt(group)]  channel_id: u64,   // parent unit: shared memory, candidate sets
+//!     #[watt(target)] p_live: f32,       // on the tape (labels read it), never a model input
 //!     #[watt(skip)]   note: String,      // not part of the model input
 //! }
 //! ```
@@ -200,7 +201,7 @@ pub fn derive_event(input: TokenStream) -> TokenStream {
 fn event(input: TokenStream) -> Result<TokenStream, String> {
     let h = header(input, "struct")?;
     let (mut entity, mut ts, mut kind, mut text, mut group) = (None, None, None, None, None);
-    let mut slot: Vec<(String, String)> = Vec::new();
+    let mut slot: Vec<(String, String, bool)> = Vec::new();
     for field in split_commas(&h.body) {
         let mut i = 0usize;
         let flags = attrs(&field, &mut i);
@@ -219,8 +220,8 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
             _ => return Err(format!("field `{name}`: one #[watt(..)] role at most")),
         };
         let target = match role {
-            None => {
-                slot.push((name, ty));
+            None | Some("target") => {
+                slot.push((name, ty, role.is_some()));
                 continue;
             }
             Some("skip") => continue,
@@ -231,7 +232,7 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
             Some("group") => &mut group,
             Some(other) => {
                 return Err(format!(
-                    "field `{name}`: unknown #[watt({other})] (entity, ts, kind, text, group, skip)"
+                    "field `{name}`: unknown #[watt({other})] (entity, ts, kind, text, group, target, skip)"
                 ))
             }
         };
@@ -249,14 +250,14 @@ fn event(input: TokenStream) -> Result<TokenStream, String> {
     let field = |t: &str| format!("<{t} as {P}::EventField>");
     let widths: Vec<String> = slot
         .iter()
-        .map(|(_, t)| format!("{}::WIDTH", field(t)))
+        .map(|(_, t, _)| format!("{}::WIDTH", field(t)))
         .collect();
     let mut descs = String::new();
     let mut encode = String::new();
-    for (k, (n, t)) in slot.iter().enumerate() {
+    for (k, (n, t, target)) in slot.iter().enumerate() {
         let f = field(t);
         descs.push_str(&format!(
-            "{P}::FieldDesc {{ name: {n:?}, ty: {f}::TYPE, width: {f}::WIDTH, variants: {f}::variants }},"
+            "{P}::FieldDesc {{ name: {n:?}, ty: {f}::TYPE, width: {f}::WIDTH, variants: {f}::variants, target: {target} }},"
         ));
         let off = if k == 0 {
             String::new()

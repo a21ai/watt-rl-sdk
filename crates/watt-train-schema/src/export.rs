@@ -44,6 +44,12 @@
 //!   slots (its `field`, or every factor field) in the event features before anything reads
 //!   them (entity encoder, event tokens, the tier input). Other fields are untouched. Absent:
 //!   no mask; any other value is rejected.
+//! - **Target-only fields** (spec-wide, not metadata): every field with `target_only`
+//!   (`#[watt(target)]`: the live policy's logged `p_<choice>`, propensities, `chosen`, ...) is
+//!   zeroed on every event, entity and global, of every kind, before anything reads the
+//!   features. Train with the same mask: build `ProjectSpec::obs_mask()` once and call
+//!   `ObsMask::apply(features, stream_id, global, act_mask)` on each record's features
+//!   (the labels still read the unmasked tape).
 //! - **Retired:** per-head `scope.{k}` ([`RETIRED_SCOPE`]); `ActDef.scope` names only the stream
 //!   the reward query reads. `Mind` rejects a champion carrying it.
 

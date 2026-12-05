@@ -181,29 +181,50 @@ pub struct FleetEvent {
     pub job_usd: Option<f32>,
     // Decisions: the applied choice (`applied = false` when a shield vetoed the pick), the
     // logging policy's probability of it, and (on a `JobOffer`) whether it was the one handed.
+    // `#[watt(target)]`: logged facts of the live policy are labels (act teacher, IPS
+    // propensity, rank `chosen`), on the tape but never model inputs (a model deciding at serve
+    // time has none of them).
     pub role: Option<Role>,
     pub profile: Option<Profile>,
+    #[watt(target)]
     pub applied: Option<bool>,
+    #[watt(target)]
     pub chosen: Option<bool>,
+    #[watt(target)]
     pub propensity: Option<f32>,
     // The current live model's logged outputs (facts, not heuristics): its pick (before
     // shields) and `p_<choice>` per choice (snake_case of the variant, in choice order; the
     // probability trailer). Roles on a `RoleStep`; profiles on an `AgentStep`, where `profile`
     // is the applied one and `propensity` the live model's probability of it.
+    #[watt(target)]
     pub live_role: Option<Role>,
+    #[watt(target)]
     pub p_mine: Option<f32>,
+    #[watt(target)]
     pub p_embed: Option<f32>,
+    #[watt(target)]
     pub p_decide: Option<f32>,
+    #[watt(target)]
     pub p_both_ai: Option<f32>,
+    #[watt(target)]
     pub p_sandbox: Option<f32>,
+    #[watt(target)]
     pub live_profile: Option<Profile>,
+    #[watt(target)]
     pub p_full_mine: Option<f32>,
+    #[watt(target)]
     pub p_balanced: Option<f32>,
+    #[watt(target)]
     pub p_serve_first: Option<f32>,
+    #[watt(target)]
     pub p_efficiency70: Option<f32>,
+    #[watt(target)]
     pub p_stealth35: Option<f32>,
+    #[watt(target)]
     pub p_battery_eco: Option<f32>,
+    #[watt(target)]
     pub p_autonomous_disconnect: Option<f32>,
+    #[watt(target)]
     pub p_emergency_shed: Option<f32>,
     // Fleet tick (global): raw counts and money.
     pub online_nodes: Option<f32>,

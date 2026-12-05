@@ -1095,6 +1095,7 @@ mod tests {
             slot: 3,
             width: 1,
             variants: Vec::new(),
+            target_only: None,
         });
         s.events.obs_dim = 4;
         s.ranks.push(RankDef {
