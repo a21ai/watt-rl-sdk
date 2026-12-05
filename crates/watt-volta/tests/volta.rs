@@ -104,8 +104,17 @@ fn spec_is_pinned_and_spec_json_current() {
     // relevance moving from `job_usd` to completion (`job_ok`: one unit for every job); then
     // from eabab99dd13a68d0 by the shared FleetEvent's dollar fields (`revenue_usd`,
     // `energy_usd`, `serve_revenue_usd`); then from 9637b130efff3573 by its raw GPU and job
-    // size facts (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`).
-    assert_eq!(spec.version_id(), "91293652ed96e814");
+    // size facts (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`);
+    // then from 91293652ed96e814 by `reason_class` becoming `#[watt(target)]` (a
+    // pattern-matched class: on the tape for the readout, no model input column).
+    assert_eq!(spec.version_id(), "a04f2262b947bf84");
+    let reason = spec.events.fields.iter().find(|f| f.name == "reason_class");
+    assert!(reason.unwrap().is_target());
+    assert!(spec
+        .input_schema()
+        .fields
+        .iter()
+        .all(|f| f.name != "reason_class"));
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     let file = include_str!("../spec.json");
     assert_eq!(

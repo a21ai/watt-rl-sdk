@@ -64,9 +64,17 @@ fn builds_and_every_head_labels() {
     // shared FleetEvent's placement fields (`native`, `arch`, `serving`, `reason_class`); then
     // from b00bc66b77daff55 by its dollar fields (`revenue_usd`, `energy_usd`,
     // `serve_revenue_usd`); then from c9140b0d3205ac5c by its raw GPU and job size facts
-    // (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`). Heads
-    // unchanged.
-    assert_eq!(spec.version_id(), "e6a95294a3d732c1");
+    // (`hidden`, `layers`, `params`, `gpu_vram_mb`, `display`, `unified_memory`); then from
+    // e6a95294a3d732c1 by `reason_class` becoming `#[watt(target)]` (a pattern-matched class,
+    // no model input column). Heads unchanged.
+    assert_eq!(spec.version_id(), "e03c706aeb629621");
+    let reason = spec.events.fields.iter().find(|f| f.name == "reason_class");
+    assert!(reason.unwrap().is_target());
+    assert!(spec
+        .input_schema()
+        .fields
+        .iter()
+        .all(|f| f.name != "reason_class"));
     assert_eq!(spec.target_warnings(), Vec::<String>::new());
     for h in watt::label_summary(&spec, &ev, tape.last_ts_ms).unwrap() {
         assert!(h.labelled > 0 && h.warning.is_none(), "{h:?}");
@@ -132,7 +140,7 @@ fn local_from_jsonl_rows_labels_every_head() {
     let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
     assert_eq!(
         out,
-        format!("{} records, spec e6a95294a3d732c1", tape().len())
+        format!("{} records, spec e03c706aeb629621", tape().len())
     );
     assert!(dir.join("tape/spec.json").exists());
     let _ = std::fs::remove_dir_all(&dir);

@@ -64,7 +64,8 @@
 //!   that ran it (`"pair":"j1@n1"`, same `ts_ms` and fields), because a query reads one
 //!   entity's own stream: the pair's `JobHanded`/`JobOffer` see the end only on the pair.
 //!   Both carry `end` ([`End`]), `reason_class` ([`ReasonClass`], the failure's class from the
-//!   raw end reason), `run_ms`, `wait_ms` and `job_usd` (paid jobs).
+//!   raw end reason: a target for the readout, not a model input), `run_ms`, `wait_ms` and
+//!   `job_usd` (paid jobs).
 
 mod jsonl;
 pub use jsonl::load_jsonl;
@@ -250,7 +251,11 @@ pub struct FleetEvent {
     pub unified_memory: Option<bool>,
     /// The node is serving traffic (on a `JobOffer`: the offered node's state).
     pub serving: Option<bool>,
-    /// The class of the end reason (on a `JobEnded`).
+    /// The class of the end reason (on a `JobEnded`): a pattern match over the reason text
+    /// (`classify_failure`), kept for the human readout and as a label, never a model input
+    /// (`#[watt(target)]`). The raw reason would reach a model only as a `#[watt(text)]`
+    /// embedding Mission Control computes (rows sync text as precomputed `i8`).
+    #[watt(target)]
     pub reason_class: Option<ReasonClass>,
     // Decisions: the applied choice (`applied = false` when a shield vetoed the pick), the
     // logging policy's probability of it, and (on a `JobOffer`) whether it was the one handed.
