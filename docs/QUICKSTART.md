@@ -346,7 +346,7 @@ key and `WATT_BASE_URL`.
 watt-rl init <project> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a new project: events, one outcome, a sample, a label test
 watt-rl data --tape <dir> --spec <spec.json>
-    events, entities, days, dupes, per-kind counts, schema hash
+    events, entities, days, dupes, per-kind counts, schema hash; spread: per numeric label (as relabel computes it) and number field n, min/p1/p50/p99/max, the 5 rows farthest from p50 (entity, ts_ms, value), dominance (the share of the total |value| on the largest row; act rewards: the top 0.1% of rows) and extreme (max - p99 or p1 - min > (p99 - p1) * ln n)
 watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']
     one entity's events with every head's label; --list: entity ids and event counts; --outcome/--reward: label under that edit of the spec (as try, locally)
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'

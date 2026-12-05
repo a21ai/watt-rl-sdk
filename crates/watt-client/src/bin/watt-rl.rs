@@ -29,7 +29,7 @@ use watt_rl_sdk::wire::{
 /// `(command, usage, what it does)`: `watt-rl <command> --help` prints one, `watt-rl --help` all.
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("init", "<project> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a new project: events, one outcome, a sample, a label test"),
-    ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash"),
+    ("data", "--tape <dir> --spec <spec.json>", "events, entities, days, dupes, per-kind counts, schema hash; spread: per numeric label (as relabel computes it) and number field n, min/p1/p50/p99/max, the 5 rows farthest from p50 (entity, ts_ms, value), dominance (the share of the total |value| on the largest row; act rewards: the top 0.1% of rows) and extreme (max - p99 or p1 - min > (p99 - p1) * ln n)"),
     ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']", "one entity's events with every head's label; --list: entity ids and event counts; --outcome/--reward: label under that edit of the spec (as try, locally)"),
     ("outcome", "try --tape <dir> --spec <spec.json> '<query>'", "label coverage and mean of an outcome query"),
     ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)"),
@@ -400,6 +400,7 @@ fn render(cmd: &str, out: &str) -> String {
                 trainer_text(t, true, &mut s);
             }
         }
+        "data" => data_text(&v, &mut s),
         "train" => train_text(&v, &mut s),
         "try" => try_text(&v, &mut s),
         "audit" => audit_text(&v, &mut s),
@@ -426,6 +427,64 @@ fn render(cmd: &str, out: &str) -> String {
         _ => text(&v, 0, &mut s),
     }
     s
+}
+
+/// `data`: its counts, then a table of the label and field spreads, a line per `extreme` one.
+fn data_text(v: &Value, out: &mut String) {
+    if let Value::Obj(f) = v {
+        text(
+            &Value::Obj(f.iter().filter(|(k, _)| k != "spread").cloned().collect()),
+            0,
+            out,
+        );
+    }
+    let rows = arr(v, "spread");
+    let keys = [
+        "name",
+        "source",
+        "n",
+        "min",
+        "p1",
+        "p50",
+        "p99",
+        "max",
+        "dominance",
+    ];
+    let top = |r: &Value| {
+        let t = arr(r, "top").first();
+        t.map_or(String::new(), |t| {
+            format!(
+                "{} @ {} = {}",
+                sv(t, "entity", ""),
+                sv(t, "ts_ms", ""),
+                sv(t, "value", "")
+            )
+        })
+    };
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| keys.iter().map(|k| sv(r, k, "")).chain([top(r)]).collect())
+        .collect();
+    grid(
+        &[&keys[..], &["top (entity @ ts_ms = value)"]].concat(),
+        &cells,
+        0,
+        out,
+    );
+    for r in rows.iter().filter(|r| sv(r, "extreme", "") == "true") {
+        let _ = writeln!(
+            out,
+            "extreme: {} {}: max {} / min {} beyond p1..p99 {}..{} by more than (p99 - p1) * ln n (n {}); top row {}",
+            sv(r, "source", ""),
+            sv(r, "name", ""),
+            sv(r, "max", ""),
+            sv(r, "min", ""),
+            sv(r, "p1", ""),
+            sv(r, "p99", ""),
+            sv(r, "n", ""),
+            top(r)
+        );
+    }
 }
 
 /// The project whose heads the planner gate compares: the Meta model's (`watt-meta`).
@@ -2722,14 +2781,111 @@ fn data(args: &[String]) -> Result<String, String> {
             .map(|(k, c)| format!("{}:{c}", js(k))),
     );
     Ok(format!(
-        "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{counts},\"schema_hash\":{}}}",
+        "{{\"events\":{},\"entities\":{},\"days\":{},\"day_gaps\":{gaps},\"dupes\":{},\"tape_end_ms\":{},\"per_kind\":{counts},\"schema_hash\":{},\"spread\":{}}}",
         t.recs.len(),
         t.entities.len(),
         days.len(),
         dupes,
         t.end_ms,
-        js(&t.spec.spec.events.schema_hash)
+        js(&t.spec.spec.events.schema_hash),
+        json_list(spreads(&t))
     ))
+}
+
+/// The `p`th percentile (0..=100) of sorted `xs`, linearly interpolated; 0 for none.
+fn percentile(xs: &[f64], p: f64) -> f64 {
+    let at = p / 100.0 * (xs.len().saturating_sub(1)) as f64;
+    let (i, j) = (at.floor() as usize, at.ceil() as usize);
+    xs.get(i)
+        .zip(xs.get(j))
+        .map_or(0.0, |(a, b)| a + (b - a) * (at - at.floor()))
+}
+
+/// `data`'s spread of one label or number field over its `(entity, ts_ms, value)` rows: n,
+/// min/p1/p50/p99/max, the 5 rows farthest from p50, `dominance` (the share of the total |value|
+/// the largest `top` rows carry) and `extreme`: max − p99 or p1 − min above (p99 − p1) * ln n.
+fn spread(name: &str, source: &str, mut rows: Vec<(u32, i64, f64)>, top: usize) -> String {
+    rows.retain(|r| r.2.is_finite());
+    let mut xs: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    xs.sort_by(f64::total_cmp);
+    let n = xs.len();
+    let [min, p1, p50, p99, max] = [0.0, 1.0, 50.0, 99.0, 100.0].map(|p| percentile(&xs, p));
+    let mut abs: Vec<f64> = xs.iter().map(|x| x.abs()).collect();
+    abs.sort_by(|a, b| b.total_cmp(a));
+    let total: f64 = abs.iter().sum();
+    let dominance = if total > 0.0 {
+        abs.iter().take(top).sum::<f64>() / total
+    } else {
+        0.0
+    };
+    let lim = (p99 - p1) * (n as f64).ln();
+    let extreme = n > 0 && (max - p99 > lim || p1 - min > lim);
+    rows.sort_by(|a, b| (b.2 - p50).abs().total_cmp(&(a.2 - p50).abs()));
+    let top_rows = rows
+        .iter()
+        .take(5)
+        .map(|(e, ts, v)| format!("{{\"entity\":{e},\"ts_ms\":{ts},\"value\":{}}}", num(*v)));
+    let [min, p1, p50, p99, max, dominance] = [min, p1, p50, p99, max, dominance].map(num);
+    format!(
+        "{{\"name\":{},\"source\":\"{source}\",\"n\":{n},\"min\":{min},\"p1\":{p1},\"p50\":{p50},\"p99\":{p99},\"max\":{max},\"dominance\":{dominance},\"dominance_rows\":{},\"extreme\":{extreme},\"top\":{}}}",
+        js(name),
+        top.min(n),
+        json_list(top_rows)
+    )
+}
+
+/// Every numeric label (as `relabel` computes it; act rewards' dominance over the top 0.1% of
+/// rows) and number field's [`spread`].
+fn spreads(t: &Tape) -> Vec<String> {
+    let at = |i: usize, v: f32| (t.recs[i].tenant, t.recs[i].ts, f64::from(v));
+    let labels = t.spec.tape_labels(&tape_events(t), t.end_ms);
+    let (spec, types) = (&t.spec.spec, t.spec.outcome_types());
+    let acts = t.recs.len().div_ceil(1000).max(1);
+    let mut out = Vec::new();
+    for (k, (name, l)) in spec.head_names().iter().zip(&labels).enumerate() {
+        let one = |v: Option<f32>, i| v.map(|v| at(i, v));
+        let (source, top, rows): (_, _, Vec<_>) = match l {
+            HeadLabels::Outcome(v) if types.get(k) != Some(&ValueType::Bool) => (
+                "outcome",
+                1,
+                v.iter()
+                    .enumerate()
+                    .filter_map(|(i, x)| one(*x, i))
+                    .collect(),
+            ),
+            HeadLabels::Act(v) => {
+                let r = v
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| one(a.map(|a| a.reward), i));
+                ("reward", acts, r.collect())
+            }
+            HeadLabels::FactoredAct(v) => {
+                let r = v.iter().enumerate();
+                (
+                    "reward",
+                    acts,
+                    r.filter_map(|(i, a)| one(a.as_ref().map(|a| a.reward), i))
+                        .collect(),
+                )
+            }
+            _ => continue,
+        };
+        out.push(spread(name, source, rows, top));
+    }
+    for f in spec
+        .events
+        .fields
+        .iter()
+        .filter(|f| f.ty == FieldType::Number)
+    {
+        let rows = t.recs.iter().filter_map(|r| {
+            let v = slot(&spec.events, r).number(&f.name)?;
+            Some((r.tenant, r.ts, v))
+        });
+        out.push(spread(&f.name, "field", rows.collect(), 1));
+    }
+    out
 }
 
 /// An act label's choice names (one per factor for a factored act).
@@ -4492,13 +4648,7 @@ fn tape_map(args: &[String]) -> Result<String, String> {
             Ok(true)
         })?;
         xs.sort_by(f64::total_cmp);
-        let pct = |p: f64| {
-            let at = p / 100.0 * (xs.len().saturating_sub(1)) as f64;
-            let (i, j) = (at.floor() as usize, at.ceil() as usize);
-            xs.get(i)
-                .zip(xs.get(j))
-                .map_or(0.0, |(a, b)| a + (b - a) * (at - at.floor()))
-        };
+        let pct = |p| percentile(&xs, p);
         ops[k].kind = MapKind::Winsorize(p_lo, p_hi, Some((pct(p_lo), pct(p_hi))));
     }
     let files = tape_files(&dir)?;

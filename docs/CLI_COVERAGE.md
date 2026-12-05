@@ -23,6 +23,7 @@ takes `--json`.
 | Action | Command | Mark |
 |---|---|---|
 | Inspect: volume, entities, days, gaps, duplicates, per-kind counts, schema hash | `watt-rl data --tape tape --spec tape/spec.json` | CLI |
+| Label and number-field outliers before training: per numeric label (relabel's) and number field n, min/p1/p50/p99/max, the 5 most extreme rows (entity, ts_ms, value), dominance (largest row's share of total \|value\|; act rewards: top 0.1% of rows), `extreme` when max − p99 or p1 − min > (p99 − p1)·ln n | `watt-rl data --tape tape --spec tape/spec.json` (`spread`) | CLI |
 | Inspect one entity, with every head's label per event | `watt-rl timeline --tape tape --spec tape/spec.json 42` (`--list`: ids and counts) | CLI |
 | Inspect decoded records and the feature slot | `watt-rl export --tape tape --spec tape/spec.json --sample 50` | CLI |
 | Sample | `export --sample N` (evenly spaced records, JSON); a sampled tape: `watt-rl tape filter --tape tape --spec tape/spec.json --out small --sample 50 --seed 1` (or `--fraction 0.1`; whole entities) | CLI |

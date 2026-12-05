@@ -402,6 +402,11 @@ mod cli {
     /// `spec.json` + a one-shard tape: 4 entities, an event every 6h for 20 days, cycling
     /// Inbound, Outbound, Inbound, JobBooked.
     fn fixture(tag: &str) -> PathBuf {
+        fixture_amounts(tag, |i| (i % 7) as f32)
+    }
+
+    /// [`fixture`] with record `i`'s `amount` from `amount(i)`.
+    fn fixture_amounts(tag: &str, amount: impl Fn(i64) -> f32) -> PathBuf {
         let dir = tmp(&format!("cli_{tag}"));
         std::fs::write(dir.join("spec.json"), spec().to_json()).unwrap();
         let tape = dir.join("tape");
@@ -413,7 +418,7 @@ mod cli {
             let entity = (i % 4) as u64 + 1;
             let ts = 1_764_547_200_000 + (i / 4) * (DAY / 4) + (i % 4);
             let kind = [0u16, 1, 0, 2][((i / 4) % 4) as usize];
-            let amount = (i % 7) as f32;
+            let amount = amount(i);
             let sms = (i / 4) % 2 == 0;
             let features = [
                 watt_rl_sdk::event::symlog(f64::from(amount)),
@@ -3298,6 +3303,62 @@ mod cli {
         // Episodes longer than max_steps are cut.
         let cut = watt_client::sim::rollout(&mut Toy { t: 0, len: 50 }, &[2], 3, 5, 1);
         assert_eq!((cut.cut, cut.lengths[0]), (3, 5));
+    }
+
+    /// `data`'s spread names an injected 1e9 `amount` (and the act reward summing it) at the top
+    /// of its extremes, with dominance ~1 and `extreme`; a clean tape has neither.
+    #[test]
+    fn data_spread_names_an_injected_outlier() {
+        let spread = |d: &PathBuf| {
+            let (tape, spec) = paths(d);
+            let edit = "reply=value(amount).sum().within(1d)";
+            let args = ["data", "--tape", &tape, "--spec", &spec, "--reward", edit];
+            let (ok, out, err) = cli(&[&args[..], &["--json"]].concat(), &[]);
+            assert!(ok, "{err}");
+            let (ok, text, _) = cli(&args, &[]);
+            assert!(ok && text.contains("dominance"), "{text}");
+            let v = parse(&out).unwrap();
+            let rows = arr(get(&v, "spread")).to_vec();
+            let row = |name: &str| {
+                rows.iter()
+                    .find(|r| s(get(r, "name")) == name)
+                    .unwrap()
+                    .clone()
+            };
+            (row("amount"), row("reply"), rows, text)
+        };
+        // Record 101: entity 2 (`101 % 4 + 1`), an Outbound, ts base + 25 quarter-days + 1.
+        let d = fixture_amounts("spread_bad", |i| {
+            if i == 101 {
+                1e9
+            } else {
+                0.003 * (i % 5) as f32
+            }
+        });
+        let (amount, reply, _, text) = spread(&d);
+        let top = &arr(get(&amount, "top"))[0];
+        let tenant = f64::from(watt_rl_sdk::mind::tenant_id(2));
+        let ts = (1_764_547_200_000 + 25 * (DAY / 4) + 1) as f64;
+        assert_eq!((n(get(top, "entity")), n(get(top, "ts_ms"))), (tenant, ts));
+        assert!(n(get(top, "value")) > 9.9e8 && n(get(&amount, "n")) == 320.0);
+        assert!(n(get(&amount, "dominance")) > 0.999, "{amount:?}");
+        assert!(matches!(get(&amount, "extreme"), Value::Bool(true)));
+        assert_eq!(s(get(&reply, "source")), "reward");
+        assert!(n(get(&arr(get(&reply, "top"))[0], "value")) > 9.9e8);
+        // 76 reward rows: p99 interpolates toward the spike, so no flag there; dominance shows it.
+        assert!(n(get(&reply, "dominance")) > 0.999, "{reply:?}");
+        assert!(
+            text.contains("extreme: field amount") && !text.contains("extreme: reward"),
+            "{text}"
+        );
+        let (amount, _, rows, text) = spread(&fixture("spread_clean"));
+        assert!(n(get(&amount, "dominance")) < 0.01, "{amount:?}");
+        assert!(
+            rows.iter()
+                .all(|r| matches!(get(r, "extreme"), Value::Bool(false))),
+            "{rows:?}"
+        );
+        assert!(!text.contains("extreme:"), "{text}");
     }
 
     #[test]
