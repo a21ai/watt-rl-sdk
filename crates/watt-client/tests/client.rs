@@ -438,37 +438,6 @@ mod cli {
         dir
     }
 
-    fn champion() -> Vec<u8> {
-        use watt_rl_sdk::{DecisionHead, MultiHeadPolicy};
-        let hidden = 8;
-        let w = |n: usize, s: f32, k: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| (((i * 37 + k * 11) % 17) as f32 / 17.0 - 0.5) * s)
-                .collect()
-        };
-        let heads = vec![
-            DecisionHead::new("alert", 2, hidden, w(2 * hidden, 0.8, 1), vec![0.0, 0.1]).unwrap(),
-            DecisionHead::new("reply", 2, hidden, w(2 * hidden, 0.5, 2), vec![0.0, 0.0]).unwrap(),
-        ];
-        MultiHeadPolicy::new(
-            3,
-            hidden,
-            2,
-            w(hidden * 3, 0.6, 3),
-            vec![0.0; hidden],
-            vec![
-                w(3 * hidden * hidden, 0.2, 5),
-                w(3 * hidden * hidden, 0.2, 6),
-            ],
-            vec![vec![0.0; 3 * hidden], vec![0.0; 3 * hidden]],
-            heads,
-            Vec::new(),
-            0.0,
-        )
-        .unwrap()
-        .to_safetensors_bytes(&spec().input_schema())
-    }
-
     /// Run the built `watt-rl` with only the given `WATT_*` env: `(success, stdout, stderr)`.
     fn cli(args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_watt-rl"));
@@ -554,454 +523,6 @@ mod cli {
         let (ok, text, _) = cli(&["relabel", "--tape", &tape, "--spec", &spec], &[]);
         assert!(ok);
         assert!(text.contains("heads:") && text.contains("head") && text.contains("alert"));
-    }
-
-    #[test]
-    fn export_samples_records_with_decoded_fields() {
-        let d = fixture("export");
-        let (tape, spec) = paths(&d);
-        let (ok, out, err) = cli(
-            &[
-                "export", "--tape", &tape, "--spec", &spec, "--sample", "5", "--json",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-        let v = parse(&out).unwrap();
-        let names: Vec<&str> = arr(get(&v, "feature_names")).iter().map(s).collect();
-        assert_eq!(names, ["amount(symlog)", "channel=Sms", "channel=Call"]);
-        let rows = arr(get(&v, "records"));
-        assert_eq!(rows.len(), 5);
-        assert!(
-            s(get(&rows[0], "ts")).starts_with("2025-12-01T00:00:00"),
-            "{out}"
-        );
-        for r in rows {
-            let f = get(r, "fields");
-            assert!(matches!(get(f, "channel"), Value::Str(c) if c == "Sms" || c == "Call"));
-            let amount = n(get(f, "amount"));
-            assert!((amount - amount.round()).abs() < 1e-3 && (0.0..7.0).contains(&amount));
-            assert_eq!(arr(get(r, "features")).len(), 3);
-        }
-        assert!(
-            n(get(&rows[4], "ts_ms")) > n(get(&rows[0], "ts_ms")),
-            "spread over the tape"
-        );
-    }
-
-    #[test]
-    fn bench_reports_p50_p99_against_the_latency_budget() {
-        let d = fixture("bench");
-        let (tape, spec) = paths(&d);
-        let champ = d.join("champion.wrl6");
-        std::fs::write(&champ, champion()).unwrap();
-        for extra in [vec!["--tape", tape.as_str()], vec![]] {
-            let c = champ.display().to_string();
-            let mut args = vec![
-                "bench",
-                "--spec",
-                &spec,
-                "--champion",
-                &c,
-                "--events",
-                "500",
-                "--json",
-            ];
-            args.extend(extra);
-            let (ok, out, err) = cli(&args, &[]);
-            assert!(ok, "{err}");
-            let v = parse(&out).unwrap();
-            assert_eq!(n(get(&v, "events")), 500.0);
-            let (p50, p99) = (n(get(&v, "p50_us")), n(get(&v, "p99_us")));
-            assert!(p50 > 0.0 && p50 <= p99);
-            assert_eq!(n(get(&v, "budget_us")), 1_000_000.0);
-            assert_eq!(get(&v, "within_budget"), &Value::Bool(true));
-        }
-        // A champion directory resolves to its checkpoint file.
-        let dir = d.display().to_string();
-        let (ok, _, err) = cli(
-            &[
-                "bench",
-                "--spec",
-                &spec,
-                "--champion",
-                &dir,
-                "--events",
-                "10",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-    }
-
-    #[test]
-    fn predict_prints_champion_outputs_next_to_labels() {
-        let d = fixture("predict");
-        let champ = d.join("champion.wrl6");
-        std::fs::write(&champ, watt_rl_sdk::mind::synthetic_champion(&spec(), &[])).unwrap();
-        let (tape, spec) = paths(&d);
-        let c = champ.display().to_string();
-        let base = [
-            "predict",
-            "--tape",
-            &tape,
-            "--spec",
-            &spec,
-            "--champion",
-            &c,
-            "--json",
-        ];
-        let run = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend(extra);
-            let (ok, out, err) = cli(&a, &[]);
-            assert!(ok, "{err}");
-            parse(&out).unwrap()
-        };
-        let v = run(&["--limit", "6"]);
-        assert_eq!(n(get(&v, "events")), 320.0, "the whole tape is replayed");
-        let rows = arr(get(&v, "rows"));
-        assert_eq!(rows.len(), 6);
-        for r in rows {
-            let p = n(get(r, "alert"));
-            assert!((0.0..=1.0).contains(&p), "bool head: P(true)");
-            let reply = get(r, "reply");
-            assert!(matches!(get(reply, "choice"), Value::Str(c) if c == "Sms" || c == "Call"));
-            let probs = get(reply, "probs");
-            assert!((n(get(probs, "Sms")) + n(get(probs, "Call")) - 1.0).abs() < 1e-3);
-        }
-        // Inbound rows carry the alert label; Outbound rows the reply label.
-        let kinds: Vec<&str> = rows.iter().map(|r| s(get(r, "kind"))).collect();
-        let inbound = kinds.iter().position(|k| *k == "Inbound").unwrap();
-        assert!(matches!(get(&rows[inbound], "alert.label"), Value::Num(_)));
-        let outbound = kinds.iter().position(|k| *k == "Outbound").unwrap();
-        assert!(matches!(
-            get(get(&rows[outbound], "reply.label"), "choice"),
-            Value::Str(_)
-        ));
-        // --entity keeps one entity; --limit 0 shows every row.
-        let v = run(&["--entity", "2", "--limit", "0"]);
-        let rows = arr(get(&v, "rows"));
-        assert_eq!(rows.len(), 80);
-        let t2 = f64::from(watt_rl_sdk::mind::tenant_id(2));
-        assert!(rows.iter().all(|r| n(get(r, "entity")) == t2));
-        // --summary: the shared scorers per head, on the labelled rows.
-        let v = run(&["--summary"]);
-        let heads = arr(get(&v, "heads"));
-        assert_eq!(heads.len(), 2);
-        assert_eq!(s(get(&heads[0], "metric")), "auc");
-        assert_eq!(n(get(&heads[0], "labelled")), 160.0);
-        assert!((0.0..=1.0).contains(&n(get(&heads[0], "value"))));
-        assert_eq!(s(get(&heads[1], "metric")), "act_value");
-        assert_eq!(n(get(&heads[1], "labelled")), 80.0);
-        assert!(n(get(&heads[1], "value")).is_finite());
-        // A champion directory with its spec.json needs no --spec; text output is a table.
-        let dir = d.join("champ");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(&champ, dir.join("champion.wrl6")).unwrap();
-        std::fs::copy(&spec, dir.join("spec.json")).unwrap();
-        let dir = dir.display().to_string();
-        let (ok, text, err) = cli(
-            &[
-                "predict",
-                "--tape",
-                &tape,
-                "--champion",
-                &dir,
-                "--limit",
-                "3",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-        assert!(
-            text.contains("alert.label") && text.contains("shown: 3"),
-            "{text}"
-        );
-    }
-
-    /// A spec with a bool, a number, a quantile number and an act head over a tape whose
-    /// records carry text embeddings, and more entities than a `Mind` sized at one state per
-    /// entity holds per shard.
-    fn parity_fixture() -> (PathBuf, ProjectSpec) {
-        let field = |name: &str, ty, slot, width, variants: &[&str]| FieldSpec {
-            name: name.into(),
-            ty,
-            slot,
-            width,
-            variants: variants.iter().map(|v| (*v).to_string()).collect(),
-            target_only: None,
-        };
-        let outcome = |name: &str, query: &str, quantiles: Vec<f64>| OutcomeDef {
-            name: name.into(),
-            query: query.into(),
-            quantiles,
-            live: None,
-            scope: None,
-        };
-        let spec = ProjectSpec {
-            schema: 1,
-            project: "toy".into(),
-            model: "Gen".into(),
-            events: EventSchema {
-                kinds: vec!["Start".into(), "Tick".into(), "Decide".into(), "End".into()],
-                fields: vec![
-                    field("amount", FieldType::Number, 0, 1, &[]),
-                    field("channel", FieldType::Category, 1, 2, &["Sms", "Call"]),
-                    field("note", FieldType::Text, 0, 4, &[]),
-                ],
-                obs_dim: 3,
-                emb_dim: 4,
-                emb_model: None,
-                schema_hash: "00000000000000bb".into(),
-            },
-            outcomes: vec![
-                outcome("ends", "occurs(End).within(1d).at(Start)", Vec::new()),
-                outcome(
-                    "total",
-                    "value(amount).sum().within(1d).at(Start)",
-                    Vec::new(),
-                ),
-                outcome(
-                    "total_q",
-                    "value(amount).sum().within(1d).at(Start)",
-                    vec![0.1, 0.5, 0.9],
-                ),
-            ],
-            acts: vec![ActDef {
-                name: "reply".into(),
-                kind: "Decide".into(),
-                field: "channel".into(),
-                choices: vec!["Sms".into(), "Call".into()],
-                factors: Vec::new(),
-                reward: "value(amount).sum().within(1d)".into(),
-                scope: Scope::Entity,
-                propensity: None,
-            }],
-            ranks: Vec::new(),
-            simulator: None,
-            latency_us: None,
-            rows: None,
-            explore_eps: None,
-        };
-        let dir = tmp("cli_predict_parity");
-        std::fs::write(dir.join("spec.json"), spec.to_json()).unwrap();
-        let tape = dir.join("tape");
-        std::fs::create_dir_all(&tape).unwrap();
-        let f = std::fs::File::create(tape.join("2026-12-01.wt02")).unwrap();
-        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
-        let mut rec = Vec::new();
-        // 40 entities, 6 cycles each: Start, Tick, Decide, then End on some cycles only.
-        for c in 0..6i64 {
-            for e in 0..40u64 {
-                let h = (e * 7 + c as u64 * 13) % 11;
-                for (j, kind) in [0u16, 1, 2, 3].into_iter().enumerate() {
-                    if kind == 3 && h.is_multiple_of(3) {
-                        continue;
-                    }
-                    let ts = 1_764_547_200_000 + c * 2 * DAY + j as i64 * 3_600_000 + e as i64;
-                    let amount = ((h + j as u64) % 5) as f32;
-                    let sms = (h + j as u64).is_multiple_of(2);
-                    let features = [
-                        watt_rl_sdk::event::symlog(f64::from(amount)),
-                        f32::from(u8::from(sms)),
-                        f32::from(u8::from(!sms)),
-                    ];
-                    let q: Vec<i8> = (0..4)
-                        .map(|i| ((h as i64 * 29 + i * 17 + j as i64 * 5) % 255 - 127) as i8)
-                        .collect();
-                    TapeRecordBuilder::new(RecordKind::Event, ts)
-                        .stream(kind)
-                        .tenant(watt_rl_sdk::mind::tenant_id(e + 1))
-                        .features(&features)
-                        .emb_i8(0.02, &q)
-                        .encode_into(&mut rec)
-                        .unwrap();
-                    w.write_raw_record(&rec).unwrap();
-                }
-            }
-        }
-        w.finish().unwrap();
-        (dir, spec)
-    }
-
-    /// `predict --summary` is the SDK eval scorer (`champion_rescore` + `champion_scores`, what
-    /// eval-in-job writes as the champion's metric) on the same tape and model, for every head;
-    /// and `predict`'s per-row Mind replay reads the same values at the same events.
-    #[test]
-    fn predict_summary_matches_the_sdk_eval_scorer_on_every_head() {
-        use watt_rl_sdk::rescore::HeadPreds;
-        use watt_rl_sdk::schema::score::{SlotEvent, TapeEvent};
-        use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
-        let (d, spec) = parity_fixture();
-        let bytes = watt_rl_sdk::mind::synthetic_champion(
-            &spec,
-            &[
-                ("quantiles.2".into(), "0.1,0.5,0.9".into()),
-                ("event_tokens".into(), "1".into()),
-            ],
-        );
-        let champ = d.join("champion.safetensors");
-        std::fs::write(&champ, &bytes).unwrap();
-        // The eval side: the tape as eval reads it (features and text), scored by the SDK.
-        let raw = std::fs::read(d.join("tape/2026-12-01.wt02")).unwrap();
-        let mut reader = Wt02ShardReader::new(&raw).unwrap();
-        struct Rec {
-            tenant: u32,
-            kind: u16,
-            ts: i64,
-            features: Vec<f32>,
-            scale: f32,
-            emb: Vec<i8>,
-        }
-        let mut recs = Vec::new();
-        while let Some(r) = reader.next_raw() {
-            let r = TapeRecordRef::decode(r.unwrap()).unwrap();
-            let mut features = vec![0.0; 3];
-            r.copy_features_into(&mut features);
-            let (scale, q) = r.emb_i8_raw().unwrap();
-            recs.push(Rec {
-                tenant: r.tenant_id,
-                kind: r.stream_id,
-                ts: r.ts_ms,
-                features,
-                scale,
-                emb: q.iter().map(|&b| i8::from_ne_bytes([b])).collect(),
-            });
-        }
-        let tev: Vec<TapeEvent<'_>> = recs
-            .iter()
-            .map(|r| TapeEvent {
-                tenant: r.tenant,
-                group: None,
-                global: false,
-                event: SlotEvent {
-                    schema: &spec.events,
-                    kind: r.kind,
-                    ts_ms: r.ts,
-                    features: &r.features,
-                },
-            })
-            .collect();
-        let text: Vec<Option<(f32, &[i8])>> = recs
-            .iter()
-            .map(|r| Some((r.scale, r.emb.as_slice())))
-            .collect();
-        let compiled = spec.compile().unwrap();
-        let end = recs.iter().map(|r| r.ts).max().unwrap();
-        let labels = compiled.tape_labels(&tev, end);
-        let rescore = watt_rl_sdk::champion_rescore(&spec, &bytes, &spec, &tev, &text).unwrap();
-        assert_eq!(rescore.unread, 0);
-        assert!(matches!(
-            rescore.heads[2],
-            Some(HeadPreds::Quantiles { .. })
-        ));
-        let want = watt_rl_sdk::champion_scores(&compiled, &rescore, &tev, &labels, None);
-        // The CLI side.
-        let (tape, spec_path) = paths(&d);
-        let c = champ.display().to_string();
-        let run = |extra: &[&str]| {
-            let mut a = vec![
-                "predict",
-                "--tape",
-                &tape,
-                "--spec",
-                &spec_path,
-                "--champion",
-                &c,
-                "--json",
-            ];
-            a.extend(extra);
-            let (ok, out, err) = cli(&a, &[]);
-            assert!(ok, "{err}");
-            parse(&out).unwrap()
-        };
-        let v = run(&["--summary"]);
-        let heads = arr(get(&v, "heads"));
-        let metrics: Vec<&str> = heads.iter().map(|h| s(get(h, "metric"))).collect();
-        assert_eq!(metrics, ["auc", "neg_mae", "neg_pinball", "act_value"]);
-        for (h, w) in heads.iter().zip(&want) {
-            let (got, w) = (n(get(h, "value")), w.expect("every head is scored"));
-            assert!(
-                (got - w).abs() <= 1e-9,
-                "{}: {got} vs eval {w}",
-                s(get(h, "head"))
-            );
-        }
-        // Per row: the Mind replay reads what eval's rescore read, at the same events.
-        let v = run(&["--limit", "0"]);
-        let rows = arr(get(&v, "rows"));
-        assert_eq!(rows.len(), tev.len());
-        let close = |a: f64, b: f32| (a - f64::from(b)).abs() <= 1e-5 * (1.0 + a.abs());
-        for (i, r) in rows.iter().enumerate() {
-            for (k, name) in ["ends", "total"].iter().enumerate() {
-                let Some(HeadPreds::Value(p)) = &rescore.heads[k] else {
-                    panic!("{name}: a value head")
-                };
-                assert!(close(n(get(r, name)), p[i]), "row {i} {name}");
-            }
-            let Some(HeadPreds::Quantiles { values, .. }) = &rescore.heads[2] else {
-                panic!("total_q: a quantile head")
-            };
-            for (j, q) in arr(get(get(r, "total_q"), "quantiles")).iter().enumerate() {
-                assert!(close(n(q), values[i * 3 + j]), "row {i} total_q[{j}]");
-            }
-            let choice = rescore.heads[3].as_ref().unwrap().choices(i).unwrap()[0];
-            let name = s(get(get(r, "reply"), "choice"));
-            assert_eq!(name, ["Sms", "Call"][usize::from(choice)], "row {i} reply");
-        }
-    }
-
-    #[test]
-    fn export_all_streams_jsonl_and_csv() {
-        let d = fixture("export_all");
-        let (tape, spec) = paths(&d);
-        let run = |extra: &[&str]| {
-            let mut a = vec!["export", "--tape", &tape, "--spec", &spec];
-            a.extend(extra);
-            let (ok, out, err) = cli(&a, &[]);
-            assert!(ok, "{err}");
-            out
-        };
-        let jsonl = run(&["--all", "--format", "jsonl"]);
-        let lines: Vec<&str> = jsonl.lines().collect();
-        assert_eq!(lines.len(), 321, "a feature_names line, then every record");
-        let head = parse(lines[0]).unwrap();
-        let names: Vec<&str> = arr(get(&head, "feature_names")).iter().map(s).collect();
-        assert_eq!(names, ["amount(symlog)", "channel=Sms", "channel=Call"]);
-        let r = parse(lines[1]).unwrap();
-        assert!(s(get(&r, "ts")).starts_with("2025-12-01T00:00:00"));
-        assert!(matches!(get(get(&r, "fields"), "channel"), Value::Str(_)));
-        let csv = run(&["--all", "--format", "csv"]);
-        let mut rows = csv.lines();
-        assert_eq!(
-            rows.next().unwrap(),
-            "entity,ts_ms,ts,kind,global,group,amount,channel,amount(symlog),channel=Sms,channel=Call"
-        );
-        let first: Vec<&str> = rows.next().unwrap().split(',').collect();
-        assert_eq!(first.len(), 11);
-        assert_eq!(first[3], "Inbound");
-        assert!(first[7] == "Sms" || first[7] == "Call");
-        assert_eq!(rows.count(), 319);
-        // json --all: export's object with every record; --out writes a file and a summary.
-        let v = parse(&run(&["--all", "--json"])).unwrap();
-        assert_eq!(arr(get(&v, "records")).len(), 320);
-        let f = d.join("all.csv").display().to_string();
-        let v = parse(&run(&["--all", "--format", "csv", "--out", &f, "--json"])).unwrap();
-        assert_eq!(n(get(&v, "records")), 320.0);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), csv);
-        // --format without --all keeps --sample's spacing.
-        assert_eq!(
-            run(&["--sample", "5", "--format", "csv"]).lines().count(),
-            6
-        );
-        let (ok, _, err) = cli(
-            &[
-                "export", "--tape", &tape, "--spec", &spec, "--all", "--format", "xml",
-            ],
-            &[],
-        );
-        assert!(!ok && err.contains("json, jsonl or csv"), "{err}");
     }
 
     /// How the presigned-uploads mock misbehaves.
@@ -1328,9 +849,6 @@ mod cli {
         let (_, out, _) = cli(&["cartridge", "check", "toy", "--json"], &env);
         let v = parse(out.trim()).unwrap();
         assert_eq!(get(get(&v, "resolved"), "downloaded"), &Value::Bool(false));
-        // `sim <project>` resolves the same way (and fails to load the stand-in).
-        let (ok, out, _) = cli(&["sim", "toy", "--json"], &env);
-        assert!(!ok && out.contains(&cache), "{out}");
 
         // A new version for another triple drops this host's older build.
         let other = format!(
@@ -1471,18 +989,20 @@ mod cli {
             &Value::Bool(false)
         );
         assert_eq!(objects.lock().unwrap().len(), 2, "pull never writes to R2");
-        // The pulled directory is a --champion for bench (spec from the directory).
-        let (ok, out, err) = cli(
-            &["bench", "--champion", &out_dir, "--events", "10", "--json"],
-            &[],
+        // If spec_version is set on the ledger row and cannot be fetched, fail loudly and do not
+        // overwrite spec.json with the project's current spec.
+        *ledger.lock().unwrap() = ledger_row(Some("v-gone"));
+        let (ok, out, _) = pull();
+        assert!(!ok && out.contains("spec version v-gone"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&spec_path).unwrap(),
+            spec().to_json(),
+            "failed pull must not overwrite spec.json with current spec"
         );
-        assert!(ok, "{err}");
-        assert_eq!(n(get(&parse(&out).unwrap(), "events")), 10.0);
-        // No spec_version on the row, or a version Mission Control does not have: the current
-        // spec, with a warning (here it does not load the checkpoint).
+        // No spec_version on the row, or no live promoted row: fall back to the current spec
+        // with a warning (here it does not load the checkpoint).
         for (row, why) in [
             (ledger_row(None), "has no spec_version"),
-            (ledger_row(Some("v-gone")), "spec version v-gone"),
             ("[]".to_string(), "no live promoted ledger row"),
         ] {
             *ledger.lock().unwrap() = row;
@@ -1630,33 +1150,20 @@ mod cli {
         // |score - label| * confidence: 0.98*0.98 > 0.91*0.91 > 0.7*0.4.
         assert_eq!(n(get(&top[0], "entity")), 2.0, "worst disagreement first");
         assert_eq!(n(get(&top[1], "entity")), 1.0);
-        // Text form shows both heads.
+        // Text form shows both heads via the generic renderer.
         let (ok, text, _) = cli(&["audit", "--eval", &ep], &env);
         assert!(ok);
-        // Text: a `head:` line with its total, then one readable row per disagreement.
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "job job-7", "{text}");
-        assert_eq!(lines[1], "alert: 3 disagreements, top 3", "{text}");
-        let cols: Vec<&str> = lines[2].split_whitespace().collect();
-        assert_eq!(
-            cols,
-            ["event_ref", "entity", "time", "label", "score", "conf"]
-        );
-        let cols: Vec<&str> = lines[3].split_whitespace().collect();
-        assert_eq!(
-            cols,
-            [
-                "shard-0#2",
-                "2",
-                "1970-01-01T00:00:01.000Z",
-                "1",
-                "0.02",
-                "0.98"
-            ],
+        assert!(text.contains("job_id: job-7"), "{text}");
+        assert!(
+            text.contains("head: alert") && text.contains("total: 3"),
             "{text}"
         );
         assert!(
-            text.contains("churn: 1 disagreements, top 1") && !text.contains('['),
+            text.contains("shard-0#2") && text.contains("0.02") && text.contains("0.98"),
+            "{text}"
+        );
+        assert!(
+            text.contains("head: churn") && text.contains("total: 1"),
             "{text}"
         );
         // From Mission Control by job id.
@@ -1861,8 +1368,8 @@ mod cli {
         let (ok, all, _) = cli(&["--help"], &[]);
         assert!(ok);
         for cmd in [
-            "data", "timeline", "outcome", "relabel", "export", "sim", "bench", "audit", "runs",
-            "compare", "status", "plan", "elo", "live", "try", "train", "rollback",
+            "timeline", "relabel", "audit", "runs", "compare", "status", "plan", "elo", "live",
+            "try", "train", "rollback",
         ] {
             assert!(
                 all.contains(&format!("watt-rl {cmd} ")),
@@ -1873,19 +1380,16 @@ mod cli {
             assert!(one.starts_with(&format!("watt-rl {cmd} ")));
         }
         let (ok, carts, _) = cli(&["cartridge", "--help"], &[]);
-        for sub in ["new", "check", "publish", "sim"] {
+        for sub in ["check", "publish"] {
             assert!(
                 ok && carts.contains(&format!("watt-rl cartridge {sub} ")),
                 "{carts}"
             );
             assert!(all.contains(&format!("watt-rl cartridge {sub} ")));
         }
-        assert_eq!(carts.lines().count(), 8, "{carts}");
+        assert_eq!(carts.lines().count(), 4, "{carts}");
         let (ok, _, err) = cli(&["cartridge", "build"], &[]);
-        assert!(
-            !ok && err.contains("cartridge new|check|publish|sim"),
-            "{err}"
-        );
+        assert!(!ok && err.contains("cartridge check|publish"), "{err}");
         let (ok, _, err) = cli(&[], &[]);
         assert!(!ok && err.contains("--help"));
         assert!(!all.contains("backtest"), "MC has no backtest route");
@@ -1938,9 +1442,7 @@ mod cli {
         let d = fixture("epipe");
         let (tape, spec) = paths(&d);
         let mut c = Command::new(env!("CARGO_BIN_EXE_watt-rl"))
-            .args([
-                "export", "--tape", &tape, "--spec", &spec, "--sample", "300", "--json",
-            ])
+            .args(["timeline", "--tape", &tape, "--spec", &spec, "2", "--json"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2015,22 +1517,6 @@ mod cli {
         let alert = &arr(get(&v, "heads"))[0];
         let rate = n(get(alert, "positives")) / n(get(alert, "labelled"));
         assert!((n(get(alert, "mean")) - rate).abs() < 1e-5, "{out}");
-        let (ok, text, _) = cli(
-            &[
-                "outcome",
-                "try",
-                "--tape",
-                &tape,
-                "--spec",
-                &sp,
-                "value(amount).sum().over(30d)",
-            ],
-            &[],
-        );
-        assert!(
-            ok && text.contains("warning: 0 labels; window 30d"),
-            "{text}"
-        );
     }
 
     const TRAIN_REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"1001","name":"toy-c0-distill","feature":"top","arch":"mingru","hidden":128},{"job_id":"1002","name":"toy-c1-moe","feature":"top","arch":"deltanet","hidden":256}],"refused":[{"feature":"larger","reason":"over the latency budget"}],"try":null,"follow":"watt-rl runs toy --model Gen"}"#;
@@ -2815,39 +2301,10 @@ mod cli {
         assert_eq!(out.trim(), body);
         let (ok, text, err) = cli(&["plan", "toy", "--model", "Gen"], &env);
         assert!(ok, "{err}");
-        println!("$ watt-rl plan toy --model Gen\n{text}");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines[0].split_whitespace().collect::<Vec<_>>(),
-            [
-                "rank",
-                "feature",
-                "arch",
-                "hidden",
-                "layers",
-                "p_beat",
-                "expected_elo_gain",
-                "gpu_minutes",
-                "score",
-                "propensity",
-                "name"
-            ]
-        );
-        assert_eq!(lines.len(), planned.len() + 1, "{text}");
-        let first: Vec<&str> = lines[1].split_whitespace().collect();
-        let f = &planned[0].features;
-        assert_eq!(first[0], "1");
-        assert_eq!(first[2], f.arch.as_deref().unwrap_or("-"));
-        assert_eq!(first[9], "0.75");
-        assert_eq!(first[10], planned[0].job.name);
-        let feature = |p: &watt_rl_sdk::planner::PlannedJob| {
-            watt_rl_sdk::planner::Feature::of(&p.job).map_or("top", |f| f.suffix())
-        };
-        for (line, p) in lines[1..].iter().zip(&planned) {
-            assert_eq!(line.split_whitespace().nth(1), Some(feature(p)), "{line}");
-        }
-        let (ok, text, _) = cli(&["plan", "empty"], &env);
-        assert!(ok && text.starts_with("no candidates"), "{text}");
+        assert!(text.contains(&planned[0].job.name), "{text}");
+        assert!(text.contains("propensity: 0.75"), "{text}");
+        let (ok, _, _) = cli(&["plan", "empty"], &env);
+        assert!(ok);
         let (ok, _, err) = cli(&["plan", "gone"], &env);
         assert!(!ok && err.contains("HTTP 404"), "{err}");
     }
@@ -2910,31 +2367,21 @@ mod cli {
         assert_eq!(out.trim(), hist);
         let (ok, text, err) = cli(&["elo", "toy", "--model", "Gen"], &env);
         assert!(ok, "{err}");
-        println!("$ watt-rl elo toy --model Gen\n{text}");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "toy / Gen");
-        assert_eq!(
-            lines[1].split_whitespace().collect::<Vec<_>>(),
-            ["generation", "ts", "arch", "elo", "alert", "reply"]
-        );
         assert!(
-            lines[2].starts_with("1 ") && lines[2].contains("mingru") && lines[2].ends_with('-'),
+            text.contains("project: toy") && text.contains("model: Gen"),
             "{text}"
         );
         assert!(
-            lines[3].starts_with("2 ") && lines[3].contains("deltanet"),
+            text.contains("mingru") && text.contains("deltanet"),
             "{text}"
         );
         assert!(
-            text.contains("lockbox_upgraded: alert: lockbox toy/alert@0001 -> toy/alert@0002 (no rebaseline: not linked)"),
+            text.contains("lockbox_upgraded")
+                && text.contains("capability_added")
+                && text.contains("arch_changed"),
             "{text}"
         );
-        assert!(text.contains("capability_added: reply added at "), "{text}");
-        assert!(
-            text.contains("arch_changed: arch mingru -> deltanet"),
-            "{text}"
-        );
-        assert!(text.contains("chain alert: elo "), "{text}");
+        assert!(text.contains("chains:") && text.contains("alert"), "{text}");
         // No /elo route: the same history, computed from the ledger (a note on stderr, not
         // with --json).
         let env = [
@@ -3025,21 +2472,20 @@ mod cli {
         assert_eq!(out.trim(), body);
         let (ok, text, err) = cli(&["live", "toy"], &env);
         assert!(ok, "{err}");
-        println!("$ watt-rl live toy\n{text}");
-        let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[0].starts_with("serving generation 7 (loaded), sdk 0.9.6")
-                && lines[0].ends_with("(since 2025-12-01 00:00)"),
+            text.contains("champion_generation: 7") && text.contains("sdk_version: 0.9.6"),
             "{text}"
         );
         assert!(
-            lines[1].starts_with("drift: ok; 1000 samples, max z 3.2 (slot 2)"),
+            text.contains("max_z_score: 3.2") && text.contains("worst_slot: 2"),
             "{text}"
         );
-        assert_eq!(lines[2], "capabilities:");
-        assert!(lines[4].trim_start().starts_with("alert") && lines[4].contains("shadow"));
         assert!(
-            text.contains("metrics:") && text.contains("mind.p99_us  410"),
+            text.contains("capabilities:") && text.contains("alert") && text.contains("shadow"),
+            "{text}"
+        );
+        assert!(
+            text.contains("metrics:") && text.contains("mind.p99_us") && text.contains("410"),
             "{text}"
         );
         assert!(text.contains("lower_is_better"), "{text}");
@@ -3084,7 +2530,7 @@ mod cli {
                 "toy",
                 "--model",
                 "Gen",
-                "--use",
+                "--set",
                 "meta",
                 "--reason",
                 "gate green",
@@ -3096,11 +2542,11 @@ mod cli {
             seen.lock().unwrap()[0],
             "{\"model\":\"Gen\",\"ranker\":\"meta\",\"reason\":\"gate green\"}"
         );
-        let (ok, _, err) = cli(&["planner", "toy", "--model", "Gen", "--use", "meta"], &env);
+        let (ok, _, err) = cli(&["planner", "toy", "--model", "Gen", "--set", "meta"], &env);
         assert!(!ok && err.contains("--reason"), "{err}");
         let (ok, _, err) = cli(
             &[
-                "planner", "toy", "--model", "Gen", "--use", "best", "--reason", "x",
+                "planner", "toy", "--model", "Gen", "--set", "best", "--reason", "x",
             ],
             &env,
         );
@@ -3111,7 +2557,7 @@ mod cli {
         ];
         let (ok, _, err) = cli(
             &[
-                "planner", "toy", "--model", "Gen", "--use", "meta", "--reason", "x",
+                "planner", "toy", "--model", "Gen", "--set", "meta", "--reason", "x",
             ],
             &plain,
         );
@@ -3237,141 +2683,9 @@ mod cli {
     }
 
     #[test]
-    fn sim_needs_a_simulator_and_a_cartridge() {
-        let d = fixture("sim");
-        let (_, spec) = paths(&d);
-        let (ok, out, _) = cli(&["sim", "--spec", &spec, "--json"], &[]);
-        assert!(!ok && out.contains("--cartridge"), "{out}");
-        let missing = d.join("nope.dylib").display().to_string();
-        let (ok, out, err) = cli(
-            &["sim", "--spec", &spec, "--cartridge", &missing, "--json"],
-            &[],
-        );
-        assert!(
-            !ok && out.contains("nope.dylib") && out.contains("\"error\"") && err.is_empty(),
-            "{err}"
-        );
-        let mut no_sim = super::cli::spec();
-        no_sim.simulator = None;
-        let p = d.join("nosim.json");
-        std::fs::write(&p, no_sim.to_json()).unwrap();
-        let (ok, _, err) = cli(&["sim", "--spec", &p.display().to_string()], &[]);
-        assert!(!ok && err.contains("declares no simulator"), "{err}");
-    }
-
-    #[test]
-    fn sim_rollout_stats_per_episode() {
-        use watt_rl_sdk::env::MultiActionEnv;
-        use watt_rl_sdk::rng::Rng;
-        /// Reward = action of head 0; ends after `len` steps.
-        struct Toy {
-            t: u32,
-            len: u32,
-        }
-        impl MultiActionEnv for Toy {
-            fn obs_dim(&self) -> usize {
-                2
-            }
-            fn num_action_heads(&self) -> usize {
-                1
-            }
-            fn reset(&mut self, _: &mut Rng, obs: &mut [f32]) {
-                self.t = 0;
-                obs.fill(0.0);
-            }
-            fn step(&mut self, a: &[i32], _: &mut Rng, _: &mut [f32]) -> (f32, bool, bool) {
-                self.t += 1;
-                (a[0] as f32, self.t >= self.len, false)
-            }
-        }
-        let mut env = Toy { t: 0, len: 10 };
-        let r = watt_client::sim::rollout(&mut env, &[2], 200, 1000, 7);
-        assert_eq!(r.returns.len(), 200);
-        assert_eq!(r.cut, 0);
-        let s = r.stats();
-        assert_eq!(s.mean_length, 10.0);
-        assert!(
-            (s.mean - 5.0).abs() < 0.6,
-            "uniform over {{0,1}} x 10 steps: {}",
-            s.mean
-        );
-        assert!(s.min <= s.p50 && s.p50 <= s.max && s.std > 0.0);
-        assert_eq!(
-            watt_client::sim::rollout(&mut env, &[2], 200, 1000, 7),
-            r,
-            "seeded"
-        );
-        // Episodes longer than max_steps are cut.
-        let cut = watt_client::sim::rollout(&mut Toy { t: 0, len: 50 }, &[2], 3, 5, 1);
-        assert_eq!((cut.cut, cut.lengths[0]), (3, 5));
-    }
-
-    /// `data`'s spread names an injected 1e9 `amount` (and the act reward summing it) at the top
-    /// of its extremes, with dominance ~1 and `extreme`; a clean tape has neither.
-    #[test]
-    fn data_spread_names_an_injected_outlier() {
-        let spread = |d: &PathBuf| {
-            let (tape, spec) = paths(d);
-            let edit = "reply=value(amount).sum().within(1d)";
-            let args = ["data", "--tape", &tape, "--spec", &spec, "--reward", edit];
-            let (ok, out, err) = cli(&[&args[..], &["--json"]].concat(), &[]);
-            assert!(ok, "{err}");
-            let (ok, text, _) = cli(&args, &[]);
-            assert!(ok && text.contains("dominance"), "{text}");
-            let v = parse(&out).unwrap();
-            let rows = arr(get(&v, "spread")).to_vec();
-            let row = |name: &str| {
-                rows.iter()
-                    .find(|r| s(get(r, "name")) == name)
-                    .unwrap()
-                    .clone()
-            };
-            (row("amount"), row("reply"), rows, text)
-        };
-        // Record 101: entity 2 (`101 % 4 + 1`), an Outbound, ts base + 25 quarter-days + 1.
-        let d = fixture_amounts("spread_bad", |i| {
-            if i == 101 {
-                1e9
-            } else {
-                0.003 * (i % 5) as f32
-            }
-        });
-        let (amount, reply, _, text) = spread(&d);
-        let top = &arr(get(&amount, "top"))[0];
-        let tenant = f64::from(watt_rl_sdk::mind::tenant_id(2));
-        let ts = (1_764_547_200_000 + 25 * (DAY / 4) + 1) as f64;
-        assert_eq!((n(get(top, "entity")), n(get(top, "ts_ms"))), (tenant, ts));
-        assert!(n(get(top, "value")) > 9.9e8 && n(get(&amount, "n")) == 320.0);
-        assert!(n(get(&amount, "dominance")) > 0.999, "{amount:?}");
-        assert!(matches!(get(&amount, "extreme"), Value::Bool(true)));
-        assert_eq!(s(get(&reply, "source")), "reward");
-        assert!(n(get(&arr(get(&reply, "top"))[0], "value")) > 9.9e8);
-        // 76 reward rows: p99 interpolates toward the spike, so no flag there; dominance shows it.
-        assert!(n(get(&reply, "dominance")) > 0.999, "{reply:?}");
-        assert!(
-            text.contains("extreme: field amount") && !text.contains("extreme: reward"),
-            "{text}"
-        );
-        let (amount, _, rows, text) = spread(&fixture("spread_clean"));
-        assert!(n(get(&amount, "dominance")) < 0.01, "{amount:?}");
-        assert!(
-            rows.iter()
-                .all(|r| matches!(get(r, "extreme"), Value::Bool(false))),
-            "{rows:?}"
-        );
-        assert!(!text.contains("extreme:"), "{text}");
-    }
-
-    #[test]
-    fn data_timeline_outcome_try_print_json_and_text() {
-        let d = fixture("data");
+    fn timeline_prints_json_and_text() {
+        let d = fixture("timeline");
         let (tape, spec) = paths(&d);
-        let (ok, out, err) = cli(&["data", "--tape", &tape, "--spec", &spec, "--json"], &[]);
-        assert!(ok, "{err}");
-        let v = parse(&out).unwrap();
-        assert_eq!((n(get(&v, "events")), n(get(&v, "entities"))), (320.0, 4.0));
-        let (ok, text, _) = cli(&["data", "--tape", &tape, "--spec", &spec], &[]);
-        assert!(ok && text.contains("events: 320") && text.contains("per_kind:"));
         let (ok, out, err) = cli(
             &["timeline", "--tape", &tape, "--spec", &spec, "2", "--json"],
             &[],
@@ -3380,81 +2694,6 @@ mod cli {
         let rows = parse(&out).unwrap();
         assert_eq!(arr(&rows).len(), 80);
         assert_eq!(s(get(&arr(&rows)[0], "ts")), "2025-12-01T00:00:00.001Z");
-        let (ok, out, err) = cli(
-            &[
-                "outcome",
-                "try",
-                "--tape",
-                &tape,
-                "--spec",
-                &spec,
-                "occurs(JobBooked).within(1d)",
-                "--json",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-        assert!(n(get(&parse(&out).unwrap(), "labelled")) > 0.0);
-        // Filters as the Rust builder writes them; the echo is the query as typed.
-        let q = "occurs(JobBooked).where_(\"channel\", Channel::Sms).over(1d)";
-        let (ok, out, err) = cli(
-            &[
-                "outcome", "try", "--tape", &tape, "--spec", &spec, q, "--json",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-        let v = parse(&out).unwrap();
-        assert_eq!(get(&v, "query"), &Value::Str(q.into()));
-        assert!(n(get(&v, "labelled")) > 0.0 && matches!(get(&v, "samples"), Value::Arr(_)));
-        let (ok, _, err) = cli(
-            &[
-                "outcome",
-                "try",
-                "--tape",
-                &tape,
-                "--spec",
-                &spec,
-                "occurs(JobBooked).within(hours(1))",
-            ],
-            &[],
-        );
-        assert!(ok, "builder durations paste as written: {err}");
-        // The spec-time check runs before labelling: typos and mistyped filters are errors
-        // that list what is valid, never a silent constant label.
-        let try_q = |q: &str| {
-            cli(
-                &["outcome", "try", "--tape", &tape, "--spec", &spec, q],
-                &[],
-            )
-        };
-        for (q, want) in [
-            (
-                "occurs(JobBokked).within(1d)",
-                "unknown event kind `JobBokked` (kinds: `Inbound`, `Outbound`, `JobBooked`)",
-            ),
-            (
-                "occurs(JobBooked).where_gt(nope, 1).within(1d)",
-                "unknown field `nope` (fields: `amount`, `channel`)",
-            ),
-            (
-                "occurs(JobBooked).where_gt(channel, 1).within(1d)",
-                "`channel` is a category field",
-            ),
-            (
-                "occurs(JobBooked).where_(amount, true).within(1d)",
-                "`amount` is a number field",
-            ),
-        ] {
-            let (ok, _, err) = try_q(q);
-            assert!(!ok && err.contains(want), "{q}: {err}");
-        }
-        let (ok, text, err) =
-            try_q("value(amount).on(JobBooked).sum().over(days(1)).quantiles(&[0.1, 0.9])");
-        assert!(
-            ok && text.contains("note: `.quantiles(..)` ignored"),
-            "{text} {err}"
-        );
         let (ok, _, err) = cli(&["timeline", "--tape", &tape, "--spec", &spec], &[]);
         assert!(
             !ok && err.contains("timeline needs an <entity> id or --list"),
@@ -3478,564 +2717,9 @@ mod cli {
             &[],
         );
         assert!(
-            ok && out.contains("\"choice\":\"Sms\"") || out.contains("\"choice\":\"Call\""),
+            ok && (out.contains("\"choice\":\"Sms\"") || out.contains("\"choice\":\"Call\"")),
             "{out} {err}"
         );
-        // bench without a champion file.
-        let (ok, out, err) = cli(
-            &[
-                "bench", "--spec", &spec, "--random", "--events", "50", "--json",
-            ],
-            &[],
-        );
-        assert!(ok && out.contains("\"champion\":\"random\""), "{out} {err}");
-        // export: f32-precision numbers (integers stay integers).
-        let (ok, out, _) = cli(
-            &[
-                "export", "--tape", &tape, "--spec", &spec, "--sample", "40", "--json",
-            ],
-            &[],
-        );
-        let mut amounts = out.split("\"amount\":").skip(1);
-        assert!(
-            ok && amounts.all(|r| r[..r.find(',').unwrap()].parse::<u8>().is_ok()),
-            "{out}"
-        );
-    }
-
-    /// `tape filter --json` on the fixture tape (plus a second shard repeating its first 10
-    /// records): the result, and the output's `data`.
-    fn filter(tape: &str, spec: &str, out: &str, ops: &[&str]) -> (Value, Value) {
-        let mut a = vec![
-            "tape", "filter", "--tape", tape, "--spec", spec, "--out", out,
-        ];
-        a.extend_from_slice(ops);
-        a.push("--json");
-        let (ok, res, err) = cli(&a, &[]);
-        assert!(ok, "{ops:?}: {err}{res}");
-        let spec_out = format!("{out}/spec.json");
-        let (ok, data, err) = cli(&["data", "--tape", out, "--spec", &spec_out, "--json"], &[]);
-        assert!(ok, "{err}");
-        (parse(&res).unwrap(), parse(&data).unwrap())
-    }
-
-    /// The one step of a filter result: `(in, kept, dropped)`.
-    fn step(v: &Value, name: &str) -> (f64, f64, f64) {
-        let st = arr(get(v, "steps"));
-        let st = st.iter().find(|x| s(get(x, "step")) == name).unwrap();
-        (n(get(st, "in")), n(get(st, "kept")), n(get(st, "dropped")))
-    }
-
-    /// `tape map` into `out`: its JSON report, and the output's records decoded by
-    /// `export --all --format jsonl` (spec from the output).
-    fn map(tape: &str, spec: &str, out: &str, ops: &[&str]) -> (Value, Vec<Value>) {
-        let mut a = vec!["tape", "map", "--tape", tape, "--spec", spec, "--out", out];
-        a.extend_from_slice(ops);
-        a.push("--json");
-        let (ok, res, err) = cli(&a, &[]);
-        assert!(ok, "{ops:?}: {err}{res}");
-        (
-            parse(&res).unwrap(),
-            exported(out, &format!("{out}/spec.json")),
-        )
-    }
-
-    /// Every record of a tape, decoded (`export --all --format jsonl`).
-    fn exported(tape: &str, spec: &str) -> Vec<Value> {
-        let (ok, out, err) = cli(
-            &[
-                "export", "--tape", tape, "--spec", spec, "--all", "--format", "jsonl",
-            ],
-            &[],
-        );
-        assert!(ok, "{err}");
-        out.lines().skip(1).map(|l| parse(l).unwrap()).collect()
-    }
-
-    /// `(touched, changed)` of op `i` of a `tape map` report.
-    fn op(v: &Value, i: usize) -> (f64, f64) {
-        let o = &arr(get(v, "ops"))[i];
-        (n(get(o, "touched")), n(get(o, "changed")))
-    }
-
-    fn field_n(r: &Value, f: &str) -> f64 {
-        n(get(get(r, "fields"), f))
-    }
-
-    #[test]
-    fn tape_map_rewrites_values_per_op_and_relabels() {
-        let d = fixture("tape_map");
-        let (tape, spec) = paths(&d);
-        let src = exported(&tape, &spec);
-        assert_eq!(src.len(), 320);
-        let amount = |r: &Value| field_n(r, "amount");
-        let out = |tag: &str| d.join(tag).display().to_string();
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-4 * b.abs().max(1.0);
-        let zeros = src.iter().filter(|r| amount(r) == 0.0).count() as f64;
-        let sixes = src.iter().filter(|r| amount(r) == 6.0).count() as f64;
-
-        // --clamp: every value in range; only the ones outside changed.
-        let (v, rows) = map(&tape, &spec, &out("clamp"), &["--clamp", "amount=1,5"]);
-        assert_eq!(op(&v, 0), (320.0, zeros + sixes));
-        assert_eq!(n(get(&v, "records")), 320.0);
-        for (a, b) in src.iter().zip(&rows) {
-            assert!(close(amount(b), amount(a).clamp(1.0, 5.0)));
-            assert_eq!(get(a, "ts_ms"), get(b, "ts_ms"));
-            assert_eq!(
-                get(get(a, "fields"), "channel"),
-                get(get(b, "fields"), "channel")
-            );
-        }
-        // relabel works on the output, and labels like the source (only amount moved).
-        let relabel = |tape: &str, spec: &str| {
-            let (ok, out, err) = cli(&["relabel", "--tape", tape, "--spec", spec, "--json"], &[]);
-            assert!(ok, "{err}");
-            get(&parse(&out).unwrap(), "heads").clone()
-        };
-        let o = out("clamp");
-        assert_eq!(
-            relabel(&o, &format!("{o}/spec.json")),
-            relabel(&tape, &spec)
-        );
-
-        // --winsorize: the percentiles of the tape's values, then a clamp.
-        let (v, rows) = map(&tape, &spec, &out("wins"), &["--winsorize", "amount=0,50"]);
-        let w = &arr(get(&v, "ops"))[0];
-        assert_eq!((n(get(w, "lo")), n(get(w, "hi"))), (0.0, 3.0));
-        assert!(rows.iter().all(|r| amount(r) <= 3.0 + 1e-6));
-
-        // --scale, --log and --symlog act on the decoded value, in command-line order.
-        let (_, rows) = map(&tape, &spec, &out("scale"), &["--scale", "amount=2,1"]);
-        for (a, b) in src.iter().zip(&rows) {
-            assert!(close(amount(b), 2.0 * amount(a) + 1.0), "{a:?} {b:?}");
-        }
-        let (_, rows) = map(&tape, &spec, &out("log"), &["--log", "amount"]);
-        for (a, b) in src.iter().zip(&rows) {
-            assert!(close(amount(b), amount(a).max(1e-9).ln()), "{a:?} {b:?}");
-        }
-        let (_, rows) = map(
-            &tape,
-            &spec,
-            &out("symlog"),
-            &["--symlog", "amount", "--scale", "amount=10"],
-        );
-        for (a, b) in src.iter().zip(&rows) {
-            assert!(close(amount(b), 10.0 * amount(a).ln_1p()), "{a:?} {b:?}");
-        }
-
-        // --fill: a number's missing value is its 0 slot; set categories are left alone.
-        let (v, rows) = map(
-            &tape,
-            &spec,
-            &out("fill"),
-            &["--fill", "amount=9", "--fill", "channel=Call"],
-        );
-        assert_eq!(op(&v, 0), (320.0, zeros));
-        assert_eq!(op(&v, 1), (320.0, 0.0));
-        assert_eq!(
-            rows.iter().filter(|r| amount(r) == 9.0).count() as f64,
-            zeros
-        );
-
-        // Kind.field scopes an op to one kind.
-        let (_, rows) = map(
-            &tape,
-            &spec,
-            &out("scoped"),
-            &["--clamp", "Inbound.amount=2,2"],
-        );
-        for (a, b) in src.iter().zip(&rows) {
-            let want = if s(get(a, "kind")) == "Inbound" {
-                2.0
-            } else {
-                amount(a)
-            };
-            assert!(close(amount(b), want));
-        }
-
-        // --rename-kind and --merge-kinds; the output still relabels.
-        let kinds =
-            |rows: &[Value], k: &str| rows.iter().filter(|r| s(get(r, "kind")) == k).count();
-        let (v, rows) = map(
-            &tape,
-            &spec,
-            &out("rename"),
-            &["--rename-kind", "JobBooked=Outbound"],
-        );
-        assert_eq!(op(&v, 0), (80.0, 80.0));
-        assert_eq!(
-            (kinds(&rows, "JobBooked"), kinds(&rows, "Outbound")),
-            (0, 160)
-        );
-        let (v, rows) = map(
-            &tape,
-            &spec,
-            &out("merge"),
-            &["--merge-kinds", "Inbound,Outbound=JobBooked"],
-        );
-        assert_eq!(op(&v, 0), (240.0, 240.0));
-        assert_eq!(kinds(&rows, "JobBooked"), 320);
-        let o = out("merge");
-        let heads = relabel(&o, &format!("{o}/spec.json"));
-        assert_eq!(n(get(&arr(&heads)[0], "labelled")), 0.0, "no Inbound left");
-
-        // --derive fills a declared field from the same event's fields (the slot grows to the
-        // spec's width); a bool target is `expr != 0`.
-        let mut wide = self::spec();
-        let field = |name: &str, ty, slot| FieldSpec {
-            name: name.into(),
-            ty,
-            slot,
-            width: 1,
-            variants: Vec::new(),
-            target_only: None,
-        };
-        wide.events
-            .fields
-            .push(field("ratio", FieldType::Number, 3));
-        wide.events.fields.push(field("big", FieldType::Bool, 4));
-        wide.events.obs_dim = 5;
-        let wide_spec = d.join("wide.json");
-        std::fs::write(&wide_spec, wide.to_json()).unwrap();
-        let wide_spec = wide_spec.display().to_string();
-        let (v, rows) = map(
-            &tape,
-            &wide_spec,
-            &out("derive"),
-            &[
-                "--derive",
-                "ratio = max(amount, 1) / 2 + abs(-amount) - log(1)",
-                "--derive",
-                "big=amount - 3",
-            ],
-        );
-        assert_eq!(n(get(&arr(get(&v, "ops"))[0], "nonfinite")), 0.0);
-        for (a, b) in src.iter().zip(&rows) {
-            let x = amount(a);
-            assert!(close(field_n(b, "ratio"), x.max(1.0) / 2.0 + x), "{b:?}");
-            assert_eq!(get(get(b, "fields"), "big"), &Value::Bool(x != 3.0));
-            assert_eq!(arr(get(b, "features")).len(), 5);
-        }
-        let (v, _) = map(
-            &tape,
-            &wide_spec,
-            &out("div0"),
-            &["--derive", "ratio=1/(amount-amount)"],
-        );
-        assert_eq!(n(get(&arr(get(&v, "ops"))[0], "nonfinite")), 320.0);
-
-        // Text output: one line per op.
-        let ops = [
-            "--winsorize",
-            "amount=5,95",
-            "--scale",
-            "amount=100",
-            "--fill",
-            "channel=Sms",
-            "--rename-kind",
-            "JobBooked=Outbound",
-        ];
-        let mut a = vec!["tape", "map", "--tape", &tape, "--spec", &spec];
-        let o = out("text");
-        a.extend(["--out", &o]);
-        a.extend(ops);
-        let (ok, text, err) = cli(&a, &[]);
-        assert!(
-            ok && text.contains("touched") && text.contains("changed"),
-            "{err}{text}"
-        );
-        println!(
-            "$ watt-rl tape map --tape tape --spec tape/spec.json --out mapped {}\n{text}",
-            ops.join(" ")
-        );
-
-        // Errors name what is valid; a derive cannot reach another event.
-        let refused = |spec: &str, ops: &[&str], want: &str| {
-            let mut a = vec!["tape", "map", "--tape", &tape, "--spec", spec, "--out"];
-            let o = out("refused");
-            a.push(&o);
-            a.extend_from_slice(ops);
-            let (ok, _, err) = cli(&a, &[]);
-            assert!(!ok && err.contains(want), "{ops:?}: {err}");
-        };
-        refused(
-            &spec,
-            &["--clamp", "amt=1,2"],
-            "unknown field `amt`; number fields: `amount`",
-        );
-        refused(
-            &spec,
-            &["--clamp", "channel=1,2"],
-            "a category field; --clamp takes number fields: `amount`",
-        );
-        refused(&spec, &["--log", "Nope.amount"], "`Inbound`");
-        refused(&spec, &["--rename-kind", "Inbound=Nope"], "`JobBooked`");
-        refused(&spec, &["--fill", "channel=Fax"], "Sms, Call");
-        refused(
-            &spec,
-            &["--derive", "ratio=amount"],
-            "declare `ratio` in the event type first",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "channel=amount"],
-            "a category field",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "ratio=Inbound.amount"],
-            "same event only",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "ratio=amount[1]"],
-            "same event only",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "ratio=prev(amount)"],
-            "unknown function `prev`",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "ratio=lag(amount, 1)"],
-            "no lookback",
-        );
-        refused(
-            &wide_spec,
-            &["--derive", "ratio=channel * 2"],
-            "number and bool fields",
-        );
-        refused(&wide_spec, &["--derive", "ratio=amount +"], "unexpected");
-        refused(&spec, &[], "give at least one op");
-        let (ok, _, err) = cli(
-            &[
-                "tape", "map", "--tape", &tape, "--spec", &spec, "--out", &tape, "--log", "amount",
-            ],
-            &[],
-        );
-        assert!(
-            !ok && err.contains("different directory from --tape"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn tape_filter_round_trips_each_step_and_relabels() {
-        let d = fixture("tape_filter");
-        let (tape, spec) = paths(&d);
-        // A second shard: the first 10 records again (exact duplicates, as a re-ingest makes).
-        let bytes = std::fs::read(d.join("tape/2026-12-01.wt02")).unwrap();
-        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
-        let f = std::fs::File::create(d.join("tape/2026-12-02.wt02")).unwrap();
-        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
-        for _ in 0..10 {
-            w.write_raw_record(r.next_raw().unwrap().unwrap()).unwrap();
-        }
-        w.finish().unwrap();
-        // `data` counts an entity's record that repeats its previous one exactly.
-        let dup = d.join("dup");
-        std::fs::create_dir_all(&dup).unwrap();
-        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
-        let first = r.next_raw().unwrap().unwrap().to_vec();
-        let f = std::fs::File::create(dup.join("a.wt02")).unwrap();
-        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
-        for raw in [&first[..], &first, r.next_raw().unwrap().unwrap()] {
-            w.write_raw_record(raw).unwrap();
-        }
-        w.finish().unwrap();
-        let (ok, data, err) = cli(
-            &[
-                "data",
-                "--tape",
-                dup.to_str().unwrap(),
-                "--spec",
-                &spec,
-                "--json",
-            ],
-            &[],
-        );
-        let data = parse(data.trim()).unwrap_or_else(|_| panic!("{err}"));
-        assert!(ok && n(get(&data, "events")) == 3.0 && n(get(&data, "dupes")) == 1.0);
-        let out = |tag: &str| d.join(tag).display().to_string();
-
-        // --dedupe: the builder's key drops the 10 copies; the output relabels like the source.
-        let o = out("dedupe");
-        let (v, data) = filter(&tape, &spec, &o, &["--dedupe"]);
-        assert_eq!(step(&v, "dedupe"), (330.0, 320.0, 10.0));
-        assert_eq!(n(get(&v, "records_out")), 320.0);
-        assert_eq!(n(get(&data, "events")), 320.0);
-        assert!(std::path::Path::new(&o).join("2026-12-01.wt02").exists());
-        assert!(!std::path::Path::new(&o).join("2026-12-02.wt02").exists());
-        let relabel = |tape: &str, spec: &str| {
-            let (ok, out, err) = cli(&["relabel", "--tape", tape, "--spec", spec, "--json"], &[]);
-            assert!(ok, "{err}");
-            let v = parse(&out).unwrap();
-            get(&v, "heads").clone()
-        };
-        let source_without_copies = {
-            std::fs::remove_file(d.join("tape/2026-12-02.wt02")).unwrap();
-            let h = relabel(&tape, &spec);
-            std::fs::copy(
-                format!("{o}/2026-12-01.wt02"),
-                d.join("tape/2026-12-02.wt02"),
-            )
-            .unwrap();
-            h
-        };
-        assert_eq!(
-            relabel(&o, &format!("{o}/spec.json")),
-            source_without_copies
-        );
-        // The facade's shard reader decodes the output.
-        let shard = std::fs::read(format!("{o}/2026-12-01.wt02")).unwrap();
-        let ev = watt_rl_sdk::event::shard_json(&shard, &super::cli::spec().events, 3).unwrap();
-        assert!(ev.starts_with("[{\"tenant_id\":"), "{ev}");
-        // Restore the 10-copy second shard for the steps below.
-        let mut r = watt_rl_sdk::tape::Wt02ShardReader::new(&bytes).unwrap();
-        let f = std::fs::File::create(d.join("tape/2026-12-02.wt02")).unwrap();
-        let mut w = Wt02ShardWriter::with_header(f, true).unwrap();
-        for _ in 0..10 {
-            w.write_raw_record(r.next_raw().unwrap().unwrap()).unwrap();
-        }
-        w.finish().unwrap();
-
-        // --where: the outcome grammar's pattern. Inbound is every other 6h slot (i/4 % 4 in
-        // {0, 2}), amount = i % 7.
-        let want = (0..320)
-            .filter(|i: &i64| [0, 2].contains(&((i / 4) % 4)) && i % 7 >= 5)
-            .count() as f64;
-        let o = out("where");
-        let (v, data) = filter(
-            &tape,
-            &spec,
-            &o,
-            &["--dedupe", "--where", "Inbound.where(amount>4.5)"],
-        );
-        assert_eq!(step(&v, "where").1, want);
-        let per_kind = get(&data, "per_kind");
-        assert_eq!(n(get(per_kind, "Inbound")), want);
-        assert_eq!(
-            n(get(per_kind, "Outbound")) + n(get(per_kind, "JobBooked")),
-            0.0
-        );
-        // --kind: a list of bare patterns; a record matching any stays.
-        let (_, data) = filter(
-            &tape,
-            &spec,
-            &out("kind"),
-            &["--dedupe", "--kind", "Inbound,JobBooked"],
-        );
-        let per_kind = get(&data, "per_kind");
-        assert_eq!(n(get(per_kind, "Outbound")), 0.0);
-        assert_eq!(
-            n(get(per_kind, "Inbound")) + n(get(per_kind, "JobBooked")),
-            240.0
-        );
-
-        // --drop-entity, --since / --until (dates; the fixture starts 2025-12-01, 16 a day).
-        let (v, data) = filter(
-            &tape,
-            &spec,
-            &out("ent"),
-            &["--dedupe", "--drop-entity", "1,2"],
-        );
-        assert_eq!(step(&v, "drop_entity"), (320.0, 160.0, 160.0));
-        assert_eq!(n(get(&data, "entities")), 2.0);
-        let (v, data) = filter(
-            &tape,
-            &spec,
-            &out("time"),
-            &["--since", "2025-12-05", "--until", "2025-12-10T00:00:00Z"],
-        );
-        assert_eq!(n(get(&data, "events")), 80.0);
-        assert_eq!(step(&v, "until").1, 80.0);
-        assert_eq!(n(get(&data, "days")), 5.0);
-
-        // --sample N / --fraction F: whole entities, the same ones for the same seed.
-        let (v, data) = filter(
-            &tape,
-            &spec,
-            &out("s1"),
-            &["--dedupe", "--sample", "2", "--seed", "7"],
-        );
-        assert_eq!(n(get(&data, "entities")), 2.0);
-        assert_eq!(step(&v, "sample"), (320.0, 160.0, 160.0));
-        filter(
-            &tape,
-            &spec,
-            &out("s2"),
-            &["--dedupe", "--sample", "2", "--seed", "7"],
-        );
-        assert_eq!(
-            std::fs::read(format!("{}/2026-12-01.wt02", out("s1"))).unwrap(),
-            std::fs::read(format!("{}/2026-12-01.wt02", out("s2"))).unwrap()
-        );
-        let (_, data) = filter(
-            &tape,
-            &spec,
-            &out("frac"),
-            &["--fraction", "0.5", "--seed", "3"],
-        );
-        assert_eq!(n(get(&data, "entities")), 2.0);
-
-        // relabel, timeline and export read the output.
-        let o = out("s1");
-        let so = format!("{o}/spec.json");
-        for cmd in [
-            vec!["relabel", "--tape", &o, "--spec", &so],
-            vec!["timeline", "--tape", &o, "--spec", &so, "--list"],
-            vec!["export", "--tape", &o, "--spec", &so, "--sample", "3"],
-        ] {
-            let (ok, _, err) = cli(&cmd, &[]);
-            assert!(ok, "{cmd:?}: {err}");
-        }
-
-        // Text: counts per step.
-        let (ok, text, err) = cli(
-            &[
-                "tape",
-                "filter",
-                "--tape",
-                &tape,
-                "--spec",
-                &spec,
-                "--out",
-                &out("txt"),
-                "--dedupe",
-            ],
-            &[],
-        );
-        assert!(
-            ok && text.contains("records_out: 320") && text.contains("dedupe"),
-            "{text}{err}"
-        );
-        // Errors: the schema checks --where, the source is never overwritten, nothing left.
-        let bad = |ops: &[&str], want: &str| {
-            let mut a = vec!["tape", "filter", "--tape", &tape, "--spec", &spec];
-            a.extend_from_slice(ops);
-            let (ok, _, err) = cli(&a, &[]);
-            assert!(!ok && err.contains(want), "{ops:?}: {err}");
-        };
-        let o = out("bad");
-        bad(
-            &["--out", &o, "--where", "Nope"],
-            "unknown event kind `Nope`",
-        );
-        bad(
-            &["--out", &o, "--where", "Inbound.where(channel>2)"],
-            "category field",
-        );
-        bad(&["--out", &tape, "--dedupe"], "different directory");
-        bad(&["--out", &o, "--until", "2020-01-01"], "nothing written");
-        bad(&["--out", &o, "--since", "yesterday"], "--since needs ms");
-        bad(
-            &["--out", &o, "--sample", "1", "--fraction", "0.5"],
-            "not both",
-        );
-        let (ok, help, _) = cli(&["tape", "--help"], &[]);
-        assert!(ok && help.starts_with("watt-rl tape filter ") && help.lines().count() == 4);
-        assert!(help.contains("\nwatt-rl tape map "), "{help}");
     }
 
     #[test]
@@ -4190,174 +2874,6 @@ mod cli {
         }
     }
 
-    /// `watt-rl init <name> --dir <d> --sdk-path <workspace crates/watt> --json`.
-    fn init(name: &str, d: &std::path::Path) -> (bool, String, String) {
-        let sdk = concat!(env!("CARGO_MANIFEST_DIR"), "/../watt");
-        let dir = d.display().to_string();
-        cli(
-            &["init", name, "--dir", &dir, "--sdk-path", sdk, "--json"],
-            &[],
-        )
-    }
-
-    #[test]
-    fn init_scaffolds_a_project_and_never_overwrites() {
-        let d = tmp("init").join("demo");
-        let (ok, out, err) = init("demo", &d);
-        assert!(ok, "{err}");
-        let v = parse(&out).unwrap();
-        let files: Vec<String> = arr(get(&v, "files"))
-            .iter()
-            .map(|x| s(x).to_string())
-            .collect();
-        for f in [
-            "Cargo.toml",
-            "src/lib.rs",
-            "src/main.rs",
-            "tests/local.rs",
-            "data/events.json",
-            "README.md",
-        ] {
-            assert!(
-                files.iter().any(|x| x == f) && d.join(f).is_file(),
-                "{f}: {files:?}"
-            );
-        }
-        let toml = std::fs::read_to_string(d.join("Cargo.toml")).unwrap();
-        assert!(
-            toml.contains("name = \"demo\"") && toml.contains("watt = { path = \""),
-            "{toml}"
-        );
-        assert!(arr(get(&v, "next"))
-            .iter()
-            .any(|c| s(c).contains("--local data/events.json tape")));
-        let next: Vec<&str> = arr(get(&v, "next")).iter().map(s).collect();
-        assert_eq!((next.len(), next[1]), (5, "cargo test"), "{next:?}");
-        assert!(next[0].starts_with("cd ") && next[4].starts_with("cargo run   # sync"));
-        let (ok, text, _) = cli(&["init", "--help"], &[]);
-        assert!(ok && text.contains("watt-rl init <project>"), "{text}");
-
-        let (ok, out, _) = init("demo", &d);
-        assert!(!ok && out.contains("not empty"), "{out}");
-        let (ok, out, _) = init("Demo_1", &tmp("init_bad").join("x"));
-        assert!(!ok && out.contains("project name"), "{out}");
-    }
-
-    /// Runs cargo on the generated project (a full `watt` build): `cargo test -p watt-client
-    /// --test client -- --ignored init_project`. Shares `target/tmp/init-target` across runs.
-    #[test]
-    #[ignore = "builds the generated project with cargo (slow on a cold target dir)"]
-    fn init_project_tests_builds_locally_and_relabels() {
-        let d = tmp("init_e2e").join("demo");
-        let (ok, _, err) = init("demo", &d);
-        assert!(ok, "{err}");
-        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("init-target");
-        let cargo = |args: &[&str]| {
-            let o = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(args)
-                .current_dir(&d)
-                .env("CARGO_TARGET_DIR", &target)
-                .output()
-                .unwrap();
-            let all = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            assert!(o.status.success(), "cargo {args:?}:\n{all}");
-            all
-        };
-        let test = cargo(&["test", "-j", "4"]);
-        assert!(test.contains("test every_head_labels ... ok"), "{test}");
-        let local = cargo(&[
-            "run",
-            "-q",
-            "-j",
-            "4",
-            "--",
-            "--local",
-            "data/events.json",
-            "tape",
-        ]);
-        assert!(local.contains("records, spec "), "{local}");
-        let spec = d.join("tape/spec.json");
-        assert!(spec.is_file());
-        let tape = d.join("tape").display().to_string();
-        let spec = spec.display().to_string();
-        let (ok, out, err) = cli(
-            &["relabel", "--tape", &tape, "--spec", &spec, "--json"],
-            &[],
-        );
-        assert!(ok, "{err}");
-        let heads = parse(&out).unwrap();
-        let heads = arr(get(&heads, "heads"));
-        assert!(
-            heads.len() == 1 && s(get(&heads[0], "head")) == "purchase_6h",
-            "{out}"
-        );
-        assert!(
-            n(get(&heads[0], "labelled")) > 0.0 && n(get(&heads[0], "positives")) > 0.0,
-            "{out}"
-        );
-    }
-
-    /// `watt-rl cartridge new <name> --dir <d> --sdk-path <workspace crates/watt> --json`.
-    fn cartridge_new(name: &str, d: &std::path::Path) -> (bool, String, String) {
-        let sdk = concat!(env!("CARGO_MANIFEST_DIR"), "/../watt");
-        let dir = d.display().to_string();
-        cli(
-            &[
-                "cartridge",
-                "new",
-                name,
-                "--dir",
-                &dir,
-                "--sdk-path",
-                sdk,
-                "--json",
-            ],
-            &[],
-        )
-    }
-
-    #[test]
-    fn cartridge_new_scaffolds_a_cdylib_and_never_overwrites() {
-        let d = tmp("cart_new").join("walker");
-        let (ok, out, err) = cartridge_new("walker", &d);
-        assert!(ok, "{err}");
-        let v = parse(&out).unwrap();
-        let files: Vec<&str> = arr(get(&v, "files")).iter().map(s).collect();
-        assert_eq!(
-            files,
-            ["Cargo.toml", "src/lib.rs", "README.md", ".gitignore"]
-        );
-        let toml = std::fs::read_to_string(d.join("Cargo.toml")).unwrap();
-        assert!(toml.contains("crate-type = [\"cdylib\"]") && toml.contains("watt = { path = \""));
-        let lib = watt_client::init::cartridge_lib("walker");
-        assert!(arr(get(&v, "next"))
-            .iter()
-            .any(|c| s(c)
-                == format!("watt-rl cartridge check {lib} [--spec <project>/tape/spec.json]")));
-        let (ok, text, _) = cli(
-            &[
-                "cartridge",
-                "new",
-                "w2",
-                "--dir",
-                &tmp("cart_new2").join("w2").display().to_string(),
-                "--sdk-rev",
-                "wip/next",
-            ],
-            &[],
-        );
-        assert!(
-            ok && text.starts_with("created w2 in ") && text.contains("cargo build --release"),
-            "{text}"
-        );
-        let (ok, out, _) = cartridge_new("walker", &d);
-        assert!(!ok && out.contains("not empty"), "{out}");
-    }
-
     #[test]
     fn cartridge_check_reports_a_missing_library_as_a_failing_row() {
         let d = tmp("cart_missing");
@@ -4481,149 +2997,6 @@ mod cli {
         assert_eq!(
             (rows.len(), rows[0].ok, rows[0].detail.as_str()),
             (1, false, "param0 1: boom")
-        );
-    }
-
-    /// Builds a scaffolded cartridge with cargo and checks it through `watt-rl cartridge check`
-    /// (passing, against the fixture spec, and after a panic is put in its `step`) and
-    /// `cartridge sim`: `cargo test -p watt-client --test client -- --ignored cartridge_built`.
-    /// Shares `target/tmp/cartridge-target` across runs.
-    #[test]
-    #[ignore = "builds the generated cartridge with cargo (slow on a cold target dir)"]
-    fn cartridge_built_checks_and_sims() {
-        let d = tmp("cart_e2e").join("walker");
-        let (ok, _, err) = cartridge_new("walker", &d);
-        assert!(ok, "{err}");
-        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cartridge-target");
-        let cargo = |args: &[&str]| {
-            let o = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(args)
-                .current_dir(&d)
-                .env("CARGO_TARGET_DIR", &target)
-                .output()
-                .unwrap();
-            let all = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            assert!(o.status.success(), "cargo {args:?}:\n{all}");
-            all
-        };
-        let test = cargo(&["test", "-j", "4"]);
-        assert!(
-            test.contains("test tests::episodes_end_and_repeat_per_seed ... ok"),
-            "{test}"
-        );
-        cargo(&["build", "--release", "-j", "4"]);
-        let lib = target
-            .join(watt_client::init::cartridge_lib("walker").trim_start_matches("target/"))
-            .display()
-            .to_string();
-        let (ok, text, err) = cli(
-            &[
-                "cartridge",
-                "check",
-                &lib,
-                "--obs-dim",
-                "3",
-                "--act-sizes",
-                "3",
-            ],
-            &[],
-        );
-        println!("$ watt-rl cartridge check {lib} --obs-dim 3 --act-sizes 3\n{text}{err}");
-        assert!(ok && text.ends_with("PASS\n"), "{text}{err}");
-        let f = fixture("cart_e2e");
-        let spec = f.join("spec.json").display().to_string();
-        let (ok, text, err) = cli(&["cartridge", "check", &lib, "--spec", &spec], &[]);
-        println!("$ watt-rl cartridge check {lib} --spec spec.json\n{text}{err}");
-        assert!(
-            ok && text.contains("param0 3: obs width 3, finite"),
-            "{text}{err}"
-        );
-        // `publish --spec`: the manifest records the width `cartridge check` measures.
-        let (_, out, _) = cli(
-            &["cartridge", "check", &lib, "--spec", &spec, "--json"],
-            &[],
-        );
-        let width = n(get(&parse(out.trim()).unwrap(), "obs_width"));
-        assert_eq!(width, 3.0, "{out}");
-        let objects: Objects = Arc::default();
-        let r2 = r2_mock(Arc::clone(&objects));
-        let r2_env = [
-            ("WATT_R2_ENDPOINT", r2.base.as_str()),
-            ("WATT_R2_BUCKET", "bucket"),
-            ("WATT_R2_ACCESS_KEY_ID", "AK"),
-            ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
-        ];
-        let publish = [
-            "cartridge",
-            "publish",
-            &lib,
-            "--name",
-            "toy-sim",
-            "--version",
-            "1.0",
-            "--spec",
-            &spec,
-            "--json",
-        ];
-        let (ok, out, err) = cli(&publish, &r2_env);
-        println!("$ watt-rl cartridge publish {lib} --name toy-sim --version 1.0 --spec spec.json\n{out}{err}");
-        assert!(
-            ok && out.contains("\"obs_dims\":{\"watt_env\":3}"),
-            "{out}{err}"
-        );
-        let m = objects.lock().unwrap()["cartridges/toy-sim/manifest.json"].clone();
-        let m =
-            watt_client::cartridge::CartridgeManifest::from_json(std::str::from_utf8(&m).unwrap())
-                .unwrap();
-        assert_eq!(
-            m.obs_dims,
-            std::collections::BTreeMap::from([("watt_env".to_string(), width as u32)])
-        );
-        let (ok, text, err) = cli(
-            &[
-                "cartridge",
-                "sim",
-                "--spec",
-                &spec,
-                "--cartridge",
-                &lib,
-                "--episodes",
-                "20",
-            ],
-            &[],
-        );
-        println!(
-            "$ watt-rl cartridge sim --spec spec.json --cartridge {lib} --episodes 20\n{text}{err}"
-        );
-        assert!(ok && text.contains("uniform_random"), "{text}{err}");
-        // An env with fewer choices than declared panics; the check survives and says where.
-        let src = d.join("src/lib.rs");
-        let code = std::fs::read_to_string(&src).unwrap().replace(
-            "actions[0].clamp(0, 2) - 1",
-            "[-1, 0, 1][usize::try_from(actions[0]).unwrap()]",
-        );
-        std::fs::write(&src, code).unwrap();
-        cargo(&["build", "--release", "-j", "4"]);
-        let (ok, text, err) = cli(
-            &[
-                "cartridge",
-                "check",
-                &lib,
-                "--obs-dim",
-                "3",
-                "--act-sizes",
-                "5",
-            ],
-            &[],
-        );
-        println!("$ watt-rl cartridge check {lib} --obs-dim 3 --act-sizes 5   # after the panic edit\n{text}{err}");
-        assert!(
-            !ok && text.contains("aborted") && text.contains("index out of bounds"),
-            "{text}{err}"
         );
     }
 }

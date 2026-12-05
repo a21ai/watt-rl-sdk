@@ -8,4 +8,4 @@ cargo build -q --release -p watt-client --bin watt-rl
 dir="$HOME/.area21/bin/watt-rl-releases"
 mkdir -p "$dir"
 cp target/release/watt-rl "$dir/watt-rl-$sha"
-WATT_RL_LINK="${WATT_RL_LINK:-/opt/homebrew/bin/watt-rl}" "$dir/watt-rl-$sha" self-update
+ln -sf "$dir/watt-rl-$sha" "${WATT_RL_LINK:-/opt/homebrew/bin/watt-rl}"
