@@ -105,16 +105,9 @@ impl fmt::Display for TapeError {
 impl std::error::Error for TapeError {}
 
 #[inline(always)]
-fn write_f32_le_slice(dst: &mut [u8], src: &[f32]) {
+fn write_le<T: Copy>(dst: &mut [u8], src: &[T], le: fn(T) -> [u8; 4]) {
     for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
-        *chunk = v.to_le_bytes();
-    }
-}
-
-#[inline(always)]
-fn write_i32_le_slice(dst: &mut [u8], src: &[i32]) {
-    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
-        *chunk = v.to_le_bytes();
+        *chunk = le(v);
     }
 }
 
@@ -272,42 +265,28 @@ impl<'a> TapeRecordBuilder<'a> {
         let has_logits = !self.logits.is_empty();
         let has_seq = self.decision_seq.is_some();
         let has_cont = !self.cont_targets.is_empty();
-        let mut flags = self.flags
-            & !(record_flags::HAS_SCHEMA_HASH
-                | record_flags::HAS_EMB_I8
-                | record_flags::HAS_LOGITS
-                | record_flags::HAS_DECISION_SEQ
-                | record_flags::HAS_CONT_TARGETS
-                | record_flags::HAS_GROUP);
-        if has_schema {
-            flags |= record_flags::HAS_SCHEMA_HASH;
-        }
-        if emb_len.is_some() {
-            flags |= record_flags::HAS_EMB_I8;
-        }
-        if has_logits {
-            flags |= record_flags::HAS_LOGITS;
-        }
-        if has_seq {
-            flags |= record_flags::HAS_DECISION_SEQ;
-        }
-        if has_cont {
-            flags |= record_flags::HAS_CONT_TARGETS;
-        }
-        if self.group_id.is_some() {
-            flags |= record_flags::HAS_GROUP;
-        }
+        // The trailer flags are the builder's to set: the caller's are cleared, then derived.
+        let trailers = [
+            (has_schema, record_flags::HAS_SCHEMA_HASH),
+            (emb_len.is_some(), record_flags::HAS_EMB_I8),
+            (has_logits, record_flags::HAS_LOGITS),
+            (has_seq, record_flags::HAS_DECISION_SEQ),
+            (has_cont, record_flags::HAS_CONT_TARGETS),
+            (self.group_id.is_some(), record_flags::HAS_GROUP),
+        ];
+        let flags = trailers.iter().fold(
+            self.flags,
+            |f, &(on, bit)| {
+                if on {
+                    f | bit
+                } else {
+                    f & !bit
+                }
+            },
+        );
         let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
-        let logits_bytes = if has_logits {
-            2 + self.logits.len() * 4
-        } else {
-            0
-        };
-        let cont_bytes = if has_cont {
-            2 + self.cont_targets.len() * 4
-        } else {
-            0
-        };
+        let trailer = |v: &[f32]| if v.is_empty() { 0 } else { 2 + v.len() * 4 };
+        let (logits_bytes, cont_bytes) = (trailer(self.logits), trailer(self.cont_targets));
         let total = 4
             + TAPE_HEADER_BYTES
             + (self.features.len() + self.actions.len() + self.hidden.len()) * 4
@@ -330,11 +309,11 @@ impl<'a> TapeRecordBuilder<'a> {
         buf[26..28].copy_from_slice(&nh.to_le_bytes());
         buf[28..32].copy_from_slice(&self.reward.to_le_bytes());
         let mut pos = 4 + TAPE_HEADER_BYTES;
-        write_f32_le_slice(&mut buf[pos..], self.features);
+        write_le(&mut buf[pos..], self.features, f32::to_le_bytes);
         pos += self.features.len() * 4;
-        write_i32_le_slice(&mut buf[pos..], self.actions);
+        write_le(&mut buf[pos..], self.actions, i32::to_le_bytes);
         pos += self.actions.len() * 4;
-        write_f32_le_slice(&mut buf[pos..], self.hidden);
+        write_le(&mut buf[pos..], self.hidden, f32::to_le_bytes);
         pos += self.hidden.len() * 4;
         if has_schema {
             buf[pos..pos + 8].copy_from_slice(&self.schema_hash.to_le_bytes());
@@ -352,7 +331,7 @@ impl<'a> TapeRecordBuilder<'a> {
         if has_logits {
             buf[pos..pos + 2].copy_from_slice(&nl.to_le_bytes());
             pos += 2;
-            write_f32_le_slice(&mut buf[pos..pos + self.logits.len() * 4], self.logits);
+            write_le(&mut buf[pos..], self.logits, f32::to_le_bytes);
             pos += self.logits.len() * 4;
         }
         if let Some(seq) = self.decision_seq {
@@ -362,16 +341,36 @@ impl<'a> TapeRecordBuilder<'a> {
         if has_cont {
             buf[pos..pos + 2].copy_from_slice(&nc.to_le_bytes());
             pos += 2;
-            write_f32_le_slice(
-                &mut buf[pos..pos + self.cont_targets.len() * 4],
-                self.cont_targets,
-            );
+            write_le(&mut buf[pos..], self.cont_targets, f32::to_le_bytes);
             pos += self.cont_targets.len() * 4;
         }
         if let Some(g) = self.group_id {
             buf[pos..pos + 8].copy_from_slice(&g.to_le_bytes());
         }
         Ok(())
+    }
+}
+
+/// A bounds-checked little-endian read position over a record (`0` allocations).
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], TapeError> {
+        let s = self
+            .bytes
+            .get(self.at..self.at + n)
+            .ok_or(TapeError::Truncated)?;
+        self.at += n;
+        Ok(s)
+    }
+
+    #[inline]
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], TapeError> {
+        self.take(N)?.try_into().map_err(|_| TapeError::Truncated)
     }
 }
 
@@ -412,123 +411,53 @@ impl<'a> TapeRecordRef<'a> {
         if ver != TAPE_ENVELOPE_VERSION {
             return Err(TapeError::UnsupportedVersion(ver));
         }
+        let mut c = Cursor { bytes, at: 2 };
         let kind = RecordKind::from_u8(bytes[1]).ok_or(TapeError::InvalidKind(bytes[1]))?;
-        let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let ts_ms = i64::from_le_bytes([
-            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-        ]);
-        let tenant_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        let stream_id = u16::from_le_bytes([bytes[16], bytes[17]]);
-        let nf = u16::from_le_bytes([bytes[18], bytes[19]]) as usize;
-        let na = u16::from_le_bytes([bytes[20], bytes[21]]) as usize;
-        let nh = u16::from_le_bytes([bytes[22], bytes[23]]) as usize;
-        let reward = f32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-
-        let feat_len = nf * 4;
-        let act_len = na * 4;
-        let hid_len = nh * 4;
-        let end_feat = TAPE_HEADER_BYTES + feat_len;
-        let end_act = end_feat + act_len;
-        let end_hid = end_act + hid_len;
-        if bytes.len() < end_hid {
-            return Err(TapeError::Truncated);
-        }
-        let mut cursor = end_hid;
-        let schema_hash = if (flags & record_flags::HAS_SCHEMA_HASH) != 0 {
-            if bytes.len() < cursor + 8 {
-                return Err(TapeError::Truncated);
-            }
-            let h = u64::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-                bytes[cursor + 4],
-                bytes[cursor + 5],
-                bytes[cursor + 6],
-                bytes[cursor + 7],
-            ]);
-            cursor += 8;
-            h
+        let flags = u16::from_le_bytes(c.arr()?);
+        let ts_ms = i64::from_le_bytes(c.arr()?);
+        let tenant_id = u32::from_le_bytes(c.arr()?);
+        let stream_id = u16::from_le_bytes(c.arr()?);
+        let nf = usize::from(u16::from_le_bytes(c.arr()?));
+        let na = usize::from(u16::from_le_bytes(c.arr()?));
+        let nh = usize::from(u16::from_le_bytes(c.arr()?));
+        let reward = f32::from_le_bytes(c.arr()?);
+        let feat_bytes = c.take(nf * 4)?;
+        let act_bytes = c.take(na * 4)?;
+        c.take(nh * 4)?;
+        let has = |bit: u16| flags & bit != 0;
+        let schema_hash = if has(record_flags::HAS_SCHEMA_HASH) {
+            u64::from_le_bytes(c.arr()?)
         } else {
             0
         };
-        let (emb_scale, emb_bytes) = if (flags & record_flags::HAS_EMB_I8) != 0 {
-            if bytes.len() < cursor + 6 {
-                return Err(TapeError::Truncated);
-            }
-            let scale = f32::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-            ]);
-            let elen = u16::from_le_bytes([bytes[cursor + 4], bytes[cursor + 5]]) as usize;
-            cursor += 6;
-            if bytes.len() < cursor + elen {
-                return Err(TapeError::Truncated);
-            }
-            let slice = &bytes[cursor..cursor + elen];
-            cursor += elen;
-            (scale, slice)
+        let (emb_scale, emb_bytes) = if has(record_flags::HAS_EMB_I8) {
+            let scale = f32::from_le_bytes(c.arr()?);
+            let elen = u16::from_le_bytes(c.arr()?);
+            (scale, c.take(usize::from(elen))?)
         } else {
             (0.0, &bytes[0..0])
         };
-        if (flags & record_flags::HAS_LOGITS) != 0 {
+        if has(record_flags::HAS_LOGITS) {
             // Legacy logits trailer: skipped.
-            if bytes.len() < cursor + 2 {
-                return Err(TapeError::Truncated);
-            }
-            cursor += 2 + u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize * 4;
-            if bytes.len() < cursor {
-                return Err(TapeError::Truncated);
-            }
+            let n = u16::from_le_bytes(c.arr()?);
+            c.take(usize::from(n) * 4)?;
         }
-        let decision_seq = if (flags & record_flags::HAS_DECISION_SEQ) != 0 {
-            if bytes.len() < cursor + 8 {
-                return Err(TapeError::Truncated);
-            }
-            let seq = u64::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-                bytes[cursor + 4],
-                bytes[cursor + 5],
-                bytes[cursor + 6],
-                bytes[cursor + 7],
-            ]);
-            cursor += 8;
-            Some(seq)
+        let decision_seq = if has(record_flags::HAS_DECISION_SEQ) {
+            Some(u64::from_le_bytes(c.arr()?))
         } else {
             None
         };
-        let cont_targets_bytes = if (flags & record_flags::HAS_CONT_TARGETS) != 0 {
-            if bytes.len() < cursor + 2 {
-                return Err(TapeError::Truncated);
-            }
-            let ncont = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
-            cursor += 2;
-            let cbytes = ncont * 4;
-            if bytes.len() < cursor + cbytes {
-                return Err(TapeError::Truncated);
-            }
-            let slice = &bytes[cursor..cursor + cbytes];
-            cursor += cbytes;
-            slice
+        let cont_targets_bytes = if has(record_flags::HAS_CONT_TARGETS) {
+            let n = u16::from_le_bytes(c.arr()?);
+            c.take(usize::from(n) * 4)?
         } else {
             &bytes[0..0]
         };
-        let group_id = if (flags & record_flags::HAS_GROUP) != 0 {
-            let b: [u8; 8] = bytes
-                .get(cursor..cursor + 8)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(TapeError::Truncated)?;
-            Some(u64::from_le_bytes(b))
+        let group_id = if has(record_flags::HAS_GROUP) {
+            Some(u64::from_le_bytes(c.arr()?))
         } else {
             None
         };
-
         Ok(Self {
             kind,
             flags,
@@ -542,8 +471,8 @@ impl<'a> TapeRecordRef<'a> {
             decision_seq,
             cont_targets_bytes,
             group_id,
-            feat_bytes: &bytes[TAPE_HEADER_BYTES..end_feat],
-            act_bytes: &bytes[end_feat..end_act],
+            feat_bytes,
+            act_bytes,
         })
     }
 
@@ -751,24 +680,14 @@ impl<'a> Wt02ShardReader<'a> {
         if self.pos >= self.data.len() {
             return None;
         }
-        if self.pos + 4 > self.data.len() {
-            self.pos = self.data.len();
-            return Some(Err(TapeError::Truncated));
-        }
-        let len = u32::from_le_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]) as usize;
-        self.pos += 4;
-        if self.pos + len > self.data.len() {
-            self.pos = self.data.len();
-            return Some(Err(TapeError::Truncated));
-        }
-        let slice = &self.data[self.pos..self.pos + len];
-        self.pos += len;
-        Some(Ok(slice))
+        let mut c = Cursor {
+            bytes: self.data,
+            at: self.pos,
+        };
+        let r = c.arr().and_then(|n| c.take(u32::from_le_bytes(n) as usize));
+        // A truncated record ends the shard.
+        self.pos = if r.is_ok() { c.at } else { self.data.len() };
+        Some(r)
     }
 
     /// Decode the next framed `WT02` record as a zero-copy [`TapeRecordRef`] (`0` allocs).
@@ -873,5 +792,110 @@ mod tests {
             .encode_into(&mut buf)
             .unwrap();
         assert_eq!(TapeRecordRef::decode(&buf).unwrap().group_id(), None);
+    }
+
+    #[test]
+    fn every_trailer_round_trips_and_every_cut_is_truncated() {
+        let mut buf = Vec::new();
+        let emb = [1i8, -2, 3];
+        TapeRecordBuilder::new(RecordKind::Decision, -5)
+            // Caller trailer bits are the builder's: cleared, then derived.
+            .flags(record_flags::HAS_LOGITS | record_flags::GLOBAL)
+            .tenant(u32::MAX)
+            .stream(2)
+            .schema_hash(7)
+            .features(&[1.0, -2.0])
+            .actions(&[-3])
+            .hidden(&[0.25])
+            .emb_i8(0.5, &emb)
+            .logits(&[0.1, 0.2])
+            .decision_seq(11)
+            .cont_targets(&[4.0, 5.0])
+            .group(12)
+            .reward(-1.0)
+            .encode_into(&mut buf)
+            .unwrap();
+        // The wire bytes, pinned (taken before the encoder's table rewrite).
+        let mut pinned = Vec::new();
+        TapeRecordBuilder::new(RecordKind::Decision, -5)
+            .flags(record_flags::HAS_LOGITS | record_flags::GLOBAL | 0x4000)
+            .tenant(u32::MAX)
+            .stream(2)
+            .schema_hash(7)
+            .features(&[1.0, -2.0])
+            .actions(&[-3])
+            .hidden(&[0.25])
+            .emb_i8(0.5, &emb)
+            .logits(&[0.1, 0.2])
+            .decision_seq(11)
+            .cont_targets(&[4.0, 5.0])
+            .group(12)
+            .reward(-1.0)
+            .encode_into(&mut pinned)
+            .unwrap();
+        assert_eq!(
+            pinned,
+            [
+                87, 84, 48, 50, 1, 1, 240, 77, 251, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+                255, 255, 2, 0, 2, 0, 1, 0, 1, 0, 0, 0, 128, 191, 0, 0, 128, 63, 0, 0, 0, 192, 253,
+                255, 255, 255, 0, 0, 128, 62, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 3, 0, 1, 254, 3,
+                2, 0, 205, 204, 204, 61, 205, 204, 76, 62, 11, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+                128, 64, 0, 0, 160, 64, 12, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        TapeRecordBuilder::new(RecordKind::Event, 1)
+            .flags(0xffff)
+            .encode_into(&mut pinned)
+            .unwrap();
+        assert_eq!(
+            pinned,
+            [
+                87, 84, 48, 50, 1, 0, 15, 250, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        let r = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(
+            (r.kind, r.ts_ms, r.tenant_id, r.stream_id),
+            (RecordKind::Decision, -5, u32::MAX, 2)
+        );
+        assert_eq!(
+            (r.feature(1), r.action(0), r.reward),
+            (Some(-2.0), Some(-3), -1.0)
+        );
+        assert_eq!(
+            (r.schema_hash(), r.decision_seq(), r.group_id()),
+            (7, Some(11), Some(12))
+        );
+        assert_eq!(r.emb_i8_raw(), Some((0.5, &[1u8, 254, 3][..])));
+        assert_eq!(r.num_cont_targets(), 2);
+        assert!(r.is_global());
+        for cut in 0..buf.len() {
+            assert_eq!(
+                TapeRecordRef::decode(&buf[..cut]).err(),
+                Some(TapeError::Truncated),
+                "cut {cut}"
+            );
+        }
+        // Without trailers no trailer bit survives.
+        TapeRecordBuilder::new(RecordKind::Event, 1)
+            .flags(record_flags::HAS_GROUP | record_flags::HAS_SCHEMA_HASH)
+            .encode_into(&mut buf)
+            .unwrap();
+        let r = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!(
+            (r.group_id(), r.schema_hash(), r.decision_seq()),
+            (None, 0, None)
+        );
+        // A shard whose last record is cut yields the whole records, one error, then ends.
+        let mut w = Wt02ShardWriter::new(Vec::new()).unwrap();
+        w.write_raw_record(&buf).unwrap();
+        w.write_raw_record(&buf).unwrap();
+        let mut shard = w.finish().unwrap();
+        shard.truncate(shard.len() - 1);
+        let mut rd = Wt02ShardReader::new(&shard).unwrap();
+        assert_eq!(rd.next_raw(), Some(Ok(&buf[..])));
+        assert_eq!(rd.next_raw(), Some(Err(TapeError::Truncated)));
+        assert_eq!(rd.next_raw(), None);
     }
 }
