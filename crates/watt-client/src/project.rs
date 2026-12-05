@@ -55,6 +55,8 @@ pub struct OutcomeQuery {
     pub quantiles: Vec<f64>,
     /// See `OutcomeDef::live`.
     pub live: Option<String>,
+    /// See `OutcomeDef::scope` (`None` = the entity's own stream).
+    pub scope: Option<Scope>,
 }
 
 impl From<&str> for OutcomeQuery {
@@ -63,6 +65,7 @@ impl From<&str> for OutcomeQuery {
             query: q.to_string(),
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         }
     }
 }
@@ -73,6 +76,7 @@ impl From<String> for OutcomeQuery {
             query,
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         }
     }
 }
@@ -171,7 +175,7 @@ impl<I, G> Project<I, G> {
 
     /// Global events (same `Event` type): the project-wide stream every entity's memory reads
     /// (market ticks, fleet state). Interleaved with the events by time on the tape (flag
-    /// `GLOBAL`); act rewards read it with `.scope(Scope::Global)`.
+    /// `GLOBAL`); act rewards read it with `.scope(Scope::Global)`, outcomes with `.global()`.
     #[must_use]
     pub fn global<J>(self, global: J) -> Project<I, Global<J>> {
         Project {
@@ -190,7 +194,8 @@ impl<I, G> Project<I, G> {
     }
 
     /// Declare an outcome (one model head): `name` and a query over future events (with
-    /// `.quantiles([..])` from the `watt` builder for calibrated number outcomes).
+    /// `.quantiles([..])` from the `watt` builder for calibrated number outcomes, and
+    /// `.global()` / `.group()` for a fleet head that reads the global / group stream).
     #[must_use]
     pub fn outcome(mut self, name: impl Into<String>, query: impl Into<OutcomeQuery>) -> Self {
         let q = query.into();
@@ -199,6 +204,7 @@ impl<I, G> Project<I, G> {
             query: q.query,
             quantiles: q.quantiles,
             live: q.live,
+            scope: q.scope,
         });
         self
     }

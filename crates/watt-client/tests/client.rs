@@ -360,6 +360,7 @@ mod cli {
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             }],
             acts: vec![ActDef {
                 name: "reply".into(),
@@ -1351,6 +1352,7 @@ mod cli {
                 query: query.into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             });
         }
         let sp = d.join("warn.json").display().to_string();
@@ -1719,6 +1721,7 @@ mod cli {
             query: stored.outcomes[1].query.clone(),
             quantiles: vec![0.1, 0.5, 0.9],
             live: None,
+            scope: None,
         });
         assert_eq!(stored, want);
         assert_eq!(

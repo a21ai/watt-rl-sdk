@@ -11,12 +11,14 @@
 //! | rank                               | `toy_rank`           |
 //! | rank with a logged choice (IPS)    | `toy_rank_ips`       |
 //! | act + simulator + global scope     | `toy_act_sim_global` |
+//! | fleet-wide (global) outcome        | `toy_fleet_outcome`  |
 //! | head-set changes after Gen 1       | `toy_head_changes`   |
 
 mod act_sim_global;
 mod bool_outcome;
 mod common;
 mod declarations;
+mod fleet_outcome;
 mod head_changes;
 mod quantile;
 mod rank;

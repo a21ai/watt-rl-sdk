@@ -152,6 +152,7 @@ pub struct Outcome {
     query: String,
     quantiles: Vec<f64>,
     live: Option<String>,
+    scope: Option<Scope>,
 }
 
 impl From<Outcome> for OutcomeQuery {
@@ -160,6 +161,7 @@ impl From<Outcome> for OutcomeQuery {
             query: o.query,
             quantiles: o.quantiles,
             live: o.live,
+            scope: o.scope,
         }
     }
 }
@@ -170,6 +172,7 @@ impl Outcome {
             query,
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         }
     }
     fn push(mut self, s: &str) -> Self {
@@ -190,6 +193,27 @@ impl Outcome {
     pub fn live(mut self, field: &str) -> Self {
         self.live = Some(field.to_string());
         self
+    }
+    /// The stream the query reads after the decision: [`Scope::Entity`] (the default, the
+    /// entity's own later events), [`Scope::Group`] or [`Scope::Global`]. A fleet head: the
+    /// decision point (`.at(..)`) is still the entity's event; the label window starts
+    /// strictly after its timestamp.
+    #[must_use]
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = (scope != Scope::Entity).then_some(scope);
+        self
+    }
+    /// `.scope(Scope::Global)`: the query reads the project-wide global stream
+    /// (`Project::global`), e.g. "fleet `net_usd` over 15 min after this node's step".
+    #[must_use]
+    pub fn global(self) -> Self {
+        self.scope(Scope::Global)
+    }
+    /// `.scope(Scope::Group)`: the query reads later events of any entity sharing the
+    /// decision's `#[watt(group)]` id (no group id → no label).
+    #[must_use]
+    pub fn group(self) -> Self {
+        self.scope(Scope::Group)
     }
     #[must_use]
     pub fn within(self, d: i64) -> Self {

@@ -167,10 +167,23 @@ wire_object! {
         /// [`OutcomeEval::live`], so [`decide`] needs a strict beat over it. `None` = no live
         /// path.
         live: Option<String>,
+        /// The stream the query reads after the decision event: `None` = the entity's own
+        /// (omitted on the wire, so existing specs keep their `version_id`); `Group` / `Global`
+        /// = a fleet head (later events of the decision's group / the global stream, strictly
+        /// after the decision's timestamp). `Some(Entity)` is rejected: omit it instead.
+        scope: Option<Scope>,
     }
 }
 
-/// Which stream an act's reward query reads after the decision event.
+impl OutcomeDef {
+    /// [`Self::scope`], `Entity` when unset.
+    #[must_use]
+    pub fn stream(&self) -> Scope {
+        self.scope.unwrap_or_default()
+    }
+}
+
+/// Which stream an act's reward (or a scoped outcome's query) reads after the decision event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     /// The deciding entity's own later events (the default; omitted on the wire).
@@ -415,6 +428,9 @@ impl ProjectSpec {
             if qs.iter().any(|q| !(*q > 0.0 && *q < 1.0)) || qs.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(bad("quantiles must be in (0, 1) and strictly increasing"));
             }
+            if o.scope == Some(Scope::Entity) {
+                return Err(bad("scope `entity` is the default: omit it"));
+            }
             if let Some(l) = &o.live {
                 if !field(l).is_some_and(|f| f.ty == FieldType::Number) {
                     return Err(bad(&format!("live field `{l}` must be a number field")));
@@ -605,12 +621,13 @@ impl HeadMap {
 
 /// A head's identity for [`head_map`]: what must match for the champion's prediction to be
 /// scored on the candidate's labels. A changed query, decision kind or reward is fine (the
-/// champion is rescored on the candidate's labels); a changed value type, choice set or rank
-/// `chosen` field is not (a logged-choice rank is a different estimand).
+/// champion is rescored on the candidate's labels); a changed value type, outcome scope,
+/// choice set or rank `chosen` field is not (each is a different estimand).
 #[derive(Debug, PartialEq, Eq)]
 enum HeadSig<'a> {
-    /// `None`: the query does not parse (never shared).
-    Outcome(Option<ValueType>),
+    /// Value type (`None`: the query does not parse, never shared) and stream: a changed
+    /// scope is another estimand (the entity's future vs the fleet's).
+    Outcome(Option<ValueType>, Scope),
     /// Single-discrete: one choice list; factored: one per factor.
     Act(Vec<&'a [String]>),
     /// The rank's `chosen` field.
@@ -621,7 +638,7 @@ impl ProjectSpec {
     fn head_sigs(&self) -> Vec<(&str, HeadSig<'_>)> {
         let outcomes = self.outcomes.iter().map(|o| {
             let t = Query::parse(&o.query).ok().map(|q| q.value_type());
-            (o.name.as_str(), HeadSig::Outcome(t))
+            (o.name.as_str(), HeadSig::Outcome(t, o.stream()))
         });
         let acts = self.acts.iter().map(|a| {
             let c = if a.factors.is_empty() {
@@ -640,13 +657,13 @@ impl ProjectSpec {
 }
 
 /// Map `candidate`'s heads onto `champion`'s (see [`HeadMap`]): a head is shared when the
-/// champion has a head of the same name and kind whose value type (outcomes), choices (acts,
-/// per factor) or `chosen` field (ranks) are the same.
+/// champion has a head of the same name and kind whose value type and scope (outcomes),
+/// choices (acts, per factor) or `chosen` field (ranks) are the same.
 #[must_use]
 pub fn head_map(champion: &ProjectSpec, candidate: &ProjectSpec) -> HeadMap {
     let old = champion.head_sigs();
     let new = candidate.head_sigs();
-    let ok = |s: &HeadSig<'_>| !matches!(s, HeadSig::Outcome(None));
+    let ok = |s: &HeadSig<'_>| !matches!(s, HeadSig::Outcome(None, _));
     let shared: Vec<Option<usize>> = new
         .iter()
         .map(|(n, s)| old.iter().position(|(m, t)| m == n && t == s && ok(s)))
@@ -1051,6 +1068,7 @@ pub(crate) mod tests {
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             }],
             acts: vec![ActDef {
                 name: "missed_call_reply".into(),
@@ -1172,6 +1190,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outcome_scope_is_omitted_unset_and_roundtrips() {
+        // Unset: no `scope` key, so every existing spec keeps its version_id.
+        let base = asg_spec();
+        let id = base.version_id();
+        assert!(!base.to_json().contains("scope"));
+        let mut s = asg_spec();
+        s.outcomes[0].scope = None;
+        assert_eq!(s.version_id(), id);
+        assert_eq!(s.outcomes[0].stream(), Scope::Entity);
+        // A pre-scope spec's JSON parses with `scope: None`.
+        assert_eq!(ProjectSpec::from_json(&base.to_json()).unwrap(), base);
+        // Set: on the wire, a new version_id, roundtrips.
+        for (sc, text) in [(Scope::Global, "global"), (Scope::Group, "group")] {
+            s.outcomes[0].scope = Some(sc);
+            s.validate().unwrap();
+            let json = s.to_json();
+            assert!(json.contains(&format!("\"scope\":\"{text}\"")), "{json}");
+            assert_ne!(s.version_id(), id);
+            assert_eq!(ProjectSpec::from_json(&json).unwrap(), s);
+            assert_eq!(s.outcomes[0].stream(), sc);
+        }
+        // `Some(Entity)` would be a second encoding of the default: rejected.
+        s.outcomes[0].scope = Some(Scope::Entity);
+        assert!(s.validate().unwrap_err().message.contains("omit"));
+        let json = base
+            .to_json()
+            .replace("\"query\"", "\"scope\":\"galaxy\",\"query\"");
+        assert!(ProjectSpec::from_json(&json).is_err());
+    }
+
+    #[test]
     fn fit_check_fields_validate_and_roundtrip() {
         let msg = |s: ProjectSpec| s.validate().unwrap_err().message;
         // Old specs (no new keys) parse unchanged; defaults are omitted on the wire.
@@ -1185,6 +1234,7 @@ pub(crate) mod tests {
             query: "value(amount).sum().within(1d)".into(),
             quantiles: vec![0.1, 0.5, 0.9],
             live: None,
+            scope: None,
         });
         s.acts[0].scope = Scope::Global;
         s.acts.push(ActDef {
@@ -1637,6 +1687,7 @@ pub(crate) mod tests {
             query: "value(amount).sum().within(1d)".into(),
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         });
         s
     }
@@ -1667,6 +1718,7 @@ pub(crate) mod tests {
             query: "occurs(JobBooked).within(2d)".into(),
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         });
         let m = head_map(&champ, &c);
         assert_eq!(m.shared, [Some(0), Some(1), None, Some(2)]);
@@ -1688,6 +1740,17 @@ pub(crate) mod tests {
             (m.added.as_slice(), m.dropped.as_slice()),
             (&["spend".to_string()][..], &["spend".to_string()][..])
         );
+
+        // Changed outcome scope: another estimand (the fleet's future), not shared.
+        let mut c = champ.clone();
+        c.outcomes[0].scope = Some(Scope::Global);
+        let m = head_map(&champ, &c);
+        assert_eq!(m.shared, [None, Some(1), Some(2)]);
+        assert_eq!(m.added, ["measure_alert"]);
+        let mut g = champ.clone();
+        g.outcomes[0].scope = Some(Scope::Group);
+        assert_eq!(head_map(&c, &g).shared[0], None, "group vs global");
+        assert!(head_map(&c, &c).unchanged());
 
         // Changed act choices: not shared.
         let mut c = champ.clone();

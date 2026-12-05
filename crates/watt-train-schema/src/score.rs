@@ -203,7 +203,8 @@ impl CompiledSpec {
     }
 
     /// Labels of every head ([`ProjectSpec::head_names`] order) for ONE stream's events in
-    /// stream order: every query, whatever its act's [`crate::spec::Scope`], reads this stream.
+    /// stream order: every query, whatever its act's or outcome's [`crate::spec::Scope`], reads
+    /// this stream.
     /// Use [`Self::tape_labels`] for group/global scopes. `tape_end_ms` is the last timestamp
     /// the tape covers.
     #[must_use]
@@ -212,9 +213,10 @@ impl CompiledSpec {
     }
 
     /// Labels of every head for a whole tape (all entities and the global stream, tape order);
-    /// entry `i` of each head is tape event `i`'s. Outcomes and ranks read the event's own
-    /// stream (its entity, or the global stream); acts read their scope's stream: the entity's,
-    /// the decision's group (`None` without a group id), or the global stream.
+    /// entry `i` of each head is tape event `i`'s. Ranks read the event's own stream (its
+    /// entity, or the global stream); outcomes and acts read their scope's stream: the
+    /// entity's, the decision's group (`None` without a group id), or the global stream (a
+    /// scoped outcome only events strictly after the decision's timestamp).
     #[must_use]
     pub fn tape_labels(&self, tape: &[TapeEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
         use std::collections::HashMap;
@@ -345,12 +347,26 @@ impl CompiledSpec {
         future: impl Fn(usize, crate::spec::Scope) -> Option<&'s [SlotEvent<'e>]>,
         end: i64,
     ) -> Vec<HeadLabels> {
-        let own = |i: usize| future(i, crate::spec::Scope::Entity);
+        use crate::spec::Scope;
+        let own = |i: usize| future(i, Scope::Entity);
         let mut out = Vec::with_capacity(self.spec.head_names().len());
-        for q in &self.outcomes {
+        for (o, q) in self.spec.outcomes.iter().zip(&self.outcomes) {
+            let scope = o.stream();
+            // A fleet head's window starts strictly after the decision's timestamp: another
+            // stream's events at the same ms (the tape orders global after entity) are input
+            // to the decision, never its label. Streams are in time order.
+            let after = |i: usize| {
+                let f = future(i, scope)?;
+                Some(if scope == Scope::Entity {
+                    f
+                } else {
+                    let t = events[i].ts_ms;
+                    &f[f.partition_point(|x| x.ts_ms <= t)..]
+                })
+            };
             out.push(HeadLabels::Outcome(
                 (0..events.len())
-                    .map(|i| q.label_at(&events[i], own(i)?, end))
+                    .map(|i| q.label_at(&events[i], after(i)?, end))
                     .collect(),
             ));
         }
@@ -989,6 +1005,84 @@ mod tests {
         // `labels` over one stream agrees with the Entity scope.
         let one: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
         assert_eq!(reward_at_0(&spec.labels(&one, 2 * day)[3]), Some((1, 1.0)));
+    }
+
+    #[test]
+    fn fleet_outcomes_read_their_scope_strictly_after_the_decision() {
+        use crate::spec::{OutcomeDef, Scope};
+        let mut s = asg_spec();
+        s.outcomes.clear();
+        // Replies within 1h after an Outbound: the entity's, its group's, the fleet's.
+        for (name, scope) in [
+            ("own", None),
+            ("grp", Some(Scope::Group)),
+            ("fleet", Some(Scope::Global)),
+        ] {
+            s.outcomes.push(OutcomeDef {
+                name: name.into(),
+                query: "occurs(Reply).within(1h).count().at(Outbound)".into(),
+                quantiles: Vec::new(),
+                live: None,
+                scope,
+            });
+        }
+        let spec = s.compile().unwrap();
+        let schema = &spec.spec.events;
+        static F: [f32; 3] = [1.0, 0.0, 0.0];
+        let t = |tenant, group, global, kind, ts| TapeEvent {
+            tenant,
+            group,
+            global,
+            event: SlotEvent {
+                schema,
+                kind,
+                ts_ms: ts,
+                features: &F,
+            },
+        };
+        // Tape order: at equal ms entity events precede global ones. Entity 1 decides at
+        // t = 100 (group 7). Same-ms events of other streams (entity 2's reply, a global
+        // reply) are input, not label; so is everything earlier.
+        let (out, reply) = (1, 4);
+        let tape = [
+            t(0, None, true, reply, 50),
+            t(2, Some(7), false, reply, 50),
+            t(1, Some(7), false, out, 100),
+            t(2, Some(7), false, reply, 100),
+            t(0, None, true, reply, 100),
+            t(1, Some(7), false, reply, 100),
+            t(0, None, true, reply, 101),
+            t(0, None, true, reply, 200),
+            t(2, Some(7), false, reply, 300),
+            t(3, Some(8), false, reply, 400),
+            t(0, None, true, reply, 3_600_100),
+            t(0, None, true, reply, 3_600_101),
+        ];
+        let l = spec.tape_labels(&tape, 10_000_000);
+        let at = |h: usize| outcome_at(&l[h], 2);
+        // Entity scope is unchanged: its own later same-ms reply counts (stream order).
+        assert_eq!(at(0), Some(1.0), "own");
+        // Group: entity 2's reply at 300 (not the same-ms one at 100; group 8 is another).
+        assert_eq!(at(1), Some(1.0), "group");
+        // Global: 101, 200 and 3_600_100 (= t + 1h); not 50, not the same-ms 100.
+        assert_eq!(at(2), Some(3.0), "global");
+        // Only the `.at(..)` decision events are labelled.
+        for (h, lh) in l.iter().take(3).enumerate() {
+            let HeadLabels::Outcome(v) = lh else {
+                panic!("outcome head")
+            };
+            assert_eq!(v.iter().flatten().count(), 1, "head {h}");
+        }
+        // Censored: the window is not complete before the tape end.
+        let l = spec.tape_labels(&tape, 3_000_000);
+        assert_eq!(outcome_at(&l[2], 2), None);
+    }
+
+    fn outcome_at(h: &HeadLabels, i: usize) -> Option<f32> {
+        match h {
+            HeadLabels::Outcome(v) => v[i],
+            _ => panic!("outcome head"),
+        }
     }
 
     #[test]

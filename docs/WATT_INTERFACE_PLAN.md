@@ -421,15 +421,16 @@ restarts there rather than resuming its stale chain. Test:
   move); `AnnotationKind::CapabilityDropped` (`"capability_dropped"`) is a new enum value in
   `EloHistory.annotations`. An old strict parser rejects exactly these when present.
 
-### Fleet-wide outcome heads (design note, not implemented)
+### Fleet-wide outcome heads (C3 scope; implemented: wire, builder, labels, head_map)
 
 Today an outcome (C3) reads only its entity's own later events, so a fleet-level quantity
 (the serving queue's wait, an embed-floor breach, total throughput) cannot be a head without
 copying the global event into every entity's stream. Acts already pick the stream their reward
 reads (`ActDef.scope`, `CompiledSpec::tape_labels`); outcomes should get the same choice.
 
-- **Interface.** `occurs(K).global().within(d)` / `value("f").global().sum().over(d)` (and
-  `.group()`) on the builder, lowering to a new optional `OutcomeDef.scope: Scope` (default
+- **Interface.** `occurs(K).within(d).global()` / `value("f").sum().over(d).global()` (and
+  `.group()`, `.scope(Scope::..)`) on the `Outcome` builder, lowering to `OutcomeDef.scope:
+  Option<Scope>` (`None` = Entity; `Some(Entity)` rejected by `validate`; default
   `Entity`, omitted on the wire, so existing specs keep their `version_id`). The query text is
   unchanged; scope is a field, as for acts, not query syntax. `head_map` treats a changed
   scope as a different head (another estimand), like a rank's `chosen`.
@@ -437,7 +438,12 @@ reads (`ActDef.scope`, `CompiledSpec::tape_labels`); outcomes should get the sam
   own scope instead of `Entity`. The label at entity event `i` is the query over the global
   (or group) stream after tape position `i`; censoring is unchanged (no full window before the
   tape end → masked). `.at(K)` still picks the decision points, so the head is still read per
-  entity event: "given this entity's state now, what will the fleet do".
+  entity event: "given this entity's state now, what will the fleet do". The window is the
+  scope stream after tape position `i` **and** strictly after the decision's timestamp
+  (`CompiledSpec::heads`); `relabel` shows the scope per outcome row. Single-stream
+  `CompiledSpec::labels` (`watt::labels`, `timeline`) reads only the stream it is given.
+  Not yet done: time-block lockbox splits / LCB resampling and deduplicated judged rows for
+  fleet heads (leakage items 1, 3, 4 below are watt-train / MC work).
 - **Leakage.** (1) Every entity labelled within the same window shares one future, so labels
   are highly correlated across entities; lockbox splits must be by **time**, never by entity,
   or a global future seen in train reappears in the lockbox. (2) The global stream is also an

@@ -366,12 +366,14 @@ fn spec(c: &Case) -> ProjectSpec {
                 query: "occurs(B).within(7d)".into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             },
             OutcomeDef {
                 name: "amount".into(),
                 query: "value(amount).sum().over(1d)".into(),
                 quantiles: c.levels.to_vec(),
                 live: None,
+                scope: None,
             },
         ],
         acts: vec![ActDef {

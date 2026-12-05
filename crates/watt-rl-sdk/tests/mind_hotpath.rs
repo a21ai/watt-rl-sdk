@@ -92,6 +92,7 @@ fn spec() -> ProjectSpec {
             query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
             quantiles: Vec::new(),
             live: None,
+            scope: None,
         }],
         acts: vec![ActDef {
             name: "reply".into(),

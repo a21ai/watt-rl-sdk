@@ -1673,6 +1673,7 @@ fn apply_edits(spec: &mut ProjectSpec, edits: &[Edit]) -> Result<Vec<String>, St
                     query: query.clone(),
                     quantiles: quantiles.clone(),
                     live: None,
+                    scope: None,
                 });
                 let new = if quantiles.is_empty() {
                     query
@@ -2467,6 +2468,10 @@ fn relabel(args: &[String]) -> Result<String, String> {
     let mut heads = Vec::new();
     for (i, (name, l)) in spec.head_names().iter().zip(&labels).enumerate() {
         let mut h = format!("{{\"head\":{}", js(name));
+        // A fleet outcome (group / global scope) reads that stream, not the entity's.
+        if let Some(sc) = spec.outcomes.get(i).and_then(|o| o.scope) {
+            h.push_str(&format!(",\"scope\":\"{}\"", sc.as_str()));
+        }
         let (_, pos) = l.counts();
         let is_bool = types.get(i) == Some(&ValueType::Bool);
         let labelled = match l {
@@ -5028,6 +5033,7 @@ mod tests {
             query: "occurs(Beat).until(RunStarted).at(RunStarted)".into(),
             quantiles: Vec::new(),
             live: Some(live.into()),
+            scope: None,
         };
         ProjectSpec {
             schema: 1,

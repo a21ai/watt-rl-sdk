@@ -31,6 +31,7 @@ fn outcome(name: &str, query: &str, live: Option<&str>) -> OutcomeDef {
         query: query.into(),
         quantiles: Vec::new(),
         live: live.map(str::to_string),
+        scope: None,
     }
 }
 

@@ -34,7 +34,8 @@ takes `--json`.
 | Fill a declared field from the same event's fields | `watt-rl tape map ... --derive 'per_item=amount / max(items, 1)'` (`+ - * /`, `min`, `max`, `abs`, `log`; same event only, invariant 1) | CLI. Declaring the field is a code change (the slot layout is the spec's) |
 | Dedupe | `data` counts `dupes` (same entity, kind, ts and slot, back to back); `watt-rl tape filter ... --out clean --dedupe` drops exact duplicates by the tape builder's key | CLI |
 | Filter (kinds, entities, time window) | `watt-rl tape filter ... --out f [--kind A,B] [--where '<pattern>'] [--drop-entity ID,..] [--since T] [--until T]` | CLI |
-| Relabel: label counts under the current spec | `watt-rl relabel --tape tape --spec tape/spec.json [--strict]` | CLI |
+| Relabel: label counts under the current spec | `watt-rl relabel --tape tape --spec tape/spec.json [--strict]` (a fleet outcome's row carries `"scope":"global"`/`"group"`) | CLI |
+| Fleet-wide outcome head (global / group stream) | `.global()` / `.group()` on the outcome builder (`OutcomeDef.scope`) | code (by design: a spec field, like an act's scope) |
 | Relabel under an edited outcome, locally | `watt-rl relabel --tape tape --spec tape/spec.json --outcome 'purchase_6h=<query>'` (`timeline` too); `outcome try` for one bare query | CLI |
 | Add or change a field, or a kind | the `#[derive(Event)]` struct | code (by design) |
 

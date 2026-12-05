@@ -100,12 +100,14 @@ pub fn spec() -> ProjectSpec {
                 query: "occurs(JobBooked).within(7d).at(Inbound)".into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             },
             OutcomeDef {
                 name: "spend".into(),
                 query: "value(amount).sum().within(1d)".into(),
                 quantiles: Vec::new(),
                 live: None,
+                scope: None,
             },
         ],
         acts: vec![ActDef {

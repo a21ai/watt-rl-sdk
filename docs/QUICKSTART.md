@@ -119,6 +119,7 @@ after an aggregate).
 | `... .quantiles(&[0.1, 0.5, 0.9])` | number as a calibrated band (levels in (0,1), increasing) | `toys/quantile.rs` |
 | `... .at(K::X)` | only `X` events are decision points (get a label) | |
 | `... .unless(K::Z)` | 0 if a `Z` occurs **anywhere** in the window, before or after the `X` (a veto). For "X unless Z happens first" use `occurs(K::X).until(K::Z)` | |
+| `... .global()` / `.group()` (= `.scope(Scope::Global / Group)`) | a **fleet head**: the query reads the global stream (`.global(..)`) or the decision's `#[watt(group)]` peers instead of the entity, strictly after the decision's timestamp (same-ms global events are input, never label). The decision point (`.at(..)`) is still the entity's event. Changing the scope is a new head (`head_map`). E.g. `value("net_usd").sum().over(minutes(15)).at(Node::RoleStep).global()` | `toys/fleet_outcome.rs` |
 
 Rank, act, simulator and global stream:
 
@@ -316,7 +317,7 @@ watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list [--outcome 'n
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
     label coverage and mean of an outcome query
 watt-rl relabel --tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']
-    label counts per head under the current spec (no training); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)
+    label counts per head under the current spec (no training; a fleet outcome's row has "scope"); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)
 watt-rl tape filter --tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]
     write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step
 watt-rl tape map --tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']
