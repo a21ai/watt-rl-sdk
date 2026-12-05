@@ -2912,3 +2912,206 @@ fn a_not_judged_held_row_omits_its_score_and_stays_off_the_elo_chain() {
     no_reason.reason = None;
     assert!(no_reason.validate().is_err());
 }
+
+/// #71: every planner path renders only the fields its job's backbone reads (`BACKBONES`), and
+/// candidates that canonicalise to one job are one sweep candidate with one exact propensity.
+mod canonical {
+    use super::plan::dataset;
+    use crate::meta::*;
+    use crate::{backbone_reads, TrainJobSpec, Wt02TrainConfig, BACKBONES};
+
+    /// `job` sets no field, and passes no flag, its backbone does not read.
+    pub(super) fn assert_reads_only(job: &TrainJobSpec) {
+        let c = job.wt02.as_ref().expect("a wt02 job");
+        let arch = c.arch.as_deref();
+        assert_eq!(c.unread(arch), Vec::<&str>::new(), "{}: {arch:?}", job.name);
+        let args = job.to_cli_args().unwrap();
+        for f in Wt02TrainConfig::FIELDS {
+            if let (Some(flag), false) = (f.cli, backbone_reads(arch, f.key)) {
+                assert!(
+                    !args.iter().any(|a| a == flag),
+                    "{}: {flag} under arch {arch:?} in {args:?}",
+                    job.name
+                );
+            }
+        }
+    }
+
+    /// Incumbents on every backbone (and an unset one), each with every DeltaNet-only block on
+    /// so a knob that leaks through shows.
+    fn incumbents() -> Vec<TrainJobSpec> {
+        let d = dataset();
+        let mut out = Vec::new();
+        for arch in BACKBONES.iter().map(|b| Some(b.arch)).chain([None]) {
+            let mut j = base_job(&d, Some(50_000));
+            let c = j.wt02.as_mut().unwrap();
+            c.arch = arch.map(str::to_string);
+            (c.moe_experts, c.moe_top_k, c.attn_every, c.attn_window) =
+                (Some(4), Some(2), Some(2), Some(64));
+            c.halting = Some("pondernet".into());
+            c.vod_head = true;
+            c.loops = Some(2);
+            out.push(j);
+        }
+        out
+    }
+
+    #[test]
+    fn every_plan_with_candidate_reads_only_its_backbone_fields() {
+        let d = dataset();
+        for inc in incumbents() {
+            let ranker = |c: &[ConfigFeatures]| (0..c.len()).map(|i| i as f64).collect();
+            let inputs = [
+                PlanInputs::default(),
+                PlanInputs {
+                    teacher_checkpoint: Some("r2://ckpt"),
+                    latency_budget_us: Some(500),
+                    act_teacher: true,
+                    simulator_available: true,
+                    ranker: Some(Ranker(&ranker)),
+                    ..PlanInputs::default()
+                },
+            ];
+            for input in inputs {
+                let plan = plan_with(&inc, &[], Some(&d), input);
+                assert!(plan.len() > 3);
+                for p in &plan {
+                    assert_reads_only(&p.job);
+                    // The logged features are the job's own.
+                    assert_eq!(p.features, features_from_job(&p.job, Some(d.n_records)));
+                }
+                for seed in 0..6 {
+                    let budget = SweepBudget { max_jobs: 4, seed };
+                    for p in select_logged(&plan, budget) {
+                        assert_reads_only(&p.job);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deltanet_only_knobs_on_mingru_canonicalise_to_one_job_and_dedupe() {
+        let d = dataset();
+        let mut inc = base_job(&d, Some(50_000));
+        inc.wt02.as_mut().unwrap().arch = Some("mingru".into());
+        let a = features_from_job(&inc, Some(d.n_records));
+        let mut b = a.clone();
+        (b.moe_experts, b.attn_every, b.halting) = (Some(8), Some(2), true);
+        assert_ne!(a, b);
+        let (ja, jb) = (job_from_features(&inc, &a), job_from_features(&inc, &b));
+        assert_eq!(ja.to_json(), jb.to_json(), "one job");
+        assert_eq!(
+            features_from_job(&jb, a.n_records),
+            features_from_job(&ja, a.n_records)
+        );
+        // The planner's SWA toggle and loops/halting knobs on a MinGRU incumbent build the
+        // incumbent's own job: merged into it, never a second slot.
+        let plan = plan_with(&inc, &[], Some(&d), PlanInputs::default());
+        for (i, p) in plan.iter().enumerate() {
+            for q in &plan[i + 1..] {
+                assert!(
+                    !trains_as(&p.job, &q.job),
+                    "{} = {}",
+                    p.job.name,
+                    q.job.name
+                );
+            }
+        }
+        let budget = SweepBudget {
+            max_jobs: plan.len(),
+            seed: 3,
+        };
+        assert_eq!(select_logged(&plan, budget).len(), plan.len());
+    }
+
+    /// Two candidates that train the same job (as a hand-built or legacy candidate list can
+    /// hold): one slot, and the first carries their summed slot probability.
+    #[test]
+    fn merged_candidates_log_their_summed_propensity() {
+        let d = dataset();
+        let plan = plan_with(
+            &base_job(&d, Some(50_000)),
+            &[],
+            Some(&d),
+            PlanInputs::default(),
+        );
+        let n = plan.len();
+        let mut dup = plan[1].clone();
+        dup.job.name.push_str("-dup");
+        let mut with_dup = plan.clone();
+        with_dup.push(dup);
+        for (k, seed) in [(2usize, 0u64), (4, 7), (n, 1), (n + 1, 2)] {
+            let budget = SweepBudget { max_jobs: k, seed };
+            let picked = select_logged(&with_dup, budget);
+            assert_eq!(picked.len(), k.min(n));
+            // Never the duplicate: its class runs as `plan[1]`.
+            assert!(picked.iter().all(|p| !p.job.name.ends_with("-dup")));
+            let set: Vec<serde_like::Cand> =
+                serde_like::parse(&candidate_set_json(&with_dup, budget));
+            assert_eq!(set.len(), n + 1);
+            assert_eq!(set[n].propensity, 0.0, "the merged member logs 0");
+            assert!(!set[n].selected);
+            let total: f64 = set.iter().map(|c| c.propensity).sum();
+            assert!(total <= 1.0 + 1e-9 && (total - 1.0).abs() < 1e-9, "{total}");
+            // Each pick's logged propensity is its candidate-set entry's.
+            for p in &picked {
+                let c = set.iter().find(|c| c.name == p.job.name).unwrap();
+                assert!(c.selected);
+                assert_eq!(Some(c.propensity), p.propensity);
+                assert!(c.propensity > 0.0);
+            }
+            if k >= n {
+                // Every class runs: exact, 1/K' per class over K' = n classes.
+                for c in &set[..n] {
+                    assert!((c.propensity - 1.0 / n as f64).abs() < 1e-12);
+                }
+            }
+        }
+        // The class's probability is the sum of its members' (the first holds all of it):
+        // equal to what the duplicate-free set gives that config, to Monte-Carlo error.
+        let budget = SweepBudget {
+            max_jobs: 4,
+            seed: 11,
+        };
+        let one = serde_like::parse(&candidate_set_json(&plan, budget));
+        let two = serde_like::parse(&candidate_set_json(&with_dup, budget));
+        let (p1, p2) = (one[1].propensity, two[1].propensity);
+        let tol = 4.0 * (p1 * (1.0 - p1) / 100.0).sqrt() + 0.02;
+        assert!((p1 - p2).abs() < tol, "{p1} vs {p2}");
+    }
+
+    /// Just enough of the candidate-set document to check it.
+    mod serde_like {
+        pub struct Cand {
+            pub name: String,
+            pub selected: bool,
+            pub propensity: f64,
+        }
+        pub fn parse(s: &str) -> Vec<Cand> {
+            use crate::json::Value;
+            let Ok(Value::Arr(items)) = crate::json::parse(s) else {
+                panic!("an array: {s}")
+            };
+            items
+                .iter()
+                .map(|c| {
+                    let Value::Obj(kv) = c else {
+                        panic!("an object")
+                    };
+                    let get = |k: &str| kv.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+                    let (Some(Value::Str(name)), Some(Value::Bool(selected)), Some(Value::Num(p))) =
+                        (get("name"), get("selected"), get("propensity"))
+                    else {
+                        panic!("a candidate: {c:?}")
+                    };
+                    Cand {
+                        name: name.clone(),
+                        selected: *selected,
+                        propensity: p.parse().unwrap(),
+                    }
+                })
+                .collect()
+        }
+    }
+}

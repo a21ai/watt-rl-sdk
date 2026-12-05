@@ -670,6 +670,32 @@ macro_rules! field_table {
                 )*
                 out
             }
+
+            /// Set keys that backbone `arch` does not read ([`$crate::backbone_reads`]).
+            #[must_use]
+            pub fn unread(&self, arch: Option<&str>) -> Vec<&'static str> {
+                let Self { $($field),* } = self;
+                let mut out = Vec::new();
+                $(
+                    if !$crate::backbone_reads(arch, stringify!($field))
+                        && $crate::field::FieldValue::is_set($field)
+                    {
+                        out.push(stringify!($field));
+                    }
+                )*
+                out
+            }
+
+            /// Reset every field backbone `arch` does not read to its unset value, so it is
+            /// never rendered ([`$crate::backbone_reads`]).
+            pub fn drop_unread(&mut self, arch: Option<&str>) {
+                let Self { $($field),* } = self;
+                $(
+                    if !$crate::backbone_reads(arch, stringify!($field)) {
+                        *$field = Default::default();
+                    }
+                )*
+            }
         }
     };
 }

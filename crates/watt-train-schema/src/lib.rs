@@ -94,6 +94,74 @@ impl std::fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
+/// A sequence backbone `watt-train` builds (`--arch`) and the arch-specific fields it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backbone {
+    pub arch: &'static str,
+    pub reads: &'static [&'static str],
+}
+
+/// The DeltaNet stack's own blocks: heads, Sparse MoE, hybrid SWA, middle-only loop range,
+/// short Conv1D, per-layer lookup embeddings, the multimodal branch, PonderNet + VoD.
+const DELTANET_FIELDS: &[&str] = &[
+    "deltanet_heads",
+    "moe_experts",
+    "moe_top_k",
+    "moe_shared_expert",
+    "attn_every",
+    "attn_window",
+    "loop_start",
+    "loop_end",
+    "short_conv_k",
+    "ple_vocab",
+    "ple_dim",
+    "mm_patch_dim",
+    "halting",
+    "halt_max_steps",
+    "halt_beta",
+    "vod_head",
+];
+
+/// Every backbone and the arch-specific config fields it reads (wt02 and `ppo_cabi` share the
+/// keys). A field some backbone lists is arch-specific: only the backbones that list it read
+/// it, and none under an unset or unknown arch (the trainer's default is not assumed). Every
+/// other field is read by every backbone. `auto` is the derived DeltaNet backbone: it sizes
+/// MoE and SWA itself (and refuses the flags), and has no PonderNet head.
+pub const BACKBONES: &[Backbone] = &[
+    Backbone {
+        arch: "mingru",
+        reads: &[],
+    },
+    Backbone {
+        arch: "deltanet",
+        reads: DELTANET_FIELDS,
+    },
+    Backbone {
+        arch: "auto",
+        reads: &[
+            "deltanet_heads",
+            "loop_start",
+            "loop_end",
+            "short_conv_k",
+            "ple_vocab",
+            "ple_dim",
+            "mm_patch_dim",
+        ],
+    },
+];
+
+/// Whether a job of backbone `arch` reads config field `key` ([`BACKBONES`]).
+#[must_use]
+pub fn backbone_reads(arch: Option<&str>, key: &str) -> bool {
+    let specific = BACKBONES.iter().any(|b| b.reads.contains(&key));
+    !specific
+        || arch.is_some_and(|a| {
+            BACKBONES
+                .iter()
+                .any(|b| b.arch.eq_ignore_ascii_case(a.trim()) && b.reads.contains(&key))
+        })
+}
+
 field_table!(Wt02TrainConfig, "wt02", aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
     datasets_dir: Skip, Some("--datasets"), Trainer;
     stream: SkipZero, Some("--stream"), Trainer;
@@ -696,25 +764,18 @@ impl TrainJobSpec {
                     if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
                         return fail("wt02", "event_tokens", "cannot be combined with mm_patch_dim yet (both claim the observation tail)");
                     }
-                    if (c.halting.is_some() || c.vod_head)
-                        && c.arch.as_deref().is_some_and(|a| a != "deltanet")
-                    {
-                        return fail(
-                            "wt02",
-                            "halting",
-                            "PonderNet halting and the VoD head need arch \"deltanet\"",
-                        );
+                    // Only a stated arch is judged: an unset one is the trainer's default.
+                    if let Some(arch) = c.arch.as_deref() {
+                        if let Some(key) = c.unread(Some(arch)).first() {
+                            return fail(
+                                "wt02",
+                                key,
+                                format!("arch {arch:?} does not read `{key}` (BACKBONES): drop it or set an arch that does"),
+                            );
+                        }
                     }
                     if c.deltanet_heads == Some(0) {
                         return fail("wt02", "deltanet_heads", "must be >= 1");
-                    }
-                    if c.arch.as_deref() == Some("auto")
-                        && (c.moe_experts.is_some()
-                            || c.moe_top_k.is_some()
-                            || c.attn_every.is_some()
-                            || c.attn_window.is_some())
-                    {
-                        return fail("wt02", "arch", "\"auto\" sizes MoE and SWA itself: drop moe_*/attn_*, or set arch \"deltanet\"");
                     }
                 }
             }

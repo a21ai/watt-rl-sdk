@@ -800,6 +800,24 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         (p.features, p.propensity, p.propensities)
     };
     let key = |f: &ConfigFeatures| f.to_json();
+    // #71: the proposal's job sets, and renders, only fields its backbone reads.
+    let reads_only = |f: &ConfigFeatures| {
+        let job = job_from_features(&base, f);
+        let c = job.wt02.as_ref().unwrap();
+        let arch = c.arch.as_deref();
+        assert_eq!(c.unread(arch), Vec::<&str>::new(), "{arch:?}");
+        let args = job.to_cli_args().unwrap();
+        for field in watt_rl_sdk::schema::Wt02TrainConfig::FIELDS {
+            if let (Some(flag), false) = (
+                field.cli,
+                watt_rl_sdk::schema::backbone_reads(arch, field.key),
+            ) {
+                assert!(!args.iter().any(|a| a == flag), "{flag} under {arch:?}");
+            }
+        }
+        arch.map(str::to_string)
+    };
+    let mut archs = std::collections::BTreeSet::new();
 
     // Greedy (ε = 0): deterministic, propensity 1.
     let mut greedy = spec.clone();
@@ -810,7 +828,8 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     assert_eq!(key(&draw(&greedy, 2).0), key(&g));
 
     // Uniform (ε = 1): 1/n per factor, except factors that collapse: no teacher in the base, so
-    // `distill` is always off; under `auto`, MoE and SWA are the trainer's (off).
+    // `distill` is always off; MoE and SWA are off under a backbone that does not read them
+    // (`mingru`; `auto` sizes them itself): `BACKBONES`.
     let mut uniform = spec.clone();
     uniform.explore_eps = Some(1.0);
     let sizes: HashMap<&str, f64> = spec.acts[0]
@@ -821,7 +840,11 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let mut teacher_arms = [false; 2];
     for seed in 0..8 {
         let (f, p, ps) = draw(&uniform, seed);
-        let auto = f.arch.as_deref() == Some("auto");
+        archs.insert(reads_only(&f));
+        let unread = |knob: &str| {
+            ["moe_experts", "attn_every"].contains(&knob)
+                && !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob)
+        };
         // The act-teacher factor reaches the job: `On` trains with it, `Off` sets
         // `wt02.no_act_teacher`.
         let teacher = f.act_teacher.expect("a wt02 base has the knob");
@@ -830,11 +853,10 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
             job_from_features(&base, &f).wt02.unwrap().no_act_teacher,
             !teacher
         );
-        // Per factor: 1/n, or 1 for a factor that collapses (distill, MoE / SWA under auto).
+        // Per factor: 1/n, or 1 for a factor that collapses (distill, an unread MoE / SWA).
         for (knob, q) in watt_rl_sdk::meta_rank::KNOBS.iter().zip(&ps) {
             let field = format!("pick_{knob}");
-            let collapsed =
-                *knob == "distill" || (auto && ["moe_experts", "attn_every"].contains(knob));
+            let collapsed = *knob == "distill" || unread(knob);
             let want = if collapsed {
                 1.0
             } else {
@@ -845,12 +867,12 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
         let want: f64 = sizes
             .iter()
             .filter(|(k, _)| **k != "pick_distill")
-            .filter(|(k, _)| !(auto && ["pick_moe_experts", "pick_attn_every"].contains(*k)))
+            .filter(|(k, _)| !k.strip_prefix("pick_").is_some_and(unread))
             .map(|(_, n)| 1.0 / n)
             .product();
         assert!((p - want).abs() < 1e-12 * want, "{p} vs {want}");
         assert_eq!(f.distill, Some(false));
-        if auto {
+        if unread("moe_experts") {
             assert_eq!((f.moe_experts, f.attn_every), (None, None));
         }
         // A valid job that packs with its base, and the ledger bins it back to the same config.
@@ -871,10 +893,15 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
     for seed in 0..n {
         let (f, p, _) = draw(&spec, 1000 + seed);
+        archs.insert(reads_only(&f));
         let e = seen.entry(key(&f)).or_insert((0, p));
         e.0 += 1;
         assert!((e.1 - p).abs() < 1e-12, "one config, one propensity");
     }
+    assert!(
+        archs.contains(&Some("mingru".into())) && archs.contains(&Some("deltanet".into())),
+        "both backbones drawn: {archs:?}"
+    );
     let (count, p) = seen.values().max_by_key(|(c, _)| *c).copied().unwrap();
     let expect = p * n as f64;
     let sd = (n as f64 * p * (1.0 - p)).sqrt();

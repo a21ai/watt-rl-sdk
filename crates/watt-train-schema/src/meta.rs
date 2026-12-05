@@ -709,7 +709,10 @@ pub fn job_from_features(base: &TrainJobSpec, f: &ConfigFeatures) -> TrainJobSpe
     job
 }
 
-/// Write `f`'s knobs into `job` (keeping DeltaNet heads consistent with `hidden`).
+/// Write `f`'s knobs into `job`, canonical: every field the job's backbone does not read
+/// ([`crate::BACKBONES`]) dropped ([`drop_unread`]), so two feature sets that differ only in a
+/// knob the arch ignores build the same job. DeltaNet heads follow `hidden`; MoE top-k and the
+/// SWA window follow their block.
 pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
     if let Some(c) = job.wt02.as_mut() {
         if f.distill == Some(false) {
@@ -730,12 +733,10 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         if let Some(t) = f.act_teacher {
             c.no_act_teacher = !t;
         }
-        let deltanet = c.arch.as_deref() == Some("deltanet");
-        c.halting = (f.halting && deltanet).then(|| "pondernet".to_string());
-        c.vod_head = f.halting && deltanet;
+        c.halting = f.halting.then(|| "pondernet".to_string());
+        c.vod_head = f.halting;
         c.deltanet_heads = f
             .hidden
-            .filter(|_| deltanet || c.arch.as_deref() == Some("auto"))
             .map(|h| crate::recipe::heads_for(h as usize) as u32);
         if c.moe_experts.is_none() {
             c.moe_top_k = None;
@@ -743,13 +744,6 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
             c.moe_top_k = Some(2);
         }
         if c.attn_every.is_none() {
-            c.attn_window = None;
-        }
-        // `auto` sizes SWA and MoE itself; watt-train refuses explicit flags with it.
-        if c.arch.as_deref() == Some("auto") {
-            c.moe_experts = None;
-            c.moe_top_k = None;
-            c.attn_every = None;
             c.attn_window = None;
         }
     } else if let Some(c) = job.ppo_cabi.as_mut() {
@@ -761,6 +755,20 @@ pub fn apply_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         c.moe_experts = f.moe_experts;
         c.attn_every = f.attn_every;
         c.event_tokens = f.event_tokens;
+    }
+    drop_unread(job);
+}
+
+/// Drop every config field `job`'s backbone does not read ([`crate::BACKBONES`]): the one
+/// canonicaliser every planner path ends in ([`apply_features`], [`student_of`]).
+pub fn drop_unread(job: &mut TrainJobSpec) {
+    if let Some(c) = job.wt02.as_mut() {
+        let arch = c.arch.clone();
+        c.drop_unread(arch.as_deref());
+    }
+    if let Some(c) = job.ppo_cabi.as_mut() {
+        let arch = c.arch.clone();
+        c.drop_unread(arch.as_deref());
     }
 }
 
@@ -1128,9 +1136,30 @@ pub fn plan_with(
         }
         _ => None,
     };
-    let mut ranked = rank_candidates(history, &candidates);
+    // Canonical candidates: each as the job it trains (every knob its backbone does not read
+    // dropped, [`apply_features`]) and that job's features. Candidates that train the same job
+    // are one candidate (the first, with the first tag any of them carries): a sweep never
+    // spends two slots on one config, and its propensity ([`select_logged`]) is computed over
+    // this deduplicated set.
+    let mut jobs: Vec<TrainJobSpec> = Vec::with_capacity(candidates.len());
+    let mut canon: Vec<ConfigFeatures> = Vec::with_capacity(candidates.len());
+    let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
+    for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
+        let job = match &student {
+            Some((si, s)) if *si == i => s.clone(),
+            _ => job_from_features(&base, f),
+        };
+        if let Some(k) = jobs.iter().position(|j| trains_as(j, &job)) {
+            canon_tags[k] = canon_tags[k].or(*tag);
+        } else {
+            canon.push(features_from_job(&job, feats.n_records));
+            jobs.push(job);
+            canon_tags.push(*tag);
+        }
+    }
+    let mut ranked = rank_candidates(history, &canon);
     if let Some(Ranker(score_of)) = inputs.ranker {
-        let ext = score_of(&candidates);
+        let ext = score_of(&canon);
         for s in &mut ranked {
             s.score = usize::try_from(s.index)
                 .ok()
@@ -1141,37 +1170,25 @@ pub fn plan_with(
         }
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
     }
+    // Named by its config, never its lineage: the root of the base's name.
+    let root = root_name(&base.name);
     ranked
         .into_iter()
         .filter_map(|score| {
             let i = usize::try_from(score.index).ok()?;
-            let f = candidates.get(i)?.clone();
-            let mut job = base.clone();
-            match &student {
-                Some((si, s)) if *si == i => job.clone_from(s),
-                _ => apply_features(&mut job, &f),
-            }
-            // Named by its config, never its lineage: the root of the base's name.
-            let root = root_name(&base.name);
-            job.name = match tags[i] {
+            let mut job = jobs.get(i)?.clone();
+            job.name = match canon_tags[i] {
                 Some(t) => format!("{root}-c{i}-{}", t.suffix()),
                 None => format!("{root}-c{i}"),
             };
             Some(PlannedJob {
                 job,
-                features: f,
+                features: canon[i].clone(),
                 score,
                 propensity: None,
             })
         })
-        .fold(Vec::<PlannedJob>::new(), |mut out, p| {
-            // Two feature sets can build the same job (a knob the job does not carry, e.g.
-            // under `--arch auto`): keep the better-ranked one, never spend a slot twice.
-            if !out.iter().any(|q| trains_as(&q.job, &p.job)) {
-                out.push(p);
-            }
-            out
-        })
+        .collect()
 }
 
 /// Estimated CPU microseconds per decision step of `job`'s model
@@ -1326,8 +1343,9 @@ fn draw_count(k: usize, n: usize) -> usize {
 
 /// The jobs one sweep runs: Thompson sampling. Each candidate's value is drawn from the
 /// planner's posterior ([`draw_value`], per GPU-minute: the cost model), and the `K` =
-/// [`SweepBudget::max_jobs`] best distinct ones run (a candidate whose job trains the same
-/// bytes as a better one, equal but for its name, is skipped). No slot is reserved, no
+/// [`SweepBudget::max_jobs`] best distinct ones run (candidates whose jobs train the same model,
+/// equal but for names and artifacts, are one: the first of them runs, with their summed
+/// probability). No slot is reserved, no
 /// candidate filtered by a threshold and no spend capped: a weak or costly candidate is drawn
 /// less often, never excluded. In `planned` order.
 #[must_use]
@@ -1410,11 +1428,13 @@ struct Picked {
 
 fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
     let n = planned.len();
-    // Candidates that train the same bytes share a class: one slot per class.
+    // Candidates that train the same model share a class, one slot per class, named by its
+    // first member: whichever member's draw wins, the class's job runs, so the class's slot
+    // probability is the sum over its members and is credited to the first (the others log 0).
     let class: Vec<usize> = (0..n)
         .map(|i| {
             (0..i)
-                .find(|&j| same_training(&planned[j].job, &planned[i].job))
+                .find(|&j| trains_as(&planned[j].job, &planned[i].job))
                 .unwrap_or(i)
         })
         .collect();
@@ -1448,10 +1468,10 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
             }
         }
         for &i in &chosen {
-            slot[i] += 1.0 / k as f64;
+            slot[class[i]] += 1.0 / k as f64;
         }
         if draw == 0 {
-            realized.clone_from(&chosen);
+            realized.extend(chosen.iter().map(|&i| class[i]));
         }
     }
     for s in &mut slot {
@@ -1462,14 +1482,6 @@ fn pick(planned: &[PlannedJob], budget: SweepBudget) -> Picked {
         picks: realized.into_iter().map(|i| (i, slot[i])).collect(),
         slot,
     }
-}
-
-/// `a` and `b` train identically: equal in every field but `name`.
-fn same_training(a: &TrainJobSpec, b: &TrainJobSpec) -> bool {
-    TrainJobSpec {
-        name: b.name.clone(),
-        ..a.clone()
-    } == *b
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1784,11 +1796,10 @@ pub fn student_of(
     if let Some(c) = s.wt02.as_mut() {
         c.hidden = u32::try_from(r.backbone.hidden).ok();
         c.layers = u32::try_from(r.backbone.layers).ok();
-        c.deltanet_heads = (c.arch.as_deref() == Some("deltanet"))
-            .then(|| u32::try_from(r.backbone.n_heads).ok())
-            .flatten();
+        c.deltanet_heads = u32::try_from(r.backbone.n_heads).ok();
         c.latency_budget_us = Some(latency_budget_us);
         c.distill_from = Some(teacher_checkpoint.to_string());
     }
+    drop_unread(&mut s);
     s
 }

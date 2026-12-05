@@ -1338,9 +1338,10 @@ pub fn ranker<'a>(
 ///
 /// A choice the job cannot train as collapses to the one it does, and its probability is
 /// summed over the raw choices that collapse together (so the logged propensity is exactly
-/// the probability of the config that runs, as the ledger will bin it): under `arch: "auto"`
-/// MoE and SWA are the trainer's (off in the job), and `distill` is off without a teacher in
-/// `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
+/// the probability of the config that runs, as the ledger will bin it): a knob the chosen
+/// backbone does not read is dropped by [`job_from_features`] (MoE and SWA under `mingru`, or
+/// under `auto`, which sizes them itself: `watt_train_schema::BACKBONES`), and `distill` is off
+/// without a teacher in `base` (one is never invented). Factors are sampled in the spec's order, `arch` first.
 ///
 /// The decision point is the next [`RUN_PROPOSED`] of the entity the model's last job decided
 /// on (as [`meta_scores`]), exactly as the act decided in training: the model's last hardware,
