@@ -1870,19 +1870,6 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
     Ok(ParsedHeader { meta, tensors })
 }
 
-/// An input schema of `dim` columns with no named fields (test checkpoints).
-#[cfg(test)]
-pub(crate) fn test_schema(dim: usize) -> watt_train_schema::input::InputSchema {
-    watt_train_schema::input::InputSchema {
-        kinds: Vec::new(),
-        fields: Vec::new(),
-        dim: dim as u32,
-        emb_dim: 0,
-    }
-}
-
-/// Test-only writer: `watt-train` produces these files; the SDK only reads them.
-#[cfg(test)]
 impl DeltaNetPolicy {
     /// Serialize this [`DeltaNetPolicy`] back to canonical `watt-train` `deltanet-safetensors` bytes.
     #[must_use]
@@ -2132,6 +2119,17 @@ impl DeltaNetPolicy {
             push_event_meta(&mut hdr, ev);
         }
         serialize_safetensors(hdr, &tensors)
+    }
+}
+
+/// An input schema of `dim` columns with no named fields (test checkpoints).
+#[cfg(test)]
+pub(crate) fn test_schema(dim: usize) -> watt_train_schema::input::InputSchema {
+    watt_train_schema::input::InputSchema {
+        kinds: Vec::new(),
+        fields: Vec::new(),
+        dim: dim as u32,
+        emb_dim: 0,
     }
 }
 

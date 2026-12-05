@@ -52,7 +52,7 @@ pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
 };
-pub use events::EventInput;
+pub use events::{dt_features, entity_bucket, EventEmbeddings, EventInput, EVENT_DT_FEATURES};
 pub use math::{binary_prob, symexp};
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
