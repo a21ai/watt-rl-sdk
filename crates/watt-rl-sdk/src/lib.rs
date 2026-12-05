@@ -59,6 +59,7 @@ pub mod monitor;
 pub mod multihead;
 pub mod policy;
 pub mod quant;
+pub mod rescore;
 /// Derived training recipe (lives in `watt-train-schema` so Mission Control and `watt-train`
 /// run the same function).
 pub mod recipe {
@@ -210,6 +211,7 @@ pub use report::{
     attach_live_mind, dashboard_key, decision_samples, drift_check, drift_pulse, model_card_report,
     runtime_metrics, runtime_report,
 };
+pub use rescore::{champion_rescore, champion_scores, ChampionRescore, HeadPreds};
 pub use rlvr::{
     grpo_clipped_surrogate, grpo_group_advantages, grpo_group_advantages_into, grpo_token_loss,
     kl_penalty_k3, token_traj_flags, GrpoConfig, GrpoLossReport, LlmModelCard, LoraAdapterMeta,

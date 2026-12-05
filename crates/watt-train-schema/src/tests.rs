@@ -535,6 +535,89 @@ mod control_plane {
     }
 
     #[test]
+    fn head_set_changes_stop_and_start_chains_without_moving_project_elo() {
+        let a = "asg-glass/x@aaaaaaaa";
+        let on = |cap: &str, mut r: LedgerRow| {
+            r.capability = cap.into();
+            r
+        };
+        let change = |cap: &str, ts: i64, how: HeadSetChange| {
+            let mut r = LedgerRow::new(LedgerKind::Rebaseline, "asg-glass", "Squeegee", cap);
+            r.ts_ms = ts;
+            r.head_set = Some(how);
+            r.reason = Some("outcome set changed".into());
+            r
+        };
+        // Gen 1: two heads at different levels; gen 2 moves only `spend`.
+        let mut rows = vec![
+            on("measure_alert", promoted(1, 1, 0.90, a)),
+            on("spend", promoted(1, 2, 0.60, a)),
+            on("measure_alert", promoted(2, 3, 0.90, a)),
+            on("spend", promoted(2, 4, 0.70, a)),
+        ];
+        let before = elo_history("asg-glass", "Squeegee", &rows);
+        let p2 = before.points[1].elo;
+        // `spend` is dropped: its chain stops; gen 3 is a plain repeat of `measure_alert`.
+        rows.push(change("spend", 4_500, HeadSetChange::Dropped));
+        rows.push(on("measure_alert", promoted(3, 5, 0.90, a)));
+        let h = elo_history("asg-glass", "Squeegee", &rows);
+        assert_eq!(h.points.len(), 3);
+        assert!(
+            (h.points[2].elo - p2).abs() < 1e-9,
+            "a drop does not move project Elo"
+        );
+        assert_eq!(h.chains.len(), 1);
+        assert_eq!(
+            h.points[2].capabilities.len(),
+            1,
+            "the dropped chain stops counting"
+        );
+        let dropped = h
+            .annotations
+            .iter()
+            .find(|x| x.kind == AnnotationKind::CapabilityDropped)
+            .unwrap();
+        assert_eq!(dropped.capability.as_deref(), Some("spend"));
+        // From then on project Elo moves with `measure_alert` alone.
+        rows.push(on("measure_alert", promoted(4, 6, 0.95, a)));
+        let h = elo_history("asg-glass", "Squeegee", &rows);
+        let e = |s: f64| intelligence_elo(s, 0.5, Some(1.0), Direction::HigherIsBetter);
+        assert!((h.points[3].elo - (p2 + e(0.95) - e(0.90))).abs() < 1e-9);
+        // A new head (an added row, then its first promotion) enters at the project level.
+        let p4 = h.points[3].elo;
+        rows.push(change("booked_2d", 6_500, HeadSetChange::Added));
+        rows.push(on("booked_2d", promoted(5, 7, 0.55, a)));
+        let h = elo_history("asg-glass", "Squeegee", &rows);
+        assert!(
+            (h.points[4].elo - p4).abs() < 1e-9,
+            "an add does not move project Elo"
+        );
+        // A re-added head restarts at the project level, not at its stale chain.
+        rows.push(change("spend", 7_500, HeadSetChange::Added));
+        rows.push(on("spend", promoted(6, 8, 0.99, a)));
+        let h = elo_history("asg-glass", "Squeegee", &rows);
+        assert!((h.points[5].elo - p4).abs() < 1e-9);
+        // The timeline replays the same rule.
+        let t = elo_timeline("asg-glass", "Squeegee", &rows, None, 100_000);
+        let last = t.champion_steps.last().unwrap();
+        assert!((last.chained_elo - p4).abs() < 1e-9);
+        assert_eq!(EloHistory::from_json(&h.to_json()).unwrap(), h);
+
+        // Wire: the row validates, round-trips and keeps old ids when unset.
+        let r = change("spend", 1, HeadSetChange::Dropped);
+        r.validate().unwrap();
+        assert!(r.to_json().contains(r#""head_set":"dropped""#));
+        assert_eq!(parse_ledger_rows(&r.to_json()).unwrap()[0], r);
+        assert!(!promoted(1, 1, 0.9, a).to_json().contains("head_set"));
+        let mut no_reason = r.clone();
+        no_reason.reason = None;
+        assert_eq!(no_reason.validate().unwrap_err().field, "reason");
+        let mut backfill = r;
+        backfill.applies_before_seq = Some(3);
+        assert_eq!(backfill.validate().unwrap_err().field, "applies_before_seq");
+    }
+
+    #[test]
     fn project_view_and_metrics_fold_events_and_ledger() {
         let mut row = promoted(1, 1, 0.9606, "asg-glass/measure_alert@aaaaaaaa");
         row.live_baseline = Some(0.71);

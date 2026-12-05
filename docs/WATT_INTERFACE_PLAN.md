@@ -147,6 +147,86 @@ job's fixed cost are shared.
   when present: `wt02.candidates` (job), `candidate` (eval, disagreements, ledger row). It parses
   every unpacked object unchanged.
 
+### Head-set changes (eval in the job, `decide`, Elo)
+
+Researchers change heads all the time (`watt-rl try --drop-head` / `--add-outcome`, a sync
+that adds or drops an outcome). The champion was trained on an older spec, so it must never be
+loaded with the candidate's spec ("champion has 3 heads, the spec 2"). The shared crates own the
+whole rule; watt-train and MC only call it.
+
+- **Head map** (`spec::head_map(champion_spec, candidate_spec) -> HeadMap`): per candidate head
+  (`head_names` order: outcomes, acts, ranks) the champion's head index of the same name and
+  kind, or `None` (a new head). An outcome whose value type changed (bool vs number) or an act
+  whose choices changed (per factor) is not shared; a changed query, decision kind or reward
+  is shared (the champion is rescored on the candidate's labels, which is the right comparison).
+  `HeadMap.added` = candidate heads with `None`; `HeadMap.dropped` = champion heads not shared
+  (removed, or kept by name with a changed type: such a head is in both lists).
+- **Rescoring** (`watt_rl_sdk::champion_rescore(champion_spec, champion_bytes, candidate_spec,
+  lockbox, text) -> ChampionRescore`): builds `Mind` with the champion's own spec; decodes the
+  lockbox once with the candidate's spec (`TapeEvent`s) and re-encodes every event for the
+  champion's schema by field name through `event::DynEvent` (same name and type carried; a
+  category only if the champion has the variant; champion fields the tape lacks are Missing;
+  fields the champion does not know are skipped; an unknown event kind is not observed and
+  counted in `unread`). `text` (per event `(scale, emb)`, or `&[]`) feeds a champion text field
+  of the same width. Result: `heads[k] = Some(HeadPreds)` for shared heads (`Value` per event:
+  P(true) / the median / the rank score; `Act`: the choice per factor per event), `None` for
+  new ones. On this backport line `Mind` has no global stream: a lockbox with a global event is
+  an `Err` from `champion_rescore` (no champion score; not judged vs the champion).
+  `watt_rl_sdk::champion_scores(compiled_candidate, &rescore, lockbox, labels)` turns
+  that into the champion's lockbox score per head with the shared scorers on the candidate's
+  labels (`outcome_metric` AUC / neg-MAE on the labelled rows, `act_value` IPS (factored: joint
+  mixed-radix index), `ndcg@NDCG_K` over `rank_sets`); `None` = new head or no finite score.
+- **`decide`**: a head with `champion: None` while `JobEval.champion_sha256` is set is a **new
+  head**. With `live` it is judged against `live` alone (strict beat, LCB as usual) and noted
+  `"<head>: new head: judged vs live only (no champion score)"` (`NEW_HEAD_VS_LIVE`); with no
+  `live` it is not judged, like a thin head: `"<head>: new head: no champion or live score (not
+  judged)"` (`NEW_HEAD_UNJUDGED`). If no head is judged the job rejects ("no outcome judged
+  ..."). With no champion at all, the first-model rule is unchanged (any finite score passes
+  unless `live` is set). Dropped heads are simply absent from the eval. Tests:
+  `spec::tests::decide_new_head_with_live_is_judged_vs_live_only`,
+  `decide_new_head_without_live_is_not_judged`, `decide_without_a_champion_is_the_first_model_rule`,
+  `head_map_matches_name_kind_and_type`; end to end `watt-rl-sdk/tests/head_changes.rs::toy_head_changes`.
+
+**watt-train (eval in the job) must:**
+
+1. Get the champion's own spec with the champion: MC passes it (or a URL to `GET
+   /v1/projects/{p}/spec?version=<spec_version of the champion's promoted ledger row>`, the call
+   `watt-rl champion pull` already makes) next to the champion bytes.
+2. Decode the lockbox once with the candidate's spec (as today) and compute the candidate's
+   labels (`CompiledSpec::tape_labels`).
+3. Call `champion_rescore(&champion_spec, &champion, &candidate_spec, &lockbox, &texts)` (never
+   `Mind::new(&candidate_spec, &champion)`), then `champion_scores(&compiled, &r, &lockbox,
+   &labels)`.
+4. Fill `OutcomeEval.champion = scores[k]` only for shared heads (`None` for new heads); `live`,
+   `lcb`, `rows`, `positives` exactly as before (the LCB vs the champion only where `champion`
+   is set). Keep `champion_sha256` set: that is how `decide` knows a `None` means "new head".
+   Log `r.map.added` / `r.map.dropped` / `r.unread` in the job log.
+
+**Elo across head-set changes (MC writes the rows).** Project Elo is the mean of the
+per-capability chains plus an offset (0 until a chain is removed). When a new spec version's
+`head_map` against the champion's spec is not `unchanged()`, MC appends, at that point in the
+ledger, one `LedgerKind::Rebaseline` row per changed head:
+
+```json
+{"schema":1,"kind":"rebaseline","ts_ms":<now>,"project":"<p>","model":"<model>",
+ "capability":"<head>","head_set":"dropped","reason":"outcome set changed",
+ "spec_version":"<new spec version>"}
+```
+
+with `head_set: "dropped"` for every name in `HeadMap.dropped` and `"added"` for every name in
+`HeadMap.added` (a type change writes both). No lockbox fields; `reason` is required;
+`applies_before_seq` must be unset. `elo_history` / `elo_timeline`: a `dropped` (or `added`)
+row removes that capability's chain if it has one (annotation `capability_dropped`) and
+re-solves the offset so project Elo does not move; the chain stops counting from that row on.
+An added head's chain starts at its first promotion at the current project Elo (as
+`capability_added` always did), so its entry does not move project Elo either; a re-added head
+restarts there rather than resuming its stale chain. Test:
+`tests::control_plane::head_set_changes_stop_and_start_chains_without_moving_project_elo`.
+
+- Compat: `LedgerRow.head_set` is optional and omitted when unset (existing row ids do not
+  move); `AnnotationKind::CapabilityDropped` (`"capability_dropped"`) is a new enum value in
+  `EloHistory.annotations`. An old strict parser rejects exactly these when present.
+
 ## Milestones (SDK)
 
 1. Schema: `spec`, `outcome` (DSL + evaluator + tests per shape), `decide`.

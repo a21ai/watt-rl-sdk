@@ -426,6 +426,92 @@ impl ProjectSpec {
     }
 }
 
+/// Which champion head serves each head of a candidate spec, for rescoring the champion when
+/// the head set changed (`watt-rl try --drop-head` / `--add-outcome`, a sync that adds or drops
+/// an outcome). Built by [`head_map`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadMap {
+    /// Per candidate head ([`ProjectSpec::head_names`] order): the champion's head index (in
+    /// its own `head_names` order) with the same name, the same kind (outcome / act / rank) and
+    /// the same type; `None` = a new head (no champion score).
+    pub shared: Vec<Option<usize>>,
+    /// Candidate heads with `shared == None`, in candidate order.
+    pub added: Vec<String>,
+    /// Champion heads the candidate does not share, in champion order: removed, or kept by
+    /// name with a changed kind, value type or act choices (such a head is in `added` too).
+    pub dropped: Vec<String>,
+}
+
+impl HeadMap {
+    /// Same head set: every candidate head shared and nothing dropped.
+    #[must_use]
+    pub fn unchanged(&self) -> bool {
+        self.added.is_empty() && self.dropped.is_empty()
+    }
+}
+
+/// A head's identity for [`head_map`]: what must match for the champion's prediction to be
+/// scored on the candidate's labels. A changed query, decision kind or reward is fine (the
+/// champion is rescored on the candidate's labels); a changed value type or choice set is not.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadSig<'a> {
+    /// `None`: the query does not parse (never shared).
+    Outcome(Option<ValueType>),
+    /// Single-discrete: one choice list; factored: one per factor.
+    Act(Vec<&'a [String]>),
+    Rank,
+}
+
+impl ProjectSpec {
+    fn head_sigs(&self) -> Vec<(&str, HeadSig<'_>)> {
+        let outcomes = self.outcomes.iter().map(|o| {
+            let t = Query::parse(&o.query).ok().map(|q| q.value_type());
+            (o.name.as_str(), HeadSig::Outcome(t))
+        });
+        let acts = self.acts.iter().map(|a| {
+            let c = if a.factors.is_empty() {
+                vec![a.choices.as_slice()]
+            } else {
+                a.factors.iter().map(|f| f.choices.as_slice()).collect()
+            };
+            (a.name.as_str(), HeadSig::Act(c))
+        });
+        let ranks = self.ranks.iter().map(|r| (r.name.as_str(), HeadSig::Rank));
+        outcomes.chain(acts).chain(ranks).collect()
+    }
+}
+
+/// Map `candidate`'s heads onto `champion`'s (see [`HeadMap`]): a head is shared when the
+/// champion has a head of the same name and kind whose value type (outcomes) or choices (acts,
+/// per factor) are the same.
+#[must_use]
+pub fn head_map(champion: &ProjectSpec, candidate: &ProjectSpec) -> HeadMap {
+    let old = champion.head_sigs();
+    let new = candidate.head_sigs();
+    let ok = |s: &HeadSig<'_>| !matches!(s, HeadSig::Outcome(None));
+    let shared: Vec<Option<usize>> = new
+        .iter()
+        .map(|(n, s)| old.iter().position(|(m, t)| m == n && t == s && ok(s)))
+        .collect();
+    let added = new
+        .iter()
+        .zip(&shared)
+        .filter(|(_, j)| j.is_none())
+        .map(|((n, _), _)| (*n).to_string())
+        .collect();
+    let dropped = old
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| !shared.contains(&Some(*j)))
+        .map(|(_, (n, _))| (*n).to_string())
+        .collect();
+    HeadMap {
+        shared,
+        added,
+        dropped,
+    }
+}
+
 /// Derived lockbox metric of an outcome (higher is better for all of them).
 #[must_use]
 pub const fn derived_metric(t: ValueType) -> &'static str {
@@ -572,12 +658,24 @@ pub const MIN_JUDGED_ROWS: u64 = 20;
 /// Fewest lockbox labels of each class a bool outcome needs before [`decide`] judges it.
 pub const MIN_CLASS_ROWS: u64 = 5;
 
+/// [`decide`]'s note on a new head judged against `live` alone.
+pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion score)";
+
+/// [`decide`]'s reason for not judging a new head with no `live` score.
+pub const NEW_HEAD_UNJUDGED: &str = "new head: no champion or live score";
+
 /// Promotion rule (invariant 5): **Promote** on a strict beat on every outcome over the better
 /// of the rescored champion and the live path, with a positive LCB where computed; **Hold**
 /// when every outcome beats but some LCB is not positive; otherwise **Reject**. A suspected
 /// leak or a non-finite score rejects. With no champion and no live path, any finite score
-/// promotes. A project with no champion at all seeds Gen 1 through [`bootstrap`] instead. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox rows are
-/// noted and skipped; if every outcome is skipped the job rejects.
+/// promotes (a project's very first model). A project with no champion at all seeds Gen 1
+/// through [`bootstrap`] instead. Outcomes with fewer than [`MIN_JUDGED_ROWS`] labelled lockbox
+/// rows are noted and skipped; if every outcome is skipped the job rejects.
+///
+/// Head-set changes ([`head_map`]): a head with no `champion` score while the job has a
+/// champion (`champion_sha256`) is a **new head**. With a `live` score it is judged against
+/// `live` only and noted ([`NEW_HEAD_VS_LIVE`]); without one it is not judged
+/// ([`NEW_HEAD_UNJUDGED`]), like a thin head. A dropped head is simply absent from the eval.
 #[must_use]
 pub fn decide(eval: &JobEval) -> Decision {
     let mut reasons = Vec::new();
@@ -587,6 +685,8 @@ pub fn decide(eval: &JobEval) -> Decision {
     }
     let mut scored = 0usize;
     let mut skipped = Vec::new();
+    let mut notes = Vec::new();
+    let mut new_skipped = false;
     for o in &eval.outcomes {
         // Too few labelled lockbox rows to judge: noted, never failing the job.
         if let Some(p) = o
@@ -605,6 +705,15 @@ pub fn decide(eval: &JobEval) -> Decision {
                 o.name, o.rows
             ));
             continue;
+        }
+        let new_head = eval.champion_sha256.is_some() && o.champion.is_none();
+        if new_head {
+            if o.live.is_none() {
+                skipped.push(format!("{}: {NEW_HEAD_UNJUDGED} (not judged)", o.name));
+                new_skipped = true;
+                continue;
+            }
+            notes.push(format!("{}: {NEW_HEAD_VS_LIVE}", o.name));
         }
         scored += 1;
         let bar = match (o.champion, o.live) {
@@ -633,9 +742,14 @@ pub fn decide(eval: &JobEval) -> Decision {
         }
     }
     if scored == 0 && !eval.outcomes.is_empty() {
-        reasons.push(format!(
-            "no outcome has {MIN_JUDGED_ROWS}+ labelled lockbox rows"
-        ));
+        reasons.push(if new_skipped {
+            format!(
+                "no outcome judged (each needs {MIN_JUDGED_ROWS}+ labelled lockbox rows and a \
+                 champion or live score)"
+            )
+        } else {
+            format!("no outcome has {MIN_JUDGED_ROWS}+ labelled lockbox rows")
+        });
     }
     let kind = if reasons.is_empty() {
         DecisionKind::Promote
@@ -644,6 +758,7 @@ pub fn decide(eval: &JobEval) -> Decision {
     } else {
         DecisionKind::Reject
     };
+    reasons.extend(notes);
     reasons.extend(skipped);
     Decision { kind, reasons }
 }
@@ -1120,5 +1235,196 @@ pub(crate) mod tests {
         assert!(bootstrap(&gen2).is_none(), "an incumbent means strict beat");
         assert!(bootstrap(&[job("x", f64::NAN, 0.0)]).is_none());
         assert!(bootstrap(&[]).is_none());
+    }
+
+    fn eval_with(champion: Option<&str>, outcomes: Vec<OutcomeEval>) -> JobEval {
+        JobEval {
+            schema: 1,
+            project: "asg-glass".into(),
+            model: "Squeegee".into(),
+            job_id: "j".into(),
+            run_id: "r".into(),
+            spec_version: "s".into(),
+            dataset_version: "d".into(),
+            seed: 1,
+            model_sha256: "a".repeat(64),
+            champion_sha256: champion.map(str::to_string),
+            lockbox_version_id: "asg-glass/Squeegee@0000".into(),
+            outcomes,
+            disagreements: None,
+            hardware: None,
+            gpu_minutes: None,
+            curve: Vec::new(),
+            candidate: None,
+        }
+    }
+
+    fn head(name: &str, c: f64, ch: Option<f64>, live: Option<f64>) -> OutcomeEval {
+        OutcomeEval {
+            name: name.into(),
+            metric: "roc_auc".into(),
+            rows: 100,
+            positives: Some(50),
+            candidate: c,
+            champion: ch,
+            live,
+            lcb: None,
+            leak_suspected: false,
+        }
+    }
+
+    const CH: Option<&str> = Some("cccc");
+
+    #[test]
+    fn decide_new_head_with_live_is_judged_vs_live_only() {
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.9, Some(0.8), None),
+                head("new", 0.7, None, Some(0.6)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert_eq!(d.reasons, [format!("new: {NEW_HEAD_VS_LIVE}")]);
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.9, Some(0.8), None),
+                head("new", 0.6, None, Some(0.6)),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject, "a tie with live loses");
+        assert!(d.reasons.iter().any(|r| r.contains("does not beat 0.6000")));
+        assert!(d.reasons.iter().any(|r| r.contains(NEW_HEAD_VS_LIVE)));
+    }
+
+    #[test]
+    fn decide_new_head_without_live_is_not_judged() {
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.9, Some(0.8), None),
+                head("new", 0.1, None, None),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+        assert_eq!(
+            d.reasons,
+            [format!("new: {NEW_HEAD_UNJUDGED} (not judged)")]
+        );
+        // A NaN on an unjudged new head can't reject either.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.9, Some(0.8), None),
+                head("new", f64::NAN, None, None),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Promote);
+        // Only new heads and none judged: reject, saying why.
+        let d = decide(&eval_with(CH, vec![head("new", 0.9, None, None)]));
+        assert_eq!(d.kind, DecisionKind::Reject);
+        assert!(
+            d.reasons[0].starts_with("no outcome judged"),
+            "{:?}",
+            d.reasons
+        );
+        // Shared heads still need a strict beat.
+        let d = decide(&eval_with(
+            CH,
+            vec![
+                head("a", 0.7, Some(0.8), None),
+                head("new", 0.9, None, None),
+            ],
+        ));
+        assert_eq!(d.kind, DecisionKind::Reject);
+    }
+
+    #[test]
+    fn decide_without_a_champion_is_the_first_model_rule() {
+        let d = decide(&eval_with(None, vec![head("a", 0.6, None, None)]));
+        assert_eq!(d.kind, DecisionKind::Promote);
+        assert!(d.reasons.is_empty(), "no new-head note without a champion");
+        let d = decide(&eval_with(None, vec![head("a", 0.6, None, Some(0.7))]));
+        assert_eq!(d.kind, DecisionKind::Reject);
+        assert!(!d.reasons.iter().any(|r| r.contains("new head")));
+    }
+
+    fn three_heads() -> ProjectSpec {
+        let mut s = asg_spec();
+        s.outcomes.push(OutcomeDef {
+            name: "spend".into(),
+            query: "value(amount).sum().within(1d)".into(),
+            quantiles: Vec::new(),
+            live: None,
+        });
+        s
+    }
+
+    #[test]
+    fn head_map_matches_name_kind_and_type() {
+        let champ = three_heads();
+        assert_eq!(
+            champ.head_names(),
+            ["measure_alert", "spend", "missed_call_reply"]
+        );
+        let m = head_map(&champ, &champ);
+        assert_eq!(m.shared, [Some(0), Some(1), Some(2)]);
+        assert!(m.unchanged());
+
+        // Dropped outcome: the rest shift, the drop is listed.
+        let mut c = champ.clone();
+        c.outcomes.remove(1);
+        let m = head_map(&champ, &c);
+        assert_eq!(m.shared, [Some(0), Some(2)]);
+        assert!(m.added.is_empty());
+        assert_eq!(m.dropped, ["spend"]);
+
+        // Added outcome: None, listed as added.
+        let mut c = champ.clone();
+        c.outcomes.push(OutcomeDef {
+            name: "booked_2d".into(),
+            query: "occurs(JobBooked).within(2d)".into(),
+            quantiles: Vec::new(),
+            live: None,
+        });
+        let m = head_map(&champ, &c);
+        assert_eq!(m.shared, [Some(0), Some(1), None, Some(2)]);
+        assert_eq!(m.added, ["booked_2d"]);
+        assert!(m.dropped.is_empty());
+
+        // Changed query, same type: shared (rescored on the candidate's labels).
+        let mut c = champ.clone();
+        c.outcomes[0].query = "occurs(JobBooked).within(3d)".into();
+        c.acts[0].reward = "occurs(Reply).within(4h)".into();
+        assert!(head_map(&champ, &c).unchanged());
+
+        // Changed type: not shared, both added and dropped.
+        let mut c = champ.clone();
+        c.outcomes[1].query = "occurs(JobBooked).within(1d)".into();
+        let m = head_map(&champ, &c);
+        assert_eq!(m.shared, [Some(0), None, Some(2)]);
+        assert_eq!(
+            (m.added.as_slice(), m.dropped.as_slice()),
+            (&["spend".to_string()][..], &["spend".to_string()][..])
+        );
+
+        // Changed act choices: not shared.
+        let mut c = champ.clone();
+        c.acts[0].choices = vec!["Call".into(), "Sms".into()];
+        assert_eq!(head_map(&champ, &c).shared[2], None);
+
+        // Same name, other kind: not shared.
+        let mut c = champ.clone();
+        let o = c.outcomes.remove(0);
+        c.ranks.push(RankDef {
+            name: o.name,
+            decision: "Inbound".into(),
+            candidate: "Outbound".into(),
+            relevance: "occurs(Reply).within(1d).count()".into(),
+        });
+        let m = head_map(&champ, &c);
+        assert_eq!(m.shared, [Some(1), Some(2), None]);
+        assert_eq!(m.dropped, ["measure_alert"]);
     }
 }

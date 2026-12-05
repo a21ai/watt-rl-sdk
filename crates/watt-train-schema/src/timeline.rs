@@ -3,8 +3,8 @@
 //! [`crate::control::elo_history`], so promoted dots sit exactly on the line.
 
 use crate::control::{
-    close_group, demoted_keys, is_live_promotion, promote, rebaseline, row_elo, AnnotationKind,
-    EloHistory, LedgerKind, LedgerRow, Verdict,
+    close_group, demoted_keys, head_set_changed, is_live_promotion, promote, rebaseline, row_elo,
+    AnnotationKind, EloHistory, LedgerKind, LedgerRow, Verdict,
 };
 use crate::field::wire_object;
 
@@ -121,10 +121,14 @@ pub fn elo_timeline(
     };
     let mut experiments = Vec::new();
     let mut group: Option<(u64, i64, String)> = None;
+    let mut offset = 0.0f64;
     for (r, &t) in mine.iter().zip(&ts) {
         let mut row = (*r).clone();
         row.ts_ms = t;
         match row.kind {
+            LedgerKind::Rebaseline if row.head_set.is_some() => {
+                head_set_changed(&mut h, &row, t, &mut offset);
+            }
             LedgerKind::Rebaseline if row.applies_before_seq.is_none() => {
                 rebaseline(&mut h, &row, t);
             }
@@ -146,12 +150,12 @@ pub fn elo_timeline(
                     }
                     let gen = row.generation.unwrap_or(0);
                     if group.as_ref().is_some_and(|g| g.0 != gen) {
-                        close_group(&mut h, group.take());
+                        close_group(&mut h, group.take(), offset);
                     }
                     let g =
                         group.get_or_insert_with(|| (gen, t, row.arch.clone().unwrap_or_default()));
                     g.1 = g.1.max(t);
-                    promote(&mut h, &row);
+                    promote(&mut h, &row, offset);
                     let elo = h
                         .chains
                         .iter()
@@ -185,7 +189,7 @@ pub fn elo_timeline(
             _ => {}
         }
     }
-    close_group(&mut h, group.take());
+    close_group(&mut h, group.take(), offset);
     let mut champion_steps = Vec::with_capacity(2 * h.points.len());
     for (i, p) in h.points.iter().enumerate() {
         let end = h
