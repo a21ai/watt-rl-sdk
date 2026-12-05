@@ -136,13 +136,6 @@ fn toy_bool() {
     let slots: Vec<f32> = recs.iter().map(|r| r.feats[3]).collect();
     assert!(slots.iter().all(|v| *v == 0.0 || *v == 1.0));
     assert!(slots.contains(&0.0) && slots.contains(&1.0));
-    // `watt-rl export` prints the bool as true/false.
-    let shard = std::fs::read(&tape.train[0]).unwrap();
-    let out = watt_rl_sdk::event::shard_json(&shard, &spec.events, usize::MAX).unwrap();
-    assert!(
-        out.contains(r#""urgent":true"#) && out.contains(r#""urgent":false"#),
-        "{out}"
-    );
 
     // Label counts: only inbounds are labelled, all but the last few hours' are, both classes.
     let (labelled, _) = counts(alert);

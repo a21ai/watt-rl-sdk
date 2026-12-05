@@ -1,20 +1,5 @@
-//! The one input type: a project's own tape row with `#[derive(watt::Event)]`.
-//!
-//! The derive maps raw fields 1:1 into a fixed slot (invariant 1: no hand features, and no
-//! access to other events while encoding):
-//! - numbers (`f32`, `f64`, integers, `bool`, `Option` of those) → `symlog(x)` in one slot;
-//! - enums with `#[derive(watt::Category)]` → one-hot over their variants;
-//! - `#[watt(text)]` → the precomputed `i8` embedding (the tape's `emb`);
-//! - `#[watt(entity)]`, `#[watt(ts)]`, `#[watt(kind)]` → the recurrence unit, the timestamp
-//!   and the event kind (a `Category`).
-//! - `#[watt(group)]` → the event's parent unit (an integer or string id, or `Option` of one).
-//! - `#[watt(target)]` on a number/bool/category field → encoded into its slot and written to
-//!   the tape like any field (labels, propensities, rank `chosen`, teachers read it), but never
-//!   a model input: `FieldSpec::target_only`, no column in the model input
-//!   (`ProjectSpec::input_schema`, docs/INPUT_LAYOUT.md).
-//!
-//! `encode` writes into a caller slot with 0 allocations; the same code feeds the tape
-//! (`Project::sync`) and the runtime (`Mind::observe`).
+//! The one input type: `#[derive(watt::Event)]` maps raw fields 1:1 into a fixed slot with 0
+//! allocations (`encode` feeds both tape sync and `Mind::observe`).
 
 use watt_train_schema::hash::{fnv1a_64, fnv1a_extend, FNV_OFFSET};
 use watt_train_schema::json::{self, Value as Json};
@@ -27,25 +12,19 @@ pub fn symlog(x: f64) -> f32 {
     (x.signum() * x.abs().ln_1p()) as f32
 }
 
-/// A closed set of named values (`#[derive(watt::Category)]` on a unit-only enum).
+/// Closed set of named values (`#[derive(watt::Category)]` on a unit-only enum).
 pub trait Category: Copy {
     const VARIANTS: &'static [&'static str];
-    /// Position in [`Self::VARIANTS`].
     fn index(self) -> u16;
-    /// The variant at position `i` (the derive implements it; `None` by default).
-    fn from_index(i: u16) -> Option<Self> {
-        let _ = i;
+    fn from_index(_i: u16) -> Option<Self> {
         None
     }
-    /// The variant whose name matches `name` ignoring case and non-alphanumerics
-    /// (`"ppo-cabi"` is `PpoCabi`), for mapping external strings onto a category.
     fn from_name(name: &str) -> Option<Self> {
         Self::from_index(variant_index(Self::VARIANTS, name)?)
     }
 }
 
-/// The position of the variant in `variants` whose name matches `name` ignoring case and
-/// non-alphanumerics ([`Category::from_name`]'s rule, for name lists known only at run time).
+/// Index in `variants` matching `name` ignoring case and non-alphanumerics.
 #[must_use]
 pub fn variant_index(variants: &[&str], name: &str) -> Option<u16> {
     fn norm(s: &str) -> impl Iterator<Item = u8> + '_ {
@@ -53,19 +32,16 @@ pub fn variant_index(variants: &[&str], name: &str) -> Option<u16> {
             .filter(u8::is_ascii_alphanumeric)
             .map(|b| b.to_ascii_lowercase())
     }
-    let i = variants.iter().position(|v| norm(v).eq(norm(name)))?;
-    u16::try_from(i).ok()
+    u16::try_from(variants.iter().position(|v| norm(v).eq(norm(name)))?).ok()
 }
 
-/// A value `occurs(..).where_(field, v)` compares a field with: a [`Category`] variant, or
-/// `true`/`false` for a bool field.
+/// Filter value accepted by `occurs(..).where_(field, v)`: a [`Category`] variant or `bool`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a filter value",
     note = "`.where_(field, v)` takes a category variant (`Kind::X`) or `true`/`false`; \
             numbers use `.where_gt(field, n)` / `.where_lt(field, n)`"
 )]
 pub trait FilterValue: Copy {
-    /// The value as the outcome query writes it.
     fn query_text(self) -> &'static str;
 }
 
@@ -81,16 +57,13 @@ impl FilterValue for bool {
     }
 }
 
-/// How one field encodes into the slot.
+/// How one field encodes into the slot (`0` allocations).
 pub trait EventField {
     const TYPE: FieldType;
-    /// Slots used.
     const WIDTH: usize;
-    /// Variant names (categories only).
     fn variants() -> &'static [&'static str] {
         &[]
     }
-    /// Write `WIDTH` values into `out` (`0` allocations).
     fn write(&self, out: &mut [f32]);
 }
 
@@ -100,9 +73,7 @@ macro_rules! number_field {
             const TYPE: FieldType = FieldType::Number;
             const WIDTH: usize = 1;
             #[inline]
-            fn write(&self, out: &mut [f32]) {
-                out[0] = symlog(*self as f64);
-            }
+            fn write(&self, out: &mut [f32]) { out[0] = symlog(*self as f64); }
         }
     )*};
 }
@@ -132,21 +103,19 @@ impl<T: EventField> EventField for Option<T> {
     }
 }
 
-/// One-hot encoding of a [`Category`] (used by the derive for category fields).
+/// One-hot encoding of a [`Category`].
 #[inline]
 pub fn write_category<C: Category>(c: C, out: &mut [f32]) {
-    let w = C::VARIANTS.len();
-    out[..w].fill(0.0);
+    out[..C::VARIANTS.len()].fill(0.0);
     if let Some(slot) = out.get_mut(usize::from(c.index())) {
         *slot = 1.0;
     }
 }
 
-/// A precomputed text embedding: `(scale, q)` with value `q · scale`.
+/// Precomputed text embedding: `(scale, q)` with value `q · scale`.
 pub trait EventText {
     fn text(&self) -> Option<(f32, &[i8])>;
 }
-
 impl EventText for &[i8] {
     fn text(&self) -> Option<(f32, &[i8])> {
         Some((1.0 / 127.0, self))
@@ -154,12 +123,12 @@ impl EventText for &[i8] {
 }
 impl EventText for Vec<i8> {
     fn text(&self) -> Option<(f32, &[i8])> {
-        Some((1.0 / 127.0, self.as_slice()))
+        Some((1.0 / 127.0, self))
     }
 }
 impl EventText for (f32, Vec<i8>) {
     fn text(&self) -> Option<(f32, &[i8])> {
-        Some((self.0, self.1.as_slice()))
+        Some((self.0, &self.1))
     }
 }
 impl<T: EventText> EventText for Option<T> {
@@ -168,48 +137,27 @@ impl<T: EventText> EventText for Option<T> {
     }
 }
 
-/// The recurrence unit of an event.
+/// Recurrence unit of an event.
 pub trait EventEntity {
     fn entity_id(&self) -> u64;
 }
-macro_rules! int_entity {
-    ($($t:ty),*) => {$(
-        impl EventEntity for $t {
-            #[inline]
-            fn entity_id(&self) -> u64 {
-                *self as u64
-            }
-        }
+macro_rules! impl_entity_group {
+    (int $($t:ty),*) => {$(
+        impl EventEntity for $t { #[inline] fn entity_id(&self) -> u64 { *self as u64 } }
+        impl EventGroup for $t { #[inline] fn group_id(&self) -> Option<u64> { Some(self.entity_id()) } }
+    )*};
+    (str $($t:ty),*) => {$(
+        impl EventEntity for $t { fn entity_id(&self) -> u64 { fnv1a_64(self.as_bytes()) } }
+        impl EventGroup for $t { #[inline] fn group_id(&self) -> Option<u64> { Some(self.entity_id()) } }
     )*};
 }
-int_entity!(u32, u64, i64, usize);
-impl EventEntity for &str {
-    fn entity_id(&self) -> u64 {
-        fnv1a_64(self.as_bytes())
-    }
-}
-impl EventEntity for String {
-    fn entity_id(&self) -> u64 {
-        fnv1a_64(self.as_bytes())
-    }
-}
+impl_entity_group!(int u32, u64, i64, usize);
+impl_entity_group!(str & str, String);
 
-/// The `#[watt(group)]` id of an event: a parent unit (a channel, a market, a collection) whose
-/// members share memory and form candidate sets. `None` = no group.
+/// `#[watt(group)]` parent unit id (`None` = no group).
 pub trait EventGroup {
     fn group_id(&self) -> Option<u64>;
 }
-macro_rules! group_of_entity {
-    ($($t:ty),*) => {$(
-        impl EventGroup for $t {
-            #[inline]
-            fn group_id(&self) -> Option<u64> {
-                Some(self.entity_id())
-            }
-        }
-    )*};
-}
-group_of_entity!(u32, u64, i64, usize, &str, String);
 impl<T: EventGroup> EventGroup for Option<T> {
     #[inline]
     fn group_id(&self) -> Option<u64> {
@@ -217,50 +165,39 @@ impl<T: EventGroup> EventGroup for Option<T> {
     }
 }
 
-/// A project event (`#[derive(watt::Event)]`).
+/// Project event (`#[derive(watt::Event)]`).
 pub trait Event {
-    /// Field descriptors in slot order: `(name, type, width, variants)`.
     const FIELDS: &'static [FieldDesc];
-    /// Kind names (the kind field's `Category::VARIANTS`).
     const KINDS: &'static [&'static str];
-    /// Feature slot width.
     const OBS_DIM: usize;
-    /// The `#[watt(group)]` field's name: a raw row's group key (`RowFormat::group`).
     const GROUP: Option<&'static str> = None;
-    /// Embedding width of the `#[watt(text)]` field (`0` = none); set at runtime from data.
     fn entity(&self) -> u64;
     fn ts_ms(&self) -> i64;
     fn kind(&self) -> u16;
-    /// This event's slot width: [`Self::OBS_DIM`], or the spec's for a [`DynEvent`].
     fn slot_width(&self) -> usize {
         Self::OBS_DIM
     }
-    /// Write the derived slot (`OBS_DIM` values) with 0 allocations.
     fn encode(&self, slot: &mut [f32]);
     fn text(&self) -> Option<(f32, &[i8])>;
-    /// The `#[watt(group)]` id (tape flag `HAS_GROUP`).
     fn group(&self) -> Option<u64> {
         None
     }
-    /// A project-wide record (tape flag `GLOBAL`).
     fn global(&self) -> bool {
         false
     }
 }
 
-/// One field of the derived slot (generated by the derive).
+/// Field descriptor generated by `#[derive(watt::Event)]`.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldDesc {
     pub name: &'static str,
     pub ty: FieldType,
     pub width: usize,
     pub variants: fn() -> &'static [&'static str],
-    /// `#[watt(target)]`: written to the tape, never a model input
-    /// ([`FieldSpec::target_only`]: no column in [`watt_train_schema::input::InputSchema`]).
     pub target: bool,
 }
 
-/// The spec's event schema of `E` (`emb_dim` from the data's embeddings).
+/// Build the [`EventSchema`] for `E` with embedding width `emb_dim`.
 #[must_use]
 pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
     let mut slot = 0u32;
@@ -309,23 +246,16 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
 /// One field value of a [`DynEvent`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value<'a> {
-    /// A number field: `symlog(x)` in its slot.
     Number(f64),
-    /// A bool field: raw `0`/`1`.
     Bool(bool),
-    /// A category field: one-hot of the variant with this exact name.
     Category(&'a str),
-    /// No value (an `Option` field's `None`): the field's slots stay `0`.
     Missing,
 }
 
-/// Encode one value of field `f` into its slots `out` (`f.width` values) the derive's way:
-/// numbers `symlog(x)`, bools raw `0`/`1`, categories one-hot over `f.variants`, missing all
-/// `0` ([`DynEvent::new`] and `watt-rl tape map`, which rewrites decoded tape values).
+/// Encode `v` for field `f` into `out` identically to `#[derive(watt::Event)]`.
 ///
 /// # Errors
-/// A value whose type does not match the field, a category name that is not one of its
-/// variants, or an `out` narrower than the field.
+/// Type mismatch, unknown category variant, or narrow `out`.
 pub fn write_value(f: &FieldSpec, v: Value<'_>, out: &mut [f32]) -> Result<(), String> {
     out.fill(0.0);
     match (f.ty, v) {
@@ -346,39 +276,23 @@ pub fn write_value(f: &FieldSpec, v: Value<'_>, out: &mut [f32]) -> Result<(), S
     Ok(())
 }
 
-/// An event whose layout comes from a spec's [`EventSchema`] at run time instead of a derive,
-/// for callers that hold a spec but not the project's event type (Mission Control scoring a
-/// Watt-RL champion). The encoding is the derive's, field by field: numbers `symlog(x)`, bools
-/// raw `0`/`1`, categories one-hot over the spec's variants, missing values `0`; a `text`
-/// field's embedding is attached with [`DynEvent::with_text`] (none by default). The slot is
-/// encoded once, at [`DynEvent::new`].
-///
-/// As an [`Event`] it has no static layout (`FIELDS`/`KINDS` empty, `OBS_DIM = usize::MAX`:
-/// the `Mind` clamps to the spec's slot), so it is never a `schema_of` source.
+/// Schema-driven [`Event`] encoded at runtime from an [`EventSchema`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DynEvent {
-    /// The recurrence unit ([`EventEntity::entity_id`] of the derive's `#[watt(entity)]`).
     pub entity: u64,
     pub ts_ms: i64,
-    /// Position of the event's kind in the schema's `kinds`.
     pub kind: u16,
-    /// The `#[watt(group)]` id.
     pub group: Option<u64>,
-    /// A project-wide record ([`Event::global`]).
     pub global: bool,
     features: Vec<f32>,
-    /// The `text` field's `(scale, i8 embedding)` ([`DynEvent::with_text`]).
     text: Option<(f32, Vec<i8>)>,
 }
 
 impl DynEvent {
-    /// Encode an event of kind `kind` (a name in `schema.kinds`) with field `values` by name.
-    /// Schema fields absent from `values` encode as [`Value::Missing`]; names the schema does
-    /// not have are ignored (the spec decides what the model reads).
+    /// Encode an event of `kind` with named `values` against `schema`.
     ///
     /// # Errors
-    /// An unknown kind, a value whose type does not match its field, a category name that is
-    /// not one of the field's variants, or a field outside the schema's slot.
+    /// Unknown kind, field type/variant mismatch, or out-of-bounds slot.
     pub fn new(
         schema: &EventSchema,
         entity: u64,
@@ -397,9 +311,8 @@ impl DynEvent {
             if f.ty == FieldType::Text {
                 continue;
             }
-            let (lo, hi) = (f.slot as usize, (f.slot + f.width) as usize);
             let out = features
-                .get_mut(lo..hi)
+                .get_mut(f.slot as usize..(f.slot + f.width) as usize)
                 .ok_or_else(|| format!("field `{}` is outside the slot", f.name))?;
             let v = values
                 .iter()
@@ -418,14 +331,12 @@ impl DynEvent {
         })
     }
 
-    /// Attach the `text` field's embedding (`scale`, `i8` values; the tape's `emb`).
     #[must_use]
     pub fn with_text(mut self, scale: f32, emb: &[i8]) -> Self {
         self.text = Some((scale, emb.to_vec()));
         self
     }
 
-    /// The encoded slot (`schema.obs_dim` values).
     #[must_use]
     pub fn features(&self) -> &[f32] {
         &self.features
@@ -435,7 +346,6 @@ impl DynEvent {
 impl Event for DynEvent {
     const FIELDS: &'static [FieldDesc] = &[];
     const KINDS: &'static [&'static str] = &[];
-    // The Mind clamps to the spec's slot width.
     const OBS_DIM: usize = usize::MAX;
     fn entity(&self) -> u64 {
         self.entity
@@ -465,13 +375,10 @@ impl Event for DynEvent {
     }
 }
 
-/// One JSONL row encoded by `schema` and `fmt`: `kind`, `ts_ms`, entity key from `fmt.entities`
-/// (hashed as `"<key>:<id>"`; none = global), optional group key `fmt.group`, and every schema
-/// field by name. Shared by [`crate::mind::Mind::observe_json`] and `watt::rows::parse_row`.
+/// Parse one JSONL row against `schema` and `fmt` into a [`DynEvent`].
 ///
 /// # Errors
-/// Not a JSON object, a missing or unknown `kind`, a missing or non-integer `ts_ms`, several
-/// entity keys, a bad id, or a field value of the wrong type or variant.
+/// Malformed JSON, missing/invalid `kind`/`ts_ms`/entity/group, or field type/variant mismatch.
 pub fn parse_row(schema: &EventSchema, fmt: &RowFormat, line: &str) -> Result<DynEvent, String> {
     let Json::Obj(row) = json::parse(line).map_err(|e| e.to_string())? else {
         return Err("not a JSON object".into());
@@ -499,29 +406,26 @@ pub fn parse_row(schema: &EventSchema, fmt: &RowFormat, line: &str) -> Result<Dy
             entity = Some(fnv1a_64(format!("{key}:{id}").as_bytes()));
         }
     }
-    let mut values: Vec<(&str, Value<'_>)> = Vec::with_capacity(schema.fields.len());
+    let mut values = Vec::with_capacity(schema.fields.len());
     let mut text = None;
     for f in &schema.fields {
         let Some(v) = get(&f.name) else { continue };
         let bad = || format!("field `{}` is {}, got {}", f.name, f.ty.as_str(), v.kind());
         let value = match (f.ty, v) {
             (_, Json::Null) => continue,
-            // Read as f32 like the derive's `f32` field (serde's f64-then-cast).
             (FieldType::Number, Json::Num(n)) => {
-                let x: f64 = n.parse().map_err(|_| bad())?;
-                Value::Number(f64::from(x as f32))
+                Value::Number(f64::from(n.parse::<f64>().map_err(|_| bad())? as f32))
             }
             (FieldType::Bool, Json::Bool(b)) => Value::Bool(*b),
             (FieldType::Category, Json::Str(s)) => Value::Category(s),
             (FieldType::Text, Json::Arr(q)) => {
-                let q: Result<Vec<i8>, _> = q
+                let q: Vec<i8> = q
                     .iter()
                     .map(|x| match x {
                         Json::Num(n) => n.parse::<i8>().map_err(|_| bad()),
                         _ => Err(bad()),
                     })
-                    .collect();
-                let q = q?;
+                    .collect::<Result<_, _>>()?;
                 if q.len() != f.width as usize {
                     return Err(format!(
                         "field `{}` is {} i8 values wide, got {}",
@@ -535,21 +439,22 @@ pub fn parse_row(schema: &EventSchema, fmt: &RowFormat, line: &str) -> Result<Dy
             }
             _ => return Err(bad()),
         };
-        values.push((&f.name, value));
+        values.push((f.name.as_str(), value));
     }
     let mut ev = DynEvent::new(schema, entity.unwrap_or(0), ts_ms, kind, &values)?;
     ev.global = entity.is_none();
-    ev.group = match &fmt.group {
-        Some(g) => json_id(get(g), g)?.map(|id| fnv1a_64(id.as_bytes())),
-        None => None,
-    };
+    ev.group = fmt
+        .group
+        .as_deref()
+        .and_then(|g| json_id(get(g), g).transpose())
+        .transpose()?
+        .map(|id| fnv1a_64(id.as_bytes()));
     if let Some(q) = text {
         ev = ev.with_text(1.0 / 127.0, &q);
     }
     Ok(ev)
 }
 
-/// A string id (a number is its decimal text), or absent.
 fn json_id<'a>(v: Option<&'a Json>, key: &str) -> Result<Option<&'a str>, String> {
     match v {
         None | Some(Json::Null) => Ok(None),
@@ -560,63 +465,6 @@ fn json_id<'a>(v: Option<&'a Json>, key: &str) -> Result<Option<&'a str>, String
             v.kind()
         )),
     }
-}
-
-/// Decode up to `limit` records of one `WT02` train/val shard into a JSON array of named
-/// events (`watt-rl export`; Mission Control calls this, never on lockbox shards):
-/// `{"tenant_id","ts_ms","kind", <field>: value | variant, ...}`.
-///
-/// # Errors
-/// A malformed shard.
-pub fn shard_json(shard: &[u8], schema: &EventSchema, limit: usize) -> Result<String, String> {
-    use watt_train_schema::outcome::EventAccess;
-    let mut r = crate::tape::Wt02ShardReader::new(shard).map_err(|e| e.to_string())?;
-    let mut obs = vec![0.0f32; schema.obs_dim as usize];
-    let mut out = String::from("[");
-    let mut n = 0usize;
-    while let Some(raw) = r.next_raw() {
-        if n >= limit {
-            break;
-        }
-        let rec = crate::tape::TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let k = rec.copy_features_into(&mut obs);
-        obs[k..].fill(0.0);
-        let ev = watt_train_schema::score::SlotEvent {
-            schema,
-            kind: rec.stream_id,
-            ts_ms: rec.ts_ms,
-            features: &obs,
-        };
-        if n > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"tenant_id\":{},\"ts_ms\":{},\"kind\":",
-            rec.tenant_id, rec.ts_ms
-        ));
-        watt_train_schema::json::push_str(&mut out, ev.kind());
-        for f in &schema.fields {
-            let v = match f.ty {
-                FieldType::Number => ev.number(&f.name).map(|x| x.to_string()),
-                FieldType::Bool => ev.number(&f.name).map(|x| (x > 0.5).to_string()),
-                FieldType::Category => ev.category(&f.name).map(|c| {
-                    let mut s = String::new();
-                    watt_train_schema::json::push_str(&mut s, c);
-                    s
-                }),
-                FieldType::Text => continue,
-            };
-            out.push(',');
-            watt_train_schema::json::push_str(&mut out, &f.name);
-            out.push(':');
-            out.push_str(v.as_deref().unwrap_or("null"));
-        }
-        out.push('}');
-        n += 1;
-    }
-    out.push(']');
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -762,23 +610,5 @@ pub(crate) mod tests {
         assert_eq!(ev.category("channel"), Some("Call"));
         assert!((ev.number("amount").unwrap() - 3.0).abs() < 1e-5);
         assert_eq!(ev.kind(), "JobBooked");
-        // Export decodes the tape back into named fields.
-        let mut sink = Vec::new();
-        {
-            let mut w = crate::tape::Wt02ShardWriter::with_header(&mut sink, true).unwrap();
-            let mut buf = Vec::new();
-            crate::tape::TapeRecordBuilder::new(crate::tape::RecordKind::Event, 5)
-                .tenant(3)
-                .stream(r.kind())
-                .features(&slot)
-                .encode_into(&mut buf)
-                .unwrap();
-            w.write_raw_record(&buf).unwrap();
-        }
-        let js = shard_json(&sink, &s, 10).unwrap();
-        assert!(
-            js.contains("\"kind\":\"JobBooked\"") && js.contains("\"channel\":\"Call\""),
-            "{js}"
-        );
     }
 }

@@ -1,30 +1,4 @@
 //! The Watt project interface: everything a project writes.
-//!
-//! ```ignore
-//! use watt::{days, occurs, Category, Event, Project};
-//!
-//! #[derive(Clone, Copy, Category)]
-//! enum Kind { Inbound, Outbound, JobBooked }
-//!
-//! #[derive(Event)]
-//! struct TapeRow<'a> {
-//!     #[watt(entity)] thread_id: u64,
-//!     #[watt(ts)]     ts_ms: i64,
-//!     #[watt(kind)]   kind: Kind,
-//!     amount: f32,
-//!     #[watt(text)]   emb: &'a [i8],
-//! }
-//!
-//! Project::new("acme-glass", "Glassy")
-//!     .events(&rows)
-//!     .outcome("measure_alert", occurs(Kind::JobBooked).within(days(7)).at(Kind::Inbound))
-//!     .latency_ms(5)
-//!     .sync()?;
-//! ```
-//!
-//! Serving needs no project code either: [`Mind::open`] takes the serving `EventSchema` and a
-//! self-describing champion, eats JSONL rows via [`Mind::observe_json`], and returns picks with
-//! their exact logging propensities via [`Mind::decide`] and [`Mind::rank`].
 
 use std::collections::BTreeMap;
 
@@ -41,53 +15,38 @@ pub use watt_rl_sdk::mind::{Act as ActHandle, Decision, Head, Mind, MindStats};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};
-/// A simulator cartridge needs only `watt`: `use watt::{export_cabi_env, CartridgeEnv, Rng};`.
 pub use watt_rl_sdk::{
     export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, CartridgeEnv,
     CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep, Rng,
 };
 
-/// Paths the derives expand to. Not part of the API.
 #[doc(hidden)]
 pub mod __private {
     pub use watt_rl_sdk::event::*;
     pub use watt_rl_sdk::schema::spec::FieldType;
 }
 
-/// Milliseconds.
-#[must_use]
-pub const fn ms(n: i64) -> i64 {
-    n
+macro_rules! duration_fns {
+    ($(($name:ident, $mul:expr)),+ $(,)?) => {$(
+        #[must_use]
+        pub const fn $name(n: i64) -> i64 { n * $mul }
+    )+};
 }
-/// Seconds in milliseconds.
-#[must_use]
-pub const fn secs(n: i64) -> i64 {
-    n * 1_000
-}
-/// Minutes in milliseconds.
-#[must_use]
-pub const fn minutes(n: i64) -> i64 {
-    n * 60_000
-}
-/// Hours in milliseconds.
-#[must_use]
-pub const fn hours(n: i64) -> i64 {
-    n * 3_600_000
-}
-/// Days in milliseconds.
-#[must_use]
-pub const fn days(n: i64) -> i64 {
-    n * 86_400_000
-}
+duration_fns!(
+    (ms, 1),
+    (secs, 1_000),
+    (minutes, 60_000),
+    (hours, 3_600_000),
+    (days, 86_400_000)
+);
 
-/// An event pattern under construction: `occurs(Kind::X)[.where_..(..)]`, then a window.
+/// Event pattern under construction: `occurs(Kind::X)[.where_..(..)]`, then a window.
 #[derive(Debug, Clone)]
 pub struct Occurs {
     kind: &'static str,
     preds: Vec<String>,
 }
 
-/// Events of kind `k` in the future window (then `.within(d)` etc.).
 #[must_use]
 pub fn occurs<K: Category>(k: K) -> Occurs {
     Occurs {
@@ -96,62 +55,50 @@ pub fn occurs<K: Category>(k: K) -> Occurs {
     }
 }
 
-/// A numeric field of future events (then `.sum()`/`.mean()`/... and a window). It reads every
-/// event in the window; narrow it with `.on(Kind::X)` and `.where_(..)` / `.where_gt(..)` /
-/// `.where_lt(..)`, as for [`occurs`].
 #[must_use]
 pub fn value(field: &str) -> Outcome {
     Outcome::new(format!("value({field})"))
 }
 
 impl Occurs {
-    /// Only events whose category `field` is `v` (`C::V`), or bool `field` is `v` (`true`).
     #[must_use]
     pub fn where_(mut self, field: &str, v: impl FilterValue) -> Self {
         self.preds.push(format!("{field}=={}", v.query_text()));
         self
     }
-    /// Only events whose number `field` is above `v`.
     #[must_use]
     pub fn where_gt(mut self, field: &str, v: f64) -> Self {
         self.preds.push(format!("{field}>{v}"));
         self
     }
-    /// Only events whose number `field` is below `v`.
     #[must_use]
     pub fn where_lt(mut self, field: &str, v: f64) -> Self {
         self.preds.push(format!("{field}<{v}"));
         self
     }
-    fn pattern(&self) -> String {
-        if self.preds.is_empty() {
+    fn outcome(&self) -> Outcome {
+        let pat = if self.preds.is_empty() {
             self.kind.to_string()
         } else {
             format!("{}.where({})", self.kind, self.preds.join(","))
-        }
+        };
+        Outcome::new(format!("occurs({pat})"))
     }
-    fn outcome(&self) -> Outcome {
-        Outcome::new(format!("occurs({})", self.pattern()))
-    }
-    /// Within `d` ms after the event.
     #[must_use]
     pub fn within(&self, d: i64) -> Outcome {
         self.outcome().within(d)
     }
-    /// In `[t + offset, t + offset + d]`.
     #[must_use]
     pub fn between(&self, offset: i64, d: i64) -> Outcome {
         self.outcome().between(offset, d)
     }
-    /// Before the next event of kind `k`.
     #[must_use]
     pub fn until<K: Category>(&self, k: K) -> Outcome {
         self.outcome().until(k)
     }
 }
 
-/// A project's whole `main`: `<bin> [--local <events.json> <out_dir>]`. Without `--local` it
-/// syncs `project` over `fetch()`; with it, builds offline from `load(<events.json>)`.
+/// Project `main`: `[--sync] | --local <rows> <out_dir> | --print-spec`.
 ///
 /// # Errors
 /// See [`cli`].
@@ -165,13 +112,10 @@ pub fn main<E: Event>(
     Ok(())
 }
 
-/// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
-/// offline, then a `warning: <head>: ..` line per [`label_summary`] warning; `dataset
-/// <version>` after a sync; the spec JSON for `--print-spec`, built from the fetched events
-/// without syncing). Any other argument is refused, never a sync.
+/// [`main`] over explicit arguments.
 ///
 /// # Errors
-/// Loading, fetching, building or syncing failed.
+/// Loading, fetching, building, or syncing failed.
 pub fn cli<E: Event>(
     args: &[String],
     project: impl for<'a> Fn(&'a [E]) -> Project<'a, E>,
@@ -180,7 +124,6 @@ pub fn cli<E: Event>(
 ) -> Result<String, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        // The spec depends on the events (their text width), so build them offline; no sync.
         ["--print-spec"] => {
             let dir = std::env::temp_dir().join(format!("watt-print-spec-{}", std::process::id()));
             let built = project(&fetch()?).build_local(&dir);
@@ -189,39 +132,28 @@ pub fn cli<E: Event>(
         }
         ["--local", file, dir] => {
             let rows = load(file)?;
-            let built = project(&rows).build_local(dir.as_ref())?;
-            local_report(dir.as_ref(), &built, &rows)
+            let dir: &std::path::Path = dir.as_ref();
+            let (spec, tape) = project(&rows).build_local(dir)?;
+            let spec_path = dir.join("spec.json");
+            std::fs::write(&spec_path, spec.to_json())
+                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+            let mut out = format!("{} records, spec {}", tape.n_records(), spec.version_id());
+            for h in label_summary(&spec, &rows, tape.last_ts_ms)? {
+                if let Some(w) = h.warning {
+                    out.push_str(&format!("\nwarning: {}: {w}", h.head));
+                }
+            }
+            Ok(out)
         }
         [] | ["--sync"] => {
             let synced = project(&fetch()?).sync()?;
             Ok(format!("dataset {}", synced.dataset.version_id))
         }
-        // An unknown flag never falls through to a live sync.
         _ => Err("usage: [--sync] | --local <rows> <out_dir> | --print-spec".into()),
     }
 }
 
-/// Write `spec.json` next to a `--local` tape under `dir`; the `<n> records, spec <version>`
-/// line and a `warning: <head>: ..` line per [`label_summary`] warning over `rows`.
-fn local_report<E: Event>(
-    dir: &std::path::Path,
-    (spec, tape): &(ProjectSpec, BuiltTape),
-    rows: &[E],
-) -> Result<String, String> {
-    let spec_path = dir.join("spec.json");
-    std::fs::write(&spec_path, spec.to_json())
-        .map_err(|e| format!("{}: {e}", spec_path.display()))?;
-    let mut out = format!("{} records, spec {}", tape.n_records(), spec.version_id());
-    for h in label_summary(spec, rows, tape.last_ts_ms)? {
-        if let Some(w) = h.warning {
-            out.push_str(&format!("\nwarning: {}: {w}", h.head));
-        }
-    }
-    Ok(out)
-}
-
-/// Every head's labels per entity (entity id order, events in stream order), computed exactly
-/// as `watt-train` computes them from the tape; the window of the last event ends at `end_ms`.
+/// Every head's labels per entity, computed identically to `watt-train`.
 ///
 /// # Errors
 /// An invalid spec.
@@ -244,11 +176,11 @@ pub fn labels<E: Event>(
         .map(|(entity, evs)| {
             let slots: Vec<SlotEvent<'_>> = evs
                 .iter()
-                .map(|(kind, ts_ms, f)| SlotEvent {
+                .map(|(kind, ts_ms, features)| SlotEvent {
                     schema: &spec.events,
                     kind: *kind,
                     ts_ms: *ts_ms,
-                    features: f,
+                    features,
                 })
                 .collect();
             (entity, compiled.labels(&slots, end_ms))
@@ -256,21 +188,15 @@ pub fn labels<E: Event>(
         .collect())
 }
 
-/// One head's labels over every entity of [`labels`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelSummary {
     pub head: String,
-    /// Events with a label.
     pub labelled: usize,
-    /// Positive labels, for a bool outcome.
     pub positives: Option<usize>,
-    /// Why these labels cannot train the head, if they cannot: no labels, or a bool head with
-    /// one class (with the likely cause, e.g. a window longer than the rows' time span).
     pub warning: Option<String>,
 }
 
-/// Per head: labelled events, positives (bool outcomes) and a warning for a head that would
-/// train on nothing or on a constant. Assert `warning.is_none()` in a local test.
+/// Per-head label counts and training-readiness warnings.
 ///
 /// # Errors
 /// See [`labels`].

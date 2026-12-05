@@ -1,18 +1,11 @@
-//! Serving a rank head: pick one of a decision's candidates with the champion's scores and
-//! log the exact probability of the pick, so the next champion trains off-policy (IPS) on it.
-//!
-//! The caller keeps its shields (only feasible candidates are passed) and its hand rule (the
-//! fallback when this returns `None`: no rank-capable champion, no candidates, or no finite
-//! score), and logs the returned propensity on the chosen candidate's row.
+//! Rank-head candidate selection with exact ε-greedy logging propensities.
 
 use crate::event::Event;
 use crate::mind::{Head, Mind};
 use crate::policy::PolicyError;
 use crate::rng::Rng;
 
-/// ε-greedy over `n` candidates whose argmax is `best`: with probability `eps` (clamped to
-/// `[0, 1]`) a uniform pick, else `best`. Returns the pick and its exact probability under
-/// this sampling, `(1 − ε)·[pick == best] + ε/n`. `None` when `n == 0`. 0 allocations.
+/// ε-greedy over `n` candidates whose argmax is `best`; returns `(pick, exact_propensity)`.
 #[must_use]
 pub fn epsilon_greedy(best: usize, n: usize, eps: f64, rng: &mut Rng) -> Option<(usize, f64)> {
     if n == 0 || best >= n {
@@ -29,22 +22,17 @@ pub fn epsilon_greedy(best: usize, n: usize, eps: f64, rng: &mut Rng) -> Option<
     } else {
         best
     };
-    let p = if pick == best {
-        1.0 - eps + uniform
-    } else {
-        uniform
-    };
-    Some((pick, p))
+    Some((
+        pick,
+        if pick == best {
+            1.0 - eps + uniform
+        } else {
+            uniform
+        },
+    ))
 }
 
-/// Propose one of `offers` with rank `head`: observe the decision event `want` (when given;
-/// pass `None` if the caller already observed it), score each offer with
-/// [`Mind::score_candidates`] from its own entity's state (a candidate is an event on its own
-/// stream, as the tape trains it; a pair-keyed offer reads its pair's history and, with
-/// hierarchical memory, its group's tier), take the argmax (first on ties; non-finite scores
-/// never win) and explore with [`epsilon_greedy`]. Returns `(index into offers, propensity)`,
-/// or `None` with no offers or no finite score (use the hand rule). No state moves except
-/// `want`'s observation. 0 allocations once built.
+/// Propose one of `offers` with rank `head` at exploration rate `eps` (`0` allocs once warm).
 ///
 /// # Errors
 /// `head` is not an outcome or rank head, or a policy step fails.

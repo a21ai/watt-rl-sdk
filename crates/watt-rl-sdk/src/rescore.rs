@@ -1,27 +1,4 @@
-//! Rescore the champion on a candidate's lockbox when the two specs differ (eval in the job
-//! after a head-set change: `watt-rl try --drop-head` / `--add-outcome`, a sync that adds or
-//! drops an outcome). The champion was trained on its own spec, so it is loaded with that spec
-//! (never the candidate's: "champion has 3 heads, the spec 2"), fed the candidate's lockbox
-//! gathered by field name into its own input layout ([`Mind::new`]), and its predictions are
-//! mapped onto the candidate's heads with [`head_map`]. A new head has no champion prediction; `decide` judges it against `live`.
-//!
-//! ```ignore
-//! let r = champion_rescore(&champion_spec, &champion_bytes, &candidate_spec, &lockbox, &[])?;
-//! // Never grade the champion on rows it trained on: drop them for every scorer (paired).
-//! exclude_champion_training(&lockbox, &mut labels, champion_cutoff_ms);
-//! let scores = champion_scores(&candidate_spec.compile()?, &r, &lockbox, &labels, champion_cutoff_ms);
-//! // OutcomeEval.champion = scores[k] for every candidate head k (None = new head);
-//! // The candidate and live are scored on the same `labels`.
-//! ```
-//!
-//! ## The champion's training cutoff
-//!
-//! A champion trained on exactly the records before its dataset's lockbox cutoff, and a later
-//! lockbox can start before it (the tape builder moves the cutoff back to power the lockbox).
-//! `champion_cutoff_ms` is that cutoff, from the champion's promoted ledger row
-//! (`ContentStore::champion_cutoff_ms` of its `lockbox` version, else the row's `ts_ms`, a
-//! conservative upper bound); it covers its teachers and ancestors too. The eval records it in
-//! `JobEval::champion_cutoff_ms`.
+//! Rescore a champion on a candidate's lockbox across spec/head-set changes.
 
 use watt_train_schema::outcome::ValueType;
 use watt_train_schema::score::{
@@ -29,33 +6,21 @@ use watt_train_schema::score::{
     neg_pinball, outcome_metric, ranks_models, ActLabel, CompiledSpec, FactoredActLabel,
     HeadLabels, TapeEvent,
 };
-use watt_train_schema::spec::{head_map, HeadMap, ImportanceSums, ProjectSpec, NDCG_K};
+use watt_train_schema::spec::{head_map, ActDef, HeadMap, ImportanceSums, ProjectSpec, NDCG_K};
 
 use crate::event::{Event, FieldDesc};
 use crate::mind::{Act, Head, Mind};
 
-/// The champion's predictions for one candidate head, one entry per lockbox event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeadPreds {
-    /// Outcome or rank head: the champion's value after the event (`P(true)` for a bool
-    /// outcome, the (median) value for a number outcome, the relevance score for a rank head);
-    /// `NaN` where it has none (global events, events it could not read).
     Value(Vec<f32>),
-    /// Quantile outcome head (the candidate declares `quantiles` and the champion exports the
-    /// same levels): the champion's value per level, `levels.len()` per event, event-major;
-    /// `NaN` where it has none. Scored by mean pinball over the levels, like the candidate.
     Quantiles { levels: Vec<f64>, values: Vec<f32> },
-    /// Act head: the champion's choice per factor (one factor for a single-discrete act),
-    /// `factors` entries per event, event-major; [`NO_CHOICE`] where it has none.
     Act { factors: usize, choices: Vec<u16> },
 }
 
-/// [`HeadPreds::Act`]'s "no prediction at this event".
 pub const NO_CHOICE: u16 = u16::MAX;
 
 impl HeadPreds {
-    /// Act head: the choices (one per factor) at event `i`; `None` where there is no
-    /// prediction or for a value head.
     #[must_use]
     pub fn choices(&self, i: usize) -> Option<&[u16]> {
         let Self::Act { factors, choices } = self else {
@@ -66,20 +31,13 @@ impl HeadPreds {
     }
 }
 
-/// [`champion_rescore`]'s result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChampionRescore {
-    /// The champion's heads against the candidate's ([`head_map`]).
     pub map: HeadMap,
-    /// Per candidate head ([`ProjectSpec::head_names`] order): the champion's predictions on
-    /// every lockbox event for a shared head, `None` for a new one.
     pub heads: Vec<Option<HeadPreds>>,
-    /// Lockbox events the champion could not read (an event kind its schema does not have, or
-    /// a failed step); they have no prediction.
     pub unread: usize,
 }
 
-/// One lockbox record as an [`Event`] in the candidate's tape layout.
 struct Row<'a> {
     t: &'a TapeEvent<'a>,
     entity: u64,
@@ -116,30 +74,16 @@ impl Event for Row<'_> {
     }
 }
 
-/// Which champion head serves a candidate head.
 enum Serve {
     Value(Head),
     Quantiles(Head, Vec<f64>),
-    /// The act handle and its factor widths (one entry for a single-discrete act).
     Act(Act, Vec<usize>),
 }
 
-/// The champion's predictions on the candidate's lockbox, per candidate head.
-///
-/// - `champion_spec` / `champion`: the champion's own spec (Mission Control's
-///   `GET /v1/projects/{p}/spec?version=<spec_version of its promoted ledger row>`) and bytes.
-///   [`Mind`] is built with that spec, so the champion's head count always matches.
-/// - `candidate_spec`: the spec the job trains; `lockbox`: its lockbox events in tape order,
-///   decoded with the candidate's schema (`SlotEvent::schema` = `candidate_spec.events`).
-/// - `text`: per lockbox event the tape's `(scale, emb)` of the text field, or empty for none;
-///   used only when the champion's schema has a text field of that width.
-///
-/// Each event is gathered into the champion's input by field name ([`Mind::new`]); an event of
-/// a kind the champion does not know is not observed ([`ChampionRescore::unread`]). Predictions
-/// are read after each event, as the candidate's are.
+/// Replay `lockbox` through `champion` (mapped onto `candidate_spec` heads via [`head_map`]).
 ///
 /// # Errors
-/// A champion that does not load against its own spec.
+/// If `champion` fails to load.
 pub fn champion_rescore(
     champion_spec: &ProjectSpec,
     champion: &[u8],
@@ -151,8 +95,6 @@ pub fn champion_rescore(
     let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
     tenants.sort_unstable();
     tenants.dedup();
-    // Every lockbox entity's state must survive the whole replay: entities hash to SHARDS shards
-    // unevenly, so room for all of them in every shard (a lockbox is small).
     let mind = Mind::new(
         candidate_spec,
         champion,
@@ -160,10 +102,9 @@ pub fn champion_rescore(
     )
     .map_err(|e| format!("champion does not load: {e}"))?;
 
-    let names = candidate_spec.head_names();
-    let n_out = candidate_spec.outcomes.len();
-    let n_act = candidate_spec.acts.len();
-    let serve: Vec<Option<Serve>> = names
+    let (n_out, n_act) = (candidate_spec.outcomes.len(), candidate_spec.acts.len());
+    let serve: Vec<Option<Serve>> = candidate_spec
+        .head_names()
         .iter()
         .enumerate()
         .map(|(k, name)| {
@@ -183,7 +124,6 @@ pub fn champion_rescore(
                     .get(k)
                     .map(|o| o.quantiles.clone())
                     .unwrap_or_default();
-                // A champion that exports the same levels is scored on them; else on its value.
                 if !levels.is_empty() && mind.levels(h).as_deref() == Some(levels.as_slice()) {
                     Some(Serve::Quantiles(h, levels))
                 } else {
@@ -209,13 +149,15 @@ pub fn champion_rescore(
             })
         })
         .collect();
-    let width = candidate_spec
-        .acts
-        .iter()
-        .map(watt_train_schema::spec::ActDef::width)
-        .max()
-        .unwrap_or(0);
-    let mut scores = vec![0.0f32; width];
+    let mut scores = vec![
+        0.0f32;
+        candidate_spec
+            .acts
+            .iter()
+            .map(ActDef::width)
+            .max()
+            .unwrap_or(0)
+    ];
     let mut unread = 0usize;
     for (i, t) in lockbox.iter().enumerate() {
         let entity = if t.global { 0 } else { u64::from(t.tenant) };
@@ -245,9 +187,8 @@ pub fn champion_rescore(
                 (Some(Serve::Act(a, w)), Some(HeadPreds::Act { factors, choices }))
                     if mind.choose(*a, entity, &mut scores).is_some() =>
                 {
-                    let out = &mut choices[i * *factors..(i + 1) * *factors];
-                    let mut at = 0usize;
-                    for (o, &wd) in out.iter_mut().zip(w) {
+                    let mut at = 0;
+                    for (o, &wd) in choices[i * *factors..(i + 1) * *factors].iter_mut().zip(w) {
                         *o = argmax(scores.get(at..at + wd).unwrap_or(&[]));
                         at += wd;
                     }
@@ -259,11 +200,7 @@ pub fn champion_rescore(
     Ok(ChampionRescore { map, heads, unread })
 }
 
-/// Drop every label at a lockbox event before the champion's training cutoff (`ts_ms <
-/// champion_cutoff_ms`): the champion trained on those rows. Apply it to the labels every scorer
-/// uses (candidate, champion and live) so all are scored on the same rows (paired). A rank
-/// head's candidate set is dropped whole when any of its candidates precedes the cutoff. Returns
-/// per head the labelled rows dropped; all zero for `None`.
+/// Drop labels before `champion_cutoff_ms` (paired across all scorers).
 pub fn exclude_champion_training(
     lockbox: &[TapeEvent<'_>],
     labels: &mut [HeadLabels],
@@ -275,12 +212,7 @@ pub fn exclude_champion_training(
     }
 }
 
-/// `labels` cut to each window `[origins_ms[i], origins_ms[i + 1])` (the last open-ended; the
-/// evidence blocks' starts, as [`block_labels`] cuts them): one label set per window, every
-/// label outside the window dropped (a rank set whole when any candidate is outside). Score the
-/// candidate, champion and live on each to fill `OutcomeEval::origins`
-/// ([`watt_train_schema::spec::RollingOrigin`]); rows before `origins_ms[0]` (the lineage
-/// cutoff) are in no window.
+/// Cut `labels` to each `[origins_ms[i], origins_ms[i + 1])` window.
 #[must_use]
 pub fn origin_labels(
     lockbox: &[TapeEvent<'_>],
@@ -297,18 +229,7 @@ pub fn origin_labels(
         .collect()
 }
 
-/// Head `head`'s evidence blocks ([`watt_train_schema::rolling::evidence_blocks`] of its
-/// labelled rows after `lineage_cutoff_ms`; on a bool head with each row's class, so the
-/// block count is `min(⌊√n⌋, n_minority)`), each with `labels` cut to it as [`origin_labels`]
-/// cuts a window: score the candidate, champion and live on each block's labels exactly as on
-/// the whole lockbox and keep head `head`'s scores, one
-/// `RollingOrigin { origin_ms: start, rows: the head's labelled rows in the block, .. }` per
-/// block returned. `spec` is the candidate's (head `head` indexes its heads, outcomes first).
-///
-/// A block whose labels still cannot rank models under the head's metric
-/// ([`watt_train_schema::score::ranks_models`]: one class on a bool head's ROC-AUC) is cut but
-/// not returned: it is no paired unit (every model scores `0.5` there, a zero delta that pulls
-/// the posterior to `0`). The other blocks keep their cut.
+/// Head `head`'s rankable evidence blocks and per-block masked labels.
 #[must_use]
 pub fn block_labels(
     spec: &CompiledSpec,
@@ -322,11 +243,11 @@ pub fn block_labels(
         (0..lockbox.len()).filter(|&i| l.labelled(i)).collect()
     });
     let ts: Vec<i64> = rows.iter().map(|&i| lockbox[i].event.ts_ms).collect();
-    let class: Option<Vec<bool>> = match (t, labels.get(head)) {
+    let class = match (t, labels.get(head)) {
         (Some(ValueType::Bool), Some(HeadLabels::Outcome(y))) => Some(
             rows.iter()
                 .map(|&i| y[i].is_some_and(|v| v >= 0.5))
-                .collect(),
+                .collect::<Vec<_>>(),
         ),
         _ => None,
     };
@@ -344,15 +265,12 @@ pub fn block_labels(
         .collect()
 }
 
-/// Drop every label at a lockbox event whose `ts_ms` is `out`, and every rank set with a
-/// candidate there. Returns per head the labelled rows dropped.
 fn mask_rows(
     lockbox: &[TapeEvent<'_>],
     labels: &mut [HeadLabels],
     out: impl Fn(i64) -> bool,
 ) -> Vec<u64> {
     let gone = |i: usize| lockbox.get(i).is_some_and(|t| out(t.event.ts_ms));
-    // Rank sets (group ids) with a candidate outside.
     let stale: std::collections::HashSet<u64> = lockbox
         .iter()
         .filter(|t| out(t.event.ts_ms))
@@ -386,31 +304,37 @@ fn mask_rows(
 }
 
 fn argmax(s: &[f32]) -> u16 {
-    let mut best: Option<(usize, f32)> = None;
-    for (i, &v) in s.iter().enumerate() {
-        if v.is_finite() && best.is_none_or(|(_, bv)| v > bv) {
-            best = Some((i, v));
-        }
-    }
-    best.and_then(|(i, _)| u16::try_from(i).ok())
+    s.iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .fold(None, |best: Option<(usize, f32)>, (i, &v)| {
+            if best.is_none_or(|(_, bv)| v > bv) {
+                Some((i, v))
+            } else {
+                best
+            }
+        })
+        .and_then(|(i, _)| u16::try_from(i).ok())
         .unwrap_or(NO_CHOICE)
 }
 
-/// The champion's lockbox score per candidate head with the candidate's derived metric on the
-/// candidate's `labels` (`CompiledSpec::tape_labels` of the same `lockbox`): what eval-in-job
-/// writes to `OutcomeEval.champion`. Outcomes: `outcome_metric` (ROC-AUC / negative MAE) on the
-/// labelled rows; acts: `act_value` of the champion's choices on the labelled decisions, a
-/// factored act the per-factor SNIPS `factored_value` of its per-factor argmax choices (on the
-/// decisions with a usable per-factor propensity: score the candidate with the same function,
-/// `rows` = `factored_rows`, `live` = `factored_live_value`); ranks: `ndcg@NDCG_K` over
-/// `CompiledSpec::rank_sets`, or with a logged `chosen` field the SNIPS
-/// `CompiledSpec::rank_value` of the champion's argmax picks. `None` for a new head, or a score that is not finite (no
-/// labelled row the champion read).
-///
-/// `champion_cutoff_ms`: the champion's training cutoff (module docs). The champion is never
-/// scored on a row before it, whatever `labels` holds; pass the same value to
-/// [`exclude_champion_training`] on the labels the candidate and live are scored with, so all
-/// are compared on the same rows.
+fn pair_act(h: &HeadPreds, y: &[Option<ActLabel>], n: usize) -> (Vec<u16>, Vec<ActLabel>) {
+    (0..n.min(y.len()))
+        .filter_map(|i| Some((h.choices(i)?[0], y[i]?)))
+        .unzip()
+}
+
+fn pair_factored<'a>(
+    h: &'a HeadPreds,
+    y: &'a [Option<FactoredActLabel>],
+    n: usize,
+) -> (Vec<&'a [u16]>, Vec<&'a FactoredActLabel>) {
+    (0..n.min(y.len()))
+        .filter_map(|i| Some((h.choices(i)?, y[i].as_ref()?)))
+        .unzip()
+}
+
+/// Score `rescore`'s predictions per candidate head on `labels` (excluding rows `< champion_cutoff_ms`).
 #[must_use]
 pub fn champion_scores(
     candidate: &CompiledSpec,
@@ -423,8 +347,7 @@ pub fn champion_scores(
     exclude_champion_training(lockbox, &mut labels, champion_cutoff_ms);
     let types = candidate.outcome_types();
     let spec = &candidate.spec;
-    let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());
-    let n = lockbox.len();
+    let (n_out, n_act, n) = (spec.outcomes.len(), spec.acts.len(), lockbox.len());
     rescore
         .heads
         .iter()
@@ -438,49 +361,38 @@ pub fn champion_scores(
                     outcome_metric(*types.get(k)?, &ps, &ys)
                 }
                 (HeadPreds::Quantiles { levels, values }, HeadLabels::Outcome(y)) => {
-                    // Mean pinball over the levels: the candidate's own quantile metric.
                     let (rows, ys) = labelled(y, n, |_| true);
                     let l = levels.len();
-                    let total: f64 = (0..l)
+                    (0..l)
                         .map(|j| {
                             let ps: Vec<f32> = rows.iter().map(|&i| values[i * l + j]).collect();
                             neg_pinball(&ps, &ys, levels[j])
                         })
-                        .sum();
-                    total / l.max(1) as f64
-                }
-                (HeadPreds::Value(p), HeadLabels::Rank(y))
-                    if spec
-                        .ranks
-                        .get(k.checked_sub(n_out + n_act)?)?
-                        .chosen
-                        .is_some() =>
-                {
-                    candidate.rank_value(k - n_out - n_act, lockbox, y, p).0
+                        .sum::<f64>()
+                        / l.max(1) as f64
                 }
                 (HeadPreds::Value(p), HeadLabels::Rank(y)) => {
-                    let sets = candidate.rank_sets(k.checked_sub(n_out + n_act)?, lockbox);
-                    let (rows, ys) = labelled(y, n.min(sets.len()), |i| sets[i].is_some());
-                    let ps: Vec<f32> = rows.iter().map(|&i| p[i]).collect();
-                    let gs: Vec<u64> = rows
-                        .iter()
-                        .filter_map(|&i| sets[i])
-                        .map(|g| g as u64)
-                        .collect();
-                    ndcg(&ps, &ys, &gs, NDCG_K)
+                    let ri = k.checked_sub(n_out + n_act)?;
+                    if spec.ranks.get(ri)?.chosen.is_some() {
+                        candidate.rank_value(ri, lockbox, y, p).0
+                    } else {
+                        let sets = candidate.rank_sets(ri, lockbox);
+                        let (rows, ys) = labelled(y, n.min(sets.len()), |i| sets[i].is_some());
+                        let ps: Vec<f32> = rows.iter().map(|&i| p[i]).collect();
+                        let gs: Vec<u64> = rows
+                            .iter()
+                            .filter_map(|&i| sets[i])
+                            .map(|g| g as u64)
+                            .collect();
+                        ndcg(&ps, &ys, &gs, NDCG_K)
+                    }
                 }
                 (h @ HeadPreds::Act { .. }, HeadLabels::Act(y)) => {
-                    let (cs, ls): (Vec<u16>, Vec<ActLabel>) = (0..n.min(y.len()))
-                        .filter_map(|i| Some((h.choices(i)?[0], y[i]?)))
-                        .unzip();
+                    let (cs, ls) = pair_act(h, y, n);
                     act_value(&cs, &ls)
                 }
                 (h @ HeadPreds::Act { .. }, HeadLabels::FactoredAct(y)) => {
-                    // Per-factor IPS (`factored_value`), never the joint index: the joint
-                    // argmax almost never matches a logged decision.
-                    let (cs, ls): (Vec<&[u16]>, Vec<&FactoredActLabel>) = (0..n.min(y.len()))
-                        .filter_map(|i| Some((h.choices(i)?, y[i].as_ref()?)))
-                        .unzip();
+                    let (cs, ls) = pair_factored(h, y, n);
                     factored_value(&cs, &ls)
                 }
                 _ => return None,
@@ -490,14 +402,7 @@ pub fn champion_scores(
         .collect()
 }
 
-/// Per candidate head, the [`ImportanceSums`] of `rescore`'s choices (the candidate's own, or
-/// the champion's) on an act head's labelled decisions, the decisions [`champion_scores`]
-/// scores (the same `champion_cutoff_ms`): one per factor (a plain act: one), empty for every
-/// other head and where `rescore` predicts nothing. An eval writer puts them, per evidence
-/// block ([`block_labels`]), in `RollingOrigin::candidate_is` / `champion_is`, with
-/// [`live_act_sums`] in `live_is` and [`act_reward_range`] in `reward_min` / `reward_max`; on
-/// the whole lockbox, `ImportanceSums::ess` / `support` per factor are `OutcomeEval::ess` /
-/// `support`.
+/// Per-head [`ImportanceSums`] for `rescore`'s act choices on `labels`.
 #[must_use]
 pub fn act_sums_by_head(
     rescore: &ChampionRescore,
@@ -514,15 +419,11 @@ pub fn act_sums_by_head(
         .zip(&labels)
         .map(|(preds, l)| match (preds, l) {
             (Some(h @ HeadPreds::Act { .. }), HeadLabels::Act(y)) => {
-                let (cs, ls): (Vec<u16>, Vec<ActLabel>) = (0..n.min(y.len()))
-                    .filter_map(|i| Some((h.choices(i)?[0], y[i]?)))
-                    .unzip();
+                let (cs, ls) = pair_act(h, y, n);
                 vec![act_sums(&cs, &ls)]
             }
             (Some(h @ HeadPreds::Act { .. }), HeadLabels::FactoredAct(y)) => {
-                let (cs, ls): (Vec<&[u16]>, Vec<&FactoredActLabel>) = (0..n.min(y.len()))
-                    .filter_map(|i| Some((h.choices(i)?, y[i].as_ref()?)))
-                    .unzip();
+                let (cs, ls) = pair_factored(h, y, n);
                 factored_sums(&cs, &ls)
             }
             _ => Vec::new(),
@@ -530,17 +431,15 @@ pub fn act_sums_by_head(
         .collect()
 }
 
-/// Per head, the logging policy's [`ImportanceSums`] on an act head's labelled decisions (one
-/// entry: every weight `1`), empty for every other head: `RollingOrigin::live_is`.
+/// Per-head logging-policy [`ImportanceSums`] on act heads (`RollingOrigin::live_is`).
 #[must_use]
 pub fn live_act_sums(labels: &[HeadLabels]) -> Vec<Vec<ImportanceSums>> {
     labels
         .iter()
         .map(|l| match l {
-            HeadLabels::Act(y) => {
-                let ls: Vec<ActLabel> = y.iter().flatten().copied().collect();
-                vec![act_live_sums(&ls)]
-            }
+            HeadLabels::Act(y) => vec![act_live_sums(
+                &y.iter().flatten().copied().collect::<Vec<_>>(),
+            )],
             HeadLabels::FactoredAct(y) => {
                 vec![factored_live_sums(&y.iter().flatten().collect::<Vec<_>>())]
             }
@@ -549,8 +448,7 @@ pub fn live_act_sums(labels: &[HeadLabels]) -> Vec<Vec<ImportanceSums>> {
         .collect()
 }
 
-/// The smallest and largest reward among an act head's labelled decisions
-/// (`RollingOrigin::reward_min` / `reward_max`); `None` for another head or no decision.
+/// Min and max reward among an act head's labelled decisions.
 #[must_use]
 pub fn act_reward_range(labels: &HeadLabels) -> Option<(f64, f64)> {
     let r: Vec<f64> = match labels {
@@ -562,7 +460,6 @@ pub fn act_reward_range(labels: &HeadLabels) -> Option<(f64, f64)> {
     Some((lo, r.iter().copied().fold(lo, f64::max)))
 }
 
-/// The rows below `n` with a label in `y` that `keep` accepts, and their labels.
 fn labelled(y: &[Option<f32>], n: usize, keep: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<f32>) {
     let rows: Vec<usize> = (0..n.min(y.len()))
         .filter(|&i| y[i].is_some() && keep(i))

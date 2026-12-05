@@ -1,29 +1,9 @@
-//! Universal event tokens (Bitter-Lesson pilot, Phase A).
-//!
-//! One input path for every project. Each tape record becomes
-//! `x = enc(features) + type_emb[stream_id] + ent_emb[bucket(tenant)] + dt9·W_dt + b_dt +
-//! deq(emb_i8)·W_txt`. Hand features (day of week, pace, residuals, phrase lists) are eval
-//! baselines only, never inputs. `watt-train` writes the matching tensors, and the formulas
-//! here are the bit-exact contract:
-//!
-//! - `dt_s` = (ts_ms − the previous ts_ms of the same `tenant_id`) / 1000, ≥ 0; 0 at a
-//!   tenant's first record ([`EventTokenizer`]).
-//! - `dt9` = `[l, sin l, cos l, sin 2l, cos 2l, sin 4l, cos 4l, sin 8l, cos 8l]`, with
-//!   `l = ln(1 + dt_s)` ([`dt_features`]).
-//! - Entity bucket = `fnv1a_64(tenant_id.to_le_bytes()) % V_ent` ([`entity_bucket`]).
-//! - A `stream_id ≥ V_type` contributes nothing.
-//!
-//! Safetensors keys (`[in, out]` like `enc.weight`): `event.type_emb [V_type,H]`,
-//! `event.ent_emb [V_ent,H]` (absent when `V_ent = 0`, the entity term off), `event.dt.weight [9,H]`, `event.dt.bias [H]`, and optionally
-//! `event.txt.weight [E,H]`. Metadata: `event_tokens="1"`, `event_v_type`, `event_v_ent`,
-//! `event_txt_dim`, `event_dt_scales="4"`.
+//! Universal event tokens (`type_emb`, `ent_emb`, `dt9`, and optional `emb_i8` text projection).
 
 use watt_train_schema::hash::fnv1a_64;
 
-/// Width of the `dt` feature vector.
 pub const EVENT_DT_FEATURES: usize = 9;
 
-/// `dt9` features of a gap of `dt_s` seconds (see the module docs).
 #[inline]
 #[must_use]
 pub fn dt_features(dt_s: f32) -> [f32; EVENT_DT_FEATURES] {
@@ -31,60 +11,43 @@ pub fn dt_features(dt_s: f32) -> [f32; EVENT_DT_FEATURES] {
     let mut out = [0.0f32; EVENT_DT_FEATURES];
     out[0] = l;
     for (k, w) in [1.0f32, 2.0, 4.0, 8.0].into_iter().enumerate() {
-        out[1 + 2 * k] = (l * w).sin();
-        out[2 + 2 * k] = (l * w).cos();
+        (out[1 + 2 * k], out[2 + 2 * k]) = ((l * w).sin(), (l * w).cos());
     }
     out
 }
 
-/// Entity embedding row for `tenant_id`.
 #[inline]
 #[must_use]
 pub const fn entity_bucket(tenant_id: u32, v_ent: usize) -> usize {
     if v_ent == 0 {
-        return 0;
+        0
+    } else {
+        (fnv1a_64(&tenant_id.to_le_bytes()) % v_ent as u64) as usize
     }
-    (fnv1a_64(&tenant_id.to_le_bytes()) % v_ent as u64) as usize
 }
 
-/// One event's non-feature inputs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EventInput<'a> {
     pub stream_id: u16,
     pub tenant_id: u32,
     pub dt_s: f32,
-    /// Compact `int8` text embedding `(scale, q)` when the record carries one.
     pub emb_i8: Option<(f32, &'a [u8])>,
 }
 
-/// Learned event embeddings of a policy (all `[in, out]`, row-major).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EventEmbeddings {
     pub hidden: usize,
     pub v_type: usize,
-    /// Entity vocabulary; `0` turns the entity term off. That is the default at depth 1, where
-    /// the tenant (e.g. a conversation) is already the recurrence unit and per-tenant
-    /// embeddings memorize. Entities pay off for higher Phase B levels that recur.
     pub v_ent: usize,
-    /// Text embedding width (`0` = no text term).
     pub txt_dim: usize,
-    /// `[v_type, hidden]`.
     pub type_emb: Vec<f32>,
-    /// `[v_ent, hidden]`.
     pub ent_emb: Vec<f32>,
-    /// `[9, hidden]`.
     pub dt_w: Vec<f32>,
-    /// `[hidden]`.
     pub dt_b: Vec<f32>,
-    /// `[txt_dim, hidden]` (empty when `txt_dim == 0`).
     pub txt_w: Vec<f32>,
 }
 
 impl EventEmbeddings {
-    /// Check tensor sizes against the declared dims.
-    ///
-    /// # Errors
-    /// A size mismatch, naming the tensor.
     pub fn validate(&self) -> Result<(), String> {
         let h = self.hidden;
         for (name, got, want) in [
@@ -104,39 +67,35 @@ impl EventEmbeddings {
         Ok(())
     }
 
-    /// Add the event terms for `ev` into `x[..hidden]` (`0` allocations).
     #[inline]
     pub fn add_into(&self, x: &mut [f32], ev: &EventInput<'_>) {
         let h = self.hidden;
         let x = &mut x[..h];
+        let add_row = |dst: &mut [f32], row: &[f32], scale: f32| {
+            for (d, &w) in dst.iter_mut().zip(row) {
+                *d += scale * w;
+            }
+        };
         let sid = usize::from(ev.stream_id);
         if sid < self.v_type {
-            for (xi, e) in x.iter_mut().zip(&self.type_emb[sid * h..(sid + 1) * h]) {
-                *xi += *e;
-            }
+            add_row(x, &self.type_emb[sid * h..(sid + 1) * h], 1.0);
         }
         if self.v_ent > 0 {
             let b = entity_bucket(ev.tenant_id, self.v_ent);
-            for (xi, e) in x.iter_mut().zip(&self.ent_emb[b * h..(b + 1) * h]) {
-                *xi += *e;
-            }
+            add_row(x, &self.ent_emb[b * h..(b + 1) * h], 1.0);
         }
-        let dt = dt_features(ev.dt_s);
-        for (xi, bias) in x.iter_mut().zip(&self.dt_b) {
-            *xi += *bias;
-        }
-        for (i, &f) in dt.iter().enumerate() {
-            for (xi, w) in x.iter_mut().zip(&self.dt_w[i * h..(i + 1) * h]) {
-                *xi += f * *w;
-            }
+        add_row(x, &self.dt_b, 1.0);
+        for (i, &f) in dt_features(ev.dt_s).iter().enumerate() {
+            add_row(x, &self.dt_w[i * h..(i + 1) * h], f);
         }
         if self.txt_dim > 0 {
             if let Some((scale, q)) = ev.emb_i8 {
                 for (i, &qb) in q.iter().take(self.txt_dim).enumerate() {
-                    let f = f32::from(qb as i8) * scale;
-                    for (xi, w) in x.iter_mut().zip(&self.txt_w[i * h..(i + 1) * h]) {
-                        *xi += f * *w;
-                    }
+                    add_row(
+                        x,
+                        &self.txt_w[i * h..(i + 1) * h],
+                        f32::from(qb as i8) * scale,
+                    );
                 }
             }
         }

@@ -1,40 +1,21 @@
-//! Unified Multi-Head `MinGRU` Policy (`PolicyV6`): one shared recurrent hidden
-//! state `h_t` ("low-entropy carrier" of live business state) feeding `K` thin
-//! named decision heads in a single zero-allocation pass.
-//!
-//! Examples across Watt verticals:
-//! - **Restaurant ops:** `["staffing", "reorder", "promo", "shrinkage"]`
-//! - **Field services:** `["dispatch", "pricing", "followup"]`
-//! - **Video editing:** `["cut_start", "cut_end", "style", "caption", "audio", "hook"]`
-//!
-//! Uses the exact same interleaved 8-wide FMA kernels (`dot_f32_fma8`, `dot3_f32_fma8`,
-//! `sigmoid`, `lerp`) as the original `MinGRU` policy, running the shared trunk **ONCE** per
-//! tick and projecting all `K` heads with `0` heap allocations.
+//! Multi-head `MinGRU` policy: one shared recurrent state feeding `K` linear decision heads
+//! with `0` heap allocations per step.
 
 use crate::deltanet::ParsedHeader;
 use crate::policy::{dot3_f32_fma8, lerp, matvec_fma4, sigmoid, MinGruState, PolicyError};
 
-/// Output semantics for a [`DecisionHead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum HeadKind {
-    /// Categorical discrete action head (logits -> argmax / masked softmax).
     #[default]
     Discrete = 0,
-    /// Calibrated binary or multi-label probability head (logits -> elementwise sigmoid).
     BinarySigmoid = 1,
-    /// Continuous scalar/vector regression head (e.g. Kelly sizing, demand, reorder qty).
     Continuous = 2,
-    /// Listwise ranking head (`v0.10.0`): one score per candidate slot, softmax within the
-    /// valid candidates of a decision (trained with ListNet cross-entropy). Use
-    /// [`listwise_probs_into`] at inference.
     Listwise = 3,
-    /// Candidate ranking head: one raw relevance score per candidate (`Mind::p` reads it as-is).
     Rank = 4,
 }
 
-/// Softmax over the first `n_valid` scores into `out` (`0` allocations); slots past `n_valid`
-/// get probability 0.
+/// Softmax over the first `n_valid` scores into `out` (`0` allocations).
 pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32]) {
     let n = n_valid.min(scores.len()).min(out.len());
     out.fill(0.0);
@@ -57,20 +38,16 @@ pub(crate) fn listwise_probs_into(scores: &[f32], n_valid: usize, out: &mut [f32
     }
 }
 
-/// One thin linear decision head attached to the shared `MinGRU` trunk.
 #[derive(Debug, Clone)]
 pub struct DecisionHead {
     pub name: String,
     pub kind: HeadKind,
     pub num_actions: usize,
-    /// Row-major `[num_actions, hidden]` weight matrix.
     pub weight: Vec<f32>,
-    /// Bias vector `[num_actions]`.
     pub bias: Vec<f32>,
 }
 
 impl DecisionHead {
-    /// Create a validated discrete decision head.
     pub fn new(
         name: impl Into<String>,
         num_actions: usize,
@@ -81,7 +58,6 @@ impl DecisionHead {
         Self::with_kind(name, HeadKind::Discrete, num_actions, hidden, weight, bias)
     }
 
-    /// Create a validated decision head with explicit [`HeadKind`] (`Discrete`, `BinarySigmoid`, or `Continuous`).
     pub fn with_kind(
         name: impl Into<String>,
         kind: HeadKind,
@@ -119,7 +95,6 @@ impl DecisionHead {
         })
     }
 
-    /// Compute raw linear logits / regression outputs for this head from trunk output `x` (`0` allocations).
     #[inline]
     pub fn project(&self, x: &[f32], logits_out: &mut [f32]) {
         debug_assert!(logits_out.len() >= self.num_actions);
@@ -134,95 +109,23 @@ impl DecisionHead {
     }
 }
 
-/// Shared `MinGRU` trunk + `K` thin decision heads (`PolicyV6`).
 #[derive(Debug, Clone)]
 pub struct MultiHeadPolicy {
     pub obs_dim: usize,
     pub hidden: usize,
     pub num_layers: usize,
-    /// Encoder `[hidden, obs_dim]` + bias `[hidden]`.
     pub enc_w: Vec<f32>,
     pub enc_b: Vec<f32>,
-    /// Contiguous interleaved MinGRU weights `[num_layers * 3 * hidden * hidden]`
-    /// matching the `MinGRU` cache layout (`[hidden_row_h, gate_row_h, proj_row_h]`).
     pub layers_interleaved: Vec<f32>,
-    /// Contiguous per-layer bias `[num_layers * 3 * hidden]`.
     pub layers_bias: Vec<f32>,
-    /// Decision heads sharing the single recurrent state `h_t`.
     pub heads: Vec<DecisionHead>,
-    /// Optional scalar value head `[hidden]` + bias.
     pub value_w: Vec<f32>,
     pub value_b: f32,
-    /// Universal event-token embeddings ([`crate::events`]), added to the encoder output
-    /// before layer 0 ([`Self::step_event`]). Only safetensors checkpoints carry them.
     pub event: Option<crate::events::EventEmbeddings>,
-    /// Trunk ticks per event in [`Self::step_event`] (`--loops`; `1` = one pass).
     pub loops: u8,
 }
 
 impl MultiHeadPolicy {
-    /// Construct a validated head-less `MinGRU` trunk (used by hierarchical memory tiers).
-    pub(crate) fn new_trunk(
-        obs_dim: usize,
-        hidden: usize,
-        num_layers: usize,
-        enc_w: Vec<f32>,
-        enc_b: Vec<f32>,
-        layers_w: Vec<Vec<f32>>,
-        layers_bias: Vec<Vec<f32>>,
-    ) -> Result<Self, PolicyError> {
-        if obs_dim == 0 || hidden == 0 || num_layers == 0 {
-            return Err(PolicyError::InvalidShape(
-                "obs_dim, hidden, and num_layers must be non-zero".into(),
-            ));
-        }
-        if enc_w.len() != hidden * obs_dim || enc_b.len() != hidden {
-            return Err(PolicyError::InvalidShape("encoder shape mismatch".into()));
-        }
-        if layers_w.len() != num_layers || layers_bias.len() != num_layers {
-            return Err(PolicyError::InvalidShape("layer count mismatch".into()));
-        }
-
-        let hh = hidden * hidden;
-        let mut layers_interleaved = Vec::with_capacity(num_layers * 3 * hh);
-        let mut flat_layers_bias = Vec::with_capacity(num_layers * 3 * hidden);
-        for (l, (w, b)) in layers_w.into_iter().zip(layers_bias).enumerate() {
-            if w.len() != 3 * hh || b.len() != 3 * hidden {
-                return Err(PolicyError::InvalidShape(format!(
-                    "layer {l} shape mismatch"
-                )));
-            }
-            for row in 0..hidden {
-                layers_interleaved.extend_from_slice(&w[row * hidden..(row + 1) * hidden]);
-                layers_interleaved
-                    .extend_from_slice(&w[hh + row * hidden..hh + (row + 1) * hidden]);
-                layers_interleaved
-                    .extend_from_slice(&w[2 * hh + row * hidden..2 * hh + (row + 1) * hidden]);
-            }
-            flat_layers_bias.extend_from_slice(&b);
-        }
-
-        Ok(Self {
-            obs_dim,
-            hidden,
-            num_layers,
-            enc_w,
-            enc_b,
-            layers_interleaved,
-            layers_bias: flat_layers_bias,
-            heads: Vec::new(),
-            value_w: Vec::new(),
-            value_b: 0.0,
-            event: None,
-            loops: 1,
-        })
-    }
-
-    /// Construct a validated `PolicyV6` from raw encoder, MinGRU layers, and heads.
-    ///
-    /// `layers_w` expects `[num_layers][3 * hidden * hidden]` in standard stacked order
-    /// (`[hidden(H*H), gate(H*H), proj(H*H)]`); this constructor interleaves rows once
-    /// for optimal sequential L1/L2 prefetching during inference.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         obs_dim: usize,
@@ -236,64 +139,74 @@ impl MultiHeadPolicy {
         value_w: Vec<f32>,
         value_b: f32,
     ) -> Result<Self, PolicyError> {
-        if heads.is_empty() {
+        if obs_dim == 0 || hidden == 0 || num_layers == 0 || heads.is_empty() {
             return Err(PolicyError::InvalidShape(
                 "obs_dim, hidden, num_layers, and heads must be non-zero".into(),
             ));
         }
+        if enc_w.len() != hidden * obs_dim || enc_b.len() != hidden {
+            return Err(PolicyError::InvalidShape("encoder shape mismatch".into()));
+        }
+        if layers_w.len() != num_layers || layers_bias.len() != num_layers {
+            return Err(PolicyError::InvalidShape("layer count mismatch".into()));
+        }
         if !value_w.is_empty() && value_w.len() != hidden {
             return Err(PolicyError::InvalidShape("value_w len != hidden".into()));
         }
-        let mut p = Self::new_trunk(
+        let hh = hidden * hidden;
+        let mut layers_interleaved = Vec::with_capacity(num_layers * 3 * hh);
+        let mut flat_layers_bias = Vec::with_capacity(num_layers * 3 * hidden);
+        for (l, (w, b)) in layers_w.into_iter().zip(layers_bias).enumerate() {
+            if w.len() != 3 * hh || b.len() != 3 * hidden {
+                return Err(PolicyError::InvalidShape(format!(
+                    "layer {l} shape mismatch"
+                )));
+            }
+            for row in 0..hidden {
+                for g in 0..3 {
+                    let base = g * hh + row * hidden;
+                    layers_interleaved.extend_from_slice(&w[base..base + hidden]);
+                }
+            }
+            flat_layers_bias.extend_from_slice(&b);
+        }
+        Ok(Self {
             obs_dim,
             hidden,
             num_layers,
             enc_w,
             enc_b,
-            layers_w,
-            layers_bias,
-        )?;
-        p.heads = heads;
-        p.value_w = value_w;
-        p.value_b = value_b;
-        Ok(p)
+            layers_interleaved,
+            layers_bias: flat_layers_bias,
+            heads,
+            value_w,
+            value_b,
+            event: None,
+            loops: 1,
+        })
     }
 
-    /// Allocate a matching [`MinGruState`] sized for this policy's shared trunk + largest head.
     #[must_use]
     pub fn new_state(&self) -> MinGruState {
         MinGruState::with_dims(self.num_layers, self.hidden)
     }
 
-    /// Advance the shared `MinGRU` trunk by ONE step (`0` heap allocations).
-    ///
-    /// Matches PufferLib 4.0 `MinGruPolicy::forward_backbone` bit-for-bit when biases are zero:
-    /// linear encoder + Feng et al. MinGRU (`g(x) = x + 0.5 if x >= 0 else sigmoid(x)`) +
-    /// sigmoid residual output gate (`proj_sig * h_t + (1 - proj_sig) * x_in`).
-    ///
-    /// After this returns, `state.hidden` holds the updated recurrent carrier `h_t`
-    /// and `state.x` holds the trunk output feature vector ready for any/all heads.
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut MinGruState) {
-        let h_dim = self.hidden;
-        let o_dim = self.obs_dim;
         assert!(
-            obs.len() >= o_dim,
+            obs.len() >= self.obs_dim,
             "obs len {} < obs_dim {}",
             obs.len(),
-            o_dim
+            self.obs_dim
         );
         assert!(
-            state.hidden.len() >= self.num_layers * h_dim && state.x.len() >= h_dim,
+            state.hidden.len() >= self.num_layers * self.hidden && state.x.len() >= self.hidden,
             "state dims smaller than policy dims"
         );
-        self.encode(&obs[..o_dim], state);
+        self.encode(&obs[..self.obs_dim], state);
         self.run_layers(state);
     }
 
-    /// One event (`v0.11`): `loops` ticks of encoder + event-token terms + layers.
-    /// Without event embeddings and with `loops == 1` this equals [`Self::step_trunk`]
-    /// (`0` heap allocations).
     pub fn step_event(
         &self,
         obs: &[f32],
@@ -315,7 +228,6 @@ impl MultiHeadPolicy {
         }
     }
 
-    /// Linear encoder into `state.x`.
     #[inline]
     fn encode(&self, obs: &[f32], state: &mut MinGruState) {
         matvec_fma4(
@@ -328,35 +240,30 @@ impl MultiHeadPolicy {
         );
     }
 
-    /// The stacked MinGRU layers over `state.x`.
     #[inline]
     fn run_layers(&self, state: &mut MinGruState) {
         let h_dim = self.hidden;
-        // 2. Stacked fused MinGRU layers: 3-row 16-wide FMA (12 NEON accumulators, zero spills).
         let row_triple = 3 * h_dim;
         let layer_w_stride = h_dim * row_triple;
         for l in 0..self.num_layers {
             let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
             let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
-            let st_base = l * h_dim;
             let x_slice = &state.x[..h_dim];
-            let s_slice = &mut state.hidden[st_base..st_base + h_dim];
+            let s_slice = &mut state.hidden[l * h_dim..(l + 1) * h_dim];
             let next_slice = &mut state.next_x[..h_dim];
-            let b_h = &bias[..h_dim];
-            let b_g = &bias[h_dim..2 * h_dim];
-            let b_p = &bias[2 * h_dim..row_triple];
-
-            for ((((w_triple, s_slot), nx_slot), &x_val), ((&bh, &bg), &bp)) in inter
+            let (b_h, rest) = bias.split_at(h_dim);
+            let (b_g, b_p) = rest.split_at(h_dim);
+            for ((((w_tri, s_slot), nx_slot), &x_val), ((&bh, &bg), &bp)) in inter
                 .chunks_exact(row_triple)
                 .zip(s_slice.iter_mut())
                 .zip(next_slice.iter_mut())
                 .zip(x_slice.iter())
-                .zip(b_h.iter().zip(b_g.iter()).zip(b_p.iter()))
+                .zip(b_h.iter().zip(b_g).zip(b_p))
             {
                 let (dh, dg, dp) = dot3_f32_fma8(
-                    &w_triple[..h_dim],
-                    &w_triple[h_dim..2 * h_dim],
-                    &w_triple[2 * h_dim..row_triple],
+                    &w_tri[..h_dim],
+                    &w_tri[h_dim..2 * h_dim],
+                    &w_tri[2 * h_dim..row_triple],
                     x_slice,
                 );
                 let hidden = dh + bh;
@@ -366,16 +273,14 @@ impl MultiHeadPolicy {
                 } else {
                     sigmoid(hidden)
                 };
-                let mingru_out = lerp(*s_slot, hidden_tilde, gate_sig);
-                *s_slot = mingru_out;
+                *s_slot = lerp(*s_slot, hidden_tilde, gate_sig);
                 let proj_sig = sigmoid(dp + bp);
-                *nx_slot = proj_sig.mul_add(mingru_out, (1.0 - proj_sig) * x_val);
+                *nx_slot = proj_sig.mul_add(*s_slot, (1.0 - proj_sig) * x_val);
             }
             std::mem::swap(&mut state.x, &mut state.next_x);
         }
     }
 
-    /// Project logits for a specific head `head_idx` after [`Self::step_trunk`] (`0` allocations).
     #[inline]
     pub fn head_logits(
         &self,
@@ -390,7 +295,6 @@ impl MultiHeadPolicy {
         true
     }
 
-    /// The stacked `[hidden, gate, proj]` rows of layer `l` (`[3H, H]`, out × in).
     fn stacked_layer(&self, l: usize) -> Vec<f32> {
         let h = self.hidden;
         let stride = 3 * h;
@@ -405,16 +309,6 @@ impl MultiHeadPolicy {
         out
     }
 
-    /// `watt-train` safetensors (`arch="mingru"`, `v0.11`): every weight `[in, out]` row-major.
-    ///
-    /// - `enc.weight [obs_dim, H]`, `enc.bias [H]` (raw features only);
-    /// - `layers.{l}.mingru.weight [H, 3H]` (output columns `[hidden | gate | proj]`),
-    ///   `layers.{l}.mingru.bias [3H]`;
-    /// - `actor.{k}.weight [H, A_k]` + `.bias`, optional `critic.weight [H, 1]` + `.bias`;
-    /// - optional `event.*` (as DeltaNet).
-    ///
-    /// Metadata: `arch`, `obs_dim`, `hidden`, `layers`, `loops`, `input_schema`, `head_names`,
-    /// `head_kinds`, `event_*`.
     #[must_use]
     pub fn to_safetensors_bytes(
         &self,
@@ -422,29 +316,27 @@ impl MultiHeadPolicy {
     ) -> Vec<u8> {
         use crate::deltanet::{
             push_actor_tensors, push_event_meta, push_event_tensors, push_head_meta,
-            serialize_safetensors, transpose_2d,
+            push_input_schema, push_linear, serialize_safetensors,
         };
-        use std::fmt::Write as _;
         let h = self.hidden;
-        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
-            (
-                "enc.weight".into(),
-                vec![self.obs_dim, h],
-                transpose_2d(&self.enc_w, h, self.obs_dim),
-            ),
-            ("enc.bias".into(), vec![h], self.enc_b.clone()),
-        ];
+        let mut tensors = Vec::new();
+        push_linear(
+            &mut tensors,
+            "enc",
+            &self.enc_w,
+            &self.enc_b,
+            h,
+            self.obs_dim,
+        );
         for l in 0..self.num_layers {
-            tensors.push((
-                format!("layers.{l}.mingru.weight"),
-                vec![h, 3 * h],
-                transpose_2d(&self.stacked_layer(l), 3 * h, h),
-            ));
-            tensors.push((
-                format!("layers.{l}.mingru.bias"),
-                vec![3 * h],
-                self.layers_bias[l * 3 * h..(l + 1) * 3 * h].to_vec(),
-            ));
+            push_linear(
+                &mut tensors,
+                &format!("layers.{l}.mingru"),
+                &self.stacked_layer(l),
+                &self.layers_bias[l * 3 * h..(l + 1) * 3 * h],
+                3 * h,
+                h,
+            );
         }
         push_actor_tensors(&mut tensors, &self.heads, h);
         if !self.value_w.is_empty() {
@@ -454,15 +346,13 @@ impl MultiHeadPolicy {
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
-        let mut hdr = String::with_capacity(512);
-        let _ = write!(
-            hdr,
+        let mut hdr = format!(
             "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"layers\":\"{}\",\"loops\":\"{}\"",
             self.obs_dim,
             self.num_layers,
             self.loops.max(1)
         );
-        crate::deltanet::push_input_schema(&mut hdr, input_schema);
+        push_input_schema(&mut hdr, input_schema);
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
             push_event_meta(&mut hdr, ev);
@@ -470,19 +360,19 @@ impl MultiHeadPolicy {
         serialize_safetensors(hdr, &tensors)
     }
 
-    /// Parse [`Self::to_safetensors_bytes`] output (and `watt-train`'s MinGRU export).
+    /// Parse `arch="mingru"` safetensors bytes.
     ///
     /// # Errors
-    /// Not `arch="mingru"`, missing or mis-shaped tensors.
+    /// Wrong architecture or missing/mis-shaped tensors.
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
         let (parsed, blob) = crate::deltanet::split_safetensors(bytes)?;
         Self::from_parsed(&parsed, blob)
     }
 
-    /// Parse from an already-split safetensors header and data blob.
     pub(crate) fn from_parsed(parsed: &ParsedHeader, blob: &[u8]) -> Result<Self, PolicyError> {
         use crate::deltanet::{
-            parse_meta_usize, read_actor_heads, read_event_tensors, read_f32_tensor, transpose_2d,
+            parse_meta_opt, parse_meta_usize, read_actor_heads, read_event_tensors,
+            read_f32_tensor, read_linear,
         };
         if parsed.meta.get("arch").map(String::as_str) != Some("mingru") {
             return Err(PolicyError::InvalidShape(format!(
@@ -493,30 +383,14 @@ impl MultiHeadPolicy {
         let obs_dim = parse_meta_usize(&parsed.meta, "obs_dim")?;
         let h = parse_meta_usize(&parsed.meta, "hidden")?;
         let layers = parse_meta_usize(&parsed.meta, "layers")?;
-        let loops = parsed
-            .meta
-            .get("loops")
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(1)
-            .max(1);
+        let loops = (parse_meta_opt(&parsed.meta, "loops", 1).min(u8::MAX as usize) as u8).max(1);
         let t = &parsed.tensors;
-        let enc_w = transpose_2d(
-            &read_f32_tensor(t, blob, "enc.weight", &[obs_dim, h])?,
-            obs_dim,
-            h,
-        );
-        let enc_b = read_f32_tensor(t, blob, "enc.bias", &[h])?;
-        let mut layers_w = Vec::with_capacity(layers);
-        let mut layers_b = Vec::with_capacity(layers);
+        let (enc_w, enc_b) = read_linear(t, blob, "enc", obs_dim, h)?;
+        let (mut layers_w, mut layers_b) = (Vec::with_capacity(layers), Vec::with_capacity(layers));
         for l in 0..layers {
-            let w = read_f32_tensor(t, blob, &format!("layers.{l}.mingru.weight"), &[h, 3 * h])?;
-            layers_w.push(transpose_2d(&w, h, 3 * h));
-            layers_b.push(read_f32_tensor(
-                t,
-                blob,
-                &format!("layers.{l}.mingru.bias"),
-                &[3 * h],
-            )?);
+            let (w, b) = read_linear(t, blob, &format!("layers.{l}.mingru"), h, 3 * h)?;
+            layers_w.push(w);
+            layers_b.push(b);
         }
         let heads = read_actor_heads(parsed, blob, h)?;
         let (value_w, value_b) = if t.contains_key("critic.weight") {

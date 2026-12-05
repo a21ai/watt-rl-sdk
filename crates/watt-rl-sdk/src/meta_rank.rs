@@ -1,44 +1,12 @@
-//! The Watt ledger as run records, and the Meta champion's shadow ranking of planner
-//! candidates ([`meta_scores`], [`ranker`]) and config proposals ([`Proposer`]), for callers
-//! without the `watt` facade (Mission Control).
-//!
-//! A job is one decision; a packed job's candidates are separate runs by [`run_key`]
-//! (`<job>#<candidate>`), each its own entity `<model>#<candidate>` with the model as group. A
-//! run is a `RunProposed` record (the config act's decision point, no config) and a
-//! `RunStarted` record (the config: the outcome heads' decision point), then its completion: a
-//! verdict record, a `Beat` when it beat the incumbent, and a `RunEnded` close where outcome
-//! windows end. [`records`] has the ordering rules. Every `RunStarted` carries the heuristic's
-//! causal predictions from rows strictly before the job (the live paths a Meta model must beat;
-//! none is a model input, `#[watt(target)]` on `watt::ledger::Run`):
-//! - `heuristic_p_beats`: P(the job beats the incumbent), `beats_incumbent`'s live path;
-//! - `heuristic_elo_gain`: E[chained Elo gain];
-//! - `heuristic_margin`: E[the job's lockbox margin] (0 for a job without one), `margin`'s;
-//! - `heuristic_p_beat`: the planner's `p_beat`, P(live promotion). No head's live path: a held
-//!   job can beat the incumbent, so as `beats_incumbent`'s baseline it flattered Meta.
-//!
-//! A job beat the incumbent when every judged, non-tied row's margin over the rescored
-//! incumbent (else the baseline) is positive ([`job_margins`]); its verdict record carries that
-//! `margin` (the min over judged rows, so `margin > 0` exactly when the `Beat` is emitted).
-//!
-//! [`RunRecord`] is plain data with categories named from [`KINDS`], [`ARCHS`], [`MODES`],
-//! and [`HARDWARE`]; [`RunRecord::event`] encodes it exactly as the derive
-//! encodes the facade's `watt::ledger::Run`. The run context (node, device, spec version,
-//! trainer build, simulator) reaches the model as the `text` embedding ([`context_embedding`]),
-//! a deterministic hash computed offline.
-//!
-//! The factored config act: a category field `pick_<knob>` ([`PICK_PREFIX`]) holds the bin of
-//! each [`KNOBS`] entry. The bins are the field's variants in the spec, each naming its value
-//! ([`choice_value`]); a knob takes the nearest bin ([`bin_knob`]). The act decides at
-//! `RunProposed`, which carries the chosen bins but no raw knob ([`RunRecord::input`]), so it
-//! never reads its own choice; [`Proposer`] samples it and decodes the bins ([`set_knob`]).
+//! Watt ledger as run records, shadow ranking ([`meta_scores`], [`ranker`]), and factored config
+//! proposals ([`Proposer`]) for callers without the `watt` facade.
 
 use crate::event::{variant_index, DynEvent, EventEntity, EventGroup, Value};
 use crate::mind::{Mind, SHARDS};
 use crate::rng::Rng;
-
-mod mixture;
-pub use mixture::{mixture_sweep, Chooser, FailedSlot, MixturePick, MixtureSweep};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{hash_map::Entry, HashMap};
+use std::sync::{Arc, Mutex};
 use watt_train_schema::control::{
     run_key, thin_curve, CurvePoint, LedgerRow, ReasonClass, Verdict,
 };
@@ -48,10 +16,12 @@ use watt_train_schema::meta::{
     rank_candidates, row_features, ConfigFeatures, ExperimentOutcome, LabelPrior, LedgerRun,
     LooSums, Prior, Similarity,
 };
-use watt_train_schema::spec::{EventSchema, FieldType, ProjectSpec};
+use watt_train_schema::spec::{ActDef, EventSchema, FactorDef, FieldSpec, FieldType, ProjectSpec};
 use watt_train_schema::TrainJobSpec;
 
-/// Event kinds of the ledger stream.
+mod mixture;
+pub use mixture::{mixture_sweep, Chooser, FailedSlot, MixturePick, MixtureSweep};
+
 pub const KINDS: &[&str] = &[
     "RunStarted",
     "RunFinished",
@@ -60,23 +30,14 @@ pub const KINDS: &[&str] = &[
     "Rejected",
     "Held",
     "Evaluated",
-    // Appended: the indices of the kinds above never move.
     "Beat",
     "EpochEnd",
     "RunEnded",
     "RunProposed",
 ];
-/// Model architectures.
 pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
-/// Training modes.
 pub const MODES: &[&str] = &["Wt02", "PpoCabi", "Other"];
-/// Training hardware.
 pub const HARDWARE: &[&str] = &["Rtx4090", "M3Max", "Other"];
-
-/// The config knobs a factored config act can choose (`pick_<knob>`, [`bin_knob`],
-/// [`set_knob`]), in the planner's order: the order of `LedgerRow::propensities` and of
-/// [`RunRecord::pick_propensities`]. Knobs are only ever appended: the first
-/// [`LOGGED_KNOBS`] are the ones every logged propensity vector and candidate set carries.
 pub const KNOBS: [&str; 10] = [
     "arch",
     "hidden",
@@ -89,17 +50,7 @@ pub const KNOBS: [&str; 10] = [
     "sim",
     "act_teacher",
 ];
-
-/// The knobs of the first logged `LedgerRow::propensities` and candidate sets (`KNOBS[..9]`).
-/// A knob appended after them (`act_teacher`) was never chosen by a run that logged fewer:
-/// its config kept the base's value, so its probability is 1 there ([`RunRecord::pick_propensity`]).
 pub const LOGGED_KNOBS: usize = 9;
-
-/// Suffix of a factor's propensity field: `pick_<knob>_p` holds the chooser's probability of
-/// the run's `pick_<knob>` choice (the factor's `FactorDef::propensity`, a target field).
-pub const PROPENSITY_SUFFIX: &str = "_p";
-
-/// The run-context identifiers, in [`context_embedding`]'s block order.
 pub const CONTEXT_KEYS: [&str; 5] = [
     "node",
     "device",
@@ -107,22 +58,19 @@ pub const CONTEXT_KEYS: [&str; 5] = [
     "trainer_build",
     "simulator",
 ];
-/// Embedding dims per context identifier (one ±1 sign per hash bit).
 pub const CONTEXT_BLOCK: usize = 32;
-/// The `text` width of the ledger stream: one block per [`CONTEXT_KEYS`] entry.
 pub const CONTEXT_DIM: usize = CONTEXT_KEYS.len() * CONTEXT_BLOCK;
-/// The embedding's dequantization scale: a set dim reads `±127 · scale = ±1`.
 pub const CONTEXT_SCALE: f32 = 1.0 / 127.0;
+pub const RUN_STARTED: &str = "RunStarted";
+pub const RUN_PROPOSED: &str = "RunProposed";
+pub const RUN_ENDED: &str = "RunEnded";
+pub const EPOCH_END: &str = "EpochEnd";
+pub const PICK_PREFIX: &str = "pick_";
+const OTHER: &str = "Other";
+const JOB_KINDS: &[&str] = &["Promoted", "Held", "Rejected", "Evaluated", "RunFailed"];
 
-/// The run-context identifiers (in [`CONTEXT_KEYS`] order) as the `text` embedding:
-/// [`CONTEXT_DIM`] `i8` values, dequantized by [`CONTEXT_SCALE`].
-///
-/// Each identifier owns one [`CONTEXT_BLOCK`]-wide block: `h = splitmix64(fnv1a_64("<key>=<value>"))`
-/// (the value trimmed), dim `j` `+127` when bit `j` of `h` is set, else `-127`; an absent or empty
-/// identifier leaves its block `0` (a missing value). Hashed rather than embedded so a sync and
-/// the shadow replay encode the same rows to the same bytes offline: equal strings share a code,
-/// different ones are near-orthogonal. One block per key keeps a node's code stable across
-/// builds; the width is fixed so history with and without context builds the same spec.
+/// Hash run-context identifiers (in [`CONTEXT_KEYS`] order) into a deterministic [`CONTEXT_DIM`]
+/// `i8` embedding (splitmix64 of FNV-1a `"<key>=<value>"`, `±127` per bit; absent = `0`).
 #[must_use]
 pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
     use watt_train_schema::hash::{fnv1a_extend, FNV_OFFSET};
@@ -135,9 +83,10 @@ pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
         let Some(id) = id.map(str::trim).filter(|v| !v.is_empty()) else {
             continue;
         };
-        let h = fnv1a_extend(fnv1a_extend(FNV_OFFSET, key.as_bytes()), b"=");
-        let mut h = fnv1a_extend(h, id.as_bytes());
-        // splitmix64's finalizer.
+        let mut h = fnv1a_extend(
+            fnv1a_extend(fnv1a_extend(FNV_OFFSET, key.as_bytes()), b"="),
+            id.as_bytes(),
+        );
         h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         h ^= h >> 31;
@@ -148,34 +97,16 @@ pub fn context_embedding(ids: [Option<&str>; 5]) -> Vec<i8> {
     out
 }
 
-/// The run's start: its config, where the outcome heads decide (`beats_incumbent`, `margin`:
-/// an outcome given the config).
-pub const RUN_STARTED: &str = "RunStarted";
-/// The config act's decision point: one per run, right before its [`RUN_STARTED`] on the same
-/// entity and timestamp, with the chosen `pick_<knob>` bins as the act's choice fields but no
-/// raw config knob ([`RunRecord::input`]): the act head never reads its own choice.
-pub const RUN_PROPOSED: &str = "RunProposed";
-/// The run-close kind: one per finished run, after its last own record. Outcome windows close
-/// here (`until(RunEnded)`); a run with no verdict yet has none (censored).
-pub const RUN_ENDED: &str = "RunEnded";
-const OTHER: &str = "Other";
-
-/// The variant of `list` named `name` ([`variant_index`]'s matching rule).
 fn pick(list: &'static [&'static str], name: &str) -> Option<&'static str> {
     list.get(usize::from(variant_index(list, name)?)).copied()
 }
 
-/// One event of the ledger stream, as plain data (the fields of `watt::ledger::Run`).
+/// One event of the ledger stream, as plain data (matching `watt::ledger::Run`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RunRecord {
-    /// The decision's entity: the model (`<project>/<model>`) for an unpacked job, the model's
-    /// candidate `<model>#<candidate>` for a packed job's candidate ([`records`]).
     pub entity: String,
-    /// `<project>/<model>`: the `#[watt(group)]` id, so a packed job's candidates share the
-    /// model's history through group scope / hierarchical memory.
     pub model: String,
     pub ts_ms: i64,
-    /// One of [`KINDS`].
     pub kind: &'static str,
     pub n_records: Option<u64>,
     pub hidden: Option<u32>,
@@ -186,61 +117,36 @@ pub struct RunRecord {
     pub elo_delta: Option<f64>,
     pub elo_per_gpu_min: Option<f64>,
     pub score: Option<f64>,
-    /// One of [`ARCHS`].
     pub arch: &'static str,
-    /// One of [`MODES`].
     pub mode: &'static str,
-    /// One of [`HARDWARE`].
     pub hardware: &'static str,
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
-    /// The heuristic planner's `p_beat` (P(live promotion)) for this run's config, from strictly
-    /// earlier rows. An input only: no head's live path (module docs).
     pub heuristic_p_beat: Option<f64>,
-    /// The heuristic's P(the job beats the incumbent) from strictly earlier rows (the
-    /// `beats_incumbent` head's live path).
     pub heuristic_p_beats: Option<f64>,
-    /// The heuristic's expected chained-Elo gain (0 unless promoted) from strictly earlier rows.
     pub heuristic_elo_gain: Option<f64>,
-    /// The planner's probability of picking this config (`LedgerRow::propensity`).
     pub propensity: Option<f64>,
-    /// On the job's verdict record only: its lockbox margin ([`job_margins`]), `> 0` exactly
-    /// when a `Beat` follows. `None` elsewhere and when no row was judged.
     pub margin: Option<f64>,
-    /// The heuristic's expected `margin` from strictly earlier jobs: the `margin` head's live path.
     pub heuristic_margin: Option<f64>,
-    /// On an `EpochEnd` record only (one per training-curve point): the epoch, its train loss,
-    /// its mean derived val metric (higher is better) and its wall time since training started.
     pub epoch: Option<u32>,
     pub train_loss: Option<f64>,
     pub val_metric: Option<f64>,
     pub wall_ms: Option<f64>,
-    /// The training dataset's time span in ms (the first of the job's rows that has one).
     pub dataset_span_ms: Option<i64>,
-    /// The run trained with simulator training (`ConfigFeatures::sim`).
     pub sim: bool,
-    /// Run context, raw (the first of the job's rows that has each): no slots, they reach the
-    /// model as the `text` embedding ([`Self::context_embedding`]).
     pub node: Option<String>,
     pub device: Option<String>,
     pub spec_version: Option<String>,
     pub trainer_build: Option<String>,
     pub simulator: Option<String>,
-    /// The job's `arch` as the trainer names it (`auto` included), whether it distilled, and
-    /// whether a `wt02` job used the act teacher: what the `pick_<knob>` fields bin. No slots.
     pub arch_name: Option<String>,
     pub distill: Option<bool>,
     pub act_teacher: Option<bool>,
-    /// Per knob ([`KNOBS`] order), the chooser's probability of the run's `pick_<knob>` choice
-    /// given the knobs drawn before it (the `pick_<knob>_p` fields). `None` when not logged.
     pub pick_propensities: Option<Vec<f64>>,
-    /// A heuristic-planned run's draw distribution over its sweep's candidates (probability,
-    /// config), from `LedgerRow::candidate_set` ([`Self::pick_propensity`]).
-    pub candidate_draw: Option<std::sync::Arc<[(f64, ConfigFeatures)]>>,
+    pub candidate_draw: Option<Arc<[(f64, ConfigFeatures)]>>,
 }
 
 impl RunRecord {
-    /// The run-context identifiers, in [`CONTEXT_KEYS`] order.
     #[must_use]
     pub fn context(&self) -> [Option<&str>; 5] {
         [
@@ -252,13 +158,11 @@ impl RunRecord {
         ]
     }
 
-    /// The record's `text` embedding ([`context_embedding`] of [`Self::context`]).
     #[must_use]
     pub fn context_embedding(&self) -> Vec<i8> {
         context_embedding(self.context())
     }
 
-    /// Copy `other`'s run context (the identifiers and `dataset_span_ms`).
     pub fn set_context(&mut self, other: &Self) {
         self.dataset_span_ms = other.dataset_span_ms;
         self.node.clone_from(&other.node);
@@ -268,31 +172,22 @@ impl RunRecord {
         self.simulator.clone_from(&other.simulator);
     }
 
-    /// The config knobs a record carries, as [`ConfigFeatures`] (enough for the change from
-    /// it).
     #[must_use]
     pub fn features(&self) -> ConfigFeatures {
-        let mut f = ConfigFeatures::unknown(self.mode_name(), None);
-        (f.hidden, f.layers, f.lr, f.epochs) = (self.hidden, self.layers, self.lr, self.epochs);
-        (f.moe_experts, f.attn_every) = (self.moe_experts, self.attn_every);
-        f.sim = self.sim;
-        f.arch.clone_from(&self.arch_name);
-        f.distill = self.distill;
-        f.act_teacher = self.act_teacher;
-        f
-    }
-
-    /// `""` for a record without a parsed job (no knob is known), else its mode's name.
-    fn mode_name(&self) -> &'static str {
-        if self.arch_name.is_none() && self.distill.is_none() && self.hidden.is_none() {
+        let mode = if self.arch_name.is_none() && self.distill.is_none() && self.hidden.is_none() {
             ""
         } else {
             self.mode
-        }
+        };
+        let mut f = ConfigFeatures::unknown(mode, None);
+        (f.hidden, f.layers, f.lr, f.epochs) = (self.hidden, self.layers, self.lr, self.epochs);
+        (f.moe_experts, f.attn_every, f.sim) = (self.moe_experts, self.attn_every, self.sim);
+        (f.arch, f.distill, f.act_teacher) =
+            (self.arch_name.clone(), self.distill, self.act_teacher);
+        f
     }
 
-    /// The `pick_<knob>` choice fields of `schema` ([`PICK_PREFIX`]) with this record's bins
-    /// ([`bin_knob`] over each field's variants); a knob it does not know is missing.
+    /// `pick_<knob>` choice fields of `schema` with this record's bins.
     #[must_use]
     pub fn picks<'s>(&self, schema: &'s EventSchema) -> Vec<(&'s str, Value<'s>)> {
         let f = self.features();
@@ -305,9 +200,7 @@ impl RunRecord {
             .collect()
     }
 
-    /// The chooser's probability of this run's `pick_<knob>` choice among `variants`: its
-    /// logged [`Self::pick_propensities`] entry, else the marginal of its
-    /// [`Self::candidate_draw`] on the run's bin. `None` without either or when non-positive.
+    /// Chooser probability of this run's `pick_<knob>` choice among `variants`.
     #[must_use]
     pub fn pick_propensity<S: AsRef<str>>(&self, knob: &str, variants: &[S]) -> Option<f64> {
         let ok = |p: &f64| p.is_finite() && *p > 0.0;
@@ -327,13 +220,12 @@ impl RunRecord {
         Some(p.min(1.0)).filter(ok)
     }
 
-    /// The `pick_<knob>_p` number fields of `schema` ([`PROPENSITY_SUFFIX`]) with this record's
-    /// [`Self::pick_propensity`] over the `pick_<knob>` field's variants; missing when unknown.
+    /// `pick_<knob>_p` propensity fields of `schema`.
     #[must_use]
     pub fn pick_propensity_values<'s>(&self, schema: &'s EventSchema) -> Vec<(&'s str, Value<'s>)> {
         pick_fields(schema)
             .filter_map(|(choice, knob)| {
-                let name = format!("{}{PROPENSITY_SUFFIX}", choice.name);
+                let name = format!("{}_p", choice.name);
                 let f = schema
                     .fields
                     .iter()
@@ -346,8 +238,7 @@ impl RunRecord {
             .collect()
     }
 
-    /// The `RunStarted` record of config `f` for `model` at `ts_ms` (no heuristic, propensity
-    /// or cost yet), on the model's own entity (an unpacked job).
+    /// `RunStarted` record of config `f` for `model` at `ts_ms`.
     #[must_use]
     pub fn started(model: &str, ts_ms: i64, f: &ConfigFeatures) -> Self {
         Self {
@@ -377,12 +268,9 @@ impl RunRecord {
         }
     }
 
-    /// The record as it reaches the model's input fields: itself, except a [`RUN_PROPOSED`]
-    /// record, whose raw config knobs and `gpu_minutes` are cleared (the config reaches
-    /// it only as its `pick_<knob>` fields). One implementation for [`Self::values`] and `Run`.
+    /// Record as it reaches model input fields: clears raw config knobs on [`RUN_PROPOSED`].
     #[must_use]
-    pub fn input(&self) -> std::borrow::Cow<'_, Self> {
-        use std::borrow::Cow;
+    pub fn input(&self) -> Cow<'_, Self> {
         if self.kind != RUN_PROPOSED {
             return Cow::Borrowed(self);
         }
@@ -393,9 +281,7 @@ impl RunRecord {
         Cow::Owned(r)
     }
 
-    /// The [`RUN_PROPOSED`] record of the run `started` decides (its config kept for
-    /// [`Self::picks`], hidden from the input by [`Self::input`]), without the heuristic's
-    /// predictions for the chosen config.
+    /// [`RUN_PROPOSED`] record for `started` (clears heuristic predictions for the chosen config).
     #[must_use]
     pub fn proposed(started: &Self) -> Self {
         Self {
@@ -408,7 +294,7 @@ impl RunRecord {
         }
     }
 
-    /// The field values by name, in the facade `Run`'s field order ([`Self::input`]).
+    /// Field values by name in `watt::ledger::Run` field order.
     #[must_use]
     pub fn values(&self) -> [(&'static str, Value<'static>); 26] {
         let input = self.input();
@@ -416,7 +302,6 @@ impl RunRecord {
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
         let u = |x: Option<u32>| n(x.map(f64::from));
         [
-            // The derive's `*self as f64`.
             ("n_records", n(s.n_records.map(|x| x as f64))),
             ("hidden", u(s.hidden)),
             ("layers", u(s.layers)),
@@ -446,17 +331,14 @@ impl RunRecord {
         ]
     }
 
-    /// The record as an event of a spec built from `watt::ledger::Run` (its `events` schema),
-    /// encoded as the derive encodes the `Run`, its run context as the `text` embedding.
+    /// Encode this record as a [`DynEvent`] matching `watt::ledger::Run`.
     ///
     /// # Errors
-    /// A schema that is not the ledger stream's (see [`DynEvent::new`]).
+    /// If `schema` does not match the ledger stream.
     pub fn event(&self, schema: &EventSchema) -> Result<DynEvent, String> {
         self.event_with(schema, true)
     }
 
-    /// [`Self::event`], with the `pick_<knob>` choice fields ([`Self::picks`]) or without them
-    /// (missing: a decision not taken yet, [`Proposer`]).
     fn event_with(&self, schema: &EventSchema, picks: bool) -> Result<DynEvent, String> {
         let mut values = self.values().to_vec();
         if picks {
@@ -475,12 +357,6 @@ impl RunRecord {
     }
 }
 
-/// Prefix of a factored config act's choice fields: `pick_<knob>` holds the bin of the run's
-/// `<knob>` ([`bin_knob`], [`set_knob`]).
-pub const PICK_PREFIX: &str = "pick_";
-
-/// Whether candidate config `c` predates `knob` ([`LOGGED_KNOBS`]): an appended knob it does not
-/// record, so its planner never varied it and the candidate stands for the run's own bin.
 fn unrecorded(c: &ConfigFeatures, knob: &str) -> bool {
     KNOBS
         .iter()
@@ -489,19 +365,14 @@ fn unrecorded(c: &ConfigFeatures, knob: &str) -> bool {
         && knob_value(c, knob).is_none()
 }
 
-/// The category fields of `schema` named `pick_<knob>`, with their knob.
-fn pick_fields(
-    schema: &EventSchema,
-) -> impl Iterator<Item = (&watt_train_schema::spec::FieldSpec, &str)> {
+fn pick_fields(schema: &EventSchema) -> impl Iterator<Item = (&FieldSpec, &str)> {
     schema.fields.iter().filter_map(|f| {
         let knob = f.name.strip_prefix(PICK_PREFIX)?;
         (f.ty == FieldType::Category).then_some((f, knob))
     })
 }
 
-/// The knob value a choice names: `Off` is 0 and `On` 1; else `<letters><digits>[e<k>]` reads
-/// the digits, `e<k>` scaling them by `10^-k` (`H64` = 64, `Moe0` = 0, `Lr18e4` = 1.8e-3).
-/// `None` for a name without digits (an arch: matched by name).
+/// Decode a bin variant's numeric value (`Off`=0, `On`=1, `<letters><digits>[e<k>]`=`m*10^-k`).
 #[must_use]
 pub fn choice_value(name: &str) -> Option<f64> {
     match name {
@@ -511,18 +382,15 @@ pub fn choice_value(name: &str) -> Option<f64> {
     }
     let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
     let (m, k) = digits.split_once('e').unwrap_or((digits, "0"));
-    let (m, k) = (m.parse::<u32>().ok()?, k.parse::<i32>().ok()?);
-    Some(f64::from(m) * 10f64.powi(-k))
+    Some(f64::from(m.parse::<u32>().ok()?) * 10f64.powi(-k.parse::<i32>().ok()?))
 }
 
-/// A knob of `f` as a factor reads it: the arch by name, `distill`, `sim` and `act_teacher` as 0/1, an unset MoE or SWA
-/// as 0 (off), the rest as numbers. `None` for an unknown knob, an unset one, and every knob of
-/// a config without a parsed job (empty `mode`).
 fn knob_value<'a>(f: &'a ConfigFeatures, knob: &str) -> Option<Result<&'a str, f64>> {
     if f.mode.is_empty() {
         return None;
     }
     let n = |x: Option<u32>| x.map(|v| Err(f64::from(v)));
+    let b = |x: bool| Err(if x { 1.0 } else { 0.0 });
     match knob {
         "arch" => f.arch.as_deref().map(Ok),
         "hidden" => n(f.hidden),
@@ -531,20 +399,17 @@ fn knob_value<'a>(f: &'a ConfigFeatures, knob: &str) -> Option<Result<&'a str, f
         "lr" => f.lr.map(Err),
         "moe_experts" => Some(Err(f.moe_experts.map_or(0.0, f64::from))),
         "attn_every" => Some(Err(f.attn_every.map_or(0.0, f64::from))),
-        "distill" => f.distill.map(|d| Err(if d { 1.0 } else { 0.0 })),
-        "sim" => Some(Err(if f.sim { 1.0 } else { 0.0 })),
-        "act_teacher" => f.act_teacher.map(|t| Err(if t { 1.0 } else { 0.0 })),
+        "distill" => f.distill.map(b),
+        "sim" => Some(b(f.sim)),
+        "act_teacher" => f.act_teacher.map(b),
         _ => None,
     }
 }
 
-/// The index of the choice in `variants` that `f`'s `knob` bins to: an arch by name
-/// ([`variant_index`]'s rule); a number to the choice of value 0 when it is 0 (off), else to the
-/// nearest positive choice in log scale (ties: the first). `None` when the knob is unknown or
-/// unset, or no choice fits.
+/// Nearest bin index in `variants` for `f`'s `knob` (exact name for arch, log-nearest for >0).
 #[must_use]
 pub fn bin_knob<S: AsRef<str>>(variants: &[S], f: &ConfigFeatures, knob: &str) -> Option<usize> {
-    let values = || {
+    let vals = || {
         variants
             .iter()
             .enumerate()
@@ -556,8 +421,8 @@ pub fn bin_knob<S: AsRef<str>>(variants: &[S], f: &ConfigFeatures, knob: &str) -
             variant_index(&names, name).map(usize::from)
         }
         Err(x) if !x.is_finite() => None,
-        Err(x) if x <= 0.0 => values().find(|(_, v)| *v == 0.0).map(|(i, _)| i),
-        Err(x) => values()
+        Err(x) if x <= 0.0 => vals().find(|(_, v)| *v == 0.0).map(|(i, _)| i),
+        Err(x) => vals()
             .filter(|(_, v)| *v > 0.0)
             .map(|(i, v)| (i, (v.ln() - x.ln()).abs()))
             .fold(None, |best: Option<(usize, f64)>, c| match best {
@@ -568,10 +433,7 @@ pub fn bin_knob<S: AsRef<str>>(variants: &[S], f: &ConfigFeatures, knob: &str) -
     }
 }
 
-/// Write the knob a choice names into `f` (the inverse of [`bin_knob`]): the arch as the
-/// trainer names it (the choice lower-cased: `DeltaNet` is `deltanet`), a 0 MoE or SWA as unset,
-/// `distill` and `act_teacher` as `Some(on)`, `sim` as on. `false` (nothing written) for an unknown knob or a choice that
-/// names no value.
+/// Write `choice` for `knob` into `f` (inverse of [`bin_knob`]).
 pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
     if knob == "arch" {
         f.arch = Some(choice.to_ascii_lowercase());
@@ -580,7 +442,6 @@ pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
     let Some(v) = choice_value(choice) else {
         return false;
     };
-    // Bins are small whole numbers except `lr`.
     let u = (v >= 0.0 && v <= f64::from(u32::MAX)).then(|| v.round() as u32);
     match knob {
         "hidden" => f.hidden = u,
@@ -597,19 +458,18 @@ pub fn set_knob(f: &mut ConfigFeatures, knob: &str, choice: &str) -> bool {
     true
 }
 
-/// Sample a factored act from per-factor distributions, one factor at a time, with its exact
-/// probability: factor `j` draws raw choice `c` with probability `dists[j][c]` (one uniform
-/// draw, inverse CDF), and `effective(j, c, picked)` maps it to the choice the job trains as
-/// given the factors already picked; the factor's probability sums `dists[j]` over the raw
-/// choices with the same effective choice. An empty factor picks 0 with probability 1.
+/// Sample a factored act factor-by-factor, collapsing equivalent effective choices and summing
+/// their probability mass.
 pub fn sample_factored_from<D: AsRef<[f64]>>(
     dists: &[D],
     rng: &mut Rng,
     mut effective: impl FnMut(usize, usize, &[usize]) -> usize,
 ) -> FactoredDraw {
-    let mut picked = Vec::with_capacity(dists.len());
-    let mut propensities = Vec::with_capacity(dists.len());
-    let mut joint = 1.0;
+    let (mut picked, mut propensities, mut joint) = (
+        Vec::with_capacity(dists.len()),
+        Vec::with_capacity(dists.len()),
+        1.0,
+    );
     for (j, d) in dists.iter().enumerate() {
         let d = d.as_ref();
         if d.is_empty() {
@@ -617,10 +477,31 @@ pub fn sample_factored_from<D: AsRef<[f64]>>(
             propensities.push(1.0);
             continue;
         }
-        let raw = inverse_cdf(d, unit_f64(rng));
+        let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        let total: f64 = d.iter().sum();
+        let target = u * total;
+        let mut acc = 0.0;
+        let raw = d
+            .iter()
+            .enumerate()
+            .find_map(|(c, &p)| {
+                acc += p;
+                (p > 0.0 && acc > target).then_some(c)
+            })
+            .or_else(|| d.iter().rposition(|&p| p > 0.0))
+            .unwrap_or(0);
         let eff = effective(j, raw, &picked);
         let classes: Vec<usize> = (0..d.len()).map(|c| effective(j, c, &picked)).collect();
-        let pf = class_mass(d, &classes, eff);
+        let pf = if classes.iter().all(|&c| c == eff) {
+            1.0
+        } else {
+            let hit: f64 = d
+                .iter()
+                .zip(&classes)
+                .filter_map(|(&p, &c)| (c == eff).then_some(p))
+                .sum();
+            hit / total
+        };
         joint *= pf;
         propensities.push(pf);
         picked.push(eff);
@@ -632,45 +513,6 @@ pub fn sample_factored_from<D: AsRef<[f64]>>(
     }
 }
 
-/// The probability of effective choice `eff` under `d` (raw choice `c` trains as
-/// `classes[c]`): its raw choices' mass over the whole (exactly 1 when every choice collapses
-/// into it).
-fn class_mass(d: &[f64], classes: &[usize], eff: usize) -> f64 {
-    if classes.iter().all(|&c| c == eff) {
-        return 1.0;
-    }
-    let (mut hit, mut all) = (0.0, 0.0);
-    for (&p, &c) in d.iter().zip(classes) {
-        all += p;
-        if c == eff {
-            hit += p;
-        }
-    }
-    hit / all
-}
-
-/// A uniform draw in `[0, 1)` (53 bits).
-fn unit_f64(rng: &mut Rng) -> f64 {
-    (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// The choice whose CDF interval holds `u`: the first `c` with `Σ_{i≤c} d[i] > u·Σ d`; the last
-/// choice with mass when rounding leaves `u` past the end.
-fn inverse_cdf(d: &[f64], u: f64) -> usize {
-    let total: f64 = d.iter().sum();
-    let target = u * total;
-    let mut acc = 0.0;
-    for (c, &p) in d.iter().enumerate() {
-        acc += p;
-        if p > 0.0 && acc > target {
-            return c;
-        }
-    }
-    d.iter().rposition(|&p| p > 0.0).unwrap_or(0)
-}
-
-/// A factor's policy: the softmax of its logits slice (`f64`). A non-finite logit has no mass;
-/// a factor with none finite has no preference (uniform).
 fn factor_policy(logits: &[f32]) -> Vec<f64> {
     let max = logits
         .iter()
@@ -694,139 +536,89 @@ fn factor_policy(logits: &[f32]) -> Vec<f64> {
     w.into_iter().map(|x| x / sum).collect()
 }
 
-/// [`sample_factored_from`]'s draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoredDraw {
-    /// The effective choice per factor.
     pub choices: Vec<usize>,
-    /// The joint probability of `choices` (the product of `propensities`).
     pub propensity: f64,
-    /// Per factor, the probability of its choice given the factors drawn before it.
     pub propensities: Vec<f64>,
 }
 
-/// [`Proposer`]'s config and what to log with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
-    /// The config to train ([`job_from_features`]`(base, ..)` turns it into the job).
     pub features: ConfigFeatures,
-    /// The joint probability of its choices: `LedgerRow::propensity`.
     pub propensity: f64,
-    /// Per knob in [`KNOBS`] order, the probability of its choice given the knobs drawn before
-    /// it (`1` for a knob the act does not choose): `LedgerRow::propensities`.
     pub propensities: Vec<f64>,
 }
 
-/// The heuristic's live predictions for one config.
-struct Heuristic {
-    /// P(the job beats the incumbent) ([`p_label`](watt_train_schema::meta::p_label) with [`job_margins`]' `> 0`).
-    p_beats: f64,
-    /// Expected lockbox margin over the incumbent.
-    margin: f64,
-}
-
-impl Heuristic {
-    /// Fill `r`'s live-path heuristic fields (finite values only); retired `heuristic_p_beat` and
-    /// `heuristic_elo_gain` stay `None`.
-    fn fill(&self, r: &mut RunRecord) {
-        let ok = |v: f64| Some(v).filter(|v| v.is_finite());
-        r.heuristic_p_beats = ok(self.p_beats);
-        r.heuristic_margin = ok(self.margin);
-    }
-}
-
-/// The heuristic over `history`, whose jobs have the lockbox margins `margins` ([`job_margins`]
-/// over the same rows), its two live empirical-Bayes priors fitted once; [`HeuristicFit::predict`]
-/// reads them for every config. A job without a margin (a failed one) has margin label 0, as
-/// the tape reads a missing number.
 struct HeuristicFit<'h> {
     sim: Similarity<'h>,
     margins: &'h HashMap<String, f64>,
-    /// P(beat), margin.
     priors: [Prior; 2],
 }
 
 impl<'h> HeuristicFit<'h> {
-    /// Fitted over `history`, reusing `sums` (the previous history's, [`LooSums`]).
     fn new(
         history: &'h [ExperimentOutcome],
         margins: &'h HashMap<String, f64>,
         sums: &mut LooSums,
     ) -> Self {
         let sim = Similarity::new(history);
-        let ls = [0, 1].map(|i| move |h: &ExperimentOutcome| Some(label(margins, i, h)));
-        // One kernel pass for the two live priors (beat and margin).
-        let labels: [LabelPrior<'_>; 2] = [(Prior::UNIFORM, &ls[0]), (Prior::vague(0.0), &ls[1])];
-        let [p1, p2] = sim.fit_priors_from(&labels, sums)[..] else {
-            unreachable!("two labels, two priors")
+        let l0 = |h: &ExperimentOutcome| {
+            Some(f64::from(u8::from(
+                margins.get(&h.run_id).is_some_and(|m| *m > 0.0),
+            )))
         };
+        let l1 = |h: &ExperimentOutcome| Some(margins.get(&h.run_id).copied().unwrap_or(0.0));
+        let labels: [LabelPrior<'_>; 2] = [(Prior::UNIFORM, &l0), (Prior::vague(0.0), &l1)];
+        let p = sim.fit_priors_from(&labels, sums);
         Self {
             sim,
             margins,
-            priors: [p1, p2],
+            priors: [p[0], p[1]],
         }
     }
 
-    /// The heuristic for config `f`.
-    fn predict(&self, f: &ConfigFeatures) -> Heuristic {
-        let e = |i: usize| {
-            let l = |h: &ExperimentOutcome| label(self.margins, i, h);
-            self.sim.expected_label(f, self.priors[i], l).0
-        };
-        Heuristic {
-            p_beats: e(0),
-            margin: e(1),
-        }
+    fn fill(&self, f: &ConfigFeatures, r: &mut RunRecord) {
+        let ok = |v: f64| Some(v).filter(|v| v.is_finite());
+        let p_beats = self
+            .sim
+            .expected_label(f, self.priors[0], |h| {
+                f64::from(u8::from(
+                    self.margins.get(&h.run_id).is_some_and(|m| *m > 0.0),
+                ))
+            })
+            .0;
+        let margin = self
+            .sim
+            .expected_label(f, self.priors[1], |h| {
+                self.margins.get(&h.run_id).copied().unwrap_or(0.0)
+            })
+            .0;
+        r.heuristic_p_beats = ok(p_beats);
+        r.heuristic_margin = ok(margin);
     }
 }
 
-/// [`HeuristicFit`]'s label `i` of outcome `h`: beat (margin `> 0`), margin (0 without one).
-fn label(margins: &HashMap<String, f64>, i: usize, h: &ExperimentOutcome) -> f64 {
-    let m = margins.get(&h.run_id).copied();
-    match i {
-        0 => f64::from(u8::from(m.is_some_and(|m| m > 0.0))),
-        _ => m.unwrap_or(0.0),
-    }
+fn margin(r: &LedgerRun<'_>) -> Option<f64> {
+    r.gain
+        .filter(|g| r.row.verdict != Some(Verdict::Failed) && g.is_finite() && *g != 0.0)
 }
 
-/// Each job's lockbox margin over the incumbent (by [`run_key`]), for jobs with a judged row;
-/// the job beat the incumbent iff it is `> 0`. A row's margin is [`LedgerRun::gain`] (over the
-/// rescored incumbent, else the baseline; sign-flipped when lower is better). A row is judged
-/// when it did not fail and its margin is finite and non-zero: an exact tie says nothing, and
-/// counting it as a loss would veto every beat of a job carrying one. A job's margin is the min
-/// over its judged rows, so a candidate that wins one head and loses another did not beat it.
 fn job_margins(runs: &[LedgerRun<'_>]) -> HashMap<String, f64> {
     let mut jobs: HashMap<String, f64> = HashMap::with_capacity(runs.len());
     for r in runs {
-        let Some(gain) = margin(r) else {
+        let (Some(gain), key) = (margin(r), run_key(r.row)) else {
             continue;
         };
-        let key = run_key(r.row);
-        if key.is_empty() {
-            continue;
+        if !key.is_empty() {
+            jobs.entry(key)
+                .and_modify(|m| *m = m.min(gain))
+                .or_insert(gain);
         }
-        let m = jobs.entry(key).or_insert(gain);
-        *m = m.min(gain);
     }
     jobs
 }
 
-/// A judged row's margin ([`job_margins`]).
-fn margin(r: &LedgerRun<'_>) -> Option<f64> {
-    let judged = r.row.verdict != Some(Verdict::Failed);
-    r.gain.filter(|g| judged && g.is_finite() && *g != 0.0)
-}
-
-/// `r`'s job's margin ([`job_margins`]; a row without a job key: its own).
-fn job_margin(jobs: &HashMap<String, f64>, r: &LedgerRun<'_>) -> Option<f64> {
-    let key = run_key(r.row);
-    if key.is_empty() {
-        return margin(r);
-    }
-    jobs.get(&key).copied()
-}
-
-/// A row's verdict as a kind of [`KINDS`].
 fn row_kind(row: &LedgerRow) -> &'static str {
     match row.verdict {
         Some(Verdict::Failed) => "RunFailed",
@@ -836,44 +628,12 @@ fn row_kind(row: &LedgerRow) -> &'static str {
     }
 }
 
-/// The job-level verdict kinds, strongest first: the strongest kind among a job's rows.
-const JOB_KINDS: &[&str] = &["Promoted", "Held", "Rejected", "Evaluated", "RunFailed"];
-
-/// Ledger rows (any order) as records in stream order: one run per [`run_key`] per model (a
-/// row without a job key is its own job), one decision point per job.
-///
-/// A run (one row per capability) is one [`RUN_PROPOSED`] ([`RunRecord::proposed`]) right
-/// before one `RunStarted`: the config of its first row with a parseable job, the first logged
-/// `propensity`, `hardware` and run context, and the max `gpu_minutes` over its rows (as
-/// [`outcomes_from_rows`]). Its completion follows at its last row's timestamp: one verdict
-/// record of the run-level kind ([`JOB_KINDS`]) with the `score` of the first row with that
-/// verdict, its `margin` ([`job_margins`]) and, when `Promoted`, `elo_delta` = the chained Elo
-/// gain summed over its rows (as [`outcomes_from_rows`]); then `Beat` when it beat the
-/// incumbent; then a [`RUN_ENDED`] at the verdict's timestamp. So every outcome window holds
-/// its whole run's verdict.
-///
-/// A job's candidates are decided at once: all their decision records come first, at one
-/// timestamp (the job's first row − 1, or the model's last emitted timestamp when later), before
-/// any sibling's curve, verdict or `Beat`, so no decision point has seen a sibling's outcome.
-///
-/// A run with a training curve (`LedgerRow::curve`) has one `EpochEnd` per point (at most
-/// 40) with the point's raw `epoch`, `train_loss`, `val_metric` and `wall_ms`, strictly between
-/// its `RunStarted` and its verdict, placed by its share of the wall time (else of the epochs).
-/// The `RunStarted` never moves for them (its `dt` must not depend on any curve): the verdict
-/// moves up to `points + 1` ms past the last row instead.
-///
-/// The heuristic fields are causal: [`outcomes_from_rows`] over the rows strictly before the
-/// job's first row, minus its own job's rows. Jobs are emitted in first-row order and each
-/// model's stream is monotonic in time.
+/// Ledger rows (any order) as causal run records in stream order.
 #[must_use]
 pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
     records_of(rows, None).0
 }
 
-/// A run's logged per-knob propensities ([`RunRecord::pick_propensities`]): the first row's
-/// `LedgerRow::propensities` with at least [`LOGGED_KNOBS`] entries in `(0, 1]` (padded with 1:
-/// a knob appended later kept the base's value), else all `1` when its joint `propensity` is 1
-/// (a deterministic slot). `None` otherwise ([`candidate_draw`] covers exploring heuristic slots).
 fn logged_pick_propensities<'r>(
     rows: impl Iterator<Item = &'r LedgerRow> + Clone,
 ) -> Option<Vec<f64>> {
@@ -893,33 +653,24 @@ fn logged_pick_propensities<'r>(
         })
 }
 
-/// A heuristic-planned run's draw distribution ([`RunRecord::candidate_draw`]) from `row`'s
-/// `candidate_set`: the candidates carrying a draw `propensity`, when one of them is the run's
-/// own (selected, `f`'s knobs, its probability the row's logged `propensity`). `None` otherwise
-/// (a later slot, whose distribution was not logged, or no candidate set).
-fn candidate_draw(
-    row: &LedgerRow,
-    f: &ConfigFeatures,
-) -> Option<std::sync::Arc<[(f64, ConfigFeatures)]>> {
+fn candidate_draw(row: &LedgerRow, f: &ConfigFeatures) -> Option<Arc<[(f64, ConfigFeatures)]>> {
+    use watt_train_schema::field::WireObject;
     use watt_train_schema::json::{parse, Value};
     let p = row.propensity.filter(|p| p.is_finite() && *p > 0.0)?;
     let Value::Arr(items) = parse(row.candidate_set.as_deref()?).ok()? else {
         return None;
     };
-    let mut draw = Vec::with_capacity(items.len());
-    let mut own = false;
+    let (mut draw, mut own) = (Vec::with_capacity(items.len()), false);
     for it in &items {
         let Value::Obj(kv) = it else { continue };
         let get = |k: &str| kv.iter().find(|(n, _)| n == k).map(|(_, v)| v);
-        let Some(Value::Num(q)) = get("propensity") else {
-            continue;
-        };
-        let Some(q) = q.parse::<f64>().ok().filter(|q| q.is_finite() && *q > 0.0) else {
-            continue;
-        };
-        let Some(c) = get("features").and_then(|v| {
-            <ConfigFeatures as watt_train_schema::field::WireObject>::from_json_value(v).ok()
+        let Some(q) = get("propensity").and_then(|v| match v {
+            Value::Num(n) => n.parse::<f64>().ok().filter(|q| q.is_finite() && *q > 0.0),
+            _ => None,
         }) else {
+            continue;
+        };
+        let Some(c) = get("features").and_then(|v| ConfigFeatures::from_json_value(v).ok()) else {
             continue;
         };
         if matches!(get("selected"), Some(Value::Bool(true)))
@@ -935,7 +686,6 @@ fn candidate_draw(
     own.then(|| draw.into())
 }
 
-/// The job of a row ([`run_key`] without the packed candidate) and its candidate.
 fn job_of(row: &LedgerRow) -> (String, Option<&str>) {
     let key = run_key(row);
     match row.candidate.as_deref() {
@@ -944,20 +694,14 @@ fn job_of(row: &LedgerRow) -> (String, Option<&str>) {
     }
 }
 
-/// [`records`] of one model (`<project>/<model>`) only; the heuristic still reads every row.
-/// With every row's outcomes ([`outcomes_from_rows`]) and their jobs' margins
-/// ([`job_margins`]), parsed on the way.
 fn records_of(
     rows: &[LedgerRow],
     model: Option<&str>,
 ) -> (Vec<RunRecord>, Vec<ExperimentOutcome>, HashMap<String, f64>) {
-    use std::collections::hash_map::Entry;
     let mut all = rows.to_vec();
     all.sort_by_key(|r| r.ts_ms);
-    // Every row's config parsed once: each job's history is a prefix of `all`.
     let parsed: Vec<Option<ConfigFeatures>> = all.iter().map(row_features).collect();
-    let base = all.as_ptr() as usize;
-    let stride = std::mem::size_of::<LedgerRow>();
+    let (base, stride) = (all.as_ptr() as usize, std::mem::size_of::<LedgerRow>());
     let features_of = |r: &LedgerRow| {
         let off = (std::ptr::from_ref(r) as usize).checked_sub(base)?;
         (off % stride == 0)
@@ -966,12 +710,9 @@ fn records_of(
     };
     let runs = ledger_runs(&all);
     let margins = job_margins(&runs);
-    // Each run's rows (indices into `runs`, time order), and each job's runs (indices into
-    // `run_rows`: its packed candidates, else one), jobs in first-row order.
-    let mut run_rows: Vec<Vec<usize>> = Vec::new();
-    let mut jobs: Vec<Vec<usize>> = Vec::new();
-    let mut run_index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
-    let mut job_index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
+    let (mut run_rows, mut jobs): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    let mut run_idx: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
+    let mut job_idx: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
     for (i, r) in runs.iter().enumerate() {
         if model.is_some_and(|m| m != r.model) {
             continue;
@@ -982,13 +723,12 @@ fn records_of(
             run_rows.push(vec![i]);
             continue;
         }
-        match run_index.entry((r.model.as_str(), key)) {
+        match run_idx.entry((r.model.as_str(), key)) {
             Entry::Occupied(e) => run_rows[*e.get()].push(i),
             Entry::Vacant(e) => {
-                let run = run_rows.len();
-                e.insert(run);
+                let run = *e.insert(run_rows.len());
                 run_rows.push(vec![i]);
-                match job_index.entry((r.model.as_str(), job_of(r.row).0)) {
+                match job_idx.entry((r.model.as_str(), job_of(r.row).0)) {
                     Entry::Occupied(j) => jobs[*j.get()].push(run),
                     Entry::Vacant(j) => {
                         j.insert(jobs.len());
@@ -999,22 +739,15 @@ fn records_of(
         }
     }
     let mut out = Vec::with_capacity(runs.len() * 3);
-    // Each model's last emitted timestamp.
     let mut cursor: HashMap<&str, i64> = HashMap::new();
-    // The outcomes of the rows before an index, and their jobs' margins (judged on those rows
-    // only: a job's later rows are not known yet).
-    let mut history: (usize, Vec<ExperimentOutcome>, HashMap<String, f64>) =
-        (0, outcomes_from_rows(&[]), HashMap::new());
-    let mut completions: Vec<RunRecord> = Vec::new();
-    // The heuristic's leave-one-out sums, carried from each job's history to the next.
+    let mut history = (0usize, outcomes_from_rows(&[]), HashMap::new());
+    let mut completions = Vec::new();
     let mut sums = LooSums::default();
     for job in &jobs {
-        // The job's first row (its first run was created at it).
         let head = &runs[run_rows[job[0]][0]];
         let job_ts = head.row.ts_ms;
         let before = all.partition_point(|x| x.ts_ms < job_ts);
         if before != history.0 {
-            // `runs` is the experiment rows in time order: its prefix before this job.
             let judged = runs.partition_point(|r| r.row.ts_ms < job_ts);
             history = (
                 before,
@@ -1022,8 +755,7 @@ fn records_of(
                 job_margins(&runs[..judged]),
             );
         }
-        // Rows of the job itself (any candidate) are not its history.
-        let (job_key, _) = job_of(head.row);
+        let job_key = job_of(head.row).0;
         let ours = |id: &str| {
             !job_key.is_empty()
                 && id
@@ -1042,7 +774,6 @@ fn records_of(
         } else {
             &history.1
         };
-        // The job's runs share its history: the heuristic's priors are fitted once per job.
         let fit = HeuristicFit::new(hist, &history.2, &mut sums);
         let start_ts =
             (job_ts - 1).max(cursor.get(head.model.as_str()).copied().unwrap_or(i64::MIN));
@@ -1050,26 +781,21 @@ fn records_of(
         completions.clear();
         for &run in job {
             let rr = &run_rows[run];
-            let first = &runs[rr[0]];
+            let (first, last) = (&runs[rr[0]], &runs[rr[rr.len() - 1]]);
             let lead = rr
                 .iter()
                 .map(|&i| &runs[i])
                 .find(|r| !r.features.mode.is_empty())
                 .unwrap_or(first);
-            let last = &runs[rr[rr.len() - 1]];
-            // Score the config as the planner sees it: the job, else the backfilled arch label.
             let label = lead
                 .features
                 .mode
                 .is_empty()
                 .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
                 .flatten();
-            let h = fit.predict(label.as_ref().unwrap_or(&lead.features));
             let rows_of = || rr.iter().map(|&i| runs[i].row);
             let curve = curve_of(rows_of());
             let n = curve.len() as i64;
-            // The epochs need room strictly inside the run: the verdict moves, never the
-            // decision point (its timestamp, read through `dt`, must not depend on any curve).
             let done_ts = last.row.ts_ms.max(start_ts + if n > 0 { n + 1 } else { 0 });
             end_ts = end_ts.max(done_ts);
             let gpu_minutes = rows_of().filter_map(|r| r.gpu_minutes).reduce(f64::max);
@@ -1095,47 +821,54 @@ fn records_of(
             if started.pick_propensities.is_none() {
                 started.candidate_draw = rows_of().find_map(|r| candidate_draw(r, &lead.features));
             }
-            h.fill(&mut started);
+            fit.fill(label.as_ref().unwrap_or(&lead.features), &mut started);
             let decider = rows_of()
                 .min_by_key(|r| {
-                    let rank = JOB_KINDS.iter().position(|k| *k == row_kind(r));
-                    rank.unwrap_or(JOB_KINDS.len())
+                    JOB_KINDS
+                        .iter()
+                        .position(|k| *k == row_kind(r))
+                        .unwrap_or(JOB_KINDS.len())
                 })
                 .unwrap_or(first.row);
             let kind = row_kind(decider);
             let elo_delta =
                 (kind == "Promoted").then(|| rr.iter().map(|&i| runs[i].elo_gain).sum::<f64>());
-            let per_min = elo_delta.map(|g| g / gpu_minutes.unwrap_or(1.0).max(1.0));
-            // The margin is only known once the run is scored: at the verdict, never earlier.
-            let margin = job_margin(&margins, first);
+            let key = run_key(first.row);
+            let job_m = if key.is_empty() {
+                margin(first)
+            } else {
+                margins.get(&key).copied()
+            };
             let done = RunRecord {
                 ts_ms: done_ts,
                 kind,
                 elo_delta,
-                elo_per_gpu_min: per_min,
+                elo_per_gpu_min: elo_delta.map(|g| g / gpu_minutes.unwrap_or(1.0).max(1.0)),
                 score: decider.score,
-                margin,
+                margin: job_m,
                 ..started.clone()
             };
-            // It adds no Elo and no margin (their heads aggregate over the window).
-            let beat = margin.is_some_and(|m| m > 0.0).then(|| RunRecord {
+            completions.extend(
+                curve
+                    .iter()
+                    .zip(epoch_times(&curve, start_ts, done_ts))
+                    .map(|(p, ts_ms)| RunRecord {
+                        ts_ms,
+                        kind: EPOCH_END,
+                        epoch: Some(p.epoch),
+                        train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
+                        val_metric: p.val_metric.filter(|v| v.is_finite()),
+                        wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
+                        ..started.clone()
+                    }),
+            );
+            let beat = job_m.is_some_and(|m| m > 0.0).then(|| RunRecord {
                 kind: "Beat",
                 elo_delta: None,
                 elo_per_gpu_min: None,
                 margin: None,
                 ..done.clone()
             });
-            let epochs = epoch_times(&curve, start_ts, done_ts);
-            completions.extend(curve.iter().zip(epochs).map(|(p, ts_ms)| RunRecord {
-                ts_ms,
-                kind: EPOCH_END,
-                epoch: Some(p.epoch),
-                train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
-                val_metric: p.val_metric.filter(|v| v.is_finite()),
-                wall_ms: p.wall_secs.map(|w| w * 1e3).filter(|v| v.is_finite()),
-                ..started.clone()
-            }));
-            // The run's close, after its last own record (stable sort below keeps it there).
             let ended = RunRecord {
                 kind: RUN_ENDED,
                 elo_delta: None,
@@ -1147,28 +880,17 @@ fn records_of(
             completions.push(done);
             completions.extend(beat);
             completions.push(ended);
-            // Every decision point of the job before any of its completions: the act's
-            // (`RunProposed`, no config) right before the run's `RunStarted` (its config).
             out.push(RunRecord::proposed(&started));
             out.push(started);
         }
-        // In time order (stable: a verdict keeps its `Beat` right after it), as the tape is.
         completions.sort_by_key(|r| r.ts_ms);
         out.append(&mut completions);
         cursor.insert(head.model.as_str(), end_ts);
     }
-    let outcomes = outcomes_from_rows_with(&all, features_of);
-    (out, outcomes, margins)
+    (out, outcomes_from_rows_with(&all, features_of), margins)
 }
 
-/// The in-flight kind: one per point of a run's training curve.
-pub const EPOCH_END: &str = "EpochEnd";
-
-/// A run's training curve: the first of its rows' curves that has a point (a job's rows, one
-/// per capability, share it), one point per epoch (the first of a repeated epoch), at most
-/// [`watt_train_schema::control::MAX_CURVE_POINTS`] ([`thin_curve`]).
-fn curve_of<'a>(rows: impl Iterator<Item = &'a LedgerRow>) -> Vec<CurvePoint> {
-    let mut rows = rows;
+fn curve_of<'a>(mut rows: impl Iterator<Item = &'a LedgerRow>) -> Vec<CurvePoint> {
     let Some(row) = rows.find(|r| !r.curve.is_empty()) else {
         return Vec::new();
     };
@@ -1177,9 +899,6 @@ fn curve_of<'a>(rows: impl Iterator<Item = &'a LedgerRow>) -> Vec<CurvePoint> {
     thin_curve(&points)
 }
 
-/// The timestamps of `curve`'s epochs, strictly increasing and strictly between `start` and
-/// `done` (which are at least `curve.len() + 1` ms apart): placed at each epoch's share of the
-/// run's wall time (its `wall_secs` over the last point's), else of its epoch count.
 fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
     let n = curve.len();
     let total = curve.last().and_then(|p| p.wall_secs).filter(|w| *w > 0.0);
@@ -1191,34 +910,18 @@ fn epoch_times(curve: &[CurvePoint], start: i64, done: i64) -> Vec<i64> {
                 (Some(t), Some(w)) if w.is_finite() => (w / t).clamp(0.0, 1.0),
                 _ => (i + 1) as f64 / (n + 1) as f64,
             };
-            let ts = (start + (share * span).round() as i64)
+            prev = (start + (share * span).round() as i64)
                 .max(prev + 1)
                 .min(done - (n - i) as i64);
-            prev = ts;
-            ts
+            prev
         })
         .collect()
 }
 
-/// The Meta champion's score per candidate config for `/plan` in shadow (and, after the
-/// handover, as [`watt_train_schema::meta::Ranker`] through [`ranker`]): its expected
-/// `elo_gain` for a run of that config next by `model` (`<project>/<model>`), already
-/// `P(promoted) · E[gain | promoted]`; without that head its expected `margin`, else
-/// `promoted`'s P. NaN when it cannot score (no run of `model`, no such heads): a `Ranker`
-/// ranks it last.
-///
-/// `ledger` holds every model's rows: `model`'s [`records`] are its history, and the candidate
-/// events carry the heuristic's fields, its hardware, run context and the change from its last
-/// run. `spec` is the stream's current spec (the event layout), `champion_spec` the one the
-/// champion trained on: the champion reads fields by name, so fields added since never break it.
-///
-/// State isolation: a fresh `Mind` replays the history once and scores every candidate with
-/// [`Mind::score_candidates`] as the next decision of the entity the model's last job decided
-/// on: candidates never see each other, repeated calls agree, serving state is untouched.
+/// Score candidate configs for `model` by replaying its ledger history on a fresh `Mind`.
 ///
 /// # Errors
-/// A champion that does not load for `champion_spec`, or a spec whose event schema is not the
-/// ledger stream's.
+/// If the champion fails to load or the spec schema does not match the ledger stream.
 pub fn meta_scores(
     spec: &ProjectSpec,
     _champion_spec: &ProjectSpec,
@@ -1230,12 +933,10 @@ pub fn meta_scores(
     Shadow::new(spec, champion, ledger, model)?.scores(candidates)
 }
 
-/// [`meta_scores`] as a planner ranker: `ledger` and `model` are read once; each call scores
-/// its candidates on a fresh `Mind` (NaN for every candidate if that fails). Plug it into
-/// `plan_with` as `PlanInputs { ranker: Some(Ranker(&f)), .. }`.
+/// [`meta_scores`] as a reusable planner ranker closure.
 ///
 /// # Errors
-/// As [`meta_scores`], checked once here.
+/// As [`meta_scores`].
 pub fn ranker<'a>(
     spec: &'a ProjectSpec,
     _champion_spec: &'a ProjectSpec,
@@ -1247,64 +948,23 @@ pub fn ranker<'a>(
     Ok(move |c: &[ConfigFeatures]| shadow.scores(c).unwrap_or_else(|_| vec![f64::NAN; c.len()]))
 }
 
-/// Proposals of the Meta champion's next config for `model` (`<project>/<model>`): its factored act head
-/// (the champion spec's first act with factors) at the model's next decision point, sampled
-/// from the champion's own policy, factor by factor (Thompson / probability matching: each
-/// factor's choice drawn with its probability under the act head's `softmax(logits / T)` over
-/// that factor's slice, `T` the champion's calibration temperature; [`sample_factored_from`]),
-/// decoded onto `base`'s knobs ([`set_knob`]). No exploration constant: how much Meta explores
-/// is how unsure its policy is. The [`Proposal`] carries the config, the joint probability of
-/// its choices (`propensity`) and each knob's given the knobs before it (`propensities`, for
-/// the per-factor IPS).
-///
-/// The policy head, not the Q head: the softmax is the head's own predictive distribution over
-/// choices, so a draw from it is a posterior-matching draw with an exact propensity; Q values
-/// are point estimates with no spread of their own, and turning them into a distribution
-/// would need a temperature the model does not provide.
-///
-/// Raw choices whose jobs are the same canonical config ([`job_from_features`]: knobs the
-/// backbone does not read or constraint enforcement disables are dropped, `distill` is off without a
-/// teacher in `base`, a knob `available` lacks is off: `sim` without a simulator) collapse to
-/// one, its probability summed, so the logged propensity is the draw frequency of the config
-/// that runs. Factors are sampled in the spec's order.
-///
-/// The decision point is the next [`RUN_PROPOSED`] of the entity the model's last job decided
-/// on (as [`meta_scores`]): its last hardware, run context, dataset size and `base`'s mode, no
-/// config knob, no heuristic field and no `pick_*` choice.
-///
-/// [`Self::new`] replays the ledger and reads the champion's act once at the model's next
-/// decision point ([`ProposeError`] when it cannot); each [`Self::draw`] samples it.
-/// A sweep that mixes Meta's draws with the heuristic's logs [`mixture_sweep`]'s propensities.
+/// Factored config proposer sampling from the Meta champion's act head policy.
 pub struct Proposer<'a> {
-    act_def: &'a watt_train_schema::spec::ActDef,
+    act_def: &'a ActDef,
     base: &'a TrainJobSpec,
-    /// The base's config at the decision point: every knob no factor carries.
     start: ConfigFeatures,
-    /// Per factor, the act head's policy over its choices ([`factor_policy`]).
     dists: Vec<Vec<f64>>,
-    /// What the planned project can train against (Mission Control's [`Available`]).
     available: Available,
-    /// Per prefix of effective choices (factors `0..j`), factor `j`'s raw choice → effective
-    /// choice (decoded once per prefix).
-    classes: std::sync::Mutex<HashMap<Vec<usize>, std::sync::Arc<[usize]>>>,
+    classes: Mutex<HashMap<Vec<usize>, Arc<[usize]>>>,
 }
 
-/// Why [`Proposer::new`] has no proposal. Never a silent fallback: [`mixture_sweep`] returns
-/// Meta's slots as [`FailedSlot`]s carrying its `Display` and [`Self::class`], and Mission
-/// Control ledgers each as a `failed` row; the heuristic fills only its own share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposeError {
-    /// The champion does not load, or a ledger record does not encode in the serving spec.
     Replay(String),
-    /// The champion spec has no factored act.
     NoFactoredAct,
-    /// The champion has no head for the factored act (named).
     NoActHead(String),
-    /// The model has no run in the ledger: no decision point to read.
     NoHistory,
-    /// The decision event does not encode, or the champion refuses it.
     Decision(String),
-    /// The champion's act gives no output at the decision.
     NoOutput,
 }
 
@@ -1324,15 +984,6 @@ impl std::fmt::Display for ProposeError {
 impl std::error::Error for ProposeError {}
 
 impl ProposeError {
-    /// The failed slot's `LedgerRow::reason_class`, from the error kind (never from its text).
-    /// None is `infra`: reading the act is a pure function of the champion, its spec and the
-    /// ledger, so retrying elsewhere gives the same error.
-    /// - `model`: the champion is at fault: it does not load or replay ([`Self::Replay`]), its
-    ///   spec has no factored act ([`Self::NoFactoredAct`]), it has no head for it
-    ///   ([`Self::NoActHead`]) or gives no output ([`Self::NoOutput`]).
-    /// - `data`: the inputs are: the model has no run to decide from ([`Self::NoHistory`]) or
-    ///   the decision event does not encode in, or is refused by, the serving spec
-    ///   ([`Self::Decision`]).
     #[must_use]
     pub const fn class(&self) -> ReasonClass {
         match self {
@@ -1345,11 +996,10 @@ impl ProposeError {
 }
 
 impl<'a> Proposer<'a> {
-    /// The champion's act outputs for `model`'s next decision ([`Proposer`]).
-    /// `spec.explore_eps` is not read: the draw is the champion's own policy.
+    /// Replay `ledger` and extract per-factor distributions for `model`'s next decision.
     ///
     /// # Errors
-    /// [`ProposeError`]: why there is no proposal.
+    /// [`ProposeError`] if the champion or history cannot produce a proposal.
     pub fn new(
         spec: &ProjectSpec,
         champion_spec: &'a ProjectSpec,
@@ -1361,21 +1011,28 @@ impl<'a> Proposer<'a> {
     ) -> Result<Self, ProposeError> {
         use ProposeError as E;
         let shadow = Shadow::new(spec, champion, ledger, model).map_err(E::Replay)?;
-        let act_def = (champion_spec.acts.iter())
+        let act_def = champion_spec
+            .acts
+            .iter()
             .find(|a| !a.factors.is_empty())
             .ok_or(E::NoFactoredAct)?;
         let (last, last_ts) = shadow.last.as_ref().ok_or(E::NoHistory)?;
-        let mind = &shadow.mind;
-        let act = mind
+        let act = shadow
+            .mind
             .act(&act_def.name)
             .ok_or_else(|| E::NoActHead(act_def.name.clone()))?;
         let start = features_from_job(base, last.n_records);
         let r = RunRecord::proposed(&next_run(last, last_ts + 1, &start));
-        let entity = last.entity.entity_id();
         let ev = r.event_with(&spec.events, false).map_err(E::Decision)?;
-        mind.observe(&ev).map_err(|e| E::Decision(e.to_string()))?;
+        shadow
+            .mind
+            .observe(&ev)
+            .map_err(|e| E::Decision(e.to_string()))?;
         let mut out = vec![f32::NAN; act_def.width()];
-        let n = mind.logits(act, entity, &mut out).ok_or(E::NoOutput)?;
+        let n = shadow
+            .mind
+            .logits(act, last.entity.entity_id(), &mut out)
+            .ok_or(E::NoOutput)?;
         let dists = factor_dists(&act_def.factors, &out[..n.min(out.len())])?;
         Ok(Self {
             act_def,
@@ -1383,28 +1040,10 @@ impl<'a> Proposer<'a> {
             start,
             dists,
             available,
-            classes: std::sync::Mutex::new(HashMap::new()),
+            classes: Mutex::new(HashMap::new()),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        act_def: &'a watt_train_schema::spec::ActDef,
-        base: &'a TrainJobSpec,
-        dists: Vec<Vec<f64>>,
-        available: Available,
-    ) -> Self {
-        Self {
-            act_def,
-            base,
-            start: features_from_job(base, None),
-            dists,
-            available,
-            classes: std::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// The config with factors `0..j` as `picked` and factor `j` as choice `c`, as it trains.
     fn decode(&self, picked: &[usize], j: usize, c: usize) -> ConfigFeatures {
         let mut f = self.start.clone();
         for (k, def) in self.act_def.factors.iter().enumerate().take(j + 1) {
@@ -1421,12 +1060,7 @@ impl<'a> Proposer<'a> {
         )
     }
 
-    /// Factor `j`'s raw choice → effective choice given the factors `picked` before it: raw
-    /// choice `c` trains as the first choice whose job is the same canonical config (the job's
-    /// backbone and constraint canonicaliser, `job_from_features`): a knob the job drops
-    /// (hidden under `auto`, MoE under `mingru`, ...) collapses every choice into one.
-    fn classes(&self, picked: &[usize]) -> std::sync::Arc<[usize]> {
-        let j = picked.len();
+    fn classes(&self, picked: &[usize]) -> Arc<[usize]> {
         if let Some(c) = self
             .classes
             .lock()
@@ -1435,10 +1069,11 @@ impl<'a> Proposer<'a> {
         {
             return c;
         }
-        let configs: Vec<ConfigFeatures> = (0..self.act_def.factors[j].choices.len())
+        let j = picked.len();
+        let configs: Vec<_> = (0..self.act_def.factors[j].choices.len())
             .map(|c| self.decode(picked, j, c))
             .collect();
-        let first: std::sync::Arc<[usize]> = configs
+        let first: Arc<[usize]> = configs
             .iter()
             .map(|x| configs.iter().position(|y| y == x).unwrap_or(0))
             .collect();
@@ -1448,55 +1083,40 @@ impl<'a> Proposer<'a> {
         first
     }
 
-    /// The decoded config of a full choice vector (`start` for an act without factors).
-    fn config(&self, picked: &[usize]) -> ConfigFeatures {
-        match picked.len() {
-            0 => self.start.clone(),
-            n => self.decode(picked, n - 1, picked[n - 1]),
-        }
-    }
-
-    /// The job a proposed config trains as.
     pub(crate) fn job(&self, f: &ConfigFeatures) -> TrainJobSpec {
         job_from_features(self.base, f, self.available)
     }
 
-    /// Per knob in [`KNOBS`] order, factor `per_factor[j]` for the knob factor `j` chooses
-    /// (`1` for a knob the act does not choose).
-    fn per_knob(&self, per_factor: &[f64]) -> Vec<f64> {
-        KNOBS
-            .iter()
-            .map(|&knob| {
-                let mut f = self.act_def.factors.iter();
-                f.position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(knob))
-                    .map_or(1.0, |j| per_factor[j])
-            })
-            .collect()
-    }
-
-    /// One proposal: the act sampled from the champion's policy factor by factor
-    /// ([`Proposer`], [`sample_factored_from`]), decoded onto the base.
+    /// Sample one proposal factor-by-factor from the champion's policy.
     pub fn draw(&self, rng: &mut Rng) -> Proposal {
-        let effective = |j: usize, c: usize, picked: &[usize]| {
+        let draw = sample_factored_from(&self.dists, rng, |j, c, picked| {
             debug_assert_eq!(picked.len(), j);
             self.classes(picked).get(c).copied().unwrap_or(c)
+        });
+        let features = match draw.choices.len() {
+            0 => self.start.clone(),
+            n => self.decode(&draw.choices, n - 1, draw.choices[n - 1]),
         };
-        let draw = sample_factored_from(&self.dists, rng, effective);
+        let propensities = KNOBS
+            .iter()
+            .map(|&knob| {
+                self.act_def
+                    .factors
+                    .iter()
+                    .position(|f| f.field.strip_prefix(PICK_PREFIX) == Some(knob))
+                    .map_or(1.0, |j| draw.propensities[j])
+            })
+            .collect();
         Proposal {
-            features: self.config(&draw.choices),
+            features,
             propensity: draw.propensity,
-            propensities: self.per_knob(&draw.propensities),
+            propensities,
         }
     }
 }
 
-/// Slice a factored act's concatenated logits into per-factor policies; `Err(NoOutput)` if any
-/// factor is empty or its slice is missing/truncated.
-fn factor_dists(
-    factors: &[watt_train_schema::spec::FactorDef],
-    logits: &[f32],
-) -> Result<Vec<Vec<f64>>, ProposeError> {
-    let mut at: usize = 0;
+fn factor_dists(factors: &[FactorDef], logits: &[f32]) -> Result<Vec<Vec<f64>>, ProposeError> {
+    let mut at = 0usize;
     factors
         .iter()
         .map(|f| {
@@ -1513,8 +1133,6 @@ fn factor_dists(
         .collect()
 }
 
-/// Whether two configs are the same job's config: equal but for the dataset size (Meta decodes
-/// onto the ledger's last size, the heuristic onto the dataset's).
 pub(crate) fn same_config(a: &ConfigFeatures, b: &ConfigFeatures) -> bool {
     let strip = |f: &ConfigFeatures| ConfigFeatures {
         n_records: None,
@@ -1523,8 +1141,6 @@ pub(crate) fn same_config(a: &ConfigFeatures, b: &ConfigFeatures) -> bool {
     strip(a) == strip(b)
 }
 
-/// The `RunStarted` of config `c` at `ts_ms` on `last`'s entity, hardware and run context
-/// (where the model last ran: the best guess of the next run's).
 fn next_run(last: &RunRecord, ts_ms: i64, c: &ConfigFeatures) -> RunRecord {
     let mut r = RunRecord::started(&last.model, ts_ms, c);
     r.entity.clone_from(&last.entity);
@@ -1533,16 +1149,11 @@ fn next_run(last: &RunRecord, ts_ms: i64, c: &ConfigFeatures) -> RunRecord {
     r
 }
 
-/// A planned model's replayed `Mind`, last decision point, and the heuristic's outcomes.
 struct Shadow<'a> {
     spec: &'a ProjectSpec,
-    /// Loaded and warmed once with the model's history.
     mind: Mind,
-    /// The `RunStarted` record of the model's last job's first run (the scoring entity) and
-    /// the history's last timestamp.
     last: Option<(RunRecord, i64)>,
     outcomes: Vec<ExperimentOutcome>,
-    /// `outcomes`' jobs' margins ([`job_margins`]).
     margins: HashMap<String, f64>,
 }
 
@@ -1561,14 +1172,11 @@ impl<'a> Shadow<'a> {
         let mut ids: Vec<u64> = history.iter().map(|e| e.entity).collect();
         ids.sort_unstable();
         ids.dedup();
-        // Every history entity fits in any one shard: no eviction.
-        let cap = (ids.len() + 1) * SHARDS;
-        let mind = Mind::new(spec, champion, cap).map_err(|e| e.to_string())?;
+        let mind =
+            Mind::new(spec, champion, (ids.len() + 1) * SHARDS).map_err(|e| e.to_string())?;
         for e in &history {
             let _ = mind.observe(e);
         }
-        // A job's decision points (each run's `RunProposed`, then its `RunStarted`) are
-        // contiguous at one timestamp: the last job's first `RunStarted`.
         let decision = |r: &RunRecord| r.kind == RUN_STARTED || r.kind == RUN_PROPOSED;
         let last = records
             .iter()
@@ -1605,27 +1213,26 @@ impl<'a> Shadow<'a> {
             return Ok(vec![f64::NAN; candidates.len()]);
         };
         let scored = rank_candidates(&self.outcomes, candidates);
-        // Every candidate from the state of the entity the model's last job decided on.
-        let entity = last.entity.entity_id();
         let fit = HeuristicFit::new(&self.outcomes, &self.margins, &mut LooSums::default());
         let events: Vec<Option<DynEvent>> = candidates
             .iter()
             .enumerate()
             .map(|(k, c)| {
-                let s = scored.iter().find(|s| s.index == k as u64);
                 let mut r = next_run(last, last_ts + 1, c);
-                r.gpu_minutes = s.map(|s| s.gpu_minutes);
-                fit.predict(c).fill(&mut r);
+                r.gpu_minutes = scored
+                    .iter()
+                    .find(|s| s.index == k as u64)
+                    .map(|s| s.gpu_minutes);
+                fit.fill(c, &mut r);
                 r.event(&self.spec.events).ok()
             })
             .collect();
-        // A candidate whose event does not encode scores NaN.
         let ok: Vec<bool> = events.iter().map(Option::is_some).collect();
-        let events: Vec<DynEvent> = events.into_iter().flatten().collect();
-        let mut out = vec![f32::NAN; events.len()];
+        let flat: Vec<DynEvent> = events.into_iter().flatten().collect();
+        let mut out = vec![f32::NAN; flat.len()];
         if self
             .mind
-            .score_candidates(entity, &events, head, &mut out)
+            .score_candidates(last.entity.entity_id(), &flat, head, &mut out)
             .is_err()
         {
             return Ok(vec![f64::NAN; candidates.len()]);
@@ -1635,6 +1242,25 @@ impl<'a> Shadow<'a> {
             .iter()
             .map(|&k| if k { it.next() } else { None }.unwrap_or(f64::NAN))
             .collect())
+    }
+}
+
+#[cfg(test)]
+impl<'a> Proposer<'a> {
+    pub(crate) fn for_test(
+        act_def: &'a ActDef,
+        base: &'a TrainJobSpec,
+        dists: Vec<Vec<f64>>,
+        available: Available,
+    ) -> Self {
+        Self {
+            act_def,
+            base,
+            start: features_from_job(base, None),
+            dists,
+            available,
+            classes: Mutex::new(HashMap::new()),
+        }
     }
 }
 

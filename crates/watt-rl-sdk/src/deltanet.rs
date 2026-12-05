@@ -1,8 +1,5 @@
-//! Zero-dependency, zero-allocation Gated DeltaNet recurrent policy inference & SafeTensors loader (`v0.9.3`).
-//!
-//! Matches `watt-train`'s `--arch deltanet --deltanet-heads` (`deltanet_ppo.rs` / `deltanet_ppo_scan.wgsl`)
-//! forward pass bit-closely (`< 1e-5` max abs diff vs reference) with **`0` heap allocations** per step
-//! and `#![forbid(unsafe_code)]`.
+//! Zero-dependency, zero-allocation Gated DeltaNet (+ optional SWA & Sparse MoE) inference
+//! and SafeTensors loader/serializer.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -10,118 +7,74 @@ use std::fmt::Write as _;
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::{dot_f32_fma8, matvec_fma4, matvec_fma4_add, PolicyError};
 
-/// Maximum per-head dimension supported on the stack (`hidden / n_heads <= 64`, matching `watt-train`).
 pub const DELTANET_MAX_HEAD_DIM: usize = 64;
-/// Maximum Sparse MoE expert count supported on the stack (`2..=16`).
 pub const DELTANET_MAX_MOE_EXPERTS: usize = 16;
-/// Maximum Sliding-Window Attention KV ring-buffer length (`1..=256`).
 pub const DELTANET_MAX_ATTN_WINDOW: usize = 256;
 
 #[inline]
 fn sigmoid_exact(x: f32) -> f32 {
-    let c = x.clamp(-60.0, 60.0);
-    1.0 / (1.0 + (-c).exp())
+    1.0 / (1.0 + (-x.clamp(-60.0, 60.0)).exp())
 }
 
-#[inline]
-fn silu_exact(x: f32) -> f32 {
-    x * sigmoid_exact(x)
-}
-
-/// Single Gated DeltaNet layer stored in inference-optimal row-major `[out_dim, in_dim]` layout.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaNetLayer {
-    /// `[proj_dim, hidden]` row-major where `proj_dim = 3 * hidden + 2 * n_heads`.
     pub w_in: Vec<f32>,
-    /// `[proj_dim]`.
     pub b_in: Vec<f32>,
-    /// `[hidden, hidden]` row-major.
     pub w_out: Vec<f32>,
-    /// `[hidden]`.
     pub b_out: Vec<f32>,
 }
 
-/// Single Sliding-Window Attention (SWA) layer in row-major `[out_dim, in_dim]` layout (`v0.9.4`).
 #[derive(Debug, Clone)]
 pub struct SwaLayer {
-    /// `[3 * hidden, hidden]` row-major (packed `[Q, K, V]`).
     pub qkv_w: Vec<f32>,
-    /// `[3 * hidden]`.
     pub qkv_b: Vec<f32>,
-    /// `[hidden, hidden]` row-major.
     pub w_out: Vec<f32>,
-    /// `[hidden]`.
     pub b_out: Vec<f32>,
 }
 
-/// Single Sparse MoE FFN 2-layer SiLU expert (`v0.9.4`).
 #[derive(Debug, Clone)]
 pub struct MoeExpert {
-    /// `[moe_ff, hidden]` row-major.
     pub w1: Vec<f32>,
-    /// `[moe_ff]`.
     pub b1: Vec<f32>,
-    /// `[hidden, moe_ff]` row-major.
     pub w2: Vec<f32>,
-    /// `[hidden]`.
     pub b2: Vec<f32>,
 }
 
-/// Sparse MoE FFN block (`router` + `E` routed experts, `v0.9.4+`).
 #[derive(Debug, Clone)]
 pub struct MoeFfn {
-    /// `[n_experts, hidden]` row-major.
     pub router_w: Vec<f32>,
-    /// `[n_experts]`.
     pub router_b: Vec<f32>,
     pub experts: Vec<MoeExpert>,
     pub moe_ff: usize,
     pub top_k: usize,
 }
 
-/// Reusable zero-allocation recurrent state + SWA KV ring buffers + MoE scratch.
 #[derive(Debug, Clone)]
 pub struct DeltaNetState {
-    /// Associative key-value matrix memory `[num_layers * n_heads * head_dim * head_dim]`.
     pub s: Vec<f32>,
-    /// Current trunk hidden vector `[hidden]`.
     pub x: Vec<f32>,
-    /// Scratch buffer for `in_proj` / `qkv` `[3 * hidden + 2 * n_heads]`.
     pub proj: Vec<f32>,
-    /// Scratch buffer for multi-head attention output `[hidden]`.
     pub o: Vec<f32>,
-    /// Per-SWA-layer causal K ring buffer `[num_swa_layers * attn_window * hidden]`.
     pub swa_k: Vec<f32>,
-    /// Per-SWA-layer causal V ring buffer `[num_swa_layers * attn_window * hidden]`.
     pub swa_v: Vec<f32>,
-    /// Next write slot per SWA layer (`0..attn_window`).
     pub swa_pos: Vec<usize>,
-    /// Current valid entries per SWA layer (`0..=attn_window`).
     pub swa_len: Vec<usize>,
-    /// Layer index -> SWA slot mapping (`usize::MAX` for non-SWA layers).
     pub swa_slot_map: Vec<usize>,
-    /// Configured sliding-window length (`0` when no SWA layers).
     pub swa_window: usize,
-    /// Preallocated MoE expert hidden scratch `[moe_ff]`.
     pub moe_hidden: Vec<f32>,
-    /// Preallocated MoE expert output scratch `[hidden]`.
     pub moe_out: Vec<f32>,
-    /// Preallocated MoE weighted residual accumulator `[hidden]`.
     pub moe_acc: Vec<f32>,
 }
 
 impl DeltaNetState {
-    /// Allocate a zero-initialized [`DeltaNetState`] sized for `(num_layers, hidden, n_heads)`
-    /// (pure DeltaNet without SWA/MoE scratch).
     #[must_use]
     pub fn with_dims(num_layers: usize, hidden: usize, n_heads: usize) -> Self {
         let head_dim = hidden.checked_div(n_heads).unwrap_or(0);
-        let proj_dim = 3 * hidden + 2 * n_heads;
         Self {
-            s: vec![0.0f32; num_layers * n_heads * head_dim * head_dim],
-            x: vec![0.0f32; hidden],
-            proj: vec![0.0f32; proj_dim],
-            o: vec![0.0f32; hidden],
+            s: vec![0.0; num_layers * n_heads * head_dim * head_dim],
+            x: vec![0.0; hidden],
+            proj: vec![0.0; 3 * hidden + 2 * n_heads],
+            o: vec![0.0; hidden],
             swa_k: Vec::new(),
             swa_v: Vec::new(),
             swa_pos: Vec::new(),
@@ -134,35 +87,30 @@ impl DeltaNetState {
         }
     }
 
-    /// Allocate a zero-initialized [`DeltaNetState`] sized for `policy` (including SWA KV ring
-    /// buffers and Sparse MoE scratch so live `step()` performs `0` heap allocations).
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
         let mut st = Self::with_dims(policy.num_layers, policy.hidden, policy.n_heads);
         let mut num_swa = 0usize;
-        for l in 0..policy.num_layers {
-            if policy.swa_layers.get(l).is_some_and(Option::is_some) {
+        for (l, swa) in policy.swa_layers.iter().enumerate().take(policy.num_layers) {
+            if swa.is_some() {
                 st.swa_slot_map[l] = num_swa;
                 num_swa += 1;
             }
         }
         if num_swa > 0 && policy.attn_window > 0 {
             let cap = num_swa * policy.attn_window * policy.hidden;
-            st.swa_k = vec![0.0f32; cap];
-            st.swa_v = vec![0.0f32; cap];
-            st.swa_pos = vec![0usize; num_swa];
-            st.swa_len = vec![0usize; num_swa];
-            st.swa_window = policy.attn_window;
+            (st.swa_k, st.swa_v) = (vec![0.0; cap], vec![0.0; cap]);
+            (st.swa_pos, st.swa_len, st.swa_window) =
+                (vec![0; num_swa], vec![0; num_swa], policy.attn_window);
         }
         if policy.moe_experts > 0 && policy.moe_ff > 0 {
-            st.moe_hidden = vec![0.0f32; policy.moe_ff];
-            st.moe_out = vec![0.0f32; policy.hidden];
-            st.moe_acc = vec![0.0f32; policy.hidden];
+            st.moe_hidden = vec![0.0; policy.moe_ff];
+            st.moe_out = vec![0.0; policy.hidden];
+            st.moe_acc = vec![0.0; policy.hidden];
         }
         st
     }
 
-    /// Reset all recurrent matrix states, hidden activations, and SWA KV ring buffers (`0` allocs).
     #[inline]
     pub fn reset(&mut self) {
         self.s.fill(0.0);
@@ -171,8 +119,6 @@ impl DeltaNetState {
         self.swa_len.fill(0);
     }
 
-    /// Copy `src`'s recurrent state (what [`Self::reset`] clears, plus the SWA KV rings) into
-    /// `self`, a state of the same policy; scratch buffers are not copied (`0` allocs).
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
         self.s.clone_from(&src.s);
@@ -184,79 +130,52 @@ impl DeltaNetState {
     }
 }
 
-/// Complete Gated DeltaNet (+ optional 3:1 Hybrid SWA and Routed Sparse MoE FFN) multi-head
-/// actor-critic policy (`0` external deps, `0` allocs on step).
 #[derive(Debug, Clone)]
 pub struct DeltaNetPolicy {
     pub obs_dim: usize,
     pub hidden: usize,
     pub n_heads: usize,
     pub num_layers: usize,
-    /// 3:1 Hybrid Sliding-Window Attention stride (`0` = pure DeltaNet; layer `l` is SWA iff `(l + 1) % attn_every == 0`).
     pub attn_every: usize,
-    /// Sliding-Window Attention KV window length (`0` when disabled, else `1..=256`).
     pub attn_window: usize,
-    /// Sparse MoE FFN expert count (`0` when disabled, else `2..=16`).
     pub moe_experts: usize,
-    /// Sparse MoE FFN top-K active experts (`0` when disabled, else `1..=moe_experts`).
     pub moe_top_k: usize,
-    /// Sparse MoE FFN inner dimension (`0` when disabled).
     pub moe_ff: usize,
-    /// `[hidden, obs_dim]` row-major.
     pub enc_w: Vec<f32>,
-    /// `[hidden]`.
     pub enc_b: Vec<f32>,
     pub layers: Vec<DeltaNetLayer>,
-    /// Optional per-layer Sliding-Window Attention weights (`Some` on SWA layers, `None` on DeltaNet layers).
     pub swa_layers: Vec<Option<SwaLayer>>,
-    /// Optional per-layer Sparse MoE FFN weights (`Some` on every layer when `moe_experts > 0`).
     pub moe_layers: Vec<Option<MoeFfn>>,
-    /// Multi-head actor projections (`[num_actions, hidden]` row-major).
     pub heads: Vec<DecisionHead>,
-    /// `[hidden]` scalar critic weights (empty when absent).
     pub critic_w: Vec<f32>,
-    /// `[1]` scalar critic bias (empty when absent).
     pub critic_b: Vec<f32>,
-    /// Universal event-token embeddings (`event_tokens="1"`, `v0.10.0`); see
-    /// [`crate::events`] and [`Self::step_event`].
     pub event: Option<crate::events::EventEmbeddings>,
 }
 
 impl DeltaNetPolicy {
-    /// Per-layer projection width (`3 * hidden + 2 * n_heads`).
     #[inline]
     #[must_use]
     pub fn proj_dim(&self) -> usize {
         3 * self.hidden + 2 * self.n_heads
     }
 
-    /// Allocate a matching reusable [`DeltaNetState`] (including SWA KV ring & MoE scratch).
     #[must_use]
     pub fn new_state(&self) -> DeltaNetState {
         DeltaNetState::for_policy(self)
     }
 
-    /// Load a `watt-train` `deltanet-safetensors` checkpoint (`format: "deltanet-safetensors"`).
-    ///
-    /// Transposes weight matrices from `[in_dim, out_dim]` to `[out_dim, in_dim]` once at load
-    /// time so every live inference step runs contiguous 4-row FMA dot products with `0` allocs.
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
         let (parsed, data_blob) = split_safetensors(bytes)?;
         Self::from_parsed(&parsed, data_blob)
     }
 
-    /// Parse from an already-split safetensors header and data blob.
-    pub(crate) fn from_parsed(
-        parsed: &ParsedHeader,
-        data_blob: &[u8],
-    ) -> Result<Self, PolicyError> {
+    pub(crate) fn from_parsed(parsed: &ParsedHeader, blob: &[u8]) -> Result<Self, PolicyError> {
         if parsed.meta.get("arch").map(String::as_str) != Some("deltanet") {
             return Err(PolicyError::InvalidShape(format!(
                 "safetensors __metadata__.arch is not 'deltanet' (got {:?})",
                 parsed.meta.get("arch")
             )));
         }
-
         let obs_dim = parse_meta_usize(&parsed.meta, "obs_dim")?;
         let hidden = parse_meta_usize(&parsed.meta, "hidden")?;
         let n_heads = parse_meta_usize(&parsed.meta, "n_heads")?;
@@ -277,17 +196,9 @@ impl DeltaNetPolicy {
                 "deltanet head_dim ({head_dim}) > max {DELTANET_MAX_HEAD_DIM}"
             )));
         }
-        let attn_every = parsed
-            .meta
-            .get("attn_every")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let attn_every = parse_meta_opt(&parsed.meta, "attn_every", 0);
         let attn_window = if attn_every > 0 {
-            let w = parsed
-                .meta
-                .get("attn_window")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(64);
+            let w = parse_meta_opt(&parsed.meta, "attn_window", 64);
             if !(1..=DELTANET_MAX_ATTN_WINDOW).contains(&w) {
                 return Err(PolicyError::InvalidShape(format!(
                     "deltanet attn_window ({w}) must be in 1..={DELTANET_MAX_ATTN_WINDOW}"
@@ -297,28 +208,15 @@ impl DeltaNetPolicy {
         } else {
             0
         };
-        let moe_experts = parsed
-            .meta
-            .get("moe_experts")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let moe_experts = parse_meta_opt(&parsed.meta, "moe_experts", 0);
         let (moe_top_k, moe_ff) = if moe_experts > 0 {
             if !(2..=DELTANET_MAX_MOE_EXPERTS).contains(&moe_experts) {
                 return Err(PolicyError::InvalidShape(format!(
                     "deltanet moe_experts ({moe_experts}) must be in 2..={DELTANET_MAX_MOE_EXPERTS}"
                 )));
             }
-            let top_k = parsed
-                .meta
-                .get("moe_top_k")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, moe_experts);
-            let ff = parsed
-                .meta
-                .get("moe_ff")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or_else(|| (hidden / 2).max(16));
+            let top_k = parse_meta_opt(&parsed.meta, "moe_top_k", 1).clamp(1, moe_experts);
+            let ff = parse_meta_opt(&parsed.meta, "moe_ff", (hidden / 2).max(16));
             if ff == 0 {
                 return Err(PolicyError::InvalidShape(
                     "deltanet moe_ff must be > 0".into(),
@@ -330,142 +228,73 @@ impl DeltaNetPolicy {
         };
 
         let proj_dim = 3 * hidden + 2 * n_heads;
-
-        let enc_w_raw =
-            read_f32_tensor(&parsed.tensors, data_blob, "enc.weight", &[obs_dim, hidden])?;
-        let enc_b = read_f32_tensor(&parsed.tensors, data_blob, "enc.bias", &[hidden])?;
-        let enc_w = transpose_2d(&enc_w_raw, obs_dim, hidden);
-
+        let t = &parsed.tensors;
+        let (enc_w, enc_b) = read_linear(t, blob, "enc", obs_dim, hidden)?;
         let mut layers = Vec::with_capacity(num_layers);
-        let mut swa_layers = if attn_every > 0 {
-            Vec::with_capacity(num_layers)
-        } else {
-            Vec::new()
-        };
-        let mut moe_layers = if moe_experts > 0 {
-            Vec::with_capacity(num_layers)
-        } else {
-            Vec::new()
-        };
+        let mut swa_layers = Vec::with_capacity(if attn_every > 0 { num_layers } else { 0 });
+        let mut moe_layers = Vec::with_capacity(if moe_experts > 0 { num_layers } else { 0 });
 
         for l in 0..num_layers {
-            let is_swa = attn_every > 0 && (l + 1).is_multiple_of(attn_every);
-            if is_swa {
-                let qkv_w_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.attn.qkv.weight"),
-                    &[hidden, 3 * hidden],
-                )?;
-                let qkv_b = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.attn.qkv.bias"),
-                    &[3 * hidden],
-                )?;
-                let w_out_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.attn.out_proj.weight"),
-                    &[hidden, hidden],
-                )?;
-                let b_out = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.attn.out_proj.bias"),
-                    &[hidden],
+            if attn_every > 0 && (l + 1).is_multiple_of(attn_every) {
+                let (qkv_w, qkv_b) =
+                    read_linear(t, blob, &format!("layers.{l}.attn.qkv"), hidden, 3 * hidden)?;
+                let (w_out, b_out) = read_linear(
+                    t,
+                    blob,
+                    &format!("layers.{l}.attn.out_proj"),
+                    hidden,
+                    hidden,
                 )?;
                 layers.push(DeltaNetLayer::default());
                 swa_layers.push(Some(SwaLayer {
-                    qkv_w: transpose_2d(&qkv_w_raw, hidden, 3 * hidden),
+                    qkv_w,
                     qkv_b,
-                    w_out: transpose_2d(&w_out_raw, hidden, hidden),
+                    w_out,
                     b_out,
                 }));
             } else {
-                let w_in_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.in_proj.weight"),
-                    &[hidden, proj_dim],
-                )?;
-                let b_in = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.in_proj.bias"),
-                    &[proj_dim],
-                )?;
-                let w_out_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.out_proj.weight"),
-                    &[hidden, hidden],
-                )?;
-                let b_out = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.out_proj.bias"),
-                    &[hidden],
-                )?;
+                let (w_in, b_in) =
+                    read_linear(t, blob, &format!("layers.{l}.in_proj"), hidden, proj_dim)?;
+                let (w_out, b_out) =
+                    read_linear(t, blob, &format!("layers.{l}.out_proj"), hidden, hidden)?;
                 layers.push(DeltaNetLayer {
-                    w_in: transpose_2d(&w_in_raw, hidden, proj_dim),
+                    w_in,
                     b_in,
-                    w_out: transpose_2d(&w_out_raw, hidden, hidden),
+                    w_out,
                     b_out,
                 });
                 if attn_every > 0 {
                     swa_layers.push(None);
                 }
             }
-
             if moe_experts > 0 {
-                let router_w_raw = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.moe.router.weight"),
-                    &[hidden, moe_experts],
-                )?;
-                let router_b = read_f32_tensor(
-                    &parsed.tensors,
-                    data_blob,
-                    &format!("layers.{l}.moe.router.bias"),
-                    &[moe_experts],
+                let (router_w, router_b) = read_linear(
+                    t,
+                    blob,
+                    &format!("layers.{l}.moe.router"),
+                    hidden,
+                    moe_experts,
                 )?;
                 let mut experts = Vec::with_capacity(moe_experts);
                 for e in 0..moe_experts {
-                    let w1_raw = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.experts.{e}.w1.weight"),
-                        &[hidden, moe_ff],
+                    let (w1, b1) = read_linear(
+                        t,
+                        blob,
+                        &format!("layers.{l}.moe.experts.{e}.w1"),
+                        hidden,
+                        moe_ff,
                     )?;
-                    let b1 = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.experts.{e}.w1.bias"),
-                        &[moe_ff],
+                    let (w2, b2) = read_linear(
+                        t,
+                        blob,
+                        &format!("layers.{l}.moe.experts.{e}.w2"),
+                        moe_ff,
+                        hidden,
                     )?;
-                    let w2_raw = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.experts.{e}.w2.weight"),
-                        &[moe_ff, hidden],
-                    )?;
-                    let b2 = read_f32_tensor(
-                        &parsed.tensors,
-                        data_blob,
-                        &format!("layers.{l}.moe.experts.{e}.w2.bias"),
-                        &[hidden],
-                    )?;
-                    experts.push(MoeExpert {
-                        w1: transpose_2d(&w1_raw, hidden, moe_ff),
-                        b1,
-                        w2: transpose_2d(&w2_raw, moe_ff, hidden),
-                        b2,
-                    });
+                    experts.push(MoeExpert { w1, b1, w2, b2 });
                 }
                 moe_layers.push(Some(MoeFfn {
-                    router_w: transpose_2d(&router_w_raw, hidden, moe_experts),
+                    router_w,
                     router_b,
                     experts,
                     moe_ff,
@@ -474,24 +303,18 @@ impl DeltaNetPolicy {
             }
         }
 
-        let heads = read_actor_heads(parsed, data_blob, hidden)?;
+        let heads = read_actor_heads(parsed, blob, hidden)?;
         if heads.is_empty() {
             return Err(PolicyError::InvalidShape(
                 "deltanet safetensors missing actor.0.weight".into(),
             ));
         }
-
-        let (critic_w, critic_b) = if parsed.tensors.contains_key("critic.weight") {
-            let cw_raw =
-                read_f32_tensor(&parsed.tensors, data_blob, "critic.weight", &[hidden, 1])?;
-            let cb = read_f32_tensor(&parsed.tensors, data_blob, "critic.bias", &[1])?;
-            (transpose_2d(&cw_raw, hidden, 1), cb)
+        let (critic_w, critic_b) = if t.contains_key("critic.weight") {
+            read_linear(t, blob, "critic", hidden, 1)?
         } else {
             (Vec::new(), Vec::new())
         };
-
-        let event = read_event_tensors(parsed, data_blob, hidden)?;
-
+        let event = read_event_tensors(parsed, blob, hidden)?;
         Ok(Self {
             obs_dim,
             hidden,
@@ -514,22 +337,15 @@ impl DeltaNetPolicy {
         })
     }
 
-    /// Advance the shared Gated DeltaNet trunk by ONE step (`0` heap allocations).
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut DeltaNetState) {
         self.encode(obs, state);
         self.run_layers(state);
     }
 
-    /// Linear feature encoder into `state.x`.
     #[inline]
     fn encode(&self, obs: &[f32], state: &mut DeltaNetState) {
-        let h_dim = self.hidden;
-        let o_dim = self.obs_dim;
-        let n_heads = self.n_heads;
-        let d = h_dim / n_heads;
-        let pd = self.proj_dim();
-
+        let (h_dim, o_dim, d) = (self.hidden, self.obs_dim, self.hidden / self.n_heads);
         assert!(
             obs.len() >= o_dim,
             "obs len {} < obs_dim {o_dim}",
@@ -537,26 +353,21 @@ impl DeltaNetPolicy {
         );
         assert!(
             state.x.len() >= h_dim
-                && state.proj.len() >= pd
+                && state.proj.len() >= self.proj_dim()
                 && state.o.len() >= h_dim
-                && state.s.len() >= self.num_layers * n_heads * d * d,
+                && state.s.len() >= self.num_layers * self.n_heads * d * d,
             "DeltaNetState dims smaller than policy dims"
         );
-        let obs = &obs[..o_dim];
-
         matvec_fma4(
             &self.enc_w,
             &self.enc_b,
-            obs,
+            &obs[..o_dim],
             h_dim,
             o_dim,
             &mut state.x[..h_dim],
         );
     }
 
-    /// Advance the trunk by one event (`v0.10.0`): the feature encoder plus the universal
-    /// event-token terms ([`crate::events`]), then the layers. Without event embeddings this
-    /// equals [`Self::step_trunk`] (`0` heap allocations).
     #[inline]
     pub fn step_event(
         &self,
@@ -580,10 +391,8 @@ impl DeltaNetPolicy {
 
     #[inline]
     fn run_layer(&self, l: usize, state: &mut DeltaNetState) {
-        let h_dim = self.hidden;
-        let n_heads = self.n_heads;
+        let (h_dim, n_heads, pd) = (self.hidden, self.n_heads, self.proj_dim());
         let d = h_dim / n_heads;
-        let pd = self.proj_dim();
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         let s_stride = d * d;
 
@@ -596,67 +405,57 @@ impl DeltaNetPolicy {
         let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
         let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
 
-        // A. Sequence Mixer: 3:1 Hybrid Sliding-Window Attention OR Gated DeltaNet
         if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
             let swa_idx = state.swa_slot_map[l];
             let w_cap = state.swa_window.min(DELTANET_MAX_ATTN_WINDOW);
-            let qkv_dim = 3 * h_dim;
             matvec_fma4(
                 &swa.qkv_w,
                 &swa.qkv_b,
                 &state.x[..h_dim],
-                qkv_dim,
+                3 * h_dim,
                 h_dim,
-                &mut state.proj[..qkv_dim],
+                &mut state.proj[..3 * h_dim],
             );
             let q_all = &state.proj[..h_dim];
-            let k_all = &state.proj[h_dim..2 * h_dim];
-            let v_all = &state.proj[2 * h_dim..3 * h_dim];
-
             let ring_base = swa_idx * w_cap * h_dim;
             let slot = state.swa_pos[swa_idx];
-            state.swa_k[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
-                .copy_from_slice(k_all);
-            state.swa_v[ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim]
-                .copy_from_slice(v_all);
+            let dst = ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim;
+            state.swa_k[dst.clone()].copy_from_slice(&state.proj[h_dim..2 * h_dim]);
+            state.swa_v[dst].copy_from_slice(&state.proj[2 * h_dim..3 * h_dim]);
             state.swa_pos[swa_idx] = (slot + 1) % w_cap;
             let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
             state.swa_len[swa_idx] = cur_len;
 
             let k_ring = &state.swa_k[ring_base..ring_base + cur_len * h_dim];
             let v_ring = &state.swa_v[ring_base..ring_base + cur_len * h_dim];
-
             for head in 0..n_heads {
                 let h_off = head * d;
                 let q_h = &q_all[h_off..h_off + d];
                 let mut max_s = f32::NEG_INFINITY;
                 for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
-                    let k_t = &k_ring[t * h_dim + h_off..t * h_dim + h_off + d];
-                    let s = dot_f32_fma8(q_h, k_t) * inv_sqrt_d;
+                    let s = dot_f32_fma8(q_h, &k_ring[t * h_dim + h_off..t * h_dim + h_off + d])
+                        * inv_sqrt_d;
                     *sc = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
+                    max_s = max_s.max(s);
                 }
                 let mut sum_e = 0.0f32;
                 for sc in &mut swa_scores[..cur_len] {
-                    let e = (*sc - max_s).exp();
-                    *sc = e;
-                    sum_e += e;
+                    *sc = (*sc - max_s).exp();
+                    sum_e += *sc;
                 }
                 let inv_sum = 1.0 / sum_e.max(1e-30);
                 let o_h = &mut state.o[h_off..h_off + d];
                 o_h.fill(0.0);
                 for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
                     let w = e * inv_sum;
-                    let v_t = &v_ring[t * h_dim + h_off..t * h_dim + h_off + d];
-                    for (oj, &vj) in o_h.iter_mut().zip(v_t.iter()) {
+                    for (oj, &vj) in o_h
+                        .iter_mut()
+                        .zip(&v_ring[t * h_dim + h_off..t * h_dim + h_off + d])
+                    {
                         *oj = w.mul_add(vj, *oj);
                     }
                 }
             }
-
-            // Residual output projection: x_mid = x_in + o @ out_proj.weight + out_proj.bias
             matvec_fma4_add(
                 &swa.w_out,
                 &swa.b_out,
@@ -675,58 +474,42 @@ impl DeltaNetPolicy {
                 h_dim,
                 &mut state.proj[..pd],
             );
-
             for head in 0..n_heads {
                 let q_raw = &state.proj[head * d..(head + 1) * d];
                 let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
                 let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
                 let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
                 let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
-
                 for i in 0..d {
                     q_buf[i] = q_raw[i] * inv_sqrt_d;
                     k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
                     sk_buf[i] = 0.0;
                 }
-
                 let s_base = (l * n_heads + head) * s_stride;
                 let s_mat = &mut state.s[s_base..s_base + s_stride];
-
                 for (i, &ki) in k_buf[..d].iter().enumerate() {
                     let kg = ki * g;
-                    let s_row = &s_mat[i * d..(i + 1) * d];
-                    for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(s_row.iter()) {
+                    for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(&s_mat[i * d..(i + 1) * d]) {
                         *sk_j = s_ij.mul_add(kg, *sk_j);
                     }
                 }
-
-                for ((dj, &vj), &skj) in delta_buf[..d]
-                    .iter_mut()
-                    .zip(v.iter())
-                    .zip(sk_buf[..d].iter())
-                {
+                for ((dj, &vj), &skj) in delta_buf[..d].iter_mut().zip(v).zip(&sk_buf[..d]) {
                     *dj = beta * (vj - skj);
                 }
-
                 let o_h = &mut state.o[head * d..(head + 1) * d];
                 o_h.fill(0.0);
                 for i in 0..d {
-                    let ki = k_buf[i];
-                    let qi = q_buf[i];
-                    let s_row = &mut s_mat[i * d..(i + 1) * d];
-                    for ((s_ij, &dj), oj) in s_row
+                    let (ki, qi) = (k_buf[i], q_buf[i]);
+                    for ((s_ij, &dj), oj) in s_mat[i * d..(i + 1) * d]
                         .iter_mut()
-                        .zip(delta_buf[..d].iter())
+                        .zip(&delta_buf[..d])
                         .zip(o_h.iter_mut())
                     {
-                        let s_new = (*s_ij).mul_add(g, ki * dj);
-                        *s_ij = s_new;
-                        *oj = s_new.mul_add(qi, *oj);
+                        *s_ij = (*s_ij).mul_add(g, ki * dj);
+                        *oj = (*s_ij).mul_add(qi, *oj);
                     }
                 }
             }
-
-            // Residual output projection: x_mid = x_in + o @ W_out + b_out
             matvec_fma4_add(
                 &layer.w_out,
                 &layer.b_out,
@@ -737,11 +520,9 @@ impl DeltaNetPolicy {
             );
         }
 
-        // B. Optional Sparse MoE FFN: x_out = x_mid + sum_{k in top_k} g_k * y_k
         if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
             let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
-            let top_k = moe.top_k.clamp(1, e_cnt);
-            let ff = moe.moe_ff;
+            let (top_k, ff) = (moe.top_k.clamp(1, e_cnt), moe.moe_ff);
             matvec_fma4(
                 &moe.router_w,
                 &moe.router_b,
@@ -757,27 +538,22 @@ impl DeltaNetPolicy {
             let mut sum_e = 0.0f32;
             for (dst, &lg) in router_probs[..e_cnt]
                 .iter_mut()
-                .zip(router_logits[..e_cnt].iter())
+                .zip(&router_logits[..e_cnt])
             {
-                let p = (lg - max_l).exp();
-                *dst = p;
-                sum_e += p;
+                *dst = (lg - max_l).exp();
+                sum_e += *dst;
             }
             let inv_z = 1.0 / sum_e.max(1e-30);
             for p in &mut router_probs[..e_cnt] {
                 *p *= inv_z;
             }
-
-            // Select Top-K indices (ties broken strictly by lowest expert index).
             let mut used = [false; DELTANET_MAX_MOE_EXPERTS];
             let mut topk_sum = 0.0f32;
             for slot in &mut topk_idx[..top_k] {
-                let mut best_e = 0usize;
-                let mut best_p = f32::NEG_INFINITY;
+                let (mut best_e, mut best_p) = (0usize, f32::NEG_INFINITY);
                 for e in 0..e_cnt {
                     if !used[e] && router_probs[e] > best_p {
-                        best_p = router_probs[e];
-                        best_e = e;
+                        (best_p, best_e) = (router_probs[e], e);
                     }
                 }
                 used[best_e] = true;
@@ -785,9 +561,7 @@ impl DeltaNetPolicy {
                 topk_sum += router_probs[best_e];
             }
             let inv_topk = 1.0 / topk_sum.max(1e-12);
-
             state.moe_acc[..h_dim].fill(0.0);
-
             for &e in &topk_idx[..top_k] {
                 let gate = router_probs[e] * inv_topk;
                 let exp = &moe.experts[e];
@@ -800,7 +574,7 @@ impl DeltaNetPolicy {
                     &mut state.moe_hidden[..ff],
                 );
                 for v in &mut state.moe_hidden[..ff] {
-                    *v = silu_exact(*v);
+                    *v *= sigmoid_exact(*v);
                 }
                 matvec_fma4(
                     &exp.w2,
@@ -812,21 +586,17 @@ impl DeltaNetPolicy {
                 );
                 for (acc, &y) in state.moe_acc[..h_dim]
                     .iter_mut()
-                    .zip(state.moe_out[..h_dim].iter())
+                    .zip(&state.moe_out[..h_dim])
                 {
                     *acc = gate.mul_add(y, *acc);
                 }
             }
-            for (xi, &ai) in state.x[..h_dim]
-                .iter_mut()
-                .zip(state.moe_acc[..h_dim].iter())
-            {
+            for (xi, &ai) in state.x[..h_dim].iter_mut().zip(&state.moe_acc[..h_dim]) {
                 *xi += ai;
             }
         }
     }
 
-    /// Project logits/outputs for `head_idx` from the current `state` (`0` heap allocations).
     #[inline]
     pub fn head_logits(
         &self,
@@ -842,55 +612,96 @@ impl DeltaNetPolicy {
     }
 }
 
-/// `actor.{k}.weight [H, A_k]` + `.bias` for every head.
+pub(crate) fn parse_head_kind(raw: &str) -> Option<HeadKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "discrete" | "d" => Some(HeadKind::Discrete),
+        "binary" | "sigmoid" | "b" => Some(HeadKind::BinarySigmoid),
+        "continuous" | "cont" | "c" => Some(HeadKind::Continuous),
+        "listwise" | "l" => Some(HeadKind::Listwise),
+        "rank" | "r" => Some(HeadKind::Rank),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_meta_opt(meta: &HashMap<String, String>, key: &str, default: usize) -> usize {
+    meta.get(key)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+/// Read `{prefix}.weight` `[in_dim, out_dim]` (transposed to `[out_dim, in_dim]`) + `{prefix}.bias`.
+pub(crate) fn read_linear(
+    t: &HashMap<String, TensorInfo>,
+    blob: &[u8],
+    prefix: &str,
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<(Vec<f32>, Vec<f32>), PolicyError> {
+    let w = read_f32_tensor(t, blob, &format!("{prefix}.weight"), &[in_dim, out_dim])?;
+    let b = read_f32_tensor(t, blob, &format!("{prefix}.bias"), &[out_dim])?;
+    Ok((transpose_2d(&w, in_dim, out_dim), b))
+}
+
+/// Append `{prefix}.weight` `[in_dim, out_dim]` (transposed from `[out_dim, in_dim]`) + `{prefix}.bias`.
+pub(crate) fn push_linear(
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+    prefix: &str,
+    w: &[f32],
+    b: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    tensors.push((
+        format!("{prefix}.weight"),
+        vec![in_dim, out_dim],
+        transpose_2d(w, out_dim, in_dim),
+    ));
+    tensors.push((format!("{prefix}.bias"), vec![out_dim], b.to_vec()));
+}
+
 pub(crate) fn push_actor_tensors(
     tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
     heads: &[DecisionHead],
     hidden: usize,
 ) {
     for (h, head) in heads.iter().enumerate() {
-        tensors.push((
-            format!("actor.{h}.weight"),
-            vec![hidden, head.num_actions],
-            transpose_2d(&head.weight, head.num_actions, hidden),
-        ));
-        tensors.push((
-            format!("actor.{h}.bias"),
-            vec![head.num_actions],
-            head.bias.clone(),
-        ));
+        push_linear(
+            tensors,
+            &format!("actor.{h}"),
+            &head.weight,
+            &head.bias,
+            head.num_actions,
+            hidden,
+        );
     }
 }
 
-/// `head_names` / `head_kinds` metadata.
 pub(crate) fn push_head_meta(hdr: &mut String, heads: &[DecisionHead]) {
-    hdr.push_str(",\"head_names\":\"");
-    for (i, h) in heads.iter().enumerate() {
-        if i > 0 {
-            hdr.push(',');
-        }
-        hdr.push_str(&h.name.replace(['"', ',', '\\'], "_"));
-    }
-    hdr.push_str("\",\"head_kinds\":\"");
-    for (i, h) in heads.iter().enumerate() {
-        if i > 0 {
-            hdr.push(',');
-        }
-        hdr.push_str(match h.kind {
+    let names: Vec<String> = heads
+        .iter()
+        .map(|h| h.name.replace(['"', ',', '\\'], "_"))
+        .collect();
+    let kinds: Vec<&str> = heads
+        .iter()
+        .map(|h| match h.kind {
             HeadKind::Discrete => "discrete",
             HeadKind::BinarySigmoid => "binary",
             HeadKind::Continuous => "continuous",
             HeadKind::Listwise => "listwise",
             HeadKind::Rank => "rank",
-        });
-    }
-    hdr.push('"');
+        })
+        .collect();
+    let _ = write!(
+        hdr,
+        ",\"head_names\":\"{}\",\"head_kinds\":\"{}\"",
+        names.join(","),
+        kinds.join(",")
+    );
 }
 
-/// Read `actor.0`, `actor.1`, ... (names and kinds from metadata).
 pub(crate) fn read_actor_heads(
     parsed: &ParsedHeader,
-    data_blob: &[u8],
+    blob: &[u8],
     hidden: usize,
 ) -> Result<Vec<DecisionHead>, PolicyError> {
     let head_kinds: Vec<HeadKind> = parsed
@@ -898,13 +709,7 @@ pub(crate) fn read_actor_heads(
         .get("head_kinds")
         .map(|csv| {
             csv.split(',')
-                .map(|k| match k.trim().to_ascii_lowercase().as_str() {
-                    "continuous" | "cont" | "c" => HeadKind::Continuous,
-                    "binary" | "sigmoid" | "b" => HeadKind::BinarySigmoid,
-                    "listwise" | "l" => HeadKind::Listwise,
-                    "rank" | "r" => HeadKind::Rank,
-                    _ => HeadKind::Discrete,
-                })
+                .map(|k| parse_head_kind(k).unwrap_or(HeadKind::Discrete))
                 .collect()
         })
         .unwrap_or_default();
@@ -914,8 +719,10 @@ pub(crate) fn read_actor_heads(
         .map(|csv| csv.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
     let mut heads = Vec::new();
-    let mut hi = 0usize;
-    while let Some(info) = parsed.tensors.get(&format!("actor.{hi}.weight")) {
+    for hi in 0.. {
+        let Some(info) = parsed.tensors.get(&format!("actor.{hi}.weight")) else {
+            break;
+        };
         if info.shape.len() != 2 || info.shape[0] != hidden {
             return Err(PolicyError::InvalidShape(format!(
                 "actor.{hi}.weight shape {:?} incompatible with hidden={hidden}",
@@ -923,17 +730,12 @@ pub(crate) fn read_actor_heads(
             )));
         }
         let act_dim = info.shape[1];
-        let w_raw = read_f32_tensor(
+        let (w, b) = read_linear(
             &parsed.tensors,
-            data_blob,
-            &format!("actor.{hi}.weight"),
-            &[hidden, act_dim],
-        )?;
-        let b = read_f32_tensor(
-            &parsed.tensors,
-            data_blob,
-            &format!("actor.{hi}.bias"),
-            &[act_dim],
+            blob,
+            &format!("actor.{hi}"),
+            hidden,
+            act_dim,
         )?;
         let name = head_names
             .get(hi)
@@ -941,20 +743,11 @@ pub(crate) fn read_actor_heads(
             .cloned()
             .unwrap_or_else(|| format!("head_{hi}"));
         let kind = head_kinds.get(hi).copied().unwrap_or(HeadKind::Discrete);
-        heads.push(DecisionHead::with_kind(
-            name,
-            kind,
-            act_dim,
-            hidden,
-            transpose_2d(&w_raw, hidden, act_dim),
-            b,
-        )?);
-        hi += 1;
+        heads.push(DecisionHead::with_kind(name, kind, act_dim, hidden, w, b)?);
     }
     Ok(heads)
 }
 
-/// Write the `__metadata__` keys of universal event tokens (shared by every arch).
 pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::events::EventEmbeddings) {
     let _ = write!(
         hdr,
@@ -963,7 +756,6 @@ pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::events::EventEmbeddi
     );
 }
 
-/// Append the `event.*` tensors (`[in, out]`).
 pub(crate) fn push_event_tensors(
     tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
     ev: &crate::events::EventEmbeddings,
@@ -995,16 +787,15 @@ pub(crate) fn push_event_tensors(
     }
 }
 
-/// Read the `event.*` tensors when `__metadata__.event_tokens == "1"`.
 pub(crate) fn read_event_tensors(
     parsed: &ParsedHeader,
-    data_blob: &[u8],
+    blob: &[u8],
     hidden: usize,
 ) -> Result<Option<crate::events::EventEmbeddings>, PolicyError> {
     if parsed.meta.get("event_tokens").map(String::as_str) != Some("1") {
         return Ok(None);
     }
-    let meta_n = |k: &str| -> Result<usize, PolicyError> {
+    let meta_n = |k: &str| {
         parsed
             .meta
             .get(k)
@@ -1013,34 +804,29 @@ pub(crate) fn read_event_tensors(
                 PolicyError::InvalidShape(format!("event_tokens=1 needs __metadata__.{k}"))
             })
     };
-    let v_type = meta_n("event_v_type")?;
-    let v_ent = meta_n("event_v_ent")?;
-    let txt_dim = parsed
-        .meta
-        .get("event_txt_dim")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let (v_type, v_ent) = (meta_n("event_v_type")?, meta_n("event_v_ent")?);
+    let txt_dim = parse_meta_opt(&parsed.meta, "event_txt_dim", 0);
     let t = &parsed.tensors;
     let ev = crate::events::EventEmbeddings {
         hidden,
         v_type,
         v_ent,
         txt_dim,
-        type_emb: read_f32_tensor(t, data_blob, "event.type_emb", &[v_type, hidden])?,
+        type_emb: read_f32_tensor(t, blob, "event.type_emb", &[v_type, hidden])?,
         ent_emb: if v_ent > 0 {
-            read_f32_tensor(t, data_blob, "event.ent_emb", &[v_ent, hidden])?
+            read_f32_tensor(t, blob, "event.ent_emb", &[v_ent, hidden])?
         } else {
             Vec::new()
         },
         dt_w: read_f32_tensor(
             t,
-            data_blob,
+            blob,
             "event.dt.weight",
             &[crate::events::EVENT_DT_FEATURES, hidden],
         )?,
-        dt_b: read_f32_tensor(t, data_blob, "event.dt.bias", &[hidden])?,
+        dt_b: read_f32_tensor(t, blob, "event.dt.bias", &[hidden])?,
         txt_w: if txt_dim > 0 {
-            read_f32_tensor(t, data_blob, "event.txt.weight", &[txt_dim, hidden])?
+            read_f32_tensor(t, blob, "event.txt.weight", &[txt_dim, hidden])?
         } else {
             Vec::new()
         },
@@ -1049,7 +835,6 @@ pub(crate) fn read_event_tensors(
     Ok(Some(ev))
 }
 
-/// Finish a safetensors file: `hdr` holds `{"__metadata__":{...` without the closing brace.
 pub(crate) fn serialize_safetensors(
     mut hdr: String,
     tensors: &[(String, Vec<usize>, Vec<f32>)],
@@ -1058,14 +843,13 @@ pub(crate) fn serialize_safetensors(
     let mut offset = 0usize;
     for (name, shape, data) in tensors {
         let nbytes = data.len() * 4;
-        let _ = write!(hdr, ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[");
-        for (i, d) in shape.iter().enumerate() {
-            if i > 0 {
-                hdr.push(',');
-            }
-            let _ = write!(hdr, "{d}");
-        }
-        let _ = write!(hdr, "],\"data_offsets\":[{offset},{}]}}", offset + nbytes);
+        let dims: Vec<String> = shape.iter().map(usize::to_string).collect();
+        let _ = write!(
+            hdr,
+            ",\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+            dims.join(","),
+            offset + nbytes
+        );
         offset += nbytes;
     }
     hdr.push('}');
@@ -1081,14 +865,11 @@ pub(crate) fn serialize_safetensors(
     out
 }
 
-/// Split a safetensors payload into its parsed header and data blob.
 pub(crate) fn split_safetensors(bytes: &[u8]) -> Result<(ParsedHeader, &[u8]), PolicyError> {
     if bytes.len() < 16 {
         return Err(PolicyError::InvalidShape("safetensors too short".into()));
     }
-    let header_len = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]) as usize;
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
     if header_len < 2 || 8usize.saturating_add(header_len) > bytes.len() {
         return Err(PolicyError::InvalidShape(format!(
             "invalid safetensors header_len {header_len} for payload len {}",
@@ -1103,11 +884,8 @@ pub(crate) fn split_safetensors(bytes: &[u8]) -> Result<(ParsedHeader, &[u8]), P
     ))
 }
 
-/// Append `,"input_schema":"<escaped json>"` to a safetensors `__metadata__` header.
 pub(crate) fn push_input_schema(hdr: &mut String, s: &watt_train_schema::input::InputSchema) {
-    hdr.push_str(",\"");
-    hdr.push_str(watt_train_schema::export::INPUT_SCHEMA);
-    hdr.push_str("\":\"");
+    let _ = write!(hdr, ",\"{}\":\"", watt_train_schema::export::INPUT_SCHEMA);
     watt_train_schema::json::push_esc(hdr, &s.to_json());
     hdr.push('"');
 }
@@ -1115,17 +893,12 @@ pub(crate) fn push_input_schema(hdr: &mut String, s: &watt_train_schema::input::
 pub(crate) fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut dst = vec![0.0f32; rows * cols];
     for r in 0..rows {
-        let row_base = r * cols;
         for c in 0..cols {
-            dst[c * rows + r] = src[row_base + c];
+            dst[c * rows + r] = src[r * cols + c];
         }
     }
     dst
 }
-
-// ---------------------------------------------------------------------------
-// Minimal zero-dependency SafeTensors JSON header parser
-// ---------------------------------------------------------------------------
 
 pub(crate) struct TensorInfo {
     dtype: String,
@@ -1171,39 +944,38 @@ pub(crate) fn read_f32_tensor(
         )));
     }
     let count: usize = expected_shape.iter().product();
-    let expected_bytes = count * 4;
     let (start, end) = info.offsets;
-    if start > end || end > blob.len() || (end - start) != expected_bytes {
+    if start > end || end > blob.len() || (end - start) != count * 4 {
         return Err(PolicyError::InvalidShape(format!(
-            "tensor '{name}' invalid data_offsets [{start}, {end}] (expected {expected_bytes} bytes, blob={})",
+            "tensor '{name}' invalid data_offsets [{start}, {end}] (expected {} bytes, blob={})",
+            count * 4,
             blob.len()
         )));
     }
-    let slice = &blob[start..end];
-    let mut out = Vec::with_capacity(count);
-    for &chunk in slice.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(chunk));
-    }
-    Ok(out)
+    Ok(blob[start..end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
 }
 
-/// Parse a safetensors JSON header with the shared strict JSON parser (`watt_train_schema::json`,
-/// the one JSON parser of the stack). Unknown tensor fields are ignored; metadata values may be
-/// strings, numbers or booleans.
 pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, PolicyError> {
     use watt_train_schema::json::{parse, Value};
     let err = |m: String| PolicyError::Parse(format!("safetensors header: {m}"));
-    let root = parse(hdr).map_err(|e| err(e.to_string()))?;
-    let Value::Obj(entries) = root else {
+    let Value::Obj(entries) = parse(hdr).map_err(|e| err(e.to_string()))? else {
         return Err(err("root is not an object".into()));
     };
-    let mut meta = HashMap::new();
-    let mut tensors = HashMap::new();
-    let usize_of = |v: &Value| -> Option<usize> {
-        match v {
-            Value::Num(n) => n.parse().ok(),
-            _ => None,
-        }
+    let (mut meta, mut tensors) = (HashMap::new(), HashMap::new());
+    let usizes = |items: &[Value], msg: &str| {
+        items
+            .iter()
+            .map(|v| match v {
+                Value::Num(n) => n.parse::<usize>().ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| err(msg.into()))
     };
     for (key, val) in entries {
         if key == "__metadata__" {
@@ -1212,8 +984,7 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
             };
             for (k, v) in m {
                 let text = match v {
-                    Value::Str(s) => s,
-                    Value::Num(n) => n,
+                    Value::Str(s) | Value::Num(s) => s,
                     Value::Bool(b) => b.to_string(),
                     Value::Null => continue,
                     other => return Err(err(format!("__metadata__.{k} is a {}", other.kind()))),
@@ -1230,24 +1001,16 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
             match (k.as_str(), v) {
                 ("dtype", Value::Str(d)) => dtype = d,
                 ("shape", Value::Arr(items)) => {
-                    shape = items
-                        .iter()
-                        .map(usize_of)
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| {
-                            err(format!("tensor `{key}` shape is not unsigned integers"))
-                        })?;
+                    shape = usizes(
+                        &items,
+                        &format!("tensor `{key}` shape is not unsigned integers"),
+                    )?;
                 }
                 ("data_offsets", Value::Arr(items)) => {
-                    let o: Vec<usize> = items
-                        .iter()
-                        .map(usize_of)
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| {
-                            err(format!(
-                                "tensor `{key}` data_offsets are not unsigned integers"
-                            ))
-                        })?;
+                    let o = usizes(
+                        &items,
+                        &format!("tensor `{key}` data_offsets are not unsigned integers"),
+                    )?;
                     if o.len() != 2 {
                         return Err(err("data_offsets must have 2 elements".into()));
                     }
@@ -1270,119 +1033,97 @@ pub(crate) fn parse_safetensors_header(hdr: &str) -> Result<ParsedHeader, Policy
 }
 
 impl DeltaNetPolicy {
-    /// Serialize this [`DeltaNetPolicy`] back to canonical `watt-train` `deltanet-safetensors` bytes.
     #[must_use]
     pub fn to_safetensors_bytes(
         &self,
         input_schema: &watt_train_schema::input::InputSchema,
     ) -> Vec<u8> {
-        let pd = self.proj_dim();
-        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
-        tensors.push((
-            "enc.weight".into(),
-            vec![self.obs_dim, self.hidden],
-            transpose_2d(&self.enc_w, self.hidden, self.obs_dim),
-        ));
-        tensors.push(("enc.bias".into(), vec![self.hidden], self.enc_b.clone()));
+        let (h, pd) = (self.hidden, self.proj_dim());
+        let mut tensors = Vec::new();
+        push_linear(
+            &mut tensors,
+            "enc",
+            &self.enc_w,
+            &self.enc_b,
+            h,
+            self.obs_dim,
+        );
         for l in 0..self.num_layers {
             if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-                tensors.push((
-                    format!("layers.{l}.attn.qkv.weight"),
-                    vec![self.hidden, 3 * self.hidden],
-                    transpose_2d(&swa.qkv_w, 3 * self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.qkv.bias"),
-                    vec![3 * self.hidden],
-                    swa.qkv_b.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.out_proj.weight"),
-                    vec![self.hidden, self.hidden],
-                    transpose_2d(&swa.w_out, self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.attn.out_proj.bias"),
-                    vec![self.hidden],
-                    swa.b_out.clone(),
-                ));
+                push_linear(
+                    &mut tensors,
+                    &format!("layers.{l}.attn.qkv"),
+                    &swa.qkv_w,
+                    &swa.qkv_b,
+                    3 * h,
+                    h,
+                );
+                push_linear(
+                    &mut tensors,
+                    &format!("layers.{l}.attn.out_proj"),
+                    &swa.w_out,
+                    &swa.b_out,
+                    h,
+                    h,
+                );
             } else {
                 let blk = &self.layers[l];
-                tensors.push((
-                    format!("layers.{l}.in_proj.weight"),
-                    vec![self.hidden, pd],
-                    transpose_2d(&blk.w_in, pd, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.in_proj.bias"),
-                    vec![pd],
-                    blk.b_in.clone(),
-                ));
-                tensors.push((
-                    format!("layers.{l}.out_proj.weight"),
-                    vec![self.hidden, self.hidden],
-                    transpose_2d(&blk.w_out, self.hidden, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.out_proj.bias"),
-                    vec![self.hidden],
-                    blk.b_out.clone(),
-                ));
+                push_linear(
+                    &mut tensors,
+                    &format!("layers.{l}.in_proj"),
+                    &blk.w_in,
+                    &blk.b_in,
+                    pd,
+                    h,
+                );
+                push_linear(
+                    &mut tensors,
+                    &format!("layers.{l}.out_proj"),
+                    &blk.w_out,
+                    &blk.b_out,
+                    h,
+                    h,
+                );
             }
             if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
-                let e_cnt = moe.experts.len();
-                tensors.push((
-                    format!("layers.{l}.moe.router.weight"),
-                    vec![self.hidden, e_cnt],
-                    transpose_2d(&moe.router_w, e_cnt, self.hidden),
-                ));
-                tensors.push((
-                    format!("layers.{l}.moe.router.bias"),
-                    vec![e_cnt],
-                    moe.router_b.clone(),
-                ));
+                push_linear(
+                    &mut tensors,
+                    &format!("layers.{l}.moe.router"),
+                    &moe.router_w,
+                    &moe.router_b,
+                    moe.experts.len(),
+                    h,
+                );
                 for (e, exp) in moe.experts.iter().enumerate() {
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w1.weight"),
-                        vec![self.hidden, moe.moe_ff],
-                        transpose_2d(&exp.w1, moe.moe_ff, self.hidden),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w1.bias"),
-                        vec![moe.moe_ff],
-                        exp.b1.clone(),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w2.weight"),
-                        vec![moe.moe_ff, self.hidden],
-                        transpose_2d(&exp.w2, self.hidden, moe.moe_ff),
-                    ));
-                    tensors.push((
-                        format!("layers.{l}.moe.experts.{e}.w2.bias"),
-                        vec![self.hidden],
-                        exp.b2.clone(),
-                    ));
+                    push_linear(
+                        &mut tensors,
+                        &format!("layers.{l}.moe.experts.{e}.w1"),
+                        &exp.w1,
+                        &exp.b1,
+                        moe.moe_ff,
+                        h,
+                    );
+                    push_linear(
+                        &mut tensors,
+                        &format!("layers.{l}.moe.experts.{e}.w2"),
+                        &exp.w2,
+                        &exp.b2,
+                        h,
+                        moe.moe_ff,
+                    );
                 }
             }
         }
-        push_actor_tensors(&mut tensors, &self.heads, self.hidden);
+        push_actor_tensors(&mut tensors, &self.heads, h);
         if !self.critic_w.is_empty() {
-            tensors.push((
-                "critic.weight".into(),
-                vec![self.hidden, 1],
-                transpose_2d(&self.critic_w, 1, self.hidden),
-            ));
-            tensors.push(("critic.bias".into(), vec![1], self.critic_b.clone()));
+            push_linear(&mut tensors, "critic", &self.critic_w, &self.critic_b, 1, h);
         }
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
-
-        let mut hdr = String::with_capacity(512);
-        let _ = write!(
-            hdr,
-            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{}\",\"n_heads\":\"{}\",\"layers\":\"{}\"",
-            self.obs_dim, self.hidden, self.n_heads, self.num_layers
+        let mut hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"n_heads\":\"{}\",\"layers\":\"{}\"",
+            self.obs_dim, self.n_heads, self.num_layers
         );
         push_input_schema(&mut hdr, input_schema);
         if self.moe_experts > 0 {

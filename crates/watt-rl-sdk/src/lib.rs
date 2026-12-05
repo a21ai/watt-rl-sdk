@@ -1,17 +1,4 @@
-//! `watt-rl-sdk`: the zero-dependency core of the Watt minimal interface.
-//!
-//! - [`event`]: `#[derive(watt::Event)]` schema, tokenizer (one fixed slot per event) and the
-//!   WT02 tape writer ([`tape`]).
-//! - [`mind`]: the one runtime (`Mind`), serving every outcome head through the `MinGRU`
-//!   [`MultiHeadPolicy`] and `DeltaNet` inference kernels.
-//! - [`env`](mod@env) + [`export_cabi_env!`]: simulators as native `watt-train ppo-cabi` cartridges
-//!   (the envs behind `ProjectSpec.simulator`).
-//! - [`meta_rank`]: the Watt ledger as run records and the Meta champion's shadow ranking of
-//!   planner candidates (Mission Control's `/plan`).
-//! - [`schema`] (`watt-train-schema`): spec, outcomes, scoring, planner, wire types, lockbox.
-//!
-//! Training, evaluation, promotion and planning run once, in Watt (`watt-train` + Mission
-//! Control). Zero external dependencies and `#![forbid(unsafe_code)]` are permanent invariants.
+//! `watt-rl-sdk`: zero-dependency, `#![forbid(unsafe_code)]` core of the Watt minimal interface.
 
 #![forbid(unsafe_code)]
 
@@ -52,29 +39,13 @@ pub use runtime::{RuntimePolicy, RuntimeState};
 pub use tape::{
     record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardWriter,
 };
-/// The shared schema crate (spec, outcomes, scoring, planner, wire types, lockbox).
 pub use watt_train_schema as schema;
-/// The Watt control-plane wire contract (shared with Mission Control).
 pub use watt_train_schema::control as wire;
 pub use watt_train_schema::hash::fnv1a_64;
 pub use watt_train_schema::lockbox::lockbox_version_id;
-/// The meta-optimizer and planner (`/plan`, `Job::sweep`), shared with Mission Control.
 pub use watt_train_schema::meta as planner;
 
-/// Export a safe [`CartridgeEnv`] implementation as a native `watt-train ppo-cabi` `cdylib`
-/// cartridge with zero `unsafe extern "C"` boilerplate (`v0.9.5`).
-///
-/// - `export_cabi_env!(MyWorld);` exports `watt_env_create`, `watt_env_free`, `watt_env_reset`,
-///   and `watt_env_step`.
-/// - `export_cabi_env!(my_prefix, MyWorld);` exports `{my_prefix}_create`, `{my_prefix}_free`,
-///   `{my_prefix}_reset`, and `{my_prefix}_step`.
-/// - `v0.9.6` multi-action: `export_cabi_env!(multi MyWorld);` /
-///   `export_cabi_env!(multi my_prefix, MyWorld);` export a [`CartridgeMultiEnv`] (one `i32`
-///   per action head) through [`export_watt_ppo_cabi_multi!`], the blessed multi-action path.
-/// - `v0.9.6` extra constructors: `export_cabi_env!(my_easy, MyWorld, MyWorld::easy);` (and
-///   `export_cabi_env!(multi my_hard, MyWorld, MyWorld::hard);`) export a variant built by any
-///   `fn(seed: u64, param0: i32) -> MyWorld`, so one type can ship several cartridges under
-///   distinct prefixes. Implement `step_ext` to report truncation separately from termination.
+/// Export a safe [`CartridgeEnv`] or [`CartridgeMultiEnv`] as a `watt-train ppo-cabi` `cdylib`.
 #[macro_export]
 macro_rules! export_cabi_env {
     (multi $prefix:ident, $env_ty:ty, $ctor:expr $(,)?) => {
@@ -98,11 +69,7 @@ macro_rules! export_cabi_env {
         );
     };
     (multi $prefix:ident, $env_ty:ty $(,)?) => {
-        $crate::export_cabi_env!(
-            multi $prefix,
-            $env_ty,
-            <$env_ty as $crate::CartridgeMultiEnv>::create
-        );
+        $crate::export_cabi_env!(multi $prefix, $env_ty, <$env_ty as $crate::CartridgeMultiEnv>::create);
     };
     (multi $env_ty:ty $(,)?) => {
         $crate::export_cabi_env!(multi watt_env, $env_ty);
@@ -111,33 +78,11 @@ macro_rules! export_cabi_env {
         $crate::export_cabi_env!(watt_env, $env_ty);
     };
     ($prefix:ident, $env_ty:ty $(,)?) => {
-        $crate::export_cabi_env!(
-            $prefix,
-            $env_ty,
-            <$env_ty as $crate::CartridgeEnv>::create
-        );
+        $crate::export_cabi_env!($prefix, $env_ty, <$env_ty as $crate::CartridgeEnv>::create);
     };
 }
 
-/// Export the 4 native `watt-train ppo-cabi` symbols (`{prefix}_create`, `{prefix}_free`,
-/// `{prefix}_reset`, `{prefix}_step`) for a discrete-action [`Env`] implementation.
-///
-/// Matches `watt-train`'s `crates/train/src/ppo_cabi.rs` ABI bit-for-bit:
-/// ```ignore
-/// extern "C" fn {prefix}_create(seed: u64, param0: i32) -> *mut c_void;
-/// extern "C" fn {prefix}_free(env: *mut c_void);
-/// extern "C" fn {prefix}_reset(env: *mut c_void, obs_out: *mut f32);
-/// extern "C" fn {prefix}_step(env: *mut c_void, actions: *const i32, obs_out: *mut f32, reward_out: *mut f32, done_out: *mut u8);
-/// ```
-///
-/// Zero external dependencies and zero per-step heap allocations. Multiple invocations with
-/// distinct prefixes can coexist in the same `cdylib` crate without symbol collisions.
-///
-/// The `factory_fn` signature is `fn(seed: u64, param0: i32) -> EnvType`.
-///
-/// Note: Because `extern "C"` FFI entry points dereference raw pointers supplied by
-/// `watt-train`, crates invoking this macro should use `#![deny(unsafe_code)]` (not `forbid`)
-/// at the crate root; the macro scopes `#[allow(unsafe_code)]` strictly to the generated C-ABI shims.
+/// Export `{prefix}_{create,free,reset,step}` C-ABI shims for a discrete [`Env`].
 #[macro_export]
 macro_rules! export_watt_ppo_cabi {
     ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
@@ -171,13 +116,11 @@ macro_rules! export_watt_ppo_cabi {
                 let num_heads = ($heads_fn)(&env);
                 assert!(
                     num_heads >= 1,
-                    "export_watt_ppo_cabi_multi! requires num_action_heads >= 1, got {}",
-                    num_heads
+                    "export_watt_ppo_cabi_multi! requires num_action_heads >= 1, got {num_heads}"
                 );
-                let rng = $crate::Rng::from_seed(seed);
                 ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattPpoCabiHandle {
                     env,
-                    rng,
+                    rng: $crate::Rng::from_seed(seed),
                     obs_dim,
                     num_heads,
                 })) as *mut ::core::ffi::c_void
@@ -187,9 +130,7 @@ macro_rules! export_watt_ppo_cabi {
             #[export_name = concat!(stringify!($prefix), "_free")]
             pub unsafe extern "C" fn __watt_ppo_cabi_free(handle: *mut ::core::ffi::c_void) {
                 if !handle.is_null() {
-                    drop(::std::boxed::Box::from_raw(
-                        handle as *mut __WattPpoCabiHandle,
-                    ));
+                    drop(::std::boxed::Box::from_raw(handle as *mut __WattPpoCabiHandle));
                 }
             }
 
@@ -240,13 +181,7 @@ macro_rules! export_watt_ppo_cabi {
     };
 }
 
-/// Export the 4 native `watt-train ppo-cabi` symbols (`{prefix}_create`, `{prefix}_free`,
-/// `{prefix}_reset`, `{prefix}_step`) for a MultiDiscrete [`MultiActionEnv`] implementation
-/// (e.g. `watt-train ppo-cabi --act-sizes 2,2,2,2`).
-///
-/// Matches `watt-train`'s `crates/train/src/ppo_cabi.rs` ABI bit-for-bit, borrowing `actions`
-/// zero-copy as `&[i32]` of length `MultiActionEnv::num_action_heads(&env)` with **zero per-step
-/// heap allocations** and no head-count cap.
+/// Export `{prefix}_{create,free,reset,step}` C-ABI shims for a [`MultiActionEnv`].
 #[macro_export]
 macro_rules! export_watt_ppo_cabi_multi {
     ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {

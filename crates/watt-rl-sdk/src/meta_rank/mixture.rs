@@ -1,35 +1,17 @@
-//! A sweep whose slots two policies fill, with conditional-on-chooser IPS propensities
-//! ([`mixture_sweep`]).
-//!
-//! The sweep has `K` slots ([`SweepBudget::max_jobs`]). Meta takes `k_m` iid draws from its
-//! act ([`Proposer::draw`]); duplicate configs train once, each Meta pick recording its own
-//! exact draw propensity and per-knob propensities. The heuristic fills the remaining
-//! `K − |M|` slots via [`select_logged`] over the planned candidates not already picked by Meta,
-//! each heuristic pick recording its exact [`select_logged`] propensity conditional on the
-//! remaining pool.
-//!
-//! When the planner is Meta but its act cannot be read ([`ProposeError`]), Meta's `k_m` slots
-//! come back as failed slots ([`MixtureSweep::failed`]), never filled by the heuristic: the
-//! heuristic draws its own `K − k_m` slots via [`select_logged`].
+//! Mixed Meta + heuristic sweep with conditional-on-chooser IPS propensities ([`mixture_sweep`]).
 
-#[cfg(doc)]
-use super::KNOBS;
 use super::{same_config, ProposeError, Proposer};
 use crate::rng::Rng;
 use watt_train_schema::control::ReasonClass;
 use watt_train_schema::meta::{select_logged, CandidateScore, PlannedJob, SweepBudget};
 
-/// Who placed a sweep's config (`LedgerRow::chooser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chooser {
-    /// The Meta champion's act ([`Proposer`]).
     Meta,
-    /// The heuristic planner's Thompson draw.
     Heuristic,
 }
 
 impl Chooser {
-    /// The `LedgerRow::chooser` value: `meta` or `heuristic`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -39,63 +21,38 @@ impl Chooser {
     }
 }
 
-/// One trained config of a [`mixture_sweep`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixturePick {
-    /// The job; [`PlannedJob::propensity`] is the chooser's exact logging propensity
-    /// (`LedgerRow::propensity`). A Meta pick's job is the proposal decoded onto the base, named
-    /// `<base>-m<i>`, with an unscored [`CandidateScore`] (NaN: heuristic predictions do not apply).
     pub job: PlannedJob,
     pub chooser: Chooser,
-    /// Per knob in [`KNOBS`] order, Meta's conditional factor propensities (`LedgerRow::propensities`).
-    /// `None` for heuristic picks (which log their candidate set instead).
     pub propensities: Option<Vec<f64>>,
 }
 
-/// A Meta slot of a [`mixture_sweep`] that has no config: [`Proposer::new`] failed. Mission
-/// Control ledgers it as a `failed` experiment row (`chooser` = `meta`, `reason`,
-/// `reason_class`), so a sweep whose Meta could not propose is a recorded failure per slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedSlot {
-    /// The Meta slot, `0..k_m`.
     pub slot: usize,
-    /// The [`ProposeError`] as text (`LedgerRow::reason`).
     pub reason: String,
-    /// [`ProposeError::class`] (`LedgerRow::reason_class`).
     pub class: ReasonClass,
 }
 
-/// What [`mixture_sweep`] trains and any failed Meta slots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixtureSweep {
-    /// Meta's distinct draws in draw order, then the heuristic's picks in `planned` order.
     pub picks: Vec<MixturePick>,
-    /// Meta's slots when its act could not be read, in slot order; empty otherwise.
     pub failed: Vec<FailedSlot>,
 }
 
-fn heuristic_pick(job: PlannedJob) -> MixturePick {
-    MixturePick {
-        job,
-        chooser: Chooser::Heuristic,
-        propensities: None,
-    }
+fn heuristic_picks(planned: &[PlannedJob], budget: SweepBudget) -> Vec<MixturePick> {
+    select_logged(planned, budget)
+        .into_iter()
+        .map(|job| MixturePick {
+            job,
+            chooser: Chooser::Heuristic,
+            propensities: None,
+        })
+        .collect()
 }
 
-fn unscored() -> CandidateScore {
-    CandidateScore {
-        index: 0,
-        p_beat: f64::NAN,
-        expected_elo_gain: f64::NAN,
-        gpu_minutes: f64::NAN,
-        score: f64::NAN,
-        evidence: 0.0,
-        prior_weight: None,
-    }
-}
-
-/// Plan a sweep of `budget.max_jobs` slots with conditional-on-chooser IPS propensities
-/// (see the module docs).
+/// Plan a sweep of `budget.max_jobs` slots mixing Meta draws and heuristic picks.
 #[must_use]
 pub fn mixture_sweep(
     meta: Option<(Result<&Proposer<'_>, &ProposeError>, usize)>,
@@ -107,16 +64,15 @@ pub fn mixture_sweep(
     match meta {
         Some((Err(e), k_m)) => {
             let k_m = k_m.min(k);
-            let own = SweepBudget {
-                max_jobs: k - k_m,
-                ..budget
-            };
             let (reason, class) = (e.to_string(), e.class());
             MixtureSweep {
-                picks: select_logged(planned, own)
-                    .into_iter()
-                    .map(heuristic_pick)
-                    .collect(),
+                picks: heuristic_picks(
+                    planned,
+                    SweepBudget {
+                        max_jobs: k - k_m,
+                        ..budget
+                    },
+                ),
                 failed: (0..k_m)
                     .map(|slot| FailedSlot {
                         slot,
@@ -127,20 +83,16 @@ pub fn mixture_sweep(
             }
         }
         None | Some((Ok(_), 0)) => MixtureSweep {
-            picks: select_logged(planned, budget)
-                .into_iter()
-                .map(heuristic_pick)
-                .collect(),
+            picks: heuristic_picks(planned, budget),
             failed: Vec::new(),
         },
         Some((Ok(proposer), k_m)) => {
-            let k_m = k_m.min(k);
-            let mut picks: Vec<MixturePick> = Vec::with_capacity(k);
-            for _ in 0..k_m {
+            let mut picks = Vec::with_capacity(k);
+            for _ in 0..k_m.min(k) {
                 let prop = proposer.draw(rng);
                 if picks
                     .iter()
-                    .any(|p| same_config(&p.job.features, &prop.features))
+                    .any(|p: &MixturePick| same_config(&p.job.features, &prop.features))
                 {
                     continue;
                 }
@@ -150,7 +102,15 @@ pub fn mixture_sweep(
                     job: PlannedJob {
                         job,
                         features: prop.features,
-                        score: unscored(),
+                        score: CandidateScore {
+                            index: 0,
+                            p_beat: f64::NAN,
+                            expected_elo_gain: f64::NAN,
+                            gpu_minutes: f64::NAN,
+                            score: f64::NAN,
+                            evidence: 0.0,
+                            prior_weight: None,
+                        },
                         propensity: Some(prop.propensity),
                     },
                     chooser: Chooser::Meta,
@@ -159,7 +119,7 @@ pub fn mixture_sweep(
             }
             let slots = k.saturating_sub(picks.len());
             if slots > 0 {
-                let remaining: Vec<PlannedJob> = planned
+                let remaining: Vec<_> = planned
                     .iter()
                     .filter(|j| {
                         !picks
@@ -168,15 +128,13 @@ pub fn mixture_sweep(
                     })
                     .cloned()
                     .collect();
-                let own = SweepBudget {
-                    max_jobs: slots,
-                    ..budget
-                };
-                picks.extend(
-                    select_logged(&remaining, own)
-                        .into_iter()
-                        .map(heuristic_pick),
-                );
+                picks.extend(heuristic_picks(
+                    &remaining,
+                    SweepBudget {
+                        max_jobs: slots,
+                        ..budget
+                    },
+                ));
             }
             MixtureSweep {
                 picks,

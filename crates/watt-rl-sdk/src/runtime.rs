@@ -1,12 +1,9 @@
-//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` and `DeltaNet` safetensors): one
-//! interface the `Mind` serves through, so an architecture change is a champion swap with
-//! **0 heap allocations** on inference.
+//! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` / `DeltaNet` safetensors, `0` allocs on step).
 
 use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
-use crate::multihead::MultiHeadPolicy;
+use crate::multihead::{DecisionHead, MultiHeadPolicy};
 use crate::policy::{MinGruState, PolicyError};
 
-/// Architecture-agnostic reusable inference state (`0` heap allocations after creation).
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimeState {
@@ -15,7 +12,6 @@ pub enum RuntimeState {
 }
 
 impl RuntimeState {
-    /// Reset recurrent hidden state (`0` allocs).
     #[inline]
     pub fn reset(&mut self) {
         match self {
@@ -24,8 +20,6 @@ impl RuntimeState {
         }
     }
 
-    /// Copy `src`'s recurrent state into `self`, a state of the same policy (`0` allocs); a
-    /// variant mismatch resets `self` instead.
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
         match (self, src) {
@@ -36,8 +30,6 @@ impl RuntimeState {
     }
 }
 
-/// Architecture-agnostic policy runtime (`mingru` or `deltanet` safetensors) behind one
-/// uniform interface.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimePolicy {
@@ -45,36 +37,11 @@ pub enum RuntimePolicy {
     DeltaNet(DeltaNetPolicy),
 }
 
-/// The output width of head `head_idx` (`dim`, `None` = no such head among `heads`) when an
-/// `out_len` buffer holds it.
-fn head_dim(
-    dim: Option<usize>,
-    heads: usize,
-    head_idx: usize,
-    out_len: usize,
-) -> Result<usize, PolicyError> {
-    let dim = dim.ok_or_else(|| {
-        PolicyError::InvalidShape(format!(
-            "head_idx {head_idx} out of range (num_heads={heads})"
-        ))
-    })?;
-    if out_len < dim {
-        return Err(PolicyError::InvalidShape(format!(
-            "logits_out len {out_len} < head {head_idx} dim {dim}"
-        )));
-    }
-    Ok(dim)
-}
-
 impl RuntimePolicy {
-    /// Load a `watt-train` safetensors champion (`__metadata__.arch` `mingru` gives
-    /// [`Self::MultiHead`], `deltanet` [`Self::DeltaNet`]) and its embedded input schema
-    /// ([`watt_train_schema::export::INPUT_SCHEMA`]). `expected_in_dim != 0` also checks the
-    /// input width.
+    /// Load a `watt-train` safetensors champion (`mingru` or `deltanet`) and its embedded schema.
     ///
     /// # Errors
-    /// Not a `mingru`/`deltanet` safetensors file, no embedded `input_schema`, an invalid or
-    /// mis-sized schema, an input width other than `expected_in_dim`, or bad tensors.
+    /// Unsupported format, missing/invalid `input_schema`, width mismatch, or malformed tensors.
     pub fn from_bytes(
         bytes: &[u8],
         expected_in_dim: usize,
@@ -85,7 +52,6 @@ impl RuntimePolicy {
         Self::from_parsed(&h, blob, expected_in_dim)
     }
 
-    /// Parse from an already-split safetensors header and data blob.
     pub(crate) fn from_parsed(
         h: &crate::deltanet::ParsedHeader,
         blob: &[u8],
@@ -131,7 +97,6 @@ impl RuntimePolicy {
         Ok((policy, schema))
     }
 
-    /// Architecture family label (`"mingru"`, `"deltanet"`).
     #[inline]
     #[must_use]
     pub const fn arch_name(&self) -> &'static str {
@@ -141,7 +106,6 @@ impl RuntimePolicy {
         }
     }
 
-    /// Expected per-step or per-entity input width.
     #[inline]
     #[must_use]
     pub fn input_dim(&self) -> usize {
@@ -151,17 +115,12 @@ impl RuntimePolicy {
         }
     }
 
-    /// Primary output width (head 0 actions).
     #[inline]
     #[must_use]
     pub fn output_dim(&self) -> usize {
-        match self {
-            Self::MultiHead(p) => p.heads.first().map_or(0, |h| h.num_actions),
-            Self::DeltaNet(p) => p.heads.first().map_or(0, |h| h.num_actions),
-        }
+        self.heads().first().map_or(0, |h| h.num_actions)
     }
 
-    /// Allocate a reusable [`RuntimeState`].
     #[must_use]
     pub fn new_state(&self) -> RuntimeState {
         match self {
@@ -170,31 +129,27 @@ impl RuntimePolicy {
         }
     }
 
-    /// Number of output heads exposed by this policy.
     #[inline]
     #[must_use]
     pub fn num_heads(&self) -> usize {
         self.heads().len()
     }
 
-    /// Output heads exposed by this policy, in checkpoint order.
     #[inline]
     #[must_use]
-    pub fn heads(&self) -> &[crate::multihead::DecisionHead] {
+    pub fn heads(&self) -> &[DecisionHead] {
         match self {
             Self::MultiHead(p) => &p.heads,
             Self::DeltaNet(p) => &p.heads,
         }
     }
 
-    /// Output width for a specific head (`head_idx == 0` matches [`Self::output_dim`]).
     #[inline]
     #[must_use]
     pub fn head_output_dim(&self, head_idx: usize) -> Option<usize> {
         self.heads().get(head_idx).map(|h| h.num_actions)
     }
 
-    /// Trunk feature width `H` (the input width of every head).
     #[inline]
     #[must_use]
     pub const fn hidden(&self) -> usize {
@@ -204,8 +159,6 @@ impl RuntimePolicy {
         }
     }
 
-    /// The trunk features every head projects from after a step (`[H]`), `None` for a state
-    /// of the other architecture (`0` allocations).
     #[inline]
     #[must_use]
     pub fn features<'a>(&self, state: &'a RuntimeState) -> Option<&'a [f32]> {
@@ -216,52 +169,40 @@ impl RuntimePolicy {
         }
     }
 
-    /// Project logits/outputs for `head_idx` from the current recurrent `state` without advancing
-    /// the trunk (`0` heap allocations).
-    ///
-    /// Useful after a single [`Self::step_vector`] call when a multi-head evaluator needs to read
-    /// `head_idx > 0` without re-stepping the shared trunk or matching `RuntimePolicy::MultiHead`
-    /// / `RuntimePolicy::DeltaNet`.
+    /// Project logits/outputs for `head_idx` from current `state` (`0` allocations).
     pub fn head_logits(
         &self,
         head_idx: usize,
         state: &RuntimeState,
         logits_out: &mut [f32],
     ) -> Result<usize, PolicyError> {
-        match (self, state) {
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
-                let dim = head_dim(
-                    p.heads.get(head_idx).map(|h| h.num_actions),
-                    p.heads.len(),
-                    head_idx,
-                    logits_out.len(),
-                )?;
-                p.head_logits(head_idx, st, &mut logits_out[..dim]);
-                Ok(dim)
-            }
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                let dim = head_dim(
-                    p.heads.get(head_idx).map(|h| h.num_actions),
-                    p.heads.len(),
-                    head_idx,
-                    logits_out.len(),
-                )?;
-                p.head_logits(head_idx, st, &mut logits_out[..dim]);
-                Ok(dim)
-            }
-            _ => Err(PolicyError::InvalidShape(format!(
+        let Some(x) = self.features(state) else {
+            return Err(PolicyError::InvalidShape(format!(
                 "head_logits requires MultiHead/DeltaNet + matching state (got {})",
                 self.arch_name()
-            ))),
+            )));
+        };
+        let head = self.heads().get(head_idx).ok_or_else(|| {
+            PolicyError::InvalidShape(format!(
+                "head_idx {head_idx} out of range (num_heads={})",
+                self.num_heads()
+            ))
+        })?;
+        if logits_out.len() < head.num_actions {
+            return Err(PolicyError::InvalidShape(format!(
+                "logits_out len {} < head {head_idx} dim {}",
+                logits_out.len(),
+                head.num_actions
+            )));
         }
+        head.project(x, &mut logits_out[..head.num_actions]);
+        Ok(head.num_actions)
     }
 
-    /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
-    /// (`scratch` must hold the widest head): the event-token terms when the checkpoint has
-    /// them, plus `loops` (`MinGRU`). `0` heap allocations.
+    /// Advance `state` by one event and invoke `f(head_idx, head_output)` per head (`0` allocs).
     ///
     /// # Errors
-    /// A state of the wrong architecture or a too-small `scratch`.
+    /// State variant mismatch or too-small `scratch`.
     pub fn step_event<F: FnMut(usize, &[f32])>(
         &self,
         obs: &[f32],
@@ -271,12 +212,8 @@ impl RuntimePolicy {
         mut f: F,
     ) -> Result<(), PolicyError> {
         match (self, &mut *state) {
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                p.step_event(obs, ev, st);
-            }
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
-                p.step_event(obs, ev, st);
-            }
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_event(obs, ev, st),
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event(obs, ev, st),
             _ => {
                 return Err(PolicyError::InvalidShape(
                     "RuntimeState variant does not match RuntimePolicy architecture".into(),

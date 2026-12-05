@@ -1,41 +1,20 @@
-//! Universal zero-dependency, zero-allocation Event Tape (`CF_TAPE`) primitives.
-//!
-//! - [`TapeKey`]: 16-byte lexicographic key `[YYYYMMDD (8B ASCII) | seq u64 BE (8B)]`
-//!   (8-byte prefix bloom-filter friendly for single-day and date-range scans).
-//! - [`TapeRecord`] & [`TapeRecordRef`]: compact binary envelope with buffer-reusing
-//!   [`TapeRecord::encode_into`] (`0` allocs once warmed) and zero-copy borrowed
-//!   [`TapeRecordRef::decode`] (`0` allocs directly over RocksDB value slices).
+//! Zero-dependency, zero-allocation `WT02` event tape records and `WTS1` framed shards.
 
 use std::fmt;
 use std::io::{self, BufWriter, Write};
 
-/// Wire version of the universal `CF_TAPE` binary envelope.
 pub const TAPE_ENVELOPE_VERSION: u8 = 1;
-
-/// 4-byte magic prefix (`"WT02"`) of every `CF_TAPE` record.
 pub const TAPE_ENVELOPE_MAGIC: [u8; 4] = *b"WT02";
-
-/// 4-byte file header magic for canonical framed `WT02` daily shards (`"WTS1"`).
 pub const WT02_SHARD_MAGIC: [u8; 4] = *b"WTS1";
-/// Fixed 12-byte header size for a framed `WT02` daily shard (`WTS1 | ver:u16 | flags:u16 | rsv:u32`).
 pub const WT02_SHARD_HEADER_BYTES: usize = 12;
-
-/// Fixed 28-byte header size:
-/// `version(1) | kind(1) | flags(2) | ts_ms(8) | tenant_id(4) | stream_id(2) |
-///  n_feat(2) | n_act(2) | n_hidden(2) | reward(4)`.
 pub const TAPE_HEADER_BYTES: usize = 28;
 
-/// Semantic kind of a universal `CF_TAPE` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RecordKind {
-    /// Raw business / sensor / market event (POS order, camera tick, CRM event, tick).
     Event = 0,
-    /// Closed-loop policy decision (`obs`, `actions`, optional `h_t`, shadow/live flag).
     Decision = 1,
-    /// Realized delayed or immediate reward + terminal flag.
     Reward = 2,
-    /// Persisted `MinGruState` (`h_t`) recurrent checkpoint.
     Checkpoint = 3,
 }
 
@@ -53,39 +32,23 @@ impl RecordKind {
     }
 }
 
-/// Bitflags carried in `TapeRecord::flags`.
 pub mod record_flags {
-    /// Bit 0: Episode terminated on this record (`done = true`).
     pub const DONE: u16 = 1 << 0;
-    /// Bit 1: Decision was executed in shadow mode (logged, not actuated).
     pub const SHADOW: u16 = 1 << 1;
-    /// Bit 2: Reward is realized (non-placeholder).
     pub const HAS_REWARD: u16 = 1 << 2;
-    /// Bit 3: Raw policy action was clamped/overridden by an operational safety floor.
     pub const CLAMPED: u16 = 1 << 3;
-    /// Bit 4: Record carries a trailing 8-byte little-endian `FeatureCodec::schema_hash()`.
     pub const HAS_SCHEMA_HASH: u16 = 1 << 4;
-    /// Bit 5: Record carries a trailing compact `int8` embedding (`scale:f32 | len:u16 | q:[i8; len]`).
     pub const HAS_EMB_I8: u16 = 1 << 5;
-    /// Bit 6: Record carries trailing live policy logits (`len:u16 | logits:[f32; len]`) for replay audits.
     pub const HAS_LOGITS: u16 = 1 << 6;
-    /// Bit 7: Record carries a trailing 8-byte little-endian `decision_seq: u64` for exact delayed-reward joins.
     pub const HAS_DECISION_SEQ: u16 = 1 << 7;
-    /// Bit 8: Record carries trailing native `f32` continuous targets (`len:u16 | targets:[f32; len]`)
-    /// for multi-head `HeadKind::Continuous` GPU MSE training in `watt-train` (`v0.9.0`).
     pub const HAS_CONT_TARGETS: u16 = 1 << 8;
-    /// Bit 10: Record carries a trailing 8-byte little-endian `group_id: u64` (the event's
-    /// `#[watt(group)]`: hierarchical memory + candidate sets), after every other trailer.
     pub const HAS_GROUP: u16 = 1 << 10;
-    /// Bit 11: Record belongs to the project-wide global stream (`tenant_id` is ignored).
     pub const GLOBAL: u16 = 1 << 11;
 }
 
-/// Errors decoding a universal `CF_TAPE` binary record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeError {
     Truncated,
-    /// The record does not start with [`TAPE_ENVELOPE_MAGIC`].
     BadMagic,
     UnsupportedVersion(u8),
     InvalidKind(u8),
@@ -108,13 +71,11 @@ impl std::error::Error for TapeError {}
 
 #[inline(always)]
 fn write_le<T: Copy>(dst: &mut [u8], src: &[T], le: fn(T) -> [u8; 4]) {
-    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
         *chunk = le(v);
     }
 }
 
-/// Zero-allocation canonical `WT02` record builder (`v0.9.0`), unifying all optional trailing
-/// fields (`schema_hash`, `emb_i8`, `logits`, `decision_seq`) behind one stack-allocated struct.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeRecordBuilder<'a> {
     pub kind: RecordKind,
@@ -130,9 +91,15 @@ pub struct TapeRecordBuilder<'a> {
     pub logits: &'a [f32],
     pub decision_seq: Option<u64>,
     pub cont_targets: &'a [f32],
-    /// `#[watt(group)]` id (`HAS_GROUP`).
     pub group_id: Option<u64>,
     pub reward: f32,
+}
+
+macro_rules! builder_setters {
+    ($(($method:ident, $field:ident: $ty:ty)),* $(,)?; $(($omethod:ident, $ofield:ident: $oty:ty)),* $(,)?) => {
+        $(#[inline] #[must_use] pub const fn $method(mut self, v: $ty) -> Self { self.$field = v; self })*
+        $(#[inline] #[must_use] pub const fn $omethod(mut self, v: $oty) -> Self { self.$ofield = Some(v); self })*
+    };
 }
 
 impl<'a> TapeRecordBuilder<'a> {
@@ -158,40 +125,20 @@ impl<'a> TapeRecordBuilder<'a> {
         }
     }
 
-    #[inline]
-    #[must_use]
-    pub const fn flags(mut self, flags: u16) -> Self {
-        self.flags = flags;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn tenant(mut self, tenant_id: u32) -> Self {
-        self.tenant_id = tenant_id;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn stream(mut self, stream_id: u16) -> Self {
-        self.stream_id = stream_id;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn schema_hash(mut self, schema_hash: u64) -> Self {
-        self.schema_hash = schema_hash;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn features(mut self, features: &'a [f32]) -> Self {
-        self.features = features;
-        self
-    }
+    builder_setters!(
+        (flags, flags: u16),
+        (tenant, tenant_id: u32),
+        (stream, stream_id: u16),
+        (schema_hash, schema_hash: u64),
+        (features, features: &'a [f32]),
+        (actions, actions: &'a [i32]),
+        (hidden, hidden: &'a [f32]),
+        (logits, logits: &'a [f32]),
+        (cont_targets, cont_targets: &'a [f32]),
+        (reward, reward: f32);
+        (decision_seq, decision_seq: u64),
+        (group, group_id: u64),
+    );
 
     #[inline]
     #[must_use]
@@ -200,104 +147,45 @@ impl<'a> TapeRecordBuilder<'a> {
         self
     }
 
-    #[inline]
-    #[must_use]
-    pub const fn actions(mut self, actions: &'a [i32]) -> Self {
-        self.actions = actions;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn hidden(mut self, hidden: &'a [f32]) -> Self {
-        self.hidden = hidden;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn logits(mut self, logits: &'a [f32]) -> Self {
-        self.logits = logits;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn decision_seq(mut self, seq: u64) -> Self {
-        self.decision_seq = Some(seq);
-        self
-    }
-
-    /// Attach native `f32` continuous regression targets (`HAS_CONT_TARGETS`).
-    #[inline]
-    #[must_use]
-    pub const fn cont_targets(mut self, targets: &'a [f32]) -> Self {
-        self.cont_targets = targets;
-        self
-    }
-
-    /// Attach the event's group id (`HAS_GROUP`).
-    #[inline]
-    #[must_use]
-    pub const fn group(mut self, group_id: u64) -> Self {
-        self.group_id = Some(group_id);
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn reward(mut self, reward: f32) -> Self {
-        self.reward = reward;
-        self
-    }
-
-    /// Encode directly into `buf` with `0` heap allocations once `buf` has capacity.
+    /// Encode directly into `buf` (`0` allocations once warmed).
     #[inline]
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), TapeError> {
-        let nf = u16::try_from(self.features.len()).map_err(|_| TapeError::LengthOverflow)?;
-        let na = u16::try_from(self.actions.len()).map_err(|_| TapeError::LengthOverflow)?;
-        let nh = u16::try_from(self.hidden.len()).map_err(|_| TapeError::LengthOverflow)?;
-        let nl = u16::try_from(self.logits.len()).map_err(|_| TapeError::LengthOverflow)?;
-        let nc = u16::try_from(self.cont_targets.len()).map_err(|_| TapeError::LengthOverflow)?;
-        let emb_len = match self.emb_i8 {
-            Some((_, q)) => Some(u16::try_from(q.len()).map_err(|_| TapeError::LengthOverflow)?),
-            None => None,
-        };
-        let has_schema = self.schema_hash != 0;
-        let has_logits = !self.logits.is_empty();
-        let has_seq = self.decision_seq.is_some();
-        let has_cont = !self.cont_targets.is_empty();
-        // The trailer flags are the builder's to set: the caller's are cleared, then derived.
-        let trailers = [
+        let len16 = |n: usize| u16::try_from(n).map_err(|_| TapeError::LengthOverflow);
+        let (nf, na, nh) = (
+            len16(self.features.len())?,
+            len16(self.actions.len())?,
+            len16(self.hidden.len())?,
+        );
+        let (nl, nc) = (len16(self.logits.len())?, len16(self.cont_targets.len())?);
+        let emb_len = self.emb_i8.map(|(_, q)| len16(q.len())).transpose()?;
+        let (has_schema, has_logits, has_cont) = (
+            self.schema_hash != 0,
+            !self.logits.is_empty(),
+            !self.cont_targets.is_empty(),
+        );
+        let flags = [
             (has_schema, record_flags::HAS_SCHEMA_HASH),
             (emb_len.is_some(), record_flags::HAS_EMB_I8),
             (has_logits, record_flags::HAS_LOGITS),
-            (has_seq, record_flags::HAS_DECISION_SEQ),
+            (self.decision_seq.is_some(), record_flags::HAS_DECISION_SEQ),
             (has_cont, record_flags::HAS_CONT_TARGETS),
             (self.group_id.is_some(), record_flags::HAS_GROUP),
-        ];
-        let flags = trailers.iter().fold(
+        ]
+        .iter()
+        .fold(
             self.flags,
-            |f, &(on, bit)| {
-                if on {
-                    f | bit
-                } else {
-                    f & !bit
-                }
-            },
+            |f, &(on, bit)| if on { f | bit } else { f & !bit },
         );
-        let emb_bytes = emb_len.map_or(0, |l| 6 + l as usize);
-        let trailer = |v: &[f32]| if v.is_empty() { 0 } else { 2 + v.len() * 4 };
-        let (logits_bytes, cont_bytes) = (trailer(self.logits), trailer(self.cont_targets));
+        let f32_trailer = |v: &[f32]| if v.is_empty() { 0 } else { 2 + v.len() * 4 };
         let total = 4
             + TAPE_HEADER_BYTES
             + (self.features.len() + self.actions.len() + self.hidden.len()) * 4
-            + if has_schema { 8 } else { 0 }
-            + emb_bytes
-            + logits_bytes
-            + if has_seq { 8 } else { 0 }
-            + cont_bytes
-            + if self.group_id.is_some() { 8 } else { 0 };
+            + usize::from(has_schema) * 8
+            + emb_len.map_or(0, |l| 6 + usize::from(l))
+            + f32_trailer(self.logits)
+            + usize::from(self.decision_seq.is_some()) * 8
+            + f32_trailer(self.cont_targets)
+            + usize::from(self.group_id.is_some()) * 8;
         buf.resize(total, 0);
         buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
         buf[4] = TAPE_ENVELOPE_VERSION;
@@ -325,7 +213,7 @@ impl<'a> TapeRecordBuilder<'a> {
             buf[pos..pos + 4].copy_from_slice(&scale.to_le_bytes());
             buf[pos + 4..pos + 6].copy_from_slice(&qlen.to_le_bytes());
             pos += 6;
-            for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q.iter()) {
+            for (dst, &b) in buf[pos..pos + q.len()].iter_mut().zip(q) {
                 *dst = b as u8;
             }
             pos += q.len();
@@ -353,7 +241,6 @@ impl<'a> TapeRecordBuilder<'a> {
     }
 }
 
-/// A bounds-checked little-endian read position over a record (`0` allocations).
 struct Cursor<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -376,7 +263,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Zero-copy, zero-allocation borrowed view directly over a RocksDB `CF_TAPE` value slice.
 #[derive(Debug, Clone, Copy)]
 pub struct TapeRecordRef<'a> {
     pub kind: RecordKind,
@@ -396,9 +282,7 @@ pub struct TapeRecordRef<'a> {
 }
 
 impl<'a> TapeRecordRef<'a> {
-    /// Validate and decode a zero-copy borrowed view (`0` heap allocations).
-    ///
-    /// The record starts with [`TAPE_ENVELOPE_MAGIC`] ([`TapeError::BadMagic`] otherwise).
+    /// Validate and decode a zero-copy borrowed `WT02` record (`0` allocations).
     #[inline]
     pub fn decode(bytes: &'a [u8]) -> Result<Self, TapeError> {
         let bytes = match bytes.split_first_chunk::<4>() {
@@ -409,12 +293,11 @@ impl<'a> TapeRecordRef<'a> {
         if bytes.len() < TAPE_HEADER_BYTES {
             return Err(TapeError::Truncated);
         }
-        let ver = bytes[0];
-        if ver != TAPE_ENVELOPE_VERSION {
-            return Err(TapeError::UnsupportedVersion(ver));
+        if bytes[0] != TAPE_ENVELOPE_VERSION {
+            return Err(TapeError::UnsupportedVersion(bytes[0]));
         }
-        let mut c = Cursor { bytes, at: 2 };
         let kind = RecordKind::from_u8(bytes[1]).ok_or(TapeError::InvalidKind(bytes[1]))?;
+        let mut c = Cursor { bytes, at: 2 };
         let flags = u16::from_le_bytes(c.arr()?);
         let ts_ms = i64::from_le_bytes(c.arr()?);
         let tenant_id = u32::from_le_bytes(c.arr()?);
@@ -440,26 +323,21 @@ impl<'a> TapeRecordRef<'a> {
             (0.0, &bytes[0..0])
         };
         if has(record_flags::HAS_LOGITS) {
-            // The logits trailer (replay audits): not read here, skipped.
             let n = u16::from_le_bytes(c.arr()?);
             c.take(usize::from(n) * 4)?;
         }
-        let decision_seq = if has(record_flags::HAS_DECISION_SEQ) {
-            Some(u64::from_le_bytes(c.arr()?))
-        } else {
-            None
-        };
+        let decision_seq = has(record_flags::HAS_DECISION_SEQ)
+            .then(|| c.arr().map(u64::from_le_bytes))
+            .transpose()?;
         let cont_targets_bytes = if has(record_flags::HAS_CONT_TARGETS) {
             let n = u16::from_le_bytes(c.arr()?);
             c.take(usize::from(n) * 4)?
         } else {
             &bytes[0..0]
         };
-        let group_id = if has(record_flags::HAS_GROUP) {
-            Some(u64::from_le_bytes(c.arr()?))
-        } else {
-            None
-        };
+        let group_id = has(record_flags::HAS_GROUP)
+            .then(|| c.arr().map(u64::from_le_bytes))
+            .transpose()?;
         Ok(Self {
             kind,
             flags,
@@ -478,43 +356,31 @@ impl<'a> TapeRecordRef<'a> {
         })
     }
 
-    /// Embedded decision sequence ID (`Some(seq)` when `HAS_DECISION_SEQ` is set; `0` allocs).
     #[inline]
     #[must_use]
     pub const fn decision_seq(&self) -> Option<u64> {
         self.decision_seq
     }
-
-    /// The event's `#[watt(group)]` id (`Some` when `HAS_GROUP` is set).
     #[inline]
     #[must_use]
     pub const fn group_id(&self) -> Option<u64> {
         self.group_id
     }
-
-    /// `true` when the record is in the project-wide global stream (`GLOBAL`; ignore
-    /// `tenant_id`).
     #[inline]
     #[must_use]
     pub const fn is_global(&self) -> bool {
         (self.flags & record_flags::GLOBAL) != 0
     }
-
-    /// Number of native `f32` continuous regression targets carried in this `WT02` record (`0` if absent).
     #[inline]
     #[must_use]
     pub const fn num_cont_targets(&self) -> usize {
         self.cont_targets_bytes.len() / 4
     }
-
-    /// `FeatureCodec::schema_hash()` embedded in this `WT02` record (`0` if untagged).
     #[inline]
     #[must_use]
     pub const fn schema_hash(&self) -> u64 {
         self.schema_hash
     }
-
-    /// Zero-copy borrowed compact `int8` embedding `(scale, raw_q_bytes)` if present (`0` allocs).
     #[inline]
     #[must_use]
     pub const fn emb_i8_raw(&self) -> Option<(f32, &'a [u8])> {
@@ -524,32 +390,30 @@ impl<'a> TapeRecordRef<'a> {
             None
         }
     }
-
     #[inline]
     #[must_use]
     pub const fn num_actions(&self) -> usize {
         self.act_bytes.len() / 4
     }
 
-    /// Read feature `idx` with `0` allocations.
     #[inline]
     #[must_use]
     pub fn feature(&self, idx: usize) -> Option<f32> {
         let off = idx.checked_mul(4)?;
-        let b = self.feat_bytes.get(off..off + 4)?;
-        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Some(f32::from_le_bytes(
+            self.feat_bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
     }
 
-    /// Read action `idx` with `0` allocations.
     #[inline]
     #[must_use]
     pub fn action(&self, idx: usize) -> Option<i32> {
         let off = idx.checked_mul(4)?;
-        let b = self.act_bytes.get(off..off + 4)?;
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Some(i32::from_le_bytes(
+            self.act_bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
     }
 
-    /// Copy features into a pre-sized slice (`0` allocations).
     #[inline]
     pub fn copy_features_into(&self, dst: &mut [f32]) -> usize {
         let chunks = self.feat_bytes.as_chunks::<4>().0;
@@ -561,57 +425,15 @@ impl<'a> TapeRecordRef<'a> {
     }
 }
 
-/// Re-encode the `WT02` record `raw` into `out` with a new `stream_id` and feature slot,
-/// everything else (flags, actions, hidden state, reward and every trailer) byte for byte;
-/// `features` may be longer or shorter than the record's (`n_feat` follows it), the `WT02`
-/// magic prefix kept.
-///
-/// # Errors
-/// A malformed `raw`, or more than `u16::MAX` features.
-pub fn rewrite_record(
-    raw: &[u8],
-    stream_id: u16,
-    features: &[f32],
-    out: &mut Vec<u8>,
-) -> Result<(), TapeError> {
-    TapeRecordRef::decode(raw)?;
-    let pre = TAPE_ENVELOPE_MAGIC.len();
-    let nf = u16::try_from(features.len()).map_err(|_| TapeError::LengthOverflow)?;
-    let old_nf = usize::from(u16::from_le_bytes([raw[pre + 18], raw[pre + 19]]));
-    let end_feat = pre + TAPE_HEADER_BYTES + old_nf * 4;
-    out.clear();
-    out.reserve(raw.len() + features.len() * 4);
-    out.extend_from_slice(&raw[..pre + TAPE_HEADER_BYTES]);
-    out[pre + 16..pre + 18].copy_from_slice(&stream_id.to_le_bytes());
-    out[pre + 18..pre + 20].copy_from_slice(&nf.to_le_bytes());
-    for v in features {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.extend_from_slice(&raw[end_feat..]);
-    Ok(())
-}
-
-/// Canonical length-prefixed framed `WT02` daily shard writer (`0` per-record heap allocs).
-///
-/// Wire format (`WTS1`):
-/// - 12-byte file header: `b"WTS1" | version:u16(1) | flags:u16(0) | reserved:u32(0)`
-/// - Repeated frames: `len:u32 LE | payload:[u8; len]` where `payload` is a canonical `WT02`
-///   record carrying `(stream_id, schema_hash)` + `obs` + optional raw `int8` `emb` + `act`/`rew`/`done`.
-///
-/// Works identically for RocksDB `CF_TAPE` → R2 daily upload → GPU training →
-/// training with zero format conversion and zero double-uploads.
 pub struct Wt02ShardWriter<W: Write> {
     writer: BufWriter<W>,
 }
 
 impl<W: Write> Wt02ShardWriter<W> {
-    /// Create a new framed `WTS1` shard writer and immediately emit the 12-byte shard header.
     pub fn new(writer: W) -> io::Result<Self> {
         Self::with_header(writer, true)
     }
 
-    /// Create a framed `WTS1` shard writer, emitting the 12-byte header only when `write_header`
-    /// is `true` (pass `false` when appending to an existing non-empty daily `.wt02` shard).
     pub fn with_header(writer: W, write_header: bool) -> io::Result<Self> {
         let mut bw = BufWriter::with_capacity(64 * 1024, writer);
         if write_header {
@@ -623,23 +445,19 @@ impl<W: Write> Wt02ShardWriter<W> {
         Ok(Self { writer: bw })
     }
 
-    /// Flush buffered bytes without consuming the writer.
     #[inline]
     pub fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
 
-    /// Append one pre-encoded `WT02` record slice verbatim (`0` allocations).
     #[inline]
     pub fn write_raw_record(&mut self, wt02_bytes: &[u8]) -> io::Result<()> {
         let len = u32::try_from(wt02_bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wt02 frame > u32::MAX"))?;
         self.writer.write_all(&len.to_le_bytes())?;
-        self.writer.write_all(wt02_bytes)?;
-        Ok(())
+        self.writer.write_all(wt02_bytes)
     }
 
-    /// Flush buffered bytes and return the underlying writer.
     pub fn finish(mut self) -> io::Result<W> {
         self.writer.flush()?;
         self.writer
@@ -648,7 +466,6 @@ impl<W: Write> Wt02ShardWriter<W> {
     }
 }
 
-/// Zero-copy, zero-allocation slice/mmap reader for canonical `WTS1` framed `WT02` shards.
 #[derive(Debug, Clone)]
 pub struct Wt02ShardReader<'a> {
     data: &'a [u8],
@@ -656,7 +473,6 @@ pub struct Wt02ShardReader<'a> {
 }
 
 impl<'a> Wt02ShardReader<'a> {
-    /// Validate the 12-byte `WTS1` header and return a zero-copy reader (`0` allocs).
     #[inline]
     pub fn new(bytes: &'a [u8]) -> Result<Self, TapeError> {
         if bytes.len() < WT02_SHARD_HEADER_BYTES || bytes[0..4] != WT02_SHARD_MAGIC {
@@ -672,7 +488,6 @@ impl<'a> Wt02ShardReader<'a> {
         })
     }
 
-    /// Return the next raw `WT02` record slice without copying (`0` allocs).
     #[inline]
     pub fn next_raw(&mut self) -> Option<Result<&'a [u8], TapeError>> {
         if self.pos >= self.data.len() {
@@ -683,12 +498,10 @@ impl<'a> Wt02ShardReader<'a> {
             at: self.pos,
         };
         let r = c.arr().and_then(|n| c.take(u32::from_le_bytes(n) as usize));
-        // A truncated record ends the shard.
         self.pos = if r.is_ok() { c.at } else { self.data.len() };
         Some(r)
     }
 
-    /// Decode the next framed `WT02` record as a zero-copy [`TapeRecordRef`] (`0` allocs).
     #[inline]
     pub fn next_record(&mut self) -> Option<Result<TapeRecordRef<'a>, TapeError>> {
         self.next_raw()
@@ -698,7 +511,6 @@ impl<'a> Wt02ShardReader<'a> {
 
 impl<'a> Iterator for Wt02ShardReader<'a> {
     type Item = Result<TapeRecordRef<'a>, TapeError>;
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.next_record()
@@ -708,52 +520,6 @@ impl<'a> Iterator for Wt02ShardReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rewrite_record_changes_kind_and_slot_and_keeps_every_trailer() {
-        let mut buf = Vec::new();
-        let emb = [1i8, -2, 3];
-        TapeRecordBuilder::new(RecordKind::Decision, 42)
-            .flags(record_flags::GLOBAL)
-            .tenant(7)
-            .stream(3)
-            .schema_hash(0xabcd)
-            .features(&[1.0, 2.0])
-            .actions(&[4, 5])
-            .emb_i8(0.5, &emb)
-            .group(9)
-            .reward(1.5)
-            .encode_into(&mut buf)
-            .unwrap();
-        let mut out = Vec::new();
-        assert_eq!(
-            TapeRecordRef::decode(&buf[4..]).err(),
-            Some(TapeError::BadMagic)
-        );
-        for feats in [&[8.0f32, 9.0, 10.0][..], &[8.0][..]] {
-            let src = &buf[..];
-            rewrite_record(src, 1, feats, &mut out).unwrap();
-            assert!(out.starts_with(&TAPE_ENVELOPE_MAGIC));
-            let (a, b) = (
-                TapeRecordRef::decode(src).unwrap(),
-                TapeRecordRef::decode(&out).unwrap(),
-            );
-            assert_eq!(b.stream_id, 1);
-            assert!(b.feature(feats.len()).is_none() && b.feature(feats.len() - 1).is_some());
-            assert_eq!(b.feature(0), Some(8.0));
-            assert_eq!(
-                (b.kind, b.flags, b.ts_ms, b.tenant_id),
-                (a.kind, a.flags, 42, 7)
-            );
-            assert_eq!(
-                (b.action(1), b.reward, b.group_id()),
-                (Some(5), 1.5, Some(9))
-            );
-            assert_eq!(b.schema_hash(), 0xabcd);
-            assert_eq!(b.emb_i8_raw(), a.emb_i8_raw());
-        }
-        assert!(rewrite_record(&buf[..10], 0, &[], &mut out).is_err());
-    }
 
     #[test]
     fn group_and_global_round_trip_and_old_records_stay_readable() {

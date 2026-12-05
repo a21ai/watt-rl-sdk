@@ -1,24 +1,18 @@
-//! Optional head extensions of a champion export ([`watt_train_schema::export`]): quantile
-//! levels, action-conditioned Q + V, and calibration temperature. Read once at
-//! load; a checkpoint without them yields all-`None` extensions.
+//! Optional head extensions (`quantiles.*`, `q.*`, `v.*`, `temperature.*`).
 
 use watt_train_schema::export as key;
 
-use crate::deltanet::{read_f32_tensor, transpose_2d, ParsedHeader};
+use crate::deltanet::{read_f32_tensor, read_linear, ParsedHeader};
 use crate::multihead::DecisionHead;
 use crate::policy::PolicyError;
 
-/// How raw quantile outputs become non-crossing quantiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Monotone {
-    /// Sort ascending ([`key::MONOTONE_SORT`]).
     Sort,
-    /// `q_0 = r_0`, `q_i = q_{i-1} + softplus(r_i)` ([`key::MONOTONE_CUMSOFTPLUS`]).
     CumSoftplus,
 }
 
 impl Monotone {
-    /// Write the monotone transform of `raw` into `out` (same length, `0` allocations).
     #[inline]
     pub fn apply(self, raw: &[f32], out: &mut [f32]) {
         match self {
@@ -29,7 +23,11 @@ impl Monotone {
             Self::CumSoftplus => {
                 let mut acc = 0.0f32;
                 for (i, (o, &r)) in out.iter_mut().zip(raw).enumerate() {
-                    acc = if i == 0 { r } else { acc + softplus(r) };
+                    acc = if i == 0 {
+                        r
+                    } else {
+                        acc + r.max(0.0) + (-r.abs()).exp().ln_1p()
+                    };
                     *o = acc;
                 }
             }
@@ -37,14 +35,6 @@ impl Monotone {
     }
 }
 
-/// `softplus(x) = max(x, 0) + ln(1 + exp(-|x|))` (overflow-free).
-#[inline]
-#[must_use]
-pub fn softplus(x: f32) -> f32 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
-}
-
-/// The extensions one head carries in an export.
 #[derive(Debug, Clone, Default)]
 pub struct HeadExt {
     pub temperature: Option<f32>,
@@ -53,11 +43,6 @@ pub struct HeadExt {
     pub v: Option<DecisionHead>,
 }
 
-/// Read every head's extensions from an already-split safetensors header and data blob
-/// (`widths[k]` = head `k`'s actor width).
-///
-/// # Errors
-/// A malformed extension (bad shape, unknown value, non-positive temperature).
 pub fn parse(
     parsed: &ParsedHeader,
     blob: &[u8],
@@ -67,17 +52,10 @@ pub fn parse(
     let mut out = vec![HeadExt::default(); widths.len()];
     let t = &parsed.tensors;
     let bad = |k: usize, m: String| PolicyError::InvalidShape(format!("head {k}: {m}"));
-    let linear = |k: usize, w: &str, b: &str, n: usize| -> Result<DecisionHead, PolicyError> {
-        let raw = read_f32_tensor(t, blob, w, &[hidden, n])?;
-        let bias = read_f32_tensor(t, blob, b, &[n])?;
-        DecisionHead::new(
-            w.to_string(),
-            n,
-            hidden,
-            transpose_2d(&raw, hidden, n),
-            bias,
-        )
-        .map_err(|e| bad(k, e.to_string()))
+    let linear = |k: usize, prefix: &str, n: usize| -> Result<DecisionHead, PolicyError> {
+        let (w, b) = read_linear(t, blob, prefix, hidden, n)?;
+        DecisionHead::new(format!("{prefix}.weight"), n, hidden, w, b)
+            .map_err(|e| bad(k, e.to_string()))
     };
     for (k, (e, &width)) in out.iter_mut().zip(widths).enumerate() {
         let tk = key::temperature(k);
@@ -106,10 +84,10 @@ pub fn parse(
             e.quantiles = Some((levels, mono));
         }
         if t.contains_key(&key::q_weight(k)) {
-            e.q = Some(linear(k, &key::q_weight(k), &key::q_bias(k), width)?);
+            e.q = Some(linear(k, &format!("q.{k}"), width)?);
         }
         if t.contains_key(&key::v_weight(k)) {
-            e.v = Some(linear(k, &key::v_weight(k), &key::v_bias(k), 1)?);
+            e.v = Some(linear(k, &format!("v.{k}"), 1)?);
         }
     }
     Ok(out)
