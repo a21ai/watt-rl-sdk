@@ -291,15 +291,129 @@ fn beat_is_every_judged_row_over_the_incumbent() {
         [
             (0, Some(0.6)),
             (1, Some(0.75)),
+            // `both` is one run: one verdict (its first held row's score), one Beat.
             (4, Some(0.8)),
-            (4, Some(0.75)),
-            (4, None),
-            (4, Some(0.0)),
             (6, Some(0.4)),
             (9, Some(0.8)),
         ],
         "{verdicts:?}"
     );
+}
+
+/// One run per job: a job's rows (one per capability) share one `RunStarted`, its completion
+/// is one job-level verdict (`Promoted` > `Held` > `Rejected` > `Evaluated` > `RunFailed`)
+/// with the job's summed chained Elo, and every head labels the whole job; a packed job's
+/// candidates are separate runs whose windows each keep their own verdict, though they share
+/// their rows' timestamp.
+#[test]
+fn one_run_per_job() {
+    use watt_rl_sdk::planner::outcomes_from_rows;
+    use watt_rl_sdk::wire::{Direction, LedgerKind, Verdict};
+    let row = |job: &str, cap: &str, t: i64, v: Verdict, score: f64, elo: Option<f64>| {
+        let mut r = LedgerRow::new(LedgerKind::Experiment, "p", "M", cap);
+        (r.ts_ms, r.job_id, r.verdict) = (1_000 + t, Some(job.to_string()), Some(v));
+        (r.score, r.incumbent_score) = (Some(score), Some(0.7));
+        r.direction = Some(Direction::HigherIsBetter);
+        r.intelligence_elo = elo;
+        r.experiment_seq = u64::try_from(t).ok();
+        // A backfilled arch label: `outcomes_from_rows` reads it as the job's config.
+        r.arch = Some("mingru-h128-l4".into());
+        r
+    };
+    let mut x = row("packed", "a", 30, Verdict::Held, 0.8, None);
+    x.candidate = Some("x".into());
+    let mut y = row("packed", "a", 30, Verdict::Held, 0.9, None);
+    y.candidate = Some("y".into());
+    let mut rows = vec![
+        // First promotions: chained gain 0.
+        row("j0", "a", 0, Verdict::Promoted, 0.8, Some(1000.0)),
+        row("j0", "b", 0, Verdict::Promoted, 0.8, Some(1000.0)),
+        // Head `b` lands later and loses: the job holds no beat, but `a` promoted (+10).
+        row("j1", "a", 10, Verdict::Promoted, 0.8, Some(1010.0)),
+        row("j1", "b", 12, Verdict::Rejected, 0.6, Some(990.0)),
+        // Both heads win, neither promotes: Held, beats.
+        row("j2", "a", 20, Verdict::Rejected, 0.75, None),
+        row("j2", "b", 20, Verdict::Held, 0.75, None),
+        x,
+        y,
+        row("j4", "a", 40, Verdict::Failed, 0.0, None),
+        row("j4", "b", 40, Verdict::Failed, 0.0, None),
+        row("j5", "a", 50, Verdict::Rejected, 0.6, None),
+    ];
+    rows[9].score = None;
+    rows[8].score = None;
+    let ev = runs(&rows);
+    let started: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::RunStarted).collect();
+    assert_eq!(
+        started.len(),
+        7,
+        "one RunStarted per job (and per candidate)"
+    );
+    assert!(ev.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms), "monotonic");
+    let kinds: Vec<Kind> = ev.iter().map(|e| e.kind).collect();
+    use Kind::{Beat, Held, Promoted, Rejected, RunFailed, RunStarted as S};
+    assert_eq!(
+        kinds,
+        [
+            S, Promoted, Beat, S, Promoted, S, Held, Beat, S, Held, Beat, S, Held, Beat, S,
+            RunFailed, S, Rejected
+        ]
+    );
+    // The completion is at the job's last row; the next candidate starts at its sibling's
+    // verdict (not 1 ms before it), so the sibling's window keeps its verdict.
+    let ts: Vec<i64> = ev.iter().map(|e| e.ts_ms - 1_000).collect();
+    assert_eq!(
+        ts,
+        [-1, 0, 0, 9, 12, 19, 20, 20, 29, 30, 30, 30, 30, 30, 39, 40, 49, 50]
+    );
+    // elo_delta: the job's chained Elo, summed over its rows like `outcomes_from_rows`.
+    let outcomes = outcomes_from_rows(&rows);
+    for e in ev.iter().filter(|e| e.kind == Promoted) {
+        let job = if e.ts_ms == 1_000 { "j0" } else { "j1" };
+        let o = outcomes.iter().find(|o| o.run_id == job).unwrap();
+        assert_eq!(e.elo_delta, Some(o.elo_delta), "{job}");
+    }
+    assert_eq!(ev[4].elo_delta, Some(10.0));
+    assert_eq!((ev[4].score, ev[6].score), (Some(0.8), Some(0.75)));
+    // Labels: per job (the spec of the same project over the synthetic ledger).
+    let dir = tmp("per_job");
+    let (spec, _) = per_run(&runs(&synthetic())).build_local(&dir).unwrap();
+    let labels = watt::labels(&spec, &ev, ev[ev.len() - 1].ts_ms).unwrap();
+    let [(_, heads)] = &labels[..] else {
+        panic!("one model")
+    };
+    let at_started = |h: &HeadLabels| -> Vec<Option<f32>> {
+        let HeadLabels::Outcome(l) = h else {
+            panic!("outcome head")
+        };
+        kinds
+            .iter()
+            .zip(l)
+            .filter(|(k, _)| **k == S)
+            .map(|(_, l)| *l)
+            .collect()
+    };
+    let last_open = None; // j5: no later run, no Beat: its window is still open.
+    assert_eq!(
+        at_started(&heads[0]),
+        [
+            Some(1.0),
+            Some(0.0),
+            Some(1.0),
+            Some(1.0),
+            Some(1.0),
+            Some(0.0),
+            last_open
+        ]
+    );
+    // The encoded slot rounds 10 to 10.000001.
+    let gain: Vec<Option<f32>> = at_started(&heads[1])
+        .iter()
+        .map(|g| g.map(|g| (g * 1e3).round() / 1e3))
+        .collect();
+    let zero = Some(0.0);
+    assert_eq!(gain, [zero, Some(10.0), zero, zero, zero, zero, None]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

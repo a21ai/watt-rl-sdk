@@ -2,15 +2,25 @@
 //! candidates ([`meta_scores`], [`ranker`]), for callers without the `watt` facade (Mission
 //! Control).
 //!
-//! A ledger row has one row per finished job, so it becomes a `RunStarted` record (the config,
-//! the decision point) 1 ms before its verdict record. Every `RunStarted` also carries the
-//! heuristic planner's prediction for its config (`heuristic_p_beat`, `heuristic_elo`:
-//! [`rank_candidates`] over the outcomes of strictly earlier rows), the live path a Meta model
-//! must beat, and the planner's logged `propensity`.
+//! A finished job has one ledger row per capability (each judged head; a packed job's
+//! candidates are separate runs by [`run_key`] `<job>#<candidate>`: separate models), and
+//! is one run: one `RunStarted` record (the config, the decision point) 1 ms before its first
+//! row, then its completion: one job-level verdict record and, when the job beat the
+//! incumbent, a `Beat` ([`records`] has the rules). One run per row would end every row's
+//! outcome window at its sibling row's `RunStarted`, so only a job's last row would see the
+//! job's verdict, `Beat` and Elo. Every `RunStarted` also carries the heuristic planner's
+//! prediction for its config (`heuristic_p_beat`, `heuristic_elo`: [`rank_candidates`] over
+//! the outcomes of rows strictly before the job), the live path a Meta model must beat, and
+//! the planner's logged `propensity`.
 //!
 //! A run whose job beat the incumbent on its lockbox (every judged, non-tied row's margin
-//! over the rescored incumbent, else the baseline, is positive) also gets a `Beat` record
-//! at its verdict's timestamp, right after the verdict: the `beats_incumbent` head's event.
+//! over the rescored incumbent, else the baseline, is positive) gets its `Beat` record at its
+//! verdict's timestamp, right after the verdict: the `beats_incumbent` head's event.
+//!
+//! Known limitation: `heuristic_p_beat` is the heuristic's `p_beat` from [`rank_candidates`],
+//! which is P(live promotion) (its history's `beat` is a live promotion), not P(beat the
+//! incumbent on the lockbox). As the `beats_incumbent` live path it is a deliberately strict
+//! baseline: it under-predicts beats (a held job can beat the incumbent without promoting).
 //!
 //! [`RunRecord`] is plain data: categories are names from [`KINDS`], [`ARCHS`], [`MODES`],
 //! [`HARDWARE`] and [`NEXT_CONFIGS`]. The facade's `watt::ledger::Run` (a derived event with
@@ -83,7 +93,8 @@ pub struct RunRecord {
     pub moe_experts: Option<u32>,
     pub attn_every: Option<u32>,
     /// The heuristic planner's `p_beat` for this run's config, from strictly earlier rows
-    /// (the `beats_incumbent` head's live path).
+    /// (the `beats_incumbent` head's live path; P(live promotion), so a strict baseline for
+    /// beats: see the module docs).
     pub heuristic_p_beat: Option<f64>,
     /// The heuristic's expected gain `p_beat · E[gain | beat]` (the `elo_gain` head's live
     /// path), from strictly earlier rows.
@@ -248,11 +259,59 @@ fn beats(jobs: &HashMap<String, bool>, r: &LedgerRun<'_>) -> bool {
     jobs.get(&key).copied().unwrap_or(false)
 }
 
-/// Ledger rows (any order) as records in stream order.
+/// A row's verdict as a kind of [`KINDS`].
+fn row_kind(row: &LedgerRow) -> &'static str {
+    match row.verdict {
+        Some(Verdict::Failed) => "RunFailed",
+        v => v
+            .and_then(|v| pick(KINDS, v.as_str()))
+            .unwrap_or("Evaluated"),
+    }
+}
+
+/// The job-level verdict kinds, strongest first: a job is `Promoted` when any of its rows
+/// promoted, else `Held` when any held, else `Rejected` when any was rejected, else
+/// `Evaluated` (scored without a promotion attempt, or a verdict with no kind of its own),
+/// else `RunFailed` (every row failed).
+const JOB_KINDS: &[&str] = &["Promoted", "Held", "Rejected", "Evaluated", "RunFailed"];
+
+/// The rank of a row kind in [`JOB_KINDS`] (lower is stronger).
+fn strength(kind: &str) -> usize {
+    JOB_KINDS
+        .iter()
+        .position(|k| *k == kind)
+        .unwrap_or(JOB_KINDS.len())
+}
+
+/// Ledger rows (any order) as records in stream order: one run per job ([`run_key`], per
+/// model; a row without a job key is its own job, and a packed job's candidates are separate
+/// runs: separate models).
+///
+/// A job has one row per capability (each judged head) but is one decision: one `RunStarted`
+/// 1 ms before its first row, with the config of its first row that has a parseable job (else
+/// its first row), the first logged `propensity` and `hardware`, and the job's `gpu_minutes`
+/// (the max over its rows, as [`outcomes_from_rows`]). Its completion follows at its last
+/// row's timestamp: one verdict record of the job-level kind ([`JOB_KINDS`]: `Promoted` if any
+/// row promoted, else `Held`, else `Rejected`, else `Evaluated`, else `RunFailed`) carrying the
+/// `score` of the first row with that verdict, and, when `Promoted`, `elo_delta` = the job's
+/// chained Elo gain summed over its rows (exactly [`outcomes_from_rows`]' per-job
+/// `elo_delta`); then `Beat` when the job beat the incumbent. So every outcome window (until
+/// the model's next `RunStarted`) holds its whole job's verdict, instead of only the job's
+/// last row seeing it.
 ///
 /// The heuristic fields are causal: each run's come from [`outcomes_from_rows`] over the rows
-/// strictly before it (all kinds, so corrections count only once they happened), minus rows
-/// of its own job. One pass over the history per distinct timestamp: O(n · history).
+/// strictly before its job's first row (all kinds, so corrections count only once they
+/// happened), minus rows of its own job. One pass over the history per distinct timestamp:
+/// O(n · history).
+///
+/// Runs are emitted in the order of their first rows, and each model's stream is monotonic in
+/// time: a run's `RunStarted` is at its first row − 1, or at the model's last emitted
+/// timestamp when that is later, and its completion at its last row, or its `RunStarted` when
+/// that is later. Without the clamp, runs of one model that overlap in time (a packed job's
+/// candidates share their rows' timestamp) would put a later run's `RunStarted` before an
+/// earlier run's verdict in time, and an `until` window, which also stops at the stop event's
+/// timestamp, would drop that verdict. Overlapping runs are still sequential in the stream:
+/// a later candidate's decision point follows its sibling's verdict.
 #[must_use]
 pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
     records_of(rows, None)
@@ -262,26 +321,51 @@ pub fn records(rows: &[LedgerRow]) -> Vec<RunRecord> {
 fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
     let mut all = rows.to_vec();
     all.sort_by_key(|r| r.ts_ms);
-    let mut out = Vec::with_capacity(rows.len() * 2);
-    let mut history: (usize, Vec<ExperimentOutcome>) = (0, outcomes_from_rows(&[]));
     let runs = ledger_runs(rows);
-    let jobs = job_beats(&runs);
-    for r in &runs {
+    let beat_jobs = job_beats(&runs);
+    // Each job's rows (indices into `runs`, time order), jobs in first-row order.
+    let mut jobs: Vec<Vec<usize>> = Vec::new();
+    let mut index: HashMap<(&str, String), usize> = HashMap::with_capacity(runs.len());
+    for (i, r) in runs.iter().enumerate() {
         if model.is_some_and(|m| m != r.model) {
             continue;
         }
-        let (f, row) = (&r.features, r.row);
-        let before = all.partition_point(|x| x.ts_ms < row.ts_ms);
+        let key = run_key(r.row);
+        if key.is_empty() {
+            jobs.push(vec![i]);
+            continue;
+        }
+        match index.entry((r.model.as_str(), key)) {
+            std::collections::hash_map::Entry::Occupied(e) => jobs[*e.get()].push(i),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(jobs.len());
+                jobs.push(vec![i]);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(jobs.len() * 3);
+    // Each model's last emitted timestamp.
+    let mut cursor: HashMap<&str, i64> = HashMap::new();
+    let mut history: (usize, Vec<ExperimentOutcome>) = (0, outcomes_from_rows(&[]));
+    for job in &jobs {
+        let first = &runs[job[0]];
+        let lead = job
+            .iter()
+            .map(|&i| &runs[i])
+            .find(|r| !r.features.mode.is_empty())
+            .unwrap_or(first);
+        let last = &runs[job[job.len() - 1]];
+        let before = all.partition_point(|x| x.ts_ms < first.row.ts_ms);
         if before != history.0 {
             history = (before, outcomes_from_rows(&all[..before]));
         }
-        let job = run_key(row);
+        let key = run_key(first.row);
         let mine: Vec<ExperimentOutcome>;
-        let hist = if !job.is_empty() && history.1.iter().any(|o| o.run_id == job) {
+        let hist = if !key.is_empty() && history.1.iter().any(|o| o.run_id == key) {
             mine = history
                 .1
                 .iter()
-                .filter(|o| o.run_id != job)
+                .filter(|o| o.run_id != key)
                 .cloned()
                 .collect();
             &mine
@@ -289,44 +373,49 @@ fn records_of(rows: &[LedgerRow], model: Option<&str>) -> Vec<RunRecord> {
             &history.1
         };
         // Score the config as the planner sees it: the job, else the backfilled arch label.
-        let label = f
+        let label = lead
+            .features
             .mode
             .is_empty()
-            .then(|| ConfigFeatures::from_arch_label(row.arch.as_deref()?, row.rows))
+            .then(|| ConfigFeatures::from_arch_label(lead.row.arch.as_deref()?, lead.row.rows))
             .flatten();
-        let (p_beat, elo) = heuristic(hist, label.as_ref().unwrap_or(f));
+        let (p_beat, elo) = heuristic(hist, label.as_ref().unwrap_or(&lead.features));
+        let rows_of = || job.iter().map(|&i| runs[i].row);
+        let at = cursor.entry(first.model.as_str()).or_insert(i64::MIN);
+        let start_ts = (first.row.ts_ms - 1).max(*at);
+        let done_ts = last.row.ts_ms.max(start_ts);
+        *at = done_ts;
+        let gpu_minutes = rows_of().filter_map(|r| r.gpu_minutes).reduce(f64::max);
         let started = RunRecord {
-            gpu_minutes: row.gpu_minutes,
-            hardware: row
-                .hardware
-                .as_deref()
+            gpu_minutes,
+            hardware: rows_of()
+                .find_map(|r| r.hardware.as_deref())
                 .and_then(|h| pick(HARDWARE, h))
                 .unwrap_or(OTHER),
             heuristic_p_beat: Some(p_beat).filter(|v| v.is_finite()),
             heuristic_elo: Some(elo).filter(|v| v.is_finite()),
-            propensity: row.propensity,
-            ..RunRecord::started(&r.model, row.ts_ms - 1, f, r.prev.as_ref())
+            propensity: rows_of().find_map(|r| r.propensity),
+            ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
         };
-        let kind = match row.verdict {
-            Some(Verdict::Failed) => "RunFailed",
-            v => v
-                .and_then(|v| pick(KINDS, v.as_str()))
-                .unwrap_or("Evaluated"),
-        };
-        let elo_delta = (kind == "Promoted").then_some(r.elo_gain);
-        let per_min = elo_delta.map(|g| g / row.gpu_minutes.unwrap_or(1.0).max(1.0));
+        let decider = rows_of()
+            .min_by_key(|r| strength(row_kind(r)))
+            .unwrap_or(first.row);
+        let kind = row_kind(decider);
+        let elo_delta =
+            (kind == "Promoted").then(|| job.iter().map(|&i| runs[i].elo_gain).sum::<f64>());
+        let per_min = elo_delta.map(|g| g / gpu_minutes.unwrap_or(1.0).max(1.0));
         let done = RunRecord {
-            ts_ms: row.ts_ms,
+            ts_ms: done_ts,
             kind,
             elo_delta,
             elo_per_gpu_min: per_min,
-            score: row.score,
+            score: decider.score,
             next: None,
             ..started.clone()
         };
         // The margin is only known once the job is scored: at the verdict, never earlier. It
         // adds no Elo (`elo_gain` sums `elo_delta` over the window).
-        let beat = beats(&jobs, r).then(|| RunRecord {
+        let beat = beats(&beat_jobs, first).then(|| RunRecord {
             kind: "Beat",
             elo_delta: None,
             elo_per_gpu_min: None,

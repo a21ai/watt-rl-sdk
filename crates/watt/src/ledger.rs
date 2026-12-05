@@ -1,11 +1,12 @@
 //! The Watt ledger as an event stream (a built-in data source): every training run of every
-//! model is an event of that model (`<project>/<model>`). A ledger row has one row per finished
-//! job, so it becomes a `RunStarted` (the config, the decision point) 1 ms before its verdict.
+//! model is an event of that model (`<project>/<model>`). A finished job (one ledger row per
+//! capability; a packed job's candidates are separate runs) is one run: one `RunStarted` (the
+//! config, the decision point) 1 ms before its first row, then one job-level verdict.
 //! `watt-meta` and any project that learns from training runs declare outcomes over it.
 //!
 //! Every `RunStarted` also carries the heuristic planner's prediction for its config
-//! (`heuristic_p_beat`, `heuristic_elo`: `rank_candidates` over the outcomes of strictly
-//! earlier rows), the live path a Meta model must beat, and the planner's logged `propensity`.
+//! (`heuristic_p_beat`, `heuristic_elo`: `rank_candidates` over the outcomes of rows strictly
+//! before the job), the live path a Meta model must beat, and the planner's logged `propensity`.
 //! A run whose job beat the incumbent also gets a [`Kind::Beat`] event right after its verdict.
 //!
 //! The conversion and the Meta shadow ranking live in [`watt_rl_sdk::meta_rank`] (so Mission
