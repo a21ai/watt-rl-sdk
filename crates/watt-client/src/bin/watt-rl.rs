@@ -2285,7 +2285,18 @@ fn audit(args: &[String]) -> Result<String, String> {
             .as_deref()
             .map_or_else(String::new, |c| format!("?candidate={c}"));
         get(&format!("/v1/train/jobs/{job}/disagreements{q}")).map_err(|e| {
-            if e.contains(": HTTP 404") {
+            // A packed job without a candidate: Mission Control lists them (HTTP 400).
+            let listed = e.find("\"candidates\"").and_then(|i| {
+                let rest = &e[i..];
+                let (a, b) = (rest.find('[')?, rest.find(']')?);
+                Some(rest[a + 1..b].replace('"', "").replace(',', ", "))
+            });
+            if let Some(list) = listed.filter(|_| cand.is_none()) {
+                format!(
+                    "job {job} is packed: pick a candidate with --candidate NAME \
+                     (or its run id `<run>#<candidate>`): {list}"
+                )
+            } else if e.contains(": HTTP 404") {
                 format!(
                     "job {job}{}: no disagreements artifact (jobs before 2026-12-04 predate it; \
                      a packed job's are per candidate: pass its run id `<job>#<candidate>` or \
@@ -2312,6 +2323,16 @@ fn audit(args: &[String]) -> Result<String, String> {
         let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
         String::from_utf8(store.get_bytes(art)?)
             .map_err(|_| "disagreements artifact is not UTF-8")?
+    };
+    // A packed candidate's artifact may come back as its reference (`job_eval-<c>.json`'s
+    // field): fetch and sha256-verify it from R2, as `--eval` does.
+    let body = match watt_rl_sdk::wire::ArtifactRef::from_json(&body) {
+        Ok(art) => {
+            let store = watt_client::ContentStore::new(watt_client::R2Config::from_env()?);
+            String::from_utf8(store.get_bytes(&art)?)
+                .map_err(|_| "disagreements artifact is not UTF-8")?
+        }
+        Err(_) => body,
     };
     let doc = JobDisagreements::from_json(&body).map_err(|e| format!("disagreements: {e}"))?;
     let mut out = format!("{{\"job_id\":{},\"heads\":[", js(&doc.job_id));

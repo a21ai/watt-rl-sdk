@@ -1318,6 +1318,42 @@ mod plan {
     }
 
     #[test]
+    fn a_sixteen_slot_sweep_selects_distinct_configs_and_packs() {
+        use crate::meta::{pack, select_logged, trains_as, SweepBudget};
+        let d = dataset();
+        let base = base_job(&d, None);
+        let plan = plan_with(&base, &[], Some(&d), PlanInputs::default());
+        let budget = SweepBudget {
+            max_jobs: 16,
+            gpu_minutes: f64::INFINITY,
+            min_p_beat: 0.0,
+            ..SweepBudget::default()
+        };
+        let picked = select_logged(&plan, budget);
+        assert_eq!(
+            picked.len(),
+            plan.len().min(16),
+            "every distinct config up to 16"
+        );
+        for (i, a) in picked.iter().enumerate() {
+            for b in &picked[i + 1..] {
+                assert!(
+                    !trains_as(&a.job, &b.job),
+                    "{} = {}",
+                    a.job.name,
+                    b.job.name
+                );
+            }
+        }
+        let refs: Vec<&_> = picked.iter().collect();
+        assert!(
+            picked.len() < 2 || pack(&refs).is_some(),
+            "{} candidates pack",
+            picked.len()
+        );
+    }
+
+    #[test]
     fn plan_never_builds_the_same_job_twice() {
         let d = dataset();
         let base = base_job(&d, Some(50_000));

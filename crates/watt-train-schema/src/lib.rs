@@ -350,7 +350,7 @@ impl TrainGpuPreference {
 
 /// Most candidates one packed job trains ([`Wt02TrainConfig::candidates`]): bounds the job's
 /// wall time and its artifact list.
-pub const MAX_PACKED_CANDIDATES: usize = 8;
+pub const MAX_PACKED_CANDIDATES: usize = 16;
 
 /// The file Mission Control writes [`Wt02TrainConfig::candidates`] to (a JSON array) and
 /// passes as `watt-train train-wt02 --candidates <file>`.
