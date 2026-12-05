@@ -3,13 +3,13 @@
 
 use std::path::PathBuf;
 
-use watt::ledger::{runs, synthetic, Arch, Hardware, Kind, NextConfig, Run};
+use watt::ledger::{runs, synthetic, Arch, Hardware, Kind, PickArch, Run};
 use watt::{ms, occurs, value, HeadLabels, Project};
 use watt_rl_sdk::wire::{parse_ledger_rows, LedgerRow};
 
 /// A project over training runs: one window per run (until its own `RunEnded`).
 fn per_run(runs: &[Run]) -> Project<&[Run]> {
-    use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    use PickArch::{Auto, DeltaNet, MinGru};
     Project::new("runs-test", "Runs")
         .events(runs)
         .outcome(
@@ -30,8 +30,8 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
         .act(
             "next_config",
             Kind::RunStarted,
-            "next",
-            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            "pick_arch",
+            &[MinGru, DeltaNet, Auto],
             value("elo_per_gpu_min").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")
@@ -49,7 +49,6 @@ fn tmp(name: &str) -> PathBuf {
 
 #[test]
 fn ledger_to_events() {
-    use NextConfig::{Bigger, SameMoreEpochs, Smaller};
     let rows = parse_ledger_rows(&ledger_json(&synthetic())).unwrap();
     let ev = runs(&rows);
     // In the synthetic ledger exactly the promoted runs score above the incumbent.
@@ -116,10 +115,7 @@ fn ledger_to_events() {
             ),
             (None, None, None, None, None, None)
         );
-        assert_eq!(
-            (p.arch, p.sim, p.next, p.gpu_minutes),
-            (Arch::Other, false, None, None)
-        );
+        assert_eq!((p.arch, p.sim, p.gpu_minutes), (Arch::Other, false, None));
         assert_eq!((p.heuristic_p_beats, p.heuristic_margin), (None, None));
         assert_eq!((p.pick_hidden, p.pick_lr), (s.pick_hidden, s.pick_lr));
         assert!(p.pick_hidden.is_some());
@@ -129,9 +125,11 @@ fn ledger_to_events() {
             (&s.node, s.context.clone(), s.hardware)
         );
     }
-    for next in [Bigger, Smaller, SameMoreEpochs] {
-        assert!(started.iter().any(|e| e.next == Some(next)), "{next:?}");
-    }
+    // The config reaches the model raw (its knobs and `pick_<knob>` bins), never as a derived
+    // change from the previous run: `Run` has no such field.
+    let mut hidden: Vec<_> = started.iter().filter_map(|e| e.pick_hidden).collect();
+    hidden.dedup();
+    assert!(hidden.len() > 1, "{hidden:?}");
     let promoted: Vec<&Run> = ev.iter().filter(|e| e.kind == Kind::Promoted).collect();
     assert!(!promoted.is_empty());
     // Chained Intelligence-Elo: each model's first promotion gains 0, every later one > 0.
@@ -1066,6 +1064,9 @@ fn meta_scores_rank_candidates_with_a_champion() {
 /// Re-pinned again (from fnv 0x5c05_153a_a3cf_f60d over 42 scores) by `plan_grid` planning the
 /// halting arm on a `mingru` base too (it trains as DeltaNet with loops 2, `REQUIRES`): one more
 /// candidate per model, the first four scores unchanged.
+/// Re-pinned again (from first bits 13_834_487_068_371_189_760.., fnv 0x4ef7_4211_3bc5_40af) by
+/// removing `next` from `Run` (5 input slots fewer, so a new champion from `synthetic_champion`;
+/// this test project's menu act moved to `pick_arch`, the factored act's arch bins).
 #[test]
 fn meta_scores_are_bit_identical_to_the_facade_ones() {
     use watt_rl_sdk::planner::{outcomes_from_rows, plan_with, PlanInputs, Ranker};
@@ -1086,13 +1087,13 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(
         &bits[..4],
         [
-            13_834_487_068_371_189_760,
-            13_835_159_713_399_963_648,
-            13_837_834_217_989_341_184,
-            13_839_133_745_170_350_080
+            13_830_565_383_125_336_064,
+            13_833_459_591_934_902_272,
+            13_835_308_396_577_816_576,
+            13_839_032_116_580_450_304
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0x4ef7_4211_3bc5_40af);
+    assert_eq!(fnv_bits(FNV, bits), 0xfbc4_fc89_9bc5_40af);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -1136,18 +1137,16 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     assert_eq!(Arch::VARIANTS, meta_rank::ARCHS);
     assert_eq!(watt::ledger::Mode::VARIANTS, meta_rank::MODES);
     assert_eq!(Hardware::VARIANTS, meta_rank::HARDWARE);
-    assert_eq!(NextConfig::VARIANTS, meta_rank::NEXT_CONFIGS);
-    // Candidate records (no history fields, every change kind) on top of the ledger's.
+    // Candidate records (no history fields, several hidden bins) on top of the ledger's.
     let mut all: Vec<RunRecord> = recs.clone();
-    let prev = recs[0].features();
     for c in grid() {
-        let mut r = RunRecord::started("p-a/Alpha#shadow0", 1, &c, Some(&prev));
+        let mut r = RunRecord::started("p-a/Alpha#shadow0", 1, &c);
         r.heuristic_p_beat = Some(0.25);
         all.push(RunRecord::proposed(&r));
         all.push(r);
     }
     let mut seen_kinds = vec![false; Kind::VARIANTS.len()];
-    let mut seen_next = vec![false; NextConfig::VARIANTS.len()];
+    let mut seen_hidden = vec![false; watt::ledger::PickHidden::VARIANTS.len()];
     for r in &all {
         let d = r.event(&spec.events).unwrap();
         let run = Run::from(r);
@@ -1163,8 +1162,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             (run.entity(), run.ts_ms(), run.kind())
         );
         seen_kinds[usize::from(run.kind())] = true;
-        if let Some(n) = run.next {
-            seen_next[usize::from(n.index())] = true;
+        if let Some(n) = run.pick_hidden {
+            seen_hidden[usize::from(n.index())] = true;
         }
     }
     let kinds: Vec<_> = Kind::VARIANTS.iter().zip(&seen_kinds).collect();
@@ -1176,8 +1175,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         "{kinds:?}"
     );
     assert!(
-        seen_next.iter().filter(|s| **s).count() >= 2,
-        "{seen_next:?}"
+        seen_hidden.iter().filter(|s| **s).count() >= 2,
+        "{seen_hidden:?}"
     );
     // runs() pinned: slots, entities, timestamps and kinds (re-pinned when elo_delta moved to
     // chained intelligence-Elo units, the heuristic's units; then for the 27 appended `Beat`
@@ -1214,7 +1213,13 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
     // (1533, 0xddcc_8fc2_7c00_2fff), (1533, 0xdbf1_124b_22c7_22b1), (1533, 0x7e01_7290_4a60_49cf),
     // (1413, 0xa5cd_02b3_bce4_226d), (1413, 0xa4e5_648e_cc4a_90a9 / 0x9d97_f2c7_2fb1_93bd /
     // 0x7b01_af78_6535_40f9), (1293, 0x7ded_bc9e_5def_1705) and (267, 0x2bac_4298_935e_7ce9),
-    // in order. What each drop recovers is unchanged.
+    // in order. What each drop recovers is unchanged. Then by removing `next` (the hand-derived
+    // change from the model's previous run, 5 category slots after `propensity`, not at the
+    // tail), so every pin below moved: from (1533, 0xded8_4fa8_a948_e3c0),
+    // (1533, 0x5375_80dc_2ff6_5342), (1533, 0x1195_56c4_2c73_ed30), (1413, 0x3f86_499f_458b_9308),
+    // (1413, 0x715c_ee6c_e9b1_2242 / 0xedd8_40a9_c69d_2fd0 / 0x44de_087d_d777_7bba),
+    // (1293, 0x42b1_e7bc_b497_c0be) and (267, 0xe838_fd90_ac96_0e2a), in order. What each drop
+    // recovers is unchanged.
     let pin = |ev: &[Run], drop: usize| {
         ev.iter().fold(FNV, |h, e| {
             let mut s = vec![0f32; Run::OBS_DIM];
@@ -1224,12 +1229,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0xded8_4fa8_a948_e3c0));
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0x1c64_d685_13a8_b300));
     let ev_p = ACT_TEACHER_SLOTS;
-    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0x5375_80dc_2ff6_5342));
+    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0xf37d_62de_b2f6_27ae));
     assert_eq!(
         (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1533, 0x1195_56c4_2c73_ed30)
+        (1533, 0xe3c1_6d9d_3598_96d0)
     );
     let ev: Vec<Run> = ev
         .iter()
@@ -1238,12 +1243,12 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1413, 0x3f86_499f_458b_9308)
+        (1413, 0x6fb9_1c6a_d890_b804)
     );
     let old_pins = [
-        0x715c_ee6c_e9b1_2242,
-        0xedd8_40a9_c69d_2fd0,
-        0x44de_087d_d777_7bba,
+        0xd46b_4fd8_d72e_30ca,
+        0xe939_9c33_d511_3efc,
+        0xad60_5506_2e05_c032,
     ];
     for (drop, old) in (ev_p + PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
         assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
@@ -1259,7 +1264,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             unended(&ev).len(),
             pin(&unended(&ev), ev_p + PICK_SLOTS + PICK_P_SLOTS + 2)
         ),
-        (1293, 0x42b1_e7bc_b497_c0be)
+        (1293, 0x7c45_d230_23b0_ea28)
     );
     let mut flat = rows.clone();
     flat.iter_mut().for_each(|r| r.curve.clear());
@@ -1269,7 +1274,7 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
         .collect();
     assert_eq!(
         (old.len(), pin(&old, ev_p + PICK_SLOTS + PICK_P_SLOTS + 6)),
-        (267, 0xe838_fd90_ac96_0e2a)
+        (267, 0x91cf_ed89_a138_b832)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1346,10 +1351,7 @@ fn epoch_ends_are_each_runs_curve_strictly_inside_it() {
             "strictly inside: {ts:?}"
         );
         for e in &epochs {
-            assert_eq!(
-                (e.margin, e.score, e.elo_delta, e.next),
-                (None, None, None, None)
-            );
+            assert_eq!((e.margin, e.score, e.elo_delta), (None, None, None));
             // The config and the heuristic: what the decision point knew.
             assert_eq!(
                 (e.hidden, e.heuristic_p_beats),
@@ -1534,7 +1536,7 @@ fn a_runs_curve_is_never_seen_at_its_own_decision() {
 
 /// The watt-meta heads (`crates/watt-meta`), over these events.
 fn meta_like(runs: &[Run]) -> Project<&[Run]> {
-    use NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    use PickArch::{Auto, DeltaNet, MinGru};
     let until = |v: watt::Outcome| v.until(Kind::RunEnded);
     Project::new("meta-like", "Meta")
         .events(runs)
@@ -1561,8 +1563,8 @@ fn meta_like(runs: &[Run]) -> Project<&[Run]> {
         .act(
             "next_config",
             Kind::RunStarted,
-            "next",
-            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            "pick_arch",
+            &[MinGru, DeltaNet, Auto],
             value("elo_per_gpu_min").sum().until(Kind::RunEnded),
         )
         .propensity("propensity")

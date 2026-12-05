@@ -75,9 +75,12 @@ fn builds_and_every_head_labels() {
     // `wt02.no_act_teacher`; a category field and its `pick_act_teacher_p` propensity target,
     // appended last: 79 to 82 slots, 61 to 63 columns), 113 400 joint choices: past the u16
     // joint index, so the trainer must advertise `spec::WIDE_JOINT_INDEX`.
-    assert_eq!(spec.version_id(), "d98033b1f9da75a7");
+    // Then from d98033b1f9da75a7 by removing `next` (the hand-derived change from the model's
+    // previous run, a 5-way category input: 82 to 77 slots, 63 to 58 columns). No head read it.
+    assert_eq!(spec.version_id(), "10edbdea836b1948");
     assert_eq!(spec.explore_eps, Some(0.3));
-    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (82, 63));
+    assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (77, 58));
+    assert!(spec.events.fields.iter().all(|f| f.name != "next"));
     for f in &spec.acts[0].factors {
         assert_eq!(
             f.propensity.as_deref(),
@@ -229,7 +232,7 @@ fn in_flight_head_labels_every_epoch_with_its_runs_beat() {
 /// never saw, rescores, and ranks planner candidates.
 #[test]
 fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
-    use watt::ledger::NextConfig::{Bigger, MoeOn, SameMoreEpochs, Smaller, SwaOff};
+    use watt::ledger::PickArch::{Auto, DeltaNet, MinGru};
     use watt::{occurs, Event};
     use watt_rl_sdk::mind::{synthetic_champion, Mind};
     use watt_rl_sdk::schema::score::{SlotEvent, TapeEvent};
@@ -255,8 +258,10 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         .act(
             "next_config",
             Kind::RunStarted,
-            "next",
-            &[Bigger, Smaller, SameMoreEpochs, MoeOn, SwaOff],
+            // Gen 2's act read the `next` change menu, a field `Run` no longer has: built on
+            // `pick_arch`, then given Gen 2's `next` field and choices below.
+            "pick_arch",
+            &[MinGru, DeltaNet, Auto],
             value("elo_per_gpu_min").sum().until(Kind::RunStarted),
         )
         .propensity("propensity")
@@ -281,6 +286,25 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         .retain(|k| !["Beat", "EpochEnd", "RunEnded", "RunProposed"].contains(&k.as_str()));
     e.fields
         .retain(|f| !later.contains(&f.name.as_str()) && !f.name.starts_with("pick_"));
+    // Gen 2's `next` input (the hand-derived change from the model's previous run, removed
+    // from `Run`) right after `propensity`, its slot as it was; its act chose over it.
+    let menu = ["Bigger", "Smaller", "SameMoreEpochs", "MoeOn", "SwaOff"].map(String::from);
+    let at = e
+        .fields
+        .iter()
+        .position(|f| f.name == "propensity")
+        .unwrap()
+        + 1;
+    let mut next = e.fields[at - 1].clone();
+    (next.name, next.ty, next.width) = (
+        "next".into(),
+        watt_rl_sdk::schema::spec::FieldType::Category,
+        5,
+    );
+    next.variants = menu.to_vec();
+    e.fields.insert(at, next);
+    (gen2.acts[0].field, gen2.acts[0].choices) = ("next".into(), menu.to_vec());
+    let e = &mut gen2.events;
     let mut slot = 0;
     for f in e
         .fields
@@ -305,8 +329,10 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // here too). Then from 19454441c61b1166 only by today's `schema_hash` (the appended
     // `pick_<knob>_p` per-factor propensity fields, dropped here too). Then from
     // 4cd1e573815d7f0c only by today's `schema_hash` (the appended `pick_act_teacher` and
-    // `pick_act_teacher_p` fields, dropped here too).
-    assert_eq!(gen2.version_id(), "0480146cbaaa57ed");
+    // `pick_act_teacher_p` fields, dropped here too). Then from 0480146cbaaa57ed only by
+    // today's `schema_hash` (`next` removed from `Run`; the fixture adds it back as Gen 2 had
+    // it: with the old `schema_hash` 6be55d7d02ad4114 it is 0480146cbaaa57ed again).
+    assert_eq!(gen2.version_id(), "f8f835d096a7c267");
     let legacy = (
         watt_rl_sdk::schema::export::INPUT_SCHEMA.to_string(),
         String::new(),
@@ -323,8 +349,11 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
             .iter()
             .position(|k| *k == now.events.kinds[usize::from(r.kind())])?;
         let mut y = vec![0.0f32; 29];
+        // A field today's tape lacks (`next`) stays 0: missing, as the gather reads it.
         for f in &gen2.events.fields {
-            let g = now.events.fields.iter().find(|g| g.name == f.name).unwrap();
+            let Some(g) = now.events.fields.iter().find(|g| g.name == f.name) else {
+                continue;
+            };
             let (a, b, w) = (f.slot as usize, g.slot as usize, f.width as usize);
             y[a..a + w].copy_from_slice(&x[b..b + w]);
         }

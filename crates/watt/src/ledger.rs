@@ -31,7 +31,7 @@ pub enum Kind {
     /// a run whose verdict is not in yet has none and stays unlabelled.
     RunEnded,
     /// The config act's decision point (`next_config`), right before each `RunStarted`: no raw
-    /// config knob, `next`, `gpu_minutes` or heuristic field
+    /// config knob, `gpu_minutes` or heuristic field
     /// ([`watt_rl_sdk::meta_rank::RunRecord::input`]), so the act never reads its own choice.
     RunProposed,
 }
@@ -52,14 +52,6 @@ pub enum Hardware {
     Rtx4090,
     M3Max,
     Other,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Category)]
-pub enum NextConfig {
-    Bigger,
-    Smaller,
-    SameMoreEpochs,
-    MoeOn,
-    SwaOff,
 }
 
 // The factored config act's bins (`pick_<knob>`). The product of their sizes is the act's
@@ -149,7 +141,8 @@ pub enum PickActTeacher {
 /// docs/INPUT_LAYOUT.md): the verdict results (`elo_delta`, `elo_per_gpu_min`, `score`,
 /// `margin`), every heuristic field (the baselines a model is judged against, not inputs it may
 /// copy) and the logged propensities. The config, hardware and curve points are inputs. Field
-/// semantics: [`RunRecord`]. Fields are appended only: the other slots never move.
+/// semantics: [`RunRecord`]. A model reads its inputs by name (docs/INPUT_LAYOUT.md): removing
+/// a field (the hand-derived `next` change menu) moves the slots after it, never a champion.
 #[derive(Debug, Clone, Event)]
 pub struct Run {
     /// The model for an unpacked job, `<model>#<candidate>` for a packed job's candidate.
@@ -193,8 +186,6 @@ pub struct Run {
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     #[watt(target)]
     pub propensity: Option<f64>,
-    /// The config change from the model's previous run (the old menu act's choice).
-    pub next: Option<NextConfig>,
     /// On a job's verdict event, its lockbox margin: `> 0` exactly when a [`Kind::Beat`] follows.
     #[watt(target)]
     pub margin: Option<f64>,
@@ -305,7 +296,6 @@ impl From<&RunRecord> for Run {
             heuristic_p_beats: r.heuristic_p_beats,
             heuristic_elo_gain: r.heuristic_elo_gain,
             propensity: r.propensity,
-            next: r.next.and_then(NextConfig::from_name),
             margin: r.margin,
             heuristic_margin: r.heuristic_margin,
             epoch: r.epoch,

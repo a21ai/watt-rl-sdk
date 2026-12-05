@@ -21,7 +21,7 @@
 //! `margin` (the min over judged rows, so `margin > 0` exactly when the `Beat` is emitted).
 //!
 //! [`RunRecord`] is plain data with categories named from [`KINDS`], [`ARCHS`], [`MODES`],
-//! [`HARDWARE`] and [`NEXT_CONFIGS`]; [`RunRecord::event`] encodes it exactly as the derive
+//! and [`HARDWARE`]; [`RunRecord::event`] encodes it exactly as the derive
 //! encodes the facade's `watt::ledger::Run`. The run context (node, device, spec version,
 //! trainer build, simulator) reaches the model as the `text` embedding ([`context_embedding`]),
 //! a deterministic hash computed offline.
@@ -40,8 +40,8 @@ use watt_train_schema::control::{run_key, thin_curve, CurvePoint, LedgerRow, Ver
 pub use watt_train_schema::meta::Available;
 use watt_train_schema::meta::{
     features_from_job, job_from_features, ledger_runs, outcomes_from_rows, outcomes_from_rows_with,
-    params_of, rank_candidates, row_features, ConfigFeatures, ExperimentOutcome, LabelPrior,
-    LedgerRun, LooSums, Prior, Similarity,
+    rank_candidates, row_features, ConfigFeatures, ExperimentOutcome, LabelPrior, LedgerRun,
+    LooSums, Prior, Similarity,
 };
 use watt_train_schema::spec::{EventSchema, FieldType, ProjectSpec};
 use watt_train_schema::TrainJobSpec;
@@ -67,9 +67,6 @@ pub const ARCHS: &[&str] = &["MinGru", "DeltaNet", "Other"];
 pub const MODES: &[&str] = &["Wt02", "PpoCabi", "Other"];
 /// Training hardware.
 pub const HARDWARE: &[&str] = &["Rtx4090", "M3Max", "Other"];
-/// Config changes from a model's previous run (an input kept for history: the old menu act's
-/// choices; the config act is factored over the `pick_<knob>` fields now).
-pub const NEXT_CONFIGS: &[&str] = &["Bigger", "Smaller", "SameMoreEpochs", "MoeOn", "SwaOff"];
 
 /// The config knobs a factored config act can choose (`pick_<knob>`, [`bin_knob`],
 /// [`set_knob`]), in the planner's order: the order of `LedgerRow::propensities` and of
@@ -202,8 +199,6 @@ pub struct RunRecord {
     pub heuristic_elo_gain: Option<f64>,
     /// The planner's probability of picking this config (`LedgerRow::propensity`).
     pub propensity: Option<f64>,
-    /// The config change from the model's previous run, one of [`NEXT_CONFIGS`].
-    pub next: Option<&'static str>,
     /// On the job's verdict record only: its lockbox margin ([`job_margins`]), `> 0` exactly
     /// when a `Beat` follows. `None` elsewhere and when no row was judged.
     pub margin: Option<f64>,
@@ -347,14 +342,9 @@ impl RunRecord {
     }
 
     /// The `RunStarted` record of config `f` for `model` at `ts_ms` (no heuristic, propensity
-    /// or cost yet), with the change from `prev`, on the model's own entity (an unpacked job).
+    /// or cost yet), on the model's own entity (an unpacked job).
     #[must_use]
-    pub fn started(
-        model: &str,
-        ts_ms: i64,
-        f: &ConfigFeatures,
-        prev: Option<&ConfigFeatures>,
-    ) -> Self {
+    pub fn started(model: &str, ts_ms: i64, f: &ConfigFeatures) -> Self {
         Self {
             entity: model.to_string(),
             model: model.to_string(),
@@ -374,7 +364,6 @@ impl RunRecord {
             hardware: OTHER,
             moe_experts: f.moe_experts,
             attn_every: f.attn_every,
-            next: prev.and_then(|p| change(f, p)),
             sim: f.sim,
             arch_name: f.arch.clone(),
             distill: f.distill,
@@ -384,7 +373,7 @@ impl RunRecord {
     }
 
     /// The record as it reaches the model's input fields: itself, except a [`RUN_PROPOSED`]
-    /// record, whose raw config knobs, `next` and `gpu_minutes` are cleared (the config reaches
+    /// record, whose raw config knobs and `gpu_minutes` are cleared (the config reaches
     /// it only as its `pick_<knob>` fields). One implementation for [`Self::values`] and `Run`.
     #[must_use]
     pub fn input(&self) -> std::borrow::Cow<'_, Self> {
@@ -395,7 +384,7 @@ impl RunRecord {
         let mut r = self.clone();
         (r.hidden, r.layers, r.lr, r.epochs) = (None, None, None, None);
         (r.moe_experts, r.attn_every, r.gpu_minutes) = (None, None, None);
-        (r.arch, r.sim, r.next) = (OTHER, false, None);
+        (r.arch, r.sim) = (OTHER, false);
         Cow::Owned(r)
     }
 
@@ -416,7 +405,7 @@ impl RunRecord {
 
     /// The field values by name, in the facade `Run`'s field order ([`Self::input`]).
     #[must_use]
-    pub fn values(&self) -> [(&'static str, Value<'static>); 27] {
+    pub fn values(&self) -> [(&'static str, Value<'static>); 26] {
         let input = self.input();
         let s: &Self = &input;
         let n = |x: Option<f64>| x.map_or(Value::Missing, Value::Number);
@@ -441,7 +430,6 @@ impl RunRecord {
             ("heuristic_p_beats", n(s.heuristic_p_beats)),
             ("heuristic_elo_gain", n(s.heuristic_elo_gain)),
             ("propensity", n(s.propensity)),
-            ("next", s.next.map_or(Value::Missing, Value::Category)),
             ("margin", n(s.margin)),
             ("heuristic_margin", n(s.heuristic_margin)),
             ("epoch", u(s.epoch)),
@@ -684,17 +672,6 @@ fn argmax(s: &[f32]) -> usize {
             _ => Some((i, v)),
         })
         .map_or(0, |(i, _)| i)
-}
-
-fn change(f: &ConfigFeatures, p: &ConfigFeatures) -> Option<&'static str> {
-    Some(match (params_of(f)?, params_of(p)?) {
-        _ if f.moe_experts.is_some() && p.moe_experts.is_none() => "MoeOn",
-        _ if f.attn_every.is_none() && p.attn_every.is_some() => "SwaOff",
-        (a, b) if a > b => "Bigger",
-        (a, b) if a < b => "Smaller",
-        _ if f.epochs? > p.epochs? => "SameMoreEpochs",
-        _ => return None,
-    })
 }
 
 /// The heuristic's live predictions for one config.
@@ -1077,7 +1054,7 @@ fn records_of(
                 spec_version: rows_of().find_map(|r| r.spec_version.clone()),
                 trainer_build: rows_of().find_map(|r| r.trainer_build.clone()),
                 simulator: rows_of().find_map(|r| r.simulator.clone()),
-                ..RunRecord::started(&first.model, start_ts, &lead.features, first.prev.as_ref())
+                ..RunRecord::started(&first.model, start_ts, &lead.features)
             };
             if let Some(c) = job_of(first.row).1 {
                 started.entity = format!("{}#{c}", first.model);
@@ -1105,7 +1082,6 @@ fn records_of(
                 elo_delta,
                 elo_per_gpu_min: per_min,
                 score: decider.score,
-                next: None,
                 margin,
                 ..started.clone()
             };
@@ -1121,7 +1097,6 @@ fn records_of(
             completions.extend(curve.iter().zip(epochs).map(|(p, ts_ms)| RunRecord {
                 ts_ms,
                 kind: EPOCH_END,
-                next: None,
                 epoch: Some(p.epoch),
                 train_loss: Some(p.train_loss).filter(|v| v.is_finite()),
                 val_metric: p.val_metric.filter(|v| v.is_finite()),
@@ -1291,7 +1266,7 @@ impl<'a> Proposer<'a> {
         let mind = shadow.mind().ok()?;
         let act = mind.act(&act_def.name)?;
         let start = features_from_job(base, last.n_records);
-        let r = RunRecord::proposed(&next_run(last, last_ts + 1, &start, None));
+        let r = RunRecord::proposed(&next_run(last, last_ts + 1, &start));
         let entity = last.entity.entity_id();
         mind.observe(&r.event_with(&spec.events, false).ok()?)
             .ok()?;
@@ -1386,13 +1361,8 @@ impl<'a> Proposer<'a> {
 
 /// The `RunStarted` of config `c` at `ts_ms` on `last`'s entity, hardware and run context
 /// (where the model last ran: the best guess of the next run's).
-fn next_run(
-    last: &RunRecord,
-    ts_ms: i64,
-    c: &ConfigFeatures,
-    prev: Option<&ConfigFeatures>,
-) -> RunRecord {
-    let mut r = RunRecord::started(&last.model, ts_ms, c, prev);
+fn next_run(last: &RunRecord, ts_ms: i64, c: &ConfigFeatures) -> RunRecord {
+    let mut r = RunRecord::started(&last.model, ts_ms, c);
     r.entity.clone_from(&last.entity);
     r.hardware = last.hardware;
     r.set_context(last);
@@ -1488,7 +1458,6 @@ impl<'a> Shadow<'a> {
         let (Some(head), Some((last, last_ts))) = (head, &self.last) else {
             return Ok(vec![f64::NAN; candidates.len()]);
         };
-        let prev = last.features();
         let scored = rank_candidates(&self.outcomes, candidates);
         // Every candidate from the state of the entity the model's last job decided on.
         let entity = last.entity.entity_id();
@@ -1498,7 +1467,7 @@ impl<'a> Shadow<'a> {
             .enumerate()
             .map(|(k, c)| {
                 let s = scored.iter().find(|s| s.index == k as u64);
-                let mut r = next_run(last, last_ts + 1, c, Some(&prev));
+                let mut r = next_run(last, last_ts + 1, c);
                 r.gpu_minutes = s.map(|s| s.gpu_minutes);
                 fit.predict(c).fill(&mut r);
                 r.event(&self.spec.events).ok()
@@ -1613,7 +1582,7 @@ mod tests {
             !unrecorded(&old, "distill"),
             "a first-logged knob is always recorded"
         );
-        let mut r = RunRecord::started("p/m", 0, &own, None);
+        let mut r = RunRecord::started("p/m", 0, &own);
         r.candidate_draw = Some(vec![(0.25, old), (0.5, own.clone())].into());
         assert_eq!(r.pick_propensity("act_teacher", &bins), Some(0.75));
         let mut on = own;

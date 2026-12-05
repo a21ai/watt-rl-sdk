@@ -193,8 +193,6 @@ pub struct LedgerRun<'a> {
     /// From the row's `job_spec` (`n_records` = labelled lockbox `rows`);
     /// [`ConfigFeatures::unknown`] with an empty mode when the row has no parseable job.
     pub features: ConfigFeatures,
-    /// Features of the same model's previous run that had a job.
-    pub prev: Option<ConfigFeatures>,
     /// The lockbox margin over the re-scored incumbent (else `baseline`) in Elo points on the
     /// row's own anchor ([`crate::view::intelligence_elo`]), positive = better. Elo, not raw
     /// score: heads score in their own units (an AUC near 0.6, a summed act value in the
@@ -210,7 +208,6 @@ pub struct LedgerRun<'a> {
 /// are skipped.
 #[must_use]
 pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
-    let mut last: Vec<(String, ConfigFeatures)> = Vec::new();
     crate::view::promotion_lifts(rows)
         .into_iter()
         .map(|(row, _, elo_gain)| {
@@ -220,13 +217,6 @@ pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
                 .as_deref()
                 .and_then(|j| TrainJobSpec::from_json(j).ok())
                 .map(|j| features_from_job(&j, row.rows));
-            let slot = last.iter().position(|(m, _)| *m == model);
-            let prev = slot.map(|i| last[i].1.clone());
-            match (slot, &features) {
-                (Some(i), Some(f)) => last[i].1 = f.clone(),
-                (None, Some(f)) => last.push((model.clone(), f.clone())),
-                _ => {}
-            }
             let features = features.unwrap_or_else(|| ConfigFeatures::unknown("", row.rows));
             let gain = row
                 .score
@@ -236,7 +226,6 @@ pub fn ledger_runs(rows: &[LedgerRow]) -> Vec<LedgerRun<'_>> {
                 row,
                 model,
                 features,
-                prev,
                 gain,
                 elo_gain,
             }

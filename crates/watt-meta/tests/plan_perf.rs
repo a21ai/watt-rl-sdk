@@ -106,7 +106,9 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 }
 
 /// The planned sweep, the ledger stream it replays and Meta's draws are the ones the planner
-/// gave before #73's speed-up (pinned: same seed, same bits).
+/// gave before #73's speed-up (pinned: same seed, same bits). Re-pinned from
+/// (0xf57b_9b8f_d711_9d14, 0x330e_6f91_645a_2121) by removing `RunRecord::next` (the stream's
+/// `Debug` text loses the field; the spec loses its slots, so a new synthetic champion scores).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -117,7 +119,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xf57b_9b8f_d711_9d14, 0x330e_6f91_645a_2121),
+        (0x62f3_c257_a693_7529, 0x3869_b0fe_43d2_de58),
         "{got:x?}"
     );
 }
