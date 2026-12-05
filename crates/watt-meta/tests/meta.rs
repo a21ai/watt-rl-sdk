@@ -1048,3 +1048,35 @@ fn propose_reads_no_base_knob() {
     assert_eq!(f1.to_json(), f2.to_json());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--print-spec` prints the spec of the fetched ledger without syncing, and an unknown flag is
+/// refused instead of falling through to a live sync (`watt-rl spec build` runs `-- --print-spec`).
+#[test]
+fn print_spec_builds_from_the_ledger_and_unknown_flags_never_sync() {
+    fn ledger() -> Result<Vec<Run>, String> {
+        Ok(runs(&synthetic()))
+    }
+    fn no_fetch() -> Result<Vec<Run>, String> {
+        panic!("fetched the live ledger")
+    }
+    fn no_load(_: &str) -> Result<Vec<Run>, String> {
+        panic!("loaded rows")
+    }
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let json = watt::cli(
+        &args(&["--print-spec"]),
+        watt_meta::project,
+        ledger,
+        no_load,
+    )
+    .unwrap();
+    let spec = watt::ProjectSpec::from_json(&json).unwrap();
+    let dir = std::env::temp_dir().join(format!("watt_meta_ps_{}", std::process::id()));
+    let (built, _) = watt_meta::project(&runs(&synthetic()))
+        .build_local(&dir)
+        .unwrap();
+    assert_eq!(spec.version_id(), built.version_id());
+    for bad in [&["--print"][..], &["--local", "only-one"], &["--sync", "x"]] {
+        assert!(watt::cli(&args(bad), watt_meta::project, no_fetch, no_load).is_err());
+    }
+}

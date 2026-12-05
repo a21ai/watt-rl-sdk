@@ -358,7 +358,8 @@ pub const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(6
 
 /// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
 /// offline, then a `warning: <head>: ..` line per [`label_summary`] warning; `dataset
-/// <version>` after a sync).
+/// <version>` after a sync; the spec JSON for `--print-spec`, built from the fetched events
+/// without syncing). Any other argument is refused, never a sync.
 ///
 /// # Errors
 /// Loading, fetching, building or syncing failed.
@@ -368,15 +369,27 @@ pub fn cli<E: Event>(
     fetch: fn() -> Result<Vec<E>, String>,
     load: fn(&str) -> Result<Vec<E>, String>,
 ) -> Result<String, String> {
-    if let [flag, file, dir] = args {
-        if flag == "--local" {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        // The spec depends on the events (their text width), so build them offline; no sync.
+        ["--print-spec"] => {
+            let dir = std::env::temp_dir().join(format!("watt-print-spec-{}", std::process::id()));
+            let built = project(&fetch()?).build_local(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(built?.0.to_json())
+        }
+        ["--local", file, dir] => {
             let rows = load(file)?;
             let built = project(&rows).build_local(dir.as_ref())?;
-            return local_report(dir.as_ref(), &built, &rows);
+            local_report(dir.as_ref(), &built, &rows)
         }
+        [] | ["--sync"] => {
+            let synced = project(&fetch()?).sync()?;
+            Ok(format!("dataset {}", synced.dataset.version_id))
+        }
+        // An unknown flag never falls through to a live sync.
+        _ => Err("usage: [--sync] | --local <rows> <out_dir> | --print-spec | --watch".into()),
     }
-    let synced = project(&fetch()?).sync()?;
-    Ok(format!("dataset {}", synced.dataset.version_id))
 }
 
 /// Write `spec.json` next to a `--local` tape under `dir`; the `<n> records, spec <version>`

@@ -249,10 +249,13 @@ impl WattControlClient {
             .set("Authorization", &self.auth_header)
             .call()
         {
-            Ok(resp) => resp
-                .into_string()
-                .map(Some)
-                .map_err(|e| format!("GET {url}: read: {e}")),
+            // Not `into_string`: it refuses bodies over 10 MB, and a long ledger is bigger.
+            Ok(resp) => {
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut resp.into_reader(), &mut body)
+                    .map(|_| Some(body))
+                    .map_err(|e| format!("GET {url}: read: {e}"))
+            }
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Err(ureq::Error::Status(code, resp)) => Err(format!(
                 "GET {url}: HTTP {code}: {}",
