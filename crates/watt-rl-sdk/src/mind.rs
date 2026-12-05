@@ -105,47 +105,32 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         .chain(spec.acts.iter().map(|a| (a.width(), "discrete")))
         .chain(spec.ranks.iter().map(|_| (1, "continuous")))
         .collect();
+    // A tensor of `shape` with `w`'s weights.
+    let t = |name: String, shape: Vec<usize>, scale: f32, seed: usize| {
+        let n = shape.iter().product();
+        (name, shape, w(n, scale, seed))
+    };
     let mut tensors = vec![
-        ("enc.weight".into(), vec![obs, HID], w(obs * HID, 0.8, 1)),
-        ("enc.bias".into(), vec![HID], w(HID, 0.2, 2)),
-        (
-            "layers.0.mingru.weight".into(),
-            vec![HID, 3 * HID],
-            w(3 * HID * HID, 0.5, 3),
-        ),
-        (
-            "layers.0.mingru.bias".into(),
-            vec![3 * HID],
-            w(3 * HID, 0.1, 4),
-        ),
+        t("enc.weight".into(), vec![obs, HID], 0.8, 1),
+        t("enc.bias".into(), vec![HID], 0.2, 2),
+        t("layers.0.mingru.weight".into(), vec![HID, 3 * HID], 0.5, 3),
+        t("layers.0.mingru.bias".into(), vec![3 * HID], 0.1, 4),
     ];
     for (k, (width, _)) in heads.iter().enumerate() {
-        tensors.push((
-            key::actor_weight(k),
-            vec![HID, *width],
-            w(HID * width, 1.5, 5 + k),
-        ));
-        tensors.push((key::actor_bias(k), vec![*width], w(*width, 0.3, 9 + k)));
+        tensors.push(t(key::actor_weight(k), vec![HID, *width], 1.5, 5 + k));
+        tensors.push(t(key::actor_bias(k), vec![*width], 0.3, 9 + k));
     }
     let mut tiers = String::new();
     if extra.iter().any(|(k, v)| k == "event_tokens" && v == "1") {
         let txt = spec.events.emb_dim as usize;
         let types = spec.events.kinds.len().max(1);
         tensors.extend([
-            (
-                "event.type_emb".into(),
-                vec![types, HID],
-                w(types * HID, 0.4, 40),
-            ),
-            ("event.dt.weight".into(), vec![9, HID], w(9 * HID, 0.2, 41)),
-            ("event.dt.bias".into(), vec![HID], w(HID, 0.1, 42)),
+            t("event.type_emb".into(), vec![types, HID], 0.4, 40),
+            t("event.dt.weight".into(), vec![9, HID], 0.2, 41),
+            t("event.dt.bias".into(), vec![HID], 0.1, 42),
         ]);
         if txt > 0 {
-            tensors.push((
-                "event.txt.weight".into(),
-                vec![txt, HID],
-                w(txt * HID, 2.0, 43),
-            ));
+            tensors.push(t("event.txt.weight".into(), vec![txt, HID], 2.0, 43));
         }
         let _ = write!(
             tiers,
@@ -160,23 +145,11 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         const TIER: usize = 4;
         let g = key::GROUP;
         tensors.extend([
-            (
-                key::tier_enc_weight(g),
-                vec![obs, TIER],
-                w(obs * TIER, 0.8, 30),
-            ),
-            (key::tier_enc_bias(g), vec![TIER], w(TIER, 0.2, 31)),
-            (
-                key::tier_mingru_weight(g),
-                vec![TIER, 3 * TIER],
-                w(3 * TIER * TIER, 0.5, 32),
-            ),
-            (
-                key::tier_mingru_bias(g),
-                vec![3 * TIER],
-                w(3 * TIER, 0.1, 33),
-            ),
-            (key::fuse_weight(g), vec![TIER, HID], w(TIER * HID, 1.0, 34)),
+            t(key::tier_enc_weight(g), vec![obs, TIER], 0.8, 30),
+            t(key::tier_enc_bias(g), vec![TIER], 0.2, 31),
+            t(key::tier_mingru_weight(g), vec![TIER, 3 * TIER], 0.5, 32),
+            t(key::tier_mingru_bias(g), vec![3 * TIER], 0.1, 33),
+            t(key::fuse_weight(g), vec![TIER, HID], 1.0, 34),
         ]);
         let _ = write!(
             tiers,

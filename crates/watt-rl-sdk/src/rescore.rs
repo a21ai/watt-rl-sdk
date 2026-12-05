@@ -16,14 +16,11 @@
 //!
 //! ## The champion's training cutoff
 //!
-//! A champion trained (train + val) on exactly the records before its dataset's lockbox
-//! cutoff. The tape builder moves that cutoff back to power the lockbox, so a later lockbox
-//! can start before it: the champion would be graded on rows it trained on. `champion_cutoff_ms`
-//! is that cutoff, from the champion's promoted ledger row: its `lockbox` version →
-//! `ContentStore::champion_cutoff_ms` (the sealed manifest's `LockboxManifest::lockbox_from_ms`),
-//! else the row's `ts_ms` (promotion time, a conservative upper bound). Its teachers and
-//! ancestors trained on the same or earlier datasets, each built from the tape so far, so the
-//! champion's own cutoff covers its lineage. The eval records it in
+//! A champion trained on exactly the records before its dataset's lockbox cutoff, and a later
+//! lockbox can start before it (the tape builder moves the cutoff back to power the lockbox).
+//! `champion_cutoff_ms` is that cutoff, from the champion's promoted ledger row
+//! (`ContentStore::champion_cutoff_ms` of its `lockbox` version, else the row's `ts_ms`, a
+//! conservative upper bound); it covers its teachers and ancestors too. The eval records it in
 //! `JobEval::champion_cutoff_ms`.
 
 use watt_train_schema::score::{
@@ -135,12 +132,9 @@ enum Serve {
 /// - `text`: per lockbox event the tape's `(scale, emb)` of the text field, or empty for none;
 ///   used only when the champion's schema has a text field of that width.
 ///
-/// Each event is gathered into the champion's input by field name
-/// ([`watt_train_schema::input::ColumnMap`]): a field of the same name and type is carried
-/// over (category columns by variant name), any other champion input is missing (`0`), and
-/// candidate fields the champion does not know are dropped. An event of a kind the champion
-/// does not know is not observed ([`ChampionRescore::unread`]). Predictions are read after each event,
-/// as the candidate's are (the outcome label of event `i` is about what follows it).
+/// Each event is gathered into the champion's input by field name ([`Mind::new`]); an event of
+/// a kind the champion does not know is not observed ([`ChampionRescore::unread`]). Predictions
+/// are read after each event, as the candidate's are.
 ///
 /// # Errors
 /// A champion that does not load against its own spec.
@@ -371,15 +365,8 @@ pub fn champion_scores(
     labels: &[HeadLabels],
     champion_cutoff_ms: Option<i64>,
 ) -> Vec<Option<f64>> {
-    let masked;
-    let labels = if champion_cutoff_ms.is_some() {
-        let mut l = labels.to_vec();
-        exclude_champion_training(lockbox, &mut l, champion_cutoff_ms);
-        masked = l;
-        masked.as_slice()
-    } else {
-        labels
-    };
+    let mut labels = labels.to_vec();
+    exclude_champion_training(lockbox, &mut labels, champion_cutoff_ms);
     let types = candidate.outcome_types();
     let spec = &candidate.spec;
     let (n_out, n_act) = (spec.outcomes.len(), spec.acts.len());
@@ -387,22 +374,18 @@ pub fn champion_scores(
     rescore
         .heads
         .iter()
-        .zip(labels)
+        .zip(&labels)
         .enumerate()
         .map(|(k, (preds, l))| {
             let s = match (preds.as_ref()?, l) {
                 (HeadPreds::Value(p), HeadLabels::Outcome(y)) => {
-                    let rows: Vec<usize> =
-                        (0..n.min(y.len())).filter(|&i| y[i].is_some()).collect();
+                    let (rows, ys) = labelled(y, n, |_| true);
                     let ps: Vec<f32> = rows.iter().map(|&i| p[i]).collect();
-                    let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
                     outcome_metric(*types.get(k)?, &ps, &ys)
                 }
                 (HeadPreds::Quantiles { levels, values }, HeadLabels::Outcome(y)) => {
                     // Mean pinball over the levels: the candidate's own quantile metric.
-                    let rows: Vec<usize> =
-                        (0..n.min(y.len())).filter(|&i| y[i].is_some()).collect();
-                    let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
+                    let (rows, ys) = labelled(y, n, |_| true);
                     let l = levels.len();
                     let total: f64 = (0..l)
                         .map(|j| {
@@ -423,11 +406,8 @@ pub fn champion_scores(
                 }
                 (HeadPreds::Value(p), HeadLabels::Rank(y)) => {
                     let sets = candidate.rank_sets(k.checked_sub(n_out + n_act)?, lockbox);
-                    let rows: Vec<usize> = (0..n.min(y.len()).min(sets.len()))
-                        .filter(|&i| y[i].is_some() && sets[i].is_some())
-                        .collect();
+                    let (rows, ys) = labelled(y, n.min(sets.len()), |i| sets[i].is_some());
                     let ps: Vec<f32> = rows.iter().map(|&i| p[i]).collect();
-                    let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
                     let gs: Vec<u64> = rows
                         .iter()
                         .filter_map(|&i| sets[i])
@@ -454,4 +434,13 @@ pub fn champion_scores(
             s.is_finite().then_some(s)
         })
         .collect()
+}
+
+/// The rows below `n` with a label in `y` that `keep` accepts, and their labels.
+fn labelled(y: &[Option<f32>], n: usize, keep: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<f32>) {
+    let rows: Vec<usize> = (0..n.min(y.len()))
+        .filter(|&i| y[i].is_some() && keep(i))
+        .collect();
+    let ys = rows.iter().filter_map(|&i| y[i]).collect();
+    (rows, ys)
 }

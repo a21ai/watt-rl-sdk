@@ -95,9 +95,7 @@ impl ConfigFeatures {
             ..Self::default()
         }
     }
-}
 
-impl ConfigFeatures {
     /// Features from a ledger `arch` label, the backfilled history's only config record:
     /// `mingru-h384-l2-loops2-dt-ppo-obs204`, `deltanet-h256-l2-dh4`, or `wrl6_multihead (..,
     /// MinGRU H=128 L=2)`. Tokens: the arch (`wrl6_*` is the MinGRU runtime), `h<hidden>`,
@@ -964,57 +962,42 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
         }
     };
     for up in [true, false] {
-        let step = |c: &ConfigFeatures, f: &dyn Fn(&mut ConfigFeatures)| {
-            let mut c = c.clone();
+        let twice = |v: u32| if up { v * 2 } else { (v / 2).max(1) };
+        let one = |v: u32| {
+            if up {
+                v + 1
+            } else {
+                v.saturating_sub(1).max(1)
+            }
+        };
+        let half = |v: u32| {
+            if up {
+                v + v.div_ceil(2)
+            } else {
+                (v / 2).max(1)
+            }
+        };
+        let s = if up { 2f64.sqrt() } else { 0.5f64.sqrt() };
+        let with = |f: &dyn Fn(&mut ConfigFeatures)| {
+            let mut c = base.clone();
             f(&mut c);
             c
         };
-        if let Some(h) = base.hidden {
-            let s = if up { 2f64.sqrt() } else { 0.5f64.sqrt() };
-            push(step(base, &|c| c.hidden = Some(round32(f64::from(h) * s))));
-        }
-        if let Some(l) = base.layers {
-            push(step(base, &|c| {
-                c.layers = Some(if up {
-                    l + 1
-                } else {
-                    l.saturating_sub(1).max(1)
-                });
-            }));
-        }
-        if let Some(v) = base.lr {
-            push(step(base, &|c| {
-                c.lr = Some(if up { v * 2.0 } else { v / 2.0 })
-            }));
-        }
-        if let Some(b) = base.batch_size {
-            push(step(base, &|c| {
-                c.batch_size = Some(if up { b * 2 } else { (b / 2).max(1) });
-            }));
-        }
-        if let Some(e) = base.epochs {
-            push(step(base, &|c| {
-                c.epochs = Some(if up {
-                    e + e.div_ceil(2)
-                } else {
-                    (e / 2).max(1)
-                });
-            }));
-        }
-        if let Some(l) = base.loops {
-            push(step(base, &|c| {
-                c.loops = Some(if up {
-                    l.saturating_add(1)
-                } else {
-                    l.saturating_sub(1).max(1)
-                });
-            }));
-        }
-        if let Some(s) = base.seq_len {
-            push(step(base, &|c| {
-                c.seq_len = Some(if up { s * 2 } else { (s / 2).max(1) });
-            }));
-        }
+        let steps = [
+            base.hidden
+                .map(|h| with(&|c| c.hidden = Some(round32(f64::from(h) * s)))),
+            base.layers.map(|l| with(&|c| c.layers = Some(one(l)))),
+            base.lr
+                .map(|v| with(&|c| c.lr = Some(if up { v * 2.0 } else { v / 2.0 }))),
+            base.batch_size
+                .map(|b| with(&|c| c.batch_size = Some(twice(b)))),
+            base.epochs.map(|e| with(&|c| c.epochs = Some(half(e)))),
+            base.loops.map(|l| {
+                with(&|c| c.loops = u8::try_from(one(u32::from(l))).ok().or(Some(u8::MAX)))
+            }),
+            base.seq_len.map(|q| with(&|c| c.seq_len = Some(twice(q)))),
+        ];
+        steps.into_iter().flatten().for_each(&mut push);
     }
     // Optional blocks on/off: the recipe's choices are prior centers, not rules.
     let mut t = moe_on(base);
@@ -1138,10 +1121,8 @@ impl Feature {
 pub struct PlanInputs<'a> {
     /// The champion's checkpoint (`r2://...`): adds its distilled student ([`Feature::Distill`]).
     pub teacher_checkpoint: Option<&'a str>,
-    /// The teacher's event schema hash: its job's `wt02.schema_hash` (decimal, as [`base_job`]
-    /// writes it). When it is
-    /// not the dataset's, no student is planned: a teacher on another event schema cannot run
-    /// on this tape (watt-meta: a 23-wide Gen 1 under a 28-wide dataset).
+    /// The teacher's event schema hash (decimal, as [`base_job`] writes it). When it is not the
+    /// dataset's, no student is planned: a teacher on another event schema cannot run on this tape.
     pub teacher_schema_hash: Option<&'a str>,
     /// The student's per-step latency budget; `None` = the base job's `latency_budget_us`. With
     /// neither (or unknown `n_records`), no student is planned: [`student_of`] needs a budget.
@@ -1150,11 +1131,8 @@ pub struct PlanInputs<'a> {
     /// default). `p_beat`, `evidence` and `gpu_minutes` stay the heuristic's, so [`select`]'s
     /// posterior draw keeps the heuristic's spread around the ranker's score.
     pub ranker: Option<Ranker<'a>>,
-    /// The spec's simulator cartridge can be trained against. Without it [`refresh_base`]
-    /// strips `sim` from the base. The planner never proposes `sim` itself: it is one knob of
-    /// Meta's factored config act (`pick_sim`), chosen with its logged propensity. Mission
-    /// Control sets it when the project spec names a `simulator` and
-    /// `watt_client::cartridge::resolve` succeeds for the trainer's target triple.
+    /// The spec's simulator cartridge can be trained against; without it [`refresh_base`] strips
+    /// `sim` from the base. The planner never proposes `sim` itself (Meta's `pick_sim` does).
     pub simulator_available: bool,
     /// The project spec has an act teacher ([`crate::spec::ProjectSpec::has_act_teacher`]):
     /// every sweep plans both arms, the base config with the teacher as it is and flipped
@@ -1285,11 +1263,9 @@ pub fn plan_with(
         }
         _ => None,
     };
-    // Canonical candidates: each as the job it trains ([`canonicalise`]: prerequisites on,
-    // every knob its backbone does not read dropped) and that job's features. Candidates that train the same job
-    // are one candidate (the first, with the first tag any of them carries): a sweep never
-    // spends two slots on one config, and its propensity ([`select_logged`]) is computed over
-    // this deduplicated set.
+    // Canonical candidates: each as the job it trains ([`canonicalise`]). Candidates that train
+    // the same job are one (the first, with the first tag any carries): a sweep never spends two
+    // slots on one config, and [`select_logged`]'s propensity is over this deduplicated set.
     let mut jobs: Vec<TrainJobSpec> = Vec::with_capacity(candidates.len());
     let mut canon: Vec<ConfigFeatures> = Vec::with_capacity(candidates.len());
     let mut canon_tags: Vec<Option<Feature>> = Vec::with_capacity(candidates.len());
