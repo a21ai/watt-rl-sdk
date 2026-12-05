@@ -1,0 +1,10 @@
+[package]
+name = "watt-ampere"
+version = "0.10.0"
+edition = "2021"
+publish = false
+description = "Ampere: the watt-agent Inner Loop (edge controller) as a Watt-RL project on the shared fleet tape"
+
+[dependencies]
+watt = { path = "../watt" }
+watt-fleet = { path = "../watt-fleet" }

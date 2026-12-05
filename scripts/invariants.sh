@@ -13,10 +13,15 @@ bad() {
   fail=1
 }
 
+# Project crates (Watt-RL projects on the facade, not SDK code): their source may name
+# projects; each has the per-project ML-LOC budget below.
+PROJECTS='crates/watt-meta crates/watt-volta crates/watt-ampere'
+
 # SDK source without test code: `tests.rs`, `tests/` and everything after the first
 # `#[cfg(test)]` may use realistic fixtures. Prints `file:line:text`.
 sdk_source() {
   find crates/*/src -name '*.rs' ! -name tests.rs ! -path '*/tests/*' | sort | while read -r f; do
+    case " $PROJECTS " in *" ${f%%/src/*} "*) continue ;; esac
     awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit } { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "$f"
   done
 }
@@ -41,7 +46,7 @@ fi
 
 # #11 per-project ML-LOC budget (100) for every project crate in this workspace. Projects
 # over budget are listed in scripts/ml_loc_baseline.txt; they may shrink, never grow.
-for p in crates/watt-meta; do
+for p in $PROJECTS; do
   base=$(awk -v p="$p" '$1 == p { print $2 }' scripts/ml_loc_baseline.txt)
   if [ -n "$base" ]; then
     echo "WARN #11 $p is over the 100 ML-LOC budget; ratchet baseline $base" >&2
