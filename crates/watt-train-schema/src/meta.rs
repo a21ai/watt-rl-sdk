@@ -776,6 +776,11 @@ pub struct PlanInputs<'a> {
     pub law: Option<&'a ScalingLaw>,
     /// The champion's checkpoint (`r2://...`): adds its distilled student ([`Feature::Distill`]).
     pub teacher_checkpoint: Option<&'a str>,
+    /// The teacher's event schema hash: its job's `wt02.schema_hash` (decimal, as [`base_job`]
+    /// writes it). When it is
+    /// not the dataset's, no student is planned: a teacher on another event schema cannot run
+    /// on this tape (watt-meta: a 23-wide Gen 1 under a 28-wide dataset).
+    pub teacher_schema_hash: Option<&'a str>,
     /// The student's per-step latency budget; `None` = the base job's `latency_budget_us`. With
     /// neither (or unknown `n_records`), no student is planned: [`student_of`] needs a budget.
     pub latency_budget_us: Option<u32>,
@@ -880,7 +885,18 @@ pub fn plan_with(
         add(c, Some(Feature::Larger));
     }
     let lat = inputs.latency_budget_us.or(latency);
-    let teacher = base.wt02.as_ref().and(inputs.teacher_checkpoint);
+    let same_schema = match (inputs.teacher_schema_hash, dataset) {
+        (Some(t), Some(d)) => {
+            t.trim().parse::<u64>().ok()
+                == u64::from_str_radix(d.schema_hash.trim().trim_start_matches("0x"), 16).ok()
+        }
+        _ => true,
+    };
+    let teacher = base
+        .wt02
+        .as_ref()
+        .and(inputs.teacher_checkpoint)
+        .filter(|_| same_schema);
     let student = match (teacher, feats.n_records, lat) {
         (Some(ckpt), Some(n), Some(lat)) => {
             let s = student_of(&base, ckpt, n, lat);

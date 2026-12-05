@@ -314,3 +314,33 @@ fn toy_head_changes() {
     assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
     assert!(d.reasons.is_empty(), "{:?}", d.reasons);
 }
+
+/// A quantile head the champion exports at the candidate's levels is scored by mean pinball
+/// over every level (the candidate's own metric), not by its median alone.
+#[test]
+fn quantile_heads_rescore_on_every_level() {
+    let mut spec = gen1();
+    spec.outcomes[1].quantiles = vec![0.1, 0.5, 0.9];
+    spec.validate().unwrap();
+    let champ = synthetic_champion(
+        &spec,
+        &[("quantiles.1".to_string(), "0.1,0.5,0.9".to_string())],
+    );
+    let e = eval_in_job(&spec, &champ, &spec);
+    match &e.preds[1] {
+        Some(HeadPreds::Quantiles { levels, values }) => {
+            assert_eq!(levels, &[0.1, 0.5, 0.9]);
+            assert!(values.iter().any(|v| v.is_finite()));
+        }
+        other => panic!("expected quantile predictions, got {other:?}"),
+    }
+    assert!(
+        e.champion[1].is_some_and(f64::is_finite),
+        "{:?}",
+        e.champion
+    );
+    // Without the champion's quantile export the head falls back to its value (neg MAE).
+    let plain = synthetic_champion(&spec, &[]);
+    let p = eval_in_job(&spec, &plain, &spec);
+    assert!(matches!(p.preds[1], Some(HeadPreds::Value(_))));
+}

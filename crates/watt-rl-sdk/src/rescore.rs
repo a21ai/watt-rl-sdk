@@ -13,7 +13,8 @@
 
 use watt_train_schema::outcome::EventAccess;
 use watt_train_schema::score::{
-    act_value, ndcg, outcome_metric, ActLabel, CompiledSpec, HeadLabels, SlotEvent, TapeEvent,
+    act_value, ndcg, neg_pinball, outcome_metric, ActLabel, CompiledSpec, HeadLabels, SlotEvent,
+    TapeEvent,
 };
 use watt_train_schema::spec::{head_map, FieldType, HeadMap, ProjectSpec, NDCG_K};
 
@@ -27,6 +28,10 @@ pub enum HeadPreds {
     /// outcome, the (median) value for a number outcome, the relevance score for a rank head);
     /// `NaN` where it has none (global events, events it could not read).
     Value(Vec<f32>),
+    /// Quantile outcome head (the candidate declares `quantiles` and the champion exports the
+    /// same levels): the champion's value per level, `levels.len()` per event, event-major;
+    /// `NaN` where it has none. Scored by mean pinball over the levels, like the candidate.
+    Quantiles { levels: Vec<f64>, values: Vec<f32> },
     /// Act head: the champion's choice per factor (one factor for a single-discrete act),
     /// `factors` entries per event, event-major; [`NO_CHOICE`] where it has none.
     Act { factors: usize, choices: Vec<u16> },
@@ -71,6 +76,7 @@ struct Feed<'a> {
 /// Which champion head serves a candidate head.
 enum Serve {
     Value(Head),
+    Quantiles(Head, Vec<f64>),
     /// The act handle and its factor widths (one entry for a single-discrete act).
     Act(Act, Vec<usize>),
 }
@@ -105,8 +111,14 @@ pub fn champion_rescore(
     let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
     tenants.sort_unstable();
     tenants.dedup();
-    let mind = Mind::new(champion_spec, champion, tenants.len().max(1))
-        .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
+    // Every lockbox entity's state must survive the whole replay: entities hash to SHARDS shards
+    // unevenly, so room for all of them in every shard (a lockbox is small).
+    let mind = Mind::new(
+        champion_spec,
+        champion,
+        (tenants.len() + 1) * crate::mind::SHARDS,
+    )
+    .map_err(|e| format!("champion does not load against its own spec: {e}"))?;
 
     let old = &champion_spec.events;
     let new = &candidate_spec.events;
@@ -144,7 +156,18 @@ pub fn champion_rescore(
                 };
                 Some(Serve::Act(mind.act(name)?, widths))
             } else {
-                mind.head(name).map(Serve::Value)
+                let h = mind.head(name)?;
+                let levels = candidate_spec
+                    .outcomes
+                    .get(k)
+                    .map(|o| o.quantiles.clone())
+                    .unwrap_or_default();
+                // A champion that exports the same levels is scored on them; else on its value.
+                if !levels.is_empty() && mind.levels(h).as_deref() == Some(levels.as_slice()) {
+                    Some(Serve::Quantiles(h, levels))
+                } else {
+                    Some(Serve::Value(h))
+                }
             }
         })
         .collect();
@@ -154,6 +177,10 @@ pub fn champion_rescore(
         .map(|s| {
             s.as_ref().map(|s| match s {
                 Serve::Value(_) => HeadPreds::Value(vec![f32::NAN; n]),
+                Serve::Quantiles(_, l) => HeadPreds::Quantiles {
+                    levels: l.clone(),
+                    values: vec![f32::NAN; n * l.len()],
+                },
                 Serve::Act(_, w) => HeadPreds::Act {
                     factors: w.len(),
                     choices: vec![NO_CHOICE; n * w.len()],
@@ -197,6 +224,12 @@ pub fn champion_rescore(
             match (s, h) {
                 (Some(Serve::Value(hd)), Some(HeadPreds::Value(v))) => {
                     v[i] = mind.p(*hd, entity).unwrap_or(f32::NAN);
+                }
+                (Some(Serve::Quantiles(hd, l)), Some(HeadPreds::Quantiles { values, .. })) => {
+                    let out = &mut values[i * l.len()..(i + 1) * l.len()];
+                    if mind.quantiles(*hd, entity, out).is_none() {
+                        out.fill(f32::NAN);
+                    }
                 }
                 (Some(Serve::Act(a, w)), Some(HeadPreds::Act { factors, choices }))
                     if mind.choose(*a, entity, &mut scores).is_some() =>
@@ -266,6 +299,20 @@ pub fn champion_scores(
                     let ps: Vec<f32> = rows.iter().map(|&i| p[i]).collect();
                     let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
                     outcome_metric(*types.get(k)?, &ps, &ys)
+                }
+                (HeadPreds::Quantiles { levels, values }, HeadLabels::Outcome(y)) => {
+                    // Mean pinball over the levels: the candidate's own quantile metric.
+                    let rows: Vec<usize> =
+                        (0..n.min(y.len())).filter(|&i| y[i].is_some()).collect();
+                    let ys: Vec<f32> = rows.iter().filter_map(|&i| y[i]).collect();
+                    let l = levels.len();
+                    let total: f64 = (0..l)
+                        .map(|j| {
+                            let ps: Vec<f32> = rows.iter().map(|&i| values[i * l + j]).collect();
+                            neg_pinball(&ps, &ys, levels[j])
+                        })
+                        .sum();
+                    total / l.max(1) as f64
                 }
                 (HeadPreds::Value(p), HeadLabels::Rank(y)) => {
                     let sets = candidate.rank_sets(k.checked_sub(n_out + n_act)?, lockbox);

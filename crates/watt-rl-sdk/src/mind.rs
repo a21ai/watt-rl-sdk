@@ -1027,6 +1027,16 @@ impl Mind {
         })
     }
 
+    /// The quantile levels the current champion exports for `head` (equal to the spec's,
+    /// checked at load); `None` when it exports none.
+    #[must_use]
+    pub fn levels(&self, head: Head) -> Option<Vec<f64>> {
+        let m = self.heads.get(usize::from(head.0))?;
+        let ch = self.current();
+        ch.plans.get(usize::from(head.0))?.quant?;
+        Some(m.levels.clone())
+    }
+
     /// The level-`q` quantile of a quantile head (linear between the exported levels, clamped
     /// to the outer ones); `None` unless the champion exports the head's quantiles.
     #[must_use]
