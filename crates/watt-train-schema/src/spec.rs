@@ -854,6 +854,12 @@ wire_object! {
         /// `LockboxManifest::lockbox_from_ms` (else that row's `ts_ms`, an upper bound).
         /// `None` (omitted) = no champion, or no cutoff known.
         champion_cutoff_ms: Option<i64>,
+        /// The champion's own head names (from the spec it trained on: its manifest's
+        /// `spec_version`). [`decide`] tells a head-set migration (no name in common: judged
+        /// vs live) from a champion that shares heads but came back unscored (not judged:
+        /// [`CHAMPION_UNSCORABLE`]) by name, never by whether a score came back. `None`
+        /// (omitted) with a champion and no champion score anywhere is unscorable too.
+        champion_heads: Option<Vec<String>>,
     }
 }
 
@@ -948,6 +954,12 @@ pub const MIN_CLASS_ROWS: u64 = crate::score::MIN_POWER_ROWS;
 
 /// [`decide`]'s note on a new head judged against `live` alone.
 pub const NEW_HEAD_VS_LIVE: &str = "new head: judged vs live only (no champion score)";
+
+/// [`decide`]'s reason when a champion exists but could not be rescored on the heads it shares
+/// with the candidate (or its heads are unknown and nothing was rescored): not judged, never
+/// the head-set-migration path (that needs no head name in common, per
+/// [`JobEval::champion_heads`]).
+pub const CHAMPION_UNSCORABLE: &str = "not judged: champion unscorable";
 
 /// [`decide`]'s reason when every judged head is new (vs live only) although the champion
 /// shares heads with the candidate: a promotion needs a beat over the champion itself.
@@ -1078,9 +1090,36 @@ pub fn decide(eval: &JobEval) -> Decision {
     // Beating live alone never promotes over a champion that shares heads: at least one
     // judged head must beat the champion itself. Only a champion with no head in common (a
     // full head-set migration) is judged vs live alone.
-    let shared = eval.outcomes.iter().any(|o| o.champion.is_some());
-    if eval.champion_sha256.is_some() && shared && vs_champion == 0 && scored > 0 {
-        reasons.push(NO_HEAD_VS_CHAMPION.to_string());
+    if eval.champion_sha256.is_some() {
+        let any_score = eval.outcomes.iter().any(|o| o.champion.is_some());
+        // Heads the champion shares with the candidate, by name (its own spec's heads).
+        let shared: Vec<&str> = match &eval.champion_heads {
+            Some(heads) => eval
+                .outcomes
+                .iter()
+                .filter(|o| heads.contains(&o.name))
+                .map(|o| o.name.as_str())
+                .collect(),
+            None => Vec::new(),
+        };
+        let unscored = !shared.is_empty()
+            && eval
+                .outcomes
+                .iter()
+                .filter(|o| shared.contains(&o.name.as_str()))
+                .all(|o| o.champion.is_none());
+        if unscored || (eval.champion_heads.is_none() && !any_score) {
+            reasons.push(format!(
+                "{CHAMPION_UNSCORABLE}{}",
+                if shared.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (shared heads: {})", shared.join(", "))
+                }
+            ));
+        } else if (any_score || !shared.is_empty()) && vs_champion == 0 && scored > 0 {
+            reasons.push(NO_HEAD_VS_CHAMPION.to_string());
+        }
     }
     if scored == 0 && !eval.outcomes.is_empty() {
         reasons.push(if new_skipped {
@@ -1574,6 +1613,7 @@ pub(crate) mod tests {
             candidate: None,
             teacher: None,
             champion_cutoff_ms: None,
+            champion_heads: None,
         };
         let k = |outs: Vec<OutcomeEval>| decide(&ev(outs)).kind;
         assert_eq!(
@@ -1787,6 +1827,7 @@ pub(crate) mod tests {
             candidate: None,
             teacher: None,
             champion_cutoff_ms: None,
+            champion_heads: None,
         }
     }
 
@@ -1847,11 +1888,10 @@ pub(crate) mod tests {
             "{:?}",
             d.reasons
         );
-        // A full head-set migration (the champion shares no head): live alone still decides.
-        let d = decide(&eval_with(
-            CH,
-            vec![head("margin", -0.07, None, Some(-0.79))],
-        ));
+        // A full head-set migration (the champion's spec shares no head name): live decides.
+        let mut e = eval_with(CH, vec![head("margin", -0.07, None, Some(-0.79))]);
+        e.champion_heads = Some(vec!["edge_autonomy".into()]);
+        let d = decide(&e);
         assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
         // A judged shared head that beats the champion lets the new head ride on live.
         let d = decide(&eval_with(
@@ -1862,6 +1902,44 @@ pub(crate) mod tests {
             ],
         ));
         assert_eq!(d.kind, DecisionKind::Promote, "{:?}", d.reasons);
+    }
+
+    #[test]
+    fn an_unscorable_champion_is_never_the_migration_path() {
+        let live_only = || {
+            vec![
+                head("margin", -0.07, None, Some(-0.79)),
+                head("action", 3.6, None, Some(2.1)),
+            ]
+        };
+        // #51: the champion shares heads by name but came back unscored: not judged.
+        let mut e = eval_with(CH, live_only());
+        e.champion_heads = Some(vec!["margin".into(), "beats_incumbent".into()]);
+        let d = decide(&e);
+        assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
+        assert!(
+            d.reasons
+                .iter()
+                .any(|r| r.starts_with(CHAMPION_UNSCORABLE) && r.contains("margin")),
+            "{:?}",
+            d.reasons
+        );
+        // Heads unknown and nothing rescored: unscorable too (can't tell a migration).
+        let d = decide(&eval_with(CH, live_only()));
+        assert!(
+            d.reasons.iter().any(|r| r.starts_with(CHAMPION_UNSCORABLE)),
+            "{:?}",
+            d.reasons
+        );
+        // A real migration: the champion's spec shares no head name -> judged vs live.
+        let mut e = eval_with(CH, live_only());
+        e.champion_heads = Some(vec!["edge_autonomy".into()]);
+        assert_eq!(
+            decide(&e).kind,
+            DecisionKind::Promote,
+            "{:?}",
+            decide(&e).reasons
+        );
     }
 
     #[test]
@@ -1891,7 +1969,7 @@ pub(crate) mod tests {
         let d = decide(&eval_with(CH, vec![head("new", 0.9, None, None)]));
         assert_eq!(d.kind, DecisionKind::Reject);
         assert!(
-            d.reasons[0].starts_with("no outcome judged"),
+            d.reasons.iter().any(|r| r.starts_with("no outcome judged")),
             "{:?}",
             d.reasons
         );

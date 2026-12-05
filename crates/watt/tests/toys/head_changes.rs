@@ -249,6 +249,7 @@ fn eval_in_job_cut(
         candidate: None,
         teacher: None,
         champion_cutoff_ms: cutoff,
+        champion_heads: None,
     };
     Eval {
         preds: r.heads,
@@ -492,7 +493,9 @@ fn champion_never_scored_on_its_training_rows() {
     let d = decide(&e);
     assert_eq!(d.kind, DecisionKind::Reject, "{:?}", d.reasons);
     assert!(
-        d.reasons[1].starts_with(&format!("booked: {CHAMPION_TRAINED_ON_LOCKBOX}")),
+        d.reasons
+            .iter()
+            .any(|r| r.starts_with(&format!("booked: {CHAMPION_TRAINED_ON_LOCKBOX}"))),
         "{:?}",
         d.reasons
     );

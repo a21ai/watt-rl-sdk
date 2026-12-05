@@ -997,6 +997,7 @@ mod cli {
             candidate: None,
             teacher: None,
             champion_cutoff_ms: None,
+            champion_heads: None,
         };
         let eval_path = d.join("eval.json");
         std::fs::write(&eval_path, eval.to_json()).unwrap();
