@@ -377,7 +377,7 @@ fn render(cmd: &str, out: &str) -> String {
     }
     match cmd {
         "planner" => {
-            gate_text(&v, &live_names_of(&v), &mut s);
+            gate_text(&v, &live_names_of(&v), &v, &mut s);
             return s;
         }
         "train" => {
@@ -491,6 +491,46 @@ fn live_names_json(names: &[(String, String)]) -> String {
     format!("\"live_names\":{{{}}}", items.join(","))
 }
 
+/// `"gate_rows":{"seq/head": {"spec": v, "live": name}}, "current_spec": v` for project `p`: the
+/// spec version and live-baseline name of every judged row, so [`gate_text`] labels each gate
+/// entry by its own row and flags rows judged under an older spec.
+fn gate_ctx_json(p: &str) -> String {
+    let current = get(&format!("/v1/projects/{p}/spec"))
+        .ok()
+        .and_then(|t| ProjectSpec::from_json(&t).ok())
+        .map(|s| s.version_id());
+    let rows = get(&format!("/v1/projects/{p}/experiments"))
+        .ok()
+        .and_then(|t| parse_ledger_rows(&t).ok())
+        .unwrap_or_default();
+    // One entry per seq/head (a seq has a row per candidate); keys must be unique.
+    let mut seen = std::collections::BTreeSet::new();
+    let items: Vec<String> = rows
+        .iter()
+        .filter_map(|r| {
+            let key = format!("{}/{}", r.experiment_seq?, r.capability);
+            seen.insert(key.clone()).then(|| {
+                format!(
+                    "{}:{{\"spec\":{},\"live\":{}}}",
+                    js(&key),
+                    js(r.spec_version.as_deref().unwrap_or("")),
+                    js(r.live_baseline_name.as_deref().unwrap_or("heuristic"))
+                )
+            })
+        })
+        .collect();
+    format!(
+        "\"gate_rows\":{{{}}},\"current_spec\":{}",
+        items.join(","),
+        js(current.as_deref().unwrap_or(""))
+    )
+}
+
+/// The first 8 characters of a spec version id.
+fn short(v: &str) -> &str {
+    v.get(..8).unwrap_or(v)
+}
+
 /// A reply's `live_names` ([`live_names_json`]).
 fn live_names_of(v: &Value) -> Vec<(String, String)> {
     match field(v, "live_names") {
@@ -560,6 +600,7 @@ fn status(args: &[String]) -> Result<String, String> {
     if let Some(pl) = planner {
         extra.push(format!("\"planner\":{}", pl.trim()));
         extra.push(live_names_json(&fetch_live_names(META_PROJECT)));
+        extra.push(gate_ctx_json(META_PROJECT));
     }
     Ok(with_fields(&v, &extra))
 }
@@ -569,7 +610,7 @@ fn status(args: &[String]) -> Result<String, String> {
 /// `/train`'s `meta_shadow`. The live path is named per head by `names` ([`live_names`]: the
 /// baseline's identity, e.g. `beats_incumbent: meta 0.71 vs heuristic_p_beats 0.64: beat`),
 /// else "heuristic".
-fn gate_text(v: &Value, names: &[(String, String)], out: &mut String) {
+fn gate_text(v: &Value, names: &[(String, String)], ctx: &Value, out: &mut String) {
     let g = |k: &str| field(v, k).and_then(scalar).unwrap_or_else(|| "-".into());
     if field(v, "ranker").is_some() {
         let _ = writeln!(
@@ -600,11 +641,34 @@ fn gate_text(v: &Value, names: &[(String, String)], out: &mut String) {
                     }
                 });
             let head = c("head");
+            // Label by the entry's own row: its baseline name and the spec it was judged under.
+            let row = field(h, "seq").and_then(scalar).and_then(|q| {
+                let rows = field(ctx, "gate_rows")?;
+                field(rows, &format!("{q}/{head}")).map(|r| (q, r))
+            });
+            let current = field(ctx, "current_spec")
+                .and_then(scalar)
+                .unwrap_or_default();
+            if let Some((q, r)) = &row {
+                let spec = field(r, "spec").and_then(scalar).unwrap_or_default();
+                if !current.is_empty() && spec != current {
+                    let _ = writeln!(
+                        out,
+                        "  {head}: no rows under spec {} yet (latest judged row seq {q} is under spec {})",
+                        short(&current),
+                        if spec.is_empty() { "?" } else { short(&spec) }
+                    );
+                    continue;
+                }
+            }
+            let name = row
+                .as_ref()
+                .and_then(|(_, r)| field(r, "live").and_then(scalar))
+                .unwrap_or_else(|| live_name(names, &head, "heuristic").to_string());
             let _ = writeln!(
                 out,
-                "  {head}: meta {} vs {} {}: {why}",
+                "  {head}: meta {} vs {name} {}: {why}",
                 c("meta"),
-                live_name(names, &head, "heuristic"),
                 c("heuristic")
             );
         }
@@ -692,7 +756,7 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         }
     }
     if let Some(pl) = field(v, "planner") {
-        gate_text(pl, &live_names_of(v), out);
+        gate_text(pl, &live_names_of(v), v, out);
     }
     let header: Vec<String> = ["capability", "kind", "metric", "lockbox", "mode", "armed"]
         .map(String::from)
@@ -1139,7 +1203,10 @@ fn planner(args: &[String]) -> Result<String, String> {
         let gate = get(&format!("/v1/projects/{p}/planner{}", model_q(args)))?;
         return Ok(with_fields(
             &gate,
-            &[live_names_json(&fetch_live_names(META_PROJECT))],
+            &[
+                live_names_json(&fetch_live_names(META_PROJECT)),
+                gate_ctx_json(META_PROJECT),
+            ],
         ));
     };
     if ranker != "meta" && ranker != "heuristic" {
@@ -1189,7 +1256,13 @@ fn train(args: &[String]) -> Result<String, String> {
     let reply = start_sweep("train", pos(args, 0)?, &model_q(args))?;
     // The shadow gate's heads are named by their live paths ([`gate_text`]).
     Ok(if reply.contains("\"meta_shadow\"") {
-        with_fields(&reply, &[live_names_json(&fetch_live_names(META_PROJECT))])
+        with_fields(
+            &reply,
+            &[
+                live_names_json(&fetch_live_names(META_PROJECT)),
+                gate_ctx_json(META_PROJECT),
+            ],
+        )
     } else {
         reply
     })
@@ -1274,7 +1347,7 @@ fn train_text(v: &Value, out: &mut String) {
             g("agree"),
             g("meta_beats_heuristic")
         );
-        gate_text(m, &live_names_of(v), out);
+        gate_text(m, &live_names_of(v), v, out);
     }
     if let Some(f) = field(v, "follow").and_then(scalar) {
         let _ = writeln!(out, "follow: {f}");
@@ -4896,6 +4969,19 @@ mod tests {
         assert!(super::render("status", &status)
             .contains("  beats_incumbent: meta 0.7100 vs heuristic_p_beats 0.6400: beat"));
         assert_eq!(super::with_fields("[1]", &["\"x\":1".into()]), "[1]");
+        // Only rows judged under the current spec count; an old-spec row says so.
+        let judged = "{\"ranker\":\"heuristic\",\"meta_champion_generation\":1,\"meta_beats_heuristic\":false,\
+            \"gate\":[{\"head\":\"beats_incumbent\",\"seq\":74,\"meta\":0.7,\"heuristic\":0.6,\"beat\":true},\
+            {\"head\":\"elo_gain\",\"seq\":78,\"meta\":-0.1,\"heuristic\":-5.8,\"beat\":true}]}";
+        let ctx = "\"gate_rows\":{\"74/beats_incumbent\":{\"spec\":\"bca2e5af17d33873\",\"live\":\"heuristic_p_beat\"},\
+            \"78/elo_gain\":{\"spec\":\"8ee1e89403d84de8\",\"live\":\"heuristic_elo_gain\"}},\
+            \"current_spec\":\"8ee1e89403d84de8\"";
+        let out = super::render("planner", &super::with_fields(judged, &[ctx.into()]));
+        assert!(out.contains("  beats_incumbent: no rows under spec 8ee1e894 yet (latest judged row seq 74 is under spec bca2e5af)"), "{out}");
+        assert!(
+            out.contains("  elo_gain: meta -0.1000 vs heuristic_elo_gain -5.8000: beat"),
+            "{out}"
+        );
     }
 
     #[test]
