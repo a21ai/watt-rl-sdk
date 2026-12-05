@@ -192,6 +192,75 @@ pub(crate) fn dot3_f32_fma8(r0: &[f32], r1: &[f32], r2: &[f32], x: &[f32]) -> (f
     (d0, d1, d2)
 }
 
+#[inline(always)]
+fn matvec_fma4_inner<const ADD: bool>(
+    w: &[f32],
+    b: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        let b0 = r * cols;
+        let (d0, d1, d2, d3) = dot4_f32_fma8(
+            &w[b0..b0 + cols],
+            &w[b0 + cols..b0 + 2 * cols],
+            &w[b0 + 2 * cols..b0 + 3 * cols],
+            &w[b0 + 3 * cols..b0 + 4 * cols],
+            x,
+        );
+        if ADD {
+            out[r] += d0 + b[r];
+            out[r + 1] += d1 + b[r + 1];
+            out[r + 2] += d2 + b[r + 2];
+            out[r + 3] += d3 + b[r + 3];
+        } else {
+            out[r] = d0 + b[r];
+            out[r + 1] = d1 + b[r + 1];
+            out[r + 2] = d2 + b[r + 2];
+            out[r + 3] = d3 + b[r + 3];
+        }
+        r += 4;
+    }
+    while r < rows {
+        let v = dot_f32_fma8(&w[r * cols..(r + 1) * cols], x) + b[r];
+        if ADD {
+            out[r] += v;
+        } else {
+            out[r] = v;
+        }
+        r += 1;
+    }
+}
+
+/// 4-row FMA affine transform `out[..rows] = w[rows, cols] @ x[..cols] + b[..rows]`.
+#[inline]
+pub(crate) fn matvec_fma4(
+    w: &[f32],
+    b: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    matvec_fma4_inner::<false>(w, b, x, rows, cols, out);
+}
+
+/// 4-row FMA accumulating affine transform `out[..rows] += w[rows, cols] @ x[..cols] + b[..rows]`.
+#[inline]
+pub(crate) fn matvec_fma4_add(
+    w: &[f32],
+    b: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    matvec_fma4_inner::<true>(w, b, x, rows, cols, out);
+}
+
 /// Pre-allocated recurrent hidden state and scratch buffers for the MinGRU trunk.
 ///
 /// All hot-path inference methods reuse these buffers with **zero heap allocations**.

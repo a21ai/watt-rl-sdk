@@ -1,6 +1,10 @@
 //! Ampere builds over a synthetic fleet tape, every head labels both ways, and the committed
 //! `spec.json` is the spec `watt-ampere` prints.
-use watt_fleet::{node, FleetEvent, Kind, Profile, PROFILES};
+use watt_fleet::{FleetEvent, Kind, Profile, PROFILES};
+
+fn node(id: &str) -> u64 {
+    watt::__private::EventEntity::entity_id(&format!("node:{id}"))
+}
 
 fn ev(id: u64, ts_ms: i64, kind: Kind) -> FleetEvent {
     FleetEvent {
@@ -104,15 +108,17 @@ fn committed_spec_json_is_current() {
 }
 
 fn local(rows: &[String], dir: &std::path::Path) -> Result<String, String> {
-    let mut args = vec!["--local".to_string()];
-    args.extend_from_slice(rows);
-    args.push(dir.display().to_string());
-    watt::rows_cli(
-        &args,
-        watt_ampere::project,
-        watt_fleet::load_jsonl,
-        "WATT_FLEET_ROWS",
-    )
+    let spec = watt_ampere::project(&[], &[]).spec::<FleetEvent>(0)?;
+    let paths: Vec<std::path::PathBuf> = rows.iter().map(Into::into).collect();
+    let (spec, tape) = watt::build_rows_local(&spec, &paths, dir)?;
+    let spec_path = dir.join("spec.json");
+    std::fs::write(&spec_path, spec.to_json())
+        .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+    Ok(format!(
+        "{} records, spec {}",
+        tape.n_records(),
+        spec.version_id()
+    ))
 }
 
 /// The synthetic tape as Mission Control's JSON Lines rows builds through `--local` with every

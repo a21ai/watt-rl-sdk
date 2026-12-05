@@ -15,13 +15,6 @@ impl SplitMix64 {
         Self(seed)
     }
 
-    /// Mix a base seed with a per-environment index to produce an independent seed.
-    #[inline]
-    #[must_use]
-    pub const fn mix_env_seed(base_seed: u64, env_id: i32) -> u64 {
-        base_seed.wrapping_add((env_id as u64).wrapping_mul(GOLDEN_GAMMA))
-    }
-
     /// Emit the next 64-bit pseudorandom word.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
@@ -51,13 +44,6 @@ impl Rng {
             s[0] = GOLDEN_GAMMA;
         }
         Self { s }
-    }
-
-    /// Derive a deterministic per-environment RNG from `(base_seed, env_id)`.
-    #[inline]
-    #[must_use]
-    pub fn for_env(base_seed: u64, env_id: i32) -> Self {
-        Self::from_seed(SplitMix64::mix_env_seed(base_seed, env_id))
     }
 
     /// Emit the next 64-bit pseudorandom word.

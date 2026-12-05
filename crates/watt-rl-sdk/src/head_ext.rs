@@ -4,7 +4,7 @@
 
 use watt_train_schema::export as key;
 
-use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
+use crate::deltanet::{read_f32_tensor, transpose_2d, ParsedHeader};
 use crate::multihead::DecisionHead;
 use crate::policy::PolicyError;
 
@@ -53,13 +53,18 @@ pub struct HeadExt {
     pub v: Option<DecisionHead>,
 }
 
-/// Read every head's extensions from `bytes` (`widths[k]` = head `k`'s actor width).
+/// Read every head's extensions from an already-split safetensors header and data blob
+/// (`widths[k]` = head `k`'s actor width).
 ///
 /// # Errors
 /// A malformed extension (bad shape, unknown value, non-positive temperature).
-pub fn parse(bytes: &[u8], hidden: usize, widths: &[usize]) -> Result<Vec<HeadExt>, PolicyError> {
+pub fn parse(
+    parsed: &ParsedHeader,
+    blob: &[u8],
+    hidden: usize,
+    widths: &[usize],
+) -> Result<Vec<HeadExt>, PolicyError> {
     let mut out = vec![HeadExt::default(); widths.len()];
-    let (parsed, blob) = split_safetensors(bytes)?;
     let t = &parsed.tensors;
     let bad = |k: usize, m: String| PolicyError::InvalidShape(format!("head {k}: {m}"));
     let linear = |k: usize, w: &str, b: &str, n: usize| -> Result<DecisionHead, PolicyError> {

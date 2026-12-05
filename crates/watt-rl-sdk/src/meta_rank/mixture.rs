@@ -43,7 +43,6 @@ use watt_train_schema::meta::{
     draw_count, sweep_classes, thompson_draw, CandidateScore, ConfigFeatures, PlannedJob,
     SweepBudget,
 };
-use watt_train_schema::TrainJobSpec;
 
 /// Who placed a sweep's config (`LedgerRow::chooser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +97,7 @@ pub struct MixtureSweep<'a> {
     pub picks: Vec<MixturePick>,
     /// Meta's slots when its act could not be read, in slot order; empty otherwise.
     pub failed: Vec<FailedSlot>,
-    source: Option<&'a dyn Source>,
+    source: Option<&'a Proposer<'a>>,
     meta_slots: usize,
     /// Per planned candidate, its config and (with a Meta act) where it sits in the act.
     features: Vec<ConfigFeatures>,
@@ -111,35 +110,6 @@ pub struct MixtureSweep<'a> {
 struct Rep {
     meta: Vec<(Vec<usize>, f64)>,
     heuristic: Vec<usize>,
-}
-
-/// Meta's side of a sweep: [`Proposer`], or a toy act in tests.
-pub(crate) trait Source {
-    fn draw(&self, rng: &mut Rng) -> (ConfigFeatures, Located);
-    fn locate(&self, f: &ConfigFeatures) -> Located;
-    fn factors(&self) -> usize;
-    /// Per-factor values in [`KNOBS`] order (`1` for a knob no factor chooses).
-    fn per_knob(&self, per_factor: &[f64]) -> Vec<f64>;
-    fn job(&self, f: &ConfigFeatures) -> TrainJobSpec;
-}
-
-impl Source for Proposer<'_> {
-    fn draw(&self, rng: &mut Rng) -> (ConfigFeatures, Located) {
-        let (p, l) = self.draw_located(rng);
-        (p.features, l)
-    }
-    fn locate(&self, f: &ConfigFeatures) -> Located {
-        Proposer::locate(self, f)
-    }
-    fn factors(&self) -> usize {
-        Proposer::factors(self)
-    }
-    fn per_knob(&self, per_factor: &[f64]) -> Vec<f64> {
-        Proposer::per_knob(self, per_factor)
-    }
-    fn job(&self, f: &ConfigFeatures) -> TrainJobSpec {
-        Proposer::job(self, f)
-    }
 }
 
 /// The sweep of `budget.max_jobs` slots. `meta = Some((Ok(proposer), k_m))` gives Meta `k_m`
@@ -159,7 +129,7 @@ pub fn mixture_sweep<'a>(
 ) -> MixtureSweep<'a> {
     match meta {
         None => compose(None, planned, budget, rng),
-        Some((Ok(p), k_m)) => compose(Some((p as &dyn Source, k_m)), planned, budget, rng),
+        Some((Ok(p), k_m)) => compose(Some((p, k_m)), planned, budget, rng),
         Some((Err(e), k_m)) => failed_meta(e, k_m, planned, budget, rng),
     }
 }
@@ -201,8 +171,8 @@ fn distinct<T>(draws: &[(ConfigFeatures, T)]) -> Vec<usize> {
     out
 }
 
-pub(crate) fn compose<'a>(
-    meta: Option<(&'a dyn Source, usize)>,
+fn compose<'a>(
+    meta: Option<(&'a Proposer<'a>, usize)>,
     planned: &[PlannedJob],
     budget: SweepBudget,
     rng: &mut Rng,
@@ -215,10 +185,17 @@ pub(crate) fn compose<'a>(
     let features: Vec<ConfigFeatures> = planned.iter().map(|p| p.features.clone()).collect();
     let located: Vec<Option<Located>> = features
         .iter()
-        .map(|f| source.map(|s| s.locate(f)))
+        .map(|f| source.and_then(|s| s.locate(f)))
         .collect();
     let draw_meta = |rng: &mut Rng| -> Vec<(ConfigFeatures, Located)> {
-        source.map_or_else(Vec::new, |s| (0..k_m).map(|_| s.draw(rng)).collect())
+        source.map_or_else(Vec::new, |s| {
+            (0..k_m)
+                .map(|_| {
+                    let (p, l) = s.draw_located(rng);
+                    (p.features, l)
+                })
+                .collect()
+        })
     };
     let meta0 = draw_meta(rng);
     // The realized sweep is replicate 0; Meta's picks keep their draws' own `Located`.
@@ -309,36 +286,27 @@ pub(crate) fn compose<'a>(
 }
 
 impl MixtureSweep<'_> {
-    /// `f`'s mixture propensity `ρ(f)` and, with a Meta act, its per-knob propensities in
-    /// [`KNOBS`] order (module docs); any config, trained or not.
-    #[must_use]
-    pub fn propensity(&self, f: &ConfigFeatures) -> (f64, Option<Vec<f64>>) {
-        let loc = self.source.map(|s| s.locate(f));
-        let (rho, per_factor) = self.estimate(f, loc.as_ref());
-        let per_knob = self.source.zip(per_factor).map(|(s, p)| s.per_knob(&p));
-        (rho, per_knob)
-    }
-
     /// `ρ(f)` and the per-factor conditionals (factor order) given where `f` sits.
     fn estimate(&self, f: &ConfigFeatures, loc: Option<&Located>) -> (f64, Option<Vec<f64>>) {
         let (levels, total) = self.masses(f, loc);
         let rho = levels.last().copied().unwrap_or(0.0) / total;
-        let per_factor = (self.source.is_some() && levels.len() == self.factors()).then(|| {
-            let mut prev = total;
-            levels
-                .iter()
-                .map(|&m| {
-                    let c = m / prev;
-                    prev = m;
-                    c
-                })
-                .collect()
-        });
+        let per_factor = (self.source.is_some() && loc.is_some() && levels.len() == self.factors())
+            .then(|| {
+                let mut prev = total;
+                levels
+                    .iter()
+                    .map(|&m| {
+                        let c = m / prev;
+                        prev = m;
+                        c
+                    })
+                    .collect()
+            });
         (rho, per_factor)
     }
 
     fn factors(&self) -> usize {
-        self.source.map_or(0, Source::factors)
+        self.source.map_or(0, Proposer::factors)
     }
 
     /// The expected number of trained configs per level (factor prefixes `0..=j` for `j`
@@ -423,142 +391,128 @@ impl MixtureSweep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta_rank::sample_factored_from;
-    use watt_train_schema::meta::select_logged;
+    use crate::meta_rank::RUN_PROPOSED;
+    use watt_train_schema::meta::{features_from_job, select_logged, Available};
+    use watt_train_schema::spec::{ActDef, FactorDef, Scope};
+    use watt_train_schema::TrainJobSpec;
 
     impl MixtureSweep<'_> {
         /// `P(f ∈ S)`: the probability that the sweep trains `f` (module docs).
         fn inclusion(&self, f: &ConfigFeatures) -> f64 {
-            let loc = self.source.map(|s| s.locate(f));
+            let loc = self.source.and_then(|s| s.locate(f));
             let (levels, _) = self.masses(f, loc.as_ref());
             levels.last().copied().unwrap_or(0.0)
         }
-    }
 
-    /// A two-factor act: hidden ∈ {64, 128, 256} then layers ∈ {2, 4}; layers collapses to 2
-    /// under hidden 256 (as MoE under `auto`).
-    struct Toy {
-        dists: [Vec<f64>; 2],
-    }
-
-    const HIDDEN: [u32; 3] = [64, 128, 256];
-    const LAYERS: [u32; 2] = [2, 4];
-
-    fn config(h: u32, l: u32) -> ConfigFeatures {
-        let mut f = ConfigFeatures::unknown("wt02", None);
-        (f.hidden, f.layers) = (Some(h), Some(l));
-        f
-    }
-
-    fn eff(j: usize, c: usize, picked: &[usize]) -> usize {
-        if j == 1 && picked[0] == 2 {
-            0
-        } else {
-            c
+        fn lookup(&self, f: &ConfigFeatures) -> (f64, Option<Vec<f64>>) {
+            let loc = self.source.and_then(|s| s.locate(f));
+            let (rho, per_factor) = self.estimate(f, loc.as_ref());
+            let per_knob = self.source.zip(per_factor).map(|(s, p)| s.per_knob(&p));
+            (rho, per_knob)
         }
     }
 
-    impl Toy {
-        fn located(&self, choices: Vec<usize>, f: &ConfigFeatures) -> Located {
-            let mut cum = 1.0;
-            let mut prefix = Vec::new();
-            for (j, d) in self.dists.iter().enumerate() {
-                let e = choices[j];
-                cum *= (0..d.len())
-                    .filter(|&c| eff(j, c, &choices[..j]) == e)
-                    .map(|c| d[c])
-                    .sum::<f64>();
-                prefix.push(cum);
-            }
-            let decoded = config(HIDDEN[choices[0]], LAYERS[choices[1]]);
-            let full = if same_config(&decoded, f) { cum } else { 0.0 };
-            Located {
-                choices,
-                prefix,
-                full,
-            }
+    /// A two-factor act: arch ∈ {MinGru, DeltaNet, Auto} then moe_experts ∈ {Moe0, Moe4};
+    /// MoE collapses to Moe0 under MinGru and Auto.
+    fn act_def() -> ActDef {
+        ActDef {
+            name: "next_config".into(),
+            kind: RUN_PROPOSED.into(),
+            field: String::new(),
+            choices: vec![],
+            factors: vec![
+                FactorDef {
+                    field: "pick_arch".into(),
+                    choices: vec!["MinGru".into(), "DeltaNet".into(), "Auto".into()],
+                    propensity: None,
+                },
+                FactorDef {
+                    field: "pick_moe_experts".into(),
+                    choices: vec!["Moe0".into(), "Moe4".into()],
+                    propensity: None,
+                },
+            ],
+            reward: "sum(margin) until RunEnded".into(),
+            scope: Scope::Entity,
+            propensity: None,
         }
     }
 
-    impl Source for Toy {
-        fn draw(&self, rng: &mut Rng) -> (ConfigFeatures, Located) {
-            let d = sample_factored_from(&self.dists, rng, eff);
-            let f = config(HIDDEN[d.choices[0]], LAYERS[d.choices[1]]);
-            let l = self.located(d.choices, &f);
-            assert!((l.full - d.propensity).abs() < 1e-12);
-            (f, l)
-        }
-        fn locate(&self, f: &ConfigFeatures) -> Located {
-            let h = HIDDEN
-                .iter()
-                .position(|&h| Some(h) == f.hidden)
-                .unwrap_or(0);
-            let l = LAYERS
-                .iter()
-                .position(|&l| Some(l) == f.layers)
-                .unwrap_or(0);
-            let l = eff(1, l, &[h]);
-            self.located(vec![h, l], f)
-        }
-        fn factors(&self) -> usize {
-            2
-        }
-        fn per_knob(&self, per_factor: &[f64]) -> Vec<f64> {
-            per_factor.to_vec()
-        }
-        fn job(&self, f: &ConfigFeatures) -> TrainJobSpec {
-            job_of(f)
-        }
-    }
-
-    fn job_of(f: &ConfigFeatures) -> TrainJobSpec {
+    fn base_job() -> TrainJobSpec {
         let mut j = TrainJobSpec::wt02_default("p", 0);
         if let Some(w) = j.wt02.as_mut() {
-            (w.hidden, w.layers) = (f.hidden, f.layers);
+            (w.arch, w.hidden, w.layers) = (Some("mingru".into()), Some(128), Some(4));
         }
         j
     }
 
-    fn toy() -> Toy {
-        Toy {
-            dists: [vec![0.5, 0.3, 0.2], vec![0.6, 0.4]],
+    fn job_of(arch: &str, moe: Option<u32>, hidden: Option<u32>) -> TrainJobSpec {
+        let mut j = base_job();
+        if let Some(w) = j.wt02.as_mut() {
+            w.arch = Some(arch.into());
+            w.moe_experts = moe;
+            if let Some(h) = hidden {
+                w.hidden = Some(h);
+            }
+            if arch == "auto" {
+                (w.hidden, w.layers, w.moe_experts) = (None, None, None);
+            }
         }
+        j
+    }
+
+    fn config(arch: &str, moe: Option<u32>, hidden: Option<u32>) -> ConfigFeatures {
+        features_from_job(&job_of(arch, moe, hidden), None)
+    }
+
+    fn proposer<'a>(act: &'a ActDef, base: &'a TrainJobSpec) -> Proposer<'a> {
+        Proposer::for_test(
+            act,
+            base,
+            vec![vec![0.5, 0.3, 0.2], vec![0.6, 0.4]],
+            Available::default(),
+        )
     }
 
     /// Heuristic candidates: two that Meta can also draw, one it cannot (hidden 512) and one
     /// duplicate of the first's job (one class).
     fn planned() -> Vec<PlannedJob> {
-        let mk = |h: u32, l: u32, p_beat: f64, score: f64| PlannedJob {
-            job: job_of(&config(h, l)),
-            features: config(h, l),
-            score: CandidateScore {
-                index: 0,
-                p_beat,
-                expected_elo_gain: 1.0,
-                gpu_minutes: 1.0,
-                score,
-                evidence: 3.0,
-                prior_weight: Some(2.0),
-            },
-            propensity: None,
+        let mk = |arch: &str, moe: Option<u32>, hidden: Option<u32>, p_beat: f64, score: f64| {
+            let job = job_of(arch, moe, hidden);
+            let features = features_from_job(&job, None);
+            PlannedJob {
+                job,
+                features,
+                score: CandidateScore {
+                    index: 0,
+                    p_beat,
+                    expected_elo_gain: 1.0,
+                    gpu_minutes: 1.0,
+                    score,
+                    evidence: 3.0,
+                    prior_weight: Some(2.0),
+                },
+                propensity: None,
+            }
         };
         vec![
-            mk(64, 2, 0.4, 0.4),
-            mk(128, 4, 0.3, 0.3),
-            mk(512, 2, 0.2, 0.2),
-            mk(64, 2, 0.35, 0.35),
-            mk(256, 2, 0.25, 0.25),
+            mk("mingru", None, None, 0.4, 0.4),
+            mk("deltanet", Some(4), None, 0.3, 0.3),
+            mk("mingru", None, Some(512), 0.2, 0.2),
+            mk("mingru", None, None, 0.35, 0.35),
+            mk("auto", None, None, 0.25, 0.25),
         ]
     }
 
     #[test]
     fn heuristic_only_is_select_logged() {
-        let planned = planned();
+        let (act, base, planned) = (act_def(), base_job(), planned());
+        let p = proposer(&act, &base);
         for seed in 0..20 {
             let budget = SweepBudget { max_jobs: 2, seed };
             let want = select_logged(&planned, budget);
-            for meta in [None, Some((&toy() as &dyn Source, 0))] {
-                let got = compose(meta, &planned, budget, &mut Rng::from_seed(seed));
+            for meta in [None, Some((Ok(&p), 0))] {
+                let got = mixture_sweep(meta, &planned, budget, &mut Rng::from_seed(seed));
                 assert_eq!(got.picks.len(), want.len());
                 for (g, w) in got.picks.iter().zip(&want) {
                     assert_eq!(g.chooser, Chooser::Heuristic);
@@ -572,18 +526,18 @@ mod tests {
 
     #[test]
     fn one_meta_slot_alone_is_the_draws_own_propensity() {
-        let t = toy();
+        let (act, base) = (act_def(), base_job());
+        let t = proposer(&act, &base);
         for seed in 0..50 {
             let budget = SweepBudget { max_jobs: 1, seed };
-            let got = compose(Some((&t, 1)), &[], budget, &mut Rng::from_seed(seed));
-            let (f, l) = t.draw(&mut Rng::from_seed(seed));
+            let got = mixture_sweep(Some((Ok(&t), 1)), &[], budget, &mut Rng::from_seed(seed));
+            let own = t.draw(&mut Rng::from_seed(seed));
             assert_eq!(got.picks.len(), 1);
             let p = &got.picks[0];
-            assert_eq!((p.chooser, &p.job.features), (Chooser::Meta, &f));
-            assert!((p.job.propensity.unwrap() - l.full).abs() < 1e-12);
+            assert_eq!((p.chooser, &p.job.features), (Chooser::Meta, &own.features));
+            assert!((p.job.propensity.unwrap() - own.propensity).abs() < 1e-12);
             let per = p.propensities.as_ref().unwrap();
-            let own = [l.prefix[0], l.prefix[1] / l.prefix[0]];
-            for (a, b) in per.iter().zip(own) {
+            for (a, b) in per.iter().zip(&own.propensities) {
                 assert!((a - b).abs() < 1e-12, "{a} vs {b}");
             }
         }
@@ -641,19 +595,23 @@ mod tests {
     /// sums to 1 over the configs the sweep can place, in expectation (within 4σ).
     #[test]
     fn mixture_inclusion_matches_the_simulated_frequency() {
-        let (t, planned) = (toy(), planned());
-        let mut configs: Vec<ConfigFeatures> = Vec::new();
-        for (h, l) in [(64, 2), (64, 4), (128, 2), (128, 4), (256, 2), (512, 2)] {
-            configs.push(config(h, l));
-        }
+        let (act, base, planned) = (act_def(), base_job(), planned());
+        let t = proposer(&act, &base);
+        let configs = [
+            config("mingru", None, None),
+            config("deltanet", None, None),
+            config("deltanet", Some(4), None),
+            config("auto", None, None),
+            config("mingru", None, Some(512)),
+        ];
         let n = 3000u32;
         // Per config: Σ (indicator − estimate), Σ of its square, Σ indicator.
         let mut acc = vec![(0.0f64, 0.0f64, 0.0f64); configs.len()];
         let (mut sum_dev, mut sum_dev2) = (0.0f64, 0.0f64);
         for seed in 0..u64::from(n) {
             let budget = SweepBudget { max_jobs: 3, seed };
-            let s = compose(
-                Some((&t, 2)),
+            let s = mixture_sweep(
+                Some((Ok(&t), 2)),
                 &planned,
                 budget,
                 &mut Rng::from_seed(seed ^ 0xA5),
@@ -669,7 +627,7 @@ mod tests {
                 assert!(hit <= 1, "a config trains once");
                 let d = hit as f64 - s.inclusion(c);
                 (a.0, a.1, a.2) = (a.0 + d, a.1 + d * d, a.2 + hit as f64);
-                let (rho, per) = s.propensity(c);
+                let (rho, per) = s.lookup(c);
                 rho_sum += rho;
                 let prod: f64 = per.unwrap().iter().product();
                 assert!((prod - rho).abs() < 1e-9, "{prod} vs {rho}");
@@ -680,8 +638,8 @@ mod tests {
                     p.job.propensity.unwrap() > 0.0,
                     "a trained config is drawable: {:?} {:?} {:?} {:?}",
                     p.chooser,
-                    p.job.features.hidden,
-                    p.job.features.layers,
+                    p.job.features.arch,
+                    p.job.features.moe_experts,
                     p.job.propensity
                 );
             }
@@ -699,8 +657,8 @@ mod tests {
             assert!(
                 mean.abs() <= 4.0 * sigma.max(1e-12),
                 "{:?}/{:?}: freq {} vs estimate {} (σ {sigma})",
-                c.hidden,
-                c.layers,
+                c.arch,
+                c.moe_experts,
                 hits / nf,
                 hits / nf - mean
             );

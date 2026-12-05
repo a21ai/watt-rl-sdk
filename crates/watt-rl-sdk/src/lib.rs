@@ -8,7 +8,6 @@
 //!   (the envs behind `ProjectSpec.simulator`).
 //! - [`meta_rank`]: the Watt ledger as run records and the Meta champion's shadow ranking of
 //!   planner candidates (Mission Control's `/plan`).
-//! - [`capability`]: fail-closed [`OpsCapability`] proposals.
 //! - [`embed`]: `int8` Matryoshka text/image embeddings.
 //! - [`schema`] (`watt-train-schema`): spec, outcomes, scoring, planner, wire types, lockbox.
 //!
@@ -17,7 +16,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod capability;
 mod champion_registry;
 pub mod deltanet;
 mod embed;
@@ -37,20 +35,13 @@ pub mod rng;
 mod runtime;
 pub mod tape;
 
-pub use capability::{
-    ActionKnob, CapabilityEvalResult, CapabilityMode, CapabilityRegistry, CtxFamily, OpsCapability,
-    OwnedCtx, ProposalOutcome, ProposedAction,
-};
 pub use champion_registry::{
     champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
 };
-pub use embed::{
-    build_embed_request_json, parse_embed_response_quantized, Detection, EmbedInput, QuantizedVec,
-    WATT_EMBED_MODEL,
-};
+pub use embed::{Detection, QuantizedVec, WATT_EMBED_MODEL};
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
-    Env, EnvSpec, EpisodeStats, MultiActionEnv, VecEnv, WattLog,
+    Env, EnvSpec, MultiActionEnv, WattLog,
 };
 pub use events::{dt_features, entity_bucket, EventEmbeddings, EventInput, EVENT_DT_FEATURES};
 pub use math::{binary_prob, symexp};
@@ -112,14 +103,10 @@ macro_rules! export_cabi_env {
         );
     };
     (multi $prefix:ident, $env_ty:ty $(,)?) => {
-        $crate::export_watt_ppo_cabi_multi!(
-            $prefix,
-            $crate::CartridgeMultiEnvAdapter<$env_ty>,
-            |seed: u64, param0: i32| {
-                $crate::CartridgeMultiEnvAdapter(
-                    <$env_ty as $crate::CartridgeMultiEnv>::create(seed, param0),
-                )
-            }
+        $crate::export_cabi_env!(
+            multi $prefix,
+            $env_ty,
+            <$env_ty as $crate::CartridgeMultiEnv>::create
         );
     };
     (multi $env_ty:ty $(,)?) => {
@@ -129,12 +116,10 @@ macro_rules! export_cabi_env {
         $crate::export_cabi_env!(watt_env, $env_ty);
     };
     ($prefix:ident, $env_ty:ty $(,)?) => {
-        $crate::export_watt_ppo_cabi!(
+        $crate::export_cabi_env!(
             $prefix,
-            $crate::CartridgeEnvAdapter<$env_ty>,
-            |seed: u64, param0: i32| {
-                $crate::CartridgeEnvAdapter(<$env_ty as $crate::CartridgeEnv>::create(seed, param0))
-            }
+            $env_ty,
+            <$env_ty as $crate::CartridgeEnv>::create
         );
     };
 }
@@ -161,11 +146,23 @@ macro_rules! export_cabi_env {
 #[macro_export]
 macro_rules! export_watt_ppo_cabi {
     ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
+        $crate::export_watt_ppo_cabi!(
+            @emit $prefix, $env_ty, $factory, $crate::Env,
+            |e: &$env_ty| <$env_ty as $crate::Env>::spec(e).obs_dim,
+            |_e: &$env_ty| 1usize,
+            |actions: *const i32, _n: usize| *actions
+        );
+    };
+    (
+        @emit $prefix:ident, $env_ty:ty, $factory:expr, $trait_path:path,
+        $obs_dim_fn:expr, $heads_fn:expr, $read_act:expr
+    ) => {
         const _: () = {
             pub struct __WattPpoCabiHandle {
                 env: $env_ty,
                 rng: $crate::Rng,
                 obs_dim: usize,
+                num_heads: usize,
             }
 
             #[allow(unsafe_code)]
@@ -175,12 +172,19 @@ macro_rules! export_watt_ppo_cabi {
                 param0: i32,
             ) -> *mut ::core::ffi::c_void {
                 let env: $env_ty = ($factory)(seed, param0);
-                let obs_dim = <$env_ty as $crate::Env>::spec(&env).obs_dim;
+                let obs_dim = ($obs_dim_fn)(&env);
+                let num_heads = ($heads_fn)(&env);
+                assert!(
+                    num_heads >= 1,
+                    "export_watt_ppo_cabi_multi! requires num_action_heads >= 1, got {}",
+                    num_heads
+                );
                 let rng = $crate::Rng::from_seed(seed);
                 ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattPpoCabiHandle {
                     env,
                     rng,
                     obs_dim,
+                    num_heads,
                 })) as *mut ::core::ffi::c_void
             }
 
@@ -205,7 +209,7 @@ macro_rules! export_watt_ppo_cabi {
                 }
                 let h = &mut *(handle as *mut __WattPpoCabiHandle);
                 let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
-                <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+                <$env_ty as $trait_path>::reset(&mut h.env, &mut h.rng, obs);
             }
 
             #[allow(unsafe_code)]
@@ -226,15 +230,15 @@ macro_rules! export_watt_ppo_cabi {
                     return;
                 }
                 let h = &mut *(handle as *mut __WattPpoCabiHandle);
-                let act = *actions;
+                let act = ($read_act)(actions, h.num_heads);
                 let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
                 let (rew, term, trunc) =
-                    <$env_ty as $crate::Env>::step(&mut h.env, act, &mut h.rng, obs);
+                    <$env_ty as $trait_path>::step(&mut h.env, act, &mut h.rng, obs);
                 *reward_out = rew;
                 let done = term || trunc;
                 *done_out = u8::from(done);
                 if done {
-                    <$env_ty as $crate::Env>::reset(&mut h.env, &mut h.rng, obs);
+                    <$env_ty as $trait_path>::reset(&mut h.env, &mut h.rng, obs);
                 }
             }
         };
@@ -247,104 +251,15 @@ macro_rules! export_watt_ppo_cabi {
 ///
 /// Matches `watt-train`'s `crates/train/src/ppo_cabi.rs` ABI bit-for-bit, borrowing `actions`
 /// zero-copy as `&[i32]` of length `MultiActionEnv::num_action_heads(&env)` with **zero per-step
-/// heap allocations** and no head-count cap:
-/// ```ignore
-/// extern "C" fn {prefix}_create(seed: u64, param0: i32) -> *mut c_void;
-/// extern "C" fn {prefix}_free(env: *mut c_void);
-/// extern "C" fn {prefix}_reset(env: *mut c_void, obs_out: *mut f32);
-/// extern "C" fn {prefix}_step(env: *mut c_void, actions: *const i32, obs_out: *mut f32, reward_out: *mut f32, done_out: *mut u8);
-/// ```
-///
-/// The `factory_fn` signature is `fn(seed: u64, param0: i32) -> EnvType`.
-/// Multiple invocations with distinct prefixes can coexist in the same `cdylib` crate without
-/// symbol collisions.
+/// heap allocations** and no head-count cap.
 #[macro_export]
 macro_rules! export_watt_ppo_cabi_multi {
     ($prefix:ident, $env_ty:ty, $factory:expr $(,)?) => {
-        const _: () = {
-            pub struct __WattPpoCabiMultiHandle {
-                env: $env_ty,
-                rng: $crate::Rng,
-                obs_dim: usize,
-                num_heads: usize,
-            }
-
-            #[allow(unsafe_code)]
-            #[export_name = concat!(stringify!($prefix), "_create")]
-            pub extern "C" fn __watt_ppo_cabi_multi_create(
-                seed: u64,
-                param0: i32,
-            ) -> *mut ::core::ffi::c_void {
-                let env: $env_ty = ($factory)(seed, param0);
-                let obs_dim = <$env_ty as $crate::MultiActionEnv>::obs_dim(&env);
-                let num_heads = <$env_ty as $crate::MultiActionEnv>::num_action_heads(&env);
-                assert!(
-                    num_heads >= 1,
-                    "export_watt_ppo_cabi_multi! requires num_action_heads >= 1, got {}",
-                    num_heads
-                );
-                let rng = $crate::Rng::from_seed(seed);
-                ::std::boxed::Box::into_raw(::std::boxed::Box::new(__WattPpoCabiMultiHandle {
-                    env,
-                    rng,
-                    obs_dim,
-                    num_heads,
-                })) as *mut ::core::ffi::c_void
-            }
-
-            #[allow(unsafe_code)]
-            #[export_name = concat!(stringify!($prefix), "_free")]
-            pub unsafe extern "C" fn __watt_ppo_cabi_multi_free(handle: *mut ::core::ffi::c_void) {
-                if !handle.is_null() {
-                    drop(::std::boxed::Box::from_raw(
-                        handle as *mut __WattPpoCabiMultiHandle,
-                    ));
-                }
-            }
-
-            #[allow(unsafe_code)]
-            #[export_name = concat!(stringify!($prefix), "_reset")]
-            pub unsafe extern "C" fn __watt_ppo_cabi_multi_reset(
-                handle: *mut ::core::ffi::c_void,
-                obs_out: *mut f32,
-            ) {
-                if handle.is_null() || obs_out.is_null() {
-                    return;
-                }
-                let h = &mut *(handle as *mut __WattPpoCabiMultiHandle);
-                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
-                <$env_ty as $crate::MultiActionEnv>::reset(&mut h.env, &mut h.rng, obs);
-            }
-
-            #[allow(unsafe_code)]
-            #[export_name = concat!(stringify!($prefix), "_step")]
-            pub unsafe extern "C" fn __watt_ppo_cabi_multi_step(
-                handle: *mut ::core::ffi::c_void,
-                actions: *const i32,
-                obs_out: *mut f32,
-                reward_out: *mut f32,
-                done_out: *mut u8,
-            ) {
-                if handle.is_null()
-                    || actions.is_null()
-                    || obs_out.is_null()
-                    || reward_out.is_null()
-                    || done_out.is_null()
-                {
-                    return;
-                }
-                let h = &mut *(handle as *mut __WattPpoCabiMultiHandle);
-                let acts = ::std::slice::from_raw_parts(actions, h.num_heads);
-                let obs = ::std::slice::from_raw_parts_mut(obs_out, h.obs_dim);
-                let (rew, term, trunc) =
-                    <$env_ty as $crate::MultiActionEnv>::step(&mut h.env, acts, &mut h.rng, obs);
-                *reward_out = rew;
-                let done = term || trunc;
-                *done_out = u8::from(done);
-                if done {
-                    <$env_ty as $crate::MultiActionEnv>::reset(&mut h.env, &mut h.rng, obs);
-                }
-            }
-        };
+        $crate::export_watt_ppo_cabi!(
+            @emit $prefix, $env_ty, $factory, $crate::MultiActionEnv,
+            <$env_ty as $crate::MultiActionEnv>::obs_dim,
+            <$env_ty as $crate::MultiActionEnv>::num_action_heads,
+            |actions: *const i32, n: usize| ::std::slice::from_raw_parts(actions, n)
+        );
     };
 }

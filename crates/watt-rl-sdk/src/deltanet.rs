@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{dot4_f32_fma8, dot_f32_fma8, PolicyError};
+use crate::policy::{dot_f32_fma8, matvec_fma4, matvec_fma4_add, PolicyError};
 
 /// Maximum per-head dimension supported on the stack (`hidden / n_heads <= 64`, matching `watt-train`).
 pub const DELTANET_MAX_HEAD_DIM: usize = 64;
@@ -366,6 +366,14 @@ impl DeltaNetPolicy {
     /// time so every live inference step runs contiguous 4-row FMA dot products with `0` allocs.
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
         let (parsed, data_blob) = split_safetensors(bytes)?;
+        Self::from_parsed(&parsed, data_blob)
+    }
+
+    /// Parse from an already-split safetensors header and data blob.
+    pub(crate) fn from_parsed(
+        parsed: &ParsedHeader,
+        data_blob: &[u8],
+    ) -> Result<Self, PolicyError> {
         if parsed.meta.get("arch").map(String::as_str) != Some("deltanet") {
             return Err(PolicyError::InvalidShape(format!(
                 "safetensors __metadata__.arch is not 'deltanet' (got {:?})",
@@ -789,7 +797,7 @@ impl DeltaNetPolicy {
             }
         }
 
-        let heads = read_actor_heads(&parsed, data_blob, hidden)?;
+        let heads = read_actor_heads(parsed, data_blob, hidden)?;
         if heads.is_empty() {
             return Err(PolicyError::InvalidShape(
                 "deltanet safetensors missing actor.0.weight".into(),
@@ -833,7 +841,7 @@ impl DeltaNetPolicy {
         } else {
             None
         };
-        let event = read_event_tensors(&parsed, data_blob, hidden)?;
+        let event = read_event_tensors(parsed, data_blob, hidden)?;
 
         Ok(Self {
             obs_dim,
@@ -1350,31 +1358,6 @@ impl DeltaNetPolicy {
         true
     }
 
-    /// Evaluate the scalar critic value estimate (supporting both scalar and 41-bin Symlog TwoHot
-    /// distributional critics with `0` heap allocations).
-    #[inline]
-    #[must_use]
-    pub fn value(&self, state: &DeltaNetState) -> f32 {
-        if self.critic_w.is_empty() || self.critic_bins == 0 {
-            return 0.0;
-        }
-        let x = &state.x[..self.hidden];
-        if self.critic_bins == 1 {
-            return dot_f32_fma8(&self.critic_w[..self.hidden], x) + self.critic_b[0];
-        }
-        let nb = self.critic_bins.min(64);
-        let mut v_logits = [0.0f32; 64];
-        matvec_fma4(
-            &self.critic_w[..nb * self.hidden],
-            &self.critic_b[..nb],
-            x,
-            nb,
-            self.hidden,
-            &mut v_logits[..nb],
-        );
-        crate::math::TwoHot { num_bins: nb }.decode_logits(&v_logits[..nb])
-    }
-
     /// Advance the trunk one pass, or with a learned halting head (PonderNet) up to its
     /// `max_steps` (`≤ 8`) passes until the cumulative halt probability `1 − Π(1 − λ_j)`
     /// meets its threshold. Returns the passes run (`0` heap allocations).
@@ -1394,54 +1377,6 @@ impl DeltaNetPolicy {
             }
         }
         max
-    }
-}
-
-#[inline]
-fn matvec_fma4(w: &[f32], b: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
-    let mut r = 0usize;
-    while r + 4 <= rows {
-        let b0 = r * cols;
-        let (d0, d1, d2, d3) = dot4_f32_fma8(
-            &w[b0..b0 + cols],
-            &w[b0 + cols..b0 + 2 * cols],
-            &w[b0 + 2 * cols..b0 + 3 * cols],
-            &w[b0 + 3 * cols..b0 + 4 * cols],
-            x,
-        );
-        out[r] = d0 + b[r];
-        out[r + 1] = d1 + b[r + 1];
-        out[r + 2] = d2 + b[r + 2];
-        out[r + 3] = d3 + b[r + 3];
-        r += 4;
-    }
-    while r < rows {
-        out[r] = dot_f32_fma8(&w[r * cols..(r + 1) * cols], x) + b[r];
-        r += 1;
-    }
-}
-
-#[inline]
-fn matvec_fma4_add(w: &[f32], b: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
-    let mut r = 0usize;
-    while r + 4 <= rows {
-        let b0 = r * cols;
-        let (d0, d1, d2, d3) = dot4_f32_fma8(
-            &w[b0..b0 + cols],
-            &w[b0 + cols..b0 + 2 * cols],
-            &w[b0 + 2 * cols..b0 + 3 * cols],
-            &w[b0 + 3 * cols..b0 + 4 * cols],
-            x,
-        );
-        out[r] += d0 + b[r];
-        out[r + 1] += d1 + b[r + 1];
-        out[r + 2] += d2 + b[r + 2];
-        out[r + 3] += d3 + b[r + 3];
-        r += 4;
-    }
-    while r < rows {
-        out[r] += dot_f32_fma8(&w[r * cols..(r + 1) * cols], x) + b[r];
-        r += 1;
     }
 }
 
@@ -2315,6 +2250,9 @@ mod tests {
         assert_eq!(loaded.n_heads, n_heads);
         assert_eq!(loaded.num_layers, 1);
 
+        assert_eq!(loaded.critic_w, pol.critic_w);
+        assert_eq!(loaded.critic_b, pol.critic_b);
+
         // Run 5 sequential steps and verify bit-close parity against watt-train reference!
         let mut st_loaded = loaded.new_state();
         let mut s_ref = vec![0.0f32; n_heads * (hidden / n_heads) * (hidden / n_heads)];
@@ -2326,9 +2264,8 @@ mod tests {
                 .collect();
             loaded.step_trunk(&obs, &mut st_loaded);
             assert!(loaded.head_logits(0, &st_loaded, &mut logits_got));
-            let v_got = loaded.value(&st_loaded);
 
-            let (logits_ref, v_ref) = reference_deltanet_step(
+            let (logits_ref, _v_ref) = reference_deltanet_step(
                 &obs, obs_dim, hidden, n_heads, &w_enc, &b_enc, &w_in, &b_in, &w_out, &b_out,
                 &w_act, &b_act, act_dim, &w_val, &b_val, &mut s_ref,
             );
@@ -2339,10 +2276,6 @@ mod tests {
                     "step {step} logit parity mismatch: got {g}, ref {r}"
                 );
             }
-            assert!(
-                (v_got - v_ref).abs() < 1e-5,
-                "step {step} value parity mismatch: got {v_got}, ref {v_ref}"
-            );
         }
     }
 

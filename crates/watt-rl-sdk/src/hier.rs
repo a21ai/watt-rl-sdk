@@ -5,9 +5,9 @@
 
 use watt_train_schema::export as key;
 
-use crate::deltanet::{read_f32_tensor, split_safetensors, transpose_2d};
+use crate::deltanet::{read_f32_tensor, transpose_2d, ParsedHeader};
 use crate::events::{dt_features, entity_bucket, EVENT_DT_FEATURES};
-use crate::multihead::{DecisionHead, MultiHeadPolicy};
+use crate::multihead::MultiHeadPolicy;
 use crate::policy::{MinGruState, PolicyError};
 
 /// One tier: a head-less one-layer `MinGRU` trunk (same cell as the entity trunk) and its
@@ -112,13 +112,17 @@ pub struct Hier {
     pub global: Option<Tier>,
 }
 
-/// Read the champion's memory layout (`trunk` = the entity trunk when it is a `MinGRU`).
+/// Read the champion's memory layout from an already-split safetensors header and data blob
+/// (`trunk` = the entity trunk when it is a `MinGRU`).
 ///
 /// # Errors
 /// A retired `scope.{k}` key, an unknown `memory` value, tier keys without `memory = "hier"`,
 /// a non-`MinGRU` champion, layers ≠ 1, or a missing / mis-shaped tier tensor.
-pub fn parse(bytes: &[u8], trunk: Option<&MultiHeadPolicy>) -> Result<Option<Hier>, PolicyError> {
-    let (parsed, blob) = split_safetensors(bytes)?;
+pub fn parse(
+    parsed: &ParsedHeader,
+    blob: &[u8],
+    trunk: Option<&MultiHeadPolicy>,
+) -> Result<Option<Hier>, PolicyError> {
     let bad = |m: String| PolicyError::InvalidShape(format!("memory: {m}"));
     let (meta, t) = (&parsed.meta, &parsed.tensors);
     if let Some(k) = meta.keys().find(|k| k.starts_with(key::RETIRED_SCOPE)) {
@@ -174,9 +178,7 @@ pub fn parse(bytes: &[u8], trunk: Option<&MultiHeadPolicy>) -> Result<Option<Hie
         let w = read_f32_tensor(t, blob, &key::tier_mingru_weight(tier), &[n, 3 * n])?;
         let b = read_f32_tensor(t, blob, &key::tier_mingru_bias(tier), &[3 * n])?;
         let fuse = read_f32_tensor(t, blob, &key::fuse_weight(tier), &[n, hidden])?;
-        // `MultiHeadPolicy::new` wants a head; the tier has none.
-        let stub = DecisionHead::new(tier, 1, n, vec![0.0; n], vec![0.0])?;
-        let mut cell = MultiHeadPolicy::new(
+        let cell = MultiHeadPolicy::new_trunk(
             obs_dim,
             n,
             1,
@@ -184,11 +186,7 @@ pub fn parse(bytes: &[u8], trunk: Option<&MultiHeadPolicy>) -> Result<Option<Hie
             enc_b,
             vec![transpose_2d(&w, n, 3 * n)],
             vec![b],
-            vec![stub],
-            Vec::new(),
-            0.0,
         )?;
-        cell.heads.clear();
         Ok(Tier { cell, fuse })
     };
     let hg = width(key::GROUP)?;

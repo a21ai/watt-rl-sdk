@@ -762,36 +762,31 @@ fn argmax(s: &[f32]) -> usize {
 
 /// The heuristic's live predictions for one config.
 struct Heuristic {
-    /// [`rank_candidates`]' `p_beat`: P(live promotion).
-    p_beat: f64,
     /// P(the job beats the incumbent) ([`p_label`](watt_train_schema::meta::p_label) with [`job_margins`]' `> 0`).
     p_beats: f64,
-    /// Expected chained-Elo gain ([`expected_elo_gain`](watt_train_schema::meta::expected_elo_gain)).
-    elo: f64,
     /// Expected lockbox margin over the incumbent.
     margin: f64,
 }
 
 impl Heuristic {
-    /// Fill `r`'s heuristic fields (finite values only).
+    /// Fill `r`'s live-path heuristic fields (finite values only); retired `heuristic_p_beat` and
+    /// `heuristic_elo_gain` stay `None`.
     fn fill(&self, r: &mut RunRecord) {
         let ok = |v: f64| Some(v).filter(|v| v.is_finite());
-        r.heuristic_p_beat = ok(self.p_beat);
         r.heuristic_p_beats = ok(self.p_beats);
-        r.heuristic_elo_gain = ok(self.elo);
         r.heuristic_margin = ok(self.margin);
     }
 }
 
 /// The heuristic over `history`, whose jobs have the lockbox margins `margins` ([`job_margins`]
-/// over the same rows), its four empirical-Bayes priors fitted once; [`HeuristicFit::predict`]
+/// over the same rows), its two live empirical-Bayes priors fitted once; [`HeuristicFit::predict`]
 /// reads them for every config. A job without a margin (a failed one) has margin label 0, as
 /// the tape reads a missing number.
 struct HeuristicFit<'h> {
     sim: Similarity<'h>,
     margins: &'h HashMap<String, f64>,
-    /// P(live promotion), P(beat), Elo gain, margin.
-    priors: [Prior; 4],
+    /// P(beat), margin.
+    priors: [Prior; 2],
 }
 
 impl<'h> HeuristicFit<'h> {
@@ -802,21 +797,16 @@ impl<'h> HeuristicFit<'h> {
         sums: &mut LooSums,
     ) -> Self {
         let sim = Similarity::new(history);
-        let ls = [0, 1, 2, 3].map(|i| move |h: &ExperimentOutcome| Some(label(margins, i, h)));
-        // One kernel pass for the four priors (the same fits as `p_label` / `expected_elo_gain`).
-        let labels: [LabelPrior<'_>; 4] = [
-            (Prior::UNIFORM, &ls[0]),
-            (Prior::UNIFORM, &ls[1]),
-            (Prior::vague(0.0), &ls[2]),
-            (Prior::vague(0.0), &ls[3]),
-        ];
-        let [p1, p2, p3, p4] = sim.fit_priors_from(&labels, sums)[..] else {
-            unreachable!("four labels, four priors")
+        let ls = [0, 1].map(|i| move |h: &ExperimentOutcome| Some(label(margins, i, h)));
+        // One kernel pass for the two live priors (beat and margin).
+        let labels: [LabelPrior<'_>; 2] = [(Prior::UNIFORM, &ls[0]), (Prior::vague(0.0), &ls[1])];
+        let [p1, p2] = sim.fit_priors_from(&labels, sums)[..] else {
+            unreachable!("two labels, two priors")
         };
         Self {
             sim,
             margins,
-            priors: [p1, p2, p3, p4],
+            priors: [p1, p2],
         }
     }
 
@@ -827,22 +817,17 @@ impl<'h> HeuristicFit<'h> {
             self.sim.expected_label(f, self.priors[i], l).0
         };
         Heuristic {
-            p_beat: e(0),
-            p_beats: e(1),
-            elo: e(2),
-            margin: e(3),
+            p_beats: e(0),
+            margin: e(1),
         }
     }
 }
 
-/// [`HeuristicFit`]'s label `i` of outcome `h`: promoted, beat (margin `> 0`), Elo gain, margin
-/// (0 without one).
+/// [`HeuristicFit`]'s label `i` of outcome `h`: beat (margin `> 0`), margin (0 without one).
 fn label(margins: &HashMap<String, f64>, i: usize, h: &ExperimentOutcome) -> f64 {
     let m = margins.get(&h.run_id).copied();
     match i {
-        0 => f64::from(u8::from(h.beat)),
-        1 => f64::from(u8::from(m.is_some_and(|m| m > 0.0))),
-        2 => h.elo_delta,
+        0 => f64::from(u8::from(m.is_some_and(|m| m > 0.0))),
         _ => m.unwrap_or(0.0),
     }
 }
@@ -1013,12 +998,16 @@ fn records_of(
     let mut all = rows.to_vec();
     all.sort_by_key(|r| r.ts_ms);
     // Every row's config parsed once: each job's history is a prefix of `all`.
-    let parsed: HashMap<*const LedgerRow, Option<ConfigFeatures>> = all
-        .iter()
-        .map(|r| (std::ptr::from_ref(r), row_features(r)))
-        .collect();
-    let features_of = |r: &LedgerRow| parsed.get(&std::ptr::from_ref(r)).cloned().flatten();
-    let runs = ledger_runs(rows);
+    let parsed: Vec<Option<ConfigFeatures>> = all.iter().map(row_features).collect();
+    let base = all.as_ptr() as usize;
+    let stride = std::mem::size_of::<LedgerRow>();
+    let features_of = |r: &LedgerRow| {
+        let off = (std::ptr::from_ref(r) as usize).checked_sub(base)?;
+        (off % stride == 0)
+            .then(|| parsed.get(off / stride).cloned().flatten())
+            .flatten()
+    };
+    let runs = ledger_runs(&all);
     let margins = job_margins(&runs);
     // Each run's rows (indices into `runs`, time order), and each job's runs (indices into
     // `run_rows`: its packed candidates, else one), jobs in first-row order.
@@ -1430,7 +1419,7 @@ impl<'a> Proposer<'a> {
             .find(|a| !a.factors.is_empty())
             .ok_or(E::NoFactoredAct)?;
         let (last, last_ts) = shadow.last.as_ref().ok_or(E::NoHistory)?;
-        let mind = shadow.mind().map_err(E::Replay)?;
+        let mind = &shadow.mind;
         let act = mind
             .act(&act_def.name)
             .ok_or_else(|| E::NoActHead(act_def.name.clone()))?;
@@ -1440,17 +1429,8 @@ impl<'a> Proposer<'a> {
         let ev = r.event_with(&spec.events, false).map_err(E::Decision)?;
         mind.observe(&ev).map_err(|e| E::Decision(e.to_string()))?;
         let mut out = vec![f32::NAN; act_def.width()];
-        mind.logits(act, entity, &mut out).ok_or(E::NoOutput)?;
-        let mut at = 0;
-        let dists = act_def
-            .factors
-            .iter()
-            .map(|f| {
-                let s = out.get(at..at + f.choices.len()).unwrap_or(&[]);
-                at += f.choices.len();
-                factor_policy(s)
-            })
-            .collect();
+        let n = mind.logits(act, entity, &mut out).ok_or(E::NoOutput)?;
+        let dists = factor_dists(&act_def.factors, &out[..n.min(out.len())])?;
         Ok(Self {
             act_def,
             base,
@@ -1459,6 +1439,23 @@ impl<'a> Proposer<'a> {
             available,
             classes: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        act_def: &'a watt_train_schema::spec::ActDef,
+        base: &'a TrainJobSpec,
+        dists: Vec<Vec<f64>>,
+        available: Available,
+    ) -> Self {
+        Self {
+            act_def,
+            base,
+            start: features_from_job(base, None),
+            dists,
+            available,
+            classes: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     /// The config with factors `0..j` as `picked` and factor `j` as choice `c`, as it trains.
@@ -1492,8 +1489,8 @@ impl<'a> Proposer<'a> {
         {
             return c;
         }
-        let configs: Vec<String> = (0..self.act_def.factors[j].choices.len())
-            .map(|c| self.decode(picked, j, c).to_json())
+        let configs: Vec<ConfigFeatures> = (0..self.act_def.factors[j].choices.len())
+            .map(|c| self.decode(picked, j, c))
             .collect();
         let first: std::sync::Arc<[usize]> = configs
             .iter()
@@ -1572,26 +1569,22 @@ impl<'a> Proposer<'a> {
     }
 
     /// Where `f` sits in the act ([`Located`]): per factor, the bin of `f`'s knob (else the
-    /// base's; else the first) taken through the same collapse as [`Self::draw`]. `full` is the
+    /// base's) taken through the same collapse as [`Self::draw`]. Returns `None` when any factor
+    /// names an unknown knob or neither `f` nor `base` bins to a choice. `full` is the
     /// probability of drawing `f` itself: the prefix product when the choices decode to `f`
     /// ([`same_config`]), else 0.
-    pub(crate) fn locate(&self, f: &ConfigFeatures) -> Located {
+    pub(crate) fn locate(&self, f: &ConfigFeatures) -> Option<Located> {
         let mut picked = Vec::with_capacity(self.factors());
         let mut prefix = Vec::with_capacity(self.factors());
         let mut cum = 1.0;
         for (j, def) in self.act_def.factors.iter().enumerate() {
             let d = &self.dists[j];
             if d.is_empty() {
-                picked.push(0);
-                prefix.push(cum);
-                continue;
+                return None;
             }
-            let knob = def.field.strip_prefix(PICK_PREFIX);
-            let raw = knob
-                .and_then(|k| {
-                    bin_knob(&def.choices, f, k).or_else(|| bin_knob(&def.choices, &self.start, k))
-                })
-                .unwrap_or(0);
+            let knob = def.field.strip_prefix(PICK_PREFIX)?;
+            let raw = bin_knob(&def.choices, f, knob)
+                .or_else(|| bin_knob(&def.choices, &self.start, knob))?;
             let classes = self.classes(&picked);
             let eff = classes.get(raw).copied().unwrap_or(raw);
             let classes: Vec<usize> = (0..d.len())
@@ -1606,12 +1599,35 @@ impl<'a> Proposer<'a> {
         } else {
             0.0
         };
-        Located {
+        Some(Located {
             choices: picked,
             prefix,
             full,
-        }
+        })
     }
+}
+
+/// Slice a factored act's concatenated logits into per-factor policies; `Err(NoOutput)` if any
+/// factor is empty or its slice is missing/truncated.
+fn factor_dists(
+    factors: &[watt_train_schema::spec::FactorDef],
+    logits: &[f32],
+) -> Result<Vec<Vec<f64>>, ProposeError> {
+    let mut at: usize = 0;
+    factors
+        .iter()
+        .map(|f| {
+            let end = at
+                .checked_add(f.choices.len())
+                .ok_or(ProposeError::NoOutput)?;
+            let s = logits
+                .get(at..end)
+                .filter(|s| !s.is_empty())
+                .ok_or(ProposeError::NoOutput)?;
+            at = end;
+            Ok(factor_policy(s))
+        })
+        .collect()
 }
 
 /// Whether two configs are the same job's config: equal but for the dataset size (Meta decodes
@@ -1634,17 +1650,14 @@ fn next_run(last: &RunRecord, ts_ms: i64, c: &ConfigFeatures) -> RunRecord {
     r
 }
 
-/// A planned model's history, encoded once, and the heuristic's outcomes.
+/// A planned model's replayed `Mind`, last decision point, and the heuristic's outcomes.
 struct Shadow<'a> {
     spec: &'a ProjectSpec,
-    champion_spec: &'a ProjectSpec,
-    champion: &'a [u8],
+    /// Loaded and warmed once with the model's history.
+    mind: Mind,
     /// The `RunStarted` record of the model's last job's first run (the scoring entity) and
     /// the history's last timestamp.
     last: Option<(RunRecord, i64)>,
-    history: Vec<DynEvent>,
-    /// Distinct entities in `history` (the Mind's capacity).
-    entities: usize,
     outcomes: Vec<ExperimentOutcome>,
     /// `outcomes`' jobs' margins ([`job_margins`]).
     margins: HashMap<String, f64>,
@@ -1658,8 +1671,6 @@ impl<'a> Shadow<'a> {
         ledger: &[LedgerRow],
         model: &str,
     ) -> Result<Self, String> {
-        // Fail early on a champion that does not load.
-        Mind::new(spec, champion_spec, champion, SHARDS).map_err(|e| e.to_string())?;
         let (records, outcomes, margins) = records_of(ledger, Some(model));
         let history = records
             .iter()
@@ -1668,6 +1679,12 @@ impl<'a> Shadow<'a> {
         let mut ids: Vec<u64> = history.iter().map(|e| e.entity).collect();
         ids.sort_unstable();
         ids.dedup();
+        // Every history entity fits in any one shard: no eviction.
+        let cap = (ids.len() + 1) * SHARDS;
+        let mind = Mind::new(spec, champion_spec, champion, cap).map_err(|e| e.to_string())?;
+        for e in &history {
+            let _ = mind.observe(e);
+        }
         // A job's decision points (each run's `RunProposed`, then its `RunStarted`) are
         // contiguous at one timestamp: the last job's first `RunStarted`.
         let decision = |r: &RunRecord| r.kind == RUN_STARTED || r.kind == RUN_PROPOSED;
@@ -1691,35 +1708,17 @@ impl<'a> Shadow<'a> {
             });
         Ok(Self {
             spec,
-            champion_spec,
-            champion,
+            mind,
             last,
-            history,
-            entities: ids.len(),
             outcomes,
             margins,
         })
     }
 
-    /// A Mind for the champion with the history replayed once in its own layout (each run's
-    /// entity, the model as group). Events the champion cannot read (a kind added after it
-    /// trained) are skipped, as in rescore.
-    fn mind(&self) -> Result<Mind, String> {
-        // Every history entity fits in any one shard: no eviction.
-        let cap = (self.entities + 1) * SHARDS;
-        let mind = Mind::new(self.spec, self.champion_spec, self.champion, cap)
-            .map_err(|e| e.to_string())?;
-        for e in &self.history {
-            let _ = mind.observe(e);
-        }
-        Ok(mind)
-    }
-
     fn scores(&self, candidates: &[ConfigFeatures]) -> Result<Vec<f64>, String> {
-        let mind = self.mind()?;
-        let head = ["elo_gain", "margin", "promoted"]
+        let head = ["margin", "beats_incumbent", "elo_gain", "promoted"]
             .into_iter()
-            .find_map(|h| mind.head(h));
+            .find_map(|h| self.mind.head(h));
         let (Some(head), Some((last, last_ts))) = (head, &self.last) else {
             return Ok(vec![f64::NAN; candidates.len()]);
         };
@@ -1742,7 +1741,8 @@ impl<'a> Shadow<'a> {
         let ok: Vec<bool> = events.iter().map(Option::is_some).collect();
         let events: Vec<DynEvent> = events.into_iter().flatten().collect();
         let mut out = vec![f32::NAN; events.len()];
-        if mind
+        if self
+            .mind
             .score_candidates(entity, &events, head, &mut out)
             .is_err()
         {
@@ -1886,5 +1886,81 @@ mod tests {
                 "{c:?}: {freq} vs {p}"
             );
         }
+    }
+
+    #[test]
+    fn factor_dists_rejects_short_or_empty_logit_slices() {
+        use watt_train_schema::spec::FactorDef;
+        let factors = vec![
+            FactorDef {
+                field: "pick_arch".into(),
+                choices: vec!["MinGru".into(), "DeltaNet".into()],
+                propensity: None,
+            },
+            FactorDef {
+                field: "pick_hidden".into(),
+                choices: vec!["H64".into(), "H128".into(), "H256".into()],
+                propensity: None,
+            },
+        ];
+        assert_eq!(
+            factor_dists(&factors, &[0.0, 1.0]),
+            Err(ProposeError::NoOutput)
+        );
+        assert_eq!(
+            factor_dists(&factors, &[0.0, 1.0, 0.2, 0.3]),
+            Err(ProposeError::NoOutput)
+        );
+        let ok = factor_dists(&factors, &[0.0, 1.0, 0.2, 0.3, 0.4]).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!((ok[0].len(), ok[1].len()), (2, 3));
+        let empty = vec![FactorDef {
+            field: "pick_arch".into(),
+            choices: vec![],
+            propensity: None,
+        }];
+        assert_eq!(factor_dists(&empty, &[]), Err(ProposeError::NoOutput));
+    }
+
+    #[test]
+    fn proposer_locate_returns_none_for_unknown_or_unmatched_knob() {
+        use watt_train_schema::spec::{ActDef, FactorDef, Scope};
+        let mut base = TrainJobSpec::wt02_default("p", 0);
+        if let Some(w) = base.wt02.as_mut() {
+            (w.arch, w.hidden) = (Some("mingru".into()), Some(128));
+        }
+        let unknown_act = ActDef {
+            name: "next_config".into(),
+            kind: RUN_PROPOSED.into(),
+            field: String::new(),
+            choices: vec![],
+            factors: vec![FactorDef {
+                field: "pick_nonexistent_knob".into(),
+                choices: vec!["Off".into(), "On".into()],
+                propensity: None,
+            }],
+            reward: "sum(margin) until RunEnded".into(),
+            scope: Scope::Entity,
+            propensity: None,
+        };
+        let p = Proposer::for_test(
+            &unknown_act,
+            &base,
+            vec![vec![0.5, 0.5]],
+            Available::default(),
+        );
+        assert_eq!(p.locate(&features_from_job(&base, None)), None);
+
+        // Known knob whose choice list cannot bin either `f` or `start`.
+        let unmatched_act = ActDef {
+            factors: vec![FactorDef {
+                field: "pick_arch".into(),
+                choices: vec!["UnknownArch".into()],
+                propensity: None,
+            }],
+            ..unknown_act
+        };
+        let p = Proposer::for_test(&unmatched_act, &base, vec![vec![1.0]], Available::default());
+        assert_eq!(p.locate(&features_from_job(&base, None)), None);
     }
 }

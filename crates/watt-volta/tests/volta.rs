@@ -1,7 +1,19 @@
 //! Volta's spec is valid and pinned, `spec.json` is current, and a synthetic fleet tape builds
 //! with every outcome head labelled.
 use watt::HeadLabels;
-use watt_fleet::{job, node, pair, End, FleetEvent, Kind, ReasonClass, ROLES};
+use watt_fleet::{End, FleetEvent, Kind, ReasonClass, ROLES};
+
+fn node(id: &str) -> u64 {
+    watt::__private::EventEntity::entity_id(&format!("node:{id}"))
+}
+
+fn job(id: &str) -> u64 {
+    watt::__private::EventEntity::entity_id(&format!("job:{id}"))
+}
+
+fn pair(job: &str, node: &str) -> u64 {
+    watt::__private::EventEntity::entity_id(&format!("pair:{job}@{node}"))
+}
 
 const MIN: i64 = 60_000;
 

@@ -212,10 +212,7 @@ fn label_summary_flags_constant_bool_heads() {
         w.contains("0 positives in 4") && w.contains("use `.until(Tick)`"),
         "{w}"
     );
-    assert_eq!(
-        watt::label_counts(&spec, &rows, hours(10)).unwrap(),
-        vec![4, 4]
-    );
+    assert_eq!(s.iter().map(|h| h.labelled).collect::<Vec<_>>(), vec![4, 4]);
 }
 
 #[test]

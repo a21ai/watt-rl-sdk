@@ -302,7 +302,7 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// A project's whole `main`: `<bin> [--local <events.json> <out_dir> | --watch]`. Without `--local` it
+/// A project's whole `main`: `<bin> [--local <events.json> <out_dir>]`. Without `--local` it
 /// syncs `project` over `fetch()`; with it, builds offline from `load(<events.json>)`.
 ///
 /// # Errors
@@ -313,48 +313,9 @@ pub fn main<E: Event>(
     load: fn(&str) -> Result<Vec<E>, String>,
 ) -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--watch") {
-        return watch(&project, fetch);
-    }
     println!("{}", cli(&args, project, fetch, load)?);
     Ok(())
 }
-
-/// `--watch`: poll the source every [`WATCH_POLL`] and sync once new events have waited
-/// [`WATCH_DEBOUNCE`] (a burst of ledger rows becomes one dataset). Errors are logged and
-/// retried; Watt ignores a re-posted dataset version, so a redundant sync is harmless.
-fn watch<E: Event>(
-    project: &impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
-    fetch: fn() -> Result<Vec<E>, String>,
-) -> Result<(), String> {
-    let mut synced: Option<usize> = None;
-    let mut pending: Option<std::time::Instant> = None;
-    loop {
-        match fetch() {
-            Ok(rows) if synced != Some(rows.len()) => {
-                let since = *pending.get_or_insert_with(std::time::Instant::now);
-                if synced.is_none() || since.elapsed() >= WATCH_DEBOUNCE {
-                    match project(&rows).sync() {
-                        Ok(s) => {
-                            println!("{} events: dataset {}", rows.len(), s.dataset.version_id);
-                            synced = Some(rows.len());
-                            pending = None;
-                        }
-                        Err(e) => eprintln!("sync: {e}"),
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("fetch: {e}"),
-        }
-        std::thread::sleep(WATCH_POLL);
-    }
-}
-
-/// How often `--watch` polls the event source.
-pub const WATCH_POLL: std::time::Duration = std::time::Duration::from_secs(15);
-/// How long new events wait before `--watch` syncs them.
-pub const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// [`main`] over explicit arguments; returns the line it prints (`<n> records, spec <version>`
 /// offline, then a `warning: <head>: ..` line per [`label_summary`] warning; `dataset
@@ -388,7 +349,7 @@ pub fn cli<E: Event>(
             Ok(format!("dataset {}", synced.dataset.version_id))
         }
         // An unknown flag never falls through to a live sync.
-        _ => Err("usage: [--sync] | --local <rows> <out_dir> | --print-spec | --watch".into()),
+        _ => Err("usage: [--sync] | --local <rows> <out_dir> | --print-spec".into()),
     }
 }
 
@@ -409,78 +370,6 @@ fn local_report<E: Event>(
         }
     }
     Ok(out)
-}
-
-/// A project over row files, with a global stream: `(entity events, global events)`.
-pub type RowsProject<'a, E> = Project<&'a [E], Global<&'a [E]>>;
-
-/// Reads row paths (files or directories) into `(entity events, global events)`.
-pub type LoadRows<E> = fn(&[std::path::PathBuf]) -> Result<(Vec<E>, Vec<E>), String>;
-
-/// The whole `main` of a project fed by row files (an exporter writes them; nothing links
-/// this SDK): see [`rows_cli`]; prints its line.
-///
-/// # Errors
-/// See [`rows_cli`].
-pub fn rows_main<E: Event>(
-    project: impl for<'a> Fn(&'a [E], &'a [E]) -> RowsProject<'a, E>,
-    load: LoadRows<E>,
-    env: &str,
-) -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    println!("{}", rows_cli(&args, project, load, env)?);
-    Ok(())
-}
-
-/// [`rows_main`] over explicit arguments; `load` reads row paths (files or directories) into
-/// `(entity events, global events)`:
-///
-/// - `--local <paths..> <out_dir>`: build the tape and `spec.json` under `out_dir`, offline;
-///   returns [`cli`]'s `--local` lines (label warnings are over the entity events);
-/// - `--sync [<paths..>]`: build and sync (`WATT_*` / R2 configuration as [`Project::sync`]);
-///   no paths = the paths in `$env` (`:`-separated); no arguments at all = `--sync`;
-/// - `--print-spec`: the spec JSON (no rows read).
-///
-/// # Errors
-/// A bad flag, missing paths, or loading, building or syncing failed.
-pub fn rows_cli<E: Event>(
-    args: &[String],
-    project: impl for<'a> Fn(&'a [E], &'a [E]) -> RowsProject<'a, E>,
-    load: LoadRows<E>,
-    env: &str,
-) -> Result<String, String> {
-    let usage = || {
-        format!("usage: --local <rows.jsonl|dir>.. <out_dir> | --sync [<rows.jsonl|dir>..] (default ${env}) | --print-spec")
-    };
-    let paths = |a: &[String]| a.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
-    match (
-        args.first().map(String::as_str),
-        args.get(1..).unwrap_or_default(),
-    ) {
-        (Some("--print-spec"), []) => Ok(project(&[], &[]).spec::<E>(0)?.to_json()),
-        (Some("--local"), [rows @ .., dir]) if !rows.is_empty() => {
-            let (events, global) = load(&paths(rows))?;
-            let built = project(&events, &global).build_local(dir.as_ref())?;
-            local_report(dir.as_ref(), &built, &events)
-        }
-        (None | Some("--sync"), rows) => {
-            let rows = if rows.is_empty() {
-                let list = std::env::var(env)
-                    .map_err(|_| format!("no rows: pass paths or set ${env}\n{}", usage()))?;
-                list.split(':')
-                    .filter(|p| !p.is_empty())
-                    .map(Into::into)
-                    .collect()
-            } else {
-                paths(rows)
-            };
-            let (events, global) = load(&rows)?;
-            let synced = project(&events, &global).sync()?;
-            let (n, g, v) = (events.len(), global.len(), synced.dataset.version_id);
-            Ok(format!("{n} events, {g} global: dataset {v}"))
-        }
-        _ => Err(usage()),
-    }
 }
 
 /// Every head's labels per entity (entity id order, events in stream order), computed exactly
@@ -572,20 +461,5 @@ pub fn label_summary<E: Event>(
                 warning: label_warning(q.as_ref(), labelled, positives, span),
             }
         })
-        .collect())
-}
-
-/// How many events each head labels (over every entity of [`labels`]).
-///
-/// # Errors
-/// See [`labels`].
-pub fn label_counts<E: Event>(
-    spec: &ProjectSpec,
-    rows: &[E],
-    end_ms: i64,
-) -> Result<Vec<usize>, String> {
-    Ok(label_summary(spec, rows, end_ms)?
-        .into_iter()
-        .map(|s| s.labelled)
         .collect())
 }

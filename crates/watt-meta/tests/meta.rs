@@ -1,6 +1,8 @@
 //! watt-meta builds from the synthetic ledger, every head labels, and each outcome's live path
 //! is the heuristic planner.
-use watt::ledger::{runs, synthetic, Kind, Run};
+mod support;
+use support::synthetic;
+use watt::ledger::{runs, Kind, Run};
 use watt::{value, HeadLabels, Project};
 use watt_rl_sdk::meta_rank::Available;
 
@@ -120,7 +122,11 @@ fn builds_and_every_head_labels() {
         ]
     );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
-    let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
+    let counts: Vec<usize> = watt::label_summary(&spec, &ev, tape.last_ts_ms)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.labelled)
+        .collect();
     assert!(
         counts.iter().all(|n| *n > 0),
         "labelled per head: {counts:?}"
@@ -1352,11 +1358,6 @@ fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
         assert!(close(pick.job.propensity.unwrap(), own.propensity));
         let per = pick.propensities.as_ref().unwrap();
         for (a, b) in per.iter().zip(&own.propensities) {
-            assert!(close(*a, *b), "{a} vs {b}");
-        }
-        let (rho, per) = sweep.propensity(&own.features);
-        assert!(close(rho, own.propensity), "{rho} vs {}", own.propensity);
-        for (a, b) in per.unwrap().iter().zip(&own.propensities) {
             assert!(close(*a, *b), "{a} vs {b}");
         }
     }

@@ -1,10 +1,9 @@
-//! A project's spec as data syncs the fleet rows exactly as its compiled crate does: over the
-//! same rows, `watt::build_rows_local(<committed spec.json>)` (no `FleetEvent`, no project
-//! crate; what Mission Control runs with the stored spec) builds the same spec version and a
-//! byte-identical tape as `project(load_jsonl(rows)).build_local(..)`.
+//! A project's committed `spec.json` as data syncs the fleet rows identically to its compiled
+//! crate's spec: over the same rows, `watt::build_rows_local(<committed spec.json>)` builds the
+//! same spec version and a byte-identical tape as `watt::build_rows_local(<compiled spec>)`.
 use std::path::{Path, PathBuf};
-use watt::ProjectSpec;
-use watt_fleet::{load_jsonl, FleetEvent};
+use watt::{Global, Project, ProjectSpec};
+use watt_fleet::FleetEvent;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -43,16 +42,22 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 fn same_tape(
     name: &str,
     committed_spec: &str,
-    project: impl for<'a> Fn(&'a [FleetEvent], &'a [FleetEvent]) -> watt::RowsProject<'a, FleetEvent>,
+    project: impl for<'a> Fn(
+        &'a [FleetEvent],
+        &'a [FleetEvent],
+    ) -> Project<&'a [FleetEvent], Global<&'a [FleetEvent]>>,
 ) {
     let dir = std::env::temp_dir().join(format!("watt_rows_as_data_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let rows = rows(&dir);
-    let (ev, ticks) = load_jsonl(std::slice::from_ref(&rows)).unwrap();
-    let (spec_c, tape_c) = project(&ev, &ticks)
-        .build_local(&dir.join("compiled"))
-        .unwrap();
+    let compiled = project(&[], &[]).spec::<FleetEvent>(0).unwrap();
+    let (spec_c, tape_c) = watt::build_rows_local(
+        &compiled,
+        std::slice::from_ref(&rows),
+        &dir.join("compiled"),
+    )
+    .unwrap();
 
     let stored = ProjectSpec::from_json(committed_spec).unwrap();
     let (spec_g, tape_g) =

@@ -11,9 +11,8 @@
 //! `sigmoid`, `lerp`) as the original `MinGRU` policy, running the shared trunk **ONCE** per
 //! tick and projecting all `K` heads with `0` heap allocations.
 
-use crate::policy::{
-    dot3_f32_fma8, dot4_f32_fma8, dot_f32_fma8, lerp, sigmoid, MinGruState, PolicyError,
-};
+use crate::deltanet::ParsedHeader;
+use crate::policy::{dot3_f32_fma8, lerp, matvec_fma4, sigmoid, MinGruState, PolicyError};
 
 /// Output semantics for a [`DecisionHead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,30 +120,15 @@ impl DecisionHead {
     /// Compute raw linear logits / regression outputs for this head from trunk output `x` (`0` allocations).
     #[inline]
     pub fn project(&self, x: &[f32], logits_out: &mut [f32]) {
-        let h = x.len();
-        let n = self.num_actions;
-        debug_assert!(logits_out.len() >= n);
-        let mut a = 0usize;
-        while a + 4 <= n {
-            let b0 = a * h;
-            let (d0, d1, d2, d3) = dot4_f32_fma8(
-                &self.weight[b0..b0 + h],
-                &self.weight[b0 + h..b0 + 2 * h],
-                &self.weight[b0 + 2 * h..b0 + 3 * h],
-                &self.weight[b0 + 3 * h..b0 + 4 * h],
-                x,
-            );
-            logits_out[a] = d0 + self.bias[a];
-            logits_out[a + 1] = d1 + self.bias[a + 1];
-            logits_out[a + 2] = d2 + self.bias[a + 2];
-            logits_out[a + 3] = d3 + self.bias[a + 3];
-            a += 4;
-        }
-        while a < n {
-            let row = &self.weight[a * h..(a + 1) * h];
-            logits_out[a] = dot_f32_fma8(row, x) + self.bias[a];
-            a += 1;
-        }
+        debug_assert!(logits_out.len() >= self.num_actions);
+        matvec_fma4(
+            &self.weight,
+            &self.bias,
+            x,
+            self.num_actions,
+            x.len(),
+            logits_out,
+        );
     }
 }
 
@@ -175,13 +159,8 @@ pub struct MultiHeadPolicy {
 }
 
 impl MultiHeadPolicy {
-    /// Construct a validated `PolicyV6` from raw encoder, MinGRU layers, and heads.
-    ///
-    /// `layers_w` expects `[num_layers][3 * hidden * hidden]` in standard stacked order
-    /// (`[hidden(H*H), gate(H*H), proj(H*H)]`); this constructor interleaves rows once
-    /// for optimal sequential L1/L2 prefetching during inference.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    /// Construct a validated head-less `MinGRU` trunk (used by hierarchical memory tiers).
+    pub(crate) fn new_trunk(
         obs_dim: usize,
         hidden: usize,
         num_layers: usize,
@@ -189,13 +168,10 @@ impl MultiHeadPolicy {
         enc_b: Vec<f32>,
         layers_w: Vec<Vec<f32>>,
         layers_bias: Vec<Vec<f32>>,
-        heads: Vec<DecisionHead>,
-        value_w: Vec<f32>,
-        value_b: f32,
     ) -> Result<Self, PolicyError> {
-        if obs_dim == 0 || hidden == 0 || num_layers == 0 || heads.is_empty() {
+        if obs_dim == 0 || hidden == 0 || num_layers == 0 {
             return Err(PolicyError::InvalidShape(
-                "obs_dim, hidden, num_layers, and heads must be non-zero".into(),
+                "obs_dim, hidden, and num_layers must be non-zero".into(),
             ));
         }
         if enc_w.len() != hidden * obs_dim || enc_b.len() != hidden {
@@ -203,9 +179,6 @@ impl MultiHeadPolicy {
         }
         if layers_w.len() != num_layers || layers_bias.len() != num_layers {
             return Err(PolicyError::InvalidShape("layer count mismatch".into()));
-        }
-        if !value_w.is_empty() && value_w.len() != hidden {
-            return Err(PolicyError::InvalidShape("value_w len != hidden".into()));
         }
 
         let hh = hidden * hidden;
@@ -235,12 +208,53 @@ impl MultiHeadPolicy {
             enc_b,
             layers_interleaved,
             layers_bias: flat_layers_bias,
-            heads,
-            value_w,
-            value_b,
+            heads: Vec::new(),
+            value_w: Vec::new(),
+            value_b: 0.0,
             event: None,
             loops: 1,
         })
+    }
+
+    /// Construct a validated `PolicyV6` from raw encoder, MinGRU layers, and heads.
+    ///
+    /// `layers_w` expects `[num_layers][3 * hidden * hidden]` in standard stacked order
+    /// (`[hidden(H*H), gate(H*H), proj(H*H)]`); this constructor interleaves rows once
+    /// for optimal sequential L1/L2 prefetching during inference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        obs_dim: usize,
+        hidden: usize,
+        num_layers: usize,
+        enc_w: Vec<f32>,
+        enc_b: Vec<f32>,
+        layers_w: Vec<Vec<f32>>,
+        layers_bias: Vec<Vec<f32>>,
+        heads: Vec<DecisionHead>,
+        value_w: Vec<f32>,
+        value_b: f32,
+    ) -> Result<Self, PolicyError> {
+        if heads.is_empty() {
+            return Err(PolicyError::InvalidShape(
+                "obs_dim, hidden, num_layers, and heads must be non-zero".into(),
+            ));
+        }
+        if !value_w.is_empty() && value_w.len() != hidden {
+            return Err(PolicyError::InvalidShape("value_w len != hidden".into()));
+        }
+        let mut p = Self::new_trunk(
+            obs_dim,
+            hidden,
+            num_layers,
+            enc_w,
+            enc_b,
+            layers_w,
+            layers_bias,
+        )?;
+        p.heads = heads;
+        p.value_w = value_w;
+        p.value_b = value_b;
+        Ok(p)
     }
 
     /// Allocate a matching [`MinGruState`] sized for this policy's shared trunk + largest head.
@@ -305,30 +319,14 @@ impl MultiHeadPolicy {
     /// Linear encoder into `state.x`.
     #[inline]
     fn encode(&self, obs: &[f32], state: &mut MinGruState) {
-        let h_dim = self.hidden;
-        let o_dim = self.obs_dim;
-        // 1. Linear encoder: x = obs @ enc_w^T + enc_b (4-row simultaneous 8-wide FMA).
-        let mut row = 0usize;
-        while row + 4 <= h_dim {
-            let b0 = row * o_dim;
-            let (d0, d1, d2, d3) = dot4_f32_fma8(
-                &self.enc_w[b0..b0 + o_dim],
-                &self.enc_w[b0 + o_dim..b0 + 2 * o_dim],
-                &self.enc_w[b0 + 2 * o_dim..b0 + 3 * o_dim],
-                &self.enc_w[b0 + 3 * o_dim..b0 + 4 * o_dim],
-                obs,
-            );
-            state.x[row] = d0 + self.enc_b[row];
-            state.x[row + 1] = d1 + self.enc_b[row + 1];
-            state.x[row + 2] = d2 + self.enc_b[row + 2];
-            state.x[row + 3] = d3 + self.enc_b[row + 3];
-            row += 4;
-        }
-        while row < h_dim {
-            let w_row = &self.enc_w[row * o_dim..(row + 1) * o_dim];
-            state.x[row] = dot_f32_fma8(w_row, obs) + self.enc_b[row];
-            row += 1;
-        }
+        matvec_fma4(
+            &self.enc_w,
+            &self.enc_b,
+            obs,
+            self.hidden,
+            self.obs_dim,
+            &mut state.x,
+        );
     }
 
     /// The stacked MinGRU layers over `state.x`.
@@ -391,17 +389,6 @@ impl MultiHeadPolicy {
         };
         head.project(&state.x[..self.hidden], logits_out);
         true
-    }
-
-    /// Compute the scalar value estimate after [`Self::step_trunk`] (`0` allocations).
-    #[inline]
-    #[must_use]
-    pub fn value(&self, state: &MinGruState) -> f32 {
-        if self.value_w.is_empty() {
-            0.0
-        } else {
-            dot_f32_fma8(&self.value_w, &state.x) + self.value_b
-        }
     }
 
     /// The stacked `[hidden, gate, proj]` rows of layer `l` (`[3H, H]`, out × in).
@@ -489,11 +476,15 @@ impl MultiHeadPolicy {
     /// # Errors
     /// Not `arch="mingru"`, missing or mis-shaped tensors.
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
+        let (parsed, blob) = crate::deltanet::split_safetensors(bytes)?;
+        Self::from_parsed(&parsed, blob)
+    }
+
+    /// Parse from an already-split safetensors header and data blob.
+    pub(crate) fn from_parsed(parsed: &ParsedHeader, blob: &[u8]) -> Result<Self, PolicyError> {
         use crate::deltanet::{
-            parse_meta_usize, read_actor_heads, read_event_tensors, read_f32_tensor,
-            split_safetensors, transpose_2d,
+            parse_meta_usize, read_actor_heads, read_event_tensors, read_f32_tensor, transpose_2d,
         };
-        let (parsed, blob) = split_safetensors(bytes)?;
         if parsed.meta.get("arch").map(String::as_str) != Some("mingru") {
             return Err(PolicyError::InvalidShape(format!(
                 "safetensors __metadata__.arch is not 'mingru' (got {:?})",
@@ -528,7 +519,7 @@ impl MultiHeadPolicy {
                 &[3 * h],
             )?);
         }
-        let heads = read_actor_heads(&parsed, blob, h)?;
+        let heads = read_actor_heads(parsed, blob, h)?;
         let (value_w, value_b) = if t.contains_key("critic.weight") {
             (
                 read_f32_tensor(t, blob, "critic.weight", &[h, 1])?,
@@ -540,7 +531,7 @@ impl MultiHeadPolicy {
         let mut p = Self::new(
             obs_dim, h, layers, enc_w, enc_b, layers_w, layers_b, heads, value_w, value_b,
         )?;
-        p.event = read_event_tensors(&parsed, blob, h)?;
+        p.event = read_event_tensors(parsed, blob, h)?;
         p.loops = loops;
         Ok(p)
     }

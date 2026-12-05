@@ -1,5 +1,5 @@
-//! `export_watt_ppo_cabi!` / `export_watt_ppo_cabi_multi!` (the `watt-train ppo-cabi` ABI) and
-//! `VecEnv`, with 0-allocation hot paths checked by a thread-local counting allocator.
+//! `export_watt_ppo_cabi!` / `export_watt_ppo_cabi_multi!` (the `watt-train ppo-cabi` ABI),
+//! with 0-allocation hot paths checked by a thread-local counting allocator.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -7,8 +7,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use watt_rl_sdk::{
-    export_watt_ppo_cabi, export_watt_ppo_cabi_multi, Env, EnvSpec, EpisodeStats, MultiActionEnv,
-    Rng, VecEnv,
+    export_watt_ppo_cabi, export_watt_ppo_cabi_multi, Env, EnvSpec, MultiActionEnv, Rng,
 };
 
 // ---------------------------------------------------------------------------
@@ -98,15 +97,6 @@ impl Env for CounterEnv {
         let done = self.step_idx >= 5;
         (rew, done, false)
     }
-
-    fn episode_stats(&self) -> EpisodeStats {
-        EpisodeStats::with_score(
-            self.ep_ret * 2.0,
-            self.ep_ret,
-            self.step_idx as u32,
-            [1.0, 2.0, 3.0, 4.0],
-        )
-    }
 }
 
 fn make_counter_env(_seed: u64, _env_id: i32, _num_envs: i32, param0: i32) -> CounterEnv {
@@ -167,10 +157,6 @@ impl MultiActionEnv for MultiHeadEnv {
             };
         }
         (rew, self.step_idx >= 3, false)
-    }
-
-    fn episode_stats(&self) -> EpisodeStats {
-        EpisodeStats::from_return(self.ep_ret, self.step_idx, [0.5, 1.5, 2.5, 3.5])
     }
 }
 
@@ -330,20 +316,4 @@ fn ppo_cabi_export_matches_watt_train_abi_and_is_zero_alloc() {
 fn counting_allocator_is_active() {
     let (_v, n) = count_allocs(|| Vec::<u8>::with_capacity(64));
     assert!(n >= 1, "counting allocator must observe heap allocations");
-}
-#[test]
-fn vec_env_step_all_is_zero_alloc() {
-    let envs = (0..8)
-        .map(|i| make_counter_env(99, i, 8, 0))
-        .collect::<Vec<_>>();
-    let mut vec_env = VecEnv::new(envs, 99);
-    let actions = [1i32; 8];
-
-    let ((), allocs) = count_allocs(|| {
-        for _ in 0..20 {
-            vec_env.step_all(&actions);
-        }
-    });
-    assert_eq!(allocs, 0, "VecEnv::step_all must perform 0 heap allocs");
-    assert_eq!(vec_env.completed_episodes, 32);
 }

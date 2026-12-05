@@ -409,8 +409,7 @@ impl Champion {
 }
 
 /// The champion's `act_mask` metadata: `true` for `"decision"`, `false` when absent.
-fn act_mask(bytes: &[u8]) -> Result<bool, PolicyError> {
-    let (h, _) = split_safetensors(bytes)?;
+fn act_mask(h: &crate::deltanet::ParsedHeader) -> Result<bool, PolicyError> {
     match h.meta.get(key::ACT_MASK).map(String::as_str) {
         None => Ok(false),
         Some(key::ACT_MASK_DECISION) => Ok(true),
@@ -779,17 +778,20 @@ impl Mind {
         tape: &EventSchema,
         bytes: &[u8],
     ) -> Result<Champion, PolicyError> {
-        let (policy, input) = RuntimePolicy::from_bytes(bytes, 0)?;
+        let (parsed, blob) = split_safetensors(bytes).map_err(|_| {
+            PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
+        })?;
+        let (policy, input) = RuntimePolicy::from_parsed(&parsed, blob, 0)?;
         Self::check(heads, &policy)?;
         let widths: Vec<usize> = (0..heads.len())
             .map(|h| policy.head_output_dim(h).unwrap_or(0))
             .collect();
-        let ext = head_ext::parse(bytes, policy.hidden(), &widths)?;
+        let ext = head_ext::parse(&parsed, blob, policy.hidden(), &widths)?;
         let trunk = match &policy {
             RuntimePolicy::MultiHead(m) => Some(m),
             RuntimePolicy::DeltaNet(_) => None,
         };
-        let hier = hier::parse(bytes, trunk)?;
+        let hier = hier::parse(&parsed, blob, trunk)?;
         let mut plans = Vec::with_capacity(heads.len());
         let mut off = 0usize;
         for (k, (m, e)) in heads.iter().zip(ext).enumerate() {
@@ -848,7 +850,7 @@ impl Mind {
             map: ColumnMap::new(&input, tape),
             mask: spec.obs_mask(&input),
             tape_dim: tape.obs_dim as usize,
-            act_mask: act_mask(bytes)?,
+            act_mask: act_mask(&parsed)?,
             qv: plans.iter().any(|p| p.q.is_some()),
             hier,
             policy,

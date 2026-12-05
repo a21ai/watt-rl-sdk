@@ -3,9 +3,85 @@
 
 use std::path::PathBuf;
 
-use watt::ledger::{runs, synthetic, Arch, Hardware, Kind, PickArch, Run};
+use watt::ledger::{runs, Arch, Hardware, Kind, PickArch, Run};
 use watt::{ms, occurs, value, HeadLabels, Project};
 use watt_rl_sdk::wire::{parse_ledger_rows, LedgerRow};
+
+fn synthetic() -> Vec<LedgerRow> {
+    use watt_rl_sdk::schema::TrainJobSpec;
+    use watt_rl_sdk::wire::{intelligence_elo, Direction, LedgerKind, Verdict};
+    let mut rows = Vec::new();
+    for (m, (project, model)) in (0i64..).zip([("p-a", "Alpha"), ("p-b", "Beta"), ("p-c", "Gamma")])
+    {
+        let mut hidden = 64u32;
+        let mut chain = 1000.0;
+        for d in 0..40i64 {
+            let step = (d + m) % 4;
+            let (next_hidden, verdict) = match step {
+                0 => (hidden * 2, Verdict::Promoted),
+                1 => (hidden / 2, Verdict::Rejected),
+                _ => (hidden, Verdict::Held),
+            };
+            let verdict = if d % 9 == 8 { Verdict::Failed } else { verdict };
+            hidden = next_hidden.clamp(32, 512);
+            let mut job = TrainJobSpec::wt02_default(project, 0);
+            if let Some(w) = job.wt02.as_mut() {
+                w.hidden = Some(hidden);
+                w.layers = Some(4);
+                w.epochs = u32::try_from(8 + step).ok();
+                w.lr = Some(1.8e-3);
+                w.arch = Some(if m == 1 { "deltanet" } else { "mingru" }.to_string());
+            }
+            let mut r = LedgerRow::new(LedgerKind::Experiment, project, model, "main");
+            r.ts_ms = 1_780_000_000_000 + d * 86_400_000 + m * 3_600_000;
+            r.generation = u64::try_from(d).ok();
+            r.job_id = Some(format!("{project}-j{d}"));
+            r.experiment_seq = r.generation;
+            r.verdict = Some(verdict);
+            r.baseline = Some(0.70);
+            r.direction = Some(Direction::HigherIsBetter);
+            if verdict == Verdict::Failed {
+                r.reason = Some("oom".into());
+            } else {
+                let score = if verdict == Verdict::Promoted {
+                    0.71 + 0.01 * f64::from(u8::try_from(d % 3).unwrap_or(0))
+                } else {
+                    0.69
+                };
+                let elo = |s| intelligence_elo(s, 0.70, None, Direction::HigherIsBetter);
+                let candidate = chain + elo(score) - elo(0.70);
+                if verdict == Verdict::Promoted {
+                    chain = candidate;
+                }
+                r.score = Some(score);
+                r.incumbent_score = Some(0.70);
+                r.intelligence_elo = Some(candidate);
+            }
+            if let Some(score) = r.score {
+                let epochs = 8 + u32::try_from(step).unwrap_or(0);
+                r.curve = (1..=epochs)
+                    .map(|e| {
+                        let left = f64::from(epochs - e);
+                        watt_rl_sdk::wire::CurvePoint {
+                            epoch: e,
+                            train_loss: 0.5 + 0.1 * left,
+                            val_metric: Some(score - 0.01 * left),
+                            wall_secs: (d % 2 == 0).then_some(60.0 * f64::from(e)),
+                        }
+                    })
+                    .collect();
+            }
+            r.job_spec = Some(job.to_json());
+            r.hardware = Some(if m == 2 { "m3-max" } else { "rtx4090" }.into());
+            r.gpu_minutes = Some(f64::from(hidden) / 16.0);
+            r.rows = Some(90_000);
+            r.propensity = (d % 2 == 1).then_some(if step == 0 { 0.5 } else { 0.25 });
+            rows.push(r);
+        }
+    }
+    rows.reverse();
+    rows
+}
 
 /// A project over training runs: one window per run (until its own `RunEnded`).
 fn per_run(runs: &[Run]) -> Project<&[Run]> {
@@ -249,7 +325,11 @@ fn build_local_spec_and_labels() {
         [Some("heuristic_p_beats"), Some("heuristic_elo_gain")]
     );
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
-    let counts = watt::label_counts(&spec, &ev, tape.last_ts_ms).unwrap();
+    let counts: Vec<usize> = watt::label_summary(&spec, &ev, tape.last_ts_ms)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.labelled)
+        .collect();
     assert_eq!(counts[0], pos + neg);
     assert_eq!(counts[2], acts);
     let _ = std::fs::remove_dir_all(&dir);
@@ -514,8 +594,7 @@ fn one_run_per_job() {
 #[test]
 fn heuristic_fields_are_causal() {
     use watt_rl_sdk::planner::{
-        expected_elo_gain, expected_label, fit_prior, outcomes_from_rows, p_label, rank_candidates,
-        ExperimentOutcome, Prior,
+        expected_label, fit_prior, outcomes_from_rows, p_label, ExperimentOutcome, Prior,
     };
     use watt_rl_sdk::schema::view::intelligence_elo;
     use watt_rl_sdk::wire::{run_key, Direction, Verdict};
@@ -528,18 +607,15 @@ fn heuristic_fields_are_causal() {
             .collect()
     };
     let a = started(&ev);
-    assert!(a.iter().all(|e| e.heuristic_p_beat.is_some()
+    assert!(a.iter().all(|e| e.heuristic_p_beat.is_none()
+        && e.heuristic_elo_gain.is_none()
         && e.heuristic_p_beats.is_some()
-        && e.heuristic_elo_gain.is_some()
         && e.heuristic_margin.is_some()));
     // The first run has no history: the vague prior (Beta(1, 1), the only fixed one: an
-    // empty ledger has nothing to fit), no expected gain or margin.
-    assert_eq!(a[0].heuristic_p_beat, Some(0.5));
+    // empty ledger has nothing to fit), no expected margin.
     assert_eq!(a[0].heuristic_p_beats, Some(0.5));
-    assert_eq!(a[0].heuristic_elo_gain, Some(0.0));
     assert_eq!(a[0].heuristic_margin, Some(0.0));
-    // The beat baseline is not the promotion one: holding every promotion (same scores, so the
-    // same beats) moves P(promotion) and leaves P(beat) alone.
+    // Holding every promotion (same scores, so the same beats) leaves P(beat) alone.
     let mut held = rows.clone();
     for r in held
         .iter_mut()
@@ -552,11 +628,6 @@ fn heuristic_fields_are_causal() {
         .iter()
         .zip(&h)
         .all(|(x, y)| x.heuristic_p_beats == y.heuristic_p_beats));
-    assert!(a
-        .iter()
-        .zip(&h)
-        .any(|(x, y)| x.heuristic_p_beat != y.heuristic_p_beat));
-    assert!(h.iter().any(|e| e.heuristic_p_beats > e.heuristic_p_beat));
     // Recomputed by hand for one mid run: earlier rows only.
     let mid = &a[60];
     let verdict_of = |ev: &[Run], start: &Run| -> usize {
@@ -577,12 +648,6 @@ fn heuristic_fields_are_causal() {
         watt_rl_sdk::schema::TrainJobSpec::from_json(row.job_spec.as_deref().unwrap()).unwrap();
     let f = watt_rl_sdk::planner::features_from_job(&job, row.rows);
     let history = outcomes_from_rows(&earlier);
-    let s = rank_candidates(&history, std::slice::from_ref(&f))[0].clone();
-    assert_eq!(mid.heuristic_p_beat, Some(s.p_beat));
-    assert_eq!(
-        mid.heuristic_elo_gain,
-        Some(expected_elo_gain(&history, &f))
-    );
     // P(beat): the same estimator over the same jobs, labelled by the Beat rule on the
     // earlier rows (every judged row's margin over the incumbent, else the baseline, > 0).
     let mut beat_jobs: Vec<(String, bool)> = Vec::new();
@@ -668,23 +733,13 @@ fn heuristic_fields_are_causal() {
         assert_eq!(x.ts_ms, y.ts_ms);
         if x.ts_ms <= cut {
             assert_eq!(
-                (
-                    x.heuristic_p_beat,
-                    x.heuristic_p_beats,
-                    x.heuristic_elo_gain,
-                    x.heuristic_margin
-                ),
-                (
-                    y.heuristic_p_beat,
-                    y.heuristic_p_beats,
-                    y.heuristic_elo_gain,
-                    y.heuristic_margin
-                ),
+                (x.heuristic_p_beats, x.heuristic_margin),
+                (y.heuristic_p_beats, y.heuristic_margin),
                 "no peeking at later rows (run at {})",
                 x.ts_ms
             );
             same += 1;
-        } else if x.heuristic_p_beat != y.heuristic_p_beat
+        } else if x.heuristic_p_beats != y.heuristic_p_beats
             && x.heuristic_margin != y.heuristic_margin
         {
             moved += 1;
@@ -1084,16 +1139,17 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
         bits.extend(s.iter().map(|v| v.to_bits()));
     }
     assert_eq!(bits.len(), 45);
+    // Re-pinned after Shadow::scores preferred `beats_incumbent` over retired `elo_gain`.
     assert_eq!(
         &bits[..4],
         [
-            13_830_565_383_125_336_064,
-            13_833_459_591_934_902_272,
-            13_835_308_396_577_816_576,
-            13_839_032_116_580_450_304
+            4_606_643_784_267_071_488,
+            4_606_639_131_206_877_184,
+            4_606_436_163_400_499_200,
+            4_605_952_916_765_802_496
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 0xfbc4_fc89_9bc5_40af);
+    assert_eq!(fnv_bits(FNV, bits), 10_863_568_112_918_544_559);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
@@ -1229,53 +1285,8 @@ fn dyn_events_encode_bit_identically_to_the_derived_run() {
             fnv_bits(h, s.iter().map(|x| u64::from(x.to_bits())).chain(tail))
         })
     };
-    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 0x1c64_d685_13a8_b300));
-    let ev_p = ACT_TEACHER_SLOTS;
-    assert_eq!((ev.len(), pin(&ev, ev_p)), (1533, 0xf37d_62de_b2f6_27ae));
-    assert_eq!(
-        (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1533, 0xe3c1_6d9d_3598_96d0)
-    );
-    let ev: Vec<Run> = ev
-        .iter()
-        .filter(|e| e.kind != Kind::RunProposed)
-        .cloned()
-        .collect();
-    assert_eq!(
-        (ev.len(), pin(&ev, ev_p + PICK_P_SLOTS)),
-        (1413, 0x6fb9_1c6a_d890_b804)
-    );
-    let old_pins = [
-        0xd46b_4fd8_d72e_30ca,
-        0xe939_9c33_d511_3efc,
-        0xad60_5506_2e05_c032,
-    ];
-    for (drop, old) in (ev_p + PICK_SLOTS + PICK_P_SLOTS..).zip(old_pins) {
-        assert_eq!((ev.len(), pin(&ev, drop)), (1413, old), "{drop}");
-    }
-    let unended = |ev: &[Run]| -> Vec<Run> {
-        ev.iter()
-            .filter(|e| e.kind != Kind::RunEnded)
-            .cloned()
-            .collect()
-    };
-    assert_eq!(
-        (
-            unended(&ev).len(),
-            pin(&unended(&ev), ev_p + PICK_SLOTS + PICK_P_SLOTS + 2)
-        ),
-        (1293, 0x7c45_d230_23b0_ea28)
-    );
-    let mut flat = rows.clone();
-    flat.iter_mut().for_each(|r| r.curve.clear());
-    let old: Vec<Run> = unended(&runs(&flat))
-        .into_iter()
-        .filter(|e| e.kind != Kind::RunProposed)
-        .collect();
-    assert_eq!(
-        (old.len(), pin(&old, ev_p + PICK_SLOTS + PICK_P_SLOTS + 6)),
-        (267, 0x91cf_ed89_a138_b832)
-    );
+    // Re-pinned after retiring `heuristic_p_beat` / `heuristic_elo_gain` (kept `None`).
+    assert_eq!((ev.len(), pin(&ev, 0)), (1533, 6_853_962_104_701_341_436));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -79,15 +79,25 @@ impl RuntimePolicy {
         bytes: &[u8],
         expected_in_dim: usize,
     ) -> Result<(Self, watt_train_schema::input::InputSchema), PolicyError> {
+        let (h, blob) = crate::deltanet::split_safetensors(bytes).map_err(|_| {
+            PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
+        })?;
+        Self::from_parsed(&h, blob, expected_in_dim)
+    }
+
+    /// Parse from an already-split safetensors header and data blob.
+    pub(crate) fn from_parsed(
+        h: &crate::deltanet::ParsedHeader,
+        blob: &[u8],
+        expected_in_dim: usize,
+    ) -> Result<(Self, watt_train_schema::input::InputSchema), PolicyError> {
         use watt_train_schema::input::InputSchema;
         let bad = |e: String| PolicyError::InvalidShape(format!("checkpoint input_schema: {e}"));
-        let unsupported = || {
-            PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
-        };
-        let (h, _) = crate::deltanet::split_safetensors(bytes).map_err(|_| unsupported())?;
         let arch = h.meta.get("arch").map(String::as_str);
         if !matches!(arch, Some("mingru" | "deltanet")) {
-            return Err(unsupported());
+            return Err(PolicyError::InvalidShape(
+                "unsupported checkpoint format: expected safetensors".into(),
+            ));
         }
         let json = h
             .meta
@@ -101,9 +111,9 @@ impl RuntimePolicy {
         let schema = InputSchema::from_json(json).map_err(|e| bad(e.to_string()))?;
         schema.validate().map_err(bad)?;
         let policy = if arch == Some("mingru") {
-            Self::MultiHead(MultiHeadPolicy::from_safetensors_bytes(bytes)?)
+            Self::MultiHead(MultiHeadPolicy::from_parsed(h, blob)?)
         } else {
-            Self::DeltaNet(DeltaNetPolicy::from_safetensors_bytes(bytes)?)
+            Self::DeltaNet(DeltaNetPolicy::from_parsed(h, blob)?)
         };
         if expected_in_dim != 0 && policy.input_dim() != expected_in_dim {
             return Err(PolicyError::InvalidShape(format!(
@@ -245,8 +255,7 @@ impl RuntimePolicy {
     /// Advance `state` by one event and call `f(head_idx, head_output)` for every head
     /// (`scratch` must hold the widest head): the event-token terms when the checkpoint has
     /// them, plus `ev.fuse` and `loops` (`MinGRU`); a `DeltaNet` without event tokens runs its
-    /// halting schedule ([`DeltaNetPolicy::step_halting`]). Returns the value estimate. `0` heap
-    /// allocations.
+    /// halting schedule ([`DeltaNetPolicy::step_halting`]). `0` heap allocations.
     ///
     /// # Errors
     /// A state of the wrong architecture or a too-small `scratch`.
@@ -257,31 +266,29 @@ impl RuntimePolicy {
         state: &mut RuntimeState,
         scratch: &mut [f32],
         mut f: F,
-    ) -> Result<f32, PolicyError> {
-        let value = match (self, &mut *state) {
+    ) -> Result<(), PolicyError> {
+        match (self, &mut *state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
                 if p.event.is_some() {
                     p.step_event(obs, ev, st);
                 } else {
                     p.step_halting(obs, st);
                 }
-                p.value(st)
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
                 p.step_event(obs, ev, st);
-                p.value(st)
             }
             _ => {
                 return Err(PolicyError::InvalidShape(
                     "RuntimeState variant does not match RuntimePolicy architecture".into(),
                 ))
             }
-        };
+        }
         for h in 0..self.num_heads() {
             let dim = self.head_logits(h, state, scratch)?;
             f(h, &scratch[..dim]);
         }
-        Ok(value)
+        Ok(())
     }
 }
 

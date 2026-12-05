@@ -2,7 +2,8 @@
 //! (`plan_with`, `select_logged`, `candidate_sets_json`), Meta's shadow scores (`meta_scores`)
 //! and Meta's factored proposals (`Proposer`, a few draws per Meta slot), all over the whole
 //! ledger. The planned sweep is pinned bit for bit, and the work per sweep is bounded.
-use watt::ledger::synthetic;
+mod support;
+use support::synthetic;
 use watt_alloc_count::{assert_installed, count, Counting};
 use watt_rl_sdk::meta_rank::Available;
 use watt_rl_sdk::meta_rank::{meta_scores, records, Proposer};
@@ -111,7 +112,9 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// `Debug` text loses the field; the spec loses its slots, so a new synthetic champion scores).
 /// Then from 3869b0fe43d2de58 the sweep moved only by Meta's draws: sampled from the
 /// champion's own policy (each factor by its softmax), was ε-greedy at the spec's
-/// `explore_eps` (0.3); the stream is unchanged.
+/// `explore_eps` (0.3); the stream is unchanged. Then from 62f3c257a6937529 the stream moved
+/// only because retired `heuristic_p_beat` / `heuristic_elo_gain` stay `None` (the sweep is
+/// unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -122,7 +125,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0x62f3_c257_a693_7529, 0x4ce4_789b_3e46_0714),
+        (0xe040_b02a_bffb_5ef1, 0x4ce4_789b_3e46_0714),
         "{got:x?}"
     );
 }

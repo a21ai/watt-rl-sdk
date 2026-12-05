@@ -2,19 +2,20 @@
 //! Outer Loop (Mission Control) and Inner Loop (edge agent) projects, so each model learns from
 //! the whole tape. Raw values only, no hand normalisation: the derive encodes them.
 //!
-//! The entity is a namespaced id ([`node`], [`job`], [`pair`]), so node, job and (job, node)
-//! pair events coexist; global records (`FleetTick`) go on the project's `.global(..)` stream.
+//! The entity is a namespaced id (`node:<id>`, `job:<id>`, `pair:<job>@<node>`), so node, job
+//! and (job, node) pair events coexist; global records (`FleetTick`) go on the project's
+//! `.global(..)` stream.
 //!
 //! # Rows (JSON Lines)
 //!
 //! The fleet never links this SDK: Mission Control writes raw rows, one JSON object per line,
-//! into `*.jsonl` files, and a project's sync binary ([`load_jsonl`], `watt::rows_main`) turns
-//! them into the tape. A row has:
+//! into `*.jsonl` files, and `watt::rows` (`watt::build_rows_local` / `watt::sync_rows`) turns
+//! them into the tape from the project's spec. A row has:
 //!
 //! - `kind` (required): a [`Kind`] variant name, e.g. `"AgentStep"`;
 //! - `ts_ms` (required): integer Unix milliseconds;
-//! - the entity, exactly one of `"node":"<id>"`, `"job":"<id>"`, `"pair":"<job>@<node>"`
-//!   (hashed by [`node`], [`job`], [`pair`]); a `FleetTick` row has none (global stream);
+//! - the entity, exactly one of `"node":"<id>"`, `"job":"<id>"`, `"pair":"<job>@<node>"`;
+//!   a `FleetTick` row has none (global stream);
 //! - `want` (optional): the string id of a `place_job` candidate set (the group);
 //! - any [`FleetEvent`] field by its name; enums as variant names (`"gpu":"Cuda"`,
 //!   `"profile":"Balanced"`, `"role":"BothAi"`, `"end":"NoChange"`); absent or `null` = `None`.
@@ -22,7 +23,7 @@
 //! Unknown fields are ignored (an exporter may run ahead of the SDK); blank lines are skipped.
 //! This is the generic `watt::RowFormat` with entity keys `node`, `job`, `pair` and group
 //! `want`, so a project spec declaring `.rows(&["node", "job", "pair"])` syncs these rows as
-//! data (`watt::sync_rows`), bit-identically to [`load_jsonl`], without linking this crate.
+//! data (`watt::sync_rows`) without linking this crate.
 //! A directory means its `*.jsonl` files sorted by name, so name files by time
 //! (`2026-12-04T10.jsonl`). Rows load in file order; keep each entity's rows in time order.
 //! One example per kind:
@@ -69,8 +70,8 @@
 //!
 //! # Text (`JobEnded.text`)
 //!
-//! `text` is a flat array of 128 `i8` values, the same key for [`load_jsonl`] and
-//! `watt::sync_rows`. Mission Control's recipe per end reason:
+//! `text` is a flat array of 128 `i8` values for `watt::sync_rows`. Mission Control's recipe per
+//! end reason:
 //!
 //! 1. redact the reason (no ids, paths, hosts or secrets);
 //! 2. embed it with [`TEXT_MODEL`]: `POST /v1/embeddings` with
@@ -79,9 +80,6 @@
 //! 4. write each value `x` as the `i8` `round(x · 127)` clamped to `[-127, 127]` (scale `1/127`).
 //!
 //! Absent or `null` = no text (the row encodes none); another width is refused.
-
-mod jsonl;
-pub use jsonl::load_jsonl;
 
 /// Width of [`FleetEvent::text`] (`i8` values per row).
 pub const TEXT_DIM: usize = 128;
@@ -92,7 +90,7 @@ pub const TEXT_DIM: usize = 128;
 pub const TEXT_MODEL: &str = "qwen3-vl-embedding-2b";
 
 /// What happened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, watt::Category)]
 pub enum Kind {
     /// Raw node telemetry (`pod.*`, `work.*.rate`, `usd_hr`, hid, jitter, `on_ac`).
     #[default]
@@ -123,7 +121,7 @@ pub enum Kind {
 }
 
 /// A node's GPU backend (or a job's GPU ask).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum Gpu {
     None,
     Cuda,
@@ -133,7 +131,7 @@ pub enum Gpu {
 
 /// A node's Outer Loop role, in the Gen 4 placer's action order (`node_role` head:
 /// mine, embed, decide, both_ai, sandbox).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum Role {
     Mine,
     Embed,
@@ -152,7 +150,7 @@ pub const ROLES: [Role; 5] = [
 ];
 
 /// An edge agent's Inner Loop profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum Profile {
     FullMine,
     Balanced,
@@ -177,7 +175,7 @@ pub const PROFILES: [Profile; 8] = [
 ];
 
 /// How a job ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum End {
     Done,
     NoChange,
@@ -188,7 +186,7 @@ pub enum End {
 
 /// A native training job's model architecture (the names of `watt::ledger::Arch`, plus `Auto`:
 /// the trainer picks).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum Arch {
     MinGru,
     DeltaNet,
@@ -197,7 +195,7 @@ pub enum Arch {
 }
 
 /// The class of a job's end reason (raw: Mission Control maps its end reason to one class).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum ReasonClass {
     /// The node or runtime: watchdog kill, OOM, node lost, driver/disk fault.
     Infra,
@@ -210,7 +208,7 @@ pub enum ReasonClass {
 }
 
 /// One fleet tape row. Every field is optional: each kind sets the ones it carries.
-#[derive(Clone, Debug, Default, watt::Event, serde::Deserialize)]
+#[derive(Clone, Debug, Default, watt::Event)]
 pub struct FleetEvent {
     #[watt(entity)]
     pub id: u64,
@@ -349,22 +347,4 @@ pub struct FleetEvent {
     /// Paid serving revenue over the tick (decide / embed / x402 at billed prices), in USD;
     /// also counted in `revenue_usd`.
     pub serve_revenue_usd: Option<f32>,
-}
-
-/// Entity id of node `id`.
-#[must_use]
-pub fn node(id: &str) -> u64 {
-    watt::__private::EventEntity::entity_id(&format!("node:{id}"))
-}
-
-/// Entity id of job `id`.
-#[must_use]
-pub fn job(id: &str) -> u64 {
-    watt::__private::EventEntity::entity_id(&format!("job:{id}"))
-}
-
-/// Entity id of the (job, node) pair of a `JobOffer`.
-#[must_use]
-pub fn pair(job: &str, node: &str) -> u64 {
-    watt::__private::EventEntity::entity_id(&format!("pair:{job}@{node}"))
 }

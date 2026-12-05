@@ -387,8 +387,14 @@ fn mask_rows(
 }
 
 fn argmax(s: &[f32]) -> u16 {
-    let i = (0..s.len()).fold(0, |b, i| if s[i] > s[b] { i } else { b });
-    u16::try_from(i).unwrap_or(NO_CHOICE)
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &v) in s.iter().enumerate() {
+        if v.is_finite() && best.is_none_or(|(_, bv)| v > bv) {
+            best = Some((i, v));
+        }
+    }
+    best.and_then(|(i, _)| u16::try_from(i).ok())
+        .unwrap_or(NO_CHOICE)
 }
 
 /// The champion's lockbox score per candidate head with the candidate's derived metric on the
@@ -564,4 +570,18 @@ fn labelled(y: &[Option<f32>], n: usize, keep: impl Fn(usize) -> bool) -> (Vec<u
         .collect();
     let ys = rows.iter().filter_map(|&i| y[i]).collect();
     (rows, ys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{argmax, NO_CHOICE};
+
+    #[test]
+    fn argmax_skips_non_finite_values() {
+        assert_eq!(argmax(&[f32::NAN, 0.5]), 1);
+        assert_eq!(argmax(&[f32::INFINITY, 0.5]), 1);
+        assert_eq!(argmax(&[0.5, f32::NAN, 0.2]), 0);
+        assert_eq!(argmax(&[f32::NAN, f32::NEG_INFINITY]), NO_CHOICE);
+        assert_eq!(argmax(&[]), NO_CHOICE);
+    }
 }
