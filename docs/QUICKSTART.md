@@ -363,7 +363,7 @@ watt-rl cartridge new <name> [--dir D] [--sdk-path P | --sdk-rev R]
     scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics
 watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
     load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
-watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--project P (no R2 credentials: the API key's project)]
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
     upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
 watt-rl cartridge sim (same as sim)
     an alias for sim
@@ -506,7 +506,7 @@ cd acme-amm && cargo test               # edit src/lib.rs: OBS_DIM, ACT_SIZES, c
 cargo build --release                   # target/release/libacme_amm.dylib (.so on Linux)
 watt-rl cartridge check <lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]
     load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)
-watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--project P (no R2 credentials: the API key's project)]
+watt-rl cartridge publish <lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]
     upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator("<library>:<prefix>")
 ```
 
@@ -526,8 +526,8 @@ with `watt_client::cartridge::sim_spec()` to encode rows in the tape layout. An 
 (`.simulator("acme_sim:amm_cabi")`: the library, then its C-ABI symbol prefix; no `:` means
 `watt_env`) resolves by name. The library's CI publishes each build once per target triple
 (`<os>-<arch>`: `linux-x86_64`, `macos-aarch64`, ...), with R2 credentials or, without them,
-a Watt API key (Mission Control presigns the uploads; `--project` names the key's project for
-the read-back):
+a Watt API key (Mission Control presigns the uploads, skips blobs already in R2, and serves the
+read-back as absolute keys, no project):
 
 ```sh
 watt-rl cartridge publish target/release/libacme_sim.so --name acme_sim --version 1.4.0

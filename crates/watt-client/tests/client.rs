@@ -94,6 +94,14 @@ fn handle(mut s: TcpStream, route: &Route, base: &str) {
             .then(|| v.trim().strip_prefix("Bearer "))?
     });
     let method = token.map_or_else(|| method.to_string(), |t| format!("{t}:{method}"));
+    // `x-amz-*` request headers ride on the method (`PUT x-amz-k=v`) so routes can check them.
+    let amz: String = hdr
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.to_ascii_lowercase().starts_with("x-amz-"))
+        .map(|(k, v)| format!(" {}={}", k.to_ascii_lowercase(), v.trim()))
+        .collect();
+    let method = format!("{method}{amz}");
     let (status, headers, body) = route(&method, path, &raw[hdr_end..], base);
     let mut resp = format!(
         "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -997,10 +1005,15 @@ mod cli {
         TamperBlob,
         /// The uploads route returns a path escaping its prefix.
         EscapePath,
+        /// The blob is already in R2: its slot says `exists: true` with no URL.
+        BlobExists,
+        /// The slots carry signed `headers` the PUT must send verbatim.
+        Headers,
     }
 
     /// Mission Control with presigned uploads and reads over an in-memory bucket: `(mock,
-    /// objects, log)`, the log listing each uploads request body and `PUT <key>` in order.
+    /// objects, log)`, the log listing each uploads request body, `PUT <key>` (plus any
+    /// ` x-amz-k=v` header sent) and `presign-get <body>` in order. Replies in MC's shape.
     fn presigned_mc(fault: Fault) -> (Mock, Objects, Arc<Mutex<Vec<String>>>) {
         let objects: Objects = Arc::default();
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1021,24 +1034,40 @@ mod cli {
                             } else {
                                 key.to_string()
                             };
+                            if fault == Fault::BlobExists && key.starts_with("blobs/") {
+                                return format!("{{\"path\":\"{path}\",\"exists\":true}}");
+                            }
+                            let headers = if fault == Fault::Headers {
+                                ",\"headers\":{\"x-amz-checksum-sha256\":\"c2hh\"}"
+                            } else {
+                                ""
+                            };
                             format!(
-                                "{{\"path\":\"{path}\",\"url\":\"{base}/put/{key}\",\"headers\":{{\"x-amz-checksum-sha256\":\"c2hh\"}}}}"
+                                "{{\"path\":\"{path}\",\"exists\":false,\"url\":\"{base}/put/{key}\"{headers}}}"
                             )
                         })
                         .collect();
-                    json(200, &format!("{{\"uploads\":[{}]}}", slots.join(",")))
+                    json(
+                        200,
+                        &format!(
+                            "{{\"ok\":true,\"uploads\":[{}],\"expires_in_secs\":600}}",
+                            slots.join(",")
+                        ),
+                    )
                 }
                 ("tok:POST", "/v1/datasets/presign-get") => {
-                    let v = parse(&String::from_utf8_lossy(body)).unwrap();
+                    let text = String::from_utf8_lossy(body).to_string();
+                    lg.lock().unwrap().push(format!("presign-get {text}"));
+                    let v = parse(&text).unwrap();
                     let key = s(&arr(get(&v, "keys"))[0]).to_string();
                     json(
                         200,
                         &format!("{{\"objects\":[{{\"key\":\"{key}\",\"get_url\":\"{base}/get/{key}\"}}]}}"),
                     )
                 }
-                ("PUT", p) if p.starts_with("/put/") => {
+                (m, p) if m.starts_with("PUT") && p.starts_with("/put/") => {
                     let key = &p["/put/".len()..];
-                    lg.lock().unwrap().push(format!("PUT {key}"));
+                    lg.lock().unwrap().push(format!("{m} {key}"));
                     map.insert(key.to_string(), body.to_vec());
                     (200, vec![], vec![])
                 }
@@ -1075,27 +1104,48 @@ mod cli {
         let lib = d.join("libtoy_sim.so");
         std::fs::write(&lib, &bytes).unwrap();
         let lib = lib.display().to_string();
-        let run = |mc: &Mock, project: Option<&str>| {
-            let mut a = vec!["cartridge", "publish", lib.as_str(), "--name", "toy_sim"];
-            a.extend(project.map(|p| ["--project", p]).into_iter().flatten());
-            a.extend(["--version", "2.0", "--json"]);
+        let run = |mc: &Mock| {
+            let a = [
+                "cartridge",
+                "publish",
+                &lib,
+                "--name",
+                "toy_sim",
+                "--version",
+                "2.0",
+                "--json",
+            ];
             let env = [("WATT_BASE_URL", mc.base.as_str()), ("WATT_API_KEY", "tok")];
             let (ok, out, err) = cli(&a, &env);
             // Errors print as JSON on stdout under --json.
             (ok, out.clone(), format!("{out}{err}"))
         };
+        let split = |log: &Arc<Mutex<Vec<String>>>| {
+            let log = log.lock().unwrap().clone();
+            let (reads, rest): (Vec<String>, Vec<String>) =
+                log.into_iter().partition(|l| l.starts_with("presign-get "));
+            (reads, rest)
+        };
 
+        // No --project: uploads, then the read-back as absolute keys with no project.
         let (mc, objects, log) = presigned_mc(Fault::None);
-        let (ok, _, err) = run(&mc, None);
-        assert!(!ok && err.contains("--project"), "{err}");
-        let (ok, out, err) = run(&mc, Some("toy"));
+        let (ok, out, err) = run(&mc);
         assert!(ok, "{out} {err}");
         let v = parse(&out).unwrap();
         assert_eq!(s(get(&v, "upload")), "presigned");
         assert_eq!(s(get(&v, "key")), blob);
         assert_eq!(s(get(&v, "sha256")), sha);
-        // One uploads request naming the blob (sha, size) then the manifest; PUT in that order.
-        let log = log.lock().unwrap().clone();
+        let (reads, log) = split(&log);
+        assert!(!reads.is_empty());
+        for r in &reads {
+            let body = parse(&r["presign-get ".len()..]).unwrap();
+            let Value::Obj(f) = &body else { panic!("{r}") };
+            let field = |k: &str| f.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+            assert!(matches!(field("absolute"), Some(Value::Bool(true))), "{r}");
+            assert!(field("project").is_none(), "{r}");
+        }
+        // One uploads request naming the blob (sha, size) then the manifest; PUT in that order,
+        // with no x-amz header (the reply carried none).
         assert_eq!(log.len(), 3, "{log:?}");
         let req = parse(&log[0]).unwrap();
         let files = arr(get(&req, "files"));
@@ -1119,15 +1169,32 @@ mod cli {
             sha
         );
 
+        // A blob already in R2 (`exists: true`, no URL) is not PUT; the manifest still is, and
+        // the read-back checks both.
+        let (mc, objects, log) = presigned_mc(Fault::BlobExists);
+        objects.lock().unwrap().insert(blob.clone(), bytes.clone());
+        let (ok, out, err) = run(&mc);
+        assert!(ok, "{out} {err}");
+        let (_, log) = split(&log);
+        assert_eq!(log[1..], [format!("PUT {manifest}")], "{log:?}");
+
+        // Signed headers in the reply are sent verbatim.
+        let (mc, _, log) = presigned_mc(Fault::Headers);
+        let (ok, out, err) = run(&mc);
+        assert!(ok, "{out} {err}");
+        let (_, log) = split(&log);
+        let put = |k: &str| format!("PUT x-amz-checksum-sha256=c2hh {k}");
+        assert_eq!(log[1..], [put(&blob), put(manifest)], "{log:?}");
+
         // The read-back's sha256 differs from the upload: the command fails.
         let (mc, _, _) = presigned_mc(Fault::TamperBlob);
-        let (ok, out, err) = run(&mc, Some("toy"));
+        let (ok, out, err) = run(&mc);
         assert!(!ok, "{out}");
         assert!(err.contains("read-back") && err.contains(&sha), "{err}");
 
         // A returned path outside the two presignable shapes is refused before any PUT.
         let (mc, objects, log) = presigned_mc(Fault::EscapePath);
-        let (ok, out, err) = run(&mc, Some("toy"));
+        let (ok, out, err) = run(&mc);
         assert!(!ok, "{out}");
         assert!(err.contains("refusing upload path"), "{err}");
         assert!(objects.lock().unwrap().is_empty());

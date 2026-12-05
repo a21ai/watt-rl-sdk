@@ -144,6 +144,8 @@ fn load_local_manifest(path: &Path, local_sha256: Option<&str>) -> Option<Champi
 
 #[derive(Debug, Serialize)]
 struct PresignGetBatchReq<'a> {
+    /// Empty (omitted) for absolute cartridge keys, which need no project.
+    #[serde(skip_serializing_if = "str::is_empty")]
     project: &'a str,
     keys: &'a [&'a str],
     /// Keys are absolute fleet-bucket keys (`blobs/sha256/...`), not under `<project>/`.

@@ -235,21 +235,21 @@ impl CartridgeSource for ContentStore {
     }
 }
 
-/// Read-only source through Watt's presigned reads with the API key (no R2 credentials).
+/// Read-only source through Watt's presigned reads with the API key (no R2 credentials):
+/// absolute keys with no project, which Mission Control serves for a cartridge manifest and
+/// the blobs a published manifest lists.
 pub struct WattSource {
     agent: ureq::Agent,
-    project: String,
     presign_url: String,
     auth_header: String,
 }
 
 impl WattSource {
-    /// Presigned reads as `project` (the API key's project scope).
+    /// Presigned cartridge reads with the API key.
     #[must_use]
-    pub fn new(cfg: &WattConfig, project: &str) -> Self {
+    pub fn new(cfg: &WattConfig) -> Self {
         Self {
             agent: cfg.agent(),
-            project: project.to_string(),
             presign_url: format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/')),
             auth_header: format!("Bearer {}", cfg.api_key),
         }
@@ -260,7 +260,7 @@ impl CartridgeSource for WattSource {
     fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         crate::champion_sync::keyless_get(
             &self.agent,
-            &self.project,
+            "",
             &self.presign_url,
             &self.auth_header,
             key,
@@ -272,8 +272,11 @@ impl CartridgeSource for WattSource {
 // Mission Control's presigned cartridge uploads; the wire shape lives only here:
 //   POST {base}/v1/cartridges/{name}/uploads   Authorization: Bearer <api key>
 //   {"files":[{"path":"<key>","sha256":"<hex>","bytes":N}, ..]}
-//   -> {"uploads":[{"path":"<key>","url":"<presigned PUT>","headers":{..}?}, ..]}
+//   -> {"ok":true,"uploads":[{"path":"<key>","exists":bool,"url":"<presigned PUT>"?,
+//        "headers":{..}?}, ..],"expires_in_secs":600}
 // `path` is the full bucket key: `blobs/sha256/<sha256>` or `cartridges/<name>/manifest.json`.
+// `exists: true` with no `url`: the blob is already in R2, no PUT. `headers` (signed headers,
+// e.g. `x-amz-checksum-sha256`) are sent verbatim; with none, the PUT adds no x-amz header.
 
 #[derive(serde::Serialize)]
 struct UploadsReq<'a> {
@@ -295,7 +298,10 @@ struct UploadsResp {
 #[derive(serde::Deserialize)]
 struct UploadSlot {
     path: String,
-    url: String,
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
@@ -322,9 +328,9 @@ pub struct PresignedUploads {
 }
 
 impl PresignedUploads {
-    /// Uploads for library `name` with the API key; read-back as `project`.
+    /// Uploads for library `name` with the API key.
     #[must_use]
-    pub fn new(cfg: &WattConfig, name: &str, project: &str) -> Self {
+    pub fn new(cfg: &WattConfig, name: &str) -> Self {
         let mut uploads_url = format!("{}/v1/cartridges/", cfg.base_url.trim_end_matches('/'));
         crate::dataset::push_pct_encoded(&mut uploads_url, name);
         uploads_url.push_str("/uploads");
@@ -333,7 +339,7 @@ impl PresignedUploads {
             uploads_url,
             auth_header: format!("Bearer {}", cfg.api_key),
             name: name.to_string(),
-            reads: WattSource::new(cfg, project),
+            reads: WattSource::new(cfg),
         }
     }
 }
@@ -386,7 +392,12 @@ impl CartridgeSource for PresignedUploads {
                 .uploads
                 .iter()
                 .find(|u| u.path == *key)
-                .ok_or_else(|| format!("{ctx}: no upload URL for `{key}`"))?;
+                .ok_or_else(|| format!("{ctx}: no upload slot for `{key}`"))?;
+            let url = match (&slot.url, slot.exists) {
+                (Some(url), _) => url,
+                (None, true) => continue,
+                (None, false) => return Err(format!("{ctx}: no upload URL for `{key}`")),
+            };
             let headers: Vec<(&str, &str)> = slot
                 .headers
                 .iter()
@@ -399,7 +410,7 @@ impl CartridgeSource for PresignedUploads {
             };
             crate::dataset::put_bytes_with_retry(
                 &self.agent,
-                &slot.url,
+                url,
                 &format!("presigned PUT {key}"),
                 ct,
                 &headers,

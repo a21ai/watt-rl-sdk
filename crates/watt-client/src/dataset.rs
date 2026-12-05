@@ -80,9 +80,51 @@ impl R2Config {
     /// Generate an S3v4 presigned URL (`GET` or `PUT`) valid for `expires_secs` (zero proxy load!).
     #[must_use]
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        self.presign_at(
+            method,
+            object_key,
+            expires_secs,
+            None,
+            unix_now(),
+            &mut |_| {},
+        )
+    }
+
+    /// A presigned `PUT` of `object_key` that signs `x-amz-checksum-sha256` (base64 of the
+    /// SHA-256 `sha256_hex`), so R2 verifies the content at write time. The uploader must send
+    /// that header, `x-amz-checksum-sha256: <base64>`, with exactly that value.
+    ///
+    /// # Errors
+    /// `sha256_hex` is not 64 hex characters.
+    pub fn presign_put_checksum(
+        &self,
+        object_key: &str,
+        sha256_hex: &str,
+        expires_secs: u64,
+    ) -> Result<String, String> {
+        let b64 = sha256_checksum_b64(sha256_hex)?;
+        let checksum = std::str::from_utf8(&b64).unwrap_or("");
+        Ok(self.presign_at(
+            "PUT",
+            object_key,
+            expires_secs,
+            Some(checksum),
+            unix_now(),
+            &mut |_| {},
+        ))
+    }
+
+    /// The one SigV4 query presigner: `checksum` (base64 SHA-256) adds `x-amz-checksum-sha256`
+    /// as a signed header; `canonical` sees every byte of the canonical request.
+    fn presign_at(
+        &self,
+        method: &str,
+        object_key: &str,
+        expires_secs: u64,
+        checksum: Option<&str>,
+        now: u64,
+        canonical: &mut dyn FnMut(&[u8]),
+    ) -> String {
         let (date_buf, full_buf) = format_utc_stamp_stack(now);
         let date_stamp = std::str::from_utf8(&date_buf).unwrap_or("19700101");
         let amz_date = std::str::from_utf8(&full_buf).unwrap_or("19700101T000000Z");
@@ -102,9 +144,14 @@ impl R2Config {
             push_pct_encoded(&mut clean_key, seg);
         }
         let expires = expires_secs.clamp(60, 86_400);
+        let signed_headers = if checksum.is_some() {
+            "host;x-amz-checksum-sha256"
+        } else {
+            "host"
+        };
 
         // Build canonical_qs once into a single pre-sized buffer.
-        let mut canonical_qs = String::with_capacity(160 + self.access_key_id.len());
+        let mut canonical_qs = String::with_capacity(192 + self.access_key_id.len());
         canonical_qs.push_str("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=");
         push_pct_encoded(&mut canonical_qs, &self.access_key_id);
         canonical_qs.push_str("%2F");
@@ -113,20 +160,31 @@ impl R2Config {
         canonical_qs.push_str(amz_date);
         canonical_qs.push_str("&X-Amz-Expires=");
         let _ = write!(&mut canonical_qs, "{expires}");
-        canonical_qs.push_str("&X-Amz-SignedHeaders=host");
+        canonical_qs.push_str("&X-Amz-SignedHeaders=");
+        push_pct_encoded(&mut canonical_qs, signed_headers);
 
         // Hash canonical request directly without allocating an intermediate String.
         let mut hasher = Sha256::new();
-        hasher.update(method.as_bytes());
-        hasher.update(b"\n/");
-        hasher.update(self.bucket.as_bytes());
-        hasher.update(b"/");
-        hasher.update(clean_key.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(canonical_qs.as_bytes());
-        hasher.update(b"\nhost:");
-        hasher.update(host.as_bytes());
-        hasher.update(b"\n\nhost\nUNSIGNED-PAYLOAD");
+        let mut feed = |b: &[u8]| {
+            hasher.update(b);
+            canonical(b);
+        };
+        feed(method.as_bytes());
+        feed(b"\n/");
+        feed(self.bucket.as_bytes());
+        feed(b"/");
+        feed(clean_key.as_bytes());
+        feed(b"\n");
+        feed(canonical_qs.as_bytes());
+        feed(b"\nhost:");
+        feed(host.as_bytes());
+        if let Some(c) = checksum {
+            feed(b"\nx-amz-checksum-sha256:");
+            feed(c.as_bytes());
+        }
+        feed(b"\n\n");
+        feed(signed_headers.as_bytes());
+        feed(b"\nUNSIGNED-PAYLOAD");
         let mut req_hex = [0u8; 64];
         let _ = hex::encode_to_slice(hasher.finalize(), &mut req_hex);
 
@@ -1356,6 +1414,30 @@ fn hmac_sha256_stack(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `x-amz-checksum-sha256`'s value: the standard base64 (padded) of a 32-byte SHA-256 given
+/// as 64 hex characters.
+fn sha256_checksum_b64(sha256_hex: &str) -> Result<[u8; 44], String> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut raw = [0u8; 33];
+    hex::decode_to_slice(sha256_hex, &mut raw[..32])
+        .map_err(|_| format!("`{sha256_hex}` is not a sha256 (64 hex characters)"))?;
+    let mut out = [b'='; 44];
+    for (i, c) in raw.as_chunks::<3>().0.iter().enumerate() {
+        let n = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+        for j in 0..4 {
+            out[i * 4 + j] = B64[(n >> (18 - 6 * j) & 63) as usize];
+        }
+    }
+    out[43] = b'=';
+    Ok(out)
+}
+
 fn sign_v4_stack(secret: &str, date: &[u8], region: &[u8], service: &[u8], sts: &[u8]) -> [u8; 32] {
     let sb = secret.as_bytes();
     let k_date = if sb.len() <= 252 {
@@ -1428,6 +1510,70 @@ fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `presign_put_checksum` and `presign_url` share one signer: the checksum header is in
+    /// `X-Amz-SignedHeaders` and in the canonical request, and the signature is SigV4 over it.
+    #[test]
+    fn presign_put_checksum_signs_the_checksum_header() {
+        let r2 = R2Config {
+            endpoint: "https://acct123.r2.cloudflarestorage.com".into(),
+            bucket: "watt-datasets".into(),
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET_TEST".into(),
+        };
+        // sha256("") and its base64 (`openssl dgst -sha256 -binary | base64`).
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert_eq!(&sha256_checksum_b64(sha).unwrap()[..], b64.as_bytes());
+        assert!(sha256_checksum_b64("abc").is_err());
+        assert!(r2.presign_put_checksum("k", "zz", 600).is_err());
+
+        let key = "blobs/sha256/".to_string() + sha;
+        let url = r2.presign_put_checksum(&key, sha, 600).unwrap();
+        assert!(url.starts_with(&format!(
+            "https://acct123.r2.cloudflarestorage.com/watt-datasets/{key}?"
+        )));
+        assert!(url.contains("&X-Amz-SignedHeaders=host%3Bx-amz-checksum-sha256&"));
+
+        // Fixed clock: the exact canonical request and its signature.
+        let now = 1_764_892_800; // 2025-12-05T00:00:00Z
+        let mut canon = Vec::new();
+        let url = r2.presign_at("PUT", &key, 600, Some(b64), now, &mut |b| {
+            canon.extend_from_slice(b);
+        });
+        let qs = "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                  &X-Amz-Credential=AKIA_TEST%2F20251205%2Fauto%2Fs3%2Faws4_request\
+                  &X-Amz-Date=20251205T000000Z&X-Amz-Expires=600\
+                  &X-Amz-SignedHeaders=host%3Bx-amz-checksum-sha256";
+        let want = format!(
+            "PUT\n/watt-datasets/{key}\n{qs}\nhost:acct123.r2.cloudflarestorage.com\n\
+             x-amz-checksum-sha256:{b64}\n\nhost;x-amz-checksum-sha256\nUNSIGNED-PAYLOAD"
+        );
+        assert_eq!(String::from_utf8(canon).unwrap(), want);
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n20251205T000000Z\n20251205/auto/s3/aws4_request\n{}",
+            hex::encode(Sha256::digest(want.as_bytes()))
+        );
+        let sig = hex::encode(sign_v4_stack(
+            "SECRET_TEST",
+            b"20251205",
+            b"auto",
+            b"s3",
+            sts.as_bytes(),
+        ));
+        assert_eq!(url, format!("https://acct123.r2.cloudflarestorage.com/watt-datasets/{key}?{qs}&X-Amz-Signature={sig}"));
+
+        // Without a checksum the canonical request is unchanged: host only.
+        let mut canon = Vec::new();
+        let _ = r2.presign_at("GET", "a b", 60, None, now, &mut |b| {
+            canon.extend_from_slice(b)
+        });
+        let canon = String::from_utf8(canon).unwrap();
+        assert!(canon.ends_with(
+            "&X-Amz-SignedHeaders=host\nhost:acct123.r2.cloudflarestorage.com\n\nhost\nUNSIGNED-PAYLOAD"
+        ));
+        assert!(canon.starts_with("GET\n/watt-datasets/a%20b\n"));
+    }
 
     #[test]
     fn lockbox_upload_is_rejected_and_r2_presign_is_well_formed() {

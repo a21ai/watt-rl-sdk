@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("tape map", "--tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']", "write a copy of a tape with values rewritten, ops in command-line order (f: field or Kind.field): clamp, winsorize at percentiles, scale, ln(max(x,1e-9)), symlog of the decoded value, fill missing, rename or merge kinds, derive a declared field from the same event's fields (+ - * / min max abs log); re-encoded as the derive does; touched and changed per op"),
     ("export", "--tape <dir> --spec <spec.json> [--sample N (10) | --all] [--format json|jsonl|csv] [--out FILE]", "N evenly spaced records (--all: every record, streamed), fields decoded, with feature_names for the slot; jsonl: one record per line, csv: one column per field and slot"),
     ("cartridge new", "<name> [--dir D] [--sdk-path P | --sdk-rev R]", "scaffold a simulator cartridge crate (cdylib, export_cabi_env!, unit tests); you write the env's dynamics"),
-    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--project P (no R2 credentials: the API key's project)]", "upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
+    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)]", "upload a built cartridge for one target triple (R2 credentials WATT_R2_* / ~/.config/watt/r2.env write R2 directly; without them, Mission Control presigns the uploads for the API key): content-addressed blob, then cartridges/<library>/manifest.json {name, version, artifacts: {triple: ref}} last, both read back and sha256-verified; a new --version drops the other triples' older builds. Specs name it as .simulator(\"<library>:<prefix>\")"),
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (a built <lib>, or the spec's simulator `<library>:<prefix>` resolved by name: its published build for this host, sha256-verified, cached in ~/.cache/watt/cartridges; <project>: the spec from Mission Control): the four symbols, obs width and NaNs per curriculum level, each act's largest choice, determinism per seed; a pass/fail table (exit 1 on a fail)"),
     ("cartridge sim", "(same as sim)", "an alias for sim"),
     ("sim", "<project> [--model M] | --spec <spec.json> [--cartridge <lib> (default: the spec's simulator, resolved by name as cartridge check does)] [--episodes N (100)] [--max-steps S (10000)] [--seed S (0)] [--prefix P (watt_env)] [--obs-dim D (spec)] [--param0 P]", "run the simulator cartridge per curriculum level (param0 = the first parameter's lo, center, hi rounded to i32); reward stats"),
@@ -5128,7 +5128,7 @@ fn resolve_cartridge(spec: &ProjectSpec) -> Result<watt_client::cartridge::Resol
             let cfg = WattConfig::from_env(Some("watt-rl")).map_err(|e| {
                 format!("resolving the simulator by name reads R2 (WATT_R2_*) or Watt (WATT_API_KEY): {e}; or pass --cartridge <lib>")
             })?;
-            resolve_with(spec, &WattSource::new(&cfg, &spec.project), &cache).map_err(|e| {
+            resolve_with(spec, &WattSource::new(&cfg), &cache).map_err(|e| {
                 format!("{e} (read through Watt's presigned reads; with R2 credentials set, WATT_R2_*, it reads R2 directly)")
             })
         }
@@ -5191,10 +5191,7 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
             let cfg = WattConfig::from_env(Some("watt-rl")).map_err(|e| {
                 format!("cartridge publish needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env: {r2_err}) or a Watt API key for presigned uploads ({e})")
             })?;
-            let project = opt(args, "--project").ok_or(
-                "without R2 credentials (WATT_R2_*), --project <project> is required: the API key's project, for the read-back",
-            )?;
-            let src = watt_client::cartridge::PresignedUploads::new(&cfg, &name, &project);
+            let src = watt_client::cartridge::PresignedUploads::new(&cfg, &name);
             (publish(&src)?, "presigned")
         }
     };
