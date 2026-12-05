@@ -11,4 +11,6 @@
 # 3 fields); data schema, no ML plumbing.
 # watt-fleet 188 -> 194: raw job size and GPU board facts for a learned place_job (hidden,
 # layers, params, gpu_vram_mb, display, unified_memory: 6 fields); data schema, no ML plumbing.
-crates/watt-fleet 194
+# watt-fleet 194 -> 195: `#[watt(target)]` on `reason_class` (a pattern-matched class: a label
+# and readout, no model input column).
+crates/watt-fleet 195
