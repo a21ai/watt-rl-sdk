@@ -98,7 +98,7 @@ fn fleet() -> (Vec<FleetEvent>, Vec<FleetEvent>) {
 
 #[test]
 fn spec_is_pinned_and_spec_json_current() {
-    let spec = watt_volta::project(&[], &[]).spec::<FleetEvent>(0).unwrap();
+    let spec = watt_volta::project(&[], &[]).spec(0).unwrap();
     assert_eq!(
         spec.head_names(),
         [
@@ -198,7 +198,7 @@ fn placement(j: &str, n: &str, ts: i64, end: End, class: ReasonClass) -> Vec<Fle
 /// scores 0, a clean one 1 (training jobs earn no `job_usd`, so the old relevance scored both 0).
 #[test]
 fn placement_labels_read_the_pair_stream() {
-    let spec = watt_volta::project(&[], &[]).spec::<FleetEvent>(0).unwrap();
+    let spec = watt_volta::project(&[], &[]).spec(0).unwrap();
     let names = spec.head_names();
     let (ok, place) = (
         names.iter().position(|h| *h == "job_ok").unwrap(),
@@ -247,9 +247,7 @@ fn node_role_never_reads_the_logged_choice_or_propensity() {
         (r.p_mine, r.p_embed, r.p_decide, r.p_both_ai, r.p_sandbox) =
             (Some(0.8), Some(0.05), Some(0.05), Some(0.05), Some(0.05));
     }
-    let spec = watt_volta::project(&rows, &ticks)
-        .spec::<FleetEvent>(0)
-        .unwrap();
+    let spec = watt_volta::project(&rows, &ticks).spec(0).unwrap();
     let at = rows
         .iter()
         .enumerate()

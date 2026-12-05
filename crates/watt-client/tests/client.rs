@@ -252,22 +252,17 @@ fn lockbox_is_sealed_once_and_fetched_by_version_id_reproducibly() {
 }
 
 #[test]
-fn control_client_posts_events_spools_offline_and_flushes() {
-    use watt_client::{PostOutcome, WattControlClient};
+fn control_client_retries_transient_and_fails_loudly() {
+    use std::sync::atomic::AtomicUsize;
+    use watt_client::WattControlClient;
     use watt_rl_sdk::wire::ChampionInstalled;
-    let up = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
     let bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let (up_bg, bodies_bg) = (Arc::clone(&up), Arc::clone(&bodies));
+    let (hits_bg, bodies_bg) = (Arc::clone(&hits), Arc::clone(&bodies));
     let mock = Mock::start(Arc::new(move |_m, path, body, _b| {
-        if !up_bg.load(Ordering::SeqCst) {
-            return json(503, r#"{"ok":false}"#);
-        }
         let text = String::from_utf8_lossy(body).to_string();
-        if text.contains("\"host\":\"newer\"") {
-            return json(
-                400,
-                r#"{"ok":false,"error":"champion.detail: unknown field"}"#,
-            );
+        if text.contains("\"host\":\"flaky\"") && hits_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+            return json(503, r#"{"ok":false}"#);
         }
         if text.contains("\"host\":\"bad\"") {
             return json(400, r#"{"ok":false,"error":"champion.host: nope"}"#);
@@ -275,9 +270,7 @@ fn control_client_posts_events_spools_offline_and_flushes() {
         bodies_bg.lock().unwrap().push((path.to_string(), text));
         json(202, r#"{"ok":true}"#)
     }));
-    let dir = tmp("control_client");
-    let client = WattControlClient::new(&WattConfig::new(&mock.base, "tok"))
-        .with_spool_dir(dir.join("spool"));
+    let client = WattControlClient::new(&WattConfig::new(&mock.base, "tok"));
     let ev = |host: &str| ChampionInstalled {
         schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
         ts_ms: 1,
@@ -293,32 +286,14 @@ fn control_client_posts_events_spools_offline_and_flushes() {
         source: Some("local".into()),
     };
 
-    // Watt down: spooled, nothing lost.
-    assert!(matches!(
-        client.post_champion_installed(&ev("prod-1")).unwrap(),
-        PostOutcome::Spooled(_)
-    ));
-    assert_eq!(client.flush_spool().unwrap(), 0, "still down: kept");
-    // Watt back: flushing delivers in order and empties the spool.
-    up.store(true, Ordering::SeqCst);
-    assert_eq!(client.flush_spool().unwrap(), 1);
-    assert_eq!(client.flush_spool().unwrap(), 0);
+    // Transient 503 is retried and succeeds without spooling.
+    client.post_champion_installed(&ev("flaky")).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert_eq!(bodies.lock().unwrap()[0].0, "/v1/rl/champions");
-    // A rejected event is an error, not spooled.
-    assert!(client
-        .post_champion_installed(&ev("bad"))
-        .unwrap_err()
-        .contains("HTTP 400"));
-    // Watt behind the client (unknown field) is version skew: spooled, not dropped.
-    assert!(matches!(
-        client.post_champion_installed(&ev("newer")).unwrap(),
-        PostOutcome::Spooled(_)
-    ));
-    assert_eq!(
-        client.flush_spool().unwrap(),
-        0,
-        "kept until Watt accepts it"
-    );
+
+    // 4xx fails loudly immediately.
+    let err = client.post_champion_installed(&ev("bad")).unwrap_err();
+    assert!(err.contains("HTTP 400"), "{err}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2889,5 +2864,87 @@ mod cli {
             (rows.len(), rows[0].ok, rows[0].detail.as_str()),
             (1, false, "param0 1: boom")
         );
+    }
+
+    #[test]
+    fn watt_rl_sync_fetches_spec_and_publishes_jsonl_rows() {
+        let mut s = spec();
+        s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let spec_json = s.to_json();
+        let posted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let posted_bg = Arc::clone(&posted);
+        let watt_mock = Mock::start(Arc::new(move |method, path, _body, _base| {
+            if method.ends_with("GET") && path == "/v1/projects/toy/spec?model=Gen" {
+                return json(200, &spec_json);
+            }
+            if method.ends_with("POST")
+                && matches!(path, "/v1/rl/specs" | "/v1/rl/manifest" | "/v1/rl/datasets")
+            {
+                posted_bg.lock().unwrap().push(path.to_string());
+                return json(202, r#"{"ok":true}"#);
+            }
+            json(404, r#"{"error":"not found"}"#)
+        }));
+
+        let r2_objs: Objects = Arc::default();
+        let r2 = r2_mock(Arc::clone(&r2_objs));
+
+        let dir = tmp("cli_sync");
+        let rows_path = dir.join("rows.jsonl");
+        let mut lines = String::new();
+        for d in 0..8i64 {
+            for e in 0..4u64 {
+                let ts = (d * 24 + e as i64 * 2) * 3_600_000;
+                lines.push_str(&format!(
+                    "{{\"kind\":\"Inbound\",\"ts_ms\":{ts},\"thread\":\"t{e}\",\"amount\":10.0,\"channel\":\"Sms\"}}\n"
+                ));
+                lines.push_str(&format!(
+                    "{{\"kind\":\"JobBooked\",\"ts_ms\":{},\"thread\":\"t{e}\",\"amount\":25.0,\"channel\":\"Call\"}}\n",
+                    ts + 60_000
+                ));
+            }
+        }
+        std::fs::write(&rows_path, &lines).unwrap();
+        let watt_home = dir.join("home");
+
+        let (ok, stdout, stderr) = cli(
+            &["sync", "toy/Gen", rows_path.to_str().unwrap(), "--json"],
+            &[
+                ("WATT_BASE_URL", &watt_mock.base),
+                ("WATT_API_KEY", "test-key"),
+                ("WATT_R2_ENDPOINT", &r2.base),
+                ("WATT_R2_BUCKET", "bucket"),
+                ("WATT_R2_ACCESS_KEY_ID", "AK"),
+                ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+                ("WATT_HOME", watt_home.to_str().unwrap()),
+            ],
+        );
+        assert!(ok, "watt-rl sync failed: stdout={stdout} stderr={stderr}");
+        let v = parse(&stdout).expect("valid json output");
+        assert_eq!(get(&v, "project"), &Value::Str("toy".into()));
+        assert_eq!(get(&v, "model"), &Value::Str("Gen".into()));
+        assert_eq!(get(&v, "n_records"), &Value::Num("64".into()));
+        assert_eq!(
+            *posted.lock().unwrap(),
+            vec!["/v1/rl/specs", "/v1/rl/manifest", "/v1/rl/datasets"]
+        );
+        let keys: Vec<String> = r2_objs.lock().unwrap().keys().cloned().collect();
+        assert!(
+            keys.iter().any(|k| k == "toy-gen/manifest.json"),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .any(|k| k.starts_with("lockboxes/toy/Gen%40") && k.ends_with("/manifest.json")),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.starts_with("blobs/sha256/")),
+            "{keys:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

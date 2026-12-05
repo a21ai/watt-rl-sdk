@@ -1,7 +1,7 @@
 //! Shape 2: a number outcome with quantiles (Shreddy's-shaped: sales in the next 6 hours, as
 //! a 10/50/90 band), plus a plain number outcome to the till close.
 
-use watt::{hours, ms, value, Category, Event, Project};
+use watt::{hours, value, Category, Event, Project};
 use watt_rl_sdk::schema::score::neg_pinball;
 
 use crate::common::{
@@ -25,7 +25,7 @@ struct Sale {
     kind: Till,
     amount: f64,
 }
-fn sales_project(rows: &[Sale]) -> Project<&[Sale]> {
+fn sales_project(rows: &[Sale]) -> Project<'_, Sale> {
     Project::new("toy-tacos", "Salsa")
         .events(rows)
         .outcome(
@@ -36,7 +36,7 @@ fn sales_project(rows: &[Sale]) -> Project<&[Sale]> {
                 .quantiles(&[0.1, 0.5, 0.9]),
         )
         .outcome("sales_to_close", value("amount").sum().until(Till::Close))
-        .latency(ms(2))
+        .latency_ms(2)
 }
 // ---- end project code
 

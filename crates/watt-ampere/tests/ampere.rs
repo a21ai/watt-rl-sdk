@@ -95,9 +95,7 @@ fn builds_and_every_head_labels() {
 
 #[test]
 fn committed_spec_json_is_current() {
-    let spec = watt_ampere::project(&[], &[])
-        .spec::<FleetEvent>(0)
-        .unwrap();
+    let spec = watt_ampere::project(&[], &[]).spec(0).unwrap();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/spec.json");
     let committed = std::fs::read_to_string(path).unwrap();
     assert_eq!(
@@ -108,7 +106,7 @@ fn committed_spec_json_is_current() {
 }
 
 fn local(rows: &[String], dir: &std::path::Path) -> Result<String, String> {
-    let spec = watt_ampere::project(&[], &[]).spec::<FleetEvent>(0)?;
+    let spec = watt_ampere::project(&[], &[]).spec(0)?;
     let paths: Vec<std::path::PathBuf> = rows.iter().map(Into::into).collect();
     let (spec, tape) = watt::build_rows_local(&spec, &paths, dir)?;
     let spec_path = dir.join("spec.json");

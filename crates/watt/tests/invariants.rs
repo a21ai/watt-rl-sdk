@@ -47,7 +47,7 @@ fn invariant_2_project_has_no_hand_knobs() {
     }
     // The checker itself sees the methods that do exist.
     let names = fn_names(PROJECT_SRC);
-    for m in ["outcome", "act", "latency", "sync", "build_local"] {
+    for m in ["outcome", "act", "latency_ms", "sync", "build_local"] {
         assert!(names.contains(&m), "fn {m} not found in project.rs");
     }
 }

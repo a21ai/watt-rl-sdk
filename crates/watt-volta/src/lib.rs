@@ -11,12 +11,12 @@
 //! the model that writes it (`watt_fleet` docs).
 //! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
 //! (`watt::sync_rows_with_stored_spec`) without linking this crate.
-use watt::{hours, minutes, ms, occurs, value, Global, Project, Scope};
+use watt::{hours, minutes, occurs, value, Act, Project, Rank, Scope};
 use watt_fleet::{End, FleetEvent as E, Kind as K, ROLES, TEXT_DIM, TEXT_MODEL};
 
 /// Volta's spec over the fleet tape (`fleet`) and Mission Control's fleet ticks (`ticks`).
 #[must_use]
-pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'a [E]>> {
+pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<'a, E> {
     let ok = occurs(K::JobEnded).where_("end", End::Done);
     let wait = value("wait_ms").on(K::JobHanded).sum().within(hours(12));
     let queue_wait = wait.at(K::JobQueued).quantiles(&[0.1, 0.5, 0.9]);
@@ -28,14 +28,20 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<&'a [E], Global<&'
         .outcome("job_ok", ok.within(hours(12)).at(K::JobHanded))
         .outcome("queue_wait", queue_wait)
         .outcome("node_drop", drop.at(K::RoleStep))
-        .rank("place_job", K::JobWanted, K::JobOffer, ok.within(hours(12)))
-        .chosen("chosen")
-        .propensity("propensity")
-        .act("node_role", K::RoleStep, "role", &ROLES, net_usd)
-        .scope(Scope::Global)
-        .propensity("propensity")
+        .rank(
+            "place_job",
+            Rank::new(K::JobWanted, K::JobOffer, ok.within(hours(12)))
+                .chosen("chosen")
+                .propensity("propensity"),
+        )
+        .act(
+            "node_role",
+            Act::new(K::RoleStep, "role", &ROLES, net_usd)
+                .scope(Scope::Global)
+                .propensity("propensity"),
+        )
         .simulator("watt_fleet_sim:node_cabi")
-        .latency(ms(20))
+        .latency_ms(20)
         .rows(&["node", "job", "pair"])
         .text(TEXT_DIM, TEXT_MODEL)
         .explore(0.05)

@@ -153,7 +153,7 @@ fn off_mode(labels: &[(u64, Vec<HeadLabels>)], head: usize) -> (usize, usize) {
 }
 
 /// The old `elo_gain` head next to `margin`, on the same events.
-fn both(runs: &[Run]) -> Project<&[Run]> {
+fn both(runs: &[Run]) -> Project<'_, Run> {
     let until = |v: watt::Outcome| v.until(Kind::RunEnded).at(Kind::RunStarted);
     Project::new("meta-both", "Both")
         .events(runs)
@@ -266,14 +266,16 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
         )
         .act(
             "next_config",
-            Kind::RunStarted,
-            // Gen 2's act read the `next` change menu, a field `Run` no longer has: built on
-            // `pick_arch`, then given Gen 2's `next` field and choices below.
-            "pick_arch",
-            &[MinGru, DeltaNet, Auto],
-            value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+            watt::Act::new(
+                Kind::RunStarted,
+                // Gen 2's act read the `next` change menu, a field `Run` no longer has: built on
+                // `pick_arch`, then given Gen 2's `next` field and choices below.
+                "pick_arch",
+                &[MinGru, DeltaNet, Auto],
+                value("elo_per_gpu_min").sum().until(Kind::RunStarted),
+            )
+            .propensity("propensity"),
         )
-        .propensity("propensity")
         .build_local(&dir)
         .unwrap();
     // The Gen-2 stream: today's minus what came after, every field an input.

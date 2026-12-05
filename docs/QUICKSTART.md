@@ -407,6 +407,8 @@ watt-rl planner <project> [--model M] [--set meta|heuristic --reason TEXT] [--ca
     which planner ranks the model's sweeps, the gate (Meta vs heuristic per head, labelled from the Meta model's ProjectView, --json `gate_view`) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic
 watt-rl rollback <project> <generation> --model M --reason TEXT
     point the champion back to a generation (operator rights; ledgered)
+watt-rl sync <project>/<model> <rows.jsonl|dir>..
+    fetch the stored ProjectSpec from Watt, load JSONL rows via the spec's row format, build the tape + lockbox, upload to R2, and post the DatasetEvent (zero project code)
 watt-rl spec push <spec.json> [--platform P (linux-x86_64)] [--force]
     store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note
 watt-rl spec check <spec.json> [--platform P (linux-x86_64)]

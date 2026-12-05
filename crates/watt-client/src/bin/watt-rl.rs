@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{json, Value as JValue};
-use watt_client::WattConfig;
+use watt_client::{WattConfig, WattTransport};
 use watt_rl_sdk::schema::field::WireObject as _;
 use watt_rl_sdk::schema::json::{self, Value};
 use watt_rl_sdk::schema::outcome::{label_warning, EventAccess, Query, ValueType};
@@ -43,6 +43,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights; the one way training starts); prints job ids, follow with runs. --follow: stream each job live (node, each stage with +seconds since submit, eval lines, final status; --json: one object per event) until every job ends. --loop: sweep after sweep with no one in the loop (waits out a running sweep, one summary line per finished sweep, backs off on errors; Ctrl-C or --max N stops); before each sweep it runs the project's sync (--sync CMD; default `watt-meta` for watt-meta) so every sweep trains on all rows so far with a fresh split"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "which planner ranks the model's sweeps, the gate (Meta vs heuristic per head, labelled from the Meta model's ProjectView, --json `gate_view`) and the A/B readout (as status); --set flips it (operator rights; logged, reversible). Flip to meta only when train's meta_shadow says Meta beats the heuristic"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
+    ("sync", "<project>/<model> <rows.jsonl|dir>..", "fetch the stored ProjectSpec from Watt, load JSONL rows via the spec's row format, build the tape + lockbox, upload to R2, and post the DatasetEvent (zero project code)"),
     ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights): the next sync of a host that syncs the spec as data (watt::sync_rows_with_stored_spec) uses it, no host build. Refused when the deployed trainer's capability stamp (GET /v1/train/capabilities) can't parse it, unless --force; no stamp: pushed unchecked, with a note"),
     ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "whether the deployed trainer (its capability stamp, GET /v1/train/capabilities) parses the spec: its build and every spec key, wire path and query op it lacks; no push"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "the project file's spec (cargo run -q --manifest-path <dir>/Cargo.toml -- --print-spec), validated; printed, written to FILE, or pushed as spec push"),
@@ -148,6 +149,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("try") => try_spec(rest),
         Some("train") => train(rest),
         Some("rollback") => rollback(rest),
+        Some("sync") => sync_cmd(rest),
         Some("spec") => match rest.first().map(String::as_str) {
             Some(sub @ ("push" | "check")) => {
                 let path = pos(&rest[1..], 0)?;
@@ -860,24 +862,39 @@ fn post(path: &str, body: &str, operator: &str) -> Result<String, String> {
     http_req("POST", path, Some(body), Some(operator), None)
 }
 
-/// R2 directly when `WATT_R2_*` is configured, else Mission Control presigned URLs.
-enum Storage {
-    R2(watt_client::R2Config),
-    Watt(WattConfig),
+fn transport(context: &str) -> Result<WattTransport, String> {
+    WattTransport::from_env(Some("watt-rl")).map_err(|e| format!("{context} {e}"))
 }
 
-fn storage(context: &str) -> Result<Storage, String> {
-    match watt_client::R2Config::from_env() {
-        Ok(r2) => Ok(Storage::R2(r2)),
-        Err(r2_err) => WattConfig::from_env(Some("watt-rl"))
-            .map(Storage::Watt)
-            .map_err(|e| {
-                format!(
-                    "{context} needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env: {r2_err}) \
-                     or a Watt API key ({e})"
-                )
-            }),
+/// `sync <project>/<model> <rows.jsonl|dir>..`: zero-code JSONL tape sync using Watt's stored spec.
+fn sync_cmd(args: &[String]) -> Result<String, String> {
+    let pos_args = positional(args);
+    if pos_args.len() < 2 {
+        return Err("usage: watt-rl sync <project>/<model> <rows.jsonl|dir>..".into());
     }
+    let Some((project, model)) = pos_args[0].split_once('/') else {
+        return Err(format!("expected <project>/<model>, got `{}`", pos_args[0]));
+    };
+    if project.is_empty() || model.is_empty() {
+        return Err(format!("expected <project>/<model>, got `{}`", pos_args[0]));
+    }
+    let paths: Vec<std::path::PathBuf> =
+        pos_args[1..].iter().map(std::path::PathBuf::from).collect();
+    let synced = watt_client::rows::sync_rows_with_stored_spec(project, model, &paths)?;
+    Ok(json!({
+        "project": synced.spec.project,
+        "model": synced.spec.model,
+        "spec_version": synced.spec.version_id(),
+        "dataset_version": synced.dataset.version_id,
+        "lockbox_version": synced.dataset.lockbox_version_id,
+        "n_records": synced.tape.n_records(),
+        "n_train": synced.tape.n_train,
+        "n_val": synced.tape.n_val,
+        "n_lockbox": synced.tape.n_lockbox,
+        "n_entities": synced.tape.n_entities,
+        "manifest_url": synced.dataset.manifest_url,
+    })
+    .to_string())
 }
 
 fn version() -> String {
@@ -2678,20 +2695,9 @@ fn champion_pull(args: &[String]) -> Result<String, String> {
     let dir = opt(args, "--out").unwrap_or_else(|| format!("champions/{prefix}"));
     let store = watt_client::ChampionStore::open(&dir).map_err(|e| format!("{dir}: {e}"))?;
     let path = store.champion_path();
-    // `root`: where absolute keys (`blob_key`) live; `via`: the project's prefix under it.
-    let (watcher, root) = match storage("champion pull")? {
-        Storage::R2(r2) => {
-            let root = format!("r2://{}", r2.bucket);
-            (
-                watt_client::R2ChampionWatcher::from_r2_config(r2, &prefix, store),
-                root,
-            )
-        }
-        Storage::Watt(cfg) => (
-            watt_client::R2ChampionWatcher::from_watt_config(&cfg, &prefix, store),
-            "watt presign".to_string(),
-        ),
-    };
+    let tr = transport("champion pull")?;
+    let root = tr.root_label();
+    let watcher = watt_client::ChampionWatcher::from_transport(tr, &prefix, store);
     let via = format!("{root}/{prefix}");
     let downloaded = match watcher.poll_once()? {
         watt_client::ChampionSyncOutcome::NoRemoteManifest => {
@@ -2963,20 +2969,23 @@ fn spec_for_resolve(args: &[String]) -> Result<(ProjectSpec, String), String> {
 
 /// The spec's simulator library for this host, from R2 or Watt's presigned reads.
 fn resolve_cartridge(spec: &ProjectSpec) -> Result<watt_client::cartridge::Resolved, String> {
-    use watt_client::cartridge::{cache_dir, resolve_with, WattSource};
+    use watt_client::cartridge::{cache_dir, resolve_with};
     if spec.simulator.is_none() {
         return Err("the spec declares no simulator (.simulator(\"<library>:<prefix>\"))".into());
     }
     let cache = cache_dir();
-    match storage("resolving the simulator by name")? {
-        Storage::R2(r2) => resolve_with(spec, &watt_client::ContentStore::new(r2), &cache),
-        Storage::Watt(cfg) => resolve_with(spec, &WattSource::new(&cfg), &cache).map_err(|e| {
+    let tr = transport("resolving the simulator by name")?;
+    let is_presigned = matches!(tr, WattTransport::Presigned(_));
+    resolve_with(spec, &tr, &cache).map_err(|e| {
+        if is_presigned {
             format!(
                 "{e} (read through Watt's presigned reads; with R2 credentials set, WATT_R2_*, it \
                  reads R2 directly)"
             )
-        }),
-    }
+        } else {
+            e
+        }
+    })
 }
 
 /// The probe's args: `<lib>` as is; else the resolved library, plus `--spec`/`--prefix`.
@@ -3023,9 +3032,9 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
     let publish = |src: &dyn watt_client::cartridge::CartridgeSource| {
         watt_client::cartridge::publish(src, &bytes, &name, version.as_deref(), &triple, &obs_dims)
     };
-    let (p, upload) = match storage("cartridge publish")? {
-        Storage::R2(r2) => (publish(&watt_client::ContentStore::new(r2))?, "r2"),
-        Storage::Watt(cfg) => (
+    let (p, upload) = match transport("cartridge publish")? {
+        WattTransport::Direct(store) => (publish(&store)?, "r2"),
+        WattTransport::Presigned(cfg) => (
             publish(&watt_client::cartridge::PresignedUploads::new(&cfg, &name))?,
             "presigned",
         ),

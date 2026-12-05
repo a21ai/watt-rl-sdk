@@ -1,161 +1,15 @@
-//! Spec-driven rows sync: raw JSON Lines rows into the tape with nothing but a [`ProjectSpec`]
-//! (its event schema and [`RowFormat`]), no compiled event type. A host (Mission Control) that
-//! syncs a project this way picks up an edited project file as data: the agent pushes the new
-//! spec (`watt-rl spec push`), the next [`sync_rows_with_stored_spec`] builds with it.
-//!
-//! The row format is [`RowFormat`]'s: `kind`, `ts_ms`, the entity as `"<key>":"<id>"` (hashed
-//! as `"<key>:<id>"`; none = a global record), the group as `"<group>":"<id>"`, every schema
-//! field by name. Each row encodes exactly as the project's `#[derive(watt::Event)]` type
-//! encodes it ([`DynEvent::new`]): numbers are read as `f32` (the tape's precision) before
-//! `symlog`, so a tape built here is bit-identical to the compiled loader's over the same rows,
-//! under the same spec version.
+//! Spec-driven rows sync: raw JSON Lines rows into the tape with nothing but a `ProjectSpec`.
+//! Implementation lives in `watt_client::rows` so `watt-rl sync` shares the exact same path.
 
-use std::path::{Path, PathBuf};
-
-use watt_rl_sdk::event::DynEvent;
-use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat};
-
-use crate::{BuiltTape, Project, Synced};
-
-/// `paths` with each directory replaced by its `*.jsonl` files sorted by name (name files by
-/// time: `2026-12-04T10.jsonl`).
-///
-/// # Errors
-/// An unreadable directory, or no files at all.
-pub fn row_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for p in paths {
-        if !p.is_dir() {
-            out.push(p.clone());
-            continue;
-        }
-        let err = |e: std::io::Error| format!("{}: {e}", p.display());
-        let mut dir = Vec::new();
-        for entry in std::fs::read_dir(p).map_err(err)? {
-            let path = entry.map_err(err)?.path();
-            if path.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
-                dir.push(path);
-            }
-        }
-        dir.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        out.extend(dir);
-    }
-    if out.is_empty() {
-        let shown: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
-        return Err(format!("no *.jsonl rows in {}", shown.join(" ")));
-    }
-    Ok(out)
-}
-
-/// Every row of `paths` ([`row_files`]) as `(entity events, global events)`, each in file
-/// order, encoded by `spec`. Blank lines are skipped; unknown keys are ignored.
-///
-/// # Errors
-/// A spec without [`ProjectSpec::rows`], an unreadable path, or `file:line: why` for a bad row.
-pub fn load_rows(
-    spec: &ProjectSpec,
-    paths: &[PathBuf],
-) -> Result<(Vec<DynEvent>, Vec<DynEvent>), String> {
-    let fmt = row_format(spec)?;
-    let (mut events, mut global) = (Vec::new(), Vec::new());
-    for file in row_files(paths)? {
-        let text =
-            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        for (i, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let ev = parse_row(spec, fmt, line)
-                .map_err(|e| format!("{}:{}: {e}", file.display(), i + 1))?;
-            if ev.global {
-                global.push(ev);
-            } else {
-                events.push(ev);
-            }
-        }
-    }
-    Ok((events, global))
-}
-
-fn row_format(spec: &ProjectSpec) -> Result<&RowFormat, String> {
-    spec.rows.as_ref().ok_or_else(|| {
-        format!(
-            "spec {} ({}/{}) declares no row format: add `.rows(&[..entity keys])` to the \
-             project file, then `watt-rl spec push`",
-            spec.version_id(),
-            spec.project,
-            spec.model
-        )
-    })
-}
-
-/// One row encoded by `spec` (see the module docs).
-///
-/// # Errors
-/// Not a JSON object, a missing or unknown `kind`, a missing or non-integer `ts_ms`, several
-/// entity keys, a bad id, or a field value of the wrong type or variant.
-pub fn parse_row(spec: &ProjectSpec, fmt: &RowFormat, line: &str) -> Result<DynEvent, String> {
-    watt_rl_sdk::event::parse_row(&spec.events, fmt, line)
-}
-
-/// Build `spec`'s tape from `rows` under `dir`, offline (the `--local` of a spec as data).
-///
-/// # Errors
-/// See [`load_rows`] and [`Project::build_local`].
-pub fn build_rows_local(
-    spec: &ProjectSpec,
-    rows: &[PathBuf],
-    dir: &Path,
-) -> Result<(ProjectSpec, BuiltTape), String> {
-    let (events, global) = load_rows(spec, rows)?;
-    Project::from_spec(spec.clone())
-        .events(&events)
-        .global(&global)
-        .build_local(dir)
-}
-
-/// Build `spec`'s tape from `rows` and sync it ([`Project::sync`]'s configuration).
-///
-/// # Errors
-/// See [`load_rows`] and [`Project::sync`].
-pub fn sync_rows(spec: &ProjectSpec, rows: &[PathBuf]) -> Result<Synced, String> {
-    let (events, global) = load_rows(spec, rows)?;
-    Project::from_spec(spec.clone())
-        .events(&events)
-        .global(&global)
-        .sync()
-}
-
-/// [`sync_rows`] with the latest spec Watt stores for `model` of `project`
-/// (`GET /v1/projects/{p}/spec?model=M`: the last `watt-rl spec push` or sync). A host calls
-/// this instead of linking the project's crate, so a project file edit needs no host build.
-///
-/// # Errors
-/// Missing configuration, no stored spec, a spec without a row format, or [`sync_rows`].
-pub fn sync_rows_with_stored_spec(
-    project: &str,
-    model: &str,
-    rows: &[PathBuf],
-) -> Result<Synced, String> {
-    let cfg = watt_client::WattConfig::from_env(Some("watt-rl"))?;
-    let spec = watt_client::WattControlClient::new(&cfg)
-        .fetch_spec(project, model)?
-        .ok_or_else(|| {
-            format!("Watt stores no spec for {project}/{model}: `watt-rl spec push` one")
-        })?;
-    if spec.project != project || spec.model != model {
-        return Err(format!(
-            "stored spec is {}/{}, asked for {project}/{model}",
-            spec.project, spec.model
-        ));
-    }
-    sync_rows(&spec, rows)
-}
+pub use watt_client::rows::{
+    build_rows_local, load_rows, parse_row, row_files, sync_rows, sync_rows_with_stored_spec,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Event as _;
+    use crate::{Event as _, Project, ProjectSpec};
+    use std::path::PathBuf;
     use watt_rl_sdk::schema::spec::FieldType;
 
     #[derive(Clone, Copy, crate::Category)]
@@ -180,10 +34,10 @@ mod tests {
     }
 
     fn spec() -> ProjectSpec {
-        Project::new("p", "m")
+        Project::<Ev>::new("p", "m")
             .outcome("o", crate::occurs(K::B).within(1000).at(K::A))
             .rows(&["user", "pair"])
-            .spec::<Ev>(0)
+            .spec(0)
             .unwrap()
     }
 
@@ -254,7 +108,7 @@ mod tests {
         text: Option<Vec<i8>>,
     }
 
-    fn text_spec(model: &str) -> Project {
+    fn text_spec<'a>(model: &str) -> Project<'a, Tx> {
         Project::new("p", "m")
             .outcome("o", crate::occurs(K::B).within(1000).at(K::A))
             .rows(&["user"])
@@ -267,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_declared_text_width_and_model_are_the_specs() {
-        let s = text_spec("emb-a").spec::<Tx>(0).unwrap();
+        let s = text_spec("emb-a").spec(0).unwrap();
         assert_eq!(
             (s.events.emb_dim, s.events.emb_model.as_deref()),
             (128, Some("emb-a"))
@@ -275,17 +129,17 @@ mod tests {
         let text = s.events.fields.iter().find(|f| f.name == "text").unwrap();
         assert_eq!((text.ty, text.width), (FieldType::Text, 128));
         // The rows' width does not move the spec; another width is refused.
-        assert_eq!(text_spec("emb-a").spec::<Tx>(128).unwrap(), s);
-        let e = text_spec("emb-a").spec::<Tx>(64).unwrap_err();
+        assert_eq!(text_spec("emb-a").spec(128).unwrap(), s);
+        let e = text_spec("emb-a").spec(64).unwrap_err();
         assert!(e.contains("64-wide") && e.contains(".text(128"), "{e}");
         // The model is part of the spec version.
-        let v = |m: &str| text_spec(m).spec::<Tx>(0).unwrap().version_id();
+        let v = |m: &str| text_spec(m).spec(0).unwrap().version_id();
         assert_eq!(v("emb-a"), v("emb-a"));
         assert_ne!(v("emb-a"), v("emb-b"));
         // Undeclared: the rows' width, no model, no key in the JSON.
-        let bare = Project::new("p", "m")
+        let bare = Project::<Tx>::new("p", "m")
             .outcome("o", crate::occurs(K::B).within(1000).at(K::A))
-            .spec::<Tx>(0)
+            .spec(0)
             .unwrap();
         assert_eq!(
             (bare.events.emb_dim, bare.events.emb_model.as_deref()),
@@ -297,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_text_row_parses_at_the_declared_width_only() {
-        let s = text_spec("emb-a").spec::<Tx>(0).unwrap();
+        let s = text_spec("emb-a").spec(0).unwrap();
         let fmt = s.rows.as_ref().unwrap();
         let q = emb(128, 3);
         let row = format!(r#"{{"kind":"A","ts_ms":5,"user":"u1","x":1.5,"text":{q:?}}}"#);

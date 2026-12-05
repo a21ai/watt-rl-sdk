@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use watt::ledger::{runs, Arch, Hardware, Kind, PickArch, Run};
-use watt::{ms, occurs, value, HeadLabels, Project};
+use watt::{occurs, value, HeadLabels, Project};
 use watt_rl_sdk::wire::{parse_ledger_rows, LedgerRow};
 
 fn synthetic() -> Vec<LedgerRow> {
@@ -84,7 +84,7 @@ fn synthetic() -> Vec<LedgerRow> {
 }
 
 /// A project over training runs: one window per run (until its own `RunEnded`).
-fn per_run(runs: &[Run]) -> Project<&[Run]> {
+fn per_run(runs: &[Run]) -> Project<'_, Run> {
     use PickArch::{Auto, DeltaNet, MinGru};
     Project::new("runs-test", "Runs")
         .events(runs)
@@ -105,13 +105,15 @@ fn per_run(runs: &[Run]) -> Project<&[Run]> {
         )
         .act(
             "next_config",
-            Kind::RunStarted,
-            "pick_arch",
-            &[MinGru, DeltaNet, Auto],
-            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
+            watt::Act::new(
+                Kind::RunStarted,
+                "pick_arch",
+                &[MinGru, DeltaNet, Auto],
+                value("elo_per_gpu_min").sum().until(Kind::RunEnded),
+            )
+            .propensity("propensity"),
         )
-        .propensity("propensity")
-        .latency(ms(50))
+        .latency_ms(50)
 }
 
 fn ledger_json(rows: &[LedgerRow]) -> String {
@@ -1548,7 +1550,7 @@ fn a_runs_curve_is_never_seen_at_its_own_decision() {
 }
 
 /// The watt-meta heads (`crates/watt-meta`), over these events.
-fn meta_like(runs: &[Run]) -> Project<&[Run]> {
+fn meta_like(runs: &[Run]) -> Project<'_, Run> {
     use PickArch::{Auto, DeltaNet, MinGru};
     let until = |v: watt::Outcome| v.until(Kind::RunEnded);
     Project::new("meta-like", "Meta")
@@ -1575,13 +1577,15 @@ fn meta_like(runs: &[Run]) -> Project<&[Run]> {
         )
         .act(
             "next_config",
-            Kind::RunStarted,
-            "pick_arch",
-            &[MinGru, DeltaNet, Auto],
-            value("elo_per_gpu_min").sum().until(Kind::RunEnded),
+            watt::Act::new(
+                Kind::RunStarted,
+                "pick_arch",
+                &[MinGru, DeltaNet, Auto],
+                value("elo_per_gpu_min").sum().until(Kind::RunEnded),
+            )
+            .propensity("propensity"),
         )
-        .propensity("propensity")
-        .latency(ms(1000))
+        .latency_ms(1000)
 }
 
 /// The synthetic ledger plus packed jobs, live-shaped: on every 5th day (not failed) Alpha and
@@ -1858,7 +1862,7 @@ fn per_candidate_labels(rows: &[LedgerRow], want_open: usize, name: &str) {
 /// The label count at `RunStarted` before `RunEnded`: the same heads closing at the entity's
 /// next `RunStarted` (on the same stream; `RunEnded` carries no value, so only the closing
 /// event differs).
-fn meta_like_next_start(runs: &[Run]) -> Project<&[Run]> {
+fn meta_like_next_start(runs: &[Run]) -> Project<'_, Run> {
     Project::new("meta-like", "Meta")
         .events(runs)
         .outcome(
@@ -1869,7 +1873,7 @@ fn meta_like_next_start(runs: &[Run]) -> Project<&[Run]> {
                 .at(Kind::RunStarted)
                 .live("heuristic_margin"),
         )
-        .latency(ms(1000))
+        .latency_ms(1000)
 }
 
 /// On the live-shaped packed fixture `RunEnded` labels exactly the runs the next-`RunStarted`

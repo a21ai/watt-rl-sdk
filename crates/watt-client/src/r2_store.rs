@@ -20,14 +20,147 @@ use watt_rl_sdk::wire::{
     WIRE_SCHEMA_VERSION,
 };
 
-use crate::auth::{now_ms, sha256_hex};
-use crate::dataset::{DatasetCache, R2Config};
+use crate::auth::{format_ureq_error, now_ms, sha256_hex, watt_home, WattConfig};
+use crate::dataset::{with_retry, DatasetCache, R2Config};
 
 /// Default download cache bound (20 GiB).
 pub const DEFAULT_CACHE_BYTES: u64 = 20 << 30;
 
 /// Largest object [`ContentStore`] will read into memory on download (8 GiB).
 pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
+
+/// Unified R2 storage transport: direct S3v4 credentials when configured (`WATT_R2_*` or
+/// `~/.config/watt/r2.env`), else keyless presigned reads through Mission Control (`WATT_API_KEY`).
+#[derive(Debug, Clone)]
+pub enum WattTransport {
+    Direct(ContentStore),
+    Presigned(WattConfig),
+}
+
+#[derive(serde::Serialize)]
+struct PresignGetBatchReq<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    project: &'a str,
+    keys: &'a [&'a str],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    absolute: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PresignGetObjectResp {
+    key: String,
+    get_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PresignGetBatchResp {
+    objects: Vec<PresignGetObjectResp>,
+}
+
+impl WattTransport {
+    /// Resolve transport: tries [`R2Config::from_env`] first (direct S3v4), else
+    /// [`WattConfig::from_env`] (keyless presigned through Mission Control).
+    ///
+    /// # Errors
+    /// Neither R2 credentials nor a Watt API key is configured.
+    pub fn from_env(service: Option<&str>) -> Result<Self, String> {
+        match R2Config::from_env() {
+            Ok(r2) => Ok(Self::Direct(ContentStore::new(r2))),
+            Err(r2_err) => WattConfig::from_env(service)
+                .map(Self::Presigned)
+                .map_err(|e| {
+                    format!(
+                        "needs R2 credentials (WATT_R2_* or ~/.config/watt/r2.env: {r2_err}) \
+                         or a Watt API key ({e})"
+                    )
+                }),
+        }
+    }
+
+    /// Human-readable storage root label (`r2://<bucket>` or `"watt presign"`).
+    #[must_use]
+    pub fn root_label(&self) -> String {
+        match self {
+            Self::Direct(store) => format!("r2://{}", store.bucket()),
+            Self::Presigned(_) => "watt presign".to_string(),
+        }
+    }
+
+    /// Read `key` under `<project>/` (`absolute = false`) or at the bucket root (`absolute = true`).
+    /// Returns `Ok(None)` on 404.
+    ///
+    /// # Errors
+    /// Transport, presign, or HTTP errors.
+    pub fn get_object(
+        &self,
+        project: &str,
+        key: &str,
+        absolute: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Direct(store) => {
+                let r2_key = if absolute {
+                    key.to_string()
+                } else {
+                    format!("{project}/{key}")
+                };
+                store.get_object(&r2_key)
+            }
+            Self::Presigned(cfg) => presigned_get(cfg, project, key, absolute),
+        }
+    }
+}
+
+pub(crate) fn presigned_get(
+    cfg: &WattConfig,
+    project: &str,
+    key: &str,
+    absolute: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let agent = cfg.agent();
+    let url = format!(
+        "{}/v1/datasets/presign-get",
+        cfg.base_url.trim_end_matches('/')
+    );
+    let auth = format!("Bearer {}", cfg.api_key);
+    let body = serde_json::to_string(&PresignGetBatchReq {
+        project,
+        keys: &[key],
+        absolute,
+    })
+    .map_err(|e| format!("presign-get encode failed: {e}"))?;
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &auth)
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+        .map_err(|e| format_ureq_error("presign-get request failed", e))?;
+    let parsed: PresignGetBatchResp = resp
+        .into_json()
+        .map_err(|e| format!("presign-get json decode failed: {e}"))?;
+    let get_url = parsed
+        .objects
+        .into_iter()
+        .find(|o| o.key == key)
+        .map(|o| o.get_url)
+        .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
+    let ctx = format!("R2 presigned GET {key}");
+    with_retry(&ctx, &[150, 450], || match agent.get(&get_url).call() {
+        Ok(resp) => {
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .take(MAX_OBJECT_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("{ctx}: read body: {e}"))?;
+            if buf.len() as u64 > MAX_OBJECT_BYTES {
+                return Err(format!("{ctx}: larger than {MAX_OBJECT_BYTES} bytes"));
+            }
+            Ok(Ok(Some(buf)))
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(Ok(None)),
+        Err(err) => Ok(Err(err)),
+    })
+}
 
 /// Content-addressed artifact and lockbox store on R2.
 #[derive(Debug, Clone)]
@@ -38,8 +171,7 @@ pub struct ContentStore {
 }
 
 fn default_cache() -> DatasetCache {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    DatasetCache::new(home.join(".area21").join("cache"), DEFAULT_CACHE_BYTES)
+    DatasetCache::new(watt_home().join("cache"), DEFAULT_CACHE_BYTES)
 }
 
 impl ContentStore {
@@ -56,7 +188,12 @@ impl ContentStore {
         }
     }
 
-    /// Use `cache` (sha256-keyed, LRU-bounded) for downloads instead of `~/.area21/cache`.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.r2.bucket
+    }
+
+    /// Use `cache` (sha256-keyed, LRU-bounded) for downloads instead of `$WATT_HOME/cache`.
     #[must_use]
     pub fn with_cache(mut self, cache: DatasetCache) -> Self {
         self.cache = cache;

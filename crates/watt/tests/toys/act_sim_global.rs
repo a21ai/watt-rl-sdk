@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use watt::{minutes, ms, value, Category, Event, Global, Project, Scope};
+use watt::{minutes, value, Act, Category, Event, Project, Scope};
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::outcome::Query;
 use watt_rl_sdk::schema::score::{act_value, HeadLabels, SlotEvent};
@@ -35,20 +35,17 @@ struct Mkt {
     side: Side,
     pnl: f32,
 }
-fn trader_project<'a>(
-    trades: &'a [Mkt],
-    ticks: &'a [Mkt],
-) -> Project<&'a [Mkt], Global<&'a [Mkt]>> {
+fn trader_project<'a>(trades: &'a [Mkt], ticks: &'a [Mkt]) -> Project<'a, Mkt> {
     let pnl = value("pnl").sum().over(minutes(5));
     Project::new("toy-kestrel", "Trader")
         .events(trades)
         .global(ticks)
-        .act("side", Mk::Trade, "side", &SIDES, pnl)
-        .scope(Scope::Global)
+        .act(
+            "side",
+            Act::new(Mk::Trade, "side", &SIDES, pnl).scope(Scope::Global),
+        )
         .simulator("kestrel-amm")
-        .reward_terms(&["pnl", "fees"])
-        .curriculum("vol", 0.02, 0.005, 0.08)
-        .latency(ms(2))
+        .latency_ms(2)
 }
 const SIDES: [Side; 3] = [Side::Buy, Side::Sell, Side::Flat];
 // ---- end project code
@@ -111,7 +108,7 @@ fn toy_act_sim_global() {
     assert_eq!(spec.acts[0].scope, Scope::Global);
     assert_eq!(spec.acts[0].width(), 3);
     let sim = spec.simulator.as_ref().expect("simulator");
-    assert_eq!((sim.reward_terms.len(), sim.curriculum.len()), (2, 1));
+    assert_eq!(sim.name, "kestrel-amm");
     assert_eq!(tape.n_entities, 3);
 
     let recs = read_tape(&spec, &tape);

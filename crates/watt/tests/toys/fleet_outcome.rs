@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use watt::{minutes, ms, value, Category, Event, Global, Project, Scope};
+use watt::{minutes, value, Category, Event, Project, Scope};
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::head_map;
 
@@ -28,14 +28,14 @@ struct Row {
     kind: Node,
     net_usd: f32,
 }
-fn fleet_project<'a>(nodes: &'a [Row], fleet: &'a [Row]) -> Project<&'a [Row], Global<&'a [Row]>> {
+fn fleet_project<'a>(nodes: &'a [Row], fleet: &'a [Row]) -> Project<'a, Row> {
     let net = || value("net_usd").sum().over(minutes(15)).at(Node::RoleStep);
     Project::new("toy-fleet", "Fleet")
         .events(nodes)
         .global(fleet)
         .outcome("fleet_net", net().global())
         .outcome("node_net", net())
-        .latency(ms(2))
+        .latency_ms(2)
 }
 // ---- end project code
 

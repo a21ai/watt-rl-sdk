@@ -9,13 +9,11 @@
 //! the model that writes it (`watt_fleet` docs).
 //! `.rows(..)`: the fleet row format, so Mission Control syncs this spec as data
 //! (`watt::sync_rows_with_stored_spec`) without linking this crate.
-use watt::{minutes, ms, occurs, value, Global, Project};
+use watt::{minutes, occurs, value, Act, Project};
 use watt_fleet::{FleetEvent, Kind, PROFILES, TEXT_DIM, TEXT_MODEL};
 
-type Fleet<'a> = &'a [FleetEvent];
-
 #[must_use]
-pub fn project<'a>(fleet: Fleet<'a>, ticks: Fleet<'a>) -> Project<Fleet<'a>, Global<Fleet<'a>>> {
+pub fn project<'a>(fleet: &'a [FleetEvent], ticks: &'a [FleetEvent]) -> Project<'a, FleetEvent> {
     let trip = occurs(Kind::ThermalTrip).within(minutes(10));
     let stop = occurs(Kind::OwnerStop).within(minutes(30));
     let earn = value("usd_hr").on(Kind::NodeSample).mean().over(minutes(5));
@@ -27,14 +25,16 @@ pub fn project<'a>(fleet: Fleet<'a>, ticks: Fleet<'a>) -> Project<Fleet<'a>, Glo
         .outcome("earn", earn.at(Kind::AgentStep).quantiles(&[0.1, 0.5, 0.9]))
         .act(
             "action",
-            Kind::AgentStep,
-            "profile",
-            &PROFILES,
-            value("net_usd").sum().over(minutes(5)),
+            Act::new(
+                Kind::AgentStep,
+                "profile",
+                &PROFILES,
+                value("net_usd").sum().over(minutes(5)),
+            )
+            .propensity("propensity"),
         )
-        .propensity("propensity")
         .simulator("watt_fleet_sim:agent_cabi")
-        .latency(ms(1))
+        .latency_ms(1)
         .rows(&["node", "job", "pair"])
         .text(TEXT_DIM, TEXT_MODEL)
         .explore(0.05)

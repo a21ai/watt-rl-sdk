@@ -32,9 +32,7 @@ pub mod rng;
 mod runtime;
 pub mod tape;
 
-pub use champion_registry::{
-    champion_artifact_key, champion_artifact_key_with_ext, ChampionManifest, CHAMPION_MANIFEST_KEY,
-};
+pub use champion_registry::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, MultiActionEnv, WattLog,

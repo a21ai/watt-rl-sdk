@@ -367,8 +367,6 @@ pub fn from_file(path: &str) -> Result<Vec<Run>, String> {
 ///
 /// # Errors
 /// See [`crate::cli`].
-pub fn main(
-    project: impl for<'a> Fn(&'a [Run]) -> crate::Project<&'a [Run]>,
-) -> Result<(), String> {
+pub fn main(project: impl for<'a> Fn(&'a [Run]) -> crate::Project<'a, Run>) -> Result<(), String> {
     crate::main(project, fetch, from_file)
 }

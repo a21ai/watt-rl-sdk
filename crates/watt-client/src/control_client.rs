@@ -1,15 +1,5 @@
-//! Posts control-plane events to Watt when they happen (never on a timer), with a local
-//! offline spool.
-//!
-//! - Every `post_*` validates the event first. A 4xx means the event is wrong and returns an
-//!   error. A transport failure, 429, 5xx, or a 400 for an "unknown field" (Watt runs an older
-//!   contract than this client) spools the event to `<spool_dir>/events.jsonl` and returns
-//!   [`PostOutcome::Spooled`].
-//! - [`WattControlClient::flush_spool`] replays spooled events in order.
-
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+//! Posts control-plane events to Watt when they happen (never on a timer), retrying transient
+//! `429`/`5xx`/transport failures and failing loudly on any error.
 
 use watt_rl_sdk::wire::{CapabilityManifest, ChampionInstalled, DatasetEvent, LedgerRow};
 
@@ -22,170 +12,54 @@ pub struct ProjectSummary {
     pub model: String,
 }
 
-/// What happened to one post.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PostOutcome {
-    Delivered,
-    /// Watt was unreachable or busy; the event is in the spool (`reason`).
-    Spooled(String),
-}
-
-enum Failure {
-    /// Retry later (transport, 429, 5xx).
-    Transient(String),
-    /// The server rejected the event (4xx); retrying will not help.
-    Rejected(String),
-}
-
 /// Watt control-plane client.
 #[derive(Debug, Clone)]
 pub struct WattControlClient {
     agent: ureq::Agent,
     base_url: String,
     auth_header: String,
-    spool_dir: PathBuf,
 }
 
 impl WattControlClient {
-    /// Client for `cfg`, spooling to `~/.area21/lineage/spool` (or `$AREA21_LINEAGE_DIR/spool`).
+    /// Client for `cfg`.
     #[must_use]
     pub fn new(cfg: &WattConfig) -> Self {
         Self {
             agent: cfg.agent(),
             base_url: cfg.base_url.clone(),
             auth_header: format!("Bearer {}", cfg.api_key),
-            spool_dir: crate::auth::local_state_dir().join("spool"),
         }
     }
 
-    #[must_use]
-    pub fn with_spool_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.spool_dir = dir.into();
-        self
-    }
-
-    #[must_use]
-    pub fn spool_dir(&self) -> &Path {
-        &self.spool_dir
-    }
-
-    fn send(&self, endpoint: &str, body: &str) -> Result<(), Failure> {
+    fn post(&self, endpoint: &str, body: &str) -> Result<(), String> {
+        const POST_BACKOFF_MS: [u64; 3] = [200, 600, 1500];
         let url = format!("{}{endpoint}", self.base_url);
-        match self
-            .agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(body)
-        {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                let msg = format!("POST {endpoint}: HTTP {code}: {text}");
-                // A 400 naming an unknown field means Watt runs an older contract than this
-                // client: keep the event and replay it once Watt is upgraded (version skew).
-                if code == 429 || code >= 500 || (code == 400 && text.contains("unknown field")) {
-                    Err(Failure::Transient(msg))
-                } else {
-                    Err(Failure::Rejected(msg))
-                }
-            }
-            Err(e) => Err(Failure::Transient(format!("POST {endpoint}: {e}"))),
-        }
-    }
-
-    fn spool_path(&self) -> PathBuf {
-        self.spool_dir.join("events.jsonl")
-    }
-
-    fn spool(&self, endpoint: &str, body: &str) -> Result<(), String> {
-        fs::create_dir_all(&self.spool_dir)
-            .map_err(|e| format!("create {}: {e}", self.spool_dir.display()))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool_path())
-            .map_err(|e| format!("open spool: {e}"))?;
-        // Our JSON writer escapes tabs and newlines inside strings, so one event per line.
-        writeln!(f, "{endpoint}\t{body}").map_err(|e| format!("write spool: {e}"))
-    }
-
-    fn post(&self, endpoint: &str, body: String) -> Result<PostOutcome, String> {
-        match self.send(endpoint, &body) {
-            Ok(()) => Ok(PostOutcome::Delivered),
-            Err(Failure::Rejected(m)) => Err(m),
-            Err(Failure::Transient(m)) => {
-                self.spool(endpoint, &body)?;
-                Ok(PostOutcome::Spooled(m))
-            }
-        }
+        crate::dataset::with_retry(&format!("POST {endpoint}"), &POST_BACKOFF_MS, || {
+            Ok(self
+                .agent
+                .post(&url)
+                .set("Authorization", &self.auth_header)
+                .set("Content-Type", "application/json")
+                .send_string(body)
+                .map(drop))
+        })
     }
 
     /// # Errors
-    /// Invalid manifest, a 4xx from Watt, or a spool write failure.
-    pub fn post_manifest(&self, m: &CapabilityManifest) -> Result<PostOutcome, String> {
+    /// Invalid manifest, HTTP errors, or transport failures.
+    pub fn post_manifest(&self, m: &CapabilityManifest) -> Result<(), String> {
         m.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/manifest", m.to_json())
+        self.post("/v1/rl/manifest", &m.to_json())
     }
 
     /// # Errors
     /// See [`Self::post_manifest`].
-    pub fn post_champion_installed(&self, e: &ChampionInstalled) -> Result<PostOutcome, String> {
+    pub fn post_champion_installed(&self, e: &ChampionInstalled) -> Result<(), String> {
         e.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/champions", e.to_json())
+        self.post("/v1/rl/champions", &e.to_json())
     }
 
-    /// Replay spooled events in order. Stops at the first transient failure and keeps the
-    /// rest. Events Watt rejects (4xx) are moved to `events.rejected.jsonl`. Returns how many
-    /// were delivered.
-    ///
-    /// # Errors
-    /// Spool I/O failures.
-    pub fn flush_spool(&self) -> Result<usize, String> {
-        let path = self.spool_path();
-        let Ok(contents) = fs::read_to_string(&path) else {
-            return Ok(0);
-        };
-        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-        let mut delivered = 0usize;
-        let mut rejected: Vec<&str> = Vec::new();
-        let mut keep_from = lines.len();
-        for (i, line) in lines.iter().enumerate() {
-            let Some((endpoint, body)) = line.split_once('\t') else {
-                rejected.push(line);
-                continue;
-            };
-            match self.send(endpoint, body) {
-                Ok(()) => delivered += 1,
-                Err(Failure::Rejected(_)) => rejected.push(line),
-                Err(Failure::Transient(_)) => {
-                    keep_from = i;
-                    break;
-                }
-            }
-        }
-        if !rejected.is_empty() {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.spool_dir.join("events.rejected.jsonl"))
-                .map_err(|e| format!("open rejected spool: {e}"))?;
-            for l in &rejected {
-                writeln!(f, "{l}").map_err(|e| format!("write rejected spool: {e}"))?;
-            }
-        }
-        let mut rest = String::new();
-        for l in &lines[keep_from..] {
-            rest.push_str(l);
-            rest.push('\n');
-        }
-        crate::auth::atomic_write_bytes(&path, rest.as_bytes())
-            .map_err(|e| format!("rewrite spool: {e}"))?;
-        Ok(delivered)
-    }
-
-    /// The project's ledger as Watt stores it (`GET /v1/projects/{p}/experiments`), for
-    /// `GenerationCandidate::ledger_rows` once the local spool has been pruned.
+    /// The project's ledger as Watt stores it (`GET /v1/projects/{p}/experiments`).
     ///
     /// # Errors
     /// Transport/HTTP errors or rows that fail the strict contract.
@@ -280,9 +154,9 @@ impl WattControlClient {
 
     /// # Errors
     /// See [`Self::post_manifest`].
-    pub fn post_dataset(&self, e: &DatasetEvent) -> Result<PostOutcome, String> {
+    pub fn post_dataset(&self, e: &DatasetEvent) -> Result<(), String> {
         e.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/datasets", e.to_json())
+        self.post("/v1/rl/datasets", &e.to_json())
     }
 
     /// The latest spec stored for `model` of `project` (`GET /v1/projects/{p}/spec?model=M`):
@@ -306,12 +180,9 @@ impl WattControlClient {
     /// Post the project spec (`POST /v1/rl/specs`); Watt stores it by `version_id`.
     ///
     /// # Errors
-    /// An invalid spec or a 4xx from Watt.
-    pub fn post_spec(
-        &self,
-        s: &watt_rl_sdk::schema::spec::ProjectSpec,
-    ) -> Result<PostOutcome, String> {
+    /// See [`Self::post_manifest`].
+    pub fn post_spec(&self, s: &watt_rl_sdk::schema::spec::ProjectSpec) -> Result<(), String> {
         s.validate().map_err(|e| e.to_string())?;
-        self.post("/v1/rl/specs", s.to_json())
+        self.post("/v1/rl/specs", &s.to_json())
     }
 }

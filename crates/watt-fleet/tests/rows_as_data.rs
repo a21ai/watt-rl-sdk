@@ -2,7 +2,7 @@
 //! crate's spec: over the same rows, `watt::build_rows_local(<committed spec.json>)` builds the
 //! same spec version and a byte-identical tape as `watt::build_rows_local(<compiled spec>)`.
 use std::path::{Path, PathBuf};
-use watt::{Global, Project, ProjectSpec};
+use watt::{Project, ProjectSpec};
 use watt_fleet::FleetEvent;
 
 const DAY_MS: i64 = 86_400_000;
@@ -42,16 +42,13 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 fn same_tape(
     name: &str,
     committed_spec: &str,
-    project: impl for<'a> Fn(
-        &'a [FleetEvent],
-        &'a [FleetEvent],
-    ) -> Project<&'a [FleetEvent], Global<&'a [FleetEvent]>>,
+    project: impl for<'a> Fn(&'a [FleetEvent], &'a [FleetEvent]) -> Project<'a, FleetEvent>,
 ) {
     let dir = std::env::temp_dir().join(format!("watt_rows_as_data_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let rows = rows(&dir);
-    let compiled = project(&[], &[]).spec::<FleetEvent>(0).unwrap();
+    let compiled = project(&[], &[]).spec(0).unwrap();
     let (spec_c, tape_c) = watt::build_rows_local(
         &compiled,
         std::slice::from_ref(&rows),

@@ -11,21 +11,19 @@ pub mod cartridge;
 mod champion_sync;
 mod control_client;
 mod dataset;
-pub mod mind_sync;
 mod project;
 mod r2_store;
+pub mod rows;
 pub mod sim;
 mod tape_builder;
 
-pub use auth::WattConfig;
+pub use auth::{watt_home, WattConfig};
 pub use champion_sync::{
-    ChampionStore, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatchStats, R2ChampionWatcher,
+    ChampionStore, ChampionSyncOutcome, ChampionWatchHandle, ChampionWatcher, R2ChampionWatcher,
     DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
 };
-pub use control_client::{PostOutcome, ProjectSummary, WattControlClient};
-pub use dataset::{DatasetCache, DatasetShard, R2Config};
-pub use project::{
-    factor, FactorPropensity, Global, GlobalEvents, NoGlobal, OutcomeQuery, Project, Synced,
-};
-pub use r2_store::{ContentStore, MAX_OBJECT_BYTES};
+pub use control_client::{ProjectSummary, WattControlClient};
+pub use dataset::{DatasetCache, DatasetManifest, DatasetShard, R2Config};
+pub use project::{factor, Act, FactorPropensity, Outcome, Project, Rank, Synced};
+pub use r2_store::{ContentStore, WattTransport, MAX_OBJECT_BYTES};
 pub use tape_builder::{BuiltTape, DupeKey};

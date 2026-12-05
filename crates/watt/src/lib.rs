@@ -1,7 +1,7 @@
 //! The Watt project interface: everything a project writes.
 //!
 //! ```ignore
-//! use watt::{days, ms, occurs, Category, Event, Project};
+//! use watt::{days, occurs, Category, Event, Project};
 //!
 //! #[derive(Clone, Copy, Category)]
 //! enum Kind { Inbound, Outbound, JobBooked }
@@ -18,16 +18,15 @@
 //! Project::new("acme-glass", "Glassy")
 //!     .events(&rows)
 //!     .outcome("measure_alert", occurs(Kind::JobBooked).within(days(7)).at(Kind::Inbound))
-//!     .latency(ms(5))
+//!     .latency_ms(5)
 //!     .sync()?;
 //! ```
 //!
-//! Serving needs no project code either: [`Mind::open`] takes the serving [`EventSchema`] and a
+//! Serving needs no project code either: [`Mind::open`] takes the serving `EventSchema` and a
 //! self-describing champion, eats JSONL rows via [`Mind::observe_json`], and returns picks with
 //! their exact logging propensities via [`Mind::decide`] and [`Mind::rank`].
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 extern crate self as watt;
 
@@ -35,10 +34,10 @@ pub mod ledger;
 pub mod rows;
 pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
-pub use watt_client::{factor, BuiltTape, FactorPropensity, Global, OutcomeQuery, Project, Synced};
+pub use watt_client::{factor, Act, BuiltTape, FactorPropensity, Outcome, Project, Rank, Synced};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
-pub use watt_rl_sdk::mind::{Act, Decision, Head, Mind, MindStats};
+pub use watt_rl_sdk::mind::{Act as ActHandle, Decision, Head, Mind, MindStats};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};
@@ -151,163 +150,13 @@ impl Occurs {
     }
 }
 
-/// A declared outcome query (the text `watt-train` parses), its quantile levels and its live
-/// path's prediction field.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Outcome {
-    query: String,
-    quantiles: Vec<f64>,
-    live: Option<String>,
-    scope: Option<Scope>,
-}
-
-impl From<Outcome> for OutcomeQuery {
-    fn from(o: Outcome) -> Self {
-        Self {
-            query: o.query,
-            quantiles: o.quantiles,
-            live: o.live,
-            scope: o.scope,
-        }
-    }
-}
-
-impl Outcome {
-    const fn new(query: String) -> Self {
-        Self {
-            query,
-            quantiles: Vec::new(),
-            live: None,
-            scope: None,
-        }
-    }
-    fn push(mut self, s: &str) -> Self {
-        self.query.push_str(s);
-        self
-    }
-    /// Number outcomes: predict these calibrated quantile levels (each in `(0, 1)`, strictly
-    /// increasing), e.g. `.quantiles(&[0.1, 0.5, 0.9])`. Checked at spec time.
-    #[must_use]
-    pub fn quantiles(mut self, levels: &[f64]) -> Self {
-        self.quantiles = levels.to_vec();
-        self
-    }
-    /// The live decision path's prediction of this outcome is the number `field` of each
-    /// scored event (e.g. a heuristic's probability): `watt-train` scores it on the lockbox
-    /// rows the candidate is scored on, and promotion needs a strict beat over it.
-    #[must_use]
-    pub fn live(mut self, field: &str) -> Self {
-        self.live = Some(field.to_string());
-        self
-    }
-    /// The stream the query reads after the decision: [`Scope::Entity`] (the default, the
-    /// entity's own later events), [`Scope::Group`] or [`Scope::Global`]. A fleet head: the
-    /// decision point (`.at(..)`) is still the entity's event; the label window starts
-    /// strictly after its timestamp.
-    #[must_use]
-    pub fn scope(mut self, scope: Scope) -> Self {
-        self.scope = (scope != Scope::Entity).then_some(scope);
-        self
-    }
-    /// `.scope(Scope::Global)`: the query reads the project-wide global stream
-    /// (`Project::global`), e.g. "fleet `net_usd` over 15 min after this node's step".
-    #[must_use]
-    pub fn global(self) -> Self {
-        self.scope(Scope::Global)
-    }
-    /// `.scope(Scope::Group)`: the query reads later events of any entity sharing the
-    /// decision's `#[watt(group)]` id (no group id → no label).
-    #[must_use]
-    pub fn group(self) -> Self {
-        self.scope(Scope::Group)
-    }
-    #[must_use]
-    pub fn within(self, d: i64) -> Self {
-        self.push(&format!(".within({d}ms)"))
-    }
-    /// Same as [`Self::within`] (reads better after an aggregate).
-    #[must_use]
-    pub fn over(self, d: i64) -> Self {
-        self.within(d)
-    }
-    #[must_use]
-    pub fn between(self, offset: i64, d: i64) -> Self {
-        self.push(&format!(".between({offset}ms,{d}ms)"))
-    }
-    #[must_use]
-    pub fn until<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".until({})", k.query_text()))
-    }
-    /// The outcome is 0 when an event of kind `k` occurs in the window (a veto, e.g. a decline).
-    #[must_use]
-    pub fn unless<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".unless({})", k.query_text()))
-    }
-    /// [`value`] outcomes: aggregate only events of kind `k`.
-    #[must_use]
-    pub fn on<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".on({})", k.query_text()))
-    }
-    /// [`value`] outcomes: only events whose category / bool `field` is `v`.
-    #[must_use]
-    pub fn where_(self, field: &str, v: impl FilterValue) -> Self {
-        self.push(&format!(".where({field}=={})", v.query_text()))
-    }
-    /// [`value`] outcomes: only events whose number `field` is above `v`.
-    #[must_use]
-    pub fn where_gt(self, field: &str, v: f64) -> Self {
-        self.push(&format!(".where({field}>{v})"))
-    }
-    /// [`value`] outcomes: only events whose number `field` is below `v`.
-    #[must_use]
-    pub fn where_lt(self, field: &str, v: f64) -> Self {
-        self.push(&format!(".where({field}<{v})"))
-    }
-    /// How many (a number outcome).
-    #[must_use]
-    pub fn count(self) -> Self {
-        self.push(".count()")
-    }
-    /// Only events of kind `k` are decision points (get this label).
-    #[must_use]
-    pub fn at<K: Category>(self, k: K) -> Self {
-        self.push(&format!(".at({})", k.query_text()))
-    }
-    #[must_use]
-    pub fn sum(self) -> Self {
-        self.push(".sum()")
-    }
-    #[must_use]
-    pub fn mean(self) -> Self {
-        self.push(".mean()")
-    }
-    #[must_use]
-    pub fn max(self) -> Self {
-        self.push(".max()")
-    }
-    #[must_use]
-    pub fn min(self) -> Self {
-        self.push(".min()")
-    }
-    #[must_use]
-    pub fn last(self) -> Self {
-        self.push(".last()")
-    }
-}
-
-impl fmt::Display for Outcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.query)
-    }
-}
-
 /// A project's whole `main`: `<bin> [--local <events.json> <out_dir>]`. Without `--local` it
 /// syncs `project` over `fetch()`; with it, builds offline from `load(<events.json>)`.
 ///
 /// # Errors
 /// See [`cli`].
 pub fn main<E: Event>(
-    project: impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
+    project: impl for<'a> Fn(&'a [E]) -> Project<'a, E>,
     fetch: fn() -> Result<Vec<E>, String>,
     load: fn(&str) -> Result<Vec<E>, String>,
 ) -> Result<(), String> {
@@ -325,7 +174,7 @@ pub fn main<E: Event>(
 /// Loading, fetching, building or syncing failed.
 pub fn cli<E: Event>(
     args: &[String],
-    project: impl for<'a> Fn(&'a [E]) -> Project<&'a [E]>,
+    project: impl for<'a> Fn(&'a [E]) -> Project<'a, E>,
     fetch: fn() -> Result<Vec<E>, String>,
     load: fn(&str) -> Result<Vec<E>, String>,
 ) -> Result<String, String> {

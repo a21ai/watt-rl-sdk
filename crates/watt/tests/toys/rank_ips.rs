@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use watt::{hours, ms, value, Category, Event, Mind, Project};
+use watt::{hours, value, Category, Event, Mind, Project, Rank};
 use watt_rl_sdk::schema::outcome::EventAccess;
 use watt_rl_sdk::schema::score::ndcg;
 
@@ -40,18 +40,16 @@ struct Ev {
     taken: bool,
     pay: f32,
 }
-fn jobs_project(rows: &[Ev]) -> Project<&[Ev]> {
+fn jobs_project(rows: &[Ev]) -> Project<'_, Ev> {
     Project::new("toy-jobs", "Taker")
         .events(rows)
         .rank(
             "take",
-            Node::Free,
-            Node::Job,
-            value("pay").sum().over(hours(6)),
+            Rank::new(Node::Free, Node::Job, value("pay").sum().over(hours(6)))
+                .chosen("taken")
+                .propensity("p"),
         )
-        .chosen("taken")
-        .propensity("p")
-        .latency(ms(5))
+        .latency_ms(5)
 }
 // ---- end project code
 
@@ -234,7 +232,7 @@ fn toy_rank_ips() {
 #[test]
 fn toy_rank_ips_targets_are_not_inputs() {
     let rows = rows();
-    let spec = jobs_project(&rows).spec::<Ev>(0).unwrap();
+    let spec = jobs_project(&rows).spec(0).unwrap();
     let field = |f: &str| spec.events.fields.iter().find(|x| x.name == f).unwrap();
     assert!(field("p").is_target() && field("taken").is_target());
     assert!(!field("quality").is_target() && field("quality").target_only.is_none());

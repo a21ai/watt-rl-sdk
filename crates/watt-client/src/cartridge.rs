@@ -38,8 +38,8 @@ use watt_rl_sdk::schema::json::{self as wjson, Value};
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::wire::{blob_key, ArtifactKind, ArtifactRef};
 
-use crate::auth::{now_ms, sha256_hex};
-use crate::{ContentStore, WattConfig};
+use crate::auth::{now_ms, sha256_hex, watt_home};
+use crate::{ContentStore, WattConfig, WattTransport};
 
 /// The C-ABI prefix when a simulator name carries none (`watt-rl cartridge new`'s default).
 pub const DEFAULT_PREFIX: &str = "watt_env";
@@ -59,20 +59,14 @@ pub fn host_triple() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// The download cache: `$WATT_CARTRIDGE_CACHE`, else `$XDG_CACHE_HOME/watt/cartridges`, else
-/// `~/.cache/watt/cartridges`. Entries are keyed by sha256 and always re-fetchable.
+/// The download cache: `$WATT_CARTRIDGE_CACHE`, else `$WATT_HOME/cartridges`
+/// (default `~/.area21/watt/cartridges`). Entries are keyed by sha256 and always re-fetchable.
 #[must_use]
 pub fn cache_dir() -> PathBuf {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    if let Some(d) = env("WATT_CARTRIDGE_CACHE") {
+    if let Some(d) = std::env::var_os("WATT_CARTRIDGE_CACHE").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
     }
-    env("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("watt")
-        .join("cartridges")
+    watt_home().join("cartridges")
 }
 
 /// A library name: ASCII letters, digits, `_`, `-`, `.` (it is an R2 key segment and a file
@@ -268,37 +262,37 @@ impl CartridgeSource for ContentStore {
     }
 }
 
+impl CartridgeSource for WattTransport {
+    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        WattTransport::get_object(self, "", key, true)
+    }
+
+    fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Direct(store) => store.put_object(key, bytes),
+            Self::Presigned(_) => Err(format!(
+                "cannot write `{key}` directly via presigned reads; use PresignedUploads"
+            )),
+        }
+    }
+}
+
 /// Read-only source through Watt's presigned reads with the API key (no R2 credentials):
 /// absolute keys with no project, which Mission Control serves for a cartridge manifest and
 /// the blobs a published manifest lists.
-pub struct WattSource {
-    agent: ureq::Agent,
-    presign_url: String,
-    auth_header: String,
-}
+pub struct WattSource(WattTransport);
 
 impl WattSource {
     /// Presigned cartridge reads with the API key.
     #[must_use]
     pub fn new(cfg: &WattConfig) -> Self {
-        Self {
-            agent: cfg.agent(),
-            presign_url: format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/')),
-            auth_header: format!("Bearer {}", cfg.api_key),
-        }
+        Self(WattTransport::Presigned(cfg.clone()))
     }
 }
 
 impl CartridgeSource for WattSource {
     fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::champion_sync::keyless_get(
-            &self.agent,
-            "",
-            &self.presign_url,
-            &self.auth_header,
-            key,
-            true,
-        )
+        self.0.get_object("", key, true)
     }
 }
 

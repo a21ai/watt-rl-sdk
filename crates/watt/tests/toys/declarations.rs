@@ -1,6 +1,6 @@
 //! Bad declarations fail at spec time; categories map from external names.
 
-use watt::{factor, hours, occurs, value, Category, Event, Project};
+use watt::{factor, hours, occurs, value, Act, Category, Event, Project, Rank};
 
 #[derive(Clone, Copy, Debug, PartialEq, Category)]
 enum Mk {
@@ -29,7 +29,7 @@ struct Row {
 fn bad_declarations_fail_at_spec_time() {
     let rows: Vec<Row> = Vec::new();
     let base = || Project::new("toy", "X").events(&rows[..]);
-    let err = |p: Project<&[Row]>| p.spec::<Row>(0).unwrap_err();
+    let err = |p: Project<'_, Row>| p.spec(0).unwrap_err();
     assert!(
         err(base().outcome("bad", value("nope").sum().over(hours(1))))
             .contains("not a number field")
@@ -46,36 +46,34 @@ fn bad_declarations_fail_at_spec_time() {
     let act = || {
         base().act(
             "a",
-            Mk::Trade,
-            "side",
-            &[Side::Buy],
-            value("ret").sum().over(hours(1)),
+            Act::new(
+                Mk::Trade,
+                "side",
+                &[Side::Buy],
+                value("ret").sum().over(hours(1)),
+            ),
         )
     };
     assert!(err(act().simulator("")).contains("needs a name"));
-    assert!(err(act().simulator("s").curriculum("vol", 2.0, 0.0, 1.0)).contains("lo <= center"));
     assert!(err(base().simulator("s").rank(
         "r",
-        Mk::Trade,
-        Mk::Tick,
-        value("ret").sum().over(hours(1))
+        Rank::new(Mk::Trade, Mk::Tick, value("ret").sum().over(hours(1)))
     ))
     .contains("responds to acts"));
-    assert!(err(base().factored_act(
+    assert!(err(base().act(
         "f",
-        Mk::Trade,
-        &[factor("kind", &[Mk::Tick])],
-        value("ret").sum().over(hours(1))
+        Act::factored(
+            Mk::Trade,
+            &[factor("kind", &[Mk::Tick])],
+            value("ret").sum().over(hours(1))
+        )
     ))
     .contains("variants"));
     // Bool filters: `where_(f, true)`; a numeric compare on a bool names the call to use.
     let vip = occurs(Mk::Trade)
         .where_("vip", true)
         .where_("side", Side::Buy);
-    let spec = base()
-        .outcome("v", vip.within(hours(1)))
-        .spec::<Row>(0)
-        .unwrap();
+    let spec = base().outcome("v", vip.within(hours(1))).spec(0).unwrap();
     assert!(
         spec.outcomes[0].query.contains("vip==true,side==Buy"),
         "{spec:?}"
@@ -115,7 +113,7 @@ fn value_narrows_by_kind_and_filter() {
         .outcome("trades", sum().on(Mk::Trade))
         .outcome("vip_trades", sum().on(Mk::Trade).where_("vip", true))
         .outcome("big", sum().where_gt("ret", 5.0))
-        .spec::<Row>(0)
+        .spec(0)
         .unwrap();
     let labels = watt::labels(&spec, &rows, hours(2)).unwrap();
     let first: Vec<_> = labels[0]
@@ -158,7 +156,7 @@ fn local_builds_print_label_warnings() {
             })
             .collect())
     }
-    fn project(rows: &[Row]) -> Project<&[Row]> {
+    fn project(rows: &[Row]) -> Project<'_, Row> {
         Project::new("toy", "X")
             .events(rows)
             .outcome("never", occurs(Mk::Tick).within(hours(1)))
@@ -200,7 +198,7 @@ fn label_summary_flags_constant_bool_heads() {
         .events(&rows[..])
         .outcome("tick", tick.clone())
         .outcome("vetoed", tick.unless(Mk::Tick))
-        .spec::<Row>(0)
+        .spec(0)
         .unwrap();
     let s = watt::label_summary(&spec, &rows, hours(10)).unwrap();
     assert_eq!(

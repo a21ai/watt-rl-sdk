@@ -1,7 +1,7 @@
 //! Shape 3: a ranking, `.rank(..)` (Prism-shaped: clips shown in a channel's slot, ranked by
 //! the views they collect).
 
-use watt::{hours, ms, value, Category, Event, Project};
+use watt::{hours, value, Category, Event, Project, Rank};
 use watt_rl_sdk::schema::score::ndcg;
 
 use crate::common::{
@@ -29,16 +29,14 @@ struct Clip {
     buzz: f32,
     views: f32,
 }
-fn clips_project(rows: &[Clip]) -> Project<&[Clip]> {
+fn clips_project(rows: &[Clip]) -> Project<'_, Clip> {
     Project::new("toy-prism", "Clips")
         .events(rows)
         .rank(
             "next_clip",
-            Feed::Slot,
-            Feed::Shown,
-            value("views").sum().over(hours(6)),
+            Rank::new(Feed::Slot, Feed::Shown, value("views").sum().over(hours(6))),
         )
-        .latency(ms(5))
+        .latency_ms(5)
 }
 // ---- end project code
 

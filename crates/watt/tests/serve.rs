@@ -202,9 +202,9 @@ fn watt_global_derive_routes_global_events_without_consuming_slot() {
     assert!(!normal.global());
     assert!(global.global());
 
-    let spec = watt::Project::new("p", "m")
+    let spec = watt::Project::<MixedEvent>::new("p", "m")
         .outcome("ok", watt::occurs(TickKind::Node).within(1000))
-        .spec::<MixedEvent>(0)
+        .spec(0)
         .unwrap();
     let mind = Mind::new(&spec, &synthetic_champion(&spec, &[]), 16).unwrap();
     let ok = mind.head("ok").unwrap();

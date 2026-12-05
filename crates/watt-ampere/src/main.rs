@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), String> {
-    let spec = watt_ampere::project(&[], &[]).spec::<watt_fleet::FleetEvent>(0)?;
+    let spec = watt_ampere::project(&[], &[]).spec(0)?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = |xs: &[String]| xs.iter().map(PathBuf::from).collect::<Vec<_>>();
     let usage = "usage: --local <rows.jsonl|dir>.. <out_dir> | --sync [<rows.jsonl|dir>..] (default $WATT_FLEET_ROWS) | --print-spec";

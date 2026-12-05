@@ -1,7 +1,7 @@
 //! Shape 1: a bool outcome, `occurs(..).within(..)` (ASG-shaped: did an inbound message lead
 //! to a booked job?).
 
-use watt::{hours, ms, occurs, Category, Event, Project};
+use watt::{hours, occurs, Category, Event, Project};
 use watt_rl_sdk::schema::score::roc_auc;
 use watt_rl_sdk::schema::spec::{FieldType, ProjectSpec};
 
@@ -38,7 +38,7 @@ struct Msg<'a> {
     #[watt(skip)]
     _note: &'a str,
 }
-fn alert_project<'a>(rows: &'a [Msg<'a>]) -> Project<&'a [Msg<'a>]> {
+fn alert_project<'a>(rows: &'a [Msg<'a>]) -> Project<'a, Msg<'a>> {
     Project::new("toy-glass", "Alert")
         .events(rows)
         .outcome(
@@ -48,7 +48,7 @@ fn alert_project<'a>(rows: &'a [Msg<'a>]) -> Project<&'a [Msg<'a>]> {
                 .at(Kind::Inbound)
                 .unless(Kind::Outbound),
         )
-        .latency(ms(5))
+        .latency_ms(5)
 }
 // ---- end project code
 

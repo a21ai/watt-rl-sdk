@@ -11,38 +11,6 @@ use std::fmt::Write as _;
 /// Canonical object key under `r2://<project>/` for the active champion manifest.
 pub const CHAMPION_MANIFEST_KEY: &str = "champion/manifest.json";
 
-/// Build the canonical content-addressed R2 object key for a champion checkpoint:
-/// `champion/gen-<generation>-<sha8>.wrl6`.
-#[must_use]
-pub fn champion_artifact_key(generation: u64, sha256: &str) -> String {
-    champion_artifact_key_with_ext(generation, sha256, "wrl6")
-}
-
-/// Build a content-addressed R2 object key with a custom extension (e.g. `"wrl6"`,
-/// `"safetensors"`, `"bin"`): `champion/gen-<generation>-<sha8>.<ext>`.
-#[must_use]
-pub fn champion_artifact_key_with_ext(generation: u64, sha256: &str, ext: &str) -> String {
-    let sha8: String = sha256
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(8)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let suffix = if sha8.is_empty() { "00000000" } else { &sha8 };
-    let clean_ext: String = ext
-        .trim()
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let ext_final = if clean_ext.is_empty() {
-        "wrl6"
-    } else {
-        &clean_ext
-    };
-    format!("champion/gen-{generation}-{suffix}.{ext_final}")
-}
-
 /// Canonical manifest published at `r2://<project>/champion/manifest.json`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -293,7 +261,7 @@ mod tests {
             generation: 7,
             sha256: sha.to_string(),
             schema_hash: 0xDEAD_BEEF_CAFE_BABE,
-            artifact_key: champion_artifact_key(7, sha),
+            artifact_key: format!("champion/gen-7-{}.wrl6", &sha[..8]),
             size_bytes: 4,
             lockbox_score: 0.8425,
             source: "openevolve".to_string(),

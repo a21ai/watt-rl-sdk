@@ -1,58 +1,49 @@
-//! Keyless (`WATT_API_KEY`-only) R2 Champion Registry Publisher & Hot-Reload Watcher (`v0.8.4`).
+//! R2 Champion Registry Watcher & Hot-Reload Attachment (`ChampionWatcher::attach`).
 //!
-//! Enables any training producer (local Mac research, `[Autopilot]`, `Protein` `SweepRunner`, or
-//! `OpenEvolve` running anywhere) to publish a lockbox-verified champion to R2 and any prod
-//! runtime (local macOS or k8s container) to verify `sha256` + size and atomically
-//! hot-reload via [`ChampionStore`] with zero code changes, zero CI rebuilds, and
-//! zero pod restarts.
+//! Polls `r2://<project>/champion/manifest.json` via [`WattTransport`], verifies `sha256` and
+//! `size_bytes`, persists the verified checkpoint + `champion_manifest.json` atomically via
+//! [`ChampionStore`], installs self-describing checkpoints into a live [`Mind`], and reports
+//! `ChampionInstalled` to Watt.
 
-use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use watt_rl_sdk::{ChampionManifest, CHAMPION_MANIFEST_KEY};
+use watt_rl_sdk::event::Event;
+use watt_rl_sdk::mind::Mind;
+use watt_rl_sdk::wire::ChampionInstalled;
+use watt_rl_sdk::{ChampionManifest, PolicyError, CHAMPION_MANIFEST_KEY};
 
-use crate::auth::{atomic_write_bytes, format_ureq_error, sha256_hex, WattConfig};
-use crate::dataset::{with_retry, DatasetTransport, R2Config};
+use crate::auth::{atomic_write_bytes, sha256_hex, WattConfig};
+use crate::control_client::WattControlClient;
+use crate::dataset::R2Config;
+use crate::r2_store::{ContentStore, WattTransport};
 
 /// Default background poll interval for [`R2ChampionWatcher`] (`60s`).
 pub const DEFAULT_CHAMPION_POLL_INTERVAL_SECS: u64 = 60;
 
+/// File name of the last verified remote manifest persisted next to the local champion
+/// (`<ChampionStore::dir()>/champion_manifest.json`).
+pub const LOCAL_CHAMPION_MANIFEST_FILENAME: &str = "champion_manifest.json";
+
 /// Local champion directory the [`R2ChampionWatcher`] installs into: the checkpoint
-/// (`champion.wrl6` by default) plus `champion_meta.json` carrying a monotonic `generation`.
+/// (`champion.wrl6`) plus `champion_manifest.json` carrying the exact remote manifest.
 #[derive(Debug, Clone)]
 pub struct ChampionStore {
-    dir: std::path::PathBuf,
-    filename: String,
+    dir: PathBuf,
 }
 
 impl ChampionStore {
-    /// Open (creating) a champion directory using the default `"champion.wrl6"` filename.
+    /// Open (creating) a champion directory.
     ///
     /// # Errors
     /// The directory cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> std::io::Result<Self> {
-        Self::open_with_filename(dir, "champion.wrl6")
-    }
-
-    /// Open (creating) a champion directory with a custom checkpoint filename.
-    ///
-    /// # Errors
-    /// The directory cannot be created.
-    pub fn open_with_filename(
-        dir: impl AsRef<Path>,
-        filename: impl Into<String>,
-    ) -> std::io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        Ok(Self {
-            dir,
-            filename: filename.into(),
-        })
+        Ok(Self { dir })
     }
 
     #[must_use]
@@ -61,129 +52,40 @@ impl ChampionStore {
     }
 
     #[must_use]
-    pub fn champion_path(&self) -> std::path::PathBuf {
-        self.dir.join(&self.filename)
+    pub fn champion_path(&self) -> PathBuf {
+        self.dir.join("champion.wrl6")
     }
 
-    fn meta_path(&self) -> std::path::PathBuf {
-        self.dir.join("champion_meta.json")
-    }
-
-    /// The installed champion generation (`0` if none).
     #[must_use]
-    pub fn champion_generation(&self) -> u64 {
-        let Ok(s) = std::fs::read_to_string(self.meta_path()) else {
-            return 0;
-        };
-        s.split_once("\"generation\":")
-            .map(|(_, rest)| {
-                rest.trim_start()
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .fold(0u64, |g, d| {
-                        g.saturating_mul(10).saturating_add(u64::from(d - b'0'))
-                    })
-            })
-            .unwrap_or(0)
+    pub fn manifest_path(&self) -> PathBuf {
+        self.dir.join(LOCAL_CHAMPION_MANIFEST_FILENAME)
     }
 
-    /// `Some(champion_path)` when a generation newer than `last_seen_gen` is installed
-    /// (updating `last_seen_gen`).
+    /// Last verified manifest on disk when it matches the exact checkpoint bytes on disk.
     #[must_use]
-    pub fn poll_reload(&self, last_seen_gen: &mut u64) -> Option<std::path::PathBuf> {
-        let cur = self.champion_generation();
-        let path = self.champion_path();
-        (cur > *last_seen_gen && path.exists()).then(|| {
-            *last_seen_gen = cur;
-            path
-        })
+    pub fn installed_manifest(&self) -> Option<ChampionManifest> {
+        let local_sha = std::fs::read(self.champion_path())
+            .ok()
+            .map(|b| sha256_hex(&b))?;
+        let src = std::fs::read_to_string(self.manifest_path()).ok()?;
+        let m = ChampionManifest::from_json(&src).ok()?;
+        local_sha.eq_ignore_ascii_case(&m.sha256).then_some(m)
     }
 
-    /// Atomically install verified checkpoint `bytes` (weights first, then the meta file).
-    /// The new generation is `max(local + 1, remote_generation)`. Returns it.
+    /// Atomically install verified checkpoint `bytes` and persist `manifest` (weights first,
+    /// then `champion_manifest.json`). Preserves `manifest.generation` verbatim, including on
+    /// rollbacks.
     ///
     /// # Errors
-    /// I/O failures writing the checkpoint or the meta file.
+    /// I/O failures writing the checkpoint or manifest file.
     pub fn install_verified_champion(
         &self,
         bytes: &[u8],
-        lockbox_score: Option<f32>,
-        remote_generation: Option<u64>,
+        manifest: &ChampionManifest,
     ) -> std::io::Result<u64> {
         atomic_write_bytes(&self.champion_path(), bytes)?;
-        let gen = self
-            .champion_generation()
-            .saturating_add(1)
-            .max(remote_generation.unwrap_or(0));
-        let mut meta = format!(
-            "{{\"generation\":{gen},\"filename\":\"{}\",\"bytes\":{}",
-            self.filename.escape_default(),
-            bytes.len()
-        );
-        if let Some(s) = lockbox_score.filter(|s| s.is_finite()) {
-            meta.push_str(&format!(",\"lockbox_score\":{s}"));
-        }
-        meta.push('}');
-        atomic_write_bytes(&self.meta_path(), meta.as_bytes())?;
-        Ok(gen)
-    }
-}
-
-/// File name of the last verified remote manifest persisted next to the local champion
-/// (`<ChampionStore::dir()>/champion_manifest.json`, `v0.9.6`).
-pub const LOCAL_CHAMPION_MANIFEST_FILENAME: &str = "champion_manifest.json";
-
-fn load_local_manifest(path: &Path, local_sha256: Option<&str>) -> Option<ChampionManifest> {
-    let src = std::fs::read_to_string(path).ok()?;
-    let m = ChampionManifest::from_json(&src).ok()?;
-    // Only trust a persisted manifest that describes the exact champion bytes on disk.
-    local_sha256
-        .is_some_and(|s| s.eq_ignore_ascii_case(&m.sha256))
-        .then_some(m)
-}
-
-#[derive(Debug, Serialize)]
-struct PresignGetBatchReq<'a> {
-    /// Empty (omitted) for absolute cartridge keys, which need no project.
-    #[serde(skip_serializing_if = "str::is_empty")]
-    project: &'a str,
-    keys: &'a [&'a str],
-    /// Keys are absolute fleet-bucket keys (`blobs/sha256/...`), not under `<project>/`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    absolute: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct PresignGetObjectResp {
-    key: String,
-    #[serde(default)]
-    get_url: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PresignGetBatchResp {
-    #[serde(default)]
-    objects: Vec<PresignGetObjectResp>,
-    #[serde(default)]
-    urls: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    get_url: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-}
-
-impl PresignGetBatchResp {
-    /// The GET URL for `key`: its object entry, else the `urls` map, else a bare URL.
-    fn url_for(self, key: &str) -> Option<String> {
-        self.objects
-            .into_iter()
-            .find(|o| o.key == key)
-            .and_then(|o| o.get_url.or(o.url))
-            .or_else(|| self.urls.get(key).cloned())
-            .or(self.get_url)
-            .or(self.url)
+        atomic_write_bytes(&self.manifest_path(), manifest.to_json().as_bytes())?;
+        Ok(manifest.generation)
     }
 }
 
@@ -194,111 +96,63 @@ pub enum ChampionSyncOutcome {
     NoRemoteManifest,
     /// Local champion already matches the remote generation & `sha256` (zero download).
     UpToDate { generation: u64, sha256: String },
-    /// Downloaded, verified (`sha256` + size), and atomically installed into
-    /// [`ChampionStore`], bumping `local_generation` to trigger zero-downtime hot-reload.
+    /// Downloaded, verified (`sha256` + size), and atomically installed into [`ChampionStore`].
     Updated {
         local_generation: u64,
         manifest: Box<ChampionManifest>,
     },
 }
 
-/// Live telemetry snapshot for a running [`R2ChampionWatcher`] / [`ChampionWatchHandle`].
-#[derive(Debug, Clone, Default)]
-pub struct ChampionWatchStats {
-    pub local_generation: u64,
-    pub local_sha256: Option<String>,
-    pub last_manifest: Option<ChampionManifest>,
-    pub reloads: u64,
-    pub consecutive_errors: u32,
-    pub last_error: Option<String>,
-}
-
 type OnErrorHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Keyless (`WATT_API_KEY`) or direct-R2 watcher that polls `r2://<project>/champion/manifest.json`,
-/// verifies `sha256` and size, and atomically installs new champions into
-/// [`ChampionStore`] so live runtimes hot-reload with zero downtime.
-///
-/// Works identically on local macOS and inside k8s containers; transient network/R2 errors or
-/// corrupt artifacts never touch the live incumbent.
+/// Alias for [`R2ChampionWatcher`].
+pub type ChampionWatcher = R2ChampionWatcher;
+
+/// Watcher that polls `r2://<project>/champion/manifest.json` via [`WattTransport`], verifies
+/// `sha256` and size, and atomically installs new (or rolled-back) champions into
+/// [`ChampionStore`] and optionally a live [`Mind`] via [`Self::attach`].
 pub struct R2ChampionWatcher {
     project: String,
     store: ChampionStore,
-    transport: DatasetTransport,
-    agent: ureq::Agent,
+    transport: WattTransport,
     poll_interval: Duration,
     on_error: Option<OnErrorHook>,
-    state: Arc<Mutex<ChampionWatchStats>>,
+    last_manifest: Arc<Mutex<Option<ChampionManifest>>>,
 }
 
 impl R2ChampionWatcher {
-    /// Construct a **keyless** watcher using `WATT_API_KEY` + `{base_url}/v1/datasets/presign*`.
+    /// Construct a watcher using a unified [`WattTransport`].
+    #[must_use]
+    pub fn from_transport(
+        transport: WattTransport,
+        project: impl Into<String>,
+        store: ChampionStore,
+    ) -> Self {
+        let last_manifest = store.installed_manifest();
+        Self {
+            project: project.into().trim().trim_matches('/').to_string(),
+            store,
+            transport,
+            poll_interval: Duration::from_secs(DEFAULT_CHAMPION_POLL_INTERVAL_SECS),
+            on_error: None,
+            last_manifest: Arc::new(Mutex::new(last_manifest)),
+        }
+    }
+
+    /// Construct a **keyless** watcher using `WATT_API_KEY` + `{base_url}/v1/datasets/presign-get`.
     #[must_use]
     pub fn from_watt_config(
         cfg: &WattConfig,
         project: impl Into<String>,
         store: ChampionStore,
     ) -> Self {
-        let base = cfg.base_url.trim_end_matches('/');
-        let transport = DatasetTransport::WattPresign {
-            presign_url: format!("{base}/v1/datasets/presign"),
-            auth_header: format!("Bearer {}", cfg.api_key),
-        };
-        Self::new(project, store, transport, cfg.agent())
+        Self::from_transport(WattTransport::Presigned(cfg.clone()), project, store)
     }
 
     /// Construct a direct S3v4 watcher using local [`R2Config`] credentials.
     #[must_use]
     pub fn from_r2_config(r2: R2Config, project: impl Into<String>, store: ChampionStore) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(60))
-            .user_agent(crate::auth::USER_AGENT)
-            .build();
-        Self::new(project, store, DatasetTransport::Direct(r2), agent)
-    }
-
-    /// Auto-select keyless `WATT_API_KEY` transport (preferred), falling back to direct
-    /// `WATT_R2_*` credentials if `WATT_API_KEY` is unavailable.
-    pub fn from_env(
-        service_name: Option<&str>,
-        project: impl Into<String>,
-        store: ChampionStore,
-    ) -> Result<Self, String> {
-        if let Ok(cfg) = WattConfig::from_env(service_name) {
-            return Ok(Self::from_watt_config(&cfg, project, store));
-        }
-        let r2 = R2Config::from_env()?;
-        Ok(Self::from_r2_config(r2, project, store))
-    }
-
-    fn new(
-        project: impl Into<String>,
-        store: ChampionStore,
-        transport: DatasetTransport,
-        agent: ureq::Agent,
-    ) -> Self {
-        let local_generation = store.champion_generation();
-        let local_sha256 = std::fs::read(store.champion_path())
-            .ok()
-            .map(|b| sha256_hex(&b));
-        let last_manifest = load_local_manifest(
-            &store.dir().join(LOCAL_CHAMPION_MANIFEST_FILENAME),
-            local_sha256.as_deref(),
-        );
-        Self {
-            project: project.into().trim().trim_matches('/').to_string(),
-            store,
-            transport,
-            agent,
-            poll_interval: Duration::from_secs(DEFAULT_CHAMPION_POLL_INTERVAL_SECS),
-            on_error: None,
-            state: Arc::new(Mutex::new(ChampionWatchStats {
-                local_generation,
-                local_sha256,
-                last_manifest,
-                ..ChampionWatchStats::default()
-            })),
-        }
+        Self::from_transport(WattTransport::Direct(ContentStore::new(r2)), project, store)
     }
 
     /// Override the background poll interval (default `60s`).
@@ -309,7 +163,7 @@ impl R2ChampionWatcher {
     }
 
     /// Route background `poll_once` errors into a structured logger (e.g. `tracing::warn!`)
-    /// instead of raw `eprintln!`.
+    /// instead of `eprintln!`.
     #[must_use]
     pub fn with_on_error<F>(mut self, on_error: F) -> Self
     where
@@ -319,79 +173,37 @@ impl R2ChampionWatcher {
         self
     }
 
-    /// Read current watcher telemetry snapshot.
-    #[must_use]
-    pub fn stats(&self) -> ChampionWatchStats {
-        self.state.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    /// Last verified champion manifest (`v0.9.6`).
-    ///
-    /// Survives pod restarts: on construction it is reloaded from
-    /// [`Self::local_manifest_path`] when that file describes the champion bytes on disk, so
-    /// per-champion config carried in the manifest (e.g. `notes`, `spec_version`) is
-    /// available before the first network round trip.
+    /// Last verified champion manifest (persisted across restarts).
     #[must_use]
     pub fn last_manifest(&self) -> Option<ChampionManifest> {
-        self.state.lock().ok().and_then(|g| g.last_manifest.clone())
+        self.last_manifest.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Path of the persisted manifest (`<store dir>/champion_manifest.json`, `v0.9.6`).
+    /// Path of the persisted manifest (`<store dir>/champion_manifest.json`).
     #[must_use]
-    pub fn local_manifest_path(&self) -> std::path::PathBuf {
-        self.store.dir().join(LOCAL_CHAMPION_MANIFEST_FILENAME)
-    }
-
-    fn remember_manifest(&self, manifest: &ChampionManifest) {
-        let changed = self
-            .state
-            .lock()
-            .map(|mut st| {
-                let changed = st.last_manifest.as_ref() != Some(manifest);
-                if changed {
-                    st.last_manifest = Some(manifest.clone());
-                }
-                changed
-            })
-            .unwrap_or(false);
-        if changed || !self.local_manifest_path().exists() {
-            let _ = atomic_write_bytes(&self.local_manifest_path(), manifest.to_json().as_bytes());
-        }
+    pub fn local_manifest_path(&self) -> PathBuf {
+        self.store.manifest_path()
     }
 
     /// Perform one synchronous check against `r2://<project>/champion/manifest.json`.
     ///
     /// - Returns [`ChampionSyncOutcome::NoRemoteManifest`] if the remote manifest returns `404`.
-    /// - Returns [`ChampionSyncOutcome::UpToDate`] without downloading the checkpoint when
-    ///   `manifest.generation <= local_generation && manifest.sha256 == local_sha256`.
-    /// - On any newer generation or different `sha256`: downloads `manifest.artifact_key`,
-    ///   verifies **both `sha256` and `size_bytes`**, and only then atomically installs
-    ///   into [`ChampionStore`] (triggering hot-reload).
+    /// - Returns [`ChampionSyncOutcome::UpToDate`] without downloading the checkpoint when the
+    ///   local manifest already matches the remote `generation` and `sha256`.
+    /// - On any different generation or `sha256` (including rollbacks): downloads
+    ///   `blob_key` (if present) or `artifact_key`, verifies **both `sha256` and `size_bytes`**,
+    ///   and only then atomically installs into [`ChampionStore`].
     /// - On any network error, corrupt hash, or size mismatch, returns `Err` and **never**
     ///   modifies the live incumbent on disk.
     pub fn poll_once(&self) -> Result<ChampionSyncOutcome, String> {
-        self.poll_once_tracked().map(|(outcome, _)| outcome)
-    }
-
-    fn poll_once_tracked(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
-        let res = self.poll_once_inner();
-        if let Ok(mut st) = self.state.lock() {
-            match &res {
-                Ok(_) => {
-                    st.consecutive_errors = 0;
-                    st.last_error = None;
-                }
-                Err(e) => {
-                    st.consecutive_errors = st.consecutive_errors.saturating_add(1);
-                    st.last_error = Some(e.clone());
-                }
-            }
-        }
-        res
+        self.poll_once_inner().map(|(outcome, _)| outcome)
     }
 
     fn poll_once_inner(&self) -> Result<(ChampionSyncOutcome, Option<Vec<u8>>), String> {
-        let Some(manifest_bytes) = self.fetch_object_at(CHAMPION_MANIFEST_KEY, false)? else {
+        let Some(manifest_bytes) =
+            self.transport
+                .get_object(&self.project, CHAMPION_MANIFEST_KEY, false)?
+        else {
             return Ok((ChampionSyncOutcome::NoRemoteManifest, None));
         };
         let manifest_str = std::str::from_utf8(&manifest_bytes)
@@ -399,35 +211,38 @@ impl R2ChampionWatcher {
         let manifest = ChampionManifest::from_json(manifest_str)?;
         manifest.validate()?;
 
-        let (local_gen, local_sha) = self
-            .state
-            .lock()
-            .map(|s| (s.local_generation, s.local_sha256.clone()))
-            .unwrap_or((0, None));
-
-        let same_hash = local_sha
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&manifest.sha256));
-        if manifest.generation <= local_gen && same_hash {
-            self.remember_manifest(&manifest);
-            return Ok((
-                ChampionSyncOutcome::UpToDate {
-                    generation: local_gen,
-                    sha256: manifest.sha256,
-                },
-                None,
-            ));
+        let local = self.last_manifest();
+        if let Some(ref cur) = local {
+            if cur.generation == manifest.generation
+                && cur.sha256.eq_ignore_ascii_case(&manifest.sha256)
+            {
+                if cur != &manifest || !self.local_manifest_path().exists() {
+                    let _ = atomic_write_bytes(
+                        &self.local_manifest_path(),
+                        manifest.to_json().as_bytes(),
+                    );
+                    if let Ok(mut g) = self.last_manifest.lock() {
+                        *g = Some(manifest.clone());
+                    }
+                }
+                return Ok((
+                    ChampionSyncOutcome::UpToDate {
+                        generation: manifest.generation,
+                        sha256: manifest.sha256,
+                    },
+                    None,
+                ));
+            }
         }
 
         let (key, absolute) = manifest
             .blob_key
             .as_deref()
             .map_or((manifest.artifact_key.as_str(), false), |b| (b, true));
-        let Some(bytes) = self.fetch_object_at(key, absolute)? else {
+        let Some(bytes) = self.transport.get_object(&self.project, key, absolute)? else {
             return Err(format!("remote champion artifact `{key}` not found (404)"));
         };
 
-        // 1. Verify SHA-256 strictly before touching disk.
         let got_sha = sha256_hex(&bytes);
         if !got_sha.eq_ignore_ascii_case(&manifest.sha256) {
             return Err(format!(
@@ -435,26 +250,16 @@ impl R2ChampionWatcher {
                 manifest.generation, manifest.sha256
             ));
         }
-
-        // 2. Verify size_bytes strictly before touching disk.
         manifest.verify_size(&bytes)?;
 
-        // 3. Atomically write to ChampionStore (weights first, then champion_meta.json).
         let local_generation = self
             .store
-            .install_verified_champion(
-                &bytes,
-                Some(manifest.lockbox_score as f32),
-                Some(manifest.generation),
-            )
+            .install_verified_champion(&bytes, &manifest)
             .map_err(|e| format!("ChampionStore atomic install failed: {e}"))?;
 
-        if let Ok(mut st) = self.state.lock() {
-            st.local_generation = local_generation;
-            st.local_sha256 = Some(got_sha);
-            st.reloads = st.reloads.saturating_add(1);
+        if let Ok(mut g) = self.last_manifest.lock() {
+            *g = Some(manifest.clone());
         }
-        self.remember_manifest(&manifest);
 
         Ok((
             ChampionSyncOutcome::Updated {
@@ -465,33 +270,98 @@ impl R2ChampionWatcher {
         ))
     }
 
-    /// Spawn a lightweight background thread polling at `poll_interval` (default `60s`).
-    ///
-    /// Performs one immediate check on startup, then polls periodically until the returned
-    /// [`ChampionWatchHandle`] is stopped or dropped. Transient network/R2 errors are routed to
-    /// [`Self::with_on_error`] (or `eprintln!` if unset) and never disturb the live incumbent.
+    /// Attach this watcher to a live [`Mind`]: every verified self-describing champion downloaded
+    /// (or recovered from disk on restart) is swapped into `mind` lock-free via [`Mind::install`]
+    /// and reported to Watt as [`ChampionInstalled`] (when `control` is `Some`).
     #[must_use]
-    pub fn spawn(self) -> ChampionWatchHandle {
-        self.spawn_with_callback(|_| {})
+    pub fn attach(
+        self,
+        mind: Arc<Mind>,
+        project: String,
+        model: String,
+        control: Option<Arc<WattControlClient>>,
+    ) -> ChampionWatchHandle {
+        self.attach_with(mind, project, model, control, |m, bytes| m.install(bytes))
     }
 
-    /// Same as [`Self::spawn`], invoking `on_update` after each verified champion hot-reload.
+    /// Same as [`Self::attach`], warming up the newly installed champion with recent events
+    /// via [`Mind::install_with_warmup`] before the lock-free pointer swap.
     #[must_use]
-    pub fn spawn_with_callback<F>(self, on_update: F) -> ChampionWatchHandle
+    pub fn attach_with_warmup<E, F>(
+        self,
+        mind: Arc<Mind>,
+        project: String,
+        model: String,
+        control: Option<Arc<WattControlClient>>,
+        warmup: F,
+    ) -> ChampionWatchHandle
     where
-        F: Fn(&ChampionManifest) + Send + 'static,
+        E: Event + Send + Sync + 'static,
+        F: Fn() -> Vec<E> + Send + Sync + 'static,
     {
-        self.spawn_with_bytes_callback(move |manifest, _, _| on_update(manifest))
+        self.attach_with(mind, project, model, control, move |m, bytes| {
+            let events = warmup();
+            m.install_with_warmup(bytes, &events)
+        })
     }
 
-    /// Same as [`Self::spawn`], invoking `on_update(&manifest, &champion_path, &bytes)` with the
-    /// already-verified in-memory checkpoint bytes so callers never have to re-read `champion_path()`
-    /// from disk.
-    ///
-    /// `v0.9.6`: the callback also fires **once on the first poll after construction** when that
-    /// poll did not install a new champion (up to date, no remote manifest, or a network error)
-    /// but a local champion plus a matching manifest exist. A restarted pod therefore re-applies
-    /// per-champion config (e.g. `notes`) without waiting for the next promotion.
+    fn attach_with<I>(
+        self,
+        mind: Arc<Mind>,
+        project: String,
+        model: String,
+        control: Option<Arc<WattControlClient>>,
+        install: I,
+    ) -> ChampionWatchHandle
+    where
+        I: Fn(&Mind, &[u8]) -> Result<u64, PolicyError> + Send + 'static,
+    {
+        let last: Mutex<Option<(u64, String)>> = Mutex::new(None);
+        self.spawn_with_bytes_callback(move |manifest, _path, bytes| {
+            let mut prev = last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prev
+                .as_ref()
+                .is_some_and(|(g, sha)| *g == manifest.generation && *sha == manifest.sha256)
+            {
+                return;
+            }
+            if let Err(e) = install(&mind, bytes) {
+                eprintln!(
+                    "watt mind {project}: champion gen {} refused: {e}",
+                    manifest.generation
+                );
+                return;
+            }
+            if let Some(c) = &control {
+                let mut ev = ChampionInstalled::new(
+                    &project,
+                    &model,
+                    manifest.generation,
+                    &manifest.sha256,
+                    crate::auth::now_ms(),
+                );
+                let mut art = manifest.artifact_ref(None);
+                if manifest.blob_key.is_none() {
+                    art.key = format!("{project}/{}", art.key);
+                }
+                ev.artifact = Some(art);
+                ev.previous_generation = prev.as_ref().map(|(g, _)| *g);
+                ev.previous_sha256 = prev.as_ref().map(|(_, s)| s.clone());
+                ev.source = Some(manifest.source.clone());
+                ev.host = std::env::var("HOSTNAME").ok();
+                if let Err(e) = c.post_champion_installed(&ev) {
+                    eprintln!("watt mind {project}: ChampionInstalled: {e}");
+                }
+            }
+            *prev = Some((manifest.generation, manifest.sha256.clone()));
+        })
+    }
+
+    /// Spawn a background poll loop invoking `on_update(&manifest, &champion_path, &bytes)` on
+    /// each verified hot-reload (and once on startup when a persisted local champion + matching
+    /// manifest exist and the first poll did not install a new one).
     #[must_use]
     pub fn spawn_with_bytes_callback<F>(self, on_update: F) -> ChampionWatchHandle
     where
@@ -499,7 +369,7 @@ impl R2ChampionWatcher {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let stats = Arc::clone(&self.state);
+        let last_manifest = Arc::clone(&self.last_manifest);
         let interval = self.poll_interval;
         let project = self.project.clone();
         let champion_path = self.store.champion_path();
@@ -509,7 +379,7 @@ impl R2ChampionWatcher {
             .spawn(move || {
                 let mut first_poll = true;
                 loop {
-                    let res = self.poll_once_tracked();
+                    let res = self.poll_once_inner();
                     let installed =
                         matches!(res, Ok((ChampionSyncOutcome::Updated { .. }, Some(_))));
                     if first_poll && !installed {
@@ -554,97 +424,24 @@ impl R2ChampionWatcher {
 
         ChampionWatchHandle {
             stop,
-            stats,
+            last_manifest,
             join: Some(join),
         }
-    }
-
-    /// `key` under `<project>/`, or an absolute fleet-bucket key.
-    fn fetch_object_at(&self, key: &str, absolute: bool) -> Result<Option<Vec<u8>>, String> {
-        match &self.transport {
-            DatasetTransport::Direct(r2) => {
-                let r2_key = if absolute {
-                    key.to_string()
-                } else {
-                    format!("{}/{key}", self.project)
-                };
-                let url = r2.presign_url("GET", &r2_key, 300);
-                get_bytes_with_retry(&self.agent, &url, &format!("R2 GET {r2_key}"))
-            }
-            DatasetTransport::WattPresign {
-                presign_url,
-                auth_header,
-            } => keyless_get(
-                &self.agent,
-                &self.project,
-                presign_url,
-                auth_header,
-                key,
-                absolute,
-            ),
-        }
-    }
-}
-
-/// A presigned GET through Watt (`WATT_API_KEY`): `key` under `<project>/`, or an absolute
-/// fleet-bucket key. `None`: no such object.
-pub(crate) fn keyless_get(
-    agent: &ureq::Agent,
-    project: &str,
-    presign_url: &str,
-    auth_header: &str,
-    key: &str,
-    absolute: bool,
-) -> Result<Option<Vec<u8>>, String> {
-    // Primary contract: POST {base_url}/v1/datasets/presign-get
-    //   { "project": "<project>", "keys": ["<key>"] }
-    //   -> { "objects": [{"key": "...", "get_url": "..."}] } (or "urls" map / "url").
-    let presign_get_url = presign_get_endpoint(presign_url);
-    let req = PresignGetBatchReq {
-        project,
-        keys: &[key],
-        absolute,
-    };
-    let body = serde_json::to_string(&req)
-        .map_err(|e| format!("champion presign-get encode failed: {e}"))?;
-
-    match agent
-        .post(&presign_get_url)
-        .set("Authorization", auth_header)
-        .set("Content-Type", "application/json")
-        .send_string(&body)
-    {
-        Ok(resp) => {
-            let parsed: PresignGetBatchResp = resp
-                .into_json()
-                .map_err(|e| format!("champion presign-get json decode failed: {e}"))?;
-            let get_url = parsed
-                .url_for(key)
-                .ok_or_else(|| format!("presign-get response missing URL for `{key}`"))?;
-            get_bytes_with_retry(agent, &get_url, &format!("R2 presigned GET {key}"))
-        }
-        Err(e) => Err(format_ureq_error("champion presign-get request failed", e)),
     }
 }
 
 /// Handle to a running background [`R2ChampionWatcher`] thread.
 pub struct ChampionWatchHandle {
     stop: Arc<AtomicBool>,
-    stats: Arc<Mutex<ChampionWatchStats>>,
+    last_manifest: Arc<Mutex<Option<ChampionManifest>>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl ChampionWatchHandle {
-    /// Snapshot current watcher telemetry.
-    #[must_use]
-    pub fn stats(&self) -> ChampionWatchStats {
-        self.stats.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    /// Last verified champion manifest (persisted across restarts, `v0.9.6`).
+    /// Last verified champion manifest (persisted across restarts).
     #[must_use]
     pub fn last_manifest(&self) -> Option<ChampionManifest> {
-        self.stats.lock().ok().and_then(|g| g.last_manifest.clone())
+        self.last_manifest.lock().ok().and_then(|g| g.clone())
     }
 
     /// Signal the background thread to stop and wait for it to exit cleanly (as dropping does).
@@ -660,43 +457,15 @@ impl Drop for ChampionWatchHandle {
     }
 }
 
-fn presign_get_endpoint(presign_url: &str) -> String {
-    let trimmed = presign_url.trim_end_matches('/');
-    if let Some(prefix) = trimmed.strip_suffix("/presign") {
-        format!("{prefix}/presign-get")
-    } else {
-        format!("{trimmed}-get")
-    }
-}
-
-fn get_bytes_with_retry(
-    agent: &ureq::Agent,
-    url: &str,
-    ctx: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    with_retry(ctx, &[150, 450], || match agent.get(url).call() {
-        Ok(resp) => {
-            let mut buf = Vec::new();
-            resp.into_reader()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("{ctx}: read body: {e}"))?;
-            Ok(Ok(Some(buf)))
-        }
-        Err(ureq::Error::Status(404, _)) => Ok(Ok(None)),
-        Err(err) => Ok(Err(err)),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use watt_rl_sdk::schema::input::InputSchema;
-    use watt_rl_sdk::{champion_artifact_key_with_ext, DecisionHead, HeadKind, MultiHeadPolicy};
+    use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
 
-    /// Stand-in for Mission Control's champion install: the artifact first, then the manifest.
     struct Publisher(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
     struct Published {
@@ -707,23 +476,17 @@ mod tests {
         fn publish(
             &self,
             project: &str,
-            b: &[u8],
-            m: &ChampionManifest,
-        ) -> Result<Published, String> {
-            self.publish_artifact(project, b, "safetensors", m)
-        }
-
-        fn publish_artifact(
-            &self,
-            project: &str,
             bytes: &[u8],
-            ext: &str,
             m: &ChampionManifest,
         ) -> Result<Published, String> {
             let mut m = m.clone();
             m.sha256 = sha256_hex(bytes);
             m.size_bytes = bytes.len() as u64;
-            m.artifact_key = champion_artifact_key_with_ext(m.generation, &m.sha256, ext);
+            m.artifact_key = format!(
+                "champion/gen-{}-{}.safetensors",
+                m.generation,
+                &m.sha256[..8]
+            );
             m.published_at_ms = 1;
             m.validate()?;
             let mut db = self.0.lock().unwrap();
@@ -736,7 +499,6 @@ mod tests {
         }
     }
 
-    /// A real `mingru` safetensors champion with an embedded input schema.
     fn make_champion(obs_dim: usize, hidden: usize, seed_val: f32) -> Vec<u8> {
         let mut enc_w = vec![0.0f32; hidden * obs_dim];
         enc_w[0] = seed_val;
@@ -772,12 +534,10 @@ mod tests {
         MultiHeadPolicy::from_safetensors_bytes(bytes).expect("valid champion")
     }
 
-    /// Minimal in-memory mock `watt-mc` + R2 server supporting:
-    /// - `POST /v1/datasets/presign-get` (GET presign)
-    /// - `GET /r2/<project>/<key>`
     fn spawn_mock_r2_server(
         store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         corrupt_next_get_key: Arc<Mutex<Option<String>>>,
+        champions_posted: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
     ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
@@ -797,7 +557,6 @@ mod tests {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
 
-                // Read HTTP headers
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let header_end = loop {
@@ -819,11 +578,8 @@ mod tests {
                     .lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        if k.eq_ignore_ascii_case("content-length") {
-                            v.trim().parse().ok()
-                        } else {
-                            None
-                        }
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
                     })
                     .unwrap_or(0);
                 while raw.len() < hdr_end + content_len {
@@ -840,15 +596,21 @@ mod tests {
 
                 if method == "POST" && path == "/v1/datasets/presign-get" {
                     let req: serde_json::Value = serde_json::from_slice(body).unwrap();
-                    let project = req["project"].as_str().unwrap();
+                    let project = req.get("project").and_then(|v| v.as_str()).unwrap_or("");
+                    let absolute = req
+                        .get("absolute")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let keys = req["keys"].as_array().unwrap();
                     let mut resp_objs = Vec::new();
                     for k in keys {
                         let key = k.as_str().unwrap();
-                        resp_objs.push(serde_json::json!({
-                            "key": key,
-                            "get_url": format!("{base_srv}/r2/{project}/{key}")
-                        }));
+                        let get_url = if absolute {
+                            format!("{base_srv}/r2/{key}")
+                        } else {
+                            format!("{base_srv}/r2/{project}/{key}")
+                        };
+                        resp_objs.push(serde_json::json!({ "key": key, "get_url": get_url }));
                     }
                     let resp_body = serde_json::json!({ "objects": resp_objs }).to_string();
                     let resp = format!(
@@ -857,6 +619,14 @@ mod tests {
                         resp_body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && path == "/v1/rl/champions" {
+                    champions_posted
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(body).to_string());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
                 } else if method == "GET" && path.starts_with("/r2/") {
                     let full = &path[4..];
                     let maybe_bytes = store.lock().unwrap().get(full).cloned();
@@ -894,31 +664,31 @@ mod tests {
     }
 
     #[test]
-    fn v084_r2_champion_publish_watch_hot_reload_and_corrupt_rejection() {
+    fn r2_champion_watch_hot_reload_rollback_and_corrupt_rejection() {
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
+        let posted = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (base_url, srv) = spawn_mock_r2_server(
             Arc::clone(&r2_db),
             Arc::clone(&corrupt_key),
+            Arc::clone(&posted),
             Arc::clone(&stop),
         );
 
-        let dir = std::env::temp_dir().join(format!("watt_v084_champ_sync_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("watt_champ_sync_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
 
         let publisher = Publisher(Arc::clone(&r2_db));
-        let watcher = R2ChampionWatcher::from_watt_config(&cfg, "shreddys", store.clone());
+        let watcher = ChampionWatcher::from_watt_config(&cfg, "shreddys", store.clone());
 
-        // 0. Before anything is published -> NoRemoteManifest
         assert_eq!(
             watcher.poll_once().unwrap(),
             ChampionSyncOutcome::NoRemoteManifest
         );
 
-        // 1. Publish Gen-1 champion via keyless presign
         let gen1 = make_champion(4, 8, 1.25);
         let m1 = ChampionManifest {
             generation: 1,
@@ -930,10 +700,7 @@ mod tests {
         let pub1 = publisher.publish("shreddys", &gen1, &m1).unwrap();
         assert!(pub1.manifest.artifact_key.starts_with("champion/gen-1-"));
 
-        // 2. Watcher polls -> downloads, verifies sha256 + size, atomically installs
-        let mut last_seen_gen = 0u64;
-        let out1 = watcher.poll_once().unwrap();
-        match out1 {
+        match watcher.poll_once().unwrap() {
             ChampionSyncOutcome::Updated {
                 local_generation,
                 manifest,
@@ -944,23 +711,17 @@ mod tests {
             }
             other => panic!("expected Updated, got {other:?}"),
         }
-        // ChampionStore::poll_reload must trigger immediately and load the exact policy!
-        let reloaded_path = store
-            .poll_reload(&mut last_seen_gen)
-            .expect("ChampionStore must hot-reload after watcher install");
-        assert_eq!(last_seen_gen, 1);
-        let loaded = load(&std::fs::read(&reloaded_path).unwrap());
+        let loaded = load(&std::fs::read(store.champion_path()).unwrap());
         assert!((loaded.heads[0].bias[0] - 1.25).abs() < 1e-6);
+        assert_eq!(store.installed_manifest().unwrap().generation, 1);
 
-        // 3. Re-polling with no remote change -> UpToDate (zero download)
+        // Re-polling with no remote change -> UpToDate (zero download).
         assert!(matches!(
             watcher.poll_once().unwrap(),
             ChampionSyncOutcome::UpToDate { generation: 1, .. }
         ));
-        assert!(store.poll_reload(&mut last_seen_gen).is_none());
 
-        // 4. Publish Gen-2 champion, but inject 1-bit corruption on GET -> MUST BE REJECTED
-        //    and live Gen-1 incumbent MUST remain untouched!
+        // Corrupt gen-2 download must be rejected, incumbent untouched.
         let gen2 = make_champion(4, 8, 2.50);
         let m2 = ChampionManifest {
             generation: 2,
@@ -974,16 +735,12 @@ mod tests {
         let err = watcher
             .poll_once()
             .expect_err("corrupt sha256 download must be rejected");
-        assert!(
-            err.contains("sha256 mismatch"),
-            "unexpected error message: {err}"
-        );
-        // Incumbent on disk is still Gen-1 (bias[0] == 1.25) and generation is still 1!
-        assert_eq!(store.champion_generation(), 1);
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert_eq!(store.installed_manifest().unwrap().generation, 1);
         let still_gen1 = load(&std::fs::read(store.champion_path()).unwrap());
         assert!((still_gen1.heads[0].bias[0] - 1.25).abs() < 1e-6);
 
-        // 5. Next poll (uncorrupted) succeeds and hot-reloads Gen-2!
+        // Next poll (uncorrupted) installs gen 2.
         assert!(matches!(
             watcher.poll_once().unwrap(),
             ChampionSyncOutcome::Updated {
@@ -991,157 +748,117 @@ mod tests {
                 ..
             }
         ));
-        let path2 = store
-            .poll_reload(&mut last_seen_gen)
-            .expect("Gen-2 hot-reload");
-        assert_eq!(last_seen_gen, 2);
-        let loaded2 = load(&std::fs::read(&path2).unwrap());
+        let loaded2 = load(&std::fs::read(store.champion_path()).unwrap());
         assert!((loaded2.heads[0].bias[0] - 2.50).abs() < 1e-6);
 
-        // 6. Any artifact (PEFT `adapter.safetensors`): the watcher checks sha256 + size and
-        //    monotonic generation, never the payload format.
-        let dir_lora =
-            std::env::temp_dir().join(format!("watt_v084_lora_sync_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir_lora);
-        let lora_store = ChampionStore::open_with_filename(&dir_lora, "adapter.safetensors")
-            .expect("open lora ChampionStore");
-        let lora_watcher =
-            R2ChampionWatcher::from_watt_config(&cfg, "rust-evolve", lora_store.clone());
-
-        let fake_safetensors =
-            b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}rawweights";
-        let lora_m1 = ChampionManifest {
-            generation: 1,
-            lockbox_score: 0.91,
-            source: "grpo".to_string(),
-            notes: Some("Qwen3.5-0.8B LoRA gen-1".to_string()),
-            ..ChampionManifest::default()
-        };
-        let lora_pub = publisher
-            .publish_artifact("rust-evolve", fake_safetensors, "safetensors", &lora_m1)
-            .expect("publish safetensors");
-        assert!(lora_pub.manifest.artifact_key.ends_with(".safetensors"));
-
-        let mut lora_gen = 0u64;
-        assert!(matches!(
-            lora_watcher.poll_once().unwrap(),
+        // Rollback back to gen 1 preserves exact manifest.generation == 1 (never fabricates 3!).
+        publisher.publish("shreddys", &gen1, &m1).unwrap();
+        match watcher.poll_once().unwrap() {
             ChampionSyncOutcome::Updated {
-                local_generation: 1,
-                ..
+                local_generation,
+                manifest,
+            } => {
+                assert_eq!(local_generation, 1);
+                assert_eq!(manifest.generation, 1);
             }
-        ));
-        let lora_path = lora_store
-            .poll_reload(&mut lora_gen)
-            .expect("safetensors hot-reload");
-        assert_eq!(lora_gen, 1);
-        assert_eq!(std::fs::read(&lora_path).unwrap(), fake_safetensors);
-
-        // Corrupt gen-2 safetensors must still be rejected by sha256!
-        let fake_safetensors_v2 =
-            b"\x18\x00\x00\x00\x00\x00\x00\x00{\"lora_a\":{\"dtype\":\"F16\"}}gen2weight";
-        let lora_m2 = ChampionManifest {
-            generation: 2,
-            lockbox_score: 0.94,
-            source: "grpo".to_string(),
-            ..ChampionManifest::default()
-        };
-        let lora_pub2 = publisher
-            .publish_artifact("rust-evolve", fake_safetensors_v2, "safetensors", &lora_m2)
-            .unwrap();
-        *corrupt_key.lock().unwrap() =
-            Some(format!("rust-evolve/{}", lora_pub2.manifest.artifact_key));
-        assert!(lora_watcher
-            .poll_once()
-            .expect_err("corrupt safetensors must be rejected")
-            .contains("sha256 mismatch"));
-        assert_eq!(lora_store.champion_generation(), 1);
-        assert_eq!(
-            std::fs::read(lora_store.champion_path()).unwrap(),
-            fake_safetensors
-        );
+            other => panic!("expected Updated on rollback, got {other:?}"),
+        }
+        assert_eq!(store.installed_manifest().unwrap().generation, 1);
+        let rolled = load(&std::fs::read(store.champion_path()).unwrap());
+        assert!((rolled.heads[0].bias[0] - 1.25).abs() < 1e-6);
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir_lora);
     }
 
     #[test]
-    fn v085_spawn_with_bytes_callback_and_structured_on_error_hook() {
+    fn champion_watcher_attach_installs_into_mind_and_reports_control_plane() {
+        use watt_rl_sdk::schema::spec::{EventSchema, FieldSpec, FieldType};
+
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
+        let posted = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (base_url, srv) = spawn_mock_r2_server(
             Arc::clone(&r2_db),
             Arc::clone(&corrupt_key),
+            Arc::clone(&posted),
             Arc::clone(&stop),
         );
 
-        let dir = std::env::temp_dir().join(format!("watt_v085_bytes_cb_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("watt_attach_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
 
-        let publisher = Publisher(Arc::clone(&r2_db));
-        let gen1 = make_champion(4, 8, 3.25);
-        let m1 = ChampionManifest {
-            generation: 1,
-            lockbox_score: 0.88,
-            source: "autopilot".to_string(),
-            ..ChampionManifest::default()
+        let gen1 = make_champion(1, 8, 1.0);
+        let gen2 = make_champion(1, 8, 2.5);
+        let serving = EventSchema {
+            kinds: vec!["Ev".into()],
+            fields: vec![FieldSpec {
+                name: "x".into(),
+                ty: FieldType::Number,
+                slot: 0,
+                width: 1,
+                variants: Vec::new(),
+                target_only: None,
+            }],
+            obs_dim: 1,
+            emb_dim: 0,
+            emb_model: None,
+            schema_hash: "0001".into(),
         };
-        publisher.publish("asg", &gen1, &m1).unwrap();
+        let mind = Arc::new(Mind::open(&serving, &gen1, 64).unwrap());
+        assert_eq!(mind.stats().generation, 1);
 
-        let received = Arc::new(Mutex::new(
-            Option::<(u64, std::path::PathBuf, Vec<u8>)>::None,
-        ));
-        let received_cb = Arc::clone(&received);
-        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-        let errors_cb = Arc::clone(&errors);
-
-        let handle = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
-            .with_poll_interval(Duration::from_millis(60))
-            .with_on_error(move |err| {
-                errors_cb.lock().unwrap().push(err.to_string());
-            })
-            .spawn_with_bytes_callback(move |manifest, path, bytes| {
-                *received_cb.lock().unwrap() =
-                    Some((manifest.generation, path.to_path_buf(), bytes.to_vec()));
-            });
-
-        // Wait up to 2s for initial poll to deliver in-memory bytes to callback
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().is_none() {
-            thread::sleep(Duration::from_millis(15));
-        }
-        let (gen, path, bytes) = received
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("spawn_with_bytes_callback must fire on gen-1");
-        assert_eq!(gen, 1);
-        assert_eq!(path, store.champion_path());
-        assert_eq!(bytes, gen1);
-
-        // Publish gen-2 and corrupt its download -> triggers structured on_error hook (no panic/eprintln)
-        let gen2 = make_champion(4, 8, 9.0);
+        // Publish gen 2 using blob_key (absolute bucket key: must NOT be prefixed with project!).
+        let sha2 = sha256_hex(&gen2);
+        let blob_key = format!("blobs/sha256/{sha2}");
         let m2 = ChampionManifest {
             generation: 2,
-            lockbox_score: 0.99,
-            source: "autopilot".to_string(),
+            sha256: sha2,
+            size_bytes: gen2.len() as u64,
+            blob_key: Some(blob_key.clone()),
+            source: "autopilot".into(),
+            published_at_ms: 1,
             ..ChampionManifest::default()
         };
-        let pub2 = publisher.publish("asg", &gen2, &m2).unwrap();
-        *corrupt_key.lock().unwrap() = Some(format!("asg/{}", pub2.manifest.artifact_key));
+        {
+            let mut db = r2_db.lock().unwrap();
+            db.insert(blob_key.clone(), gen2);
+            db.insert(
+                format!("demo/{CHAMPION_MANIFEST_KEY}"),
+                m2.to_json().into_bytes(),
+            );
+        }
 
-        let deadline2 = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline2 && errors.lock().unwrap().is_empty() {
+        let control = Arc::new(WattControlClient::new(&cfg));
+        let handle = ChampionWatcher::from_watt_config(&cfg, "demo", store)
+            .with_poll_interval(Duration::from_millis(50))
+            .attach(
+                Arc::clone(&mind),
+                "demo".into(),
+                "Model".into(),
+                Some(control),
+            );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && posted.lock().unwrap().is_empty() {
             thread::sleep(Duration::from_millis(15));
         }
-        let errs = errors.lock().unwrap().clone();
+        assert_eq!(mind.stats().generation, 2);
+        let events = posted.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
         assert!(
-            errs.iter().any(|e| e.contains("sha256 mismatch")),
-            "expected structured on_error hook to capture the sha256 error, got {errs:?}"
+            events[0].contains(&format!("\"key\":\"{blob_key}\"")),
+            "{}",
+            events[0]
+        );
+        assert!(
+            !events[0].contains(&format!("demo/{blob_key}")),
+            "{}",
+            events[0]
         );
 
         handle.stop();
@@ -1151,17 +868,19 @@ mod tests {
     }
 
     #[test]
-    fn v096_restart_fires_callback_once_and_persists_last_manifest() {
+    fn restart_fires_callback_once_and_persists_last_manifest() {
         let r2_db = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let corrupt_key = Arc::new(Mutex::new(None));
+        let posted = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (base_url, srv) = spawn_mock_r2_server(
             Arc::clone(&r2_db),
             Arc::clone(&corrupt_key),
+            Arc::clone(&posted),
             Arc::clone(&stop),
         );
 
-        let dir = std::env::temp_dir().join(format!("watt_v096_restart_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("watt_restart_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChampionStore::open(&dir).expect("open ChampionStore");
         let cfg = WattConfig::new(&base_url, "test-watt-api-key");
@@ -1177,7 +896,6 @@ mod tests {
         };
         publisher.publish("asg", &champ, &m1).unwrap();
 
-        // 1. First pod: installs gen 7 and persists the manifest next to the champion.
         let w1 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone());
         assert!(matches!(
             w1.poll_once().unwrap(),
@@ -1189,12 +907,10 @@ mod tests {
         );
         assert!(w1.local_manifest_path().exists());
 
-        // 2. Restarted pod: manifest is known before any network call...
         let w2 = R2ChampionWatcher::from_watt_config(&cfg, "asg", store.clone())
             .with_poll_interval(Duration::from_secs(30));
         assert_eq!(w2.last_manifest().unwrap().generation, 7);
 
-        // ...and the callback fires exactly once on the first (up-to-date) poll.
         let fired = Arc::new(Mutex::new(Vec::<(u64, Option<String>, usize)>::new()));
         let fired_cb = Arc::clone(&fired);
         let handle = w2.spawn_with_bytes_callback(move |m, _path, bytes| {
@@ -1208,12 +924,14 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         thread::sleep(Duration::from_millis(150));
-        let got = fired.lock().unwrap().clone();
-        assert_eq!(got, vec![(7, Some("gen-7 note".to_string()), champ.len())]);
+        assert_eq!(
+            *fired.lock().unwrap(),
+            vec![(7, Some("gen-7 note".to_string()), champ.len())]
+        );
         assert_eq!(handle.last_manifest().unwrap().generation, 7);
         handle.stop();
 
-        // 3. Offline restart (server down): the persisted manifest still drives one callback.
+        // Offline restart (server down): persisted manifest still drives one callback.
         stop.store(true, Ordering::Release);
         let _ = srv.join();
         let fired2 = Arc::new(Mutex::new(0usize));
@@ -1234,9 +952,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// presign-get is the only keyless path: a 404/405 there is an error, not a fallback.
     #[test]
-    fn keyless_get_has_no_fallback() {
+    fn presigned_get_has_no_fallback() {
         use std::io::{BufRead, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1269,9 +986,8 @@ mod tests {
                 stream.write_all(resp.as_bytes()).unwrap();
             }
         });
-        let agent = ureq::AgentBuilder::new().build();
-        let presign = format!("{base}/v1/datasets/presign");
-        let get = |key: &str| keyless_get(&agent, "p", &presign, "Bearer k", key, false);
+        let cfg = WattConfig::new(&base, "k");
+        let get = |key: &str| crate::r2_store::presigned_get(&cfg, "p", key, false);
         assert!(get("champion/m.json").is_err());
         assert!(get("champion/m.json").is_err());
         srv.join().unwrap();

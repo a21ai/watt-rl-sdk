@@ -8,16 +8,14 @@ pub const DEFAULT_BASE_URL: &str = "https://watt.area21.io";
 /// Cloudflare-safe `User-Agent` (avoids 403 challenges on default HTTP clients).
 pub const USER_AGENT: &str = concat!("watt-client/", env!("CARGO_PKG_VERSION"), " (area21.io)");
 
-/// Local Watt state directory (`AREA21_LINEAGE_DIR` if set, else `~/.area21/lineage`).
+/// Local Watt home directory (`$WATT_HOME` if set, else `~/.area21/watt`).
 #[must_use]
-pub fn local_state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("AREA21_LINEAGE_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+pub fn watt_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("WATT_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(".area21").join("lineage")
+    home.join(".area21").join("watt")
 }
 
 /// Wall-clock milliseconds since the Unix epoch (`0` before 1970).
@@ -86,7 +84,6 @@ pub struct WattConfig {
     pub base_url: String,
     pub api_key: String,
     pub timeout: Duration,
-    pub max_retries: usize,
     pub service_name: Option<String>,
 }
 
@@ -137,7 +134,6 @@ impl WattConfig {
             base_url,
             api_key,
             timeout: Duration::from_secs(45),
-            max_retries: 3,
             service_name: service_name.map(str::to_string),
         }
     }
@@ -148,7 +144,6 @@ impl WattConfig {
             base_url: normalize_base_url(&base_url.into()),
             api_key: api_key.into(),
             timeout: Duration::from_secs(45),
-            max_retries: 3,
             service_name: None,
         }
     }

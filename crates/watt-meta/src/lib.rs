@@ -21,7 +21,7 @@ use watt::ledger::{
     Kind, PickActTeacher, PickArch, PickDistill, PickEpochs, PickHidden, PickLayers, PickLr,
     PickMoe, PickSim, PickSwa, Run,
 };
-use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
+use watt::{factor, occurs, value, Act, Category, FactorPropensity, Project};
 
 /// Per run (its window ends at its own `RunEnded`): did its candidate beat the incumbent on
 /// the lockbox, by what margin, and which config to train next.
@@ -64,7 +64,7 @@ use watt::{factor, ms, occurs, value, Category, FactorPropensity, Project};
 /// choice with its probability under the act head), so the spec carries no exploration
 /// constant for them.
 #[must_use]
-pub fn project(runs: &[Run]) -> Project<&[Run]> {
+pub fn project(runs: &[Run]) -> Project<'_, Run> {
     fn all<C: Category>() -> Vec<C> {
         (0..C::VARIANTS.len())
             .filter_map(|i| C::from_index(u16::try_from(i).ok()?))
@@ -112,12 +112,14 @@ pub fn project(runs: &[Run]) -> Project<&[Run]> {
                 .at(Kind::RunStarted)
                 .live("heuristic_margin"),
         )
-        .factored_act(
+        .act(
             "next_config",
-            Kind::RunProposed,
-            &factors,
-            value("margin").sum().until(Kind::RunEnded),
+            Act::factored(
+                Kind::RunProposed,
+                &factors,
+                value("margin").sum().until(Kind::RunEnded),
+            )
+            .propensity("propensity"),
         )
-        .propensity("propensity")
-        .latency(ms(1000))
+        .latency_ms(1000)
 }

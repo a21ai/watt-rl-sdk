@@ -17,7 +17,7 @@ fn entity_id(key: &str) -> u64 {
 }
 
 fn spec() -> watt::ProjectSpec {
-    watt_volta::project(&[], &[]).spec::<FleetEvent>(0).unwrap()
+    watt_volta::project(&[], &[]).spec(0).unwrap()
 }
 
 fn bits(ev: &impl Event, width: usize) -> Vec<u32> {
