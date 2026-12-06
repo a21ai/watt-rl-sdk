@@ -192,12 +192,12 @@ impl ContentStore {
         )
     }
 
+    pub(crate) fn has_object(&self, key: &str, bytes: u64) -> bool {
+        self.r2.head_object_matches(&self.agent, key, bytes)
+    }
+
     pub fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
-        if key.starts_with("blobs/")
-            && self
-                .r2
-                .head_object_matches(&self.agent, key, bytes.len() as u64)
-        {
+        if key.starts_with("blobs/") && self.has_object(key, bytes.len() as u64) {
             return Ok(());
         }
         self.r2.put_object(&self.agent, key, bytes)

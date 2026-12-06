@@ -402,25 +402,33 @@ impl<E: Event> Project<'_, E> {
     }
 
     pub fn sync(self) -> Result<Synced, String> {
-        let control = WattControlClient::new(&WattConfig::from_env(Some("watt-rl"))?);
-        let store = ContentStore::new(R2Config::from_env()?);
-        let dir = watt_home()
-            .join(format!("{}-{}", self.project, self.model).to_ascii_lowercase())
-            .join("tape");
+        let dir = tape_dir(&self.project, &self.model);
         let (spec, tape) = self.build_local(&dir)?;
-        let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
-        control.post_spec(&spec)?;
-        control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
-        let dataset = tape.publish(
-            &store,
-            Some(&control),
-            &spec,
-            Some(format!("r2://{}", spec_blob.key)),
-        )?;
-        Ok(Synced {
-            spec,
-            tape,
-            dataset,
-        })
+        publish_tape(spec, tape)
     }
+}
+
+pub(crate) fn tape_dir(project: &str, model: &str) -> std::path::PathBuf {
+    watt_home()
+        .join(format!("{project}-{model}").to_ascii_lowercase())
+        .join("tape")
+}
+
+pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced, String> {
+    let control = WattControlClient::new(&WattConfig::from_env(Some("watt-rl"))?);
+    let store = ContentStore::new(R2Config::from_env()?);
+    let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
+    control.post_spec(&spec)?;
+    control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
+    let dataset = tape.publish(
+        &store,
+        Some(&control),
+        &spec,
+        Some(format!("r2://{}", spec_blob.key)),
+    )?;
+    Ok(Synced {
+        spec,
+        tape,
+        dataset,
+    })
 }

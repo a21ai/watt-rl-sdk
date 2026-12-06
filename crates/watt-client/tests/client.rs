@@ -3202,6 +3202,119 @@ mod cli {
     }
 
     #[test]
+    fn incremental_sync_skips_reuploading_unchanged_historical_shards() {
+        let mut s = spec();
+        s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let spec_json = s.to_json();
+        let watt_mock = Mock::start(Arc::new(move |method, path, _body, _base| {
+            if method.ends_with("GET") && path == "/v1/projects/toy/spec?model=Gen" {
+                return json(200, &spec_json);
+            }
+            if method.ends_with("POST") {
+                return json(202, r#"{"ok":true}"#);
+            }
+            json(404, r#"{"error":"not found"}"#)
+        }));
+
+        let r2_objs: Objects = Arc::default();
+        let puts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (objs_bg, puts_bg) = (Arc::clone(&r2_objs), Arc::clone(&puts));
+        let r2 = Mock::start(Arc::new(move |method, path, body, _base| {
+            let key = path
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("/bucket/")
+                .to_string();
+            let mut map = objs_bg.lock().unwrap();
+            match method {
+                "PUT" => {
+                    puts_bg.lock().unwrap().push(key.clone());
+                    map.insert(key, body.to_vec());
+                    (200, vec![], vec![])
+                }
+                "GET" => map.get(&key).map_or_else(
+                    || (404, vec![], b"NoSuchKey".to_vec()),
+                    |b| (200, vec![], b.clone()),
+                ),
+                "HEAD" => map
+                    .get(&key)
+                    .map_or_else(|| (404, vec![], vec![]), |b| (200, vec![], b.clone())),
+                _ => (405, vec![], vec![]),
+            }
+        }));
+
+        let dir = tmp("cli_sync_incr");
+        let rows_path = dir.join("rows.jsonl");
+        let write_days = |days: i64| {
+            let mut lines = String::new();
+            for d in 100..(100 + days) {
+                for e in 0..2u64 {
+                    let ts = d * 86_400_000 + (e as i64) * 60_000;
+                    lines.push_str(&format!(
+                        "{{\"kind\":\"Inbound\",\"ts_ms\":{ts},\"thread\":\"t{e}\",\"amount\":10.0,\"channel\":\"Sms\"}}\n"
+                    ));
+                    lines.push_str(&format!(
+                        "{{\"kind\":\"JobBooked\",\"ts_ms\":{},\"thread\":\"t{e}\",\"amount\":25.0,\"channel\":\"Call\"}}\n",
+                        ts + 1_000
+                    ));
+                }
+            }
+            std::fs::write(&rows_path, &lines).unwrap();
+        };
+        let watt_home = dir.join("home");
+        let run_sync = || {
+            cli(
+                &["sync", "toy/Gen", rows_path.to_str().unwrap(), "--json"],
+                &[
+                    ("WATT_BASE_URL", &watt_mock.base),
+                    ("WATT_API_KEY", "test-key"),
+                    ("WATT_R2_ENDPOINT", &r2.base),
+                    ("WATT_R2_BUCKET", "bucket"),
+                    ("WATT_R2_ACCESS_KEY_ID", "AK"),
+                    ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+                    ("WATT_HOME", watt_home.to_str().unwrap()),
+                ],
+            )
+        };
+
+        // First sync: 15 days -> uploads all train+val shards.
+        write_days(15);
+        let (ok, out, err) = run_sync();
+        assert!(ok, "sync 1 failed: {out} {err}");
+        let first_shards: Vec<String> = puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .cloned()
+            .collect();
+        assert_eq!(first_shards.len(), 12, "{first_shards:?}");
+        puts.lock().unwrap().clear();
+
+        // Second sync: append 2 new days (17 total) -> none of the 12 historical shards are re-PUT!
+        write_days(17);
+        let (ok, out, err) = run_sync();
+        assert!(ok, "sync 2 failed: {out} {err}");
+        let second_shards: Vec<String> = puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .cloned()
+            .collect();
+        assert!(
+            second_shards.iter().all(|k| !first_shards.contains(k)),
+            "unchanged historical shards were re-uploaded: {second_shards:?} vs {first_shards:?}"
+        );
+        assert_eq!(second_shards.len(), 2, "{second_shards:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn audit_out_and_relabel_batch_roundtrip_into_overlay() {
         use watt_rl_sdk::fnv1a_64;
         use watt_rl_sdk::mind::tenant_id;
