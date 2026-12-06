@@ -96,26 +96,39 @@ A champion changes **only** when a job's sealed-lockbox eval strictly beats the 
 every judged outcome (≥ 20 labelled lockbox rows), with no suspected leak and a positive
 LCB (else *Hold*). The first champion of a project is bootstrapped from the best candidate.
 
-## 6. Serve with `Mind`
+## 6. Serve with `Mind` + `ChampionWatcher`
 
 ```rust
-// `spec`: today's (events are encoded in it); `champion_spec`: the one the champion trained
-// on. The champion reads events by field name (docs/INPUT_LAYOUT.md).
-let mind = watt::Mind::new(&spec, &champion_spec, &champion_bytes, 65_536)?;
-let booked = mind.head("booked_4h").unwrap();      // resolve once
-mind.observe(&row)?;                               // ~3 µs p50, 0 allocs
-let p = mind.p(booked, row.thread);                // ~8 ns cache read
+use std::sync::Arc;
+use watt::Mind;
+use watt_client::{ChampionStore, ChampionWatcher, WattTransport};
+
+// Cold-start safely before Gen 1 (`Mind::empty` is a 0-alloc no-op until a champion lands;
+// use `Mind::open(&spec.events, &bytes, 65_536)?` if you already have local champion bytes).
+let mind = Arc::new(Mind::empty(&spec.events, 65_536));
+let _watcher = ChampionWatcher::from_transport(
+    WattTransport::from_env(Some("acme-alerts"))?,
+    "acme-alerts",
+    ChampionStore::open("/var/lib/watt/acme-alerts")?,
+)
+.attach(mind.clone(), "acme-alerts".into(), "Alert".into(), None);
+
+mind.observe(&row)?;                                                       // ~2.6 µs p50, 0 allocs
+if let Some(h) = mind.head("booked_4h") { let _p = mind.p(h, row.thread); } // ~8 ns cache read
+if let Some(a) = mind.act("reply") {
+    let _d = mind.decide(a, row.thread, 0.1, &mut rng, &mut probs);        // ~18 ns, 0 allocs
+}
 ```
 
-`observe` p99 ≈ 4 µs, `p` / `choose` ≈ 10 ns, 0 allocations per op (H=64 MinGRU, release).
+`observe` p50 ≈ 2.6 µs (p99 ≈ 3.3 µs), `p` ≈ 8 ns, `decide` ≈ 18 ns, 0 heap allocations per op (H=64 MinGRU, release).
 
 ## Crates
 
 | Crate | What a project uses it for |
 |---|---|
-| `watt` | The facade: `Event`/`Category` derives, `Project`, outcome builders, `main`, `Mind` |
-| `watt-client` | `watt-rl` CLI, champion hot reload (`mind_sync::watch_champion`) |
+| `watt` | The facade: `Event`/`Category` derives, `Project`, outcome builders, `Mind` |
+| `watt-client` | `watt-rl` CLI, unified `WattTransport`, champion hot reload (`ChampionWatcher::attach`) |
 | `watt-meta` | The smallest real project (Watt's own meta-optimizer over the training ledger) |
-| `watt-rl-sdk`, `watt-train-schema`, `watt-derive` | Internals behind the facade |
+| `watt-rl-sdk`, `watt-train-schema`, `watt-derive` | Internals behind the facade (zero external deps on default features) |
 
 Design contracts: `docs/WATT_INTERFACE_PLAN.md`.

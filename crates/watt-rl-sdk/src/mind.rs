@@ -537,7 +537,7 @@ pub struct Mind {
     emb_dim: usize,
     shard_cap: usize,
     registry: RwLock<Vec<String>>,
-    champion: RwLock<Arc<Champion>>,
+    champion: RwLock<Option<Arc<Champion>>>,
     shards: Vec<Mutex<Shard>>,
     install_lock: Mutex<()>,
     generation: AtomicU64,
@@ -548,6 +548,29 @@ pub struct Mind {
 }
 
 impl Mind {
+    /// Cold-start runtime with no champion loaded yet (`generation == 0`): `observe` is a
+    /// zero-alloc no-op, `p`/`decide`/`rank`/`head`/`act` return `None`, and [`Self::install`] /
+    /// `ChampionWatcher::attach` hot-swaps in Gen 1 seamlessly with zero downtime.
+    #[must_use]
+    pub fn empty(serving: &EventSchema, max_entities: usize) -> Self {
+        let tape = serving.clone();
+        let cap = max_entities.div_ceil(SHARDS).max(1);
+        Self {
+            emb_dim: tape.emb_dim as usize,
+            tape,
+            shard_cap: cap,
+            registry: RwLock::new(Vec::new()),
+            champion: RwLock::new(None),
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
+            install_lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            events_observed: AtomicU64::new(0),
+            install_ok: AtomicU64::new(0),
+            install_err: AtomicU64::new(0),
+            last_install_ms: AtomicU64::new(0),
+        }
+    }
+
     /// Open a runtime for serving `EventSchema` and self-describing safetensors `champion`.
     ///
     /// # Errors
@@ -557,27 +580,17 @@ impl Mind {
         champion: &[u8],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
-        let tape = serving.clone();
-        let mut first = Self::build(&tape, champion)?;
-        let mut reg = Vec::with_capacity(first.policy.num_heads());
-        register_heads(&mut reg, first.policy.heads());
-        first.handle_map = build_handle_map(&reg, first.policy.heads());
+        let mind = Self::empty(serving, max_entities);
+        let mut first = Self::build(&mind.tape, champion)?;
+        {
+            let mut reg = wlock(&mind.registry);
+            register_heads(&mut reg, first.policy.heads());
+            first.handle_map = build_handle_map(&reg, first.policy.heads());
+        }
         first.generation = 1;
-        let cap = max_entities.div_ceil(SHARDS).max(1);
-        Ok(Self {
-            emb_dim: tape.emb_dim as usize,
-            tape,
-            shard_cap: cap,
-            registry: RwLock::new(reg),
-            champion: RwLock::new(Arc::new(first)),
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
-            install_lock: Mutex::new(()),
-            generation: AtomicU64::new(1),
-            events_observed: AtomicU64::new(0),
-            install_ok: AtomicU64::new(0),
-            install_err: AtomicU64::new(0),
-            last_install_ms: AtomicU64::new(0),
-        })
+        *wlock(&mind.champion) = Some(Arc::new(first));
+        mind.generation.store(1, Ordering::Release);
+        Ok(mind)
     }
 
     /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`].
@@ -674,8 +687,8 @@ impl Mind {
         })
     }
 
-    fn current(&self) -> Arc<Champion> {
-        Arc::clone(&rlock(&self.champion))
+    fn current(&self) -> Option<Arc<Champion>> {
+        rlock(&self.champion).clone()
     }
 
     fn install_inner<E: Event>(
@@ -723,7 +736,7 @@ impl Mind {
         });
         {
             let mut w = wlock(&self.champion);
-            *w = arc_ch;
+            *w = Some(arc_ch);
             if let Some(staged) = staged {
                 for (dst, src) in self.shards.iter().zip(staged) {
                     *lock(dst) = src;
@@ -773,7 +786,7 @@ impl Mind {
     }
 
     fn resolve(&self, name: &str, want_act: bool) -> Option<u16> {
-        let ch = self.current();
+        let ch = self.current()?;
         let plan_idx = ch.policy.heads().iter().position(|h| h.name == name)?;
         if matches!(ch.plans.get(plan_idx)?.out, Out::Choices(_)) != want_act {
             return None;
@@ -876,16 +889,18 @@ impl Mind {
     /// # Errors
     /// A policy step failure or an unknown event kind.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
-        if e.global() {
+        let gen = self.generation.load(Ordering::Acquire);
+        if gen == 0 || e.global() {
             return Ok(());
         }
         let entity = e.entity();
-        let gen = self.generation.load(Ordering::Acquire);
         {
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
-                let ch = self.current();
+                let Some(ch) = self.current() else {
+                    return Ok(());
+                };
                 sh.ensure(&ch, self.emb_dim);
             }
             if let Some(ch) = sh.ch.as_deref() {
@@ -940,12 +955,21 @@ impl Mind {
         head: Head,
         out: &mut [f32],
     ) -> Result<usize, PolicyError> {
-        let h = usize::from(head.0);
         let gen = self.generation.load(Ordering::Acquire);
+        if gen == 0 {
+            let k = candidates.len().min(out.len());
+            out[..k].fill(f32::NAN);
+            return Ok(0);
+        }
+        let h = usize::from(head.0);
         let mut guard = lock(&self.shards[Self::shard_of(entity)]);
         let sh = &mut *guard;
         if sh.generation != gen {
-            let ch = self.current();
+            let Some(ch) = self.current() else {
+                let k = candidates.len().min(out.len());
+                out[..k].fill(f32::NAN);
+                return Ok(0);
+            };
             sh.ensure(&ch, self.emb_dim);
         }
         let slot = sh.clock.get(entity);
@@ -1013,6 +1037,9 @@ impl Mind {
         entity: u64,
         f: impl FnOnce(&Plan, &[f32]) -> Option<R>,
     ) -> Option<R> {
+        if self.generation.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let sh = lock(&self.shards[Self::shard_of(entity)]);
         let s = sh.clock.get(entity)?;
         f(sh.ch.as_ref()?.plan(handle)?, sh.cache_of(s))
@@ -1042,7 +1069,7 @@ impl Mind {
 
     #[must_use]
     pub fn levels(&self, head: Head) -> Option<Vec<f64>> {
-        let ch = self.current();
+        let ch = self.current()?;
         let p = ch.plan(usize::from(head.0))?;
         p.quant?;
         Some(p.levels.clone())

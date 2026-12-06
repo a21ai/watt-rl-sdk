@@ -28,7 +28,7 @@ use watt_rl_sdk::wire::{
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']", "one entity's events with every head's label; --list: entity ids and counts; --outcome/--reward: preview spec edits"),
     ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the spec; --strict: exit non-zero on warnings; --outcome/--reward: preview spec edits"),
-    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--spec <spec.json> ...]", "upload a cartridge build for one triple (direct R2 or presigned via Mission Control), write manifest last, verify sha256; --spec records obs_dims"),
+    ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--prefix P] [--spec <spec.json> ...]", "upload a cartridge build for one triple (direct R2 or presigned via Mission Control), write manifest last, verify sha256; --spec records obs_dims (--prefix overrides the spec's C-ABI symbol prefix)"),
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (local or resolved by name) and check symbols, obs width, NaNs, act sizes, and determinism (exit 1 on fail)"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with its training spec (read-only)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
@@ -2511,6 +2511,7 @@ fn publish_obs_dims(
     triple: &str,
 ) -> Result<BTreeMap<String, u32>, String> {
     let mut dims = BTreeMap::new();
+    let prefix_override = opt(args, "--prefix");
     for path in args.windows(2).filter(|w| w[0] == "--spec").map(|w| &w[1]) {
         let host = cartridge::host_triple();
         if triple != host {
@@ -2520,7 +2521,8 @@ fn publish_obs_dims(
         let sim = spec.simulator.as_ref().ok_or_else(|| {
             format!("{path}: the spec declares no simulator (.simulator(\"<library>:<prefix>\"))")
         })?;
-        let (library, prefix) = cartridge::parse_simulator(&sim.name)?;
+        let (library, spec_prefix) = cartridge::parse_simulator(&sim.name)?;
+        let prefix = prefix_override.clone().unwrap_or(spec_prefix);
         if library != name {
             return Err(format!(
                 "{path}: its simulator `{}` names library `{library}`, not --name {name}",

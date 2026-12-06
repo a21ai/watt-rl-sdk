@@ -347,3 +347,52 @@ fn zero_allocations_and_latency_after_warmup() {
     eprintln!("mind H{hidden}: p50 {p50}µs p99 {p99}µs");
     assert!(p99 < budget, "p99 {p99}µs >= {budget}µs");
 }
+
+#[test]
+fn empty_cold_start_is_zero_alloc_and_installs_gen1() {
+    assert_installed();
+    let mind = Mind::empty(&spec().events, 64);
+    assert_eq!(mind.generation(), 0);
+    assert!(mind.head("alert").is_none());
+    assert!(mind.act("reply").is_none());
+    // Grab handles from a dummy champion just to prove even pre-held handles return None safely.
+    let probe = Mind::new(&spec(), &champion(8, 0.8), 16).unwrap();
+    let alert = probe.head("alert").unwrap();
+    let reply = probe.act("reply").unwrap();
+
+    let mut scores = [0.0f32; 2];
+    let mut probs = [0.0f32; 2];
+    let mut rng = Rng::from_seed(7);
+    let offers = [row(1, 10), row(2, 10)];
+    let ((), allocs) = count_allocs(|| {
+        for i in 0..100 {
+            let r = row(i, 10);
+            mind.observe(&r).unwrap();
+            assert!(mind.p(alert, r.thread).is_none());
+            assert!(mind.choose(reply, r.thread, &mut scores).is_none());
+            assert!(mind
+                .decide(reply, r.thread, 0.1, &mut rng, &mut probs)
+                .is_none());
+            assert_eq!(
+                mind.rank(alert, None, &offers, 0.1, &mut rng).unwrap(),
+                None
+            );
+        }
+    });
+    assert_eq!(allocs, 0, "empty cold-start hot path allocated");
+    assert_eq!(mind.stats().events_observed, 0);
+
+    // Hot-swap Gen 1 seamlessly with zero downtime (as ChampionWatcher::attach does).
+    let g1 = mind.install(&champion(8, 0.8)).unwrap();
+    assert_eq!(g1, 1);
+    assert_eq!(mind.stats().install_ok, 1);
+    let alert = mind.head("alert").unwrap();
+    let reply = mind.act("reply").unwrap();
+    mind.observe(&row(1, 10)).unwrap();
+    assert!(mind.p(alert, 1).is_some());
+    assert!(mind.decide(reply, 1, 0.1, &mut rng, &mut probs).is_some());
+    assert!(mind
+        .rank(alert, None, &offers, 0.1, &mut rng)
+        .unwrap()
+        .is_some());
+}
