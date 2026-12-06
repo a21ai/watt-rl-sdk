@@ -16,12 +16,7 @@ fn builds_and_every_head_labels() {
     let (spec, tape) = watt_meta::project(&ev).build_local(&dir).unwrap();
     assert_eq!(
         spec.head_names(),
-        [
-            "beats_incumbent",
-            "beats_incumbent_in_flight",
-            "margin",
-            "next_config"
-        ]
+        ["elo_delta", "elo_eff", "margin", "next_config"]
     );
     // Pinned: grammar additions must not move existing specs. Moved from b052b2f40c42c4e7 by
     // the heuristic live fields, `propensity` and the re-added `next_config` act; then from
@@ -82,8 +77,12 @@ fn builds_and_every_head_labels() {
     // Then from 10edbdea836b1948 by dropping `.explore(0.3)`: Meta proposes by drawing from its
     // own policy (`meta_rank::Proposer`), so the spec carries no `explore_eps`; tape and heads
     // unchanged.
-    assert_eq!(spec.version_id(), "dde56a354961d325");
-    assert_eq!(spec.explore_eps, None);
+    // Then from dde56a354961d325 by dropping the sparse binary `beats_incumbent` /
+    // `beats_incumbent_in_flight` heads, adding continuous `elo_delta` and `elo_eff`
+    // (`elo_per_gpu_min`), switching `next_config` reward to `elo_per_gpu_min`, and setting
+    // `.explore(0.15)` so off-policy evaluation has real ESS/support.
+    assert_eq!(spec.version_id(), "1d8889b03c1193ba");
+    assert_eq!(spec.explore_eps, Some(0.15));
     assert_eq!((spec.events.obs_dim, spec.input_schema().dim), (77, 58));
     assert!(spec.events.fields.iter().all(|f| f.name != "next"));
     for f in &spec.acts[0].factors {
@@ -113,14 +112,7 @@ fn builds_and_every_head_labels() {
         spec.target_warnings()
     );
     let live: Vec<Option<&str>> = spec.outcomes.iter().map(|o| o.live.as_deref()).collect();
-    assert_eq!(
-        live,
-        [
-            Some("heuristic_p_beats"),
-            Some("heuristic_p_beats"),
-            Some("heuristic_margin")
-        ]
-    );
+    assert_eq!(live, [None, None, Some("heuristic_margin")]);
     assert_eq!(spec.acts[0].propensity.as_deref(), Some("propensity"));
     let counts: Vec<usize> = watt::label_summary(&spec, &ev, tape.last_ts_ms)
         .unwrap()
@@ -198,39 +190,43 @@ fn margin_is_dense_where_elo_gain_is_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `beats_incumbent_in_flight`: every `EpochEnd` of a run (and nothing else) carries that run's
-/// beat, so it holds as many labels as there are closed runs' curve points.
+/// `elo_delta` and `elo_eff` (`elo_per_gpu_min`): every `RunStarted` of a closed run (and
+/// nothing else) carries that run's Elo delta and Elo/GPU-min up to its `RunEnded`.
 #[test]
-fn in_flight_head_labels_every_epoch_with_its_runs_beat() {
+fn dense_elo_heads_label_every_closed_run() {
     let ev = runs(&synthetic());
-    let dir = std::env::temp_dir().join(format!("watt_meta_flight_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("watt_meta_elo_heads_{}", std::process::id()));
     let (spec, tape) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let labels = watt::labels(&spec, &ev, tape.last_ts_ms).unwrap();
     let mut checked = 0;
     for (entity, heads) in &labels {
-        let HeadLabels::Outcome(l) = &heads[1] else {
-            panic!("outcome head")
+        let (HeadLabels::Outcome(ld), HeadLabels::Outcome(le)) = (&heads[0], &heads[1]) else {
+            panic!("outcome heads")
         };
         let mine: Vec<&Run> = ev
             .iter()
             .filter(|e| watt::Event::entity(*e) == *entity)
             .collect();
-        for (i, (e, l)) in mine.iter().zip(l).enumerate() {
+        for (i, ((e, d), ef)) in mine.iter().zip(ld).zip(le).enumerate() {
             let rest = &mine[i + 1..];
-            // Every run here is finished: each `EpochEnd` has its run's `RunEnded` ahead.
             let end = rest.iter().position(|n| n.kind == Kind::RunEnded);
             match (e.kind, end) {
-                (Kind::EpochEnd, Some(n)) => {
-                    let beat = rest[..n].iter().any(|n| n.kind == Kind::Beat);
-                    assert_eq!(*l, Some(f32::from(u8::from(beat))));
+                (Kind::RunStarted, Some(n)) => {
+                    let want_d: f64 = rest[..n].iter().filter_map(|x| x.elo_delta).sum();
+                    let want_e: f64 = rest[..n].iter().filter_map(|x| x.elo_per_gpu_min).sum();
+                    assert!((f64::from(d.unwrap()) - want_d).abs() < 1e-3);
+                    assert!((f64::from(ef.unwrap()) - want_e).abs() < 1e-3);
                     checked += 1;
                 }
-                (Kind::EpochEnd, None) => panic!("an EpochEnd outside a finished run"),
-                _ => assert_eq!(*l, None, "only EpochEnd is its decision point"),
+                (Kind::RunStarted, None) => panic!("a RunStarted outside a finished run"),
+                _ => {
+                    assert_eq!(*d, None, "only RunStarted is elo_delta's decision point");
+                    assert_eq!(*ef, None, "only RunStarted is elo_eff's decision point");
+                }
             }
         }
     }
-    assert!(checked > 900, "{checked}");
+    assert_eq!(checked, 120);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -441,12 +437,7 @@ fn a_gen2_shaped_champion_serves_todays_tape_bit_identically() {
     // with the menu.
     assert_eq!(
         rs.map.added,
-        [
-            "beats_incumbent",
-            "beats_incumbent_in_flight",
-            "margin",
-            "next_config"
-        ]
+        ["elo_delta", "elo_eff", "margin", "next_config"]
     );
     assert!(
         rs.heads[3].is_none(),
@@ -562,15 +553,18 @@ fn factored_next_config_labels_are_each_runs_own_bins_and_margin() {
                 Some(l.choices[1]),
                 "the event's own pick"
             );
-            // The reward: the run's lockbox margin up to its own RunEnded (its verdict's margin).
+            // The reward: the run's elo_per_gpu_min up to its own RunEnded.
             let end = mine[i..]
                 .iter()
                 .position(|n| n.kind == Kind::RunEnded)
                 .unwrap();
-            let margin: f64 = mine[i..i + end].iter().filter_map(|n| n.margin).sum();
+            let reward: f64 = mine[i..i + end]
+                .iter()
+                .filter_map(|n| n.elo_per_gpu_min)
+                .sum();
             assert!(
-                (f64::from(l.reward) - margin).abs() < 1e-3,
-                "{} vs {margin}",
+                (f64::from(l.reward) - reward).abs() < 1e-3,
+                "{} vs {reward}",
                 l.reward
             );
             // A run the planner logged no propensity for reads 0 (a missing number): IPS gives
@@ -870,7 +864,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
 
     // A draw from the champion's own policy (no ε in the spec): the same seed draws the same
     // config with the same propensities.
-    assert_eq!(spec.explore_eps, None);
+    assert_eq!(spec.explore_eps, Some(0.15));
     let (g, p, ps) = draw(&spec, 1);
     let again = draw(&spec, 1);
     assert_eq!((key(&again.0), again.1, again.2), (key(&g), p, ps));
@@ -1054,7 +1048,7 @@ fn next_config_never_reads_its_own_choice() {
         let act = mind.act("next_config").unwrap();
         let mut out = vec![f32::NAN; spec.acts[0].width()];
         assert!(mind.choose(act, entity, &mut out).is_some());
-        let heads = ["beats_incumbent", "margin"]
+        let heads = ["elo_delta", "elo_eff", "margin"]
             .map(|h| mind.p(mind.head(h).unwrap(), entity).map(f32::to_bits));
         (out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), heads)
     };
