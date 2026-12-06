@@ -2189,9 +2189,21 @@ mod cli {
             ]
             .join(",")
         );
+        let exp_polls: Arc<Mutex<usize>> = Arc::default();
+        let pending_row = {
+            let mut r = LedgerRow::new(LedgerKind::Experiment, "toy", "Gen", "alert");
+            r.run_id = Some("r1".into());
+            r.job_id = Some("4001".into());
+            r.candidate = Some("toy-c0".into());
+            format!("[{}]", r.to_json())
+        };
         let fail_mode: Arc<Mutex<bool>> = Arc::default();
         let polls: Arc<Mutex<usize>> = Arc::default();
-        let (fm, pl) = (Arc::clone(&fail_mode), Arc::clone(&polls));
+        let (fm, pl, ep) = (
+            Arc::clone(&fail_mode),
+            Arc::clone(&polls),
+            Arc::clone(&exp_polls),
+        );
         let mock = Mock::start(Arc::new(move |m, path, _body, _base| match (m, path) {
             (m, "/v1/projects/toy/spec") if m.ends_with(":GET") => json(200, &served),
             ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
@@ -2211,7 +2223,15 @@ mod cli {
             }
             (m, "/v1/train/jobs/4002") if m.ends_with(":GET") => json(200, FAIL_POLL),
             (m, "/v1/projects/toy/experiments?model=Gen") if m.ends_with(":GET") => {
-                json(200, &exp_rows)
+                let mut n = ep.lock().unwrap();
+                let at = *n;
+                *n += 1;
+                // Simulate MC flushing ledger after job succeeds: empty -> pending verdict -> final rows.
+                match at {
+                    0 => json(200, "[]"),
+                    1 => json(200, &pending_row),
+                    _ => json(200, &exp_rows),
+                }
             }
             _ => json(404, "{}"),
         }));
@@ -2239,6 +2259,11 @@ mod cli {
                 && text.contains("0.7400 auc")
                 && text.contains("0.6100 dr"),
             "{text}"
+        );
+        assert_eq!(
+            *exp_polls.lock().unwrap(),
+            3,
+            "wait must poll ledger through empty + pending until verdict lands"
         );
 
         // 2. `train --wait --json`: single clean JSON object, exit 0.

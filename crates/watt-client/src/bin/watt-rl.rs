@@ -1415,12 +1415,20 @@ fn wait_summary(p: &str, mq: &str, spec: Option<&str>, jobs: &[FollowJob], poll:
             .filter(|r| row_job(r).is_some_and(|j| ids.contains(j)))
             .collect()
     };
+    let settled = |rows: &[LedgerRow]| -> bool {
+        jobs.iter().filter(|j| j.status == "succeeded").all(|j| {
+            let mut mine = rows
+                .iter()
+                .filter(|r| row_job(r) == Some(j.id.as_str()))
+                .peekable();
+            mine.peek().is_some() && mine.all(|r| r.verdict.is_some())
+        })
+    };
     let mut rows = if ids.is_empty() { Vec::new() } else { fetch() };
-    if jobs
-        .iter()
-        .any(|j| j.status == "succeeded" && !rows.iter().any(|r| row_job(r) == Some(&j.id)))
-    {
-        sleep(Duration::from_secs(poll.min(1)));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let step = Duration::from_secs(poll.clamp(1, 2));
+    while !settled(&rows) && Instant::now() < deadline {
+        sleep(step.min(deadline.saturating_duration_since(Instant::now())));
         rows = fetch();
     }
     let failed = jobs.iter().any(|j| !j.done || j.status != "succeeded")
