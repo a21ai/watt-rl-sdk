@@ -361,8 +361,8 @@ watt-rl timeline --tape <dir> --spec <spec.json> <entity> | --list [--outcome 'n
     one entity's events with every head's label; --list: entity ids and event counts; --outcome/--reward: label under that edit of the spec (as try, locally)
 watt-rl outcome try --tape <dir> --spec <spec.json> '<query>'
     label coverage and mean of an outcome query
-watt-rl relabel --tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']
-    label counts per head under the current spec (no training; a fleet outcome's row has "scope"); --strict: exit non-zero on any warning; --outcome/--reward: under that edit of the spec (as try, locally)
+watt-rl relabel --tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>'] | --batch <scored.jsonl> [--out FILE] [--field NAME] [--entity-key KEY] [--strict]
+    label counts per head under the current spec (no training; a fleet outcome's row has "scope"), or apply a scored audit batch to an overlay JSONL (skipping null scores, validating finite numbers; default --out `<batch>.overlay.jsonl`); --strict: exit non-zero on any warning (or 0 scored rows in --batch mode); --outcome/--reward: under that edit of the spec (as try, locally)
 watt-rl tape filter --tape <dir> --spec <spec.json> --out <dir> [--dedupe] [--where '<pattern>'] [--kind A,B] [--drop-entity ID,..] [--since T] [--until T] [--sample N | --fraction F] [--seed S (0)]
     write a cleaned copy of a tape (same shards, plus spec.json): drop exact duplicates, keep records matching a pattern (Kind.where(amount>4)), drop entities, keep [since, until) (ms or YYYY-MM-DD[THH:MM:SSZ]), keep N or a fraction F of entities (seeded); counts kept and dropped per step
 watt-rl tape map --tape <dir> --spec <spec.json> --out <dir> [--clamp f=lo,hi] [--winsorize f=p_lo,p_hi] [--scale f=factor[,offset]] [--log f] [--symlog f] [--fill f=value] [--rename-kind Old=New] [--merge-kinds A,B=Target] [--derive 'f=<expr>']
@@ -385,8 +385,8 @@ watt-rl champion pull <project> [--model M] [--out DIR (champions/<project>-<mod
     download and sha256-verify the current champion into DIR with the spec it trained on (its ledger row's spec_version; the current spec, with a warning, when unknown), for bench and predict --champion DIR (read-only)
 watt-rl bench --spec <spec.json> --champion <file|dir> [--champion-spec <spec.json>] | --random [--tape <dir>] [--events N (10000)]
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
-watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]
-    a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job)
+watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME] [--out <batch.jsonl>]
+    a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job); --out writes a ready-to-score JSONL batch (`entity`, `ts_ms`, `head`, `pred`, `label`, `event_ref`, `score: null`, `reason: null`)
 watt-rl runs <project> [--model M]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]
@@ -424,6 +424,15 @@ watt-rl version
 watt-rl self-update
     point the shared `watt-rl` at the newest build in ~/.area21/bin/watt-rl-releases
 Every command takes --json (errors too: {"error":...} on stdout only, non-zero exit).
+```
+
+**In-session AI distillation (3-step loop, zero API keys).** Any agent on any harness (T3, Claude Code, Codex, Cursor) can inspect a job's worst lockbox disagreements, score them directly in-session, and apply them as a clean overlay with zero per-project formatting glue:
+
+```sh
+watt-rl audit <project> <job> --top 50 --out batch.jsonl        # 1. export ready-to-fill JSONL template
+# 2. edit batch.jsonl in-session: fill finite `score` (e.g. 0.0..1.0) & optional `reason`, leave unsure rows `null`
+watt-rl relabel --batch batch.jsonl --out overlay.jsonl         # 3. validate & write overlay JSONL (use --field NAME to target a distill field)
+watt-rl sync <project>/<model> rows.jsonl --overlay overlay.jsonl
 ```
 
 **`outcome try` grammar.** The query is the text form of an outcome: paste the Rust builder

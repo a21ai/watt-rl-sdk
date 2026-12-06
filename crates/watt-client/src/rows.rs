@@ -99,13 +99,7 @@ pub fn load_rows_with_overlays(
     overlays: &[PathBuf],
 ) -> Result<(Vec<DynEvent>, Vec<DynEvent>, OverlayStats), String> {
     let fmt = spec.rows.as_ref().ok_or_else(|| {
-        format!(
-            "spec {} ({}/{}) declares no row format: add `.rows(&[..entity keys])` to the \
-             project file, then `watt-rl spec push`",
-            spec.version_id(),
-            spec.project,
-            spec.model
-        )
+        format!("spec {} ({}/{}) declares no row format: add `.rows(&[..entity keys])` to the project file, then `watt-rl spec push`", spec.version_id(), spec.project, spec.model)
     })?;
     let base_files = row_files(paths)?;
     let (mut map, mut order) = (HashMap::new(), Vec::new());
@@ -146,18 +140,24 @@ pub fn load_rows_with_overlays(
             return Ok(());
         }
         let key = extract_row_key(&obj, fmt).map_err(|e| format!("{loc}: {e}"))?;
+        let mut keys = vec![key];
+        if let Some(t) = key.0.map(|e| u64::from(watt_rl_sdk::mind::tenant_id(e))) {
+            keys.push((Some(t), key.1));
+            keys.push((Some(fnv1a_64(format!("entity:{t}").as_bytes())), key.1));
+        }
         let mut merged = false;
-        if let Some(bucket) = map.get_mut(&key) {
-            let row_kind = obj.get("kind").and_then(Value::as_str).map(str::to_owned);
-            for ov in bucket.iter_mut() {
-                if ov.kind.is_none() || ov.kind == row_kind {
-                    for (k, v) in &ov.fields {
-                        if !v.is_null() {
-                            obj.insert(k.clone(), v.clone());
+        let row_kind = obj.get("kind").and_then(Value::as_str).map(str::to_owned);
+        for k in keys {
+            if let Some(bucket) = map.get_mut(&k) {
+                for ov in bucket.iter_mut() {
+                    if ov.kind.is_none() || ov.kind == row_kind {
+                        for (f, v) in &ov.fields {
+                            if !v.is_null() {
+                                obj.insert(f.clone(), v.clone());
+                            }
                         }
+                        (ov.matched, merged) = (true, true);
                     }
-                    ov.matched = true;
-                    merged = true;
                 }
             }
         }
@@ -199,7 +199,11 @@ fn parse_overlay_line(
     fmt: &RowFormat,
 ) -> Result<(RowKey, OverlayRow), String> {
     let mut obj = parse_json_obj(line).map_err(|e| format!("{loc}: {e}"))?;
-    let key = extract_row_key(&obj, fmt).map_err(|e| format!("{loc}: {e}"))?;
+    let mut key = extract_row_key(&obj, fmt).map_err(|e| format!("{loc}: {e}"))?;
+    if let (None, Some(id)) = (key.0, obj.get("entity").and_then(Value::as_u64)) {
+        obj.remove("entity");
+        key.0 = Some(id);
+    }
     let kind = match obj.remove("kind") {
         None | Some(Value::Null) => None,
         Some(Value::String(k)) => Some(k),

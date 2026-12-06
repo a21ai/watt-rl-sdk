@@ -23,7 +23,7 @@ pub use champion_sync::{
     DEFAULT_CHAMPION_POLL_INTERVAL_SECS,
 };
 pub use control_client::{ProjectSummary, WattControlClient};
-pub use dataset::{DatasetCache, DatasetManifest, DatasetShard, R2Config};
+pub use dataset::{civil_ymd, DatasetCache, DatasetManifest, DatasetShard, R2Config};
 pub use project::{factor, Act, FactorPropensity, Outcome, Project, Rank, Synced};
 pub use r2_store::{ContentStore, WattTransport, MAX_OBJECT_BYTES};
 pub use tape_builder::{BuiltTape, DupeKey};

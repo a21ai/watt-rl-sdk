@@ -67,12 +67,12 @@ pub fn check<E: MultiActionEnv>(
     plan: &CheckPlan,
     mut report: impl FnMut(Check),
 ) -> usize {
-    let mut emit = |name: &str, ok: bool, detail: String| {
+    let mut emit = |n: &str, ok, detail| {
         report(Check {
-            name: name.into(),
+            name: n.into(),
             ok,
             detail,
-        });
+        })
     };
     let levels: &[i32] = if plan.levels.is_empty() {
         &[0]
@@ -110,8 +110,8 @@ pub fn check<E: MultiActionEnv>(
         if !ok {
             return width;
         }
-        let mut actions = vec![0i32; plan.act_sizes.len().max(1)];
-        let (mut ends, mut bad) = (0u32, None);
+        let (mut actions, mut ends, mut bad) =
+            (vec![0i32; plan.act_sizes.len().max(1)], 0u32, None);
         for t in 0..plan.steps {
             draw(&mut rng, &plan.act_sizes, &mut actions);
             let (r, term, trunc) = env.step(&actions, &mut rng, &mut obs);
@@ -126,11 +126,9 @@ pub fn check<E: MultiActionEnv>(
                     written(&obs)
                 ))
             } else {
-                None
+                continue;
             };
-            if bad.is_some() {
-                break;
-            }
+            break;
         }
         match bad {
             Some(b) => emit("step", false, format!("{at}: {b}")),
@@ -169,23 +167,17 @@ pub fn check<E: MultiActionEnv>(
             }
         }
     }
-    let same = traces[0] == traces[1];
-    let other = if traces[0] == traces[2] {
+    let (same, s) = (traces[0] == traces[1], plan.seed);
+    let extra = if traces[0] == traces[2] {
         "; seed+1 replays it too (the env ignores the seed?)"
     } else {
         ""
     };
-    let detail = if same {
-        format!(
-            "seed {} twice: same trajectory bit for bit{other}",
-            plan.seed
-        )
+    let msg = if same {
+        format!("same trajectory bit for bit{extra}")
     } else {
-        format!(
-            "seed {} twice: trajectories differ (draw randomness only from the rng)",
-            plan.seed
-        )
+        "trajectories differ (draw randomness only from the rng)".into()
     };
-    emit("determinism", same, detail);
+    emit("determinism", same, format!("seed {s} twice: {msg}"));
     width
 }

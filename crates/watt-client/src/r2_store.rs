@@ -264,32 +264,32 @@ impl ContentStore {
         };
         manifest.validate().map_err(|e| e.to_string())?;
         let key = lockbox_manifest_key(&version_id);
-        let lb_ref = |key: String, bytes: &[u8]| ArtifactRef {
-            bucket: None,
-            key,
-            sha256: sha256_hex(bytes),
-            bytes: bytes.len() as u64,
-            kind: ArtifactKind::Lockbox,
-        };
-        let sealed = if let Some(existing) = self.get_object(&key)? {
+        let (manifest, raw) = if let Some(existing) = self.get_object(&key)? {
             let sealed = decode_lockbox(&key, &existing)?;
             if sealed.shards != manifest.shards || sealed.split_def != manifest.split_def {
                 return Err(format!(
                     "lockbox `{version_id}` is already sealed with different content"
                 ));
             }
-            (sealed, lb_ref(key, &existing))
+            (sealed, existing)
         } else {
-            let body = manifest.to_json();
-            self.r2.put_object(&self.agent, &key, body.as_bytes())?;
-            (manifest, lb_ref(key, body.as_bytes()))
+            let body = manifest.to_json().into_bytes();
+            self.r2.put_object(&self.agent, &key, &body)?;
+            (manifest, body)
+        };
+        let r = ArtifactRef {
+            bucket: None,
+            key,
+            sha256: sha256_hex(&raw),
+            bytes: raw.len() as u64,
+            kind: ArtifactKind::Lockbox,
         };
         if remove_local {
             for p in shard_paths {
                 fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
             }
         }
-        Ok(sealed)
+        Ok((manifest, r))
     }
 
     pub fn lockbox_manifest(&self, version_id: &str) -> Result<LockboxManifest, String> {
@@ -328,7 +328,7 @@ impl ContentStore {
             .iter()
             .map(|sh| Ok((sh.name.clone(), self.get_cached(&sh.artifact)?)))
             .collect::<Result<_, String>>()?;
-        let named: Vec<(&str, &Path)> = shards
+        let named: Vec<_> = shards
             .iter()
             .map(|(n, p)| (n.as_str(), p.as_path()))
             .collect();

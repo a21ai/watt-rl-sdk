@@ -259,15 +259,14 @@ impl DatasetCache {
     }
 
     pub fn validate_shard_name(name: &str) -> Result<(), String> {
+        let low = name.to_ascii_lowercase();
         let bad = name.is_empty()
-            || name.to_ascii_lowercase().contains("lockbox")
+            || low.contains("lockbox")
             || name.contains("..")
             || name.starts_with('/')
             || name.contains('\\');
         if bad {
-            return Err(format!(
-                "refusing shard `{name}`: sealed lockbox or unsafe path is not allowed in shared datasets"
-            ));
+            return Err(format!("refusing shard `{name}`: sealed lockbox or unsafe path is not allowed in shared datasets"));
         }
         Ok(())
     }
@@ -303,20 +302,18 @@ impl DatasetCache {
         let Ok(rd) = fs::read_dir(self.root.join("blobs")) else {
             return;
         };
-        let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total = 0u64;
+        let (mut items, mut total) = (Vec::new(), 0u64);
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.file_name()
+            let tmp = p
+                .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|f| f.starts_with('.') || f.ends_with(".tmp") || f.ends_with(".part"))
-            {
-                continue;
-            }
-            if let Some(meta) = entry.metadata().ok().filter(fs::Metadata::is_file) {
-                let sz = meta.len();
-                total = total.saturating_add(sz);
-                items.push((p, sz, meta.modified().unwrap_or(UNIX_EPOCH)));
+                .is_some_and(|f| f.starts_with('.') || f.ends_with(".tmp") || f.ends_with(".part"));
+            if !tmp {
+                if let Some(m) = entry.metadata().ok().filter(fs::Metadata::is_file) {
+                    total = total.saturating_add(m.len());
+                    items.push((p, m.len(), m.modified().unwrap_or(UNIX_EPOCH)));
+                }
             }
         }
         if total <= self.max_bytes {
@@ -388,26 +385,32 @@ pub(crate) fn push_pct_encoded(out: &mut String, s: &str) {
     }
 }
 
-fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+#[doc(hidden)]
+#[must_use]
+pub fn civil_ymd(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = (yoe as i64 + era * 400 + i64::from(m <= 2)) as u64;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn format_utc_stamp_stack(secs: u64) -> ([u8; 8], [u8; 16]) {
+    let ((y, m, d), rem) = (civil_ymd((secs / 86_400) as i64), secs % 86_400);
     let s = format!(
         "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
         rem / 3600,
-        (rem % 3600) / 60,
+        rem / 60 % 60,
         rem % 60
     );
     let full: [u8; 16] = s.as_bytes().try_into().expect("16-byte stamp");
-    let date: [u8; 8] = full[..8].try_into().expect("8-byte date");
-    (date, full)
+    (full[..8].try_into().expect("8-byte date"), full)
 }
 
 #[cfg(test)]

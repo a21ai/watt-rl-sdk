@@ -27,11 +27,11 @@ use watt_rl_sdk::wire::{
 
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("timeline", "--tape <dir> --spec <spec.json> <entity> | --list [--outcome 'name=<query>'] [--reward 'act=<query>']", "one entity's events with every head's label; --list: entity ids and counts; --outcome/--reward: preview spec edits"),
-    ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>']", "label counts per head under the spec; --strict: exit non-zero on warnings; --outcome/--reward: preview spec edits"),
+    ("relabel", "--tape <dir> --spec <spec.json> [--strict] [--outcome 'name=<query>'] [--reward 'act=<query>'] | --batch <scored.jsonl> [--out FILE] [--field NAME] [--entity-key KEY] [--strict]", "label counts per head under the spec, or apply a scored audit batch to an overlay JSONL (skipping null scores, validating finite numbers)"),
     ("cartridge publish", "<lib-path> --name <library> [--version V] [--triple T (this host: <os>-<arch>)] [--prefix P] [--spec <spec.json> ...]", "upload a cartridge build for one triple (direct R2 or presigned via Mission Control), write manifest last, verify sha256; --spec records obs_dims (--prefix overrides the spec's C-ABI symbol prefix)"),
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (local or resolved by name) and check symbols, obs width, NaNs, act sizes, and determinism (exit 1 on fail)"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with its training spec (read-only)"),
-    ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME]", "a job's top lockbox disagreements, worst first"),
+    ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME] [--out <batch.jsonl>]", "a job's top lockbox disagreements, worst first (--out writes a ready-to-score JSONL batch)"),
     ("runs", "<project> [--model M]", "ledger rows, with each row's reason"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (and ESS/support for act heads)"),
     ("status", "<project> [--model M]", "live view plus ProjectView (--json view), A/B readout, planner gate, and act support"),
@@ -87,11 +87,7 @@ fn main() -> ExitCode {
                 || ((cmd == "train" || cmd == "try")
                     && has(&args, "--wait")
                     && out.contains("\"ok\":false"));
-            if fail {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(u8::from(fail))
         }
         Err(e) => {
             if as_json {
@@ -228,7 +224,16 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("planner") => planner(rest),
         Some("schema") => match sub {
             Some("fields") => Ok(watt_rl_sdk::wire::wire_fields_json()),
-            Some("compat") => schema_compat(&rest[1..]),
+            Some("compat") => match watt_rl_sdk::wire::wire_compat(
+                &read_str(pos(&rest[1..], 0)?)?,
+                &read_str(pos(&rest[1..], 1)?)?,
+            ) {
+                Ok(()) => Ok(json!({ "compatible": true }).to_string()),
+                Err(m) => Err(format!(
+                    "the reader rejects what the writer writes (roll the reader out first): {}",
+                    m.join(", ")
+                )),
+            },
             _ => Err(
                 "usage: watt-rl schema fields | schema compat <writer.json> <reader.json>".into(),
             ),
@@ -241,24 +246,14 @@ fn run(args: &[String]) -> Result<String, String> {
 }
 
 fn positional_at(args: &[String]) -> Vec<usize> {
-    const BOOL: &[&str] = &[
-        "--json",
-        "--help",
-        "--list",
-        "--strict",
-        "--follow",
-        "--wait",
-        "--loop",
-        "--no-sync",
-        "--push",
-        "--force",
-    ];
+    const BOOL: &str =
+        "--json --help --list --strict --follow --wait --loop --no-sync --push --force";
     let mut skip = false;
     (0..args.len())
         .filter(|&i| {
             let flag = args[i].starts_with("--");
             let keep = !skip && !flag;
-            skip = !skip && flag && !BOOL.contains(&args[i].as_str());
+            skip = !skip && flag && !BOOL.split(' ').any(|f| f == args[i]);
             keep
         })
         .collect()
@@ -291,33 +286,21 @@ fn sig(v: f64, digits: i32) -> String {
     } else {
         &s
     };
-    if s == "-0" {
-        "0".into()
-    } else {
-        s.into()
-    }
+    if s == "-0" { "0" } else { s }.into()
 }
 
 fn iso(ms: i64) -> String {
-    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
+    let ((y, m, d), r) = (
+        watt_client::civil_ymd(ms.div_euclid(86_400_000)),
+        ms.rem_euclid(86_400_000),
     );
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    let (h, mi, s, ms) = (
-        rem / 3_600_000,
-        rem / 60_000 % 60,
-        rem / 1000 % 60,
-        rem % 1000,
-    );
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        r / 3_600_000,
+        r / 60_000 % 60,
+        r / 1000 % 60,
+        r % 1000
+    )
 }
 
 // ------------------------------------------------------------------------------- text output
@@ -374,21 +357,14 @@ fn render(cmd: &str, out: &str) -> String {
             status_text(&v, arr(&v, "capabilities"), &mut s);
         }
         "relabel" | "timeline" if matches!(field(&v, "edits"), Some(Value::Arr(_))) => {
-            let ed = arr(&v, "edits")
-                .iter()
-                .map(edit_text)
-                .collect::<Vec<_>>()
-                .join("; ");
-            let _ = writeln!(s, "edited: {ed}");
-            let rest: Vec<_> = match &v {
-                Value::Obj(f) => f.iter().filter(|(k, _)| k != "edits").cloned().collect(),
-                _ => Vec::new(),
-            };
-            let body = match rest.as_slice() {
-                [(k, evs)] if k == "events" && cmd == "timeline" => evs.clone(),
-                _ => Value::Obj(rest),
-            };
-            text(&body, 0, &mut s);
+            let ed: Vec<_> = arr(&v, "edits").iter().map(edit_text).collect();
+            let _ = writeln!(s, "edited: {}", ed.join("; "));
+            if cmd == "timeline" {
+                text(field(&v, "events").unwrap_or(&v), 0, &mut s);
+            } else if let Value::Obj(f) = &v {
+                let rest = f.iter().filter(|(k, _)| k != "edits").cloned().collect();
+                text(&Value::Obj(rest), 0, &mut s);
+            }
         }
         _ => text(&v, 0, &mut s),
     }
@@ -461,8 +437,12 @@ fn trainer_text(v: &Value, pushed: bool, out: &mut String) {
     } else {
         format!("cannot parse this spec: it lacks {}", missing.join(", "))
     };
-    let (pl, b) = (sv(v, "platform", ""), sv(v, "build", ""));
-    let _ = writeln!(out, "the deployed trainer ({pl}, build {b}) {verdict}");
+    let _ = writeln!(
+        out,
+        "the deployed trainer ({}, build {}) {verdict}",
+        sv(v, "platform", ""),
+        sv(v, "build", "")
+    );
 }
 
 fn ab_text(ab: &AbReadout, out: &mut String) {
@@ -492,36 +472,41 @@ fn status(args: &[String]) -> Result<String, String> {
     Ok(with_fields(&v, &extra))
 }
 
+fn num4(v: &Value, k: &str) -> String {
+    match field(v, k) {
+        Some(Value::Num(n)) => n
+            .parse::<f64>()
+            .map_or_else(|_| n.clone(), |x| format!("{x:.4}")),
+        _ => sv(v, k, "-"),
+    }
+}
+
 fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
     if field(v, "ranker").is_some() {
         let cands = fs_s(v, "candidates")
             .map_or_else(String::new, |k| format!("; {k} candidates per packed job"));
-        let r = sv(v, "ranker", "-");
-        let g = sv(v, "meta_champion_generation", "-");
-        let b = sv(v, "meta_beats_heuristic", "-");
+        let (r, g, b) = (
+            sv(v, "ranker", "-"),
+            sv(v, "meta_champion_generation", "-"),
+            sv(v, "meta_beats_heuristic", "-"),
+        );
         let _ = writeln!(
             out,
             "planner: {r}; Meta champion gen {g}; Meta beats heuristic: {b}{cands}"
         );
     }
     for h in arr(v, "gate") {
-        let c = |k| match field(h, k) {
-            Some(Value::Num(n)) => n
-                .parse::<f64>()
-                .map_or_else(|_| n.clone(), |x| format!("{x:.4}")),
-            _ => sv(h, k, "-"),
-        };
-        let why = fs_s(h, "reason")
-            .filter(|r| r != "null" && r != "-")
+        let why = opt_s(h, "reason")
+            .filter(|r| r != "null")
             .unwrap_or_else(|| {
-                if c("beat") == "true" {
+                if sv(h, "beat", "") == "true" {
                     "beat"
                 } else {
                     "no beat"
                 }
                 .into()
             });
-        let head = c("head");
+        let head = sv(h, "head", "-");
         let row = fs_s(h, "seq")
             .and_then(|q| q.parse().ok())
             .and_then(|q| Some((q, gate?.gate(q, &head)?)));
@@ -539,8 +524,12 @@ fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
             .and_then(|(_, (_, r))| r.live_name.as_deref())
             .or_else(|| gate.and_then(|g| g.head(&head)?.live_name.as_deref()))
             .unwrap_or("heuristic");
-        let (m, he) = (c("meta"), c("heuristic"));
-        let _ = writeln!(out, "  {head}: meta {m} vs {name} {he}: {why}");
+        let _ = writeln!(
+            out,
+            "  {head}: meta {} vs {name} {}: {why}",
+            num4(h, "meta"),
+            num4(h, "heuristic")
+        );
     }
 }
 
@@ -563,29 +552,6 @@ fn vs_live_line(v: &ProjectView) -> Option<String> {
     (!parts.is_empty()).then(|| format!("{} vs live: {}", v.model, parts.join(", ")))
 }
 
-fn support_line(view: &ProjectView) -> Option<String> {
-    let g = view
-        .gates
-        .iter()
-        .rev()
-        .find(|g| g.heads.iter().any(|h| h.ess.is_some()))?;
-    let parts: Vec<_> = g
-        .heads
-        .iter()
-        .filter_map(|h| {
-            let ess = h.ess?;
-            let sup = h.support.map_or("-".into(), |x| sig(x, 3));
-            let rows = h.rows.map_or("-".into(), |r| r.to_string());
-            Some(format!(
-                "{} ESS {} of {rows} rows, support {sup}",
-                h.head,
-                sig(ess, 4)
-            ))
-        })
-        .collect();
-    Some(format!("act support (run {}): {}", g.run, parts.join("; ")))
-}
-
 fn status_text(v: &Value, caps: &[Value], out: &mut String) {
     let n = |x, k, d| {
         sv(x, k, "-")
@@ -601,14 +567,31 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
         if let Some(ab) = &view.ab {
             ab_text(ab, out);
         }
-        if let Some(l) = support_line(view) {
-            let _ = writeln!(out, "{l}");
+        if let Some(g) = view
+            .gates
+            .iter()
+            .rev()
+            .find(|g| g.heads.iter().any(|h| h.ess.is_some()))
+        {
+            let parts: Vec<_> = g
+                .heads
+                .iter()
+                .filter_map(|h| {
+                    let ess = sig(h.ess?, 4);
+                    let sup = h.support.map_or("-".into(), |x| sig(x, 3));
+                    let rows = h.rows.map_or("-".into(), |r| r.to_string());
+                    Some(format!(
+                        "{} ESS {ess} of {rows} rows, support {sup}",
+                        h.head
+                    ))
+                })
+                .collect();
+            let _ = writeln!(out, "act support (run {}): {}", g.run, parts.join("; "));
         }
     }
     if let Some(pl) = field(v, "planner") {
         gate_text(pl, gate.as_ref(), out);
     }
-    let hdr = ["capability", "kind", "metric", "lockbox", "mode", "armed"];
     let cells: Vec<_> = caps
         .iter()
         .map(|c| {
@@ -617,9 +600,8 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
             } else {
                 ""
             };
-            let id = format!("{}{star}", sv(c, "id", "-"));
             vec![
-                id,
+                format!("{}{star}", sv(c, "id", "-")),
                 sv(c, "kind", "-"),
                 sv(c, "metric", "-"),
                 n(c, "lockbox_score", 4),
@@ -628,7 +610,12 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
             ]
         })
         .collect();
-    grid(&hdr, &cells, 0, out);
+    grid(
+        &["capability", "kind", "metric", "lockbox", "mode", "armed"],
+        &cells,
+        0,
+        out,
+    );
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -649,15 +636,15 @@ fn compact(v: &Value) -> String {
 }
 
 fn is_table(v: &Value) -> bool {
+    let scalars = |a: &[Value]| a.iter().all(|e| scalar(e).is_some());
     let flat = |x: &Value| match x {
-        Value::Arr(a) => a.iter().all(|e| scalar(e).is_some()),
-        Value::Obj(m) => m.iter().all(|(_, e)| {
-            scalar(e).is_some()
-                || matches!(e, Value::Arr(a) if a.iter().all(|i| scalar(i).is_some()))
-        }),
+        Value::Arr(a) => scalars(a),
+        Value::Obj(m) => m
+            .iter()
+            .all(|(_, e)| scalar(e).is_some() || matches!(e, Value::Arr(a) if scalars(a))),
         _ => true,
     };
-    matches!(v, Value::Arr(items) if !items.is_empty() && items.iter().all(|i| matches!(i, Value::Obj(f) if f.iter().all(|(_, x)| flat(x)))))
+    matches!(v, Value::Arr(xs) if !xs.is_empty() && xs.iter().all(|i| matches!(i, Value::Obj(f) if f.iter().all(|(_, x)| flat(x)))))
 }
 
 fn text(v: &Value, indent: usize, out: &mut String) {
@@ -665,24 +652,21 @@ fn text(v: &Value, indent: usize, out: &mut String) {
     match v {
         Value::Obj(fields) => {
             for (k, x) in fields {
-                match (scalar(x), x) {
-                    (Some(s), _) => {
-                        let _ = writeln!(out, "{pad}{k}: {s}");
-                    }
-                    (None, Value::Arr(a)) if a.is_empty() => {
+                if let Some(s) = scalar(x) {
+                    let _ = writeln!(out, "{pad}{k}: {s}");
+                } else if let Value::Arr(a) = x {
+                    if a.is_empty() {
                         let _ = writeln!(out, "{pad}{k}: []");
-                    }
-                    (None, Value::Arr(a)) if a.iter().all(|i| scalar(i).is_some()) => {
-                        let _ = writeln!(
-                            out,
-                            "{pad}{k}: {}",
-                            a.iter().map(compact).collect::<Vec<_>>().join(", ")
-                        );
-                    }
-                    _ => {
+                    } else if a.iter().all(|i| scalar(i).is_some()) {
+                        let xs: Vec<_> = a.iter().map(compact).collect();
+                        let _ = writeln!(out, "{pad}{k}: {}", xs.join(", "));
+                    } else {
                         let _ = writeln!(out, "{pad}{k}:");
                         text(x, indent + 2, out);
                     }
+                } else {
+                    let _ = writeln!(out, "{pad}{k}:");
+                    text(x, indent + 2, out);
                 }
             }
         }
@@ -859,16 +843,13 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
             format!("expected <project>/<model>, got `{}`", pa[0])
         });
     };
-    let overlays: Vec<PathBuf> = args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| *a == "--overlay")
-        .map(|(i, _)| {
-            args.get(i + 1)
-                .map(PathBuf::from)
-                .ok_or_else(|| "--overlay needs a path".into())
-        })
-        .collect::<Result<_, String>>()?;
+    let mut overlays = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--overlay" {
+            let p = args.get(i + 1).ok_or("--overlay needs a path")?;
+            overlays.push(PathBuf::from(p));
+        }
+    }
     let paths: Vec<_> = pa[1..].iter().map(PathBuf::from).collect();
     let (s, ov) =
         watt_client::rows::sync_rows_with_stored_spec_overlays(project, model, &paths, &overlays)?;
@@ -925,16 +906,6 @@ fn runs(args: &[String]) -> Result<String, String> {
     ))
 }
 
-fn schema_compat(args: &[String]) -> Result<String, String> {
-    match watt_rl_sdk::wire::wire_compat(&read_str(pos(args, 0)?)?, &read_str(pos(args, 1)?)?) {
-        Ok(()) => Ok(json!({ "compatible": true }).to_string()),
-        Err(m) => Err(format!(
-            "the reader rejects what the writer writes (roll the reader out first): {}",
-            m.join(", ")
-        )),
-    }
-}
-
 fn row_reason(r: &LedgerRow) -> String {
     let why = r
         .reason
@@ -960,15 +931,22 @@ fn runs_table(rows: &[LedgerRow], out: &mut String) {
         "score",
         "reason",
     ];
-    let cells: Vec<Vec<String>> = rows
+    let s_or = |o: Option<&str>| o.unwrap_or("-").to_string();
+    let cells: Vec<_> = rows
         .iter()
         .map(|r| {
             let seq = r.experiment_seq.map_or("-".into(), |s| s.to_string());
-            let run = r.run_id.as_deref().unwrap_or("-").into();
-            let job = r.job_id.as_deref().unwrap_or("-").into();
             let v = r.verdict.map_or(r.kind.as_str(), Verdict::as_str).into();
             let sc = r.score.map_or("-".into(), |s| format!("{s:.4}"));
-            vec![seq, run, job, r.capability.clone(), v, sc, row_reason(r)]
+            vec![
+                seq,
+                s_or(r.run_id.as_deref()),
+                s_or(r.job_id.as_deref()),
+                r.capability.clone(),
+                v,
+                sc,
+                row_reason(r),
+            ]
         })
         .collect();
     grid(&hdr, &cells, 0, out);
@@ -1173,11 +1151,8 @@ impl TrainerCheck {
 
 fn trainer_check(spec_json: &str, args: &[String]) -> Result<TrainerCheck, String> {
     let p = opt(args, "--platform").unwrap_or_else(|| "linux-x86_64".into());
-    trainer_check_of(
-        spec_json,
-        p.clone(),
-        get(&format!("/v1/train/capabilities?platform={p}")),
-    )
+    let stamp = get(&format!("/v1/train/capabilities?platform={p}"));
+    trainer_check_of(spec_json, p, stamp)
 }
 
 fn trainer_check_of(
@@ -1186,9 +1161,10 @@ fn trainer_check_of(
     stamp: Result<String, String>,
 ) -> Result<TrainerCheck, String> {
     let unstamped = |why: &str| {
+        let note = format!("no trainer capability stamp for {platform} ({why})");
         Ok(TrainerCheck::Unstamped {
-            note: format!("no trainer capability stamp for {platform} ({why})"),
             platform: platform.clone(),
+            note,
         })
     };
     let text = match stamp {
@@ -1233,7 +1209,7 @@ fn spec_build(args: &[String]) -> Result<String, String> {
     }
     let spec = checked_spec(&String::from_utf8(out.stdout).map_err(|e| e.to_string())?)?;
     if let Some(file) = opt(args, "--out") {
-        ctx(&file, fs::write(&file, format!("{}\n", spec.to_json())))?;
+        write_file(&file, &format!("{}\n", spec.to_json()))?;
     }
     if has(args, "--push") {
         spec_push(&spec, args)
@@ -1261,9 +1237,8 @@ fn train(args: &[String]) -> Result<String, String> {
     let reply = start_sweep("train", p, &train_q(args)?, &request_id())?;
     let gate = reply
         .contains("\"meta_shadow\"")
-        .then(|| fetch_view(META_PROJECT, None))
-        .flatten()
-        .map(|v| format!("\"gate_view\":{}", v.to_json()));
+        .then(|| gate_view_field(""))
+        .flatten();
     let reply = with_fields(&reply, &Vec::from_iter(gate));
     if !mode.0 && !mode.1 {
         return Ok(reply);
@@ -1293,8 +1268,13 @@ fn finish_sweep(
         poll_jobs(jobs, poll, true, as_json);
         return Ok(String::new());
     }
-    let jobs = poll_jobs(jobs, poll, false, false);
-    Ok(wait_summary(p, mq, spec, &jobs, poll))
+    Ok(wait_summary(
+        p,
+        mq,
+        spec,
+        &poll_jobs(jobs, poll, false, false),
+        poll,
+    ))
 }
 
 #[derive(Default)]
@@ -1310,23 +1290,22 @@ struct FollowJob {
 }
 
 fn sweep_jobs(v: &JValue) -> Vec<FollowJob> {
-    let mut out = Vec::new();
-    for j in jarr_of(v, "jobs") {
-        let Some(id) = jstr(j, "job_id") else {
-            continue;
-        };
-        let candidates = jarr_of(j, "candidates")
-            .iter()
-            .filter_map(|c| jstr(c, "name").filter(|n| !n.is_empty()).map(Into::into))
-            .collect();
-        out.push(FollowJob {
-            id: id.into(),
-            name: jstr(j, "name").unwrap_or("").into(),
-            candidates,
-            ..Default::default()
-        });
-    }
-    out
+    jarr_of(v, "jobs")
+        .iter()
+        .filter_map(|j| {
+            let id = jstr(j, "job_id")?.into();
+            let candidates = jarr_of(j, "candidates")
+                .iter()
+                .filter_map(|c| jstr(c, "name").filter(|n| !n.is_empty()).map(Into::into))
+                .collect();
+            Some(FollowJob {
+                id,
+                name: jstr(j, "name").unwrap_or("").into(),
+                candidates,
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 impl FollowJob {
@@ -1334,7 +1313,7 @@ impl FollowJob {
         const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "canceled", "error"];
         const STAGES: &str = "submitted node_assigned prep_started data_ready train_started train_done released evaled ended";
         let mut out = Vec::new();
-        let mut stages: Vec<(String, i64)> = v
+        let mut stages: Vec<_> = v
             .get("stages")
             .and_then(JValue::as_object)
             .into_iter()
@@ -1354,47 +1333,39 @@ impl FollowJob {
             out.push(if as_json {
                 let (job, name) = who.split_once(' ').unwrap_or((who, ""));
                 json!({ "job": job, "name": name, "kind": kind, "text": text, "t": t }).to_string()
-            } else if let Some(t) = t {
-                format!("{who}: {text} +{t}s")
             } else {
-                format!("{who}: {text}")
+                let sfx = t.map_or_else(String::new, |t| format!(" +{t}s"));
+                format!("{who}: {text}{sfx}")
             });
         };
         let node = jstr(v, "node").filter(|n| *n != "-" && !n.is_empty());
-        let status = jstr(v, "status").unwrap_or("");
         for (k, ms) in &stages {
-            if k == "submitted" || k == "ended" || self.stages.contains(k) {
-                continue;
-            }
-            self.stages.push(k.clone());
-            if k == "node_assigned" {
-                push(
-                    &label,
-                    "node",
-                    format!("node {}", node.unwrap_or("-")),
-                    secs(*ms),
-                );
-            } else {
-                push(&label, "stage", k.clone(), secs(*ms));
+            if k != "submitted" && k != "ended" && !self.stages.contains(k) {
+                self.stages.push(k.clone());
+                let (kind, msg) = if k == "node_assigned" {
+                    ("node", format!("node {}", node.unwrap_or("-")))
+                } else {
+                    ("stage", k.clone())
+                };
+                push(&label, kind, msg, secs(*ms));
             }
         }
         for line in jstr(v, "stdout_tail").unwrap_or("").lines().map(str::trim) {
-            if !(line.starts_with("[eval]") || line.starts_with("[watt-train eval]"))
-                || !self.lines.insert(line.into())
+            if (line.starts_with("[eval]") || line.starts_with("[watt-train eval]"))
+                && self.lines.insert(line.into())
             {
-                continue;
+                let who = self
+                    .candidates
+                    .iter()
+                    .filter(|c| line.contains(c.as_str()))
+                    .max_by_key(|c| c.len())
+                    .map_or_else(|| label.clone(), |c| format!("{} {c}", self.id));
+                push(&who, "eval", redact_reason(line).into_owned(), None);
             }
-            let who = self
-                .candidates
-                .iter()
-                .filter(|c| line.contains(c.as_str()))
-                .max_by_key(|c| c.len())
-                .map_or_else(|| label.clone(), |c| format!("{} {c}", self.id));
-            push(&who, "eval", redact_reason(line).into_owned(), None);
         }
+        let status = jstr(v, "status").unwrap_or("");
         if TERMINAL.contains(&status) {
-            self.done = true;
-            self.status = status.into();
+            (self.done, self.status) = (true, status.into());
             self.error = jstr(v, "error")
                 .filter(|e| *e != "-" && !e.is_empty())
                 .map(|e| redact_reason(e).into_owned());
@@ -1438,35 +1409,30 @@ fn poll_jobs(mut jobs: Vec<FollowJob>, poll: u64, stream: bool, as_json: bool) -
 fn wait_summary(p: &str, mq: &str, spec: Option<&str>, jobs: &[FollowJob], poll: u64) -> String {
     let ids: HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
     let fetch = || -> Vec<LedgerRow> {
-        let all = ledger(p, mq).unwrap_or_default();
-        all.into_iter()
+        ledger(p, mq)
+            .unwrap_or_default()
+            .into_iter()
             .filter(|r| row_job(r).is_some_and(|j| ids.contains(j)))
             .collect()
     };
     let mut rows = if ids.is_empty() { Vec::new() } else { fetch() };
-    let need_retry = jobs
+    if jobs
         .iter()
-        .any(|j| j.status == "succeeded" && !rows.iter().any(|r| row_job(r) == Some(&j.id)));
-    if need_retry {
+        .any(|j| j.status == "succeeded" && !rows.iter().any(|r| row_job(r) == Some(&j.id)))
+    {
         sleep(Duration::from_secs(poll.min(1)));
         rows = fetch();
     }
-    let row_infra = |r: &LedgerRow| {
-        r.verdict == Some(Verdict::Failed) && r.reason_class == Some(ReasonClass::Infra)
-    };
-    let failed =
-        jobs.iter().any(|j| !j.done || j.status != "succeeded") || rows.iter().any(row_infra);
-    let mut jv = Vec::with_capacity(jobs.len());
-    for j in jobs {
-        let st = if j.done { &j.status } else { "timeout" };
-        jv.push(json!({ "job_id": j.id, "name": j.name, "status": st, "error": j.error }));
-    }
-    let mut results = Vec::with_capacity(rows.len());
-    for r in &rows {
+    let failed = jobs.iter().any(|j| !j.done || j.status != "succeeded")
+        || rows.iter().any(|r| {
+            r.verdict == Some(Verdict::Failed) && r.reason_class == Some(ReasonClass::Infra)
+        });
+    let jv: Vec<_> = jobs.iter().map(|j| json!({ "job_id": j.id, "name": j.name, "status": if j.done { &j.status } else { "timeout" }, "error": j.error })).collect();
+    let results: Vec<_> = rows.iter().map(|r| {
         let cand = r.candidate.as_deref().or(r.run_id.as_deref());
         let v = r.verdict.map_or(r.kind.as_str(), Verdict::as_str);
-        results.push(json!({ "job_id": row_job(r), "run_id": r.run_id, "candidate": cand, "capability": r.capability, "verdict": v, "score": r.score, "metric": r.metric, "baseline": r.baseline, "reason": row_reason(r) }));
-    }
+        json!({ "job_id": row_job(r), "run_id": r.run_id, "candidate": cand, "capability": r.capability, "verdict": v, "score": r.score, "metric": r.metric, "baseline": r.baseline, "reason": row_reason(r) })
+    }).collect();
     let mut out = json!({ "ok": !failed, "project": p, "jobs": jv, "verdicts": verdict_counts(&rows), "results": results });
     if let Some(s) = spec {
         out["spec"] = json!(s);
@@ -1477,8 +1443,9 @@ fn wait_summary(p: &str, mq: &str, spec: Option<&str>, jobs: &[FollowJob], poll:
 fn verdict_counts(rows: &[LedgerRow]) -> BTreeMap<&str, u64> {
     let mut counts = BTreeMap::new();
     for r in rows {
-        let k = r.verdict.map_or("pending", Verdict::as_str);
-        *counts.entry(k).or_default() += 1;
+        *counts
+            .entry(r.verdict.map_or("pending", Verdict::as_str))
+            .or_default() += 1;
     }
     counts
 }
@@ -1489,12 +1456,13 @@ fn wait_text(v: &Value, out: &mut String) {
         .iter()
         .filter(|j| sv(j, "status", "") == "succeeded")
         .count();
-    let mut vs = Vec::new();
-    if let Some(Value::Obj(m)) = field(v, "verdicts") {
-        for (k, c) in m {
-            vs.push(format!("{} {k}", compact(c)));
-        }
-    }
+    let vs: Vec<_> = match field(v, "verdicts") {
+        Some(Value::Obj(m)) => m
+            .iter()
+            .map(|(k, c)| format!("{} {k}", compact(c)))
+            .collect(),
+        _ => Vec::new(),
+    };
     let v_sfx = if vs.is_empty() {
         String::new()
     } else {
@@ -1511,46 +1479,38 @@ fn wait_text(v: &Value, out: &mut String) {
         jobs.len()
     );
     if !jobs.is_empty() {
-        let mut js = Vec::new();
-        for j in jobs {
-            let n = opt_s(j, "name").map_or_else(String::new, |s| format!(" {s}"));
-            let e = opt_s(j, "error").map_or_else(String::new, |s| format!(": {s}"));
-            js.push(format!(
-                "{}{n} ({}{e})",
-                sv(j, "job_id", "-"),
-                sv(j, "status", "-")
-            ));
-        }
+        let js: Vec<_> = jobs
+            .iter()
+            .map(|j| {
+                let n = opt_s(j, "name").map_or_else(String::new, |s| format!(" {s}"));
+                let e = opt_s(j, "error").map_or_else(String::new, |s| format!(": {s}"));
+                format!("{}{n} ({}{e})", sv(j, "job_id", "-"), sv(j, "status", "-"))
+            })
+            .collect();
         let _ = writeln!(out, "jobs: {}", js.join("; "));
     }
     let results = arr(v, "results");
     if !results.is_empty() {
         let hdr = ["job_id", "candidate", "head", "verdict", "score", "reason"];
-        let mut cells = Vec::new();
-        for r in results {
-            let sc = match field(r, "score") {
-                Some(Value::Num(n)) => {
-                    let f = n
-                        .parse::<f64>()
-                        .map_or_else(|_| n.clone(), |x| format!("{x:.4}"));
+        let cells: Vec<_> = results
+            .iter()
+            .map(|r| {
+                let f = num4(r, "score");
+                let sc = if f == "-" {
+                    f
+                } else {
                     opt_s(r, "metric").map_or(f.clone(), |m| format!("{f} {m}"))
-                }
-                _ => "-".into(),
-            };
-            let (j, c, h) = (
-                sv(r, "job_id", "-"),
-                sv(r, "candidate", "-"),
-                sv(r, "capability", "-"),
-            );
-            cells.push(vec![
-                j,
-                c,
-                h,
-                sv(r, "verdict", "-"),
-                sc,
-                sv(r, "reason", ""),
-            ]);
-        }
+                };
+                vec![
+                    sv(r, "job_id", "-"),
+                    sv(r, "candidate", "-"),
+                    sv(r, "capability", "-"),
+                    sv(r, "verdict", "-"),
+                    sc,
+                    sv(r, "reason", ""),
+                ]
+            })
+            .collect();
         grid(&hdr, &cells, 0, out);
     }
 }
@@ -1570,15 +1530,18 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         if let Some(cmd) = sync_cmd.as_deref().filter(|_| !waiting) {
             match Command::new("sh").args(["-c", cmd]).output() {
                 Ok(o) if o.status.success() && !as_json => {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    let last = out.trim().lines().last().unwrap_or("ok");
-                    say(&format!("{p}: sync: {last}"));
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    say(&format!(
+                        "{p}: sync: {}",
+                        s.trim().lines().last().unwrap_or("ok")
+                    ));
                 }
                 Ok(o) if !o.status.success() => {
-                    let raw = String::from_utf8_lossy(&o.stderr);
-                    let (st, err) = (o.status, redact_reason(raw.trim()));
+                    let s = String::from_utf8_lossy(&o.stderr);
                     say(&format!(
-                        "{p}: sync `{cmd}` failed ({st}): {err}; training on the previous dataset"
+                        "{p}: sync `{cmd}` failed ({}): {}; training on the previous dataset",
+                        o.status,
+                        redact_reason(s.trim())
                     ));
                 }
                 Ok(_) => {}
@@ -1632,7 +1595,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
         let (started, mut said, mq) = (Instant::now(), false, model_q(args));
         let rows = loop {
             let mine: Vec<LedgerRow> = match ledger(p, &mq) {
-                Ok(rows) => rows
+                Ok(rs) => rs
                     .into_iter()
                     .filter(|r| row_job(r).is_some_and(|j| jobs.iter().any(|x| x == j)))
                     .collect(),
@@ -1643,10 +1606,11 @@ fn train_loop(args: &[String]) -> Result<String, String> {
                     Vec::new()
                 }
             };
-            let all_landed = jobs
+            if jobs
                 .iter()
-                .all(|j| mine.iter().any(|r| row_job(r) == Some(j)));
-            if all_landed || started.elapsed().as_secs() > 6 * 3600 {
+                .all(|j| mine.iter().any(|r| row_job(r) == Some(j)))
+                || started.elapsed().as_secs() > 6 * 3600
+            {
                 break mine;
             }
             nap(pause.min(30));
@@ -1678,19 +1642,18 @@ fn sweep_summary(
     as_json: bool,
 ) -> String {
     let counts = verdict_counts(rows);
-    let mut models = Vec::<&str>::new();
-    for r in rows {
-        if !models.contains(&r.model.as_str()) {
-            models.push(&r.model);
-        }
-    }
+    let mut models: Vec<&str> = rows.iter().map(|r| r.model.as_str()).collect();
+    models.sort_unstable();
+    models.dedup();
     let gen = get(&format!("/v1/projects/{p}{query}"))
         .ok()
         .and_then(|t| parse_j(&t))
-        .and_then(|v| match v.get("generation") {
-            Some(JValue::Number(x)) => Some(x.to_string()),
-            Some(JValue::String(s)) => Some(s.clone()),
-            _ => None,
+        .and_then(|v| {
+            v.get("generation").and_then(|g| {
+                g.as_str()
+                    .map(String::from)
+                    .or_else(|| g.as_u64().map(|x| x.to_string()))
+            })
         })
         .unwrap_or_else(|| "-".into());
     let vs = models
@@ -1699,19 +1662,15 @@ fn sweep_summary(
         .collect::<Vec<_>>()
         .join("; ");
     if as_json {
-        json!({ "project": p, "sweep": n, "jobs": jobs, "verdicts": counts, "generation": gen, "vs_live": vs }).to_string()
-    } else {
-        let verdicts = counts
-            .iter()
-            .map(|(k, c)| format!("{c} {k}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let vs = if vs.is_empty() { vs } else { format!("; {vs}") };
-        format!(
-            "{p}: sweep {n} done: {} rows ({verdicts}); champion gen {gen}{vs}",
-            rows.len()
-        )
+        return json!({ "project": p, "sweep": n, "jobs": jobs, "verdicts": counts, "generation": gen, "vs_live": vs }).to_string();
     }
+    let verdicts: Vec<_> = counts.iter().map(|(k, c)| format!("{c} {k}")).collect();
+    let vs = if vs.is_empty() { vs } else { format!("; {vs}") };
+    format!(
+        "{p}: sweep {n} done: {} rows ({}); champion gen {gen}{vs}",
+        rows.len(),
+        verdicts.join(", ")
+    )
 }
 
 fn request_id() -> String {
@@ -1850,13 +1809,14 @@ fn try_spec(args: &[String]) -> Result<String, String> {
 }
 
 fn edit_text(d: &Value) -> String {
-    let (h, k, o, n) = (
-        sv(d, "head", ""),
-        sv(d, "kind", ""),
-        sv(d, "old", ""),
-        sv(d, "new", ""),
-    );
-    format!("{h} ({k}): {o} -> {n}")
+    let s = |k| sv(d, k, "");
+    format!(
+        "{} ({}): {} -> {}",
+        s("head"),
+        s("kind"),
+        s("old"),
+        s("new")
+    )
 }
 
 // ------------------------------------------------------------------------------- spec edits
@@ -1917,22 +1877,23 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
                         .map(|o| &mut o.query)
                 };
                 let Some(slot) = slot else {
-                    let (k, hs): (_, Vec<_>) = if act {
-                        ("act", spec.acts.iter().map(|a| a.name.as_str()).collect())
+                    let hs: Vec<_> = if act {
+                        spec.acts.iter().map(|a| a.name.as_str()).collect()
                     } else {
-                        (
-                            "outcome",
-                            spec.outcomes.iter().map(|o| o.name.as_str()).collect(),
-                        )
+                        spec.outcomes.iter().map(|o| o.name.as_str()).collect()
                     };
-                    return Err(no_item(k, &name, &hs));
+                    return Err(no_item(if act { "act" } else { "outcome" }, &name, &hs));
                 };
                 let old = std::mem::replace(slot, query.clone());
                 if old == query {
                     return Err(format!("{name}: the query is unchanged ({query})"));
                 }
-                let k = if act { "reward" } else { "outcome" };
-                entry(&name, k, Some(old), Some(query))
+                entry(
+                    &name,
+                    if act { "reward" } else { "outcome" },
+                    Some(old),
+                    Some(query),
+                )
             }
             "--curriculum" => {
                 let (name, r) = named(flag, v)?;
@@ -2105,14 +2066,35 @@ fn audit(args: &[String]) -> Result<String, String> {
         Err(_) => body,
     };
     let doc = JobDisagreements::from_json(&body).map_err(|e| format!("disagreements: {e}"))?;
-    let heads: Vec<String> = doc
+    let sel = doc
         .heads
         .into_iter()
         .filter(|h| outcome.as_ref().is_none_or(|o| *o == h.head))
-        .map(|h| {
-            let total = h.rows.len();
-            let h = top_disagreements(&h.head, h.rows, top);
-            let rows: Vec<String> = h
+        .map(|h| (h.rows.len(), top_disagreements(&h.head, h.rows, top)));
+    let mut out = JObj::new();
+    out.f("job_id", doc.job_id);
+    if let Some(path) = opt(args, "--out") {
+        let (mut buf, mut written, mut heads) = (String::new(), 0usize, Vec::new());
+        for (total, h) in sel {
+            written += h.rows.len();
+            heads.push(jobj!("head" => &h.head, "written" => h.rows.len(), "total" => total));
+            for r in h.rows {
+                let _ = writeln!(
+                    buf,
+                    "{}",
+                    jobj!("entity" => r.entity, "ts_ms" => r.ts_ms, "head" => &h.head, "pred" => r.score, "label" => r.label, "event_ref" => r.event_ref, "score" => JValue::Null, "reason" => JValue::Null)
+                );
+            }
+        }
+        write_file(&path, &buf)?;
+        out.f("out", path)
+            .f("written", written)
+            .raw("heads", &jarr(&heads));
+        return Ok(out.done());
+    }
+    let heads: Vec<String> = sel
+        .map(|(total, h)| {
+            let rows: Vec<_> = h
                 .rows
                 .into_iter()
                 .map(|r| jobj!("event_ref" => r.event_ref, "entity" => r.entity, "ts_ms" => r.ts_ms, "label" => r.label, "score" => r.score, "confidence" => r.confidence))
@@ -2122,9 +2104,16 @@ fn audit(args: &[String]) -> Result<String, String> {
             o.done()
         })
         .collect();
-    let mut out = JObj::new();
-    out.f("job_id", doc.job_id).raw("heads", &jarr(&heads));
+    out.raw("heads", &jarr(&heads));
     Ok(out.done())
+}
+
+fn write_file(path: &str, body: &str) -> Result<(), String> {
+    let p = Path::new(path).parent().unwrap_or(Path::new(""));
+    if !p.as_os_str().is_empty() {
+        ctx(p.display(), fs::create_dir_all(p))?;
+    }
+    ctx(path, fs::write(path, body))
 }
 
 // ------------------------------------------------------------------------------- local tape
@@ -2142,16 +2131,6 @@ struct Rec {
     ts: i64,
     features: Vec<f32>,
 }
-impl Rec {
-    fn slot<'a>(&'a self, schema: &'a watt_rl_sdk::schema::spec::EventSchema) -> SlotEvent<'a> {
-        SlotEvent {
-            schema,
-            kind: self.kind,
-            ts_ms: self.ts,
-            features: &self.features,
-        }
-    }
-}
 struct Tape {
     spec: CompiledSpec,
     recs: Vec<Rec>,
@@ -2159,6 +2138,14 @@ struct Tape {
     end_ms: i64,
     span: i64,
     edits: Vec<JValue>,
+}
+fn slot_of<'a>(r: &'a Rec, s: &'a watt_rl_sdk::schema::spec::EventSchema) -> SlotEvent<'a> {
+    SlotEvent {
+        schema: s,
+        kind: r.kind,
+        ts_ms: r.ts,
+        features: &r.features,
+    }
 }
 
 fn load(args: &[String]) -> Result<Tape, String> {
@@ -2255,9 +2242,9 @@ fn timeline(args: &[String]) -> Result<String, String> {
             format!("entity must be the numeric entity id, not `{raw}` (watt-rl timeline --list)")
         })?;
     let evs = t.entities.get(&tenant).ok_or("no events for that entity")?;
-    let sl: Vec<SlotEvent<'_>> = evs
+    let sl: Vec<_> = evs
         .iter()
-        .map(|&i| t.recs[i].slot(&t.spec.spec.events))
+        .map(|&i| slot_of(&t.recs[i], &t.spec.spec.events))
         .collect();
     let (labels, names) = (t.spec.labels(&sl, t.end_ms), t.spec.spec.head_names());
     let mut rows = Vec::with_capacity(sl.len());
@@ -2266,10 +2253,12 @@ fn timeline(args: &[String]) -> Result<String, String> {
         o.f("ts_ms", e.ts_ms)
             .f("ts", iso(e.ts_ms))
             .f("kind", e.kind());
-        let mut heads = BTreeMap::new();
-        for (k, (&h, l)) in names.iter().zip(&labels).enumerate() {
-            heads.insert(h, label_value(&t.spec.spec, k, l, i));
-        }
+        let heads: BTreeMap<_, _> = names
+            .iter()
+            .zip(&labels)
+            .enumerate()
+            .map(|(k, (&h, l))| (h, label_value(&t.spec.spec, k, l, i)))
+            .collect();
         for (h, v) in heads {
             o.f(h, v);
         }
@@ -2285,24 +2274,89 @@ fn timeline(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn req<T>(v: Option<T>, loc: &str, msg: &str) -> Result<T, String> {
+    v.ok_or_else(|| format!("{loc}: {msg}"))
+}
+
+fn relabel_batch(batch: &str, args: &[String]) -> Result<String, String> {
+    let stem = batch.strip_suffix(".jsonl").unwrap_or(batch);
+    let out = opt(args, "--out").unwrap_or_else(|| format!("{stem}.overlay.jsonl"));
+    let field_ov = opt(args, "--field");
+    let ekey = opt(args, "--entity-key").unwrap_or_else(|| "entity".into());
+    let (mut buf, mut applied, mut skipped) = (String::new(), 0usize, 0usize);
+    let mut heads = BTreeMap::<String, usize>::new();
+    let ok_e = |v: &JValue| v.is_i64() || v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty());
+    for (idx, line) in read_str(batch)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let loc = format!("{batch}:{}", idx + 1);
+        let v: JValue = serde_json::from_str(line).map_err(|e| format!("{loc}: {e}"))?;
+        let m = req(v.as_object(), &loc, "expected JSON object")?;
+        let Some(sv) = m.get("score").filter(|v| !v.is_null()) else {
+            skipped += 1;
+            continue;
+        };
+        let sc = sv.as_f64().filter(|x| x.is_finite());
+        let score = req(sc, &loc, "`score` must be a finite number")?;
+        let ent = req(
+            m.get("entity").filter(|v| ok_e(v)),
+            &loc,
+            "missing `entity`",
+        )?;
+        let ts = req(
+            m.get("ts_ms").and_then(JValue::as_i64),
+            &loc,
+            "`ts_ms` must be integer milliseconds",
+        )?;
+        let h = jstr(&v, "head").filter(|s| !s.is_empty());
+        let field = req(
+            field_ov.as_deref().or(h),
+            &loc,
+            "missing `head` (or pass --field)",
+        )?;
+        let mut row = JObj::new();
+        row.f(&ekey, ent).f("ts_ms", ts).f(field, score);
+        let _ = writeln!(buf, "{}", row.done());
+        applied += 1;
+        *heads.entry(field.into()).or_default() += 1;
+    }
+    if has(args, "--strict") && applied == 0 {
+        return Err(format!("{batch}: no scored rows ({skipped} skipped)"));
+    }
+    write_file(&out, &buf)?;
+    let r = jobj!("batch" => batch, "out" => out, "applied" => applied, "skipped" => skipped, "heads" => heads);
+    Ok(r)
+}
+
 fn relabel(args: &[String]) -> Result<String, String> {
+    if let Some(batch) = opt(args, "--batch") {
+        return relabel_batch(&batch, args);
+    }
     let t = load(args)?;
     let spec = &t.spec.spec;
-    let mut tape = Vec::with_capacity(t.recs.len());
-    for r in &t.recs {
-        tape.push(TapeEvent {
+    let tape: Vec<_> = t
+        .recs
+        .iter()
+        .map(|r| TapeEvent {
             tenant: r.tenant,
             group: r.group,
             global: r.global,
-            event: r.slot(&spec.events),
-        });
-    }
+            event: slot_of(r, &spec.events),
+        })
+        .collect();
     let (labels, types, n) = (
         t.spec.tape_labels(&tape, t.end_ms),
         t.spec.outcome_types(),
         tape.len(),
     );
-    let mean_of = |s: f64, k: usize| jnum6(if k == 0 { f64::NAN } else { s / k as f64 });
+    let mean_of = |xs: &[f64]| {
+        jnum6(if xs.is_empty() {
+            f64::NAN
+        } else {
+            xs.iter().sum::<f64>() / xs.len() as f64
+        })
+    };
     let mut heads = Vec::new();
     for (i, (name, l)) in spec.head_names().into_iter().zip(&labels).enumerate() {
         let (_, pos) = l.counts();
@@ -2312,11 +2366,13 @@ fn relabel(args: &[String]) -> Result<String, String> {
             HeadLabels::Outcome(v) => {
                 let vals: Vec<f64> = v.iter().flatten().map(|&x| f64::from(x)).collect();
                 if is_bool {
-                    positives = Some(pos);
-                    mean = Some(jnum6(pos as f64 / vals.len().max(1) as f64));
+                    (positives, mean) = (
+                        Some(pos),
+                        Some(jnum6(pos as f64 / vals.len().max(1) as f64)),
+                    );
                     ("bool", vals.len())
                 } else {
-                    mean = Some(mean_of(vals.iter().sum(), vals.len()));
+                    mean = Some(mean_of(&vals));
                     ("number", vals.len())
                 }
             }
@@ -2324,43 +2380,42 @@ fn relabel(args: &[String]) -> Result<String, String> {
             HeadLabels::Act(v) => {
                 let act = &spec.acts[i - spec.outcomes.len()];
                 let mut counts = vec![0usize; act.choices.len()];
+                let mut r = Vec::new();
                 for a in v.iter().flatten() {
                     if let Some(c) = counts.get_mut(usize::from(a.choice)) {
                         *c += 1;
                     }
+                    r.push(f64::from(a.reward));
                 }
-                let r: Vec<f64> = v.iter().flatten().map(|a| f64::from(a.reward)).collect();
-                mean_reward = Some(mean_of(r.iter().sum(), r.len()));
-                let cs: BTreeMap<_, _> = act
-                    .choices
-                    .iter()
-                    .zip(counts)
-                    .map(|(c, k)| (c.as_str(), k))
-                    .collect();
-                choices = Some(cs);
+                mean_reward = Some(mean_of(&r));
+                choices = Some(
+                    act.choices
+                        .iter()
+                        .zip(counts)
+                        .map(|(c, k)| (c.as_str(), k))
+                        .collect::<BTreeMap<_, _>>(),
+                );
                 ("act", r.len())
             }
             HeadLabels::FactoredAct(v) => {
                 let r: Vec<f64> = v.iter().flatten().map(|a| f64::from(a.reward)).collect();
-                mean_reward = Some(mean_of(r.iter().sum(), r.len()));
+                mean_reward = Some(mean_of(&r));
                 ("factored_act", r.len())
             }
         };
         let od = spec.outcomes.get(i);
         let q = od.and_then(|o| Query::parse(&o.query).ok());
-        let scope = od.and_then(|o| o.scope).map(|s| s.as_str());
         let warn = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), t.span);
-        let cov = jnum6(labelled as f64 / n.max(1) as f64);
         let mut o = JObj::new();
         o.f("head", name)
-            .opt("scope", scope)
-            .f("type", ty)
-            .opt("positives", positives);
-        o.opt("mean", mean)
-            .opt("mean_reward", mean_reward)
-            .opt("choices", choices);
-        o.f("labelled", labelled)
-            .f("coverage", cov)
+            .opt("scope", od.and_then(|o| o.scope).map(|s| s.as_str()))
+            .f("type", ty);
+        o.opt("positives", positives)
+            .opt("mean", mean)
+            .opt("mean_reward", mean_reward);
+        o.opt("choices", choices)
+            .f("labelled", labelled)
+            .f("coverage", jnum6(labelled as f64 / n.max(1) as f64))
             .opt("warning", warn);
         heads.push(o.done());
     }
@@ -2445,19 +2500,19 @@ fn champion_spec(
     let Some(row) = live.first() else {
         return Ok(Err(format!("{p}/{model}: no live promoted ledger row")));
     };
-    let Some(v) = live
+    let v = live
         .iter()
         .filter(|r| r.generation == row.generation)
-        .find_map(|r| r.spec_version.clone())
-    else {
+        .find_map(|r| r.spec_version.clone());
+    let Some(v) = v else {
         let g = row.generation.unwrap_or(0);
         return Ok(Err(format!(
             "the champion's ledger row (generation {g}) has no spec_version"
         )));
     };
-    let text = get(&format!("/v1/projects/{p}/spec?version={v}"))
-        .map_err(|e| format!("spec version {v}: {e}"))?;
-    let spec = ProjectSpec::from_json(&text).map_err(|e| format!("spec version {v}: {e}"))?;
+    let tag = format!("spec version {v}");
+    let text = ctx(&tag, get(&format!("/v1/projects/{p}/spec?version={v}")))?;
+    let spec = ctx(&tag, ProjectSpec::from_json(&text))?;
     Ok(Ok((Box::new(spec), v)))
 }
 
@@ -2487,30 +2542,27 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
         rows.push(json!({ "check": "resolve", "ok": true, "detail": format!("{} {} for {} (sha256 {}, {how}), prefix {}", r.library, r.version, r.triple, &r.sha256[..12.min(r.sha256.len())], r.prefix) }));
     }
     let (mut last, mut obs_width) = ("load".to_string(), None::<u32>);
-    for line in String::from_utf8_lossy(&o.stdout).lines() {
-        let Some(v) = parse_j(line) else { continue };
+    for v in String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(parse_j)
+    {
         if let Some(e) = jstr(&v, "error") {
             return Err(e.into());
-        }
-        if v.get("done").is_some() {
+        } else if v.get("done").is_some() {
             done = true;
-            continue;
-        }
-        if let Some(n) = v.get("obs_width").and_then(JValue::as_u64) {
+        } else if let Some(n) = v.get("obs_width").and_then(JValue::as_u64) {
             obs_width = u32::try_from(n).ok();
-            continue;
+        } else {
+            let ok = v.get("ok").and_then(JValue::as_bool).unwrap_or(false);
+            pass &= ok;
+            last = jstr(&v, "check").unwrap_or_default().into();
+            rows.push(json!({ "check": last, "ok": ok, "detail": jstr(&v, "detail").unwrap_or_default() }));
         }
-        let ok = v.get("ok").and_then(JValue::as_bool).unwrap_or(false);
-        pass &= ok;
-        last = jstr(&v, "check").unwrap_or_default().into();
-        rows.push(
-            json!({ "check": last, "ok": ok, "detail": jstr(&v, "detail").unwrap_or_default() }),
-        );
     }
     if !done {
         let err = String::from_utf8_lossy(&o.stderr);
-        let mut lines = err.lines().skip_while(|l| !l.contains("panicked at"));
-        let why = match (lines.next(), lines.next()) {
+        let mut ls = err.lines().skip_while(|l| !l.contains("panicked at"));
+        let why = match (ls.next(), ls.next()) {
             (Some(at), Some(msg)) => format!("{msg} ({})", at.trim()),
             _ => err
                 .lines()
@@ -2545,11 +2597,13 @@ fn check_args(args: &[String]) -> Result<(Vec<String>, Option<cartridge::Resolve
             "name a project (`<project> [--model M]`), --spec <spec.json>, or a built library";
         let p = pos(args, 0).map_err(|_| msg.to_string())?;
         let spec = remote_spec(p, args)?;
-        let dir = cartridge::cache_dir().join("specs");
-        ctx(dir.display(), fs::create_dir_all(&dir))?;
-        let path = dir.join(format!("{p}-{}.json", spec.model).to_ascii_lowercase());
-        ctx(path.display(), fs::write(&path, spec.to_json()))?;
-        (spec, path.display().to_string())
+        let path = cartridge::cache_dir()
+            .join("specs")
+            .join(format!("{p}-{}.json", spec.model).to_ascii_lowercase())
+            .display()
+            .to_string();
+        write_file(&path, &spec.to_json())?;
+        (spec, path)
     };
     if spec.simulator.is_none() {
         return Err("the spec declares no simulator (.simulator(\"<library>:<prefix>\"))".into());
@@ -2615,9 +2669,11 @@ fn publish_obs_dims(
             return Err(format!("--spec measures the build on this host ({host}), not {triple}: publish the {host} build with --spec; other triples of the same version keep its obs_dims"));
         }
         let spec = ctx(path, ProjectSpec::from_json(&read_str(path)?))?;
-        let sim = spec.simulator.as_ref().ok_or_else(|| {
-            format!("{path}: the spec declares no simulator (.simulator(\"<library>:<prefix>\"))")
-        })?;
+        let sim = req(
+            spec.simulator.as_ref(),
+            path,
+            "the spec declares no simulator (.simulator(\"<library>:<prefix>\"))",
+        )?;
         let (library, spec_prefix) = cartridge::parse_simulator(&sim.name)?;
         let prefix = prefix_override.clone().unwrap_or(spec_prefix);
         if library != name {
@@ -2626,15 +2682,18 @@ fn publish_obs_dims(
                 sim.name
             ));
         }
-        let cmd = [lib, "--spec", path, "--prefix", &prefix, "--json"].map(String::from);
-        let out = cartridge_check(&cmd)?;
-        let width = parse_j(&out)
+        let out = cartridge_check(
+            &[lib, "--spec", path, "--prefix", &prefix, "--json"].map(String::from),
+        )?;
+        let w = parse_j(&out)
             .and_then(|v| v.get("obs_width")?.as_u64())
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .ok_or_else(|| {
-                format!("{path}: prefix {prefix} wrote no observation (cartridge check: {out})")
-            })?;
+            .filter(|&n| n > 0);
+        let width = req(
+            w,
+            path,
+            &format!("prefix {prefix} wrote no observation (cartridge check: {out})"),
+        )?;
         if dims.insert(prefix.clone(), width).is_some() {
             return Err(format!("two --spec files name prefix {prefix}"));
         }
@@ -2658,13 +2717,11 @@ fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
         }
     }
     if !missing.is_empty() {
-        return (
-            false,
-            format!(
-                "live path without a baseline (no number field of that name): {}",
-                missing.join(", ")
-            ),
+        let msg = format!(
+            "live path without a baseline (no number field of that name): {}",
+            missing.join(", ")
         );
+        return (false, msg);
     }
     if !ungated.is_empty() {
         gated.push(format!("not gated vs live: {}", ungated.join(", ")));
@@ -2680,8 +2737,10 @@ fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
 }
 
 fn check_child(args: &[String]) -> Result<String, String> {
-    let lib = pos(args, 0)?;
-    let prefix = opt(args, "--prefix").unwrap_or_else(|| "watt_env".into());
+    let (lib, prefix) = (
+        pos(args, 0)?,
+        opt(args, "--prefix").unwrap_or_else(|| "watt_env".into()),
+    );
     let row = |c: &str, ok: bool, d: &str| {
         emit(&format!(
             "{}\n",
@@ -2696,16 +2755,13 @@ fn check_child(args: &[String]) -> Result<String, String> {
     if opt(args, "--spec").is_some() {
         let spec = load_spec(args)?;
         for a in &spec.acts {
-            if a.factors.is_empty() {
-                plan.act_sizes
-                    .push(i32::try_from(a.choices.len()).unwrap_or(i32::MAX));
+            let ns: Vec<_> = if a.factors.is_empty() {
+                vec![a.choices.len()]
             } else {
-                plan.act_sizes.extend(
-                    a.factors
-                        .iter()
-                        .map(|f| i32::try_from(f.choices.len()).unwrap_or(i32::MAX)),
-                );
-            }
+                a.factors.iter().map(|f| f.choices.len()).collect()
+            };
+            plan.act_sizes
+                .extend(ns.into_iter().map(|n| i32::try_from(n).unwrap_or(i32::MAX)));
         }
         plan.obs_dim = Some(spec.events.obs_dim as usize);
         let (ok, detail) = gate_baselines(&spec);
@@ -2735,15 +2791,10 @@ fn check_child(args: &[String]) -> Result<String, String> {
         }
     }
     if let Some(s) = opt(args, "--act-sizes") {
-        let mut xs = Vec::new();
-        for n in s.split(',') {
-            xs.push(
-                n.trim()
-                    .parse()
-                    .map_err(|_| format!("--act-sizes: `{n}`"))?,
-            );
-        }
-        plan.act_sizes = xs;
+        plan.act_sizes = s
+            .split(',')
+            .map(|n| n.trim().parse().map_err(|_| format!("--act-sizes: `{n}`")))
+            .collect::<Result<_, _>>()?;
     }
     if let Some(d) = opt(args, "--obs-dim") {
         plan.obs_dim = Some(d.parse().map_err(|_| "--obs-dim needs a number")?);
@@ -2768,7 +2819,7 @@ fn check_child(args: &[String]) -> Result<String, String> {
             }
             let (obs, heads) = (plan.obs_dim.unwrap_or(0), plan.act_sizes.len().max(1));
             let w = watt_client::sim::check(
-                |seed, p0| cart.create(seed, p0, obs, heads),
+                |s, p0| cart.create(s, p0, obs, heads),
                 &plan,
                 |c| row(&c.name, c.ok, &c.detail),
             );
@@ -2788,11 +2839,7 @@ fn check_text(v: &Value, out: &mut String) {
         .collect();
     let _ = writeln!(out, "cartridge {}", sv(v, "cartridge", ""));
     grid(&["check", "result", "detail"], &cells, 0, out);
-    out.push_str(if is_true(v, "pass") {
-        "PASS\n"
-    } else {
-        "FAIL\n"
-    });
+    let _ = writeln!(out, "{}", if is_true(v, "pass") { "PASS" } else { "FAIL" });
 }
 
 fn levels(p: &ParamPrior) -> (Vec<i32>, Option<String>) {

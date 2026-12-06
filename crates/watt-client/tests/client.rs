@@ -3200,4 +3200,189 @@ mod cli {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn audit_out_and_relabel_batch_roundtrip_into_overlay() {
+        use watt_rl_sdk::fnv1a_64;
+        use watt_rl_sdk::mind::tenant_id;
+        use watt_rl_sdk::schema::spec::{DisagreementRow, EvalDisagreements, JobDisagreements};
+
+        let tid0 = u64::from(tenant_id(fnv1a_64(b"thread:t0")));
+        let tid1 = u64::from(tenant_id(fnv1a_64(b"thread:t1")));
+        let row =
+            |entity: u64, ts_ms: i64, label: f64, score: f64, confidence: f64| DisagreementRow {
+                event_ref: format!("shard-0#{entity}"),
+                entity,
+                ts_ms,
+                label,
+                score,
+                confidence,
+            };
+        let doc = JobDisagreements {
+            schema: 1,
+            job_id: "job-7".into(),
+            heads: vec![
+                EvalDisagreements {
+                    head: "amount".into(),
+                    rows: vec![
+                        row(tid1, 2_000, 0.0, 0.91, 0.91),
+                        row(tid0, 1_000, 1.0, 0.02, 0.98),
+                        row(999, 3_000, 1.0, 0.30, 0.40),
+                    ],
+                },
+                EvalDisagreements {
+                    head: "churn".into(),
+                    rows: vec![row(tid0, 1_000, 1.0, 0.05, 0.95)],
+                },
+            ],
+            candidate: None,
+        };
+        let served = doc.to_json();
+        let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {
+            if path == "/v1/train/jobs/7/disagreements" {
+                json(200, &served)
+            } else {
+                json(404, r#"{"error":"not found"}"#)
+            }
+        }));
+        let mc_env = [("WATT_BASE_URL", mc.base.as_str()), ("WATT_API_KEY", "tok")];
+        let dir = tmp("cli_audit_relabel_batch");
+        let batch = dir.join("sub/batch.jsonl");
+        let bp = batch.display().to_string();
+
+        // 1. Export top-2 disagreements per head as a ready-to-fill JSONL template.
+        let (ok, out, err) = cli(
+            &[
+                "audit", "toy", "job-7", "--top", "2", "--out", &bp, "--json",
+            ],
+            &mc_env,
+        );
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(get(&v, "job_id"), &Value::Str("job-7".into()));
+        assert_eq!(get(&v, "out"), &Value::Str(bp.clone()));
+        assert_eq!(n(get(&v, "written")), 3.0);
+        let raw_lines: Vec<String> = std::fs::read_to_string(&batch)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(raw_lines.len(), 3);
+        let first = parse(&raw_lines[0]).unwrap();
+        assert_eq!(n(get(&first, "entity")), tid0 as f64);
+        assert_eq!(n(get(&first, "ts_ms")), 1_000.0);
+        assert_eq!(get(&first, "head"), &Value::Str("amount".into()));
+        assert_eq!(n(get(&first, "pred")), 0.02);
+        assert_eq!(n(get(&first, "label")), 1.0);
+        assert_eq!(
+            get(&first, "event_ref"),
+            &Value::Str(format!("shard-0#{tid0}"))
+        );
+        assert_eq!(get(&first, "score"), &Value::Null);
+        assert_eq!(get(&first, "reason"), &Value::Null);
+
+        // 2. Agent scores rows 0 and 2 in-session, leaves row 1 as score: null.
+        let scored_lines = [
+            raw_lines[0]
+                .replace("\"score\":null", "\"score\":0.92")
+                .replace("\"reason\":null", "\"reason\":\"clear positive\""),
+            raw_lines[1].clone(),
+            raw_lines[2].replace("\"score\":null", "\"score\":0.15"),
+        ];
+        std::fs::write(&batch, format!("{}\n", scored_lines.join("\n"))).unwrap();
+
+        // 3. `watt-rl relabel --batch` skips null rows, writes default `<stem>.overlay.jsonl`.
+        let (ok, out, err) = cli(&["relabel", "--batch", &bp, "--json"], &[]);
+        assert!(ok, "{err}");
+        let v = parse(&out).unwrap();
+        let default_overlay = dir.join("sub/batch.overlay.jsonl");
+        assert_eq!(
+            get(&v, "out"),
+            &Value::Str(default_overlay.display().to_string())
+        );
+        assert_eq!(n(get(&v, "applied")), 2.0);
+        assert_eq!(n(get(&v, "skipped")), 1.0);
+        assert_eq!(n(get(get(&v, "heads"), "amount")), 1.0);
+        assert_eq!(n(get(get(&v, "heads"), "churn")), 1.0);
+
+        // Text output also shows counts cleanly.
+        let (ok, text, err) = cli(&["relabel", "--batch", &bp], &[]);
+        assert!(ok, "{err}");
+        assert!(
+            text.contains("applied: 2") && text.contains("skipped: 1"),
+            "{text}"
+        );
+
+        // --field overrides target field name and merges onto base rows keyed by `thread`!
+        let ov_path = dir.join("distill.jsonl");
+        let ovp = ov_path.display().to_string();
+        let (ok, _, err) = cli(
+            &[
+                "relabel", "--batch", &bp, "--out", &ovp, "--field", "amount",
+            ],
+            &[],
+        );
+        assert!(ok, "{err}");
+        let mut spec = spec();
+        spec.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let base_path = dir.join("rows.jsonl");
+        std::fs::write(
+            &base_path,
+            concat!(
+                r#"{"kind":"Inbound","ts_ms":1000,"thread":"t0","amount":10.0,"channel":"Sms"}"#,
+                "\n",
+                r#"{"kind":"Inbound","ts_ms":2000,"thread":"t1","amount":20.0,"channel":"Call"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let (evs, _, stats) = watt_client::rows::load_rows_with_overlays(
+            &spec,
+            std::slice::from_ref(&base_path),
+            std::slice::from_ref(&ov_path),
+        )
+        .unwrap();
+        assert_eq!(
+            stats.merged, 2,
+            "both tenant_id overlay rows matched t0@1000"
+        );
+        assert_eq!(stats.unmatched, 0);
+        // Latest overlay row on t0@1000 wrote amount=0.15 (overwriting base 10.0).
+        let want0 = watt_client::rows::parse_row(
+            &spec,
+            spec.rows.as_ref().unwrap(),
+            r#"{"kind":"Inbound","ts_ms":1000,"thread":"t0","amount":0.15,"channel":"Sms"}"#,
+        )
+        .unwrap();
+        assert_eq!(evs[0].features(), want0.features());
+
+        // Validation: non-numeric score fails with file:line, --strict fails when 0 scored.
+        let bad_score = dir.join("bad.jsonl");
+        std::fs::write(
+            &bad_score,
+            r#"{"entity":1,"ts_ms":1000,"head":"amount","score":"nope"}"#,
+        )
+        .unwrap();
+        let (ok, _, err) = cli(&["relabel", "--batch", bad_score.to_str().unwrap()], &[]);
+        assert!(
+            !ok && err.contains(":1:") && err.contains("finite number"),
+            "{err}"
+        );
+        let all_null = dir.join("nulls.jsonl");
+        std::fs::write(
+            &all_null,
+            r#"{"entity":1,"ts_ms":1000,"head":"amount","score":null}"#,
+        )
+        .unwrap();
+        let (ok, _, err) = cli(
+            &["relabel", "--batch", all_null.to_str().unwrap(), "--strict"],
+            &[],
+        );
+        assert!(!ok && err.contains("no scored rows"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

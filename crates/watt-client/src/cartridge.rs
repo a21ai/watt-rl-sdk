@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::wire::{blob_key, is_sha256_hex, ArtifactKind, ArtifactRef};
 
@@ -52,12 +52,9 @@ pub fn parse_simulator(name: &str) -> Result<(String, String), String> {
         && prefix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !ident {
-        return Err(format!(
-            "simulator `{name}`: the C-ABI prefix after `:` must be an identifier"
-        ));
-    }
-    Ok((lib.into(), prefix.into()))
+    ident.then(|| (lib.into(), prefix.into())).ok_or_else(|| {
+        format!("simulator `{name}`: the C-ABI prefix after `:` must be an identifier")
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -69,54 +66,42 @@ pub struct CartridgeManifest {
     pub obs_dims: BTreeMap<String, u32>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireArtifact {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bucket: Option<String>,
-    key: String,
-    sha256: String,
-    bytes: u64,
-    kind: String,
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct WireManifest {
     schema: u32,
     name: String,
     version: String,
     #[serde(default)]
     published_ms: i64,
-    artifacts: BTreeMap<String, WireArtifact>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    artifacts: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     obs_dims: BTreeMap<String, u32>,
 }
 
 impl CartridgeManifest {
     #[must_use]
     pub fn to_json(&self) -> String {
-        let artifacts = self
+        let j = |v: &str| serde_json::to_string(v).expect("json string");
+        let arts: Vec<_> = self
             .artifacts
             .iter()
-            .map(|(t, a)| {
-                let wa = WireArtifact {
-                    bucket: a.bucket.clone(),
-                    key: a.key.clone(),
-                    sha256: a.sha256.clone(),
-                    bytes: a.bytes,
-                    kind: a.kind.as_str().into(),
-                };
-                (t.clone(), wa)
-            })
+            .map(|(t, a)| format!("{}:{}", j(t), a.to_json()))
             .collect();
-        let w = WireManifest {
-            schema: MANIFEST_SCHEMA,
-            name: self.name.clone(),
-            version: self.version.clone(),
-            published_ms: self.published_ms,
-            artifacts,
-            obs_dims: self.obs_dims.clone(),
+        let obs = if self.obs_dims.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ",\"obs_dims\":{}",
+                serde_json::to_string(&self.obs_dims).expect("obs_dims json")
+            )
         };
-        serde_json::to_string(&w).expect("cartridge manifest json")
+        format!(
+            "{{\"schema\":{MANIFEST_SCHEMA},\"name\":{},\"version\":{},\"published_ms\":{},\"artifacts\":{{{}}}{obs}}}",
+            j(&self.name),
+            j(&self.version),
+            self.published_ms,
+            arts.join(",")
+        )
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
@@ -129,22 +114,13 @@ impl CartridgeManifest {
         }
         validate_library(&w.name).map_err(|e| bad(&e))?;
         let mut artifacts = BTreeMap::new();
-        for (t, a) in w.artifacts {
-            let kind = ArtifactKind::parse(&a.kind)
-                .ok_or_else(|| bad(&format!("{t}: unknown artifact kind `{}`", a.kind)))?;
+        for (t, v) in w.artifacts {
+            let a =
+                ArtifactRef::from_json(&v.to_string()).map_err(|e| bad(&format!("{t}: {e}")))?;
             if !is_sha256_hex(&a.sha256) || a.key != blob_key(&a.sha256) {
                 return Err(bad(&format!("{t}: not a sha256 blob ref")));
             }
-            artifacts.insert(
-                t,
-                ArtifactRef {
-                    bucket: a.bucket,
-                    key: a.key,
-                    sha256: a.sha256,
-                    bytes: a.bytes,
-                    kind,
-                },
-            );
+            artifacts.insert(t, a);
         }
         Ok(Self {
             name: w.name,
@@ -186,19 +162,6 @@ impl CartridgeSource for WattTransport {
                 "cannot write `{key}` directly via presigned reads; use PresignedUploads"
             )),
         }
-    }
-}
-
-pub struct WattSource(WattTransport);
-impl WattSource {
-    #[must_use]
-    pub fn new(cfg: &WattConfig) -> Self {
-        Self(WattTransport::Presigned(cfg.clone()))
-    }
-}
-impl CartridgeSource for WattSource {
-    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        self.0.get_object("", key, true)
     }
 }
 
@@ -318,18 +281,17 @@ fn parse_manifest(key: &str, raw: &[u8]) -> Result<CartridgeManifest, String> {
 pub fn sim_spec() -> Result<ProjectSpec, String> {
     static SPEC: std::sync::OnceLock<Result<ProjectSpec, String>> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
-        let path = std::env::var_os("WATT_SIM_SPEC")
+        let p = std::env::var_os("WATT_SIM_SPEC")
             .filter(|v| !v.is_empty())
             .ok_or("WATT_SIM_SPEC is not set (watt-rl cartridge check / sim set it to the resolved spec)")?;
-        load_sim_spec(Path::new(&path))
+        load_sim_spec(Path::new(&p))
     })
     .clone()
 }
 
-fn load_sim_spec(path: &Path) -> Result<ProjectSpec, String> {
-    let text =
-        fs::read_to_string(path).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", path.display()))?;
-    ProjectSpec::from_json(&text).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", path.display()))
+fn load_sim_spec(p: &Path) -> Result<ProjectSpec, String> {
+    let text = fs::read_to_string(p).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", p.display()))?;
+    ProjectSpec::from_json(&text).map_err(|e| format!("WATT_SIM_SPEC {}: {e}", p.display()))
 }
 
 pub fn fetch_manifest(
@@ -338,14 +300,12 @@ pub fn fetch_manifest(
 ) -> Result<CartridgeManifest, String> {
     validate_library(library)?;
     let key = manifest_key(library);
-    let raw = src.get_object(&key)?.ok_or_else(|| {
-        format!("simulator library `{library}` is not published (no {key}); its CI publishes each build with `watt-rl cartridge publish <lib> --name {library}`")
-    })?;
+    let raw = src.get_object(&key)?.ok_or_else(|| format!("simulator library `{library}` is not published (no {key}); its CI publishes each build with `watt-rl cartridge publish <lib> --name {library}`"))?;
     let m = parse_manifest(&key, &raw)?;
-    if m.name != library {
-        return Err(format!("{key} lists library `{}`", m.name));
-    }
-    Ok(m)
+    let name = m.name.clone();
+    (name == library)
+        .then_some(m)
+        .ok_or_else(|| format!("{key} lists library `{name}`"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,18 +362,10 @@ pub fn resolve_library(
         std::env::consts::DLL_SUFFIX
     );
     let path = cache_root.join(&art.sha256).join(fname);
-    let ok_bytes = |b: &[u8]| b.len() as u64 == art.bytes && sha256_hex(b) == art.sha256;
-    let cached = fs::read(&path).is_ok_and(|b| ok_bytes(&b));
+    let cached =
+        fs::read(&path).is_ok_and(|b| b.len() as u64 == art.bytes && sha256_hex(&b) == art.sha256);
     if !cached {
-        let bytes = src
-            .get_object(&art.key)?
-            .ok_or_else(|| format!("`{library}` {triple}: object {} is missing", art.key))?;
-        if !ok_bytes(&bytes) {
-            return Err(format!(
-                "`{library}` {triple}: {} does not match the manifest (size or sha256)",
-                art.key
-            ));
-        }
+        let bytes = fetch_verified(src, art, &format!("`{library}` {triple}"))?;
         crate::auth::atomic_write_bytes(&path, &bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -482,41 +434,39 @@ pub fn publish(
             .get_object(&key)?
             .map(|raw| parse_manifest(&key, &raw))
             .transpose()?;
-        let mut dropped = Vec::new();
-        let mut m = match existing {
-            Some(m) if version.is_none_or(|v| v == m.version) => m,
-            Some(m) => {
-                dropped = m.artifacts.into_keys().filter(|t| t != triple).collect();
-                CartridgeManifest {
-                    name: m.name,
-                    version: version.unwrap_or_default().into(),
-                    ..Default::default()
-                }
+        let (dropped, mut m) = match existing {
+            Some(m) if version.is_none_or(|v| v == m.version) => (Vec::new(), m),
+            other => {
+                let d = other.map_or_else(Vec::new, |m| {
+                    m.artifacts.into_keys().filter(|t| t != triple).collect()
+                });
+                let ver = version.unwrap_or("0").into();
+                (
+                    d,
+                    CartridgeManifest {
+                        name: name.into(),
+                        version: ver,
+                        ..Default::default()
+                    },
+                )
             }
-            None => CartridgeManifest {
-                name: name.into(),
-                version: version.unwrap_or("0").into(),
-                ..Default::default()
-            },
         };
         m.published_ms = now_ms();
         m.artifacts.insert(triple.into(), artifact.clone());
         m.obs_dims
             .extend(obs_dims.iter().map(|(p, n)| (p.clone(), *n)));
         let json = m.to_json();
-        let manifest = (key.as_str(), json.as_bytes());
-        let batch: &[_] = if attempt == 0 {
-            &[(artifact.key.as_str(), bytes), manifest]
-        } else {
-            &[manifest]
-        };
-        src.put_objects(batch)?;
+        let files = [
+            (artifact.key.as_str(), bytes),
+            (key.as_str(), json.as_bytes()),
+        ];
+        src.put_objects(if attempt == 0 { &files } else { &files[1..] })?;
         let back = fetch_manifest(src, name)?;
         let dims_kept = obs_dims
             .iter()
             .all(|(p, n)| back.obs_dims.get(p) == Some(n));
         if back.version == m.version && back.artifacts.get(triple) == Some(&artifact) && dims_kept {
-            verify_object(src, &artifact)?;
+            fetch_verified(src, &artifact, "read-back")?;
             return Ok(Published {
                 manifest: back,
                 artifact,
@@ -531,22 +481,25 @@ pub fn publish(
     ))
 }
 
-/// Read `art` back and verify its size and sha256.
-fn verify_object(src: &dyn CartridgeSource, art: &ArtifactRef) -> Result<(), String> {
-    let back = src
+fn fetch_verified(
+    src: &dyn CartridgeSource,
+    art: &ArtifactRef,
+    ctx: &str,
+) -> Result<Vec<u8>, String> {
+    let bytes = src
         .get_object(&art.key)?
-        .ok_or_else(|| format!("read-back: {} is missing after upload", art.key))?;
-    let sha = sha256_hex(&back);
-    if back.len() as u64 != art.bytes || sha != art.sha256 {
+        .ok_or_else(|| format!("{ctx}: {} is missing", art.key))?;
+    let sha = sha256_hex(&bytes);
+    if bytes.len() as u64 != art.bytes || sha != art.sha256 {
         return Err(format!(
-            "read-back: {} has sha256 {sha} ({} bytes), uploaded {} ({} bytes)",
+            "{ctx}: {} does not match manifest (sha256 {sha}, {} bytes; expected {}, {} bytes)",
             art.key,
-            back.len(),
+            bytes.len(),
             art.sha256,
             art.bytes
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 #[cfg(test)]
