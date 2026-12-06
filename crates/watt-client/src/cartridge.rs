@@ -189,19 +189,6 @@ impl CartridgeSource for WattTransport {
     }
 }
 
-pub struct WattSource(WattTransport);
-impl WattSource {
-    #[must_use]
-    pub fn new(cfg: &WattConfig) -> Self {
-        Self(WattTransport::Presigned(cfg.clone()))
-    }
-}
-impl CartridgeSource for WattSource {
-    fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        self.0.get_object("", key, true)
-    }
-}
-
 fn uploadable_key(name: &str, key: &str) -> bool {
     key == manifest_key(name) || key.strip_prefix("blobs/sha256/").is_some_and(is_sha256_hex)
 }

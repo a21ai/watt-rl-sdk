@@ -1,8 +1,8 @@
 //! Ampere, the edge agent's Inner Loop on the fleet tape (`docs/WATT_SELF_HOSTING.md` §3).
-//! `action` is Gen 8's head (`agent_policy.bin` WRL6 head `action`, 8 profiles in `PROFILES`
-//! order). Live path: each `AgentStep` logs the applied `profile` with the live model's
-//! `propensity` (its pick and per-profile probabilities ride along as `live_profile`/`p_*`); no
-//! outcome has a live prediction to declare. Simulator: fleet-sim `AgentEnv` (`agent_cabi`).
+//! `action` is the 8-profile decision head in `PROFILES` order. Live path: each `AgentStep` logs
+//! the applied `profile` with the live model's `propensity` (its pick and per-profile
+//! probabilities ride along as `live_profile`/`p_*`); no outcome has a live prediction to declare.
+//! Simulator: fleet-sim `AgentEnv` (`agent_cabi`).
 //!
 //! `.explore(0.05)`: the edge agent's act epsilon, read from the spec (`explore_eps`).
 //! `.text(TEXT_DIM, TEXT_MODEL)`: `JobEnded.text`, the redacted end reason's embedding, and

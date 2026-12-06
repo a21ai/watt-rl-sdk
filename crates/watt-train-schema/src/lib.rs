@@ -22,8 +22,7 @@ use std::fmt::Write as _;
 
 pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue};
 pub use types::{
-    ContinuousHeadSpec, PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec, TrainMode,
-    Wt02Overrides, Wt02TrainConfig, WT02_ALL_STREAMS,
+    PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec, TrainMode, Wt02Overrides, Wt02TrainConfig,
 };
 
 use field::field_table;
@@ -84,21 +83,14 @@ const DELTANET_FIELDS: &[&str] = &[
     "deltanet_heads",
     "moe_experts",
     "moe_top_k",
-    "moe_shared_expert",
     "attn_every",
     "attn_window",
-    "loop_start",
-    "loop_end",
-    "short_conv_k",
-    "ple_vocab",
-    "ple_dim",
-    "mm_patch_dim",
 ];
 
 pub const BACKBONES: &[Backbone] = &[
     Backbone {
         arch: "mingru",
-        reads: &["hidden", "layers", "ssl_weight"],
+        reads: &["hidden", "layers"],
     },
     Backbone {
         arch: "deltanet",
@@ -106,14 +98,7 @@ pub const BACKBONES: &[Backbone] = &[
     },
     Backbone {
         arch: "auto",
-        reads: &[
-            "loop_start",
-            "loop_end",
-            "short_conv_k",
-            "ple_vocab",
-            "ple_dim",
-            "mm_patch_dim",
-        ],
+        reads: &[],
     },
 ];
 
@@ -124,13 +109,7 @@ pub const PPO_CABI_BACKBONES: &[Backbone] = &[
     },
     Backbone {
         arch: "deltanet",
-        reads: &[
-            "deltanet_heads",
-            "moe_experts",
-            "moe_top_k",
-            "moe_shared_expert",
-            "attn_window",
-        ],
+        reads: &["deltanet_heads", "moe_experts", "moe_top_k", "attn_window"],
     },
 ];
 
@@ -154,31 +133,23 @@ pub fn backbone_reads_in(backbones: &[Backbone], arch: Option<&str>, key: &str) 
             .any(|b| b.arch.eq_ignore_ascii_case(arch) && b.reads.contains(&key))
 }
 
-field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, aliases ["act_dims" => "act_dim", "continuous_heads" => "continuous_head"] {
+field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
+    "stream", "obs_dim", "act_dim", "act_dims", "head_names", "head_weights", "schema_hash",
+    "huber_delta", "recency_decay", "quantiles", "ssl_weight", "event_tokens", "ssl_next_event",
+    "loss_weighting", "pos_weight", "continuous_head", "continuous_heads", "moe_shared_expert",
+    "loop_start", "loop_end", "short_conv_k", "ple_vocab", "ple_dim", "mm_patch_dim",
+] {
     datasets_dir: Skip, Some("--datasets");
-    stream: SkipZero, None;
-    obs_dim: Skip, None;
-    act_dim: Skip, None;
-    head_names: Skip, None;
-    head_weights: Skip, None;
-    schema_hash: Skip, None;
     hidden: Skip, Some("--hidden");
     layers: Skip, Some("--layers");
     epochs: Skip, Some("--epochs");
     lr: Skip, Some("--lr");
     weight_decay: Skip, Some("--weight-decay");
     anneal_lr: Skip, Some("--anneal-lr");
-    huber_delta: SkipZero, None;
     batch_size: Skip, Some("--batch-size");
     seq_len: Skip, Some("--seq-len");
     stateful: Skip, Some("--stateful");
-    recency_decay: SkipZero, None;
-    quantiles: Skip, None;
-    ssl_weight: SkipZero, None;
-    event_tokens: Skip, None;
     event_entity: Skip, Some("--event-entity");
-    ssl_next_event: Skip, None;
-    loss_weighting: Skip, None;
     latency_budget_us: Skip, Some("--latency-budget-us");
     val_from_ms: Skip, Some("--val-from-ms");
     spec: Skip, Some("--spec");
@@ -194,16 +165,7 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, aliases ["act_dims" =
     attn_every: SkipZero, Some("--attn-every");
     attn_window: SkipZero, Some("--attn-window");
     group_by_tenant: Skip, Some("--group-by-tenant");
-    pos_weight: Skip, None;
     loops: Loops, Some("--loops");
-    continuous_head: Skip, None;
-    moe_shared_expert: Skip, None;
-    loop_start: Skip, None;
-    loop_end: Skip, None;
-    short_conv_k: SkipZero, None;
-    ple_vocab: SkipZero, None;
-    ple_dim: SkipZero, None;
-    mm_patch_dim: SkipZero, None;
     init_from: Skip, Some("--init-from");
     out: Skip, Some("--out");
     eval_out: Skip, Some("--eval-out");
@@ -211,7 +173,10 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, aliases ["act_dims" =
     candidates: Skip, None;
 });
 
-field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, aliases [] {
+field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, retired [
+    "symlog_critic", "act_spec", "moe_shared_expert", "loop_start", "loop_end",
+    "ple_vocab", "ple_dim", "mm_patch_dim",
+] {
     lib: Plain, Some("--lib");
     prefix: Plain, Some("--prefix");
     rounds: Skip, Some("--rounds");
@@ -226,8 +191,6 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, alias
     kl_coef: SkipZero, Some("--kl-coef");
     anneal_lr: Skip, Some("--anneal-lr");
     anneal_ent_coef: Skip, Some("--anneal-ent-coef");
-    symlog_critic: Skip, None;
-    act_spec: Skip, None;
     critic_warmup_updates: SkipZero, Some("--critic-warmup-updates");
     lib_sig: Skip, Some("--lib-sig");
     lib_pubkey: Skip, Some("--pubkey");
@@ -236,12 +199,6 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, alias
     moe_experts: SkipZero, Some("--moe-experts");
     moe_top_k: SkipZero, Some("--moe-top-k");
     attn_window: SkipZero, Some("--attn-window");
-    moe_shared_expert: Skip, None;
-    loop_start: Skip, None;
-    loop_end: Skip, None;
-    ple_vocab: SkipZero, None;
-    ple_dim: SkipZero, None;
-    mm_patch_dim: SkipZero, None;
     out: Skip, Some("--out");
     eval_out: Skip, Some("--eval-out");
     extra_args: Skip, None;
@@ -354,8 +311,8 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 #[must_use]
 pub fn model_file(candidate: Option<&str>) -> String {
     candidate.map_or_else(
-        || "candidate.wrl6".to_string(),
-        |n| format!("candidate-{n}.wrl6"),
+        || "candidate.safetensors".to_string(),
+        |n| format!("candidate-{n}.safetensors"),
     )
 }
 
@@ -506,7 +463,7 @@ impl TrainJobSpec {
         for (key, val) in fields {
             let err = |m: String| SchemaError::new("job", key, m);
             match key.as_str() {
-                "name" | "vertical_id" => {
+                "name" => {
                     out.name = Option::<String>::parse(val)
                         .map_err(err)?
                         .unwrap_or_default()
@@ -591,7 +548,7 @@ impl TrainJobSpec {
         }
         if c.out.is_some() || c.eval_out.is_some() {
             return Err(err(
-                "out and eval_out are per candidate (candidate-<name>.wrl6, eval-<name>.json); unset them".into(),
+                "out and eval_out are per candidate (candidate-<name>.safetensors, eval-<name>.json); unset them".into(),
             ));
         }
         for (i, o) in c.candidates.iter().enumerate() {
@@ -638,20 +595,10 @@ impl TrainJobSpec {
                 if let Some(c) = &self.wt02 {
                     self.check_candidates(c)?;
                     check_loops("wt02", c.loops)?;
-                    for (f, v) in [
-                        ("weight_decay", c.weight_decay),
-                        ("huber_delta", c.huber_delta),
-                        ("recency_decay", c.recency_decay),
-                        ("ssl_weight", c.ssl_weight),
-                    ] {
-                        check_non_negative("wt02", f, v)?;
-                    }
+                    check_non_negative("wt02", "weight_decay", c.weight_decay)?;
                     check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {
                         c.unread(a)
                     })?;
-                    if c.event_tokens && c.mm_patch_dim.is_some_and(|d| d > 0) {
-                        return fail("wt02", "event_tokens", "cannot be combined with mm_patch_dim yet (both claim the observation tail)");
-                    }
                     c.check_constraints()?;
                     if c.deltanet_heads == Some(0) {
                         return fail("wt02", "deltanet_heads", "must be >= 1");
@@ -715,7 +662,7 @@ impl TrainJobSpec {
             }
         };
         if need_out {
-            args.extend(["--out".to_string(), "candidate.wrl6".to_string()]);
+            args.extend(["--out".to_string(), "candidate.safetensors".to_string()]);
         }
         args.extend(extra.iter().cloned());
         if let Some(gpu) = &self.gpu {
@@ -753,7 +700,7 @@ impl TrainJobSpec {
                 self.ppo_cabi.as_ref().and_then(|c| c.eval_out.clone()),
             ),
         };
-        let mut v = vec![out.unwrap_or_else(|| "candidate.wrl6".to_string())];
+        let mut v = vec![out.unwrap_or_else(|| "candidate.safetensors".to_string())];
         v.extend(eval);
         v
     }

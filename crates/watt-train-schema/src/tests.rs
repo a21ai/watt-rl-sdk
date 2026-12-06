@@ -9,17 +9,11 @@ fn ppo_cfg() -> PpoCabiTrainConfig {
 }
 
 fn wt02_job() -> TrainJobSpec {
-    let mut job = TrainJobSpec::wt02_default("asg-glass", 2);
+    let mut job = TrainJobSpec::wt02_default("asg-glass");
     let c = job.wt02.as_mut().unwrap();
-    c.head_names = Some("buy,price".into());
-    c.continuous_head = ContinuousHeadSpec::Csv("0,1".into());
-    c.pos_weight = Some(vec![2.0, 1.0]);
     c.anneal_lr = true;
     c.seq_len = Some(64);
     c.stateful = true;
-    c.quantiles = Some("0.1,0.5,0.9".into());
-    c.ssl_weight = Some(0.1);
-    c.huber_delta = Some(0.0);
     c.extra_args = vec!["--seed".into(), "7".into()];
     job
 }
@@ -56,14 +50,19 @@ fn absent_keys_stay_unset_so_trainer_defaults_win() {
     let args = job.to_cli_args().unwrap();
     assert_eq!(
         args,
-        ["--datasets", "/datasets/asg", "--out", "candidate.wrl6"]
+        [
+            "--datasets",
+            "/datasets/asg",
+            "--out",
+            "candidate.safetensors"
+        ]
     );
 
     let job = TrainJobSpec::from_json(r#"{"mode":"wt02","wt02":{"datasets_dir":"/d"}}"#).unwrap();
     let c = job.wt02.as_ref().unwrap();
     assert_eq!(
-        (c.hidden, c.lr, c.batch_size, c.loops, c.stream),
-        (None, None, None, None, None)
+        (c.hidden, c.lr, c.batch_size, c.loops),
+        (None, None, None, None)
     );
 }
 
@@ -96,18 +95,37 @@ fn unknown_fields_are_rejected_at_every_level() {
 }
 
 #[test]
-fn mission_control_aliases_and_value_shapes_parse() {
+fn historical_retired_keys_are_ignored_on_parse_and_never_re_emitted() {
     let job = TrainJobSpec::from_json(
-        r#"{"vertical_id":"asg","mode":"wt02","wt02":{"datasets_dir":"/d","act_dims":[3,2],
-            "head_names":["buy","price"],"continuous_heads":true,"pos_weight":[2,1.5]}}"#,
+        r#"{"name":"asg","mode":"wt02","wt02":{"datasets_dir":"/d","stream":1,"obs_dim":128,
+            "act_dims":[3,2],"head_names":["buy","price"],"continuous_heads":true,
+            "pos_weight":[2,1.5],"event_tokens":true,"ssl_next_event":true,"short_conv_k":4,
+            "hidden":128}}"#,
     )
     .unwrap();
     let c = job.wt02.as_ref().unwrap();
     assert_eq!(job.name, "asg");
-    assert_eq!(c.act_dim.as_deref(), Some("3,2"));
-    assert_eq!(c.head_names.as_deref(), Some("buy,price"));
-    assert_eq!(c.continuous_head, ContinuousHeadSpec::All);
-    assert_eq!(c.pos_weight.as_deref(), Some(&[2.0, 1.5][..]));
+    assert_eq!(c.hidden, Some(128));
+    let out = job.to_json();
+    for retired in [
+        "stream",
+        "obs_dim",
+        "act_dim",
+        "head_names",
+        "continuous_head",
+        "pos_weight",
+        "event_tokens",
+        "ssl_next_event",
+        "short_conv_k",
+    ] {
+        assert!(!out.contains(retired), "retired `{retired}` leaked: {out}");
+    }
+    let ppo = TrainJobSpec::from_json(
+        r#"{"name":"s","mode":"ppo-cabi","ppo_cabi":{"lib":"a","prefix":"b","symlog_critic":true,"ple_vocab":64}}"#,
+    )
+    .unwrap();
+    assert_eq!(ppo.ppo_cabi.as_ref().unwrap().lib, "a");
+    assert!(!ppo.to_json().contains("symlog_critic"));
 }
 
 #[test]
@@ -125,32 +143,10 @@ fn cli_args_match_mission_control_mapping() {
         "--seq-len 64",
         "--stateful",
         "--loops 1",
-        "--out candidate.wrl6",
+        "--out candidate.safetensors",
         "--eval-out eval.json",
     ] {
         assert!(joined.contains(expect), "missing `{expect}` in `{joined}`");
-    }
-    for retired in [
-        "--stream",
-        "--obs-dim",
-        "--act-dim",
-        "--head-names",
-        "--head-weights",
-        "--schema-hash",
-        "--huber-delta",
-        "--recency-decay",
-        "--quantiles",
-        "--ssl-weight",
-        "--event-tokens",
-        "--ssl-next-event",
-        "--loss-weighting",
-        "--pos-weight",
-        "--continuous-head",
-    ] {
-        assert!(
-            !joined.contains(retired),
-            "retired flag `{retired}` leaked into `{joined}`"
-        );
     }
     assert!(
         joined.ends_with("--seed 7 --device gpu"),
@@ -171,20 +167,12 @@ fn cli_args_match_mission_control_mapping() {
         joined.contains("--pubkey pk"),
         "lib_pubkey maps to --pubkey: {joined}"
     );
-    assert!(joined.contains("--out candidate.wrl6"));
+    assert!(joined.contains("--out candidate.safetensors"));
 }
 
 #[test]
 fn cli_flags_parse_back_through_the_same_table() {
-    let mut src = wt02_job();
-    let c = src.wt02.as_mut().unwrap();
-    // Clear retired non-CLI legacy fields so only active CLI flags are compared.
-    c.stream = None;
-    c.continuous_head = ContinuousHeadSpec::None;
-    c.head_names = None;
-    c.pos_weight = None;
-    c.quantiles = None;
-    c.ssl_weight = None;
+    let src = wt02_job();
     let c = src.wt02.as_ref().unwrap();
     let mut args = Vec::new();
     c.push_cli_args(&mut args);
@@ -198,80 +186,7 @@ fn cli_flags_parse_back_through_the_same_table() {
         i += used;
     }
     back.extra_args.clone_from(&c.extra_args);
-    back.huber_delta = c.huber_delta; // retired non-CLI field
     assert_eq!(&back, c);
-}
-
-#[test]
-fn validate_omits_retired_flags_watt_train_removed() {
-    // Retired non-`--spec` and deleted frontier flags still parse in historical job_spec JSON,
-    // but `to_cli_args()` never emits them to `watt-train`.
-    let mut job = wt02_job();
-    let c = job.wt02.as_mut().unwrap();
-    c.arch = Some("deltanet".into());
-    c.ssl_weight = None;
-    c.obs_dim = Some(128);
-    c.act_dim = Some("4".into());
-    c.schema_hash = Some("0x1234".into());
-    c.head_weights = Some("1.0".into());
-    c.short_conv_k = Some(4);
-    c.moe_shared_expert = Some(true);
-    c.loop_start = Some(1);
-    c.loop_end = Some(2);
-    c.ple_vocab = Some(64);
-    c.ple_dim = Some(16);
-    c.mm_patch_dim = Some(32);
-    let args = job.to_cli_args().unwrap().join(" ");
-    for retired in [
-        "--obs-dim",
-        "--act-dim",
-        "--schema-hash",
-        "--head-weights",
-        "--short-conv-k",
-        "--moe-shared-expert",
-        "--loop-start",
-        "--loop-end",
-        "--ple-vocab",
-        "--ple-dim",
-        "--mm-patch-dim",
-    ] {
-        assert!(
-            !args.contains(retired),
-            "retired flag `{retired}` leaked into `{args}`"
-        );
-    }
-
-    let ppo = TrainJobSpec::ppo_cabi(
-        "s",
-        PpoCabiTrainConfig {
-            arch: Some("deltanet".into()),
-            symlog_critic: true,
-            act_spec: Some("2,2".into()),
-            moe_shared_expert: Some(true),
-            loop_start: Some(1),
-            loop_end: Some(2),
-            ple_vocab: Some(64),
-            ple_dim: Some(16),
-            mm_patch_dim: Some(32),
-            ..ppo_cfg()
-        },
-    );
-    let ppo_args = ppo.to_cli_args().unwrap().join(" ");
-    for retired in [
-        "--symlog-critic",
-        "--act-spec",
-        "--moe-shared-expert",
-        "--loop-start",
-        "--loop-end",
-        "--ple-vocab",
-        "--ple-dim",
-        "--mm-patch-dim",
-    ] {
-        assert!(
-            !ppo_args.contains(retired),
-            "retired ppo-cabi flag `{retired}` leaked into `{ppo_args}`"
-        );
-    }
 }
 
 #[test]
@@ -329,7 +244,7 @@ fn gpu_is_optional_and_drives_device() {
     assert_eq!(job.gpu, None);
     assert!(!job.to_json().contains("\"gpu\""));
     assert!(!job.to_cli_args().unwrap().contains(&"--device".to_string()));
-    assert_eq!(job.artifacts(), ["candidate.wrl6"]);
+    assert_eq!(job.artifacts(), ["candidate.safetensors"]);
 
     let job = TrainJobSpec::from_json(
         r#"{"mode":"wt02","dataset_manifest_url":"r2://asg/manifest.json","gpu":{"backend":"CUDA","min_vram_gb":8}}"#,
@@ -341,7 +256,10 @@ fn gpu_is_optional_and_drives_device() {
     explicit.wt02.as_mut().unwrap().extra_args = vec!["--device=cpu".into()];
     let args = explicit.to_cli_args().unwrap();
     assert_eq!(args.iter().filter(|a| a.starts_with("--device")).count(), 1);
-    assert_eq!(wt02_job().artifacts(), ["candidate.wrl6", "eval.json"]);
+    assert_eq!(
+        wt02_job().artifacts(),
+        ["candidate.safetensors", "eval.json"]
+    );
 }
 
 mod control_plane {
@@ -650,13 +568,13 @@ mod control_plane {
             champ
         );
         let mut local = champ.clone();
-        local.artifact.as_mut().unwrap().key = "/Users/x/candidate.wrl6".into();
+        local.artifact.as_mut().unwrap().key = "/Users/x/candidate.safetensors".into();
         assert_eq!(local.validate().unwrap_err().field, "key");
     }
 
     #[test]
     fn train_jobs_carry_a_validated_capability_manifest() {
-        let mut job = crate::TrainJobSpec::wt02_default("asg-glass", 1);
+        let mut job = crate::TrainJobSpec::wt02_default("asg-glass");
         job.capability_manifest = Some(manifest());
         let back = crate::TrainJobSpec::from_json(&job.to_json()).unwrap();
         assert_eq!(back.capability_manifest, job.capability_manifest);
@@ -751,13 +669,10 @@ mod r2_truth {
 #[test]
 fn bitter_lesson_fields_follow_what_watt_train_trains() {
     let mut job = wt02_job();
-    // watt-train trains event tokens by default (no `--event-tokens` flag) and the derived
-    // backbone (`--arch auto`).
+    // watt-train trains event tokens by default and derives the backbone under `--arch auto`.
     let c = job.wt02.as_mut().unwrap();
-    c.event_tokens = true;
     c.arch = Some("auto".into());
-    // `auto`'s recipe sets its width and depth; `ssl_weight` is MinGRU-only (`BACKBONES`).
-    (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
+    (c.hidden, c.layers) = (None, None);
     c.latency_budget_us = Some(500);
     c.event_entity = Some(true);
     let args = job.to_cli_args().unwrap().join(" ");
@@ -765,14 +680,7 @@ fn bitter_lesson_fields_follow_what_watt_train_trains() {
         assert!(args.contains(flag), "missing `{flag}` in `{args}`");
     }
     assert!(!args.contains("--event-tokens"), "always on in watt-train");
-    // SSL next-event still parses in historical specs without emitting a dead flag.
-    job.wt02.as_mut().unwrap().ssl_next_event = true;
     job.validate().unwrap();
-    // Event tokens and the multimodal tail are exclusive.
-    let mut mm = wt02_job();
-    mm.wt02.as_mut().unwrap().event_tokens = true;
-    mm.wt02.as_mut().unwrap().mm_patch_dim = Some(32);
-    assert_eq!(mm.validate().unwrap_err().field, "event_tokens");
 }
 
 mod meta_optimizer {
@@ -783,7 +691,7 @@ mod meta_optimizer {
         // Wide models won twice; narrow ones never did.
         let wide = features_from_job(
             &{
-                let mut j = crate::TrainJobSpec::wt02_default("asg-glass", 1);
+                let mut j = crate::TrainJobSpec::wt02_default("asg-glass");
                 j.wt02.as_mut().unwrap().hidden = Some(384);
                 j
             },
@@ -914,7 +822,7 @@ mod meta_optimizer {
     }
 
     fn ranked_feature() -> ConfigFeatures {
-        features_from_job(&crate::TrainJobSpec::wt02_default("p", 1), Some(1_000_000))
+        features_from_job(&crate::TrainJobSpec::wt02_default("p"), Some(1_000_000))
     }
 }
 
@@ -970,7 +878,9 @@ mod plan {
     fn no_student_when_the_teacher_is_on_another_event_schema() {
         let d = dataset();
         let base = base_job(&d, Some(50_000));
-        let fresh = base.wt02.as_ref().unwrap().schema_hash.clone().unwrap();
+        let fresh = u64::from_str_radix(d.schema_hash.trim_start_matches("0x"), 16)
+            .unwrap()
+            .to_string();
         let students = |hash: Option<&str>| {
             plan_with(
                 &base,
@@ -1032,7 +942,7 @@ mod plan {
             &[],
             Some(&d),
             PlanInputs {
-                teacher_checkpoint: Some("r2://bucket/teacher.wrl6"),
+                teacher_checkpoint: Some("r2://bucket/teacher.safetensors"),
                 ..PlanInputs::default()
             },
         );
@@ -1192,22 +1102,15 @@ mod plan {
         let d = dataset();
         let mut old = base_job(&d, Some(50_000));
         if let Some(c) = old.wt02.as_mut() {
-            c.obs_dim = Some(23);
-            c.head_names = Some("a,b,c".into());
-            c.schema_hash = Some("1".into());
+            c.val_from_ms = Some(1);
             c.spec = Some("r2://old-spec".into());
         }
         let fresh = base_job(&d, Some(50_000)).wt02.unwrap();
         for p in plan(&old, &[], Some(&d)) {
             let c = p.job.wt02.as_ref().unwrap();
             assert_eq!(
-                (&c.obs_dim, &c.head_names, &c.schema_hash, &c.spec),
-                (
-                    &fresh.obs_dim,
-                    &fresh.head_names,
-                    &fresh.schema_hash,
-                    &fresh.spec
-                ),
+                (&c.val_from_ms, &c.spec),
+                (&fresh.val_from_ms, &fresh.spec),
                 "{}: the dataset's schema, not the incumbent's",
                 p.job.name
             );
@@ -1300,11 +1203,6 @@ mod plan {
             (p.mode.as_str(), p.hidden, p.loops),
             ("ppo_cabi", Some(384), Some(2))
         );
-        let w = lab("wrl6_multihead (ClipWorldModel 128-dim, schema 0x63a8, MinGRU H=128 L=2)");
-        assert_eq!(
-            (w.arch.as_deref(), w.hidden, w.layers),
-            (Some("mingru"), Some(128), Some(2))
-        );
         let d = lab("deltanet-h256-l2-dh4-obs204");
         assert_eq!(
             (d.arch.as_deref(), d.hidden, d.layers),
@@ -1336,13 +1234,6 @@ mod plan {
             (c.hidden, c.layers, c.deltanet_heads, c.epochs),
             (Some(224), Some(4), Some(7), Some(14))
         );
-        assert_eq!(
-            c.head_names.as_deref(),
-            Some("alert,intro,missed_call,spam")
-        );
-        assert_eq!(c.act_dim.as_deref(), Some("2,2,2,2"));
-        assert!(c.event_tokens);
-        assert!(c.ssl_next_event);
         assert_eq!(
             job.dataset_manifest_url.as_deref(),
             Some(dataset().manifest_url.as_str())
@@ -1472,7 +1363,7 @@ mod plan {
 
     /// watt-meta-like: 250 records, 50 ms budget, a MinGRU champion with a checkpoint. The sweep
     /// runs the top candidate plus one job each for distill, MoE and larger, all valid.
-    pub(super) const WATT_META_CKPT: &str = "r2://watt-meta/runs/g3/candidate.wrl6";
+    pub(super) const WATT_META_CKPT: &str = "r2://watt-meta/runs/g3/candidate.safetensors";
 
     /// The watt-meta-like dataset, MinGRU incumbent and its plan (with a teacher checkpoint).
     pub(super) fn watt_meta() -> (DatasetEvent, crate::TrainJobSpec, Vec<PlannedJob>) {
@@ -1972,7 +1863,7 @@ mod packed {
     }
 
     fn two() -> TrainJobSpec {
-        let mut job = TrainJobSpec::wt02_default("p", WT02_ALL_STREAMS);
+        let mut job = TrainJobSpec::wt02_default("p");
         job.artifact_paths.clear();
         let c = job.wt02.as_mut().unwrap();
         (c.out, c.eval_out) = (None, None);
@@ -2026,7 +1917,10 @@ mod packed {
         assert_eq!((b.arch.as_deref(), b.moe_experts), (Some("deltanet"), None));
         assert_eq!(
             (b.out.as_deref(), b.eval_out.as_deref()),
-            (Some("candidate-c13-moe.wrl6"), Some("eval-c13-moe.json"))
+            (
+                Some("candidate-c13-moe.safetensors"),
+                Some("eval-c13-moe.json")
+            )
         );
         assert!(b.candidates.is_empty());
         for c in &cs {
@@ -2036,15 +1930,15 @@ mod packed {
         assert_eq!(
             job.artifacts(),
             [
-                "candidate-c0.wrl6",
+                "candidate-c0.safetensors",
                 "eval-c0.json",
-                "candidate-c13-moe.wrl6",
+                "candidate-c13-moe.safetensors",
                 "eval-c13-moe.json"
             ]
         );
         assert_eq!(
             (model_file(None), eval_file(None)),
-            ("candidate.wrl6".into(), "eval.json".into())
+            ("candidate.safetensors".into(), "eval.json".into())
         );
         assert_eq!(
             (job_eval_file("c0"), disagreements_file("c0")),
@@ -2076,7 +1970,7 @@ mod packed {
             assert!(err(&j).contains("must be [A-Za-z0-9_-]{1,64}"), "{bad}");
         }
         let mut j = two();
-        j.wt02.as_mut().unwrap().out = Some("candidate.wrl6".into());
+        j.wt02.as_mut().unwrap().out = Some("candidate.safetensors".into());
         assert!(err(&j).contains("per candidate"));
         let mut j = two();
         j.wt02.as_mut().unwrap().candidates[1].arch = Some("lstm".into());
@@ -2102,7 +1996,7 @@ mod packed {
     #[test]
     fn unpacked_objects_are_byte_identical() {
         assert_eq!(
-            TrainJobSpec::wt02_default("p", 1).to_json(),
+            TrainJobSpec::wt02_default("p").to_json(),
             GOLDEN_WT02_DEFAULT
         );
         assert_eq!(
@@ -2266,7 +2160,7 @@ mod packed {
         ppo.job.mode = TrainMode::PpoCabi;
         assert!(pack(&[picked[0], &ppo]).is_none());
         let mut heads = picked[1].clone();
-        heads.job.wt02.as_mut().unwrap().head_weights = Some("1,2,1,1".into());
+        heads.job.wt02.as_mut().unwrap().weight_decay = Some(0.01);
         assert!(pack(&[picked[0], &heads]).is_none());
         let mut other = picked[1].clone();
         other.job.dataset_manifest_url = Some("r2://x/manifest.json".into());
@@ -2274,8 +2168,8 @@ mod packed {
     }
 
     /// `to_json` at 2d891b1, before `wt02.candidates` existed.
-    const GOLDEN_WT02_DEFAULT: &str = r#"{"name":"p","mode":"wt02","dataset_manifest_url":"r2://p/manifest.json","wt02":{"datasets_dir":"/datasets/p","stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
-    const GOLDEN_BASE_JOB: &str = r#"{"name":"asg-glass-0123456789abcdef","mode":"wt02","dataset_manifest_url":"r2://asg-glass/datasets/0123456789abcdef/manifest.json","wt02":{"obs_dim":204,"act_dim":"2,2,2,2","head_names":"alert,intro,missed_call,spam","schema_hash":"255","hidden":224,"layers":4,"epochs":14,"lr":0.0018,"batch_size":256,"event_tokens":true,"ssl_next_event":true,"loss_weighting":"uncertainty","latency_budget_us":50000,"val_from_ms":5,"spec":"r2://blobs/sha256/spec","arch":"deltanet","deltanet_heads":7,"attn_every":4,"attn_window":64,"group_by_tenant":true,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"},"artifact_paths":["candidate.wrl6","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
+    const GOLDEN_WT02_DEFAULT: &str = r#"{"name":"p","mode":"wt02","dataset_manifest_url":"r2://p/manifest.json","wt02":{"datasets_dir":"/datasets/p","hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.safetensors","eval_out":"eval.json"},"artifact_paths":["candidate.safetensors","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
+    const GOLDEN_BASE_JOB: &str = r#"{"name":"asg-glass-0123456789abcdef","mode":"wt02","dataset_manifest_url":"r2://asg-glass/datasets/0123456789abcdef/manifest.json","wt02":{"hidden":224,"layers":4,"epochs":14,"lr":0.0018,"batch_size":256,"latency_budget_us":50000,"val_from_ms":5,"spec":"r2://blobs/sha256/spec","arch":"deltanet","deltanet_heads":7,"attn_every":4,"attn_window":64,"group_by_tenant":true,"loops":1,"out":"candidate.safetensors","eval_out":"eval.json"},"artifact_paths":["candidate.safetensors","eval.json"],"gpu":{"backend":"any","min_vram_gb":1},"timeout_secs":1800}"#;
 }
 
 /// Presigned R2 URLs in failed reasons lose their query; bare signature values are masked.
@@ -2468,7 +2362,7 @@ fn empty_configs_and_job_constructors_pin_their_json() {
     assert_eq!(Wt02TrainConfig::empty().to_json(), "{}");
     assert_eq!(
         Wt02TrainConfig::default().to_json(),
-        r#"{"stream":1,"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.wrl6","eval_out":"eval.json"}"#
+        r#"{"hidden":64,"layers":2,"epochs":12,"lr":0.0003,"batch_size":256,"loops":1,"out":"candidate.safetensors","eval_out":"eval.json"}"#
     );
     assert_eq!(PpoCabiTrainConfig::empty(), PpoCabiTrainConfig::default());
     let ppo = TrainJobSpec::ppo_cabi("n", PpoCabiTrainConfig::empty());
@@ -2548,7 +2442,6 @@ mod canonical {
                 (c.moe_experts, c.moe_top_k, c.attn_every, c.attn_window) =
                     (Some(4), Some(2), Some(2), Some(64));
                 (c.hidden, c.layers, c.deltanet_heads) = (Some(128), Some(3), Some(2));
-                c.ssl_weight = Some(0.1);
                 c.loops = loops;
                 out.push(j.clone());
                 // And trained in the simulator (sim needs MinGRU).
@@ -2566,14 +2459,13 @@ mod canonical {
     fn backbones_follow_train_wt02() {
         let reads = |arch: Option<&str>, key| backbone_reads(arch, key);
         for arch in [None, Some(""), Some(" "), Some("mingru"), Some("MinGRU")] {
-            for key in ["hidden", "layers", "ssl_weight"] {
+            for key in ["hidden", "layers"] {
                 assert!(reads(arch, key), "{arch:?} reads {key}");
             }
             for key in ["deltanet_heads", "moe_experts", "attn_every"] {
                 assert!(!reads(arch, key), "{arch:?} drops {key}");
             }
         }
-        assert!(reads(Some("auto"), "loop_start"), "auto reads loop_start");
         for key in [
             "hidden",
             "layers",
@@ -2582,23 +2474,20 @@ mod canonical {
             "moe_top_k",
             "attn_every",
             "attn_window",
-            "ssl_weight",
         ] {
             assert!(!reads(Some("auto"), key), "auto drops {key}");
         }
         for key in ["hidden", "layers", "deltanet_heads", "moe_experts"] {
             assert!(reads(Some("deltanet"), key), "deltanet reads {key}");
         }
-        assert!(!reads(Some("deltanet"), "ssl_weight"));
         // Fields no backbone lists are read by all.
         assert!(reads(Some("auto"), "epochs") && reads(None, "lr"));
 
         // The canonicaliser renders exactly that.
         let base = || {
-            let mut j = TrainJobSpec::wt02_default("p", 0);
+            let mut j = TrainJobSpec::wt02_default("p");
             let c = j.wt02.as_mut().unwrap();
-            (c.hidden, c.layers, c.ssl_weight, c.deltanet_heads) =
-                (Some(128), Some(3), Some(0.1), Some(2));
+            (c.hidden, c.layers, c.deltanet_heads) = (Some(128), Some(3), Some(2));
             c.loops = Some(2);
             c.moe_experts = Some(4);
             j
@@ -2611,35 +2500,26 @@ mod canonical {
             j.wt02.unwrap()
         };
         let u = canon(None);
-        assert_eq!(
-            (u.hidden, u.layers, u.ssl_weight),
-            (Some(128), Some(3), Some(0.1))
-        );
+        assert_eq!((u.hidden, u.layers), (Some(128), Some(3)));
         assert_eq!((u.deltanet_heads, u.moe_experts), (None, None));
         let a = canon(Some("auto"));
         assert_eq!((a.hidden, a.layers, a.deltanet_heads), (None, None, None));
-        assert_eq!(
-            (a.moe_experts, a.attn_every, a.ssl_weight),
-            (None, None, None)
-        );
+        assert_eq!((a.moe_experts, a.attn_every), (None, None));
         let d = canon(Some("deltanet"));
-        assert_eq!(
-            (d.hidden, d.deltanet_heads, d.ssl_weight),
-            (Some(128), Some(2), None)
-        );
+        assert_eq!((d.hidden, d.deltanet_heads), (Some(128), Some(2)));
 
         // A stated arch with a field it does not read is refused.
         for (arch, key) in [
-            ("deltanet", "ssl_weight"),
+            ("mingru", "deltanet_heads"),
             ("auto", "hidden"),
             ("auto", "layers"),
         ] {
-            let mut j = TrainJobSpec::wt02_default("p", 0);
+            let mut j = TrainJobSpec::wt02_default("p");
             let c = j.wt02.as_mut().unwrap();
-            (c.hidden, c.layers, c.ssl_weight) = (None, None, None);
+            (c.hidden, c.layers, c.deltanet_heads) = (None, None, None);
             c.arch = Some(arch.into());
             match key {
-                "ssl_weight" => c.ssl_weight = Some(0.1),
+                "deltanet_heads" => c.deltanet_heads = Some(2),
                 "hidden" => c.hidden = Some(128),
                 _ => c.layers = Some(3),
             }
@@ -2653,19 +2533,16 @@ mod canonical {
     #[test]
     fn sim_requires_mingru() {
         for arch in ["deltanet", "auto"] {
-            let mut hand = TrainJobSpec::wt02_default("p", 0);
+            let mut hand = TrainJobSpec::wt02_default("p");
             let c = hand.wt02.as_mut().unwrap();
-            (c.arch, c.hidden, c.layers, c.ssl_weight) = (Some(arch.into()), None, None, None);
-            (c.sim, c.loop_start) = (Some(true), Some(1));
+            (c.arch, c.hidden, c.layers) = (Some(arch.into()), None, None);
+            c.sim = Some(true);
             assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
             let mut j = hand.clone();
             canonicalise(&mut j, false, Available { simulator: true });
             assert_reads_only(&j);
             let c = j.wt02.as_ref().unwrap();
-            assert_eq!(
-                (c.arch.as_deref(), c.sim, c.loop_start),
-                (Some("mingru"), Some(true), None)
-            );
+            assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
             let mut j = hand.clone();
             canonicalise(&mut j, true, Available { simulator: true });
             assert_reads_only(&j);
@@ -2721,7 +2598,7 @@ mod canonical {
         let d = dataset();
         let mut inc = base_job(&d, Some(50_000));
         let c = inc.wt02.as_mut().unwrap();
-        (c.arch, c.hidden, c.layers, c.ssl_weight) = (Some("auto".into()), None, None, None);
+        (c.arch, c.hidden, c.layers) = (Some("auto".into()), None, None);
         let a = features_from_job(&inc, Some(d.n_records));
         let mut b = a.clone();
         (b.hidden, b.layers) = (Some(512), Some(6));

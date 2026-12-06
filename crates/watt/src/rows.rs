@@ -7,6 +7,46 @@ pub use watt_client::rows::{
     sync_rows_with_stored_spec_overlays, OverlayStats,
 };
 
+/// Project `main` for spec-driven JSONL row projects (`--local`, `--sync`, `--print-spec`).
+///
+/// # Errors
+/// Invalid arguments, missing `$env_var`, or local build / sync failure.
+pub fn main(spec: &crate::ProjectSpec, env_var: &str) -> Result<(), String> {
+    use std::path::{Path, PathBuf};
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let paths = |xs: &[String]| xs.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let usage = format!("usage: --local <rows.jsonl|dir>.. <out_dir> | --sync [<rows.jsonl|dir>..] (default ${env_var}) | --print-spec");
+    let line = match (
+        args.first().map(String::as_str),
+        args.get(1..).unwrap_or_default(),
+    ) {
+        (Some("--print-spec"), []) => spec.to_json(),
+        (Some("--local"), [rows @ .., dir]) if !rows.is_empty() => {
+            let (spec, tape) = build_rows_local(spec, &paths(rows), Path::new(dir))?;
+            let spec_path = Path::new(dir).join("spec.json");
+            std::fs::write(&spec_path, spec.to_json())
+                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+            format!("{} records, spec {}", tape.n_records(), spec.version_id())
+        }
+        (None | Some("--sync"), rows) => {
+            let rows = if rows.is_empty() {
+                std::env::var(env_var)
+                    .map_err(|_| format!("no rows: pass paths or set ${env_var}\n{usage}"))?
+                    .split(':')
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            } else {
+                paths(rows)
+            };
+            format!("dataset {}", sync_rows(spec, &rows)?.dataset.version_id)
+        }
+        _ => return Err(usage),
+    };
+    println!("{line}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

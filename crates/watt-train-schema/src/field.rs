@@ -2,8 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::json::{push_esc, push_str, Value};
-use crate::types::ContinuousHeadSpec;
+use crate::json::{push_str, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Emit {
@@ -17,7 +16,6 @@ pub enum Emit {
 pub enum Arity {
     Flag,
     Value,
-    OptionalValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,26 +178,6 @@ impl FieldValue for bool {
     }
 }
 
-fn csv_of(items: &[Value]) -> Result<String, String> {
-    let mut out = String::new();
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match item {
-            Value::Str(s) => out.push_str(s.trim()),
-            Value::Num(n) => out.push_str(n),
-            other => {
-                return Err(format!(
-                    "array items must be strings or numbers, got {}",
-                    other.kind()
-                ))
-            }
-        }
-    }
-    Ok(out)
-}
-
 impl FieldValue for String {
     fn is_set(&self) -> bool {
         !self.trim().is_empty()
@@ -210,8 +188,6 @@ impl FieldValue for String {
     fn parse(v: &Value) -> Result<Self, String> {
         match v {
             Value::Str(s) => Ok(s.clone()),
-            Value::Num(n) => Ok(n.clone()),
-            Value::Arr(items) => csv_of(items),
             other => Err(format!("expected string, got {}", other.kind())),
         }
     }
@@ -265,41 +241,6 @@ impl FieldValue for Vec<String> {
     }
 }
 
-impl FieldValue for Vec<f32> {
-    fn is_set(&self) -> bool {
-        !self.is_empty()
-    }
-    fn write(&self, _: Emit, out: &mut String) {
-        write_array(self, out, |&v, o| {
-            let _ = write!(o, "{}", if v.is_finite() { v } else { 1.0 });
-        });
-    }
-    fn parse(v: &Value) -> Result<Self, String> {
-        match v {
-            Value::Arr(items) => items.iter().map(f32::parse).collect(),
-            Value::Num(_) => Ok(vec![f32::parse(v)?]),
-            Value::Str(s) => Self::parse_cli(Some(s)),
-            other => Err(format!("expected number array, got {}", other.kind())),
-        }
-    }
-    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
-        need_value(s)?
-            .split(',')
-            .map(|p| f32::parse_cli(Some(p.trim())))
-            .collect()
-    }
-    fn cli(&self, _: Emit) -> CliArg {
-        if self.is_empty() {
-            return CliArg::Skip;
-        }
-        let s: Vec<String> = self
-            .iter()
-            .map(|&v| if v.is_finite() { v } else { 1.0 }.to_string())
-            .collect();
-        CliArg::Value(s.join(","))
-    }
-}
-
 impl FieldValue for Vec<f64> {
     fn absent() -> Option<Self> {
         Some(Self::new())
@@ -335,56 +276,6 @@ impl FieldValue for Vec<f64> {
                     .collect::<Vec<_>>()
                     .join(","),
             )
-        }
-    }
-}
-
-impl FieldValue for ContinuousHeadSpec {
-    const ARITY: Arity = Arity::OptionalValue;
-    fn is_set(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::All => true,
-            Self::Csv(s) => !s.trim().is_empty(),
-        }
-    }
-    fn write(&self, _: Emit, out: &mut String) {
-        match self {
-            Self::None => out.push_str("false"),
-            Self::All => out.push_str("true"),
-            Self::Csv(csv) => {
-                out.push('"');
-                push_esc(out, csv);
-                out.push('"');
-            }
-        }
-    }
-    fn parse(v: &Value) -> Result<Self, String> {
-        match v {
-            Value::Null | Value::Bool(false) => Ok(Self::None),
-            Value::Bool(true) => Ok(Self::All),
-            Value::Str(s) if s.trim().is_empty() => Ok(Self::None),
-            Value::Str(s) if s.trim() == "all" => Ok(Self::All),
-            Value::Str(s) => Ok(Self::Csv(s.trim().to_string())),
-            Value::Arr(items) if items.is_empty() => Ok(Self::None),
-            Value::Arr(items) => Ok(Self::Csv(csv_of(items)?)),
-            other => Err(format!(
-                "expected bool, string or array, got {}",
-                other.kind()
-            )),
-        }
-    }
-    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
-        Ok(match s {
-            None | Some("all") => Self::All,
-            Some(csv) => Self::Csv(csv.to_string()),
-        })
-    }
-    fn cli(&self, _: Emit) -> CliArg {
-        match self {
-            Self::None => CliArg::Skip,
-            Self::All => CliArg::Value("all".to_string()),
-            Self::Csv(csv) => CliArg::Value(csv.trim().to_string()),
         }
     }
 }
@@ -425,7 +316,7 @@ impl<T: FieldValue> FieldValue for Option<T> {
 
 macro_rules! field_table {
     (
-        $ty:ident, $ctx:literal, backbones $backbones:expr, aliases [$($alias:literal => $canon:literal),* $(,)?] {
+        $ty:ident, $ctx:literal, backbones $backbones:expr, retired [$($retired:literal),* $(,)?] {
             $($field:ident : $emit:ident, $cli:expr;)*
         }
     ) => {
@@ -470,11 +361,12 @@ macro_rules! field_table {
                 };
                 let mut out = Self::empty();
                 for (key, val) in fields {
-                    match match key.as_str() { $($alias => $canon,)* k => k } {
+                    match key.as_str() {
                         $(stringify!($field) => {
                             out.$field = $crate::field::FieldValue::parse(val)
                                 .map_err(|m| $crate::SchemaError::new($ctx, stringify!($field), m))?;
                         })*
+                        $($retired => {})*
                         _ => return Err($crate::SchemaError::unknown($ctx, key)),
                     }
                 }
@@ -546,10 +438,6 @@ pub fn cli_value<'a, T: FieldValue>(_: &T, next: Option<&'a str>) -> (Option<&'a
     match T::ARITY {
         Arity::Flag => (None, 1),
         Arity::Value => (next, if next.is_some() { 2 } else { 1 }),
-        Arity::OptionalValue => match next {
-            Some(v) if !v.starts_with('-') => (Some(v), 2),
-            _ => (None, 1),
-        },
     }
 }
 

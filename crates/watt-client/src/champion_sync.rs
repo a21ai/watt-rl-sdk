@@ -36,7 +36,7 @@ impl ChampionStore {
     }
     #[must_use]
     pub fn champion_path(&self) -> PathBuf {
-        self.dir.join("champion.wrl6")
+        self.dir.join("champion.safetensors")
     }
     #[must_use]
     pub fn manifest_path(&self) -> PathBuf {

@@ -177,7 +177,7 @@ mod tests {
     }
 
     fn base_job() -> TrainJobSpec {
-        let mut j = TrainJobSpec::wt02_default("p", 0);
+        let mut j = TrainJobSpec::wt02_default("p");
         if let Some(w) = j.wt02.as_mut() {
             (w.arch, w.hidden, w.layers) = (Some("mingru".into()), Some(128), Some(4));
         }

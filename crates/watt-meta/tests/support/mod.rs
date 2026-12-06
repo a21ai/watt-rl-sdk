@@ -18,7 +18,7 @@ pub fn synthetic() -> Vec<LedgerRow> {
             };
             let verdict = if d % 9 == 8 { Verdict::Failed } else { verdict };
             hidden = next_hidden.clamp(32, 512);
-            let mut job = TrainJobSpec::wt02_default(project, 0);
+            let mut job = TrainJobSpec::wt02_default(project);
             if let Some(w) = job.wt02.as_mut() {
                 w.hidden = Some(hidden);
                 w.layers = Some(4);

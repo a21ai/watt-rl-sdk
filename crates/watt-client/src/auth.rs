@@ -117,7 +117,6 @@ impl WattConfig {
                 format!("WATT_API_KEY / WATT_API_KEY_FILE not set and ~/.config/watt/{key_file} not found")
             })?;
         let base_url = env_var("WATT_BASE_URL")
-            .or_else(|| env_var("WATT_MISSION_CONTROL_URL"))
             .map(|s| normalize_base_url(&s))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
