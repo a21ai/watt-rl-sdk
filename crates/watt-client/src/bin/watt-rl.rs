@@ -21,7 +21,7 @@ use watt_rl_sdk::schema::spec::{
 use watt_rl_sdk::schema::view::{project_view, AbReadout, ProjectView};
 use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
 use watt_rl_sdk::wire::{
-    parse_ledger_rows, redact_reason, ArtifactRef, Direction, EloHistory, LedgerRow,
+    parse_ledger_rows, redact_reason, ArtifactRef, Direction, EloHistory, LedgerRow, ReasonClass,
     RollbackRequest, Verdict,
 };
 
@@ -37,8 +37,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("status", "<project> [--model M]", "live view plus ProjectView (--json view), A/B readout, planner gate, and act support"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs"),
     ("elo", "<project> [--model M]", "chain-linked Elo history per generation"),
-    ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME]", "train on an edited copy of the spec (operator rights; never promotes)"),
-    ("train", "<project> [--model M] [--candidates N] [--follow [--pause S (5)]] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights); --follow streams events; --loop runs sweeps continuously"),
+    ("try", "<project> [--model M] [--outcome 'name=<query>'] [--reward 'act=<query>'] [--curriculum 'name=center,lo,hi'] [--latency-us N] [--add-outcome 'name=<query>' [--quantiles 0.1,0.5,0.9]] [--drop-head NAME] [--follow | --wait] [--pause S (5)]", "train on an edited copy of the spec (operator rights; never promotes); --follow streams events; --wait blocks silently and prints a summary"),
+    ("train", "<project> [--model M] [--candidates N] [--follow | --wait] [--pause S (5)] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights); --follow streams events; --wait blocks silently and prints a summary; --loop runs sweeps continuously"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "planner ranker, gate vs live, and A/B readout; --set/--candidates updates it (operator rights)"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
     ("sync", "<project>/<model> <rows.jsonl|dir>..", "fetch stored ProjectSpec, load JSONL rows (plus optional --overlay <labels.jsonl|dir>.. merged by (entity, ts_ms)), build tape + lockbox, upload to R2, post DatasetEvent"),
@@ -83,7 +83,10 @@ fn main() -> ExitCode {
                 render(cmd, &out)
             });
             let fail = (cmd == "relabel" && has(&args, "--strict") && out.contains("\"warning\":"))
-                || (cmd == "cartridge" && out.contains("\"pass\":false"));
+                || (cmd == "cartridge" && out.contains("\"pass\":false"))
+                || ((cmd == "train" || cmd == "try")
+                    && has(&args, "--wait")
+                    && out.contains("\"ok\":false"));
             if fail {
                 ExitCode::FAILURE
             } else {
@@ -244,6 +247,7 @@ fn positional_at(args: &[String]) -> Vec<usize> {
         "--list",
         "--strict",
         "--follow",
+        "--wait",
         "--loop",
         "--no-sync",
         "--push",
@@ -307,13 +311,13 @@ fn iso(ms: i64) -> String {
         if mp < 10 { mp + 3 } else { mp - 9 },
     );
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+    let (h, mi, s, ms) = (
         rem / 3_600_000,
         rem / 60_000 % 60,
         rem / 1000 % 60,
-        rem % 1000
-    )
+        rem % 1000,
+    );
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
 }
 
 // ------------------------------------------------------------------------------- text output
@@ -354,6 +358,7 @@ fn render(cmd: &str, out: &str) -> String {
         "schema" if has_k("compatible") => {
             s.push_str("compatible: the reader accepts every key the writer writes\n");
         }
+        "train" | "try" if has_k("results") => wait_text(&v, &mut s),
         "train" => train_text(&v, &mut s),
         "try" => {
             let _ = writeln!(s, "spec {}:", sv(&v, "spec", ""));
@@ -432,13 +437,9 @@ fn short(v: &str) -> &str {
 fn with_fields(body: &str, extra: &[String]) -> String {
     let t = body.trim_end();
     match t.strip_suffix('}') {
-        Some(head) if !extra.is_empty() && t.trim_start().starts_with('{') => {
-            let sep = if head.trim_end().ends_with('{') {
-                ""
-            } else {
-                ","
-            };
-            format!("{head}{sep}{}}}", extra.join(","))
+        Some(h) if !extra.is_empty() && t.trim_start().starts_with('{') => {
+            let sep = if h.trim_end().ends_with('{') { "" } else { "," };
+            format!("{h}{sep}{}}}", extra.join(","))
         }
         _ => body.into(),
     }
@@ -460,25 +461,18 @@ fn trainer_text(v: &Value, pushed: bool, out: &mut String) {
     } else {
         format!("cannot parse this spec: it lacks {}", missing.join(", "))
     };
-    let _ = writeln!(
-        out,
-        "the deployed trainer ({}, build {}) {verdict}",
-        sv(v, "platform", ""),
-        sv(v, "build", "")
-    );
+    let (pl, b) = (sv(v, "platform", ""), sv(v, "build", ""));
+    let _ = writeln!(out, "the deployed trainer ({pl}, build {b}) {verdict}");
 }
 
 fn ab_text(ab: &AbReadout, out: &mut String) {
-    let f = |x: f64, plus| {
-        if !x.is_finite() {
-            "-".into()
-        } else if plus {
-            format!("{x:+.3}")
-        } else {
-            format!("{x:.3}")
-        }
+    let f = |x: f64, plus| match (x.is_finite(), plus) {
+        (false, _) => "-".into(),
+        (true, true) => format!("{x:+.3}"),
+        (true, false) => format!("{x:.3}"),
     };
-    let _ = writeln!(out, "A/B (last {} sweeps with both choosers): Meta \u{2212} heuristic on {} = {} (95% CI [{}, {}], n={})", ab.jobs, ab.head, f(ab.delta, true), f(ab.lo, false), f(ab.hi, false), ab.jobs);
+    let (d, lo, hi) = (f(ab.delta, true), f(ab.lo, false), f(ab.hi, false));
+    let _ = writeln!(out, "A/B (last {} sweeps with both choosers): Meta \u{2212} heuristic on {} = {d} (95% CI [{lo}, {hi}], n={})", ab.jobs, ab.head, ab.jobs);
 }
 
 fn status(args: &[String]) -> Result<String, String> {
@@ -502,11 +496,9 @@ fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
     if field(v, "ranker").is_some() {
         let cands = fs_s(v, "candidates")
             .map_or_else(String::new, |k| format!("; {k} candidates per packed job"));
-        let (r, g, b) = (
-            sv(v, "ranker", "-"),
-            sv(v, "meta_champion_generation", "-"),
-            sv(v, "meta_beats_heuristic", "-"),
-        );
+        let r = sv(v, "ranker", "-");
+        let g = sv(v, "meta_champion_generation", "-");
+        let b = sv(v, "meta_beats_heuristic", "-");
         let _ = writeln!(
             out,
             "planner: {r}; Meta champion gen {g}; Meta beats heuristic: {b}{cands}"
@@ -547,12 +539,8 @@ fn gate_text(v: &Value, gate: Option<&ProjectView>, out: &mut String) {
             .and_then(|(_, (_, r))| r.live_name.as_deref())
             .or_else(|| gate.and_then(|g| g.head(&head)?.live_name.as_deref()))
             .unwrap_or("heuristic");
-        let _ = writeln!(
-            out,
-            "  {head}: meta {} vs {name} {}: {why}",
-            c("meta"),
-            c("heuristic")
-        );
+        let (m, he) = (c("meta"), c("heuristic"));
+        let _ = writeln!(out, "  {head}: meta {m} vs {name} {he}: {why}");
     }
 }
 
@@ -620,6 +608,7 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
     if let Some(pl) = field(v, "planner") {
         gate_text(pl, gate.as_ref(), out);
     }
+    let hdr = ["capability", "kind", "metric", "lockbox", "mode", "armed"];
     let cells: Vec<_> = caps
         .iter()
         .map(|c| {
@@ -628,8 +617,9 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
             } else {
                 ""
             };
+            let id = format!("{}{star}", sv(c, "id", "-"));
             vec![
-                format!("{}{star}", sv(c, "id", "-")),
+                id,
                 sv(c, "kind", "-"),
                 sv(c, "metric", "-"),
                 n(c, "lockbox_score", 4),
@@ -638,12 +628,7 @@ fn status_text(v: &Value, caps: &[Value], out: &mut String) {
             ]
         })
         .collect();
-    grid(
-        &["capability", "kind", "metric", "lockbox", "mode", "armed"],
-        &cells,
-        0,
-        out,
-    );
+    grid(&hdr, &cells, 0, out);
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -729,6 +714,12 @@ fn fs_s(v: &Value, key: &str) -> Option<String> {
 }
 fn sv(v: &Value, key: &str, d: &str) -> String {
     fs_s(v, key).unwrap_or_else(|| d.into())
+}
+fn is_true(v: &Value, k: &str) -> bool {
+    matches!(field(v, k), Some(Value::Bool(true)))
+}
+fn opt_s(v: &Value, k: &str) -> Option<String> {
+    fs_s(v, k).filter(|s| !s.is_empty() && s != "-")
 }
 fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     match field(v, key) {
@@ -905,8 +896,8 @@ fn train_q(args: &[String]) -> Result<String, String> {
 }
 
 fn remote_spec(p: &str, args: &[String]) -> Result<ProjectSpec, String> {
-    let spec = ProjectSpec::from_json(&get(&format!("/v1/projects/{p}/spec{}", model_q(args)))?)
-        .map_err(|e| format!("{p} spec: {e}"))?;
+    let raw = get(&format!("/v1/projects/{p}/spec{}", model_q(args)))?;
+    let spec = ProjectSpec::from_json(&raw).map_err(|e| format!("{p} spec: {e}"))?;
     match opt(args, "--model").filter(|m| !spec.model.eq_ignore_ascii_case(m)) {
         Some(m) => Err(format!(
             "Mission Control returned the spec of model `{}`, not `{m}`",
@@ -921,12 +912,12 @@ fn runs(args: &[String]) -> Result<String, String> {
     let rows = ledger(p, &model_q(args))?;
     if let (true, Some(m)) = (rows.is_empty(), opt(args, "--model")) {
         let all = ledger(p, "")?;
-        let mut models: Vec<&str> = all.iter().map(|r| r.model.as_str()).collect();
-        models.sort_unstable();
-        models.dedup();
+        let mut ms: Vec<&str> = all.iter().map(|r| r.model.as_str()).collect();
+        ms.sort_unstable();
+        ms.dedup();
         return Err(format!(
             "no runs for model {m} in {p} (models: {})",
-            join_or(&models, "none yet")
+            join_or(&ms, "none yet")
         ));
     }
     Ok(jarr(
@@ -937,54 +928,50 @@ fn runs(args: &[String]) -> Result<String, String> {
 fn schema_compat(args: &[String]) -> Result<String, String> {
     match watt_rl_sdk::wire::wire_compat(&read_str(pos(args, 0)?)?, &read_str(pos(args, 1)?)?) {
         Ok(()) => Ok(json!({ "compatible": true }).to_string()),
-        Err(missing) => Err(format!(
+        Err(m) => Err(format!(
             "the reader rejects what the writer writes (roll the reader out first): {}",
-            missing.join(", ")
+            m.join(", ")
         )),
     }
 }
 
+fn row_reason(r: &LedgerRow) -> String {
+    let why = r
+        .reason
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(r.notes.as_deref().filter(|s| !s.is_empty()))
+        .or((r.verdict == Some(Verdict::Failed)).then_some("(no reason recorded)"))
+        .map(redact_reason)
+        .unwrap_or_default();
+    match (r.verdict, r.reason_class) {
+        (Some(Verdict::Failed), Some(c)) => format!("[{}] {why}", c.as_str()),
+        _ => why.into_owned(),
+    }
+}
+
 fn runs_table(rows: &[LedgerRow], out: &mut String) {
+    let hdr = [
+        "seq",
+        "run_id",
+        "job_id",
+        "capability",
+        "verdict",
+        "score",
+        "reason",
+    ];
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
-            let why = r
-                .reason
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(r.notes.as_deref().filter(|s| !s.is_empty()))
-                .or((r.verdict == Some(Verdict::Failed)).then_some("(no reason recorded)"))
-                .map(redact_reason)
-                .unwrap_or_default();
-            let why = match (r.verdict, r.reason_class) {
-                (Some(Verdict::Failed), Some(c)) => format!("[{}] {why}", c.as_str()),
-                _ => why.into_owned(),
-            };
-            vec![
-                r.experiment_seq.map_or("-".into(), |s| s.to_string()),
-                r.run_id.as_deref().unwrap_or("-").into(),
-                r.job_id.as_deref().unwrap_or("-").into(),
-                r.capability.clone(),
-                r.verdict.map_or(r.kind.as_str(), Verdict::as_str).into(),
-                r.score.map_or("-".into(), |s| format!("{s:.4}")),
-                why,
-            ]
+            let seq = r.experiment_seq.map_or("-".into(), |s| s.to_string());
+            let run = r.run_id.as_deref().unwrap_or("-").into();
+            let job = r.job_id.as_deref().unwrap_or("-").into();
+            let v = r.verdict.map_or(r.kind.as_str(), Verdict::as_str).into();
+            let sc = r.score.map_or("-".into(), |s| format!("{s:.4}"));
+            vec![seq, run, job, r.capability.clone(), v, sc, row_reason(r)]
         })
         .collect();
-    grid(
-        &[
-            "seq",
-            "run_id",
-            "job_id",
-            "capability",
-            "verdict",
-            "score",
-            "reason",
-        ],
-        &cells,
-        0,
-        out,
-    );
+    grid(&hdr, &cells, 0, out);
 }
 
 fn compare(args: &[String]) -> Result<String, String> {
@@ -1070,8 +1057,8 @@ fn compare(args: &[String]) -> Result<String, String> {
             .f("better", better);
         o.f("lockbox_a", la)
             .f("lockbox_b", lb)
-            .f("comparable", comparable);
-        o.opt("warning", warning);
+            .f("comparable", comparable)
+            .opt("warning", warning);
         o.opt("ess_a", sup_a[0].map(jnum6))
             .opt("support_a", sup_a[1].map(jnum6));
         o.opt("ess_b", sup_b[0].map(jnum6))
@@ -1084,10 +1071,10 @@ fn compare(args: &[String]) -> Result<String, String> {
 fn planner(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
     let ranker = opt(args, "--set");
-    let candidates = opt(args, "--candidates")
+    let cands = opt(args, "--candidates")
         .map(|n| n.parse::<u32>().map_err(|_| "--candidates needs a number"))
         .transpose()?;
-    if ranker.is_none() && candidates.is_none() {
+    if ranker.is_none() && cands.is_none() {
         let (model, mut extra) = view_field(p, opt(args, "--model").as_deref());
         let gate = get(&format!(
             "/v1/projects/{p}/planner{}",
@@ -1103,7 +1090,7 @@ fn planner(args: &[String]) -> Result<String, String> {
         return Err(format!("--set meta|heuristic, not `{r}`"));
     }
     let model = opt(args, "--model").ok_or("--model is required to change the planner")?;
-    let reason = match (opt(args, "--reason"), &ranker, candidates) {
+    let reason = match (opt(args, "--reason"), &ranker, cands) {
         (Some(r), ..) => r,
         (None, None, Some(n)) => format!("candidates per packed job: {n}"),
         _ => return Err("--reason is required (it is logged)".into()),
@@ -1112,7 +1099,7 @@ fn planner(args: &[String]) -> Result<String, String> {
     if let Some(r) = ranker {
         body["ranker"] = json!(r);
     }
-    if let Some(c) = candidates {
+    if let Some(c) = cands {
         body["candidates"] = json!(c);
     }
     post(
@@ -1123,12 +1110,10 @@ fn planner(args: &[String]) -> Result<String, String> {
 }
 
 fn rollback(args: &[String]) -> Result<String, String> {
-    let (p, gen): (_, u64) = (
-        pos(args, 0)?,
-        pos(args, 1)?
-            .parse()
-            .map_err(|_| "generation must be a number")?,
-    );
+    let p = pos(args, 0)?;
+    let gen: u64 = pos(args, 1)?
+        .parse()
+        .map_err(|_| "generation must be a number")?;
     let model = opt(args, "--model").ok_or("--model is required")?;
     let reason = opt(args, "--reason").ok_or("--reason is required (it is ledgered)")?;
     let req = RollbackRequest::new(&model, gen, &reason);
@@ -1187,11 +1172,11 @@ impl TrainerCheck {
 }
 
 fn trainer_check(spec_json: &str, args: &[String]) -> Result<TrainerCheck, String> {
-    let platform = opt(args, "--platform").unwrap_or_else(|| "linux-x86_64".into());
+    let p = opt(args, "--platform").unwrap_or_else(|| "linux-x86_64".into());
     trainer_check_of(
         spec_json,
-        platform.clone(),
-        get(&format!("/v1/train/capabilities?platform={platform}")),
+        p.clone(),
+        get(&format!("/v1/train/capabilities?platform={p}")),
     )
 }
 
@@ -1231,22 +1216,24 @@ fn trainer_check_of(
 
 fn spec_build(args: &[String]) -> Result<String, String> {
     let manifest = Path::new(pos(args, 0)?).join("Cargo.toml");
-    let out = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = Command::new(cargo)
         .args(["run", "-q", "--manifest-path"])
         .arg(&manifest)
         .args(["--", "--print-spec"])
         .output()
         .map_err(|e| format!("cargo run {}: {e}", manifest.display()))?;
     if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "cargo run {} -- --print-spec: {}",
             manifest.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            err.trim()
         ));
     }
     let spec = checked_spec(&String::from_utf8(out.stdout).map_err(|e| e.to_string())?)?;
     if let Some(file) = opt(args, "--out") {
-        fs::write(&file, format!("{}\n", spec.to_json())).map_err(|e| format!("{file}: {e}"))?;
+        ctx(&file, fs::write(&file, format!("{}\n", spec.to_json())))?;
     }
     if has(args, "--push") {
         spec_push(&spec, args)
@@ -1255,33 +1242,59 @@ fn spec_build(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn sweep_mode(args: &[String]) -> Result<(bool, bool, u64), String> {
+    let (follow, wait) = (has(args, "--follow"), has(args, "--wait"));
+    if follow && wait {
+        return Err("pass either --follow or --wait, not both".into());
+    }
+    Ok((follow, wait, opt_num(args, "--pause", 5u64)?.max(1)))
+}
+
 fn train(args: &[String]) -> Result<String, String> {
     if has(args, "--loop") {
+        if has(args, "--wait") {
+            return Err("--wait cannot be combined with --loop".into());
+        }
         return train_loop(args);
     }
-    let reply = start_sweep("train", pos(args, 0)?, &train_q(args)?, &request_id())?;
+    let (p, mode) = (pos(args, 0)?, sweep_mode(args)?);
+    let reply = start_sweep("train", p, &train_q(args)?, &request_id())?;
     let gate = reply
         .contains("\"meta_shadow\"")
         .then(|| fetch_view(META_PROJECT, None))
         .flatten()
         .map(|v| format!("\"gate_view\":{}", v.to_json()));
     let reply = with_fields(&reply, &Vec::from_iter(gate));
-    if !has(args, "--follow") {
+    if !mode.0 && !mode.1 {
         return Ok(reply);
     }
-    let as_json = has(args, "--json");
-    emit(&if as_json {
-        format!("{reply}\n")
-    } else {
-        render("train", &reply)
-    });
     let v: JValue = serde_json::from_str(&reply).map_err(|e| format!("train reply: {e}"))?;
-    follow_jobs(
-        sweep_jobs(&v),
-        opt_num(args, "--pause", 5u64)?.max(1),
-        as_json,
-    );
-    Ok(String::new())
+    let mq = model_q(args);
+    finish_sweep(("train", p, &mq, None), mode, args, &v, reply)
+}
+
+fn finish_sweep(
+    (cmd, p, mq, spec): (&str, &str, &str, Option<&str>),
+    (follow, wait, poll): (bool, bool, u64),
+    args: &[String],
+    jobs_src: &JValue,
+    env: String,
+) -> Result<String, String> {
+    if !follow && !wait {
+        return Ok(env);
+    }
+    let (jobs, as_json) = (sweep_jobs(jobs_src), has(args, "--json"));
+    if follow {
+        emit(&if as_json {
+            format!("{env}\n")
+        } else {
+            render(cmd, &env)
+        });
+        poll_jobs(jobs, poll, true, as_json);
+        return Ok(String::new());
+    }
+    let jobs = poll_jobs(jobs, poll, false, false);
+    Ok(wait_summary(p, mq, spec, &jobs, poll))
 }
 
 #[derive(Default)]
@@ -1292,6 +1305,8 @@ struct FollowJob {
     stages: Vec<String>,
     lines: HashSet<String>,
     done: bool,
+    status: String,
+    error: Option<String>,
 }
 
 fn sweep_jobs(v: &JValue) -> Vec<FollowJob> {
@@ -1379,10 +1394,15 @@ impl FollowJob {
         }
         if TERMINAL.contains(&status) {
             self.done = true;
-            let ended = stages.iter().find(|(k, _)| k == "ended").map(|s| s.1);
-            let why = jstr(v, "error")
+            self.status = status.into();
+            self.error = jstr(v, "error")
                 .filter(|e| *e != "-" && !e.is_empty())
-                .map_or_else(String::new, |e| format!(": {}", redact_reason(e)));
+                .map(|e| redact_reason(e).into_owned());
+            let ended = stages.iter().find(|(k, _)| k == "ended").map(|s| s.1);
+            let why = self
+                .error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(": {e}"));
             push(
                 &label,
                 "status",
@@ -1394,7 +1414,7 @@ impl FollowJob {
     }
 }
 
-fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, as_json: bool) {
+fn poll_jobs(mut jobs: Vec<FollowJob>, poll: u64, stream: bool, as_json: bool) -> Vec<FollowJob> {
     let started = Instant::now();
     while jobs.iter().any(|j| !j.done) && started.elapsed().as_secs() <= 6 * 3600 {
         for j in jobs.iter_mut().filter(|j| !j.done) {
@@ -1403,7 +1423,7 @@ fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, as_json: bool) {
                 .and_then(|t| parse_j(&t))
             {
                 let lines = j.update(&v, as_json);
-                if !lines.is_empty() {
+                if stream && !lines.is_empty() {
                     emit(&format!("{}\n", lines.join("\n")));
                 }
             }
@@ -1412,14 +1432,133 @@ fn follow_jobs(mut jobs: Vec<FollowJob>, poll: u64, as_json: bool) {
             sleep(Duration::from_secs(poll));
         }
     }
+    jobs
+}
+
+fn wait_summary(p: &str, mq: &str, spec: Option<&str>, jobs: &[FollowJob], poll: u64) -> String {
+    let ids: HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+    let fetch = || -> Vec<LedgerRow> {
+        let all = ledger(p, mq).unwrap_or_default();
+        all.into_iter()
+            .filter(|r| row_job(r).is_some_and(|j| ids.contains(j)))
+            .collect()
+    };
+    let mut rows = if ids.is_empty() { Vec::new() } else { fetch() };
+    let need_retry = jobs
+        .iter()
+        .any(|j| j.status == "succeeded" && !rows.iter().any(|r| row_job(r) == Some(&j.id)));
+    if need_retry {
+        sleep(Duration::from_secs(poll.min(1)));
+        rows = fetch();
+    }
+    let row_infra = |r: &LedgerRow| {
+        r.verdict == Some(Verdict::Failed) && r.reason_class == Some(ReasonClass::Infra)
+    };
+    let failed =
+        jobs.iter().any(|j| !j.done || j.status != "succeeded") || rows.iter().any(row_infra);
+    let mut jv = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        let st = if j.done { &j.status } else { "timeout" };
+        jv.push(json!({ "job_id": j.id, "name": j.name, "status": st, "error": j.error }));
+    }
+    let mut results = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let cand = r.candidate.as_deref().or(r.run_id.as_deref());
+        let v = r.verdict.map_or(r.kind.as_str(), Verdict::as_str);
+        results.push(json!({ "job_id": row_job(r), "run_id": r.run_id, "candidate": cand, "capability": r.capability, "verdict": v, "score": r.score, "metric": r.metric, "baseline": r.baseline, "reason": row_reason(r) }));
+    }
+    let mut out = json!({ "ok": !failed, "project": p, "jobs": jv, "verdicts": verdict_counts(&rows), "results": results });
+    if let Some(s) = spec {
+        out["spec"] = json!(s);
+    }
+    out.to_string()
+}
+
+fn verdict_counts(rows: &[LedgerRow]) -> BTreeMap<&str, u64> {
+    let mut counts = BTreeMap::new();
+    for r in rows {
+        let k = r.verdict.map_or("pending", Verdict::as_str);
+        *counts.entry(k).or_default() += 1;
+    }
+    counts
+}
+
+fn wait_text(v: &Value, out: &mut String) {
+    let jobs = arr(v, "jobs");
+    let ok_n = jobs
+        .iter()
+        .filter(|j| sv(j, "status", "") == "succeeded")
+        .count();
+    let mut vs = Vec::new();
+    if let Some(Value::Obj(m)) = field(v, "verdicts") {
+        for (k, c) in m {
+            vs.push(format!("{} {k}", compact(c)));
+        }
+    }
+    let v_sfx = if vs.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", vs.join(", "))
+    };
+    let spec = opt_s(v, "spec").map_or_else(String::new, |s| format!(" (spec {})", short(&s)));
+    let (st, p) = (
+        if is_true(v, "ok") { "done" } else { "failed" },
+        sv(v, "project", ""),
+    );
+    let _ = writeln!(
+        out,
+        "{p}{spec}: {st} ({ok_n}/{} jobs succeeded{v_sfx})",
+        jobs.len()
+    );
+    if !jobs.is_empty() {
+        let mut js = Vec::new();
+        for j in jobs {
+            let n = opt_s(j, "name").map_or_else(String::new, |s| format!(" {s}"));
+            let e = opt_s(j, "error").map_or_else(String::new, |s| format!(": {s}"));
+            js.push(format!(
+                "{}{n} ({}{e})",
+                sv(j, "job_id", "-"),
+                sv(j, "status", "-")
+            ));
+        }
+        let _ = writeln!(out, "jobs: {}", js.join("; "));
+    }
+    let results = arr(v, "results");
+    if !results.is_empty() {
+        let hdr = ["job_id", "candidate", "head", "verdict", "score", "reason"];
+        let mut cells = Vec::new();
+        for r in results {
+            let sc = match field(r, "score") {
+                Some(Value::Num(n)) => {
+                    let f = n
+                        .parse::<f64>()
+                        .map_or_else(|_| n.clone(), |x| format!("{x:.4}"));
+                    opt_s(r, "metric").map_or(f.clone(), |m| format!("{f} {m}"))
+                }
+                _ => "-".into(),
+            };
+            let (j, c, h) = (
+                sv(r, "job_id", "-"),
+                sv(r, "candidate", "-"),
+                sv(r, "capability", "-"),
+            );
+            cells.push(vec![
+                j,
+                c,
+                h,
+                sv(r, "verdict", "-"),
+                sc,
+                sv(r, "reason", ""),
+            ]);
+        }
+        grid(&hdr, &cells, 0, out);
+    }
 }
 
 fn train_loop(args: &[String]) -> Result<String, String> {
     let (p, query) = (pos(args, 0)?, train_q(args)?);
-    let (max, pause): (u64, u64) = (
-        opt_num(args, "--max", 0)?,
-        opt_num(args, "--pause", 60)?.max(5),
-    );
+    let max: u64 = opt_num(args, "--max", 0)?;
+    let pause: u64 = opt_num(args, "--pause", 60)?.max(5);
     let (as_json, follow) = (has(args, "--json"), has(args, "--follow"));
     let say = |line: &str| emit(&format!("{line}\n"));
     let nap = |s: u64| sleep(Duration::from_secs(s));
@@ -1432,17 +1571,14 @@ fn train_loop(args: &[String]) -> Result<String, String> {
             match Command::new("sh").args(["-c", cmd]).output() {
                 Ok(o) if o.status.success() && !as_json => {
                     let out = String::from_utf8_lossy(&o.stdout);
-                    say(&format!(
-                        "{p}: sync: {}",
-                        out.trim().lines().last().unwrap_or("ok")
-                    ));
+                    let last = out.trim().lines().last().unwrap_or("ok");
+                    say(&format!("{p}: sync: {last}"));
                 }
                 Ok(o) if !o.status.success() => {
                     let raw = String::from_utf8_lossy(&o.stderr);
-                    let err = redact_reason(raw.trim());
+                    let (st, err) = (o.status, redact_reason(raw.trim()));
                     say(&format!(
-                        "{p}: sync `{cmd}` failed ({}): {err}; training on the previous dataset",
-                        o.status
+                        "{p}: sync `{cmd}` failed ({st}): {err}; training on the previous dataset"
                     ));
                 }
                 Ok(_) => {}
@@ -1491,7 +1627,7 @@ fn train_loop(args: &[String]) -> Result<String, String> {
             ));
         }
         if follow {
-            follow_jobs(sweep_jobs(&v), pause.min(5), as_json);
+            poll_jobs(sweep_jobs(&v), pause.min(5), true, as_json);
         }
         let (started, mut said, mq) = (Instant::now(), false, model_q(args));
         let rows = loop {
@@ -1507,11 +1643,10 @@ fn train_loop(args: &[String]) -> Result<String, String> {
                     Vec::new()
                 }
             };
-            if jobs
+            let all_landed = jobs
                 .iter()
-                .all(|j| mine.iter().any(|r| row_job(r) == Some(j.as_str())))
-                || started.elapsed().as_secs() > 6 * 3600
-            {
+                .all(|j| mine.iter().any(|r| row_job(r) == Some(j)));
+            if all_landed || started.elapsed().as_secs() > 6 * 3600 {
                 break mine;
             }
             nap(pause.min(30));
@@ -1542,11 +1677,9 @@ fn sweep_summary(
     rows: &[LedgerRow],
     as_json: bool,
 ) -> String {
-    let (mut counts, mut models) = (BTreeMap::<&str, u64>::new(), Vec::<&str>::new());
+    let counts = verdict_counts(rows);
+    let mut models = Vec::<&str>::new();
     for r in rows {
-        *counts
-            .entry(r.verdict.map_or("pending", Verdict::as_str))
-            .or_default() += 1;
         if !models.contains(&r.model.as_str()) {
             models.push(&r.model);
         }
@@ -1682,24 +1815,26 @@ fn train_text(v: &Value, out: &mut String) {
 }
 
 fn try_spec(args: &[String]) -> Result<String, String> {
-    let p = pos(args, 0)?;
-    let has_edit = args.windows(2).any(|w| {
-        matches!(
-            w[0].as_str(),
-            "--outcome"
-                | "--reward"
-                | "--curriculum"
-                | "--latency-us"
-                | "--add-outcome"
-                | "--drop-head"
-                | "--quantiles"
-        )
-    });
-    if !has_edit {
+    const EDITS: &[&str] = &[
+        "--outcome",
+        "--reward",
+        "--curriculum",
+        "--latency-us",
+        "--add-outcome",
+        "--drop-head",
+        "--quantiles",
+    ];
+    let (p, mode) = (pos(args, 0)?, sweep_mode(args)?);
+    if !args.windows(2).any(|w| EDITS.contains(&w[0].as_str())) {
         return Err(format!("try needs an edit: {TRY_EDITS}"));
     }
-    let path = format!("/v1/projects/{p}/spec");
-    let raw = http_req("GET", &path, None, Some("try"), None)?;
+    let raw = http_req(
+        "GET",
+        &format!("/v1/projects/{p}/spec"),
+        None,
+        Some("try"),
+        None,
+    )?;
     let mut spec = ProjectSpec::from_json(&raw).map_err(|e| format!("{p} spec: {e}"))?;
     let diff = apply_cli_edits(&mut spec, args)?;
     let id = spec.version_id();
@@ -1708,7 +1843,10 @@ fn try_spec(args: &[String]) -> Result<String, String> {
     let q = format!("?model={model}&spec={id}");
     let reply = start_sweep("try", p, &q, &request_id())?;
     let reply = parse_j(&reply).unwrap_or(JValue::String(reply));
-    Ok(json!({ "spec": id, "diff": diff, "reply": reply, "note": "try jobs never promote (capped at Hold); to adopt the edit, change the project code and sync" }).to_string())
+    let note = "try jobs never promote (capped at Hold); to adopt the edit, change the project code and sync";
+    let env = json!({ "spec": id, "diff": diff, "reply": reply, "note": note }).to_string();
+    let mq = model_query(Some(&model));
+    finish_sweep(("try", p, &mq, Some(&id)), mode, args, &reply, env)
 }
 
 fn edit_text(d: &Value) -> String {
@@ -1754,12 +1892,14 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
         return Err("--quantiles goes with exactly one --add-outcome".into());
     }
     let mut diff = Vec::new();
+    let no_item = |k: &str, name: &str, xs: &[&str]| {
+        format!("no {k} `{name}` in {p} ({k}s: {})", join_or(xs, "none"))
+    };
     for w in args.windows(2) {
         let (flag, v) = (w[0].as_str(), w[1].as_str());
         let d = match flag {
             "--outcome" | "--reward" => {
-                let (name, q) = named(flag, v)?;
-                let act = flag == "--reward";
+                let ((name, q), act) = (named(flag, v)?, flag == "--reward");
                 let query = spec
                     .events
                     .check_query(&q)
@@ -1785,21 +1925,14 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
                             spec.outcomes.iter().map(|o| o.name.as_str()).collect(),
                         )
                     };
-                    return Err(format!(
-                        "no {k} `{name}` in {p} ({k}s: {})",
-                        join_or(&hs, "none")
-                    ));
+                    return Err(no_item(k, &name, &hs));
                 };
                 let old = std::mem::replace(slot, query.clone());
                 if old == query {
                     return Err(format!("{name}: the query is unchanged ({query})"));
                 }
-                entry(
-                    &name,
-                    if act { "reward" } else { "outcome" },
-                    Some(old),
-                    Some(query),
-                )
+                let k = if act { "reward" } else { "outcome" };
+                entry(&name, k, Some(old), Some(query))
             }
             "--curriculum" => {
                 let (name, r) = named(flag, v)?;
@@ -1857,10 +1990,8 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
                 let new = if qs.is_empty() {
                     query.clone()
                 } else {
-                    format!(
-                        "{query} quantiles {}",
-                        qs.iter().map(f64::to_string).collect::<Vec<_>>().join(",")
-                    )
+                    let s: Vec<_> = qs.iter().map(f64::to_string).collect();
+                    format!("{query} quantiles {}", s.join(","))
                 };
                 spec.outcomes.push(OutcomeDef {
                     name: name.clone(),
@@ -1880,10 +2011,7 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
                 } else if let Some(i) = spec.ranks.iter().position(|r| r.name == name) {
                     spec.ranks.remove(i).relevance
                 } else {
-                    return Err(format!(
-                        "no head `{name}` in {p} (heads: {})",
-                        join_or(&spec.head_names(), "none")
-                    ));
+                    return Err(no_item("head", name, &spec.head_names()));
                 };
                 entry(name, "drop_head", Some(old), None)
             }
@@ -1944,11 +2072,8 @@ fn audit(args: &[String]) -> Result<String, String> {
                     .first()
                     .filter(|p| **p != job)
                     .and_then(|p| ledger(p, "").ok())
-                    .and_then(|rows| {
-                        rows.into_iter()
-                            .find(|r| r.run_id.as_deref() == Some(job))
-                            .and_then(|r| r.job_id)
-                    });
+                    .and_then(|rs| rs.into_iter().find(|r| r.run_id.as_deref() == Some(job)))
+                    .and_then(|r| r.job_id);
                 (mapped.as_deref().unwrap_or(j), Some(c.to_string()))
             }
             None => (job, opt(args, "--candidate")),
@@ -1965,14 +2090,10 @@ fn audit(args: &[String]) -> Result<String, String> {
     } else {
         let path = opt(args, "--eval").ok_or("--job <id> or --eval <eval.json> is required")?;
         let eval = JobEval::from_json(&read_str(&path)?).map_err(|e| format!("{path}: {e}"))?;
+        let id = &eval.job_id;
         eval.disagreements
             .as_ref()
-            .ok_or_else(|| {
-                format!(
-                    "job {}: eval.json has no disagreements artifact",
-                    eval.job_id
-                )
-            })?
+            .ok_or_else(|| format!("job {id}: eval.json has no disagreements artifact"))?
             .to_json()
     };
     let body = match ArtifactRef::from_json(&body) {
@@ -2009,9 +2130,8 @@ fn audit(args: &[String]) -> Result<String, String> {
 // ------------------------------------------------------------------------------- local tape
 
 fn load_spec(args: &[String]) -> Result<ProjectSpec, String> {
-    checked_spec(&read_str(
-        &opt(args, "--spec").ok_or("--spec <spec.json> is required")?,
-    )?)
+    let p = opt(args, "--spec").ok_or("--spec <spec.json> is required")?;
+    checked_spec(&read_str(&p)?)
 }
 
 struct Rec {
@@ -2126,10 +2246,8 @@ fn timeline(args: &[String]) -> Result<String, String> {
         .first()
         .copied()
         .ok_or("timeline needs an <entity> id or --list (watt-rl timeline --help)")?;
-    let tenant = raw
-        .rsplit('=')
-        .next()
-        .unwrap_or(raw)
+    let tail = raw.rsplit('=').next().unwrap_or(raw);
+    let tenant = tail
         .parse()
         .ok()
         .map(watt_rl_sdk::mind::tenant_id)
@@ -2142,26 +2260,21 @@ fn timeline(args: &[String]) -> Result<String, String> {
         .map(|&i| t.recs[i].slot(&t.spec.spec.events))
         .collect();
     let (labels, names) = (t.spec.labels(&sl, t.end_ms), t.spec.spec.head_names());
-    let rows: Vec<String> = sl
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let mut o = JObj::new();
-            o.f("ts_ms", e.ts_ms)
-                .f("ts", iso(e.ts_ms))
-                .f("kind", e.kind());
-            let heads: BTreeMap<_, _> = names
-                .iter()
-                .zip(&labels)
-                .enumerate()
-                .map(|(k, (&h, l))| (h, label_value(&t.spec.spec, k, l, i)))
-                .collect();
-            for (h, v) in heads {
-                o.f(h, v);
-            }
-            o.done()
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(sl.len());
+    for (i, e) in sl.iter().enumerate() {
+        let mut o = JObj::new();
+        o.f("ts_ms", e.ts_ms)
+            .f("ts", iso(e.ts_ms))
+            .f("kind", e.kind());
+        let mut heads = BTreeMap::new();
+        for (k, (&h, l)) in names.iter().zip(&labels).enumerate() {
+            heads.insert(h, label_value(&t.spec.spec, k, l, i));
+        }
+        for (h, v) in heads {
+            o.f(h, v);
+        }
+        rows.push(o.done());
+    }
     let arr_s = jarr(&rows);
     if t.edits.is_empty() {
         Ok(arr_s)
@@ -2175,16 +2288,15 @@ fn timeline(args: &[String]) -> Result<String, String> {
 fn relabel(args: &[String]) -> Result<String, String> {
     let t = load(args)?;
     let spec = &t.spec.spec;
-    let tape: Vec<TapeEvent<'_>> = t
-        .recs
-        .iter()
-        .map(|r| TapeEvent {
+    let mut tape = Vec::with_capacity(t.recs.len());
+    for r in &t.recs {
+        tape.push(TapeEvent {
             tenant: r.tenant,
             group: r.group,
             global: r.global,
             event: r.slot(&spec.events),
-        })
-        .collect();
+        });
+    }
     let (labels, types, n) = (
         t.spec.tape_labels(&tape, t.end_ms),
         t.spec.outcome_types(),
@@ -2219,13 +2331,13 @@ fn relabel(args: &[String]) -> Result<String, String> {
                 }
                 let r: Vec<f64> = v.iter().flatten().map(|a| f64::from(a.reward)).collect();
                 mean_reward = Some(mean_of(r.iter().sum(), r.len()));
-                choices = Some(
-                    act.choices
-                        .iter()
-                        .zip(counts)
-                        .map(|(c, k)| (c.as_str(), k))
-                        .collect::<BTreeMap<_, _>>(),
-                );
+                let cs: BTreeMap<_, _> = act
+                    .choices
+                    .iter()
+                    .zip(counts)
+                    .map(|(c, k)| (c.as_str(), k))
+                    .collect();
+                choices = Some(cs);
                 ("act", r.len())
             }
             HeadLabels::FactoredAct(v) => {
@@ -2234,37 +2346,30 @@ fn relabel(args: &[String]) -> Result<String, String> {
                 ("factored_act", r.len())
             }
         };
-        let q = spec
-            .outcomes
-            .get(i)
-            .and_then(|o| Query::parse(&o.query).ok());
+        let od = spec.outcomes.get(i);
+        let q = od.and_then(|o| Query::parse(&o.query).ok());
+        let scope = od.and_then(|o| o.scope).map(|s| s.as_str());
+        let warn = label_warning(q.as_ref(), labelled, is_bool.then_some(pos), t.span);
+        let cov = jnum6(labelled as f64 / n.max(1) as f64);
         let mut o = JObj::new();
         o.f("head", name)
-            .opt(
-                "scope",
-                spec.outcomes
-                    .get(i)
-                    .and_then(|o| o.scope)
-                    .map(|s| s.as_str()),
-            )
-            .f("type", ty);
-        o.opt("positives", positives)
-            .opt("mean", mean)
+            .opt("scope", scope)
+            .f("type", ty)
+            .opt("positives", positives);
+        o.opt("mean", mean)
             .opt("mean_reward", mean_reward)
             .opt("choices", choices);
         o.f("labelled", labelled)
-            .f("coverage", jnum6(labelled as f64 / n.max(1) as f64));
-        o.opt(
-            "warning",
-            label_warning(q.as_ref(), labelled, is_bool.then_some(pos), t.span),
-        );
+            .f("coverage", cov)
+            .opt("warning", warn);
         heads.push(o.done());
     }
     let mut out = JObj::new();
     if !t.edits.is_empty() {
         out.f("edits", &t.edits);
     }
-    out.f("spec_version", spec.version_id())
+    let sv_id = spec.version_id();
+    out.f("spec_version", sv_id)
         .f("events", n)
         .f("tape_end_ms", t.end_ms)
         .raw("heads", &jarr(&heads));
@@ -2345,17 +2450,15 @@ fn champion_spec(
         .filter(|r| r.generation == row.generation)
         .find_map(|r| r.spec_version.clone())
     else {
+        let g = row.generation.unwrap_or(0);
         return Ok(Err(format!(
-            "the champion's ledger row (generation {}) has no spec_version",
-            row.generation.unwrap_or(0)
+            "the champion's ledger row (generation {g}) has no spec_version"
         )));
     };
     let text = get(&format!("/v1/projects/{p}/spec?version={v}"))
         .map_err(|e| format!("spec version {v}: {e}"))?;
-    Ok(Ok((
-        Box::new(ProjectSpec::from_json(&text).map_err(|e| format!("spec version {v}: {e}"))?),
-        v,
-    )))
+    let spec = ProjectSpec::from_json(&text).map_err(|e| format!("spec version {v}: {e}"))?;
+    Ok(Ok((Box::new(spec), v)))
 }
 
 // ------------------------------------------------------------------------------- cartridge
@@ -2429,28 +2532,23 @@ fn cartridge_check(args: &[String]) -> Result<String, String> {
 
 fn check_args(args: &[String]) -> Result<(Vec<String>, Option<cartridge::Resolved>), String> {
     let at = positional_at(args).first().copied();
-    let is_lib = |a: &str| {
-        a.contains('/')
-            || [env::consts::DLL_SUFFIX, ".so", ".dylib"]
-                .iter()
-                .any(|x| a.ends_with(x))
-            || Path::new(a).is_file()
-    };
+    let exts = [env::consts::DLL_SUFFIX, ".so", ".dylib"];
+    let is_lib =
+        |a: &str| a.contains('/') || exts.iter().any(|x| a.ends_with(x)) || Path::new(a).is_file();
     if at.is_some_and(|i| is_lib(&args[i])) {
         return Ok((args.to_vec(), None));
     }
     let (spec, spec_path) = if let Some(path) = opt(args, "--spec") {
         (load_spec(args)?, path)
     } else {
-        let p = pos(args, 0).map_err(|_| {
-            "name a project (`<project> [--model M]`), --spec <spec.json>, or a built library"
-                .to_string()
-        })?;
+        let msg =
+            "name a project (`<project> [--model M]`), --spec <spec.json>, or a built library";
+        let p = pos(args, 0).map_err(|_| msg.to_string())?;
         let spec = remote_spec(p, args)?;
         let dir = cartridge::cache_dir().join("specs");
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        ctx(dir.display(), fs::create_dir_all(&dir))?;
         let path = dir.join(format!("{p}-{}.json", spec.model).to_ascii_lowercase());
-        fs::write(&path, spec.to_json()).map_err(|e| format!("{}: {e}", path.display()))?;
+        ctx(path.display(), fs::write(&path, spec.to_json()))?;
         (spec, path.display().to_string())
     };
     if spec.simulator.is_none() {
@@ -2483,7 +2581,7 @@ fn cartridge_publish(args: &[String]) -> Result<String, String> {
         "--name <library> is required (the `<library>` of .simulator(\"<library>:<prefix>\"))",
     )?;
     let triple = opt(args, "--triple").unwrap_or_else(cartridge::host_triple);
-    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = ctx(path, fs::read(path))?;
     let version = opt(args, "--version");
     let obs_dims = publish_obs_dims(args, path, &name, &triple)?;
     let run_pub = |src: &dyn cartridge::CartridgeSource| {
@@ -2510,14 +2608,13 @@ fn publish_obs_dims(
     name: &str,
     triple: &str,
 ) -> Result<BTreeMap<String, u32>, String> {
-    let mut dims = BTreeMap::new();
-    let prefix_override = opt(args, "--prefix");
+    let (mut dims, prefix_override) = (BTreeMap::new(), opt(args, "--prefix"));
     for path in args.windows(2).filter(|w| w[0] == "--spec").map(|w| &w[1]) {
         let host = cartridge::host_triple();
         if triple != host {
             return Err(format!("--spec measures the build on this host ({host}), not {triple}: publish the {host} build with --spec; other triples of the same version keep its obs_dims"));
         }
-        let spec = ProjectSpec::from_json(&read_str(path)?).map_err(|e| format!("{path}: {e}"))?;
+        let spec = ctx(path, ProjectSpec::from_json(&read_str(path)?))?;
         let sim = spec.simulator.as_ref().ok_or_else(|| {
             format!("{path}: the spec declares no simulator (.simulator(\"<library>:<prefix>\"))")
         })?;
@@ -2529,9 +2626,8 @@ fn publish_obs_dims(
                 sim.name
             ));
         }
-        let out = cartridge_check(
-            &[lib, "--spec", path, "--prefix", &prefix, "--json"].map(String::from),
-        )?;
+        let cmd = [lib, "--spec", path, "--prefix", &prefix, "--json"].map(String::from);
+        let out = cartridge_check(&cmd)?;
         let width = parse_j(&out)
             .and_then(|v| v.get("obs_width")?.as_u64())
             .and_then(|n| u32::try_from(n).ok())
@@ -2584,10 +2680,8 @@ fn gate_baselines(spec: &ProjectSpec) -> (bool, String) {
 }
 
 fn check_child(args: &[String]) -> Result<String, String> {
-    let (lib, prefix) = (
-        pos(args, 0)?,
-        opt(args, "--prefix").unwrap_or_else(|| "watt_env".into()),
-    );
+    let lib = pos(args, 0)?;
+    let prefix = opt(args, "--prefix").unwrap_or_else(|| "watt_env".into());
     let row = |c: &str, ok: bool, d: &str| {
         emit(&format!(
             "{}\n",
@@ -2601,18 +2695,18 @@ fn check_child(args: &[String]) -> Result<String, String> {
     };
     if opt(args, "--spec").is_some() {
         let spec = load_spec(args)?;
-        plan.act_sizes = spec
-            .acts
-            .iter()
-            .flat_map(|a| {
-                if a.factors.is_empty() {
-                    vec![a.choices.len()]
-                } else {
-                    a.factors.iter().map(|f| f.choices.len()).collect()
-                }
-            })
-            .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
-            .collect();
+        for a in &spec.acts {
+            if a.factors.is_empty() {
+                plan.act_sizes
+                    .push(i32::try_from(a.choices.len()).unwrap_or(i32::MAX));
+            } else {
+                plan.act_sizes.extend(
+                    a.factors
+                        .iter()
+                        .map(|f| i32::try_from(f.choices.len()).unwrap_or(i32::MAX)),
+                );
+            }
+        }
         plan.obs_dim = Some(spec.events.obs_dim as usize);
         let (ok, detail) = gate_baselines(&spec);
         row("gate baselines", ok, &detail);
@@ -2641,10 +2735,15 @@ fn check_child(args: &[String]) -> Result<String, String> {
         }
     }
     if let Some(s) = opt(args, "--act-sizes") {
-        plan.act_sizes = s
-            .split(',')
-            .map(|n| n.trim().parse().map_err(|_| format!("--act-sizes: `{n}`")))
-            .collect::<Result<_, _>>()?;
+        let mut xs = Vec::new();
+        for n in s.split(',') {
+            xs.push(
+                n.trim()
+                    .parse()
+                    .map_err(|_| format!("--act-sizes: `{n}`"))?,
+            );
+        }
+        plan.act_sizes = xs;
     }
     if let Some(d) = opt(args, "--obs-dim") {
         plan.obs_dim = Some(d.parse().map_err(|_| "--obs-dim needs a number")?);
@@ -2683,17 +2782,13 @@ fn check_text(v: &Value, out: &mut String) {
     let cells: Vec<_> = arr(v, "checks")
         .iter()
         .map(|r| {
-            let ok = if matches!(field(r, "ok"), Some(Value::Bool(true))) {
-                "pass"
-            } else {
-                "FAIL"
-            };
+            let ok = if is_true(r, "ok") { "pass" } else { "FAIL" };
             vec![sv(r, "check", ""), ok.into(), sv(r, "detail", "")]
         })
         .collect();
     let _ = writeln!(out, "cartridge {}", sv(v, "cartridge", ""));
     grid(&["check", "result", "detail"], &cells, 0, out);
-    out.push_str(if matches!(field(v, "pass"), Some(Value::Bool(true))) {
+    out.push_str(if is_true(v, "pass") {
         "PASS\n"
     } else {
         "FAIL\n"

@@ -1,85 +1,9 @@
-//! The fleet tape (`docs/WATT_SELF_HOSTING.md` §2–§3): one raw event type shared by the fleet's
-//! Outer Loop (Mission Control) and Inner Loop (edge agent) projects, so each model learns from
-//! the whole tape. Raw values only, no hand normalisation: the derive encodes them.
+//! Shared fleet event tape (`docs/WATT_SELF_HOSTING.md` §2–§3) for Mission Control (Outer Loop)
+//! and the edge agent (Inner Loop). Raw values only; the derive encodes them.
 //!
-//! The entity is a namespaced id (`node:<id>`, `job:<id>`, `pair:<job>@<node>`), so node, job
-//! and (job, node) pair events coexist; global records (`FleetTick`) go on the project's
-//! `.global(..)` stream.
-//!
-//! # Rows (JSON Lines)
-//!
-//! The fleet never links this SDK: Mission Control writes raw rows, one JSON object per line,
-//! into `*.jsonl` files, and `watt::rows` (`watt::build_rows_local` / `watt::sync_rows`) turns
-//! them into the tape from the project's spec. A row has:
-//!
-//! - `kind` (required): a [`Kind`] variant name, e.g. `"AgentStep"`;
-//! - `ts_ms` (required): integer Unix milliseconds;
-//! - the entity, exactly one of `"node":"<id>"`, `"job":"<id>"`, `"pair":"<job>@<node>"`;
-//!   a `FleetTick` row has none (global stream);
-//! - `want` (optional): the string id of a `place_job` candidate set (the group);
-//! - any [`FleetEvent`] field by its name; enums as variant names (`"gpu":"Cuda"`,
-//!   `"profile":"Balanced"`, `"role":"BothAi"`, `"end":"NoChange"`); absent or `null` = `None`.
-//!
-//! Unknown fields are ignored (an exporter may run ahead of the SDK); blank lines are skipped.
-//! This is the generic `watt::RowFormat` with entity keys `node`, `job`, `pair` and group
-//! `want`, so a project spec declaring `.rows(&["node", "job", "pair"])` syncs these rows as
-//! data (`watt::sync_rows`) without linking this crate.
-//! A directory means its `*.jsonl` files sorted by name, so name files by time
-//! (`2026-12-04T10.jsonl`). Rows load in file order; keep each entity's rows in time order.
-//! One example per kind:
-//!
-//! ```text
-//! {"kind":"NodeOnline","ts_ms":1780000000000,"node":"n1","gpu":"Cuda","vram_mb":24576,"mem_mb":65536}
-//! {"kind":"NodeSample","ts_ms":1780000001000,"node":"n1","gpu":"Cuda","gpu_temp_c":64.5,"gpu_util_pct":91,"vram_used_pct":70,"vram_mb":24576,"mem_mb":65536,"power_w":310,"owner_load":0.05,"hid":0,"jitter_ms":1.2,"on_ac":true,"usd_hr":0.42,"pearl_rate":1.1,"rx_rate":0,"embed_rate":120,"decide_rate":0,"chat_tok_s":0,"revenue_usd":0.0012,"energy_usd":0.0004,"serve_revenue_usd":0.0009}
-//! {"kind":"AgentStep","ts_ms":1780000002000,"node":"n1","profile":"Balanced","applied":true,"propensity":0.62,"net_usd":0.0031,"live_profile":"Balanced","p_full_mine":0.1,"p_balanced":0.62,"p_serve_first":0.08,"p_efficiency70":0.05,"p_stealth35":0.05,"p_battery_eco":0.04,"p_autonomous_disconnect":0.03,"p_emergency_shed":0.03}
-//! {"kind":"RoleStep","ts_ms":1780000003000,"node":"n1","role":"Embed","applied":true,"propensity":0.7,"live_role":"Embed","p_mine":0.1,"p_embed":0.7,"p_decide":0.1,"p_both_ai":0.05,"p_sandbox":0.05}
-//! {"kind":"JobQueued","ts_ms":1780000004000,"job":"j1","ask_memory_mib":2048,"ask_disk_gib":10,"gpu_want":"Cuda","yields":true,"native":true,"arch":"MinGru"}
-//! {"kind":"JobWanted","ts_ms":1780000005000,"node":"n1","want":"n1#7","gpu_vram_mb":24576,"display":false,"unified_memory":false}
-//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j1@n1","want":"n1#7","chosen":true,"propensity":0.8,"dataset_warm":true,"native":true,"arch":"MinGru","hidden":224,"layers":4,"params":2408448,"ask_memory_mib":2048,"gpu_want":"Cuda","gpu":"Cuda","serving":false}
-//! {"kind":"JobOffer","ts_ms":1780000005000,"pair":"j2@n1","want":"n1#7","chosen":false,"propensity":0.2,"dataset_warm":false,"native":false,"gpu":"Cuda","serving":true}
-//! {"kind":"JobHanded","ts_ms":1780000006000,"pair":"j1@n1","wait_ms":2000}
-//! {"kind":"JobRefused","ts_ms":1780000006500,"job":"j2"}
-//! {"kind":"ShieldFired","ts_ms":1780000007000,"node":"n1"}
-//! {"kind":"ThermalTrip","ts_ms":1780000008000,"node":"n1","gpu_temp_c":91}
-//! {"kind":"OwnerStop","ts_ms":1780000009000,"node":"n1","owner_load":0.8}
-//! {"kind":"JobEnded","ts_ms":1780000010000,"job":"j1","end":"Failed","run_ms":4000,"wait_ms":2000,"reason_class":"Infra","text":[12,-3,0,…128 values]}
-//! {"kind":"JobEnded","ts_ms":1780000010000,"pair":"j1@n1","end":"Failed","run_ms":4000,"wait_ms":2000,"reason_class":"Infra","text":[12,-3,0,…128 values]}
-//! {"kind":"NodeOffline","ts_ms":1780000011000,"node":"n1"}
-//! {"kind":"FleetTick","ts_ms":1780000012000,"online_nodes":1,"embed_queue":3,"decide_queue":0,"embed_wait_ms":1500,"decide_wait_ms":0,"sandbox_gpu_queue":0,"net_usd":0.004,"revenue_usd":0.006,"energy_usd":0.0015,"serve_revenue_usd":0.0045,"some_future_field":"ignored"}
-//! ```
-//!
-//! # Job placement rows
-//!
-//! - `JobOffer` (entity = the pair, group = the want) carries the job's and the node's facts
-//!   as of the offer, so the rank head scores each pair from its own row: the job's
-//!   `ask_memory_mib`, `ask_disk_gib`, `gpu_want`, `yields`, `native` (a native training job),
-//!   `arch` ([`Arch`]), `hidden`, `layers`, `params`, `dataset_warm`; the node's `gpu` and
-//!   `serving` (it is serving traffic).
-//! - `JobWanted` (entity = the node, group = the want) carries the wanting node's GPU board:
-//!   `gpu_vram_mb`, `display` (it drives a display), `unified_memory`. The want's group memory
-//!   hands them to every offer of the want.
-//!   `chosen` and `propensity` are the logging policy's facts (`(1-ε)·[its pick] + ε/n`), never
-//!   model inputs.
-//! - `JobHanded` goes on the pair handed (`"pair":"j1@n1"`, `wait_ms`).
-//! - `JobEnded` is written twice: once on the job (`"job":"j1"`) and once mirrored on the pair
-//!   that ran it (`"pair":"j1@n1"`, same `ts_ms` and fields), because a query reads one
-//!   entity's own stream: the pair's `JobHanded`/`JobOffer` see the end only on the pair.
-//!   Both carry `end` ([`End`]), `reason_class` ([`ReasonClass`], the failure's class from the
-//!   raw end reason: a target for the readout, not a model input), `run_ms`, `wait_ms`,
-//!   `job_usd` (paid jobs) and `text`, the redacted end reason's embedding (below).
-//!
-//! # Text (`JobEnded.text`)
-//!
-//! `text` is a flat array of 128 `i8` values for `watt::sync_rows`. Mission Control's recipe per
-//! end reason:
-//!
-//! 1. redact the reason (no ids, paths, hosts or secrets);
-//! 2. embed it with [`TEXT_MODEL`]: `POST /v1/embeddings` with
-//!    `{"model": TEXT_MODEL, "input": <redacted>, "dimensions": 128}`;
-//! 3. L2-normalize the vector to unit length;
-//! 4. write each value `x` as the `i8` `round(x · 127)` clamped to `[-127, 127]` (scale `1/127`).
-//!
-//! Absent or `null` = no text (the row encodes none); another width is refused.
+//! Entities are namespaced (`node:<id>`, `job:<id>`, `pair:<job>@<node>`) with group `want` and
+//! global stream `FleetTick`, ingested from JSONL via `watt::RowFormat` (`watt::sync_rows`).
+//! `JobEnded.text` carries 128 L2-normalized `i8` values from [`TEXT_MODEL`].
 
 /// Width of [`FleetEvent::text`] (`i8` values per row).
 pub const TEXT_DIM: usize = 128;

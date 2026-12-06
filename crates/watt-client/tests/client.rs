@@ -2071,6 +2071,259 @@ mod cli {
         );
     }
 
+    #[test]
+    fn try_follow_streams_events_and_exits_cleanly() {
+        let served = spec().to_json();
+        const REPLY: &str = r#"{"ok":true,"jobs":[{"job_id":"3001","name":"toy-c0"}],"refused":[],"follow":"watt-rl runs toy --model Gen"}"#;
+        const POLLS: [&str; 3] = [
+            r#"{"id":"3001","status":"queued","node":null,"stages":{"submitted":1000},"stdout_tail":""}"#,
+            r#"{"id":"3001","status":"running","node":"mini-2","stages":{"submitted":1000,"node_assigned":3000,"train_started":11000},"stdout_tail":"[eval] toy-c0 auc=0.78"}"#,
+            r#"{"id":"3001","status":"succeeded","node":"mini-2","exit_code":0,"stages":{"submitted":1000,"node_assigned":3000,"train_started":11000,"ended":21000},"stdout_tail":"[eval] toy-c0 auc=0.78"}"#,
+        ];
+        let count: Arc<Mutex<usize>> = Arc::default();
+        let c = Arc::clone(&count);
+        let mock = Mock::start(Arc::new(move |m, path, _body, _base| match (m, path) {
+            (m, "/v1/projects/toy/spec") if m.ends_with(":GET") => json(200, &served),
+            ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
+            ("op:POST", p) if p.starts_with("/v1/projects/toy/train?model=Gen&spec=") => {
+                json(200, REPLY)
+            }
+            (m, "/v1/train/jobs/3001") if m.ends_with(":GET") => {
+                let mut n = c.lock().unwrap();
+                let at = *n;
+                *n += 1;
+                json(200, POLLS[at.min(POLLS.len() - 1)])
+            }
+            _ => json(404, "{}"),
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        let edit = "alert=occurs(JobBooked).within(2d).at(Inbound)";
+        let args = ["try", "toy", "--outcome", edit, "--follow", "--pause", "1"];
+        let (ok, text, err) = cli(&args, &env);
+        assert!(ok, "{err}");
+        assert!(text.contains("note: try jobs never promote"), "{text}");
+        let events: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("note: "))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "3001 toy-c0: node mini-2 +2s",
+                "3001 toy-c0: train_started +10s",
+                "3001 toy-c0: [eval] toy-c0 auc=0.78",
+                "3001 toy-c0: succeeded +20s",
+            ],
+            "{text}"
+        );
+        assert_eq!(*count.lock().unwrap(), 3);
+        // --json: initial try envelope on line 0, then one JSON object per event.
+        *count.lock().unwrap() = 0;
+        let mut jargs = args.to_vec();
+        jargs.push("--json");
+        let (ok, out, err) = cli(&jargs, &env);
+        assert!(ok, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5, "{out}");
+        assert!(!s(get(&parse(lines[0]).unwrap(), "spec")).is_empty());
+        let last = parse(lines[4]).unwrap();
+        assert_eq!(s(get(&last, "job")), "3001");
+        assert_eq!(s(get(&last, "kind")), "status");
+        assert_eq!(s(get(&last, "text")), "succeeded");
+    }
+
+    #[test]
+    fn train_and_try_wait_block_quietly_and_exit_nonzero_on_infra_failure() {
+        use watt_rl_sdk::wire::{Direction, LedgerKind, LedgerRow, Verdict};
+        let served = spec().to_json();
+        const OK_REPLY: &str =
+            r#"{"ok":true,"jobs":[{"job_id":"4001","name":"toy-pack"}],"refused":[]}"#;
+        const FAIL_REPLY: &str =
+            r#"{"ok":true,"jobs":[{"job_id":"4002","name":"toy-fail"}],"refused":[]}"#;
+        const OK_POLLS: [&str; 2] = [
+            r#"{"id":"4001","status":"running","node":"mini-2","stages":{"submitted":1000,"node_assigned":2000},"stdout_tail":"[eval] toy-c0 auc=0.74"}"#,
+            r#"{"id":"4001","status":"succeeded","node":"mini-2","exit_code":0,"stages":{"submitted":1000,"node_assigned":2000,"ended":9000},"stdout_tail":"[eval] toy-c0 auc=0.74"}"#,
+        ];
+        const FAIL_POLL: &str = r#"{"id":"4002","status":"failed","node":"mini-3","exit_code":1,"error":"fetch https://r2.example/x?X-Amz-Signature=secret failed","stages":{"submitted":1000,"ended":5000},"stdout_tail":""}"#;
+        let mk =
+            |cap: &str, run: &str, cand: &str, v: Verdict, score: f64, metric: &str, why: &str| {
+                let mut r = LedgerRow::new(LedgerKind::Experiment, "toy", "Gen", cap);
+                r.generation = Some(2);
+                r.experiment_seq = Some(1);
+                r.run_id = Some(run.into());
+                r.job_id = Some("4001".into());
+                r.candidate = Some(cand.into());
+                r.verdict = Some(v);
+                r.score = Some(score);
+                r.baseline = Some(0.5);
+                r.direction = Some(Direction::HigherIsBetter);
+                r.metric = Some(metric.into());
+                r.reason = Some(why.into());
+                r.to_json()
+            };
+        let exp_rows = format!(
+            "[{}]",
+            [
+                mk(
+                    "alert",
+                    "r1",
+                    "toy-c0",
+                    Verdict::Promoted,
+                    0.74,
+                    "auc",
+                    "beat incumbent"
+                ),
+                mk(
+                    "reply",
+                    "r2",
+                    "toy-c1",
+                    Verdict::Held,
+                    0.61,
+                    "dr",
+                    "below gate"
+                ),
+            ]
+            .join(",")
+        );
+        let fail_mode: Arc<Mutex<bool>> = Arc::default();
+        let polls: Arc<Mutex<usize>> = Arc::default();
+        let (fm, pl) = (Arc::clone(&fail_mode), Arc::clone(&polls));
+        let mock = Mock::start(Arc::new(move |m, path, _body, _base| match (m, path) {
+            (m, "/v1/projects/toy/spec") if m.ends_with(":GET") => json(200, &served),
+            ("op:POST", "/v1/rl/specs") => json(200, "{\"ok\":true}"),
+            ("op:POST", p) if p.starts_with("/v1/projects/toy/train") => json(
+                200,
+                if *fm.lock().unwrap() {
+                    FAIL_REPLY
+                } else {
+                    OK_REPLY
+                },
+            ),
+            (m, "/v1/train/jobs/4001") if m.ends_with(":GET") => {
+                let mut n = pl.lock().unwrap();
+                let at = *n;
+                *n += 1;
+                json(200, OK_POLLS[at.min(OK_POLLS.len() - 1)])
+            }
+            (m, "/v1/train/jobs/4002") if m.ends_with(":GET") => json(200, FAIL_POLL),
+            (m, "/v1/projects/toy/experiments?model=Gen") if m.ends_with(":GET") => {
+                json(200, &exp_rows)
+            }
+            _ => json(404, "{}"),
+        }));
+        let env = [
+            ("WATT_BASE_URL", mock.base.as_str()),
+            ("WATT_API_KEY", "op"),
+        ];
+        // Conflicting --follow + --wait fails before hitting MC.
+        let (ok, _, err) = cli(&["train", "toy", "--follow", "--wait"], &env);
+        assert!(!ok && err.contains("either --follow or --wait"), "{err}");
+
+        // 1. `train --wait` (flag before positional also works): quiet polling, concise summary, exit 0.
+        let (ok, text, err) = cli(
+            &["train", "--wait", "toy", "--model", "Gen", "--pause", "1"],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert!(
+            !text.contains("[eval]") && !text.contains("node mini-2"),
+            "wait must not stream intermediate events: {text}"
+        );
+        assert!(
+            text.contains("toy: done (1/1 jobs succeeded; 1 held, 1 promoted)")
+                && text.contains("jobs: 4001 toy-pack (succeeded)")
+                && text.contains("0.7400 auc")
+                && text.contains("0.6100 dr"),
+            "{text}"
+        );
+
+        // 2. `train --wait --json`: single clean JSON object, exit 0.
+        *polls.lock().unwrap() = 0;
+        let (ok, out, err) = cli(
+            &[
+                "train", "toy", "--model", "Gen", "--wait", "--pause", "1", "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let v = parse(out.trim()).unwrap();
+        assert!(matches!(get(&v, "ok"), Value::Bool(true)));
+        assert_eq!(arr(get(&v, "results")).len(), 2);
+        assert_eq!(s(get(&arr(get(&v, "results"))[0], "capability")), "alert");
+
+        // 3. `try --wait` (text + --json): includes spec, quiet, exit 0.
+        *polls.lock().unwrap() = 0;
+        let edit = "alert=occurs(JobBooked).within(2d).at(Inbound)";
+        let (ok, text, err) = cli(
+            &["try", "toy", "--outcome", edit, "--wait", "--pause", "1"],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert!(
+            text.contains("toy (spec ")
+                && text.contains("done (1/1 jobs succeeded;")
+                && text.contains("0.7400 auc")
+                && !text.contains("[eval]"),
+            "{text}"
+        );
+        *polls.lock().unwrap() = 0;
+        let (ok, out, err) = cli(
+            &[
+                "try",
+                "toy",
+                "--outcome",
+                edit,
+                "--wait",
+                "--pause",
+                "1",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let v = parse(out.trim()).unwrap();
+        assert!(matches!(get(&v, "ok"), Value::Bool(true)));
+        assert!(!s(get(&v, "spec")).is_empty());
+
+        // 4. Infra failure on both `train --wait` and `try --wait`: still prints summary, exits non-zero.
+        *fail_mode.lock().unwrap() = true;
+        let (ok, text, _err) = cli(
+            &["train", "toy", "--model", "Gen", "--wait", "--pause", "1"],
+            &env,
+        );
+        assert!(!ok, "infra failure must exit non-zero");
+        assert!(
+            text.contains("toy: failed (0/1 jobs succeeded)")
+                && text.contains(
+                    "4002 toy-fail (failed: fetch https://r2.example/x?<redacted> failed)"
+                ),
+            "{text}"
+        );
+        let (ok, out, _err) = cli(
+            &[
+                "try",
+                "toy",
+                "--outcome",
+                edit,
+                "--wait",
+                "--pause",
+                "1",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(!ok, "try --wait infra failure must exit non-zero");
+        let v = parse(out.trim()).unwrap();
+        assert!(matches!(get(&v, "ok"), Value::Bool(false)));
+        assert_eq!(s(get(&arr(get(&v, "jobs"))[0], "status")), "failed");
+    }
+
     /// A mock Mission Control for `try`: serves the spec, stores specs and starts sweeps with
     /// the operator key `op`, and logs every request `(method, path, body)`.
     /// Requests a mock saw: `(method, path, body)`.
