@@ -4,6 +4,9 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use watt_rl_sdk::wire::{
     blob_key, lockbox_manifest_key, ArtifactKind, ArtifactRef, LockboxManifest, LockboxShard,
@@ -15,6 +18,78 @@ use crate::dataset::{with_retry, DatasetCache, R2Config};
 
 pub const DEFAULT_CACHE_BYTES: u64 = 20 << 30;
 pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
+pub(crate) const UPLOAD_WORKERS: usize = 16;
+
+pub(crate) fn map_parallel<T: Sync, R: Send>(
+    items: &[T],
+    label: &str,
+    f: impl Fn(&T) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = total.min(UPLOAD_WORKERS);
+    let (next, done, failed) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicBool::new(false),
+    );
+    let last_log = Mutex::new(Instant::now());
+    let slots: Mutex<Vec<Option<R>>> = Mutex::new((0..total).map(|_| None).collect());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let step = (total / 20).clamp(1, 32);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                match f(&items[idx]) {
+                    Ok(v) => {
+                        slots.lock().unwrap()[idx] = Some(v);
+                        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if total > 1 {
+                            let periodic = d == total || d % step == 0;
+                            let emit = last_log.lock().ok().is_some_and(|mut t| {
+                                let due = periodic || t.elapsed() >= Duration::from_secs(2);
+                                if due {
+                                    *t = Instant::now();
+                                }
+                                due
+                            });
+                            if emit {
+                                eprintln!("[sync] {label} {d}/{total}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed.store(true, Ordering::Release);
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect())
+}
 
 /// Direct S3v4 R2 access (`WATT_R2_*` / `r2.env`) or keyless presigned reads via Mission Control.
 #[derive(Debug, Clone)]
@@ -148,6 +223,8 @@ impl ContentStore {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(std::time::Duration::from_secs(15))
                 .timeout_read(std::time::Duration::from_secs(600))
+                .max_idle_connections(UPLOAD_WORKERS * 2)
+                .max_idle_connections_per_host(UPLOAD_WORKERS)
                 .user_agent(crate::auth::USER_AGENT)
                 .build(),
             cache: DatasetCache::new(watt_home().join("cache"), DEFAULT_CACHE_BYTES),
@@ -240,19 +317,16 @@ impl ContentStore {
         let version_id = watt_rl_sdk::lockbox_version_id(project, capability, hash);
         let mut sorted: Vec<&PathBuf> = shard_paths.iter().collect();
         sorted.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        let shards = sorted
-            .into_iter()
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
-                Ok(LockboxShard {
-                    name,
-                    artifact: self.put_file(p, ArtifactKind::LockboxShard)?,
-                })
+        let shards = map_parallel(&sorted, "lockbox", |p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
+            Ok(LockboxShard {
+                name,
+                artifact: self.put_file(p, ArtifactKind::LockboxShard)?,
             })
-            .collect::<Result<Vec<_>, String>>()?;
+        })?;
         let manifest = LockboxManifest {
             schema: WIRE_SCHEMA_VERSION,
             version_id: version_id.clone(),

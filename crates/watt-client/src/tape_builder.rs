@@ -17,7 +17,7 @@ use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, WIRE_SCHEMA_VERSION};
 use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
 use crate::dataset::{manifest_digest, DatasetCache, DatasetManifest, DatasetShard};
-use crate::r2_store::ContentStore;
+use crate::r2_store::{map_parallel, ContentStore};
 
 pub const LOCKBOX_FRACTION: f64 = 0.15;
 pub const VAL_FRACTION: f64 = 0.15;
@@ -26,7 +26,23 @@ pub const MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SHARD_RECORDS: u64 = 1_000_000;
 
 const MIN_SHARDS: i64 = 12;
+const MAX_TIME_BUCKETS: i64 = 365;
 const DAY_MS: i64 = 86_400_000;
+
+pub(crate) fn choose_shard_ms(first: i64, last: i64) -> i64 {
+    let span = last.saturating_sub(first).max(0);
+    if span / DAY_MS > MAX_TIME_BUCKETS {
+        [30 * DAY_MS, 90 * DAY_MS, 365 * DAY_MS]
+            .into_iter()
+            .find(|&w| span / w <= MAX_TIME_BUCKETS)
+            .unwrap_or(365 * DAY_MS)
+    } else {
+        [DAY_MS, 3_600_000, 60_000]
+            .into_iter()
+            .find(|&w| span / w >= MIN_SHARDS)
+            .unwrap_or(60_000)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltTape {
@@ -79,10 +95,7 @@ impl TapeSink {
                 fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
             }
         }
-        let shard_ms = [DAY_MS, 3_600_000, 60_000]
-            .into_iter()
-            .find(|w| (last - first) / w >= MIN_SHARDS)
-            .unwrap_or(60_000);
+        let shard_ms = choose_shard_ms(first, last);
         Ok(Self {
             dir: dir.to_path_buf(),
             shard_ms,
@@ -338,8 +351,8 @@ impl BuiltTape {
                     .collect()
             })
             .unwrap_or_default();
-        let mut shards = Vec::new();
-        for p in self.train.iter().chain(&self.val) {
+        let upload_paths: Vec<&PathBuf> = self.train.iter().chain(&self.val).collect();
+        let mut shards = map_parallel(&upload_paths, "upload", |p| {
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -360,13 +373,13 @@ impl BuiltTape {
             {
                 store.put_object(&r2_key, &bytes)?;
             }
-            shards.push(DatasetShard {
+            Ok(DatasetShard {
                 name,
                 sha256,
                 bytes: len,
                 r2_key,
-            });
-        }
+            })
+        })?;
         shards.sort_by(|a, b| a.name.cmp(&b.name));
         let manifest = DatasetManifest {
             project: r2_name.clone(),
@@ -624,6 +637,79 @@ mod tests {
                 after.get(name),
                 Some(sha),
                 "historical shard {name} drifted"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_year_corpus_uses_30d_buckets_and_preserves_history_shas() {
+        assert_eq!(choose_shard_ms(0, 2 * 3_600_000), 60_000);
+        assert_eq!(choose_shard_ms(0, 5 * DAY_MS), 3_600_000);
+        assert_eq!(choose_shard_ms(0, 15 * DAY_MS), DAY_MS);
+        assert_eq!(choose_shard_ms(0, 365 * DAY_MS), DAY_MS);
+        assert_eq!(choose_shard_ms(0, 366 * DAY_MS), 30 * DAY_MS);
+        assert_eq!(choose_shard_ms(0, 6_200 * DAY_MS), 30 * DAY_MS);
+        assert_eq!(choose_shard_ms(0, 11_000 * DAY_MS), 90 * DAY_MS);
+        assert_eq!(choose_shard_ms(0, 40_000 * DAY_MS), 365 * DAY_MS);
+
+        let spec = Project::<Ev>::new("toy", "Gen")
+            .outcome("hit", "occurs(B).within(1d).at(A)")
+            .spec(0)
+            .unwrap();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+        let dir = std::env::temp_dir().join(format!("watt_17y_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let build_span = |sub: &str, total_days: i64| {
+            let d = dir.join(sub);
+            let first = 14_245 * DAY_MS;
+            let last = first + (total_days - 1) * DAY_MS;
+            let mut sink = TapeSink::open(&d, first, last).unwrap();
+            let mut rec = Vec::new();
+            for day in 0..total_days {
+                let ts = first + day * DAY_MS + 1_000;
+                encode_wt02(
+                    sh,
+                    (false, (day % 8) as u64 + 1, None, (day % 2) as u16, ts),
+                    &[day as f32],
+                    None,
+                    &mut rec,
+                )
+                .unwrap();
+                sink.push(ts, &rec).unwrap();
+            }
+            sink.finish(&spec, 0, 8).unwrap()
+        };
+
+        let t17 = build_span("y17", 6_200);
+        let n_shards = t17.train.len() + t17.val.len() + t17.lockbox.len();
+        assert!((200..=210).contains(&n_shards), "got {n_shards} shards");
+        assert_eq!(t17.n_records(), 6_200);
+        assert_eq!(t17.val_from_ms % (30 * DAY_MS), 0);
+
+        let t18 = build_span("y18", 6_565);
+        let sha_map = |t: &BuiltTape| -> BTreeMap<String, String> {
+            t.train
+                .iter()
+                .chain(&t.val)
+                .chain(&t.lockbox)
+                .map(|p| {
+                    (
+                        p.file_name().unwrap().to_string_lossy().into(),
+                        sha256_hex(&fs::read(p).unwrap()),
+                    )
+                })
+                .collect()
+        };
+        let (before, after) = (sha_map(&t17), sha_map(&t18));
+        let mut names: Vec<&String> = before.keys().collect();
+        names.pop();
+        for name in names {
+            assert_eq!(
+                after.get(name),
+                before.get(name),
+                "historical 30d shard {name} drifted"
             );
         }
         let _ = fs::remove_dir_all(&dir);

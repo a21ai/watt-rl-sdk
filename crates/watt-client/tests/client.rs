@@ -3315,6 +3315,154 @@ mod cli {
     }
 
     #[test]
+    fn parallel_sync_uploads_concurrently_and_reports_progress() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut s = spec();
+        s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let spec_json = s.to_json();
+        let watt_mock = Mock::start(Arc::new(move |method, path, _body, _base| {
+            if method.ends_with("GET") && path == "/v1/projects/toy/spec?model=Gen" {
+                return json(200, &spec_json);
+            }
+            if method.ends_with("POST") {
+                return json(202, r#"{"ok":true}"#);
+            }
+            json(404, r#"{"error":"not found"}"#)
+        }));
+
+        // Multi-threaded mock R2 server with slight PUT delay to observe true concurrency.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let r2_base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let r2_objs: Objects = Arc::default();
+        let (stop_bg, inf_bg, max_bg, objs_bg) = (
+            Arc::clone(&stop),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+            Arc::clone(&r2_objs),
+        );
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (inf, max, objs, base) = (
+                            Arc::clone(&inf_bg),
+                            Arc::clone(&max_bg),
+                            Arc::clone(&objs_bg),
+                            String::new(),
+                        );
+                        workers.push(std::thread::spawn(move || {
+                            let route: Box<Route> = Box::new(move |method, path, body, _base| {
+                                let key = path
+                                    .split('?')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim_start_matches("/bucket/")
+                                    .to_string();
+                                match method {
+                                    "PUT" => {
+                                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                                        max.fetch_max(cur, Ordering::SeqCst);
+                                        std::thread::sleep(Duration::from_millis(25));
+                                        objs.lock().unwrap().insert(key, body.to_vec());
+                                        inf.fetch_sub(1, Ordering::SeqCst);
+                                        (200, vec![], vec![])
+                                    }
+                                    "GET" => objs.lock().unwrap().get(&key).map_or_else(
+                                        || (404, vec![], b"NoSuchKey".to_vec()),
+                                        |b| (200, vec![], b.clone()),
+                                    ),
+                                    "HEAD" => objs.lock().unwrap().get(&key).map_or_else(
+                                        || (404, vec![], vec![]),
+                                        |b| (200, vec![], b.clone()),
+                                    ),
+                                    _ => (405, vec![], vec![]),
+                                }
+                            });
+                            handle(stream, &*route, &base);
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        // 17-year span (6,200 days, sampled every 5 days = 1,240 rows): coalesces to ~207 30-day shards.
+        let dir = tmp("cli_sync_17y_par");
+        let rows_path = dir.join("rows.jsonl");
+        let mut lines = String::new();
+        let start = 14_245 * 86_400_000i64;
+        for step in 0..1_240i64 {
+            let ts = start + step * 5 * 86_400_000 + 1_000;
+            let k = if step % 2 == 0 {
+                "Inbound"
+            } else {
+                "JobBooked"
+            };
+            lines.push_str(&format!(
+                "{{\"kind\":\"{k}\",\"ts_ms\":{ts},\"thread\":\"t{}\",\"amount\":10.0,\"channel\":\"Sms\"}}\n",
+                step % 4
+            ));
+        }
+        std::fs::write(&rows_path, &lines).unwrap();
+        let watt_home = dir.join("home");
+
+        let (ok, stdout, stderr) = cli(
+            &["sync", "toy/Gen", rows_path.to_str().unwrap(), "--json"],
+            &[
+                ("WATT_BASE_URL", &watt_mock.base),
+                ("WATT_API_KEY", "test-key"),
+                ("WATT_R2_ENDPOINT", &r2_base),
+                ("WATT_R2_BUCKET", "bucket"),
+                ("WATT_R2_ACCESS_KEY_ID", "AK"),
+                ("WATT_R2_SECRET_ACCESS_KEY", "SK"),
+                ("WATT_HOME", watt_home.to_str().unwrap()),
+            ],
+        );
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            ok,
+            "17y parallel sync failed: stdout={stdout} stderr={stderr}"
+        );
+        let v = parse(&stdout).expect("stdout must stay pure JSON");
+        assert_eq!(get(&v, "n_records"), &Value::Num("1240".into()));
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak >= 4,
+            "expected parallel uploads, got max_in_flight={peak}"
+        );
+        let shard_count = r2_objs
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .count();
+        assert!(
+            (140..=190).contains(&shard_count),
+            "17y train+val shards should coalesce to ~175 30d shards, got {shard_count}"
+        );
+        assert!(
+            stderr.contains(&format!("[sync] upload {shard_count}/{shard_count}")),
+            "missing live upload progress on stderr: {stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn audit_out_and_relabel_batch_roundtrip_into_overlay() {
         use watt_rl_sdk::fnv1a_64;
         use watt_rl_sdk::mind::tenant_id;
