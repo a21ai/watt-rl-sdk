@@ -1,7 +1,8 @@
 //! Builds deduplicated, time-sharded `WT02` training tapes with train/val/lockbox splits
 //! and publishes them to R2 + Watt.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -65,13 +66,21 @@ pub struct BuiltTape {
     pub split_note: String,
 }
 
+struct ShardInfo {
+    bucket: i64,
+    part: u32,
+    count: u64,
+    first_ts: i64,
+    last_ts: i64,
+}
+
 pub(crate) struct TapeSink {
     dir: PathBuf,
     shard_ms: i64,
     max_bytes: u64,
     max_recs: u64,
     writer: Option<(i64, u32, u64, u64, Wt02ShardWriter<fs::File>)>,
-    per_day: BTreeMap<i64, (u64, u32)>,
+    shards: Vec<ShardInfo>,
     first: i64,
     last: i64,
 }
@@ -102,7 +111,7 @@ impl TapeSink {
             max_bytes,
             max_recs,
             writer: None,
-            per_day: BTreeMap::new(),
+            shards: Vec::new(),
             first: i64::MAX,
             last: i64::MIN,
         })
@@ -120,9 +129,12 @@ impl TapeSink {
     pub(crate) fn push(&mut self, ts: i64, rec: &[u8]) -> Result<(), String> {
         (self.first, self.last) = (self.first.min(ts), self.last.max(ts));
         let (bucket, frame) = (ts.div_euclid(self.shard_ms), 4 + rec.len() as u64);
+        let prev_ts = self.shards.last().map(|s| s.last_ts);
         let next = match self.writer.as_ref() {
             Some(&(b, p, r, bytes, _)) if b == bucket => {
-                (r > 0 && (r >= self.max_recs || bytes + frame > self.max_bytes)).then_some(p + 1)
+                let over = r > 0 && (r >= self.max_recs || bytes + frame > self.max_bytes);
+                let hard = r >= self.max_recs.saturating_mul(2);
+                (over && (prev_ts != Some(ts) || hard)).then_some(p + 1)
             }
             _ => Some(0),
         };
@@ -134,15 +146,23 @@ impl TapeSink {
                 .map_err(|e| format!("create shard: {e}"))?;
             let w = Wt02ShardWriter::with_header(f, true).map_err(|e| e.to_string())?;
             self.writer = Some((bucket, part, 0, WT02_SHARD_HEADER_BYTES as u64, w));
+            self.shards.push(ShardInfo {
+                bucket,
+                part,
+                count: 0,
+                first_ts: ts,
+                last_ts: ts,
+            });
         }
-        let &mut (_, part, ref mut recs, ref mut bytes, ref mut w) = self.writer.as_mut().unwrap();
+        let &mut (_, _, ref mut recs, ref mut bytes, ref mut w) = self.writer.as_mut().unwrap();
         w.write_raw_record(rec)
             .map_err(|e| format!("append record: {e}"))?;
         *recs += 1;
         *bytes += frame;
-        let e = self.per_day.entry(bucket).or_insert((0, 0));
-        e.0 += 1;
-        e.1 = e.1.max(part + 1);
+        let cur = self.shards.last_mut().unwrap();
+        cur.count += 1;
+        cur.first_ts = cur.first_ts.min(ts);
+        cur.last_ts = cur.last_ts.max(ts);
         Ok(())
     }
 
@@ -155,37 +175,39 @@ impl TapeSink {
         if let Some((_, _, _, _, mut w)) = self.writer.take() {
             w.flush().map_err(|e| format!("flush: {e}"))?;
         }
-        let days: Vec<(i64, u64)> = self.per_day.iter().map(|(&k, &(n, _))| (k, n)).collect();
-        let (lb_days, n_lockbox) = newest_days_holding(&days, LOCKBOX_FRACTION);
-        let rest = &days[..days.len() - lb_days];
-        let (val_days, n_val) = newest_days_holding(rest, VAL_FRACTION);
-        if rest.len() <= val_days || n_lockbox == 0 {
+        let counts: Vec<u64> = self.shards.iter().map(|s| s.count).collect();
+        let Some((t_end, v_end)) =
+            split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION)
+        else {
             return Err(format!(
                 "{} shard(s) of events: need at least 3 (train, val, lockbox)",
-                days.len()
+                self.shards.len()
             ));
-        }
-        let (train_days, val) = rest.split_at(rest.len() - val_days);
-        let (lb_from, val_from_ms) = (
-            days[days.len() - lb_days].0 * self.shard_ms,
-            val[0].0 * self.shard_ms,
-        );
-        let this = &self;
-        let paths = |xs: &[(i64, u64)]| -> Vec<PathBuf> {
-            xs.iter()
-                .flat_map(|&(b, _)| (0..this.per_day[&b].1).map(move |p| this.path_of(b, p)))
-                .collect()
         };
+        let (train_s, rest) = self.shards.split_at(t_end);
+        let (val_s, lb_s) = rest.split_at(v_end - t_end);
+        let boundary_ms = |s: &ShardInfo| {
+            if s.part == 0 {
+                s.bucket * self.shard_ms
+            } else {
+                s.first_ts
+            }
+        };
+        let (val_from_ms, lb_from) = (boundary_ms(&val_s[0]), boundary_ms(&lb_s[0]));
+        let paths = |xs: &[ShardInfo]| -> Vec<PathBuf> {
+            xs.iter().map(|s| self.path_of(s.bucket, s.part)).collect()
+        };
+        let sum = |xs: &[ShardInfo]| -> u64 { xs.iter().map(|s| s.count).sum() };
         Ok(BuiltTape {
             project: spec.project.clone(),
             model: spec.model.clone(),
             dir: self.dir.clone(),
-            train: paths(train_days),
-            val: paths(val),
-            lockbox: paths(&days[days.len() - lb_days..]),
-            n_train: train_days.iter().map(|d| d.1).sum(),
-            n_val,
-            n_lockbox,
+            train: paths(train_s),
+            val: paths(val_s),
+            lockbox: paths(lb_s),
+            n_train: sum(train_s),
+            n_val: sum(val_s),
+            n_lockbox: sum(lb_s),
             val_from_ms,
             n_duplicates: n_dup,
             n_entities,
@@ -462,24 +484,45 @@ impl DupeKey {
     }
 }
 
-fn newest_days_holding(days: &[(i64, u64)], fraction: f64) -> (usize, u64) {
-    let want = ((days.iter().map(|d| d.1).sum::<u64>() as f64 * fraction).ceil() as u64).max(1);
-    let mut n = 0u64;
-    for (k, d) in days.iter().rev().enumerate() {
-        n += d.1;
-        if n >= want {
-            return (k + 1, n);
-        }
+/// Choose chronological shard boundaries `(train_end, val_end)` (`1 <= train_end < val_end < n`)
+/// closest to `(1 - val_frac - lb_frac)` and `(1 - lb_frac)` cumulative records (default 70/15/15).
+fn split_shards_by_quantile(counts: &[u64], val_frac: f64, lb_frac: f64) -> Option<(usize, usize)> {
+    let n = counts.len();
+    if n < 3 {
+        return None;
     }
-    (days.len(), n)
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0u64);
+    for &c in counts {
+        prefix.push(prefix.last().unwrap() + c);
+    }
+    let total = *prefix.last().unwrap();
+    if total == 0 {
+        return None;
+    }
+    let closest = |lo: usize, hi: usize, target: f64| -> usize {
+        let (mut best_k, mut best_d) = (lo, f64::INFINITY);
+        for (k, &p) in prefix.iter().enumerate().take(hi + 1).skip(lo) {
+            let d = (p as f64 - target).abs();
+            if d < best_d - 1e-9 {
+                best_k = k;
+                best_d = d;
+            }
+        }
+        best_k
+    };
+    let v_end = closest(2, n - 1, (1.0 - lb_frac) * total as f64);
+    let t_end = closest(1, v_end - 1, (1.0 - lb_frac - val_frac) * total as f64);
+    Some((t_end, v_end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Project;
+    use std::collections::BTreeMap;
     use watt_rl_sdk::event::{Event, FieldDesc};
-    use watt_rl_sdk::tape::Wt02ShardReader;
+    use watt_rl_sdk::tape::{TapeRecordRef, Wt02ShardReader};
 
     struct Ev {
         entity: u64,
@@ -527,12 +570,124 @@ mod tests {
     }
 
     #[test]
-    fn newest_days_reach_the_fraction() {
-        let days = [(1, 50), (2, 30), (3, 10), (4, 10)];
-        assert_eq!(newest_days_holding(&days, 0.15), (2, 20));
-        assert_eq!(newest_days_holding(&days, 0.05), (1, 10));
-        assert_eq!(newest_days_holding(&days[..1], 0.15), (1, 50));
-        assert_eq!(newest_days_holding(&[], 0.15), (0, 0));
+    fn quantile_split_picks_closest_70_15_15_boundaries() {
+        assert_eq!(split_shards_by_quantile(&[], 0.15, 0.15), None);
+        assert_eq!(split_shards_by_quantile(&[50, 50], 0.15, 0.15), None);
+        assert_eq!(
+            split_shards_by_quantile(&[70, 15, 15], 0.15, 0.15),
+            Some((1, 2))
+        );
+        assert_eq!(
+            split_shards_by_quantile(&[50, 30, 10, 10], 0.15, 0.15),
+            Some((1, 2))
+        );
+
+        // Uneven 49-shard corpus: 27 quiet shards (~594k each) + 18 dense busy-day sub-shards
+        // (~989k each = 17.8M) + 4 tail shards (~1M each = 4M) ~= 37.85M rows total.
+        let mut counts = vec![594_000u64; 27];
+        counts.extend(std::iter::repeat_n(989_000u64, 18));
+        counts.extend(std::iter::repeat_n(1_000_000u64, 4));
+        assert_eq!(counts.len(), 49);
+        let total: u64 = counts.iter().sum();
+        let (t_end, v_end) =
+            split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION).unwrap();
+        let train: u64 = counts[..t_end].iter().sum();
+        let val: u64 = counts[t_end..v_end].iter().sum();
+        let lb: u64 = counts[v_end..].iter().sum();
+        assert!(
+            ((train as f64 / total as f64) - 0.70).abs() < 0.03,
+            "train={train}/{total}"
+        );
+        assert!(
+            ((val as f64 / total as f64) - 0.15).abs() < 0.03,
+            "val={val}/{total}"
+        );
+        assert!(
+            ((lb as f64 / total as f64) - 0.15).abs() < 0.03,
+            "lb={lb}/{total}"
+        );
+    }
+
+    #[test]
+    fn quantile_split_handles_skewed_busy_day_near_end_with_strict_ts_order() {
+        let spec = Project::<Ev>::new("toy", "Gen")
+            .outcome("hit", "occurs(B).within(1d).at(A)")
+            .spec(0)
+            .unwrap();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+        let dir = std::env::temp_dir().join(format!("watt_skewed_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = 100 * DAY_MS;
+        let last = 114 * DAY_MS + 100_000;
+        let mut sink = TapeSink::open_capped(&dir, first, last, u64::MAX, 10).unwrap();
+        let mut rec = Vec::new();
+        // Days 100..112: 5 rows/day (65 rows). Day 113: busy day with 180 rows (18 sub-shards of 10).
+        // Day 114: 40 rows (4 sub-shards of 10). Total = 285 rows (~63% on day 113!).
+        for day in 100..=114i64 {
+            let n = match day {
+                113 => 180,
+                114 => 40,
+                _ => 5,
+            };
+            for i in 0..n {
+                // Include repeated timestamps to verify sub-shard roll never splits an identical ts.
+                let ts = day * DAY_MS + (i / 2) * 1_000;
+                encode_wt02(
+                    sh,
+                    (false, (i % 8) as u64 + 1, None, (i % 2) as u16, ts),
+                    &[i as f32],
+                    None,
+                    &mut rec,
+                )
+                .unwrap();
+                sink.push(ts, &rec).unwrap();
+            }
+        }
+        let tape = sink.finish(&spec, 0, 8).unwrap();
+        let total = tape.n_records() as f64;
+        assert!(
+            ((tape.n_train as f64 / total) - 0.70).abs() < 0.05,
+            "train={}/{}",
+            tape.n_train,
+            total
+        );
+        assert!(
+            ((tape.n_val as f64 / total) - 0.15).abs() < 0.05,
+            "val={}/{}",
+            tape.n_val,
+            total
+        );
+        assert!(
+            ((tape.n_lockbox as f64 / total) - 0.15).abs() < 0.05,
+            "lb={}/{}",
+            tape.n_lockbox,
+            total
+        );
+
+        let lb_from: i64 = tape
+            .split_note
+            .split('|')
+            .find_map(|p| {
+                p.strip_prefix("lockbox_from=")?
+                    .split(':')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        assert!(tape.val_from_ms < lb_from);
+        let ts_of = |paths: &[PathBuf]| -> Vec<i64> {
+            all_records(paths)
+                .iter()
+                .map(|raw| TapeRecordRef::decode(raw).unwrap().ts_ms)
+                .collect()
+        };
+        assert!(ts_of(&tape.train).iter().all(|&t| t < tape.val_from_ms));
+        assert!(ts_of(&tape.val)
+            .iter()
+            .all(|&t| t >= tape.val_from_ms && t < lb_from));
+        assert!(ts_of(&tape.lockbox).iter().all(|&t| t >= lb_from));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

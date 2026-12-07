@@ -3306,7 +3306,7 @@ mod cli {
             )
         };
 
-        // First sync: 15 days -> uploads all train+val shards.
+        // First sync: 15 equal days -> closest 85% boundary puts 13 shards in train+val, 2 in lockbox.
         write_days(15);
         let (ok, out, err) = run_sync();
         assert!(ok, "sync 1 failed: {out} {err}");
@@ -3317,10 +3317,11 @@ mod cli {
             .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
             .cloned()
             .collect();
-        assert_eq!(first_shards.len(), 12, "{first_shards:?}");
+        assert_eq!(first_shards.len(), 13, "{first_shards:?}");
         puts.lock().unwrap().clear();
 
-        // Second sync: append 2 new days (17 total) -> none of the 12 historical shards are re-PUT!
+        // Second sync: append 2 new days (17 total -> 14 train+val, 3 lockbox) -> none of the 13
+        // unchanged historical shards are re-PUT, only the 1 newly exposed shard!
         write_days(17);
         let (ok, out, err) = run_sync();
         assert!(ok, "sync 2 failed: {out} {err}");
@@ -3335,7 +3336,7 @@ mod cli {
             second_shards.iter().all(|k| !first_shards.contains(k)),
             "unchanged historical shards were re-uploaded: {second_shards:?} vs {first_shards:?}"
         );
-        assert_eq!(second_shards.len(), 2, "{second_shards:?}");
+        assert_eq!(second_shards.len(), 1, "{second_shards:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
