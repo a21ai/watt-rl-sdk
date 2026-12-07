@@ -11,6 +11,7 @@ pub mod cartridge;
 mod champion_sync;
 mod control_client;
 mod dataset;
+mod embed;
 mod project;
 mod r2_store;
 pub mod rows;
@@ -24,6 +25,7 @@ pub use champion_sync::{
 };
 pub use control_client::{ProjectSummary, WattControlClient};
 pub use dataset::{civil_ymd, DatasetCache, DatasetManifest, DatasetShard, R2Config};
+pub use embed::{embed_image, embed_text, quantize_unit_i8, WattEmbedClient, EMBED_MODEL};
 pub use project::{factor, Act, FactorPropensity, Outcome, Project, Rank, Synced};
 pub use r2_store::{ContentStore, WattTransport, MAX_OBJECT_BYTES};
 pub use tape_builder::{BuiltTape, DupeKey};

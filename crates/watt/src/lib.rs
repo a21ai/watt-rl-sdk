@@ -8,7 +8,10 @@ pub mod ledger;
 pub mod rows;
 pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spec};
 
-pub use watt_client::{factor, Act, BuiltTape, FactorPropensity, Outcome, Project, Rank, Synced};
+pub use watt_client::{
+    embed_image, embed_text, factor, quantize_unit_i8, Act, BuiltTape, FactorPropensity, Outcome,
+    Project, Rank, Synced, WattEmbedClient, EMBED_MODEL,
+};
 pub use watt_derive::{Category, Event};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
 pub use watt_rl_sdk::mind::{Act as ActHandle, Decision, Head, Mind, MindStats};
