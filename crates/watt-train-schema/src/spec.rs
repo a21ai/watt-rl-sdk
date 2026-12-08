@@ -574,6 +574,19 @@ impl ProjectSpec {
         for a in &self.acts {
             check_query("acts", &a.name, &a.reward)?;
             check_kind("acts", &a.kind)?;
+            if let Some(p) = a
+                .propensity
+                .as_deref()
+                .filter(|p| !typed(p, FieldType::Number))
+            {
+                return Err(err(
+                    "acts",
+                    format!(
+                        "`{}`: propensity field `{p}` must be a number field",
+                        a.name
+                    ),
+                ));
+            }
             if a.factors.is_empty() {
                 check_choices(&a.name, &a.field, &a.choices)?;
             } else if !a.choices.is_empty() || !a.field.is_empty() {
@@ -596,6 +609,17 @@ impl ProjectSpec {
                             "acts",
                             format!(
                                 "`{}`: factor `{}` propensity field `{p}` must be a number field",
+                                a.name, f.field
+                            ),
+                        ));
+                    }
+                    if a.propensity.is_some() && f.propensity.is_none() {
+                        return Err(err(
+                            "acts",
+                            format!(
+                                "`{}`: factored act sets `.propensity(..)` without factor `{}` \
+                                 propensity (set `factor(..).propensity(..)` on every factor for \
+                                 per-factor IPS, or omit act-level `.propensity(..)`)",
                                 a.name, f.field
                             ),
                         ));
@@ -2009,5 +2033,125 @@ pub(crate) mod tests {
         let m = head_map(&c, &r);
         assert_eq!(m.shared[2], None);
         assert_eq!(m.dropped, ["measure_alert"]);
+    }
+
+    #[test]
+    fn factored_act_with_act_propensity_requires_per_factor_propensity() {
+        let mk = |act_p: Option<&str>, f0_p: Option<&str>, f1_p: Option<&str>| ProjectSpec {
+            schema: crate::control::WIRE_SCHEMA_VERSION,
+            project: "p".into(),
+            model: "M".into(),
+            events: EventSchema {
+                kinds: vec!["Step".into()],
+                fields: vec![
+                    FieldSpec {
+                        name: "a".into(),
+                        ty: FieldType::Category,
+                        slot: 0,
+                        width: 2,
+                        variants: vec!["x".into(), "y".into()],
+                        target_only: None,
+                    },
+                    FieldSpec {
+                        name: "b".into(),
+                        ty: FieldType::Category,
+                        slot: 2,
+                        width: 2,
+                        variants: vec!["u".into(), "v".into()],
+                        target_only: None,
+                    },
+                    FieldSpec {
+                        name: "r".into(),
+                        ty: FieldType::Number,
+                        slot: 4,
+                        width: 1,
+                        variants: vec![],
+                        target_only: None,
+                    },
+                    FieldSpec {
+                        name: "p".into(),
+                        ty: FieldType::Number,
+                        slot: 5,
+                        width: 1,
+                        variants: vec![],
+                        target_only: Some(true),
+                    },
+                    FieldSpec {
+                        name: "pa".into(),
+                        ty: FieldType::Number,
+                        slot: 6,
+                        width: 1,
+                        variants: vec![],
+                        target_only: Some(true),
+                    },
+                    FieldSpec {
+                        name: "pb".into(),
+                        ty: FieldType::Number,
+                        slot: 7,
+                        width: 1,
+                        variants: vec![],
+                        target_only: Some(true),
+                    },
+                ],
+                obs_dim: 8,
+                emb_dim: 0,
+                emb_model: None,
+                schema_hash: "00".into(),
+            },
+            outcomes: vec![],
+            acts: vec![ActDef {
+                name: "pick".into(),
+                kind: "Step".into(),
+                field: String::new(),
+                choices: vec![],
+                factors: vec![
+                    FactorDef {
+                        field: "a".into(),
+                        choices: vec!["x".into(), "y".into()],
+                        propensity: f0_p.map(str::to_string),
+                    },
+                    FactorDef {
+                        field: "b".into(),
+                        choices: vec!["u".into(), "v".into()],
+                        propensity: f1_p.map(str::to_string),
+                    },
+                ],
+                reward: "value(r).sum().within(1d)".into(),
+                scope: Scope::Entity,
+                propensity: act_p.map(str::to_string),
+            }],
+            ranks: vec![],
+            simulator: None,
+            latency_us: None,
+            rows: None,
+            explore_eps: None,
+        };
+
+        // Act-level propensity without per-factor propensity must fail fast in validate().
+        let err = mk(Some("p"), None, None)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("factor `a` propensity"), "{err}");
+        let err = mk(Some("p"), Some("pa"), None)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("factor `b` propensity"), "{err}");
+        // Missing or non-number act propensity field fails fast too.
+        let err = mk(Some("a"), Some("pa"), Some("pb"))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("propensity field `a` must be a number field"),
+            "{err}"
+        );
+
+        // Valid configurations: all factors have propensity (with or without act-level propensity),
+        // or no act-level propensity at all.
+        mk(Some("p"), Some("pa"), Some("pb")).validate().unwrap();
+        mk(None, Some("pa"), Some("pb")).validate().unwrap();
+        mk(None, None, None).validate().unwrap();
     }
 }

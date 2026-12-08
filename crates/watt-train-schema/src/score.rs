@@ -942,8 +942,9 @@ mod tests {
         let one: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
         assert_eq!(reward_at_0(&spec.labels(&one, 2 * day)[3]), Some((1, 1.0)));
         // Per-factor propensities: an undeclared factor of an act with no joint propensity is
-        // deterministic (1); a declared factor field missing at the decision, or an
-        // undeclared one beside a joint propensity, leaves none (not judged).
+        // deterministic (1); an act-level propensity without per-factor propensities is refused
+        // at spec validation (so it never fails silently at eval); a declared factor field
+        // missing at one decision leaves that row unjudged.
         let props = |s: &CompiledSpec| match &s.tape_labels(&tape, 2 * day)[3] {
             HeadLabels::FactoredAct(v) => v[0].as_ref().map(|a| a.propensities.clone()),
             _ => None,
@@ -951,7 +952,7 @@ mod tests {
         assert_eq!(props(&spec), Some(vec![1.0]));
         let mut joint = spec.spec.clone();
         joint.acts[2].propensity = Some("amount".into());
-        assert_eq!(props(&joint.compile().unwrap()), Some(vec![]));
+        assert!(joint.compile().is_err());
         let mut missing = spec.spec.clone();
         missing.acts[2].factors[0].propensity = Some("amount".into());
         assert_eq!(props(&missing.compile().unwrap()), Some(vec![]));
