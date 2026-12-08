@@ -397,11 +397,9 @@ impl ContentStore {
                 "lockbox `{version_id}` ({total} bytes) exceeds the download cache bound"
             ));
         }
-        let shards: Vec<_> = manifest
-            .shards
-            .iter()
-            .map(|sh| Ok((sh.name.clone(), self.get_cached(&sh.artifact)?)))
-            .collect::<Result<_, String>>()?;
+        let shards = map_parallel(&manifest.shards, "lockbox-fetch", |sh| {
+            Ok((sh.name.clone(), self.get_cached(&sh.artifact)?))
+        })?;
         let named: Vec<_> = shards
             .iter()
             .map(|(n, p)| (n.as_str(), p.as_path()))

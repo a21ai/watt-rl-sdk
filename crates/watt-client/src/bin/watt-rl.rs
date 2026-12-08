@@ -2164,12 +2164,26 @@ fn load(args: &[String]) -> Result<Tape, String> {
     let mut files: Vec<_> = ctx(&dir, fs::read_dir(&dir))?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wt02"))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".wt02") || n.ends_with(".wt02.zst"))
+        })
         .collect();
     files.sort();
     let (obs_dim, mut recs) = (spec.spec.events.obs_dim as usize, Vec::new());
     for path in &files {
-        let bytes = ctx(path.display(), fs::read(path))?;
+        let raw_bytes = ctx(path.display(), fs::read(path))?;
+        let is_zst = path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("zst"))
+            || raw_bytes.starts_with(b"\x28\xb5\x2f\xfd");
+        let bytes = if is_zst {
+            zstd::stream::decode_all(raw_bytes.as_slice())
+                .map_err(|e| format!("{}: zstd decompress: {e}", path.display()))?
+        } else {
+            raw_bytes
+        };
         let mut shard = Wt02ShardReader::new(&bytes).map_err(|e| e.to_string())?;
         while let Some(raw) = shard.next_raw() {
             let rec = TapeRecordRef::decode(raw.map_err(|e| e.to_string())?)

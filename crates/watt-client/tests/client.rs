@@ -3314,10 +3314,45 @@ mod cli {
             .lock()
             .unwrap()
             .iter()
-            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
             .cloned()
             .collect();
         assert_eq!(first_shards.len(), 13, "{first_shards:?}");
+        // Verify uploaded shards are valid zstd-compressed WTS1 frames and lockbox uses .wt02.zst.
+        let sample_bytes = r2_objs
+            .lock()
+            .unwrap()
+            .get(&first_shards[0])
+            .unwrap()
+            .clone();
+        assert!(
+            sample_bytes.starts_with(b"\x28\xb5\x2f\xfd"),
+            "uploaded shard must start with zstd magic"
+        );
+        let decoded = zstd::stream::decode_all(sample_bytes.as_slice()).unwrap();
+        assert!(
+            decoded.starts_with(b"WTS1"),
+            "decompressed shard must start with WTS1 magic"
+        );
+        let lb_key = r2_objs
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|k| k.starts_with("lockboxes/toy/Gen%40") && k.ends_with("/manifest.json"))
+            .cloned()
+            .expect("lockbox manifest uploaded");
+        let lb_json =
+            String::from_utf8(r2_objs.lock().unwrap().get(&lb_key).unwrap().clone()).unwrap();
+        let lb_manifest = watt_rl_sdk::wire::LockboxManifest::from_json(&lb_json).unwrap();
+        assert_eq!(lb_manifest.shards.len(), 2);
+        assert!(
+            lb_manifest
+                .shards
+                .iter()
+                .all(|s| s.name.ends_with(".wt02.zst")),
+            "lockbox shards must be .wt02.zst: {:?}",
+            lb_manifest.shards
+        );
         puts.lock().unwrap().clear();
 
         // Second sync: append 2 new days (17 total -> 14 train+val, 3 lockbox) -> none of the 13
@@ -3329,7 +3364,7 @@ mod cli {
             .lock()
             .unwrap()
             .iter()
-            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
             .cloned()
             .collect();
         assert!(
@@ -3475,7 +3510,7 @@ mod cli {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02"))
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
             .count();
         assert!(
             (140..=190).contains(&shard_count),
@@ -3670,6 +3705,191 @@ mod cli {
         );
         assert!(!ok && err.contains("no scored rows"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relabel_and_timeline_read_zstd_wt02_shards() {
+        let d = fixture("zst_cli");
+        let (tape_plain, spec) = (d.join("tape"), d.join("spec.json"));
+        let (ok1, relabel_plain, err1) = cli(
+            &[
+                "relabel",
+                "--tape",
+                tape_plain.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ok1, "{err1}");
+        let (ok2, timeline_plain, err2) = cli(
+            &[
+                "timeline",
+                "--tape",
+                tape_plain.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "2",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ok2, "{err2}");
+
+        let tape_zst = d.join("tape_zst");
+        std::fs::create_dir_all(&tape_zst).unwrap();
+        for entry in std::fs::read_dir(&tape_plain).unwrap() {
+            let p = entry.unwrap().path();
+            let raw = std::fs::read(&p).unwrap();
+            let zst = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+            let name = format!("{}.zst", p.file_name().unwrap().to_str().unwrap());
+            std::fs::write(tape_zst.join(name), zst).unwrap();
+        }
+        let (ok3, relabel_zst, err3) = cli(
+            &[
+                "relabel",
+                "--tape",
+                tape_zst.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ok3, "{err3}");
+        let (ok4, timeline_zst, err4) = cli(
+            &[
+                "timeline",
+                "--tape",
+                tape_zst.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "2",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(ok4, "{err4}");
+        assert_eq!(relabel_plain, relabel_zst);
+        assert_eq!(timeline_plain, timeline_zst);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fetch_lockbox_downloads_shards_in_parallel() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use watt_client::{ContentStore, DatasetCache, R2Config};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let r2_base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let objs: Objects = Arc::default();
+        let (stop_bg, inf_bg, max_bg, objs_bg) = (
+            Arc::clone(&stop),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+            Arc::clone(&objs),
+        );
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (inf, max, objs, base) = (
+                            Arc::clone(&inf_bg),
+                            Arc::clone(&max_bg),
+                            Arc::clone(&objs_bg),
+                            String::new(),
+                        );
+                        workers.push(std::thread::spawn(move || {
+                            let route: Box<Route> = Box::new(move |method, path, body, _base| {
+                                let key = path
+                                    .split('?')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim_start_matches("/bucket/")
+                                    .to_string();
+                                match method {
+                                    "PUT" => {
+                                        objs.lock().unwrap().insert(key, body.to_vec());
+                                        (200, vec![], vec![])
+                                    }
+                                    "GET" => {
+                                        if key.starts_with("blobs/") {
+                                            let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                                            max.fetch_max(cur, Ordering::SeqCst);
+                                            std::thread::sleep(Duration::from_millis(30));
+                                            inf.fetch_sub(1, Ordering::SeqCst);
+                                        }
+                                        objs.lock().unwrap().get(&key).map_or_else(
+                                            || (404, vec![], b"NoSuchKey".to_vec()),
+                                            |b| (200, vec![], b.clone()),
+                                        )
+                                    }
+                                    "HEAD" => objs.lock().unwrap().get(&key).map_or_else(
+                                        || (404, vec![], vec![]),
+                                        |b| (200, vec![], b.clone()),
+                                    ),
+                                    _ => (405, vec![], vec![]),
+                                }
+                            });
+                            handle(stream, &*route, &base);
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let dir = tmp("par_lockbox_fetch");
+        let shard_paths: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = dir.join(format!("00179625600000{i}.wt02.zst"));
+                let payload = format!("WTS1-shard-payload-{i}-{}", "x".repeat(4096));
+                let zst = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
+                std::fs::write(&p, zst).unwrap();
+                p
+            })
+            .collect();
+        let r2 = R2Config {
+            endpoint: r2_base,
+            bucket: "bucket".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+        };
+        let writer = ContentStore::new(r2.clone())
+            .with_cache(DatasetCache::new(dir.join("cache_w"), 64 << 20));
+        let (m, _) = writer
+            .seal_lockbox("toy", "Gen", &shard_paths, "lockbox_days=14", false)
+            .unwrap();
+
+        let cold =
+            ContentStore::new(r2).with_cache(DatasetCache::new(dir.join("cache_r"), 64 << 20));
+        let (fm, fetched) = cold.fetch_lockbox(&m.version_id).unwrap();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert_eq!(fm.version_id, m.version_id);
+        assert_eq!(fetched.len(), 6);
+        for (i, (name, path)) in fetched.iter().enumerate() {
+            assert_eq!(name, &format!("00179625600000{i}.wt02.zst"));
+            let raw = zstd::stream::decode_all(std::fs::read(path).unwrap().as_slice()).unwrap();
+            assert!(raw.starts_with(format!("WTS1-shard-payload-{i}-").as_bytes()));
+        }
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected parallel lockbox fetch, got max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

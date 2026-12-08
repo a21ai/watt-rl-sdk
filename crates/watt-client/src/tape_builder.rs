@@ -26,9 +26,41 @@ pub const SCRUB_POLICY: &str = "wt02-event-slot-tape-no-pii-v1";
 pub const MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SHARD_RECORDS: u64 = 1_000_000;
 
+const ZSTD_LEVEL: i32 = 1;
 const MIN_SHARDS: i64 = 12;
 const MAX_TIME_BUCKETS: i64 = 365;
 const DAY_MS: i64 = 86_400_000;
+
+fn compress_shard_to_vec(path: &Path) -> Result<Vec<u8>, String> {
+    let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    zstd::stream::encode_all(std::io::BufReader::with_capacity(256 << 10, f), ZSTD_LEVEL)
+        .map_err(|e| format!("zstd compress {}: {e}", path.display()))
+}
+
+fn compress_shard_file(path: &Path) -> Result<PathBuf, String> {
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("shard path {} has no UTF-8 file name", path.display()))?;
+    if raw_name.ends_with(".zst") {
+        return Ok(path.to_path_buf());
+    }
+    let dst = path.with_file_name(format!("{raw_name}.zst"));
+    let src = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let out = fs::File::create(&dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let res = zstd::stream::copy_encode(
+        std::io::BufReader::with_capacity(256 << 10, src),
+        std::io::BufWriter::with_capacity(256 << 10, out),
+        ZSTD_LEVEL,
+    );
+    if let Err(e) = res {
+        let _ = fs::remove_file(&dst);
+        return Err(format!("zstd compress {}: {e}", path.display()));
+    }
+    fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    Ok(dst)
+}
 
 pub(crate) fn choose_shard_ms(first: i64, last: i64) -> i64 {
     let span = last.saturating_sub(first).max(0);
@@ -100,7 +132,10 @@ impl TapeSink {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         for e in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
-            if p.extension().is_some_and(|x| x == "wt02") {
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".wt02") || n.ends_with(".wt02.zst"))
+            {
                 fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
             }
         }
@@ -360,8 +395,9 @@ impl BuiltTape {
             "days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION})|{}|spec={sv}",
             self.split_note
         );
+        let lb_paths = map_parallel(&self.lockbox, "lockbox-zst", |p| compress_shard_file(p))?;
         let (lb, lb_ref) =
-            store.seal_lockbox(&self.project, &self.model, &self.lockbox, &split_def, true)?;
+            store.seal_lockbox(&self.project, &self.model, &lb_paths, &split_def, true)?;
         let r2_name = self.r2_name();
         let prev: HashMap<String, (String, u64)> = store
             .get_object(&format!("{r2_name}/manifest.json"))?
@@ -375,14 +411,20 @@ impl BuiltTape {
             .unwrap_or_default();
         let upload_paths: Vec<&PathBuf> = self.train.iter().chain(&self.val).collect();
         let mut shards = map_parallel(&upload_paths, "upload", |p| {
-            let name = p
+            let raw_name = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?
-                .to_string();
+                .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
+            let (name, bytes) = if raw_name.ends_with(".zst") {
+                (
+                    raw_name.to_string(),
+                    fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                )
+            } else {
+                (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
+            };
             DatasetCache::validate_shard_name(&name)?;
-            let bytes = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
             let (r2_key, sha256, len) = (
                 format!("{r2_name}/{name}"),
                 sha256_hex(&bytes),
