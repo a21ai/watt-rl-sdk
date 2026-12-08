@@ -1223,8 +1223,13 @@ mod cli {
             later.to_json()
         );
         let status = r#"{"project":"toy","model":"Gen","generation":1,"generation_name":"Gen 1","elo":1067.1674,"experiments":18,"promoted":2,"capabilities":[{"id":"alert","kind":"outcome","metric":"roc_auc","primary":true,"mode":"shadow","armed":false,"lockbox_score":0.68611111}]}"#;
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_bg = Arc::clone(&seen_paths);
         let mock = Mock::start(Arc::new(move |_m, path, _b, _base| {
-            if path.ends_with("model=Nope") {
+            if path.starts_with("/v1/projects/toy/experiments") {
+                seen_bg.lock().unwrap().push(path.to_string());
+            }
+            if path.contains("model=Nope") {
                 json(200, "[]")
             } else if path.starts_with("/v1/projects/toy/experiments") {
                 json(200, &body)
@@ -1243,6 +1248,27 @@ mod cli {
         ];
         let (ok, text, err) = cli(&["runs", "toy"], &env);
         assert!(ok, "{err}");
+        assert_eq!(
+            seen_paths.lock().unwrap().last().map(String::as_str),
+            Some("/v1/projects/toy/experiments?limit=100")
+        );
+        let (ok, _, err) = cli(&["runs", "toy", "--model", "Gen", "--limit", "25"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(
+            seen_paths.lock().unwrap().last().map(String::as_str),
+            Some("/v1/projects/toy/experiments?model=Gen&limit=25")
+        );
+        let (ok, _, err) = cli(&["runs", "toy", "--limit", "0"], &env);
+        assert!(ok, "{err}");
+        assert_eq!(
+            seen_paths.lock().unwrap().last().map(String::as_str),
+            Some("/v1/projects/toy/experiments")
+        );
+        let (ok, _, err) = cli(&["runs", "toy", "--limit", "nope"], &env);
+        assert!(
+            !ok && err.contains("--limit needs a non-negative integer"),
+            "{err}"
+        );
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("seq") && lines[0].ends_with("reason"));
         assert!(lines[1].contains("promoted") && lines[1].contains("0.7100"));

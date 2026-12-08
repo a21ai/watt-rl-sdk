@@ -387,7 +387,7 @@ watt-rl bench --spec <spec.json> --champion <file|dir> [--champion-spec <spec.js
     Mind latency p50/p99 vs the spec's budget (--random: a synthetic champion of the spec's shape)
 watt-rl audit [<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME] [--out <batch.jsonl>]
     a job's top lockbox disagreements, worst first (the job or a packed candidate's run id `<job>#<c>` positionally, as compare takes runs, or --job); --out writes a ready-to-score JSONL batch (`entity`, `ts_ms`, `head`, `pred`, `label`, `event_ref`, `score: null`, `reason: null`)
-watt-rl runs <project> [--model M]
+watt-rl runs <project> [--model M] [--limit N (100; 0 = all)]
     ledger rows, with each row's reason (why a job failed, a bootstrap, ...)
 watt-rl compare <project> <run_a> <run_b> [--model M]
     per-capability score deltas of two runs (run or job ids), and which is better; act heads: each run's ESS and support (ess_a/support_a, ess_b/support_b)

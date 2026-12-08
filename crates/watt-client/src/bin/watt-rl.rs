@@ -32,7 +32,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("cartridge check", "<lib> | <project> [--model M] | --spec <spec.json> [--prefix P (watt_env; resolved: the spec's)] [--obs-dim D] [--act-sizes 3,2] [--param0 P] [--steps N (200)] [--seed S (0)]", "load a cartridge (local or resolved by name) and check symbols, obs width, NaNs, act sizes, and determinism (exit 1 on fail)"),
     ("champion pull", "<project> [--model M] [--out DIR (champions/<project>-<model>)]", "download and sha256-verify the current champion into DIR with its training spec (read-only)"),
     ("audit", "[<project>] <job|run> | --job <id> [--candidate NAME] | --eval <eval.json> [--top K (20)] [--outcome NAME] [--out <batch.jsonl>]", "a job's top lockbox disagreements, worst first (--out writes a ready-to-score JSONL batch)"),
-    ("runs", "<project> [--model M]", "ledger rows, with each row's reason"),
+    ("runs", "<project> [--model M] [--limit N (100; 0 = all)]", "ledger rows, with each row's reason"),
     ("compare", "<project> <run_a> <run_b> [--model M]", "per-capability score deltas of two runs (and ESS/support for act heads)"),
     ("status", "<project> [--model M]", "live view plus ProjectView (--json view), A/B readout, planner gate, and act support"),
     ("plan", "<project> [--model M]", "the planner's ranked candidate jobs"),
@@ -888,11 +888,27 @@ fn remote_spec(p: &str, args: &[String]) -> Result<ProjectSpec, String> {
     }
 }
 
+const DEFAULT_RUNS_LIMIT: usize = 100;
+
+fn runs_query(model_q: &str, limit: usize) -> String {
+    if limit == 0 {
+        return model_q.to_string();
+    }
+    let sep = if model_q.is_empty() { '?' } else { '&' };
+    format!("{model_q}{sep}limit={limit}")
+}
+
 fn runs(args: &[String]) -> Result<String, String> {
     let p = pos(args, 0)?;
-    let rows = ledger(p, &model_q(args))?;
+    let limit: usize = match opt(args, "--limit") {
+        Some(n) => n
+            .parse()
+            .map_err(|_| "--limit needs a non-negative integer")?,
+        None => DEFAULT_RUNS_LIMIT,
+    };
+    let rows = ledger(p, &runs_query(&model_q(args), limit))?;
     if let (true, Some(m)) = (rows.is_empty(), opt(args, "--model")) {
-        let all = ledger(p, "")?;
+        let all = ledger(p, &runs_query("", limit))?;
         let mut ms: Vec<&str> = all.iter().map(|r| r.model.as_str()).collect();
         ms.sort_unstable();
         ms.dedup();
