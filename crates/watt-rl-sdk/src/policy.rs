@@ -6,7 +6,6 @@ use std::{fmt, io};
 pub enum PolicyError {
     Io(io::Error),
     Parse(String),
-    UnsupportedVersion(u32),
     InvalidShape(String),
 }
 
@@ -15,9 +14,6 @@ impl fmt::Display for PolicyError {
         match self {
             Self::Io(e) => write!(f, "policy I/O error: {e}"),
             Self::Parse(msg) => write!(f, "policy parse error: {msg}"),
-            Self::UnsupportedVersion(v) => {
-                write!(f, "unsupported policy JSON version {v}, expected 5")
-            }
             Self::InvalidShape(msg) => write!(f, "invalid policy weight shape: {msg}"),
         }
     }

@@ -115,12 +115,6 @@ impl RuntimePolicy {
         }
     }
 
-    #[inline]
-    #[must_use]
-    pub fn output_dim(&self) -> usize {
-        self.heads().first().map_or(0, |h| h.num_actions)
-    }
-
     #[must_use]
     pub fn new_state(&self) -> RuntimeState {
         match self {
@@ -232,12 +226,9 @@ impl RuntimePolicy {
         mut f: F,
     ) -> Result<(), PolicyError> {
         self.step_trunk_event(obs, ev, state)?;
-        let Some(x) = self.features(state) else {
-            return Err(PolicyError::InvalidShape(format!(
-                "head_logits requires MultiHead/DeltaNet + matching state (got {})",
-                self.arch_name()
-            )));
-        };
+        let x = self
+            .features(state)
+            .expect("step_trunk_event validated state");
         for (h, head) in self.heads().iter().enumerate() {
             let dim = head.num_actions;
             if scratch.len() < dim {

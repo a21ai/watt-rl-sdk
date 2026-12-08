@@ -11,7 +11,7 @@ pub fn binary_prob(out: &[f32]) -> f32 {
     }
 }
 
-/// Inverse of [`symlog`]: `sign(y) * (exp(|y|) - 1)`, with `|y|` clamped to `20` (`v0.9.6`).
+/// Inverse of symlog: `sign(y) * (exp(|y|) - 1)`, with `|y|` clamped to `20` (`v0.9.6`).
 #[inline]
 #[must_use]
 pub fn symexp(y: f32) -> f32 {

@@ -203,7 +203,7 @@ mod tests {
             generation: 7,
             sha256: sha.to_string(),
             schema_hash: 0xDEAD_BEEF_CAFE_BABE,
-            artifact_key: format!("champion/gen-7-{}.wrl6", &sha[..8]),
+            artifact_key: format!("champion/gen-7-{}.safetensors", &sha[..8]),
             size_bytes: 4,
             lockbox_score: 0.8425,
             source: "openevolve".to_string(),
@@ -214,7 +214,7 @@ mod tests {
             blob_key: None,
             spec_version: Some("00ab12cd34ef5678".to_string()),
         };
-        assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.wrl6");
+        assert_eq!(manifest.artifact_key, "champion/gen-7-a1b2c3d4.safetensors");
         manifest.validate().unwrap();
         let json = manifest.to_json();
         assert_eq!(ChampionManifest::from_json(&json).unwrap(), manifest);

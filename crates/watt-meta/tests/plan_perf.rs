@@ -115,7 +115,9 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// `explore_eps` (0.3); the stream is unchanged. Then from 62f3c257a6937529 the stream moved
 /// only because retired `heuristic_p_beat` / `heuristic_elo_gain` stay `None` (the sweep is
 /// unchanged). Then from 4ce4789b3e460714 the sweep moved only because `halting` was removed
-/// from `ConfigFeatures` / `plan_grid` (the stream hash is unchanged).
+/// from `ConfigFeatures` / `plan_grid` (the stream hash is unchanged). Then from 25c620807c88cf2e
+/// the sweep moved only because default model artifacts switched from `.wrl6` to `.safetensors`
+/// and retired `Wt02TrainConfig` fields were dropped from `base_job` (stream hash unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -126,7 +128,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0x25c6_2080_7c88_cf2e),
+        (0xe040_b02a_bffb_5ef1, 0xec96_bb18_4020_2182),
         "{got:x?}"
     );
 }

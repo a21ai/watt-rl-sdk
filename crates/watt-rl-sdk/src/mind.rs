@@ -301,7 +301,6 @@ impl Champion {
         e: &E,
         tape: &mut [f32],
         obs: &mut [f32],
-        global: bool,
     ) -> Result<u16, PolicyError> {
         let kind = self.kind(e.kind())?;
         if self.map.is_identity() && self.map.dim() == obs.len() && self.tape_dim == obs.len() {
@@ -314,7 +313,7 @@ impl Champion {
             tape[n..].fill(0.0);
             self.map.gather(tape, obs);
         }
-        self.mask.apply(obs, kind, global, self.act_mask);
+        self.mask.apply(obs, kind, false, self.act_mask);
         Ok(kind)
     }
 
@@ -328,20 +327,6 @@ impl Champion {
     fn plan(&self, handle: usize) -> Option<&Plan> {
         self.plan_idx(handle).map(|(_, p)| p)
     }
-}
-
-fn check_head_kinds(h: &ParsedHeader) -> Result<(), PolicyError> {
-    if let Some(csv) = h.meta.get("head_kinds") {
-        for raw in csv.split(',').filter(|s| !s.trim().is_empty()) {
-            if crate::deltanet::parse_head_kind(raw).is_none() {
-                return Err(PolicyError::InvalidShape(format!(
-                    "unknown head kind `{}`",
-                    raw.trim().to_ascii_lowercase()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn parse_mask(h: &ParsedHeader) -> Result<(bool, ObsMask), PolicyError> {
@@ -467,7 +452,6 @@ impl Shard {
             .filter_map(|h| p.head_output_dim(h))
             .max()
             .unwrap_or(1)
-            .max(p.output_dim())
             .max(1);
         self.generation = ch.generation;
         self.ch = Some(Arc::clone(ch));
@@ -609,7 +593,6 @@ impl Mind {
         let (parsed, blob) = split_safetensors(bytes).map_err(|_| {
             PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
         })?;
-        check_head_kinds(&parsed)?;
         let (act_mask, mask) = parse_mask(&parsed)?;
         let (policy, input) = RuntimePolicy::from_parsed(&parsed, blob, 0)?;
         let heads = policy.heads();
@@ -723,13 +706,7 @@ impl Mind {
             for e in events {
                 if !e.global() && arc_ch.kind(e.kind()).is_ok() {
                     let entity = e.entity();
-                    let _ = Self::step(
-                        &arc_ch,
-                        &mut shards[Self::shard_of(entity)],
-                        entity,
-                        tenant_id(entity),
-                        e,
-                    );
+                    let _ = Self::step_shard(&mut shards[Self::shard_of(entity)], entity, e);
                 }
             }
             shards
@@ -809,31 +786,34 @@ impl Mind {
         ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
     }
 
-    fn step<E: Event>(
-        ch: &Champion,
-        sh: &mut Shard,
-        key: u64,
-        tenant: u32,
-        e: &E,
-    ) -> Result<(usize, f32), PolicyError> {
-        let (s, dt_s) = sh.slot(key, e.ts_ms());
-        let cw = sh.cw;
+    #[inline]
+    fn step_shard<E: Event>(sh: &mut Shard, entity: u64, e: &E) -> Result<(), PolicyError> {
+        if let Some(ch) = sh.ch.as_deref() {
+            ch.kind(e.kind())?;
+        }
+        let (s, dt_s) = sh.slot(entity, e.ts_ms());
+        let Shard {
+            ch,
+            tape,
+            obs,
+            emb,
+            states,
+            cache,
+            scratch,
+            cw,
+            ..
+        } = sh;
+        let ch = ch.as_deref().expect("shard ensured");
+        let cw = *cw;
         let io = StepIo {
-            tape: &mut sh.tape,
-            obs: &mut sh.obs,
-            emb: &mut sh.emb,
-            scratch: &mut sh.scratch,
-            tenant,
+            tape,
+            obs,
+            emb,
+            scratch,
+            tenant: tenant_id(entity),
             dt_s,
         };
-        Self::step_state(
-            ch,
-            io,
-            &mut sh.states[s],
-            &mut sh.cache[s * cw..(s + 1) * cw],
-            e,
-        )?;
-        Ok((s, dt_s))
+        Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)
     }
 
     #[inline]
@@ -846,7 +826,7 @@ impl Mind {
         dt_s: f32,
         e: &E,
     ) -> Result<EventInput<'a>, PolicyError> {
-        let kind = ch.input(e, tape, obs, false)?;
+        let kind = ch.input(e, tape, obs)?;
         emb.clear();
         let scale = ch.map.text().then(|| e.text()).flatten().map(|(scale, q)| {
             emb.extend(q.iter().map(|&b| b as u8));
@@ -903,33 +883,7 @@ impl Mind {
                 };
                 sh.ensure(&ch, self.emb_dim);
             }
-            if let Some(ch) = sh.ch.as_deref() {
-                // Validate kind before mutating the slot/clock.
-                ch.kind(e.kind())?;
-            }
-            let (s, dt_s) = sh.slot(entity, e.ts_ms());
-            let Shard {
-                ch,
-                tape,
-                obs,
-                emb,
-                states,
-                cache,
-                scratch,
-                cw,
-                ..
-            } = sh;
-            let ch = ch.as_deref().expect("shard ensured");
-            let cw = *cw;
-            let io = StepIo {
-                tape,
-                obs,
-                emb,
-                scratch,
-                tenant: tenant_id(entity),
-                dt_s,
-            };
-            Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+            Self::step_shard(sh, entity, e)?;
         }
         self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1021,13 +975,6 @@ impl Mind {
             *o = if v.is_finite() { v } else { f32::NAN };
         }
         Ok(k)
-    }
-
-    pub fn warm<'a, E: Event + 'a>(&self, events: impl IntoIterator<Item = &'a E>) -> usize {
-        events
-            .into_iter()
-            .filter(|e| self.observe(*e).is_err())
-            .count()
     }
 
     #[inline]

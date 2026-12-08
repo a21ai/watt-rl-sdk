@@ -20,7 +20,6 @@ wire_object! {
         moe_experts: Option<u32>,
         attn_every: Option<u32>,
         seq_len: Option<u32>,
-        event_tokens: bool,
         n_records: Option<u64>,
         sim: bool,
         distill: Option<bool>,
@@ -62,7 +61,7 @@ impl ConfigFeatures {
         }
     }
 
-    /// Parse backfilled ledger `arch` label (e.g. `mingru-h384-l2-loops2-ppo`, `wrl6_multihead (MinGRU H=128 L=2)`).
+    /// Parse backfilled ledger `arch` label (e.g. `mingru-h384-l2-loops2-ppo`).
     #[must_use]
     pub fn from_arch_label(label: &str, n_records: Option<u64>) -> Option<Self> {
         let (base, note) = label.split_once(" (").unwrap_or((label, ""));
@@ -71,14 +70,7 @@ impl ConfigFeatures {
             .next()
             .filter(|a| a.chars().take_while(char::is_ascii_alphabetic).count() >= 2)?;
         let mut f = Self::unknown("wt02", n_records);
-        f.arch = Some(
-            if arch.starts_with("wrl6") {
-                "mingru"
-            } else {
-                arch
-            }
-            .to_string(),
-        );
+        f.arch = Some(arch.to_string());
         for p in parts.chain(note.split([' ', ',', ')'])) {
             let (k, v) = p.split_at(
                 p.find(|c: char| c.is_ascii_digit() || c == '.')
@@ -114,8 +106,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
             c.epochs,
             c.loops,
         );
-        (f.moe_experts, f.attn_every, f.seq_len, f.event_tokens) =
-            (c.moe_experts, c.attn_every, c.seq_len, c.event_tokens);
+        (f.moe_experts, f.attn_every, f.seq_len) = (c.moe_experts, c.attn_every, c.seq_len);
         f.sim = c.sim == Some(true);
         f.distill = Some(c.distill_from.is_some());
         f.act_teacher = Some(!c.no_act_teacher);
@@ -219,7 +210,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
     v.filter(|x| *x > 0.0).map(f64::log2)
 }
 
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
     let flag = |b: bool| if b { 2.0 } else { 0.0 };
     [
         lg(f.hidden.map(f64::from)),
@@ -231,7 +222,6 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
         f.moe_experts.map(|m| f64::from(m) / 2.0),
         f.attn_every.map(|a| f64::from(a.min(1))),
         lg(f.seq_len.map(f64::from)),
-        Some(flag(f.event_tokens)),
         f.n_records.filter(|n| *n > 0).map(|n| (n as f64).log10()),
         Some(flag(f.sim)),
         f.distill.map(flag),
@@ -242,7 +232,7 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 14],
+    v: [Option<f64>; 13],
 }
 
 impl<'f> Point<'f> {
@@ -550,7 +540,7 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         crate::recipe::CpuProfile::default(),
     );
     let b = r.backbone;
-    let mut job = TrainJobSpec::wt02_default(&dataset.project, crate::WT02_ALL_STREAMS);
+    let mut job = TrainJobSpec::wt02_default(&dataset.project);
     job.name = format!("{}-{}", dataset.project, dataset.version_id);
     job.dataset_manifest_url = Some(dataset.manifest_url.clone());
     if let Some(c) = job.wt02.as_mut() {
@@ -567,19 +557,10 @@ pub fn base_job(dataset: &DatasetEvent, latency_budget_us: Option<u32>) -> Train
         }
         c.lr = Some(r.lr as f32);
         c.epochs = Some(r.epochs);
-        c.obs_dim = Some(dataset.obs_dim);
-        c.head_names = Some(dataset.heads.join(","));
-        c.act_dim = Some(vec!["2"; dataset.heads.len()].join(","));
-        c.schema_hash = u64::from_str_radix(dataset.schema_hash.trim_start_matches("0x"), 16)
-            .ok()
-            .map(|h| h.to_string());
         c.group_by_tenant = Some(true);
         c.latency_budget_us = latency_budget_us;
         c.val_from_ms = Some(dataset.val_from_ms);
         c.spec.clone_from(&dataset.spec_ref);
-        c.event_tokens = true;
-        c.ssl_next_event = true;
-        c.loss_weighting = Some("uncertainty".to_string());
     }
     job
 }
@@ -610,8 +591,7 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
             f.epochs,
             f.loops,
         );
-        (c.moe_experts, c.attn_every, c.seq_len, c.event_tokens) =
-            (f.moe_experts, f.attn_every, f.seq_len, f.event_tokens);
+        (c.moe_experts, c.attn_every, c.seq_len) = (f.moe_experts, f.attn_every, f.seq_len);
         c.sim = f.sim.then_some(true);
         if let Some(t) = f.act_teacher {
             c.no_act_teacher = !t;
@@ -849,21 +829,7 @@ pub fn refresh_base(
         base.dataset_manifest_url = Some(d.manifest_url.clone());
         if let Some(c) = base.wt02.as_mut() {
             if let Some(f) = base_job(d, c.latency_budget_us).wt02 {
-                (
-                    c.val_from_ms,
-                    c.obs_dim,
-                    c.head_names,
-                    c.act_dim,
-                    c.schema_hash,
-                    c.spec,
-                ) = (
-                    f.val_from_ms,
-                    f.obs_dim,
-                    f.head_names,
-                    f.act_dim,
-                    f.schema_hash,
-                    f.spec,
-                );
+                (c.val_from_ms, c.spec) = (f.val_from_ms, f.spec);
             }
         }
     }

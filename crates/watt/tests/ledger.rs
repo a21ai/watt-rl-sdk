@@ -24,7 +24,7 @@ fn synthetic() -> Vec<LedgerRow> {
             };
             let verdict = if d % 9 == 8 { Verdict::Failed } else { verdict };
             hidden = next_hidden.clamp(32, 512);
-            let mut job = TrainJobSpec::wt02_default(project, 0);
+            let mut job = TrainJobSpec::wt02_default(project);
             if let Some(w) = job.wt02.as_mut() {
                 w.hidden = Some(hidden);
                 w.layers = Some(4);
@@ -1156,7 +1156,7 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
     assert_eq!(fnv_bits(FNV, bits), 12_067_396_677_461_341_709);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
-    let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a", 0);
+    let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a");
     if let Some(w) = base.wt02.as_mut() {
         (w.hidden, w.layers) = (Some(128), Some(4));
     }

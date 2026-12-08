@@ -798,7 +798,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let dir = std::env::temp_dir().join(format!("watt_meta_propose_{}", std::process::id()));
     let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
-    let mut base = TrainJobSpec::wt02_default("p-a", 0);
+    let mut base = TrainJobSpec::wt02_default("p-a");
     base.name = "p-a-meta".into();
     if let Some(w) = base.wt02.as_mut() {
         (w.hidden, w.layers, w.epochs) = (Some(128), Some(4), Some(40));
@@ -1089,7 +1089,7 @@ fn propose_reads_no_base_knob() {
     )];
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &mask);
     let base = |hidden, layers, epochs, lr, arch: &str| {
-        let mut b = TrainJobSpec::wt02_default("p-a", 0);
+        let mut b = TrainJobSpec::wt02_default("p-a");
         if let Some(w) = b.wt02.as_mut() {
             (w.hidden, w.layers, w.epochs, w.lr) =
                 (Some(hidden), Some(layers), Some(epochs), Some(lr));
@@ -1160,7 +1160,7 @@ fn propose_never_draws_sim_without_a_simulator() {
     let dir = std::env::temp_dir().join(format!("watt_meta_no_sim_{}", std::process::id()));
     let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
-    let mut base = TrainJobSpec::wt02_default("p-a", 0);
+    let mut base = TrainJobSpec::wt02_default("p-a");
     base.name = "p-a-meta".into();
     if let Some(w) = base.wt02.as_mut() {
         (w.hidden, w.layers, w.epochs) = (Some(128), Some(4), Some(40));
@@ -1228,7 +1228,7 @@ fn a_failed_proposal_is_a_typed_reason() {
     let dir = std::env::temp_dir().join(format!("watt_meta_propose_err_{}", std::process::id()));
     let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
-    let base = TrainJobSpec::wt02_default("p-a", 0);
+    let base = TrainJobSpec::wt02_default("p-a");
     let new = |s: &watt::ProjectSpec, c: &[u8], m: &str| {
         Proposer::new(s, s, c, &rows, m, &base, SIM).map(|_| ())
     };
@@ -1271,7 +1271,7 @@ fn mixture_sweep_logs_the_mixture_propensity_on_the_real_act() {
     let dir = std::env::temp_dir().join(format!("watt_meta_mixture_{}", std::process::id()));
     let (spec, _) = watt_meta::project(&ev).build_local(&dir).unwrap();
     let champion = watt_rl_sdk::mind::synthetic_champion(&spec, &[]);
-    let mut base = TrainJobSpec::wt02_default("p-a", 0);
+    let mut base = TrainJobSpec::wt02_default("p-a");
     base.name = "p-a-meta".into();
     if let Some(w) = base.wt02.as_mut() {
         (w.hidden, w.layers, w.epochs) = (Some(128), Some(4), Some(40));

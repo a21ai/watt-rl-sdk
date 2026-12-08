@@ -699,15 +699,18 @@ pub(crate) fn read_actor_heads(
     blob: &[u8],
     hidden: usize,
 ) -> Result<Vec<DecisionHead>, PolicyError> {
-    let head_kinds: Vec<HeadKind> = parsed
-        .meta
-        .get("head_kinds")
-        .map(|csv| {
-            csv.split(',')
-                .map(|k| parse_head_kind(k).unwrap_or(HeadKind::Discrete))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut head_kinds = Vec::new();
+    if let Some(csv) = parsed.meta.get("head_kinds") {
+        for raw in csv.split(',').filter(|s| !s.trim().is_empty()) {
+            let kind = parse_head_kind(raw).ok_or_else(|| {
+                PolicyError::InvalidShape(format!(
+                    "unknown head kind `{}`",
+                    raw.trim().to_ascii_lowercase()
+                ))
+            })?;
+            head_kinds.push(kind);
+        }
+    }
     let head_names: Vec<String> = parsed
         .meta
         .get("head_names")

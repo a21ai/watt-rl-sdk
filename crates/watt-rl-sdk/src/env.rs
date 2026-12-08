@@ -1,19 +1,6 @@
-//! Core Watt RL environment traits and C-ABI [`WattLog`].
+//! Core Watt RL environment traits and cartridge adapters.
 
 use crate::rng::Rng;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct WattLog {
-    pub score: f32,
-    pub episode_return: f32,
-    pub episode_length: f32,
-    pub metric0: f32,
-    pub metric1: f32,
-    pub metric2: f32,
-    pub metric3: f32,
-    pub n: f32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvSpec {

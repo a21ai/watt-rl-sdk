@@ -856,7 +856,7 @@ mod cli {
             generation: 3,
             sha256: claimed.into(),
             schema_hash: 0xaa,
-            artifact_key: "champion/gen-3.wrl6".into(),
+            artifact_key: "champion/gen-3.safetensors".into(),
             size_bytes: bytes.len() as u64,
             lockbox_score: 0.71,
             source: "watt".into(),
@@ -996,7 +996,7 @@ mod cli {
             &env,
         );
         assert!(!ok && err.contains("sha256 mismatch"), "{err}");
-        assert!(!d.join("fresh/champion.wrl6").exists());
+        assert!(!d.join("fresh/champion.safetensors").exists());
         // No champion yet: a clear error.
         objects.lock().unwrap().clear();
         let (ok, out, _) = pull();

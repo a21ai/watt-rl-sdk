@@ -34,59 +34,27 @@ impl Default for TrainGpuPreference {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ContinuousHeadSpec {
-    #[default]
-    None,
-    All,
-    Csv(String),
-}
-
-pub const WT02_ALL_STREAMS: u16 = u16::MAX;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wt02TrainConfig {
     pub datasets_dir: Option<String>,
-    pub stream: Option<u16>,
     pub hidden: Option<u32>,
     pub layers: Option<u32>,
     pub epochs: Option<u32>,
     pub lr: Option<f32>,
     pub batch_size: Option<u32>,
     pub loops: Option<u8>,
-    pub continuous_head: ContinuousHeadSpec,
-    pub obs_dim: Option<u32>,
-    pub act_dim: Option<String>,
-    pub head_names: Option<String>,
-    pub head_weights: Option<String>,
-    pub schema_hash: Option<String>,
     pub weight_decay: Option<f32>,
     pub anneal_lr: bool,
-    pub huber_delta: Option<f32>,
     pub arch: Option<String>,
     pub deltanet_heads: Option<u32>,
     pub group_by_tenant: Option<bool>,
-    pub pos_weight: Option<Vec<f32>>,
     pub moe_experts: Option<u32>,
     pub moe_top_k: Option<u32>,
     pub attn_every: Option<u32>,
     pub attn_window: Option<u32>,
-    pub moe_shared_expert: Option<bool>,
-    pub loop_start: Option<u32>,
-    pub loop_end: Option<u32>,
-    pub short_conv_k: Option<u32>,
-    pub ple_vocab: Option<u32>,
-    pub ple_dim: Option<u32>,
-    pub mm_patch_dim: Option<u32>,
     pub seq_len: Option<u32>,
     pub stateful: bool,
-    pub recency_decay: Option<f32>,
-    pub quantiles: Option<String>,
-    pub ssl_weight: Option<f32>,
-    pub event_tokens: bool,
     pub event_entity: Option<bool>,
-    pub ssl_next_event: bool,
-    pub loss_weighting: Option<String>,
     pub latency_budget_us: Option<u32>,
     pub val_from_ms: Option<i64>,
     pub spec: Option<String>,
@@ -117,7 +85,6 @@ crate::field::wire_object! {
         attn_every: Option<u32>,
         attn_window: Option<u32>,
         seq_len: Option<u32>,
-        event_tokens: Option<bool>,
         deltanet_heads: Option<u32>,
         distill_from: Option<String>,
         latency_budget_us: Option<u32>,
@@ -208,7 +175,6 @@ knobs!(
     attn_every,
     attn_window,
     seq_len,
-    event_tokens,
     deltanet_heads,
     distill_from,
     latency_budget_us,
@@ -219,14 +185,13 @@ knobs!(
 impl Default for Wt02TrainConfig {
     fn default() -> Self {
         Self {
-            stream: Some(1),
             hidden: Some(64),
             layers: Some(2),
             epochs: Some(12),
             lr: Some(3e-4),
             batch_size: Some(256),
             loops: Some(1),
-            out: Some("candidate.wrl6".to_string()),
+            out: Some("candidate.safetensors".to_string()),
             eval_out: Some("eval.json".to_string()),
             ..Self::empty()
         }
@@ -249,19 +214,11 @@ pub struct PpoCabiTrainConfig {
     pub init_from: Option<String>,
     pub anneal_lr: bool,
     pub anneal_ent_coef: bool,
-    pub symlog_critic: bool,
-    pub act_spec: Option<String>,
     pub arch: Option<String>,
     pub deltanet_heads: Option<u32>,
     pub moe_experts: Option<u32>,
     pub moe_top_k: Option<u32>,
     pub attn_window: Option<u32>,
-    pub moe_shared_expert: Option<bool>,
-    pub loop_start: Option<u32>,
-    pub loop_end: Option<u32>,
-    pub ple_vocab: Option<u32>,
-    pub ple_dim: Option<u32>,
-    pub mm_patch_dim: Option<u32>,
     pub critic_warmup_updates: Option<u32>,
     pub lib_sig: Option<String>,
     pub lib_pubkey: Option<String>,
@@ -285,11 +242,10 @@ pub struct TrainJobSpec {
 
 impl TrainJobSpec {
     #[must_use]
-    pub fn wt02_default(project: impl Into<String>, stream: u16) -> Self {
+    pub fn wt02_default(project: impl Into<String>) -> Self {
         let project = project.into();
         let wt02 = Wt02TrainConfig {
             datasets_dir: Some(format!("/datasets/{project}")),
-            stream: (stream != WT02_ALL_STREAMS).then_some(stream),
             ..Wt02TrainConfig::default()
         };
         Self {
@@ -297,7 +253,7 @@ impl TrainJobSpec {
             mode: TrainMode::Wt02,
             dataset_manifest_url: Some(format!("r2://{project}/manifest.json")),
             wt02: Some(wt02),
-            artifact_paths: vec!["candidate.wrl6".to_string(), "eval.json".to_string()],
+            artifact_paths: vec!["candidate.safetensors".to_string(), "eval.json".to_string()],
             gpu: Some(TrainGpuPreference::default()),
             timeout_secs: 1800,
             ..Self::default()
@@ -309,7 +265,7 @@ impl TrainJobSpec {
         let out = cfg
             .out
             .clone()
-            .unwrap_or_else(|| "candidate.wrl6".to_string());
+            .unwrap_or_else(|| "candidate.safetensors".to_string());
         let mut artifact_paths = vec![out];
         if let Some(ref eval_out) = cfg.eval_out {
             if !artifact_paths.contains(eval_out) {
