@@ -1,6 +1,6 @@
 [package]
 name = "watt"
-version = "0.11.1"
+version = "0.11.2"
 edition = "2021"
 publish = false
 description = "The Watt project interface: derive Event, declare outcomes, sync, serve"

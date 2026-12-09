@@ -12,7 +12,7 @@ use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent};
 use crate::auth::{watt_home, WattConfig};
 use crate::control_client::WattControlClient;
 use crate::dataset::R2Config;
-use crate::r2_store::ContentStore;
+use crate::r2_store::{ContentStore, WattTransport};
 use crate::tape_builder::BuiltTape;
 
 pub struct Project<'a, E = DynEvent> {
@@ -415,13 +415,17 @@ pub(crate) fn tape_dir(project: &str, model: &str) -> std::path::PathBuf {
 }
 
 pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced, String> {
-    let control = WattControlClient::new(&WattConfig::from_env(Some("watt-rl"))?);
-    let store = ContentStore::new(R2Config::from_env()?);
-    let spec_blob = store.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
+    let cfg = WattConfig::from_env(Some("watt-rl"))?;
+    let control = WattControlClient::new(&cfg);
+    let transport = match R2Config::from_env() {
+        Ok(r2) => WattTransport::Direct(ContentStore::new(r2)),
+        Err(_) => WattTransport::Presigned(cfg),
+    };
+    let spec_blob = transport.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
     control.post_spec(&spec)?;
     control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
-    let dataset = tape.publish(
-        &store,
+    let dataset = tape.publish_with_transport(
+        &transport,
         Some(&control),
         &spec,
         Some(format!("r2://{}", spec_blob.key)),

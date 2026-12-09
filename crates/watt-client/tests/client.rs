@@ -3441,11 +3441,10 @@ mod cli {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (inf, max, objs, base) = (
+                        let (inf, max, objs) = (
                             Arc::clone(&inf_bg),
                             Arc::clone(&max_bg),
                             Arc::clone(&objs_bg),
-                            String::new(),
                         );
                         workers.push(std::thread::spawn(move || {
                             let route: Box<Route> = Box::new(move |method, path, body, _base| {
@@ -3475,7 +3474,7 @@ mod cli {
                                     _ => (405, vec![], vec![]),
                                 }
                             });
-                            handle(stream, &*route, &base);
+                            handle(stream, &*route, "");
                         }));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
@@ -3827,11 +3826,10 @@ mod cli {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (inf, max, objs, base) = (
+                        let (inf, max, objs) = (
                             Arc::clone(&inf_bg),
                             Arc::clone(&max_bg),
                             Arc::clone(&objs_bg),
-                            String::new(),
                         );
                         workers.push(std::thread::spawn(move || {
                             let route: Box<Route> = Box::new(move |method, path, body, _base| {
@@ -3865,7 +3863,7 @@ mod cli {
                                     _ => (405, vec![], vec![]),
                                 }
                             });
-                            handle(stream, &*route, &base);
+                            handle(stream, &*route, "");
                         }));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
@@ -3916,6 +3914,264 @@ mod cli {
             "expected parallel lockbox fetch, got max_in_flight={}",
             max_in_flight.load(Ordering::SeqCst)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watt_rl_sync_keyless_presigned_uploads_without_r2_creds() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut s = spec();
+        s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let spec_json = s.to_json();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let objs: Objects = Arc::default();
+        let put_keys: Arc<Mutex<Vec<String>>> = Arc::default();
+        let datasets_posted: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        let (stop_bg, inf_bg, max_bg, objs_bg, puts_bg, ds_bg, base_bg, spec_bg) = (
+            Arc::clone(&stop),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+            Arc::clone(&objs),
+            Arc::clone(&put_keys),
+            Arc::clone(&datasets_posted),
+            base.clone(),
+            spec_json.clone(),
+        );
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (inf, max, objs, puts, ds, base, spec_json) = (
+                            Arc::clone(&inf_bg),
+                            Arc::clone(&max_bg),
+                            Arc::clone(&objs_bg),
+                            Arc::clone(&puts_bg),
+                            Arc::clone(&ds_bg),
+                            base_bg.clone(),
+                            spec_bg.clone(),
+                        );
+                        workers.push(std::thread::spawn(move || {
+                            let route: Box<Route> = Box::new(move |method, path, body, _base| {
+                                let verb = method.rsplit(':').next().unwrap_or(method);
+                                if verb == "GET" && path == "/v1/projects/toy/spec?model=Gen" {
+                                    return json(200, &spec_json);
+                                }
+                                if verb == "POST" && path == "/v1/datasets/presign" {
+                                    let req: serde_json::Value =
+                                        serde_json::from_slice(body).unwrap();
+                                    let proj = req["project"].as_str().unwrap();
+                                    let mut out = Vec::new();
+                                    for o in req["objects"].as_array().unwrap() {
+                                        let key = o["key"].as_str().unwrap();
+                                        let overwrite = o["overwrite"].as_bool().unwrap_or(false);
+                                        let want_bytes = o["bytes"].as_u64();
+                                        let full = format!("{proj}/{key}");
+                                        let exists = !overwrite
+                                            && objs.lock().unwrap().get(&full).is_some_and(|b| {
+                                                want_bytes.is_none_or(|n| b.len() as u64 == n)
+                                            });
+                                        if exists {
+                                            out.push(serde_json::json!({
+                                                "key": key,
+                                                "status": "exists",
+                                                "put_url": null
+                                            }));
+                                        } else {
+                                            out.push(serde_json::json!({
+                                                "key": key,
+                                                "status": "upload",
+                                                "put_url": format!("{base}/r2/{full}")
+                                            }));
+                                        }
+                                    }
+                                    return json(
+                                        200,
+                                        &serde_json::json!({
+                                            "project": proj,
+                                            "manifest_url": format!("r2://{proj}/manifest.json"),
+                                            "expires_in_secs": 600,
+                                            "objects": out
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                if verb == "POST" && path == "/v1/datasets/presign-get" {
+                                    let req: serde_json::Value =
+                                        serde_json::from_slice(body).unwrap();
+                                    let proj = req["project"].as_str().unwrap_or("");
+                                    assert!(
+                                        proj != "blobs" && proj != "lockboxes",
+                                        "sync must never presign-get `{proj}`"
+                                    );
+                                    let out: Vec<_> = req["keys"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|k| {
+                                            let ks = k.as_str().unwrap();
+                                            serde_json::json!({
+                                                "key": ks,
+                                                "get_url": format!("{base}/r2/{proj}/{ks}")
+                                            })
+                                        })
+                                        .collect();
+                                    return json(
+                                        200,
+                                        &serde_json::json!({
+                                            "expires_in_secs": 600,
+                                            "objects": out
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                if let Some(full) = path.strip_prefix("/r2/") {
+                                    return match verb {
+                                        "PUT" => {
+                                            if full.ends_with(".wt02.zst") {
+                                                let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                                                max.fetch_max(cur, Ordering::SeqCst);
+                                                std::thread::sleep(Duration::from_millis(20));
+                                                inf.fetch_sub(1, Ordering::SeqCst);
+                                            }
+                                            puts.lock().unwrap().push(full.to_string());
+                                            objs.lock()
+                                                .unwrap()
+                                                .insert(full.to_string(), body.to_vec());
+                                            (200, vec![], vec![])
+                                        }
+                                        "GET" => objs.lock().unwrap().get(full).map_or_else(
+                                            || (404, vec![], b"NoSuchKey".to_vec()),
+                                            |b| (200, vec![], b.clone()),
+                                        ),
+                                        _ => (405, vec![], vec![]),
+                                    };
+                                }
+                                if verb == "POST" && path == "/v1/rl/datasets" {
+                                    ds.lock()
+                                        .unwrap()
+                                        .push(String::from_utf8_lossy(body).into_owned());
+                                    return json(202, r#"{"ok":true}"#);
+                                }
+                                if verb == "POST" {
+                                    return json(202, r#"{"ok":true}"#);
+                                }
+                                json(404, r#"{"error":"not found"}"#)
+                            });
+                            handle(stream, &*route, "");
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let dir = tmp("cli_sync_keyless_presigned");
+        let rows_path = dir.join("rows.jsonl");
+        let write_days = |days: i64| {
+            let mut lines = String::new();
+            for d in 100..(100 + days) {
+                for e in 0..2u64 {
+                    let ts = d * 86_400_000 + (e as i64) * 60_000;
+                    lines.push_str(&format!(
+                        "{{\"kind\":\"Inbound\",\"ts_ms\":{ts},\"thread\":\"t{e}\",\"amount\":10.0,\"channel\":\"Sms\"}}\n"
+                    ));
+                    lines.push_str(&format!(
+                        "{{\"kind\":\"JobBooked\",\"ts_ms\":{},\"thread\":\"t{e}\",\"amount\":25.0,\"channel\":\"Call\"}}\n",
+                        ts + 1_000
+                    ));
+                }
+            }
+            std::fs::write(&rows_path, &lines).unwrap();
+        };
+        let watt_home = dir.join("home");
+        let run_sync = || {
+            // Zero WATT_R2_* env vars — keyless presigned uploads using WATT_API_KEY only!
+            cli(
+                &["sync", "toy/Gen", rows_path.to_str().unwrap(), "--json"],
+                &[
+                    ("WATT_BASE_URL", &base),
+                    ("WATT_API_KEY", "test-key"),
+                    ("WATT_HOME", watt_home.to_str().unwrap()),
+                ],
+            )
+        };
+
+        // Sync 1: 15 days -> 13 train+val .wt02.zst shards + 2 lockbox .wt02.zst shards + manifests.
+        write_days(15);
+        let (ok, out, err) = run_sync();
+        assert!(ok, "keyless sync 1 failed: out={out} err={err}");
+        let v = parse(&out).unwrap();
+        assert_eq!(get(&v, "n_records"), &Value::Num("60".into()));
+        let first_shards: Vec<String> = put_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
+            .cloned()
+            .collect();
+        assert_eq!(first_shards.len(), 13, "{first_shards:?}");
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected parallel presigned uploads, got max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        // Verify zstd payload, lockbox manifest, and DatasetEvent.
+        let sample = objs.lock().unwrap().get(&first_shards[0]).unwrap().clone();
+        assert!(sample.starts_with(b"\x28\xb5\x2f\xfd"));
+        let raw = zstd::stream::decode_all(sample.as_slice()).unwrap();
+        assert!(raw.starts_with(b"WTS1"));
+        let lb_key = objs
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|k| k.starts_with("lockboxes/toy/Gen@") && k.ends_with("/manifest.json"))
+            .cloned()
+            .expect("lockbox manifest uploaded via presign");
+        let lb_json =
+            String::from_utf8(objs.lock().unwrap().get(&lb_key).unwrap().clone()).unwrap();
+        let lb_manifest = watt_rl_sdk::wire::LockboxManifest::from_json(&lb_json).unwrap();
+        assert_eq!(lb_manifest.shards.len(), 2);
+        assert!(lb_manifest
+            .shards
+            .iter()
+            .all(|sh| sh.name.ends_with(".wt02.zst")));
+        assert_eq!(datasets_posted.lock().unwrap().len(), 1);
+        put_keys.lock().unwrap().clear();
+
+        // Sync 2: append 2 days -> 13 unchanged historical shards hit `status: "exists"`, only 1 PUT!
+        write_days(17);
+        let (ok, out, err) = run_sync();
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        assert!(ok, "keyless sync 2 failed: out={out} err={err}");
+        let second_shards: Vec<String> = put_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
+            .cloned()
+            .collect();
+        assert!(
+            second_shards.iter().all(|k| !first_shards.contains(k)),
+            "unchanged historical shards re-uploaded: {second_shards:?}"
+        );
+        assert_eq!(second_shards.len(), 1, "{second_shards:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

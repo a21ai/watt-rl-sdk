@@ -18,7 +18,7 @@ use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, WIRE_SCHEMA_VERSION};
 use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
 use crate::dataset::{manifest_digest, DatasetCache, DatasetManifest, DatasetShard};
-use crate::r2_store::{map_parallel, ContentStore};
+use crate::r2_store::{map_parallel, parallel_agent, presigned_put, ContentStore, WattTransport};
 
 pub const LOCKBOX_FRACTION: f64 = 0.15;
 pub const VAL_FRACTION: f64 = 0.15;
@@ -390,6 +390,21 @@ impl BuiltTape {
         spec: &ProjectSpec,
         spec_ref: Option<String>,
     ) -> Result<DatasetEvent, String> {
+        self.publish_with_transport(
+            &WattTransport::Direct(store.clone()),
+            control,
+            spec,
+            spec_ref,
+        )
+    }
+
+    pub fn publish_with_transport(
+        &self,
+        transport: &WattTransport,
+        control: Option<&WattControlClient>,
+        spec: &ProjectSpec,
+        spec_ref: Option<String>,
+    ) -> Result<DatasetEvent, String> {
         let sv = spec.version_id();
         let split_def = format!(
             "days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION})|{}|spec={sv}",
@@ -397,10 +412,10 @@ impl BuiltTape {
         );
         let lb_paths = map_parallel(&self.lockbox, "lockbox-zst", |p| compress_shard_file(p))?;
         let (lb, lb_ref) =
-            store.seal_lockbox(&self.project, &self.model, &lb_paths, &split_def, true)?;
+            transport.seal_lockbox(&self.project, &self.model, &lb_paths, &split_def, true)?;
         let r2_name = self.r2_name();
-        let prev: HashMap<String, (String, u64)> = store
-            .get_object(&format!("{r2_name}/manifest.json"))?
+        let prev: HashMap<String, (String, u64)> = transport
+            .get_object(&r2_name, "manifest.json", false)?
             .and_then(|b| serde_json::from_slice::<DatasetManifest>(&b).ok())
             .map(|m| {
                 m.shards
@@ -410,6 +425,7 @@ impl BuiltTape {
             })
             .unwrap_or_default();
         let upload_paths: Vec<&PathBuf> = self.train.iter().chain(&self.val).collect();
+        let presign_agent = matches!(transport, WattTransport::Presigned(_)).then(parallel_agent);
         let mut shards = map_parallel(&upload_paths, "upload", |p| {
             let raw_name = p
                 .file_name()
@@ -430,12 +446,19 @@ impl BuiltTape {
                 sha256_hex(&bytes),
                 bytes.len() as u64,
             );
-            if prev
+            let prev_match = prev
                 .get(&r2_key)
-                .is_none_or(|(s, l)| *s != sha256 || *l != len)
-                || !store.has_object(&r2_key, len)
-            {
-                store.put_object(&r2_key, &bytes)?;
+                .is_some_and(|(s, l)| *s == sha256 && *l == len);
+            match transport {
+                WattTransport::Direct(store) => {
+                    if !prev_match || !store.has_object(&r2_key, len) {
+                        store.put_object(&r2_key, &bytes)?;
+                    }
+                }
+                WattTransport::Presigned(cfg) => {
+                    let agent = presign_agent.as_ref().expect("presign agent");
+                    presigned_put(cfg, agent, &r2_name, &name, &sha256, &bytes, !prev_match)?;
+                }
             }
             Ok(DatasetShard {
                 name,
@@ -456,8 +479,8 @@ impl BuiltTape {
         manifest.validate_for_upload()?;
         let mj = serde_json::to_vec(&manifest)
             .map_err(|e| format!("serialize dataset manifest: {e}"))?;
-        let (_, hp) = manifest_digest(&mj);
-        store.put_object(&format!("{r2_name}/manifest.json"), &mj)?;
+        let (manifest_sha, hp) = manifest_digest(&mj);
+        transport.put_object_under(&r2_name, "manifest.json", &manifest_sha, &mj, true)?;
         let ev = DatasetEvent {
             schema: WIRE_SCHEMA_VERSION,
             ts_ms: now_ms(),
@@ -465,7 +488,7 @@ impl BuiltTape {
             model: self.model.clone(),
             version_id: format!("{hp:016x}"),
             manifest_url: format!("r2://{r2_name}/manifest.json"),
-            manifest: store.put_bytes(&mj, ArtifactKind::Dataset)?,
+            manifest: transport.put_bytes(&mj, ArtifactKind::Dataset)?,
             lockbox_version_id: lb.version_id,
             lockbox: lb_ref,
             n_records: self.n_records(),

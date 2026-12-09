@@ -14,7 +14,7 @@ use watt_rl_sdk::wire::{
 };
 
 use crate::auth::{format_ureq_error, now_ms, sha256_hex, watt_home, WattConfig};
-use crate::dataset::{with_retry, DatasetCache, R2Config};
+use crate::dataset::{put_bytes_with_retry, with_retry, DatasetCache, R2Config};
 
 pub const DEFAULT_CACHE_BYTES: u64 = 20 << 30;
 pub const MAX_OBJECT_BYTES: u64 = 8 << 30;
@@ -136,6 +136,199 @@ impl WattTransport {
             Self::Presigned(cfg) => presigned_get(cfg, project, key, absolute),
         }
     }
+
+    pub fn put_bytes(&self, bytes: &[u8], kind: ArtifactKind) -> Result<ArtifactRef, String> {
+        match self {
+            Self::Direct(store) => store.put_bytes(bytes, kind),
+            Self::Presigned(cfg) => {
+                let agent = parallel_agent();
+                presigned_put_blob(cfg, &agent, bytes, kind)
+            }
+        }
+    }
+
+    pub fn put_object_under(
+        &self,
+        project: &str,
+        rel_key: &str,
+        sha256: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Direct(store) => store.put_object(&format!("{project}/{rel_key}"), bytes),
+            Self::Presigned(cfg) => {
+                let agent = parallel_agent();
+                presigned_put(cfg, &agent, project, rel_key, sha256, bytes, overwrite)
+            }
+        }
+    }
+
+    pub fn seal_lockbox(
+        &self,
+        project: &str,
+        capability: &str,
+        shard_paths: &[PathBuf],
+        split_def: &str,
+        remove_local: bool,
+    ) -> Result<(LockboxManifest, ArtifactRef), String> {
+        match self {
+            Self::Direct(store) => {
+                store.seal_lockbox(project, capability, shard_paths, split_def, remove_local)
+            }
+            Self::Presigned(cfg) => presigned_seal_lockbox(
+                cfg,
+                project,
+                capability,
+                shard_paths,
+                split_def,
+                remove_local,
+            ),
+        }
+    }
+}
+
+pub(crate) fn parallel_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(600))
+        .max_idle_connections(UPLOAD_WORKERS * 2)
+        .max_idle_connections_per_host(UPLOAD_WORKERS)
+        .user_agent(crate::auth::USER_AGENT)
+        .build()
+}
+
+pub(crate) fn presigned_put(
+    cfg: &WattConfig,
+    agent: &ureq::Agent,
+    project: &str,
+    rel_key: &str,
+    sha256: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
+    let url = format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/'));
+    let req = serde_json::json!({
+        "project": project,
+        "objects": [{
+            "key": rel_key,
+            "sha256": sha256,
+            "bytes": bytes.len() as u64,
+            "overwrite": overwrite,
+        }]
+    })
+    .to_string();
+    let (auth, ctx) = (
+        format!("Bearer {}", cfg.api_key),
+        format!("presign PUT {project}/{rel_key}"),
+    );
+    let parsed: serde_json::Value = with_retry(&ctx, &[200, 600, 1500], || {
+        Ok(agent
+            .post(&url)
+            .set("Authorization", &auth)
+            .set("Content-Type", "application/json")
+            .send_string(&req))
+    })?
+    .into_json()
+    .map_err(|e| format!("{ctx}: decode reply: {e}"))?;
+    let entry = parsed
+        .get("objects")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|o| o.get("key").and_then(serde_json::Value::as_str) == Some(rel_key))
+        .ok_or_else(|| format!("{ctx}: response missing object `{rel_key}`"))?;
+    if entry.get("status").and_then(serde_json::Value::as_str) == Some("exists") {
+        return Ok(());
+    }
+    let put_url = entry
+        .get("put_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{ctx}: response missing put_url for `{rel_key}`"))?;
+    put_bytes_with_retry(
+        agent,
+        put_url,
+        &format!("R2 presigned PUT {project}/{rel_key}"),
+        "application/octet-stream",
+        &[],
+        bytes,
+    )
+}
+
+fn presigned_put_blob(
+    cfg: &WattConfig,
+    agent: &ureq::Agent,
+    bytes: &[u8],
+    kind: ArtifactKind,
+) -> Result<ArtifactRef, String> {
+    let sha256 = sha256_hex(bytes);
+    let rel_key = format!("sha256/{sha256}");
+    presigned_put(cfg, agent, "blobs", &rel_key, &sha256, bytes, false)?;
+    Ok(ArtifactRef {
+        bucket: None,
+        key: blob_key(&sha256),
+        sha256,
+        bytes: bytes.len() as u64,
+        kind,
+    })
+}
+
+fn presigned_seal_lockbox(
+    cfg: &WattConfig,
+    project: &str,
+    capability: &str,
+    shard_paths: &[PathBuf],
+    split_def: &str,
+    remove_local: bool,
+) -> Result<(LockboxManifest, ArtifactRef), String> {
+    if shard_paths.is_empty() {
+        return Err("a lockbox needs at least one shard".into());
+    }
+    let hash = watt_rl_sdk::schema::lockbox::lockbox_hash_shards(shard_paths, split_def)
+        .map_err(|e| format!("hash lockbox shards: {e}"))?;
+    let version_id = watt_rl_sdk::lockbox_version_id(project, capability, hash);
+    let mut sorted: Vec<&PathBuf> = shard_paths.iter().collect();
+    sorted.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let agent = parallel_agent();
+    let shards = map_parallel(&sorted, "lockbox", |p| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
+        let bytes = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        Ok(LockboxShard {
+            name,
+            artifact: presigned_put_blob(cfg, &agent, &bytes, ArtifactKind::LockboxShard)?,
+        })
+    })?;
+    let manifest = LockboxManifest {
+        schema: WIRE_SCHEMA_VERSION,
+        version_id: version_id.clone(),
+        project: project.into(),
+        capability: capability.into(),
+        split_def: split_def.into(),
+        sealed_ms: now_ms(),
+        shards,
+    };
+    manifest.validate().map_err(|e| e.to_string())?;
+    let key = lockbox_manifest_key(&version_id);
+    let rel_key = key.strip_prefix("lockboxes/").unwrap_or(&key);
+    let body = manifest.to_json().into_bytes();
+    let body_sha = sha256_hex(&body);
+    presigned_put(cfg, &agent, "lockboxes", rel_key, &body_sha, &body, false)?;
+    let r = ArtifactRef {
+        bucket: None,
+        key,
+        sha256: body_sha,
+        bytes: body.len() as u64,
+        kind: ArtifactKind::Lockbox,
+    };
+    if remove_local {
+        for p in shard_paths {
+            fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        }
+    }
+    Ok((manifest, r))
 }
 
 fn get_bounded(
