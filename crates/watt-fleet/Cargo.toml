@@ -1,6 +1,6 @@
 [package]
 name = "watt-fleet"
-version = "0.11.2"
+version = "0.11.3"
 edition = "2021"
 publish = false
 description = "The shared fleet tape: one raw #[derive(watt::Event)] FleetEvent for the fleet's Outer and Inner Loop projects"

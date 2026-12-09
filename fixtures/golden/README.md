@@ -51,10 +51,10 @@ Heads, from the features `x`:
   transform of the raw outputs (`sort`, or `cumsoftplus`: `q0 = r0`,
   `qi = q(i-1) + softplus(ri)`), then `symexp` each; `quantiles` = those values and `p` = the
   0.5 level (linear between levels). `symexp(y) = sign(y) * (exp(min(|y|, 20)) - 1)`.
-- `reply` (act, `actor.2`, 3 logits): `probs = softmax(logits / T2)`; with `q.2.*`:
+- `reply` (act, `actor.2`, 3 logits): `probs = softmax(logits / T2)` and
+  `choose = argmax logits` (always policy `π`, matching `probs` and `decide`); with `q.2.*`:
   `q = x · q.2.weight + q.2.bias`, `v = x · v.2.weight + v.2.bias` or, without `v.2.*`,
-  `v = Σ probs * q`, `advantage = q - v`, `choose = argmax q`. Without Q: `q`, `v` and
-  `advantage` are `null` and `choose = argmax logits`.
+  `v = Σ probs * q`, `advantage = q - v`. Without Q: `q`, `v` and `advantage` are `null`.
 
 ### 1b. Act mask (`act_mask = decision`)
 

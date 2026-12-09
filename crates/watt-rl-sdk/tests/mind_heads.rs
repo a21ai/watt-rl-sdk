@@ -311,6 +311,7 @@ fn absent_keys_are_byte_identical_to_the_plain_path() {
             .unwrap();
         assert_eq!(usize::from(best), want);
         assert!(mind.quantile(AMOUNT, r.entity, 0.5).is_none());
+        assert!(mind.q(REPLY, r.entity, &mut out).is_none());
         assert!(mind.value(REPLY, r.entity).is_none());
         assert!(mind.advantage(REPLY, r.entity, &mut out).is_none());
     }
@@ -384,7 +385,9 @@ fn q_and_v_heads_match_the_reference() {
         let mut reference = Reference::new(&bytes);
         let (qw, qb) = (&extra[0].2, &extra[1].2);
         let mut out = [0.0f32; CHOICES];
+        let mut q_out = [0.0f32; CHOICES];
         let mut adv = [0.0f32; CHOICES];
+        let mut rng = watt_rl_sdk::Rng::from_seed(7);
         let mut policy_disagrees = false;
         for i in 0..40 {
             let r = row(i);
@@ -398,16 +401,45 @@ fn q_and_v_heads_match_the_reference() {
             } else {
                 softmax(&s.raw[2]).iter().zip(&q).map(|(p, q)| p * q).sum()
             };
-            let best = mind.choose(REPLY, r.entity, &mut out).unwrap();
-            for (g, e) in out.iter().zip(&q) {
-                assert!(close(*g, *e), "Q {out:?} vs {q:?}");
-            }
-            let want = (0..CHOICES).max_by(|&a, &b| q[a].total_cmp(&q[b])).unwrap();
-            assert_eq!(usize::from(best), want, "argmax Q");
+            let q_best = (0..CHOICES).max_by(|&a, &b| q[a].total_cmp(&q[b])).unwrap();
             let logit_best = (0..CHOICES)
                 .max_by(|&a, &b| s.raw[2][a].total_cmp(&s.raw[2][b]))
                 .unwrap();
-            policy_disagrees |= logit_best != want;
+            policy_disagrees |= logit_best != q_best;
+
+            // `choose` and `decide` ALWAYS actuate the policy π (never Q) so
+            // greedy selection, `probs_out`, and logged propensities never diverge.
+            let best = mind.choose(REPLY, r.entity, &mut out).unwrap();
+            for (g, e) in out.iter().zip(&s.raw[2]) {
+                assert!(close(*g, *e), "policy logits {out:?} vs {:?}", s.raw[2]);
+            }
+            assert_eq!(usize::from(best), logit_best, "choose must be argmax π");
+
+            let mut decide_probs = [0.0f32; CHOICES];
+            let dec = mind
+                .decide(REPLY, r.entity, 0.0, &mut rng, &mut decide_probs)
+                .unwrap();
+            assert_eq!(
+                dec.index, logit_best,
+                "decide(eps=0) must pick argmax π even when argmax Q differs"
+            );
+            assert_eq!(dec.propensity, 1.0);
+            for (g, e) in decide_probs.iter().zip(softmax(&s.raw[2])) {
+                assert!(close(*g, e));
+            }
+            let probs_best = (0..CHOICES)
+                .max_by(|&a, &b| decide_probs[a].total_cmp(&decide_probs[b]))
+                .unwrap();
+            assert_eq!(
+                dec.index, probs_best,
+                "decide index must match argmax(probs_out)"
+            );
+
+            // Critic Q, V, and advantage remain explicitly accessible.
+            assert_eq!(mind.q(REPLY, r.entity, &mut q_out), Some(CHOICES));
+            for (g, e) in q_out.iter().zip(&q) {
+                assert!(close(*g, *e), "Q {q_out:?} vs {q:?}");
+            }
             assert!(close(mind.value(REPLY, r.entity).unwrap(), v));
             let got_v = mind.advantage(REPLY, r.entity, &mut adv).unwrap();
             assert!(close(got_v, v));

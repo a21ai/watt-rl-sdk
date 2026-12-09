@@ -97,8 +97,9 @@ champion without them serves exactly as before.
   or `cumsoftplus` (`q_0 = r_0`, `q_i = q_{i-1} + softplus(r_i)`). `Mind::quantile` /
   `interval` / `quantiles`; `p` = the median.
 - Act Q + V: `q.{k}.weight [H, A_k]` + `q.{k}.bias [A_k]`, optional `v.{k}.weight [H, 1]` +
-  `v.{k}.bias [1]` (absent V = `Σ π Q`, `π = softmax(logits / T)`). `choose` = argmax Q;
-  `Mind::value` / `advantage`.
+  `v.{k}.bias [1]` (absent V = `Σ π Q`, `π = softmax(logits / T)`). `choose` and `decide`
+  always actuate policy `π` (`argmax(logits)`); `Mind::q` / `value` / `advantage` expose the
+  critic explicitly.
 - Calibration temperature: `temperature.{k} [1]` (`T > 0`, bool and act heads): logits / T
   before sigmoid / softmax (`Mind::p`, `Mind::probs`).
 - Hierarchical memory (champion-wide): metadata `memory = hier` (absent / `entity` = entity

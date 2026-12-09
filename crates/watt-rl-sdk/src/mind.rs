@@ -237,12 +237,7 @@ impl Plan {
 
     #[inline]
     fn choice_scores<'a>(&self, cache: &'a [f32], n: usize) -> &'a [f32] {
-        let base = if self.q.is_some() {
-            self.off + n
-        } else {
-            self.off
-        };
-        &cache[base..base + n]
+        &cache[self.off..self.off + n]
     }
 }
 
@@ -1108,6 +1103,16 @@ impl Mind {
     pub fn probs(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
         self.read_act(act, entity, |p, c, n| {
             crate::multihead::listwise_probs_into(&c[p.off..p.off + n], n, out);
+            Some(n)
+        })
+    }
+
+    #[must_use]
+    pub fn q(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
+        self.read_act(act, entity, |p, c, n| {
+            p.q.as_ref()?;
+            let k = n.min(out.len());
+            out[..k].copy_from_slice(&c[p.off + n..p.off + n + k]);
             Some(n)
         })
     }

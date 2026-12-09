@@ -1,6 +1,6 @@
 [package]
 name = "watt-volta"
-version = "0.11.2"
+version = "0.11.3"
 edition = "2021"
 publish = false
 description = "Volta: the fleet's Outer Loop (Mission Control node roles and job placement) as a Watt-RL project"

@@ -667,9 +667,9 @@ let median = mind.quantile(spend, row.thread, 0.5);       // also mind.p(spend, 
 | `observe_global(&e)` | Steps the global stream (for `Scope::Global` acts); no-op otherwise |
 | `p(head, entity)` | P(true) for bool, the prediction for number (median for quantile heads); `None` before the entity's first event |
 | `quantile(head, e, q)`, `interval(head, e, lo, hi)`, `quantiles(head, e, &mut out)` | Quantile heads; `None` unless the champion exports quantiles |
-| `choose(act, e, &mut scores)` | Index of the best choice (argmax Q when exported, else policy logits); fills per-choice scores |
+| `choose(act, e, &mut scores)` | Index of the best choice (`argmax` of policy `π` logits); fills per-choice policy logits |
 | `probs(act, e, &mut out)` | `softmax(logits / T)` |
-| `value(act, e)`, `advantage(act, e, &mut out)` | V(s) and Q(s,a) − V(s); `None` unless the champion exports Q |
+| `q(act, e, &mut out)`, `value(act, e)`, `advantage(act, e, &mut out)` | Critic Q(s,a), V(s), and Q(s,a) − V(s); `None` unless the champion exports Q |
 | `act(name)`, `head(name)`, `generation()`, `install(bytes, loops)`, `warm(events)`, `drain(&mut samples)` | Resolve, swap, replay, take decision samples for reporting |
 
 **Head extensions** switch on only when the champion carries them (export keys, `k` = head

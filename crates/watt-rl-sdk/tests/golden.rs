@@ -220,8 +220,8 @@ fn cases() -> Vec<Case> {
                 "qv",
                 "`reply` exports Q and V (`q.2.weight [H,3]`, `q.2.bias [3]`, `v.2.weight \
                  [H,1]`, `v.2.bias [1]`) read from the trunk features after the step: \
-                 choose = argmax Q (it differs from argmax of the policy logits at some \
-                 steps), advantage = Q - V; probs stay softmax(logits).",
+                 choose = argmax logits (policy π, even where argmax Q differs), \
+                 advantage = Q - V; probs stay softmax(logits).",
             )
         },
         Case {
@@ -229,7 +229,7 @@ fn cases() -> Vec<Case> {
             ..case(
                 "q_only",
                 "`reply` exports Q without V: V = sum_a softmax(logits)_a * Q_a, \
-                 advantage = Q - V, choose = argmax Q.",
+                 advantage = Q - V, choose = argmax logits (policy π).",
             )
         },
         Case {
@@ -539,7 +539,7 @@ struct Outputs {
     score: Option<f64>,
     /// Raw outputs, for the generator's coverage checks.
     raw_amount: Vec<f64>,
-    logit_best: usize,
+    q_best: Option<usize>,
 }
 
 struct Reference<'a> {
@@ -656,8 +656,8 @@ impl<'a> Reference<'a> {
             alert_p,
             amount_p,
             quantiles,
-            choose: argmax(q.as_ref().unwrap_or(&logits)),
-            logit_best: argmax(&logits),
+            choose: argmax(&logits),
+            q_best: q.as_deref().map(argmax),
             probs,
             q,
             v,
@@ -776,7 +776,7 @@ fn expected_json(c: &Case, t: &[Tensor], evs: &[Ev]) -> String {
                     c.name
                 );
                 crossed |= own.raw_amount.windows(2).any(|p| p[0] > p[1]);
-                q_differs |= own.q.is_some() && own.choose != own.logit_best;
+                q_differs |= own.q_best.is_some_and(|qb| qb != own.choose);
             }
             let sep = if j + 1 == ents.len() { "" } else { "," };
             let _ = writeln!(s, "    {}{sep}", read_json(ent, read, c.rank));
@@ -1085,6 +1085,8 @@ fn check_act(mind: &Mind, ck: &mut Check, act: Act, ent: u64, want: &Value) {
         return;
     };
     ck.all("probs", &out[..n], field(want, "probs"));
+    let mut logits = [0.0f32; 16];
+    assert_eq!(mind.logits(act, ent, &mut logits), Some(n));
     let best = mind.choose(act, ent, &mut out).unwrap();
     assert_eq!(
         u64::from(best),
@@ -1092,11 +1094,32 @@ fn check_act(mind: &Mind, ck: &mut Check, act: Act, ent: u64, want: &Value) {
         "{}: choose",
         ck.case
     );
+    for (g, e) in out[..n].iter().zip(&logits[..n]) {
+        assert_eq!(
+            g.to_bits(),
+            e.to_bits(),
+            "{}: choose scores != logits",
+            ck.case
+        );
+    }
+    let mut decide_probs = [0.0f32; 16];
+    let mut rng = watt_rl_sdk::Rng::from_seed(1);
+    let dec = mind
+        .decide(act, ent, 0.0, &mut rng, &mut decide_probs[..n])
+        .unwrap();
+    assert_eq!(
+        dec.index,
+        usize::from(best),
+        "{}: decide != choose",
+        ck.case
+    );
+    ck.all("decide probs", &decide_probs[..n], field(want, "probs"));
     let q = field(want, "q");
     if ck
         .some("v", mind.value(act, ent), field(want, "v"))
         .is_some()
     {
+        assert_eq!(mind.q(act, ent, &mut out), Some(n));
         ck.all("q", &out[..n], q);
         ck.near("v", mind.value(act, ent).unwrap(), field(want, "v"));
         let v = mind.advantage(act, ent, &mut out).unwrap();
@@ -1104,6 +1127,7 @@ fn check_act(mind: &Mind, ck: &mut Check, act: Act, ent: u64, want: &Value) {
         ck.all("advantage", &out[..n], field(want, "advantage"));
     } else {
         assert_eq!(q, &Value::Null, "{}: q without v", ck.case);
+        assert!(mind.q(act, ent, &mut out).is_none());
         assert!(mind.advantage(act, ent, &mut out).is_none());
     }
 }
