@@ -545,8 +545,7 @@ mod tests {
             ranks: Vec::new(),
             simulator: Some(watt_rl_sdk::schema::spec::SimulatorDef {
                 name: sim.into(),
-                reward_terms: Vec::new(),
-                curriculum: Vec::new(),
+                ..watt_rl_sdk::schema::spec::SimulatorDef::default()
             }),
             latency_us: None,
             rows: None,

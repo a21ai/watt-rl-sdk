@@ -262,6 +262,7 @@ wire_object! {
         name: String,
         reward_terms: Vec<String>,
         curriculum: Vec<ParamPrior>,
+        kind: Option<String>,
     }
 }
 
@@ -667,6 +668,17 @@ impl ProjectSpec {
                     "simulator",
                     "a simulator responds to acts: declare at least one".into(),
                 ));
+            }
+            if let Some(kind) = &sim.kind {
+                self.events
+                    .check_kind(kind)
+                    .map_err(|m| err("simulator", m))?;
+                if !self.acts.iter().any(|a| a.kind == *kind) {
+                    return Err(err(
+                        "simulator",
+                        format!("simulator kind `{kind}` has no act deciding at it"),
+                    ));
+                }
             }
             let terms: Vec<&str> = sim
                 .reward_terms
@@ -1480,6 +1492,7 @@ pub(crate) mod tests {
                 lo: 0.5,
                 hi: 2.0,
             }],
+            kind: None,
         });
         s.validate().unwrap();
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
@@ -1566,6 +1579,21 @@ pub(crate) mod tests {
             sim.reward_terms.push("load".into());
         }
         assert!(msg(b).contains("unique names"));
+        // `simulator.kind` is optional (omitted when None), must name a known event kind,
+        // and must have at least one Act deciding at that kind.
+        assert!(!json[json.find("\"simulator\"").unwrap()..].contains("\"kind\""));
+        let mut b = s.clone();
+        b.simulator.as_mut().unwrap().kind = Some("Outbound".into());
+        b.validate().unwrap();
+        assert_eq!(ProjectSpec::from_json(&b.to_json()).unwrap(), b);
+        let bj = b.to_json();
+        assert!(bj[bj.find("\"simulator\"").unwrap()..].contains("\"kind\":\"Outbound\""));
+        let mut b = s.clone();
+        b.simulator.as_mut().unwrap().kind = Some("Nope".into());
+        assert!(msg(b).contains("unknown event kind"));
+        let mut b = s.clone();
+        b.simulator.as_mut().unwrap().kind = Some("Reply".into());
+        assert!(msg(b).contains("has no act deciding at it"));
         let mut b = s;
         b.acts.clear();
         assert!(msg(b).contains("responds to acts"));
@@ -1836,6 +1864,20 @@ pub(crate) mod tests {
         assert_eq!(
             unsupported_by(BASE_SPEC, &no_sim),
             Ok(vec!["spec.simulator".to_string()])
+        );
+        // `simulator.kind`: passes current capabilities, gated on older trainers lacking it.
+        let sim_kind = BASE_SPEC.replacen(
+            r#""simulator":{"name":"s"}"#,
+            r#""simulator":{"name":"s","kind":"A"}"#,
+            1,
+        );
+        assert_eq!(unsupported_by(&sim_kind, &caps), Ok(vec![]));
+        let old_sim = caps.replacen(r#""curriculum","kind"]"#, r#""curriculum"]"#, 1);
+        assert_ne!(old_sim, caps);
+        assert_eq!(unsupported_by(BASE_SPEC, &old_sim), Ok(vec![]));
+        assert_eq!(
+            unsupported_by(&sim_kind, &old_sim),
+            Ok(vec!["spec.simulator.kind".to_string()])
         );
         assert!(unsupported_by("{", &caps).is_err());
         assert!(unsupported_by(BASE_SPEC, "[1]").is_err());

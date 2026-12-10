@@ -55,6 +55,16 @@ fn bad_declarations_fail_at_spec_time() {
         )
     };
     assert!(err(act().simulator("")).contains("needs a name"));
+    assert_eq!(
+        act()
+            .simulator_at("s:prefix", Mk::Trade)
+            .spec(0)
+            .unwrap()
+            .simulator
+            .and_then(|s| s.kind),
+        Some("Trade".into())
+    );
+    assert!(err(act().simulator_at("s:prefix", Mk::Tick)).contains("has no act deciding at it"));
     assert!(err(base().simulator("s").rank(
         "r",
         Rank::new(Mk::Trade, Mk::Tick, value("ret").sum().over(hours(1)))

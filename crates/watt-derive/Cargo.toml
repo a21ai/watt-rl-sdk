@@ -1,6 +1,6 @@
 [package]
 name = "watt-derive"
-version = "0.11.3"
+version = "0.11.4"
 edition = "2021"
 publish = false
 description = "Zero-dependency derives for the Watt project interface: Event and Category"

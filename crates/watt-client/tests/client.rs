@@ -363,6 +363,7 @@ mod cli {
                     lo: 1.0,
                     hi: 3.0,
                 }],
+                kind: None,
             }),
             // Generous: the test binary is a debug build.
             latency_us: Some(1_000_000),
@@ -709,8 +710,7 @@ mod cli {
         let mut sp = spec();
         sp.simulator = Some(watt_rl_sdk::schema::spec::SimulatorDef {
             name: "toy_sim:toy_cabi".into(),
-            reward_terms: Vec::new(),
-            curriculum: Vec::new(),
+            ..watt_rl_sdk::schema::spec::SimulatorDef::default()
         });
         let served = sp.to_json();
         let mc = Mock::start(Arc::new(move |_m, path, _b, _base| {

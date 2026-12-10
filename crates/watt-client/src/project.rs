@@ -320,8 +320,16 @@ impl<'a, E> Project<'a, E> {
     pub fn simulator(mut self, name: &str) -> Self {
         self.simulator = Some(SimulatorDef {
             name: name.to_string(),
-            reward_terms: Vec::new(),
-            curriculum: Vec::new(),
+            ..SimulatorDef::default()
+        });
+        self
+    }
+    #[must_use]
+    pub fn simulator_at<K: Category>(mut self, name: &str, decision: K) -> Self {
+        self.simulator = Some(SimulatorDef {
+            name: name.to_string(),
+            kind: Some(variant(decision).to_string()),
+            ..SimulatorDef::default()
         });
         self
     }

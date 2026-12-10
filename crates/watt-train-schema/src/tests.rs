@@ -1468,6 +1468,7 @@ mod plan {
             name: "sim".into(),
             reward_terms: vec!["r".into()],
             curriculum: vec![],
+            kind: None,
         });
         // A mingru base: the sim arm is the base with `--sim`, the off arm the base as it is.
         let planned = plan_with(&inc, &[], Some(&d), inputs);
@@ -1603,6 +1604,7 @@ mod plan {
             name: "sim".into(),
             reward_terms: vec!["r".into()],
             curriculum: vec![],
+            kind: None,
         });
         job.validate_for(&spec).unwrap();
     }
