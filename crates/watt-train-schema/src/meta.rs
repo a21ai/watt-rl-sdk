@@ -830,6 +830,20 @@ pub fn refresh_base(
         if let Some(c) = base.wt02.as_mut() {
             if let Some(f) = base_job(d, c.latency_budget_us).wt02 {
                 (c.val_from_ms, c.spec) = (f.val_from_ms, f.spec);
+                if let (Some(cur_ep), Some(fresh_ep)) = (c.epochs, f.epochs) {
+                    if cur_ep < fresh_ep / 2 {
+                        c.epochs = Some(fresh_ep);
+                        let target_lr = c
+                            .hidden
+                            .map(|h| crate::recipe::lr_for(h as usize) as f32)
+                            .or(f.lr);
+                        if let (Some(cur_lr), Some(lr)) = (c.lr, target_lr) {
+                            if cur_lr < lr * 0.5 {
+                                c.lr = Some(lr);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

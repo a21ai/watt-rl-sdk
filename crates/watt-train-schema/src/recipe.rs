@@ -94,13 +94,18 @@ pub struct RecipeSpec {
 }
 
 #[must_use]
+pub fn lr_for(hidden: usize) -> f64 {
+    (BASE_LR * (256.0 / hidden.max(1) as f64).min(1.0).sqrt()).min(MAX_LR)
+}
+
+#[must_use]
 pub fn derive_recipe(
     n_records: u64,
     latency_budget_us: Option<f64>,
     cpu: CpuProfile,
 ) -> RecipeSpec {
     let backbone = derive_backbone(n_records, latency_budget_us, cpu);
-    let lr = (BASE_LR * (256.0 / backbone.hidden as f64).min(1.0).sqrt()).min(MAX_LR);
+    let lr = lr_for(backbone.hidden);
     let epochs = (BASE_EPOCHS * (BASE_RECORDS / (n_records as f64).max(1.0)).sqrt())
         .round()
         .clamp(2.0, 40.0) as u32;

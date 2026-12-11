@@ -1118,6 +1118,55 @@ mod plan {
     }
 
     #[test]
+    fn refresh_base_rescales_undertrained_epochs_and_lr_when_dataset_shrinks() {
+        let mut big = dataset();
+        (big.n_records, big.n_train, big.n_val, big.n_lockbox) =
+            (1_700_000, 1_190_000, 255_000, 255_000);
+        let mut inc = base_job(&big, None);
+        if let Some(c) = inc.wt02.as_mut() {
+            c.hidden = Some(512);
+            c.epochs = Some(2);
+            c.lr = Some(0.000318);
+        }
+        let mut small = dataset();
+        (small.n_records, small.n_train, small.n_val, small.n_lockbox) =
+            (28_494, 19_926, 4_284, 4_284);
+        let fresh = base_job(&small, None).wt02.unwrap();
+        assert_eq!(fresh.epochs, Some(25));
+
+        // 1. Shrinking 1.7M → 28k rescales ep=2 → 25 and re-anchors low lr to lr_for(H=512).
+        let refreshed = crate::meta::refresh_base(&inc, Some(&small), false);
+        let rc = refreshed.wt02.as_ref().unwrap();
+        let want_lr = crate::recipe::lr_for(512) as f32;
+        assert_eq!(rc.epochs, Some(25));
+        assert_eq!(rc.lr, Some(want_lr));
+        assert_eq!(
+            crate::meta::refresh_base(&refreshed, Some(&small), false),
+            refreshed,
+            "idempotent"
+        );
+        // No planned candidate is trapped at ep = 1..2.
+        for p in plan(&inc, &[], Some(&small)) {
+            let ep = p.job.wt02.as_ref().and_then(|c| c.epochs).unwrap();
+            assert!(ep >= 12, "{} undertrained at ep={ep}", p.job.name);
+        }
+
+        // 2. A healthy LR (>= 0.5 * lr_for(H)) is kept intact when epochs rescale.
+        let mut healthy_lr = inc.clone();
+        healthy_lr.wt02.as_mut().unwrap().lr = Some(0.001);
+        let r2 = crate::meta::refresh_base(&healthy_lr, Some(&small), false);
+        assert_eq!(r2.wt02.as_ref().unwrap().epochs, Some(25));
+        assert_eq!(r2.wt02.as_ref().unwrap().lr, Some(0.001));
+
+        // 3. Steady-state incumbent (including one epochs/2 grid step down) is untouched.
+        let mut steady = inc;
+        steady.wt02.as_mut().unwrap().epochs = Some(12);
+        let r3 = crate::meta::refresh_base(&steady, Some(&small), false);
+        assert_eq!(r3.wt02.as_ref().unwrap().epochs, Some(12));
+        assert_eq!(r3.wt02.as_ref().unwrap().lr, Some(0.000318));
+    }
+
+    #[test]
     fn outcomes_from_rows_folds_mc_ledger_rows_per_job() {
         use crate::control::{Direction, LedgerKind, LedgerRow, Verdict};
         use crate::meta::outcomes_from_rows;
