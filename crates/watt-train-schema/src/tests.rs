@@ -1486,12 +1486,95 @@ mod plan {
                 .count();
             assert!(0 < hit && hit < sweeps.len(), "{f:?}: {hit} of 64");
         }
-        // Without a checkpoint or budget, no student.
+        // Without a latency budget, champion-width distill is still planned (matching inc's
+        // width/layers), and without a teacher checkpoint, no distill candidate is planned.
         inc.wt02.as_mut().unwrap().latency_budget_us = None;
-        let none = plan_with(&inc, &[], Some(&d), inputs);
+        let no_budget = plan_with(&inc, &[], Some(&d), inputs);
+        let full_only: Vec<_> = no_budget
+            .iter()
+            .filter(|p| Feature::of(&p.job) == Some(Feature::Distill))
+            .collect();
+        assert_eq!(full_only.len(), 1);
+        let fw = full_only[0].job.wt02.as_ref().unwrap();
+        assert_eq!(
+            (fw.hidden, fw.layers, fw.distill_from.as_deref()),
+            (Some(128), Some(2), Some(ckpt))
+        );
+        let none = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: None,
+                ..inputs
+            },
+        );
         assert!(none
             .iter()
             .all(|p| Feature::of(&p.job) != Some(Feature::Distill)));
+    }
+
+    #[test]
+    fn plan_includes_champion_width_distill_alongside_latency_student() {
+        use crate::meta::pack;
+        let d = dataset(); // 90,433 records → derive_recipe gives H=224, L=4
+        let mut inc = base_job(&d, Some(50_000));
+        inc.name = "asg-glass-g41".into();
+        {
+            let c = inc.wt02.as_mut().unwrap();
+            c.arch = Some("mingru".into());
+            (c.hidden, c.layers, c.loops) = (Some(512), Some(3), Some(2));
+            (c.deltanet_heads, c.attn_every, c.attn_window) = (None, None, None);
+            (c.moe_experts, c.moe_top_k) = (None, None);
+        }
+        let ckpt = "r2://blobs/sha256/champion41";
+        let planned = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some(ckpt),
+                teacher_schema_hash: None,
+                latency_budget_us: Some(50_000),
+                ..PlanInputs::default()
+            },
+        );
+        let distills: Vec<&crate::meta::PlannedJob> = planned
+            .iter()
+            .filter(|p| p.job.wt02.as_ref().and_then(|c| c.distill_from.as_deref()) == Some(ckpt))
+            .collect();
+        assert_eq!(
+            distills.len(),
+            2,
+            "both champion-width and latency-budget distill candidates"
+        );
+        assert!(
+            distills.iter().any(|p| {
+                let c = p.job.wt02.as_ref().unwrap();
+                c.arch.as_deref() == Some("mingru") && c.hidden == Some(512) && c.layers == Some(3)
+            }),
+            "champion-width distill matches incumbent H=512 L=3"
+        );
+        assert!(
+            distills.iter().any(|p| {
+                let c = p.job.wt02.as_ref().unwrap();
+                c.arch.as_deref() == Some("mingru") && c.hidden == Some(224) && c.layers == Some(4)
+            }),
+            "latency-budget student still planned at H=224 L=4"
+        );
+        // Both distilling candidates pack cleanly alongside a non-distill base.
+        let base_cand = planned
+            .iter()
+            .find(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none())
+            .unwrap();
+        let packed = pack(&[distills[0], base_cand, distills[1]]).expect("packable");
+        assert!(packed.wt02.as_ref().unwrap().distill_from.is_none());
+        let packed_distills = packed
+            .candidate_jobs()
+            .into_iter()
+            .filter(|j| j.wt02.as_ref().unwrap().distill_from.as_deref() == Some(ckpt))
+            .count();
+        assert_eq!(packed_distills, 2);
     }
 
     /// With a simulator every sweep plans both arms (the base with `sim` as it is and flipped),

@@ -920,27 +920,27 @@ pub fn plan_with(
         .as_ref()
         .and(inputs.teacher_checkpoint)
         .filter(|_| same_schema);
-    let student = match (
-        teacher,
-        feats.n_records,
-        inputs.latency_budget_us.or(latency),
-    ) {
-        (Some(ckpt), Some(n), Some(lat)) => {
+    let mut fixed: Vec<(usize, TrainJobSpec)> = Vec::new();
+    if let Some(ckpt) = teacher {
+        let full = distill_of(&base, ckpt, available);
+        candidates.push(features_from_job(&full, feats.n_records));
+        tags.push(Some(Feature::Distill));
+        fixed.push((candidates.len() - 1, full));
+        if let (Some(n), Some(lat)) = (feats.n_records, inputs.latency_budget_us.or(latency)) {
             let s = student_of(&base, ckpt, n, lat, available);
             candidates.push(features_from_job(&s, Some(n)));
             tags.push(Some(Feature::Distill));
-            Some((candidates.len() - 1, s))
+            fixed.push((candidates.len() - 1, s));
         }
-        _ => None,
-    };
+    }
     let mut entries: Vec<(TrainJobSpec, ConfigFeatures, Option<Feature>)> =
         Vec::with_capacity(candidates.len());
     let canon_base = job_from_features(&base, &feats, available);
     for (i, (f, tag)) in candidates.iter().zip(&tags).enumerate() {
-        let job = match &student {
-            Some((si, s)) if *si == i => s.clone(),
-            _ if *f == feats => canon_base.clone(),
-            _ => {
+        let job = match fixed.iter().find(|(fi, _)| *fi == i) {
+            Some((_, s)) => s.clone(),
+            None if *f == feats => canon_base.clone(),
+            None => {
                 let mut j = base.clone();
                 write_features(&mut j, f);
                 canonicalise(&mut j, false, available);
@@ -1323,6 +1323,24 @@ pub fn parse_plan(text: &str) -> Result<Vec<PlannedJob>, crate::SchemaError> {
 pub fn params_of(f: &ConfigFeatures) -> Option<f64> {
     let (h, l) = (f64::from(f.hidden?), f64::from(f.layers?));
     Some(12.0 * l * h * h)
+}
+
+/// Champion-width distillation candidate: keeps `base`'s architecture and capacity while
+/// distilling from `teacher_checkpoint` (e.g. across additive schema changes where cold-start
+/// cannot warm-start weights and a latency-shrunk student would drop capacity).
+#[must_use]
+pub fn distill_of(
+    base: &TrainJobSpec,
+    teacher_checkpoint: &str,
+    available: Available,
+) -> TrainJobSpec {
+    let mut s = base.clone();
+    s.name = format!("{}-student", root_name(&base.name));
+    if let Some(c) = s.wt02.as_mut() {
+        c.distill_from = Some(teacher_checkpoint.to_string());
+    }
+    canonicalise(&mut s, true, available);
+    s
 }
 
 #[must_use]

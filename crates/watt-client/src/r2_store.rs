@@ -245,12 +245,19 @@ pub(crate) fn presigned_put(
         .get("put_url")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("{ctx}: response missing put_url for `{rel_key}`"))?;
+    let hdrs: Vec<(&str, &str)> = entry
+        .get("headers")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
+        .collect();
     put_bytes_with_retry(
         agent,
         put_url,
         &format!("R2 presigned PUT {project}/{rel_key}"),
         "application/octet-stream",
-        &[],
+        &hdrs,
         bytes,
     )
 }
@@ -607,5 +614,114 @@ impl ContentStore {
             ));
         }
         Ok((manifest, shards))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn presigned_put_forwards_signed_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let want_checksum = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let srv_base = base.clone();
+        let handle = std::thread::spawn(move || {
+            let mut saw_checksum = false;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/datasets/presign ") {
+                    let reply = serde_json::json!({
+                        "objects": [{
+                            "key": "sha256/abc",
+                            "status": "upload",
+                            "put_url": format!("{srv_base}/r2/blobs/sha256/abc"),
+                            "headers": {
+                                "x-amz-checksum-sha256": want_checksum
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if first.starts_with("PUT /r2/blobs/sha256/abc ") {
+                    saw_checksum = head.lines().any(|l| {
+                        l.split_once(':').is_some_and(|(k, v)| {
+                            k.eq_ignore_ascii_case("x-amz-checksum-sha256")
+                                && v.trim() == want_checksum
+                        })
+                    });
+                    let (code, body) = if saw_checksum {
+                        ("200 OK", "")
+                    } else {
+                        ("403 Forbidden", "SignatureDoesNotMatch")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    panic!("unexpected request: {first}");
+                }
+            }
+            saw_checksum
+        });
+
+        let cfg = WattConfig {
+            base_url: base,
+            api_key: "tok".into(),
+            timeout: std::time::Duration::from_secs(10),
+            service_name: None,
+        };
+        let agent = parallel_agent();
+        presigned_put(
+            &cfg,
+            &agent,
+            "blobs",
+            "sha256/abc",
+            "abc",
+            b"payload",
+            false,
+        )
+        .unwrap();
+        assert!(
+            handle.join().unwrap(),
+            "PUT must carry x-amz-checksum-sha256"
+        );
     }
 }
