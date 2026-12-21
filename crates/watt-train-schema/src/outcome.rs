@@ -530,18 +530,19 @@ impl Query {
                 pattern,
                 count: false,
             } => {
-                let (mut hit, mut vetoed) = (false, false);
+                let mut hit = false;
                 for x in window {
-                    vetoed |= self.unless.as_ref().is_some_and(|u| u.matches(x));
-                    hit |= pattern.matches(x);
+                    if self.unless.as_ref().is_some_and(|u| u.matches(x)) {
+                        return Some(0.0);
+                    }
+                    if pattern.matches(x) {
+                        if self.unless.is_none() {
+                            return Some(1.0);
+                        }
+                        hit = true;
+                    }
                 }
-                if vetoed {
-                    Some(0.0)
-                } else if hit && self.unless.is_none() {
-                    Some(1.0)
-                } else {
-                    complete.then_some(f32::from(u8::from(hit)))
-                }
+                complete.then_some(f32::from(u8::from(hit)))
             }
             Measure::Occurs {
                 pattern,

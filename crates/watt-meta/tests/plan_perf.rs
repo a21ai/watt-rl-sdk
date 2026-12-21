@@ -118,6 +118,8 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// from `ConfigFeatures` / `plan_grid` (the stream hash is unchanged). Then from 25c620807c88cf2e
 /// the sweep moved only because default model artifacts switched from `.wrl6` to `.safetensors`
 /// and retired `Wt02TrainConfig` fields were dropped from `base_job` (stream hash unchanged).
+/// Then from ec96bb1840202182 the sweep moved only because `plan_grid` couples `lr` with
+/// `Feature::Larger` and `batch_size` ×2/÷2 and adds `distill_ft_of` (stream hash unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -128,7 +130,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0xec96_bb18_4020_2182),
+        (0xe040_b02a_bffb_5ef1, 0xb3aa_f051_246b_92d4),
         "{got:x?}"
     );
 }

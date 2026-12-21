@@ -1,6 +1,8 @@
 //! Labels and lockbox scoring shared by `watt-train` and `watt-rl`.
 
-use crate::outcome::{EventAccess, Query, ValueType};
+use crate::outcome::{
+    bool_value, Agg, Cmp, EventAccess, Measure, Pattern, Pred, Query, ValueType, Window,
+};
 use crate::spec::{EventSchema, FieldType, ImportanceSums, ProjectSpec};
 
 #[derive(Debug, Clone, Copy)]
@@ -111,12 +113,655 @@ pub struct TapeEvent<'a> {
     pub event: SlotEvent<'a>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompiledNumField {
+    slot: usize,
+    is_bool: bool,
+}
+
+impl CompiledNumField {
+    fn compile(schema: &EventSchema, name: &str) -> Option<Self> {
+        let f = schema
+            .fields
+            .iter()
+            .find(|f| f.name == name && matches!(f.ty, FieldType::Number | FieldType::Bool))?;
+        Some(Self {
+            slot: f.slot as usize,
+            is_bool: f.ty == FieldType::Bool,
+        })
+    }
+
+    #[inline]
+    fn read(self, e: &SlotEvent<'_>) -> Option<f64> {
+        let y = f64::from(*e.features.get(self.slot)?);
+        if self.is_bool {
+            Some(if y > 0.5 { 1.0 } else { 0.0 })
+        } else {
+            Some(symexp(y)).filter(|v| v.is_finite())
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledChoiceField {
+    slot: usize,
+    width: usize,
+    /// Maps one-hot variant index -> choice index (`u16::MAX` if variant is not in choices).
+    variant_to_choice: Vec<u16>,
+}
+
+impl CompiledChoiceField {
+    fn compile(schema: &EventSchema, field: &str, choices: &[String]) -> Option<Self> {
+        let f = schema
+            .fields
+            .iter()
+            .find(|f| f.name == field && f.ty == FieldType::Category)?;
+        let variant_to_choice = f
+            .variants
+            .iter()
+            .map(|v| {
+                choices
+                    .iter()
+                    .position(|c| c == v)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(u16::MAX)
+            })
+            .collect();
+        Some(Self {
+            slot: f.slot as usize,
+            width: f.width as usize,
+            variant_to_choice,
+        })
+    }
+
+    #[inline]
+    fn pick(&self, e: &SlotEvent<'_>) -> Option<u16> {
+        let (i, v) = e
+            .features
+            .get(self.slot..self.slot + self.width)?
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
+        if *v <= 0.5 {
+            return None;
+        }
+        let c = *self.variant_to_choice.get(i)?;
+        (c != u16::MAX).then_some(c)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompiledPred {
+    Category {
+        slot: usize,
+        width: usize,
+        variant: Option<usize>,
+        eq: bool,
+    },
+    Number {
+        field: CompiledNumField,
+        cmp: Cmp,
+        val: f64,
+    },
+    Impossible,
+}
+
+impl CompiledPred {
+    fn compile(schema: &EventSchema, p: &Pred) -> Self {
+        if let Some(f) = schema
+            .fields
+            .iter()
+            .find(|f| f.name == p.field && f.ty == FieldType::Category)
+        {
+            let variant = f.variants.iter().position(|v| v == &p.value);
+            return match p.cmp {
+                Cmp::Eq => Self::Category {
+                    slot: f.slot as usize,
+                    width: f.width as usize,
+                    variant,
+                    eq: true,
+                },
+                Cmp::Ne => Self::Category {
+                    slot: f.slot as usize,
+                    width: f.width as usize,
+                    variant,
+                    eq: false,
+                },
+                Cmp::Gt | Cmp::Lt => Self::Impossible,
+            };
+        }
+        if let (Some(field), Some(val)) = (
+            CompiledNumField::compile(schema, &p.field),
+            p.value.parse::<f64>().ok().or_else(|| bool_value(&p.value)),
+        ) {
+            return Self::Number {
+                field,
+                cmp: p.cmp,
+                val,
+            };
+        }
+        Self::Impossible
+    }
+
+    #[inline]
+    fn matches(self, e: &SlotEvent<'_>) -> bool {
+        match self {
+            Self::Category {
+                slot,
+                width,
+                variant,
+                eq,
+            } => {
+                let Some(slice) = e.features.get(slot..slot + width) else {
+                    return false;
+                };
+                let Some((i, v)) = slice.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
+                else {
+                    return false;
+                };
+                if *v <= 0.5 {
+                    return false;
+                }
+                let hit = variant == Some(i);
+                if eq {
+                    hit
+                } else {
+                    !hit
+                }
+            }
+            Self::Number { field, cmp, val } => {
+                let Some(x) = field.read(e) else {
+                    return false;
+                };
+                match cmp {
+                    Cmp::Eq => (x - val).abs() < 1e-9,
+                    Cmp::Ne => (x - val).abs() >= 1e-9,
+                    Cmp::Gt => x > val,
+                    Cmp::Lt => x < val,
+                }
+            }
+            Self::Impossible => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledPattern {
+    kind: Option<u16>,
+    preds: Vec<CompiledPred>,
+}
+
+impl CompiledPattern {
+    fn compile(schema: &EventSchema, p: &Pattern) -> Self {
+        let kind = schema
+            .kinds
+            .iter()
+            .position(|k| k == &p.kind)
+            .and_then(|i| u16::try_from(i).ok());
+        let preds = p
+            .preds
+            .iter()
+            .map(|pr| CompiledPred::compile(schema, pr))
+            .collect();
+        Self { kind, preds }
+    }
+
+    #[inline]
+    fn matches(&self, e: &SlotEvent<'_>) -> bool {
+        self.kind == Some(e.kind) && self.preds.iter().all(|p| p.matches(e))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledWindow {
+    Within(i64),
+    Between(i64, i64),
+    Until(CompiledPattern),
+}
+
+#[derive(Debug, Clone)]
+enum CompiledMeasure {
+    Occurs {
+        pattern: CompiledPattern,
+        count: bool,
+    },
+    Value {
+        field: Option<CompiledNumField>,
+        agg: Agg,
+        on: Option<Option<u16>>,
+        preds: Vec<CompiledPred>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledQuery {
+    measure: CompiledMeasure,
+    window: CompiledWindow,
+    at: Option<CompiledPattern>,
+    unless: Option<CompiledPattern>,
+}
+
+impl CompiledQuery {
+    fn compile(schema: &EventSchema, q: &Query) -> Self {
+        let measure = match &q.measure {
+            Measure::Occurs { pattern, count } => CompiledMeasure::Occurs {
+                pattern: CompiledPattern::compile(schema, pattern),
+                count: *count,
+            },
+            Measure::Value {
+                field,
+                agg,
+                on,
+                preds,
+            } => CompiledMeasure::Value {
+                field: CompiledNumField::compile(schema, field),
+                agg: *agg,
+                on: on.as_ref().map(|k| {
+                    schema
+                        .kinds
+                        .iter()
+                        .position(|x| x == k)
+                        .and_then(|i| u16::try_from(i).ok())
+                }),
+                preds: preds
+                    .iter()
+                    .map(|p| CompiledPred::compile(schema, p))
+                    .collect(),
+            },
+        };
+        let window = match &q.window {
+            Window::Within(d) => CompiledWindow::Within(*d),
+            Window::Between(o, d) => CompiledWindow::Between(*o, *d),
+            Window::Until(p) => CompiledWindow::Until(CompiledPattern::compile(schema, p)),
+        };
+        Self {
+            measure,
+            window,
+            at: q.at.as_ref().map(|p| CompiledPattern::compile(schema, p)),
+            unless: q
+                .unless
+                .as_ref()
+                .map(|p| CompiledPattern::compile(schema, p)),
+        }
+    }
+
+    #[inline]
+    fn label_at(
+        &self,
+        e: &SlotEvent<'_>,
+        future: &[SlotEvent<'_>],
+        tape_end_ms: i64,
+    ) -> Option<f32> {
+        if self.at.as_ref().is_some_and(|p| !p.matches(e)) {
+            return None;
+        }
+        let t = e.ts_ms;
+        let (lo, hi, complete, until_stop) = match &self.window {
+            CompiledWindow::Within(d) => (
+                i64::MIN,
+                t.saturating_add(*d),
+                tape_end_ms >= t.saturating_add(*d),
+                None,
+            ),
+            CompiledWindow::Between(o, d) => {
+                let hi = t.saturating_add(*o).saturating_add(*d);
+                (t.saturating_add(*o), hi, tape_end_ms >= hi, None)
+            }
+            CompiledWindow::Until(p) => {
+                let end = future.iter().find(|x| p.matches(x)).map(|x| x.ts_ms);
+                (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
+            }
+        };
+        let window = future
+            .iter()
+            .take_while(|x| until_stop.is_none_or(|p| !p.matches(x)))
+            .take_while(|x| x.ts_ms <= hi)
+            .filter(|x| x.ts_ms >= lo);
+        match &self.measure {
+            CompiledMeasure::Occurs {
+                pattern,
+                count: false,
+            } => {
+                let mut hit = false;
+                for x in window {
+                    if self.unless.as_ref().is_some_and(|u| u.matches(x)) {
+                        return Some(0.0);
+                    }
+                    if pattern.matches(x) {
+                        if self.unless.is_none() {
+                            return Some(1.0);
+                        }
+                        hit = true;
+                    }
+                }
+                complete.then_some(f32::from(u8::from(hit)))
+            }
+            CompiledMeasure::Occurs {
+                pattern,
+                count: true,
+            } => {
+                if !complete {
+                    return None;
+                }
+                let n = window.filter(|x| pattern.matches(x)).count();
+                Some(n as f32)
+            }
+            CompiledMeasure::Value {
+                field,
+                agg,
+                on,
+                preds,
+            } => {
+                if !complete {
+                    return None;
+                }
+                let field = (*field)?;
+                let (mut n, mut acc, mut last, mut mx, mut mn) =
+                    (0usize, 0.0f64, None, f64::NEG_INFINITY, f64::INFINITY);
+                for x in window {
+                    if let Some(k) = on {
+                        if *k != Some(x.kind) {
+                            continue;
+                        }
+                    }
+                    if !preds.iter().all(|p| p.matches(x)) {
+                        continue;
+                    }
+                    if let Some(v) = field.read(x) {
+                        n += 1;
+                        acc += v;
+                        mx = mx.max(v);
+                        mn = mn.min(v);
+                        last = Some(v);
+                    }
+                }
+                let r = match agg {
+                    Agg::Sum => acc,
+                    Agg::Mean if n > 0 => acc / n as f64,
+                    Agg::Max if n > 0 => mx,
+                    Agg::Min if n > 0 => mn,
+                    Agg::Last => last?,
+                    _ => return None,
+                };
+                Some(r as f32)
+            }
+        }
+    }
+
+    /// Evaluate over an entity stream `events` (writing to `out[pos[i]]`), using an `O(m)`
+    /// two-stack sliding-window monoid queue when `events` is timestamp-sorted and the window
+    /// is `Within` or `Between`, with automatic fallback to `label_at` otherwise.
+    fn eval_stream(
+        &self,
+        events: &[SlotEvent<'_>],
+        pos: Option<&[usize]>,
+        kind_filter: Option<u16>,
+        tape_end_ms: i64,
+        out: &mut [Option<f32>],
+    ) {
+        let m = events.len();
+        if m == 0 {
+            return;
+        }
+        let (off, dur) = match &self.window {
+            CompiledWindow::Within(d) if events.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms) => {
+                (None, *d)
+            }
+            CompiledWindow::Between(o, d)
+                if events.windows(2).all(|w| w[0].ts_ms <= w[1].ts_ms) =>
+            {
+                (Some(*o), *d)
+            }
+            _ => {
+                for i in 0..m {
+                    if kind_filter.is_some_and(|k| events[i].kind != k) {
+                        continue;
+                    }
+                    let dst = pos.map_or(i, |p| p[i]);
+                    out[dst] = self.label_at(&events[i], &events[i + 1..], tape_end_ms);
+                }
+                return;
+            }
+        };
+        let mut q = WinQueue::default();
+        let (mut l, mut r) = (0usize, 0usize);
+        for i in 0..m {
+            let t = events[i].ts_ms;
+            let (lo, hi) = match off {
+                None => (i64::MIN, t.saturating_add(dur)),
+                Some(o) => (t.saturating_add(o), t.saturating_add(o).saturating_add(dur)),
+            };
+            let target_l = {
+                let mut nl = l.max(i + 1);
+                if off.is_some() {
+                    while nl < m && events[nl].ts_ms < lo {
+                        nl += 1;
+                    }
+                }
+                nl
+            };
+            let target_r = {
+                let mut nr = r.max(target_l);
+                while nr < m && events[nr].ts_ms <= hi {
+                    nr += 1;
+                }
+                nr
+            };
+            // Advance left pointer first if it jumps past old right (e.g. Between gap).
+            if target_l >= r {
+                q.clear();
+                l = target_l;
+                r = target_l;
+            } else {
+                while l < target_l {
+                    q.pop();
+                    l += 1;
+                }
+            }
+            while r < target_r {
+                q.push(self.item_acc(&events[r]));
+                r += 1;
+            }
+            if kind_filter.is_some_and(|k| events[i].kind != k) {
+                continue;
+            }
+            if self.at.as_ref().is_some_and(|p| !p.matches(&events[i])) {
+                continue;
+            }
+            let complete = tape_end_ms >= hi;
+            let dst = pos.map_or(i, |p| p[i]);
+            out[dst] = self.finish_acc(q.total(), complete);
+        }
+    }
+
+    #[inline]
+    fn item_acc(&self, x: &SlotEvent<'_>) -> WinAcc {
+        match &self.measure {
+            CompiledMeasure::Occurs {
+                pattern,
+                count: false,
+            } => WinAcc {
+                hit: pattern.matches(x),
+                vetoed: self.unless.as_ref().is_some_and(|u| u.matches(x)),
+                ..WinAcc::IDENTITY
+            },
+            CompiledMeasure::Occurs {
+                pattern,
+                count: true,
+            } => WinAcc {
+                n: usize::from(pattern.matches(x)),
+                ..WinAcc::IDENTITY
+            },
+            CompiledMeasure::Value {
+                field, on, preds, ..
+            } => {
+                let Some(field) = *field else {
+                    return WinAcc::IDENTITY;
+                };
+                if let Some(k) = on {
+                    if *k != Some(x.kind) {
+                        return WinAcc::IDENTITY;
+                    }
+                }
+                if !preds.iter().all(|p| p.matches(x)) {
+                    return WinAcc::IDENTITY;
+                }
+                match field.read(x) {
+                    Some(v) => WinAcc {
+                        hit: false,
+                        vetoed: false,
+                        n: 1,
+                        sum: v,
+                        max: v,
+                        min: v,
+                        last: Some(v),
+                    },
+                    None => WinAcc::IDENTITY,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn finish_acc(&self, a: WinAcc, complete: bool) -> Option<f32> {
+        match &self.measure {
+            CompiledMeasure::Occurs { count: false, .. } => {
+                if a.vetoed {
+                    Some(0.0)
+                } else if a.hit && self.unless.is_none() {
+                    Some(1.0)
+                } else {
+                    complete.then_some(f32::from(u8::from(a.hit)))
+                }
+            }
+            CompiledMeasure::Occurs { count: true, .. } => complete.then_some(a.n as f32),
+            CompiledMeasure::Value { agg, .. } => {
+                if !complete {
+                    return None;
+                }
+                let r = match agg {
+                    Agg::Sum => a.sum,
+                    Agg::Mean if a.n > 0 => a.sum / a.n as f64,
+                    Agg::Max if a.n > 0 => a.max,
+                    Agg::Min if a.n > 0 => a.min,
+                    Agg::Last => a.last?,
+                    _ => return None,
+                };
+                Some(r as f32)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WinAcc {
+    hit: bool,
+    vetoed: bool,
+    n: usize,
+    sum: f64,
+    max: f64,
+    min: f64,
+    last: Option<f64>,
+}
+
+impl WinAcc {
+    const IDENTITY: Self = Self {
+        hit: false,
+        vetoed: false,
+        n: 0,
+        sum: 0.0,
+        max: f64::NEG_INFINITY,
+        min: f64::INFINITY,
+        last: None,
+    };
+
+    #[inline]
+    fn combine(left: Self, right: Self) -> Self {
+        Self {
+            hit: left.hit | right.hit,
+            vetoed: left.vetoed | right.vetoed,
+            n: left.n + right.n,
+            sum: left.sum + right.sum,
+            max: left.max.max(right.max),
+            min: left.min.min(right.min),
+            last: right.last.or(left.last),
+        }
+    }
+}
+
+/// Amortized `O(1)` two-stack sliding-window monoid queue (zero floating-point subtraction drift).
+#[derive(Default)]
+struct WinQueue {
+    /// `(elem, suffix_acc)` — top is the oldest element in the window.
+    front: Vec<(WinAcc, WinAcc)>,
+    /// `(elem, prefix_acc)` — top is the newest element in the window.
+    back: Vec<(WinAcc, WinAcc)>,
+}
+
+impl WinQueue {
+    #[inline]
+    fn clear(&mut self) {
+        self.front.clear();
+        self.back.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, x: WinAcc) {
+        let acc = self
+            .back
+            .last()
+            .map_or(x, |&(_, prev)| WinAcc::combine(prev, x));
+        self.back.push((x, acc));
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.front.is_empty() {
+            let mut acc = WinAcc::IDENTITY;
+            while let Some((x, _)) = self.back.pop() {
+                acc = WinAcc::combine(x, acc);
+                self.front.push((x, acc));
+            }
+        }
+        self.front.pop();
+    }
+
+    #[inline]
+    fn total(&self) -> WinAcc {
+        match (self.front.last(), self.back.last()) {
+            (Some(&(_, f)), Some(&(_, b))) => WinAcc::combine(f, b),
+            (Some(&(_, f)), None) => f,
+            (None, Some(&(_, b))) => b,
+            (None, None) => WinAcc::IDENTITY,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledAct {
+    kind: Option<u16>,
+    prop: Option<CompiledNumField>,
+    choice: Option<CompiledChoiceField>,
+    factors: Vec<(Option<CompiledChoiceField>, Option<CompiledNumField>)>,
+    has_act_prop: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRank {
+    candidate_kind: Option<u16>,
+    chosen_field: Option<CompiledNumField>,
+    has_chosen: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledSpec {
     pub spec: ProjectSpec,
     outcomes: Vec<Query>,
-    rewards: Vec<Query>,
-    relevance: Vec<Query>,
+    c_outcomes: Vec<CompiledQuery>,
+    c_rewards: Vec<CompiledQuery>,
+    c_acts: Vec<CompiledAct>,
+    c_relevance: Vec<CompiledQuery>,
+    c_ranks: Vec<CompiledRank>,
 }
 
 impl ProjectSpec {
@@ -126,10 +771,76 @@ impl ProjectSpec {
             qs.map(|q| Query::parse(q).map_err(|m| crate::SchemaError::new("spec", "outcomes", m)))
                 .collect::<Result<Vec<_>, _>>()
         };
+        let outcomes = all(&mut self.outcomes.iter().map(|o| &o.query))?;
+        let rewards = all(&mut self.acts.iter().map(|a| &a.reward))?;
+        let relevance = all(&mut self.ranks.iter().map(|r| &r.relevance))?;
+        let ev = &self.events;
+        let kind_id = |name: &str| {
+            ev.kinds
+                .iter()
+                .position(|k| k == name)
+                .and_then(|i| u16::try_from(i).ok())
+        };
+        let c_outcomes = outcomes
+            .iter()
+            .map(|q| CompiledQuery::compile(ev, q))
+            .collect();
+        let c_rewards = rewards
+            .iter()
+            .map(|q| CompiledQuery::compile(ev, q))
+            .collect();
+        let c_acts = self
+            .acts
+            .iter()
+            .map(|a| CompiledAct {
+                kind: kind_id(&a.kind),
+                prop: a
+                    .propensity
+                    .as_deref()
+                    .and_then(|f| CompiledNumField::compile(ev, f)),
+                choice: a
+                    .factors
+                    .is_empty()
+                    .then(|| CompiledChoiceField::compile(ev, &a.field, &a.choices))
+                    .flatten(),
+                factors: a
+                    .factors
+                    .iter()
+                    .map(|f| {
+                        (
+                            CompiledChoiceField::compile(ev, &f.field, &f.choices),
+                            f.propensity
+                                .as_deref()
+                                .and_then(|p| CompiledNumField::compile(ev, p)),
+                        )
+                    })
+                    .collect(),
+                has_act_prop: a.propensity.is_some(),
+            })
+            .collect();
+        let c_relevance = relevance
+            .iter()
+            .map(|q| CompiledQuery::compile(ev, q))
+            .collect();
+        let c_ranks = self
+            .ranks
+            .iter()
+            .map(|r| CompiledRank {
+                candidate_kind: kind_id(&r.candidate),
+                chosen_field: r
+                    .chosen
+                    .as_deref()
+                    .and_then(|c| CompiledNumField::compile(ev, c)),
+                has_chosen: r.chosen.is_some(),
+            })
+            .collect();
         Ok(CompiledSpec {
-            outcomes: all(&mut self.outcomes.iter().map(|o| &o.query))?,
-            rewards: all(&mut self.acts.iter().map(|a| &a.reward))?,
-            relevance: all(&mut self.ranks.iter().map(|r| &r.relevance))?,
+            outcomes,
+            c_outcomes,
+            c_rewards,
+            c_acts,
+            c_relevance,
+            c_ranks,
             spec: self.clone(),
         })
     }
@@ -143,6 +854,21 @@ fn read_propensity(event: &SlotEvent<'_>, field: Option<&str>) -> Option<f32> {
             .filter(|p| p.is_finite() && *p > 0.0),
         None => Some(1.0),
     }
+}
+
+#[inline]
+fn read_compiled_propensity(
+    event: &SlotEvent<'_>,
+    has_field: bool,
+    field: Option<CompiledNumField>,
+) -> Option<f32> {
+    if !has_field {
+        return Some(1.0);
+    }
+    field?
+        .read(event)
+        .map(|p| p as f32)
+        .filter(|p| p.is_finite() && *p > 0.0)
 }
 
 #[derive(Default)]
@@ -169,7 +895,7 @@ impl CompiledSpec {
 
     #[must_use]
     pub fn labels(&self, events: &[SlotEvent<'_>], tape_end_ms: i64) -> Vec<HeadLabels> {
-        self.heads(events, |i, _| Some(&events[i + 1..]), tape_end_ms)
+        self.heads(events, None, |i, _| Some(&events[i + 1..]), tape_end_ms)
     }
 
     #[must_use]
@@ -194,6 +920,7 @@ impl CompiledSpec {
         let all: Vec<SlotEvent<'_>> = tape.iter().map(|t| t.event).collect();
         self.heads(
             &all,
+            Some(&streams),
             |i, scope| match scope {
                 crate::spec::Scope::Entity => Some(streams[own[i]].after(i)),
                 crate::spec::Scope::Group => groups.get(&tape[i].group?).map(|s| s.after(i)),
@@ -273,48 +1000,64 @@ impl CompiledSpec {
     fn heads<'s, 'e: 's>(
         &self,
         events: &[SlotEvent<'e>],
+        entity_streams: Option<&[Stream<'e>]>,
         future: impl Fn(usize, crate::spec::Scope) -> Option<&'s [SlotEvent<'e>]>,
         end: i64,
     ) -> Vec<HeadLabels> {
         use crate::spec::Scope;
+        let n = events.len();
+        let eval_entity = |cq: &CompiledQuery, kind_filter: Option<u16>| -> Vec<Option<f32>> {
+            let mut vals = vec![None; n];
+            match entity_streams {
+                Some(streams) => {
+                    for s in streams {
+                        cq.eval_stream(&s.ev, Some(&s.pos), kind_filter, end, &mut vals);
+                    }
+                }
+                None => cq.eval_stream(events, None, kind_filter, end, &mut vals),
+            }
+            vals
+        };
         let mut out = Vec::with_capacity(self.spec.head_names().len());
-        for (o, q) in self.spec.outcomes.iter().zip(&self.outcomes) {
+        for (o, cq) in self.spec.outcomes.iter().zip(&self.c_outcomes) {
             let scope = o.stream();
-            out.push(HeadLabels::Outcome(
-                (0..events.len())
+            let vals = if scope == Scope::Entity {
+                eval_entity(cq, None)
+            } else {
+                (0..n)
                     .map(|i| {
                         let f = future(i, scope)?;
-                        let f = if scope == Scope::Entity {
-                            f
-                        } else {
-                            &f[f.partition_point(|x| x.ts_ms <= events[i].ts_ms)..]
-                        };
-                        q.label_at(&events[i], f, end)
+                        let f = &f[f.partition_point(|x| x.ts_ms <= events[i].ts_ms)..];
+                        cq.label_at(&events[i], f, end)
+                    })
+                    .collect()
+            };
+            out.push(HeadLabels::Outcome(vals));
+        }
+        for ((a, cq), ca) in self.spec.acts.iter().zip(&self.c_rewards).zip(&self.c_acts) {
+            let rewards: Vec<Option<f32>> = match ca.kind {
+                None => vec![None; n],
+                Some(ak) if a.scope == Scope::Entity => eval_entity(cq, Some(ak)),
+                Some(ak) => (0..n)
+                    .map(|i| {
+                        let e = &events[i];
+                        (e.kind == ak).then_some(())?;
+                        cq.label_at(e, future(i, a.scope)?, end)
                     })
                     .collect(),
-            ));
-        }
-        for (a, q) in self.spec.acts.iter().zip(&self.rewards) {
-            let reward = |i: usize| {
-                let e = &events[i];
-                (e.kind() == a.kind).then_some(())?;
-                let r = q.label_at(e, future(i, a.scope)?, end)?;
-                Some((
-                    r,
-                    read_propensity(e, a.propensity.as_deref()).unwrap_or(0.0),
-                ))
-            };
-            let pick = |e: &SlotEvent<'_>, field: &str, choices: &[String]| {
-                let taken = e.category(field)?;
-                u16::try_from(choices.iter().position(|c| c == taken)?).ok()
             };
             out.push(if a.factors.is_empty() {
                 HeadLabels::Act(
-                    (0..events.len())
-                        .map(|i| {
-                            let (reward, propensity) = reward(i)?;
+                    rewards
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let reward = r?;
+                            let e = &events[i];
+                            let propensity = read_compiled_propensity(e, ca.has_act_prop, ca.prop)
+                                .unwrap_or(0.0);
                             Some(ActLabel {
-                                choice: pick(&events[i], &a.field, &a.choices)?,
+                                choice: ca.choice.as_ref()?.pick(e)?,
                                 reward,
                                 propensity,
                             })
@@ -323,21 +1066,26 @@ impl CompiledSpec {
                 )
             } else {
                 HeadLabels::FactoredAct(
-                    (0..events.len())
-                        .map(|i| {
-                            let (reward, propensity) = reward(i)?;
+                    rewards
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let reward = r?;
                             let e = &events[i];
-                            let choices = a
+                            let propensity = read_compiled_propensity(e, ca.has_act_prop, ca.prop)
+                                .unwrap_or(0.0);
+                            let choices = ca
                                 .factors
                                 .iter()
-                                .map(|f| pick(e, &f.field, &f.choices))
+                                .map(|(cf, _)| cf.as_ref()?.pick(e))
                                 .collect::<Option<_>>()?;
                             let propensities = a
                                 .factors
                                 .iter()
-                                .map(|f| match f.propensity.as_deref() {
-                                    Some(field) => read_propensity(e, Some(field)),
-                                    None => a.propensity.is_none().then_some(1.0),
+                                .zip(&ca.factors)
+                                .map(|(f, (_, pf))| match f.propensity.as_deref() {
+                                    Some(_) => read_compiled_propensity(e, true, *pf),
+                                    None => (!ca.has_act_prop).then_some(1.0),
                                 })
                                 .collect::<Option<Vec<f32>>>()
                                 .unwrap_or_default();
@@ -352,18 +1100,20 @@ impl CompiledSpec {
                 )
             });
         }
-        for (r, q) in self.spec.ranks.iter().zip(&self.relevance) {
-            let chosen =
-                |e: &SlotEvent<'_>| r.chosen.as_deref().is_none_or(|c| e.number(c) == Some(1.0));
-            out.push(HeadLabels::Rank(
-                (0..events.len())
-                    .map(|i| {
-                        (events[i].kind() == r.candidate && chosen(&events[i]))
-                            .then(|| q.label_at(&events[i], future(i, Scope::Entity)?, end))
-                            .flatten()
-                    })
-                    .collect(),
-            ));
+        for (cq, cr) in self.c_relevance.iter().zip(&self.c_ranks) {
+            let mut vals = match cr.candidate_kind {
+                None => vec![None; n],
+                Some(ck) => eval_entity(cq, Some(ck)),
+            };
+            if cr.has_chosen {
+                for (i, v) in vals.iter_mut().enumerate() {
+                    if v.is_some() && cr.chosen_field.and_then(|f| f.read(&events[i])) != Some(1.0)
+                    {
+                        *v = None;
+                    }
+                }
+            }
+            out.push(HeadLabels::Rank(vals));
         }
         out
     }
@@ -512,6 +1262,51 @@ pub fn act_sums(choices: &[u16], logged: &[ActLabel]) -> ImportanceSums {
         }
     }
     s
+}
+
+/// Self-Normalized Doubly-Robust (SNDR) importance sums using a frozen critic `q_hat`:
+/// `q_hat_policy[i] = q_hat(s_i, choices[i])`, `q_hat_logged[i] = q_hat(s_i, logged[i].choice)`.
+/// When `q_hat` is shared identically between candidate and champion, paired block deltas remain
+/// unbiased while slashing variance whenever `q_hat` correlates with `reward`.
+#[must_use]
+pub fn act_sums_dr(
+    choices: &[u16],
+    logged: &[ActLabel],
+    q_hat_policy: &[f32],
+    q_hat_logged: &[f32],
+) -> ImportanceSums {
+    let mut s = ImportanceSums::default();
+    let (mut dm_sum, mut sw_res) = (0.0f64, 0.0f64);
+    for (((c, l), &qp), &ql) in choices
+        .iter()
+        .zip(logged)
+        .zip(q_hat_policy)
+        .zip(q_hat_logged)
+    {
+        if l.propensity > 0.0 && l.propensity.is_finite() && qp.is_finite() && ql.is_finite() {
+            let matched = *c == l.choice;
+            let w = weight(matched, l.propensity);
+            add_row(&mut s, matched, l.propensity, l.reward);
+            dm_sum += f64::from(qp);
+            sw_res += w * (f64::from(l.reward) - f64::from(ql));
+        }
+    }
+    if s.n > 0 {
+        s.dm_sum = Some(dm_sum);
+        s.sw_res = Some(sw_res);
+    }
+    s
+}
+
+/// Pooled Self-Normalized Doubly-Robust (SNDR) policy value.
+#[must_use]
+pub fn act_value_dr(
+    choices: &[u16],
+    logged: &[ActLabel],
+    q_hat_policy: &[f32],
+    q_hat_logged: &[f32],
+) -> f64 {
+    act_sums_dr(choices, logged, q_hat_policy, q_hat_logged).value()
 }
 
 #[must_use]
@@ -1862,5 +2657,112 @@ mod tests {
         let compiled_undef = r_undef.compile().unwrap();
         let (v, rows) = compiled_undef.rank_value(0, &mixed_tape, &mixed_labels, &mixed_scores);
         assert!((v - 51.0).abs() < 1e-5 && rows == 2, "{v} {rows}");
+    }
+
+    #[test]
+    fn compiled_sliding_window_matches_naive_query_label_at_across_windows_and_aggs() {
+        let mut sp = asg_spec();
+        sp.outcomes = vec![
+            crate::spec::OutcomeDef {
+                name: "occ_within".into(),
+                query: "occurs(Reply).within(50ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "occ_unless".into(),
+                query: "occurs(Reply).within(50ms).unless(Outbound.where(channel==Call))".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "occ_count_between".into(),
+                query: "occurs(Reply).between(10ms,40ms).count()".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "val_sum".into(),
+                query: "value(amount).where(amount>0).sum().within(50ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "val_mean_between".into(),
+                query: "value(amount).mean().between(10ms,40ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "val_max".into(),
+                query: "value(amount).max().within(50ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "val_min".into(),
+                query: "value(amount).min().within(50ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "val_last".into(),
+                query: "value(amount).last().within(50ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+        ];
+        let compiled = sp.compile().unwrap();
+        let schema = &sp.events;
+        let feats: Vec<[f32; 3]> = (0..120usize)
+            .map(|i| {
+                let amt = ((i as f64 * 1.7).sin() * 10.0) as f32;
+                let symlog = amt.signum() * (1.0 + amt.abs()).ln();
+                if i % 3 == 0 {
+                    [1.0, 0.0, symlog]
+                } else {
+                    [0.0, 1.0, symlog]
+                }
+            })
+            .collect();
+        let events: Vec<SlotEvent<'_>> = (0..120usize)
+            .map(|i| SlotEvent {
+                schema,
+                kind: (i % 3) as u16,
+                // Include duplicate timestamps to stress boundary ties.
+                ts_ms: ((i / 2) * 7) as i64,
+                features: &feats[i],
+            })
+            .collect();
+        let end = 380;
+        let fast = compiled.labels(&events, end);
+        for (h, o) in sp.outcomes.iter().enumerate() {
+            let naive_q = Query::parse(&o.query).unwrap();
+            let HeadLabels::Outcome(got) = &fast[h] else {
+                panic!("outcome");
+            };
+            for i in 0..events.len() {
+                let want = naive_q.label_at(&events[i], &events[i + 1..], end);
+                match (got[i], want) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) => {
+                        assert!(
+                            (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                            "head {} row {i}: fast={a} naive={b}",
+                            o.name
+                        );
+                    }
+                    (a, b) => panic!("head {} row {i}: fast={a:?} naive={b:?}", o.name),
+                }
+            }
+        }
     }
 }

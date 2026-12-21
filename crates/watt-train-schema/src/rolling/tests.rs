@@ -679,6 +679,7 @@ fn pooled_pseudo_values_average_to_the_union_snips() {
         sw2: sw * sw,
         swr,
         unsupported: 0,
+        ..ImportanceSums::default()
     };
     let blocks = [vec![s(2.0, 1.0)], vec![s(0.0, 0.0)], vec![s(8.0, 16.0)]];
     let b: Vec<&[ImportanceSums]> = blocks.iter().map(Vec::as_slice).collect();
@@ -704,6 +705,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 30.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -711,6 +713,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 28.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -718,6 +721,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 32.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -725,6 +729,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 29.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
     ];
     let f1_unsupported = ImportanceSums {
@@ -733,6 +738,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
         sw2: 0.0,
         swr: 0.0,
         unsupported: 10,
+        ..ImportanceSums::default()
     };
     let live_sums = [
         ImportanceSums {
@@ -741,6 +747,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 20.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -748,6 +755,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 19.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -755,6 +763,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 21.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
         ImportanceSums {
             n: 10,
@@ -762,6 +771,7 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
             sw2: 10.0,
             swr: 20.0,
             unsupported: 0,
+            ..ImportanceSums::default()
         },
     ];
     let cand_blocks: Vec<Vec<ImportanceSums>> = f0_cand
@@ -796,4 +806,57 @@ fn multi_factor_act_with_fully_unsupported_factor_does_not_promote() {
         "{:?}",
         d.reasons
     );
+}
+
+#[test]
+fn evidence_blocks_caps_at_max_blocks_on_large_lockboxes() {
+    let ts: Vec<i64> = (0..10_000).collect();
+    let b = evidence_blocks(None, &ts, None);
+    assert_eq!(b.len(), MAX_EVIDENCE_BLOCKS);
+    let inside: usize = b
+        .iter()
+        .map(|(s, e)| ts.iter().filter(|t| (*s..*e).contains(*t)).count())
+        .sum();
+    assert_eq!(inside, ts.len());
+    let cls: Vec<bool> = (0..10_000).map(|i| i % 2 == 0).collect();
+    let bc = evidence_blocks(None, &ts, Some(&cls));
+    assert_eq!(bc.len(), MAX_EVIDENCE_BLOCKS);
+}
+
+#[test]
+fn doubly_robust_pseudo_values_pool_and_eliminate_perfect_critic_variance() {
+    use crate::score::{act_sums_dr, act_value_dr, ActLabel};
+    let mut blocks = Vec::new();
+    let (mut all_c, mut all_l, mut all_qp, mut all_ql) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for b in 0..4usize {
+        let (mut c, mut l, mut qp, mut ql) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for i in 0..20usize {
+            let r_take = 10.0 + (b * 20 + i) as f32 * 0.5;
+            let logged_a = (i % 2) as u16;
+            c.push(1);
+            l.push(ActLabel {
+                choice: logged_a,
+                reward: if logged_a == 1 { r_take } else { -5.0 },
+                propensity: 0.5,
+            });
+            qp.push(r_take);
+            ql.push(if logged_a == 1 { r_take } else { -5.0 });
+        }
+        blocks.push(vec![act_sums_dr(&c, &l, &qp, &ql)]);
+        all_c.extend(c);
+        all_l.extend(l);
+        all_qp.extend(qp);
+        all_ql.extend(ql);
+    }
+    let b_refs: Vec<&[ImportanceSums]> = blocks.iter().map(Vec::as_slice).collect();
+    let [lo, hi] = pseudo_values(&b_refs, -10.0, 100.0).unwrap();
+    assert_eq!(lo, hi);
+    let mean = lo.iter().sum::<f64>() / 4.0;
+    let union = act_value_dr(&all_c, &all_l, &all_qp, &all_ql);
+    assert!((mean - union).abs() < 1e-10, "mean={mean} union={union}");
+    let const_q = vec![3.5f32; all_c.len()];
+    let dr_const = act_value_dr(&all_c, &all_l, &const_q, &const_q);
+    let snips = crate::score::act_value(&all_c, &all_l);
+    assert!((dr_const - snips).abs() < 1e-10, "{dr_const} vs {snips}");
 }

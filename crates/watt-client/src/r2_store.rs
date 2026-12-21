@@ -198,6 +198,110 @@ pub(crate) fn parallel_agent() -> ureq::Agent {
         .build()
 }
 
+const PRESIGN_BATCH: usize = 100;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PresignedSlot {
+    pub(crate) put_url: String,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+/// Request presigned PUT URLs (plus signed headers) for a batch of objects in chunks of 100.
+/// Map values are `None` when the server reports `status == "exists"`.
+pub(crate) fn presign_put_batch(
+    cfg: &WattConfig,
+    agent: &ureq::Agent,
+    project: &str,
+    items: &[(&str, &str, u64, bool)],
+) -> Result<std::collections::HashMap<String, Option<PresignedSlot>>, String> {
+    let mut slots = std::collections::HashMap::with_capacity(items.len());
+    if items.is_empty() {
+        return Ok(slots);
+    }
+    let url = format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/'));
+    let auth = format!("Bearer {}", cfg.api_key);
+    for chunk in items.chunks(PRESIGN_BATCH) {
+        let objs: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|&(key, sha256, bytes, overwrite)| {
+                serde_json::json!({
+                    "key": key,
+                    "sha256": sha256,
+                    "bytes": bytes,
+                    "overwrite": overwrite,
+                })
+            })
+            .collect();
+        let req = serde_json::json!({
+            "project": project,
+            "objects": objs,
+        })
+        .to_string();
+        let ctx = format!("presign PUT batch {project} ({} objects)", chunk.len());
+        let parsed: serde_json::Value = with_retry(&ctx, &[200, 600, 1500], || {
+            Ok(agent
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json")
+                .send_string(&req))
+        })?
+        .into_json()
+        .map_err(|e| format!("{ctx}: decode reply: {e}"))?;
+        let arr = parsed
+            .get("objects")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| format!("{ctx}: response missing objects array"))?;
+        for &(rel_key, _, _, _) in chunk {
+            let entry = arr
+                .iter()
+                .find(|o| o.get("key").and_then(serde_json::Value::as_str) == Some(rel_key))
+                .ok_or_else(|| format!("{ctx}: response missing object `{rel_key}`"))?;
+            if entry.get("status").and_then(serde_json::Value::as_str) == Some("exists") {
+                slots.insert(rel_key.to_string(), None);
+                continue;
+            }
+            let put_url = entry
+                .get("put_url")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("{ctx}: response missing put_url for `{rel_key}`"))?
+                .to_string();
+            let headers = entry
+                .get("headers")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect();
+            slots.insert(
+                rel_key.to_string(),
+                Some(PresignedSlot { put_url, headers }),
+            );
+        }
+    }
+    Ok(slots)
+}
+
+pub(crate) fn upload_presigned_slot(
+    agent: &ureq::Agent,
+    ctx: &str,
+    slot: &PresignedSlot,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let hdrs: Vec<(&str, &str)> = slot
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    put_bytes_with_retry(
+        agent,
+        &slot.put_url,
+        ctx,
+        "application/octet-stream",
+        &hdrs,
+        bytes,
+    )
+}
+
 pub(crate) fn presigned_put(
     cfg: &WattConfig,
     agent: &ureq::Agent,
@@ -207,59 +311,21 @@ pub(crate) fn presigned_put(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<(), String> {
-    let url = format!("{}/v1/datasets/presign", cfg.base_url.trim_end_matches('/'));
-    let req = serde_json::json!({
-        "project": project,
-        "objects": [{
-            "key": rel_key,
-            "sha256": sha256,
-            "bytes": bytes.len() as u64,
-            "overwrite": overwrite,
-        }]
-    })
-    .to_string();
-    let (auth, ctx) = (
-        format!("Bearer {}", cfg.api_key),
-        format!("presign PUT {project}/{rel_key}"),
-    );
-    let parsed: serde_json::Value = with_retry(&ctx, &[200, 600, 1500], || {
-        Ok(agent
-            .post(&url)
-            .set("Authorization", &auth)
-            .set("Content-Type", "application/json")
-            .send_string(&req))
-    })?
-    .into_json()
-    .map_err(|e| format!("{ctx}: decode reply: {e}"))?;
-    let entry = parsed
-        .get("objects")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|o| o.get("key").and_then(serde_json::Value::as_str) == Some(rel_key))
-        .ok_or_else(|| format!("{ctx}: response missing object `{rel_key}`"))?;
-    if entry.get("status").and_then(serde_json::Value::as_str) == Some("exists") {
-        return Ok(());
-    }
-    let put_url = entry
-        .get("put_url")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("{ctx}: response missing put_url for `{rel_key}`"))?;
-    let hdrs: Vec<(&str, &str)> = entry
-        .get("headers")
-        .and_then(serde_json::Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
-        .collect();
-    put_bytes_with_retry(
+    let slots = presign_put_batch(
+        cfg,
         agent,
-        put_url,
-        &format!("R2 presigned PUT {project}/{rel_key}"),
-        "application/octet-stream",
-        &hdrs,
-        bytes,
-    )
+        project,
+        &[(rel_key, sha256, bytes.len() as u64, overwrite)],
+    )?;
+    if let Some(Some(slot)) = slots.get(rel_key) {
+        upload_presigned_slot(
+            agent,
+            &format!("R2 presigned PUT {project}/{rel_key}"),
+            slot,
+            bytes,
+        )?;
+    }
+    Ok(())
 }
 
 fn presigned_put_blob(
@@ -297,15 +363,40 @@ fn presigned_seal_lockbox(
     let mut sorted: Vec<&PathBuf> = shard_paths.iter().collect();
     sorted.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let agent = parallel_agent();
-    let shards = map_parallel(&sorted, "lockbox", |p| {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
-        let bytes = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    let prepared: Vec<(String, String, String, Vec<u8>)> =
+        map_parallel(&sorted, "lockbox-hash", |p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("shard path {} has no file name", p.display()))?;
+            let bytes = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+            let sha256 = sha256_hex(&bytes);
+            let rel_key = format!("sha256/{sha256}");
+            Ok((name, sha256, rel_key, bytes))
+        })?;
+    let batch_req: Vec<(&str, &str, u64, bool)> = prepared
+        .iter()
+        .map(|(_, sha, rel, b)| (rel.as_str(), sha.as_str(), b.len() as u64, false))
+        .collect();
+    let slots = presign_put_batch(cfg, &agent, "blobs", &batch_req)?;
+    let shards = map_parallel(&prepared, "lockbox", |(name, sha256, rel_key, bytes)| {
+        if let Some(Some(slot)) = slots.get(rel_key) {
+            upload_presigned_slot(
+                &agent,
+                &format!("R2 presigned PUT blobs/{rel_key}"),
+                slot,
+                bytes,
+            )?;
+        }
         Ok(LockboxShard {
-            name,
-            artifact: presigned_put_blob(cfg, &agent, &bytes, ArtifactKind::LockboxShard)?,
+            name: name.clone(),
+            artifact: ArtifactRef {
+                bucket: None,
+                key: blob_key(sha256),
+                sha256: sha256.clone(),
+                bytes: bytes.len() as u64,
+                kind: ArtifactKind::LockboxShard,
+            },
         })
     })?;
     let manifest = LockboxManifest {

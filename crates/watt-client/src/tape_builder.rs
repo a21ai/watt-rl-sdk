@@ -18,7 +18,10 @@ use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, WIRE_SCHEMA_VERSION};
 use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
 use crate::dataset::{manifest_digest, DatasetCache, DatasetManifest, DatasetShard};
-use crate::r2_store::{map_parallel, parallel_agent, presigned_put, ContentStore, WattTransport};
+use crate::r2_store::{
+    map_parallel, parallel_agent, presign_put_batch, upload_presigned_slot, ContentStore,
+    WattTransport,
+};
 
 pub const LOCKBOX_FRACTION: f64 = 0.15;
 pub const VAL_FRACTION: f64 = 0.15;
@@ -106,12 +109,20 @@ struct ShardInfo {
     last_ts: i64,
 }
 
+type ActiveShard = (
+    i64,
+    u32,
+    u64,
+    u64,
+    Wt02ShardWriter<std::io::BufWriter<fs::File>>,
+);
+
 pub(crate) struct TapeSink {
     dir: PathBuf,
     shard_ms: i64,
     max_bytes: u64,
     max_recs: u64,
-    writer: Option<(i64, u32, u64, u64, Wt02ShardWriter<fs::File>)>,
+    writer: Option<ActiveShard>,
     shards: Vec<ShardInfo>,
     first: i64,
     last: i64,
@@ -179,7 +190,9 @@ impl TapeSink {
             }
             let f = fs::File::create(self.path_of(bucket, part))
                 .map_err(|e| format!("create shard: {e}"))?;
-            let w = Wt02ShardWriter::with_header(f, true).map_err(|e| e.to_string())?;
+            let w =
+                Wt02ShardWriter::with_header(std::io::BufWriter::with_capacity(256 << 10, f), true)
+                    .map_err(|e| e.to_string())?;
             self.writer = Some((bucket, part, 0, WT02_SHARD_HEADER_BYTES as u64, w));
             self.shards.push(ShardInfo {
                 bucket,
@@ -425,48 +438,107 @@ impl BuiltTape {
             })
             .unwrap_or_default();
         let upload_paths: Vec<&PathBuf> = self.train.iter().chain(&self.val).collect();
-        let presign_agent = matches!(transport, WattTransport::Presigned(_)).then(parallel_agent);
-        let mut shards = map_parallel(&upload_paths, "upload", |p| {
-            let raw_name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
-            let (name, bytes) = if raw_name.ends_with(".zst") {
-                (
-                    raw_name.to_string(),
-                    fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
-                )
-            } else {
-                (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
-            };
-            DatasetCache::validate_shard_name(&name)?;
-            let (r2_key, sha256, len) = (
-                format!("{r2_name}/{name}"),
-                sha256_hex(&bytes),
-                bytes.len() as u64,
-            );
-            let prev_match = prev
-                .get(&r2_key)
-                .is_some_and(|(s, l)| *s == sha256 && *l == len);
-            match transport {
-                WattTransport::Direct(store) => {
-                    if !prev_match || !store.has_object(&r2_key, len) {
-                        store.put_object(&r2_key, &bytes)?;
-                    }
+        let mut shards = match transport {
+            WattTransport::Direct(store) => map_parallel(&upload_paths, "upload", |p| {
+                let raw_name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
+                let (name, bytes) = if raw_name.ends_with(".zst") {
+                    (
+                        raw_name.to_string(),
+                        fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                    )
+                } else {
+                    (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
+                };
+                DatasetCache::validate_shard_name(&name)?;
+                let (r2_key, sha256, len) = (
+                    format!("{r2_name}/{name}"),
+                    sha256_hex(&bytes),
+                    bytes.len() as u64,
+                );
+                let prev_match = prev
+                    .get(&r2_key)
+                    .is_some_and(|(s, l)| *s == sha256 && *l == len);
+                if !prev_match || !store.has_object(&r2_key, len) {
+                    store.put_object(&r2_key, &bytes)?;
                 }
-                WattTransport::Presigned(cfg) => {
-                    let agent = presign_agent.as_ref().expect("presign agent");
-                    presigned_put(cfg, agent, &r2_name, &name, &sha256, &bytes, !prev_match)?;
+                Ok(DatasetShard {
+                    name,
+                    sha256,
+                    bytes: len,
+                    r2_key,
+                })
+            })?,
+            WattTransport::Presigned(cfg) => {
+                // Compress & hash in parallel; drop bytes immediately for unchanged shards that
+                // already match live `manifest.json` (`prev_match`), then batch-presign the rest
+                // in 1 HTTP call per 100 shards before 16-way parallel R2 PUTs.
+                let prepared: Vec<(DatasetShard, Option<Vec<u8>>)> =
+                    map_parallel(&upload_paths, "compress", |p| {
+                        let raw_name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                format!("shard path {} has no UTF-8 file name", p.display())
+                            })?;
+                        let (name, bytes) = if raw_name.ends_with(".zst") {
+                            (
+                                raw_name.to_string(),
+                                fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                            )
+                        } else {
+                            (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
+                        };
+                        DatasetCache::validate_shard_name(&name)?;
+                        let (r2_key, sha256, len) = (
+                            format!("{r2_name}/{name}"),
+                            sha256_hex(&bytes),
+                            bytes.len() as u64,
+                        );
+                        let prev_match = prev
+                            .get(&r2_key)
+                            .is_some_and(|(s, l)| *s == sha256 && *l == len);
+                        let shard = DatasetShard {
+                            name,
+                            sha256,
+                            bytes: len,
+                            r2_key,
+                        };
+                        Ok((shard, (!prev_match).then_some(bytes)))
+                    })?;
+                let presign_agent = parallel_agent();
+                let batch_req: Vec<(&str, &str, u64, bool)> = prepared
+                    .iter()
+                    .filter(|(_, b)| b.is_some())
+                    .map(|(s, _)| (s.name.as_str(), s.sha256.as_str(), s.bytes, true))
+                    .collect();
+                let slots = presign_put_batch(cfg, &presign_agent, &r2_name, &batch_req)?;
+                let to_upload: Vec<(&DatasetShard, &[u8], &crate::r2_store::PresignedSlot)> =
+                    prepared
+                        .iter()
+                        .filter_map(|(s, b)| {
+                            let bytes = b.as_deref()?;
+                            let slot = slots.get(&s.name)?.as_ref()?;
+                            Some((s, bytes, slot))
+                        })
+                        .collect();
+                if !to_upload.is_empty() {
+                    map_parallel(&to_upload, "upload", |(s, bytes, slot)| {
+                        upload_presigned_slot(
+                            &presign_agent,
+                            &format!("R2 presigned PUT {}", s.r2_key),
+                            slot,
+                            bytes,
+                        )
+                    })?;
                 }
+                prepared.into_iter().map(|(s, _)| s).collect()
             }
-            Ok(DatasetShard {
-                name,
-                sha256,
-                bytes: len,
-                r2_key,
-            })
-        })?;
+        };
         shards.sort_by(|a, b| a.name.cmp(&b.name));
         let manifest = DatasetManifest {
             project: r2_name.clone(),

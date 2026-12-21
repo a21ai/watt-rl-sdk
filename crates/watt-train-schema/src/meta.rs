@@ -678,8 +678,14 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
             base.layers.map(|l| with(&|c| c.layers = Some(one(l)))),
             base.lr
                 .map(|v| with(&|c| c.lr = Some(if up { v * 2.0 } else { v / 2.0 }))),
-            base.batch_size
-                .map(|b| with(&|c| c.batch_size = Some(twice(b)))),
+            base.batch_size.map(|b| {
+                with(&|c| {
+                    c.batch_size = Some(twice(b));
+                    if let Some(lr) = c.lr {
+                        c.lr = Some((lr * s).min(crate::recipe::MAX_LR));
+                    }
+                })
+            }),
             base.epochs.map(|e| with(&|c| c.epochs = Some(half(e)))),
             base.loops.map(|l| {
                 with(&|c| c.loops = u8::try_from(one(u32::from(l))).ok().or(Some(u8::MAX)))
@@ -785,6 +791,15 @@ impl Feature {
 pub struct PlanInputs<'a> {
     pub teacher_checkpoint: Option<&'a str>,
     pub teacher_schema_hash: Option<&'a str>,
+    /// `Some(false)` when shared head/`Act` reward semantics or lockbox changed so distilling
+    /// from the old champion would transfer stale targets. `None` = compatible.
+    pub teacher_semantics_compat: Option<bool>,
+    /// `Some(false)` when the incumbent champion is unhealthy (e.g. negative OPE or below
+    /// baseline on its primary head). `None` = healthy.
+    pub teacher_healthy: Option<bool>,
+    /// Configs already evaluated on the current `(spec_version, dataset_version)` so repeat
+    /// sweeps avoid wasting GPU budget re-running identical losing candidates.
+    pub tried_on_dataset: &'a [ConfigFeatures],
     pub latency_budget_us: Option<u32>,
     pub ranker: Option<Ranker<'a>>,
     pub simulator_available: bool,
@@ -879,10 +894,16 @@ pub fn plan_with(
     };
     add(moe_on(&feats), Some(Feature::Moe));
     if let Some(h) = feats.hidden {
+        let new_h = round32(f64::from(h) * 2.0);
+        let scaled_lr = feats.lr.map(|lr| {
+            let ratio = crate::recipe::lr_for(new_h as usize) / crate::recipe::lr_for(h as usize);
+            (lr * ratio).min(crate::recipe::MAX_LR)
+        });
         add(
             ConfigFeatures {
                 arch: Some("deltanet".to_string()),
-                hidden: Some(round32(f64::from(h) * 2.0)),
+                hidden: Some(new_h),
+                lr: scaled_lr,
                 ..feats.clone()
             },
             Some(Feature::Larger),
@@ -915,17 +936,24 @@ pub fn plan_with(
         }
         _ => true,
     };
+    let teacher_ok = same_schema
+        && inputs.teacher_semantics_compat != Some(false)
+        && inputs.teacher_healthy != Some(false);
     let teacher = base
         .wt02
         .as_ref()
         .and(inputs.teacher_checkpoint)
-        .filter(|_| same_schema);
+        .filter(|_| teacher_ok);
     let mut fixed: Vec<(usize, TrainJobSpec)> = Vec::new();
     if let Some(ckpt) = teacher {
         let full = distill_of(&base, ckpt, available);
         candidates.push(features_from_job(&full, feats.n_records));
         tags.push(Some(Feature::Distill));
         fixed.push((candidates.len() - 1, full));
+        let ft = distill_ft_of(&base, ckpt, available);
+        candidates.push(features_from_job(&ft, feats.n_records));
+        tags.push(None);
+        fixed.push((candidates.len() - 1, ft));
         if let (Some(n), Some(lat)) = (feats.n_records, inputs.latency_budget_us.or(latency)) {
             let s = student_of(&base, ckpt, n, lat, available);
             candidates.push(features_from_job(&s, Some(n)));
@@ -951,6 +979,16 @@ pub fn plan_with(
             e.2 = e.2.or(*tag);
         } else {
             entries.push((job.clone(), features_from_job(&job, feats.n_records), *tag));
+        }
+    }
+    if !inputs.tried_on_dataset.is_empty() && entries.len() > 1 {
+        let untried: Vec<_> = entries
+            .iter()
+            .filter(|(_, f, _)| !inputs.tried_on_dataset.contains(f))
+            .cloned()
+            .collect();
+        if !untried.is_empty() {
+            entries = untried;
         }
     }
     let canon: Vec<ConfigFeatures> = entries.iter().map(|(_, f, _)| f.clone()).collect();
@@ -1338,6 +1376,29 @@ pub fn distill_of(
     s.name = format!("{}-student", root_name(&base.name));
     if let Some(c) = s.wt02.as_mut() {
         c.distill_from = Some(teacher_checkpoint.to_string());
+    }
+    canonicalise(&mut s, true, available);
+    s
+}
+
+/// Low-LR, data-scaled fine-tune distillation candidate: keeps `base`'s architecture and
+/// capacity while gently distilling from `teacher_checkpoint` (`lr = base.lr * 0.4`,
+/// `epochs = (base.epochs / 2).clamp(2, 8)`), scaling cleanly from small to multi-million-row
+/// corpora instead of hardcoding fixed epochs/LR.
+#[must_use]
+pub fn distill_ft_of(
+    base: &TrainJobSpec,
+    teacher_checkpoint: &str,
+    available: Available,
+) -> TrainJobSpec {
+    let mut s = distill_of(base, teacher_checkpoint, available);
+    if let Some(c) = s.wt02.as_mut() {
+        if let Some(lr) = c.lr {
+            c.lr = Some(lr * 0.4);
+        }
+        if let Some(ep) = c.epochs {
+            c.epochs = Some((ep / 2).clamp(2, 8));
+        }
     }
     canonicalise(&mut s, true, available);
     s

@@ -39,6 +39,11 @@ pub fn origin_posterior(deltas: &[f64]) -> Option<OriginPosterior> {
     })
 }
 
+/// Upper bound on chronological evidence blocks: keeps blocks large enough to remain
+/// weakly dependent on autocorrelated time-series (e.g. 64 blocks of ~9.4k rows on a 603k
+/// lockbox instead of 776 tiny blocks) and caps per-block scoring overhead.
+pub const MAX_EVIDENCE_BLOCKS: usize = 64;
+
 #[must_use]
 pub fn evidence_blocks(
     lineage_cutoff_ms: Option<i64>,
@@ -50,14 +55,21 @@ pub fn evidence_blocks(
     ts.sort_unstable();
     let n = ts.len();
     let k = match class {
-        None => n.isqrt(),
+        None => {
+            let root = n.isqrt();
+            if root <= MAX_EVIDENCE_BLOCKS {
+                root
+            } else {
+                n / MAX_EVIDENCE_BLOCKS
+            }
+        }
         Some(c) => {
             let pos = labelled_row_ts
                 .iter()
                 .zip(c)
                 .filter(|(t, y)| after(t) && **y)
                 .count();
-            match n.isqrt().min(pos.min(n - pos)) {
+            match n.isqrt().min(MAX_EVIDENCE_BLOCKS).min(pos.min(n - pos)) {
                 0 => return Vec::new(),
                 blocks => n / blocks,
             }
@@ -130,10 +142,24 @@ fn pseudo_values(blocks: &[&[ImportanceSums]], rmin: f64, rmax: f64) -> Option<[
             continue;
         }
         used += 1.0;
+        let dr = t.dm_sum.zip(t.sw_res);
         let (v, scale, u) = (t.swr / t.sw, t.sw / k, t.unsupported as f64 / t.n as f64);
+        let n_scale = t.n as f64 / k;
         for (b, sums) in blocks.iter().enumerate() {
             let x = sums.get(f).cloned().unwrap_or_default();
-            let p = v + (x.swr - v * x.sw) / scale;
+            let p = match dr {
+                Some((dm_tot, res_tot)) if t.n > 0 => {
+                    let mu_dm = dm_tot / t.n as f64;
+                    let mu_res = res_tot / t.sw;
+                    let x_dm = x.dm_sum.unwrap_or(0.0);
+                    let x_res = x.sw_res.unwrap_or(0.0);
+                    mu_dm
+                        + (x_dm - mu_dm * x.n as f64) / n_scale
+                        + mu_res
+                        + (x_res - mu_res * x.sw) / scale
+                }
+                _ => v + (x.swr - v * x.sw) / scale,
+            };
             let bound = |r: f64| if u > 0.0 { (1.0 - u) * p + u * r } else { p };
             out[0][b] += bound(rmin);
             out[1][b] += bound(rmax);

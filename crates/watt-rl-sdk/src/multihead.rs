@@ -233,12 +233,21 @@ impl MultiHeadPolicy {
             obs.len(),
             self.obs_dim
         );
-        for _ in 0..self.loops.max(1) {
-            self.encode(&obs[..self.obs_dim], state);
-            if let Some(e) = &self.event {
-                e.add_into(&mut state.x, ev);
-            }
+        let loops = self.loops.max(1);
+        self.encode(&obs[..self.obs_dim], state);
+        if let Some(e) = &self.event {
+            e.add_into(&mut state.x, ev);
+        }
+        if loops == 1 {
             self.run_layers(state);
+        } else {
+            let h = self.hidden;
+            state.enc[..h].copy_from_slice(&state.x[..h]);
+            self.run_layers(state);
+            for _ in 1..loops {
+                state.x[..h].copy_from_slice(&state.enc[..h]);
+                self.run_layers(state);
+            }
         }
     }
 

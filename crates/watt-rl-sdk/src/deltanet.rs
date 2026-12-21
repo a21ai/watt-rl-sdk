@@ -52,6 +52,7 @@ pub struct MoeFfn {
 #[derive(Debug, Clone, Default)]
 pub struct DeltaNetState {
     pub s: Vec<f32>,
+    pub dn_slot_map: Vec<usize>,
     pub x: Vec<f32>,
     pub proj: Vec<f32>,
     pub o: Vec<f32>,
@@ -72,6 +73,7 @@ impl DeltaNetState {
         let head_dim = hidden.checked_div(n_heads).unwrap_or(0);
         Self {
             s: vec![0.0; num_layers * n_heads * head_dim * head_dim],
+            dn_slot_map: (0..num_layers).collect(),
             x: vec![0.0; hidden],
             proj: vec![0.0; 3 * hidden + 2 * n_heads],
             o: vec![0.0; hidden],
@@ -82,14 +84,28 @@ impl DeltaNetState {
 
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
-        let mut st = Self::with_dims(policy.num_layers, policy.hidden, policy.n_heads);
-        let mut num_swa = 0usize;
-        for (l, swa) in policy.swa_layers.iter().enumerate().take(policy.num_layers) {
-            if swa.is_some() {
-                st.swa_slot_map[l] = num_swa;
+        let head_dim = policy.hidden.checked_div(policy.n_heads).unwrap_or(0);
+        let mut swa_slot_map = vec![usize::MAX; policy.num_layers];
+        let mut dn_slot_map = vec![usize::MAX; policy.num_layers];
+        let (mut num_swa, mut num_dn) = (0usize, 0usize);
+        for l in 0..policy.num_layers {
+            if policy.swa_layers.get(l).and_then(Option::as_ref).is_some() {
+                swa_slot_map[l] = num_swa;
                 num_swa += 1;
+            } else {
+                dn_slot_map[l] = num_dn;
+                num_dn += 1;
             }
         }
+        let mut st = Self {
+            s: vec![0.0; num_dn * policy.n_heads * head_dim * head_dim],
+            dn_slot_map,
+            x: vec![0.0; policy.hidden],
+            proj: vec![0.0; 3 * policy.hidden + 2 * policy.n_heads],
+            o: vec![0.0; policy.hidden],
+            swa_slot_map,
+            ..Self::default()
+        };
         if num_swa > 0 && policy.attn_window > 0 {
             let cap = num_swa * policy.attn_window * policy.hidden;
             (st.swa_k, st.swa_v) = (vec![0.0; cap], vec![0.0; cap]);
@@ -344,11 +360,19 @@ impl DeltaNetPolicy {
             "obs len {} < obs_dim {o_dim}",
             obs.len()
         );
+        let num_dn = self.num_layers
+            - self
+                .swa_layers
+                .iter()
+                .take(self.num_layers)
+                .filter(|s| s.is_some())
+                .count();
         assert!(
             state.x.len() >= h_dim
                 && state.proj.len() >= self.proj_dim()
                 && state.o.len() >= h_dim
-                && state.s.len() >= self.num_layers * self.n_heads * d * d,
+                && state.dn_slot_map.len() >= self.num_layers
+                && state.s.len() >= num_dn * self.n_heads * d * d,
             "DeltaNetState dims smaller than policy dims"
         );
         matvec_fma4(
@@ -410,23 +434,31 @@ impl DeltaNetPolicy {
                 &mut state.proj[..3 * h_dim],
             );
             let q_all = &state.proj[..h_dim];
+            // Head-contiguous KV ring `[num_swa, n_heads, w_cap, d]` so each head's window
+            // scan is strictly sequential in memory instead of striding by `h_dim`.
             let (ring_base, slot) = (swa_idx * w_cap * h_dim, state.swa_pos[swa_idx]);
-            let dst = ring_base + slot * h_dim..ring_base + (slot + 1) * h_dim;
-            state.swa_k[dst.clone()].copy_from_slice(&state.proj[h_dim..2 * h_dim]);
-            state.swa_v[dst].copy_from_slice(&state.proj[2 * h_dim..3 * h_dim]);
+            let head_ring_stride = w_cap * d;
+            for head in 0..n_heads {
+                let h_off = head * d;
+                let dst_base = ring_base + head * head_ring_stride + slot * d;
+                state.swa_k[dst_base..dst_base + d]
+                    .copy_from_slice(&state.proj[h_dim + h_off..h_dim + h_off + d]);
+                state.swa_v[dst_base..dst_base + d]
+                    .copy_from_slice(&state.proj[2 * h_dim + h_off..2 * h_dim + h_off + d]);
+            }
             state.swa_pos[swa_idx] = (slot + 1) % w_cap;
             let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
             state.swa_len[swa_idx] = cur_len;
 
-            let k_ring = &state.swa_k[ring_base..ring_base + cur_len * h_dim];
-            let v_ring = &state.swa_v[ring_base..ring_base + cur_len * h_dim];
             for head in 0..n_heads {
                 let h_off = head * d;
                 let q_h = &q_all[h_off..h_off + d];
+                let head_base = ring_base + head * head_ring_stride;
+                let k_head = &state.swa_k[head_base..head_base + cur_len * d];
+                let v_head = &state.swa_v[head_base..head_base + cur_len * d];
                 let mut max_s = f32::NEG_INFINITY;
                 for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
-                    let s = dot_f32_fma8(q_h, &k_ring[t * h_dim + h_off..t * h_dim + h_off + d])
-                        * inv_sqrt_d;
+                    let s = dot_f32_fma8(q_h, &k_head[t * d..(t + 1) * d]) * inv_sqrt_d;
                     *sc = s;
                     max_s = max_s.max(s);
                 }
@@ -440,10 +472,7 @@ impl DeltaNetPolicy {
                 o_h.fill(0.0);
                 for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
                     let w = e * inv_sum;
-                    for (oj, &vj) in o_h
-                        .iter_mut()
-                        .zip(&v_ring[t * h_dim + h_off..t * h_dim + h_off + d])
-                    {
+                    for (oj, &vj) in o_h.iter_mut().zip(&v_head[t * d..(t + 1) * d]) {
                         *oj = w.mul_add(vj, *oj);
                     }
                 }
@@ -476,7 +505,8 @@ impl DeltaNetPolicy {
                     k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
                     sk_buf[i] = 0.0;
                 }
-                let s_base = (l * n_heads + head) * s_stride;
+                let dn_idx = state.dn_slot_map[l];
+                let s_base = (dn_idx * n_heads + head) * s_stride;
                 let s_mat = &mut state.s[s_base..s_base + s_stride];
                 for (i, &ki) in k_buf[..d].iter().enumerate() {
                     let kg = ki * g;

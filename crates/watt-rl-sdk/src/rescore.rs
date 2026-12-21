@@ -80,30 +80,9 @@ enum Serve {
     Act(Act, Vec<usize>),
 }
 
-/// Replay `lockbox` through `champion` (mapped onto `candidate_spec` heads via [`head_map`]).
-///
-/// # Errors
-/// If `champion` fails to load.
-pub fn champion_rescore(
-    champion_spec: &ProjectSpec,
-    champion: &[u8],
-    candidate_spec: &ProjectSpec,
-    lockbox: &[TapeEvent<'_>],
-    text: &[Option<(f32, &[i8])>],
-) -> Result<ChampionRescore, String> {
-    let map = head_map(champion_spec, candidate_spec);
-    let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
-    tenants.sort_unstable();
-    tenants.dedup();
-    let mind = Mind::new(
-        candidate_spec,
-        champion,
-        (tenants.len() + 1) * crate::mind::SHARDS,
-    )
-    .map_err(|e| format!("champion does not load: {e}"))?;
-
+fn build_serve(mind: &Mind, candidate_spec: &ProjectSpec, map: &HeadMap) -> Vec<Option<Serve>> {
     let (n_out, n_act) = (candidate_spec.outcomes.len(), candidate_spec.acts.len());
-    let serve: Vec<Option<Serve>> = candidate_spec
+    candidate_spec
         .head_names()
         .iter()
         .enumerate()
@@ -131,9 +110,11 @@ pub fn champion_rescore(
                 }
             }
         })
-        .collect();
-    let n = lockbox.len();
-    let mut heads: Vec<Option<HeadPreds>> = serve
+        .collect()
+}
+
+fn alloc_heads(serve: &[Option<Serve>], n: usize) -> Vec<Option<HeadPreds>> {
+    serve
         .iter()
         .map(|s| {
             s.as_ref().map(|s| match s {
@@ -148,18 +129,22 @@ pub fn champion_rescore(
                 },
             })
         })
-        .collect();
-    let mut scores = vec![
-        0.0f32;
-        candidate_spec
-            .acts
-            .iter()
-            .map(ActDef::width)
-            .max()
-            .unwrap_or(0)
-    ];
+        .collect()
+}
+
+fn rescore_indices(
+    mind: &Mind,
+    serve: &[Option<Serve>],
+    lockbox: &[TapeEvent<'_>],
+    text: &[Option<(f32, &[i8])>],
+    indices: &[usize],
+    max_act_width: usize,
+) -> (Vec<Option<HeadPreds>>, usize) {
+    let mut heads = alloc_heads(serve, indices.len());
+    let mut scores = vec![0.0f32; max_act_width];
     let mut unread = 0usize;
-    for (i, t) in lockbox.iter().enumerate() {
+    for (local, &i) in indices.iter().enumerate() {
+        let t = &lockbox[i];
         let entity = if t.global { 0 } else { u64::from(t.tenant) };
         let e = Row {
             t,
@@ -176,10 +161,10 @@ pub fn champion_rescore(
         for (s, h) in serve.iter().zip(heads.iter_mut()) {
             match (s, h) {
                 (Some(Serve::Value(hd)), Some(HeadPreds::Value(v))) => {
-                    v[i] = mind.p(*hd, entity).unwrap_or(f32::NAN);
+                    v[local] = mind.p(*hd, entity).unwrap_or(f32::NAN);
                 }
                 (Some(Serve::Quantiles(hd, l)), Some(HeadPreds::Quantiles { values, .. })) => {
-                    let out = &mut values[i * l.len()..(i + 1) * l.len()];
+                    let out = &mut values[local * l.len()..(local + 1) * l.len()];
                     if mind.quantiles(*hd, entity, out).is_none() {
                         out.fill(f32::NAN);
                     }
@@ -188,7 +173,10 @@ pub fn champion_rescore(
                     if mind.choose(*a, entity, &mut scores).is_some() =>
                 {
                     let mut at = 0;
-                    for (o, &wd) in choices[i * *factors..(i + 1) * *factors].iter_mut().zip(w) {
+                    for (o, &wd) in choices[local * *factors..(local + 1) * *factors]
+                        .iter_mut()
+                        .zip(w)
+                    {
                         *o = argmax(scores.get(at..at + wd).unwrap_or(&[]));
                         at += wd;
                     }
@@ -197,6 +185,159 @@ pub fn champion_rescore(
             }
         }
     }
+    (heads, unread)
+}
+
+/// Replay `lockbox` through `champion` (mapped onto `candidate_spec` heads via [`head_map`]).
+/// Independent entity streams run in parallel across CPU cores when hierarchical (`group`/`global`)
+/// memory is absent.
+///
+/// # Errors
+/// If `champion` fails to load.
+pub fn champion_rescore(
+    champion_spec: &ProjectSpec,
+    champion: &[u8],
+    candidate_spec: &ProjectSpec,
+    lockbox: &[TapeEvent<'_>],
+    text: &[Option<(f32, &[i8])>],
+) -> Result<ChampionRescore, String> {
+    let map = head_map(champion_spec, candidate_spec);
+    let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
+    tenants.sort_unstable();
+    tenants.dedup();
+    let max_act_width = candidate_spec
+        .acts
+        .iter()
+        .map(ActDef::width)
+        .max()
+        .unwrap_or(0);
+    let is_hier = crate::deltanet::split_safetensors(champion)
+        .ok()
+        .and_then(|(h, _)| h.meta.get("memory").cloned())
+        .as_deref()
+        == Some("hier");
+    let any_global = lockbox.iter().any(|t| t.global);
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8)
+        .min(tenants.len());
+
+    if !is_hier && !any_global && workers >= 2 && lockbox.len() >= 2_048 {
+        let mut buckets: Vec<Vec<usize>> = (0..workers).map(|_| Vec::new()).collect();
+        for (i, t) in lockbox.iter().enumerate() {
+            buckets[(t.tenant as usize) % workers].push(i);
+        }
+        let non_empty: Vec<Vec<usize>> = buckets.into_iter().filter(|b| !b.is_empty()).collect();
+        if non_empty.len() >= 2 {
+            type WorkerOut = Result<(Vec<usize>, Vec<Option<HeadPreds>>, usize), String>;
+            let results: Vec<WorkerOut> = std::thread::scope(|sc| {
+                let handles: Vec<_> = non_empty
+                    .into_iter()
+                    .map(|idxs| {
+                        let map_ref = &map;
+                        sc.spawn(move || {
+                            let mut local_t: Vec<u32> =
+                                idxs.iter().map(|&i| lockbox[i].tenant).collect();
+                            local_t.sort_unstable();
+                            local_t.dedup();
+                            let mind = Mind::new(
+                                candidate_spec,
+                                champion,
+                                (local_t.len() + 1) * crate::mind::SHARDS,
+                            )
+                            .map_err(|e| format!("champion does not load: {e}"))?;
+                            let serve = build_serve(&mind, candidate_spec, map_ref);
+                            let (heads, unread) =
+                                rescore_indices(&mind, &serve, lockbox, text, &idxs, max_act_width);
+                            Ok((idxs, heads, unread))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| "rescore worker panicked".to_string())?
+                    })
+                    .collect()
+            });
+            let mut merged: Option<Vec<Option<HeadPreds>>> = None;
+            let mut total_unread = 0usize;
+            for res in results {
+                let (idxs, partial, unread) = res?;
+                total_unread += unread;
+                let dst_heads = merged.get_or_insert_with(|| {
+                    partial
+                        .iter()
+                        .map(|p| {
+                            p.as_ref().map(|hp| match hp {
+                                HeadPreds::Value(_) => {
+                                    HeadPreds::Value(vec![f32::NAN; lockbox.len()])
+                                }
+                                HeadPreds::Quantiles { levels, .. } => HeadPreds::Quantiles {
+                                    levels: levels.clone(),
+                                    values: vec![f32::NAN; lockbox.len() * levels.len()],
+                                },
+                                HeadPreds::Act { factors, .. } => HeadPreds::Act {
+                                    factors: *factors,
+                                    choices: vec![NO_CHOICE; lockbox.len() * *factors],
+                                },
+                            })
+                        })
+                        .collect()
+                });
+                for (dst, src) in dst_heads.iter_mut().zip(partial) {
+                    match (dst, src) {
+                        (Some(HeadPreds::Value(d)), Some(HeadPreds::Value(s))) => {
+                            for (local, &i) in idxs.iter().enumerate() {
+                                d[i] = s[local];
+                            }
+                        }
+                        (
+                            Some(HeadPreds::Quantiles { levels, values: d }),
+                            Some(HeadPreds::Quantiles { values: s, .. }),
+                        ) => {
+                            let l = levels.len();
+                            for (local, &i) in idxs.iter().enumerate() {
+                                d[i * l..(i + 1) * l]
+                                    .copy_from_slice(&s[local * l..(local + 1) * l]);
+                            }
+                        }
+                        (
+                            Some(HeadPreds::Act {
+                                factors,
+                                choices: d,
+                            }),
+                            Some(HeadPreds::Act { choices: s, .. }),
+                        ) => {
+                            let f = *factors;
+                            for (local, &i) in idxs.iter().enumerate() {
+                                d[i * f..(i + 1) * f]
+                                    .copy_from_slice(&s[local * f..(local + 1) * f]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(ChampionRescore {
+                map,
+                heads: merged.unwrap_or_default(),
+                unread: total_unread,
+            });
+        }
+    }
+
+    let mind = Mind::new(
+        candidate_spec,
+        champion,
+        (tenants.len() + 1) * crate::mind::SHARDS,
+    )
+    .map_err(|e| format!("champion does not load: {e}"))?;
+    let serve = build_serve(&mind, candidate_spec, &map);
+    let all: Vec<usize> = (0..lockbox.len()).collect();
+    let (heads, unread) = rescore_indices(&mind, &serve, lockbox, text, &all, max_act_width);
     Ok(ChampionRescore { map, heads, unread })
 }
 

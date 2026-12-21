@@ -1545,15 +1545,29 @@ mod plan {
             .collect();
         assert_eq!(
             distills.len(),
-            2,
-            "both champion-width and latency-budget distill candidates"
+            3,
+            "champion-width distill, low-LR data-scaled distill-ft, and latency-budget student"
         );
         assert!(
             distills.iter().any(|p| {
                 let c = p.job.wt02.as_ref().unwrap();
-                c.arch.as_deref() == Some("mingru") && c.hidden == Some(512) && c.layers == Some(3)
+                c.arch.as_deref() == Some("mingru")
+                    && c.hidden == Some(512)
+                    && c.layers == Some(3)
+                    && c.epochs == inc.wt02.as_ref().unwrap().epochs
             }),
             "champion-width distill matches incumbent H=512 L=3"
+        );
+        assert!(
+            distills.iter().any(|p| {
+                let c = p.job.wt02.as_ref().unwrap();
+                c.arch.as_deref() == Some("mingru")
+                    && c.hidden == Some(512)
+                    && c.layers == Some(3)
+                    && c.epochs == Some(7)
+                    && c.lr.unwrap() < inc.wt02.as_ref().unwrap().lr.unwrap()
+            }),
+            "data-scaled low-LR distill-ft candidate"
         );
         assert!(
             distills.iter().any(|p| {
@@ -1562,19 +1576,79 @@ mod plan {
             }),
             "latency-budget student still planned at H=224 L=4"
         );
-        // Both distilling candidates pack cleanly alongside a non-distill base.
+        // Distilling candidates pack cleanly alongside a non-distill base.
         let base_cand = planned
             .iter()
             .find(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none())
             .unwrap();
-        let packed = pack(&[distills[0], base_cand, distills[1]]).expect("packable");
+        let packed = pack(&[distills[0], base_cand, distills[1], distills[2]]).expect("packable");
         assert!(packed.wt02.as_ref().unwrap().distill_from.is_none());
         let packed_distills = packed
             .candidate_jobs()
             .into_iter()
             .filter(|j| j.wt02.as_ref().unwrap().distill_from.as_deref() == Some(ckpt))
             .count();
-        assert_eq!(packed_distills, 2);
+        assert_eq!(packed_distills, 3);
+
+        // Gating: incompatible head semantics or unhealthy incumbent skips ALL distillation.
+        for (sem, healthy) in [(Some(false), None), (None, Some(false))] {
+            let gated = plan_with(
+                &inc,
+                &[],
+                Some(&d),
+                PlanInputs {
+                    teacher_checkpoint: Some(ckpt),
+                    teacher_semantics_compat: sem,
+                    teacher_healthy: healthy,
+                    latency_budget_us: Some(50_000),
+                    ..PlanInputs::default()
+                },
+            );
+            assert!(
+                gated
+                    .iter()
+                    .all(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none()),
+                "must skip all distillation when sem={sem:?} healthy={healthy:?}"
+            );
+        }
+
+        // Same-dataset loser suppression removes already-tried configs while staying non-empty.
+        let tried = vec![planned[0].features.clone(), planned[1].features.clone()];
+        let filtered = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some(ckpt),
+                tried_on_dataset: &tried,
+                latency_budget_us: Some(50_000),
+                ..PlanInputs::default()
+            },
+        );
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|p| !tried.contains(&p.features)));
+
+        // Spec head semantics compatibility: additive input column stays compatible;
+        // changed Act reward invalidates distillation.
+        let old_sp = crate::spec::tests::asg_spec();
+        let mut additive = old_sp.clone();
+        additive.events.fields.push(crate::spec::FieldSpec {
+            name: "extra_col".into(),
+            ty: crate::spec::FieldType::Number,
+            slot: 3,
+            width: 1,
+            variants: Vec::new(),
+            target_only: None,
+        });
+        assert!(old_sp.head_semantics_compatible(&additive));
+        assert_eq!(old_sp.head_semantics_hash(), additive.head_semantics_hash());
+        let mut changed_act = old_sp.clone();
+        changed_act.acts[0].reward = "value(amount).sum().within(1d)".into();
+        assert!(!old_sp.head_semantics_compatible(&changed_act));
+        assert_ne!(
+            old_sp.head_semantics_hash(),
+            changed_act.head_semantics_hash()
+        );
     }
 
     /// With a simulator every sweep plans both arms (the base with `sim` as it is and flipped),

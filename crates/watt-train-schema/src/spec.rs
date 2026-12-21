@@ -801,6 +801,113 @@ impl ProjectSpec {
             .collect()
     }
 
+    /// True when every head shared by name between `self` (e.g. champion spec) and `other`
+    /// (e.g. candidate spec) has identical target/action/reward semantics. Purely additive
+    /// input columns or newly added heads remain compatible; changed `Act` reward/choices or
+    /// `Outcome` queries return `false` so distillation from a semantically incompatible
+    /// champion is skipped.
+    #[must_use]
+    pub fn head_semantics_compatible(&self, other: &Self) -> bool {
+        let mut any_shared = false;
+        for o in &other.outcomes {
+            if let Some(prev) = self.outcomes.iter().find(|p| p.name == o.name) {
+                any_shared = true;
+                if prev.query != o.query || prev.quantiles != o.quantiles || prev.scope != o.scope {
+                    return false;
+                }
+            }
+        }
+        for a in &other.acts {
+            if let Some(prev) = self.acts.iter().find(|p| p.name == a.name) {
+                any_shared = true;
+                let factors_same = prev.factors.len() == a.factors.len()
+                    && prev
+                        .factors
+                        .iter()
+                        .zip(&a.factors)
+                        .all(|(x, y)| x.field == y.field && x.choices == y.choices);
+                if prev.kind != a.kind
+                    || prev.field != a.field
+                    || prev.choices != a.choices
+                    || !factors_same
+                    || prev.reward != a.reward
+                    || prev.scope != a.scope
+                {
+                    return false;
+                }
+            }
+        }
+        for r in &other.ranks {
+            if let Some(prev) = self.ranks.iter().find(|p| p.name == r.name) {
+                any_shared = true;
+                if prev.decision != r.decision
+                    || prev.candidate != r.candidate
+                    || prev.relevance != r.relevance
+                    || prev.chosen != r.chosen
+                {
+                    return false;
+                }
+            }
+        }
+        any_shared
+    }
+
+    /// Stable 64-bit hex fingerprint of all declared heads' semantics (ignoring input columns).
+    #[must_use]
+    pub fn head_semantics_hash(&self) -> String {
+        let mut buf = String::new();
+        for o in &self.outcomes {
+            buf.push_str("O:");
+            buf.push_str(&o.name);
+            buf.push('|');
+            buf.push_str(&o.query);
+            buf.push('|');
+            for q in &o.quantiles {
+                buf.push_str(&q.to_bits().to_string());
+                buf.push(',');
+            }
+            buf.push('|');
+            buf.push_str(o.stream().as_str());
+            buf.push('\n');
+        }
+        for a in &self.acts {
+            buf.push_str("A:");
+            buf.push_str(&a.name);
+            buf.push('|');
+            buf.push_str(&a.kind);
+            buf.push('|');
+            buf.push_str(&a.field);
+            buf.push('|');
+            buf.push_str(&a.choices.join(","));
+            buf.push('|');
+            for f in &a.factors {
+                buf.push_str(&f.field);
+                buf.push('=');
+                buf.push_str(&f.choices.join(","));
+                buf.push(';');
+            }
+            buf.push('|');
+            buf.push_str(&a.reward);
+            buf.push('|');
+            buf.push_str(a.scope.as_str());
+            buf.push('\n');
+        }
+        for r in &self.ranks {
+            buf.push_str("R:");
+            buf.push_str(&r.name);
+            buf.push('|');
+            buf.push_str(&r.decision);
+            buf.push('|');
+            buf.push_str(&r.candidate);
+            buf.push('|');
+            buf.push_str(&r.relevance);
+            buf.push('|');
+            buf.push_str(r.chosen.as_deref().unwrap_or(""));
+            buf.push('\n');
+        }
+        format!("{:016x}", crate::hash::fnv1a_64(buf.as_bytes()))
+    }
+
     #[must_use]
     pub fn has_act_teacher(&self) -> bool {
         self.acts.iter().flat_map(ActDef::all_choices).any(|c| {
@@ -969,6 +1076,10 @@ wire_object! {
         sw2: f64,
         swr: f64,
         unsupported: u64,
+        /// Optional Doubly-Robust direct-method sum `Σ q_hat(s, pi(s))`. Omitted when pure SNIPS.
+        dm_sum: Option<f64>,
+        /// Optional Doubly-Robust weighted residual sum `Σ w * (r - q_hat(s, a))`. Omitted when pure SNIPS.
+        sw_res: Option<f64>,
     }
 }
 
@@ -989,12 +1100,35 @@ impl ImportanceSums {
 
     #[must_use]
     pub fn add(&self, o: &Self) -> Self {
+        let sum_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x + y),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
         Self {
             n: self.n + o.n,
             sw: self.sw + o.sw,
             sw2: self.sw2 + o.sw2,
             swr: self.swr + o.swr,
             unsupported: self.unsupported + o.unsupported,
+            dm_sum: sum_opt(self.dm_sum, o.dm_sum),
+            sw_res: sum_opt(self.sw_res, o.sw_res),
+        }
+    }
+
+    /// Pooled SNDR estimate when DR sums are present, else pure SNIPS (`swr / sw`).
+    #[must_use]
+    pub fn value(&self) -> f64 {
+        if let (Some(dm), Some(res)) = (self.dm_sum, self.sw_res) {
+            if self.n > 0 && self.sw > 0.0 {
+                return dm / self.n as f64 + res / self.sw;
+            }
+        }
+        if self.sw > 0.0 {
+            self.swr / self.sw
+        } else {
+            f64::NAN
         }
     }
 }
