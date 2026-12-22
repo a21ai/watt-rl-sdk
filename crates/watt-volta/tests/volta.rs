@@ -121,8 +121,10 @@ fn spec_is_pinned_and_spec_json_current() {
     // pattern-matched class: on the tape for the readout, no model input column); then from
     // a04f2262b947bf84 by `.text(TEXT_DIM, TEXT_MODEL)` (`JobEnded.text`, the redacted end
     // reason's 128-wide embedding: `emb_dim` 128 and `emb_model` pinned in the spec); then from
-    // 9fecc89e63d8ca85 by `TEXT_MODEL` = the served model `qwen3-vl-embedding-2b`.
-    assert_eq!(spec.version_id(), "e95cc103c040e5e4");
+    // 9fecc89e63d8ca85 by `TEXT_MODEL` = the served model `qwen3-vl-embedding-2b`; then from
+    // e95cc103c040e5e4 by `.ref_slots(&["global", "node", "job"])` (Watt-Native Ontology).
+    assert_eq!(spec.version_id(), "99a8c4e36173c60b");
+    assert_eq!(spec.events.ref_slots, ["global", "node", "job"]);
     assert_eq!(
         (spec.events.emb_dim, spec.events.emb_model.as_deref()),
         (128, Some(watt_fleet::TEXT_MODEL))
@@ -342,4 +344,47 @@ fn node_role_never_reads_the_logged_choice_or_propensity() {
         outputs(&perturbed, &[]).0,
         "unmasked, the logged role would leak"
     );
+}
+
+#[test]
+fn jsonl_refs_match_fleet_entity_tenant_ids() {
+    use watt::Event;
+    use watt_rl_sdk::event::parse_row;
+    use watt_rl_sdk::mind::tenant_id;
+
+    let spec = watt_volta::project(&[], &[]).spec(0).unwrap();
+    let fmt = spec.rows.as_ref().unwrap();
+    let tick = parse_row(&spec.events, fmt, r#"{"kind":"FleetTick","ts_ms":1000}"#).unwrap();
+    let node_row = parse_row(
+        &spec.events,
+        fmt,
+        r#"{"kind":"NodeSample","ts_ms":1000,"node":"n1"}"#,
+    )
+    .unwrap();
+    let job_row = parse_row(
+        &spec.events,
+        fmt,
+        r#"{"kind":"JobQueued","ts_ms":1000,"job":"j1"}"#,
+    )
+    .unwrap();
+    let offer = parse_row(
+        &spec.events,
+        fmt,
+        r#"{"kind":"JobOffer","ts_ms":2000,"pair":"j1@n1","want":"w1","refs":{"global":0,"node":"node:n1","job":"job:j1"}}"#,
+    )
+    .unwrap();
+    let role_step = parse_row(
+        &spec.events,
+        fmt,
+        r#"{"kind":"RoleStep","ts_ms":2000,"node":"n1","role":"Mine","refs":{"global":0}}"#,
+    )
+    .unwrap();
+
+    assert!(tick.global());
+    assert_eq!(tenant_id(tick.entity()), 0);
+    assert_eq!(
+        offer.refs(),
+        &[Some(0), Some(node_row.entity()), Some(job_row.entity())]
+    );
+    assert_eq!(role_step.refs(), &[Some(0), None, None]);
 }

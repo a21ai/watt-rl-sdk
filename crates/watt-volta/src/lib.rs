@@ -43,6 +43,7 @@ pub fn project<'a>(fleet: &'a [E], ticks: &'a [E]) -> Project<'a, E> {
         .simulator("watt_fleet_sim:node_cabi")
         .latency_ms(20)
         .rows(&["node", "job", "pair"])
+        .ref_slots(&["global", "node", "job"])
         .text(TEXT_DIM, TEXT_MODEL)
         .explore(0.05)
 }
