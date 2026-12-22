@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,14 +17,16 @@ use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 use crate::deltanet::{split_safetensors, ParsedHeader};
 use crate::event::Event;
 use crate::events::EventInput;
-use crate::head_ext::{self, Monotone};
+use crate::head_ext::{self, JepaDynamics, Monotone};
 use crate::math::{binary_prob, symexp};
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::PolicyError;
 use crate::rng::Rng;
-use crate::runtime::{RuntimePolicy, RuntimeState};
+use crate::runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState};
 
 pub const SHARDS: usize = 16;
+const MAX_PLAN_DEPTH: usize = 4;
+const MAX_PLAN_ACTIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head(pub u16);
@@ -170,6 +172,7 @@ struct Plan {
     quant: Option<Monotone>,
     q: Option<DecisionHead>,
     v: Option<DecisionHead>,
+    dyn_model: Option<JepaDynamics>,
 }
 
 impl Plan {
@@ -450,6 +453,8 @@ struct Shard {
     scratch: Vec<f32>,
     cand: Vec<RuntimeState>,
     cand_cache: Vec<f32>,
+    plan_h: Vec<f32>,
+    plan_u: Vec<f32>,
 }
 
 impl Shard {
@@ -495,6 +500,19 @@ impl Shard {
         self.scratch = vec![0.0; width];
         self.cand = vec![p.new_state()];
         self.cand_cache = vec![f32::NAN; self.cw];
+        let max_dyn_h = ch
+            .plans
+            .iter()
+            .filter_map(|pl| pl.dyn_model.as_ref().map(|d| d.dyn_h))
+            .max()
+            .unwrap_or(0);
+        if max_dyn_h > 0 {
+            self.plan_h = vec![0.0; MAX_PLAN_DEPTH * p.hidden()];
+            self.plan_u = vec![0.0; max_dyn_h];
+        } else {
+            self.plan_h.clear();
+            self.plan_u.clear();
+        }
     }
 
     fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
@@ -594,6 +612,10 @@ pub struct Mind {
     generation: AtomicU64,
     ref_slots_active: AtomicUsize,
     ref_slot_map: [AtomicU8; MAX_REF_SLOTS],
+    adaptive_min: AtomicU8,
+    adaptive_max: AtomicU8,
+    adaptive_eps_bits: AtomicU32,
+    last_loops: AtomicU8,
     events_observed: AtomicU64,
     install_ok: AtomicU64,
     install_err: AtomicU64,
@@ -619,11 +641,54 @@ impl Mind {
             generation: AtomicU64::new(0),
             ref_slots_active: AtomicUsize::new(0),
             ref_slot_map: std::array::from_fn(|_| AtomicU8::new(u8::MAX)),
+            adaptive_min: AtomicU8::new(0),
+            adaptive_max: AtomicU8::new(0),
+            adaptive_eps_bits: AtomicU32::new(0),
+            last_loops: AtomicU8::new(0),
             events_observed: AtomicU64::new(0),
             install_ok: AtomicU64::new(0),
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Enable adaptive-depth halting on looped trunks (`loops > 1`, `0` heap allocs): runs at
+    /// least `min_loops` and halts early up to `max_loops` once the RMS latent delta between
+    /// consecutive depth loops drops `<= delta_eps`. Passing `max_loops == 0` disables halting.
+    #[must_use]
+    pub fn with_adaptive_loops(self, min_loops: u8, max_loops: u8, delta_eps: f32) -> Self {
+        self.set_adaptive_loops(min_loops, max_loops, delta_eps);
+        self
+    }
+
+    /// Update adaptive-depth halting parameters atomically at runtime (`0` locks, `0` allocs).
+    pub fn set_adaptive_loops(&self, min_loops: u8, max_loops: u8, delta_eps: f32) {
+        let eps = if delta_eps.is_finite() && delta_eps > 0.0 {
+            delta_eps
+        } else {
+            0.0
+        };
+        self.adaptive_min.store(min_loops, Ordering::Relaxed);
+        self.adaptive_eps_bits
+            .store(eps.to_bits(), Ordering::Relaxed);
+        self.adaptive_max.store(max_loops, Ordering::Release);
+    }
+
+    #[inline]
+    fn adaptive_cfg(&self) -> Option<AdaptiveLoops> {
+        let max_loops = self.adaptive_max.load(Ordering::Acquire);
+        (max_loops > 0).then(|| AdaptiveLoops {
+            min_loops: self.adaptive_min.load(Ordering::Relaxed),
+            max_loops,
+            delta_eps: f32::from_bits(self.adaptive_eps_bits.load(Ordering::Relaxed)),
+        })
+    }
+
+    /// Number of depth loops executed by the most recent [`Self::observe`] call.
+    #[inline]
+    #[must_use]
+    pub fn last_loops(&self) -> u8 {
+        self.last_loops.load(Ordering::Relaxed)
     }
 
     fn publish_ref_meta(&self, ch: &Champion) {
@@ -696,8 +761,8 @@ impl Mind {
             if e.temperature.is_some() && !(act || out == Out::Bool) {
                 return Err(bad("temperature needs a bool or act head"));
             }
-            if (e.q.is_some() || e.v.is_some()) && !act {
-                return Err(bad("q/v need an act head"));
+            if (e.q.is_some() || e.v.is_some() || e.dyn_model.is_some()) && !act {
+                return Err(bad("q/v/jepa.dyn need an act head"));
             }
             if e.v.is_some() && e.q.is_none() {
                 return Err(bad("v without q"));
@@ -734,6 +799,7 @@ impl Mind {
                 quant,
                 q: e.q,
                 v: e.v,
+                dyn_model: e.dyn_model,
             });
             off += width;
         }
@@ -819,7 +885,13 @@ impl Mind {
                 } else {
                     None
                 };
-                let _ = Self::step_shard(&mut shards[Self::shard_of(entity)], entity, e, ref_ctx);
+                let _ = Self::step_shard(
+                    &mut shards[Self::shard_of(entity)],
+                    entity,
+                    e,
+                    ref_ctx,
+                    self.adaptive_cfg(),
+                );
             }
             shards
         });
@@ -934,7 +1006,8 @@ impl Mind {
         entity: u64,
         e: &E,
         ref_ctx: Option<&[f32]>,
-    ) -> Result<(), PolicyError> {
+        adaptive: Option<AdaptiveLoops>,
+    ) -> Result<u8, PolicyError> {
         if let Some(ch) = sh.ch.as_deref() {
             ch.kind(e.kind())?;
         }
@@ -961,7 +1034,14 @@ impl Mind {
             tenant: tenant_id(entity),
             dt_s,
         };
-        Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+        let ran = Self::step_state(
+            ch,
+            io,
+            &mut states[s],
+            &mut cache[s * cw..(s + 1) * cw],
+            e,
+            adaptive,
+        )?;
         if ch.model_ref_slots > 0 {
             let mut z = [0.0f32; REF_CTX_DIM];
             if let Some(x) = ch.policy.features(&states[s]) {
@@ -969,7 +1049,7 @@ impl Mind {
             }
             sh.write_ref_ctx(s, e.ts_ms(), &z);
         }
-        Ok(())
+        Ok(ran)
     }
 
     #[inline]
@@ -1003,7 +1083,8 @@ impl Mind {
         state: &mut RuntimeState,
         cache: &mut [f32],
         e: &E,
-    ) -> Result<(), PolicyError> {
+        adaptive: Option<AdaptiveLoops>,
+    ) -> Result<u8, PolicyError> {
         let ev = Self::encode_ev(
             ch,
             io.tape,
@@ -1013,12 +1094,13 @@ impl Mind {
             (io.tenant, io.dt_s),
             e,
         )?;
-        ch.policy
-            .step_event(io.obs, &ev, state, io.scratch, |h, out| {
-                if let Some(p) = ch.plans.get(h) {
-                    p.write(out, cache);
-                }
-            })?;
+        let ran =
+            ch.policy
+                .step_event_adaptive(io.obs, &ev, state, io.scratch, adaptive, |h, out| {
+                    if let Some(p) = ch.plans.get(h) {
+                        p.write(out, cache);
+                    }
+                })?;
         if ch.qv {
             if let Some(x) = ch.policy.features(state) {
                 for p in &ch.plans {
@@ -1026,7 +1108,7 @@ impl Mind {
                 }
             }
         }
-        Ok(())
+        Ok(ran)
     }
 
     /// Advance `e.entity()` by one step and cache every head output (`0` allocs once warm).
@@ -1052,7 +1134,8 @@ impl Mind {
         } else {
             e.entity()
         };
-        {
+        let adaptive = self.adaptive_cfg();
+        let ran = {
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
@@ -1061,8 +1144,9 @@ impl Mind {
                 };
                 sh.ensure(&ch, self.emb_dim);
             }
-            Self::step_shard(sh, entity, e, ref_ctx)?;
-        }
+            Self::step_shard(sh, entity, e, ref_ctx, adaptive)?
+        };
+        self.last_loops.store(ran, Ordering::Relaxed);
         self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1122,7 +1206,14 @@ impl Mind {
                 tenant: tenant_id(entity),
                 dt_s,
             };
-            Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+            Self::step_state(
+                ch,
+                io,
+                &mut states[s],
+                &mut cache[s * cw..(s + 1) * cw],
+                e,
+                self.adaptive_cfg(),
+            )?;
             if ch.model_ref_slots > 0 {
                 let mut z = [0.0f32; REF_CTX_DIM];
                 if let Some(x) = ch.policy.features(&states[s]) {
@@ -1464,6 +1555,191 @@ impl Mind {
             }
             v.is_finite().then_some(v)
         })
+    }
+
+    /// Multi-step latent world-model rollout planning (`0` heap allocs once warm).
+    ///
+    /// When the champion exports optional `jepa.dyn.{k}.*` weights for `act` and `depth >= 2`,
+    /// expands each root action `a ∈ 0..n` through `depth` latent rollout steps (branching
+    /// `width` top actions at deeper levels, capped at `depth <= 4`), scoring each leaf with
+    /// `V(h_D)` (or `max_a Q(h_D, a)`). Gracefully falls back to 1-step `Q` (or `pi` logits)
+    /// when `jepa.dyn.*` is absent or `depth <= 1`. Writes per-action values into `out` and
+    /// returns `argmax(out)`.
+    #[must_use]
+    pub fn plan(
+        &self,
+        act: Act,
+        entity: u64,
+        depth: usize,
+        width: usize,
+        out: &mut [f32],
+    ) -> Option<u16> {
+        let n = self.plan_scores_into(act, entity, depth, width, out)?;
+        argmax(&out[..n.min(out.len())])
+    }
+
+    /// Internal zero-alloc helper writing all action rollout values into `out` and returning `n`.
+    pub(crate) fn plan_scores_into(
+        &self,
+        act: Act,
+        entity: u64,
+        depth: usize,
+        width: usize,
+        out: &mut [f32],
+    ) -> Option<usize> {
+        if self.generation.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+        let sh = &mut *guard;
+        let s = sh.clock.get(entity)?;
+        let Shard {
+            ch,
+            states,
+            cache,
+            cw,
+            scratch,
+            plan_h,
+            plan_u,
+            ..
+        } = sh;
+        let ch = ch.as_deref()?;
+        let (plan_idx, plan) = ch.plan_idx(usize::from(act.0))?;
+        let Out::Choices(n_u16) = plan.out else {
+            return None;
+        };
+        let n = usize::from(n_u16);
+        let k = n.min(out.len());
+        let c = &cache[s * *cw..(s + 1) * *cw];
+        let Some(dyn_m) = plan.dyn_model.as_ref().filter(|_| depth >= 2) else {
+            let src = if plan.q.is_some() {
+                &c[plan.off + n..plan.off + 2 * n]
+            } else {
+                plan.choice_scores(c, n)
+            };
+            out[..k].copy_from_slice(&src[..k]);
+            return Some(n);
+        };
+        let h0 = ch.policy.features(&states[s])?;
+        let hid = dyn_m.hidden;
+        let depth = depth.clamp(2, MAX_PLAN_DEPTH);
+        let width = width.clamp(1, n.min(MAX_PLAN_ACTIONS));
+        let actor = &ch.policy.heads()[plan_idx];
+        for (a0, slot_out) in out[..k].iter_mut().enumerate() {
+            let (h1, rest_h) = plan_h.split_at_mut(hid);
+            let r0 = dyn_m.step_into(h0, a0, plan_u, h1);
+            let tail = rollout_value(
+                dyn_m,
+                plan,
+                actor,
+                h1,
+                rest_h,
+                plan_u,
+                scratch,
+                depth - 1,
+                width,
+                n,
+            );
+            *slot_out = r0 + dyn_m.gamma * tail;
+        }
+        Some(n)
+    }
+
+    /// True when the loaded champion carries `jepa.dyn.*` weights for `act`.
+    #[must_use]
+    pub fn has_dynamics(&self, act: Act) -> bool {
+        self.current()
+            .and_then(|ch| ch.plan(usize::from(act.0)).map(|p| p.dyn_model.is_some()))
+            .unwrap_or(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollout_value(
+    dyn_m: &JepaDynamics,
+    plan: &Plan,
+    actor: &DecisionHead,
+    h: &[f32],
+    rest_h: &mut [f32],
+    plan_u: &mut [f32],
+    scratch: &mut [f32],
+    rem: usize,
+    width: usize,
+    n: usize,
+) -> f32 {
+    if rem == 0 {
+        if let Some(vh) = &plan.v {
+            let mut o = [0.0f32];
+            vh.project(h, &mut o);
+            return o[0];
+        }
+        if let Some(qh) = &plan.q {
+            qh.project(h, &mut scratch[..n]);
+            return scratch[..n]
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+        return 0.0;
+    }
+    if let Some(qh) = &plan.q {
+        qh.project(h, &mut scratch[..n]);
+    } else {
+        actor.project(h, &mut scratch[..n]);
+    }
+    // Select top-`width` action indices without heap allocation.
+    let mut top = [(f32::NEG_INFINITY, 0usize); MAX_PLAN_ACTIONS];
+    let mut count = 0usize;
+    for (a, &sc) in scratch[..n].iter().enumerate() {
+        let s = if sc.is_finite() {
+            sc
+        } else {
+            f32::NEG_INFINITY
+        };
+        if count < width {
+            top[count] = (s, a);
+            count += 1;
+            let mut i = count - 1;
+            while i > 0 && top[i].0 > top[i - 1].0 {
+                top.swap(i, i - 1);
+                i -= 1;
+            }
+        } else if s > top[width - 1].0 {
+            top[width - 1] = (s, a);
+            let mut i = width - 1;
+            while i > 0 && top[i].0 > top[i - 1].0 {
+                top.swap(i, i - 1);
+                i -= 1;
+            }
+        }
+    }
+    let hid = dyn_m.hidden;
+    let mut best = f32::NEG_INFINITY;
+    for &(_, a) in &top[..count] {
+        let (h_next, next_rest) = rest_h.split_at_mut(hid);
+        let r = dyn_m.step_into(h, a, plan_u, h_next);
+        let child = rollout_value(
+            dyn_m,
+            plan,
+            actor,
+            h_next,
+            next_rest,
+            plan_u,
+            scratch,
+            rem - 1,
+            width,
+            n,
+        );
+        let val = r + dyn_m.gamma * child;
+        if val > best {
+            best = val;
+        }
+    }
+    if best.is_finite() {
+        best
+    } else {
+        0.0
     }
 }
 

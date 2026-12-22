@@ -159,6 +159,8 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     distill_temp: Skip, Some("--distill-temp");
     sim: Skip, Some("--sim");
     no_act_teacher: Skip, Some("--no-act-teacher");
+    jepa_weight: SkipZero, Some("--jepa-weight");
+    diloco_sync_every: SkipZero, Some("--diloco-sync-every");
     arch: Skip, Some("--arch");
     deltanet_heads: Skip, Some("--deltanet-heads");
     moe_experts: SkipZero, Some("--moe-experts");
@@ -627,6 +629,14 @@ impl TrainJobSpec {
                     self.check_candidates(c)?;
                     check_loops("wt02", c.loops)?;
                     check_non_negative("wt02", "weight_decay", c.weight_decay)?;
+                    if let Some(w) = c.jepa_weight {
+                        if !(w.is_finite() && (0.0..=10.0).contains(&w)) {
+                            return fail("wt02", "jepa_weight", "must be finite in 0.0..=10.0");
+                        }
+                    }
+                    if c.diloco_sync_every == Some(0) {
+                        return fail("wt02", "diloco_sync_every", "must be >= 1");
+                    }
                     check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {
                         c.unread(a)
                     })?;

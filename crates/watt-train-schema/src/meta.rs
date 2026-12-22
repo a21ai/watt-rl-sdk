@@ -24,6 +24,7 @@ wire_object! {
         sim: bool,
         distill: Option<bool>,
         act_teacher: Option<bool>,
+        jepa_weight: Option<f64>,
     }
 }
 
@@ -85,6 +86,7 @@ impl ConfigFeatures {
                 "moe" => f.moe_experts = v.parse().ok(),
                 "attn" => f.attn_every = v.parse().ok(),
                 "seq" => f.seq_len = v.parse().ok(),
+                "jepa" => f.jepa_weight = v.parse().ok(),
                 "ppo" => f.mode = "ppo_cabi".to_string(),
                 _ => {}
             }
@@ -110,6 +112,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.sim = c.sim == Some(true);
         f.distill = Some(c.distill_from.is_some());
         f.act_teacher = Some(!c.no_act_teacher);
+        f.jepa_weight = c.jepa_weight.filter(|&w| w > 0.0).map(f64::from);
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         (f.hidden, f.layers, f.lr, f.loops, f.moe_experts) = (
@@ -210,7 +213,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
     v.filter(|x| *x > 0.0).map(f64::log2)
 }
 
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
     let flag = |b: bool| if b { 2.0 } else { 0.0 };
     [
         lg(f.hidden.map(f64::from)),
@@ -226,13 +229,14 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 13] {
         Some(flag(f.sim)),
         f.distill.map(flag),
         f.act_teacher.map(flag),
+        Some(flag(f.jepa_weight.is_some_and(|w| w > 0.0))),
     ]
 }
 
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 13],
+    v: [Option<f64>; 14],
 }
 
 impl<'f> Point<'f> {
@@ -596,6 +600,7 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         if let Some(t) = f.act_teacher {
             c.no_act_teacher = !t;
         }
+        c.jepa_weight = f.jepa_weight.filter(|&w| w > 0.0).map(|w| w as f32);
         c.deltanet_heads = f
             .hidden
             .map(|h| crate::recipe::heads_for(h as usize) as u32);
@@ -711,6 +716,7 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
     push(with(&|c| {
         c.loops = Some(if base.loops.unwrap_or(1) > 1 { 1 } else { 2 })
     }));
+    push(jepa_toggle(base));
     if let Some(n) = base.n_records {
         let r = crate::recipe::derive_recipe(
             n,
@@ -744,6 +750,17 @@ fn moe_on(f: &ConfigFeatures) -> ConfigFeatures {
     }
 }
 
+fn jepa_toggle(f: &ConfigFeatures) -> ConfigFeatures {
+    ConfigFeatures {
+        jepa_weight: if f.jepa_weight.is_some_and(|w| w > 0.0) {
+            None
+        } else {
+            Some(0.1)
+        },
+        ..f.clone()
+    }
+}
+
 wire_object! {
     /// One ranked candidate job.
     pub struct PlannedJob ("plan") {
@@ -759,10 +776,11 @@ pub enum Feature {
     Distill,
     Moe,
     Larger,
+    Jepa,
 }
 
 impl Feature {
-    pub const ALL: [Self; 3] = [Self::Distill, Self::Moe, Self::Larger];
+    pub const ALL: [Self; 4] = [Self::Distill, Self::Moe, Self::Larger, Self::Jepa];
 
     #[must_use]
     pub const fn suffix(self) -> &'static str {
@@ -770,6 +788,7 @@ impl Feature {
             Self::Distill => "distill",
             Self::Moe => "moe",
             Self::Larger => "larger",
+            Self::Jepa => "jepa",
         }
     }
 
@@ -893,6 +912,7 @@ pub fn plan_with(
         tags[i] = tag.or(tags[i]);
     };
     add(moe_on(&feats), Some(Feature::Moe));
+    add(jepa_toggle(&feats), Some(Feature::Jepa));
     if let Some(h) = feats.hidden {
         let new_h = round32(f64::from(h) * 2.0);
         let scaled_lr = feats.lr.map(|lr| {

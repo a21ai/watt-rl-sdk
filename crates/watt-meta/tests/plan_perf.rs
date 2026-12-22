@@ -122,6 +122,8 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// `Feature::Larger` and `batch_size` ×2/÷2 and adds `distill_ft_of` (stream hash unchanged).
 /// Then from b3aaf051246b92d4 the sweep moved only because `wt02.sim` now allows pure `deltanet`
 /// (`attn_every == 0`) alongside `mingru` (stream hash unchanged).
+/// Then from 99e0aa49e02d5240 the sweep moved only because `plan_grid` adds the `Feature::Jepa`
+/// toggle arm (`jepa_weight = 0.1`, stream hash unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -132,7 +134,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0x99e0_aa49_e02d_5240),
+        (0xe040_b02a_bffb_5ef1, 0xa0da_59a0_fc65_235d),
         "{got:x?}"
     );
 }

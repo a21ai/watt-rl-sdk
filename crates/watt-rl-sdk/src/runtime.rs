@@ -4,6 +4,15 @@ use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
 use crate::multihead::{DecisionHead, MultiHeadPolicy};
 use crate::policy::{MinGruState, PolicyError};
 
+/// Adaptive-depth halting config for looped trunks (`loops > 1`): runs at least `min_loops`
+/// and halts early up to `max_loops` once the RMS latent delta between loops drops `<= delta_eps`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveLoops {
+    pub min_loops: u8,
+    pub max_loops: u8,
+    pub delta_eps: f32,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimeState {
@@ -213,6 +222,21 @@ impl RuntimePolicy {
         Ok(head.num_actions)
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn loops(&self) -> u8 {
+        match self {
+            Self::MultiHead(p) => {
+                if p.loops > 1 {
+                    p.loops
+                } else {
+                    1
+                }
+            }
+            Self::DeltaNet(_) => 1,
+        }
+    }
+
     /// Advance `state`'s trunk by one event without projecting heads (`0` allocs).
     #[inline]
     pub(crate) fn step_trunk_event(
@@ -221,16 +245,34 @@ impl RuntimePolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut RuntimeState,
     ) -> Result<(), PolicyError> {
-        match (self, state) {
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_event(obs, ev, st),
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event(obs, ev, st),
+        self.step_trunk_event_adaptive(obs, ev, state, None)
+            .map(|_| ())
+    }
+
+    /// Advance `state`'s trunk with optional adaptive-depth halting (`0` allocs).
+    #[inline]
+    pub(crate) fn step_trunk_event_adaptive(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+        adaptive: Option<AdaptiveLoops>,
+    ) -> Result<u8, PolicyError> {
+        let ran = match (self, state) {
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
+                p.step_event(obs, ev, st);
+                1
+            }
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
+                p.step_event_adaptive(obs, ev, st, adaptive)
+            }
             _ => {
                 return Err(PolicyError::InvalidShape(
                     "RuntimeState variant does not match RuntimePolicy architecture".into(),
                 ))
             }
-        }
-        Ok(())
+        };
+        Ok(ran)
     }
 
     /// Advance `state` by one event and invoke `f(head_idx, head_output)` per head (`0` allocs).
@@ -243,9 +285,23 @@ impl RuntimePolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut RuntimeState,
         scratch: &mut [f32],
-        mut f: F,
+        f: F,
     ) -> Result<(), PolicyError> {
-        self.step_trunk_event(obs, ev, state)?;
+        self.step_event_adaptive(obs, ev, state, scratch, None, f)
+            .map(|_| ())
+    }
+
+    /// Advance `state` with optional adaptive-depth halting and invoke `f(head_idx, head_output)` (`0` allocs).
+    pub fn step_event_adaptive<F: FnMut(usize, &[f32])>(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+        scratch: &mut [f32],
+        adaptive: Option<AdaptiveLoops>,
+        mut f: F,
+    ) -> Result<u8, PolicyError> {
+        let ran = self.step_trunk_event_adaptive(obs, ev, state, adaptive)?;
         let x = self
             .features(state)
             .expect("step_trunk_event validated state");
@@ -260,7 +316,7 @@ impl RuntimePolicy {
             head.project(x, &mut scratch[..dim]);
             f(h, &scratch[..dim]);
         }
-        Ok(())
+        Ok(ran)
     }
 }
 

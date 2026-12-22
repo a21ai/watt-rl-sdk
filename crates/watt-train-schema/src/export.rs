@@ -17,6 +17,12 @@ head_keys!(
     temperature => "temperature.{}",
     quantiles => "quantiles.{}",
     quantile_monotone => "quantile_monotone.{}",
+    jepa_dyn_w1 => "jepa.dyn.{}.w1",
+    jepa_dyn_b1 => "jepa.dyn.{}.b1",
+    jepa_dyn_w2 => "jepa.dyn.{}.w2",
+    jepa_dyn_b2 => "jepa.dyn.{}.b2",
+    jepa_dyn_rew_w => "jepa.dyn.{}.rew_w",
+    jepa_dyn_rew_b => "jepa.dyn.{}.rew_b",
 );
 
 pub const INPUT_SCHEMA: &str = "input_schema";
@@ -28,6 +34,7 @@ pub const MONOTONE_CUMSOFTPLUS: &str = "cumsoftplus";
 pub const EVENT_REF_WEIGHT: &str = "event.ref.weight";
 pub const EVENT_REF_DIM: &str = "event_ref_dim";
 pub const EVENT_REF_CTX_DIM: &str = "event_ref_ctx_dim";
+pub const JEPA_GAMMA: &str = "jepa_gamma";
 
 #[cfg(test)]
 mod tests {

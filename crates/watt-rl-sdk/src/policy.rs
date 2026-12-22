@@ -219,6 +219,7 @@ pub struct MinGruState {
     pub(crate) x: Vec<f32>,
     pub(crate) next_x: Vec<f32>,
     pub(crate) enc: Vec<f32>,
+    pub(crate) prev_x: Vec<f32>,
 }
 
 impl MinGruState {
@@ -229,6 +230,7 @@ impl MinGruState {
             x: vec![0.0; hidden],
             next_x: vec![0.0; hidden],
             enc: vec![0.0; hidden],
+            prev_x: vec![0.0; hidden],
         }
     }
 

@@ -1140,10 +1140,10 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
         assert_eq!(f(&candidates), s, "{m}: ranker == meta_scores");
         bits.extend(s.iter().map(|v| v.to_bits()));
     }
-    assert_eq!(bits.len(), 42);
+    assert_eq!(bits.len(), 45);
     // Re-pinned after Shadow::scores preferred `beats_incumbent` over retired `elo_gain`, and
-    // fnv re-pinned over 42 scores (first four bits unchanged) after removing the `halting` arm
-    // from `plan_grid`.
+    // fnv re-pinned over 45 scores (first four bits unchanged) after adding the JEPA toggle arm
+    // (`jepa_weight = 0.1`) to `plan_grid`.
     assert_eq!(
         &bits[..4],
         [
@@ -1153,7 +1153,7 @@ fn meta_scores_are_bit_identical_to_the_facade_ones() {
             4_605_952_916_765_802_496
         ]
     );
-    assert_eq!(fnv_bits(FNV, bits), 12_067_396_677_461_341_709);
+    assert_eq!(fnv_bits(FNV, bits), 10_863_568_112_918_544_559);
     // Plugged into the planner: the order is the Meta champion's.
     let f = watt::ledger::ranker(&spec, &spec, &champion, &rows, "p-a/Alpha").unwrap();
     let mut base = watt_rl_sdk::schema::TrainJobSpec::wt02_default("p-a");

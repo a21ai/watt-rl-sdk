@@ -4,6 +4,7 @@
 
 mod champion_registry;
 pub mod deltanet;
+pub mod ensemble;
 pub mod env;
 pub mod event;
 mod events;
@@ -20,6 +21,7 @@ mod runtime;
 pub mod tape;
 
 pub use champion_registry::{ChampionManifest, CHAMPION_MANIFEST_KEY};
+pub use ensemble::{EnsembleMind, ExploreStrategy, MAX_ENSEMBLE};
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, MultiActionEnv,
@@ -36,7 +38,7 @@ pub use rescore::{
     HeadPreds,
 };
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
-pub use runtime::{RuntimePolicy, RuntimeState};
+pub use runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState};
 pub use tape::{
     record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardReader, Wt02ShardWriter,
 };

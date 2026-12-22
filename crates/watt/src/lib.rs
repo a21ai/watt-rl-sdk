@@ -14,13 +14,14 @@ pub use watt_client::{
     WattEmbedClient, DAY_MS, EMBED_MODEL,
 };
 pub use watt_derive::{Category, Event};
+pub use watt_rl_sdk::ensemble::{EnsembleMind, ExploreStrategy, MAX_ENSEMBLE};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
 pub use watt_rl_sdk::mind::{Act as ActHandle, Decision, Head, Mind, MindStats};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};
 pub use watt_rl_sdk::{
-    export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, CartridgeEnv,
+    export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, AdaptiveLoops, CartridgeEnv,
     CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep, Rng,
 };
 

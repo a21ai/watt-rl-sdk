@@ -227,28 +227,61 @@ impl MultiHeadPolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut MinGruState,
     ) {
+        let _ = self.step_event_adaptive(obs, ev, state, None);
+    }
+
+    /// Advance the trunk with optional adaptive-depth halting (`0` allocs).
+    /// Returns the number of recurrent depth loops executed (`>= 1`).
+    pub fn step_event_adaptive(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut MinGruState,
+        adaptive: Option<crate::runtime::AdaptiveLoops>,
+    ) -> u8 {
         assert!(
             obs.len() >= self.obs_dim,
             "obs len {} < obs_dim {}",
             obs.len(),
             self.obs_dim
         );
-        let loops = self.loops.max(1);
         self.encode(&obs[..self.obs_dim], state);
         if let Some(e) = &self.event {
             e.add_into(&mut state.x, ev);
         }
-        if loops == 1 {
+        let (lo, hi, eps) = match adaptive {
+            Some(cfg) => {
+                let lo = cfg.min_loops.max(1);
+                (lo, cfg.max_loops.max(lo), cfg.delta_eps.max(0.0))
+            }
+            None => {
+                let l = self.loops.max(1);
+                (l, l, 0.0)
+            }
+        };
+        if hi == 1 {
             self.run_layers(state);
-        } else {
-            let h = self.hidden;
-            state.enc[..h].copy_from_slice(&state.x[..h]);
+            return 1;
+        }
+        let h = self.hidden;
+        state.enc[..h].copy_from_slice(&state.x[..h]);
+        self.run_layers(state);
+        for step in 2..=hi {
+            state.prev_x[..h].copy_from_slice(&state.x[..h]);
+            state.x[..h].copy_from_slice(&state.enc[..h]);
             self.run_layers(state);
-            for _ in 1..loops {
-                state.x[..h].copy_from_slice(&state.enc[..h]);
-                self.run_layers(state);
+            if step >= lo && eps > 0.0 {
+                let mut sq = 0.0f32;
+                for (&a, &b) in state.x[..h].iter().zip(&state.prev_x[..h]) {
+                    let d = a - b;
+                    sq = d.mul_add(d, sq);
+                }
+                if (sq / (h as f32)).sqrt() <= eps {
+                    return step;
+                }
             }
         }
+        hi
     }
 
     #[inline]

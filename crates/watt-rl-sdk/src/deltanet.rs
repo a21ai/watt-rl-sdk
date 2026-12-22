@@ -971,7 +971,7 @@ pub(crate) fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 
 pub(crate) struct TensorInfo {
     dtype: String,
-    shape: Vec<usize>,
+    pub(crate) shape: Vec<usize>,
     offsets: (usize, usize),
 }
 

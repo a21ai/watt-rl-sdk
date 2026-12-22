@@ -1973,7 +1973,7 @@ mod plan {
         // Below the deleted 0.05 floor.
         planned[last].score.p_beat = 0.04;
         planned[last].score.score = planned[0].score.score * 0.04 / planned[0].score.p_beat;
-        let (twin, costly) = (1, 2);
+        let (twin, costly) = (0, 1);
         planned[costly].score = planned[twin].score.clone();
         planned[costly].score.gpu_minutes *= 2.0;
         planned[costly].score.score /= 2.0;
@@ -2329,7 +2329,7 @@ mod packed {
                     .filter_map(|f| planned.iter().find(|p| Feature::of(&p.job) == Some(*f))),
             )
             .collect();
-        assert_eq!(picked.len(), 4);
+        assert_eq!(picked.len(), 5);
         let job = pack(&picked).expect("packable");
         assert_eq!(job.name, "watt-meta-g3-packed");
         assert_eq!(
@@ -2337,7 +2337,7 @@ mod packed {
             picked.iter().map(|p| p.job.timeout_secs).sum::<u64>()
         );
         let w = job.wt02.as_ref().unwrap();
-        assert_eq!(w.candidates.len(), 4);
+        assert_eq!(w.candidates.len(), 5);
         assert!(w.candidates[0].is_base(), "the top candidate is the base");
         for (o, p) in w.candidates.iter().zip(&picked) {
             assert!(
@@ -2357,7 +2357,7 @@ mod packed {
         for c in job.candidate_jobs() {
             c.validate().unwrap();
         }
-        assert_eq!(job.artifacts().len(), 8);
+        assert_eq!(job.artifacts().len(), 10);
         assert_eq!(job.artifact_paths, job.artifacts());
         assert_eq!(TrainJobSpec::from_json(&job.to_json()).unwrap(), job);
 
@@ -3227,4 +3227,59 @@ fn wire_compat_flags_a_writer_ahead_of_its_reader() {
         crate::spec::unsupported_by(r#"{"schema":1}"#, &caps),
         Ok(Vec::new())
     );
+}
+
+#[test]
+fn jepa_weight_and_diloco_sync_every_wire_validation_and_planner_ab() {
+    use crate::export as key;
+    use crate::meta::{plan_with, Feature, PlanInputs};
+
+    assert_eq!(key::jepa_dyn_w1(1), "jepa.dyn.1.w1");
+    assert_eq!(key::jepa_dyn_b1(1), "jepa.dyn.1.b1");
+    assert_eq!(key::jepa_dyn_w2(1), "jepa.dyn.1.w2");
+    assert_eq!(key::jepa_dyn_b2(1), "jepa.dyn.1.b2");
+    assert_eq!(key::jepa_dyn_rew_w(1), "jepa.dyn.1.rew_w");
+    assert_eq!(key::jepa_dyn_rew_b(1), "jepa.dyn.1.rew_b");
+    assert_eq!(key::JEPA_GAMMA, "jepa_gamma");
+
+    let mut job = TrainJobSpec::wt02_default("p");
+    {
+        let c = job.wt02.as_mut().unwrap();
+        c.jepa_weight = Some(0.15);
+        c.diloco_sync_every = Some(100);
+    }
+    let json = job.to_json();
+    assert!(json.contains("\"jepa_weight\":0.15"), "{json}");
+    assert!(json.contains("\"diloco_sync_every\":100"), "{json}");
+    let back = TrainJobSpec::from_json(&json).unwrap();
+    assert_eq!(back, job);
+    let cli = job.to_cli_args().unwrap();
+    assert!(
+        cli.windows(2).any(|w| w == ["--jepa-weight", "0.15"]),
+        "{cli:?}"
+    );
+    assert!(
+        cli.windows(2).any(|w| w == ["--diloco-sync-every", "100"]),
+        "{cli:?}"
+    );
+
+    // Out-of-range validation.
+    let mut bad = job.clone();
+    bad.wt02.as_mut().unwrap().jepa_weight = Some(-0.1);
+    assert_eq!(bad.validate().unwrap_err().field, "jepa_weight");
+    bad.wt02.as_mut().unwrap().jepa_weight = Some(10.5);
+    assert_eq!(bad.validate().unwrap_err().field, "jepa_weight");
+    bad.wt02.as_mut().unwrap().jepa_weight = Some(0.1);
+    bad.wt02.as_mut().unwrap().diloco_sync_every = Some(0);
+    assert_eq!(bad.validate().unwrap_err().field, "diloco_sync_every");
+
+    // Planner automatically emits a Feature::Jepa A/B candidate.
+    let base = TrainJobSpec::wt02_default("p");
+    let planned = plan_with(&base, &[], None, PlanInputs::default());
+    let jepa = planned
+        .iter()
+        .find(|p| Feature::of(&p.job) == Some(Feature::Jepa))
+        .expect("Feature::Jepa candidate planned");
+    assert_eq!(jepa.job.wt02.as_ref().unwrap().jepa_weight, Some(0.1));
+    assert!(jepa.job.name.ends_with("-jepa"), "{}", jepa.job.name);
 }
