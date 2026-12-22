@@ -209,15 +209,21 @@ fn load_r2_env_file(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetShard {
     pub name: String,
     pub sha256: String,
     pub bytes: u64,
     pub r2_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_records: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ts_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetManifest {
     pub project: String,
     pub version: u32,
@@ -227,6 +233,34 @@ pub struct DatasetManifest {
     #[serde(default)]
     pub scrub_policy: String,
     pub shards: Vec<DatasetShard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_first_ts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockbox_last_ts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_lockbox: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_entities: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_ms: Option<i64>,
 }
 
 impl DatasetManifest {
@@ -512,6 +546,7 @@ mod tests {
             pii_scrubbed: false,
             scrub_policy: String::new(),
             shards: Vec::new(),
+            ..DatasetManifest::default()
         };
         assert!(manifest.validate_for_upload().is_err());
         manifest.pii_scrubbed = true;
@@ -521,6 +556,7 @@ mod tests {
             sha256: "deadbeef".into(),
             bytes: 4096,
             r2_key: format!("shreddys/{name}"),
+            ..DatasetShard::default()
         };
         manifest.shards.push(shard("lockbox.wt02.zst"));
         assert!(manifest.validate_for_upload().is_err());

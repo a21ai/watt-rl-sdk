@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::IgnoredAny;
@@ -10,10 +10,14 @@ use serde_json::{Map, Value};
 use watt_rl_sdk::event::{DynEvent, Event};
 use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat};
-
-use crate::tape_builder::{encode_wt02, sparse_refs_of, DupeKey, SplitBounds, TapeSink};
-use crate::{BuiltTape, Synced, WattConfig, WattControlClient};
 use watt_rl_sdk::MAX_REF_SLOTS;
+
+use crate::r2_store::map_parallel;
+use crate::tape_builder::{
+    choose_shard_ms, encode_wt02, scan_wt02_file, sparse_refs_of, visit_wt02_file, AppendStats,
+    DupeKey, ShardSummary, SplitBounds, TapeSink, DAY_MS, MAX_SHARD_BYTES, MAX_SHARD_RECORDS,
+};
+use crate::{BuiltTape, DatasetManifest, Synced, WattConfig, WattControlClient};
 
 type RowKey = (Option<u64>, i64);
 type LineFn<'a> = &'a mut dyn FnMut(u32, u64, &str) -> Result<(), String>;
@@ -84,6 +88,224 @@ pub struct OverlayStats {
     pub merged: usize,
     pub added: usize,
     pub unmatched: usize,
+}
+
+fn is_wt02_path(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with(".wt02") || n.ends_with(".wt02.zst"))
+}
+
+enum InputKind {
+    Jsonl,
+    Wt02(Vec<PathBuf>),
+}
+
+fn collect_inputs(paths: &[PathBuf]) -> Result<InputKind, String> {
+    let mut jsonl = Vec::new();
+    let mut wt02 = Vec::new();
+    for p in paths {
+        if !p.is_dir() {
+            if is_wt02_path(p) {
+                wt02.push(p.clone());
+            } else {
+                jsonl.push(p.clone());
+            }
+            continue;
+        }
+        let err = |e: std::io::Error| format!("{}: {e}", p.display());
+        let mut dir_j = Vec::new();
+        let mut dir_w = Vec::new();
+        for entry in fs::read_dir(p).map_err(err)? {
+            let path = entry.map_err(err)?.path();
+            if !path.is_file() {
+                continue;
+            }
+            if is_wt02_path(&path) {
+                dir_w.push(path);
+            } else if path.extension().is_some_and(|x| x == "jsonl") {
+                dir_j.push(path);
+            }
+        }
+        dir_j.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        dir_w.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        jsonl.extend(dir_j);
+        wt02.extend(dir_w);
+    }
+    match (jsonl.is_empty(), wt02.is_empty()) {
+        (true, true) => {
+            let s: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+            Err(format!(
+                "no *.jsonl or *.wt02[.zst] files in {}",
+                s.join(" ")
+            ))
+        }
+        (false, false) => {
+            Err("cannot mix .jsonl and .wt02/.wt02.zst inputs in one sync; pass one format".into())
+        }
+        (false, true) => Ok(InputKind::Jsonl),
+        (true, false) => Ok(InputKind::Wt02(wt02)),
+    }
+}
+
+fn build_wt02_inputs(
+    spec: &ProjectSpec,
+    files: &[PathBuf],
+    dir: &Path,
+    bounds: SplitBounds,
+    shard_ms_override: Option<i64>,
+    partial_mode: bool,
+) -> Result<(Vec<ShardSummary>, u64, i64), String> {
+    bounds.validate()?;
+    spec.validate().map_err(|e| e.to_string())?;
+    let expected_sh = u64::from_str_radix(&spec.events.schema_hash, 16)
+        .map_err(|e| format!("invalid schema_hash `{}`: {e}", spec.events.schema_hash))?;
+    let mut scanned = map_parallel(files, "scan-wt02", |p| scan_wt02_file(p, expected_sh))?;
+    scanned.retain(|s| s.summary.n_records > 0);
+    if scanned.is_empty() {
+        return Err("no events".into());
+    }
+    scanned.sort_by(|a, b| {
+        a.summary
+            .first_ts_ms
+            .cmp(&b.summary.first_ts_ms)
+            .then_with(|| a.summary.last_ts_ms.cmp(&b.summary.last_ts_ms))
+            .then_with(|| a.summary.path.cmp(&b.summary.path))
+    });
+    let mut all_entities: HashSet<u32> = HashSet::new();
+    let mut total_records = 0u64;
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    let mut all_sorted = true;
+    let mut non_straddling = true;
+    let mut all_capped = true;
+    for s in &scanned {
+        total_records += s.summary.n_records;
+        first = first.min(s.summary.first_ts_ms);
+        last = last.max(s.summary.last_ts_ms);
+        all_sorted &= s.is_sorted;
+        non_straddling &=
+            bounds.region(s.summary.first_ts_ms) == bounds.region(s.summary.last_ts_ms);
+        all_capped &= s.summary.n_records <= MAX_SHARD_RECORDS.saturating_mul(2);
+        all_entities.extend(&s.entities);
+    }
+    let non_overlapping = scanned
+        .windows(2)
+        .all(|w| w[0].summary.last_ts_ms <= w[1].summary.first_ts_ms);
+    let enough_for_full = partial_mode
+        || bounds.val_from_ms.is_some()
+        || bounds.lockbox_from_ms.is_some()
+        || scanned.len() >= 3;
+    let shard_ms = shard_ms_override.unwrap_or_else(|| choose_shard_ms(first, last));
+
+    if all_sorted && non_overlapping && non_straddling && all_capped && enough_for_full {
+        let summaries = scanned.into_iter().map(|s| s.summary).collect();
+        return Ok((summaries, all_entities.len() as u64, shard_ms));
+    }
+
+    // General binary re-sharding path (unsorted, overlapping, straddling explicit bounds, or monolithic):
+    // length-prefixed binary partition-spill -> sort each partition by (ts_ms, global) -> stream .wt02.zst.
+    let mut sink = TapeSink::open_zst(dir, shard_ms, MAX_SHARD_BYTES, MAX_SHARD_RECORDS, bounds)?;
+    if total_records <= CHUNK_ROWS as u64 {
+        let mut meta: Vec<(i64, bool, usize, usize)> = Vec::with_capacity(total_records as usize);
+        let mut raw_buf: Vec<u8> = Vec::new();
+        for s in &scanned {
+            visit_wt02_file(&s.summary.path, |raw, rec| {
+                meta.push((rec.ts_ms, rec.is_global(), raw_buf.len(), raw.len()));
+                raw_buf.extend_from_slice(raw);
+                Ok(())
+            })?;
+        }
+        meta.sort_by_key(|&(ts, g, _, _)| (ts, g));
+        for (ts, _, off, len) in meta {
+            sink.push(ts, &raw_buf[off..off + len])?;
+        }
+    } else {
+        // Sample timestamps to pick balanced binary partition splitters.
+        let step = (total_records as usize / SAMPLE_CAP).max(1);
+        let mut sample = Vec::with_capacity(SAMPLE_CAP);
+        let mut idx = 0usize;
+        for s in &scanned {
+            visit_wt02_file(&s.summary.path, |_, rec| {
+                if idx.is_multiple_of(step) && sample.len() < SAMPLE_CAP {
+                    sample.push(rec.ts_ms);
+                }
+                idx += 1;
+                Ok(())
+            })?;
+        }
+        sample.sort_unstable();
+        let want = (total_records as usize)
+            .div_ceil(CHUNK_ROWS)
+            .clamp(2, MAX_PARTS);
+        let mut splitters: Vec<i64> = (1..want).map(|k| sample[k * sample.len() / want]).collect();
+        splitters.dedup();
+        let n_parts = splitters.len() + 1;
+        let tmp = dir.join(format!(".wt02_tmp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let res = (|| -> Result<(), String> {
+            let mut writers: Vec<BufWriter<File>> = (0..n_parts)
+                .map(|p| {
+                    let path = tmp.join(format!("p_{p}.bin"));
+                    File::create(&path)
+                        .map(|f| BufWriter::with_capacity(64 << 10, f))
+                        .map_err(|e| format!("create {}: {e}", path.display()))
+                })
+                .collect::<Result<_, _>>()?;
+            for s in &scanned {
+                visit_wt02_file(&s.summary.path, |raw, rec| {
+                    let p = splitters.partition_point(|&sp| sp <= rec.ts_ms);
+                    let w = &mut writers[p];
+                    let len = u32::try_from(raw.len())
+                        .map_err(|_| "wt02 record > u32::MAX".to_string())?;
+                    w.write_all(&rec.ts_ms.to_le_bytes())
+                        .and_then(|()| w.write_all(&[u8::from(rec.is_global())]))
+                        .and_then(|()| w.write_all(&len.to_le_bytes()))
+                        .and_then(|()| w.write_all(raw))
+                        .map_err(|e| format!("spill wt02: {e}"))
+                })?;
+            }
+            for mut w in writers {
+                w.flush().map_err(|e| format!("flush spill: {e}"))?;
+            }
+            for p in 0..n_parts {
+                let path = tmp.join(format!("p_{p}.bin"));
+                let mut rdr = BufReader::with_capacity(
+                    IO_BUF,
+                    File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?,
+                );
+                let mut meta: Vec<(i64, bool, usize, usize)> = Vec::new();
+                let mut raw_buf: Vec<u8> = Vec::new();
+                let mut hdr = [0u8; 13];
+                loop {
+                    match rdr.read_exact(&mut hdr) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(format!("read {}: {e}", path.display())),
+                    }
+                    let ts = i64::from_le_bytes(hdr[0..8].try_into().unwrap());
+                    let g = hdr[8] != 0;
+                    let len = u32::from_le_bytes(hdr[9..13].try_into().unwrap()) as usize;
+                    let off = raw_buf.len();
+                    raw_buf.resize(off + len, 0);
+                    rdr.read_exact(&mut raw_buf[off..off + len])
+                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    meta.push((ts, g, off, len));
+                }
+                let _ = fs::remove_file(&path);
+                meta.sort_by_key(|&(ts, g, _, _)| (ts, g));
+                for (ts, _, off, len) in meta {
+                    sink.push(ts, &raw_buf[off..off + len])?;
+                }
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        res?;
+    }
+    let (summaries, _, _, used_shard_ms) = sink.finish_shards()?;
+    Ok((summaries, all_entities.len() as u64, used_shard_ms))
 }
 
 pub fn row_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -414,6 +636,22 @@ fn build_rows_chunked(
     chunk_rows: usize,
     bounds: SplitBounds,
 ) -> Result<(ProjectSpec, BuiltTape, OverlayStats), String> {
+    let (sink, n_dup, n_entities, stats) =
+        stream_jsonl_into_sink(spec, rows, overlays, dir, chunk_rows, bounds, None, false)?;
+    Ok((spec.clone(), sink.finish(spec, n_dup, n_entities)?, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_jsonl_into_sink(
+    spec: &ProjectSpec,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    dir: &Path,
+    chunk_rows: usize,
+    bounds: SplitBounds,
+    shard_ms_override: Option<i64>,
+    zst: bool,
+) -> Result<(TapeSink, u64, u64, OverlayStats), String> {
     bounds.validate()?;
     let RowFiles { fmt, base, ov, all } = prep_files(spec, rows, overlays)?;
     spec.validate().map_err(|e| e.to_string())?;
@@ -423,7 +661,23 @@ fn build_rows_chunked(
     if first > last && !strict {
         return Err("no events".into());
     }
-    let mut sink = TapeSink::open_with_bounds(dir, first.min(last), last.max(first), bounds)?;
+    let mut sink = if let Some(sms) = shard_ms_override {
+        if zst {
+            TapeSink::open_zst(dir, sms, MAX_SHARD_BYTES, MAX_SHARD_RECORDS, bounds)?
+        } else {
+            TapeSink::open_with_bounds(dir, first.min(last), last.max(first), bounds)?
+        }
+    } else if zst {
+        TapeSink::open_zst(
+            dir,
+            choose_shard_ms(first.min(last), last.max(first)),
+            MAX_SHARD_BYTES,
+            MAX_SHARD_RECORDS,
+            bounds,
+        )?
+    } else {
+        TapeSink::open_with_bounds(dir, first.min(last), last.max(first), bounds)?
+    };
     let (mut entities, mut n_dup, mut stats) = (HashSet::new(), 0u64, OverlayStats::default());
     let obs_dim = spec.events.obs_dim as usize;
     let mut run_part = |ov_src: &mut dyn FnMut(LineFn<'_>) -> Result<(), String>,
@@ -523,11 +777,7 @@ fn build_rows_chunked(
     if entities.is_empty() {
         return Err("no events".into());
     }
-    Ok((
-        spec.clone(),
-        sink.finish(spec, n_dup, entities.len() as u64)?,
-        stats,
-    ))
+    Ok((sink, n_dup, entities.len() as u64, stats))
 }
 
 pub fn load_rows(
@@ -592,7 +842,22 @@ pub fn build_rows_local_with_bounds(
     dir: &Path,
     bounds: SplitBounds,
 ) -> Result<(ProjectSpec, BuiltTape, OverlayStats), String> {
-    build_rows_chunked(spec, rows, overlays, dir, CHUNK_ROWS, bounds)
+    match collect_inputs(rows)? {
+        InputKind::Jsonl => build_rows_chunked(spec, rows, overlays, dir, CHUNK_ROWS, bounds),
+        InputKind::Wt02(wt02_files) => {
+            if !overlays.is_empty() {
+                return Err(
+                    "--overlay is only supported for JSONL inputs, not .wt02 shards".into(),
+                );
+            }
+            let (shards, n_entities, shard_ms) =
+                build_wt02_inputs(spec, &wt02_files, dir, bounds, None, false)?;
+            let tape = BuiltTape::assemble_from_shards(
+                spec, dir, shards, None, bounds, shard_ms, 0, n_entities,
+            )?;
+            Ok((spec.clone(), tape, OverlayStats::default()))
+        }
+    }
 }
 
 pub fn sync_rows(spec: &ProjectSpec, rows: &[PathBuf]) -> Result<Synced, String> {
@@ -616,6 +881,72 @@ pub fn sync_rows_with_bounds(
     let dir = crate::project::tape_dir(&spec.project, &spec.model);
     let (spec, tape, stats) = build_rows_local_with_bounds(spec, rows, overlays, &dir, bounds)?;
     Ok((crate::project::publish_tape(spec, tape)?, stats))
+}
+
+pub fn sync_rows_with_options(
+    spec: &ProjectSpec,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    bounds: SplitBounds,
+    append: bool,
+) -> Result<(Synced, OverlayStats, AppendStats), String> {
+    if !append {
+        let (s, ov) = sync_rows_with_bounds(spec, rows, overlays, bounds)?;
+        return Ok((s, ov, AppendStats::default()));
+    }
+    bounds.validate()?;
+    let (transport, control) = crate::project::open_transport_and_control()?;
+    let r2_name = format!("{}-{}", spec.project, spec.model).to_ascii_lowercase();
+    let prev_bytes = transport
+        .get_object(&r2_name, "manifest.json", false)?
+        .ok_or_else(|| {
+            format!("--append requires an existing dataset manifest at r2://{r2_name}/manifest.json; run a full sync first")
+        })?;
+    let prev_manifest: DatasetManifest = serde_json::from_slice(&prev_bytes)
+        .map_err(|e| format!("parse existing manifest.json: {e}"))?;
+    let eff_bounds = SplitBounds {
+        val_from_ms: bounds.val_from_ms.or(prev_manifest.val_from_ms),
+        lockbox_from_ms: bounds.lockbox_from_ms.or(prev_manifest.lockbox_from_ms),
+    };
+    eff_bounds.validate()?;
+    let shard_ms = prev_manifest.shard_ms.unwrap_or(DAY_MS);
+    let dir = crate::project::tape_dir(&spec.project, &spec.model).join("append");
+    let (new_shards, new_entities, ov_stats) = match collect_inputs(rows)? {
+        InputKind::Jsonl => {
+            let (sink, _, n_ent, stats) = stream_jsonl_into_sink(
+                spec,
+                rows,
+                overlays,
+                &dir,
+                CHUNK_ROWS,
+                eff_bounds,
+                Some(shard_ms),
+                true,
+            )?;
+            let (shards, _, _, _) = sink.finish_shards()?;
+            (shards, n_ent, stats)
+        }
+        InputKind::Wt02(wt02_files) => {
+            if !overlays.is_empty() {
+                return Err(
+                    "--overlay is only supported for JSONL inputs, not .wt02 shards".into(),
+                );
+            }
+            let (shards, n_ent, _) =
+                build_wt02_inputs(spec, &wt02_files, &dir, eff_bounds, Some(shard_ms), true)?;
+            (shards, n_ent, OverlayStats::default())
+        }
+    };
+    let (synced, app_stats) = crate::project::publish_append_tape(
+        &transport,
+        &control,
+        spec.clone(),
+        &prev_manifest,
+        new_shards,
+        new_entities,
+        bounds,
+    )?;
+    Ok((synced, ov_stats, app_stats))
 }
 
 pub fn sync_rows_with_stored_spec(
@@ -642,6 +973,18 @@ pub fn sync_rows_with_stored_spec_bounds(
     overlays: &[PathBuf],
     bounds: SplitBounds,
 ) -> Result<(Synced, OverlayStats), String> {
+    sync_rows_with_stored_spec_options(project, model, rows, overlays, bounds, false)
+        .map(|(s, ov, _)| (s, ov))
+}
+
+pub fn sync_rows_with_stored_spec_options(
+    project: &str,
+    model: &str,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    bounds: SplitBounds,
+    append: bool,
+) -> Result<(Synced, OverlayStats, AppendStats), String> {
     bounds.validate()?;
     let cfg = WattConfig::from_env(Some("watt-rl"))?;
     let spec = WattControlClient::new(&cfg)
@@ -655,7 +998,7 @@ pub fn sync_rows_with_stored_spec_bounds(
             spec.project, spec.model
         ));
     }
-    sync_rows_with_bounds(&spec, rows, overlays, bounds)
+    sync_rows_with_options(&spec, rows, overlays, bounds, append)
 }
 
 #[cfg(test)]
@@ -859,6 +1202,155 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("inline_ov.jsonl:16: missing `kind`"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wt02_inputs_fast_path_and_unsorted_reshard_match_jsonl() {
+        let spec = test_spec();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+        let dir = std::env::temp_dir().join(format!("watt_wt02_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let day = 86_400_000i64;
+
+        let jsonl_path = dir.join("rows.jsonl");
+        let zst_dir = dir.join("zst_in");
+        let unsorted_path = dir.join("unsorted.wt02");
+        let mut lines = String::new();
+        let mut writer = crate::tape_builder::TapeSyncWriter::open_daily(
+            &zst_dir,
+            &spec,
+            SplitBounds::default(),
+        )
+        .unwrap();
+        let mut raw_records = Vec::new();
+        let mut rec_buf = Vec::new();
+        for d in 100..115i64 {
+            for u in 0..4i64 {
+                let ts = d * day + u * 1_000;
+                let k = if u % 2 == 0 { "A" } else { "B" };
+                let u_name = format!("u{u}");
+                let ent = fnv1a_64(format!("user:{u_name}").as_bytes());
+                lines.push_str(&format!(
+                    r#"{{"kind":"{k}","ts_ms":{ts},"user":"{u_name}","x":{u}.0}}"#
+                ));
+                lines.push('\n');
+                let x_enc = (u as f32).ln_1p();
+                let ev = Ev {
+                    entity: ent,
+                    ts,
+                    kind: (u % 2) as u16,
+                    x: x_enc,
+                };
+                writer.push_event(&ev).unwrap();
+                crate::tape_builder::encode_wt02(
+                    sh,
+                    (false, ent, None, (u % 2) as u16, ts),
+                    &[x_enc],
+                    None,
+                    &[],
+                    &mut rec_buf,
+                )
+                .unwrap();
+                raw_records.push(rec_buf.clone());
+            }
+        }
+        fs::write(&jsonl_path, &lines).unwrap();
+        writer.finish_shards().unwrap();
+
+        // Write unsorted monolithic .wt02 (reverse chronological order).
+        raw_records.reverse();
+        let mut mono = Vec::new();
+        {
+            let mut sw = watt_rl_sdk::tape::Wt02ShardWriter::with_header(&mut mono, true).unwrap();
+            for r in &raw_records {
+                sw.write_raw_record(r).unwrap();
+            }
+            sw.flush().unwrap();
+        }
+        fs::write(&unsorted_path, &mono).unwrap();
+
+        let decode_all = |tape: &BuiltTape| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            for p in tape.train.iter().chain(&tape.val).chain(&tape.lockbox) {
+                crate::tape_builder::visit_wt02_file(p, |raw, _rec| {
+                    out.push(raw.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            out
+        };
+
+        let (_, t_jsonl, _) = build_rows_local_with_bounds(
+            &spec,
+            std::slice::from_ref(&jsonl_path),
+            &[],
+            &dir.join("out_jsonl"),
+            SplitBounds::default(),
+        )
+        .unwrap();
+        let (_, t_fast, _) = build_rows_local_with_bounds(
+            &spec,
+            std::slice::from_ref(&zst_dir),
+            &[],
+            &dir.join("out_fast"),
+            SplitBounds::default(),
+        )
+        .unwrap();
+        let (_, t_reshard, _) = build_rows_local_with_bounds(
+            &spec,
+            std::slice::from_ref(&unsorted_path),
+            &[],
+            &dir.join("out_reshard"),
+            SplitBounds::default(),
+        )
+        .unwrap();
+
+        for (label, t) in [("fast", &t_fast), ("reshard", &t_reshard)] {
+            assert_eq!(
+                (t.n_train, t.n_val, t.n_lockbox, t.val_from_ms, t.n_entities),
+                (
+                    t_jsonl.n_train,
+                    t_jsonl.n_val,
+                    t_jsonl.n_lockbox,
+                    t_jsonl.val_from_ms,
+                    t_jsonl.n_entities,
+                ),
+                "{label} mismatch"
+            );
+            assert_eq!(decode_all(t), decode_all(&t_jsonl), "{label} records");
+        }
+
+        // Fast-path reuses pre-sharded .wt02.zst inputs without re-writing them.
+        assert!(t_fast
+            .train
+            .iter()
+            .all(|p| p.starts_with(&zst_dir) && p.to_string_lossy().ends_with(".wt02.zst")));
+
+        // Mixing .jsonl and .wt02 fails loudly.
+        let mixed_err = build_rows_local_with_bounds(
+            &spec,
+            &[jsonl_path.clone(), unsorted_path.clone()],
+            &[],
+            &dir.join("out_mix"),
+            SplitBounds::default(),
+        )
+        .unwrap_err();
+        assert!(mixed_err.contains("cannot mix"), "{mixed_err}");
+
+        // --overlay on .wt02 fails loudly.
+        let ov_err = build_rows_local_with_bounds(
+            &spec,
+            std::slice::from_ref(&zst_dir),
+            std::slice::from_ref(&jsonl_path),
+            &dir.join("out_ov"),
+            SplitBounds::default(),
+        )
+        .unwrap_err();
+        assert!(ov_err.contains("--overlay is only supported"), "{ov_err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

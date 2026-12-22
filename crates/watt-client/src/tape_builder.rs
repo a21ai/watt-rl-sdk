@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 
 use watt_rl_sdk::event::Event;
@@ -11,9 +12,10 @@ use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::mind::tenant_id;
 use watt_rl_sdk::schema::spec::ProjectSpec;
 use watt_rl_sdk::tape::{
-    record_flags, RecordKind, TapeRecordBuilder, Wt02ShardWriter, WT02_SHARD_HEADER_BYTES,
+    record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardWriter,
+    WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
-use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, WIRE_SCHEMA_VERSION};
+use watt_rl_sdk::wire::{ArtifactKind, ArtifactRef, DatasetEvent, WIRE_SCHEMA_VERSION};
 use watt_rl_sdk::MAX_REF_SLOTS;
 
 use crate::auth::{now_ms, sha256_hex};
@@ -33,7 +35,16 @@ pub const MAX_SHARD_RECORDS: u64 = 1_000_000;
 const ZSTD_LEVEL: i32 = 1;
 const MIN_SHARDS: i64 = 12;
 const MAX_TIME_BUCKETS: i64 = 365;
-const DAY_MS: i64 = 86_400_000;
+pub const DAY_MS: i64 = 86_400_000;
+
+/// Metadata for a single on-disk `.wt02` or `.wt02.zst` shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSummary {
+    pub path: PathBuf,
+    pub n_records: u64,
+    pub first_ts_ms: i64,
+    pub last_ts_ms: i64,
+}
 
 fn compress_shard_to_vec(path: &Path) -> Result<Vec<u8>, String> {
     let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -93,6 +104,9 @@ pub struct BuiltTape {
     pub n_val: u64,
     pub n_lockbox: u64,
     pub val_from_ms: i64,
+    pub lockbox_from_ms: i64,
+    pub shard_ms: i64,
+    pub shard_stats: Vec<ShardSummary>,
     pub n_duplicates: u64,
     pub n_entities: u64,
     pub obs_dim: usize,
@@ -122,7 +136,7 @@ impl SplitBounds {
     }
 
     #[inline]
-    fn region(self, ts: i64) -> u8 {
+    pub(crate) fn region(self, ts: i64) -> u8 {
         if self.lockbox_from_ms.is_some_and(|l| ts >= l) {
             2
         } else if self.val_from_ms.is_some_and(|v| ts >= v) {
@@ -133,23 +147,41 @@ impl SplitBounds {
     }
 }
 
+enum ShardStream {
+    Raw(Wt02ShardWriter<BufWriter<fs::File>>),
+    Zst(Wt02ShardWriter<zstd::stream::write::Encoder<'static, BufWriter<fs::File>>>),
+}
+
+impl ShardStream {
+    fn write_raw_record(&mut self, rec: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Raw(w) => w.write_raw_record(rec),
+            Self::Zst(w) => w.write_raw_record(rec),
+        }
+        .map_err(|e| format!("append record: {e}"))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        match self {
+            Self::Raw(mut w) => w.flush().map_err(|e| format!("flush: {e}")),
+            Self::Zst(w) => {
+                let enc = w.finish().map_err(|e| format!("flush wt02: {e}"))?;
+                let mut inner = enc.finish().map_err(|e| format!("finish zstd: {e}"))?;
+                std::io::Write::flush(&mut inner).map_err(|e| format!("flush zstd: {e}"))
+            }
+        }
+    }
+}
+
 struct ShardInfo {
     bucket: i64,
     part: u32,
-    region: u8,
     count: u64,
     first_ts: i64,
     last_ts: i64,
 }
 
-type ActiveShard = (
-    i64,
-    u32,
-    u8,
-    u64,
-    u64,
-    Wt02ShardWriter<std::io::BufWriter<fs::File>>,
-);
+type ActiveShard = (i64, u32, u8, u64, u64, ShardStream);
 
 pub(crate) struct TapeSink {
     dir: PathBuf,
@@ -157,6 +189,7 @@ pub(crate) struct TapeSink {
     max_bytes: u64,
     max_recs: u64,
     bounds: SplitBounds,
+    zst: bool,
     writer: Option<ActiveShard>,
     shards: Vec<ShardInfo>,
     first: i64,
@@ -175,7 +208,14 @@ impl TapeSink {
         last: i64,
         bounds: SplitBounds,
     ) -> Result<Self, String> {
-        Self::open_capped_with_bounds(dir, first, last, MAX_SHARD_BYTES, MAX_SHARD_RECORDS, bounds)
+        Self::open_inner(
+            dir,
+            choose_shard_ms(first, last),
+            MAX_SHARD_BYTES,
+            MAX_SHARD_RECORDS,
+            bounds,
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -186,25 +226,38 @@ impl TapeSink {
         max_bytes: u64,
         max_recs: u64,
     ) -> Result<Self, String> {
-        Self::open_capped_with_bounds(
+        Self::open_inner(
             dir,
-            first,
-            last,
+            choose_shard_ms(first, last),
             max_bytes,
             max_recs,
             SplitBounds::default(),
+            false,
         )
     }
 
-    pub(crate) fn open_capped_with_bounds(
+    pub(crate) fn open_zst(
         dir: &Path,
-        first: i64,
-        last: i64,
+        shard_ms: i64,
         max_bytes: u64,
         max_recs: u64,
         bounds: SplitBounds,
     ) -> Result<Self, String> {
+        Self::open_inner(dir, shard_ms, max_bytes, max_recs, bounds, true)
+    }
+
+    fn open_inner(
+        dir: &Path,
+        shard_ms: i64,
+        max_bytes: u64,
+        max_recs: u64,
+        bounds: SplitBounds,
+        zst: bool,
+    ) -> Result<Self, String> {
         bounds.validate()?;
+        if shard_ms <= 0 {
+            return Err(format!("shard_ms must be > 0, got {shard_ms}"));
+        }
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         for e in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
@@ -215,13 +268,13 @@ impl TapeSink {
                 fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
             }
         }
-        let shard_ms = choose_shard_ms(first, last);
         Ok(Self {
             dir: dir.to_path_buf(),
             shard_ms,
             max_bytes,
             max_recs,
             bounds,
+            zst,
             writer: None,
             shards: Vec::new(),
             first: i64::MAX,
@@ -231,10 +284,11 @@ impl TapeSink {
 
     fn path_of(&self, b: i64, part: u32) -> PathBuf {
         let ts = b * self.shard_ms;
+        let ext = if self.zst { "wt02.zst" } else { "wt02" };
         if part == 0 {
-            self.dir.join(format!("{ts:015}.wt02"))
+            self.dir.join(format!("{ts:015}.{ext}"))
         } else {
-            self.dir.join(format!("{ts:015}_{part:04}.wt02"))
+            self.dir.join(format!("{ts:015}_{part:04}.{ext}"))
         }
     }
 
@@ -259,27 +313,39 @@ impl TapeSink {
             _ => Some(0),
         };
         if let Some(part) = next {
-            if let Some((_, _, _, _, _, mut w)) = self.writer.take() {
-                w.flush().map_err(|e| format!("flush: {e}"))?;
+            if let Some((_, _, _, _, _, w)) = self.writer.take() {
+                w.finish()?;
             }
             let f = fs::File::create(self.path_of(bucket, part))
                 .map_err(|e| format!("create shard: {e}"))?;
-            let w =
-                Wt02ShardWriter::with_header(std::io::BufWriter::with_capacity(256 << 10, f), true)
-                    .map_err(|e| e.to_string())?;
-            self.writer = Some((bucket, part, region, 0, WT02_SHARD_HEADER_BYTES as u64, w));
-            self.shards.push(ShardInfo {
+            let bw = BufWriter::with_capacity(256 << 10, f);
+            let stream = if self.zst {
+                let enc = zstd::stream::write::Encoder::new(bw, ZSTD_LEVEL)
+                    .map_err(|e| format!("zstd encoder: {e}"))?;
+                ShardStream::Zst(
+                    Wt02ShardWriter::with_header(enc, true).map_err(|e| e.to_string())?,
+                )
+            } else {
+                ShardStream::Raw(Wt02ShardWriter::with_header(bw, true).map_err(|e| e.to_string())?)
+            };
+            self.writer = Some((
                 bucket,
                 part,
                 region,
+                0,
+                WT02_SHARD_HEADER_BYTES as u64,
+                stream,
+            ));
+            self.shards.push(ShardInfo {
+                bucket,
+                part,
                 count: 0,
                 first_ts: ts,
                 last_ts: ts,
             });
         }
         let &mut (_, _, _, ref mut recs, ref mut bytes, ref mut w) = self.writer.as_mut().unwrap();
-        w.write_raw_record(rec)
-            .map_err(|e| format!("append record: {e}"))?;
+        w.write_raw_record(rec)?;
         *recs += 1;
         *bytes += frame;
         let cur = self.shards.last_mut().unwrap();
@@ -289,147 +355,308 @@ impl TapeSink {
         Ok(())
     }
 
+    pub(crate) fn finish_shards(mut self) -> Result<(Vec<ShardSummary>, i64, i64, i64), String> {
+        if let Some((_, _, _, _, _, w)) = self.writer.take() {
+            w.finish()?;
+        }
+        let summaries = self
+            .shards
+            .iter()
+            .map(|s| ShardSummary {
+                path: self.path_of(s.bucket, s.part),
+                n_records: s.count,
+                first_ts_ms: s.first_ts,
+                last_ts_ms: s.last_ts,
+            })
+            .collect();
+        Ok((summaries, self.first, self.last, self.shard_ms))
+    }
+
     pub(crate) fn finish(
         mut self,
         spec: &ProjectSpec,
         n_dup: u64,
         n_entities: u64,
     ) -> Result<BuiltTape, String> {
-        if let Some((_, _, _, _, _, mut w)) = self.writer.take() {
-            w.flush().map_err(|e| format!("flush: {e}"))?;
+        if let Some((_, _, _, _, _, w)) = self.writer.take() {
+            w.finish()?;
         }
-        let counts: Vec<u64> = self.shards.iter().map(|s| s.count).collect();
-        let boundary_ms = |s: &ShardInfo| {
-            if s.part == 0 {
-                s.bucket * self.shard_ms
-            } else {
-                s.first_ts
-            }
-        };
-        let (t_end, v_end, val_from_ms, lb_from, val_src, lb_src) = match (
-            self.bounds.val_from_ms,
-            self.bounds.lockbox_from_ms,
-        ) {
-            (Some(v), Some(l)) => {
-                let t_end = self.shards.partition_point(|s| s.region < 1);
-                let v_end = self.shards.partition_point(|s| s.region < 2);
-                if t_end == 0 {
-                    return Err(format!(
-                        "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={})",
-                        self.first
-                    ));
+        let summaries: Vec<ShardSummary> = self
+            .shards
+            .iter()
+            .map(|s| ShardSummary {
+                path: self.path_of(s.bucket, s.part),
+                n_records: s.count,
+                first_ts_ms: s.first_ts,
+                last_ts_ms: s.last_ts,
+            })
+            .collect();
+        let boundary_ts: Vec<i64> = self
+            .shards
+            .iter()
+            .map(|s| {
+                if s.part == 0 {
+                    s.bucket * self.shard_ms
+                } else {
+                    s.first_ts
                 }
-                if v_end <= t_end {
-                    return Err(format!(
-                        "explicit split val_from_ms={v}..lockbox_from_ms={l} leaves empty val split"
-                    ));
-                }
-                if v_end >= self.shards.len() {
-                    return Err(format!(
-                        "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={})",
-                        self.last
-                    ));
-                }
-                (t_end, v_end, v, l, "explicit", "explicit")
-            }
-            (Some(v), None) => {
-                let t_end = self.shards.partition_point(|s| s.region < 1);
-                if t_end == 0 {
-                    return Err(format!(
-                        "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={})",
-                        self.first
-                    ));
-                }
-                let tail = &counts[t_end..];
-                if tail.len() < 2 {
-                    return Err(format!(
-                        "explicit split val_from_ms={v} leaves {} shard(s) after val_from_ms: need at least 2 (val, lockbox)",
-                        tail.len()
-                    ));
-                }
-                let lb_share = LOCKBOX_FRACTION / (VAL_FRACTION + LOCKBOX_FRACTION);
-                let v_rel = split_one_by_quantile(tail, 1.0 - lb_share);
-                let v_end = t_end + v_rel;
-                (
-                    t_end,
-                    v_end,
-                    v,
-                    boundary_ms(&self.shards[v_end]),
-                    "explicit",
-                    "fraction",
-                )
-            }
-            (None, Some(l)) => {
-                let v_end = self.shards.partition_point(|s| s.region < 2);
-                if v_end >= self.shards.len() {
-                    return Err(format!(
-                        "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={})",
-                        self.last
-                    ));
-                }
-                let head = &counts[..v_end];
-                if head.len() < 2 {
-                    return Err(format!(
-                        "explicit split lockbox_from_ms={l} leaves {} shard(s) before lockbox_from_ms: need at least 2 (train, val)",
-                        head.len()
-                    ));
-                }
-                let val_share = VAL_FRACTION / (1.0 - LOCKBOX_FRACTION);
-                let t_end = split_one_by_quantile(head, 1.0 - val_share);
-                (
-                    t_end,
-                    v_end,
-                    boundary_ms(&self.shards[t_end]),
-                    l,
-                    "fraction",
-                    "explicit",
-                )
-            }
-            (None, None) => {
-                let Some((t_end, v_end)) =
-                    split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION)
-                else {
-                    return Err(format!(
-                        "{} shard(s) of events: need at least 3 (train, val, lockbox)",
-                        self.shards.len()
-                    ));
-                };
-                (
-                    t_end,
-                    v_end,
-                    boundary_ms(&self.shards[t_end]),
-                    boundary_ms(&self.shards[v_end]),
-                    "fraction",
-                    "fraction",
-                )
-            }
-        };
-        let (train_s, rest) = self.shards.split_at(t_end);
-        let (val_s, lb_s) = rest.split_at(v_end - t_end);
-        let paths = |xs: &[ShardInfo]| -> Vec<PathBuf> {
-            xs.iter().map(|s| self.path_of(s.bucket, s.part)).collect()
-        };
-        let sum = |xs: &[ShardInfo]| -> u64 { xs.iter().map(|s| s.count).sum() };
-        Ok(BuiltTape {
-            project: spec.project.clone(),
-            model: spec.model.clone(),
-            dir: self.dir.clone(),
-            train: paths(train_s),
-            val: paths(val_s),
-            lockbox: paths(lb_s),
-            n_train: sum(train_s),
-            n_val: sum(val_s),
-            n_lockbox: sum(lb_s),
-            val_from_ms,
-            n_duplicates: n_dup,
+            })
+            .collect();
+        BuiltTape::assemble_from_shards(
+            spec,
+            &self.dir,
+            summaries,
+            Some(&boundary_ts),
+            self.bounds,
+            self.shard_ms,
+            n_dup,
             n_entities,
-            obs_dim: spec.events.obs_dim as usize,
-            emb_dim: spec.events.emb_dim as usize,
-            first_ts_ms: self.first,
-            last_ts_ms: self.last,
-            split_note: format!("lockbox_from={lb_from}:{lb_src}|val_from={val_from_ms}:{val_src}"),
+        )
+    }
+}
+
+/// Streaming zero-JSONL writer that encodes [`Event`]s (or raw `WT02` records) directly into
+/// capped (`<= 64 MiB` / `<= 1M` rows), chronologically sharded `.wt02.zst` files with `O(1)` RAM.
+pub struct TapeSyncWriter {
+    spec: ProjectSpec,
+    schema_hash: u64,
+    sink: TapeSink,
+    slot: Vec<f32>,
+    rec: Vec<u8>,
+    entities: HashSet<u32>,
+    n_records: u64,
+    last_ts: Option<i64>,
+}
+
+impl TapeSyncWriter {
+    /// Open a streaming `.wt02.zst` writer with explicit `shard_ms` bucket width (e.g. [`DAY_MS`]).
+    pub fn open(
+        dir: &Path,
+        spec: &ProjectSpec,
+        shard_ms: i64,
+        bounds: SplitBounds,
+    ) -> Result<Self, String> {
+        Self::open_capped(
+            dir,
+            spec,
+            shard_ms,
+            MAX_SHARD_BYTES,
+            MAX_SHARD_RECORDS,
+            bounds,
+        )
+    }
+
+    /// Convenience constructor using daily ([`DAY_MS`]) buckets.
+    pub fn open_daily(dir: &Path, spec: &ProjectSpec, bounds: SplitBounds) -> Result<Self, String> {
+        Self::open(dir, spec, DAY_MS, bounds)
+    }
+
+    pub fn open_capped(
+        dir: &Path,
+        spec: &ProjectSpec,
+        shard_ms: i64,
+        max_bytes: u64,
+        max_recs: u64,
+        bounds: SplitBounds,
+    ) -> Result<Self, String> {
+        spec.validate().map_err(|e| e.to_string())?;
+        let schema_hash = u64::from_str_radix(&spec.events.schema_hash, 16)
+            .map_err(|e| format!("invalid schema_hash `{}`: {e}", spec.events.schema_hash))?;
+        let sink = TapeSink::open_zst(dir, shard_ms, max_bytes, max_recs, bounds)?;
+        let obs_dim = spec.events.obs_dim as usize;
+        let emb_dim = spec.events.emb_dim as usize;
+        Ok(Self {
+            spec: spec.clone(),
+            schema_hash,
+            sink,
+            slot: vec![0.0f32; obs_dim],
+            rec: Vec::with_capacity(64 + obs_dim * 4 + emb_dim),
+            entities: HashSet::new(),
+            n_records: 0,
+            last_ts: None,
         })
     }
+
+    /// Encode and stream one event in chronological order (`ts_ms >= previous ts_ms`).
+    pub fn push_event<E: Event>(&mut self, ev: &E) -> Result<(), String> {
+        let ts = ev.ts_ms();
+        if let Some(prev) = self.last_ts {
+            if ts < prev {
+                return Err(format!(
+                    "TapeSyncWriter requires chronological order: ts_ms {ts} < previous {prev}"
+                ));
+            }
+        }
+        self.last_ts = Some(ts);
+        self.slot.fill(0.0);
+        ev.encode(&mut self.slot);
+        let is_global = ev.global();
+        let entity = if is_global { 0 } else { ev.entity() };
+        if !is_global {
+            self.entities.insert(tenant_id(entity));
+        }
+        let mut ref_buf = [(0u8, 0u32); MAX_REF_SLOTS];
+        let ref_n = sparse_refs_of(ev.refs(), &mut ref_buf);
+        let head = (is_global, entity, ev.group(), ev.kind(), ts);
+        encode_wt02(
+            self.schema_hash,
+            head,
+            &self.slot,
+            ev.text(),
+            &ref_buf[..ref_n],
+            &mut self.rec,
+        )?;
+        self.sink.push(ts, &self.rec)?;
+        self.n_records += 1;
+        Ok(())
+    }
+
+    /// Stream an already-encoded `WT02` record in chronological order.
+    pub fn push_raw_record(
+        &mut self,
+        ts_ms: i64,
+        tenant: u32,
+        global: bool,
+        wt02_bytes: &[u8],
+    ) -> Result<(), String> {
+        if let Some(prev) = self.last_ts {
+            if ts_ms < prev {
+                return Err(format!(
+                    "TapeSyncWriter requires chronological order: ts_ms {ts_ms} < previous {prev}"
+                ));
+            }
+        }
+        self.last_ts = Some(ts_ms);
+        if !global {
+            self.entities.insert(tenant);
+        }
+        self.sink.push(ts_ms, wt02_bytes)?;
+        self.n_records += 1;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn n_records(&self) -> u64 {
+        self.n_records
+    }
+
+    /// Finish all `.wt02.zst` shards and split into a full [`BuiltTape`] (`train`/`val`/`lockbox`).
+    pub fn finish(self) -> Result<BuiltTape, String> {
+        if self.n_records == 0 {
+            return Err("no events".into());
+        }
+        self.sink.finish(&self.spec, 0, self.entities.len() as u64)
+    }
+
+    /// Finish all `.wt02.zst` shards without requiring 3 splits (for incremental `--append` syncs).
+    pub fn finish_shards(self) -> Result<Vec<ShardSummary>, String> {
+        if self.n_records == 0 {
+            return Err("no events".into());
+        }
+        Ok(self.sink.finish_shards()?.0)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScannedBinaryShard {
+    pub summary: ShardSummary,
+    pub is_sorted: bool,
+    pub entities: HashSet<u32>,
+}
+
+/// Stream-visit every raw `WT02` record in a `.wt02` or `.wt02.zst` shard with constant RAM.
+pub(crate) fn visit_wt02_file(
+    path: &Path,
+    mut on_record: impl FnMut(&[u8], TapeRecordRef<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let is_zst = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with(".zst"));
+    let mut reader: Box<dyn Read> = if is_zst {
+        Box::new(
+            zstd::stream::read::Decoder::new(BufReader::with_capacity(256 << 10, f))
+                .map_err(|e| format!("zstd open {}: {e}", path.display()))?,
+        )
+    } else {
+        Box::new(BufReader::with_capacity(256 << 10, f))
+    };
+    let mut hdr = [0u8; WT02_SHARD_HEADER_BYTES];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("read header {}: {e}", path.display()))?;
+    if hdr[0..4] != WT02_SHARD_MAGIC {
+        return Err(format!("{}: missing WTS1 shard magic", path.display()));
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    if ver != 1 {
+        return Err(format!(
+            "{}: unsupported WTS1 shard version {ver}",
+            path.display()
+        ));
+    }
+    let mut len_buf = [0u8; 4];
+    let mut rec_buf = Vec::with_capacity(1024);
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("read frame length {}: {e}", path.display())),
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        rec_buf.resize(len, 0);
+        reader
+            .read_exact(&mut rec_buf)
+            .map_err(|e| format!("read frame {}: {e}", path.display()))?;
+        let rec = TapeRecordRef::decode(&rec_buf)
+            .map_err(|e| format!("decode record in {}: {e}", path.display()))?;
+        on_record(&rec_buf, rec)?;
+    }
+    Ok(())
+}
+
+/// Scan a `.wt02` / `.wt02.zst` file in streaming mode, verifying `schema_hash` and collecting
+/// exact record count, timestamp bounds, sortedness, and unique entity set.
+pub(crate) fn scan_wt02_file(path: &Path, expected_sh: u64) -> Result<ScannedBinaryShard, String> {
+    let mut n_records = 0u64;
+    let mut first_ts = i64::MAX;
+    let mut last_ts = i64::MIN;
+    let mut prev_ts: Option<i64> = None;
+    let mut is_sorted = true;
+    let mut entities = HashSet::new();
+    visit_wt02_file(path, |_, rec| {
+        let sh = rec.schema_hash();
+        if sh != 0 && sh != expected_sh {
+            return Err(format!(
+                "{}: record schema_hash {sh:016x} != spec {expected_sh:016x}",
+                path.display()
+            ));
+        }
+        if let Some(p) = prev_ts {
+            if rec.ts_ms < p {
+                is_sorted = false;
+            }
+        }
+        prev_ts = Some(rec.ts_ms);
+        first_ts = first_ts.min(rec.ts_ms);
+        last_ts = last_ts.max(rec.ts_ms);
+        if !rec.is_global() {
+            entities.insert(rec.tenant_id);
+        }
+        n_records += 1;
+        Ok(())
+    })?;
+    Ok(ScannedBinaryShard {
+        summary: ShardSummary {
+            path: path.to_path_buf(),
+            n_records,
+            first_ts_ms: first_ts,
+            last_ts_ms: last_ts,
+        },
+        is_sorted,
+        entities,
+    })
 }
 
 pub(crate) fn sparse_refs_of(refs: &[Option<u64>], out: &mut [(u8, u32); MAX_REF_SLOTS]) -> usize {
@@ -603,6 +830,142 @@ impl BuiltTape {
         Ok((spec, tape))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble_from_shards(
+        spec: &ProjectSpec,
+        dir: &Path,
+        shards: Vec<ShardSummary>,
+        boundary_ts: Option<&[i64]>,
+        bounds: SplitBounds,
+        shard_ms: i64,
+        n_dup: u64,
+        n_entities: u64,
+    ) -> Result<Self, String> {
+        bounds.validate()?;
+        if shards.is_empty() {
+            return Err("no events".into());
+        }
+        let first = shards.iter().map(|s| s.first_ts_ms).min().unwrap();
+        let last = shards.iter().map(|s| s.last_ts_ms).max().unwrap();
+        let counts: Vec<u64> = shards.iter().map(|s| s.n_records).collect();
+        let regions: Vec<u8> = shards
+            .iter()
+            .map(|s| bounds.region(s.first_ts_ms))
+            .collect();
+        let b_at = |idx: usize| -> i64 {
+            boundary_ts
+                .and_then(|b| b.get(idx).copied())
+                .unwrap_or_else(|| shards[idx].first_ts_ms)
+        };
+        let (t_end, v_end, val_from_ms, lb_from, val_src, lb_src) = match (
+            bounds.val_from_ms,
+            bounds.lockbox_from_ms,
+        ) {
+            (Some(v), Some(l)) => {
+                let t_end = regions.partition_point(|&r| r < 1);
+                let v_end = regions.partition_point(|&r| r < 2);
+                if t_end == 0 {
+                    return Err(format!(
+                            "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={first})"
+                        ));
+                }
+                if v_end <= t_end {
+                    return Err(format!(
+                            "explicit split val_from_ms={v}..lockbox_from_ms={l} leaves empty val split"
+                        ));
+                }
+                if v_end >= shards.len() {
+                    return Err(format!(
+                            "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={last})"
+                        ));
+                }
+                (t_end, v_end, v, l, "explicit", "explicit")
+            }
+            (Some(v), None) => {
+                let t_end = regions.partition_point(|&r| r < 1);
+                if t_end == 0 {
+                    return Err(format!(
+                            "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={first})"
+                        ));
+                }
+                let tail = &counts[t_end..];
+                if tail.len() < 2 {
+                    return Err(format!(
+                            "explicit split val_from_ms={v} leaves {} shard(s) after val_from_ms: need at least 2 (val, lockbox)",
+                            tail.len()
+                        ));
+                }
+                let lb_share = LOCKBOX_FRACTION / (VAL_FRACTION + LOCKBOX_FRACTION);
+                let v_rel = split_one_by_quantile(tail, 1.0 - lb_share);
+                let v_end = t_end + v_rel;
+                (t_end, v_end, v, b_at(v_end), "explicit", "fraction")
+            }
+            (None, Some(l)) => {
+                let v_end = regions.partition_point(|&r| r < 2);
+                if v_end >= shards.len() {
+                    return Err(format!(
+                            "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={last})"
+                        ));
+                }
+                let head = &counts[..v_end];
+                if head.len() < 2 {
+                    return Err(format!(
+                            "explicit split lockbox_from_ms={l} leaves {} shard(s) before lockbox_from_ms: need at least 2 (train, val)",
+                            head.len()
+                        ));
+                }
+                let val_share = VAL_FRACTION / (1.0 - LOCKBOX_FRACTION);
+                let t_end = split_one_by_quantile(head, 1.0 - val_share);
+                (t_end, v_end, b_at(t_end), l, "fraction", "explicit")
+            }
+            (None, None) => {
+                let Some((t_end, v_end)) =
+                    split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION)
+                else {
+                    return Err(format!(
+                        "{} shard(s) of events: need at least 3 (train, val, lockbox)",
+                        shards.len()
+                    ));
+                };
+                (
+                    t_end,
+                    v_end,
+                    b_at(t_end),
+                    b_at(v_end),
+                    "fraction",
+                    "fraction",
+                )
+            }
+        };
+        let (train_s, rest) = shards.split_at(t_end);
+        let (val_s, lb_s) = rest.split_at(v_end - t_end);
+        let paths =
+            |xs: &[ShardSummary]| -> Vec<PathBuf> { xs.iter().map(|s| s.path.clone()).collect() };
+        let sum = |xs: &[ShardSummary]| -> u64 { xs.iter().map(|s| s.n_records).sum() };
+        Ok(Self {
+            project: spec.project.clone(),
+            model: spec.model.clone(),
+            dir: dir.to_path_buf(),
+            train: paths(train_s),
+            val: paths(val_s),
+            lockbox: paths(lb_s),
+            n_train: sum(train_s),
+            n_val: sum(val_s),
+            n_lockbox: sum(lb_s),
+            val_from_ms,
+            lockbox_from_ms: lb_from,
+            shard_ms,
+            shard_stats: shards,
+            n_duplicates: n_dup,
+            n_entities,
+            obs_dim: spec.events.obs_dim as usize,
+            emb_dim: spec.events.emb_dim as usize,
+            first_ts_ms: first,
+            last_ts_ms: last,
+            split_note: format!("lockbox_from={lb_from}:{lb_src}|val_from={val_from_ms}:{val_src}"),
+        })
+    }
+
     pub fn publish(
         &self,
         store: &ContentStore,
@@ -644,109 +1007,30 @@ impl BuiltTape {
                     .collect()
             })
             .unwrap_or_default();
+        let stats_by_path: HashMap<&Path, &ShardSummary> = self
+            .shard_stats
+            .iter()
+            .map(|s| (s.path.as_path(), s))
+            .collect();
         let upload_paths: Vec<&PathBuf> = self.train.iter().chain(&self.val).collect();
-        let mut shards = match transport {
-            WattTransport::Direct(store) => map_parallel(&upload_paths, "upload", |p| {
-                let raw_name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
-                let (name, bytes) = if raw_name.ends_with(".zst") {
-                    (
-                        raw_name.to_string(),
-                        fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
-                    )
-                } else {
-                    (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
-                };
-                DatasetCache::validate_shard_name(&name)?;
-                let (r2_key, sha256, len) = (
-                    format!("{r2_name}/{name}"),
-                    sha256_hex(&bytes),
-                    bytes.len() as u64,
-                );
-                let prev_match = prev
-                    .get(&r2_key)
-                    .is_some_and(|(s, l)| *s == sha256 && *l == len);
-                if !prev_match || !store.has_object(&r2_key, len) {
-                    store.put_object(&r2_key, &bytes)?;
-                }
-                Ok(DatasetShard {
-                    name,
-                    sha256,
-                    bytes: len,
-                    r2_key,
-                })
-            })?,
-            WattTransport::Presigned(cfg) => {
-                // Compress & hash in parallel; drop bytes immediately for unchanged shards that
-                // already match live `manifest.json` (`prev_match`), then batch-presign the rest
-                // in 1 HTTP call per 100 shards before 16-way parallel R2 PUTs.
-                let prepared: Vec<(DatasetShard, Option<Vec<u8>>)> =
-                    map_parallel(&upload_paths, "compress", |p| {
-                        let raw_name = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                format!("shard path {} has no UTF-8 file name", p.display())
-                            })?;
-                        let (name, bytes) = if raw_name.ends_with(".zst") {
-                            (
-                                raw_name.to_string(),
-                                fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
-                            )
-                        } else {
-                            (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
-                        };
-                        DatasetCache::validate_shard_name(&name)?;
-                        let (r2_key, sha256, len) = (
-                            format!("{r2_name}/{name}"),
-                            sha256_hex(&bytes),
-                            bytes.len() as u64,
-                        );
-                        let prev_match = prev
-                            .get(&r2_key)
-                            .is_some_and(|(s, l)| *s == sha256 && *l == len);
-                        let shard = DatasetShard {
-                            name,
-                            sha256,
-                            bytes: len,
-                            r2_key,
-                        };
-                        Ok((shard, (!prev_match).then_some(bytes)))
-                    })?;
-                let presign_agent = parallel_agent();
-                let batch_req: Vec<(&str, &str, u64, bool)> = prepared
-                    .iter()
-                    .filter(|(_, b)| b.is_some())
-                    .map(|(s, _)| (s.name.as_str(), s.sha256.as_str(), s.bytes, true))
-                    .collect();
-                let slots = presign_put_batch(cfg, &presign_agent, &r2_name, &batch_req)?;
-                let to_upload: Vec<(&DatasetShard, &[u8], &crate::r2_store::PresignedSlot)> =
-                    prepared
-                        .iter()
-                        .filter_map(|(s, b)| {
-                            let bytes = b.as_deref()?;
-                            let slot = slots.get(&s.name)?.as_ref()?;
-                            Some((s, bytes, slot))
-                        })
-                        .collect();
-                if !to_upload.is_empty() {
-                    map_parallel(&to_upload, "upload", |(s, bytes, slot)| {
-                        upload_presigned_slot(
-                            &presign_agent,
-                            &format!("R2 presigned PUT {}", s.r2_key),
-                            slot,
-                            bytes,
-                        )
-                    })?;
-                }
-                prepared.into_iter().map(|(s, _)| s).collect()
-            }
-        };
+        let (mut shards, _) =
+            upload_tv_shards(transport, &r2_name, &upload_paths, &stats_by_path, &prev)?;
         shards.sort_by(|a, b| a.name.cmp(&b.name));
+        let lb_set: HashSet<&Path> = self.lockbox.iter().map(PathBuf::as_path).collect();
+        let lb_first_ts = self
+            .shard_stats
+            .iter()
+            .filter(|s| lb_set.contains(s.path.as_path()))
+            .map(|s| s.first_ts_ms)
+            .min()
+            .or(Some(self.lockbox_from_ms));
+        let lb_last_ts = self
+            .shard_stats
+            .iter()
+            .filter(|s| lb_set.contains(s.path.as_path()))
+            .map(|s| s.last_ts_ms)
+            .max()
+            .or(Some(self.last_ts_ms));
         let manifest = DatasetManifest {
             project: r2_name.clone(),
             version: 1,
@@ -754,6 +1038,20 @@ impl BuiltTape {
             pii_scrubbed: true,
             scrub_policy: SCRUB_POLICY.into(),
             shards,
+            schema_hash: Some(spec.events.schema_hash.clone()),
+            spec_version: Some(sv.clone()),
+            val_from_ms: Some(self.val_from_ms),
+            lockbox_from_ms: Some(self.lockbox_from_ms),
+            lockbox_version_id: Some(lb.version_id.clone()),
+            lockbox_bucket: lb_ref.bucket.clone(),
+            lockbox_key: Some(lb_ref.key.clone()),
+            lockbox_sha256: Some(lb_ref.sha256.clone()),
+            lockbox_bytes: Some(lb_ref.bytes),
+            lockbox_first_ts_ms: lb_first_ts,
+            lockbox_last_ts_ms: lb_last_ts,
+            n_lockbox: Some(self.n_lockbox),
+            n_entities: Some(self.n_entities),
+            shard_ms: Some(self.shard_ms),
         };
         manifest.validate_for_upload()?;
         let mj = serde_json::to_vec(&manifest)
@@ -792,6 +1090,485 @@ impl BuiltTape {
         }
         Ok(ev)
     }
+}
+
+fn upload_tv_shards(
+    transport: &WattTransport,
+    r2_name: &str,
+    upload_paths: &[&PathBuf],
+    stats_by_path: &HashMap<&Path, &ShardSummary>,
+    prev: &HashMap<String, (String, u64)>,
+) -> Result<(Vec<DatasetShard>, usize), String> {
+    if upload_paths.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let make_shard = |p: &Path, name: String, sha256: String, bytes: u64, r2_key: String| {
+        let st = stats_by_path.get(p).copied();
+        DatasetShard {
+            name,
+            sha256,
+            bytes,
+            r2_key,
+            n_records: st.map(|s| s.n_records),
+            first_ts_ms: st.map(|s| s.first_ts_ms),
+            last_ts_ms: st.map(|s| s.last_ts_ms),
+        }
+    };
+    match transport {
+        WattTransport::Direct(store) => {
+            let out: Vec<(DatasetShard, bool)> = map_parallel(upload_paths, "upload", |p| {
+                let raw_name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
+                let (name, bytes) = if raw_name.ends_with(".zst") {
+                    (
+                        raw_name.to_string(),
+                        fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                    )
+                } else {
+                    (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
+                };
+                DatasetCache::validate_shard_name(&name)?;
+                let (r2_key, sha256, len) = (
+                    format!("{r2_name}/{name}"),
+                    sha256_hex(&bytes),
+                    bytes.len() as u64,
+                );
+                let prev_match = prev
+                    .get(&r2_key)
+                    .is_some_and(|(s, l)| *s == sha256 && *l == len);
+                let uploaded = !prev_match || !store.has_object(&r2_key, len);
+                if uploaded {
+                    store.put_object(&r2_key, &bytes)?;
+                }
+                Ok((make_shard(p, name, sha256, len, r2_key), uploaded))
+            })?;
+            let uploaded = out.iter().filter(|(_, u)| *u).count();
+            Ok((out.into_iter().map(|(s, _)| s).collect(), uploaded))
+        }
+        WattTransport::Presigned(cfg) => {
+            let prepared: Vec<(DatasetShard, Option<Vec<u8>>)> =
+                map_parallel(upload_paths, "compress", |p| {
+                    let raw_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("shard path {} has no UTF-8 file name", p.display())
+                        })?;
+                    let (name, bytes) = if raw_name.ends_with(".zst") {
+                        (
+                            raw_name.to_string(),
+                            fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                        )
+                    } else {
+                        (format!("{raw_name}.zst"), compress_shard_to_vec(p)?)
+                    };
+                    DatasetCache::validate_shard_name(&name)?;
+                    let (r2_key, sha256, len) = (
+                        format!("{r2_name}/{name}"),
+                        sha256_hex(&bytes),
+                        bytes.len() as u64,
+                    );
+                    let prev_match = prev
+                        .get(&r2_key)
+                        .is_some_and(|(s, l)| *s == sha256 && *l == len);
+                    let shard = make_shard(p, name, sha256, len, r2_key);
+                    Ok((shard, (!prev_match).then_some(bytes)))
+                })?;
+            let presign_agent = parallel_agent();
+            let batch_req: Vec<(&str, &str, u64, bool)> = prepared
+                .iter()
+                .filter(|(_, b)| b.is_some())
+                .map(|(s, _)| (s.name.as_str(), s.sha256.as_str(), s.bytes, true))
+                .collect();
+            let slots = presign_put_batch(cfg, &presign_agent, r2_name, &batch_req)?;
+            let to_upload: Vec<(&DatasetShard, &[u8], &crate::r2_store::PresignedSlot)> = prepared
+                .iter()
+                .filter_map(|(s, b)| {
+                    let bytes = b.as_deref()?;
+                    let slot = slots.get(&s.name)?.as_ref()?;
+                    Some((s, bytes, slot))
+                })
+                .collect();
+            let uploaded = to_upload.len();
+            if !to_upload.is_empty() {
+                map_parallel(&to_upload, "upload", |(s, bytes, slot)| {
+                    upload_presigned_slot(
+                        &presign_agent,
+                        &format!("R2 presigned PUT {}", s.r2_key),
+                        slot,
+                        bytes,
+                    )
+                })?;
+            }
+            Ok((prepared.into_iter().map(|(s, _)| s).collect(), uploaded))
+        }
+    }
+}
+
+/// Summary counters returned by an incremental `--append` sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppendStats {
+    pub reused_shards: usize,
+    pub uploaded_shards: usize,
+    pub reused_lockbox: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_append_with_transport(
+    transport: &WattTransport,
+    control: Option<&WattControlClient>,
+    spec: &ProjectSpec,
+    spec_ref: Option<String>,
+    prev_manifest: &DatasetManifest,
+    new_shards: Vec<ShardSummary>,
+    new_entities: u64,
+    bounds: SplitBounds,
+) -> Result<(BuiltTape, DatasetEvent, AppendStats), String> {
+    bounds.validate()?;
+    if new_shards.is_empty() {
+        return Err("no new events to append".into());
+    }
+    let prev_sh = prev_manifest.schema_hash.as_deref().ok_or_else(|| {
+        "existing R2 manifest predates v0.11.10 metadata (missing schema_hash); run one full sync first".to_string()
+    })?;
+    if prev_sh != spec.events.schema_hash {
+        return Err(format!(
+            "cannot --append: existing manifest schema_hash `{prev_sh}` != spec `{}` (run a full sync)",
+            spec.events.schema_hash
+        ));
+    }
+    let prev_val = prev_manifest
+        .val_from_ms
+        .ok_or("existing manifest missing val_from_ms; run one full sync first")?;
+    let prev_lb = prev_manifest
+        .lockbox_from_ms
+        .ok_or("existing manifest missing lockbox_from_ms; run one full sync first")?;
+    let eff_val = bounds.val_from_ms.unwrap_or(prev_val);
+    let eff_lb = bounds.lockbox_from_ms.unwrap_or(prev_lb);
+    if eff_val >= eff_lb {
+        return Err(format!(
+            "effective split bounds must satisfy val_from_ms ({eff_val}) < lockbox_from_ms ({eff_lb})"
+        ));
+    }
+    for s in &prev_manifest.shards {
+        if s.n_records.is_none() || s.first_ts_ms.is_none() || s.last_ts_ms.is_none() {
+            return Err(format!(
+                "existing manifest shard `{}` lacks record/timestamp metadata; run one full sync first",
+                s.name
+            ));
+        }
+    }
+
+    let r2_name = format!("{}-{}", spec.project, spec.model).to_ascii_lowercase();
+    let new_first_ts = new_shards.iter().map(|s| s.first_ts_ms).min().unwrap();
+    let new_last_ts = new_shards.iter().map(|s| s.last_ts_ms).max().unwrap();
+
+    let mut new_tv = Vec::new();
+    let mut new_lb = Vec::new();
+    for s in &new_shards {
+        if s.last_ts_ms < eff_lb {
+            if s.first_ts_ms < eff_val && s.last_ts_ms >= eff_val {
+                return Err(format!(
+                    "new shard {} straddles val_from_ms={eff_val}",
+                    s.path.display()
+                ));
+            }
+            new_tv.push(s.clone());
+        } else if s.first_ts_ms >= eff_lb {
+            new_lb.push(s.clone());
+        } else {
+            return Err(format!(
+                "new shard {} straddles lockbox_from_ms={eff_lb}",
+                s.path.display()
+            ));
+        }
+    }
+
+    let zst_name = |p: &Path| -> Result<String, String> {
+        let raw = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("shard path {} has no UTF-8 file name", p.display()))?;
+        Ok(if raw.ends_with(".zst") {
+            raw.to_string()
+        } else {
+            format!("{raw}.zst")
+        })
+    };
+    let mut replacing_names = HashSet::new();
+    for s in &new_tv {
+        replacing_names.insert(zst_name(&s.path)?);
+    }
+
+    let mut kept: Vec<DatasetShard> = Vec::with_capacity(prev_manifest.shards.len());
+    for old in &prev_manifest.shards {
+        let (o_first, o_last) = (old.first_ts_ms.unwrap(), old.last_ts_ms.unwrap());
+        if replacing_names.contains(&old.name) {
+            continue;
+        }
+        if o_last >= new_first_ts {
+            return Err(format!(
+                "new data starts at {new_first_ts}, overlapping existing shard `{}` ({o_first}..{o_last}); pass data strictly after existing shards or run a full sync",
+                old.name
+            ));
+        }
+        if o_last >= eff_lb {
+            return Err(format!(
+                "existing shard `{}` ({o_first}..{o_last}) crosses lockbox_from_ms={eff_lb}; run a full sync",
+                old.name
+            ));
+        }
+        if o_first < eff_val && o_last >= eff_val {
+            return Err(format!(
+                "existing shard `{}` ({o_first}..{o_last}) straddles val_from_ms={eff_val}; run a full sync",
+                old.name
+            ));
+        }
+        kept.push(old.clone());
+    }
+    let reused_shards = kept.len();
+
+    let prev_hashes: HashMap<String, (String, u64)> = prev_manifest
+        .shards
+        .iter()
+        .map(|s| (s.r2_key.clone(), (s.sha256.clone(), s.bytes)))
+        .collect();
+    let stats_by_path: HashMap<&Path, &ShardSummary> =
+        new_tv.iter().map(|s| (s.path.as_path(), s)).collect();
+    let upload_paths: Vec<&PathBuf> = new_tv.iter().map(|s| &s.path).collect();
+    let (uploaded_tv, uploaded_shards) = upload_tv_shards(
+        transport,
+        &r2_name,
+        &upload_paths,
+        &stats_by_path,
+        &prev_hashes,
+    )?;
+
+    let sv = spec.version_id();
+    let val_tag = if bounds.val_from_ms.is_some() {
+        "explicit"
+    } else {
+        "inherited"
+    };
+    let lb_tag = if bounds.lockbox_from_ms.is_some() {
+        "explicit"
+    } else {
+        "inherited"
+    };
+    let split_note = format!("lockbox_from={eff_lb}:{lb_tag}|val_from={eff_val}:{val_tag}");
+    let split_def =
+        format!("days(lockbox>={LOCKBOX_FRACTION},val>={VAL_FRACTION})|{split_note}|spec={sv}");
+
+    let (lb_version_id, lb_ref, n_lockbox, lb_first_ts, lb_last_ts, reused_lockbox) = if new_lb
+        .is_empty()
+    {
+        if eff_lb != prev_lb {
+            return Err(format!(
+                "changed lockbox_from_ms ({prev_lb} -> {eff_lb}) with no new lockbox rows; run a full sync"
+            ));
+        }
+        let ver = prev_manifest
+            .lockbox_version_id
+            .clone()
+            .ok_or("existing manifest missing lockbox_version_id; run one full sync first")?;
+        let bucket = prev_manifest.lockbox_bucket.clone();
+        let key = prev_manifest
+            .lockbox_key
+            .clone()
+            .ok_or("existing manifest missing lockbox_key; run one full sync first")?;
+        let sha256 = prev_manifest
+            .lockbox_sha256
+            .clone()
+            .ok_or("existing manifest missing lockbox_sha256; run one full sync first")?;
+        let bytes = prev_manifest
+            .lockbox_bytes
+            .ok_or("existing manifest missing lockbox_bytes; run one full sync first")?;
+        let n_lb = prev_manifest
+            .n_lockbox
+            .ok_or("existing manifest missing n_lockbox; run one full sync first")?;
+        (
+            ver,
+            ArtifactRef {
+                bucket,
+                key,
+                sha256,
+                bytes,
+                kind: ArtifactKind::Lockbox,
+            },
+            n_lb,
+            prev_manifest.lockbox_first_ts_ms,
+            prev_manifest.lockbox_last_ts_ms,
+            true,
+        )
+    } else {
+        if eff_lb == prev_lb {
+            let guard_ts = prev_manifest.lockbox_first_ts_ms.unwrap_or(eff_lb);
+            if new_first_ts > guard_ts {
+                return Err(format!(
+                    "cannot partially append into existing sealed lockbox (lockbox_from_ms={eff_lb}, existing lockbox starts at {guard_ts}, new data starts at {new_first_ts}): pass all rows >= {eff_lb} or advance --lockbox-from-ms"
+                ));
+            }
+        }
+        let lb_raw_paths: Vec<PathBuf> = new_lb.iter().map(|s| s.path.clone()).collect();
+        let lb_paths = map_parallel(&lb_raw_paths, "lockbox-zst", |p| compress_shard_file(p))?;
+        let (lb, lb_ref) =
+            transport.seal_lockbox(&spec.project, &spec.model, &lb_paths, &split_def, true)?;
+        let n_lb: u64 = new_lb.iter().map(|s| s.n_records).sum();
+        let f_ts = new_lb.iter().map(|s| s.first_ts_ms).min();
+        let l_ts = new_lb.iter().map(|s| s.last_ts_ms).max();
+        (lb.version_id, lb_ref, n_lb, f_ts, l_ts, false)
+    };
+
+    let mut all_shards = kept;
+    all_shards.extend(uploaded_tv);
+    all_shards.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let (mut n_train, mut n_val) = (0u64, 0u64);
+    let mut first_ts = new_first_ts;
+    let mut last_ts = new_last_ts;
+    if let Some(f) = lb_first_ts {
+        first_ts = first_ts.min(f);
+    }
+    if let Some(l) = lb_last_ts {
+        last_ts = last_ts.max(l);
+    }
+    for s in &all_shards {
+        let (n, f, l) = (
+            s.n_records.unwrap_or(0),
+            s.first_ts_ms.unwrap_or(i64::MAX),
+            s.last_ts_ms.unwrap_or(i64::MIN),
+        );
+        first_ts = first_ts.min(f);
+        last_ts = last_ts.max(l);
+        if l < eff_val {
+            n_train += n;
+        } else {
+            n_val += n;
+        }
+    }
+    if n_train == 0 {
+        return Err(format!(
+            "--append leaves empty train split (val_from_ms={eff_val})"
+        ));
+    }
+    if n_val == 0 {
+        return Err(format!(
+            "--append leaves empty val split (val_from_ms={eff_val}..lockbox_from_ms={eff_lb})"
+        ));
+    }
+    if n_lockbox == 0 {
+        return Err(format!(
+            "--append leaves empty lockbox split (lockbox_from_ms={eff_lb})"
+        ));
+    }
+    let n_entities = prev_manifest.n_entities.unwrap_or(0).max(new_entities);
+    let shard_ms = prev_manifest.shard_ms.unwrap_or(DAY_MS);
+    let manifest = DatasetManifest {
+        project: r2_name.clone(),
+        version: 1,
+        updated_ms: now_ms(),
+        pii_scrubbed: true,
+        scrub_policy: SCRUB_POLICY.into(),
+        shards: all_shards,
+        schema_hash: Some(spec.events.schema_hash.clone()),
+        spec_version: Some(sv.clone()),
+        val_from_ms: Some(eff_val),
+        lockbox_from_ms: Some(eff_lb),
+        lockbox_version_id: Some(lb_version_id.clone()),
+        lockbox_bucket: lb_ref.bucket.clone(),
+        lockbox_key: Some(lb_ref.key.clone()),
+        lockbox_sha256: Some(lb_ref.sha256.clone()),
+        lockbox_bytes: Some(lb_ref.bytes),
+        lockbox_first_ts_ms: lb_first_ts,
+        lockbox_last_ts_ms: lb_last_ts,
+        n_lockbox: Some(n_lockbox),
+        n_entities: Some(n_entities),
+        shard_ms: Some(shard_ms),
+    };
+    manifest.validate_for_upload()?;
+    let mj =
+        serde_json::to_vec(&manifest).map_err(|e| format!("serialize dataset manifest: {e}"))?;
+    let (manifest_sha, hp) = manifest_digest(&mj);
+    transport.put_object_under(&r2_name, "manifest.json", &manifest_sha, &mj, true)?;
+    let n_records = n_train + n_val + n_lockbox;
+    let ev = DatasetEvent {
+        schema: WIRE_SCHEMA_VERSION,
+        ts_ms: now_ms(),
+        project: spec.project.clone(),
+        model: spec.model.clone(),
+        version_id: format!("{hp:016x}"),
+        manifest_url: format!("r2://{r2_name}/manifest.json"),
+        manifest: transport.put_bytes(&mj, ArtifactKind::Dataset)?,
+        lockbox_version_id: lb_version_id,
+        lockbox: lb_ref,
+        n_records,
+        n_train,
+        n_val,
+        n_lockbox,
+        val_from_ms: eff_val,
+        n_entities,
+        heads: spec.head_names().iter().map(|s| (*s).to_string()).collect(),
+        obs_dim: spec.events.obs_dim,
+        emb_dim: spec.events.emb_dim,
+        schema_hash: spec.events.schema_hash.clone(),
+        first_ts_ms: first_ts,
+        last_ts_ms: last_ts,
+        capability_manifest: Some(spec.manifest(env!("CARGO_PKG_VERSION"))),
+        spec_version: Some(sv),
+        spec_ref,
+    };
+    ev.validate().map_err(|e| e.to_string())?;
+    if let Some(c) = control {
+        c.post_dataset(&ev)?;
+    }
+    let tape = BuiltTape {
+        project: spec.project.clone(),
+        model: spec.model.clone(),
+        dir: new_shards[0]
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        train: new_tv
+            .iter()
+            .filter(|s| s.last_ts_ms < eff_val)
+            .map(|s| s.path.clone())
+            .collect(),
+        val: new_tv
+            .iter()
+            .filter(|s| s.first_ts_ms >= eff_val)
+            .map(|s| s.path.clone())
+            .collect(),
+        lockbox: new_lb.iter().map(|s| s.path.clone()).collect(),
+        n_train,
+        n_val,
+        n_lockbox,
+        val_from_ms: eff_val,
+        lockbox_from_ms: eff_lb,
+        shard_ms,
+        shard_stats: new_shards,
+        n_duplicates: 0,
+        n_entities,
+        obs_dim: spec.events.obs_dim as usize,
+        emb_dim: spec.events.emb_dim as usize,
+        first_ts_ms: first_ts,
+        last_ts_ms: last_ts,
+        split_note,
+    };
+    Ok((
+        tape,
+        ev,
+        AppendStats {
+            reused_shards,
+            uploaded_shards,
+            reused_lockbox,
+        },
+    ))
 }
 
 pub struct DupeKey(Vec<u8>);
@@ -1363,6 +2140,95 @@ mod tests {
             .finish(&spec, 0, 4)
             .unwrap_err()
             .contains("empty lockbox"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tape_sync_writer_streams_zst_and_enforces_monotonic_ts() {
+        let dir = std::env::temp_dir().join(format!("watt_sync_writer_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let spec = Project::<Ev>::new("toy", "Gen")
+            .outcome("hit", "occurs(B).within(1d).at(A)")
+            .spec(0)
+            .unwrap();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+
+        let zst_dir = dir.join("zst_shards");
+        let mut w =
+            TapeSyncWriter::open_capped(&zst_dir, &spec, DAY_MS, 256, 4, SplitBounds::default())
+                .unwrap();
+        for d in 100..112i64 {
+            for i in 0..6i64 {
+                let ts = d * DAY_MS + i * 1_000;
+                w.push_event(&Ev {
+                    entity: (i % 4) as u64 + 1,
+                    ts,
+                    kind: (i % 2) as u16,
+                    x: i as f32,
+                })
+                .unwrap();
+            }
+        }
+        // Out-of-order timestamp rejected loudly without corrupting stream.
+        let err = w
+            .push_event(&Ev {
+                entity: 1,
+                ts: 100 * DAY_MS,
+                kind: 0,
+                x: 0.0,
+            })
+            .unwrap_err();
+        assert!(err.contains("chronological order"), "{err}");
+        assert_eq!(w.n_records(), 72);
+
+        let shards = w.finish_shards().unwrap();
+        assert!(shards.len() >= 12, "got {} shards", shards.len());
+        let mut total_scanned = 0u64;
+        for s in &shards {
+            assert!(
+                s.path.to_string_lossy().ends_with(".wt02.zst"),
+                "{}",
+                s.path.display()
+            );
+            let bytes = fs::read(&s.path).unwrap();
+            assert!(bytes.starts_with(b"\x28\xb5\x2f\xfd"));
+            let scanned = scan_wt02_file(&s.path, sh).unwrap();
+            assert!(scanned.is_sorted);
+            assert_eq!(scanned.summary.n_records, s.n_records);
+            assert_eq!(scanned.summary.first_ts_ms, s.first_ts_ms);
+            assert_eq!(scanned.summary.last_ts_ms, s.last_ts_ms);
+            assert!(!scanned.entities.is_empty());
+            total_scanned += scanned.summary.n_records;
+        }
+        assert_eq!(total_scanned, 72);
+
+        // Wrong schema hash rejected loudly on scan.
+        let bad = scan_wt02_file(&shards[0].path, sh ^ 1).unwrap_err();
+        assert!(bad.contains("record schema_hash"), "{bad}");
+
+        // Streaming directly into BuiltTape via finish().
+        let built_dir = dir.join("built");
+        let mut w2 = TapeSyncWriter::open_daily(&built_dir, &spec, SplitBounds::default()).unwrap();
+        for d in 100..115i64 {
+            for i in 0..4i64 {
+                w2.push_event(&Ev {
+                    entity: (i % 4) as u64 + 1,
+                    ts: d * DAY_MS + i * 1_000,
+                    kind: (i % 2) as u16,
+                    x: i as f32,
+                })
+                .unwrap();
+            }
+        }
+        let tape = w2.finish().unwrap();
+        assert_eq!(tape.n_records(), 60);
+        assert_eq!(tape.n_entities, 4);
+        assert!(tape
+            .train
+            .iter()
+            .chain(&tape.val)
+            .chain(&tape.lockbox)
+            .all(|p| p.to_string_lossy().ends_with(".wt02.zst")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

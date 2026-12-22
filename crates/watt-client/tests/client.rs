@@ -4175,4 +4175,342 @@ mod cli {
         assert_eq!(second_shards.len(), 1, "{second_shards:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn watt_rl_sync_binary_wt02_and_incremental_append_reuses_history_and_lockbox() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use watt_client::{TapeSyncWriter, DAY_MS};
+        use watt_rl_sdk::tape::{RecordKind, TapeRecordBuilder};
+
+        let mut s = spec();
+        s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
+            entities: vec!["thread".into()],
+            group: None,
+        });
+        let spec_json = s.to_json();
+        let sh = u64::from_str_radix(&s.events.schema_hash, 16).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let objs: Objects = Arc::default();
+        let put_keys: Arc<Mutex<Vec<String>>> = Arc::default();
+        let datasets_posted: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        let (stop_bg, objs_bg, puts_bg, ds_bg, base_bg, spec_bg) = (
+            Arc::clone(&stop),
+            Arc::clone(&objs),
+            Arc::clone(&put_keys),
+            Arc::clone(&datasets_posted),
+            base.clone(),
+            spec_json.clone(),
+        );
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (objs, puts, ds, base, spec_json) = (
+                            Arc::clone(&objs_bg),
+                            Arc::clone(&puts_bg),
+                            Arc::clone(&ds_bg),
+                            base_bg.clone(),
+                            spec_bg.clone(),
+                        );
+                        workers.push(std::thread::spawn(move || {
+                            let route: Box<Route> = Box::new(move |method, path, body, _base| {
+                                let verb = method.rsplit(':').next().unwrap_or(method);
+                                if verb == "GET" && path == "/v1/projects/toy/spec?model=Gen" {
+                                    return json(200, &spec_json);
+                                }
+                                if verb == "POST" && path == "/v1/datasets/presign" {
+                                    let req: serde_json::Value =
+                                        serde_json::from_slice(body).unwrap();
+                                    let proj = req["project"].as_str().unwrap();
+                                    let mut out = Vec::new();
+                                    for o in req["objects"].as_array().unwrap() {
+                                        let key = o["key"].as_str().unwrap();
+                                        let overwrite = o["overwrite"].as_bool().unwrap_or(false);
+                                        let want_bytes = o["bytes"].as_u64();
+                                        let full = format!("{proj}/{key}");
+                                        let exists = !overwrite
+                                            && objs.lock().unwrap().get(&full).is_some_and(|b| {
+                                                want_bytes.is_none_or(|n| b.len() as u64 == n)
+                                            });
+                                        if exists {
+                                            out.push(serde_json::json!({
+                                                "key": key,
+                                                "status": "exists",
+                                                "put_url": null
+                                            }));
+                                        } else {
+                                            out.push(serde_json::json!({
+                                                "key": key,
+                                                "status": "upload",
+                                                "put_url": format!("{base}/r2/{full}")
+                                            }));
+                                        }
+                                    }
+                                    return json(
+                                        200,
+                                        &serde_json::json!({
+                                            "project": proj,
+                                            "manifest_url": format!("r2://{proj}/manifest.json"),
+                                            "expires_in_secs": 600,
+                                            "objects": out
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                if verb == "POST" && path == "/v1/datasets/presign-get" {
+                                    let req: serde_json::Value =
+                                        serde_json::from_slice(body).unwrap();
+                                    let proj = req["project"].as_str().unwrap_or("");
+                                    let out: Vec<_> = req["keys"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|k| {
+                                            let ks = k.as_str().unwrap();
+                                            serde_json::json!({
+                                                "key": ks,
+                                                "get_url": format!("{base}/r2/{proj}/{ks}")
+                                            })
+                                        })
+                                        .collect();
+                                    return json(
+                                        200,
+                                        &serde_json::json!({
+                                            "expires_in_secs": 600,
+                                            "objects": out
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                if let Some(full) = path.strip_prefix("/r2/") {
+                                    return match verb {
+                                        "PUT" => {
+                                            puts.lock().unwrap().push(full.to_string());
+                                            objs.lock()
+                                                .unwrap()
+                                                .insert(full.to_string(), body.to_vec());
+                                            (200, vec![], vec![])
+                                        }
+                                        "GET" => objs.lock().unwrap().get(full).map_or_else(
+                                            || (404, vec![], b"NoSuchKey".to_vec()),
+                                            |b| (200, vec![], b.clone()),
+                                        ),
+                                        _ => (405, vec![], vec![]),
+                                    };
+                                }
+                                if verb == "POST" && path == "/v1/rl/datasets" {
+                                    ds.lock()
+                                        .unwrap()
+                                        .push(String::from_utf8_lossy(body).into_owned());
+                                    return json(202, r#"{"ok":true}"#);
+                                }
+                                if verb == "POST" {
+                                    return json(202, r#"{"ok":true}"#);
+                                }
+                                json(404, r#"{"error":"not found"}"#)
+                            });
+                            handle(stream, &*route, "");
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let dir = tmp("cli_sync_wt02_append");
+        let watt_home = dir.join("home");
+        let write_zst_days = |sub: &str, days: &[i64], schema_hash: u64| -> PathBuf {
+            let d = dir.join(sub);
+            let mut w =
+                TapeSyncWriter::open_daily(&d, &s, watt_client::SplitBounds::default()).unwrap();
+            let mut rec = Vec::new();
+            let mut slot = vec![0.0f32; s.events.obs_dim as usize];
+            slot[0] = 10.0;
+            for &day in days {
+                for e in 0..2u64 {
+                    let ts = day * DAY_MS + (e as i64) * 60_000;
+                    let tid = watt_rl_sdk::mind::tenant_id(e + 1);
+                    for (stream_id, dt) in [(0u16, 0i64), (1u16, 1_000i64)] {
+                        let b = TapeRecordBuilder::new(RecordKind::Event, ts + dt)
+                            .tenant(tid)
+                            .stream(stream_id)
+                            .schema_hash(schema_hash)
+                            .features(&slot);
+                        b.encode_into(&mut rec).unwrap();
+                        w.push_raw_record(ts + dt, tid, false, &rec).unwrap();
+                    }
+                }
+            }
+            w.finish_shards().unwrap();
+            d
+        };
+
+        let env = [
+            ("WATT_BASE_URL", base.as_str()),
+            ("WATT_API_KEY", "test-key"),
+            ("WATT_HOME", watt_home.to_str().unwrap()),
+        ];
+
+        // 1. Initial full sync from binary .wt02.zst shards: days 100..112 (TV) + 114..116 (lockbox).
+        let init_days: Vec<i64> = (100..112).chain(114..116).collect();
+        let init_dir = write_zst_days("init", &init_days, sh);
+        let val_from = (109 * DAY_MS).to_string();
+        let lb_from = (114 * DAY_MS).to_string();
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                init_dir.to_str().unwrap(),
+                "--val-from-ms",
+                &val_from,
+                "--lockbox-from-ms",
+                &lb_from,
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "binary full sync failed: out={out} err={err}");
+        let v1 = parse(&out).unwrap();
+        assert_eq!(get(&v1, "n_train"), &Value::Num("36".into()));
+        assert_eq!(get(&v1, "n_val"), &Value::Num("12".into()));
+        assert_eq!(get(&v1, "n_lockbox"), &Value::Num("8".into()));
+        let lb_v1 = get(&v1, "lockbox_version").clone();
+        put_keys.lock().unwrap().clear();
+
+        // 2. Append day 112 (falls in val, < lockbox_from_ms): 12 historical shards + lockbox 100% reused!
+        let day112_dir = write_zst_days("day112", &[112], sh);
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                day112_dir.to_str().unwrap(),
+                "--append",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "append day 112 failed: out={out} err={err}");
+        let v2 = parse(&out).unwrap();
+        assert_eq!(get(&v2, "n_train"), &Value::Num("36".into()));
+        assert_eq!(get(&v2, "n_val"), &Value::Num("16".into()));
+        assert_eq!(get(&v2, "n_lockbox"), &Value::Num("8".into()));
+        assert_eq!(get(&v2, "reused_shards"), &Value::Num("12".into()));
+        assert_eq!(get(&v2, "uploaded_shards"), &Value::Num("1".into()));
+        assert_eq!(get(&v2, "reused_lockbox"), &Value::Bool(true));
+        assert_eq!(get(&v2, "lockbox_version"), &lb_v1);
+        let puts2 = put_keys.lock().unwrap().clone();
+        let tv_puts2: Vec<_> = puts2
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
+            .collect();
+        assert_eq!(tv_puts2.len(), 1, "only day 112 shard uploaded: {puts2:?}");
+        assert!(
+            !puts2.iter().any(|k| k.starts_with("lockboxes/")),
+            "sealed lockbox must not be re-uploaded when reused: {puts2:?}"
+        );
+        put_keys.lock().unwrap().clear();
+
+        // 3. Rolling daily append: advance --lockbox-from-ms to day 115 with days 114..117.
+        // All 13 earlier TV shards (100..112) stay untouched; day 114 joins val; days 115..116 seal new lockbox.
+        let roll_dir = write_zst_days("roll", &[114, 115, 116], sh);
+        let lb_from_next = (115 * DAY_MS).to_string();
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                roll_dir.to_str().unwrap(),
+                "--lockbox-from-ms",
+                &lb_from_next,
+                "--append",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(ok, "rolling append failed: out={out} err={err}");
+        let v3 = parse(&out).unwrap();
+        assert_eq!(get(&v3, "n_train"), &Value::Num("36".into()));
+        assert_eq!(get(&v3, "n_val"), &Value::Num("20".into()));
+        assert_eq!(get(&v3, "n_lockbox"), &Value::Num("8".into()));
+        assert_eq!(get(&v3, "reused_shards"), &Value::Num("13".into()));
+        assert_eq!(get(&v3, "uploaded_shards"), &Value::Num("1".into()));
+        assert_eq!(get(&v3, "reused_lockbox"), &Value::Bool(false));
+        assert_ne!(get(&v3, "lockbox_version"), &lb_v1);
+        let puts3 = put_keys.lock().unwrap().clone();
+        let tv_puts3: Vec<_> = puts3
+            .iter()
+            .filter(|k| k.starts_with("toy-gen/") && k.ends_with(".wt02.zst"))
+            .collect();
+        assert_eq!(
+            tv_puts3.len(),
+            1,
+            "only day 114 TV shard uploaded: {puts3:?}"
+        );
+
+        // 4. Reject overlapping timestamp on --append.
+        let overlap_dir = write_zst_days("overlap", &[110], sh);
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                overlap_dir.to_str().unwrap(),
+                "--append",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(
+            !ok && format!("{out}{err}").contains("overlapping existing shard"),
+            "expected overlap error: out={out} err={err}"
+        );
+
+        // 5. Reject partial append into existing lockbox without advancing --lockbox-from-ms.
+        let partial_lb = write_zst_days("partial_lb", &[116], sh);
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                partial_lb.to_str().unwrap(),
+                "--append",
+                "--json",
+            ],
+            &env,
+        );
+        assert!(
+            !ok && format!("{out}{err}")
+                .contains("cannot partially append into existing sealed lockbox"),
+            "expected partial lockbox error: out={out} err={err}"
+        );
+
+        // 6. Reject wrong schema_hash in .wt02.zst on --append.
+        let bad_schema = write_zst_days("bad_schema", &[117], sh ^ 0xdead);
+        let (ok, out, err) = cli(
+            &[
+                "sync",
+                "toy/Gen",
+                bad_schema.to_str().unwrap(),
+                "--append",
+                "--json",
+            ],
+            &env,
+        );
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        assert!(
+            !ok && format!("{out}{err}").contains("record schema_hash"),
+            "expected schema mismatch error: out={out} err={err}"
+        );
+
+        assert_eq!(datasets_posted.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

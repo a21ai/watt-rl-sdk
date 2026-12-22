@@ -41,7 +41,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("train", "<project> [--model M] [--candidates N] [--follow | --wait] [--pause S (5)] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights); --follow streams events; --wait blocks silently and prints a summary; --loop runs sweeps continuously"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "planner ranker, gate vs live, and A/B readout; --set/--candidates updates it (operator rights)"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
-    ("sync", "<project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS]", "fetch stored ProjectSpec, load JSONL rows (plus optional --overlay merged by (entity, ts_ms) and optional explicit --val-from-ms / --lockbox-from-ms chronological split boundaries), build tape + lockbox, upload to R2, post DatasetEvent"),
+    ("sync", "<project>/<model> <rows.jsonl|wt02[.zst]|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS] [--append]", "fetch stored ProjectSpec, load JSONL rows or binary .wt02/.wt02.zst shards (plus optional --overlay merged by (entity, ts_ms), optional explicit --val-from-ms / --lockbox-from-ms chronological split boundaries, and optional --append for immutable historical shard reuse), build tape + lockbox, upload to R2, post DatasetEvent"),
     ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights); refuses if trainer stamp lacks support unless --force"),
     ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "check whether the deployed trainer capability stamp parses the spec"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "build and validate a project crate's spec (--print-spec); print, write --out, or --push"),
@@ -247,7 +247,7 @@ fn run(args: &[String]) -> Result<String, String> {
 
 fn positional_at(args: &[String]) -> Vec<usize> {
     const BOOL: &str =
-        "--json --help --list --strict --follow --wait --loop --no-sync --push --force";
+        "--json --help --list --strict --follow --wait --loop --no-sync --push --force --append";
     let mut skip = false;
     (0..args.len())
         .filter(|&i| {
@@ -838,7 +838,7 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         .filter(|(p, m)| !p.is_empty() && !m.is_empty())
     else {
         return Err(if pa.len() < 2 {
-            "usage: watt-rl sync <project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS]".into()
+            "usage: watt-rl sync <project>/<model> <rows.jsonl|wt02[.zst]|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS] [--append]".into()
         } else {
             format!("expected <project>/<model>, got `{}`", pa[0])
         });
@@ -863,9 +863,10 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         lockbox_from_ms: parse_ms("--lockbox-from-ms")?,
     };
     bounds.validate()?;
+    let append = has(args, "--append");
     let paths: Vec<_> = pa[1..].iter().map(PathBuf::from).collect();
-    let (s, ov) = watt_client::rows::sync_rows_with_stored_spec_bounds(
-        project, model, &paths, &overlays, bounds,
+    let (s, ov, app) = watt_client::rows::sync_rows_with_stored_spec_options(
+        project, model, &paths, &overlays, bounds, append,
     )?;
     let mut out = json!({
         "project": s.spec.project, "model": s.spec.model, "spec_version": s.spec.version_id(),
@@ -875,6 +876,11 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         "split_note": s.tape.split_note, "n_entities": s.tape.n_entities,
         "manifest_url": s.dataset.manifest_url,
     });
+    if append {
+        out["reused_shards"] = json!(app.reused_shards);
+        out["uploaded_shards"] = json!(app.uploaded_shards);
+        out["reused_lockbox"] = json!(app.reused_lockbox);
+    }
     if ov.merged + ov.added + ov.unmatched > 0 {
         out["overlays_merged"] = json!(ov.merged);
         out["overlays_added"] = json!(ov.added);

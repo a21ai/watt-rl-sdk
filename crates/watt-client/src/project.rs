@@ -446,13 +446,18 @@ pub(crate) fn tape_dir(project: &str, model: &str) -> std::path::PathBuf {
         .join("tape")
 }
 
-pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced, String> {
+pub(crate) fn open_transport_and_control() -> Result<(WattTransport, WattControlClient), String> {
     let cfg = WattConfig::from_env(Some("watt-rl"))?;
     let control = WattControlClient::new(&cfg);
     let transport = match R2Config::from_env() {
         Ok(r2) => WattTransport::Direct(ContentStore::new(r2)),
         Err(_) => WattTransport::Presigned(cfg),
     };
+    Ok((transport, control))
+}
+
+pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced, String> {
+    let (transport, control) = open_transport_and_control()?;
     let spec_blob = transport.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
     control.post_spec(&spec)?;
     control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
@@ -467,4 +472,36 @@ pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced,
         tape,
         dataset,
     })
+}
+
+pub(crate) fn publish_append_tape(
+    transport: &WattTransport,
+    control: &WattControlClient,
+    spec: ProjectSpec,
+    prev_manifest: &crate::DatasetManifest,
+    new_shards: Vec<crate::ShardSummary>,
+    new_entities: u64,
+    bounds: SplitBounds,
+) -> Result<(Synced, crate::AppendStats), String> {
+    let spec_blob = transport.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
+    control.post_spec(&spec)?;
+    control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
+    let (tape, dataset, stats) = crate::tape_builder::publish_append_with_transport(
+        transport,
+        Some(control),
+        &spec,
+        Some(format!("r2://{}", spec_blob.key)),
+        prev_manifest,
+        new_shards,
+        new_entities,
+        bounds,
+    )?;
+    Ok((
+        Synced {
+            spec,
+            tape,
+            dataset,
+        },
+        stats,
+    ))
 }
