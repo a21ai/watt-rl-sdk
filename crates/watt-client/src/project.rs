@@ -13,7 +13,7 @@ use crate::auth::{watt_home, WattConfig};
 use crate::control_client::WattControlClient;
 use crate::dataset::R2Config;
 use crate::r2_store::{ContentStore, WattTransport};
-use crate::tape_builder::BuiltTape;
+use crate::tape_builder::{BuiltTape, SplitBounds};
 
 pub struct Project<'a, E = DynEvent> {
     project: String,
@@ -28,6 +28,8 @@ pub struct Project<'a, E = DynEvent> {
     row_entities: Option<Vec<String>>,
     explore_eps: Option<f64>,
     text: Option<(usize, String)>,
+    ref_slots: Vec<String>,
+    split_bounds: SplitBounds,
     stored: Option<ProjectSpec>,
 }
 
@@ -279,6 +281,8 @@ impl<'a, E> Project<'a, E> {
             row_entities: None,
             explore_eps: None,
             text: None,
+            ref_slots: Vec::new(),
+            split_bounds: SplitBounds::default(),
             stored: None,
         }
     }
@@ -353,6 +357,19 @@ impl<'a, E> Project<'a, E> {
         self.text = Some((n, model.to_string()));
         self
     }
+    #[must_use]
+    pub fn ref_slots(mut self, slots: &[&str]) -> Self {
+        self.ref_slots = slots.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+    #[must_use]
+    pub fn split_bounds(mut self, val_from_ms: Option<i64>, lockbox_from_ms: Option<i64>) -> Self {
+        self.split_bounds = SplitBounds {
+            val_from_ms,
+            lockbox_from_ms,
+        };
+        self
+    }
 }
 
 impl<E: Event> Project<'_, E> {
@@ -379,6 +396,7 @@ impl<E: Event> Project<'_, E> {
             None => schema_of::<E>(emb_dim),
         };
         events.emb_model = self.text.as_ref().map(|(_, m)| m.clone());
+        events.ref_slots = self.ref_slots.clone();
         let spec = ProjectSpec {
             schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
             project: self.project.clone(),
@@ -404,9 +422,15 @@ impl<E: Event> Project<'_, E> {
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.global),
         );
-        BuiltTape::build(&self.project, &self.model, events, global, dir, |d| {
-            self.spec(d)
-        })
+        BuiltTape::build_with_bounds(
+            &self.project,
+            &self.model,
+            events,
+            global,
+            dir,
+            self.split_bounds,
+            |d| self.spec(d),
+        )
     }
 
     pub fn sync(self) -> Result<Synced, String> {

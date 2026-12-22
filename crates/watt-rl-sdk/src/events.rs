@@ -26,12 +26,13 @@ pub const fn entity_bucket(tenant_id: u32, v_ent: usize) -> usize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EventInput<'a> {
     pub stream_id: u16,
     pub tenant_id: u32,
     pub dt_s: f32,
     pub emb_i8: Option<(f32, &'a [u8])>,
+    pub ref_ctx: Option<&'a [f32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -40,11 +41,13 @@ pub struct EventEmbeddings {
     pub v_type: usize,
     pub v_ent: usize,
     pub txt_dim: usize,
+    pub ref_dim: usize,
     pub type_emb: Vec<f32>,
     pub ent_emb: Vec<f32>,
     pub dt_w: Vec<f32>,
     pub dt_b: Vec<f32>,
     pub txt_w: Vec<f32>,
+    pub ref_w: Vec<f32>,
 }
 
 impl EventEmbeddings {
@@ -56,6 +59,11 @@ impl EventEmbeddings {
             ("event.dt.weight", self.dt_w.len(), EVENT_DT_FEATURES * h),
             ("event.dt.bias", self.dt_b.len(), h),
             ("event.txt.weight", self.txt_w.len(), self.txt_dim * h),
+            (
+                watt_train_schema::export::EVENT_REF_WEIGHT,
+                self.ref_w.len(),
+                self.ref_dim * h,
+            ),
         ] {
             if got != want {
                 return Err(format!("{name}: {got} values, expected {want}"));
@@ -108,6 +116,15 @@ impl EventEmbeddings {
                 }
             }
         }
+        if self.ref_dim > 0 {
+            if let Some(rc) = ev.ref_ctx {
+                for (i, &v) in rc.iter().take(self.ref_dim).enumerate() {
+                    if v != 0.0 {
+                        add_scaled(x, &self.ref_w[i * h..(i + 1) * h], v);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -145,11 +162,13 @@ mod tests {
             v_type: 2,
             v_ent: 16,
             txt_dim: 1,
+            ref_dim: 0,
             type_emb: vec![1.0, 1.0, 2.0, 2.0],
             ent_emb: vec![0.5; 16 * h],
             dt_w: vec![0.0; EVENT_DT_FEATURES * h],
             dt_b: vec![0.25, 0.25],
             txt_w: vec![1.0, -1.0],
+            ref_w: Vec::new(),
         };
         e.validate().unwrap();
         let mut x = [0.0f32; 2];
@@ -161,6 +180,7 @@ mod tests {
                 tenant_id: 3,
                 dt_s: 0.0,
                 emb_i8: Some((0.1, &q)),
+                ref_ctx: None,
             },
         );
         assert!((x[0] - (2.0 + 0.5 + 0.25 + 1.0)).abs() < 1e-6, "{x:?}");
@@ -173,6 +193,7 @@ mod tests {
                 tenant_id: 3,
                 dt_s: 0.0,
                 emb_i8: None,
+                ref_ctx: None,
             },
         );
         assert!(

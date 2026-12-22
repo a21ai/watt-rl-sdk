@@ -94,7 +94,27 @@ impl RuntimePolicy {
                 policy.input_dim()
             )));
         }
+        let ref_dim = policy.ref_dim();
+        if ref_dim > 0 {
+            let want = schema.ref_slots.len() * watt_train_schema::REF_CTX_DIM;
+            if ref_dim != want {
+                return Err(bad(format!(
+                    "event_ref_dim {ref_dim} != {} ref_slots * {}",
+                    schema.ref_slots.len(),
+                    watt_train_schema::REF_CTX_DIM
+                )));
+            }
+        }
         Ok((policy, schema))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ref_dim(&self) -> usize {
+        match self {
+            Self::MultiHead(p) => p.event.as_ref().map_or(0, |e| e.ref_dim),
+            Self::DeltaNet(p) => p.event.as_ref().map_or(0, |e| e.ref_dim),
+        }
     }
 
     #[inline]
@@ -256,6 +276,7 @@ mod tests {
             tenant_id: 0,
             dt_s: 0.0,
             emb_i8: None,
+            ref_ctx: None,
         };
         let mut scratch = [0.0f32; 8];
         pol.step_event(obs, &ev, st, &mut scratch, |h, o| {

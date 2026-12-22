@@ -40,6 +40,7 @@ wire_object! {
         emb_dim: u32,
         emb_model: Option<String>,
         schema_hash: String,
+        ref_slots: Vec<String>,
     }
 }
 
@@ -743,6 +744,8 @@ impl ProjectSpec {
                 ),
             ));
         }
+        crate::input::validate_ref_slots(&self.events.ref_slots)
+            .map_err(|m| err("events.ref_slots", m))?;
         Ok(())
     }
 
@@ -1310,6 +1313,7 @@ pub(crate) mod tests {
                 emb_dim: 128,
                 emb_model: None,
                 schema_hash: "00ab".into(),
+                ref_slots: Vec::new(),
             },
             outcomes: vec![OutcomeDef {
                 name: "measure_alert".into(),
@@ -2273,6 +2277,7 @@ pub(crate) mod tests {
                 emb_dim: 0,
                 emb_model: None,
                 schema_hash: "00".into(),
+                ref_slots: Vec::new(),
             },
             outcomes: vec![],
             acts: vec![ActDef {

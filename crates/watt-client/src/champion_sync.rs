@@ -423,6 +423,7 @@ mod tests {
             fields: Vec::new(),
             dim: obs_dim as u32,
             emb_dim: 0,
+            ref_slots: Vec::new(),
         })
     }
 
@@ -704,6 +705,7 @@ mod tests {
             emb_dim: 0,
             emb_model: None,
             schema_hash: "0001".into(),
+            ref_slots: Vec::new(),
         };
         let mind = Arc::new(Mind::open(&serving, &gen1, 64).unwrap());
         assert_eq!(mind.stats().generation, 1);

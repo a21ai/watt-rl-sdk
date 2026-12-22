@@ -60,6 +60,7 @@ fn gen1() -> ProjectSpec {
             emb_dim: 0,
             emb_model: None,
             schema_hash: "0001".into(),
+            ref_slots: Vec::new(),
         },
         outcomes: vec![
             outcome("booked", "occurs(Booked).within(7d)", None),

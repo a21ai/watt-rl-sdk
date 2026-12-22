@@ -14,6 +14,7 @@ use watt_rl_sdk::tape::{
     record_flags, RecordKind, TapeRecordBuilder, Wt02ShardWriter, WT02_SHARD_HEADER_BYTES,
 };
 use watt_rl_sdk::wire::{ArtifactKind, DatasetEvent, WIRE_SCHEMA_VERSION};
+use watt_rl_sdk::MAX_REF_SLOTS;
 
 use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
@@ -101,9 +102,41 @@ pub struct BuiltTape {
     pub split_note: String,
 }
 
+/// Optional explicit millisecond split boundaries for `train < val_from_ms <= val < lockbox_from_ms <= lockbox`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SplitBounds {
+    pub val_from_ms: Option<i64>,
+    pub lockbox_from_ms: Option<i64>,
+}
+
+impl SplitBounds {
+    pub fn validate(&self) -> Result<(), String> {
+        if let (Some(v), Some(l)) = (self.val_from_ms, self.lockbox_from_ms) {
+            if v >= l {
+                return Err(format!(
+                    "explicit split bounds must satisfy val_from_ms ({v}) < lockbox_from_ms ({l})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn region(self, ts: i64) -> u8 {
+        if self.lockbox_from_ms.is_some_and(|l| ts >= l) {
+            2
+        } else if self.val_from_ms.is_some_and(|v| ts >= v) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
 struct ShardInfo {
     bucket: i64,
     part: u32,
+    region: u8,
     count: u64,
     first_ts: i64,
     last_ts: i64,
@@ -112,6 +145,7 @@ struct ShardInfo {
 type ActiveShard = (
     i64,
     u32,
+    u8,
     u64,
     u64,
     Wt02ShardWriter<std::io::BufWriter<fs::File>>,
@@ -122,6 +156,7 @@ pub(crate) struct TapeSink {
     shard_ms: i64,
     max_bytes: u64,
     max_recs: u64,
+    bounds: SplitBounds,
     writer: Option<ActiveShard>,
     shards: Vec<ShardInfo>,
     first: i64,
@@ -129,10 +164,21 @@ pub(crate) struct TapeSink {
 }
 
 impl TapeSink {
+    #[cfg(test)]
     pub(crate) fn open(dir: &Path, first: i64, last: i64) -> Result<Self, String> {
-        Self::open_capped(dir, first, last, MAX_SHARD_BYTES, MAX_SHARD_RECORDS)
+        Self::open_with_bounds(dir, first, last, SplitBounds::default())
     }
 
+    pub(crate) fn open_with_bounds(
+        dir: &Path,
+        first: i64,
+        last: i64,
+        bounds: SplitBounds,
+    ) -> Result<Self, String> {
+        Self::open_capped_with_bounds(dir, first, last, MAX_SHARD_BYTES, MAX_SHARD_RECORDS, bounds)
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_capped(
         dir: &Path,
         first: i64,
@@ -140,6 +186,25 @@ impl TapeSink {
         max_bytes: u64,
         max_recs: u64,
     ) -> Result<Self, String> {
+        Self::open_capped_with_bounds(
+            dir,
+            first,
+            last,
+            max_bytes,
+            max_recs,
+            SplitBounds::default(),
+        )
+    }
+
+    pub(crate) fn open_capped_with_bounds(
+        dir: &Path,
+        first: i64,
+        last: i64,
+        max_bytes: u64,
+        max_recs: u64,
+        bounds: SplitBounds,
+    ) -> Result<Self, String> {
+        bounds.validate()?;
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         for e in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
@@ -156,6 +221,7 @@ impl TapeSink {
             shard_ms,
             max_bytes,
             max_recs,
+            bounds,
             writer: None,
             shards: Vec::new(),
             first: i64::MAX,
@@ -174,18 +240,26 @@ impl TapeSink {
 
     pub(crate) fn push(&mut self, ts: i64, rec: &[u8]) -> Result<(), String> {
         (self.first, self.last) = (self.first.min(ts), self.last.max(ts));
-        let (bucket, frame) = (ts.div_euclid(self.shard_ms), 4 + rec.len() as u64);
+        let (bucket, region, frame) = (
+            ts.div_euclid(self.shard_ms),
+            self.bounds.region(ts),
+            4 + rec.len() as u64,
+        );
         let prev_ts = self.shards.last().map(|s| s.last_ts);
         let next = match self.writer.as_ref() {
-            Some(&(b, p, r, bytes, _)) if b == bucket => {
-                let over = r > 0 && (r >= self.max_recs || bytes + frame > self.max_bytes);
-                let hard = r >= self.max_recs.saturating_mul(2);
-                (over && (prev_ts != Some(ts) || hard)).then_some(p + 1)
+            Some(&(b, p, reg, r, bytes, _)) if b == bucket => {
+                if reg != region {
+                    Some(p + 1)
+                } else {
+                    let over = r > 0 && (r >= self.max_recs || bytes + frame > self.max_bytes);
+                    let hard = r >= self.max_recs.saturating_mul(2);
+                    (over && (prev_ts != Some(ts) || hard)).then_some(p + 1)
+                }
             }
             _ => Some(0),
         };
         if let Some(part) = next {
-            if let Some((_, _, _, _, mut w)) = self.writer.take() {
+            if let Some((_, _, _, _, _, mut w)) = self.writer.take() {
                 w.flush().map_err(|e| format!("flush: {e}"))?;
             }
             let f = fs::File::create(self.path_of(bucket, part))
@@ -193,16 +267,17 @@ impl TapeSink {
             let w =
                 Wt02ShardWriter::with_header(std::io::BufWriter::with_capacity(256 << 10, f), true)
                     .map_err(|e| e.to_string())?;
-            self.writer = Some((bucket, part, 0, WT02_SHARD_HEADER_BYTES as u64, w));
+            self.writer = Some((bucket, part, region, 0, WT02_SHARD_HEADER_BYTES as u64, w));
             self.shards.push(ShardInfo {
                 bucket,
                 part,
+                region,
                 count: 0,
                 first_ts: ts,
                 last_ts: ts,
             });
         }
-        let &mut (_, _, ref mut recs, ref mut bytes, ref mut w) = self.writer.as_mut().unwrap();
+        let &mut (_, _, _, ref mut recs, ref mut bytes, ref mut w) = self.writer.as_mut().unwrap();
         w.write_raw_record(rec)
             .map_err(|e| format!("append record: {e}"))?;
         *recs += 1;
@@ -220,20 +295,10 @@ impl TapeSink {
         n_dup: u64,
         n_entities: u64,
     ) -> Result<BuiltTape, String> {
-        if let Some((_, _, _, _, mut w)) = self.writer.take() {
+        if let Some((_, _, _, _, _, mut w)) = self.writer.take() {
             w.flush().map_err(|e| format!("flush: {e}"))?;
         }
         let counts: Vec<u64> = self.shards.iter().map(|s| s.count).collect();
-        let Some((t_end, v_end)) =
-            split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION)
-        else {
-            return Err(format!(
-                "{} shard(s) of events: need at least 3 (train, val, lockbox)",
-                self.shards.len()
-            ));
-        };
-        let (train_s, rest) = self.shards.split_at(t_end);
-        let (val_s, lb_s) = rest.split_at(v_end - t_end);
         let boundary_ms = |s: &ShardInfo| {
             if s.part == 0 {
                 s.bucket * self.shard_ms
@@ -241,7 +306,106 @@ impl TapeSink {
                 s.first_ts
             }
         };
-        let (val_from_ms, lb_from) = (boundary_ms(&val_s[0]), boundary_ms(&lb_s[0]));
+        let (t_end, v_end, val_from_ms, lb_from, val_src, lb_src) = match (
+            self.bounds.val_from_ms,
+            self.bounds.lockbox_from_ms,
+        ) {
+            (Some(v), Some(l)) => {
+                let t_end = self.shards.partition_point(|s| s.region < 1);
+                let v_end = self.shards.partition_point(|s| s.region < 2);
+                if t_end == 0 {
+                    return Err(format!(
+                        "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={})",
+                        self.first
+                    ));
+                }
+                if v_end <= t_end {
+                    return Err(format!(
+                        "explicit split val_from_ms={v}..lockbox_from_ms={l} leaves empty val split"
+                    ));
+                }
+                if v_end >= self.shards.len() {
+                    return Err(format!(
+                        "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={})",
+                        self.last
+                    ));
+                }
+                (t_end, v_end, v, l, "explicit", "explicit")
+            }
+            (Some(v), None) => {
+                let t_end = self.shards.partition_point(|s| s.region < 1);
+                if t_end == 0 {
+                    return Err(format!(
+                        "explicit split val_from_ms={v} leaves empty train split (first_ts_ms={})",
+                        self.first
+                    ));
+                }
+                let tail = &counts[t_end..];
+                if tail.len() < 2 {
+                    return Err(format!(
+                        "explicit split val_from_ms={v} leaves {} shard(s) after val_from_ms: need at least 2 (val, lockbox)",
+                        tail.len()
+                    ));
+                }
+                let lb_share = LOCKBOX_FRACTION / (VAL_FRACTION + LOCKBOX_FRACTION);
+                let v_rel = split_one_by_quantile(tail, 1.0 - lb_share);
+                let v_end = t_end + v_rel;
+                (
+                    t_end,
+                    v_end,
+                    v,
+                    boundary_ms(&self.shards[v_end]),
+                    "explicit",
+                    "fraction",
+                )
+            }
+            (None, Some(l)) => {
+                let v_end = self.shards.partition_point(|s| s.region < 2);
+                if v_end >= self.shards.len() {
+                    return Err(format!(
+                        "explicit split lockbox_from_ms={l} leaves empty lockbox split (last_ts_ms={})",
+                        self.last
+                    ));
+                }
+                let head = &counts[..v_end];
+                if head.len() < 2 {
+                    return Err(format!(
+                        "explicit split lockbox_from_ms={l} leaves {} shard(s) before lockbox_from_ms: need at least 2 (train, val)",
+                        head.len()
+                    ));
+                }
+                let val_share = VAL_FRACTION / (1.0 - LOCKBOX_FRACTION);
+                let t_end = split_one_by_quantile(head, 1.0 - val_share);
+                (
+                    t_end,
+                    v_end,
+                    boundary_ms(&self.shards[t_end]),
+                    l,
+                    "fraction",
+                    "explicit",
+                )
+            }
+            (None, None) => {
+                let Some((t_end, v_end)) =
+                    split_shards_by_quantile(&counts, VAL_FRACTION, LOCKBOX_FRACTION)
+                else {
+                    return Err(format!(
+                        "{} shard(s) of events: need at least 3 (train, val, lockbox)",
+                        self.shards.len()
+                    ));
+                };
+                (
+                    t_end,
+                    v_end,
+                    boundary_ms(&self.shards[t_end]),
+                    boundary_ms(&self.shards[v_end]),
+                    "fraction",
+                    "fraction",
+                )
+            }
+        };
+        let (train_s, rest) = self.shards.split_at(t_end);
+        let (val_s, lb_s) = rest.split_at(v_end - t_end);
         let paths = |xs: &[ShardInfo]| -> Vec<PathBuf> {
             xs.iter().map(|s| self.path_of(s.bucket, s.part)).collect()
         };
@@ -263,9 +427,20 @@ impl TapeSink {
             emb_dim: spec.events.emb_dim as usize,
             first_ts_ms: self.first,
             last_ts_ms: self.last,
-            split_note: format!("lockbox_from={lb_from}:fraction|val_from={val_from_ms}:fraction"),
+            split_note: format!("lockbox_from={lb_from}:{lb_src}|val_from={val_from_ms}:{val_src}"),
         })
     }
+}
+
+pub(crate) fn sparse_refs_of(refs: &[Option<u64>], out: &mut [(u8, u32); MAX_REF_SLOTS]) -> usize {
+    let mut n = 0usize;
+    for (slot, opt_ent) in refs.iter().enumerate().take(MAX_REF_SLOTS) {
+        if let Some(ent) = *opt_ent {
+            out[n] = (slot as u8, tenant_id(ent));
+            n += 1;
+        }
+    }
+    n
 }
 
 pub(crate) fn encode_wt02(
@@ -273,6 +448,7 @@ pub(crate) fn encode_wt02(
     head: (bool, u64, Option<u64>, u16, i64),
     features: &[f32],
     emb: Option<(f32, &[i8])>,
+    refs: &[(u8, u32)],
     rec: &mut Vec<u8>,
 ) -> Result<(), String> {
     let (global, entity, group, kind, ts) = head;
@@ -291,6 +467,9 @@ pub(crate) fn encode_wt02(
     if let Some(g) = group {
         r = r.group(g);
     }
+    if !refs.is_empty() {
+        r = r.refs(refs);
+    }
     r.encode_into(rec)
         .map_err(|e| format!("encode record: {e}"))
 }
@@ -303,6 +482,8 @@ struct RowMeta {
     kind: u16,
     emb_scale: f32,
     emb_at: (usize, usize),
+    refs: [(u8, u32); MAX_REF_SLOTS],
+    refs_len: u8,
 }
 
 impl BuiltTape {
@@ -324,6 +505,27 @@ impl BuiltTape {
         dir: &Path,
         spec_for: impl FnOnce(usize) -> Result<ProjectSpec, String>,
     ) -> Result<(ProjectSpec, Self), String> {
+        Self::build_with_bounds(
+            project,
+            model,
+            events,
+            global,
+            dir,
+            SplitBounds::default(),
+            spec_for,
+        )
+    }
+
+    pub fn build_with_bounds<'a, E: Event + 'a>(
+        project: &str,
+        model: &str,
+        events: impl IntoIterator<Item = &'a E>,
+        global: impl IntoIterator<Item = &'a E>,
+        dir: &Path,
+        bounds: SplitBounds,
+        spec_for: impl FnOnce(usize) -> Result<ProjectSpec, String>,
+    ) -> Result<(ProjectSpec, Self), String> {
+        bounds.validate()?;
         let mut tagged = events
             .into_iter()
             .map(|e| (e, false))
@@ -340,8 +542,10 @@ impl BuiltTape {
             let text = ev.text();
             let entity = if is_global { 0 } else { ev.entity() };
             let head = (is_global, entity, ev.group(), ev.kind(), ev.ts_ms());
+            let mut ref_buf = [(0u8, 0u32); MAX_REF_SLOTS];
+            let ref_n = sparse_refs_of(ev.refs(), &mut ref_buf);
             let tb = text.map(|(s, q)| (s, q.iter().map(|b| b.to_le_bytes()[0])));
-            if !seen.insert(key.of(head, slot.iter().copied(), tb)) {
+            if !seen.insert(key.of_with_refs(head, slot.iter().copied(), tb, &ref_buf[..ref_n])) {
                 n_dup += 1;
                 continue;
             }
@@ -361,6 +565,8 @@ impl BuiltTape {
                 kind: ev.kind(),
                 emb_scale: scale,
                 emb_at: (emb.len(), q.len()),
+                refs: ref_buf,
+                refs_len: ref_n as u8,
             });
             slots.extend_from_slice(&slot);
             emb.extend_from_slice(q);
@@ -375,7 +581,7 @@ impl BuiltTape {
         let (first, last) = (rows[order[0]].ts, rows[*order.last().unwrap()].ts);
         let sh = u64::from_str_radix(&spec.events.schema_hash, 16)
             .map_err(|e| format!("invalid schema_hash `{}`: {e}", spec.events.schema_hash))?;
-        let mut sink = TapeSink::open(dir, first, last)?;
+        let mut sink = TapeSink::open_with_bounds(dir, first, last, bounds)?;
         let mut rec = Vec::with_capacity(64 + obs_dim * 4 + emb_dim);
         for &i in &order {
             let m = &rows[i];
@@ -387,6 +593,7 @@ impl BuiltTape {
                 head,
                 &slots[i * obs_dim..(i + 1) * obs_dim],
                 eb,
+                &m.refs[..usize::from(m.refs_len)],
                 &mut rec,
             )?;
             sink.push(m.ts, &rec)?;
@@ -601,6 +808,16 @@ impl DupeKey {
         slot: impl IntoIterator<Item = f32>,
         text: Option<(f32, impl IntoIterator<Item = u8>)>,
     ) -> u64 {
+        self.of_with_refs(head, slot, text, &[])
+    }
+
+    pub fn of_with_refs(
+        &mut self,
+        head: (bool, u64, Option<u64>, u16, i64),
+        slot: impl IntoIterator<Item = f32>,
+        text: Option<(f32, impl IntoIterator<Item = u8>)>,
+        refs: &[(u8, u32)],
+    ) -> u64 {
         let (global, entity, group, kind, ts_ms) = head;
         let k = &mut self.0;
         k.clear();
@@ -617,8 +834,37 @@ impl DupeKey {
             k.extend_from_slice(&s.to_bits().to_le_bytes());
             k.extend(q);
         }
+        if !refs.is_empty() {
+            k.push(refs.len() as u8);
+            for &(s, tid) in refs {
+                k.push(s);
+                k.extend_from_slice(&tid.to_le_bytes());
+            }
+        }
         fnv1a_64(k)
     }
+}
+
+fn split_one_by_quantile(counts: &[u64], left_frac: f64) -> usize {
+    let n = counts.len();
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0u64);
+    for &c in counts {
+        prefix.push(prefix.last().unwrap() + c);
+    }
+    let total = *prefix.last().unwrap();
+    if total == 0 {
+        return 1;
+    }
+    let target = (total as f64) * left_frac;
+    (1..n)
+        .min_by(|&a, &b| {
+            ((prefix[a] as f64) - target)
+                .abs()
+                .total_cmp(&((prefix[b] as f64) - target).abs())
+                .then_with(|| a.cmp(&b))
+        })
+        .unwrap_or(1)
 }
 
 /// Choose chronological shard boundaries `(train_end, val_end)` (`1 <= train_end < val_end < n`)
@@ -774,6 +1020,7 @@ mod tests {
                     (false, (i % 8) as u64 + 1, None, (i % 2) as u16, ts),
                     &[i as f32],
                     None,
+                    &[],
                     &mut rec,
                 )
                 .unwrap();
@@ -851,6 +1098,7 @@ mod tests {
                         (false, i as u64 + 1, None, (i % 2) as u16, ts),
                         &[i as f32],
                         None,
+                        &[],
                         &mut rec,
                     )
                     .unwrap();
@@ -966,6 +1214,7 @@ mod tests {
                     (false, (day % 8) as u64 + 1, None, (day % 2) as u16, ts),
                     &[day as f32],
                     None,
+                    &[],
                     &mut rec,
                 )
                 .unwrap();
@@ -1004,6 +1253,116 @@ mod tests {
                 "historical 30d shard {name} drifted"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_split_bounds_split_within_multi_year_buckets_and_reject_empty_splits() {
+        let dir = std::env::temp_dir().join(format!("watt_explicit_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let spec = Project::<Ev>::new("p", "m")
+            .outcome("win", "occurs(B).within(1h)")
+            .spec(0)
+            .unwrap();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+
+        // 7-year span (30-day buckets) with heavy early history + modern tail inside the FINAL
+        // 30-day bucket so both val_from_ms and lockbox_from_ms fall inside one 30-day bucket!
+        let start = 18_000 * DAY_MS; // ~2019
+        let modern_bucket = start + 2_550 * DAY_MS; // ~7 years later
+        let val_from = modern_bucket + 10 * DAY_MS;
+        let lb_from = modern_bucket + 20 * DAY_MS;
+        let mut timestamps = Vec::new();
+        for d in 0..100i64 {
+            timestamps.push(start + d * DAY_MS);
+        }
+        for d in 0..25i64 {
+            timestamps.push(modern_bucket + d * DAY_MS);
+        }
+        let first = *timestamps.first().unwrap();
+        let last = *timestamps.last().unwrap();
+
+        let bounds = SplitBounds {
+            val_from_ms: Some(val_from),
+            lockbox_from_ms: Some(lb_from),
+        };
+        let mut sink = TapeSink::open_with_bounds(&dir.join("ok"), first, last, bounds).unwrap();
+        let mut rec = Vec::new();
+        for (i, &ts) in timestamps.iter().enumerate() {
+            encode_wt02(
+                sh,
+                (false, (i % 4) as u64 + 1, None, (i % 2) as u16, ts),
+                &[i as f32],
+                None,
+                &[],
+                &mut rec,
+            )
+            .unwrap();
+            sink.push(ts, &rec).unwrap();
+        }
+        let tape = sink.finish(&spec, 0, 4).unwrap();
+        assert_eq!(tape.n_train, 110); // 100 early + 10 modern (< val_from)
+        assert_eq!(tape.n_val, 10); // modern days 10..20
+        assert_eq!(tape.n_lockbox, 5); // modern days 20..25
+        assert_eq!(tape.val_from_ms, val_from);
+        assert_eq!(
+            tape.split_note,
+            format!("lockbox_from={lb_from}:explicit|val_from={val_from}:explicit")
+        );
+
+        // Verify EVERY record in every shard respects train < val_from <= val < lb_from <= lockbox!
+        let read_ts = |paths: &[PathBuf]| -> Vec<i64> {
+            let mut out = Vec::new();
+            for p in paths {
+                let bytes = fs::read(p).unwrap();
+                let mut rd = Wt02ShardReader::new(&bytes).unwrap();
+                while let Some(Ok(raw)) = rd.next_raw() {
+                    out.push(TapeRecordRef::decode(raw).unwrap().ts_ms);
+                }
+            }
+            out
+        };
+        assert!(read_ts(&tape.train).iter().all(|&t| t < val_from));
+        assert!(read_ts(&tape.val)
+            .iter()
+            .all(|&t| t >= val_from && t < lb_from));
+        assert!(read_ts(&tape.lockbox).iter().all(|&t| t >= lb_from));
+
+        // Invalid order (val >= lockbox) rejected.
+        assert!(SplitBounds {
+            val_from_ms: Some(lb_from),
+            lockbox_from_ms: Some(val_from),
+        }
+        .validate()
+        .is_err());
+
+        // Empty lockbox rejected.
+        let mut empty_lb = TapeSink::open_with_bounds(
+            &dir.join("empty_lb"),
+            first,
+            last,
+            SplitBounds {
+                val_from_ms: Some(val_from),
+                lockbox_from_ms: Some(last + 1),
+            },
+        )
+        .unwrap();
+        for (i, &ts) in timestamps.iter().enumerate() {
+            encode_wt02(
+                sh,
+                (false, (i % 4) as u64 + 1, None, 0, ts),
+                &[0.0],
+                None,
+                &[],
+                &mut rec,
+            )
+            .unwrap();
+            empty_lb.push(ts, &rec).unwrap();
+        }
+        assert!(empty_lb
+            .finish(&spec, 0, 4)
+            .unwrap_err()
+            .contains("empty lockbox"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

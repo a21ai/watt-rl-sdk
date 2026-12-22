@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io::{self, BufWriter, Write};
 
+use watt_train_schema::MAX_REF_SLOTS;
+
 pub const TAPE_ENVELOPE_VERSION: u8 = 1;
 pub const TAPE_ENVELOPE_MAGIC: [u8; 4] = *b"WT02";
 pub const WT02_SHARD_MAGIC: [u8; 4] = *b"WTS1";
@@ -44,6 +46,8 @@ pub mod record_flags {
     pub const HAS_CONT_TARGETS: u16 = 1 << 8;
     pub const HAS_GROUP: u16 = 1 << 10;
     pub const GLOBAL: u16 = 1 << 11;
+    pub const HAS_PROBS: u16 = 1 << 12;
+    pub const HAS_REFS: u16 = 1 << 13;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub struct TapeRecordBuilder<'a> {
     pub decision_seq: Option<u64>,
     pub cont_targets: &'a [f32],
     pub group_id: Option<u64>,
+    pub probs: &'a [f32],
+    pub refs: &'a [(u8, u32)],
     pub reward: f32,
 }
 
@@ -121,6 +127,8 @@ impl<'a> TapeRecordBuilder<'a> {
             decision_seq: None,
             cont_targets: &[],
             group_id: None,
+            probs: &[],
+            refs: &[],
             reward: 0.0,
         }
     }
@@ -135,6 +143,8 @@ impl<'a> TapeRecordBuilder<'a> {
         (hidden, hidden: &'a [f32]),
         (logits, logits: &'a [f32]),
         (cont_targets, cont_targets: &'a [f32]),
+        (probs, probs: &'a [f32]),
+        (refs, refs: &'a [(u8, u32)]),
         (reward, reward: f32);
         (decision_seq, decision_seq: u64),
         (group, group_id: u64),
@@ -156,12 +166,21 @@ impl<'a> TapeRecordBuilder<'a> {
             len16(self.actions.len())?,
             len16(self.hidden.len())?,
         );
-        let (nl, nc) = (len16(self.logits.len())?, len16(self.cont_targets.len())?);
+        let (nl, nc, np) = (
+            len16(self.logits.len())?,
+            len16(self.cont_targets.len())?,
+            len16(self.probs.len())?,
+        );
+        if self.refs.len() > MAX_REF_SLOTS {
+            return Err(TapeError::LengthOverflow);
+        }
         let emb_len = self.emb_i8.map(|(_, q)| len16(q.len())).transpose()?;
-        let (has_schema, has_logits, has_cont) = (
+        let (has_schema, has_logits, has_cont, has_probs, has_refs) = (
             self.schema_hash != 0,
             !self.logits.is_empty(),
             !self.cont_targets.is_empty(),
+            !self.probs.is_empty(),
+            !self.refs.is_empty(),
         );
         let flags = [
             (has_schema, record_flags::HAS_SCHEMA_HASH),
@@ -170,6 +189,8 @@ impl<'a> TapeRecordBuilder<'a> {
             (self.decision_seq.is_some(), record_flags::HAS_DECISION_SEQ),
             (has_cont, record_flags::HAS_CONT_TARGETS),
             (self.group_id.is_some(), record_flags::HAS_GROUP),
+            (has_probs, record_flags::HAS_PROBS),
+            (has_refs, record_flags::HAS_REFS),
         ]
         .iter()
         .fold(
@@ -185,7 +206,9 @@ impl<'a> TapeRecordBuilder<'a> {
             + f32_trailer(self.logits)
             + usize::from(self.decision_seq.is_some()) * 8
             + f32_trailer(self.cont_targets)
-            + usize::from(self.group_id.is_some()) * 8;
+            + usize::from(self.group_id.is_some()) * 8
+            + f32_trailer(self.probs)
+            + if has_refs { 1 + self.refs.len() * 5 } else { 0 };
         buf.resize(total, 0);
         buf[0..4].copy_from_slice(&TAPE_ENVELOPE_MAGIC);
         buf[4] = TAPE_ENVELOPE_VERSION;
@@ -236,6 +259,22 @@ impl<'a> TapeRecordBuilder<'a> {
         }
         if let Some(g) = self.group_id {
             buf[pos..pos + 8].copy_from_slice(&g.to_le_bytes());
+            pos += 8;
+        }
+        if has_probs {
+            buf[pos..pos + 2].copy_from_slice(&np.to_le_bytes());
+            pos += 2;
+            write_le(&mut buf[pos..], self.probs, f32::to_le_bytes);
+            pos += self.probs.len() * 4;
+        }
+        if has_refs {
+            buf[pos] = self.refs.len() as u8;
+            pos += 1;
+            for &(slot, tid) in self.refs {
+                buf[pos] = slot;
+                buf[pos + 1..pos + 5].copy_from_slice(&tid.to_le_bytes());
+                pos += 5;
+            }
         }
         Ok(())
     }
@@ -277,6 +316,8 @@ pub struct TapeRecordRef<'a> {
     decision_seq: Option<u64>,
     cont_targets_bytes: &'a [u8],
     group_id: Option<u64>,
+    probs_bytes: &'a [u8],
+    refs_bytes: &'a [u8],
     feat_bytes: &'a [u8],
     act_bytes: &'a [u8],
 }
@@ -338,6 +379,21 @@ impl<'a> TapeRecordRef<'a> {
         let group_id = has(record_flags::HAS_GROUP)
             .then(|| c.arr().map(u64::from_le_bytes))
             .transpose()?;
+        let probs_bytes = if has(record_flags::HAS_PROBS) {
+            let n = u16::from_le_bytes(c.arr()?);
+            c.take(usize::from(n) * 4)?
+        } else {
+            &bytes[0..0]
+        };
+        let refs_bytes = if has(record_flags::HAS_REFS) {
+            let n = usize::from(c.arr::<1>()?[0]);
+            if n > MAX_REF_SLOTS {
+                return Err(TapeError::LengthOverflow);
+            }
+            c.take(n * 5)?
+        } else {
+            &bytes[0..0]
+        };
         Ok(Self {
             kind,
             flags,
@@ -351,6 +407,8 @@ impl<'a> TapeRecordRef<'a> {
             decision_seq,
             cont_targets_bytes,
             group_id,
+            probs_bytes,
+            refs_bytes,
             feat_bytes,
             act_bytes,
         })
@@ -375,6 +433,41 @@ impl<'a> TapeRecordRef<'a> {
     #[must_use]
     pub const fn num_cont_targets(&self) -> usize {
         self.cont_targets_bytes.len() / 4
+    }
+    #[inline]
+    #[must_use]
+    pub const fn num_probs(&self) -> usize {
+        self.probs_bytes.len() / 4
+    }
+    #[inline]
+    #[must_use]
+    pub const fn num_refs(&self) -> usize {
+        self.refs_bytes.len() / 5
+    }
+    #[inline]
+    #[must_use]
+    pub fn ref_at(&self, idx: usize) -> Option<(u8, u32)> {
+        let off = idx.checked_mul(5)?;
+        let chunk = self.refs_bytes.get(off..off + 5)?;
+        let tid = u32::from_le_bytes(chunk[1..5].try_into().ok()?);
+        Some((chunk[0], tid))
+    }
+    #[inline]
+    pub fn copy_refs_into(&self, dst: &mut [(u8, u32); MAX_REF_SLOTS]) -> usize {
+        let n = self.num_refs().min(MAX_REF_SLOTS);
+        for (i, slot) in dst[..n].iter_mut().enumerate() {
+            if let Some(pair) = self.ref_at(i) {
+                *slot = pair;
+            }
+        }
+        n
+    }
+    #[inline]
+    pub fn refs(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.refs_bytes.as_chunks::<5>().0.iter().map(|c| {
+            let tid = u32::from_le_bytes([c[1], c[2], c[3], c[4]]);
+            (c[0], tid)
+        })
     }
     #[inline]
     #[must_use]
@@ -618,7 +711,7 @@ mod tests {
         assert_eq!(
             pinned,
             [
-                87, 84, 48, 50, 1, 0, 15, 250, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                87, 84, 48, 50, 1, 0, 15, 202, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0
             ]
         );
@@ -665,5 +758,59 @@ mod tests {
         assert_eq!(rd.next_raw(), Some(Ok(&buf[..])));
         assert_eq!(rd.next_raw(), Some(Err(TapeError::Truncated)));
         assert_eq!(rd.next_raw(), None);
+    }
+
+    #[test]
+    fn has_probs_and_has_refs_strict_monotonic_trailer_order_and_truncation() {
+        let mut buf = Vec::new();
+        let refs = [(0u8, 0u32), (1u8, 0x1234_5678u32), (3u8, u32::MAX)];
+        TapeRecordBuilder::new(RecordKind::Decision, 777)
+            .tenant(99)
+            .stream(2)
+            .schema_hash(0xbeef)
+            .features(&[1.25, -0.5])
+            .group(42)
+            .probs(&[0.2, 0.8])
+            .refs(&refs)
+            .encode_into(&mut buf)
+            .unwrap();
+        let r = TapeRecordRef::decode(&buf).unwrap();
+        assert_ne!(r.flags & record_flags::HAS_GROUP, 0);
+        assert_ne!(r.flags & record_flags::HAS_PROBS, 0);
+        assert_ne!(r.flags & record_flags::HAS_REFS, 0);
+        assert_eq!(r.group_id(), Some(42));
+        assert_eq!(r.num_probs(), 2);
+        assert_eq!(r.num_refs(), 3);
+        assert_eq!(r.ref_at(0), Some((0, 0)));
+        assert_eq!(r.ref_at(1), Some((1, 0x1234_5678)));
+        assert_eq!(r.ref_at(2), Some((3, u32::MAX)));
+        assert_eq!(r.ref_at(3), None);
+        let collected: Vec<(u8, u32)> = r.refs().collect();
+        assert_eq!(collected, refs);
+        let mut out = [(0u8, 0u32); MAX_REF_SLOTS];
+        assert_eq!(r.copy_refs_into(&mut out), 3);
+        assert_eq!(&out[..3], &refs);
+        for cut in 0..buf.len() {
+            assert_eq!(
+                TapeRecordRef::decode(&buf[..cut]).err(),
+                Some(TapeError::Truncated),
+                "cut {cut}"
+            );
+        }
+        // > MAX_REF_SLOTS rejected on encode.
+        let too_many = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)];
+        assert_eq!(
+            TapeRecordBuilder::new(RecordKind::Event, 1)
+                .refs(&too_many)
+                .encode_into(&mut buf),
+            Err(TapeError::LengthOverflow)
+        );
+        // Stray HAS_REFS / HAS_PROBS flags without payloads are stripped.
+        TapeRecordBuilder::new(RecordKind::Event, 1)
+            .flags(record_flags::HAS_PROBS | record_flags::HAS_REFS)
+            .encode_into(&mut buf)
+            .unwrap();
+        let clean = TapeRecordRef::decode(&buf).unwrap();
+        assert_eq!((clean.num_probs(), clean.num_refs()), (0, 0));
     }
 }

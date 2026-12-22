@@ -11,8 +11,9 @@ use watt_rl_sdk::event::{DynEvent, Event};
 use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat};
 
-use crate::tape_builder::{encode_wt02, DupeKey, TapeSink};
+use crate::tape_builder::{encode_wt02, sparse_refs_of, DupeKey, SplitBounds, TapeSink};
 use crate::{BuiltTape, Synced, WattConfig, WattControlClient};
+use watt_rl_sdk::MAX_REF_SLOTS;
 
 type RowKey = (Option<u64>, i64);
 type LineFn<'a> = &'a mut dyn FnMut(u32, u64, &str) -> Result<(), String>;
@@ -411,7 +412,9 @@ fn build_rows_chunked(
     overlays: &[PathBuf],
     dir: &Path,
     chunk_rows: usize,
+    bounds: SplitBounds,
 ) -> Result<(ProjectSpec, BuiltTape, OverlayStats), String> {
+    bounds.validate()?;
     let RowFiles { fmt, base, ov, all } = prep_files(spec, rows, overlays)?;
     spec.validate().map_err(|e| e.to_string())?;
     let sh = u64::from_str_radix(&spec.events.schema_hash, 16)
@@ -420,7 +423,7 @@ fn build_rows_chunked(
     if first > last && !strict {
         return Err("no events".into());
     }
-    let mut sink = TapeSink::open(dir, first.min(last), last.max(first))?;
+    let mut sink = TapeSink::open_with_bounds(dir, first.min(last), last.max(first), bounds)?;
     let (mut entities, mut n_dup, mut stats) = (HashSet::new(), 0u64, OverlayStats::default());
     let obs_dim = spec.events.obs_dim as usize;
     let mut run_part = |ov_src: &mut dyn FnMut(LineFn<'_>) -> Result<(), String>,
@@ -431,16 +434,23 @@ fn build_rows_chunked(
         let st = merge_stream(spec, fmt, &all, strict, ov_src, base_src, &mut |ev| {
             let entity = if ev.global { 0 } else { ev.entity() };
             let head = (ev.global, entity, ev.group(), ev.kind(), ev.ts_ms());
+            let mut ref_buf = [(0u8, 0u32); MAX_REF_SLOTS];
+            let ref_n = sparse_refs_of(ev.refs(), &mut ref_buf);
             let text = ev.text();
             let tb = text.map(|(s, q)| (s, q.iter().map(|b| b.to_le_bytes()[0])));
-            if !seen.insert(dupe.of(head, ev.features().iter().copied(), tb)) {
+            if !seen.insert(dupe.of_with_refs(
+                head,
+                ev.features().iter().copied(),
+                tb,
+                &ref_buf[..ref_n],
+            )) {
                 n_dup += 1;
                 return Ok(());
             }
             if !ev.global {
                 entities.insert(entity);
             }
-            encode_wt02(sh, head, ev.features(), text, &mut rec)?;
+            encode_wt02(sh, head, ev.features(), text, &ref_buf[..ref_n], &mut rec)?;
             meta.push((ev.ts_ms(), ev.global, rec_buf.len(), rec.len()));
             rec_buf.extend_from_slice(&rec);
             Ok(())
@@ -572,7 +582,17 @@ pub fn build_rows_local_with_overlays(
     overlays: &[PathBuf],
     dir: &Path,
 ) -> Result<(ProjectSpec, BuiltTape, OverlayStats), String> {
-    build_rows_chunked(spec, rows, overlays, dir, CHUNK_ROWS)
+    build_rows_local_with_bounds(spec, rows, overlays, dir, SplitBounds::default())
+}
+
+pub fn build_rows_local_with_bounds(
+    spec: &ProjectSpec,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    dir: &Path,
+    bounds: SplitBounds,
+) -> Result<(ProjectSpec, BuiltTape, OverlayStats), String> {
+    build_rows_chunked(spec, rows, overlays, dir, CHUNK_ROWS, bounds)
 }
 
 pub fn sync_rows(spec: &ProjectSpec, rows: &[PathBuf]) -> Result<Synced, String> {
@@ -584,8 +604,17 @@ pub fn sync_rows_with_overlays(
     rows: &[PathBuf],
     overlays: &[PathBuf],
 ) -> Result<(Synced, OverlayStats), String> {
+    sync_rows_with_bounds(spec, rows, overlays, SplitBounds::default())
+}
+
+pub fn sync_rows_with_bounds(
+    spec: &ProjectSpec,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    bounds: SplitBounds,
+) -> Result<(Synced, OverlayStats), String> {
     let dir = crate::project::tape_dir(&spec.project, &spec.model);
-    let (spec, tape, stats) = build_rows_local_with_overlays(spec, rows, overlays, &dir)?;
+    let (spec, tape, stats) = build_rows_local_with_bounds(spec, rows, overlays, &dir, bounds)?;
     Ok((crate::project::publish_tape(spec, tape)?, stats))
 }
 
@@ -603,6 +632,17 @@ pub fn sync_rows_with_stored_spec_overlays(
     rows: &[PathBuf],
     overlays: &[PathBuf],
 ) -> Result<(Synced, OverlayStats), String> {
+    sync_rows_with_stored_spec_bounds(project, model, rows, overlays, SplitBounds::default())
+}
+
+pub fn sync_rows_with_stored_spec_bounds(
+    project: &str,
+    model: &str,
+    rows: &[PathBuf],
+    overlays: &[PathBuf],
+    bounds: SplitBounds,
+) -> Result<(Synced, OverlayStats), String> {
+    bounds.validate()?;
     let cfg = WattConfig::from_env(Some("watt-rl"))?;
     let spec = WattControlClient::new(&cfg)
         .fetch_spec(project, model)?
@@ -615,7 +655,7 @@ pub fn sync_rows_with_stored_spec_overlays(
             spec.project, spec.model
         ));
     }
-    sync_rows_with_overlays(&spec, rows, overlays)
+    sync_rows_with_bounds(&spec, rows, overlays, bounds)
 }
 
 #[cfg(test)]
@@ -732,6 +772,7 @@ mod tests {
             std::slice::from_ref(&ov),
             &d_single,
             10_000,
+            SplitBounds::default(),
         )
         .unwrap();
         let (_, t_part, s_part) = build_rows_chunked(
@@ -740,6 +781,7 @@ mod tests {
             std::slice::from_ref(&ov),
             &d_part,
             25,
+            SplitBounds::default(),
         )
         .unwrap();
         let (evs, globals, s_mem) = load_rows_with_overlays(
@@ -793,8 +835,10 @@ mod tests {
         fs::write(&inline, format!("{}\n", il.join("\n"))).unwrap();
         let files = [base.clone(), inline.clone()];
         let (d1, d2) = (dir.join("single"), dir.join("part"));
-        let (_, t1, s1) = build_rows_chunked(&spec, &files, &[], &d1, 10_000).unwrap();
-        let (_, t2, s2) = build_rows_chunked(&spec, &files, &[], &d2, 6).unwrap();
+        let (_, t1, s1) =
+            build_rows_chunked(&spec, &files, &[], &d1, 10_000, SplitBounds::default()).unwrap();
+        let (_, t2, s2) =
+            build_rows_chunked(&spec, &files, &[], &d2, 6, SplitBounds::default()).unwrap();
         assert_eq!(
             (s1, t1.n_train, t1.n_val, t1.n_lockbox),
             (s2, t2.n_train, t2.n_val, t2.n_lockbox)
@@ -805,7 +849,15 @@ mod tests {
         // Unmatched kind-less inline row must fail with file:line even when partitioned.
         il.push(r#"{"ts_ms":123456789,"user":"ghost","x":2.0}"#.into());
         fs::write(&inline, format!("{}\n", il.join("\n"))).unwrap();
-        let err = build_rows_chunked(&spec, &files, &[], &dir.join("bad"), 6).unwrap_err();
+        let err = build_rows_chunked(
+            &spec,
+            &files,
+            &[],
+            &dir.join("bad"),
+            6,
+            SplitBounds::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("inline_ov.jsonl:16: missing `kind`"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }

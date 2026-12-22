@@ -539,6 +539,7 @@ mod tests {
                 emb_dim: 0,
                 emb_model: None,
                 schema_hash: String::new(),
+                ref_slots: Vec::new(),
             },
             outcomes: Vec::new(),
             acts: Vec::new(),

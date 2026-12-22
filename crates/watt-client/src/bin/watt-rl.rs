@@ -41,7 +41,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("train", "<project> [--model M] [--candidates N] [--follow | --wait] [--pause S (5)] [--loop [--max N] [--pause S (60)] [--sync CMD | --no-sync]]", "start a training sweep (operator rights); --follow streams events; --wait blocks silently and prints a summary; --loop runs sweeps continuously"),
     ("planner", "<project> [--model M] [--set meta|heuristic --reason TEXT] [--candidates N]", "planner ranker, gate vs live, and A/B readout; --set/--candidates updates it (operator rights)"),
     ("rollback", "<project> <generation> --model M --reason TEXT", "point the champion back to a generation (operator rights; ledgered)"),
-    ("sync", "<project>/<model> <rows.jsonl|dir>..", "fetch stored ProjectSpec, load JSONL rows (plus optional --overlay <labels.jsonl|dir>.. merged by (entity, ts_ms)), build tape + lockbox, upload to R2, post DatasetEvent"),
+    ("sync", "<project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS]", "fetch stored ProjectSpec, load JSONL rows (plus optional --overlay merged by (entity, ts_ms) and optional explicit --val-from-ms / --lockbox-from-ms chronological split boundaries), build tape + lockbox, upload to R2, post DatasetEvent"),
     ("spec push", "<spec.json> [--platform P (linux-x86_64)] [--force]", "store a project spec in Watt (operator rights); refuses if trainer stamp lacks support unless --force"),
     ("spec check", "<spec.json> [--platform P (linux-x86_64)]", "check whether the deployed trainer capability stamp parses the spec"),
     ("spec build", "<project-crate-dir> [--out FILE] [--push]", "build and validate a project crate's spec (--print-spec); print, write --out, or --push"),
@@ -838,7 +838,7 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         .filter(|(p, m)| !p.is_empty() && !m.is_empty())
     else {
         return Err(if pa.len() < 2 {
-            "usage: watt-rl sync <project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>]..".into()
+            "usage: watt-rl sync <project>/<model> <rows.jsonl|dir>.. [--overlay <labels.jsonl|dir>].. [--val-from-ms MS] [--lockbox-from-ms MS]".into()
         } else {
             format!("expected <project>/<model>, got `{}`", pa[0])
         });
@@ -850,14 +850,30 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
             overlays.push(PathBuf::from(p));
         }
     }
+    let parse_ms = |flag: &str| -> Result<Option<i64>, String> {
+        opt(args, flag)
+            .map(|v| {
+                v.parse::<i64>()
+                    .map_err(|_| format!("{flag} needs integer epoch milliseconds, got `{v}`"))
+            })
+            .transpose()
+    };
+    let bounds = watt_client::SplitBounds {
+        val_from_ms: parse_ms("--val-from-ms")?,
+        lockbox_from_ms: parse_ms("--lockbox-from-ms")?,
+    };
+    bounds.validate()?;
     let paths: Vec<_> = pa[1..].iter().map(PathBuf::from).collect();
-    let (s, ov) =
-        watt_client::rows::sync_rows_with_stored_spec_overlays(project, model, &paths, &overlays)?;
+    let (s, ov) = watt_client::rows::sync_rows_with_stored_spec_bounds(
+        project, model, &paths, &overlays, bounds,
+    )?;
     let mut out = json!({
         "project": s.spec.project, "model": s.spec.model, "spec_version": s.spec.version_id(),
         "dataset_version": s.dataset.version_id, "lockbox_version": s.dataset.lockbox_version_id,
         "n_records": s.tape.n_records(), "n_train": s.tape.n_train, "n_val": s.tape.n_val,
-        "n_lockbox": s.tape.n_lockbox, "n_entities": s.tape.n_entities, "manifest_url": s.dataset.manifest_url,
+        "n_lockbox": s.tape.n_lockbox, "val_from_ms": s.tape.val_from_ms,
+        "split_note": s.tape.split_note, "n_entities": s.tape.n_entities,
+        "manifest_url": s.dataset.manifest_url,
     });
     if ov.merged + ov.added + ov.unmatched > 0 {
         out["overlays_merged"] = json!(ov.merged);
@@ -3094,6 +3110,7 @@ mod tests {
                 emb_dim: 0,
                 emb_model: None,
                 schema_hash: String::new(),
+                ref_slots: Vec::new(),
             },
             outcomes: vec![
                 outcome("beats_incumbent", "heuristic_p_beats"),

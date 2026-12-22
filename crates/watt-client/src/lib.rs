@@ -28,4 +28,4 @@ pub use dataset::{civil_ymd, DatasetCache, DatasetManifest, DatasetShard, R2Conf
 pub use embed::{embed_image, embed_text, quantize_unit_i8, WattEmbedClient, EMBED_MODEL};
 pub use project::{factor, Act, FactorPropensity, Outcome, Project, Rank, Synced};
 pub use r2_store::{ContentStore, WattTransport, MAX_OBJECT_BYTES};
-pub use tape_builder::{BuiltTape, DupeKey};
+pub use tape_builder::{BuiltTape, DupeKey, SplitBounds};

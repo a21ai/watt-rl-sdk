@@ -782,6 +782,16 @@ pub(crate) fn push_event_meta(hdr: &mut String, ev: &crate::events::EventEmbeddi
         ",\"event_tokens\":\"1\",\"event_v_type\":\"{}\",\"event_v_ent\":\"{}\",\"event_txt_dim\":\"{}\",\"event_dt_scales\":\"4\"",
         ev.v_type, ev.v_ent, ev.txt_dim
     );
+    if ev.ref_dim > 0 {
+        let _ = write!(
+            hdr,
+            ",\"{}\":\"{}\",\"{}\":\"{}\"",
+            watt_train_schema::export::EVENT_REF_DIM,
+            ev.ref_dim,
+            watt_train_schema::export::EVENT_REF_CTX_DIM,
+            watt_train_schema::REF_CTX_DIM
+        );
+    }
 }
 
 pub(crate) fn push_event_tensors(
@@ -813,6 +823,13 @@ pub(crate) fn push_event_tensors(
             ev.txt_w.clone(),
         ));
     }
+    if ev.ref_dim > 0 {
+        tensors.push((
+            watt_train_schema::export::EVENT_REF_WEIGHT.into(),
+            vec![ev.ref_dim, ev.hidden],
+            ev.ref_w.clone(),
+        ));
+    }
 }
 
 pub(crate) fn read_event_tensors(
@@ -834,12 +851,26 @@ pub(crate) fn read_event_tensors(
     };
     let (v_type, v_ent) = (meta_n("event_v_type")?, meta_n("event_v_ent")?);
     let txt_dim = parse_meta_opt(&parsed.meta, "event_txt_dim", 0);
+    let ref_dim = parse_meta_opt(&parsed.meta, watt_train_schema::export::EVENT_REF_DIM, 0);
+    if let Some(raw_ctx) = parsed
+        .meta
+        .get(watt_train_schema::export::EVENT_REF_CTX_DIM)
+    {
+        if raw_ctx.parse::<usize>().ok() != Some(watt_train_schema::REF_CTX_DIM) {
+            return Err(PolicyError::InvalidShape(format!(
+                "unsupported {} `{raw_ctx}`, expected {}",
+                watt_train_schema::export::EVENT_REF_CTX_DIM,
+                watt_train_schema::REF_CTX_DIM
+            )));
+        }
+    }
     let t = &parsed.tensors;
     let ev = crate::events::EventEmbeddings {
         hidden,
         v_type,
         v_ent,
         txt_dim,
+        ref_dim,
         type_emb: read_f32_tensor(t, blob, "event.type_emb", &[v_type, hidden])?,
         ent_emb: if v_ent > 0 {
             read_f32_tensor(t, blob, "event.ent_emb", &[v_ent, hidden])?
@@ -855,6 +886,16 @@ pub(crate) fn read_event_tensors(
         dt_b: read_f32_tensor(t, blob, "event.dt.bias", &[hidden])?,
         txt_w: if txt_dim > 0 {
             read_f32_tensor(t, blob, "event.txt.weight", &[txt_dim, hidden])?
+        } else {
+            Vec::new()
+        },
+        ref_w: if ref_dim > 0 {
+            read_f32_tensor(
+                t,
+                blob,
+                watt_train_schema::export::EVENT_REF_WEIGHT,
+                &[ref_dim, hidden],
+            )?
         } else {
             Vec::new()
         },
@@ -1184,6 +1225,7 @@ pub(crate) fn test_schema(dim: usize) -> watt_train_schema::input::InputSchema {
         fields: Vec::new(),
         dim: dim as u32,
         emb_dim: 0,
+        ref_slots: Vec::new(),
     }
 }
 
@@ -1454,6 +1496,7 @@ mod tests {
             tenant_id: 42,
             dt_s: 61.0,
             emb_i8: None,
+            ref_ctx: None,
         };
         let mut a = pol.new_state();
         let mut b = pol.new_state();
@@ -1470,6 +1513,7 @@ mod tests {
             v_type,
             v_ent,
             txt_dim: 0,
+            ref_dim: 0,
             type_emb: (0..v_type * hidden).map(|i| (i as f32) * 0.01).collect(),
             ent_emb: (0..v_ent * hidden)
                 .map(|i| ((i % 7) as f32) * 0.02)
@@ -1479,6 +1523,7 @@ mod tests {
                 .collect(),
             dt_b: vec![0.01; hidden],
             txt_w: Vec::new(),
+            ref_w: Vec::new(),
         });
         let bytes = with_ev.to_safetensors_bytes(&test_schema(with_ev.obs_dim));
         let back = DeltaNetPolicy::from_safetensors_bytes(&bytes).expect("roundtrip");

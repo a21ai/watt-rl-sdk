@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use watt_train_schema::export as key;
-use watt_train_schema::input::{ColumnMap, ObsMask};
+use watt_train_schema::input::{
+    pool_ref_latent, ColumnMap, ObsMask, GLOBAL_ENTITY_ID, MAX_REF_SLOTS, REF_CTX_DIM,
+};
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 
@@ -92,7 +94,9 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         tensors.push(t(key::actor_bias(k), vec![width], 0.3, 9 + k));
     }
     let mut extra_meta = String::new();
-    if extra.iter().any(|(k, v)| k == "event_tokens" && v == "1") {
+    let has_ev = extra.iter().any(|(k, v)| k == "event_tokens" && v == "1");
+    let ref_dim = spec.events.ref_slots.len() * REF_CTX_DIM;
+    if has_ev || ref_dim > 0 {
         let (txt, types) = (spec.events.emb_dim as usize, spec.events.kinds.len().max(1));
         tensors.extend([
             t("event.type_emb".into(), vec![types, HID], 0.4, 40),
@@ -102,11 +106,25 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
         if txt > 0 {
             tensors.push(t("event.txt.weight".into(), vec![txt, HID], 2.0, 43));
         }
+        if ref_dim > 0 {
+            tensors.push(t(key::EVENT_REF_WEIGHT.into(), vec![ref_dim, HID], 1.2, 44));
+        }
+        if !has_ev {
+            extra_meta.push_str(",\"event_tokens\":\"1\"");
+        }
         let _ = write!(
             extra_meta,
             ",\"event_v_type\":\"{types}\",\"event_v_ent\":\"0\",\"event_txt_dim\":\"{txt}\",\
              \"event_dt_scales\":\"4\""
         );
+        if ref_dim > 0 {
+            let _ = write!(
+                extra_meta,
+                ",\"{}\":\"{ref_dim}\",\"{}\":\"{REF_CTX_DIM}\"",
+                key::EVENT_REF_DIM,
+                key::EVENT_REF_CTX_DIM
+            );
+        }
     }
     let kinds: Vec<&str> = heads.iter().map(|h| h.1).collect();
     let mut hdr = format!(
@@ -280,6 +298,7 @@ struct Champion {
     map: ColumnMap,
     mask: ObsMask,
     tape_dim: usize,
+    model_ref_slots: usize,
 }
 
 impl Champion {
@@ -421,6 +440,10 @@ struct Shard {
     states: Vec<RuntimeState>,
     last_ts: Vec<i64>,
     cache: Vec<f32>,
+    ctx_cur: Vec<f32>,
+    ctx_cur_ts: Vec<i64>,
+    ctx_prev: Vec<f32>,
+    ctx_prev_ts: Vec<i64>,
     tape: Vec<f32>,
     obs: Vec<f32>,
     emb: Vec<u8>,
@@ -455,6 +478,17 @@ impl Shard {
         self.states = (0..cap).map(|_| p.new_state()).collect();
         self.last_ts = vec![0; cap];
         self.cache = vec![f32::NAN; cap * self.cw];
+        if ch.model_ref_slots > 0 {
+            self.ctx_cur = vec![0.0; cap * REF_CTX_DIM];
+            self.ctx_cur_ts = vec![i64::MIN; cap];
+            self.ctx_prev = vec![0.0; cap * REF_CTX_DIM];
+            self.ctx_prev_ts = vec![i64::MIN; cap];
+        } else {
+            self.ctx_cur.clear();
+            self.ctx_cur_ts.clear();
+            self.ctx_prev.clear();
+            self.ctx_prev_ts.clear();
+        }
         self.tape = vec![0.0; ch.tape_dim];
         self.obs = vec![0.0; p.input_dim()];
         self.emb = Vec::with_capacity(emb_dim);
@@ -469,12 +503,49 @@ impl Shard {
             self.states[s].reset();
             let cw = self.cw;
             self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
+            if !self.ctx_cur_ts.is_empty() {
+                self.ctx_cur_ts[s] = i64::MIN;
+                self.ctx_prev_ts[s] = i64::MIN;
+                self.ctx_cur[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
+                self.ctx_prev[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
+            }
             0.0
         } else {
             gap_s(self.last_ts[s], ts_ms)
         };
         self.last_ts[s] = ts_ms;
         (s, dt)
+    }
+
+    #[inline]
+    fn read_ref_ctx(&self, key: u64, query_ts: i64, dst: &mut [f32]) {
+        if self.ctx_cur_ts.is_empty() {
+            return;
+        }
+        let Some(s) = self.clock.get(key) else {
+            return;
+        };
+        let off = s * REF_CTX_DIM;
+        if self.ctx_cur_ts[s] != i64::MIN && self.ctx_cur_ts[s] < query_ts {
+            dst.copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
+        } else if self.ctx_prev_ts[s] != i64::MIN && self.ctx_prev_ts[s] < query_ts {
+            dst.copy_from_slice(&self.ctx_prev[off..off + REF_CTX_DIM]);
+        }
+    }
+
+    #[inline]
+    fn write_ref_ctx(&mut self, s: usize, ts_ms: i64, z: &[f32; REF_CTX_DIM]) {
+        if self.ctx_cur_ts.is_empty() {
+            return;
+        }
+        let off = s * REF_CTX_DIM;
+        if self.ctx_cur_ts[s] != i64::MIN && self.ctx_cur_ts[s] < ts_ms {
+            self.ctx_prev_ts[s] = self.ctx_cur_ts[s];
+            self.ctx_prev[off..off + REF_CTX_DIM]
+                .copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
+        }
+        self.ctx_cur_ts[s] = ts_ms;
+        self.ctx_cur[off..off + REF_CTX_DIM].copy_from_slice(z);
     }
 
     #[inline]
@@ -488,6 +559,7 @@ struct StepIo<'a> {
     obs: &'a mut [f32],
     emb: &'a mut Vec<u8>,
     scratch: &'a mut [f32],
+    ref_ctx: Option<&'a [f32]>,
     tenant: u32,
     dt_s: f32,
 }
@@ -520,6 +592,8 @@ pub struct Mind {
     shards: Vec<Mutex<Shard>>,
     install_lock: Mutex<()>,
     generation: AtomicU64,
+    ref_slots_active: AtomicUsize,
+    ref_slot_map: [AtomicU8; MAX_REF_SLOTS],
     events_observed: AtomicU64,
     install_ok: AtomicU64,
     install_err: AtomicU64,
@@ -543,11 +617,22 @@ impl Mind {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
             install_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
+            ref_slots_active: AtomicUsize::new(0),
+            ref_slot_map: std::array::from_fn(|_| AtomicU8::new(u8::MAX)),
             events_observed: AtomicU64::new(0),
             install_ok: AtomicU64::new(0),
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
         }
+    }
+
+    fn publish_ref_meta(&self, ch: &Champion) {
+        for (i, slot) in self.ref_slot_map.iter().enumerate() {
+            let mapped = ch.map.ref_slot(i as u8).unwrap_or(u8::MAX);
+            slot.store(mapped, Ordering::Relaxed);
+        }
+        self.ref_slots_active
+            .store(ch.model_ref_slots, Ordering::Release);
     }
 
     /// Open a runtime for serving `EventSchema` and self-describing safetensors `champion`.
@@ -567,6 +652,7 @@ impl Mind {
             first.handle_map = build_handle_map(&reg, first.policy.heads());
         }
         first.generation = 1;
+        mind.publish_ref_meta(&first);
         *wlock(&mind.champion) = Some(Arc::new(first));
         mind.generation.store(1, Ordering::Release);
         Ok(mind)
@@ -651,10 +737,13 @@ impl Mind {
             });
             off += width;
         }
+        let map = ColumnMap::new(&input, tape);
+        let model_ref_slots = map.model_ref_slots();
         Ok(Champion {
-            map: ColumnMap::new(&input, tape),
+            map,
             mask,
             tape_dim: tape.obs_dim as usize,
+            model_ref_slots,
             act_mask,
             qv: plans.iter().any(|p| p.q.is_some()),
             policy,
@@ -698,16 +787,45 @@ impl Mind {
                     sh
                 })
                 .collect();
+            let ref_k = arc_ch.model_ref_slots;
+            let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
             for e in events {
-                if !e.global() && arc_ch.kind(e.kind()).is_ok() {
-                    let entity = e.entity();
-                    let _ = Self::step_shard(&mut shards[Self::shard_of(entity)], entity, e);
+                if (e.global() && ref_k == 0) || arc_ch.kind(e.kind()).is_err() {
+                    continue;
                 }
+                let entity = if e.global() {
+                    u64::from(GLOBAL_ENTITY_ID)
+                } else {
+                    e.entity()
+                };
+                let ref_ctx = if ref_k > 0 {
+                    let slice = &mut ref_buf[..ref_k * REF_CTX_DIM];
+                    slice.fill(0.0);
+                    for (tslot, opt_ref) in e.refs().iter().enumerate().take(MAX_REF_SLOTS) {
+                        let Some(ref_ent) = *opt_ref else { continue };
+                        let Some(mslot) = arc_ch.map.ref_slot(tslot as u8) else {
+                            continue;
+                        };
+                        let m = usize::from(mslot);
+                        if m < ref_k {
+                            shards[Self::shard_of(ref_ent)].read_ref_ctx(
+                                ref_ent,
+                                e.ts_ms(),
+                                &mut slice[m * REF_CTX_DIM..(m + 1) * REF_CTX_DIM],
+                            );
+                        }
+                    }
+                    Some(&*slice)
+                } else {
+                    None
+                };
+                let _ = Self::step_shard(&mut shards[Self::shard_of(entity)], entity, e, ref_ctx);
             }
             shards
         });
         {
             let mut w = wlock(&self.champion);
+            self.publish_ref_meta(&arc_ch);
             *w = Some(arc_ch);
             if let Some(staged) = staged {
                 for (dst, src) in self.shards.iter().zip(staged) {
@@ -782,7 +900,41 @@ impl Mind {
     }
 
     #[inline]
-    fn step_shard<E: Event>(sh: &mut Shard, entity: u64, e: &E) -> Result<(), PolicyError> {
+    fn gather_ref_ctx<E: Event>(
+        &self,
+        gen: u64,
+        ref_k: usize,
+        e: &E,
+        buf: &mut [f32; MAX_REF_SLOTS * REF_CTX_DIM],
+    ) {
+        let refs = e.refs();
+        if ref_k == 0 || refs.is_empty() {
+            return;
+        }
+        for (tslot, opt_ref) in refs.iter().enumerate().take(MAX_REF_SLOTS) {
+            let Some(ref_ent) = *opt_ref else { continue };
+            let mslot = usize::from(self.ref_slot_map[tslot].load(Ordering::Relaxed));
+            if mslot >= ref_k {
+                continue;
+            }
+            let rsh = lock(&self.shards[Self::shard_of(ref_ent)]);
+            if rsh.generation == gen {
+                rsh.read_ref_ctx(
+                    ref_ent,
+                    e.ts_ms(),
+                    &mut buf[mslot * REF_CTX_DIM..(mslot + 1) * REF_CTX_DIM],
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn step_shard<E: Event>(
+        sh: &mut Shard,
+        entity: u64,
+        e: &E,
+        ref_ctx: Option<&[f32]>,
+    ) -> Result<(), PolicyError> {
         if let Some(ch) = sh.ch.as_deref() {
             ch.kind(e.kind())?;
         }
@@ -805,10 +957,19 @@ impl Mind {
             obs,
             emb,
             scratch,
+            ref_ctx,
             tenant: tenant_id(entity),
             dt_s,
         };
-        Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)
+        Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+        if ch.model_ref_slots > 0 {
+            let mut z = [0.0f32; REF_CTX_DIM];
+            if let Some(x) = ch.policy.features(&states[s]) {
+                pool_ref_latent(x, &mut z);
+            }
+            sh.write_ref_ctx(s, e.ts_ms(), &z);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -817,8 +978,8 @@ impl Mind {
         tape: &mut [f32],
         obs: &mut [f32],
         emb: &'a mut Vec<u8>,
-        tenant: u32,
-        dt_s: f32,
+        ref_ctx: Option<&'a [f32]>,
+        (tenant, dt_s): (u32, f32),
         e: &E,
     ) -> Result<EventInput<'a>, PolicyError> {
         let kind = ch.input(e, tape, obs)?;
@@ -832,6 +993,7 @@ impl Mind {
             tenant_id: tenant,
             dt_s,
             emb_i8: scale.map(|sc| (sc, emb.as_slice())),
+            ref_ctx,
         })
     }
 
@@ -842,7 +1004,15 @@ impl Mind {
         cache: &mut [f32],
         e: &E,
     ) -> Result<(), PolicyError> {
-        let ev = Self::encode_ev(ch, io.tape, io.obs, io.emb, io.tenant, io.dt_s, e)?;
+        let ev = Self::encode_ev(
+            ch,
+            io.tape,
+            io.obs,
+            io.emb,
+            io.ref_ctx,
+            (io.tenant, io.dt_s),
+            e,
+        )?;
         ch.policy
             .step_event(io.obs, &ev, state, io.scratch, |h, out| {
                 if let Some(p) = ch.plans.get(h) {
@@ -865,10 +1035,23 @@ impl Mind {
     /// A policy step failure or an unknown event kind.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
-        if gen == 0 || e.global() {
+        if gen == 0 {
             return Ok(());
         }
-        let entity = e.entity();
+        let ref_k = self.ref_slots_active.load(Ordering::Acquire);
+        if e.global() && ref_k == 0 {
+            return Ok(());
+        }
+        let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
+        if ref_k > 0 {
+            self.gather_ref_ctx(gen, ref_k, e, &mut ref_buf);
+        }
+        let ref_ctx = (ref_k > 0).then_some(&ref_buf[..ref_k * REF_CTX_DIM]);
+        let entity = if e.global() {
+            u64::from(GLOBAL_ENTITY_ID)
+        } else {
+            e.entity()
+        };
         {
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
@@ -878,10 +1061,93 @@ impl Mind {
                 };
                 sh.ensure(&ch, self.emb_dim);
             }
-            Self::step_shard(sh, entity, e)?;
+            Self::step_shard(sh, entity, e, ref_ctx)?;
         }
         self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Step `e` using an explicit pre-gathered `ref_ctx` (used by 2-pass DAG `champion_rescore`)
+    /// and return its post-step `pool_ref_latent(h_last)` summary when `ref_slots` are active.
+    pub(crate) fn observe_with_ref_ctx<E: Event>(
+        &self,
+        e: &E,
+        ref_ctx: Option<&[f32]>,
+    ) -> Result<Option<[f32; REF_CTX_DIM]>, PolicyError> {
+        let gen = self.generation.load(Ordering::Acquire);
+        if gen == 0 {
+            return Ok(None);
+        }
+        let ref_k = self.ref_slots_active.load(Ordering::Acquire);
+        if e.global() && ref_k == 0 {
+            return Ok(None);
+        }
+        let entity = if e.global() {
+            u64::from(GLOBAL_ENTITY_ID)
+        } else {
+            e.entity()
+        };
+        let z_out = {
+            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+            let sh = &mut *guard;
+            if sh.generation != gen {
+                let Some(ch) = self.current() else {
+                    return Ok(None);
+                };
+                sh.ensure(&ch, self.emb_dim);
+            }
+            if let Some(ch) = sh.ch.as_deref() {
+                ch.kind(e.kind())?;
+            }
+            let (s, dt_s) = sh.slot(entity, e.ts_ms());
+            let Shard {
+                ch,
+                tape,
+                obs,
+                emb,
+                states,
+                cache,
+                scratch,
+                cw,
+                ..
+            } = sh;
+            let ch = ch.as_deref().expect("shard ensured");
+            let cw = *cw;
+            let io = StepIo {
+                tape,
+                obs,
+                emb,
+                scratch,
+                ref_ctx,
+                tenant: tenant_id(entity),
+                dt_s,
+            };
+            Self::step_state(ch, io, &mut states[s], &mut cache[s * cw..(s + 1) * cw], e)?;
+            if ch.model_ref_slots > 0 {
+                let mut z = [0.0f32; REF_CTX_DIM];
+                if let Some(x) = ch.policy.features(&states[s]) {
+                    pool_ref_latent(x, &mut z);
+                }
+                sh.write_ref_ctx(s, e.ts_ms(), &z);
+                Some(z)
+            } else {
+                None
+            }
+        };
+        self.events_observed.fetch_add(1, Ordering::Relaxed);
+        Ok(z_out)
+    }
+
+    pub(crate) fn ref_slots_active(&self) -> usize {
+        self.ref_slots_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ref_slot_of(&self, tape_slot: u8) -> Option<u8> {
+        let m = self
+            .ref_slot_map
+            .get(usize::from(tape_slot))?
+            .load(Ordering::Relaxed);
+        (usize::from(m) < self.ref_slots_active()).then_some(m)
     }
 
     /// Parse one JSONL row in `fmt` and observe it.
@@ -911,43 +1177,106 @@ impl Mind {
             return Ok(0);
         }
         let h = usize::from(head.0);
-        let mut guard = lock(&self.shards[Self::shard_of(entity)]);
-        let sh = &mut *guard;
-        if sh.generation != gen {
-            let Some(ch) = self.current() else {
-                let k = candidates.len().min(out.len());
-                out[..k].fill(f32::NAN);
+        let ref_k = self.ref_slots_active.load(Ordering::Acquire);
+        let (tenant, k) = (tenant_id(entity), candidates.len().min(out.len()));
+        if ref_k == 0 {
+            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+            let sh = &mut *guard;
+            if sh.generation != gen {
+                let Some(ch) = self.current() else {
+                    out[..k].fill(f32::NAN);
+                    return Ok(0);
+                };
+                sh.ensure(&ch, self.emb_dim);
+            }
+            let slot = sh.clock.get(entity);
+            let Shard {
+                ch,
+                tape,
+                obs,
+                emb,
+                states,
+                last_ts,
+                scratch,
+                cand,
+                cand_cache,
+                ..
+            } = sh;
+            let ch = ch.as_deref().expect("shard ensured");
+            let Some((plan_idx, plan)) = ch
+                .plan_idx(h)
+                .filter(|(_, p)| !matches!(p.out, Out::Choices(_)))
+            else {
+                return Err(PolicyError::InvalidShape(format!(
+                    "head {h} is not an outcome or rank head"
+                )));
+            };
+            let Some(state) = cand.first_mut() else {
                 return Ok(0);
             };
-            sh.ensure(&ch, self.emb_dim);
+            for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
+                let dt_s = match slot {
+                    Some(s) => {
+                        state.copy_from(&states[s]);
+                        gap_s(last_ts[s], c.ts_ms())
+                    }
+                    None => {
+                        state.reset();
+                        0.0
+                    }
+                };
+                if ch.map.kind(c.kind()).is_none() {
+                    *o = f32::NAN;
+                    continue;
+                }
+                let ev = Self::encode_ev(ch, tape, obs, emb, None, (tenant, dt_s), c)?;
+                ch.policy.step_trunk_event(obs, &ev, state)?;
+                let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
+                plan.write(&scratch[..dim], cand_cache);
+                let v = plan.primary(cand_cache);
+                *o = if v.is_finite() { v } else { f32::NAN };
+            }
+            return Ok(k);
         }
-        let slot = sh.clock.get(entity);
-        let Shard {
-            ch,
-            tape,
-            obs,
-            emb,
-            states,
-            last_ts,
-            scratch,
-            cand,
-            cand_cache,
-            ..
-        } = sh;
-        let ch = ch.as_deref().expect("shard ensured");
-        let Some((plan_idx, plan)) = ch
-            .plan_idx(h)
-            .filter(|(_, p)| !matches!(p.out, Out::Choices(_)))
-        else {
-            return Err(PolicyError::InvalidShape(format!(
-                "head {h} is not an outcome or rank head"
-            )));
-        };
-        let Some(state) = cand.first_mut() else {
-            return Ok(0);
-        };
-        let (tenant, k) = (tenant_id(entity), candidates.len().min(out.len()));
+        let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
         for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
+            ref_buf[..ref_k * REF_CTX_DIM].fill(0.0);
+            self.gather_ref_ctx(gen, ref_k, c, &mut ref_buf);
+            let ref_ctx = Some(&ref_buf[..ref_k * REF_CTX_DIM]);
+            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+            let sh = &mut *guard;
+            if sh.generation != gen {
+                let Some(ch) = self.current() else {
+                    out[..k].fill(f32::NAN);
+                    return Ok(0);
+                };
+                sh.ensure(&ch, self.emb_dim);
+            }
+            let slot = sh.clock.get(entity);
+            let Shard {
+                ch,
+                tape,
+                obs,
+                emb,
+                states,
+                last_ts,
+                scratch,
+                cand,
+                cand_cache,
+                ..
+            } = sh;
+            let ch = ch.as_deref().expect("shard ensured");
+            let Some((plan_idx, plan)) = ch
+                .plan_idx(h)
+                .filter(|(_, p)| !matches!(p.out, Out::Choices(_)))
+            else {
+                return Err(PolicyError::InvalidShape(format!(
+                    "head {h} is not an outcome or rank head"
+                )));
+            };
+            let Some(state) = cand.first_mut() else {
+                return Ok(0);
+            };
             let dt_s = match slot {
                 Some(s) => {
                     state.copy_from(&states[s]);
@@ -962,7 +1291,7 @@ impl Mind {
                 *o = f32::NAN;
                 continue;
             }
-            let ev = Self::encode_ev(ch, tape, obs, emb, tenant, dt_s, c)?;
+            let ev = Self::encode_ev(ch, tape, obs, emb, ref_ctx, (tenant, dt_s), c)?;
             ch.policy.step_trunk_event(obs, &ev, state)?;
             let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
             plan.write(&scratch[..dim], cand_cache);

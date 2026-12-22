@@ -31,8 +31,9 @@ pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};
 pub use rescore::{
-    act_reward_range, act_sums_by_head, block_labels, champion_rescore, champion_scores,
-    exclude_champion_training, live_act_sums, origin_labels, ChampionRescore, HeadPreds,
+    act_reward_range, act_sums_by_head, block_labels, champion_rescore, champion_rescore_with_refs,
+    champion_scores, exclude_champion_training, live_act_sums, origin_labels, ChampionRescore,
+    HeadPreds,
 };
 pub use rng::{Rng, SplitMix64, GOLDEN_GAMMA};
 pub use runtime::{RuntimePolicy, RuntimeState};
@@ -42,6 +43,9 @@ pub use tape::{
 pub use watt_train_schema as schema;
 pub use watt_train_schema::control as wire;
 pub use watt_train_schema::hash::fnv1a_64;
+pub use watt_train_schema::input::{
+    pool_ref_latent, GLOBAL_ENTITY_ID, MAX_REF_SLOTS, REF_CTX_DIM, REF_LATENT_DIM,
+};
 pub use watt_train_schema::lockbox::lockbox_version_id;
 pub use watt_train_schema::meta as planner;
 

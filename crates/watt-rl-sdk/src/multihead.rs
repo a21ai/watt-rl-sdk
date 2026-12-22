@@ -507,11 +507,13 @@ mod mingru_safetensors_tests {
                 v_type: 3,
                 v_ent: 0,
                 txt_dim: 2,
+                ref_dim: 0,
                 type_emb: w(3 * h, 0.5, 10),
                 ent_emb: Vec::new(),
                 dt_w: w(EVENT_DT_FEATURES * h, 0.2, 11),
                 dt_b: w(h, 0.1, 12),
                 txt_w: w(2 * h, 0.3, 13),
+                ref_w: Vec::new(),
             });
         }
         p
@@ -538,6 +540,7 @@ mod mingru_safetensors_tests {
             tenant_id: 7,
             dt_s: 42.0,
             emb_i8: Some((0.05, &q8)),
+            ref_ctx: None,
         };
         let (mut a, mut b) = (p.new_state(), q.new_state());
         for _ in 0..3 {
@@ -574,6 +577,7 @@ mod mingru_safetensors_tests {
             tenant_id: 1,
             dt_s: 0.0,
             emb_i8: None,
+            ref_ctx: None,
         };
         let (mut a, mut b) = (p.new_state(), p.new_state());
         p.step_event(&obs, &ev, &mut a);

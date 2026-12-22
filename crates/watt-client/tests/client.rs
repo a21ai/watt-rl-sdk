@@ -335,6 +335,7 @@ mod cli {
                 emb_dim: 0,
                 emb_model: None,
                 schema_hash: "00000000000000aa".into(),
+                ref_slots: Vec::new(),
             },
             outcomes: vec![OutcomeDef {
                 name: "alert".into(),

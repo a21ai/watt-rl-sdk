@@ -244,6 +244,7 @@ impl Reference {
             tenant_id: tenant,
             dt_s,
             emb_i8: None,
+            ref_ctx: None,
         };
         let mut scratch = vec![0.0f32; 8];
         let mut raw = Vec::new();

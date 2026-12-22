@@ -25,6 +25,9 @@ pub const ACT_MASK_DECISION: &str = "decision";
 pub const OBS_MASK: &str = "obs_mask";
 pub const MONOTONE_SORT: &str = "sort";
 pub const MONOTONE_CUMSOFTPLUS: &str = "cumsoftplus";
+pub const EVENT_REF_WEIGHT: &str = "event.ref.weight";
+pub const EVENT_REF_DIM: &str = "event_ref_dim";
+pub const EVENT_REF_CTX_DIM: &str = "event_ref_ctx_dim";
 
 #[cfg(test)]
 mod tests {

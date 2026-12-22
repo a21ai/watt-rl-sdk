@@ -21,6 +21,7 @@ pub mod view;
 use std::fmt::Write as _;
 
 pub use field::{Arity, CliArg, Emit, FieldSpec, FieldValue};
+pub use input::{pool_ref_latent, GLOBAL_ENTITY_ID, MAX_REF_SLOTS, REF_CTX_DIM, REF_LATENT_DIM};
 pub use types::{
     PpoCabiTrainConfig, TrainGpuPreference, TrainJobSpec, TrainMode, Wt02Overrides, Wt02TrainConfig,
 };

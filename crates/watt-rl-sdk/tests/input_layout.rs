@@ -53,6 +53,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
             emb_dim: 0,
             emb_model: None,
             schema_hash: String::new(),
+            ref_slots: Vec::new(),
         },
         outcomes: outcomes
             .iter()

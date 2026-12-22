@@ -1,5 +1,8 @@
 //! Rescore a champion on a candidate's lockbox across spec/head-set changes.
 
+use std::collections::{HashMap, HashSet};
+
+use watt_train_schema::input::{ColumnMap, GLOBAL_ENTITY_ID, MAX_REF_SLOTS, REF_CTX_DIM};
 use watt_train_schema::outcome::ValueType;
 use watt_train_schema::score::{
     act_live_sums, act_sums, act_value, factored_live_sums, factored_sums, factored_value, ndcg,
@@ -42,6 +45,34 @@ struct Row<'a> {
     t: &'a TapeEvent<'a>,
     entity: u64,
     text: Option<(f32, &'a [i8])>,
+    refs_buf: [Option<u64>; MAX_REF_SLOTS],
+    refs_len: usize,
+}
+
+impl<'a> Row<'a> {
+    fn new(
+        t: &'a TapeEvent<'a>,
+        entity: u64,
+        text: Option<(f32, &'a [i8])>,
+        sparse_refs: &[(u8, u32)],
+    ) -> Self {
+        let mut refs_buf = [None; MAX_REF_SLOTS];
+        let mut refs_len = 0usize;
+        for &(slot, tid) in sparse_refs {
+            let s = usize::from(slot);
+            if s < MAX_REF_SLOTS {
+                refs_buf[s] = Some(u64::from(tid));
+                refs_len = refs_len.max(s + 1);
+            }
+        }
+        Self {
+            t,
+            entity,
+            text,
+            refs_buf,
+            refs_len,
+        }
+    }
 }
 
 impl Event for Row<'_> {
@@ -71,6 +102,9 @@ impl Event for Row<'_> {
     }
     fn global(&self) -> bool {
         self.t.global
+    }
+    fn refs(&self) -> &[Option<u64>] {
+        &self.refs_buf[..self.refs_len]
     }
 }
 
@@ -132,26 +166,61 @@ fn alloc_heads(serve: &[Option<Serve>], n: usize) -> Vec<Option<HeadPreds>> {
         .collect()
 }
 
+type RefHistory = HashMap<u32, Vec<(i64, [f32; REF_CTX_DIM])>>;
+
+#[derive(Clone, Copy)]
+struct RescoreTape<'a> {
+    lockbox: &'a [TapeEvent<'a>],
+    text: &'a [Option<(f32, &'a [i8])>],
+    refs: &'a [&'a [(u8, u32)]],
+    ref_hist: Option<&'a RefHistory>,
+}
+
 fn rescore_indices(
     mind: &Mind,
     serve: &[Option<Serve>],
-    lockbox: &[TapeEvent<'_>],
-    text: &[Option<(f32, &[i8])>],
+    tape: RescoreTape<'_>,
     indices: &[usize],
     max_act_width: usize,
 ) -> (Vec<Option<HeadPreds>>, usize) {
     let mut heads = alloc_heads(serve, indices.len());
     let mut scores = vec![0.0f32; max_act_width];
+    let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
+    let ref_k = mind.ref_slots_active();
     let mut unread = 0usize;
     for (local, &i) in indices.iter().enumerate() {
-        let t = &lockbox[i];
-        let entity = if t.global { 0 } else { u64::from(t.tenant) };
-        let e = Row {
-            t,
-            entity,
-            text: text.get(i).copied().flatten(),
+        let t = &tape.lockbox[i];
+        let entity = if t.global {
+            u64::from(GLOBAL_ENTITY_ID)
+        } else {
+            u64::from(t.tenant)
         };
-        if mind.observe(&e).is_err() {
+        let sparse = tape.refs.get(i).copied().unwrap_or(&[]);
+        let e = Row::new(t, entity, tape.text.get(i).copied().flatten(), sparse);
+        let step_res = if let Some(hist_map) = tape.ref_hist {
+            if t.global {
+                continue;
+            }
+            let slice = &mut ref_buf[..ref_k * REF_CTX_DIM];
+            slice.fill(0.0);
+            for &(tslot, ref_tid) in sparse {
+                let Some(mslot) = mind.ref_slot_of(tslot) else {
+                    continue;
+                };
+                if let Some(hist) = hist_map.get(&ref_tid) {
+                    let pos = hist.partition_point(|&(ts, _)| ts < t.event.ts_ms);
+                    if pos > 0 {
+                        let m = usize::from(mslot);
+                        slice[m * REF_CTX_DIM..(m + 1) * REF_CTX_DIM]
+                            .copy_from_slice(&hist[pos - 1].1);
+                    }
+                }
+            }
+            mind.observe_with_ref_ctx(&e, Some(&*slice)).map(|_| ())
+        } else {
+            mind.observe(&e)
+        };
+        if step_res.is_err() {
             unread += 1;
             continue;
         }
@@ -188,6 +257,102 @@ fn rescore_indices(
     (heads, unread)
 }
 
+fn build_ref_history(
+    champion: &[u8],
+    candidate_spec: &ProjectSpec,
+    ref_map: &ColumnMap,
+    lockbox: &[TapeEvent<'_>],
+    text: &[Option<(f32, &[i8])>],
+    refs: &[&[(u8, u32)]],
+    workers: usize,
+) -> Result<RefHistory, String> {
+    let ref_k = ref_map.model_ref_slots();
+    if ref_k == 0 || refs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut needed: HashSet<u32> = HashSet::new();
+    for row_refs in refs.iter().take(lockbox.len()) {
+        for &(tslot, ref_tid) in *row_refs {
+            if ref_map.ref_slot(tslot).is_some() {
+                needed.insert(ref_tid);
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_ref: HashMap<u32, Vec<usize>> = HashMap::with_capacity(needed.len());
+    for (i, t) in lockbox.iter().enumerate() {
+        let ent = if t.global { GLOBAL_ENTITY_ID } else { t.tenant };
+        if needed.contains(&ent) {
+            by_ref.entry(ent).or_default().push(i);
+        }
+    }
+    if by_ref.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let groups: Vec<(u32, Vec<usize>)> = by_ref.into_iter().collect();
+    let n_workers = workers.max(1).min(groups.len());
+    let mut buckets: Vec<Vec<(u32, Vec<usize>)>> = (0..n_workers).map(|_| Vec::new()).collect();
+    for (idx, g) in groups.into_iter().enumerate() {
+        buckets[idx % n_workers].push(g);
+    }
+    let zeros = vec![0.0f32; ref_k * REF_CTX_DIM];
+    let run_bucket = |bucket: Vec<(u32, Vec<usize>)>| -> Result<RefHistory, String> {
+        let mind = Mind::new(
+            candidate_spec,
+            champion,
+            (bucket.len() + 1) * crate::mind::SHARDS,
+        )
+        .map_err(|e| format!("champion does not load: {e}"))?;
+        let mut out = HashMap::with_capacity(bucket.len());
+        for (ref_tid, idxs) in bucket {
+            let mut hist: Vec<(i64, [f32; REF_CTX_DIM])> = Vec::with_capacity(idxs.len());
+            for i in idxs {
+                let t = &lockbox[i];
+                let entity = if t.global {
+                    u64::from(GLOBAL_ENTITY_ID)
+                } else {
+                    u64::from(t.tenant)
+                };
+                let e = Row::new(t, entity, text.get(i).copied().flatten(), &[]);
+                if let Ok(Some(z)) = mind.observe_with_ref_ctx(&e, Some(&zeros)) {
+                    if let Some(last) = hist.last_mut().filter(|(ts, _)| *ts == t.event.ts_ms) {
+                        last.1 = z;
+                    } else {
+                        hist.push((t.event.ts_ms, z));
+                    }
+                }
+            }
+            if !hist.is_empty() {
+                out.insert(ref_tid, hist);
+            }
+        }
+        Ok(out)
+    };
+    if n_workers == 1 {
+        return run_bucket(buckets.into_iter().next().unwrap_or_default());
+    }
+    let partials: Vec<Result<RefHistory, String>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|b| sc.spawn(|| run_bucket(b)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "rescore pass-1 worker panicked".to_string())?
+            })
+            .collect()
+    });
+    let mut merged = HashMap::new();
+    for part in partials {
+        merged.extend(part?);
+    }
+    Ok(merged)
+}
+
 /// Replay `lockbox` through `champion` (mapped onto `candidate_spec` heads via [`head_map`]).
 /// Independent entity streams run in parallel across CPU cores when hierarchical (`group`/`global`)
 /// memory is absent.
@@ -201,6 +366,25 @@ pub fn champion_rescore(
     lockbox: &[TapeEvent<'_>],
     text: &[Option<(f32, &[i8])>],
 ) -> Result<ChampionRescore, String> {
+    champion_rescore_with_refs(champion_spec, champion, candidate_spec, lockbox, text, &[])
+}
+
+/// Replay `lockbox` through `champion` with optional sparse `(slot, ref_tenant_id)` causal
+/// references per row. When the champion declares `ref_slots` and `refs` is non-empty, runs
+/// a strictly-causal 2-pass parallel DAG evaluation (`Pass 1` on referenced entities with zeroed
+/// `ref_ctx` → binary-search join `ts_ref < ts_event` → `Pass 2` parallel entity scoring),
+/// matching online [`Mind::observe`] bit-for-bit on 1-hop DAG references.
+///
+/// # Errors
+/// If `champion` fails to load.
+pub fn champion_rescore_with_refs(
+    champion_spec: &ProjectSpec,
+    champion: &[u8],
+    candidate_spec: &ProjectSpec,
+    lockbox: &[TapeEvent<'_>],
+    text: &[Option<(f32, &[i8])>],
+    refs: &[&[(u8, u32)]],
+) -> Result<ChampionRescore, String> {
     let map = head_map(champion_spec, candidate_spec);
     let mut tenants: Vec<u32> = lockbox.iter().map(|t| t.tenant).collect();
     tenants.sort_unstable();
@@ -211,26 +395,62 @@ pub fn champion_rescore(
         .map(ActDef::width)
         .max()
         .unwrap_or(0);
-    let is_hier = crate::deltanet::split_safetensors(champion)
+    let parsed_meta = crate::deltanet::split_safetensors(champion)
         .ok()
-        .and_then(|(h, _)| h.meta.get("memory").cloned())
-        .as_deref()
+        .map(|(h, _)| h.meta);
+    let is_hier = parsed_meta
+        .as_ref()
+        .and_then(|m| m.get("memory"))
+        .map(String::as_str)
         == Some("hier");
+    let model_input = parsed_meta
+        .as_ref()
+        .and_then(|m| m.get(watt_train_schema::export::INPUT_SCHEMA))
+        .and_then(|s| watt_train_schema::input::InputSchema::from_json(s).ok());
+    let ref_col_map = model_input
+        .as_ref()
+        .map(|inp| ColumnMap::new(inp, &candidate_spec.events));
+    let use_two_pass = ref_col_map
+        .as_ref()
+        .is_some_and(|m| m.model_ref_slots() > 0)
+        && refs.iter().any(|r| !r.is_empty());
     let any_global = lockbox.iter().any(|t| t.global);
-    let workers = std::thread::available_parallelism()
+    let avail_workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
-        .min(8)
-        .min(tenants.len());
+        .min(8);
+    let ref_hist = if use_two_pass {
+        Some(build_ref_history(
+            champion,
+            candidate_spec,
+            ref_col_map.as_ref().unwrap(),
+            lockbox,
+            text,
+            refs,
+            avail_workers,
+        )?)
+    } else {
+        None
+    };
+    let workers = avail_workers.min(tenants.len());
 
-    if !is_hier && !any_global && workers >= 2 && lockbox.len() >= 2_048 {
+    if !is_hier && (!any_global || use_two_pass) && workers >= 2 && lockbox.len() >= 2_048 {
         let mut buckets: Vec<Vec<usize>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, t) in lockbox.iter().enumerate() {
+            if use_two_pass && t.global {
+                continue;
+            }
             buckets[(t.tenant as usize) % workers].push(i);
         }
         let non_empty: Vec<Vec<usize>> = buckets.into_iter().filter(|b| !b.is_empty()).collect();
         if non_empty.len() >= 2 {
             type WorkerOut = Result<(Vec<usize>, Vec<Option<HeadPreds>>, usize), String>;
+            let tape_view = RescoreTape {
+                lockbox,
+                text,
+                refs,
+                ref_hist: ref_hist.as_ref(),
+            };
             let results: Vec<WorkerOut> = std::thread::scope(|sc| {
                 let handles: Vec<_> = non_empty
                     .into_iter()
@@ -249,7 +469,7 @@ pub fn champion_rescore(
                             .map_err(|e| format!("champion does not load: {e}"))?;
                             let serve = build_serve(&mind, candidate_spec, map_ref);
                             let (heads, unread) =
-                                rescore_indices(&mind, &serve, lockbox, text, &idxs, max_act_width);
+                                rescore_indices(&mind, &serve, tape_view, &idxs, max_act_width);
                             Ok((idxs, heads, unread))
                         })
                     })
@@ -337,7 +557,13 @@ pub fn champion_rescore(
     .map_err(|e| format!("champion does not load: {e}"))?;
     let serve = build_serve(&mind, candidate_spec, &map);
     let all: Vec<usize> = (0..lockbox.len()).collect();
-    let (heads, unread) = rescore_indices(&mind, &serve, lockbox, text, &all, max_act_width);
+    let tape_view = RescoreTape {
+        lockbox,
+        text,
+        refs,
+        ref_hist: ref_hist.as_ref(),
+    };
+    let (heads, unread) = rescore_indices(&mind, &serve, tape_view, &all, max_act_width);
     Ok(ChampionRescore { map, heads, unread })
 }
 
