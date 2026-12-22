@@ -120,6 +120,8 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// and retired `Wt02TrainConfig` fields were dropped from `base_job` (stream hash unchanged).
 /// Then from ec96bb1840202182 the sweep moved only because `plan_grid` couples `lr` with
 /// `Feature::Larger` and `batch_size` ×2/÷2 and adds `distill_ft_of` (stream hash unchanged).
+/// Then from b3aaf051246b92d4 the sweep moved only because `wt02.sim` now allows pure `deltanet`
+/// (`attn_every == 0`) alongside `mingru` (stream hash unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -130,7 +132,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0xb3aa_f051_246b_92d4),
+        (0xe040_b02a_bffb_5ef1, 0x99e0_aa49_e02d_5240),
         "{got:x?}"
     );
 }

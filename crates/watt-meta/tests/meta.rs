@@ -841,7 +841,7 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
     let draw = |spec: &watt::ProjectSpec, seed: u64| draw_on(spec, &base, seed);
     let key = |f: &ConfigFeatures| f.to_json();
     // #71: the proposal's job sets, and renders, only fields its backbone reads, and breaks no
-    // cross-field constraint (`sim` requires `mingru`).
+    // cross-field constraint (`sim` requires `mingru` or pure `deltanet` with `attn_every == 0`).
     let reads_only_on = |base: &TrainJobSpec, f: &ConfigFeatures| {
         let job = job_from_features(base, f, SIM);
         let c = job.wt02.as_ref().unwrap();
@@ -885,10 +885,15 @@ fn propose_decodes_a_packable_job_with_its_sampling_probability() {
             "loops untouched"
         );
         // A knob the drawn arch cannot read, or whose constraint it does not meet
-        // (`sim` needs MinGRU), is dropped: every choice of it is one config.
+        // (`sim` needs MinGRU or pure DeltaNet with `attn_every == 0`), is dropped: every choice
+        // of it is one config.
         let unread = |knob: &str| {
             !watt_rl_sdk::schema::backbone_reads(f.arch.as_deref(), knob)
-                || (knob == "sim" && f.arch.as_deref() != Some("mingru"))
+                || (knob == "sim"
+                    && !matches!(
+                        (f.arch.as_deref(), f.attn_every.unwrap_or(0)),
+                        (Some("mingru"), _) | (Some("deltanet"), 0)
+                    ))
         };
         // The act-teacher factor reaches the job: `On` trains with it, `Off` sets
         // `wt02.no_act_teacher`.

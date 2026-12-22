@@ -205,29 +205,59 @@ field_table!(PpoCabiTrainConfig, "ppo_cabi", backbones PPO_CABI_BACKBONES, retir
 });
 
 impl Wt02TrainConfig {
-    fn arch_is_mingru(&self) -> bool {
+    fn resolved_arch(&self) -> &str {
         self.arch
             .as_deref()
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .unwrap_or(DEFAULT_ARCH)
-            .eq_ignore_ascii_case("mingru")
     }
 
     pub fn check_constraints(&self) -> Result<(), SchemaError> {
-        if self.sim == Some(true) && !self.arch_is_mingru() {
-            return fail("wt02", "sim", "sim mode trains the MinGRU backbone");
+        if self.sim == Some(true) {
+            let arch = self.resolved_arch();
+            if arch.eq_ignore_ascii_case("deltanet") {
+                if self.attn_every.unwrap_or(0) > 0 {
+                    return fail(
+                        "wt02",
+                        "sim",
+                        "sim mode with deltanet requires attn_every == 0",
+                    );
+                }
+            } else if !arch.eq_ignore_ascii_case("mingru") {
+                return fail(
+                    "wt02",
+                    "sim",
+                    "sim mode trains the MinGRU or pure DeltaNet backbone",
+                );
+            }
         }
         Ok(())
     }
 
     pub fn enforce_constraints(&mut self, binding_arch: bool) {
-        if self.sim == Some(true) && !self.arch_is_mingru() {
-            if binding_arch {
-                self.sim = None;
-            } else {
-                self.arch = Some("mingru".to_string());
+        if self.sim != Some(true) {
+            return;
+        }
+        let arch = self.resolved_arch();
+        if arch.eq_ignore_ascii_case("mingru") {
+            return;
+        }
+        if arch.eq_ignore_ascii_case("deltanet") {
+            if self.attn_every.unwrap_or(0) > 0 {
+                if binding_arch {
+                    self.sim = None;
+                } else {
+                    self.attn_every = None;
+                    self.attn_window = None;
+                }
             }
+            return;
+        }
+        if binding_arch {
+            self.sim = None;
+        } else {
+            self.arch = Some("mingru".to_string());
         }
     }
 

@@ -1711,7 +1711,7 @@ mod plan {
                 .any(|p| sim(p) && p.propensity > Some(0.0))
         });
         assert!(drawn, "Thompson reaches the sim arm");
-        // A deltanet base: the sim arm resolves to a MinGRU sim job (`REQUIRES`).
+        // A deltanet base: the sim arm stays pure DeltaNet (`attn_every` / `attn_window` cleared).
         let mut dn = base_job(&d, Some(50_000));
         dn.wt02.as_mut().unwrap().arch = Some("deltanet".into());
         let dn_plan = plan_with(&dn, &[], Some(&d), inputs);
@@ -1719,7 +1719,10 @@ mod plan {
         assert!(!dn_arms.is_empty(), "a sim arm on a deltanet base");
         for p in &dn_arms {
             let c = p.job.wt02.as_ref().unwrap();
-            assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
+            assert_eq!(
+                (c.arch.as_deref(), c.attn_every, c.attn_window, c.sim),
+                (Some("deltanet"), None, None, Some(true))
+            );
         }
         for p in &dn_plan {
             p.job.validate_for(&spec).unwrap();
@@ -2736,26 +2739,69 @@ mod canonical {
         }
     }
 
-    /// `sim` trains MinGRU: refused under DeltaNet/auto by hand; a free arch switches to MinGRU
-    /// and drops the DeltaNet fields; a binding arch drops `sim`.
+    /// `sim` trains MinGRU or pure DeltaNet (`attn_every == 0`):
+    /// - `None` / `""` / `"mingru"` and `"deltanet"` with `attn_every` unset or `0` are valid;
+    /// - `"deltanet"` with `attn_every > 0` is refused by hand; free canonicalisation clears SWA
+    ///   (`attn_every`/`attn_window`) while keeping DeltaNet, binding canonicalisation drops `sim`;
+    /// - `"auto"` is refused by hand; free canonicalisation switches to MinGRU, binding drops `sim`.
     #[test]
-    fn sim_requires_mingru() {
-        for arch in ["deltanet", "auto"] {
-            let mut hand = TrainJobSpec::wt02_default("p");
-            let c = hand.wt02.as_mut().unwrap();
-            (c.arch, c.hidden, c.layers) = (Some(arch.into()), None, None);
-            c.sim = Some(true);
-            assert_eq!(hand.validate().unwrap_err().field, "sim", "{arch}");
-            let mut j = hand.clone();
-            canonicalise(&mut j, false, Available { simulator: true });
-            assert_reads_only(&j);
-            let c = j.wt02.as_ref().unwrap();
-            assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
-            let mut j = hand.clone();
-            canonicalise(&mut j, true, Available { simulator: true });
-            assert_reads_only(&j);
-            assert_eq!(j.wt02.as_ref().unwrap().sim, None);
+    fn sim_allows_mingru_and_pure_deltanet() {
+        for (arch, attn_every) in [
+            (None, None),
+            (Some(""), None),
+            (Some("mingru"), None),
+            (Some("deltanet"), None),
+            (Some("deltanet"), Some(0)),
+        ] {
+            let mut ok = TrainJobSpec::wt02_default("p");
+            let c = ok.wt02.as_mut().unwrap();
+            (c.arch, c.attn_every, c.sim) = (arch.map(str::to_string), attn_every, Some(true));
+            ok.validate().unwrap_or_else(|e| {
+                panic!("expected valid sim config for ({arch:?}, {attn_every:?}): {e}")
+            });
         }
+
+        // DeltaNet with SWA (`attn_every > 0`) is rejected in sim mode.
+        let mut dn_swa = TrainJobSpec::wt02_default("p");
+        let c = dn_swa.wt02.as_mut().unwrap();
+        (c.arch, c.attn_every, c.attn_window, c.sim) =
+            (Some("deltanet".into()), Some(2), Some(64), Some(true));
+        assert_eq!(dn_swa.validate().unwrap_err().field, "sim");
+        let mut j = dn_swa.clone();
+        canonicalise(&mut j, false, Available { simulator: true });
+        assert_reads_only(&j);
+        let c = j.wt02.as_ref().unwrap();
+        assert_eq!(
+            (c.arch.as_deref(), c.attn_every, c.attn_window, c.sim),
+            (Some("deltanet"), None, None, Some(true))
+        );
+        let mut j = dn_swa.clone();
+        canonicalise(&mut j, true, Available { simulator: true });
+        assert_reads_only(&j);
+        assert_eq!(
+            (
+                j.wt02.as_ref().unwrap().arch.as_deref(),
+                j.wt02.as_ref().unwrap().attn_every,
+                j.wt02.as_ref().unwrap().sim
+            ),
+            (Some("deltanet"), Some(2), None)
+        );
+
+        // `auto` is still rejected in sim mode.
+        let mut hand = TrainJobSpec::wt02_default("p");
+        let c = hand.wt02.as_mut().unwrap();
+        (c.arch, c.hidden, c.layers) = (Some("auto".into()), None, None);
+        c.sim = Some(true);
+        assert_eq!(hand.validate().unwrap_err().field, "sim", "auto");
+        let mut j = hand.clone();
+        canonicalise(&mut j, false, Available { simulator: true });
+        assert_reads_only(&j);
+        let c = j.wt02.as_ref().unwrap();
+        assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
+        let mut j = hand.clone();
+        canonicalise(&mut j, true, Available { simulator: true });
+        assert_reads_only(&j);
+        assert_eq!(j.wt02.as_ref().unwrap().sim, None);
     }
 
     /// ppo-cabi's own backbones (`PPO_CABI_BACKBONES`): `mingru` (also unset) and `deltanet`;
