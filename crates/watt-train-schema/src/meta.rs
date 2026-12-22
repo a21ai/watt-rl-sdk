@@ -25,6 +25,7 @@ wire_object! {
         distill: Option<bool>,
         act_teacher: Option<bool>,
         jepa_weight: Option<f64>,
+        optimizer: Option<String>,
     }
 }
 
@@ -87,6 +88,8 @@ impl ConfigFeatures {
                 "attn" => f.attn_every = v.parse().ok(),
                 "seq" => f.seq_len = v.parse().ok(),
                 "jepa" => f.jepa_weight = v.parse().ok(),
+                "muon" => f.optimizer = Some("muon".to_string()),
+                "adamw" => f.optimizer = Some("adamw".to_string()),
                 "ppo" => f.mode = "ppo_cabi".to_string(),
                 _ => {}
             }
@@ -113,6 +116,12 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
         f.distill = Some(c.distill_from.is_some());
         f.act_teacher = Some(!c.no_act_teacher);
         f.jepa_weight = c.jepa_weight.filter(|&w| w > 0.0).map(f64::from);
+        f.optimizer = c
+            .optimizer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         (f.hidden, f.layers, f.lr, f.loops, f.moe_experts) = (
@@ -213,7 +222,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
     v.filter(|x| *x > 0.0).map(f64::log2)
 }
 
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
     let flag = |b: bool| if b { 2.0 } else { 0.0 };
     [
         lg(f.hidden.map(f64::from)),
@@ -230,13 +239,18 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 14] {
         f.distill.map(flag),
         f.act_teacher.map(flag),
         Some(flag(f.jepa_weight.is_some_and(|w| w > 0.0))),
+        Some(flag(
+            f.optimizer
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case("muon")),
+        )),
     ]
 }
 
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 14],
+    v: [Option<f64>; 15],
 }
 
 impl<'f> Point<'f> {
@@ -601,6 +615,14 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
             c.no_act_teacher = !t;
         }
         c.jepa_weight = f.jepa_weight.filter(|&w| w > 0.0).map(|w| w as f32);
+        c.optimizer.clone_from(&f.optimizer);
+        if !c
+            .optimizer
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("muon"))
+        {
+            c.muon_lr = None;
+        }
         c.deltanet_heads = f
             .hidden
             .map(|h| crate::recipe::heads_for(h as usize) as u32);
@@ -623,12 +645,17 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Available {
     pub simulator: bool,
+    pub muon: bool,
 }
 
 pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available: Available) {
     if let Some(c) = job.wt02.as_mut() {
         if !available.simulator {
             c.sim = None;
+        }
+        if !available.muon {
+            c.optimizer = None;
+            c.muon_lr = None;
         }
         c.enforce_constraints(binding_arch);
         let a = c.arch.clone();
@@ -761,6 +788,21 @@ fn jepa_toggle(f: &ConfigFeatures) -> ConfigFeatures {
     }
 }
 
+fn muon_toggle(f: &ConfigFeatures) -> ConfigFeatures {
+    let is_muon = f
+        .optimizer
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("muon"));
+    ConfigFeatures {
+        optimizer: if is_muon {
+            None
+        } else {
+            Some("muon".to_string())
+        },
+        ..f.clone()
+    }
+}
+
 wire_object! {
     /// One ranked candidate job.
     pub struct PlannedJob ("plan") {
@@ -777,10 +819,17 @@ pub enum Feature {
     Moe,
     Larger,
     Jepa,
+    Muon,
 }
 
 impl Feature {
-    pub const ALL: [Self; 4] = [Self::Distill, Self::Moe, Self::Larger, Self::Jepa];
+    pub const ALL: [Self; 5] = [
+        Self::Distill,
+        Self::Moe,
+        Self::Larger,
+        Self::Jepa,
+        Self::Muon,
+    ];
 
     #[must_use]
     pub const fn suffix(self) -> &'static str {
@@ -789,6 +838,7 @@ impl Feature {
             Self::Moe => "moe",
             Self::Larger => "larger",
             Self::Jepa => "jepa",
+            Self::Muon => "muon",
         }
     }
 
@@ -823,6 +873,9 @@ pub struct PlanInputs<'a> {
     pub ranker: Option<Ranker<'a>>,
     pub simulator_available: bool,
     pub act_teacher: bool,
+    /// Enable `Feature::Muon` (`--optimizer muon`) A/B candidates when the deployed trainer
+    /// capability stamp advertises `wt02.optimizer`. Defaults to `false` for pre-Muon trainers.
+    pub muon_available: bool,
 }
 
 impl PlanInputs<'_> {
@@ -830,6 +883,7 @@ impl PlanInputs<'_> {
     pub const fn available(&self) -> Available {
         Available {
             simulator: self.simulator_available,
+            muon: self.muon_available,
         }
     }
 }
@@ -948,6 +1002,9 @@ pub fn plan_with(
             },
             None,
         );
+    }
+    if inputs.muon_available {
+        add(muon_toggle(&feats), Some(Feature::Muon));
     }
     let same_schema = match (inputs.teacher_schema_hash, dataset) {
         (Some(t), Some(d)) => {

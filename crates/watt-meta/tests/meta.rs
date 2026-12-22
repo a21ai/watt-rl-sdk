@@ -7,7 +7,10 @@ use watt::{value, HeadLabels, Project};
 use watt_rl_sdk::meta_rank::Available;
 
 /// Every knob available: the draws as before availability gated them.
-const SIM: Available = Available { simulator: true };
+const SIM: Available = Available {
+    simulator: true,
+    muon: false,
+};
 
 #[test]
 fn builds_and_every_head_labels() {

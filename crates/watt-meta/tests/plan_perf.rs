@@ -9,7 +9,10 @@ use watt_rl_sdk::meta_rank::Available;
 use watt_rl_sdk::meta_rank::{meta_scores, records, Proposer};
 
 /// Every knob available: the draws as before availability gated them.
-const SIM: Available = Available { simulator: true };
+const SIM: Available = Available {
+    simulator: true,
+    muon: false,
+};
 use watt_rl_sdk::planner::{self as meta, PlanInputs, SweepBudget};
 use watt_rl_sdk::rng::Rng;
 use watt_rl_sdk::schema::TrainJobSpec;

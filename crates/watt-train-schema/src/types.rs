@@ -65,6 +65,9 @@ pub struct Wt02TrainConfig {
     pub no_act_teacher: bool,
     pub jepa_weight: Option<f32>,
     pub diloco_sync_every: Option<u32>,
+    pub diloco_workers: Option<u32>,
+    pub optimizer: Option<String>,
+    pub muon_lr: Option<f32>,
     pub init_from: Option<String>,
     pub out: Option<String>,
     pub eval_out: Option<String>,
@@ -94,6 +97,9 @@ crate::field::wire_object! {
         no_act_teacher: Option<bool>,
         jepa_weight: Option<f32>,
         diloco_sync_every: Option<u32>,
+        diloco_workers: Option<u32>,
+        optimizer: Option<String>,
+        muon_lr: Option<f32>,
     }
 }
 
@@ -185,7 +191,10 @@ knobs!(
     sim,
     no_act_teacher,
     jepa_weight,
-    diloco_sync_every
+    diloco_sync_every,
+    diloco_workers,
+    optimizer,
+    muon_lr
 );
 
 impl Default for Wt02TrainConfig {

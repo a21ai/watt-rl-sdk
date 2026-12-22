@@ -1338,7 +1338,10 @@ mod plan {
             "r2://asg-glass/teacher.safetensors",
             d.n_records,
             100,
-            Available { simulator: true },
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
         );
         let c = s.wt02.as_ref().unwrap();
         assert_eq!(
@@ -1476,8 +1479,18 @@ mod plan {
             (s.distill_from.as_deref(), s.latency_budget_us),
             (Some(ckpt), Some(50_000))
         );
+        let with_muon = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some(ckpt),
+                muon_available: true,
+                ..PlanInputs::default()
+            },
+        );
         let sweeps: Vec<Vec<PlannedJob>> = (0..64)
-            .map(|seed| select_logged(&planned, SweepBudget { max_jobs: 4, seed }))
+            .map(|seed| select_logged(&with_muon, SweepBudget { max_jobs: 4, seed }))
             .collect();
         for f in Feature::ALL {
             let hit = sweeps
@@ -1776,7 +1789,10 @@ mod plan {
         let mut f = features_from_job(&inc, Some(d.n_records));
         f.sim = true;
         assert!(!sim(&job_from_features(&inc, &f, none)));
-        let on = Available { simulator: true };
+        let on = Available {
+            simulator: true,
+            ..Available::default()
+        };
         assert!(sim(&job_from_features(&inc, &f, on)));
         assert!(!sim(&student_of(
             &sim_inc,
@@ -1848,7 +1864,10 @@ mod plan {
         let on = job_from_features(
             &off,
             &features_from_job(&inc, None),
-            Available { simulator: true },
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
         );
         assert!(!on.wt02.unwrap().no_act_teacher);
     }
@@ -2706,7 +2725,14 @@ mod canonical {
         let canon = |arch: Option<&str>| {
             let mut j = base();
             j.wt02.as_mut().unwrap().arch = arch.map(str::to_string);
-            canonicalise(&mut j, true, Available { simulator: true });
+            canonicalise(
+                &mut j,
+                true,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                },
+            );
             assert_reads_only(&j);
             j.wt02.unwrap()
         };
@@ -2768,7 +2794,14 @@ mod canonical {
             (Some("deltanet".into()), Some(2), Some(64), Some(true));
         assert_eq!(dn_swa.validate().unwrap_err().field, "sim");
         let mut j = dn_swa.clone();
-        canonicalise(&mut j, false, Available { simulator: true });
+        canonicalise(
+            &mut j,
+            false,
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
+        );
         assert_reads_only(&j);
         let c = j.wt02.as_ref().unwrap();
         assert_eq!(
@@ -2776,7 +2809,14 @@ mod canonical {
             (Some("deltanet"), None, None, Some(true))
         );
         let mut j = dn_swa.clone();
-        canonicalise(&mut j, true, Available { simulator: true });
+        canonicalise(
+            &mut j,
+            true,
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
+        );
         assert_reads_only(&j);
         assert_eq!(
             (
@@ -2794,12 +2834,26 @@ mod canonical {
         c.sim = Some(true);
         assert_eq!(hand.validate().unwrap_err().field, "sim", "auto");
         let mut j = hand.clone();
-        canonicalise(&mut j, false, Available { simulator: true });
+        canonicalise(
+            &mut j,
+            false,
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
+        );
         assert_reads_only(&j);
         let c = j.wt02.as_ref().unwrap();
         assert_eq!((c.arch.as_deref(), c.sim), (Some("mingru"), Some(true)));
         let mut j = hand.clone();
-        canonicalise(&mut j, true, Available { simulator: true });
+        canonicalise(
+            &mut j,
+            true,
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
+        );
         assert_reads_only(&j);
         assert_eq!(j.wt02.as_ref().unwrap().sim, None);
     }
@@ -2832,7 +2886,14 @@ mod canonical {
         );
         for arch in [None, Some("mingru")] {
             let mut j = job(arch);
-            canonicalise(&mut j, true, Available { simulator: true });
+            canonicalise(
+                &mut j,
+                true,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                },
+            );
             let c = j.ppo_cabi.as_ref().unwrap();
             assert_eq!(
                 (c.moe_experts, c.moe_top_k, c.deltanet_heads, c.attn_window),
@@ -2841,7 +2902,14 @@ mod canonical {
             j.validate().unwrap();
         }
         let mut j = job(Some("deltanet"));
-        canonicalise(&mut j, true, Available { simulator: true });
+        canonicalise(
+            &mut j,
+            true,
+            Available {
+                simulator: true,
+                ..Available::default()
+            },
+        );
         assert_eq!(j.to_json(), job(Some("deltanet")).to_json());
     }
 
@@ -2857,8 +2925,24 @@ mod canonical {
         let mut b = a.clone();
         (b.hidden, b.layers) = (Some(512), Some(6));
         assert_eq!(
-            job_from_features(&inc, &a, Available { simulator: true }).to_json(),
-            job_from_features(&inc, &b, Available { simulator: true }).to_json()
+            job_from_features(
+                &inc,
+                &a,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                }
+            )
+            .to_json(),
+            job_from_features(
+                &inc,
+                &b,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                }
+            )
+            .to_json()
         );
         let mut seeded = inc.clone();
         let c = seeded.wt02.as_mut().unwrap();
@@ -2926,8 +3010,22 @@ mod canonical {
         (b.moe_experts, b.attn_every) = (Some(8), Some(2));
         assert_ne!(a, b);
         let (ja, jb) = (
-            job_from_features(&inc, &a, Available { simulator: true }),
-            job_from_features(&inc, &b, Available { simulator: true }),
+            job_from_features(
+                &inc,
+                &a,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                },
+            ),
+            job_from_features(
+                &inc,
+                &b,
+                Available {
+                    simulator: true,
+                    ..Available::default()
+                },
+            ),
         );
         assert_eq!(ja.to_json(), jb.to_json(), "one job");
         assert_eq!(
@@ -3282,4 +3380,108 @@ fn jepa_weight_and_diloco_sync_every_wire_validation_and_planner_ab() {
         .expect("Feature::Jepa candidate planned");
     assert_eq!(jepa.job.wt02.as_ref().unwrap().jepa_weight, Some(0.1));
     assert!(jepa.job.name.ends_with("-jepa"), "{}", jepa.job.name);
+}
+
+#[test]
+fn muon_optimizer_and_diloco_workers_wire_validation_and_gated_ab() {
+    use crate::meta::{plan_with, Feature, PlanInputs};
+
+    let mut job = TrainJobSpec::wt02_default("p");
+    {
+        let c = job.wt02.as_mut().unwrap();
+        c.optimizer = Some("muon".into());
+        c.muon_lr = Some(0.02);
+        c.diloco_workers = Some(4);
+    }
+    let json = job.to_json();
+    assert!(json.contains("\"optimizer\":\"muon\""), "{json}");
+    assert!(json.contains("\"muon_lr\":0.02"), "{json}");
+    assert!(json.contains("\"diloco_workers\":4"), "{json}");
+    assert_eq!(TrainJobSpec::from_json(&json).unwrap(), job);
+
+    // CLI emits --optimizer and --muon-lr, while diloco_workers stays MC-only (never passed to watt-train).
+    let cli = job.to_cli_args().unwrap();
+    assert!(
+        cli.windows(2).any(|w| w == ["--optimizer", "muon"]),
+        "{cli:?}"
+    );
+    assert!(
+        cli.windows(2).any(|w| w == ["--muon-lr", "0.02"]),
+        "{cli:?}"
+    );
+    assert!(
+        !cli.iter().any(|a| a.contains("diloco-workers")),
+        "diloco_workers must stay MC-only: {cli:?}"
+    );
+
+    // Validation bounds.
+    let mut bad = job.clone();
+    bad.wt02.as_mut().unwrap().optimizer = Some("sgd".into());
+    assert_eq!(bad.validate().unwrap_err().field, "optimizer");
+    bad.wt02.as_mut().unwrap().optimizer = Some("  ".into());
+    assert_eq!(bad.validate().unwrap_err().field, "optimizer");
+    bad.wt02.as_mut().unwrap().optimizer = Some("MUON".into());
+    bad.wt02.as_mut().unwrap().muon_lr = Some(0.0);
+    assert_eq!(bad.validate().unwrap_err().field, "muon_lr");
+    bad.wt02.as_mut().unwrap().muon_lr = Some(1.5);
+    assert_eq!(bad.validate().unwrap_err().field, "muon_lr");
+    bad.wt02.as_mut().unwrap().muon_lr = Some(0.02);
+    bad.wt02.as_mut().unwrap().diloco_workers = Some(0);
+    assert_eq!(bad.validate().unwrap_err().field, "diloco_workers");
+    bad.wt02.as_mut().unwrap().diloco_workers = Some(9);
+    assert_eq!(bad.validate().unwrap_err().field, "diloco_workers");
+    bad.wt02.as_mut().unwrap().diloco_workers = Some(8);
+    bad.validate().unwrap();
+
+    // Pre-Muon gate: PlanInputs::default() (`muon_available: false`) NEVER emits Feature::Muon
+    // and strips optimizer/muon_lr even if the base carries them.
+    let gated_off = plan_with(&job, &[], None, PlanInputs::default());
+    assert!(
+        gated_off.iter().all(|p| {
+            let w = p.job.wt02.as_ref().unwrap();
+            Feature::of(&p.job) != Some(Feature::Muon)
+                && w.optimizer.is_none()
+                && w.muon_lr.is_none()
+        }),
+        "muon_available=false must keep optimizer/muon_lr unset on every planned candidate"
+    );
+
+    // Post-OTA opt-in (`muon_available: true`): AdamW base plans a Feature::Muon A/B candidate,
+    // and Muon base toggles cleanly back to AdamW.
+    let adamw_base = TrainJobSpec::wt02_default("p");
+    let gated_on = plan_with(
+        &adamw_base,
+        &[],
+        None,
+        PlanInputs {
+            muon_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let muon = gated_on
+        .iter()
+        .find(|p| Feature::of(&p.job) == Some(Feature::Muon))
+        .expect("Feature::Muon planned when muon_available=true");
+    assert_eq!(
+        muon.job.wt02.as_ref().unwrap().optimizer.as_deref(),
+        Some("muon")
+    );
+    assert!(muon.job.name.ends_with("-muon"), "{}", muon.job.name);
+    assert_eq!(Feature::of_name(&muon.job.name), Some(Feature::Muon));
+
+    let from_muon = plan_with(
+        &job,
+        &[],
+        None,
+        PlanInputs {
+            muon_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let toggle_off = from_muon
+        .iter()
+        .find(|p| Feature::of(&p.job) == Some(Feature::Muon))
+        .expect("Muon incumbent plans AdamW toggle");
+    assert_eq!(toggle_off.job.wt02.as_ref().unwrap().optimizer, None);
+    assert_eq!(toggle_off.job.wt02.as_ref().unwrap().muon_lr, None);
 }

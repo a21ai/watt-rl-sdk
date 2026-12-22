@@ -161,6 +161,9 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     no_act_teacher: Skip, Some("--no-act-teacher");
     jepa_weight: SkipZero, Some("--jepa-weight");
     diloco_sync_every: SkipZero, Some("--diloco-sync-every");
+    diloco_workers: SkipZero, None;
+    optimizer: Skip, Some("--optimizer");
+    muon_lr: SkipZero, Some("--muon-lr");
     arch: Skip, Some("--arch");
     deltanet_heads: Skip, Some("--deltanet-heads");
     moe_experts: SkipZero, Some("--moe-experts");
@@ -636,6 +639,20 @@ impl TrainJobSpec {
                     }
                     if c.diloco_sync_every == Some(0) {
                         return fail("wt02", "diloco_sync_every", "must be >= 1");
+                    }
+                    if c.diloco_workers.is_some_and(|w| !(1..=8).contains(&w)) {
+                        return fail("wt02", "diloco_workers", "must be in 1..=8");
+                    }
+                    if let Some(opt) = c.optimizer.as_deref() {
+                        let opt = opt.trim();
+                        if !opt.eq_ignore_ascii_case("adamw") && !opt.eq_ignore_ascii_case("muon") {
+                            return fail("wt02", "optimizer", "must be 'adamw' or 'muon'");
+                        }
+                    }
+                    if let Some(lr) = c.muon_lr {
+                        if !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
+                            return fail("wt02", "muon_lr", "must be finite in (0.0, 1.0]");
+                        }
                     }
                     check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {
                         c.unread(a)
