@@ -73,8 +73,8 @@ fn builds_and_every_head_labels() {
     // no model input column); then from e03c706aeb629621 by `.text(TEXT_DIM, TEXT_MODEL)`
     // (`JobEnded.text`, the redacted end reason's 128-wide embedding); then from
     // 8de102189f071676 by `TEXT_MODEL` = the served model `qwen3-vl-embedding-2b` (was a
-    // placeholder). Heads unchanged.
-    assert_eq!(spec.version_id(), "39eccfb864f7aa65");
+    // placeholder); then from 39eccfb864f7aa65 by the 4 live `ReasonClass` serving variants.
+    assert_eq!(spec.version_id(), "216e269696cd1994");
     assert_eq!(
         (spec.events.emb_dim, spec.events.emb_model.as_deref()),
         (128, Some(watt_fleet::TEXT_MODEL))
@@ -151,7 +151,7 @@ fn local_from_jsonl_rows_labels_every_head() {
     let out = local(&[rows.display().to_string()], &dir.join("tape")).unwrap();
     assert_eq!(
         out,
-        format!("{} records, spec 39eccfb864f7aa65", tape().len())
+        format!("{} records, spec 216e269696cd1994", tape().len())
     );
     assert!(dir.join("tape/spec.json").exists());
     let _ = std::fs::remove_dir_all(&dir);

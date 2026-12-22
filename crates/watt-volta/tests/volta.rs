@@ -122,8 +122,9 @@ fn spec_is_pinned_and_spec_json_current() {
     // a04f2262b947bf84 by `.text(TEXT_DIM, TEXT_MODEL)` (`JobEnded.text`, the redacted end
     // reason's 128-wide embedding: `emb_dim` 128 and `emb_model` pinned in the spec); then from
     // 9fecc89e63d8ca85 by `TEXT_MODEL` = the served model `qwen3-vl-embedding-2b`; then from
-    // e95cc103c040e5e4 by `.ref_slots(&["global", "node", "job"])` (Watt-Native Ontology).
-    assert_eq!(spec.version_id(), "99a8c4e36173c60b");
+    // e95cc103c040e5e4 by `.ref_slots(&["global", "node", "job"])` (Watt-Native Ontology);
+    // then from 99a8c4e36173c60b by the 4 live `ReasonClass` serving variants.
+    assert_eq!(spec.version_id(), "d53b6a48e61c83a4");
     assert_eq!(spec.events.ref_slots, ["global", "node", "job"]);
     assert_eq!(
         (spec.events.emb_dim, spec.events.emb_model.as_deref()),

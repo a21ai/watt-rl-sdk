@@ -119,6 +119,7 @@ pub enum Arch {
 }
 
 /// The class of a job's end reason (raw: Mission Control maps its end reason to one class).
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, watt::Category)]
 pub enum ReasonClass {
     /// The node or runtime: watchdog kill, OOM, node lost, driver/disk fault.
@@ -129,6 +130,10 @@ pub enum ReasonClass {
     Model,
     Cancelled,
     Unknown,
+    champion_does_not_load,
+    champion_unresolved,
+    no_champion_served,
+    no_choice,
 }
 
 /// One fleet tape row. Every field is optional: each kind sets the ones it carries.
