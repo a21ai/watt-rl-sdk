@@ -120,7 +120,7 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
             .optimizer
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("adamw"))
             .map(str::to_ascii_lowercase);
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
@@ -656,6 +656,14 @@ pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available
         if !available.muon {
             c.optimizer = None;
             c.muon_lr = None;
+        } else if let Some(opt) = c.optimizer.as_deref() {
+            let opt = opt.trim();
+            if opt.is_empty() || opt.eq_ignore_ascii_case("adamw") {
+                c.optimizer = None;
+                c.muon_lr = None;
+            } else {
+                c.optimizer = Some(opt.to_ascii_lowercase());
+            }
         }
         c.enforce_constraints(binding_arch);
         let a = c.arch.clone();
@@ -1472,6 +1480,9 @@ pub fn distill_ft_of(
     if let Some(c) = s.wt02.as_mut() {
         if let Some(lr) = c.lr {
             c.lr = Some(lr * 0.4);
+        }
+        if let Some(muon_lr) = c.muon_lr {
+            c.muon_lr = Some(muon_lr * 0.4);
         }
         if let Some(ep) = c.epochs {
             c.epochs = Some((ep / 2).clamp(2, 8));

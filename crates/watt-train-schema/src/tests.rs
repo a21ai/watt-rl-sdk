@@ -3485,3 +3485,163 @@ fn muon_optimizer_and_diloco_workers_wire_validation_and_gated_ab() {
     assert_eq!(toggle_off.job.wt02.as_ref().unwrap().optimizer, None);
     assert_eq!(toggle_off.job.wt02.as_ref().unwrap().muon_lr, None);
 }
+
+#[test]
+fn muon_champion_inherits_across_all_children_and_packs_with_adamw_control() {
+    use crate::meta::{pack, plan_with, Feature, PlanInputs};
+
+    let mut ds = plan::dataset();
+    ds.project = "twetch".into();
+    ds.model = "Lilypad".into();
+    ds.version_id = "5cc12687c6cc5b97".into();
+    ds.manifest_url = "r2://twetch-lilypad/manifest.json".into();
+    ds.n_records = 10_471_663;
+    ds.val_from_ms = 1_794_787_200_000;
+    ds.schema_hash = "0x1234".into();
+
+    let mut base = crate::meta::base_job(&ds, Some(5_000));
+    {
+        let w = base.wt02.as_mut().unwrap();
+        w.hidden = Some(352);
+        w.layers = Some(4);
+        w.epochs = Some(9);
+        w.lr = Some(9e-4);
+        w.batch_size = Some(128);
+        w.loops = Some(1);
+        w.moe_experts = None;
+        w.moe_top_k = None;
+        w.optimizer = Some("MUON".into());
+        w.muon_lr = Some(2e-3);
+    }
+
+    let planned = plan_with(
+        &base,
+        &[],
+        Some(&ds),
+        PlanInputs {
+            teacher_checkpoint: Some("r2://blobs/sha256/champion"),
+            latency_budget_us: Some(5_000),
+            muon_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    assert!(
+        planned.len() >= 18,
+        "expected full grid + distill + controls, got {}",
+        planned.len()
+    );
+
+    let adamw_controls: Vec<_> = planned
+        .iter()
+        .filter(|p| p.job.wt02.as_ref().unwrap().optimizer.is_none())
+        .collect();
+    assert_eq!(
+        adamw_controls.len(),
+        1,
+        "Muon champion must keep exactly 1 AdamW control toggle, got {}",
+        adamw_controls.len()
+    );
+    assert_eq!(Feature::of(&adamw_controls[0].job), Some(Feature::Muon));
+    assert_eq!(adamw_controls[0].job.wt02.as_ref().unwrap().muon_lr, None);
+
+    // Every non-toggle child (H=512/Larger, L=5, bs=256, MoE, loops=2, JEPA, distill, distill_ft,
+    // student, mingru) must inherit normalized `optimizer = Some("muon")`.
+    let muon_children: Vec<_> = planned
+        .iter()
+        .filter(|p| Feature::of(&p.job) != Some(Feature::Muon))
+        .collect();
+    assert!(
+        muon_children
+            .iter()
+            .all(|p| p.job.wt02.as_ref().unwrap().optimizer.as_deref() == Some("muon")),
+        "every non-toggle child must inherit optimizer=muon"
+    );
+    assert!(muon_children
+        .iter()
+        .any(|p| Feature::of(&p.job) == Some(Feature::Moe)));
+    assert!(muon_children
+        .iter()
+        .any(|p| Feature::of(&p.job) == Some(Feature::Jepa)));
+    assert!(muon_children
+        .iter()
+        .any(|p| Feature::of(&p.job) == Some(Feature::Larger)));
+    assert!(muon_children
+        .iter()
+        .any(|p| p.job.wt02.as_ref().unwrap().loops == Some(2)));
+    assert!(muon_children
+        .iter()
+        .any(|p| p.job.wt02.as_ref().unwrap().batch_size == Some(256)));
+    assert!(muon_children
+        .iter()
+        .any(|p| p.job.wt02.as_ref().unwrap().layers == Some(5)));
+    assert!(muon_children
+        .iter()
+        .any(|p| p.job.wt02.as_ref().unwrap().distill_from.is_some()));
+
+    // `distill_ft` scales `muon_lr` in lockstep with `lr` (0.4x).
+    let distill_ft = muon_children
+        .iter()
+        .find(|p| {
+            let w = p.job.wt02.as_ref().unwrap();
+            w.distill_from.is_some() && w.lr.is_some_and(|lr| lr < 5e-4)
+        })
+        .expect("distill_ft candidate present");
+    assert!(
+        (distill_ft.job.wt02.as_ref().unwrap().muon_lr.unwrap() - 2e-3 * 0.4).abs() < 1e-6,
+        "distill_ft must scale muon_lr alongside lr"
+    );
+
+    // Packing a Muon lead + Muon mutations + the 1 AdamW control must round-trip cleanly through
+    // both `TrainJobSpec` JSON and `candidates.json` without losing the AdamW override.
+    let base_c0 = muon_children
+        .iter()
+        .find(|p| p.job.name.ends_with("-c0"))
+        .expect("c0 base candidate present");
+    let moe = muon_children
+        .iter()
+        .find(|p| Feature::of(&p.job) == Some(Feature::Moe))
+        .unwrap();
+    let jepa = muon_children
+        .iter()
+        .find(|p| Feature::of(&p.job) == Some(Feature::Jepa))
+        .unwrap();
+    let packed = pack(&[*base_c0, *moe, *jepa, adamw_controls[0]])
+        .expect("pack Muon base + Muon mutations + AdamW control");
+    let roundtrip = TrainJobSpec::from_json(&packed.to_json()).expect("packed JSON round-trip");
+    let cands_json = roundtrip.wt02.as_ref().unwrap().candidates_json();
+    let parsed_cands = Wt02TrainConfig::parse_candidates(&cands_json).expect("candidates.json");
+    assert_eq!(parsed_cands.len(), 4);
+    let expanded = roundtrip.candidate_jobs();
+    assert_eq!(expanded.len(), 4);
+    for j in &expanded[..3] {
+        assert_eq!(j.wt02.as_ref().unwrap().optimizer.as_deref(), Some("muon"));
+    }
+    assert_eq!(expanded[3].wt02.as_ref().unwrap().optimizer, None);
+    assert_eq!(expanded[3].wt02.as_ref().unwrap().muon_lr, None);
+    let adamw_cli = expanded[3].to_cli_args().unwrap();
+    assert!(!adamw_cli
+        .iter()
+        .any(|a| a == "--optimizer" || a == "--muon-lr"));
+
+    // Explicit `"adamw"` canonicalizes to `None` so it never duplicates the default AdamW arm.
+    let mut explicit_adamw = base.clone();
+    explicit_adamw.wt02.as_mut().unwrap().optimizer = Some("adamw".into());
+    let adamw_plan = plan_with(
+        &explicit_adamw,
+        &[],
+        Some(&ds),
+        PlanInputs {
+            muon_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let muon_arms: Vec<_> = adamw_plan
+        .iter()
+        .filter(|p| p.job.wt02.as_ref().unwrap().optimizer.as_deref() == Some("muon"))
+        .collect();
+    assert_eq!(muon_arms.len(), 1);
+    assert!(adamw_plan
+        .iter()
+        .filter(|p| p.job.wt02.as_ref().unwrap().optimizer.is_some())
+        .all(|p| p.job.wt02.as_ref().unwrap().optimizer.as_deref() == Some("muon")));
+}
