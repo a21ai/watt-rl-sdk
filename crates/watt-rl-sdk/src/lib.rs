@@ -4,7 +4,6 @@
 
 mod champion_registry;
 pub mod deltanet;
-pub mod ensemble;
 pub mod env;
 pub mod event;
 mod events;
@@ -21,14 +20,16 @@ mod runtime;
 pub mod tape;
 
 pub use champion_registry::{ChampionManifest, CHAMPION_MANIFEST_KEY};
-pub use ensemble::{EnsembleMind, ExploreStrategy, MAX_ENSEMBLE};
 pub use env::{
     CartridgeEnv, CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep,
     Env, EnvSpec, MultiActionEnv,
 };
 pub use events::{dt_features, entity_bucket, EventEmbeddings, EventInput, EVENT_DT_FEATURES};
 pub use math::{binary_prob, symexp};
-pub use mind::{Act, Decision, Head, Mind, MindStats};
+pub use mind::{
+    pack_ensemble, unpack_ensemble, Act, Decision, Head, Mind, MindStats, ENSEMBLE_MAGIC,
+    MAX_ENSEMBLE,
+};
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};

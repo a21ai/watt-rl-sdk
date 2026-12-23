@@ -29,5 +29,6 @@ pub use embed::{embed_image, embed_text, quantize_unit_i8, WattEmbedClient, EMBE
 pub use project::{factor, Act, FactorPropensity, Outcome, Project, Rank, Synced};
 pub use r2_store::{ContentStore, WattTransport, MAX_OBJECT_BYTES};
 pub use tape_builder::{
-    AppendStats, BuiltTape, DupeKey, ShardSummary, SplitBounds, TapeSyncWriter, DAY_MS,
+    AppendStats, BuiltTape, DupeKey, HeadMaturity, RefSlotCoverage, ShardSummary, SplitBounds,
+    TapeIntegrity, TapeSyncWriter, DAY_MS,
 };

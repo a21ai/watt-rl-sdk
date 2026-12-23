@@ -2028,6 +2028,7 @@ mod tests {
                 quantiles: Vec::new(),
                 live: None,
                 scope,
+                critical: None,
             });
         }
         let spec = s.compile().unwrap();
@@ -2201,6 +2202,7 @@ mod tests {
             quantiles,
             live: None,
             scope: None,
+            critical: None,
         };
         s.outcomes.push(number("spend", Vec::new()));
         s.outcomes.push(number("spend_q", vec![0.1, 0.5, 0.9]));
@@ -2660,6 +2662,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "occ_unless".into(),
@@ -2667,6 +2670,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "occ_count_between".into(),
@@ -2674,6 +2678,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "val_sum".into(),
@@ -2681,6 +2686,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "val_mean_between".into(),
@@ -2688,6 +2694,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "val_max".into(),
@@ -2695,6 +2702,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "val_min".into(),
@@ -2702,6 +2710,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "val_last".into(),
@@ -2709,6 +2718,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
         ];
         let compiled = sp.compile().unwrap();
@@ -2767,6 +2777,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "occ_unless".into(),
@@ -2774,6 +2785,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
             crate::spec::OutcomeDef {
                 name: "occ_between".into(),
@@ -2781,6 +2793,7 @@ mod tests {
                 quantiles: vec![],
                 live: None,
                 scope: None,
+                critical: None,
             },
         ];
         let compiled = sp.compile().unwrap();

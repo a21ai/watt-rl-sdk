@@ -3910,6 +3910,34 @@ fn refs_feature_and_ref_dropout_wire_validation_and_top_k_ab() {
     let mut ds = plan::dataset();
     ds.n_records = 2_000_000;
     let mut refs_on_base = crate::meta::base_job(&ds, Some(5_000));
+    assert_eq!(
+        refs_on_base.wt02.as_ref().unwrap().ref_dropout,
+        None,
+        "base_job must default ref_dropout to None (0.0 in trainer), never hardcoded"
+    );
+    // With default `ref_dropout: None`, planner proposes an unpinned `ref_dropout` A/B candidate
+    // while `c0` keeps `ref_dropout: None`.
+    let default_planned = plan_with(
+        &refs_on_base,
+        &[],
+        Some(&ds),
+        PlanInputs {
+            refs_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let default_base_feats = features_from_job(&refs_on_base, Some(ds.n_records));
+    let default_c0 = default_planned
+        .iter()
+        .find(|p| p.features == default_base_feats)
+        .expect("default base candidate");
+    assert_eq!(default_c0.job.wt02.as_ref().unwrap().ref_dropout, None);
+    assert!(
+        default_planned
+            .iter()
+            .any(|p| p.job.wt02.as_ref().unwrap().ref_dropout == Some(0.25)),
+        "planner A/B tests ref_dropout when refs_available=true"
+    );
     {
         let w = refs_on_base.wt02.as_mut().unwrap();
         w.hidden = Some(352);
@@ -3969,12 +3997,23 @@ fn refs_feature_and_ref_dropout_wire_validation_and_top_k_ab() {
     );
     assert_eq!(refs_off_cand.job.wt02.as_ref().unwrap().ref_dropout, None);
     assert!(refs_off_cand.job.name.ends_with("-refs"));
+    let rd_off_count = planned
+        .iter()
+        .filter(|p| {
+            let w = p.job.wt02.as_ref().unwrap();
+            Feature::of(&p.job) != Some(Feature::Refs) && w.ref_dropout.is_none()
+        })
+        .count();
+    assert_eq!(
+        rd_off_count, 1,
+        "exactly one planner-tested ref_dropout=None toggle candidate"
+    );
     assert!(planned
         .iter()
         .filter(|p| Feature::of(&p.job) != Some(Feature::Refs))
         .all(|p| {
             let w = p.job.wt02.as_ref().unwrap();
-            w.no_ref_slots.is_none() && w.ref_dropout == Some(0.2)
+            w.no_ref_slots.is_none() && (w.ref_dropout == Some(0.2) || w.ref_dropout.is_none())
         }));
 
     // Packing `refs: on` + `refs: off` candidates round-trips `no_ref_slots` & `ref_dropout` cleanly.
@@ -4016,4 +4055,82 @@ fn refs_feature_and_ref_dropout_wire_validation_and_top_k_ab() {
         .iter()
         .filter(|p| Feature::of(&p.job) != Some(Feature::Refs))
         .all(|p| p.job.wt02.as_ref().unwrap().no_ref_slots == Some(true)));
+}
+
+#[test]
+fn critical_heads_zero_drift_and_distill_ft_owns_slot_zero() {
+    use crate::meta::{plan_with, PlanInputs, Ranker};
+    use crate::spec::ProjectSpec;
+
+    // 1. critical: None and critical: Some(false) both omit "critical" -> 0 version_id & schema_hash drift!
+    let base_sp = crate::spec::tests::asg_spec();
+    let v_none = base_sp.version_id();
+    let sh_none = base_sp.events.schema_hash.clone();
+    assert!(base_sp.critical_heads().is_empty());
+
+    let mut false_sp = base_sp.clone();
+    false_sp.outcomes[0].critical = Some(false);
+    false_sp.acts[0].critical = Some(false);
+    assert!(!false_sp.to_json().contains("critical"));
+    assert_eq!(false_sp.version_id(), v_none);
+    assert_eq!(false_sp.events.schema_hash, sh_none);
+    assert!(false_sp.critical_heads().is_empty());
+
+    let mut crit_sp = base_sp.clone();
+    crit_sp.outcomes[0].critical = Some(true);
+    crit_sp.acts[0].critical = Some(true);
+    let rt = ProjectSpec::from_json(&crit_sp.to_json()).unwrap();
+    assert_eq!(rt.events.schema_hash, sh_none);
+    assert_eq!(
+        rt.critical_heads(),
+        vec![
+            crit_sp.outcomes[0].name.as_str(),
+            crit_sp.acts[0].name.as_str()
+        ]
+    );
+    assert!(rt.outcomes[0].is_critical() && rt.acts[0].is_critical());
+
+    // 2. plan_with owns distill-ft top-slot promotion (slot 1 right after ranker #0, score lifted
+    //    to #0's floor) under BOTH heuristic and neural Ranker, preserving non-distill slot 0 for
+    //    pack() and yielding cleanly once distill-ft has already been tried on this dataset.
+    let d = plan::dataset();
+    let inc = crate::meta::base_job(&d, Some(50_000));
+    let ckpt = "r2://blobs/sha256/champion42";
+    let anti_ft = |cs: &[crate::meta::ConfigFeatures]| -> Vec<f64> {
+        cs.iter()
+            .map(|c| if c.distill == Some(true) { -10.0 } else { 5.0 })
+            .collect()
+    };
+    let ranked = plan_with(
+        &inc,
+        &[],
+        Some(&d),
+        PlanInputs {
+            teacher_checkpoint: Some(ckpt),
+            ranker: Some(Ranker(&anti_ft)),
+            ..PlanInputs::default()
+        },
+    );
+    assert!(ranked[0].job.wt02.as_ref().unwrap().distill_from.is_none());
+    let slot1 = ranked[1].job.wt02.as_ref().unwrap();
+    assert_eq!(slot1.distill_from.as_deref(), Some(ckpt));
+    assert!(
+        slot1.lr.unwrap() < inc.wt02.as_ref().unwrap().lr.unwrap(),
+        "slot 1 must be low-LR distill-ft even when external ranker down-scores distill"
+    );
+    assert_eq!(ranked[1].score.score, ranked[0].score.score);
+
+    let tried = vec![ranked[1].features.clone()];
+    let after_tried = plan_with(
+        &inc,
+        &[],
+        Some(&d),
+        PlanInputs {
+            teacher_checkpoint: Some(ckpt),
+            tried_on_dataset: &tried,
+            ranker: Some(Ranker(&anti_ft)),
+            ..PlanInputs::default()
+        },
+    );
+    assert!(after_tried.iter().all(|p| p.features != ranked[1].features));
 }

@@ -10,13 +10,15 @@ use std::path::{Path, PathBuf};
 use watt_rl_sdk::event::Event;
 use watt_rl_sdk::fnv1a_64;
 use watt_rl_sdk::mind::tenant_id;
-use watt_rl_sdk::schema::spec::ProjectSpec;
+use watt_rl_sdk::schema::outcome::{Pattern, Query, Window};
+use watt_rl_sdk::schema::score::SlotEvent;
+use watt_rl_sdk::schema::spec::{ProjectSpec, Scope};
 use watt_rl_sdk::tape::{
     record_flags, RecordKind, TapeRecordBuilder, TapeRecordRef, Wt02ShardWriter,
     WT02_SHARD_HEADER_BYTES, WT02_SHARD_MAGIC,
 };
 use watt_rl_sdk::wire::{ArtifactKind, ArtifactRef, DatasetEvent, WIRE_SCHEMA_VERSION};
-use watt_rl_sdk::MAX_REF_SLOTS;
+use watt_rl_sdk::{GLOBAL_ENTITY_ID, MAX_REF_SLOTS};
 
 use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
@@ -625,12 +627,29 @@ pub(crate) fn scan_wt02_file(path: &Path, expected_sh: u64) -> Result<ScannedBin
     let mut prev_ts: Option<i64> = None;
     let mut is_sorted = true;
     let mut entities = HashSet::new();
+    let mut feat_buf = Vec::new();
     visit_wt02_file(path, |_, rec| {
         let sh = rec.schema_hash();
         if sh != 0 && sh != expected_sh {
             return Err(format!(
                 "{}: record schema_hash {sh:016x} != spec {expected_sh:016x}",
                 path.display()
+            ));
+        }
+        let nf = rec.num_features();
+        if feat_buf.len() < nf {
+            feat_buf.resize(nf, 0.0);
+        }
+        rec.copy_features_into(&mut feat_buf[..nf]);
+        if let Some((slot, &v)) = feat_buf[..nf]
+            .iter()
+            .enumerate()
+            .find(|(_, v)| !v.is_finite())
+        {
+            return Err(format!(
+                "{}: non-finite feature value ({v}) at slot {slot} in record at ts_ms={}",
+                path.display(),
+                rec.ts_ms
             ));
         }
         if let Some(p) = prev_ts {
@@ -679,6 +698,11 @@ pub(crate) fn encode_wt02(
     rec: &mut Vec<u8>,
 ) -> Result<(), String> {
     let (global, entity, group, kind, ts) = head;
+    if let Some((slot, &v)) = features.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(format!(
+            "non-finite feature value ({v}) at slot {slot} in record at ts_ms={ts}"
+        ));
+    }
     let mut r = TapeRecordBuilder::new(RecordKind::Event, ts)
         .stream(kind)
         .schema_hash(sh)
@@ -1090,6 +1114,425 @@ impl BuiltTape {
         }
         Ok(ev)
     }
+
+    /// Run streaming pre-sync integrity checks over this tape (`O(entities)` RAM when `ref_slots`
+    /// are declared, `O(1)` RAM otherwise):
+    /// 1. `0` NaN/Inf feature values across all shards.
+    /// 2. `0` same-ms `ref_slots` leakage (`ts_ref < ts_event`) + per-slot `ref_id` coverage report.
+    /// 3. Post-right-censoring per-head matured label counts across `val` and `lockbox` (fails
+    ///    loud if any horizon head has `0` matured labels in `val` or `lockbox`).
+    pub fn verify_integrity(&self, spec: &ProjectSpec) -> Result<TapeIntegrity, String> {
+        let mut head_checks = build_head_checks(spec)?;
+        let n_ref_slots = spec.events.ref_slots.len();
+        let mut ref_tracker = (n_ref_slots > 0).then(|| RefLeakTracker::new(n_ref_slots));
+        let mut non_global_records = 0u64;
+
+        let stats_by_path: HashMap<&Path, &ShardSummary> = self
+            .shard_stats
+            .iter()
+            .map(|s| (s.path.as_path(), s))
+            .collect();
+        let val_end_ms = self
+            .val
+            .iter()
+            .filter_map(|p| stats_by_path.get(p.as_path()).map(|s| s.last_ts_ms))
+            .max()
+            .unwrap_or(self.lockbox_from_ms);
+        let lb_end_ms = self
+            .lockbox
+            .iter()
+            .filter_map(|p| stats_by_path.get(p.as_path()).map(|s| s.last_ts_ms))
+            .max()
+            .unwrap_or(self.last_ts_ms);
+
+        let mut feat_buf = vec![0.0f32; spec.events.obs_dim as usize];
+        let splits: [(u8, &[PathBuf]); 3] = [(0, &self.train), (1, &self.val), (2, &self.lockbox)];
+        for (split_idx, paths) in splits {
+            let split_end_ms = if split_idx == 1 {
+                val_end_ms
+            } else if split_idx == 2 {
+                lb_end_ms
+            } else {
+                val_end_ms
+            };
+            for path in paths {
+                visit_wt02_file(path, |_, rec| {
+                    let nf = rec.num_features();
+                    if feat_buf.len() < nf {
+                        feat_buf.resize(nf, 0.0);
+                    }
+                    rec.copy_features_into(&mut feat_buf[..nf]);
+                    if let Some((slot, &v)) = feat_buf[..nf]
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| !v.is_finite())
+                    {
+                        return Err(format!(
+                            "integrity check failed: non-finite feature ({v}) at slot {slot} in {} at ts_ms={}",
+                            path.display(),
+                            rec.ts_ms
+                        ));
+                    }
+                    if !rec.is_global() {
+                        non_global_records += 1;
+                    }
+                    if let Some(rt) = ref_tracker.as_mut() {
+                        rt.observe(&rec)?;
+                    }
+                    if split_idx == 1 || split_idx == 2 {
+                        let slot_ev = SlotEvent {
+                            schema: &spec.events,
+                            kind: rec.stream_id,
+                            ts_ms: rec.ts_ms,
+                            features: &feat_buf[..nf],
+                        };
+                        for hc in &mut head_checks {
+                            if hc.matches_trigger(&rec, &slot_ev) {
+                                let matured =
+                                    rec.ts_ms.saturating_add(hc.horizon_ms) <= split_end_ms;
+                                if split_idx == 1 {
+                                    hc.val_triggers += 1;
+                                    if matured {
+                                        hc.val_matured += 1;
+                                    }
+                                } else {
+                                    hc.lockbox_triggers += 1;
+                                    if matured {
+                                        hc.lockbox_matured += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        let ref_slots = if let Some(mut rt) = ref_tracker {
+            rt.flush()?;
+            if rt.same_ms_leaks > 0 {
+                let (slot, ts, ref_id) = rt.first_leak.unwrap();
+                let sname = spec
+                    .events
+                    .ref_slots
+                    .get(usize::from(slot))
+                    .map_or("?", String::as_str);
+                return Err(format!(
+                    "integrity check failed: {} same-ms ref_slots leakage event(s) (ts_ref == ts_event); first at slot `{sname}` (#{slot}) ts_ms={ts} ref_id={ref_id} — referenced entities must emit strictly before ts_event (ts_ref < ts_event)",
+                    rt.same_ms_leaks
+                ));
+            }
+            spec.events
+                .ref_slots
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let populated = rt.populated[i];
+                    let resolved = rt.resolved[i];
+                    RefSlotCoverage {
+                        slot: name.clone(),
+                        populated,
+                        resolved,
+                        coverage: if non_global_records > 0 {
+                            populated as f64 / non_global_records as f64
+                        } else {
+                            0.0
+                        },
+                        resolved_rate: if populated > 0 {
+                            resolved as f64 / populated as f64
+                        } else {
+                            0.0
+                        },
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut head_maturity = Vec::with_capacity(head_checks.len());
+        let val_span = val_end_ms.saturating_sub(self.val_from_ms);
+        let lb_span = lb_end_ms.saturating_sub(self.lockbox_from_ms);
+        for hc in head_checks {
+            if hc.horizon_ms > 0 {
+                if hc.val_triggers > 0 && hc.val_matured == 0 {
+                    return Err(format!(
+                        "integrity check failed: head `{}` (horizon {}ms) has 0 matured val labels after right-censoring (val_triggers={}, val_span={}ms) — widen val split or pass --val-from-ms",
+                        hc.name, hc.horizon_ms, hc.val_triggers, val_span
+                    ));
+                }
+                if hc.lockbox_triggers > 0 && hc.lockbox_matured == 0 {
+                    return Err(format!(
+                        "integrity check failed: head `{}` (horizon {}ms) has 0 matured lockbox labels after right-censoring (lockbox_triggers={}, lockbox_span={}ms) — widen lockbox split or pass --lockbox-from-ms",
+                        hc.name, hc.horizon_ms, hc.lockbox_triggers, lb_span
+                    ));
+                }
+            }
+            head_maturity.push(HeadMaturity {
+                head: hc.name,
+                horizon_ms: hc.horizon_ms,
+                val_triggers: hc.val_triggers,
+                val_matured: hc.val_matured,
+                lockbox_triggers: hc.lockbox_triggers,
+                lockbox_matured: hc.lockbox_matured,
+            });
+        }
+
+        Ok(TapeIntegrity {
+            ref_slots,
+            head_maturity,
+        })
+    }
+}
+
+/// Per-slot `ref_slots` coverage and strict `ts_ref < ts_event` resolution summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefSlotCoverage {
+    pub slot: String,
+    pub populated: u64,
+    pub resolved: u64,
+    pub coverage: f64,
+    pub resolved_rate: f64,
+}
+
+/// Post-right-censoring matured trigger counts per head across `val` and `lockbox`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadMaturity {
+    pub head: String,
+    pub horizon_ms: i64,
+    pub val_triggers: u64,
+    pub val_matured: u64,
+    pub lockbox_triggers: u64,
+    pub lockbox_matured: u64,
+}
+
+/// Pre-sync integrity check report returned by [`BuiltTape::verify_integrity`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TapeIntegrity {
+    pub ref_slots: Vec<RefSlotCoverage>,
+    pub head_maturity: Vec<HeadMaturity>,
+}
+
+struct RefLeakTracker {
+    n_slots: usize,
+    cur_ts: Option<i64>,
+    cur_emitters: HashSet<u32>,
+    cur_refs: Vec<(u8, u32)>,
+    prior_seen: HashSet<u32>,
+    populated: Vec<u64>,
+    resolved: Vec<u64>,
+    same_ms_leaks: u64,
+    first_leak: Option<(u8, i64, u32)>,
+}
+
+impl RefLeakTracker {
+    fn new(n_slots: usize) -> Self {
+        Self {
+            n_slots,
+            cur_ts: None,
+            cur_emitters: HashSet::new(),
+            cur_refs: Vec::new(),
+            prior_seen: HashSet::new(),
+            populated: vec![0; n_slots],
+            resolved: vec![0; n_slots],
+            same_ms_leaks: 0,
+            first_leak: None,
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let Some(ts) = self.cur_ts else {
+            return Ok(());
+        };
+        for &(slot, ref_id) in &self.cur_refs {
+            let s = usize::from(slot);
+            if s >= self.n_slots {
+                continue;
+            }
+            self.populated[s] += 1;
+            if self.cur_emitters.contains(&ref_id) {
+                self.same_ms_leaks += 1;
+                if self.first_leak.is_none() {
+                    self.first_leak = Some((slot, ts, ref_id));
+                }
+            }
+            if self.prior_seen.contains(&ref_id) {
+                self.resolved[s] += 1;
+            }
+        }
+        self.prior_seen.extend(self.cur_emitters.drain());
+        self.cur_refs.clear();
+        Ok(())
+    }
+
+    fn observe(&mut self, rec: &TapeRecordRef<'_>) -> Result<(), String> {
+        if self.cur_ts.is_some_and(|prev| rec.ts_ms != prev) {
+            self.flush()?;
+        }
+        self.cur_ts = Some(rec.ts_ms);
+        let emitter = if rec.is_global() {
+            GLOBAL_ENTITY_ID
+        } else {
+            rec.tenant_id
+        };
+        self.cur_emitters.insert(emitter);
+        for (slot, ref_id) in rec.refs() {
+            self.cur_refs.push((slot, ref_id));
+        }
+        Ok(())
+    }
+}
+
+struct HeadMaturityCheck {
+    name: String,
+    horizon_ms: i64,
+    global_only: bool,
+    kind_id: Option<u16>,
+    pattern: Option<Pattern>,
+    val_triggers: u64,
+    val_matured: u64,
+    lockbox_triggers: u64,
+    lockbox_matured: u64,
+}
+
+impl HeadMaturityCheck {
+    fn matches_trigger(&self, rec: &TapeRecordRef<'_>, slot_ev: &SlotEvent<'_>) -> bool {
+        if self.global_only != rec.is_global() {
+            return false;
+        }
+        if let Some(k) = self.kind_id {
+            if rec.stream_id != k {
+                return false;
+            }
+        }
+        if let Some(pat) = self.pattern.as_ref() {
+            return pat.matches(slot_ev);
+        }
+        true
+    }
+}
+
+fn query_horizon_ms(q: &Query) -> i64 {
+    match &q.window {
+        Window::Within(d) => (*d).max(0),
+        Window::Between(off, d) => off.saturating_add(*d).max(0),
+        Window::Until(_) => 0,
+    }
+}
+
+fn build_head_checks(spec: &ProjectSpec) -> Result<Vec<HeadMaturityCheck>, String> {
+    let mut out = Vec::with_capacity(spec.outcomes.len() + spec.acts.len() + spec.ranks.len());
+    for o in &spec.outcomes {
+        let q = Query::parse(&o.query).map_err(|e| format!("outcome `{}` query: {e}", o.name))?;
+        let kind_id =
+            q.at.as_ref()
+                .and_then(|p| spec.events.kinds.iter().position(|k| k == &p.kind))
+                .and_then(|i| u16::try_from(i).ok());
+        out.push(HeadMaturityCheck {
+            name: o.name.clone(),
+            horizon_ms: query_horizon_ms(&q),
+            global_only: o.stream() == Scope::Global,
+            kind_id,
+            pattern: q.at,
+            val_triggers: 0,
+            val_matured: 0,
+            lockbox_triggers: 0,
+            lockbox_matured: 0,
+        });
+    }
+    for a in &spec.acts {
+        let q = Query::parse(&a.reward).map_err(|e| format!("act `{}` reward: {e}", a.name))?;
+        let kind_id = spec
+            .events
+            .kinds
+            .iter()
+            .position(|k| k == &a.kind)
+            .and_then(|i| u16::try_from(i).ok());
+        out.push(HeadMaturityCheck {
+            name: a.name.clone(),
+            horizon_ms: query_horizon_ms(&q),
+            global_only: a.scope == Scope::Global,
+            kind_id,
+            pattern: None,
+            val_triggers: 0,
+            val_matured: 0,
+            lockbox_triggers: 0,
+            lockbox_matured: 0,
+        });
+    }
+    for r in &spec.ranks {
+        let q =
+            Query::parse(&r.relevance).map_err(|e| format!("rank `{}` relevance: {e}", r.name))?;
+        let kind_id = spec
+            .events
+            .kinds
+            .iter()
+            .position(|k| k == &r.candidate)
+            .and_then(|i| u16::try_from(i).ok());
+        out.push(HeadMaturityCheck {
+            name: r.name.clone(),
+            horizon_ms: query_horizon_ms(&q),
+            global_only: false,
+            kind_id,
+            pattern: None,
+            val_triggers: 0,
+            val_matured: 0,
+            lockbox_triggers: 0,
+            lockbox_matured: 0,
+        });
+    }
+    Ok(out)
+}
+
+/// Pre-sync NaN/Inf + same-ms `ref_slots` integrity check for incremental `--append` shards.
+pub(crate) fn verify_append_shards(
+    spec: &ProjectSpec,
+    shards: &[ShardSummary],
+) -> Result<(), String> {
+    let n_ref_slots = spec.events.ref_slots.len();
+    let mut ref_tracker = (n_ref_slots > 0).then(|| RefLeakTracker::new(n_ref_slots));
+    let mut feat_buf = vec![0.0f32; spec.events.obs_dim as usize];
+    for s in shards {
+        visit_wt02_file(&s.path, |_, rec| {
+            let nf = rec.num_features();
+            if feat_buf.len() < nf {
+                feat_buf.resize(nf, 0.0);
+            }
+            rec.copy_features_into(&mut feat_buf[..nf]);
+            if let Some((slot, &v)) = feat_buf[..nf]
+                .iter()
+                .enumerate()
+                .find(|(_, v)| !v.is_finite())
+            {
+                return Err(format!(
+                    "integrity check failed: non-finite feature ({v}) at slot {slot} in {} at ts_ms={}",
+                    s.path.display(),
+                    rec.ts_ms
+                ));
+            }
+            if let Some(rt) = ref_tracker.as_mut() {
+                rt.observe(&rec)?;
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(mut rt) = ref_tracker {
+        rt.flush()?;
+        if rt.same_ms_leaks > 0 {
+            let (slot, ts, ref_id) = rt.first_leak.unwrap();
+            let sname = spec
+                .events
+                .ref_slots
+                .get(usize::from(slot))
+                .map_or("?", String::as_str);
+            return Err(format!(
+                "integrity check failed: {} same-ms ref_slots leakage event(s) (ts_ref == ts_event); first at slot `{sname}` (#{slot}) ts_ms={ts} ref_id={ref_id}",
+                rt.same_ms_leaks
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn upload_tv_shards(
@@ -2218,6 +2661,122 @@ mod tests {
             .chain(&tape.val)
             .chain(&tape.lockbox)
             .all(|p| p.to_string_lossy().ends_with(".wt02.zst")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_sync_integrity_catches_nan_same_ms_ref_leak_and_immature_horizon() {
+        let dir = std::env::temp_dir().join(format!("watt_integrity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Non-finite feature rejected immediately at encode time.
+        let spec = Project::<Ev>::new("toy", "Gen")
+            .ref_slots(&["market"])
+            .outcome("hit", "occurs(B).within(1d).at(A)")
+            .spec(0)
+            .unwrap();
+        let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
+        let mut rec = Vec::new();
+        let err_nan = encode_wt02(
+            sh,
+            (false, 1, None, 0, 1000),
+            &[f32::NAN],
+            None,
+            &[],
+            &mut rec,
+        )
+        .unwrap_err();
+        assert!(err_nan.contains("non-finite"), "{err_nan}");
+        let err_inf = encode_wt02(
+            sh,
+            (false, 1, None, 0, 1000),
+            &[f32::INFINITY],
+            None,
+            &[],
+            &mut rec,
+        )
+        .unwrap_err();
+        assert!(err_inf.contains("non-finite"), "{err_inf}");
+
+        // 2. Clean 15-day tape with strictly-prior GLOBAL ref_slots passes integrity & reports coverage.
+        let ok_dir = dir.join("ok");
+        let mut sink = TapeSink::open(&ok_dir, 100 * DAY_MS, 114 * DAY_MS + 10_000).unwrap();
+        for d in 100..115i64 {
+            // Emit GLOBAL event 1s BEFORE entity events at that day.
+            encode_wt02(
+                sh,
+                (true, 0, None, 0, d * DAY_MS),
+                &[1.0],
+                None,
+                &[],
+                &mut rec,
+            )
+            .unwrap();
+            sink.push(d * DAY_MS, &rec).unwrap();
+            for i in 1..=4i64 {
+                let ts = d * DAY_MS + i * 1_000;
+                encode_wt02(
+                    sh,
+                    (false, i as u64, None, (i % 2) as u16, ts),
+                    &[i as f32],
+                    None,
+                    &[(0u8, GLOBAL_ENTITY_ID)],
+                    &mut rec,
+                )
+                .unwrap();
+                sink.push(ts, &rec).unwrap();
+            }
+        }
+        let ok_tape = sink.finish(&spec, 0, 4).unwrap();
+        let report = ok_tape.verify_integrity(&spec).unwrap();
+        assert_eq!(report.ref_slots.len(), 1);
+        assert_eq!(report.ref_slots[0].slot, "market");
+        assert_eq!(report.ref_slots[0].populated, 60);
+        assert_eq!(report.ref_slots[0].resolved, 60);
+        assert!((report.ref_slots[0].coverage - 1.0).abs() < 1e-9);
+        assert!((report.ref_slots[0].resolved_rate - 1.0).abs() < 1e-9);
+        assert_eq!(report.head_maturity.len(), 1);
+        assert!(report.head_maturity[0].val_matured > 0);
+        assert!(report.head_maturity[0].lockbox_matured > 0);
+
+        // 3. Same-ms ref_slots collision (GLOBAL at exact same ts_ms as entity referencing it) fails loud!
+        let leak_dir = dir.join("leak");
+        let mut lsink = TapeSink::open(&leak_dir, 100 * DAY_MS, 114 * DAY_MS + 10_000).unwrap();
+        for d in 100..115i64 {
+            let gts = d * DAY_MS;
+            encode_wt02(sh, (true, 0, None, 0, gts), &[1.0], None, &[], &mut rec).unwrap();
+            lsink.push(gts, &rec).unwrap();
+            for i in 1..=4i64 {
+                // Day 105 event 1 shares exact ms with GLOBAL -> leakage!
+                let ts = if d == 105 && i == 1 {
+                    gts
+                } else {
+                    gts + i * 1_000
+                };
+                encode_wt02(
+                    sh,
+                    (false, i as u64, None, (i % 2) as u16, ts),
+                    &[i as f32],
+                    None,
+                    &[(0u8, GLOBAL_ENTITY_ID)],
+                    &mut rec,
+                )
+                .unwrap();
+                lsink.push(ts, &rec).unwrap();
+            }
+        }
+        let leak_tape = lsink.finish(&spec, 0, 4).unwrap();
+        let err_leak = leak_tape.verify_integrity(&spec).unwrap_err();
+        assert!(err_leak.contains("same-ms ref_slots leakage"), "{err_leak}");
+
+        // 4. Trailing horizon wider than lockbox span -> 0 matured lockbox labels -> fails loud!
+        let long_spec = Project::<Ev>::new("toy", "Gen")
+            .outcome("hit_30d", "occurs(B).within(30d).at(A)")
+            .spec(0)
+            .unwrap();
+        let err_imm = ok_tape.verify_integrity(&long_spec).unwrap_err();
+        assert!(err_imm.contains("0 matured"), "{err_imm}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

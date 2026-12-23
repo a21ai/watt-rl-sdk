@@ -847,6 +847,17 @@ fn refs_toggle(f: &ConfigFeatures) -> ConfigFeatures {
     }
 }
 
+fn ref_dropout_toggle(f: &ConfigFeatures) -> ConfigFeatures {
+    ConfigFeatures {
+        ref_dropout: if f.ref_dropout.is_some_and(|d| d > 0.0) {
+            None
+        } else {
+            Some(0.25)
+        },
+        ..f.clone()
+    }
+}
+
 wire_object! {
     /// One ranked candidate job.
     pub struct PlannedJob ("plan") {
@@ -1062,6 +1073,9 @@ pub fn plan_with(
     }
     if inputs.refs_available {
         add(refs_toggle(&feats), Some(Feature::Refs));
+        if feats.no_ref_slots != Some(true) {
+            add(ref_dropout_toggle(&feats), None);
+        }
     }
     let same_schema = match (inputs.teacher_schema_hash, dataset) {
         (Some(t), Some(d)) => {
@@ -1079,6 +1093,7 @@ pub fn plan_with(
         .and(inputs.teacher_checkpoint)
         .filter(|_| teacher_ok);
     let mut fixed: Vec<(usize, TrainJobSpec)> = Vec::new();
+    let mut distill_ft_job: Option<TrainJobSpec> = None;
     if let Some(ckpt) = teacher {
         let full = distill_of(&base, ckpt, available);
         candidates.push(features_from_job(&full, feats.n_records));
@@ -1087,6 +1102,7 @@ pub fn plan_with(
         let ft = distill_ft_of(&base, ckpt, available);
         candidates.push(features_from_job(&ft, feats.n_records));
         tags.push(None);
+        distill_ft_job = Some(ft.clone());
         fixed.push((candidates.len() - 1, ft));
         if let (Some(n), Some(lat)) = (feats.n_records, inputs.latency_budget_us.or(latency)) {
             let s = student_of(&base, ckpt, n, lat, available);
@@ -1138,7 +1154,33 @@ pub fn plan_with(
         }
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
     }
-    promote_untried_frontiers(&mut ranked, &entries, &feats, &inputs);
+    let mut next_slot = 1usize;
+    if let Some(ft) = distill_ft_job.as_ref() {
+        if let Some(pos) = ranked.iter().position(|s| {
+            usize::try_from(s.index)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .is_some_and(|(j, _, _)| trains_as(j, ft))
+        }) {
+            if pos > 1 {
+                let s_top = ranked[0].score;
+                let mut item = ranked.remove(pos);
+                if s_top.is_finite() && item.score < s_top {
+                    item.score = s_top;
+                }
+                let dst = next_slot.min(ranked.len());
+                ranked.insert(dst, item);
+                next_slot += 1;
+            } else if pos == 1 {
+                let s_top = ranked[0].score;
+                if s_top.is_finite() && ranked[1].score < s_top {
+                    ranked[1].score = s_top;
+                }
+                next_slot += 1;
+            }
+        }
+    }
+    promote_untried_frontiers(&mut ranked, &entries, &feats, &inputs, next_slot);
     let root = root_name(&base.name);
     ranked
         .into_iter()
@@ -1169,6 +1211,7 @@ fn promote_untried_frontiers(
     entries: &[(TrainJobSpec, ConfigFeatures, Option<Feature>)],
     base: &ConfigFeatures,
     inputs: &PlanInputs<'_>,
+    start_slot: usize,
 ) {
     if ranked.len() <= 1 {
         return;
@@ -1193,7 +1236,8 @@ fn promote_untried_frontiers(
 
     type FrontierMatch = fn(&ConfigFeatures, Option<Feature>) -> bool;
     let s_top = ranked[0].score;
-    let mut next_slot = 1usize;
+    let mut next_slot = start_slot;
+    let max_slot = start_slot + 3;
     let checks: [(bool, FrontierMatch); 4] = [
         (untried_jepa, |f, tag| {
             tag == Some(Feature::Jepa) && f.jepa_weight.is_some_and(|w| w > 0.0)
@@ -1204,11 +1248,11 @@ fn promote_untried_frontiers(
                     .as_deref()
                     .is_some_and(|o| o.eq_ignore_ascii_case("muon"))
         }),
-        (untried_sim, |f, _| f.sim),
+        (untried_sim, |f, tag| tag == Some(Feature::Sim) && f.sim),
         (untried_refs, |_, tag| tag == Some(Feature::Refs)),
     ];
     for (needed, matches) in checks {
-        if !needed || next_slot >= ranked.len() || next_slot > 4 {
+        if !needed || next_slot >= ranked.len() || next_slot > max_slot {
             continue;
         }
         let pos = ranked.iter().position(|s| {

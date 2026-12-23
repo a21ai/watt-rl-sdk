@@ -1,16 +1,17 @@
-//! `Mind`: zero-allocation serving runtime over 16 CLOCK-evicted entity shards and a hot-swappable
-//! self-describing safetensors champion (`MinGRU` or `DeltaNet`).
+//! `Mind`: zero-allocation serving runtime over 16 CLOCK-evicted entity shards and one or more
+//! hot-swappable self-describing safetensors champions (`MinGRU` or `DeltaNet`).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use watt_train_schema::export as key;
-use watt_train_schema::input::{
-    pool_ref_latent, ColumnMap, ObsMask, GLOBAL_ENTITY_ID, MAX_REF_SLOTS, REF_CTX_DIM,
-};
+pub use watt_train_schema::input::GLOBAL_ENTITY_ID;
+use watt_train_schema::input::{pool_ref_latent, ColumnMap, ObsMask, MAX_REF_SLOTS, REF_CTX_DIM};
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 
@@ -25,8 +26,89 @@ use crate::rng::Rng;
 use crate::runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState, StateAccess, WaveBufs};
 
 pub const SHARDS: usize = 16;
+/// Maximum number of ensemble members supported on ONE [`Mind`] with zero hot-path allocations.
+pub const MAX_ENSEMBLE: usize = 8;
+/// Binary bundle magic for multi-member champion bundles (`WTENS01\0` + `count:u8` + `[0;3]` +
+/// `count` length-prefixed safetensors blobs). Transparently loaded by [`Mind::open`] and [`Mind::install`].
+pub const ENSEMBLE_MAGIC: &[u8; 8] = b"WTENS01\0";
 const MAX_PLAN_DEPTH: usize = 4;
 const MAX_PLAN_ACTIONS: usize = 64;
+
+/// Pack `1..=MAX_ENSEMBLE` self-describing safetensors champions into a single `WTENS01` bundle
+/// (for `K == 1`, returns the raw safetensors bytes unchanged).
+///
+/// # Errors
+/// Empty or oversized member slice (`0` or `> MAX_ENSEMBLE`), or member exceeding `u32::MAX` bytes.
+pub fn pack_ensemble(members: &[&[u8]]) -> Result<Vec<u8>, PolicyError> {
+    if members.is_empty() || members.len() > MAX_ENSEMBLE {
+        return Err(PolicyError::InvalidShape(format!(
+            "pack_ensemble expects 1..={MAX_ENSEMBLE} members, got {}",
+            members.len()
+        )));
+    }
+    if members.len() == 1 {
+        return Ok(members[0].to_vec());
+    }
+    let total: usize = 12 + members.iter().map(|m| 4 + m.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(ENSEMBLE_MAGIC);
+    out.push(members.len() as u8);
+    out.extend_from_slice(&[0u8; 3]);
+    for m in members {
+        let len = u32::try_from(m.len())
+            .map_err(|_| PolicyError::InvalidShape("ensemble member exceeds 4 GiB".into()))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(m);
+    }
+    Ok(out)
+}
+
+/// Unpack either a single safetensors champion (`vec![bytes]`) or a `WTENS01` multi-member bundle.
+///
+/// # Errors
+/// Truncated, malformed, empty, or oversized `WTENS01` bundle.
+pub fn unpack_ensemble(bytes: &[u8]) -> Result<Vec<&[u8]>, PolicyError> {
+    if bytes.len() < ENSEMBLE_MAGIC.len() || &bytes[..ENSEMBLE_MAGIC.len()] != ENSEMBLE_MAGIC {
+        return Ok(vec![bytes]);
+    }
+    if bytes.len() < 12 {
+        return Err(PolicyError::InvalidShape(
+            "truncated WTENS01 bundle header".into(),
+        ));
+    }
+    let count = usize::from(bytes[8]);
+    if count == 0 || count > MAX_ENSEMBLE {
+        return Err(PolicyError::InvalidShape(format!(
+            "WTENS01 bundle count {count} out of range 1..={MAX_ENSEMBLE}"
+        )));
+    }
+    let mut off = 12usize;
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        if off + 4 > bytes.len() {
+            return Err(PolicyError::InvalidShape(format!(
+                "truncated WTENS01 length for member {idx}"
+            )));
+        }
+        let len = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
+        off += 4;
+        if off + len > bytes.len() {
+            return Err(PolicyError::InvalidShape(format!(
+                "truncated WTENS01 payload for member {idx}"
+            )));
+        }
+        out.push(&bytes[off..off + len]);
+        off += len;
+    }
+    if off != bytes.len() {
+        return Err(PolicyError::InvalidShape(format!(
+            "trailing {} bytes in WTENS01 bundle",
+            bytes.len() - off
+        )));
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head(pub u16);
@@ -401,6 +483,13 @@ impl Clock {
         }
     }
 
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.keys.fill(0);
+        self.referenced.fill(false);
+        self.hand = 0;
+    }
+
     #[inline]
     fn get(&self, key: u64) -> Option<usize> {
         self.slots.get(&key).copied()
@@ -515,6 +604,19 @@ impl Shard {
         }
     }
 
+    fn reset_all(&mut self) {
+        self.clock.clear();
+        for st in &mut self.states {
+            st.reset();
+        }
+        self.last_ts.fill(0);
+        self.cache.fill(f32::NAN);
+        self.ctx_cur.fill(0.0);
+        self.ctx_cur_ts.fill(i64::MIN);
+        self.ctx_prev.fill(0.0);
+        self.ctx_prev_ts.fill(i64::MIN);
+    }
+
     fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
         let (s, fresh) = self.clock.slot(key);
         let dt = if fresh {
@@ -527,11 +629,16 @@ impl Shard {
                 self.ctx_cur[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
                 self.ctx_prev[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
             }
+            self.last_ts[s] = ts_ms;
             0.0
         } else {
-            gap_s(self.last_ts[s], ts_ms)
+            let dt = gap_s(self.last_ts[s], ts_ms);
+            // Keep `last_ts` monotonic so an out-of-order late event never rewinds the clock.
+            if ts_ms > self.last_ts[s] {
+                self.last_ts[s] = ts_ms;
+            }
+            dt
         };
-        self.last_ts[s] = ts_ms;
         (s, dt)
     }
 
@@ -557,13 +664,20 @@ impl Shard {
             return;
         }
         let off = s * REF_CTX_DIM;
-        if self.ctx_cur_ts[s] != i64::MIN && self.ctx_cur_ts[s] < ts_ms {
-            self.ctx_prev_ts[s] = self.ctx_cur_ts[s];
-            self.ctx_prev[off..off + REF_CTX_DIM]
-                .copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
+        let cur_ts = self.ctx_cur_ts[s];
+        if cur_ts == i64::MIN || ts_ms > cur_ts {
+            if cur_ts != i64::MIN {
+                self.ctx_prev_ts[s] = cur_ts;
+                self.ctx_prev[off..off + REF_CTX_DIM]
+                    .copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
+            }
+            self.ctx_cur_ts[s] = ts_ms;
+            self.ctx_cur[off..off + REF_CTX_DIM].copy_from_slice(z);
+        } else {
+            // Same-ms or out-of-order late event: update `ctx_cur` in place without rewinding
+            // `ctx_cur_ts` or corrupting `ctx_prev`, preserving strict `ctx_prev_ts < ctx_cur_ts`.
+            self.ctx_cur[off..off + REF_CTX_DIM].copy_from_slice(z);
         }
-        self.ctx_cur_ts[s] = ts_ms;
-        self.ctx_cur[off..off + REF_CTX_DIM].copy_from_slice(z);
     }
 
     #[inline]
@@ -703,15 +817,23 @@ fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Zero-allocation serving runtime over 16 entity shards and a hot-swappable champion.
+/// Zero-allocation serving runtime over 16 entity shards and `1..=MAX_ENSEMBLE` champions.
+///
+/// A single `Mind` seamlessly covers both single-champion serving (`K = 1`, zero extra overhead)
+/// and multi-champion ensembles (`K = 2..=8`), with composable runtime options for adaptive-depth
+/// halting, uncertainty-weighted LCB/UCB scoring, bootstrapped Thompson sampling (with exact
+/// analytical SNDR propensities), and latent world-model rollout planning (`jepa.dyn.*`).
 pub struct Mind {
     tape: EventSchema,
     emb_dim: usize,
+    max_entities: usize,
     shard_cap: usize,
     registry: RwLock<Vec<String>>,
     champion: RwLock<Option<Arc<Champion>>>,
     shards: Vec<Mutex<Shard>>,
     wave_pool: Vec<Mutex<WaveScratch>>,
+    peers: [OnceLock<Box<Mind>>; MAX_ENSEMBLE - 1],
+    active_peers: AtomicUsize,
     install_lock: Mutex<()>,
     generation: AtomicU64,
     ref_slots_active: AtomicUsize,
@@ -719,6 +841,10 @@ pub struct Mind {
     adaptive_min: AtomicU8,
     adaptive_max: AtomicU8,
     adaptive_eps_bits: AtomicU32,
+    uncertainty_beta_bits: AtomicU32,
+    thompson: AtomicBool,
+    plan_depth: AtomicU8,
+    plan_width: AtomicU8,
     last_loops: AtomicU8,
     events_observed: AtomicU64,
     install_ok: AtomicU64,
@@ -728,8 +854,9 @@ pub struct Mind {
 
 impl Mind {
     /// Cold-start runtime with no champion loaded yet (`generation == 0`): `observe` is a
-    /// zero-alloc no-op, `p`/`decide`/`rank`/`head`/`act` return `None`, and [`Self::install`] /
-    /// `ChampionWatcher::attach` hot-swaps in Gen 1 seamlessly with zero downtime.
+    /// zero-alloc no-op, `p`/`score`/`decide`/`rank`/`head`/`act` return `None`, and
+    /// [`Self::install`] / `ChampionWatcher::attach` hot-swaps in Gen 1 (or a `WTENS01`
+    /// multi-member ensemble bundle) seamlessly with zero downtime.
     #[must_use]
     pub fn empty(serving: &EventSchema, max_entities: usize) -> Self {
         let tape = serving.clone();
@@ -737,6 +864,7 @@ impl Mind {
         Self {
             emb_dim: tape.emb_dim as usize,
             tape,
+            max_entities,
             shard_cap: cap,
             registry: RwLock::new(Vec::new()),
             champion: RwLock::new(None),
@@ -744,6 +872,8 @@ impl Mind {
             wave_pool: (0..SHARDS)
                 .map(|_| Mutex::new(WaveScratch::new()))
                 .collect(),
+            peers: std::array::from_fn(|_| OnceLock::new()),
+            active_peers: AtomicUsize::new(0),
             install_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
             ref_slots_active: AtomicUsize::new(0),
@@ -751,11 +881,37 @@ impl Mind {
             adaptive_min: AtomicU8::new(0),
             adaptive_max: AtomicU8::new(0),
             adaptive_eps_bits: AtomicU32::new(0),
+            uncertainty_beta_bits: AtomicU32::new(0.0f32.to_bits()),
+            thompson: AtomicBool::new(false),
+            plan_depth: AtomicU8::new(0),
+            plan_width: AtomicU8::new(0),
             last_loops: AtomicU8::new(0),
             events_observed: AtomicU64::new(0),
             install_ok: AtomicU64::new(0),
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_peer_count(&self) -> usize {
+        self.active_peers.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn active_peers(&self) -> impl Iterator<Item = &Mind> {
+        let n = self.active_peer_count();
+        self.peers[..n].iter().filter_map(|p| p.get().map(|b| &**b))
+    }
+
+    /// Clear all per-entity recurrent states, cached predictions, and `ref_slots` latents across
+    /// every shard and active ensemble member (`0` heap allocs).
+    pub fn reset_all(&self) {
+        for sh in &self.shards {
+            lock(sh).reset_all();
+        }
+        for p in self.active_peers() {
+            p.reset_all();
         }
     }
 
@@ -779,6 +935,67 @@ impl Mind {
         self.adaptive_eps_bits
             .store(eps.to_bits(), Ordering::Relaxed);
         self.adaptive_max.store(max_loops, Ordering::Release);
+        for p in self.active_peers() {
+            p.set_adaptive_loops(min_loops, max_loops, delta_eps);
+        }
+    }
+
+    /// Set the uncertainty weight `beta` applied across ensemble members (`mean - beta * std`,
+    /// `0` allocs): `beta > 0.0` = conservative LCB, `beta < 0.0` = optimistic UCB, `0.0` = mean.
+    #[must_use]
+    pub fn with_uncertainty_beta(self, beta: f32) -> Self {
+        self.set_uncertainty_beta(beta);
+        self
+    }
+
+    /// Update the uncertainty weight `beta` atomically at runtime (`0` locks, `0` allocs).
+    pub fn set_uncertainty_beta(&self, beta: f32) {
+        let b = if beta.is_finite() { beta } else { 0.0 };
+        self.uncertainty_beta_bits
+            .store(b.to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn uncertainty_beta(&self) -> f32 {
+        f32::from_bits(self.uncertainty_beta_bits.load(Ordering::Acquire))
+    }
+
+    /// Enable bootstrapped Thompson sampling in [`Self::decide`] when `members() >= 2` (`0` allocs):
+    /// draws member `m ~ Uniform(0..K)` and logs exact analytical SNDR propensity
+    /// `P(a) = (1 - eps) * (#{m : argmax_m == a} / K) + eps / N`.
+    #[must_use]
+    pub fn with_thompson(self, enabled: bool) -> Self {
+        self.set_thompson(enabled);
+        self
+    }
+
+    /// Toggle bootstrapped Thompson sampling atomically at runtime (`0` locks, `0` allocs).
+    pub fn set_thompson(&self, enabled: bool) {
+        self.thompson.store(enabled, Ordering::Release);
+    }
+
+    /// Enable multi-step latent world-model rollout planning (`jepa.dyn.*`, `0` allocs) inside
+    /// [`Self::choose`] and [`Self::decide`]. Passing `depth <= 1` disables rollout planning;
+    /// models without `jepa.dyn.*` fall back transparently to standard 1-step scoring.
+    #[must_use]
+    pub fn with_planning(self, depth: u8, width: u8) -> Self {
+        self.set_planning(depth, width);
+        self
+    }
+
+    /// Update rollout planning depth and beam width atomically at runtime (`0` locks, `0` allocs).
+    pub fn set_planning(&self, depth: u8, width: u8) {
+        self.plan_width.store(width, Ordering::Relaxed);
+        self.plan_depth.store(depth, Ordering::Release);
+    }
+
+    #[inline]
+    fn planning_cfg(&self) -> Option<(usize, usize)> {
+        let d = self.plan_depth.load(Ordering::Acquire);
+        (d >= 2).then(|| {
+            let w = self.plan_width.load(Ordering::Relaxed).max(1);
+            (usize::from(d), usize::from(w))
+        })
     }
 
     #[inline]
@@ -798,6 +1015,26 @@ impl Mind {
         self.last_loops.load(Ordering::Relaxed)
     }
 
+    /// Number of champion members backing this [`Mind`] (`1..=MAX_ENSEMBLE`).
+    #[inline]
+    #[must_use]
+    pub fn members(&self) -> usize {
+        1 + self.active_peer_count()
+    }
+
+    /// Borrow member `idx` (`0` = primary, `1..members()` = ensemble peers).
+    #[inline]
+    #[must_use]
+    pub fn member(&self, idx: usize) -> Option<&Mind> {
+        if idx == 0 {
+            Some(self)
+        } else if idx <= self.active_peer_count() {
+            self.peers.get(idx - 1)?.get().map(|b| &**b)
+        } else {
+            None
+        }
+    }
+
     fn publish_ref_meta(&self, ch: &Champion) {
         for (i, slot) in self.ref_slot_map.iter().enumerate() {
             let mapped = ch.map.ref_slot(i as u8).unwrap_or(u8::MAX);
@@ -807,11 +1044,7 @@ impl Mind {
             .store(ch.model_ref_slots, Ordering::Release);
     }
 
-    /// Open a runtime for serving `EventSchema` and self-describing safetensors `champion`.
-    ///
-    /// # Errors
-    /// A bad or non-self-describing checkpoint.
-    pub fn open(
+    fn open_single(
         serving: &EventSchema,
         champion: &[u8],
         max_entities: usize,
@@ -830,6 +1063,23 @@ impl Mind {
         Ok(mind)
     }
 
+    /// Open a runtime for serving `EventSchema` and either a single self-describing safetensors
+    /// `champion` or a `WTENS01` multi-member ensemble bundle.
+    ///
+    /// # Errors
+    /// A bad or non-self-describing checkpoint, or a malformed `WTENS01` bundle.
+    pub fn open(
+        serving: &EventSchema,
+        champion: &[u8],
+        max_entities: usize,
+    ) -> Result<Self, PolicyError> {
+        let parts = unpack_ensemble(champion)?;
+        if parts.len() == 1 {
+            return Self::open_single(serving, parts[0], max_entities);
+        }
+        Self::open_members(serving, &parts, max_entities)
+    }
+
     /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`].
     ///
     /// # Errors
@@ -840,6 +1090,77 @@ impl Mind {
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
         Self::open(&serving.events, champion, max_entities)
+    }
+
+    /// Open ONE unified [`Mind`] backed by `1..=MAX_ENSEMBLE` self-describing safetensors champions.
+    ///
+    /// # Errors
+    /// Empty or oversized slice (`0` or `> MAX_ENSEMBLE`), or any invalid champion checkpoint.
+    pub fn open_members(
+        serving: &EventSchema,
+        champions: &[&[u8]],
+        max_entities: usize,
+    ) -> Result<Self, PolicyError> {
+        if champions.is_empty() || champions.len() > MAX_ENSEMBLE {
+            return Err(PolicyError::InvalidShape(format!(
+                "Mind expects 1..={MAX_ENSEMBLE} champions, got {}",
+                champions.len()
+            )));
+        }
+        let root = Self::open_single(serving, champions[0], max_entities)?;
+        for (i, bytes) in champions[1..].iter().enumerate() {
+            let peer = Self::open_single(serving, bytes, max_entities)?;
+            let _ = root.peers[i].set(Box::new(peer));
+        }
+        root.active_peers
+            .store(champions.len() - 1, Ordering::Release);
+        Ok(root)
+    }
+
+    /// Convenience wrapper over [`Self::open_members`] taking a [`ProjectSpec`].
+    ///
+    /// # Errors
+    /// See [`Self::open_members`].
+    pub fn new_members(
+        serving: &ProjectSpec,
+        champions: &[&[u8]],
+        max_entities: usize,
+    ) -> Result<Self, PolicyError> {
+        Self::open_members(&serving.events, champions, max_entities)
+    }
+
+    /// Combine `1..=MAX_ENSEMBLE` pre-constructed [`Mind`] instances into ONE [`Mind`].
+    ///
+    /// # Errors
+    /// Empty or oversized total member count (`0` or `> MAX_ENSEMBLE`).
+    pub fn from_members(members: Vec<Mind>) -> Result<Self, PolicyError> {
+        let mut flat = Vec::with_capacity(members.len());
+        for mut m in members {
+            let n = m.active_peers.swap(0, Ordering::AcqRel);
+            let mut sub = Vec::with_capacity(n);
+            for slot in &mut m.peers[..n] {
+                if let Some(p) = slot.take() {
+                    sub.push(*p);
+                }
+            }
+            flat.push(m);
+            flat.extend(sub);
+        }
+        if flat.is_empty() || flat.len() > MAX_ENSEMBLE {
+            return Err(PolicyError::InvalidShape(format!(
+                "Mind expects 1..={MAX_ENSEMBLE} members, got {}",
+                flat.len()
+            )));
+        }
+        let mut iter = flat.into_iter();
+        let root = iter.next().expect("non-empty");
+        let mut n_peers = 0usize;
+        for (i, peer) in iter.enumerate() {
+            let _ = root.peers[i].set(Box::new(peer));
+            n_peers += 1;
+        }
+        root.active_peers.store(n_peers, Ordering::Release);
+        Ok(root)
     }
 
     fn build(tape: &EventSchema, bytes: &[u8]) -> Result<Champion, PolicyError> {
@@ -931,19 +1252,7 @@ impl Mind {
         rlock(&self.champion).clone()
     }
 
-    fn install_inner<E: Event>(
-        &self,
-        champion: &[u8],
-        recent: Option<&[E]>,
-    ) -> Result<u64, PolicyError> {
-        let mut ch = match Self::build(&self.tape, champion) {
-            Ok(c) => c,
-            Err(e) => {
-                self.install_err.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
-        let _guard = lock(&self.install_lock);
+    fn install_built<E: Event>(&self, mut ch: Champion, recent: Option<&[E]>) -> u64 {
         {
             let mut reg = wlock(&self.registry);
             register_heads(&mut reg, ch.policy.heads());
@@ -1015,27 +1324,91 @@ impl Mind {
         self.generation.store(generation, Ordering::Release);
         self.install_ok.fetch_add(1, Ordering::Relaxed);
         self.last_install_ms.store(now_ms(), Ordering::Relaxed);
+        generation
+    }
+
+    fn install_inner<E: Event>(
+        &self,
+        champion: &[u8],
+        recent: Option<&[E]>,
+    ) -> Result<u64, PolicyError> {
+        let parts = match unpack_ensemble(champion) {
+            Ok(p) => p,
+            Err(e) => {
+                self.install_err.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        let mut built = Vec::with_capacity(parts.len());
+        for bytes in parts {
+            match Self::build(&self.tape, bytes) {
+                Ok(c) => built.push(c),
+                Err(e) => {
+                    self.install_err.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        let _guard = lock(&self.install_lock);
+        let mut iter = built.into_iter();
+        let first = iter.next().expect("non-empty");
+        let n_peers = iter.len();
+        let adaptive = self.adaptive_cfg();
+        for (i, peer_ch) in iter.enumerate() {
+            let peer =
+                self.peers[i].get_or_init(|| Box::new(Self::empty(&self.tape, self.max_entities)));
+            if let Some(a) = adaptive {
+                peer.set_adaptive_loops(a.min_loops, a.max_loops, a.delta_eps);
+            }
+            let _peer_guard = lock(&peer.install_lock);
+            peer.install_built(peer_ch, recent);
+        }
+        let generation = self.install_built(first, recent);
+        self.active_peers.store(n_peers, Ordering::Release);
         Ok(generation)
     }
 
-    /// Hot-reload a new self-describing champion (entity states restart on next event).
+    /// Hot-reload a single safetensors champion or `WTENS01` multi-member ensemble bundle
+    /// atomically (entity states restart on next event).
     ///
     /// # Errors
-    /// A bad checkpoint; the currently serving champion stays live.
+    /// A bad checkpoint or bundle; the currently serving champion(s) stay live.
     pub fn install(&self, champion: &[u8]) -> Result<u64, PolicyError> {
         self.install_inner::<crate::event::DynEvent>(champion, None)
     }
 
-    /// Hot-reload `champion` after replaying `recent` into staged shards off the hot path.
+    /// Hot-reload `champion` (single or `WTENS01` bundle) after replaying `recent` off the hot path.
     ///
     /// # Errors
-    /// A bad checkpoint; the currently serving champion stays live.
+    /// A bad checkpoint or bundle; the currently serving champion(s) stay live.
     pub fn install_with_warmup<E: Event>(
         &self,
         champion: &[u8],
         recent: &[E],
     ) -> Result<u64, PolicyError> {
         self.install_inner(champion, Some(recent))
+    }
+
+    /// Hot-reload a single ensemble member `idx` (`0` = primary, `1..members()` = peers).
+    ///
+    /// # Errors
+    /// Invalid member index or bad checkpoint.
+    pub fn install_member(&self, idx: usize, champion: &[u8]) -> Result<u64, PolicyError> {
+        let Some(m) = self.member(idx) else {
+            return Err(PolicyError::InvalidShape(format!(
+                "ensemble member {idx} out of range (members={})",
+                self.members()
+            )));
+        };
+        let ch = match Self::build(&m.tape, champion) {
+            Ok(c) => c,
+            Err(e) => {
+                m.install_err.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        let _guard = lock(&m.install_lock);
+        Ok(m.install_built::<crate::event::DynEvent>(ch, None))
     }
 
     #[must_use]
@@ -1065,12 +1438,24 @@ impl Mind {
 
     #[must_use]
     pub fn head(&self, name: &str) -> Option<Head> {
-        self.resolve(name, false).map(Head)
+        let h = self.resolve(name, false).map(Head)?;
+        if self.active_peer_count() == 0 {
+            return Some(h);
+        }
+        self.active_peers()
+            .all(|p| p.resolve(name, false).map(Head) == Some(h))
+            .then_some(h)
     }
 
     #[must_use]
     pub fn act(&self, name: &str) -> Option<Act> {
-        self.resolve(name, true).map(Act)
+        let a = self.resolve(name, true).map(Act)?;
+        if self.active_peer_count() == 0 {
+            return Some(a);
+        }
+        self.active_peers()
+            .all(|p| p.resolve(name, true).map(Act) == Some(a))
+            .then_some(a)
     }
 
     #[inline]
@@ -1218,11 +1603,19 @@ impl Mind {
         Ok(ran)
     }
 
-    /// Advance `e.entity()` by one step and cache every head output (`0` allocs once warm).
+    /// Advance `e.entity()` by one step across all members and cache every head output (`0` allocs once warm).
     ///
     /// # Errors
     /// A policy step failure or an unknown event kind.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
+        self.observe_self(e)?;
+        for p in self.active_peers() {
+            p.observe_self(e)?;
+        }
+        Ok(())
+    }
+
+    fn observe_self<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
         if gen == 0 {
             return Ok(());
@@ -1268,8 +1661,8 @@ impl Mind {
         lock(&self.wave_pool[hint % SHARDS])
     }
 
-    /// Advance a slice of events in causal waves using register-tiled batched GEMM (`0` allocs
-    /// once warm, `#![forbid(unsafe_code)]`, 0 external deps).
+    /// Advance a slice of events in causal waves across all members using register-tiled batched
+    /// GEMM (`0` allocs once warm, `#![forbid(unsafe_code)]`, 0 external deps).
     ///
     /// Automatically partitions `events` into conflict-free sub-waves of up to 16 distinct
     /// entities (splitting on duplicate entities or intra-wave `ref_slots` read-after-write
@@ -1280,6 +1673,14 @@ impl Mind {
     /// # Errors
     /// A policy step failure or an unknown event kind.
     pub fn observe_wave<E: Event>(&self, events: &[E]) -> Result<(), PolicyError> {
+        self.observe_wave_self(events)?;
+        for p in self.active_peers() {
+            p.observe_wave_self(events)?;
+        }
+        Ok(())
+    }
+
+    fn observe_wave_self<E: Event>(&self, events: &[E]) -> Result<(), PolicyError> {
         if events.is_empty() {
             return Ok(());
         }
@@ -1325,7 +1726,7 @@ impl Mind {
                 continue;
             }
             if len == 1 {
-                self.observe(&events[idxs[0]])?;
+                self.observe_self(&events[idxs[0]])?;
             } else {
                 self.observe_wave_chunk(events, &idxs[..len], &ents[..len])?;
             }
@@ -1587,6 +1988,40 @@ impl Mind {
         head: Head,
         out: &mut [f32],
     ) -> Result<usize, PolicyError> {
+        if self.active_peer_count() == 0 {
+            return self.score_candidates_self(entity, candidates, head, out);
+        }
+        let k = self.score_candidates_self(entity, candidates, head, out)?;
+        if k == 0 {
+            return Ok(0);
+        }
+        let denom = self.members() as f32;
+        let mut one = [0.0f32; 1];
+        for (i, c) in candidates[..k].iter().enumerate() {
+            let mut sum = out[i];
+            if !sum.is_finite() {
+                continue;
+            }
+            for p in self.active_peers() {
+                p.score_candidates_self(entity, std::slice::from_ref(c), head, &mut one)?;
+                if !one[0].is_finite() {
+                    sum = f32::NAN;
+                    break;
+                }
+                sum += one[0];
+            }
+            out[i] = sum / denom;
+        }
+        Ok(k)
+    }
+
+    fn score_candidates_self<E: Event>(
+        &self,
+        entity: u64,
+        candidates: &[E],
+        head: Head,
+        out: &mut [f32],
+    ) -> Result<usize, PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
         if gen == 0 {
             let k = candidates.len().min(out.len());
@@ -1725,10 +2160,14 @@ impl Mind {
         entity: u64,
         f: impl FnOnce(&Plan, &[f32]) -> Option<R>,
     ) -> Option<R> {
-        if self.generation.load(Ordering::Acquire) == 0 {
+        let gen = self.generation.load(Ordering::Acquire);
+        if gen == 0 {
             return None;
         }
         let sh = lock(&self.shards[Self::shard_of(entity)]);
+        if sh.generation != gen {
+            return None;
+        }
         let s = sh.clock.get(entity)?;
         f(sh.ch.as_ref()?.plan(handle)?, sh.cache_of(s))
     }
@@ -1746,13 +2185,40 @@ impl Mind {
         })
     }
 
-    #[must_use]
-    pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
+    #[inline]
+    fn p_self(&self, head: Head, entity: u64) -> Option<f32> {
         self.read(usize::from(head.0), entity, |p, c| {
             (!matches!(p.out, Out::Choices(_)))
                 .then(|| p.primary(c))
                 .filter(|v| v.is_finite())
         })
+    }
+
+    /// Mean outcome/rank prediction across all members (`0` allocs).
+    #[must_use]
+    pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
+        if self.active_peer_count() == 0 {
+            return self.p_self(head, entity);
+        }
+        self.score(head, entity).map(|(mean, _)| mean)
+    }
+
+    /// Return `(mean, std)` of outcome/rank prediction across all members (`0` allocs;
+    /// returns `(p, 0.0)` when `members() == 1`).
+    #[must_use]
+    pub fn score(&self, head: Head, entity: u64) -> Option<(f32, f32)> {
+        let v0 = self.p_self(head, entity)?;
+        if self.active_peer_count() == 0 {
+            return Some((v0, 0.0));
+        }
+        let mut vals = [0.0f32; MAX_ENSEMBLE];
+        vals[0] = v0;
+        let mut k = 1usize;
+        for p in self.active_peers() {
+            vals[k] = p.p_self(head, entity)?;
+            k += 1;
+        }
+        mean_std(&vals[..k])
     }
 
     #[must_use]
@@ -1792,16 +2258,50 @@ impl Mind {
         })
     }
 
+    /// Select the best action for `act` (`0` allocs once warm).
+    ///
+    /// - Single champion (`members() == 1`): uses policy `pi` logits (matching `watt-train eval`),
+    ///   or `jepa.dyn.*` multi-step rollout scores when enabled via [`Self::with_planning`].
+    /// - Ensemble (`members() >= 2`): aggregates per-member scores (rollout values when planning
+    ///   is enabled and `has_dynamics(act)`, else `Q` falling back to `probs`) via
+    ///   `mean(a) - beta * std(a)` (`beta` configured via [`Self::with_uncertainty_beta`]).
     #[must_use]
     pub fn choose(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<u16> {
-        self.read_act(act, entity, |p, c, n| {
-            let scores = p.choice_scores(c, n);
-            let k = n.min(out.len());
-            out[..k].copy_from_slice(&scores[..k]);
-            argmax(scores)
-        })
+        let plan_cfg = self.planning_cfg();
+        if self.active_peer_count() == 0 {
+            if let Some((depth, width)) = plan_cfg {
+                let mut scores = [f32::NAN; MAX_PLAN_ACTIONS];
+                if let Some(n) = self.plan_scores_into(act, entity, depth, width, &mut scores) {
+                    let n_eff = n.min(MAX_PLAN_ACTIONS);
+                    copy_prefix(&scores[..n_eff], out);
+                    return argmax(&scores[..n_eff]);
+                }
+            }
+            return self.read_act(act, entity, |p, c, n| {
+                let scores = p.choice_scores(c, n);
+                copy_prefix(scores, out);
+                argmax(scores)
+            });
+        }
+        let (per_member, k, n) = self.member_action_scores(act, entity, plan_cfg)?;
+        let (mut means, mut stds) = ([0.0f32; MAX_PLAN_ACTIONS], [0.0f32; MAX_PLAN_ACTIONS]);
+        aggregate_mean_std(&per_member, k, n, &mut means, &mut stds);
+        let beta = self.uncertainty_beta();
+        let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
+        for i in 0..n {
+            scores[i] = means[i] - beta * stds[i];
+        }
+        copy_prefix(&scores[..n], out);
+        argmax(&scores[..n])
     }
 
+    /// Select an action with exact logged propensity for unbiased SNDR OPE (`0` allocs once warm).
+    ///
+    /// - Single champion (`members() == 1`): epsilon-greedy over `pi` (or `jepa.dyn.*` rollout
+    ///   values when enabled via [`Self::with_planning`]).
+    /// - Ensemble (`members() >= 2`): bootstrapped Thompson sampling when [`Self::with_thompson`]
+    ///   is enabled (exact propensity `(1 - eps) * (agree / K) + eps / N`), otherwise
+    ///   epsilon-greedy over `mean(a) - beta * std(a)` (LCB for `beta > 0`, UCB for `beta < 0`).
     #[must_use]
     pub fn decide(
         &self,
@@ -1809,14 +2309,59 @@ impl Mind {
         entity: u64,
         eps: f64,
         rng: &mut Rng,
-        probs_out: &mut [f32],
+        scores_out: &mut [f32],
     ) -> Option<Decision> {
-        let (best, n) = self.read_act(act, entity, |p, c, n| {
-            if !probs_out.is_empty() {
-                crate::multihead::listwise_probs_into(&c[p.off..p.off + n], n, probs_out);
+        let plan_cfg = self.planning_cfg();
+        if self.active_peer_count() == 0 {
+            if let Some((depth, width)) = plan_cfg {
+                let mut scores = [f32::NAN; MAX_PLAN_ACTIONS];
+                if let Some(n) = self.plan_scores_into(act, entity, depth, width, &mut scores) {
+                    let n_eff = n.min(MAX_PLAN_ACTIONS);
+                    copy_prefix(&scores[..n_eff], scores_out);
+                    let best = usize::from(argmax(&scores[..n_eff])?);
+                    let (index, propensity) = crate::rank::epsilon_greedy(best, n_eff, eps, rng)?;
+                    return Some(Decision { index, propensity });
+                }
             }
-            Some((usize::from(argmax(p.choice_scores(c, n))?), n))
-        })?;
+            let (best, n) = self.read_act(act, entity, |p, c, n| {
+                if !scores_out.is_empty() {
+                    crate::multihead::listwise_probs_into(&c[p.off..p.off + n], n, scores_out);
+                }
+                Some((usize::from(argmax(p.choice_scores(c, n))?), n))
+            })?;
+            let (index, propensity) = crate::rank::epsilon_greedy(best, n, eps, rng)?;
+            return Some(Decision { index, propensity });
+        }
+        let (per_member, k, n) = self.member_action_scores(act, entity, plan_cfg)?;
+        let (mut means, mut stds) = ([0.0f32; MAX_PLAN_ACTIONS], [0.0f32; MAX_PLAN_ACTIONS]);
+        aggregate_mean_std(&per_member, k, n, &mut means, &mut stds);
+        if self.thompson.load(Ordering::Acquire) {
+            copy_prefix(&means[..n], scores_out);
+            let eps = if eps.is_finite() {
+                eps.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut member_best = [0usize; MAX_ENSEMBLE];
+            for m in 0..k {
+                member_best[m] = usize::from(argmax(&per_member[m][..n])?);
+            }
+            let index = if eps > 0.0 && f64::from(rng.next_f32()) < eps {
+                rng.next_usize(n)
+            } else {
+                member_best[rng.next_usize(k)]
+            };
+            let agree = member_best[..k].iter().filter(|&&b| b == index).count();
+            let propensity = (1.0 - eps) * (agree as f64 / k as f64) + eps / (n as f64);
+            return Some(Decision { index, propensity });
+        }
+        let beta = self.uncertainty_beta();
+        let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
+        for i in 0..n {
+            scores[i] = means[i] - beta * stds[i];
+        }
+        copy_prefix(&scores[..n], scores_out);
+        let best = usize::from(argmax(&scores[..n])?);
         let (index, propensity) = crate::rank::epsilon_greedy(best, n, eps, rng)?;
         Some(Decision { index, propensity })
     }
@@ -1883,29 +2428,44 @@ impl Mind {
         })
     }
 
-    /// Multi-step latent world-model rollout planning (`0` heap allocs once warm).
-    ///
-    /// When the champion exports optional `jepa.dyn.{k}.*` weights for `act` and `depth >= 2`,
-    /// expands each root action `a ∈ 0..n` through `depth` latent rollout steps (branching
-    /// `width` top actions at deeper levels, capped at `depth <= 4`), scoring each leaf with
-    /// `V(h_D)` (or `max_a Q(h_D, a)`). Gracefully falls back to 1-step `Q` (or `pi` logits)
-    /// when `jepa.dyn.*` is absent or `depth <= 1`. Writes per-action values into `out` and
-    /// returns `argmax(out)`.
-    #[must_use]
-    pub fn plan(
+    fn member_action_scores(
         &self,
         act: Act,
         entity: u64,
-        depth: usize,
-        width: usize,
-        out: &mut [f32],
-    ) -> Option<u16> {
-        let n = self.plan_scores_into(act, entity, depth, width, out)?;
-        argmax(&out[..n.min(out.len())])
+        plan_cfg: Option<(usize, usize)>,
+    ) -> Option<([[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE], usize, usize)> {
+        let use_plan = plan_cfg.filter(|_| self.has_dynamics(act));
+        let mut table = [[f32::NAN; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE];
+        let mut n_ref = None;
+        let mut k = 0usize;
+        for m in std::iter::once(self).chain(self.active_peers()) {
+            let n = match use_plan {
+                Some((depth, width)) => {
+                    m.plan_scores_into(act, entity, depth, width, &mut table[k])?
+                }
+                None => m
+                    .q(act, entity, &mut table[k])
+                    .or_else(|| m.probs(act, entity, &mut table[k]))?,
+            };
+            if let Some(prev) = n_ref {
+                if prev != n {
+                    return None;
+                }
+            } else {
+                n_ref = Some(n);
+            }
+            k += 1;
+        }
+        let n = n_ref?;
+        if n == 0 || n > MAX_PLAN_ACTIONS {
+            return None;
+        }
+        Some((table, k, n))
     }
 
-    /// Internal zero-alloc helper writing all action rollout values into `out` and returning `n`.
-    pub(crate) fn plan_scores_into(
+    /// Internal zero-alloc helper writing `jepa.dyn.*` rollout values into `out` and returning
+    /// `Some(n)` when `depth >= 2` and the member exports `jepa.dyn.*` for `act`, else `None`.
+    fn plan_scores_into(
         &self,
         act: Act,
         entity: u64,
@@ -1913,17 +2473,19 @@ impl Mind {
         width: usize,
         out: &mut [f32],
     ) -> Option<usize> {
-        if self.generation.load(Ordering::Acquire) == 0 {
+        let gen = self.generation.load(Ordering::Acquire);
+        if gen == 0 || depth < 2 {
             return None;
         }
         let mut guard = lock(&self.shards[Self::shard_of(entity)]);
         let sh = &mut *guard;
+        if sh.generation != gen {
+            return None;
+        }
         let s = sh.clock.get(entity)?;
         let Shard {
             ch,
             states,
-            cache,
-            cw,
             scratch,
             plan_h,
             plan_u,
@@ -1934,18 +2496,9 @@ impl Mind {
         let Out::Choices(n_u16) = plan.out else {
             return None;
         };
+        let dyn_m = plan.dyn_model.as_ref()?;
         let n = usize::from(n_u16);
         let k = n.min(out.len());
-        let c = &cache[s * *cw..(s + 1) * *cw];
-        let Some(dyn_m) = plan.dyn_model.as_ref().filter(|_| depth >= 2) else {
-            let src = if plan.q.is_some() {
-                &c[plan.off + n..plan.off + 2 * n]
-            } else {
-                plan.choice_scores(c, n)
-            };
-            out[..k].copy_from_slice(&src[..k]);
-            return Some(n);
-        };
         let h0 = ch.policy.features(&states[s])?;
         let hid = dyn_m.hidden;
         let depth = depth.clamp(2, MAX_PLAN_DEPTH);
@@ -1971,13 +2524,67 @@ impl Mind {
         Some(n)
     }
 
-    /// True when the loaded champion carries `jepa.dyn.*` weights for `act`.
-    #[must_use]
-    pub fn has_dynamics(&self, act: Act) -> bool {
+    #[inline]
+    fn has_dynamics_self(&self, act: Act) -> bool {
         self.current()
             .and_then(|ch| ch.plan(usize::from(act.0)).map(|p| p.dyn_model.is_some()))
             .unwrap_or(false)
     }
+
+    /// True when every loaded champion member carries `jepa.dyn.*` weights for `act`.
+    #[must_use]
+    pub fn has_dynamics(&self, act: Act) -> bool {
+        self.has_dynamics_self(act) && self.active_peers().all(|p| p.has_dynamics_self(act))
+    }
+}
+
+#[inline]
+fn mean_std(vals: &[f32]) -> Option<(f32, f32)> {
+    if vals.is_empty() || !vals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let k = vals.len() as f32;
+    let mean = vals.iter().copied().sum::<f32>() / k;
+    let var = vals
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / k;
+    Some((mean, var.max(0.0).sqrt()))
+}
+
+#[inline]
+fn aggregate_mean_std(
+    per_member: &[[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE],
+    k: usize,
+    n: usize,
+    mean_out: &mut [f32],
+    std_out: &mut [f32],
+) {
+    let kf = k as f32;
+    for a in 0..n {
+        let mut sum = 0.0f32;
+        for row in &per_member[..k] {
+            sum += row[a];
+        }
+        let mean = sum / kf;
+        let mut sq = 0.0f32;
+        for row in &per_member[..k] {
+            let d = row[a] - mean;
+            sq = d.mul_add(d, sq);
+        }
+        mean_out[a] = mean;
+        std_out[a] = (sq / kf).max(0.0).sqrt();
+    }
+}
+
+#[inline]
+fn copy_prefix(src: &[f32], dst: &mut [f32]) {
+    let k = src.len().min(dst.len());
+    dst[..k].copy_from_slice(&src[..k]);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -105,6 +105,7 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             },
             OutcomeDef {
                 name: "amount".into(),
@@ -112,6 +113,7 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
                 quantiles: levels.to_vec(),
                 live: None,
                 scope: None,
+                critical: None,
             },
         ],
         acts: vec![ActDef {
@@ -123,6 +125,7 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
             reward: "occurs(B).within(1d)".into(),
             scope,
             propensity: None,
+            critical: None,
         }],
         ranks: Vec::new(),
         simulator: None,

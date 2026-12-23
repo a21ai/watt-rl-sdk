@@ -1,7 +1,7 @@
-//! Zero-alloc integration tests for Bitter-Lesson Levers 3, 4, and 5B:
+//! Zero-alloc integration tests for ONE unified `Mind` across Bitter-Lesson Levers 3, 4, and 5B:
 //! - Lever 5B: `Mind::with_adaptive_loops` early halting + bit-identical fallback (`0` allocs)
-//! - Lever 3: `EnsembleMind` UCB / Thompson / LCB + exact logged propensities (`0` allocs)
-//! - Lever 4: `Mind::plan` / `EnsembleMind::plan_lcb` with `jepa.dyn.{k}.*` + graceful fallback (`0` allocs)
+//! - Lever 3: `Mind::new_ensemble` + `with_uncertainty_beta` / `with_thompson` + exact propensities (`0` allocs)
+//! - Lever 4: `Mind::with_planning` (`jepa.dyn.{k}.*`) for `K = 1` & `K = 3` LCB + graceful `pi` fallback (`0` allocs)
 
 use std::alloc::System;
 use std::fmt::Write as _;
@@ -12,7 +12,7 @@ use watt_rl_sdk::schema::export as key;
 use watt_rl_sdk::schema::spec::{
     ActDef, EventSchema, FieldSpec, FieldType, OutcomeDef, ProjectSpec, Scope,
 };
-use watt_rl_sdk::{EnsembleMind, ExploreStrategy, Mind, Rng};
+use watt_rl_sdk::{pack_ensemble, unpack_ensemble, Mind, PolicyError, Rng, GLOBAL_ENTITY_ID};
 
 fn encode_safetensors(mut hdr: String, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
     hdr.push('}');
@@ -105,6 +105,7 @@ fn test_spec() -> ProjectSpec {
             scope: None,
             quantiles: vec![],
             live: None,
+            critical: None,
         }],
         acts: vec![ActDef {
             name: "act".into(),
@@ -115,6 +116,7 @@ fn test_spec() -> ProjectSpec {
             reward: "value(x).sum().within(1h)".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }],
         ranks: vec![],
         simulator: None,
@@ -164,7 +166,7 @@ fn build_checkpoint(
         (key::actor_weight(0), vec![HID, 2], vec![0.0; HID * 2]),
         (key::actor_bias(0), vec![2], vec![0.0, outcome_bias]),
         (key::actor_weight(1), vec![HID, 3], vec![0.0; HID * 3]),
-        (key::actor_bias(1), vec![3], vec![0.1, 0.2, 0.0]),
+        (key::actor_bias(1), vec![3], vec![0.2, 0.1, 0.0]),
         (key::q_weight(1), vec![HID, 3], vec![0.0; HID * 3]),
         (key::q_bias(1), vec![3], q_bias.to_vec()),
         (key::v_weight(1), vec![HID, 1], v_weight.to_vec()),
@@ -256,7 +258,7 @@ fn adaptive_loops_halts_early_and_is_zero_alloc() {
 }
 
 #[test]
-fn ensemble_mind_ucb_thompson_lcb_propensities_and_zero_alloc() {
+fn unified_mind_ensemble_ucb_thompson_lcb_propensities_and_zero_alloc() {
     assert_installed();
     let spec = test_spec();
     // 3 members:
@@ -268,21 +270,23 @@ fn ensemble_mind_ucb_thompson_lcb_propensities_and_zero_alloc() {
     let c1 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 1.0, None);
     let c2 = build_checkpoint(&spec, 1, [2.0, 5.4, -1.0], [0.0; 4], 0.0, -1.0, None);
 
-    let ens = EnsembleMind::new(&spec, &[&c0, &c1, &c2], 16).unwrap();
-    let head = ens.head("win").unwrap();
-    let act = ens.act("act").unwrap();
+    let mind = Mind::new_members(&spec, &[&c0, &c1, &c2], 16).unwrap();
+    assert_eq!(mind.members(), 3);
+    assert!(mind.member(0).is_some() && mind.member(2).is_some() && mind.member(3).is_none());
+    let head = mind.head("win").unwrap();
+    let act = mind.act("act").unwrap();
 
     // Warm up entity 42.
-    ens.observe(&Row {
+    mind.observe(&Row {
         entity: 42,
         ts_ms: 1_000,
         x: 1.0,
     })
     .unwrap();
 
-    // Zero-alloc observe, score, q_stats, choose_lcb, decide(Lcb/Ucb/Thompson).
+    // Zero-alloc observe, p, score, choose (LCB/mean/UCB), decide (UCB/Thompson).
     let (res, a_obs) = count(|| {
-        ens.observe(&Row {
+        mind.observe(&Row {
             entity: 42,
             ts_ms: 2_000,
             x: 1.5,
@@ -291,62 +295,43 @@ fn ensemble_mind_ucb_thompson_lcb_propensities_and_zero_alloc() {
     res.unwrap();
     assert_eq!(a_obs, 0);
 
-    let (sc, a_sc) = count(|| ens.score(head, 42));
-    assert_eq!(a_sc, 0);
+    let (p_val, a_p) = count(|| mind.p(head, 42));
+    let (sc, a_sc) = count(|| mind.score(head, 42));
+    assert_eq!((a_p, a_sc), (0, 0));
     let (p_mean, p_std) = sc.unwrap();
+    assert!((p_val.unwrap() - p_mean).abs() < 1e-6);
     assert!((p_mean - 0.5).abs() < 1e-4, "p_mean={p_mean}");
     assert!(p_std > 0.15, "p_std={p_std}");
 
-    let (mut means, mut stds) = ([0.0f32; 3], [0.0f32; 3]);
-    let (qn, a_q) = count(|| ens.q_stats(act, 42, &mut means, &mut stds));
-    assert_eq!(a_q, 0);
-    assert_eq!(qn, Some(3));
-    assert!((means[0] - 2.0).abs() < 1e-5 && stds[0].abs() < 1e-5);
-    assert!((means[1] - 1.8).abs() < 1e-4 && (stds[1] - 2.545_584_4).abs() < 1e-3);
-
-    // LCB (beta=1.0) strongly prefers safe action 0.
+    // LCB (beta = +1.0) strongly prefers safe action 0.
+    mind.set_uncertainty_beta(1.0);
     let mut lcb_scores = [0.0f32; 3];
-    let (lcb_pick, a_lcb) = count(|| ens.choose_lcb(act, 42, 1.0, &mut lcb_scores));
+    let (lcb_pick, a_lcb) = count(|| mind.choose(act, 42, &mut lcb_scores));
     assert_eq!(a_lcb, 0);
     assert_eq!(lcb_pick, Some(0));
+    assert!((lcb_scores[0] - 2.0).abs() < 1e-4);
     assert!(lcb_scores[0] > lcb_scores[1]);
 
-    // UCB (beta=1.0, eps=0.0) picks uncertain action 1 (1.8 + 2.5456 = 4.3456 > 2.0).
+    // UCB (beta = -1.0, eps = 0.0) picks uncertain action 1 (1.8 + 2.5456 = 4.3456 > 2.0).
+    mind.set_uncertainty_beta(-1.0);
     let mut rng = Rng::from_seed(12345);
     let mut ucb_scores = [0.0f32; 3];
-    let (ucb_dec, a_ucb) = count(|| {
-        ens.decide(
-            act,
-            42,
-            ExploreStrategy::Ucb {
-                beta: 1.0,
-                eps: 0.0,
-            },
-            &mut rng,
-            &mut ucb_scores,
-        )
-    });
+    let (ucb_dec, a_ucb) = count(|| mind.decide(act, 42, 0.0, &mut rng, &mut ucb_scores));
     assert_eq!(a_ucb, 0);
     let ucb_dec = ucb_dec.unwrap();
     assert_eq!(ucb_dec.index, 1);
     assert!((ucb_dec.propensity - 1.0).abs() < 1e-12);
+    assert!((ucb_scores[1] - (1.8 + 2.545_584_4)).abs() < 1e-3);
 
-    // Thompson (eps=0.15): exact analytical propensities:
+    // Thompson (eps = 0.15): exact analytical propensities:
     //   P(0) = 0.85 * (2/3) + 0.15 / 3 = 0.616667
     //   P(1) = 0.85 * (1/3) + 0.15 / 3 = 0.333333
     //   P(2) = 0.85 * (0/3) + 0.15 / 3 = 0.050000
+    mind.set_thompson(true);
     let mut counts = [0u64; 3];
     let mut out = [0.0f32; 3];
     for _ in 0..12_000 {
-        let (d, allocs) = count(|| {
-            ens.decide(
-                act,
-                42,
-                ExploreStrategy::Thompson { eps: 0.15 },
-                &mut rng,
-                &mut out,
-            )
-        });
+        let (d, allocs) = count(|| mind.decide(act, 42, 0.15, &mut rng, &mut out));
         assert_eq!(allocs, 0);
         let d = d.unwrap();
         let expected_p = match d.index {
@@ -372,12 +357,12 @@ fn ensemble_mind_ucb_thompson_lcb_propensities_and_zero_alloc() {
 }
 
 #[test]
-fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
+fn jepa_latent_dynamics_planning_k1_and_ensemble_lcb_zero_alloc() {
     assert_installed();
     let spec = test_spec();
     // Dynamics: dyn_h = 2, in_dim = H(4) + A(3) = 7.
     // Action 1 activates neuron 0 strongly (rew = +5.0, pushes h_next[0] high where V = +4.0).
-    // Action 0 has higher 1-step Q (3.0 vs 1.0), so depth=1 picks 0, depth>=2 picks 1!
+    // Without planning, pi logits [0.2, 0.1, 0.0] pick action 0; with planning (depth=3), picks 1!
     let make_dyn = |a2_rew: f32| DynWeights {
         dyn_h: 2,
         // row 0 triggered by action 1 (col 4+1=5); row 1 triggered by action 2 (col 4+2=6)
@@ -438,8 +423,10 @@ fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
         Some(&d_halluc),
     );
 
-    // Graceful fallback when jepa.dyn.* absent.
-    let plain = Mind::new(&spec, &ckpt_no_dyn, 16).unwrap();
+    // Graceful fallback to `pi` logits (never raw Q!) when jepa.dyn.* is absent on K=1.
+    let plain = Mind::new(&spec, &ckpt_no_dyn, 16)
+        .unwrap()
+        .with_planning(3, 2);
     let act_p = plain.act("act").unwrap();
     assert!(!plain.has_dynamics(act_p));
     plain
@@ -450,12 +437,12 @@ fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
         })
         .unwrap();
     let mut out = [0.0f32; 3];
-    let (pick_fb, a_fb) = count(|| plain.plan(act_p, 1, 3, 2, &mut out));
+    let (pick_fb, a_fb) = count(|| plain.choose(act_p, 1, &mut out));
     assert_eq!(a_fb, 0);
     assert_eq!(pick_fb, Some(0));
-    assert!((out[0] - 3.0).abs() < 1e-5 && (out[1] - 1.0).abs() < 1e-5);
+    assert!((out[0] - 0.2).abs() < 1e-5 && (out[1] - 0.1).abs() < 1e-5);
 
-    // With jepa.dyn.*: depth=1 uses 1-step Q (picks 0); depth=3 rolls out dynamics (picks 1), 0 allocs!
+    // With jepa.dyn.* on K=1: depth=0 uses pi (picks 0); depth=3 rolls out dynamics (picks 1), 0 allocs!
     let m0 = Mind::new(&spec, &c0, 16).unwrap();
     let act0 = m0.act("act").unwrap();
     assert!(m0.has_dynamics(act0));
@@ -465,17 +452,21 @@ fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
         x: 0.5,
     })
     .unwrap();
-    let (p1, a1) = count(|| m0.plan(act0, 1, 1, 2, &mut out));
+    let (p1, a1) = count(|| m0.choose(act0, 1, &mut out));
     assert_eq!(a1, 0);
     assert_eq!(p1, Some(0));
-    let (p3, a3) = count(|| m0.plan(act0, 1, 3, 2, &mut out));
+    m0.set_planning(3, 2);
+    let (p3, a3) = count(|| m0.choose(act0, 1, &mut out));
     assert_eq!(a3, 0);
     assert_eq!(p3, Some(1), "3-step rollout should pick action 1: {out:?}");
     assert!(out[1] > out[0] + 2.0, "out={out:?}");
 
-    // EnsembleMind::plan_lcb suppresses single-member dynamics hallucination on action 2 (0 allocs!).
-    let ens = EnsembleMind::new(&spec, &[&c0, &c1, &c2], 16).unwrap();
+    // Unified Mind ensemble + planning + LCB suppresses single-member dynamics hallucination (0 allocs!).
+    let ens = Mind::new_members(&spec, &[&c0, &c1, &c2], 16)
+        .unwrap()
+        .with_planning(3, 2);
     let act_e = ens.act("act").unwrap();
+    assert!(ens.has_dynamics(act_e));
     ens.observe(&Row {
         entity: 1,
         ts_ms: 1_000,
@@ -484,11 +475,16 @@ fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
     .unwrap();
     let mut opt_out = [0.0f32; 3];
     let mut lcb_out = [0.0f32; 3];
-    // beta=0 (mean only) gets fooled by member 2's hallucination on action 2:
-    let (pick_mean, a_m) = count(|| ens.plan_lcb(act_e, 1, 3, 2, 0.0, &mut opt_out));
+    // beta=0 (default mean) gets fooled by member 2's hallucination on action 2:
+    let (pick_mean, a_m) = count(|| ens.choose(act_e, 1, &mut opt_out));
     // beta=1.5 (LCB) penalizes member 2's huge std and safely picks action 1:
-    let (pick_lcb, a_l) = count(|| ens.plan_lcb(act_e, 1, 3, 2, 1.5, &mut lcb_out));
-    assert_eq!((a_m, a_l), (0, 0), "EnsembleMind::plan_lcb must be 0-alloc");
+    ens.set_uncertainty_beta(1.5);
+    let (pick_lcb, a_l) = count(|| ens.choose(act_e, 1, &mut lcb_out));
+    assert_eq!(
+        (a_m, a_l),
+        (0, 0),
+        "ensemble planning choose must be 0-alloc"
+    );
     assert_eq!(
         pick_mean,
         Some(2),
@@ -499,4 +495,152 @@ fn jepa_latent_dynamics_plan_and_ensemble_plan_lcb_zero_alloc() {
         Some(1),
         "LCB suppresses hallucination: {lcb_out:?}"
     );
+}
+
+#[test]
+fn wtens01_bundle_hot_reload_reset_all_and_parity_probe() {
+    assert_installed();
+    let spec = test_spec();
+    let c0 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 0.0, None);
+    let c1 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 1.0, None);
+    let c2 = build_checkpoint(&spec, 1, [2.0, 5.4, -1.0], [0.0; 4], 0.0, -1.0, None);
+
+    // 1. WTENS01 bundle opens transparently via Mind::new AND hot-reloads K=1 -> K=3 -> K=1!
+    let bundle = pack_ensemble(&[&c0, &c1, &c2]).unwrap();
+    assert_eq!(unpack_ensemble(&bundle).unwrap().len(), 3);
+    let from_bundle = Mind::new(&spec, &bundle, 16).unwrap();
+    assert_eq!(from_bundle.members(), 3);
+    let head = from_bundle.head("win").unwrap();
+    from_bundle
+        .observe(&Row {
+            entity: 9,
+            ts_ms: 1_000,
+            x: 1.0,
+        })
+        .unwrap();
+    let (m_b, s_b) = from_bundle.score(head, 9).unwrap();
+    assert!((m_b - 0.5).abs() < 1e-4 && s_b > 0.15);
+
+    // Live Mind starts at K=1, hot-reloads WTENS01 K=3 bundle with zero client changes.
+    let live = Mind::new(&spec, &c0, 16).unwrap();
+    assert_eq!(live.members(), 1);
+    let h_live = live.head("win").unwrap();
+    live.observe(&Row {
+        entity: 9,
+        ts_ms: 1_000,
+        x: 1.0,
+    })
+    .unwrap();
+    assert!(live.p(h_live, 9).is_some());
+    live.install(&bundle).unwrap();
+    assert_eq!(live.members(), 3);
+    // Reload hygiene: stale pre-reload shard cache MUST NOT be served before next observe!
+    assert_eq!(live.p(h_live, 9), None);
+    live.observe(&Row {
+        entity: 9,
+        ts_ms: 1_000,
+        x: 1.0,
+    })
+    .unwrap();
+    let (m_l, s_l) = live.score(h_live, 9).unwrap();
+    assert!((m_l - m_b).abs() < 1e-6 && (s_l - s_b).abs() < 1e-6);
+
+    // Mind::reset_all is 0-alloc once shards are warm and clears all shards & peers cleanly.
+    live.reset_all();
+    assert_eq!(live.p(h_live, 9), None);
+    live.observe(&Row {
+        entity: 9,
+        ts_ms: 1_000,
+        x: 1.0,
+    })
+    .unwrap();
+    assert!(live.p(h_live, 9).is_some());
+    let (_, allocs_reset) = count(|| live.reset_all());
+    assert_eq!(allocs_reset, 0, "Mind::reset_all must be 0-alloc once warm");
+    assert_eq!(live.p(h_live, 9), None);
+
+    // Hot-reload back to K=1 seamlessly.
+    live.install(&c1).unwrap();
+    assert_eq!(live.members(), 1);
+    assert_eq!(live.p(h_live, 9), None);
+    live.observe(&Row {
+        entity: 9,
+        ts_ms: 2_000,
+        x: 1.0,
+    })
+    .unwrap();
+    let (m1, s1) = live.score(h_live, 9).unwrap();
+    assert!(m1 > 0.7 && s1 == 0.0, "m1={m1} s1={s1}");
+
+    // 2. Golden parity_probe self-check: passes on exact outputs, rejects tampered outputs.
+    let (pol, _) = watt_rl_sdk::RuntimePolicy::from_bytes(&c0, 0).unwrap();
+    let mut st = pol.new_state();
+    let mut scratch = [0.0f32; 4];
+    let mut h0 = [0.0f32; 2];
+    let mut h1 = [0.0f32; 3];
+    let ev = watt_rl_sdk::EventInput {
+        stream_id: 0,
+        tenant_id: 7,
+        dt_s: 0.0,
+        emb_i8: None,
+        ref_ctx: None,
+    };
+    pol.step_event(&[0.5], &ev, &mut st, &mut scratch, |idx, out| {
+        if idx == 0 {
+            h0.copy_from_slice(out);
+        } else {
+            h1.copy_from_slice(out);
+        }
+    })
+    .unwrap();
+
+    let with_probe = |bad_bias: f32| -> Vec<u8> {
+        let probe = format!(
+            "{{\"tol\":0.001,\"steps\":[{{\"obs\":[0.5],\"stream_id\":0,\"tenant_id\":7,\
+             \"dt_s\":0.0,\"heads\":[[{},{}],[{},{},{}]]}}]}}",
+            h0[0],
+            h0[1] + bad_bias,
+            h1[0],
+            h1[1],
+            h1[2]
+        );
+        let probe_esc = probe.replace('\\', "\\\\").replace('"', "\\\"");
+        let input = spec.input_schema();
+        let schema_esc = input.to_json().replace('\\', "\\\\").replace('"', "\\\"");
+        let tensors = vec![
+            ("enc.weight".into(), vec![1, 4], vec![0.5, -0.3, 0.2, 0.4]),
+            ("enc.bias".into(), vec![4], vec![0.1, 0.2, -0.1, 0.3]),
+            ("layers.0.mingru.weight".into(), vec![4, 12], vec![0.15; 48]),
+            ("layers.0.mingru.bias".into(), vec![12], vec![0.05; 12]),
+            (key::actor_weight(0), vec![4, 2], vec![0.0; 8]),
+            (key::actor_bias(0), vec![2], vec![0.0, 0.0]),
+            (key::actor_weight(1), vec![4, 3], vec![0.0; 12]),
+            (key::actor_bias(1), vec![3], vec![0.2, 0.1, 0.0]),
+        ];
+        let hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"1\",\"hidden\":\"4\",\
+             \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"win,act\",\
+             \"head_kinds\":\"binary,discrete\",\"{}\":\"{schema_esc}\",\"{}\":\"{probe_esc}\"",
+            key::INPUT_SCHEMA,
+            key::PARITY_PROBE
+        );
+        encode_safetensors(hdr, &tensors)
+    };
+
+    assert!(Mind::new(&spec, &with_probe(0.0), 16).is_ok());
+    let err = Mind::new(&spec, &with_probe(0.05), 16)
+        .err()
+        .expect("tampered parity_probe must fail");
+    assert!(
+        matches!(
+            err,
+            PolicyError::ParityMismatch {
+                step: 0,
+                head: 0,
+                ..
+            }
+        ),
+        "expected ParityMismatch, got {err:?}"
+    );
+    assert_eq!(GLOBAL_ENTITY_ID, 0);
 }

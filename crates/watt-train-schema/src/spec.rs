@@ -156,6 +156,7 @@ wire_object! {
         quantiles: Vec<f64>,
         live: Option<String>,
         scope: Option<Scope>,
+        critical: Option<bool> [crate::field::is_false_opt],
     }
 }
 
@@ -163,6 +164,11 @@ impl OutcomeDef {
     #[must_use]
     pub fn stream(&self) -> Scope {
         self.scope.unwrap_or_default()
+    }
+
+    #[must_use]
+    pub const fn is_critical(&self) -> bool {
+        matches!(self.critical, Some(true))
     }
 }
 
@@ -194,6 +200,7 @@ wire_object! {
         reward: String,
         scope: Scope,
         propensity: Option<String>,
+        critical: Option<bool> [crate::field::is_false_opt],
     }
 }
 
@@ -202,6 +209,10 @@ const NARROW_JOINT_CHOICES: u64 = 1 << u16::BITS;
 pub const WIDE_JOINT_INDEX: &str = "joint_index_u32";
 
 impl ActDef {
+    #[must_use]
+    pub const fn is_critical(&self) -> bool {
+        matches!(self.critical, Some(true))
+    }
     #[must_use]
     pub fn joint_choices(&self) -> Option<u64> {
         self.factors
@@ -804,6 +815,22 @@ impl ProjectSpec {
             .collect()
     }
 
+    /// Names of all outcome and act heads marked `critical: Some(true)`.
+    #[must_use]
+    pub fn critical_heads(&self) -> Vec<&str> {
+        self.outcomes
+            .iter()
+            .filter(|o| o.is_critical())
+            .map(|o| o.name.as_str())
+            .chain(
+                self.acts
+                    .iter()
+                    .filter(|a| a.is_critical())
+                    .map(|a| a.name.as_str()),
+            )
+            .collect()
+    }
+
     /// True when every head shared by name between `self` (e.g. champion spec) and `other`
     /// (e.g. candidate spec) has identical target/action/reward semantics. Purely additive
     /// input columns or newly added heads remain compatible; changed `Act` reward/choices or
@@ -1321,6 +1348,7 @@ pub(crate) mod tests {
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             }],
             acts: vec![ActDef {
                 name: "missed_call_reply".into(),
@@ -1331,6 +1359,7 @@ pub(crate) mod tests {
                 reward: "occurs(Reply).within(2h)".into(),
                 scope: Scope::Entity,
                 propensity: None,
+                critical: None,
             }],
             ranks: Vec::new(),
             simulator: None,
@@ -1597,6 +1626,7 @@ pub(crate) mod tests {
             quantiles: vec![0.1, 0.5, 0.9],
             live: None,
             scope: None,
+            critical: None,
         });
         s.acts[0].scope = Scope::Global;
         s.acts.push(ActDef {
@@ -1612,6 +1642,7 @@ pub(crate) mod tests {
             reward: "occurs(Reply).within(2h)".into(),
             scope: Scope::Group,
             propensity: None,
+            critical: None,
         });
         s.ranks.push(RankDef {
             name: "best_reply".into(),
@@ -2119,6 +2150,7 @@ pub(crate) mod tests {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         });
         s
     }
@@ -2150,6 +2182,7 @@ pub(crate) mod tests {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         });
         let m = head_map(&champ, &c);
         assert_eq!(m.shared, [Some(0), Some(1), None, Some(2)]);
@@ -2300,6 +2333,7 @@ pub(crate) mod tests {
                 reward: "value(r).sum().within(1d)".into(),
                 scope: Scope::Entity,
                 propensity: act_p.map(str::to_string),
+                critical: None,
             }],
             ranks: vec![],
             simulator: None,

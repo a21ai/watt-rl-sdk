@@ -7,6 +7,12 @@ pub enum PolicyError {
     Io(io::Error),
     Parse(String),
     InvalidShape(String),
+    ParityMismatch {
+        step: usize,
+        head: usize,
+        max_diff: f32,
+        tol: f32,
+    },
 }
 
 impl fmt::Display for PolicyError {
@@ -15,6 +21,15 @@ impl fmt::Display for PolicyError {
             Self::Io(e) => write!(f, "policy I/O error: {e}"),
             Self::Parse(msg) => write!(f, "policy parse error: {msg}"),
             Self::InvalidShape(msg) => write!(f, "invalid policy weight shape: {msg}"),
+            Self::ParityMismatch {
+                step,
+                head,
+                max_diff,
+                tol,
+            } => write!(
+                f,
+                "parity_probe mismatch at step {step} head {head}: max_diff={max_diff} > tol={tol}"
+            ),
         }
     }
 }

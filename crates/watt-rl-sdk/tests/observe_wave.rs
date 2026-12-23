@@ -1,5 +1,5 @@
 //! End-to-end parity, hazard-splitting, concurrency, and zero-alloc verification for
-//! `Mind::observe_wave` and `EnsembleMind::observe_wave` across DeltaNet (+ SWA + MoE +
+//! `Mind::observe_wave` (single-champion and multi-member ensembles) across DeltaNet (+ SWA + MoE +
 //! `ref_slots`) and MinGRU (+ `loops` + `with_adaptive_loops`).
 
 use std::alloc::System;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
 use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
 use watt_rl_sdk::mind::{synthetic_champion, Mind};
-use watt_rl_sdk::{EnsembleMind, GLOBAL_ENTITY_ID, REF_CTX_DIM};
+use watt_rl_sdk::{GLOBAL_ENTITY_ID, REF_CTX_DIM};
 use watt_train_schema::export as key;
 use watt_train_schema::spec::{ActDef, EventSchema, FieldSpec, FieldType, OutcomeDef, ProjectSpec};
 
@@ -113,6 +113,7 @@ fn make_spec(ref_slots: &[&str]) -> ProjectSpec {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         }],
         acts: vec![ActDef {
             name: "act".into(),
@@ -780,14 +781,14 @@ fn concurrent_multithread_observe_wave_and_ensemble_match_sequential() {
     }
     assert_minds_match(&seq, &shared, &all_ents, 1e-4);
 
-    // 2. EnsembleMind::observe_wave parity across heterogeneous [DeltaNet, MinGRU] members.
-    let ens_seq = EnsembleMind::open(
+    // 2. Unified Mind::observe_wave parity across heterogeneous [DeltaNet, MinGRU] members.
+    let ens_seq = Mind::open_members(
         &spec.events,
         &[dn_bytes.as_slice(), mg_bytes.as_slice()],
         128,
     )
     .unwrap();
-    let ens_wave = EnsembleMind::open(
+    let ens_wave = Mind::open_members(
         &spec.events,
         &[dn_bytes.as_slice(), mg_bytes.as_slice()],
         128,
@@ -807,4 +808,56 @@ fn concurrent_multithread_observe_wave_and_ensemble_match_sequential() {
         let (mw, sw) = ens_wave.score(win_w, 500 + i).unwrap();
         assert!((ms - mw).abs() <= 1e-4 && (ss - sw).abs() <= 1e-4);
     }
+}
+
+#[test]
+fn out_of_order_ts_on_global_and_entity_streams_preserves_causal_ref_ctx() {
+    let spec = make_spec(&["market"]);
+    let bytes = build_deltanet_champion(
+        &spec,
+        DnCfg {
+            hidden: 32,
+            layers: 2,
+            n_heads: 4,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            seed_off: 7,
+        },
+    );
+    let mind = Mind::open(&spec.events, &bytes, 64).unwrap();
+    let win = mind.head("win").unwrap();
+
+    // Advance GLOBAL at t=1000, then t=3000, then a late out-of-order GLOBAL event at t=1500.
+    // `ctx_cur_ts` must remain monotonic (>= 3000) so an entity querying at t=2000 still sees
+    // the pre-3000 `ctx_prev` (from t=1000) and NEVER leaks post-3000 state!
+    mind.observe(&make_row(0, 1_000, 1, true, &[])).unwrap();
+    let ref_mind = Mind::open(&spec.events, &bytes, 64).unwrap();
+    ref_mind.observe(&make_row(0, 1_000, 1, true, &[])).unwrap();
+    ref_mind.observe(&make_row(0, 3_000, 2, true, &[])).unwrap();
+
+    mind.observe(&make_row(0, 3_000, 2, true, &[])).unwrap();
+    mind.observe(&make_row(0, 1_500, 99, true, &[])).unwrap(); // late out-of-order GLOBAL!
+
+    let q_ev = make_row(77, 2_000, 5, false, &[Some(u64::from(GLOBAL_ENTITY_ID))]);
+    mind.observe(&q_ev).unwrap();
+    ref_mind.observe(&q_ev).unwrap();
+    let p_ooo = mind.p(win, 77).unwrap();
+    let p_ref = ref_mind.p(win, 77).unwrap();
+    assert!(
+        (p_ooo - p_ref).abs() <= 1e-6,
+        "out-of-order GLOBAL event must not leak post-3000 latent to t=2000 query: {p_ooo} vs {p_ref}"
+    );
+    // Out-of-order entity event must also succeed cleanly without panics or NaN.
+    mind.observe(&make_row(
+        77,
+        1_000,
+        6,
+        false,
+        &[Some(u64::from(GLOBAL_ENTITY_ID))],
+    ))
+    .unwrap();
+    assert!(mind.p(win, 77).unwrap().is_finite());
 }

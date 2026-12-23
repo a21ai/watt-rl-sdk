@@ -343,6 +343,7 @@ mod cli {
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             }],
             acts: vec![ActDef {
                 name: "reply".into(),
@@ -353,6 +354,7 @@ mod cli {
                 reward: "occurs(JobBooked).within(1d)".into(),
                 scope: Scope::Entity,
                 propensity: None,
+                critical: None,
             }],
             ranks: Vec::new(),
             simulator: Some(SimulatorDef {
@@ -1471,6 +1473,7 @@ mod cli {
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             });
         }
         let sp = d.join("warn.json").display().to_string();
@@ -2444,6 +2447,7 @@ mod cli {
             quantiles: vec![0.1, 0.5, 0.9],
             live: None,
             scope: None,
+            critical: None,
         });
         assert_eq!(stored, want);
         assert_eq!(
@@ -3174,6 +3178,7 @@ mod cli {
     #[test]
     fn watt_rl_sync_fetches_spec_and_publishes_jsonl_rows() {
         let mut s = spec();
+        s.outcomes[0].query = "occurs(JobBooked).within(1h).at(Inbound)".into();
         s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
             entities: vec!["thread".into()],
             group: None,
@@ -3256,6 +3261,7 @@ mod cli {
     #[test]
     fn incremental_sync_skips_reuploading_unchanged_historical_shards() {
         let mut s = spec();
+        s.outcomes[0].query = "occurs(JobBooked).within(1h).at(Inbound)".into();
         s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
             entities: vec!["thread".into()],
             group: None,
@@ -3924,6 +3930,7 @@ mod cli {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let mut s = spec();
+        s.outcomes[0].query = "occurs(JobBooked).within(1h).at(Inbound)".into();
         s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
             entities: vec!["thread".into()],
             group: None,
@@ -4184,6 +4191,7 @@ mod cli {
         use watt_rl_sdk::tape::{RecordKind, TapeRecordBuilder};
 
         let mut s = spec();
+        s.outcomes[0].query = "occurs(JobBooked).within(1h).at(Inbound)".into();
         s.rows = Some(watt_rl_sdk::schema::spec::RowFormat {
             entities: vec!["thread".into()],
             group: None,

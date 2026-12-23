@@ -39,6 +39,7 @@ pub struct Outcome {
     pub quantiles: Vec<f64>,
     pub live: Option<String>,
     pub scope: Option<Scope>,
+    pub critical: Option<bool>,
 }
 
 impl From<&str> for Outcome {
@@ -78,6 +79,7 @@ impl Outcome {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         }
     }
     fn push(mut self, s: &str) -> Self {
@@ -106,6 +108,12 @@ impl Outcome {
     #[must_use]
     pub fn group(self) -> Self {
         self.scope(Scope::Group)
+    }
+    /// Mark this outcome head as critical so Mission Control vetoes regressions on promotion.
+    #[must_use]
+    pub fn critical(mut self) -> Self {
+        self.critical = Some(true);
+        self
     }
     #[must_use]
     pub fn within(self, d: i64) -> Self {
@@ -210,6 +218,12 @@ impl Act {
         self.def.scope = scope;
         self
     }
+    /// Mark this act head as critical so Mission Control vetoes regressions on promotion.
+    #[must_use]
+    pub fn critical(mut self) -> Self {
+        self.def.critical = Some(true);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -254,6 +268,7 @@ pub struct Synced {
     pub spec: ProjectSpec,
     pub tape: BuiltTape,
     pub dataset: DatasetEvent,
+    pub integrity: Option<crate::TapeIntegrity>,
 }
 
 impl Project<'_, DynEvent> {
@@ -305,6 +320,7 @@ impl<'a, E> Project<'a, E> {
             quantiles: q.quantiles,
             live: q.live,
             scope: q.scope,
+            critical: q.critical,
         });
         self
     }
@@ -457,6 +473,7 @@ pub(crate) fn open_transport_and_control() -> Result<(WattTransport, WattControl
 }
 
 pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced, String> {
+    let integrity = tape.verify_integrity(&spec)?;
     let (transport, control) = open_transport_and_control()?;
     let spec_blob = transport.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
     control.post_spec(&spec)?;
@@ -471,6 +488,7 @@ pub(crate) fn publish_tape(spec: ProjectSpec, tape: BuiltTape) -> Result<Synced,
         spec,
         tape,
         dataset,
+        integrity: Some(integrity),
     })
 }
 
@@ -483,6 +501,7 @@ pub(crate) fn publish_append_tape(
     new_entities: u64,
     bounds: SplitBounds,
 ) -> Result<(Synced, crate::AppendStats), String> {
+    crate::tape_builder::verify_append_shards(&spec, &new_shards)?;
     let spec_blob = transport.put_bytes(spec.to_json().as_bytes(), ArtifactKind::Other)?;
     control.post_spec(&spec)?;
     control.post_manifest(&spec.manifest(env!("CARGO_PKG_VERSION")))?;
@@ -501,6 +520,7 @@ pub(crate) fn publish_append_tape(
             spec,
             tape,
             dataset,
+            integrity: None,
         },
         stats,
     ))

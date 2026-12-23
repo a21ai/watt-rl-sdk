@@ -117,6 +117,7 @@ fn make_spec(ref_slots: &[&str]) -> ProjectSpec {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         }],
         acts: vec![ActDef {
             name: "trade".into(),

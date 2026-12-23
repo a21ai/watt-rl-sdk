@@ -476,11 +476,15 @@ impl<T: WireObject> FieldValue for Vec<T> {
     }
 }
 
+pub(crate) fn is_false_opt(v: &Option<bool>) -> bool {
+    *v == Some(false)
+}
+
 macro_rules! wire_object {
     (
         $(#[$meta:meta])*
         pub struct $name:ident ($ctx:literal) {
-            $( $(#[$fmeta:meta])* $field:ident : $ty:ty, )*
+            $( $(#[$fmeta:meta])* $field:ident : $ty:ty $([$omit_fn:path])?, )*
         }
     ) => {
         $(#[$meta])*
@@ -511,7 +515,8 @@ macro_rules! wire_object {
                 let mut first = true;
                 out.push('{');
                 $(
-                    if !$crate::field::FieldValue::omit(&self.$field) {
+                    let omit = $crate::field::FieldValue::omit(&self.$field) $(|| $omit_fn(&self.$field))?;
+                    if !omit {
                         $crate::json::push_key(out, stringify!($field), &mut first);
                         $crate::field::FieldValue::write(&self.$field, $crate::field::Emit::Plain, out);
                     }

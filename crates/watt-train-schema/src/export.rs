@@ -35,6 +35,7 @@ pub const EVENT_REF_WEIGHT: &str = "event.ref.weight";
 pub const EVENT_REF_DIM: &str = "event_ref_dim";
 pub const EVENT_REF_CTX_DIM: &str = "event_ref_ctx_dim";
 pub const JEPA_GAMMA: &str = "jepa_gamma";
+pub const PARITY_PROBE: &str = "parity_probe";
 
 #[cfg(test)]
 mod tests {

@@ -173,6 +173,7 @@ mod tests {
             reward: "sum(margin) until RunEnded".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }
     }
 

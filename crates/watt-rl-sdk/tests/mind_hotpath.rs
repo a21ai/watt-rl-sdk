@@ -95,6 +95,7 @@ fn spec() -> ProjectSpec {
             quantiles: Vec::new(),
             live: None,
             scope: None,
+            critical: None,
         }],
         acts: vec![ActDef {
             name: "reply".into(),
@@ -105,6 +106,7 @@ fn spec() -> ProjectSpec {
             reward: "occurs(JobBooked).within(1d)".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }],
         ranks: Vec::new(),
         simulator: None,

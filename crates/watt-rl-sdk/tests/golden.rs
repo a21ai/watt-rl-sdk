@@ -321,6 +321,7 @@ fn spec(c: &Case) -> ProjectSpec {
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             },
             OutcomeDef {
                 name: "amount".into(),
@@ -328,6 +329,7 @@ fn spec(c: &Case) -> ProjectSpec {
                 quantiles: c.levels.to_vec(),
                 live: None,
                 scope: None,
+                critical: None,
             },
         ],
         acts: vec![ActDef {
@@ -339,6 +341,7 @@ fn spec(c: &Case) -> ProjectSpec {
             reward: "occurs(B).within(1d)".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }],
         ranks: if c.rank {
             vec![RankDef {

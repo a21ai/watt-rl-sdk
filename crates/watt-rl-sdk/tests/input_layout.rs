@@ -63,6 +63,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
                 quantiles: Vec::new(),
                 live: None,
                 scope: None,
+                critical: None,
             })
             .collect(),
         acts: vec![ActDef {
@@ -74,6 +75,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
             reward: "occurs(Close).within(1d)".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }],
         ranks: Vec::new(),
         simulator: None,

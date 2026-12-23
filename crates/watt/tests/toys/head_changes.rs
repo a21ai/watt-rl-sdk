@@ -38,6 +38,7 @@ fn outcome(name: &str, query: &str, live: Option<&str>) -> OutcomeDef {
         quantiles: Vec::new(),
         live: live.map(str::to_string),
         scope: None,
+        critical: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn gen1() -> ProjectSpec {
             reward: "occurs(Reply).within(2h)".into(),
             scope: Scope::Entity,
             propensity: None,
+            critical: None,
         }],
         ranks: Vec::new(),
         simulator: None,

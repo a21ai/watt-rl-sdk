@@ -886,6 +886,35 @@ fn sync_cmd(args: &[String]) -> Result<String, String> {
         out["overlays_added"] = json!(ov.added);
         out["overlays_unmatched"] = json!(ov.unmatched);
     }
+    if let Some(ref integ) = s.integrity {
+        if !integ.ref_slots.is_empty() {
+            out["ref_slots_coverage"] = json!(integ
+                .ref_slots
+                .iter()
+                .map(|r| json!({
+                    "slot": r.slot,
+                    "populated": r.populated,
+                    "resolved": r.resolved,
+                    "coverage": r.coverage,
+                    "resolved_rate": r.resolved_rate,
+                }))
+                .collect::<Vec<_>>());
+        }
+        if !integ.head_maturity.is_empty() {
+            out["head_maturity"] = json!(integ
+                .head_maturity
+                .iter()
+                .map(|h| json!({
+                    "head": h.head,
+                    "horizon_ms": h.horizon_ms,
+                    "val_triggers": h.val_triggers,
+                    "val_matured": h.val_matured,
+                    "lockbox_triggers": h.lockbox_triggers,
+                    "lockbox_matured": h.lockbox_matured,
+                }))
+                .collect::<Vec<_>>());
+        }
+    }
     Ok(out.to_string())
 }
 
@@ -2006,6 +2035,7 @@ fn apply_cli_edits(spec: &mut ProjectSpec, args: &[String]) -> Result<Vec<JValue
                     quantiles: qs,
                     live: None,
                     scope: None,
+                    critical: None,
                 });
                 entry(&name, "add_outcome", None, Some(new))
             }
@@ -3104,6 +3134,7 @@ mod tests {
             quantiles: Vec::new(),
             live: Some(live.into()),
             scope: None,
+            critical: None,
         };
         ProjectSpec {
             schema: 1,

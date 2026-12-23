@@ -155,6 +155,9 @@ impl RuntimePolicy {
                 )));
             }
         }
+        if let Some(raw) = h.meta.get(watt_train_schema::export::PARITY_PROBE) {
+            verify_parity_probe(&policy, raw)?;
+        }
         Ok((policy, schema))
     }
 
@@ -359,6 +362,169 @@ impl RuntimePolicy {
         }
         Ok(ran)
     }
+}
+
+/// Replay optional `__metadata__.parity_probe` golden steps on a fresh state and fail loud with
+/// [`PolicyError::ParityMismatch`] if any head output diverges by more than `tol` (default `1e-3`).
+fn verify_parity_probe(policy: &RuntimePolicy, raw: &str) -> Result<(), PolicyError> {
+    use watt_train_schema::json::{parse, Value};
+
+    let bad = |msg: String| PolicyError::Parse(format!("parity_probe: {msg}"));
+    let root = parse(raw).map_err(|e| bad(e.to_string()))?;
+    let Value::Obj(fields) = root else {
+        return Err(bad("expected JSON object".into()));
+    };
+    let get = |k: &str| fields.iter().find(|(fk, _)| fk == k).map(|(_, v)| v);
+    let tol = match get("tol") {
+        Some(Value::Num(s)) => s
+            .parse::<f32>()
+            .ok()
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .ok_or_else(|| bad(format!("invalid tol `{s}`")))?,
+        None | Some(Value::Null) => 1e-3,
+        Some(_) => return Err(bad("tol must be a number".into())),
+    };
+    let Some(Value::Arr(steps)) = get("steps") else {
+        return Err(bad("missing steps array".into()));
+    };
+    let parse_f32_arr = |v: &Value, name: &str| -> Result<Vec<f32>, PolicyError> {
+        let Value::Arr(xs) = v else {
+            return Err(bad(format!("{name} must be an array")));
+        };
+        xs.iter()
+            .map(|x| match x {
+                Value::Num(s) => s
+                    .parse::<f32>()
+                    .map_err(|_| bad(format!("invalid float `{s}` in {name}"))),
+                _ => Err(bad(format!("non-number in {name}"))),
+            })
+            .collect()
+    };
+    let max_head = (0..policy.num_heads())
+        .filter_map(|h| policy.head_output_dim(h))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut state = policy.new_state();
+    let mut scratch = vec![0.0f32; max_head];
+    for (step_idx, sv) in steps.iter().enumerate() {
+        let Value::Obj(sf) = sv else {
+            return Err(bad(format!("step {step_idx} must be an object")));
+        };
+        let sget = |k: &str| sf.iter().find(|(fk, _)| fk == k).map(|(_, v)| v);
+        let obs = parse_f32_arr(
+            sget("obs").ok_or_else(|| bad(format!("step {step_idx} missing obs")))?,
+            "obs",
+        )?;
+        let stream_id = match sget("stream_id") {
+            Some(Value::Num(s)) => s
+                .parse::<u16>()
+                .map_err(|_| bad(format!("step {step_idx} invalid stream_id `{s}`")))?,
+            None | Some(Value::Null) => 0,
+            _ => return Err(bad(format!("step {step_idx} stream_id must be integer"))),
+        };
+        let tenant_id = match sget("tenant_id") {
+            Some(Value::Num(s)) => s
+                .parse::<u32>()
+                .map_err(|_| bad(format!("step {step_idx} invalid tenant_id `{s}`")))?,
+            None | Some(Value::Null) => 0,
+            _ => return Err(bad(format!("step {step_idx} tenant_id must be integer"))),
+        };
+        let dt_s = match sget("dt_s") {
+            Some(Value::Num(s)) => s
+                .parse::<f32>()
+                .map_err(|_| bad(format!("step {step_idx} invalid dt_s `{s}`")))?,
+            None | Some(Value::Null) => 0.0,
+            _ => return Err(bad(format!("step {step_idx} dt_s must be number"))),
+        };
+        let ref_ctx = match sget("ref_ctx") {
+            Some(v @ Value::Arr(_)) => Some(parse_f32_arr(v, "ref_ctx")?),
+            None | Some(Value::Null) => None,
+            _ => return Err(bad(format!("step {step_idx} ref_ctx must be array"))),
+        };
+        let emb_owned: Option<(f32, Vec<u8>)> = match sget("emb_i8") {
+            Some(Value::Obj(ef)) => {
+                let eget = |k: &str| ef.iter().find(|(fk, _)| fk == k).map(|(_, v)| v);
+                let scale = match eget("scale") {
+                    Some(Value::Num(s)) => s
+                        .parse::<f32>()
+                        .map_err(|_| bad(format!("step {step_idx} invalid emb_i8.scale")))?,
+                    _ => return Err(bad(format!("step {step_idx} missing emb_i8.scale"))),
+                };
+                let Some(Value::Arr(qs)) = eget("q") else {
+                    return Err(bad(format!("step {step_idx} missing emb_i8.q")));
+                };
+                let mut bytes = Vec::with_capacity(qs.len());
+                for qv in qs {
+                    let Value::Num(s) = qv else {
+                        return Err(bad(format!("step {step_idx} non-int in emb_i8.q")));
+                    };
+                    let b = s.parse::<i8>().map_err(|_| {
+                        bad(format!("step {step_idx} invalid i8 `{s}` in emb_i8.q"))
+                    })?;
+                    bytes.push(b as u8);
+                }
+                Some((scale, bytes))
+            }
+            None | Some(Value::Null) => None,
+            _ => return Err(bad(format!("step {step_idx} emb_i8 must be object"))),
+        };
+        let Some(Value::Arr(want_heads)) = sget("heads") else {
+            return Err(bad(format!("step {step_idx} missing heads")));
+        };
+        if want_heads.len() != policy.num_heads() {
+            return Err(bad(format!(
+                "step {step_idx} heads len {} != policy {}",
+                want_heads.len(),
+                policy.num_heads()
+            )));
+        }
+        let mut expected = Vec::with_capacity(want_heads.len());
+        for (h_idx, hv) in want_heads.iter().enumerate() {
+            expected.push(parse_f32_arr(hv, &format!("heads[{h_idx}]"))?);
+        }
+        let ev = crate::events::EventInput {
+            stream_id,
+            tenant_id,
+            dt_s,
+            emb_i8: emb_owned.as_ref().map(|(sc, q)| (*sc, q.as_slice())),
+            ref_ctx: ref_ctx.as_deref(),
+        };
+        let mut mismatch: Option<(usize, f32)> = None;
+        policy.step_event(&obs, &ev, &mut state, &mut scratch, |h_idx, got| {
+            if mismatch.is_some() {
+                return;
+            }
+            let want = &expected[h_idx];
+            if got.len() != want.len() {
+                mismatch = Some((h_idx, f32::INFINITY));
+                return;
+            }
+            let mut max_d = 0.0f32;
+            for (&g, &w) in got.iter().zip(want.iter()) {
+                if !g.is_finite() || !w.is_finite() {
+                    mismatch = Some((h_idx, f32::INFINITY));
+                    return;
+                }
+                let d = (g - w).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            if max_d > tol {
+                mismatch = Some((h_idx, max_d));
+            }
+        })?;
+        if let Some((head, max_diff)) = mismatch {
+            return Err(PolicyError::ParityMismatch {
+                step: step_idx,
+                head,
+                max_diff,
+                tol,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

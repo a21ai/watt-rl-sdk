@@ -10,16 +10,19 @@ pub use rows::{build_rows_local, load_rows, sync_rows, sync_rows_with_stored_spe
 
 pub use watt_client::{
     embed_image, embed_text, factor, quantize_unit_i8, Act, AppendStats, BuiltTape,
-    FactorPropensity, Outcome, Project, Rank, ShardSummary, SplitBounds, Synced, TapeSyncWriter,
-    WattEmbedClient, DAY_MS, EMBED_MODEL,
+    FactorPropensity, HeadMaturity, Outcome, Project, Rank, RefSlotCoverage, ShardSummary,
+    SplitBounds, Synced, TapeIntegrity, TapeSyncWriter, WattEmbedClient, DAY_MS, EMBED_MODEL,
 };
 pub use watt_derive::{Category, Event};
-pub use watt_rl_sdk::ensemble::{EnsembleMind, ExploreStrategy, MAX_ENSEMBLE};
 pub use watt_rl_sdk::event::{Category, Event, FilterValue};
-pub use watt_rl_sdk::mind::{Act as ActHandle, Decision, Head, Mind, MindStats};
+pub use watt_rl_sdk::mind::{
+    pack_ensemble, unpack_ensemble, Act as ActHandle, Decision, Head, Mind, MindStats,
+    ENSEMBLE_MAGIC, GLOBAL_ENTITY_ID, MAX_ENSEMBLE,
+};
 pub use watt_rl_sdk::schema::score::HeadLabels;
 use watt_rl_sdk::schema::score::SlotEvent;
 pub use watt_rl_sdk::schema::spec::{ProjectSpec, RowFormat, Scope};
+pub use watt_rl_sdk::MAX_REF_SLOTS;
 pub use watt_rl_sdk::{
     export_cabi_env, export_watt_ppo_cabi, export_watt_ppo_cabi_multi, AdaptiveLoops, CartridgeEnv,
     CartridgeEnvAdapter, CartridgeMultiEnv, CartridgeMultiEnvAdapter, CartridgeStep, Rng,

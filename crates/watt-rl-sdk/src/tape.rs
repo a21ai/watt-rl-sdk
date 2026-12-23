@@ -485,6 +485,11 @@ impl<'a> TapeRecordRef<'a> {
     }
     #[inline]
     #[must_use]
+    pub const fn num_features(&self) -> usize {
+        self.feat_bytes.len() / 4
+    }
+    #[inline]
+    #[must_use]
     pub const fn num_actions(&self) -> usize {
         self.act_bytes.len() / 4
     }
