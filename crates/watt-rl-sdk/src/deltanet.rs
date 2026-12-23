@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{dot_f32_fma8, matvec_fma4, matvec_fma4_add, PolicyError};
+use crate::policy::{
+    dot_f32_fma8, matmat_fma4, matvec_fma4, matvec_fma4_add, wave_stride, PolicyError, WAVE_BATCH,
+};
+use crate::runtime::{StateAccess, WaveBufs};
 
 pub const DELTANET_MAX_HEAD_DIM: usize = 64;
 pub const DELTANET_MAX_MOE_EXPERTS: usize = 16;
@@ -420,11 +423,6 @@ impl DeltaNetPolicy {
         }
 
         let (w_out, b_out) = if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-            let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
-            let (swa_idx, w_cap) = (
-                state.swa_slot_map[l],
-                state.swa_window.min(DELTANET_MAX_ATTN_WINDOW),
-            );
             matvec_fma4(
                 &swa.qkv_w,
                 &swa.qkv_b,
@@ -433,58 +431,9 @@ impl DeltaNetPolicy {
                 h_dim,
                 &mut state.proj[..3 * h_dim],
             );
-            let q_all = &state.proj[..h_dim];
-            // Head-contiguous KV ring `[num_swa, n_heads, w_cap, d]` so each head's window
-            // scan is strictly sequential in memory instead of striding by `h_dim`.
-            let (ring_base, slot) = (swa_idx * w_cap * h_dim, state.swa_pos[swa_idx]);
-            let head_ring_stride = w_cap * d;
-            for head in 0..n_heads {
-                let h_off = head * d;
-                let dst_base = ring_base + head * head_ring_stride + slot * d;
-                state.swa_k[dst_base..dst_base + d]
-                    .copy_from_slice(&state.proj[h_dim + h_off..h_dim + h_off + d]);
-                state.swa_v[dst_base..dst_base + d]
-                    .copy_from_slice(&state.proj[2 * h_dim + h_off..2 * h_dim + h_off + d]);
-            }
-            state.swa_pos[swa_idx] = (slot + 1) % w_cap;
-            let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
-            state.swa_len[swa_idx] = cur_len;
-
-            for head in 0..n_heads {
-                let h_off = head * d;
-                let q_h = &q_all[h_off..h_off + d];
-                let head_base = ring_base + head * head_ring_stride;
-                let k_head = &state.swa_k[head_base..head_base + cur_len * d];
-                let v_head = &state.swa_v[head_base..head_base + cur_len * d];
-                let mut max_s = f32::NEG_INFINITY;
-                for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
-                    let s = dot_f32_fma8(q_h, &k_head[t * d..(t + 1) * d]) * inv_sqrt_d;
-                    *sc = s;
-                    max_s = max_s.max(s);
-                }
-                let mut sum_e = 0.0f32;
-                for sc in &mut swa_scores[..cur_len] {
-                    *sc = (*sc - max_s).exp();
-                    sum_e += *sc;
-                }
-                let inv_sum = 1.0 / sum_e.max(1e-30);
-                let o_h = &mut state.o[h_off..h_off + d];
-                o_h.fill(0.0);
-                for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
-                    let w = e * inv_sum;
-                    for (oj, &vj) in o_h.iter_mut().zip(&v_head[t * d..(t + 1) * d]) {
-                        *oj = w.mul_add(vj, *oj);
-                    }
-                }
-            }
+            Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, state);
             (&swa.w_out, &swa.b_out)
         } else {
-            let (mut q_buf, mut k_buf, mut sk_buf, mut delta_buf) = (
-                [0.0f32; DELTANET_MAX_HEAD_DIM],
-                [0.0f32; DELTANET_MAX_HEAD_DIM],
-                [0.0f32; DELTANET_MAX_HEAD_DIM],
-                [0.0f32; DELTANET_MAX_HEAD_DIM],
-            );
             let layer = &self.layers[l];
             matvec_fma4(
                 &layer.w_in,
@@ -494,43 +443,7 @@ impl DeltaNetPolicy {
                 h_dim,
                 &mut state.proj[..pd],
             );
-            for head in 0..n_heads {
-                let q_raw = &state.proj[head * d..(head + 1) * d];
-                let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
-                let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
-                let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
-                let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
-                for i in 0..d {
-                    q_buf[i] = q_raw[i].tanh() * inv_sqrt_d;
-                    k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
-                    sk_buf[i] = 0.0;
-                }
-                let dn_idx = state.dn_slot_map[l];
-                let s_base = (dn_idx * n_heads + head) * s_stride;
-                let s_mat = &mut state.s[s_base..s_base + s_stride];
-                for (i, &ki) in k_buf[..d].iter().enumerate() {
-                    let kg = ki * g;
-                    for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(&s_mat[i * d..(i + 1) * d]) {
-                        *sk_j = s_ij.mul_add(kg, *sk_j);
-                    }
-                }
-                for ((dj, &vj), &skj) in delta_buf[..d].iter_mut().zip(v).zip(&sk_buf[..d]) {
-                    *dj = beta * (vj - skj);
-                }
-                let o_h = &mut state.o[head * d..(head + 1) * d];
-                o_h.fill(0.0);
-                for i in 0..d {
-                    let (ki, qi) = (k_buf[i], q_buf[i]);
-                    for ((s_ij, &dj), oj) in s_mat[i * d..(i + 1) * d]
-                        .iter_mut()
-                        .zip(&delta_buf[..d])
-                        .zip(o_h.iter_mut())
-                    {
-                        *s_ij = (*s_ij).mul_add(g, ki * dj);
-                        *oj = (*s_ij).mul_add(qi, *oj);
-                    }
-                }
-            }
+            Self::deltanet_recurrence(l, h_dim, n_heads, d, s_stride, inv_sqrt_d, state);
             (&layer.w_out, &layer.b_out)
         };
         matvec_fma4_add(
@@ -619,6 +532,393 @@ impl DeltaNetPolicy {
             for (xi, &ai) in state.x[..h_dim].iter_mut().zip(&state.moe_acc[..h_dim]) {
                 *xi += ai;
             }
+        }
+    }
+
+    #[inline]
+    fn swa_attend(
+        l: usize,
+        h_dim: usize,
+        n_heads: usize,
+        d: usize,
+        inv_sqrt_d: f32,
+        state: &mut DeltaNetState,
+    ) {
+        let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
+        let (swa_idx, w_cap) = (
+            state.swa_slot_map[l],
+            state.swa_window.min(DELTANET_MAX_ATTN_WINDOW),
+        );
+        let q_all = &state.proj[..h_dim];
+        // Head-contiguous KV ring `[num_swa, n_heads, w_cap, d]` so each head's window
+        // scan is strictly sequential in memory instead of striding by `h_dim`.
+        let (ring_base, slot) = (swa_idx * w_cap * h_dim, state.swa_pos[swa_idx]);
+        let head_ring_stride = w_cap * d;
+        for head in 0..n_heads {
+            let h_off = head * d;
+            let dst_base = ring_base + head * head_ring_stride + slot * d;
+            state.swa_k[dst_base..dst_base + d]
+                .copy_from_slice(&state.proj[h_dim + h_off..h_dim + h_off + d]);
+            state.swa_v[dst_base..dst_base + d]
+                .copy_from_slice(&state.proj[2 * h_dim + h_off..2 * h_dim + h_off + d]);
+        }
+        state.swa_pos[swa_idx] = (slot + 1) % w_cap;
+        let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
+        state.swa_len[swa_idx] = cur_len;
+
+        for head in 0..n_heads {
+            let h_off = head * d;
+            let q_h = &q_all[h_off..h_off + d];
+            let head_base = ring_base + head * head_ring_stride;
+            let k_head = &state.swa_k[head_base..head_base + cur_len * d];
+            let v_head = &state.swa_v[head_base..head_base + cur_len * d];
+            let mut max_s = f32::NEG_INFINITY;
+            for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
+                let s = dot_f32_fma8(q_h, &k_head[t * d..(t + 1) * d]) * inv_sqrt_d;
+                *sc = s;
+                max_s = max_s.max(s);
+            }
+            let mut sum_e = 0.0f32;
+            for sc in &mut swa_scores[..cur_len] {
+                *sc = (*sc - max_s).exp();
+                sum_e += *sc;
+            }
+            let inv_sum = 1.0 / sum_e.max(1e-30);
+            let o_h = &mut state.o[h_off..h_off + d];
+            o_h.fill(0.0);
+            for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
+                let w = e * inv_sum;
+                for (oj, &vj) in o_h.iter_mut().zip(&v_head[t * d..(t + 1) * d]) {
+                    *oj = w.mul_add(vj, *oj);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn deltanet_recurrence(
+        l: usize,
+        h_dim: usize,
+        n_heads: usize,
+        d: usize,
+        s_stride: usize,
+        inv_sqrt_d: f32,
+        state: &mut DeltaNetState,
+    ) {
+        let (mut q_buf, mut k_buf, mut sk_buf, mut delta_buf) = (
+            [0.0f32; DELTANET_MAX_HEAD_DIM],
+            [0.0f32; DELTANET_MAX_HEAD_DIM],
+            [0.0f32; DELTANET_MAX_HEAD_DIM],
+            [0.0f32; DELTANET_MAX_HEAD_DIM],
+        );
+        for head in 0..n_heads {
+            let q_raw = &state.proj[head * d..(head + 1) * d];
+            let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
+            let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
+            let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
+            let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
+            for i in 0..d {
+                q_buf[i] = q_raw[i].tanh() * inv_sqrt_d;
+                k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
+                sk_buf[i] = 0.0;
+            }
+            let dn_idx = state.dn_slot_map[l];
+            let s_base = (dn_idx * n_heads + head) * s_stride;
+            let s_mat = &mut state.s[s_base..s_base + s_stride];
+            for (i, &ki) in k_buf[..d].iter().enumerate() {
+                let kg = ki * g;
+                for (sk_j, &s_ij) in sk_buf[..d].iter_mut().zip(&s_mat[i * d..(i + 1) * d]) {
+                    *sk_j = s_ij.mul_add(kg, *sk_j);
+                }
+            }
+            for ((dj, &vj), &skj) in delta_buf[..d].iter_mut().zip(v).zip(&sk_buf[..d]) {
+                *dj = beta * (vj - skj);
+            }
+            let o_h = &mut state.o[head * d..(head + 1) * d];
+            o_h.fill(0.0);
+            for i in 0..d {
+                let (ki, qi) = (k_buf[i], q_buf[i]);
+                for ((s_ij, &dj), oj) in s_mat[i * d..(i + 1) * d]
+                    .iter_mut()
+                    .zip(&delta_buf[..d])
+                    .zip(o_h.iter_mut())
+                {
+                    *s_ij = (*s_ij).mul_add(g, ki * dj);
+                    *oj = (*s_ij).mul_add(qi, *oj);
+                }
+            }
+        }
+    }
+
+    /// Batched wave forward pass over `batch` (`1..=WAVE_BATCH`) independent entities (`0` allocs):
+    /// streams every large weight matrix (`enc`, `in_proj`/`qkv`, `out_proj`, `moe` router & experts)
+    /// once across the entire wave via register-tiled GEMM.
+    pub(crate) fn step_events_batch<S: StateAccess<DeltaNetState>>(
+        &self,
+        batch: usize,
+        obs_flat: &[f32],
+        evs: &[crate::events::EventInput<'_>],
+        bufs: &mut WaveBufs,
+        states: &mut S,
+    ) {
+        debug_assert!((1..=WAVE_BATCH).contains(&batch));
+        let (h_dim, o_dim, n_heads, pd) =
+            (self.hidden, self.obs_dim, self.n_heads, self.proj_dim());
+        let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let n = wave_stride(batch);
+
+        // 1. Batched encoder: [h_dim, o_dim] × [o_dim, n] -> [h_dim, n], then scatter + event tokens.
+        bufs.x_t[..o_dim * n].fill(0.0);
+        for i in 0..batch {
+            let obs = &obs_flat[i * o_dim..(i + 1) * o_dim];
+            for (k, &v) in obs.iter().enumerate() {
+                bufs.x_t[k * n + i] = v;
+            }
+        }
+        matmat_fma4::<false>(
+            &self.enc_w,
+            &self.enc_b,
+            &bufs.x_t,
+            h_dim,
+            o_dim,
+            batch,
+            &mut bufs.y_t,
+        );
+        for (i, ev) in evs.iter().enumerate().take(batch) {
+            let dst = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            for (r, d_slot) in dst.iter_mut().enumerate() {
+                *d_slot = bufs.y_t[r * n + i];
+            }
+            if let Some(e) = &self.event {
+                e.add_into(dst, ev);
+            }
+        }
+
+        // 2. Batched layers (DeltaNet / SWA + optional expert-grouped MoE).
+        for l in 0..self.num_layers {
+            // Parameter-free Pre-RMSNorm written directly into K-major `x_t[r * n + i]`.
+            bufs.x_t[..h_dim * n].fill(0.0);
+            for i in 0..batch {
+                let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                let inv_rms = 1.0 / (dot_f32_fma8(x, x) / (h_dim as f32) + 1e-6_f32).sqrt();
+                for (r, &v) in x.iter().enumerate() {
+                    bufs.x_t[r * n + i] = v * inv_rms;
+                }
+            }
+
+            let (w_out, b_out) = if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref)
+            {
+                let qkv_dim = 3 * h_dim;
+                matmat_fma4::<false>(
+                    &swa.qkv_w,
+                    &swa.qkv_b,
+                    &bufs.x_t,
+                    qkv_dim,
+                    h_dim,
+                    batch,
+                    &mut bufs.y_t,
+                );
+                bufs.x_t[..h_dim * n].fill(0.0);
+                for i in 0..batch {
+                    states.with_state(i, |st| {
+                        for r in 0..qkv_dim {
+                            st.proj[r] = bufs.y_t[r * n + i];
+                        }
+                        Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, st);
+                        for r in 0..h_dim {
+                            bufs.x_t[r * n + i] = st.o[r];
+                        }
+                    });
+                }
+                (&swa.w_out, &swa.b_out)
+            } else {
+                let layer = &self.layers[l];
+                matmat_fma4::<false>(
+                    &layer.w_in,
+                    &layer.b_in,
+                    &bufs.x_t,
+                    pd,
+                    h_dim,
+                    batch,
+                    &mut bufs.y_t,
+                );
+                bufs.x_t[..h_dim * n].fill(0.0);
+                for i in 0..batch {
+                    states.with_state(i, |st| {
+                        for r in 0..pd {
+                            st.proj[r] = bufs.y_t[r * n + i];
+                        }
+                        Self::deltanet_recurrence(l, h_dim, n_heads, d, s_stride, inv_sqrt_d, st);
+                        for r in 0..h_dim {
+                            bufs.x_t[r * n + i] = st.o[r];
+                        }
+                    });
+                }
+                (&layer.w_out, &layer.b_out)
+            };
+
+            matmat_fma4::<false>(w_out, b_out, &bufs.x_t, h_dim, h_dim, batch, &mut bufs.y_t);
+            for i in 0..batch {
+                let dst = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                for (r, xi) in dst.iter_mut().enumerate() {
+                    *xi += bufs.y_t[r * n + i];
+                }
+            }
+
+            if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
+                let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
+                let (top_k, ff) = (moe.top_k.clamp(1, e_cnt), moe.moe_ff);
+                bufs.x_t[..h_dim * n].fill(0.0);
+                for i in 0..batch {
+                    let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                    for (r, &v) in x.iter().enumerate() {
+                        bufs.x_t[r * n + i] = v;
+                    }
+                }
+                matmat_fma4::<false>(
+                    &moe.router_w,
+                    &moe.router_b,
+                    &bufs.x_t,
+                    e_cnt,
+                    h_dim,
+                    batch,
+                    &mut bufs.y_t,
+                );
+                let mut item_exp = [[0usize; DELTANET_MAX_MOE_EXPERTS]; WAVE_BATCH];
+                let mut item_gate = [[0.0f32; DELTANET_MAX_MOE_EXPERTS]; WAVE_BATCH];
+                for i in 0..batch {
+                    let mut probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
+                    let mut max_l = f32::NEG_INFINITY;
+                    for (e, p) in probs.iter_mut().enumerate().take(e_cnt) {
+                        let lg = bufs.y_t[e * n + i];
+                        *p = lg;
+                        max_l = max_l.max(lg);
+                    }
+                    let mut sum_e = 0.0f32;
+                    for p in &mut probs[..e_cnt] {
+                        *p = (*p - max_l).exp();
+                        sum_e += *p;
+                    }
+                    let inv_z = 1.0 / sum_e.max(1e-30);
+                    for p in &mut probs[..e_cnt] {
+                        *p *= inv_z;
+                    }
+                    let mut used = [false; DELTANET_MAX_MOE_EXPERTS];
+                    let mut topk_sum = 0.0f32;
+                    for exp_slot in item_exp[i].iter_mut().take(top_k) {
+                        let (mut best_e, mut best_p) = (0usize, f32::NEG_INFINITY);
+                        for e in 0..e_cnt {
+                            if !used[e] && probs[e] > best_p {
+                                (best_p, best_e) = (probs[e], e);
+                            }
+                        }
+                        used[best_e] = true;
+                        *exp_slot = best_e;
+                        topk_sum += probs[best_e];
+                    }
+                    let inv_topk = 1.0 / topk_sum.max(1e-12);
+                    for slot in 0..top_k {
+                        item_gate[i][slot] = probs[item_exp[i][slot]] * inv_topk;
+                    }
+                }
+
+                bufs.z_t[..batch * h_dim].fill(0.0);
+                for e in 0..e_cnt {
+                    let mut active_idx = [0usize; WAVE_BATCH];
+                    let mut active_gate = [0.0f32; WAVE_BATCH];
+                    let mut m = 0usize;
+                    for i in 0..batch {
+                        for slot in 0..top_k {
+                            if item_exp[i][slot] == e {
+                                active_idx[m] = i;
+                                active_gate[m] = item_gate[i][slot];
+                                m += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if m == 0 {
+                        continue;
+                    }
+                    let exp = &moe.experts[e];
+                    if m == 1 {
+                        let (idx, gate) = (active_idx[0], active_gate[0]);
+                        matvec_fma4(
+                            &exp.w1,
+                            &exp.b1,
+                            &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                            ff,
+                            h_dim,
+                            &mut bufs.y_t[..ff],
+                        );
+                        for v in &mut bufs.y_t[..ff] {
+                            *v *= sigmoid_exact(*v);
+                        }
+                        matvec_fma4(
+                            &exp.w2,
+                            &exp.b2,
+                            &bufs.y_t[..ff],
+                            h_dim,
+                            ff,
+                            &mut bufs.x_t[..h_dim],
+                        );
+                        let acc = &mut bufs.z_t[idx * h_dim..(idx + 1) * h_dim];
+                        for (a, &y) in acc.iter_mut().zip(&bufs.x_t[..h_dim]) {
+                            *a = gate.mul_add(y, *a);
+                        }
+                    } else {
+                        let mn = wave_stride(m);
+                        bufs.x_t[..h_dim * mn].fill(0.0);
+                        for (j, &idx) in active_idx[..m].iter().enumerate() {
+                            let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                            for (r, &v) in x.iter().enumerate() {
+                                bufs.x_t[r * mn + j] = v;
+                            }
+                        }
+                        matmat_fma4::<false>(
+                            &exp.w1,
+                            &exp.b1,
+                            &bufs.x_t,
+                            ff,
+                            h_dim,
+                            m,
+                            &mut bufs.y_t,
+                        );
+                        for v in &mut bufs.y_t[..ff * mn] {
+                            *v *= sigmoid_exact(*v);
+                        }
+                        matmat_fma4::<false>(
+                            &exp.w2,
+                            &exp.b2,
+                            &bufs.y_t,
+                            h_dim,
+                            ff,
+                            m,
+                            &mut bufs.x_t,
+                        );
+                        for j in 0..m {
+                            let (idx, gate) = (active_idx[j], active_gate[j]);
+                            let acc = &mut bufs.z_t[idx * h_dim..(idx + 1) * h_dim];
+                            for (r, a) in acc.iter_mut().enumerate() {
+                                *a = gate.mul_add(bufs.x_t[r * mn + j], *a);
+                            }
+                        }
+                    }
+                }
+                for (xi, &ai) in bufs.x_batch[..batch * h_dim]
+                    .iter_mut()
+                    .zip(&bufs.z_t[..batch * h_dim])
+                {
+                    *xi += ai;
+                }
+            }
+        }
+
+        // 3. Mirror final latent onto each entity's `state.x` so `features()` stays exact.
+        for i in 0..batch {
+            let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
         }
     }
 

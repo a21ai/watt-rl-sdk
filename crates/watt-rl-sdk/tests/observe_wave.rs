@@ -1,0 +1,810 @@
+//! End-to-end parity, hazard-splitting, concurrency, and zero-alloc verification for
+//! `Mind::observe_wave` and `EnsembleMind::observe_wave` across DeltaNet (+ SWA + MoE +
+//! `ref_slots`) and MinGRU (+ `loops` + `with_adaptive_loops`).
+
+use std::alloc::System;
+use std::sync::Arc;
+
+use watt_alloc_count::{assert_installed, count as count_allocs, Counting};
+use watt_rl_sdk::event::{Category, Event, EventField, FieldDesc};
+use watt_rl_sdk::mind::{synthetic_champion, Mind};
+use watt_rl_sdk::{EnsembleMind, GLOBAL_ENTITY_ID, REF_CTX_DIM};
+use watt_train_schema::export as key;
+use watt_train_schema::spec::{ActDef, EventSchema, FieldSpec, FieldType, OutcomeDef, ProjectSpec};
+
+#[global_allocator]
+static ALLOC: Counting<System> = Counting(System);
+
+const OBS: usize = 6;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Macro,
+    Swap,
+    Transfer,
+}
+impl Category for Kind {
+    const VARIANTS: &'static [&'static str] = &["Macro", "Swap", "Transfer"];
+    fn index(self) -> u16 {
+        self as u16
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WaveRow {
+    entity: u64,
+    global: bool,
+    ts: i64,
+    kind: Kind,
+    x: [f32; OBS],
+    refs: [Option<u64>; 2],
+    refs_len: usize,
+}
+
+const fn num(name: &'static str) -> FieldDesc {
+    FieldDesc {
+        name,
+        ty: FieldType::Number,
+        width: 1,
+        variants: <f32 as EventField>::variants,
+        target: false,
+    }
+}
+
+impl Event for WaveRow {
+    const FIELDS: &'static [FieldDesc] = &[
+        num("f0"),
+        num("f1"),
+        num("f2"),
+        num("f3"),
+        num("f4"),
+        num("f5"),
+    ];
+    const KINDS: &'static [&'static str] = Kind::VARIANTS;
+    const OBS_DIM: usize = OBS;
+    fn entity(&self) -> u64 {
+        self.entity
+    }
+    fn ts_ms(&self) -> i64 {
+        self.ts
+    }
+    fn kind(&self) -> u16 {
+        self.kind.index()
+    }
+    fn encode(&self, slot: &mut [f32]) {
+        slot[..OBS].copy_from_slice(&self.x);
+    }
+    fn text(&self) -> Option<(f32, &[i8])> {
+        None
+    }
+    fn global(&self) -> bool {
+        self.global
+    }
+    fn refs(&self) -> &[Option<u64>] {
+        &self.refs[..self.refs_len]
+    }
+}
+
+fn make_spec(ref_slots: &[&str]) -> ProjectSpec {
+    let f = |name: &str, slot: u32| FieldSpec {
+        name: name.into(),
+        ty: FieldType::Number,
+        slot,
+        width: 1,
+        variants: Vec::new(),
+        target_only: None,
+    };
+    ProjectSpec {
+        schema: 1,
+        project: "wave-test".into(),
+        model: "Wave".into(),
+        events: EventSchema {
+            kinds: Kind::VARIANTS.iter().map(|s| (*s).to_string()).collect(),
+            fields: (0..OBS).map(|i| f(&format!("f{i}"), i as u32)).collect(),
+            obs_dim: OBS as u32,
+            emb_dim: 0,
+            emb_model: None,
+            schema_hash: "0001".into(),
+            ref_slots: ref_slots.iter().map(|s| (*s).to_string()).collect(),
+        },
+        outcomes: vec![OutcomeDef {
+            name: "win".into(),
+            query: "occurs(Swap).within(1h)".into(),
+            quantiles: Vec::new(),
+            live: None,
+            scope: None,
+        }],
+        acts: vec![ActDef {
+            name: "act".into(),
+            kind: "Swap".into(),
+            field: "f0".into(),
+            choices: vec!["Skip".into(), "Buy".into(), "Sell".into()],
+            reward: "occurs(Swap).within(1h)".into(),
+            ..ActDef::default()
+        }],
+        ranks: Vec::new(),
+        latency_us: None,
+        simulator: None,
+        rows: None,
+        explore_eps: None,
+    }
+}
+
+fn pack_safetensors(meta: &str, tensors: Vec<(String, Vec<usize>, Vec<f32>)>) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut header = String::from("{");
+    let mut off = 0usize;
+    let mut blob = Vec::new();
+    for (name, shape, data) in tensors {
+        let len = data.len() * 4;
+        let _ = write!(
+            header,
+            "\"{name}\":{{\"dtype\":\"F32\",\"shape\":{shape:?},\"data_offsets\":[{off},{}]}},",
+            off + len
+        );
+        for v in data {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        off += len;
+    }
+    header.push_str("\"__metadata__\":{");
+    header.push_str(meta);
+    header.push_str("}}");
+    let mut out = Vec::with_capacity(8 + header.len() + blob.len());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&blob);
+    out
+}
+
+fn det_tensor(
+    name: String,
+    shape: Vec<usize>,
+    scale: f32,
+    seed: usize,
+) -> (String, Vec<usize>, Vec<f32>) {
+    let n: usize = shape.iter().product();
+    let data: Vec<f32> = (0..n)
+        .map(|i| {
+            let x = ((i.wrapping_mul(2654435761) ^ seed.wrapping_mul(374761393)) % 997) as f32;
+            (x / 997.0 - 0.5) * scale
+        })
+        .collect();
+    (name, shape, data)
+}
+
+struct DnCfg {
+    hidden: usize,
+    layers: usize,
+    n_heads: usize,
+    attn_every: usize,
+    attn_window: usize,
+    moe_experts: usize,
+    moe_top_k: usize,
+    moe_ff: usize,
+    seed_off: usize,
+}
+
+fn build_deltanet_champion(spec: &ProjectSpec, cfg: DnCfg) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let DnCfg {
+        hidden,
+        layers,
+        n_heads,
+        attn_every,
+        attn_window,
+        moe_experts,
+        moe_top_k,
+        moe_ff,
+        seed_off,
+    } = cfg;
+    let input = spec.input_schema();
+    let obs = input.dim as usize;
+    let pd = 3 * hidden + 2 * n_heads;
+    let mut tensors = vec![
+        det_tensor("enc.weight".into(), vec![obs, hidden], 0.6, 1 + seed_off),
+        det_tensor("enc.bias".into(), vec![hidden], 0.1, 2 + seed_off),
+    ];
+    for l in 0..layers {
+        let s = 10 + l * 20 + seed_off;
+        if attn_every > 0 && (l + 1).is_multiple_of(attn_every) {
+            tensors.push(det_tensor(
+                format!("layers.{l}.attn.qkv.weight"),
+                vec![hidden, 3 * hidden],
+                0.3,
+                s,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.attn.qkv.bias"),
+                vec![3 * hidden],
+                0.05,
+                s + 1,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.attn.out_proj.weight"),
+                vec![hidden, hidden],
+                0.3,
+                s + 2,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.attn.out_proj.bias"),
+                vec![hidden],
+                0.05,
+                s + 3,
+            ));
+        } else {
+            tensors.push(det_tensor(
+                format!("layers.{l}.in_proj.weight"),
+                vec![hidden, pd],
+                0.3,
+                s,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.in_proj.bias"),
+                vec![pd],
+                0.05,
+                s + 1,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.out_proj.weight"),
+                vec![hidden, hidden],
+                0.3,
+                s + 2,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.out_proj.bias"),
+                vec![hidden],
+                0.05,
+                s + 3,
+            ));
+        }
+        if moe_experts > 0 {
+            tensors.push(det_tensor(
+                format!("layers.{l}.moe.router.weight"),
+                vec![hidden, moe_experts],
+                0.4,
+                s + 4,
+            ));
+            tensors.push(det_tensor(
+                format!("layers.{l}.moe.router.bias"),
+                vec![moe_experts],
+                0.1,
+                s + 5,
+            ));
+            for e in 0..moe_experts {
+                let es = s + 6 + e * 4;
+                tensors.push(det_tensor(
+                    format!("layers.{l}.moe.experts.{e}.w1.weight"),
+                    vec![hidden, moe_ff],
+                    0.3,
+                    es,
+                ));
+                tensors.push(det_tensor(
+                    format!("layers.{l}.moe.experts.{e}.w1.bias"),
+                    vec![moe_ff],
+                    0.05,
+                    es + 1,
+                ));
+                tensors.push(det_tensor(
+                    format!("layers.{l}.moe.experts.{e}.w2.weight"),
+                    vec![moe_ff, hidden],
+                    0.3,
+                    es + 2,
+                ));
+                tensors.push(det_tensor(
+                    format!("layers.{l}.moe.experts.{e}.w2.bias"),
+                    vec![hidden],
+                    0.05,
+                    es + 3,
+                ));
+            }
+        }
+    }
+    // Head 0: binary outcome `win` (width 2); Head 1: discrete act `act` (width 3) + Q/V.
+    tensors.push(det_tensor(
+        key::actor_weight(0),
+        vec![hidden, 2],
+        0.8,
+        200 + seed_off,
+    ));
+    tensors.push(det_tensor(key::actor_bias(0), vec![2], 0.1, 201 + seed_off));
+    tensors.push(det_tensor(
+        key::actor_weight(1),
+        vec![hidden, 3],
+        0.8,
+        202 + seed_off,
+    ));
+    tensors.push(det_tensor(key::actor_bias(1), vec![3], 0.1, 203 + seed_off));
+    tensors.push(det_tensor(
+        "q.1.weight".into(),
+        vec![hidden, 3],
+        0.5,
+        204 + seed_off,
+    ));
+    tensors.push(det_tensor("q.1.bias".into(), vec![3], 0.05, 205 + seed_off));
+    tensors.push(det_tensor(
+        "v.1.weight".into(),
+        vec![hidden, 1],
+        0.5,
+        206 + seed_off,
+    ));
+    tensors.push(det_tensor("v.1.bias".into(), vec![1], 0.05, 207 + seed_off));
+
+    let ref_dim = spec.events.ref_slots.len() * REF_CTX_DIM;
+    let types = spec.events.kinds.len();
+    tensors.push(det_tensor(
+        "event.type_emb".into(),
+        vec![types, hidden],
+        0.3,
+        300 + seed_off,
+    ));
+    tensors.push(det_tensor(
+        "event.dt.weight".into(),
+        vec![9, hidden],
+        0.2,
+        301 + seed_off,
+    ));
+    tensors.push(det_tensor(
+        "event.dt.bias".into(),
+        vec![hidden],
+        0.05,
+        302 + seed_off,
+    ));
+    if ref_dim > 0 {
+        tensors.push(det_tensor(
+            key::EVENT_REF_WEIGHT.into(),
+            vec![ref_dim, hidden],
+            0.4,
+            303 + seed_off,
+        ));
+    }
+
+    let mut meta = String::new();
+    let _ = write!(
+        meta,
+        "\"arch\":\"deltanet\",\"obs_dim\":\"{obs}\",\"hidden\":\"{hidden}\",\
+         \"n_heads\":\"{n_heads}\",\"layers\":\"{layers}\",\
+         \"attn_every\":\"{attn_every}\",\"attn_window\":\"{attn_window}\",\
+         \"moe_experts\":\"{moe_experts}\",\"moe_top_k\":\"{moe_top_k}\",\"moe_ff\":\"{moe_ff}\",\
+         \"num_heads\":\"2\",\"head_dims\":\"2,3\",\"head_kinds\":\"binary,discrete\",\
+         \"head_names\":\"win,act\",\"event_tokens\":\"1\",\"event_v_type\":\"{types}\",\
+         \"event_v_ent\":\"0\",\"event_txt_dim\":\"0\",\"event_dt_scales\":\"4\""
+    );
+    if ref_dim > 0 {
+        let _ = write!(
+            meta,
+            ",\"{}\":\"{ref_dim}\",\"{}\":\"{REF_CTX_DIM}\"",
+            key::EVENT_REF_DIM,
+            key::EVENT_REF_CTX_DIM
+        );
+    }
+    meta.push_str(",\"input_schema\":");
+    watt_train_schema::json::push_str(&mut meta, &input.to_json());
+    pack_safetensors(&meta, tensors)
+}
+
+fn make_row(entity: u64, ts: i64, step: usize, global: bool, refs: &[Option<u64>]) -> WaveRow {
+    let mut x = [0.0f32; OBS];
+    for (k, slot) in x.iter_mut().enumerate() {
+        *slot = (((entity as usize * 13 + step * 7 + k * 5) % 29) as f32 - 14.0) * 0.1;
+    }
+    let mut rbuf = [None; 2];
+    for (dst, &src) in rbuf.iter_mut().zip(refs.iter()) {
+        *dst = src;
+    }
+    WaveRow {
+        entity,
+        global,
+        ts,
+        kind: match step % 3 {
+            0 => Kind::Macro,
+            1 => Kind::Swap,
+            _ => Kind::Transfer,
+        },
+        x,
+        refs: rbuf,
+        refs_len: refs.len().min(2),
+    }
+}
+
+fn assert_minds_match(seq: &Mind, wave: &Mind, entities: &[u64], tol: f32) {
+    let win_s = seq.head("win").unwrap();
+    let win_w = wave.head("win").unwrap();
+    let act_s = seq.act("act").unwrap();
+    let act_w = wave.act("act").unwrap();
+    for &ent in entities {
+        let ps = seq.p(win_s, ent);
+        let pw = wave.p(win_w, ent);
+        match (ps, pw) {
+            (Some(a), Some(b)) => assert!(
+                (a - b).abs() <= tol,
+                "entity {ent} win p mismatch: seq={a} wave={b} diff={}",
+                (a - b).abs()
+            ),
+            (None, None) => {}
+            _ => panic!("entity {ent} win presence mismatch: seq={ps:?} wave={pw:?}"),
+        }
+        let (mut ss, mut sw) = ([0.0f32; 3], [0.0f32; 3]);
+        let cs = seq.choose(act_s, ent, &mut ss);
+        let cw = wave.choose(act_w, ent, &mut sw);
+        assert_eq!(
+            cs, cw,
+            "entity {ent} choose mismatch: seq={ss:?} wave={sw:?}"
+        );
+        for k in 0..3 {
+            assert!(
+                (ss[k] - sw[k]).abs() <= tol,
+                "entity {ent} act logit[{k}] mismatch: seq={} wave={}",
+                ss[k],
+                sw[k]
+            );
+        }
+        if let (Some(vs), Some(vw)) = (seq.value(act_s, ent), wave.value(act_w, ent)) {
+            assert!(
+                (vs - vw).abs() <= tol,
+                "entity {ent} value mismatch: seq={vs} wave={vw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deltanet_swa_moe_ref_slots_wave_matches_sequential_and_is_zero_alloc() {
+    assert_installed();
+    let spec = make_spec(&["global", "token"]);
+    let bytes = build_deltanet_champion(
+        &spec,
+        DnCfg {
+            hidden: 64,
+            layers: 4,
+            n_heads: 4,
+            attn_every: 2,
+            attn_window: 16,
+            moe_experts: 4,
+            moe_top_k: 2,
+            moe_ff: 32,
+            seed_off: 0,
+        },
+    );
+    let seq = Mind::open(&spec.events, &bytes, 256).unwrap();
+    let wave = Mind::open(&spec.events, &bytes, 256).unwrap();
+
+    // 1. Seed a global macro event at ts=100, then 4 waves of 16 distinct entities + 1 wave of 6.
+    let global_ev = make_row(0, 100, 0, true, &[]);
+    seq.observe(&global_ev).unwrap();
+    wave.observe_wave(&[global_ev]).unwrap();
+
+    let mut all_entities = vec![u64::from(GLOBAL_ENTITY_ID)];
+    let mut ts = 200i64;
+    for w_idx in 0..5usize {
+        let count = if w_idx == 4 { 6 } else { 16 };
+        let mut batch = Vec::with_capacity(count);
+        for i in 0..count {
+            let ent = 100 + (i as u64) + if w_idx == 2 { 16 } else { 0 };
+            if !all_entities.contains(&ent) {
+                all_entities.push(ent);
+            }
+            let ref_tok = if w_idx >= 1 {
+                Some(100 + ((i + 3) % 16) as u64)
+            } else {
+                None
+            };
+            // Note: in wave w_idx >= 1, ref_tok may overlap an entity in the same wave;
+            // observe_wave must auto-split on intra-wave RAW hazards and match sequential!
+            batch.push(make_row(
+                ent,
+                ts,
+                w_idx * 16 + i,
+                false,
+                &[Some(u64::from(GLOBAL_ENTITY_ID)), ref_tok],
+            ));
+        }
+        ts += 100;
+        for e in &batch {
+            seq.observe(e).unwrap();
+        }
+        wave.observe_wave(&batch).unwrap();
+    }
+    assert_minds_match(&seq, &wave, &all_entities, 1e-4);
+
+    // 2. Verify 0 heap allocations once warm on a 16-event conflict-free DeltaNet+SWA+MoE+ref wave.
+    let mut fixed = [make_row(0, 0, 0, false, &[]); 16];
+    for (i, slot) in fixed.iter_mut().enumerate() {
+        *slot = make_row(
+            200 + i as u64,
+            ts,
+            i,
+            false,
+            &[Some(u64::from(GLOBAL_ENTITY_ID)), Some(100)],
+        );
+    }
+    wave.observe_wave(&fixed).unwrap();
+    for step in 0..32 {
+        ts += 100;
+        for (i, slot) in fixed.iter_mut().enumerate() {
+            slot.ts = ts;
+            slot.x[0] = (step as f32) * 0.01 + (i as f32) * 0.05;
+        }
+        let (res, allocs) = count_allocs(|| wave.observe_wave(&fixed));
+        res.unwrap();
+        assert_eq!(
+            allocs, 0,
+            "warm DeltaNet+SWA+MoE observe_wave allocated {allocs}"
+        );
+    }
+}
+
+#[test]
+fn mingru_loops_and_adaptive_wave_matches_sequential() {
+    let spec = make_spec(&[]);
+    let bytes = synthetic_champion(&spec, &[]);
+    for (lo, hi, eps) in [(0u8, 0u8, 0.0f32), (2, 2, 0.0), (1, 3, 0.05)] {
+        let mut seq = Mind::open(&spec.events, &bytes, 128).unwrap();
+        let mut wave = Mind::open(&spec.events, &bytes, 128).unwrap();
+        if hi > 0 {
+            seq = seq.with_adaptive_loops(lo, hi, eps);
+            wave = wave.with_adaptive_loops(lo, hi, eps);
+        }
+        let mut entities = Vec::new();
+        for w in 0..4usize {
+            let mut batch = Vec::new();
+            for i in 0..14usize {
+                let ent = 10 + i as u64;
+                if !entities.contains(&ent) {
+                    entities.push(ent);
+                }
+                batch.push(make_row(ent, (w as i64 + 1) * 500, w * 14 + i, false, &[]));
+            }
+            for e in &batch {
+                seq.observe(e).unwrap();
+            }
+            wave.observe_wave(&batch).unwrap();
+        }
+        assert_minds_match(&seq, &wave, &entities, 1e-4);
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_observe_wave_quant_scale() {
+    use std::time::Instant;
+    let spec = make_spec(&["global", "token"]);
+    for (label, hidden, layers, n_heads, moe) in [
+        ("DeltaNet H=352 L=4 (Lilypad/Quant dense)", 352, 4, 11, 0),
+        ("DeltaNet H=512 L=4 MoE=4 top2", 512, 4, 16, 4),
+    ] {
+        let moe_ff = if moe > 0 { hidden / 2 } else { 0 };
+        let bytes = build_deltanet_champion(
+            &spec,
+            DnCfg {
+                hidden,
+                layers,
+                n_heads,
+                attn_every: 0,
+                attn_window: 0,
+                moe_experts: moe,
+                moe_top_k: if moe > 0 { 2 } else { 0 },
+                moe_ff,
+                seed_off: 0,
+            },
+        );
+        let n_waves = 32usize;
+        let waves: Vec<Vec<WaveRow>> = (0..n_waves)
+            .map(|w| {
+                (0..16u64)
+                    .map(|i| {
+                        make_row(
+                            1000 + i,
+                            (w as i64 + 1) * 100,
+                            w * 16 + i as usize,
+                            false,
+                            &[Some(0), None],
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let total_events = n_waves * 16;
+
+        let seq_mind = Mind::open(&spec.events, &bytes, 256).unwrap();
+        for e in &waves[0] {
+            seq_mind.observe(e).unwrap();
+        }
+        let t0 = Instant::now();
+        for w in &waves {
+            for e in w {
+                seq_mind.observe(e).unwrap();
+            }
+        }
+        let seq_s = t0.elapsed().as_secs_f64();
+
+        let wave_mind = Mind::open(&spec.events, &bytes, 256).unwrap();
+        wave_mind.observe_wave(&waves[0]).unwrap();
+        let t1 = Instant::now();
+        for w in &waves {
+            wave_mind.observe_wave(w).unwrap();
+        }
+        let wave_s = t1.elapsed().as_secs_f64();
+
+        // 8-thread parallel wave replay over disjoint entity partitions.
+        let par_mind = Arc::new(Mind::open(&spec.events, &bytes, 2048).unwrap());
+        let threads = 8usize;
+        let per_thread_waves = n_waves;
+        let thread_waves: Vec<Vec<Vec<WaveRow>>> = (0..threads)
+            .map(|tid| {
+                (0..per_thread_waves)
+                    .map(|w| {
+                        (0..16u64)
+                            .map(|i| {
+                                make_row(
+                                    (tid as u64 + 1) * 1000 + i,
+                                    (w as i64 + 1) * 100,
+                                    w * 16 + i as usize,
+                                    false,
+                                    &[Some(0), None],
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        for tw in &thread_waves {
+            par_mind.observe_wave(&tw[0]).unwrap();
+        }
+        let t2 = Instant::now();
+        std::thread::scope(|s| {
+            for tw in &thread_waves {
+                let m = Arc::clone(&par_mind);
+                s.spawn(move || {
+                    for w in tw {
+                        m.observe_wave(w).unwrap();
+                    }
+                });
+            }
+        });
+        let par_s = t2.elapsed().as_secs_f64();
+        let par_events = threads * per_thread_waves * 16;
+
+        let seq_ev_s = total_events as f64 / seq_s;
+        let wave_ev_s = total_events as f64 / wave_s;
+        let par_ev_s = par_events as f64 / par_s;
+        eprintln!(
+            "{label}:\n  1T observe():      {:7.0} ev/s ({:5.1} µs/ev) -> 724k ev = {:5.1}s\n  1T observe_wave(): {:7.0} ev/s ({:5.1} µs/ev) -> 724k ev = {:5.1}s  ({:.2}x vs 1T observe)\n  8T observe_wave(): {:7.0} ev/s ({:5.1} µs/ev) -> 724k ev = {:5.1}s  ({:.2}x vs 1T observe)",
+            seq_ev_s,
+            1e6 / seq_ev_s,
+            724_000.0 / seq_ev_s,
+            wave_ev_s,
+            1e6 / wave_ev_s,
+            724_000.0 / wave_ev_s,
+            wave_ev_s / seq_ev_s,
+            par_ev_s,
+            1e6 / par_ev_s,
+            724_000.0 / par_ev_s,
+            par_ev_s / seq_ev_s,
+        );
+    }
+}
+
+#[test]
+fn duplicate_entity_and_ref_hazards_auto_split_exactly() {
+    let spec = make_spec(&["global", "token"]);
+    let bytes = build_deltanet_champion(
+        &spec,
+        DnCfg {
+            hidden: 32,
+            layers: 2,
+            n_heads: 4,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            seed_off: 7,
+        },
+    );
+    let seq = Mind::open(&spec.events, &bytes, 128).unwrap();
+    let wave = Mind::open(&spec.events, &bytes, 128).unwrap();
+
+    // Deliberately pack duplicate entities AND intra-wave ref RAW edges into ONE slice.
+    let mixed = vec![
+        make_row(0, 10, 0, true, &[]),
+        make_row(1, 20, 1, false, &[Some(0), None]),
+        make_row(2, 20, 2, false, &[Some(0), None]),
+        make_row(1, 30, 3, false, &[Some(0), Some(2)]), // duplicate entity 1 + reads 2
+        make_row(3, 40, 4, false, &[Some(0), Some(1)]), // reads entity 1 updated at ts=30
+        make_row(4, 40, 5, false, &[Some(0), Some(2)]),
+        make_row(3, 50, 6, false, &[Some(0), Some(4)]), // duplicate entity 3 + reads 4
+        make_row(5, 50, 7, false, &[Some(0), Some(3)]), // reads entity 3
+    ];
+    for e in &mixed {
+        seq.observe(e).unwrap();
+    }
+    wave.observe_wave(&mixed).unwrap();
+    assert_minds_match(&seq, &wave, &[0, 1, 2, 3, 4, 5], 1e-4);
+}
+
+#[test]
+fn concurrent_multithread_observe_wave_and_ensemble_match_sequential() {
+    let spec = make_spec(&[]);
+    let dn_bytes = build_deltanet_champion(
+        &spec,
+        DnCfg {
+            hidden: 32,
+            layers: 2,
+            n_heads: 4,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 4,
+            moe_top_k: 2,
+            moe_ff: 16,
+            seed_off: 3,
+        },
+    );
+    let mg_bytes = synthetic_champion(&spec, &[]);
+
+    // 1. Concurrent 8-thread observe_wave across disjoint entity ranges (zero deadlocks, exact match).
+    let seq = Mind::open(&spec.events, &dn_bytes, 512).unwrap();
+    let shared = Arc::new(Mind::open(&spec.events, &dn_bytes, 512).unwrap());
+    let mut handles = Vec::new();
+    let mut all_ents = Vec::new();
+    for tid in 0..8u64 {
+        let mut rows = Vec::new();
+        for step in 0..3usize {
+            for i in 0..12u64 {
+                let ent = tid * 100 + i;
+                if step == 0 {
+                    all_ents.push(ent);
+                }
+                rows.push(make_row(
+                    ent,
+                    (step as i64 + 1) * 100,
+                    step * 12 + i as usize,
+                    false,
+                    &[],
+                ));
+            }
+        }
+        for r in &rows {
+            seq.observe(r).unwrap();
+        }
+        let m = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            for chunk in rows.chunks(12) {
+                m.observe_wave(chunk).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_minds_match(&seq, &shared, &all_ents, 1e-4);
+
+    // 2. EnsembleMind::observe_wave parity across heterogeneous [DeltaNet, MinGRU] members.
+    let ens_seq = EnsembleMind::open(
+        &spec.events,
+        &[dn_bytes.as_slice(), mg_bytes.as_slice()],
+        128,
+    )
+    .unwrap();
+    let ens_wave = EnsembleMind::open(
+        &spec.events,
+        &[dn_bytes.as_slice(), mg_bytes.as_slice()],
+        128,
+    )
+    .unwrap();
+    let batch: Vec<_> = (0..16u64)
+        .map(|i| make_row(500 + i, 1000, i as usize, false, &[]))
+        .collect();
+    for e in &batch {
+        ens_seq.observe(e).unwrap();
+    }
+    ens_wave.observe_wave(&batch).unwrap();
+    let win_s = ens_seq.head("win").unwrap();
+    let win_w = ens_wave.head("win").unwrap();
+    for i in 0..16u64 {
+        let (ms, ss) = ens_seq.score(win_s, 500 + i).unwrap();
+        let (mw, sw) = ens_wave.score(win_w, 500 + i).unwrap();
+        assert!((ms - mw).abs() <= 1e-4 && (ss - sw).abs() <= 1e-4);
+    }
+}

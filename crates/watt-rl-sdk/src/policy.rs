@@ -213,6 +213,137 @@ pub(crate) fn matvec_fma4_add(
     matvec_fma4_inner::<true>(w, b, x, rows, cols, out);
 }
 
+/// Maximum independent events stepped in one tiled GEMM wave (`16 × H` stays L1/L2 resident
+/// and maps onto `4 × 16` NEON/AVX2 register tiles with zero spills).
+pub(crate) const WAVE_BATCH: usize = 16;
+
+#[inline(always)]
+pub(crate) const fn wave_stride(batch: usize) -> usize {
+    if batch <= 8 {
+        8
+    } else {
+        WAVE_BATCH
+    }
+}
+
+/// 4-row × `N`-column register-tiled GEMM (`out_t[r, j] = (ADD ? out_t[r, j] : 0) + b[r] + Σ_k w[r, k] * x_t[k, j]`).
+/// `x_t` is K-major `[cols, N]` and `out_t` is row-major `[rows, N]`.
+#[inline(always)]
+fn matmat_fma4_inner<const ADD: bool, const N: usize>(
+    w: &[f32],
+    b: &[f32],
+    x_t: &[f32],
+    rows: usize,
+    cols: usize,
+    out_t: &mut [f32],
+) {
+    let (x_rows, _) = x_t[..cols * N].as_chunks::<N>();
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        let b0 = r * cols;
+        let r0 = &w[b0..b0 + cols];
+        let r1 = &w[b0 + cols..b0 + 2 * cols];
+        let r2 = &w[b0 + 2 * cols..b0 + 3 * cols];
+        let r3 = &w[b0 + 3 * cols..b0 + 4 * cols];
+        let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; N], [0.0f32; N], [0.0f32; N], [0.0f32; N]);
+        for ((((&w0, &w1), &w2), &w3), xv) in r0.iter().zip(r1).zip(r2).zip(r3).zip(x_rows) {
+            for j in 0..N {
+                a0[j] = w0.mul_add(xv[j], a0[j]);
+            }
+            for j in 0..N {
+                a1[j] = w1.mul_add(xv[j], a1[j]);
+            }
+            for j in 0..N {
+                a2[j] = w2.mul_add(xv[j], a2[j]);
+            }
+            for j in 0..N {
+                a3[j] = w3.mul_add(xv[j], a3[j]);
+            }
+        }
+        for (i, acc) in [&a0, &a1, &a2, &a3].into_iter().enumerate() {
+            let bi = b[r + i];
+            let dst = &mut out_t[(r + i) * N..(r + i + 1) * N];
+            for j in 0..N {
+                let v = acc[j] + bi;
+                if ADD {
+                    dst[j] += v;
+                } else {
+                    dst[j] = v;
+                }
+            }
+        }
+        r += 4;
+    }
+    while r < rows {
+        let rw = &w[r * cols..(r + 1) * cols];
+        let mut a = [0.0f32; N];
+        for (&wv, xv) in rw.iter().zip(x_rows) {
+            for j in 0..N {
+                a[j] = wv.mul_add(xv[j], a[j]);
+            }
+        }
+        let bi = b[r];
+        let dst = &mut out_t[r * N..(r + 1) * N];
+        for j in 0..N {
+            let v = a[j] + bi;
+            if ADD {
+                dst[j] += v;
+            } else {
+                dst[j] = v;
+            }
+        }
+        r += 1;
+    }
+}
+
+/// Dispatch tiled batched GEMM (`N = 8` for `batch <= 8`, `N = 16` for `9..=16`).
+#[inline]
+pub(crate) fn matmat_fma4<const ADD: bool>(
+    w: &[f32],
+    b: &[f32],
+    x_t: &[f32],
+    rows: usize,
+    cols: usize,
+    batch: usize,
+    out_t: &mut [f32],
+) {
+    if batch <= 8 {
+        matmat_fma4_inner::<ADD, 8>(w, b, x_t, rows, cols, out_t);
+    } else {
+        matmat_fma4_inner::<ADD, WAVE_BATCH>(w, b, x_t, rows, cols, out_t);
+    }
+}
+
+/// 3-row × `N`-column batched dot product for MinGRU interleaved `(h, gate, proj)` weights.
+#[inline(always)]
+pub(crate) fn dot3_batch_fma<const N: usize>(
+    r0: &[f32],
+    r1: &[f32],
+    r2: &[f32],
+    x_t: &[f32],
+    cols: usize,
+) -> ([f32; N], [f32; N], [f32; N]) {
+    let (x_rows, _) = x_t[..cols * N].as_chunks::<N>();
+    let (mut a0, mut a1, mut a2) = ([0.0f32; N], [0.0f32; N], [0.0f32; N]);
+    for (((&w0, &w1), &w2), xv) in r0[..cols]
+        .iter()
+        .zip(&r1[..cols])
+        .zip(&r2[..cols])
+        .zip(x_rows)
+    {
+        for j in 0..N {
+            a0[j] = w0.mul_add(xv[j], a0[j]);
+        }
+        for j in 0..N {
+            a1[j] = w1.mul_add(xv[j], a1[j]);
+        }
+        for j in 0..N {
+            a2[j] = w2.mul_add(xv[j], a2[j]);
+        }
+    }
+    (a0, a1, a2)
+}
+
 #[derive(Debug, Clone)]
 pub struct MinGruState {
     pub hidden: Vec<f32>,

@@ -144,6 +144,17 @@ impl EnsembleMind {
         Ok(())
     }
 
+    /// Advance every member over a wave of events using batched GEMM (`0` allocs once warm).
+    ///
+    /// # Errors
+    /// Propagates the first member's [`PolicyError`].
+    pub fn observe_wave<E: Event>(&self, events: &[E]) -> Result<(), PolicyError> {
+        for m in &self.minds {
+            m.observe_wave(events)?;
+        }
+        Ok(())
+    }
+
     /// Return `(mean, std)` of outcome/rank head prediction across all members (`0` allocs).
     #[must_use]
     pub fn score(&self, head: Head, entity: u64) -> Option<(f32, f32)> {

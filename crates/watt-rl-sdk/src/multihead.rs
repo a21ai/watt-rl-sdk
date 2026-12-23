@@ -2,7 +2,11 @@
 //! with `0` heap allocations per step.
 
 use crate::deltanet::ParsedHeader;
-use crate::policy::{dot3_f32_fma8, exp_neg, lerp, matvec_fma4, sigmoid, MinGruState, PolicyError};
+use crate::policy::{
+    dot3_batch_fma, dot3_f32_fma8, exp_neg, lerp, matmat_fma4, matvec_fma4, sigmoid, wave_stride,
+    MinGruState, PolicyError, WAVE_BATCH,
+};
+use crate::runtime::{AdaptiveLoops, StateAccess, WaveBufs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -364,6 +368,178 @@ impl MultiHeadPolicy {
             }
             std::mem::swap(&mut state.x, &mut state.next_x);
         }
+    }
+
+    fn run_layers_batch_n<const N: usize, S: StateAccess<MinGruState>>(
+        &self,
+        active: &[usize],
+        bufs: &mut WaveBufs,
+        states: &mut S,
+    ) {
+        let h_dim = self.hidden;
+        let row_triple = 3 * h_dim;
+        let layer_w_stride = h_dim * row_triple;
+        let m = active.len();
+        for l in 0..self.num_layers {
+            bufs.x_t[..h_dim * N].fill(0.0);
+            for (j, &idx) in active.iter().enumerate() {
+                let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                for (k, &v) in x.iter().enumerate() {
+                    bufs.x_t[k * N + j] = v;
+                }
+            }
+            let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
+            let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
+            let (b_h, rest) = bias.split_at(h_dim);
+            let (b_g, b_p) = rest.split_at(h_dim);
+            // Project all `3 * h_dim` rows against all `m` active items in one weight pass.
+            let y_stride = h_dim * N;
+            for row in 0..h_dim {
+                let w_tri = &inter[row * row_triple..(row + 1) * row_triple];
+                let (dh, dg, dp) = dot3_batch_fma::<N>(
+                    &w_tri[..h_dim],
+                    &w_tri[h_dim..2 * h_dim],
+                    &w_tri[2 * h_dim..row_triple],
+                    &bufs.x_t,
+                    h_dim,
+                );
+                let (bh, bg, bp) = (b_h[row], b_g[row], b_p[row]);
+                let off = row * N;
+                for j in 0..m {
+                    bufs.y_t[off + j] = dh[j] + bh;
+                    bufs.y_t[y_stride + off + j] = dg[j] + bg;
+                    bufs.y_t[2 * y_stride + off + j] = dp[j] + bp;
+                }
+            }
+            for (j, &idx) in active.iter().enumerate() {
+                let x_cur = &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                states.with_state(idx, |st| {
+                    let s_slice = &mut st.hidden[l * h_dim..(l + 1) * h_dim];
+                    for row in 0..h_dim {
+                        let off = row * N + j;
+                        let hidden = bufs.y_t[off];
+                        let gate_sig = sigmoid(bufs.y_t[y_stride + off]);
+                        let hidden_tilde = if hidden >= 0.0 {
+                            hidden + 0.5
+                        } else {
+                            sigmoid(hidden)
+                        };
+                        let s_new = lerp(s_slice[row], hidden_tilde, gate_sig);
+                        s_slice[row] = s_new;
+                        let proj_sig = sigmoid(bufs.y_t[2 * y_stride + off]);
+                        x_cur[row] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_cur[row]);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Batched wave forward pass over `batch` (`1..=WAVE_BATCH`) independent entities (`0` allocs),
+    /// supporting looped trunks and adaptive-depth halting. Returns the last item's loop count.
+    pub(crate) fn step_events_batch<S: StateAccess<MinGruState>>(
+        &self,
+        batch: usize,
+        obs_flat: &[f32],
+        evs: &[crate::events::EventInput<'_>],
+        adaptive: Option<AdaptiveLoops>,
+        bufs: &mut WaveBufs,
+        states: &mut S,
+    ) -> u8 {
+        debug_assert!((1..=WAVE_BATCH).contains(&batch));
+        let (h_dim, o_dim) = (self.hidden, self.obs_dim);
+        let n = wave_stride(batch);
+
+        bufs.x_t[..o_dim * n].fill(0.0);
+        for i in 0..batch {
+            let obs = &obs_flat[i * o_dim..(i + 1) * o_dim];
+            for (k, &v) in obs.iter().enumerate() {
+                bufs.x_t[k * n + i] = v;
+            }
+        }
+        matmat_fma4::<false>(
+            &self.enc_w,
+            &self.enc_b,
+            &bufs.x_t,
+            h_dim,
+            o_dim,
+            batch,
+            &mut bufs.y_t,
+        );
+        for (i, ev) in evs.iter().enumerate().take(batch) {
+            let dst = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            for (r, d_slot) in dst.iter_mut().enumerate() {
+                *d_slot = bufs.y_t[r * n + i];
+            }
+            if let Some(e) = &self.event {
+                e.add_into(dst, ev);
+            }
+        }
+
+        let (lo, hi, eps) = match adaptive {
+            Some(cfg) => {
+                let lo = cfg.min_loops.max(1);
+                (lo, cfg.max_loops.max(lo), cfg.delta_eps.max(0.0))
+            }
+            None => {
+                let l = self.loops.max(1);
+                (l, l, 0.0)
+            }
+        };
+        if hi > 1 {
+            bufs.z_t[..batch * h_dim].copy_from_slice(&bufs.x_batch[..batch * h_dim]);
+        }
+
+        let mut active = [0usize; WAVE_BATCH];
+        for (i, slot) in active.iter_mut().enumerate().take(batch) {
+            *slot = i;
+        }
+        let mut m = batch;
+        let mut ran = [1u8; WAVE_BATCH];
+
+        for step in 1..=hi {
+            if step >= 2 {
+                for &idx in &active[..m] {
+                    let range = idx * h_dim..(idx + 1) * h_dim;
+                    bufs.prev_x[range.clone()].copy_from_slice(&bufs.x_batch[range.clone()]);
+                    bufs.x_batch[range.clone()].copy_from_slice(&bufs.z_t[range]);
+                }
+            }
+            if m <= 8 {
+                self.run_layers_batch_n::<8, _>(&active[..m], bufs, states);
+            } else {
+                self.run_layers_batch_n::<WAVE_BATCH, _>(&active[..m], bufs, states);
+            }
+            for &idx in &active[..m] {
+                ran[idx] = step;
+            }
+            if step >= 2 && step >= lo && eps > 0.0 && step < hi {
+                let mut next_m = 0usize;
+                for j in 0..m {
+                    let idx = active[j];
+                    let cur = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                    let prev = &bufs.prev_x[idx * h_dim..(idx + 1) * h_dim];
+                    let mut sq = 0.0f32;
+                    for (&a, &b) in cur.iter().zip(prev) {
+                        let d = a - b;
+                        sq = d.mul_add(d, sq);
+                    }
+                    if (sq / (h_dim as f32)).sqrt() > eps {
+                        active[next_m] = idx;
+                        next_m += 1;
+                    }
+                }
+                m = next_m;
+                if m == 0 {
+                    break;
+                }
+            }
+        }
+
+        for i in 0..batch {
+            let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
+        }
+        ran[batch - 1]
     }
 
     #[inline]

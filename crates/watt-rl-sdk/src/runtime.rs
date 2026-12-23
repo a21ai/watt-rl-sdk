@@ -2,7 +2,48 @@
 
 use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
 use crate::multihead::{DecisionHead, MultiHeadPolicy};
-use crate::policy::{MinGruState, PolicyError};
+use crate::policy::{MinGruState, PolicyError, WAVE_BATCH};
+
+/// Reusable zero-alloc scratch buffers for tiled batched wave inference (`1..=WAVE_BATCH` events).
+#[derive(Debug, Default)]
+pub(crate) struct WaveBufs {
+    pub(crate) x_batch: Vec<f32>,
+    pub(crate) x_t: Vec<f32>,
+    pub(crate) y_t: Vec<f32>,
+    pub(crate) z_t: Vec<f32>,
+    pub(crate) prev_x: Vec<f32>,
+}
+
+impl WaveBufs {
+    pub(crate) fn ensure(&mut self, policy: &RuntimePolicy) {
+        let h = policy.hidden();
+        let obs = policy.input_dim();
+        let (x_rows, y_rows, z_rows, need_prev) = match policy {
+            RuntimePolicy::DeltaNet(p) => {
+                let y = p.proj_dim().max(3 * h).max(p.moe_ff).max(h);
+                (obs.max(h).max(p.moe_ff), y, h.max(p.moe_ff), false)
+            }
+            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true),
+        };
+        let resize = |v: &mut Vec<f32>, want: usize| {
+            if v.len() < want {
+                v.resize(want, 0.0);
+            }
+        };
+        resize(&mut self.x_batch, WAVE_BATCH * h);
+        resize(&mut self.x_t, x_rows * WAVE_BATCH);
+        resize(&mut self.y_t, y_rows * WAVE_BATCH);
+        resize(&mut self.z_t, z_rows * WAVE_BATCH);
+        if need_prev {
+            resize(&mut self.prev_x, WAVE_BATCH * h);
+        }
+    }
+}
+
+/// Safe single-entity state accessor for batched wave inference across arbitrary shard slots.
+pub(crate) trait StateAccess<S> {
+    fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut S));
+}
 
 /// Adaptive-depth halting config for looped trunks (`loops > 1`): runs at least `min_loops`
 /// and halts early up to `max_loops` once the RMS latent delta between loops drops `<= delta_eps`.
