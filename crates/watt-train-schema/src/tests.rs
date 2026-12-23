@@ -2295,13 +2295,7 @@ mod packed {
                 metric: "roc_auc".into(),
                 rows: 100,
                 candidate: score,
-                champion: None,
-                live: None,
-                origins: Vec::new(),
-                positives: None,
-                ess: Vec::new(),
-                support: Vec::new(),
-                marginal: None,
+                ..OutcomeEval::default()
             }],
             disagreements: None,
             hardware: None,
@@ -3209,10 +3203,24 @@ fn outcome_eval_marginal_is_omitted_unset_and_round_trips() {
         metric: "roc_auc".into(),
         ..OutcomeEval::default()
     };
-    assert!(!e.to_json().contains("marginal"));
+    let raw = e.to_json();
+    assert!(!raw.contains("marginal"));
+    assert!(!raw.contains("cand_action_counts"));
+    assert!(!raw.contains("champ_action_counts"));
+    assert!(!e.is_collapsed_act());
     e.marginal = Some(0.5);
+    e.cand_action_counts = vec![3701, 0];
+    e.champ_action_counts = vec![3640, 61];
+    assert!(e.is_collapsed_act());
     let back = OutcomeEval::from_json(&e.to_json()).unwrap();
     assert_eq!(back.marginal, Some(0.5));
+    assert_eq!(back.cand_action_counts, vec![3701, 0]);
+    assert_eq!(back.champ_action_counts, vec![3640, 61]);
+    assert!(back.is_collapsed_act());
+    e.cand_action_counts = vec![3640, 61];
+    assert!(!e.is_collapsed_act());
+    e.cand_action_counts = vec![0, 3701];
+    assert!(e.is_collapsed_act());
 }
 
 /// #78: the wire contract is generated from `wire_object!`: every invocation in the crate is in

@@ -241,6 +241,45 @@ impl FieldValue for Vec<String> {
     }
 }
 
+impl FieldValue for Vec<u64> {
+    fn absent() -> Option<Self> {
+        Some(Self::new())
+    }
+    fn omit(&self) -> bool {
+        self.is_empty()
+    }
+    fn is_set(&self) -> bool {
+        !self.is_empty()
+    }
+    fn write(&self, emit: Emit, out: &mut String) {
+        write_array(self, out, |v, o| v.write(emit, o));
+    }
+    fn parse(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Arr(items) => items.iter().map(u64::parse).collect(),
+            other => Err(format!("expected integer array, got {}", other.kind())),
+        }
+    }
+    fn parse_cli(s: Option<&str>) -> Result<Self, String> {
+        need_value(s)?
+            .split(',')
+            .map(|p| u64::parse_cli(Some(p.trim())))
+            .collect()
+    }
+    fn cli(&self, _: Emit) -> CliArg {
+        if self.is_empty() {
+            CliArg::Skip
+        } else {
+            CliArg::Value(
+                self.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }
+    }
+}
+
 impl FieldValue for Vec<f64> {
     fn absent() -> Option<Self> {
         Some(Self::new())

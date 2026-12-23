@@ -1095,6 +1095,23 @@ wire_object! {
         ess: Vec<f64>,
         support: Vec<f64>,
         marginal: Option<f64>,
+        /// Optional per-action greedy pick counts of the candidate policy on the lockbox
+        /// (`Act` heads only; omitted when empty for zero wire drift).
+        cand_action_counts: Vec<u64>,
+        /// Optional per-action greedy pick counts of the incumbent champion on the lockbox
+        /// (`Act` heads only; omitted when empty for zero wire drift).
+        champ_action_counts: Vec<u64>,
+    }
+}
+
+impl OutcomeEval {
+    /// True when `cand_action_counts` is populated (`>= 2` actions, `sum > 0`) and the candidate
+    /// collapsed onto a single action (e.g. `Always-Skip` / `Always-Hold` with `0` non-default picks).
+    #[must_use]
+    pub fn is_collapsed_act(&self) -> bool {
+        self.cand_action_counts.len() >= 2
+            && self.cand_action_counts.iter().copied().sum::<u64>() > 0
+            && self.cand_action_counts.iter().filter(|&&c| c > 0).count() <= 1
     }
 }
 
@@ -1781,11 +1798,7 @@ pub(crate) mod tests {
             candidate: c,
             champion: ch,
             live: l,
-            origins: Vec::new(),
-            positives: None,
-            ess: Vec::new(),
-            support: Vec::new(),
-            marginal: None,
+            ..OutcomeEval::default()
         };
         let ev = |outcomes: Vec<OutcomeEval>| JobEval {
             schema: 1,
@@ -1922,10 +1935,7 @@ pub(crate) mod tests {
             candidate: c,
             champion: ch,
             live,
-            origins: Vec::new(),
-            ess: Vec::new(),
-            support: Vec::new(),
-            marginal: None,
+            ..OutcomeEval::default()
         }
     }
 
