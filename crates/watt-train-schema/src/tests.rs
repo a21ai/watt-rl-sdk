@@ -1485,6 +1485,7 @@ mod plan {
             Some(&d),
             PlanInputs {
                 teacher_checkpoint: Some(ckpt),
+                simulator_available: true,
                 muon_available: true,
                 refs_available: true,
                 ..PlanInputs::default()
@@ -1747,9 +1748,9 @@ mod plan {
         assert_eq!(o.sim, Some(true));
         let back = crate::TrainJobSpec::from_json(&arm.job.to_json()).unwrap();
         assert_eq!(back.wt02.unwrap().sim, Some(true));
-        // Old `-sim` names keep their root; no feature is read from them.
+        // `-sim` names keep their root and map to `Feature::Sim`.
         assert_eq!(root_name("watt-meta-g3-c7-sim"), "watt-meta-g3");
-        assert_eq!(Feature::of_name("job#c7-sim"), None);
+        assert_eq!(Feature::of_name("job#c7-sim"), Some(Feature::Sim));
     }
 
     /// #76: without a simulator (Mission Control's `simulator_available`, false when the spec
@@ -3731,11 +3732,44 @@ fn untried_frontier_toggles_are_promoted_into_top_k_until_tried_on_dataset() {
         .expect("Muon candidate present");
     let sim_pos = planned
         .iter()
-        .position(|p| p.features.sim)
-        .expect("sim=true candidate present");
+        .position(|p| Feature::of(&p.job) == Some(Feature::Sim) && p.features.sim)
+        .expect("Feature::Sim candidate present");
+    assert!(planned[sim_pos].job.name.ends_with("-sim"));
     assert!((1..=4).contains(&jepa_pos), "JEPA buried at #{jepa_pos}");
     assert!((1..=4).contains(&muon_pos), "Muon buried at #{muon_pos}");
     assert!((1..=4).contains(&sim_pos), "sim buried at #{sim_pos}");
+
+    // External/neural `Ranker` also preserves untried frontier top-K guarantee while keeping #0.
+    let prefer_narrow = |c: &[crate::meta::ConfigFeatures]| -> Vec<f64> {
+        c.iter()
+            .map(|f| -f64::from(f.hidden.unwrap_or(u32::MAX)) - if f.sim { 1000.0 } else { 0.0 })
+            .collect()
+    };
+    let ranked_plan = plan_with(
+        &base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            ranker: Some(crate::meta::Ranker(&prefer_narrow)),
+            muon_available: true,
+            simulator_available: true,
+            refs_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    assert!(ranked_plan
+        .windows(2)
+        .all(|w| w[0].score.score >= w[1].score.score));
+    for feat in [Feature::Jepa, Feature::Muon, Feature::Sim, Feature::Refs] {
+        let pos = ranked_plan
+            .iter()
+            .position(|p| Feature::of(&p.job) == Some(feat))
+            .unwrap_or_else(|| panic!("{feat:?} present under external ranker"));
+        assert!(
+            (1..=4).contains(&pos),
+            "untried {feat:?} must stay in slots 1..=4 under external ranker (got #{pos})"
+        );
+    }
 
     // Standard 8-candidate sweep selects all 3 untried frontiers.
     let picked = select_logged(

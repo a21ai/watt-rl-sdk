@@ -865,16 +865,18 @@ pub enum Feature {
     Jepa,
     Muon,
     Refs,
+    Sim,
 }
 
 impl Feature {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Distill,
         Self::Moe,
         Self::Larger,
         Self::Jepa,
         Self::Muon,
         Self::Refs,
+        Self::Sim,
     ];
 
     #[must_use]
@@ -886,6 +888,7 @@ impl Feature {
             Self::Jepa => "jepa",
             Self::Muon => "muon",
             Self::Refs => "refs",
+            Self::Sim => "sim",
         }
     }
 
@@ -1051,7 +1054,7 @@ pub fn plan_with(
                 sim: !feats.sim,
                 ..feats.clone()
             },
-            None,
+            Some(Feature::Sim),
         );
     }
     if inputs.muon_available {
@@ -1134,9 +1137,8 @@ pub fn plan_with(
                 .unwrap_or(f64::NEG_INFINITY);
         }
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
-    } else {
-        promote_untried_frontiers(&mut ranked, &entries, &feats, &inputs);
     }
+    promote_untried_frontiers(&mut ranked, &entries, &feats, &inputs);
     let root = root_name(&base.name);
     ranked
         .into_iter()
