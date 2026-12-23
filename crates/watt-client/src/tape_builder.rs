@@ -22,7 +22,7 @@ use crate::auth::{now_ms, sha256_hex};
 use crate::control_client::WattControlClient;
 use crate::dataset::{manifest_digest, DatasetCache, DatasetManifest, DatasetShard};
 use crate::r2_store::{
-    map_parallel, parallel_agent, presign_put_batch, upload_presigned_slot, ContentStore,
+    map_parallel, parallel_agent, upload_presigned_waves, ContentStore, PresignedUpload,
     WattTransport,
 };
 
@@ -1179,31 +1179,20 @@ fn upload_tv_shards(
                     Ok((shard, (!prev_match).then_some(bytes)))
                 })?;
             let presign_agent = parallel_agent();
-            let batch_req: Vec<(&str, &str, u64, bool)> = prepared
-                .iter()
-                .filter(|(_, b)| b.is_some())
-                .map(|(s, _)| (s.name.as_str(), s.sha256.as_str(), s.bytes, true))
-                .collect();
-            let slots = presign_put_batch(cfg, &presign_agent, r2_name, &batch_req)?;
-            let to_upload: Vec<(&DatasetShard, &[u8], &crate::r2_store::PresignedSlot)> = prepared
+            let uploads: Vec<PresignedUpload<'_>> = prepared
                 .iter()
                 .filter_map(|(s, b)| {
-                    let bytes = b.as_deref()?;
-                    let slot = slots.get(&s.name)?.as_ref()?;
-                    Some((s, bytes, slot))
+                    Some(PresignedUpload {
+                        rel_key: s.name.as_str(),
+                        display_key: s.r2_key.clone(),
+                        sha256: s.sha256.as_str(),
+                        bytes: b.as_deref()?,
+                        overwrite: true,
+                    })
                 })
                 .collect();
-            let uploaded = to_upload.len();
-            if !to_upload.is_empty() {
-                map_parallel(&to_upload, "upload", |(s, bytes, slot)| {
-                    upload_presigned_slot(
-                        &presign_agent,
-                        &format!("R2 presigned PUT {}", s.r2_key),
-                        slot,
-                        bytes,
-                    )
-                })?;
-            }
+            let uploaded =
+                upload_presigned_waves(cfg, &presign_agent, r2_name, "upload", &uploads)?;
             Ok((prepared.into_iter().map(|(s, _)| s).collect(), uploaded))
         }
     }

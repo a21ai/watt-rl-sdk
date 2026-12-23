@@ -199,11 +199,25 @@ pub(crate) fn parallel_agent() -> ureq::Agent {
 }
 
 const PRESIGN_BATCH: usize = 100;
+const PRESIGN_UPLOAD_WAVE: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PresignedSlot {
     pub(crate) put_url: String,
     pub(crate) headers: Vec<(String, String)>,
+}
+
+pub(crate) struct PresignedUpload<'a> {
+    pub(crate) rel_key: &'a str,
+    pub(crate) display_key: String,
+    pub(crate) sha256: &'a str,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) overwrite: bool,
+}
+
+fn is_expired_presign_error(err: &str) -> bool {
+    err.contains("HTTP 403")
+        && (err.contains("ExpiredRequest") || err.contains("Request has expired"))
 }
 
 /// Request presigned PUT URLs (plus signed headers) for a batch of objects in chunks of 100.
@@ -302,6 +316,50 @@ pub(crate) fn upload_presigned_slot(
     )
 }
 
+/// Presign and upload objects lazily in waves of [`PRESIGN_UPLOAD_WAVE`] (32) so long uploads
+/// over slow uplinks never outlive R2's 15-minute presign TTL, and automatically re-presign +
+/// retry any individual PUT that returns `HTTP 403 ExpiredRequest`.
+pub(crate) fn upload_presigned_waves(
+    cfg: &WattConfig,
+    agent: &ureq::Agent,
+    project: &str,
+    label: &str,
+    items: &[PresignedUpload<'_>],
+) -> Result<usize, String> {
+    let mut uploaded = 0usize;
+    for wave in items.chunks(PRESIGN_UPLOAD_WAVE) {
+        let req: Vec<(&str, &str, u64, bool)> = wave
+            .iter()
+            .map(|u| (u.rel_key, u.sha256, u.bytes.len() as u64, u.overwrite))
+            .collect();
+        let slots = presign_put_batch(cfg, agent, project, &req)?;
+        let to_upload: Vec<(&PresignedUpload<'_>, &PresignedSlot)> = wave
+            .iter()
+            .filter_map(|u| Some((u, slots.get(u.rel_key)?.as_ref()?)))
+            .collect();
+        uploaded += to_upload.len();
+        if !to_upload.is_empty() {
+            map_parallel(&to_upload, label, |(u, slot)| {
+                let ctx = format!("R2 presigned PUT {}", u.display_key);
+                match upload_presigned_slot(agent, &ctx, slot, u.bytes) {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_expired_presign_error(&e) => presigned_put(
+                        cfg,
+                        agent,
+                        project,
+                        u.rel_key,
+                        u.sha256,
+                        u.bytes,
+                        u.overwrite,
+                    ),
+                    Err(e) => Err(e),
+                }
+            })?;
+        }
+    }
+    Ok(uploaded)
+}
+
 pub(crate) fn presigned_put(
     cfg: &WattConfig,
     agent: &ureq::Agent,
@@ -374,31 +432,30 @@ fn presigned_seal_lockbox(
             let rel_key = format!("sha256/{sha256}");
             Ok((name, sha256, rel_key, bytes))
         })?;
-    let batch_req: Vec<(&str, &str, u64, bool)> = prepared
+    let uploads: Vec<PresignedUpload<'_>> = prepared
         .iter()
-        .map(|(_, sha, rel, b)| (rel.as_str(), sha.as_str(), b.len() as u64, false))
+        .map(|(_, sha, rel, b)| PresignedUpload {
+            rel_key: rel.as_str(),
+            display_key: format!("blobs/{rel}"),
+            sha256: sha.as_str(),
+            bytes: b.as_slice(),
+            overwrite: false,
+        })
         .collect();
-    let slots = presign_put_batch(cfg, &agent, "blobs", &batch_req)?;
-    let shards = map_parallel(&prepared, "lockbox", |(name, sha256, rel_key, bytes)| {
-        if let Some(Some(slot)) = slots.get(rel_key) {
-            upload_presigned_slot(
-                &agent,
-                &format!("R2 presigned PUT blobs/{rel_key}"),
-                slot,
-                bytes,
-            )?;
-        }
-        Ok(LockboxShard {
-            name: name.clone(),
+    upload_presigned_waves(cfg, &agent, "blobs", "lockbox", &uploads)?;
+    let shards: Vec<LockboxShard> = prepared
+        .into_iter()
+        .map(|(name, sha256, _, bytes)| LockboxShard {
+            name,
             artifact: ArtifactRef {
                 bucket: None,
-                key: blob_key(sha256),
-                sha256: sha256.clone(),
+                key: blob_key(&sha256),
+                sha256,
                 bytes: bytes.len() as u64,
                 kind: ArtifactKind::LockboxShard,
             },
         })
-    })?;
+        .collect();
     let manifest = LockboxManifest {
         schema: WIRE_SCHEMA_VERSION,
         version_id: version_id.clone(),
@@ -814,5 +871,129 @@ mod tests {
             handle.join().unwrap(),
             "PUT must carry x-amz-checksum-sha256"
         );
+    }
+
+    #[test]
+    fn upload_presigned_waves_presigns_lazily_and_refreshes_expired_403() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv_base = base.clone();
+
+        // 70 objects -> 3 waves (32, 32, 6) + 1 expired-slot refresh = 4 presign calls,
+        // 70 initial PUTs (one fails with 403 ExpiredRequest) + 1 retried PUT = 71 PUTs.
+        let batch_sizes: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let sizes_srv = Arc::clone(&batch_sizes);
+        let expired_key = "shard_0040.wt02.zst";
+        let handle = std::thread::spawn(move || {
+            let mut expired_once = false;
+            let mut completed_puts = 0usize;
+            while completed_puts < 70 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/datasets/presign ") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                    let objs = body["objects"].as_array().unwrap();
+                    sizes_srv.lock().unwrap().push(objs.len());
+                    let is_refresh = objs.len() == 1
+                        && objs[0]["key"].as_str() == Some(expired_key)
+                        && expired_once;
+                    let reply_objs: Vec<serde_json::Value> = objs
+                        .iter()
+                        .map(|o| {
+                            let k = o["key"].as_str().unwrap();
+                            let gen = if is_refresh { "v2" } else { "v1" };
+                            serde_json::json!({
+                                "key": k,
+                                "status": "upload",
+                                "put_url": format!("{srv_base}/r2/{gen}/{k}"),
+                                "headers": {}
+                            })
+                        })
+                        .collect();
+                    let reply = serde_json::json!({ "objects": reply_objs }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if first.starts_with("PUT /r2/v1/")
+                    && first.contains(expired_key)
+                    && !expired_once
+                {
+                    expired_once = true;
+                    let body = "<Error><Code>ExpiredRequest</Code><Message>Request has expired</Message></Error>";
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if first.starts_with("PUT /r2/") {
+                    completed_puts += 1;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    panic!("unexpected request: {first}");
+                }
+            }
+            (expired_once, completed_puts)
+        });
+
+        let keys: Vec<String> = (0..70).map(|i| format!("shard_{i:04}.wt02.zst")).collect();
+        let shas: Vec<String> = keys.iter().map(|k| sha256_hex(k.as_bytes())).collect();
+        let items: Vec<PresignedUpload<'_>> = keys
+            .iter()
+            .zip(&shas)
+            .map(|(k, sha)| PresignedUpload {
+                rel_key: k.as_str(),
+                display_key: format!("proj/{k}"),
+                sha256: sha.as_str(),
+                bytes: k.as_bytes(),
+                overwrite: true,
+            })
+            .collect();
+        let cfg = WattConfig {
+            base_url: base,
+            api_key: "tok".into(),
+            timeout: std::time::Duration::from_secs(10),
+            service_name: None,
+        };
+        let agent = parallel_agent();
+        let uploaded = upload_presigned_waves(&cfg, &agent, "proj", "upload", &items).unwrap();
+        assert_eq!(uploaded, 70);
+        let (expired_once, completed_puts) = handle.join().unwrap();
+        assert!(expired_once, "expected simulated 403 ExpiredRequest");
+        assert_eq!(completed_puts, 70);
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![32, 32, 1, 6]);
     }
 }
