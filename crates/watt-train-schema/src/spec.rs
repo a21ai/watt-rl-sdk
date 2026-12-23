@@ -275,6 +275,18 @@ wire_object! {
         reward_terms: Vec<String>,
         curriculum: Vec<ParamPrior>,
         kind: Option<String>,
+        /// Optional ordered list of `Act` head names trained jointly by multi-head simulator PPO
+        /// (`--sim-acts`; omitted when empty for zero `schema_hash` / `version_id` drift).
+        acts: Vec<String>,
+    }
+}
+
+impl SimulatorDef {
+    /// Set the ordered `Act` head names driven jointly by the simulator (`--sim-acts`).
+    #[must_use]
+    pub fn acts(mut self, acts: &[&str]) -> Self {
+        self.acts = acts.iter().map(|s| (*s).to_string()).collect();
+        self
     }
 }
 
@@ -690,6 +702,23 @@ impl ProjectSpec {
                         "simulator",
                         format!("simulator kind `{kind}` has no act deciding at it"),
                     ));
+                }
+            }
+            if !sim.acts.is_empty() {
+                let act_names: Vec<&str> = sim.acts.iter().map(String::as_str).collect();
+                if act_names.iter().any(|a| a.trim().is_empty()) || has_dups(&act_names) {
+                    return Err(err(
+                        "simulator",
+                        "simulator acts must be non-empty and unique".into(),
+                    ));
+                }
+                for a in &sim.acts {
+                    if !self.acts.iter().any(|d| d.name == *a) {
+                        return Err(err(
+                            "simulator",
+                            format!("simulator act `{a}` is not declared in spec.acts"),
+                        ));
+                    }
                 }
             }
             let terms: Vec<&str> = sim
@@ -1679,6 +1708,7 @@ pub(crate) mod tests {
                 hi: 2.0,
             }],
             kind: None,
+            acts: Vec::new(),
         });
         s.validate().unwrap();
         assert_eq!(ProjectSpec::from_json(&s.to_json()).unwrap(), s);
@@ -2051,12 +2081,22 @@ pub(crate) mod tests {
             1,
         );
         assert_eq!(unsupported_by(&sim_kind, &caps), Ok(vec![]));
-        let old_sim = caps.replacen(r#""curriculum","kind"]"#, r#""curriculum"]"#, 1);
+        let old_sim = caps.replacen(r#""curriculum","kind","acts"]"#, r#""curriculum"]"#, 1);
         assert_ne!(old_sim, caps);
         assert_eq!(unsupported_by(BASE_SPEC, &old_sim), Ok(vec![]));
         assert_eq!(
             unsupported_by(&sim_kind, &old_sim),
             Ok(vec!["spec.simulator.kind".to_string()])
+        );
+        let sim_acts = BASE_SPEC.replacen(
+            r#""simulator":{"name":"s"}"#,
+            r#""simulator":{"name":"s","acts":["reply"]}"#,
+            1,
+        );
+        assert_eq!(unsupported_by(&sim_acts, &caps), Ok(vec![]));
+        assert_eq!(
+            unsupported_by(&sim_acts, &old_sim),
+            Ok(vec!["spec.simulator.acts".to_string()])
         );
         assert!(unsupported_by("{", &caps).is_err());
         assert!(unsupported_by(BASE_SPEC, "[1]").is_err());

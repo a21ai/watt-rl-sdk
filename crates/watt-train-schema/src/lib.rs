@@ -158,6 +158,7 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     distill_alpha: Skip, Some("--distill-alpha");
     distill_temp: Skip, Some("--distill-temp");
     sim: Skip, Some("--sim");
+    sim_acts: Skip, Some("--sim-acts");
     no_act_teacher: Skip, Some("--no-act-teacher");
     jepa_weight: SkipZero, Some("--jepa-weight");
     diloco_sync_every: SkipZero, Some("--diloco-sync-every");
@@ -661,6 +662,25 @@ impl TrainJobSpec {
                             return fail("wt02", "ref_dropout", "must be finite in 0.0..=0.9");
                         }
                     }
+                    if let Some(raw) = c.sim_acts.as_deref() {
+                        let raw = raw.trim();
+                        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+                        let ok = !raw.is_empty()
+                            && parts.iter().all(|p| {
+                                !p.is_empty()
+                                    && p.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+                                    })
+                            });
+                        let has_dup = (1..parts.len()).any(|i| parts[..i].contains(&parts[i]));
+                        if !ok || has_dup {
+                            return fail(
+                                "wt02",
+                                "sim_acts",
+                                "must be unique comma-separated act head names ([A-Za-z0-9_-]+)",
+                            );
+                        }
+                    }
                     check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {
                         c.unread(a)
                     })?;
@@ -776,8 +796,21 @@ impl TrainJobSpec {
 
     pub fn validate_for(&self, spec: &crate::spec::ProjectSpec) -> Result<(), SchemaError> {
         self.validate()?;
-        if spec.simulator.is_none() && self.wt02.as_ref().is_some_and(|c| c.sim == Some(true)) {
-            return fail("wt02", "sim", "the spec declares no simulator");
+        if let Some(c) = self.wt02.as_ref() {
+            if spec.simulator.is_none() && (c.sim == Some(true) || c.sim_acts.is_some()) {
+                return fail("wt02", "sim", "the spec declares no simulator");
+            }
+            if let Some(raw) = c.sim_acts.as_deref() {
+                for a in raw.split(',').map(str::trim) {
+                    if !spec.acts.iter().any(|d| d.name == a) {
+                        return fail(
+                            "wt02",
+                            "sim_acts",
+                            format!("act `{a}` is not declared in spec.acts"),
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

@@ -668,6 +668,9 @@ pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available
     if let Some(c) = job.wt02.as_mut() {
         if !available.simulator {
             c.sim = None;
+            c.sim_acts = None;
+        } else if c.sim != Some(true) {
+            c.sim_acts = None;
         }
         if !available.muon {
             c.optimizer = None;
@@ -1003,6 +1006,7 @@ pub fn refresh_base(
     if !simulator_available {
         if let Some(c) = base.wt02.as_mut() {
             c.sim = None;
+            c.sim_acts = None;
         }
     }
     base

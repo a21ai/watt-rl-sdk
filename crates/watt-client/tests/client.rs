@@ -367,6 +367,7 @@ mod cli {
                     hi: 3.0,
                 }],
                 kind: None,
+                acts: Vec::new(),
             }),
             // Generous: the test binary is a debug build.
             latency_us: Some(1_000_000),

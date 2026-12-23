@@ -353,6 +353,15 @@ impl<'a, E> Project<'a, E> {
         });
         self
     }
+    /// Declare the ordered `Act` head names trained jointly by multi-head simulator PPO
+    /// (`--sim-acts`). Chain after [`Self::simulator`] or [`Self::simulator_at`].
+    #[must_use]
+    pub fn simulator_acts(mut self, acts: &[&str]) -> Self {
+        if let Some(sim) = self.simulator.as_mut() {
+            sim.acts = acts.iter().map(|s| (*s).to_string()).collect();
+        }
+        self
+    }
     #[must_use]
     pub fn latency_ms(mut self, ms: u32) -> Self {
         self.latency_us = Some(ms.saturating_mul(1000));

@@ -1690,6 +1690,7 @@ mod plan {
             reward_terms: vec!["r".into()],
             curriculum: vec![],
             kind: None,
+            acts: Vec::new(),
         });
         // A mingru base: the sim arm is the base with `--sim`, the off arm the base as it is.
         let planned = plan_with(&inc, &[], Some(&d), inputs);
@@ -1832,6 +1833,7 @@ mod plan {
             reward_terms: vec!["r".into()],
             curriculum: vec![],
             kind: None,
+            acts: Vec::new(),
         });
         job.validate_for(&spec).unwrap();
     }
@@ -4141,4 +4143,132 @@ fn critical_heads_zero_drift_and_distill_ft_owns_slot_zero() {
         },
     );
     assert!(after_tried.iter().all(|p| p.features != ranked[1].features));
+}
+
+#[test]
+fn simulator_acts_and_wt02_sim_acts_zero_drift_validation_and_cli() {
+    use crate::meta::{pack, plan_with, PlanInputs};
+    use crate::spec::{ActDef, ProjectSpec, Scope, SimulatorDef};
+    use crate::TrainJobSpec;
+
+    // 1. SimulatorDef.acts omitted when empty (0 schema_hash & version_id drift), validated when set.
+    let mut sp = crate::spec::tests::asg_spec();
+    sp.acts.push(ActDef {
+        name: "follow_up".into(),
+        kind: "Outbound".into(),
+        field: "channel".into(),
+        choices: vec!["Sms".into(), "Call".into()],
+        factors: Vec::new(),
+        reward: "occurs(JobBooked).within(1d)".into(),
+        scope: Scope::Entity,
+        propensity: None,
+        critical: None,
+    });
+    sp.simulator = Some(SimulatorDef {
+        name: "asg-sim".into(),
+        ..SimulatorDef::default()
+    });
+    sp.validate().unwrap();
+    let v_empty = sp.version_id();
+    let sh_empty = sp.events.schema_hash.clone();
+    assert!(!sp.to_json().contains("\"acts\":[]"));
+
+    let mut sp_multi = sp.clone();
+    sp_multi.simulator = Some(
+        SimulatorDef {
+            name: "asg-sim".into(),
+            ..SimulatorDef::default()
+        }
+        .acts(&["missed_call_reply", "follow_up"]),
+    );
+    sp_multi.validate().unwrap();
+    let rt = ProjectSpec::from_json(&sp_multi.to_json()).unwrap();
+    assert_eq!(rt.events.schema_hash, sh_empty);
+    assert_eq!(
+        rt.simulator.as_ref().unwrap().acts,
+        vec!["missed_call_reply".to_string(), "follow_up".to_string()]
+    );
+    assert_ne!(rt.version_id(), v_empty);
+
+    // Unknown or duplicate act names in SimulatorDef.acts fail validation.
+    let mut bad_unk = sp_multi.clone();
+    bad_unk.simulator.as_mut().unwrap().acts = vec!["missed_call_reply".into(), "nope".into()];
+    assert!(bad_unk.validate().is_err());
+    let mut bad_dup = sp_multi.clone();
+    bad_dup.simulator.as_mut().unwrap().acts =
+        vec!["missed_call_reply".into(), "missed_call_reply".into()];
+    assert!(bad_dup.validate().is_err());
+
+    // 2. Wt02TrainConfig.sim_acts emits --sim-acts, validates tokens & spec membership, packs cleanly.
+    let mut job = TrainJobSpec::wt02_default("asg");
+    {
+        let w = job.wt02.as_mut().unwrap();
+        w.sim = Some(true);
+        w.sim_acts = Some("missed_call_reply,follow_up".into());
+    }
+    job.validate_for(&sp_multi).unwrap();
+    let cli = job.to_cli_args().unwrap();
+    assert!(cli
+        .windows(2)
+        .any(|w| w == ["--sim-acts", "missed_call_reply,follow_up"]));
+    let rt_job = TrainJobSpec::from_json(&job.to_json()).unwrap();
+    assert_eq!(
+        rt_job.wt02.as_ref().unwrap().sim_acts.as_deref(),
+        Some("missed_call_reply,follow_up")
+    );
+
+    // Reject malformed / duplicate / undeclared sim_acts.
+    for bad in [
+        "",
+        "missed_call_reply,",
+        "missed_call_reply,missed_call_reply",
+        "missed_call_reply,bad space",
+    ] {
+        let mut bj = job.clone();
+        bj.wt02.as_mut().unwrap().sim_acts = Some(bad.into());
+        assert!(bj.validate().is_err(), "sim_acts=`{bad}` must fail");
+    }
+    let mut bj_unk = job.clone();
+    bj_unk.wt02.as_mut().unwrap().sim_acts = Some("missed_call_reply,ghost".into());
+    assert!(bj_unk.validate_for(&sp_multi).is_err());
+
+    // Planner preserves sim_acts on sim=true candidates and strips it when sim=false or unavailable.
+    let d = plan::dataset();
+    let mut base = crate::meta::base_job(&d, None);
+    base.wt02.as_mut().unwrap().sim = Some(true);
+    base.wt02.as_mut().unwrap().sim_acts = Some("missed_call_reply,follow_up".into());
+    let planned = plan_with(
+        &base,
+        &[],
+        Some(&d),
+        PlanInputs {
+            simulator_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let sim_on = planned
+        .iter()
+        .find(|p| p.job.wt02.as_ref().unwrap().sim == Some(true))
+        .expect("sim_on");
+    let sim_off = planned
+        .iter()
+        .find(|p| p.job.wt02.as_ref().unwrap().sim.is_none())
+        .expect("sim_off");
+    assert_eq!(
+        sim_on.job.wt02.as_ref().unwrap().sim_acts.as_deref(),
+        Some("missed_call_reply,follow_up")
+    );
+    assert_eq!(sim_off.job.wt02.as_ref().unwrap().sim_acts, None);
+    let packed = pack(&[sim_on, sim_off]).expect("pack sim_on + sim_off");
+    let exp = packed.candidate_jobs();
+    assert_eq!(
+        exp[0].wt02.as_ref().unwrap().sim_acts.as_deref(),
+        Some("missed_call_reply,follow_up")
+    );
+    assert_eq!(exp[1].wt02.as_ref().unwrap().sim_acts, None);
+
+    let no_sim = plan_with(&base, &[], Some(&d), PlanInputs::default());
+    assert!(no_sim
+        .iter()
+        .all(|p| p.job.wt02.as_ref().unwrap().sim_acts.is_none()));
 }
