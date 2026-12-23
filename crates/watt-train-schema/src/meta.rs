@@ -1088,6 +1088,8 @@ pub fn plan_with(
                 .unwrap_or(f64::NEG_INFINITY);
         }
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    } else {
+        promote_untried_frontiers(&mut ranked, &entries, &feats, &inputs);
     }
     let root = root_name(&base.name);
     ranked
@@ -1108,6 +1110,72 @@ pub fn plan_with(
             })
         })
         .collect()
+}
+
+/// Guarantee untried frontier toggles (`JEPA`, `Muon` when `muon_available`, and `sim=true` when
+/// `simulator_available`) land in slots `1..=4` (right after `#0`) with score lifted to `#0`'s
+/// floor whenever the current dataset has zero tried runs for that frontier, so standard 8–9
+/// candidate sweeps always test them instead of burying them at `#18/23`.
+fn promote_untried_frontiers(
+    ranked: &mut Vec<CandidateScore>,
+    entries: &[(TrainJobSpec, ConfigFeatures, Option<Feature>)],
+    base: &ConfigFeatures,
+    inputs: &PlanInputs<'_>,
+) {
+    if ranked.len() <= 1 {
+        return;
+    }
+    let has_jepa = |f: &ConfigFeatures| f.jepa_weight.is_some_and(|w| w > 0.0);
+    let has_muon = |f: &ConfigFeatures| {
+        f.optimizer
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("muon"))
+    };
+    let untried_jepa = !has_jepa(base) && !inputs.tried_on_dataset.iter().any(has_jepa);
+    let untried_muon =
+        inputs.muon_available && !has_muon(base) && !inputs.tried_on_dataset.iter().any(has_muon);
+    let untried_sim =
+        inputs.simulator_available && !base.sim && !inputs.tried_on_dataset.iter().any(|f| f.sim);
+
+    type FrontierMatch = fn(&ConfigFeatures, Option<Feature>) -> bool;
+    let s_top = ranked[0].score;
+    let mut next_slot = 1usize;
+    let checks: [(bool, FrontierMatch); 3] = [
+        (untried_jepa, |f, tag| {
+            tag == Some(Feature::Jepa) && f.jepa_weight.is_some_and(|w| w > 0.0)
+        }),
+        (untried_muon, |f, tag| {
+            tag == Some(Feature::Muon)
+                && f.optimizer
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case("muon"))
+        }),
+        (untried_sim, |f, _| f.sim),
+    ];
+    for (needed, matches) in checks {
+        if !needed || next_slot >= ranked.len() || next_slot > 4 {
+            continue;
+        }
+        let pos = ranked.iter().position(|s| {
+            usize::try_from(s.index)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .is_some_and(|(_, f, tag)| matches(f, *tag))
+        });
+        let Some(pos) = pos else {
+            continue;
+        };
+        if pos == 0 {
+            continue;
+        }
+        let mut item = ranked.remove(pos);
+        if s_top.is_finite() && item.score < s_top {
+            item.score = s_top;
+        }
+        let dst = next_slot.min(ranked.len());
+        ranked.insert(dst, item);
+        next_slot += 1;
+    }
 }
 
 #[must_use]

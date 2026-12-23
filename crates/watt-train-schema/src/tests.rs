@@ -3645,3 +3645,173 @@ fn muon_champion_inherits_across_all_children_and_packs_with_adamw_control() {
         .filter(|p| p.job.wt02.as_ref().unwrap().optimizer.is_some())
         .all(|p| p.job.wt02.as_ref().unwrap().optimizer.as_deref() == Some("muon")));
 }
+
+#[test]
+fn untried_frontier_toggles_are_promoted_into_top_k_until_tried_on_dataset() {
+    use crate::meta::{
+        features_from_job, plan_with, select_logged, ExperimentOutcome, Feature, PlanInputs,
+        SweepBudget,
+    };
+
+    let mut ds = plan::dataset();
+    ds.n_records = 5_000_000;
+    let mut base = crate::meta::base_job(&ds, Some(5_000));
+    {
+        let w = base.wt02.as_mut().unwrap();
+        w.hidden = Some(352);
+        w.layers = Some(4);
+        w.epochs = Some(8);
+        w.lr = Some(9e-4);
+        w.batch_size = Some(128);
+        w.moe_experts = None;
+        w.moe_top_k = None;
+    }
+
+    // Build skewed history where fast non-JEPA/non-Muon/non-sim runs win with high Elo/min
+    // and slower runs at base dims lose, which would otherwise bury JEPA/Muon/sim deep in the plan.
+    let mut fast_win = features_from_job(&base, Some(ds.n_records));
+    fast_win.epochs = Some(4);
+    fast_win.hidden = Some(256);
+    let mut base_lose = features_from_job(&base, Some(ds.n_records));
+    base_lose.epochs = Some(12);
+    let mut history = Vec::new();
+    for i in 0..16 {
+        history.push(ExperimentOutcome {
+            run_id: format!("fast-{i}"),
+            features: fast_win.clone(),
+            beat: true,
+            elo_delta: 60.0,
+            gpu_minutes: 2.0,
+        });
+        history.push(ExperimentOutcome {
+            run_id: format!("slow-{i}"),
+            features: base_lose.clone(),
+            beat: false,
+            elo_delta: 0.0,
+            gpu_minutes: 20.0,
+        });
+    }
+
+    // 1. Zero tried runs on current dataset: untried JEPA, Muon, and sim=true MUST land in 1..=4
+    //    right after #0 (GP winner preserved, monotonic scores preserved).
+    let planned = plan_with(
+        &base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            muon_available: true,
+            simulator_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    assert!(planned.len() >= 15);
+    assert!(planned
+        .windows(2)
+        .all(|w| w[0].score.score >= w[1].score.score));
+    assert!(
+        !planned[0].features.sim
+            && planned[0].features.jepa_weight.is_none()
+            && planned[0].features.optimizer.is_none(),
+        "GP #0 winner must stay pinned at slot 0"
+    );
+    let jepa_pos = planned
+        .iter()
+        .position(|p| {
+            Feature::of(&p.job) == Some(Feature::Jepa)
+                && p.features.jepa_weight.is_some_and(|w| w > 0.0)
+        })
+        .expect("JEPA candidate present");
+    let muon_pos = planned
+        .iter()
+        .position(|p| {
+            Feature::of(&p.job) == Some(Feature::Muon)
+                && p.features.optimizer.as_deref() == Some("muon")
+        })
+        .expect("Muon candidate present");
+    let sim_pos = planned
+        .iter()
+        .position(|p| p.features.sim)
+        .expect("sim=true candidate present");
+    assert!((1..=4).contains(&jepa_pos), "JEPA buried at #{jepa_pos}");
+    assert!((1..=4).contains(&muon_pos), "Muon buried at #{muon_pos}");
+    assert!((1..=4).contains(&sim_pos), "sim buried at #{sim_pos}");
+
+    // Standard 8-candidate sweep selects all 3 untried frontiers.
+    let picked = select_logged(
+        &planned,
+        SweepBudget {
+            max_jobs: 8,
+            seed: 7,
+        },
+    );
+    assert!(picked
+        .iter()
+        .any(|p| p.features.jepa_weight.is_some_and(|w| w > 0.0)));
+    assert!(picked
+        .iter()
+        .any(|p| p.features.optimizer.as_deref() == Some("muon")));
+    assert!(picked.iter().any(|p| p.features.sim));
+
+    // 2. Once ANY JEPA run is in `tried_on_dataset`, JEPA is no longer force-promoted, while
+    //    untried Muon and sim=true still stay in slots 1..=4.
+    let mut tried_jepa = fast_win.clone();
+    tried_jepa.jepa_weight = Some(0.1);
+    let tried = [tried_jepa];
+    let after_jepa = plan_with(
+        &base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            tried_on_dataset: &tried,
+            muon_available: true,
+            simulator_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let jepa_after = after_jepa
+        .iter()
+        .position(|p| Feature::of(&p.job) == Some(Feature::Jepa))
+        .expect("JEPA still planned");
+    let muon_after = after_jepa
+        .iter()
+        .position(|p| Feature::of(&p.job) == Some(Feature::Muon))
+        .expect("Muon still planned");
+    let sim_after = after_jepa
+        .iter()
+        .position(|p| p.features.sim)
+        .expect("sim still planned");
+    assert!(
+        jepa_after > 4 || after_jepa[jepa_after].score.score < after_jepa[0].score.score,
+        "tried JEPA should fall back to GP scoring (pos={jepa_after})"
+    );
+    assert!((1..=4).contains(&muon_after));
+    assert!((1..=4).contains(&sim_after));
+
+    // 3. When `base` already uses Muon + JEPA + sim, toggle-off controls are NOT force-promoted.
+    let mut frontier_base = base.clone();
+    {
+        let w = frontier_base.wt02.as_mut().unwrap();
+        w.optimizer = Some("muon".into());
+        w.jepa_weight = Some(0.1);
+        w.sim = Some(true);
+        w.attn_every = None;
+        w.attn_window = None;
+    }
+    let from_frontier = plan_with(
+        &frontier_base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            muon_available: true,
+            simulator_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    assert!(from_frontier
+        .windows(2)
+        .all(|w| w[0].score.score >= w[1].score.score));
+    assert!(
+        from_frontier[1].features.optimizer.as_deref() == Some("muon")
+            || from_frontier[1].score.score < from_frontier[0].score.score
+    );
+}
