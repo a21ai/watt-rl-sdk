@@ -412,6 +412,9 @@ impl CompiledQuery {
                 (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
             }
         };
+        if !complete {
+            return None;
+        }
         let window = future
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(x)))
@@ -434,15 +437,12 @@ impl CompiledQuery {
                         hit = true;
                     }
                 }
-                complete.then_some(f32::from(u8::from(hit)))
+                Some(f32::from(u8::from(hit)))
             }
             CompiledMeasure::Occurs {
                 pattern,
                 count: true,
             } => {
-                if !complete {
-                    return None;
-                }
                 let n = window.filter(|x| pattern.matches(x)).count();
                 Some(n as f32)
             }
@@ -452,9 +452,6 @@ impl CompiledQuery {
                 on,
                 preds,
             } => {
-                if !complete {
-                    return None;
-                }
                 let field = (*field)?;
                 let (mut n, mut acc, mut last, mut mx, mut mn) =
                     (0usize, 0.0f64, None, f64::NEG_INFINITY, f64::INFINITY);
@@ -624,21 +621,15 @@ impl CompiledQuery {
 
     #[inline]
     fn finish_acc(&self, a: WinAcc, complete: bool) -> Option<f32> {
+        if !complete {
+            return None;
+        }
         match &self.measure {
             CompiledMeasure::Occurs { count: false, .. } => {
-                if a.vetoed {
-                    Some(0.0)
-                } else if a.hit && self.unless.is_none() {
-                    Some(1.0)
-                } else {
-                    complete.then_some(f32::from(u8::from(a.hit)))
-                }
+                Some(if a.vetoed || !a.hit { 0.0 } else { 1.0 })
             }
-            CompiledMeasure::Occurs { count: true, .. } => complete.then_some(a.n as f32),
+            CompiledMeasure::Occurs { count: true, .. } => Some(a.n as f32),
             CompiledMeasure::Value { agg, .. } => {
-                if !complete {
-                    return None;
-                }
                 let r = match agg {
                     Agg::Sum => a.sum,
                     Agg::Mean if a.n > 0 => a.sum / a.n as f64,
@@ -2762,6 +2753,101 @@ mod tests {
                     }
                     (a, b) => panic!("head {} row {i}: fast={a:?} naive={b:?}", o.name),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn right_censoring_masks_occurrences_in_incomplete_trailing_horizon() {
+        let mut sp = asg_spec();
+        sp.outcomes = vec![
+            crate::spec::OutcomeDef {
+                name: "occ_within".into(),
+                query: "occurs(Reply).within(100ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "occ_unless".into(),
+                query: "occurs(Reply).within(100ms).unless(Outbound.where(channel==Call))".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+            crate::spec::OutcomeDef {
+                name: "occ_between".into(),
+                query: "occurs(Reply).between(20ms,80ms)".into(),
+                quantiles: vec![],
+                live: None,
+                scope: None,
+            },
+        ];
+        let compiled = sp.compile().unwrap();
+        let schema = &sp.events;
+        let kind_of = |name: &str| schema.kinds.iter().position(|k| k == name).expect(name) as u16;
+        let (k_in, k_out, k_rep) = (kind_of("Inbound"), kind_of("Outbound"), kind_of("Reply"));
+        let feats = [1.0f32, 0.0, 0.0];
+        let call_feats = [0.0f32, 1.0, 0.0];
+        // Complete trigger at ts=0 (horizon ends at 100 <= tape_end=150), followed by a Reply at 40.
+        // Trailing trigger at ts=100 (horizon ends at 200 > tape_end=150), with BOTH a Reply at 130
+        // and a vetoing Call at 140 strictly before tape_end=150.
+        let events = vec![
+            SlotEvent {
+                schema,
+                kind: k_in,
+                ts_ms: 0,
+                features: &feats,
+            },
+            SlotEvent {
+                schema,
+                kind: k_rep,
+                ts_ms: 40,
+                features: &feats,
+            },
+            SlotEvent {
+                schema,
+                kind: k_in,
+                ts_ms: 100,
+                features: &feats,
+            },
+            SlotEvent {
+                schema,
+                kind: k_rep,
+                ts_ms: 130,
+                features: &feats,
+            },
+            SlotEvent {
+                schema,
+                kind: k_out,
+                ts_ms: 140,
+                features: &call_feats,
+            },
+        ];
+        let tape_end = 150;
+        let fast = compiled.labels(&events, tape_end);
+        // Row 0 (complete window): all 3 heads label cleanly as Some(1.0).
+        for (h, o) in sp.outcomes.iter().enumerate() {
+            let HeadLabels::Outcome(got) = &fast[h] else {
+                panic!("outcome");
+            };
+            assert_eq!(got[0], Some(1.0), "complete row 0 for {}", o.name);
+            // Row 2 (ts_trigger=100 < ts_match=130 <= tape_end=150 < ts_trigger+100=200):
+            // MUST be None (censored), NEVER Some(1.0) or Some(0.0)!
+            assert_eq!(
+                got[2], None,
+                "incomplete trailing horizon row 2 for {} must be censored",
+                o.name
+            );
+            // Verify naive Query::label_at matches CompiledQuery::eval_stream bit-for-bit.
+            let naive = Query::parse(&o.query).unwrap();
+            for i in 0..events.len() {
+                assert_eq!(
+                    got[i],
+                    naive.label_at(&events[i], &events[i + 1..], tape_end),
+                    "fast vs naive mismatch on {} row {i}",
+                    o.name
+                );
             }
         }
     }

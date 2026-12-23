@@ -520,6 +520,9 @@ impl Query {
                 (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
             }
         };
+        if !complete {
+            return None;
+        }
         let window = future
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(*x)))
@@ -542,14 +545,14 @@ impl Query {
                         hit = true;
                     }
                 }
-                complete.then_some(f32::from(u8::from(hit)))
+                Some(f32::from(u8::from(hit)))
             }
             Measure::Occurs {
                 pattern,
                 count: true,
             } => {
                 let n = window.filter(|x| pattern.matches(*x)).count();
-                complete.then_some(n as f32)
+                Some(n as f32)
             }
             Measure::Value {
                 field,
@@ -557,9 +560,6 @@ impl Query {
                 on,
                 preds,
             } => {
-                if !complete {
-                    return None;
-                }
                 let (mut n, mut acc, mut last, mut mx, mut mn) =
                     (0usize, 0.0f64, None, f64::NEG_INFINITY, f64::INFINITY);
                 for v in window
@@ -675,9 +675,17 @@ mod tests {
         ];
         let l = labels("occurs(JobBooked).within(7d).at(Inbound)", &ev, 10 * D);
         assert_eq!(l, vec![Some(1.0), None, Some(0.0), None]);
-        // Already decided even when the window is incomplete.
+        // Right-censoring guard: incomplete windows (`tape_end_ms < t + horizon`) MUST always
+        // return `None`, even when a positive occurrence or `.unless(...)` veto happens before
+        // `tape_end_ms`; otherwise trailing rows leak P(Y=1|observed)=100% (or 0%).
         let l = labels("occurs(JobBooked).within(7d)", &ev[..2], 0);
-        assert_eq!(l[0], Some(1.0));
+        assert_eq!(l[0], None);
+        let l_unless = labels(
+            "occurs(JobBooked).within(7d).unless(Declined)",
+            &[e("Inbound", 0), e("Declined", H)],
+            D,
+        );
+        assert_eq!(l_unless[0], None);
     }
 
     #[test]

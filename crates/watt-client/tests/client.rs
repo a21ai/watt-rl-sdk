@@ -480,8 +480,8 @@ mod cli {
         assert_eq!(get(alert, "type"), &Value::Str("bool".into()));
         let labelled = n(get(alert, "labelled"));
         assert_eq!(
-            labelled, 160.0,
-            "every Inbound row (a booking always follows)"
+            labelled, 104.0,
+            "complete-window Inbound rows (trailing 7d horizon rows are unconditionally right-censored)"
         );
         assert!(n(get(alert, "positives")) > 0.0);
         let reply = &heads[1];
@@ -491,7 +491,7 @@ mod cli {
             n(get(choices, "Sms")) + n(get(choices, "Call")),
             n(get(reply, "labelled"))
         );
-        assert_eq!(n(get(reply, "labelled")), 80.0);
+        assert_eq!(n(get(reply, "labelled")), 76.0);
         // Text form: a per-head table.
         let (ok, text, _) = cli(&["relabel", "--tape", &tape, "--spec", &spec], &[]);
         assert!(ok);
