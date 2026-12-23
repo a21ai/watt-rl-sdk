@@ -12,6 +12,7 @@ use watt_rl_sdk::meta_rank::{meta_scores, records, Proposer};
 const SIM: Available = Available {
     simulator: true,
     muon: false,
+    refs: false,
 };
 use watt_rl_sdk::planner::{self as meta, PlanInputs, SweepBudget};
 use watt_rl_sdk::rng::Rng;

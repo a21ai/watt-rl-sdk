@@ -164,6 +164,8 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     diloco_workers: SkipZero, None;
     optimizer: Skip, Some("--optimizer");
     muon_lr: SkipZero, Some("--muon-lr");
+    no_ref_slots: Skip, Some("--no-ref-slots");
+    ref_dropout: SkipZero, Some("--ref-dropout");
     arch: Skip, Some("--arch");
     deltanet_heads: Skip, Some("--deltanet-heads");
     moe_experts: SkipZero, Some("--moe-experts");
@@ -652,6 +654,11 @@ impl TrainJobSpec {
                     if let Some(lr) = c.muon_lr {
                         if !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
                             return fail("wt02", "muon_lr", "must be finite in (0.0, 1.0]");
+                        }
+                    }
+                    if let Some(d) = c.ref_dropout {
+                        if !(d.is_finite() && (0.0..=0.9).contains(&d)) {
+                            return fail("wt02", "ref_dropout", "must be finite in 0.0..=0.9");
                         }
                     }
                     check_arch("wt02", Wt02TrainConfig::BACKBONES, c.arch.as_deref(), |a| {

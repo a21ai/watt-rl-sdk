@@ -1486,6 +1486,7 @@ mod plan {
             PlanInputs {
                 teacher_checkpoint: Some(ckpt),
                 muon_available: true,
+                refs_available: true,
                 ..PlanInputs::default()
             },
         );
@@ -3814,4 +3815,171 @@ fn untried_frontier_toggles_are_promoted_into_top_k_until_tried_on_dataset() {
         from_frontier[1].features.optimizer.as_deref() == Some("muon")
             || from_frontier[1].score.score < from_frontier[0].score.score
     );
+}
+
+#[test]
+fn refs_feature_and_ref_dropout_wire_validation_and_top_k_ab() {
+    use crate::meta::{features_from_job, pack, plan_with, ExperimentOutcome, Feature, PlanInputs};
+
+    // 1. Wire roundtrip, CLI flags, and validation for `no_ref_slots` + `ref_dropout`.
+    let mut job = TrainJobSpec::wt02_default("p");
+    {
+        let w = job.wt02.as_mut().unwrap();
+        w.no_ref_slots = Some(true);
+        w.ref_dropout = Some(0.25);
+    }
+    let json = job.to_json();
+    assert!(json.contains("\"no_ref_slots\":true"), "{json}");
+    assert!(json.contains("\"ref_dropout\":0.25"), "{json}");
+    assert_eq!(TrainJobSpec::from_json(&json).unwrap(), job);
+    let cli = job.to_cli_args().unwrap();
+    assert!(cli.iter().any(|a| a == "--no-ref-slots"), "{cli:?}");
+    let idx = cli
+        .iter()
+        .position(|a| a == "--ref-dropout")
+        .expect("--ref-dropout emitted");
+    assert_eq!(cli[idx + 1], "0.25");
+
+    // `ref_dropout` must be finite in 0.0..=0.9; `None` / `0.0` omitted.
+    for bad in [-0.1_f32, 0.91, 1.0, f32::NAN, f32::INFINITY] {
+        let mut bad_job = job.clone();
+        bad_job.wt02.as_mut().unwrap().ref_dropout = Some(bad);
+        assert!(bad_job.validate().is_err(), "ref_dropout={bad} must fail");
+    }
+    let mut off = TrainJobSpec::wt02_default("p");
+    off.wt02.as_mut().unwrap().no_ref_slots = Some(false);
+    off.wt02.as_mut().unwrap().ref_dropout = Some(0.0);
+    let off_json = off.to_json();
+    assert!(!off_json.contains("no_ref_slots"), "{off_json}");
+    assert!(!off_json.contains("ref_dropout"), "{off_json}");
+    let off_cli = off.to_cli_args().unwrap();
+    assert!(!off_cli
+        .iter()
+        .any(|a| a == "--no-ref-slots" || a == "--ref-dropout"));
+
+    // 2. Non-ref gate (`refs_available: false`): strips `no_ref_slots` & `ref_dropout`, never plans Feature::Refs.
+    let gated_off = plan_with(&job, &[], None, PlanInputs::default());
+    assert!(
+        gated_off.iter().all(|p| {
+            let w = p.job.wt02.as_ref().unwrap();
+            Feature::of(&p.job) != Some(Feature::Refs)
+                && w.no_ref_slots.is_none()
+                && w.ref_dropout.is_none()
+        }),
+        "refs_available=false must strip no_ref_slots/ref_dropout and omit Feature::Refs"
+    );
+
+    // 3. `refs_available: true` with `refs: on` base carrying `ref_dropout: 0.2`:
+    //    - All non-toggle children inherit `ref_dropout: 0.2` and `no_ref_slots: None`.
+    //    - Feature::Refs toggle flips to `no_ref_slots: Some(true)` (and clears `ref_dropout`).
+    //    - Untried Feature::Refs is promoted into top-K slots 1..=4 even under skewed history.
+    let mut ds = plan::dataset();
+    ds.n_records = 2_000_000;
+    let mut refs_on_base = crate::meta::base_job(&ds, Some(5_000));
+    {
+        let w = refs_on_base.wt02.as_mut().unwrap();
+        w.hidden = Some(352);
+        w.layers = Some(4);
+        w.epochs = Some(8);
+        w.lr = Some(9e-4);
+        w.batch_size = Some(128);
+        w.moe_experts = None;
+        w.moe_top_k = None;
+        w.ref_dropout = Some(0.2);
+    }
+    let mut fast_win = features_from_job(&refs_on_base, Some(ds.n_records));
+    fast_win.epochs = Some(4);
+    fast_win.hidden = Some(256);
+    let mut slow_lose = features_from_job(&refs_on_base, Some(ds.n_records));
+    slow_lose.epochs = Some(12);
+    let mut history = Vec::new();
+    for i in 0..12 {
+        history.push(ExperimentOutcome {
+            run_id: format!("rf-fast-{i}"),
+            features: fast_win.clone(),
+            beat: true,
+            elo_delta: 50.0,
+            gpu_minutes: 2.0,
+        });
+        history.push(ExperimentOutcome {
+            run_id: format!("rf-slow-{i}"),
+            features: slow_lose.clone(),
+            beat: false,
+            elo_delta: 0.0,
+            gpu_minutes: 20.0,
+        });
+    }
+    let planned = plan_with(
+        &refs_on_base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            muon_available: true,
+            simulator_available: true,
+            refs_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let refs_pos = planned
+        .iter()
+        .position(|p| Feature::of(&p.job) == Some(Feature::Refs))
+        .expect("Feature::Refs planned when refs_available=true");
+    assert!(
+        (1..=4).contains(&refs_pos),
+        "untried Feature::Refs must land in slots 1..=4 (got #{refs_pos})"
+    );
+    let refs_off_cand = &planned[refs_pos];
+    assert_eq!(
+        refs_off_cand.job.wt02.as_ref().unwrap().no_ref_slots,
+        Some(true)
+    );
+    assert_eq!(refs_off_cand.job.wt02.as_ref().unwrap().ref_dropout, None);
+    assert!(refs_off_cand.job.name.ends_with("-refs"));
+    assert!(planned
+        .iter()
+        .filter(|p| Feature::of(&p.job) != Some(Feature::Refs))
+        .all(|p| {
+            let w = p.job.wt02.as_ref().unwrap();
+            w.no_ref_slots.is_none() && w.ref_dropout == Some(0.2)
+        }));
+
+    // Packing `refs: on` + `refs: off` candidates round-trips `no_ref_slots` & `ref_dropout` cleanly.
+    let c0 = planned
+        .iter()
+        .find(|p| p.job.name.ends_with("-c0"))
+        .expect("c0 present");
+    let packed = pack(&[c0, refs_off_cand]).expect("pack refs:on + refs:off");
+    let rt = TrainJobSpec::from_json(&packed.to_json()).unwrap();
+    let expanded = rt.candidate_jobs();
+    assert_eq!(expanded[0].wt02.as_ref().unwrap().no_ref_slots, None);
+    assert_eq!(expanded[0].wt02.as_ref().unwrap().ref_dropout, Some(0.2));
+    assert_eq!(expanded[1].wt02.as_ref().unwrap().no_ref_slots, Some(true));
+    assert_eq!(expanded[1].wt02.as_ref().unwrap().ref_dropout, None);
+
+    // 4. Reverse direction: when a `refs: off` champion won, children inherit `no_ref_slots: true`
+    //    and Feature::Refs toggles back to `refs: on` (`no_ref_slots: None`) in slots 1..=4.
+    let mut refs_off_base = refs_on_base.clone();
+    refs_off_base.wt02.as_mut().unwrap().no_ref_slots = Some(true);
+    let from_off = plan_with(
+        &refs_off_base,
+        &history,
+        Some(&ds),
+        PlanInputs {
+            refs_available: true,
+            ..PlanInputs::default()
+        },
+    );
+    let on_pos = from_off
+        .iter()
+        .position(|p| Feature::of(&p.job) == Some(Feature::Refs))
+        .expect("refs:on toggle present");
+    assert!((1..=4).contains(&on_pos), "untried refs:on at #{on_pos}");
+    assert_eq!(
+        from_off[on_pos].job.wt02.as_ref().unwrap().no_ref_slots,
+        None
+    );
+    assert!(from_off
+        .iter()
+        .filter(|p| Feature::of(&p.job) != Some(Feature::Refs))
+        .all(|p| p.job.wt02.as_ref().unwrap().no_ref_slots == Some(true)));
 }

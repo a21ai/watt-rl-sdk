@@ -10,6 +10,7 @@ use watt_rl_sdk::meta_rank::Available;
 const SIM: Available = Available {
     simulator: true,
     muon: false,
+    refs: false,
 };
 
 #[test]

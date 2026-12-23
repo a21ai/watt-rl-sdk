@@ -68,6 +68,8 @@ pub struct Wt02TrainConfig {
     pub diloco_workers: Option<u32>,
     pub optimizer: Option<String>,
     pub muon_lr: Option<f32>,
+    pub no_ref_slots: Option<bool>,
+    pub ref_dropout: Option<f32>,
     pub init_from: Option<String>,
     pub out: Option<String>,
     pub eval_out: Option<String>,
@@ -100,6 +102,8 @@ crate::field::wire_object! {
         diloco_workers: Option<u32>,
         optimizer: Option<String>,
         muon_lr: Option<f32>,
+        no_ref_slots: Option<bool>,
+        ref_dropout: Option<f32>,
     }
 }
 
@@ -194,7 +198,9 @@ knobs!(
     diloco_sync_every,
     diloco_workers,
     optimizer,
-    muon_lr
+    muon_lr,
+    no_ref_slots,
+    ref_dropout
 );
 
 impl Default for Wt02TrainConfig {

@@ -26,6 +26,8 @@ wire_object! {
         act_teacher: Option<bool>,
         jepa_weight: Option<f64>,
         optimizer: Option<String>,
+        no_ref_slots: Option<bool>,
+        ref_dropout: Option<f64>,
     }
 }
 
@@ -122,6 +124,12 @@ pub fn features_from_job(job: &TrainJobSpec, n_records: Option<u64>) -> ConfigFe
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("adamw"))
             .map(str::to_ascii_lowercase);
+        f.no_ref_slots = (c.no_ref_slots == Some(true)).then_some(true);
+        f.ref_dropout = if f.no_ref_slots == Some(true) {
+            None
+        } else {
+            c.ref_dropout.filter(|&d| d > 0.0).map(f64::from)
+        };
     } else if let Some(c) = &job.ppo_cabi {
         f.arch.clone_from(&c.arch);
         (f.hidden, f.layers, f.lr, f.loops, f.moe_experts) = (
@@ -222,7 +230,7 @@ fn lg(v: Option<f64>) -> Option<f64> {
     v.filter(|x| *x > 0.0).map(f64::log2)
 }
 
-fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
+fn vector(f: &ConfigFeatures) -> [Option<f64>; 16] {
     let flag = |b: bool| if b { 2.0 } else { 0.0 };
     [
         lg(f.hidden.map(f64::from)),
@@ -244,13 +252,14 @@ fn vector(f: &ConfigFeatures) -> [Option<f64>; 15] {
                 .as_deref()
                 .is_some_and(|o| o.eq_ignore_ascii_case("muon")),
         )),
+        Some(flag(f.no_ref_slots == Some(true))),
     ]
 }
 
 struct Point<'f> {
     mode: &'f str,
     arch: Option<&'f str>,
-    v: [Option<f64>; 15],
+    v: [Option<f64>; 16],
 }
 
 impl<'f> Point<'f> {
@@ -623,6 +632,12 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
         {
             c.muon_lr = None;
         }
+        c.no_ref_slots = (f.no_ref_slots == Some(true)).then_some(true);
+        c.ref_dropout = if c.no_ref_slots == Some(true) {
+            None
+        } else {
+            f.ref_dropout.filter(|&d| d > 0.0).map(|d| d as f32)
+        };
         c.deltanet_heads = f
             .hidden
             .map(|h| crate::recipe::heads_for(h as usize) as u32);
@@ -646,6 +661,7 @@ fn write_features(job: &mut TrainJobSpec, f: &ConfigFeatures) {
 pub struct Available {
     pub simulator: bool,
     pub muon: bool,
+    pub refs: bool,
 }
 
 pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available: Available) {
@@ -663,6 +679,17 @@ pub(crate) fn canonicalise(job: &mut TrainJobSpec, binding_arch: bool, available
                 c.muon_lr = None;
             } else {
                 c.optimizer = Some(opt.to_ascii_lowercase());
+            }
+        }
+        if !available.refs {
+            c.no_ref_slots = None;
+            c.ref_dropout = None;
+        } else {
+            if c.no_ref_slots == Some(false) {
+                c.no_ref_slots = None;
+            }
+            if c.no_ref_slots == Some(true) {
+                c.ref_dropout = None;
             }
         }
         c.enforce_constraints(binding_arch);
@@ -811,6 +838,15 @@ fn muon_toggle(f: &ConfigFeatures) -> ConfigFeatures {
     }
 }
 
+fn refs_toggle(f: &ConfigFeatures) -> ConfigFeatures {
+    let refs_off = f.no_ref_slots == Some(true);
+    ConfigFeatures {
+        no_ref_slots: if refs_off { None } else { Some(true) },
+        ref_dropout: if refs_off { f.ref_dropout } else { None },
+        ..f.clone()
+    }
+}
+
 wire_object! {
     /// One ranked candidate job.
     pub struct PlannedJob ("plan") {
@@ -828,15 +864,17 @@ pub enum Feature {
     Larger,
     Jepa,
     Muon,
+    Refs,
 }
 
 impl Feature {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Distill,
         Self::Moe,
         Self::Larger,
         Self::Jepa,
         Self::Muon,
+        Self::Refs,
     ];
 
     #[must_use]
@@ -847,6 +885,7 @@ impl Feature {
             Self::Larger => "larger",
             Self::Jepa => "jepa",
             Self::Muon => "muon",
+            Self::Refs => "refs",
         }
     }
 
@@ -884,6 +923,9 @@ pub struct PlanInputs<'a> {
     /// Enable `Feature::Muon` (`--optimizer muon`) A/B candidates when the deployed trainer
     /// capability stamp advertises `wt02.optimizer`. Defaults to `false` for pre-Muon trainers.
     pub muon_available: bool,
+    /// Enable `Feature::Refs` (`--no-ref-slots` A/B toggle) when the project spec declares
+    /// `ref_slots` and the trainer supports `--no-ref-slots` / `--ref-dropout`.
+    pub refs_available: bool,
 }
 
 impl PlanInputs<'_> {
@@ -892,6 +934,7 @@ impl PlanInputs<'_> {
         Available {
             simulator: self.simulator_available,
             muon: self.muon_available,
+            refs: self.refs_available,
         }
     }
 }
@@ -1013,6 +1056,9 @@ pub fn plan_with(
     }
     if inputs.muon_available {
         add(muon_toggle(&feats), Some(Feature::Muon));
+    }
+    if inputs.refs_available {
+        add(refs_toggle(&feats), Some(Feature::Refs));
     }
     let same_schema = match (inputs.teacher_schema_hash, dataset) {
         (Some(t), Some(d)) => {
@@ -1136,11 +1182,17 @@ fn promote_untried_frontiers(
         inputs.muon_available && !has_muon(base) && !inputs.tried_on_dataset.iter().any(has_muon);
     let untried_sim =
         inputs.simulator_available && !base.sim && !inputs.tried_on_dataset.iter().any(|f| f.sim);
+    let base_refs_off = base.no_ref_slots == Some(true);
+    let untried_refs = inputs.refs_available
+        && !inputs
+            .tried_on_dataset
+            .iter()
+            .any(|f| (f.no_ref_slots == Some(true)) != base_refs_off);
 
     type FrontierMatch = fn(&ConfigFeatures, Option<Feature>) -> bool;
     let s_top = ranked[0].score;
     let mut next_slot = 1usize;
-    let checks: [(bool, FrontierMatch); 3] = [
+    let checks: [(bool, FrontierMatch); 4] = [
         (untried_jepa, |f, tag| {
             tag == Some(Feature::Jepa) && f.jepa_weight.is_some_and(|w| w > 0.0)
         }),
@@ -1151,6 +1203,7 @@ fn promote_untried_frontiers(
                     .is_some_and(|o| o.eq_ignore_ascii_case("muon"))
         }),
         (untried_sim, |f, _| f.sim),
+        (untried_refs, |_, tag| tag == Some(Feature::Refs)),
     ];
     for (needed, matches) in checks {
         if !needed || next_slot >= ranked.len() || next_slot > 4 {
