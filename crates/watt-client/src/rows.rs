@@ -14,8 +14,9 @@ use watt_rl_sdk::MAX_REF_SLOTS;
 
 use crate::r2_store::map_parallel;
 use crate::tape_builder::{
-    choose_shard_ms, encode_wt02, scan_wt02_file, sparse_refs_of, visit_wt02_file, AppendStats,
-    DupeKey, ShardSummary, SplitBounds, TapeSink, DAY_MS, MAX_SHARD_BYTES, MAX_SHARD_RECORDS,
+    check_feature_values, choose_shard_ms, encode_wt02, scan_wt02_file, sparse_refs_of,
+    target_slot_mask, visit_wt02_file, AppendStats, DupeKey, ShardSummary, SplitBounds, TapeSink,
+    DAY_MS, MAX_SHARD_BYTES, MAX_SHARD_RECORDS,
 };
 use crate::{BuiltTape, DatasetManifest, Synced, WattConfig, WattControlClient};
 
@@ -160,7 +161,10 @@ fn build_wt02_inputs(
     spec.validate().map_err(|e| e.to_string())?;
     let expected_sh = u64::from_str_radix(&spec.events.schema_hash, 16)
         .map_err(|e| format!("invalid schema_hash `{}`: {e}", spec.events.schema_hash))?;
-    let mut scanned = map_parallel(files, "scan-wt02", |p| scan_wt02_file(p, expected_sh))?;
+    let target_mask = target_slot_mask(spec);
+    let mut scanned = map_parallel(files, "scan-wt02", |p| {
+        scan_wt02_file(p, expected_sh, &target_mask)
+    })?;
     scanned.retain(|s| s.summary.n_records > 0);
     if scanned.is_empty() {
         return Err("no events".into());
@@ -680,6 +684,7 @@ fn stream_jsonl_into_sink(
     };
     let (mut entities, mut n_dup, mut stats) = (HashSet::new(), 0u64, OverlayStats::default());
     let obs_dim = spec.events.obs_dim as usize;
+    let target_mask = target_slot_mask(spec);
     let mut run_part = |ov_src: &mut dyn FnMut(LineFn<'_>) -> Result<(), String>,
                         base_src: &mut dyn FnMut(LineFn<'_>) -> Result<(), String>|
      -> Result<(), String> {
@@ -704,6 +709,7 @@ fn stream_jsonl_into_sink(
             if !ev.global {
                 entities.insert(entity);
             }
+            check_feature_values(ev.features(), &target_mask, ev.ts_ms(), None)?;
             encode_wt02(sh, head, ev.features(), text, &ref_buf[..ref_n], &mut rec)?;
             meta.push((ev.ts_ms(), ev.global, rec_buf.len(), rec.len()));
             rec_buf.extend_from_slice(&rec);

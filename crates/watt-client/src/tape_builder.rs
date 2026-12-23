@@ -421,6 +421,7 @@ impl TapeSink {
 /// capped (`<= 64 MiB` / `<= 1M` rows), chronologically sharded `.wt02.zst` files with `O(1)` RAM.
 pub struct TapeSyncWriter {
     spec: ProjectSpec,
+    target_mask: Vec<bool>,
     schema_hash: u64,
     sink: TapeSink,
     slot: Vec<f32>,
@@ -467,8 +468,10 @@ impl TapeSyncWriter {
         let sink = TapeSink::open_zst(dir, shard_ms, max_bytes, max_recs, bounds)?;
         let obs_dim = spec.events.obs_dim as usize;
         let emb_dim = spec.events.emb_dim as usize;
+        let target_mask = target_slot_mask(spec);
         Ok(Self {
             spec: spec.clone(),
+            target_mask,
             schema_hash,
             sink,
             slot: vec![0.0f32; obs_dim],
@@ -492,6 +495,7 @@ impl TapeSyncWriter {
         self.last_ts = Some(ts);
         self.slot.fill(0.0);
         ev.encode(&mut self.slot);
+        check_feature_values(&self.slot, &self.target_mask, ts, None)?;
         let is_global = ev.global();
         let entity = if is_global { 0 } else { ev.entity() };
         if !is_global {
@@ -618,9 +622,55 @@ pub(crate) fn visit_wt02_file(
     Ok(())
 }
 
+/// Per-slot boolean mask marking `#[watt(target)]` (`target_only: true`) columns where `f32::NAN`
+/// is intentional missing-target masking (never fed to the model input). `Inf` is always invalid.
+pub(crate) fn target_slot_mask(spec: &ProjectSpec) -> Vec<bool> {
+    let mut mask = vec![false; spec.events.obs_dim as usize];
+    for f in &spec.events.fields {
+        if f.is_target() {
+            let start = f.slot as usize;
+            let end = start.saturating_add(f.width as usize).min(mask.len());
+            for m in &mut mask[start..end] {
+                *m = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Validate feature slots: reject `Inf`/`-Inf` on ALL slots, and reject `NaN` on model-input
+/// (`!target_only`) slots while permitting `NaN` on `target_only: true` slots.
+#[inline]
+pub(crate) fn check_feature_values(
+    features: &[f32],
+    target_mask: &[bool],
+    ts_ms: i64,
+    path: Option<&Path>,
+) -> Result<(), String> {
+    for (slot, &v) in features.iter().enumerate() {
+        let is_target = target_mask.get(slot).copied().unwrap_or(false);
+        if v.is_infinite() || (v.is_nan() && !is_target) {
+            return Err(match path {
+                Some(p) => format!(
+                    "integrity check failed: non-finite feature ({v}) at slot {slot} in {} at ts_ms={ts_ms}",
+                    p.display()
+                ),
+                None => format!(
+                    "non-finite feature value ({v}) at slot {slot} in record at ts_ms={ts_ms}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Scan a `.wt02` / `.wt02.zst` file in streaming mode, verifying `schema_hash` and collecting
 /// exact record count, timestamp bounds, sortedness, and unique entity set.
-pub(crate) fn scan_wt02_file(path: &Path, expected_sh: u64) -> Result<ScannedBinaryShard, String> {
+pub(crate) fn scan_wt02_file(
+    path: &Path,
+    expected_sh: u64,
+    target_mask: &[bool],
+) -> Result<ScannedBinaryShard, String> {
     let mut n_records = 0u64;
     let mut first_ts = i64::MAX;
     let mut last_ts = i64::MIN;
@@ -641,17 +691,7 @@ pub(crate) fn scan_wt02_file(path: &Path, expected_sh: u64) -> Result<ScannedBin
             feat_buf.resize(nf, 0.0);
         }
         rec.copy_features_into(&mut feat_buf[..nf]);
-        if let Some((slot, &v)) = feat_buf[..nf]
-            .iter()
-            .enumerate()
-            .find(|(_, v)| !v.is_finite())
-        {
-            return Err(format!(
-                "{}: non-finite feature value ({v}) at slot {slot} in record at ts_ms={}",
-                path.display(),
-                rec.ts_ms
-            ));
-        }
+        check_feature_values(&feat_buf[..nf], target_mask, rec.ts_ms, Some(path))?;
         if let Some(p) = prev_ts {
             if rec.ts_ms < p {
                 is_sorted = false;
@@ -698,7 +738,7 @@ pub(crate) fn encode_wt02(
     rec: &mut Vec<u8>,
 ) -> Result<(), String> {
     let (global, entity, group, kind, ts) = head;
-    if let Some((slot, &v)) = features.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    if let Some((slot, &v)) = features.iter().enumerate().find(|(_, v)| v.is_infinite()) {
         return Err(format!(
             "non-finite feature value ({v}) at slot {slot} in record at ts_ms={ts}"
         ));
@@ -832,6 +872,7 @@ impl BuiltTape {
         let (first, last) = (rows[order[0]].ts, rows[*order.last().unwrap()].ts);
         let sh = u64::from_str_radix(&spec.events.schema_hash, 16)
             .map_err(|e| format!("invalid schema_hash `{}`: {e}", spec.events.schema_hash))?;
+        let target_mask = target_slot_mask(&spec);
         let mut sink = TapeSink::open_with_bounds(dir, first, last, bounds)?;
         let mut rec = Vec::with_capacity(64 + obs_dim * 4 + emb_dim);
         for &i in &order {
@@ -839,10 +880,12 @@ impl BuiltTape {
             let eb =
                 (m.emb_at.1 > 0).then(|| (m.emb_scale, &emb[m.emb_at.0..m.emb_at.0 + m.emb_at.1]));
             let head = (m.global, m.entity, m.group, m.kind, m.ts);
+            let feats = &slots[i * obs_dim..(i + 1) * obs_dim];
+            check_feature_values(feats, &target_mask, m.ts, None)?;
             encode_wt02(
                 sh,
                 head,
-                &slots[i * obs_dim..(i + 1) * obs_dim],
+                feats,
                 eb,
                 &m.refs[..usize::from(m.refs_len)],
                 &mut rec,
@@ -1145,6 +1188,7 @@ impl BuiltTape {
             .max()
             .unwrap_or(self.last_ts_ms);
 
+        let target_mask = target_slot_mask(spec);
         let mut feat_buf = vec![0.0f32; spec.events.obs_dim as usize];
         let splits: [(u8, &[PathBuf]); 3] = [(0, &self.train), (1, &self.val), (2, &self.lockbox)];
         for (split_idx, paths) in splits {
@@ -1162,17 +1206,7 @@ impl BuiltTape {
                         feat_buf.resize(nf, 0.0);
                     }
                     rec.copy_features_into(&mut feat_buf[..nf]);
-                    if let Some((slot, &v)) = feat_buf[..nf]
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| !v.is_finite())
-                    {
-                        return Err(format!(
-                            "integrity check failed: non-finite feature ({v}) at slot {slot} in {} at ts_ms={}",
-                            path.display(),
-                            rec.ts_ms
-                        ));
-                    }
+                    check_feature_values(&feat_buf[..nf], &target_mask, rec.ts_ms, Some(path))?;
                     if !rec.is_global() {
                         non_global_records += 1;
                     }
@@ -1492,6 +1526,7 @@ pub(crate) fn verify_append_shards(
 ) -> Result<(), String> {
     let n_ref_slots = spec.events.ref_slots.len();
     let mut ref_tracker = (n_ref_slots > 0).then(|| RefLeakTracker::new(n_ref_slots));
+    let target_mask = target_slot_mask(spec);
     let mut feat_buf = vec![0.0f32; spec.events.obs_dim as usize];
     for s in shards {
         visit_wt02_file(&s.path, |_, rec| {
@@ -1500,17 +1535,7 @@ pub(crate) fn verify_append_shards(
                 feat_buf.resize(nf, 0.0);
             }
             rec.copy_features_into(&mut feat_buf[..nf]);
-            if let Some((slot, &v)) = feat_buf[..nf]
-                .iter()
-                .enumerate()
-                .find(|(_, v)| !v.is_finite())
-            {
-                return Err(format!(
-                    "integrity check failed: non-finite feature ({v}) at slot {slot} in {} at ts_ms={}",
-                    s.path.display(),
-                    rec.ts_ms
-                ));
-            }
+            check_feature_values(&feat_buf[..nf], &target_mask, rec.ts_ms, Some(&s.path))?;
             if let Some(rt) = ref_tracker.as_mut() {
                 rt.observe(&rec)?;
             }
@@ -2624,7 +2649,7 @@ mod tests {
             );
             let bytes = fs::read(&s.path).unwrap();
             assert!(bytes.starts_with(b"\x28\xb5\x2f\xfd"));
-            let scanned = scan_wt02_file(&s.path, sh).unwrap();
+            let scanned = scan_wt02_file(&s.path, sh, &[]).unwrap();
             assert!(scanned.is_sorted);
             assert_eq!(scanned.summary.n_records, s.n_records);
             assert_eq!(scanned.summary.first_ts_ms, s.first_ts_ms);
@@ -2635,7 +2660,7 @@ mod tests {
         assert_eq!(total_scanned, 72);
 
         // Wrong schema hash rejected loudly on scan.
-        let bad = scan_wt02_file(&shards[0].path, sh ^ 1).unwrap_err();
+        let bad = scan_wt02_file(&shards[0].path, sh ^ 1, &[]).unwrap_err();
         assert!(bad.contains("record schema_hash"), "{bad}");
 
         // Streaming directly into BuiltTape via finish().
@@ -2669,23 +2694,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("watt_integrity_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        // 1. Non-finite feature rejected immediately at encode time.
-        let spec = Project::<Ev>::new("toy", "Gen")
+        // 1. Non-finite check: Inf rejected on ALL slots; NaN rejected on model-input slots,
+        //    but ALLOWED on `#[watt(target)]` (`target_only: true`) masking slots!
+        let mut spec = Project::<Ev>::new("toy", "Gen")
             .ref_slots(&["market"])
             .outcome("hit", "occurs(B).within(1d).at(A)")
             .spec(0)
             .unwrap();
         let sh = u64::from_str_radix(&spec.events.schema_hash, 16).unwrap();
         let mut rec = Vec::new();
-        let err_nan = encode_wt02(
-            sh,
-            (false, 1, None, 0, 1000),
-            &[f32::NAN],
-            None,
-            &[],
-            &mut rec,
-        )
-        .unwrap_err();
+        let mask_in = target_slot_mask(&spec);
+        let err_nan = check_feature_values(&[f32::NAN], &mask_in, 1000, None).unwrap_err();
         assert!(err_nan.contains("non-finite"), "{err_nan}");
         let err_inf = encode_wt02(
             sh,
@@ -2697,6 +2716,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_inf.contains("non-finite"), "{err_inf}");
+
+        // Add a `target_only: true` slot (slot 1): NaN on slot 1 MUST PASS full sync & verify_integrity,
+        // while Inf on slot 1 and NaN on input slot 0 MUST FAIL!
+        let mut target_spec = spec.clone();
+        target_spec
+            .events
+            .fields
+            .push(watt_rl_sdk::schema::spec::FieldSpec {
+                name: "views_24h".into(),
+                ty: watt_rl_sdk::schema::spec::FieldType::Number,
+                slot: 1,
+                width: 1,
+                variants: vec![],
+                target_only: Some(true),
+            });
+        target_spec.events.obs_dim = 2;
+        let tmask = target_slot_mask(&target_spec);
+        assert_eq!(tmask, vec![false, true]);
+        assert!(check_feature_values(&[1.0, f32::NAN], &tmask, 1000, None).is_ok());
+        assert!(check_feature_values(&[1.0, f32::INFINITY], &tmask, 1000, None).is_err());
+        assert!(check_feature_values(&[1.0, f32::NEG_INFINITY], &tmask, 1000, None).is_err());
+        assert!(check_feature_values(&[f32::NAN, 0.0], &tmask, 1000, None).is_err());
+        let t_dir = dir.join("target_nan_ok");
+        let mut tsink = TapeSink::open(&t_dir, 100 * DAY_MS, 114 * DAY_MS + 10_000).unwrap();
+        let tsh = u64::from_str_radix(&target_spec.events.schema_hash, 16).unwrap();
+        for d in 100..115i64 {
+            encode_wt02(
+                tsh,
+                (true, 0, None, 0, d * DAY_MS),
+                &[1.0, f32::NAN],
+                None,
+                &[],
+                &mut rec,
+            )
+            .unwrap();
+            tsink.push(d * DAY_MS, &rec).unwrap();
+            for i in 1..=4i64 {
+                let ts = d * DAY_MS + i * 1_000;
+                encode_wt02(
+                    tsh,
+                    (false, i as u64, None, (i % 2) as u16, ts),
+                    &[i as f32, if i % 2 == 0 { f32::NAN } else { 42.0 }],
+                    None,
+                    &[(0u8, GLOBAL_ENTITY_ID)],
+                    &mut rec,
+                )
+                .unwrap();
+                tsink.push(ts, &rec).unwrap();
+            }
+        }
+        let target_tape = tsink.finish(&target_spec, 0, 4).unwrap();
+        target_tape
+            .verify_integrity(&target_spec)
+            .expect("NaN on target_only slot must pass verify_integrity");
+        let _ = &mut spec;
 
         // 2. Clean 15-day tape with strictly-prior GLOBAL ref_slots passes integrity & reports coverage.
         let ok_dir = dir.join("ok");
