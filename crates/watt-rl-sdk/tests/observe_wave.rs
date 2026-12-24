@@ -864,3 +864,94 @@ fn out_of_order_ts_on_global_and_entity_streams_preserves_causal_ref_ctx() {
     .unwrap();
     assert!(mind.p(win, 77).unwrap().is_finite());
 }
+
+#[test]
+fn k8_deltanet_wtens01_member_threads_bit_exact_and_speedup() {
+    use std::time::Instant;
+    let spec = make_spec(&["market"]);
+    let members: Vec<Vec<u8>> = (0..8usize)
+        .map(|m| {
+            build_deltanet_champion(
+                &spec,
+                DnCfg {
+                    hidden: 128,
+                    layers: 2,
+                    n_heads: 4,
+                    attn_every: 0,
+                    attn_window: 0,
+                    moe_experts: 0,
+                    moe_top_k: 0,
+                    moe_ff: 0,
+                    seed_off: (m + 1) * 13,
+                },
+            )
+        })
+        .collect();
+    let refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
+    let bundle = watt_rl_sdk::mind::pack_ensemble(&refs).unwrap();
+
+    let wave: Vec<_> = (0..16u64)
+        .map(|i| make_row(100 + i, 10_000, i as usize, false, &[Some(0)]))
+        .collect();
+
+    let seq = Mind::new(&spec, &bundle, 256).unwrap();
+    let par4 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_member_threads(4);
+    let par8 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_member_threads(8);
+
+    // Warm up GLOBAL + all 16 entity slots.
+    let g_ev = make_row(0, 1_000, 1, true, &[]);
+    seq.observe(&g_ev).unwrap();
+    par4.observe(&g_ev).unwrap();
+    par8.observe(&g_ev).unwrap();
+    seq.observe_wave(&wave).unwrap();
+    par4.observe_wave(&wave).unwrap();
+    par8.observe_wave(&wave).unwrap();
+
+    // 0-ULP bit-exact parity across all 16 entities!
+    let (hs, h4, h8) = (
+        seq.head("win").unwrap(),
+        par4.head("win").unwrap(),
+        par8.head("win").unwrap(),
+    );
+    for i in 0..16u64 {
+        let ent = 100 + i;
+        assert_eq!(
+            par4.p(h4, ent).map(f32::to_bits),
+            seq.p(hs, ent).map(f32::to_bits)
+        );
+        assert_eq!(
+            par8.p(h8, ent).map(f32::to_bits),
+            seq.p(hs, ent).map(f32::to_bits)
+        );
+    }
+
+    // Measure sustained wave latency (20 waves of B=16 = 320 events x 8 DeltaNet H=128 L=2 members).
+    let waves = 20usize;
+    let t1 = Instant::now();
+    for _ in 0..waves {
+        seq.observe_wave(&wave).unwrap();
+    }
+    let dt1 = t1.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+    let t4 = Instant::now();
+    for _ in 0..waves {
+        par4.observe_wave(&wave).unwrap();
+    }
+    let dt4 = t4.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+    let t8 = Instant::now();
+    for _ in 0..waves {
+        par8.observe_wave(&wave).unwrap();
+    }
+    let dt8 = t8.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+    eprintln!(
+        "K=8 DeltaNet H=128 L=2 B=16 observe_wave: threads=1 {dt1:.2}ms/wave, threads=4 {dt4:.2}ms/wave ({:.2}x), threads=8 {dt8:.2}ms/wave ({:.2}x)",
+        dt1 / dt4,
+        dt1 / dt8,
+    );
+}

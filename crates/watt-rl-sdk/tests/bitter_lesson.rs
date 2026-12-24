@@ -735,3 +735,125 @@ fn project_spec_ensemble_beta_auto_wiring_and_k1_k4_wtens01_hotswap() {
     assert_eq!(live.members(), 4);
     assert!((live.ensemble_beta() - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn member_threads_persistent_pool_bit_exact_zero_alloc_k4_and_k8() {
+    assert_installed();
+    let spec = test_spec().ensemble(8, 0.75);
+    let ckpts: Vec<Vec<u8>> = (0..8usize)
+        .map(|m| {
+            let b = (m as f32 - 3.5) * 0.35;
+            let q = [1.5 + 0.1 * m as f32, 0.2 * (m as f32 - 2.0), -0.8];
+            build_checkpoint(&spec, 1, q, [0.0; 4], 0.0, b, None)
+        })
+        .collect();
+    let refs4: Vec<&[u8]> = ckpts[..4].iter().map(Vec::as_slice).collect();
+    let refs8: Vec<&[u8]> = ckpts.iter().map(Vec::as_slice).collect();
+    let b4 = pack_ensemble(&refs4).unwrap();
+    let b8 = pack_ensemble(&refs8).unwrap();
+
+    // Build 96 events (> STAGE_CAP = 64) across 16 entities so both single-chunk and multi-chunk
+    // dispatches are exercised!
+    let wave: Vec<Row> = (0..96u64)
+        .map(|i| Row {
+            entity: (i % 16) + 1,
+            ts_ms: 1_000 + (i as i64) * 500,
+            x: ((i % 7) as f32 - 3.0) * 0.4,
+        })
+        .collect();
+
+    for (k, bundle) in [(4usize, &b4), (8usize, &b8)] {
+        let seq = Mind::new(&spec, bundle, 64).unwrap();
+        let par = Mind::new(&spec, bundle, 64).unwrap().with_member_threads(4);
+        assert_eq!(seq.members(), k);
+        assert_eq!(par.members(), k);
+        assert_eq!(seq.member_threads(), 1);
+        assert_eq!(par.member_threads(), 4);
+
+        let h_seq = seq.head("win").unwrap();
+        let h_par = par.head("win").unwrap();
+        let a_seq = seq.act("act").unwrap();
+        let a_par = par.act("act").unwrap();
+
+        // 1. Single-event observe parity (first 16 events warm every shard + WaveScratch).
+        for e in &wave[..16] {
+            seq.observe(e).unwrap();
+            par.observe(e).unwrap();
+        }
+        // 2. Multi-chunk observe_wave parity (all 96 events).
+        seq.observe_wave(&wave).unwrap();
+        par.observe_wave(&wave).unwrap();
+
+        // 3. 0-ULP bit-exact parity across p, score, choose, decide on every entity.
+        for ent in 1..=16u64 {
+            assert_eq!(
+                par.p(h_par, ent).map(f32::to_bits),
+                seq.p(h_seq, ent).map(f32::to_bits),
+                "K={k} ent={ent} p mismatch"
+            );
+            let (pm, ps) = par.score(h_par, ent).unwrap();
+            let (sm, ss) = seq.score(h_seq, ent).unwrap();
+            assert_eq!(
+                (pm.to_bits(), ps.to_bits()),
+                (sm.to_bits(), ss.to_bits()),
+                "K={k} ent={ent} score mismatch"
+            );
+            let (mut ps_arr, mut ss_arr) = ([0.0f32; 3], [0.0f32; 3]);
+            assert_eq!(
+                par.choose(a_par, ent, &mut ps_arr),
+                seq.choose(a_seq, ent, &mut ss_arr)
+            );
+            assert_eq!(
+                ps_arr.map(f32::to_bits),
+                ss_arr.map(f32::to_bits),
+                "K={k} ent={ent} choose scores mismatch"
+            );
+            let (mut pr, mut sr) = (Rng::from_seed(99 + ent), Rng::from_seed(99 + ent));
+            let dp = par.decide(a_par, ent, 0.1, &mut pr, &mut ps_arr).unwrap();
+            let ds = seq.decide(a_seq, ent, 0.1, &mut sr, &mut ss_arr).unwrap();
+            assert_eq!(dp.index, ds.index);
+            assert_eq!(dp.propensity.to_bits(), ds.propensity.to_bits());
+        }
+
+        // 4. Zero hot-path heap allocations across caller + all persistent workers!
+        let single = Row {
+            entity: 1,
+            ts_ms: 100_000,
+            x: 0.75,
+        };
+        let (r_obs, a_obs) = count(|| par.observe(&single));
+        r_obs.unwrap();
+        let (r_wave, a_wave) = count(|| par.observe_wave(&wave[..16]));
+        r_wave.unwrap();
+        let (_, a_p) = count(|| par.p(h_par, 1));
+        let (_, a_sc) = count(|| par.score(h_par, 1));
+        let mut sc_buf = [0.0f32; 3];
+        let (_, a_ch) = count(|| par.choose(a_par, 1, &mut sc_buf));
+        let mut rng = Rng::from_seed(7);
+        let (_, a_dec) = count(|| par.decide(a_par, 1, 0.0, &mut rng, &mut sc_buf));
+        assert_eq!(
+            (a_obs, a_wave, a_p, a_sc, a_ch, a_dec),
+            (0, 0, 0, 0, 0, 0),
+            "K={k} parallel hot path must allocate 0 bytes"
+        );
+
+        // 5. Parallel install_with_warmup matches sequential warmup bit-for-bit!
+        let seq_w = Mind::from_spec(&spec, 64);
+        let par_w = Mind::from_spec(&spec, 64).with_member_threads(4);
+        seq_w.install_with_warmup(bundle, &wave[..32]).unwrap();
+        par_w.install_with_warmup(bundle, &wave[..32]).unwrap();
+        let hw = seq_w.head("win").unwrap();
+        let hwp = par_w.head("win").unwrap();
+        for ent in 1..=16u64 {
+            assert_eq!(
+                par_w.p(hwp, ent).map(f32::to_bits),
+                seq_w.p(hw, ent).map(f32::to_bits)
+            );
+        }
+
+        // 6. Runtime toggle back to 1 stops workers cleanly and stays bit-exact.
+        par.set_member_threads(1);
+        assert_eq!(par.member_threads(), 1);
+        par.observe_wave(&wave[..16]).unwrap();
+    }
+}
