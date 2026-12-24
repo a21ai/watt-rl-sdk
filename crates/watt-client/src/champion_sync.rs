@@ -706,6 +706,7 @@ mod tests {
             emb_model: None,
             schema_hash: "0001".into(),
             ref_slots: Vec::new(),
+            target_only_kinds: Vec::new(),
         };
         let mind = Arc::new(Mind::open(&serving, &gen1, 64).unwrap());
         assert_eq!(mind.stats().generation, 1);

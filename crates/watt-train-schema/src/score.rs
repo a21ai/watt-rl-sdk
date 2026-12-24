@@ -317,6 +317,7 @@ enum CompiledWindow {
     Within(i64),
     Between(i64, i64),
     Until(CompiledPattern),
+    AtTrigger,
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +374,7 @@ impl CompiledQuery {
             Window::Within(d) => CompiledWindow::Within(*d),
             Window::Between(o, d) => CompiledWindow::Between(*o, *d),
             Window::Until(p) => CompiledWindow::Until(CompiledPattern::compile(schema, p)),
+            Window::AtTrigger => CompiledWindow::AtTrigger,
         };
         Self {
             measure,
@@ -392,12 +394,17 @@ impl CompiledQuery {
         future: &[SlotEvent<'_>],
         tape_end_ms: i64,
     ) -> Option<f32> {
+        if e.schema.is_target_kind_id(e.kind) {
+            return None;
+        }
         if self.at.as_ref().is_some_and(|p| !p.matches(e)) {
             return None;
         }
         let t = e.ts_ms;
-        let (lo, hi, complete, until_stop) = match &self.window {
+        let (slice, lo, hi, complete, until_stop) = match &self.window {
+            CompiledWindow::AtTrigger => (std::slice::from_ref(e), i64::MIN, i64::MAX, true, None),
             CompiledWindow::Within(d) => (
+                future,
                 i64::MIN,
                 t.saturating_add(*d),
                 tape_end_ms >= t.saturating_add(*d),
@@ -405,17 +412,23 @@ impl CompiledQuery {
             ),
             CompiledWindow::Between(o, d) => {
                 let hi = t.saturating_add(*o).saturating_add(*d);
-                (t.saturating_add(*o), hi, tape_end_ms >= hi, None)
+                (future, t.saturating_add(*o), hi, tape_end_ms >= hi, None)
             }
             CompiledWindow::Until(p) => {
                 let end = future.iter().find(|x| p.matches(x)).map(|x| x.ts_ms);
-                (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
+                (
+                    future,
+                    i64::MIN,
+                    end.unwrap_or(i64::MAX),
+                    end.is_some(),
+                    Some(p),
+                )
             }
         };
         if !complete {
             return None;
         }
-        let window = future
+        let window = slice
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(x)))
             .take_while(|x| x.ts_ms <= hi)
@@ -558,6 +571,9 @@ impl CompiledQuery {
             while r < target_r {
                 q.push(self.item_acc(&events[r]));
                 r += 1;
+            }
+            if events[i].schema.is_target_kind_id(events[i].kind) {
+                continue;
             }
             if kind_filter.is_some_and(|k| events[i].kind != k) {
                 continue;

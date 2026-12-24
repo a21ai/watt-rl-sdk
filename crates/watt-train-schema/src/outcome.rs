@@ -92,6 +92,9 @@ pub enum Window {
     Within(i64),
     Between(i64, i64),
     Until(Pattern),
+    /// Score directly on the trigger row itself (e.g. inline `#[watt(target)]` labels with
+    /// zero future lookahead and no `+1000ms` overlay events).
+    AtTrigger,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +118,7 @@ pub const QUERY_OPS: &[&str] = &[
     "over",
     "between",
     "until",
+    "at_trigger",
     "at",
     "unless",
     "count",
@@ -160,6 +164,7 @@ impl Query {
             Window::Within(d) => Some(d),
             Window::Between(o, d) => Some(o.saturating_add(d)),
             Window::Until(_) => None,
+            Window::AtTrigger => Some(0),
         }
     }
 
@@ -183,7 +188,7 @@ impl Query {
                 ))
             }
         };
-        let (mut window, mut at, mut unless) = (None, None, None);
+        let (mut window, mut at, mut unless, mut explicit_agg) = (None, None, None, false);
         for (name, arg) in it {
             match (name.as_str(), &mut measure) {
                 ("within" | "over", _) => window = Some(Window::Within(parse_dur(&arg)?)),
@@ -192,6 +197,12 @@ impl Query {
                     window = Some(Window::Between(parse_dur(a)?, parse_dur(b)?));
                 }
                 ("until", _) => window = Some(Window::Until(Pattern::parse(&arg)?)),
+                ("at_trigger", _) => {
+                    if !arg.is_empty() {
+                        return Err("at_trigger() takes no arguments".into());
+                    }
+                    window = Some(Window::AtTrigger);
+                }
                 ("at", _) => at = Some(Pattern::parse(&arg)?),
                 ("unless", Measure::Occurs { count: false, .. }) => {
                     unless = Some(Pattern::parse(&arg)?)
@@ -219,15 +230,24 @@ impl Query {
                 ("quantiles", _) => {}
                 (a, Measure::Value { agg, .. }) if AGGS.iter().any(|(n, _)| *n == a) => {
                     *agg = AGGS.iter().find(|(n, _)| *n == a).map_or(Agg::Sum, |x| x.1);
+                    explicit_agg = true;
                 }
                 (other, _) => return Err(format!("`.{other}(..)` does not apply here")),
             }
         }
+        let window = window.ok_or(
+            "an outcome needs a window: .within(d), .over(d), .between(o,d), .until(Kind) or .at_trigger()",
+        )?;
+        // Default inline `value(col).at_trigger()` to `Agg::Last` so `NaN`-masked `#[watt(target)]`
+        // columns evaluate to `None` instead of `Some(0.0)` from `Agg::Sum`.
+        if matches!(window, Window::AtTrigger) && !explicit_agg {
+            if let Measure::Value { agg, .. } = &mut measure {
+                *agg = Agg::Last;
+            }
+        }
         Ok(Self {
             measure,
-            window: window.ok_or(
-                "an outcome needs a window: .within(d), .over(d), .between(o,d) or .until(Kind)",
-            )?,
+            window,
             at,
             unless,
         })
@@ -427,6 +447,7 @@ impl fmt::Display for Query {
             Window::Within(d) => write!(f, ".within({})", Dur(*d))?,
             Window::Between(o, d) => write!(f, ".between({},{})", Dur(*o), Dur(*d))?,
             Window::Until(p) => write!(f, ".until({p})")?,
+            Window::AtTrigger => f.write_str(".at_trigger()")?,
         }
         if matches!(self.measure, Measure::Occurs { count: true, .. }) {
             f.write_str(".count()")?;
@@ -501,8 +522,10 @@ impl Query {
             return None;
         }
         let t = e.ts_ms();
-        let (lo, hi, complete, until_stop) = match &self.window {
+        let (slice, lo, hi, complete, until_stop) = match &self.window {
+            Window::AtTrigger => (std::slice::from_ref(e), i64::MIN, i64::MAX, true, None),
             Window::Within(d) => (
+                future,
                 i64::MIN,
                 t.saturating_add(*d),
                 tape_end_ms >= t.saturating_add(*d),
@@ -510,20 +533,26 @@ impl Query {
             ),
             Window::Between(o, d) => {
                 let hi = t.saturating_add(*o).saturating_add(*d);
-                (t.saturating_add(*o), hi, tape_end_ms >= hi, None)
+                (future, t.saturating_add(*o), hi, tape_end_ms >= hi, None)
             }
             Window::Until(p) => {
                 let end = future
                     .iter()
                     .find(|x| p.matches(*x))
                     .map(EventAccess::ts_ms);
-                (i64::MIN, end.unwrap_or(i64::MAX), end.is_some(), Some(p))
+                (
+                    future,
+                    i64::MIN,
+                    end.unwrap_or(i64::MAX),
+                    end.is_some(),
+                    Some(p),
+                )
             }
         };
         if !complete {
             return None;
         }
-        let window = future
+        let window = slice
             .iter()
             .take_while(|x| until_stop.is_none_or(|p| !p.matches(*x)))
             .take_while(|x| x.ts_ms() <= hi)

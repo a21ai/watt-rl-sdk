@@ -190,6 +190,9 @@ fn rescore_indices(
     let mut unread = 0usize;
     for (local, &i) in indices.iter().enumerate() {
         let t = &tape.lockbox[i];
+        if mind.is_target_kind(t.event.kind) {
+            continue;
+        }
         let entity = if t.global {
             u64::from(GLOBAL_ENTITY_ID)
         } else {
@@ -283,6 +286,9 @@ fn build_ref_history(
     }
     let mut by_ref: HashMap<u32, Vec<usize>> = HashMap::with_capacity(needed.len());
     for (i, t) in lockbox.iter().enumerate() {
+        if candidate_spec.events.is_target_kind_id(t.event.kind) {
+            continue;
+        }
         let ent = if t.global { GLOBAL_ENTITY_ID } else { t.tenant };
         if needed.contains(&ent) {
             by_ref.entry(ent).or_default().push(i);

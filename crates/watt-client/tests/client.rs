@@ -336,6 +336,7 @@ mod cli {
                 emb_model: None,
                 schema_hash: "00000000000000aa".into(),
                 ref_slots: Vec::new(),
+                target_only_kinds: Vec::new(),
             },
             outcomes: vec![OutcomeDef {
                 name: "alert".into(),
@@ -355,6 +356,7 @@ mod cli {
                 scope: Scope::Entity,
                 propensity: None,
                 critical: None,
+                counterfactual_rewards: Vec::new(),
             }],
             ranks: Vec::new(),
             simulator: Some(SimulatorDef {

@@ -107,6 +107,7 @@ fn spec() -> ProjectSpec {
             scope: Scope::Entity,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         }],
         ranks: Vec::new(),
         simulator: None,

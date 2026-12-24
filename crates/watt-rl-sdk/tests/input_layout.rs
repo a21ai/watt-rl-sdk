@@ -54,6 +54,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
             emb_model: None,
             schema_hash: String::new(),
             ref_slots: Vec::new(),
+            target_only_kinds: Vec::new(),
         },
         outcomes: outcomes
             .iter()
@@ -76,6 +77,7 @@ fn spec(kinds: &[&str], fields: &[F], outcomes: &[(&str, &str)]) -> ProjectSpec 
             scope: Scope::Entity,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         }],
         ranks: Vec::new(),
         simulator: None,
@@ -304,4 +306,99 @@ fn a_checkpoint_without_its_schema_or_not_safetensors_is_refused() {
     let mut old = b"WRL6".to_vec();
     old.extend_from_slice(&[0u8; 64]);
     assert!(err(&old).contains("unsupported checkpoint format: expected safetensors"));
+}
+
+/// `EventSchema.target_only_kinds` (`observe: false` event kinds) MUST be skipped by
+/// `Mind::observe`, `Mind::observe_wave`, `Mind::install_with_warmup`, and `champion_rescore`
+/// with bit-identical states/predictions, unchanged `dt_s`, and 0 `unread` errors.
+#[test]
+fn target_only_kinds_are_skipped_without_moving_state_or_dt_s() {
+    let mut sp = spec(&["Open", "Close", "ActFeedback"], &[X, C, FLAG], &[O1]);
+    sp.events.target_only_kinds = vec!["ActFeedback".into()];
+    sp.validate().unwrap();
+    let inp = sp.input_schema();
+    assert_eq!(inp.kinds, vec!["Open", "Close"]);
+
+    // Enable `event_tokens=1` so any `dt_s` or type_emb change immediately alters outputs!
+    let bytes = synthetic_champion(&sp, &[("event_tokens".into(), "1".into())]);
+    let clean = events(&sp, &[]);
+    // Interleave `ActFeedback` (kind=2) events between real events at intermediate timestamps.
+    let mut mixed = Vec::with_capacity(clean.len() * 2);
+    for (idx, ev) in clean.iter().enumerate() {
+        mixed.push(ev.clone());
+        let mut fb = ev.clone();
+        fb.kind = 2; // ActFeedback
+        fb.ts_ms += 1_000 + (idx as i64 % 5) * 100;
+        mixed.push(fb);
+    }
+
+    // 1. Sequential Mind::observe: bit-identical outputs + events_observed ignores target_only_kinds.
+    let mind_clean = Mind::new(&sp, &bytes, 64).unwrap();
+    let mind_mixed = Mind::new(&sp, &bytes, 64).unwrap();
+    let head = mind_clean.head("closes").unwrap();
+    let act = mind_clean.act("pick").unwrap();
+    for ev in &clean {
+        mind_clean.observe(ev).unwrap();
+    }
+    for ev in &mixed {
+        mind_mixed.observe(ev).unwrap();
+    }
+    assert_eq!(
+        mind_mixed.stats().events_observed,
+        mind_clean.stats().events_observed
+    );
+    for entity in [1u64, 2, 3, 4] {
+        assert_eq!(mind_mixed.p(head, entity), mind_clean.p(head, entity));
+        let (mut a, mut b) = ([0.0f32; 2], [0.0f32; 2]);
+        assert_eq!(
+            mind_mixed.choose(act, entity, &mut a),
+            mind_clean.choose(act, entity, &mut b)
+        );
+        assert_eq!(a, b);
+    }
+
+    // 2. Batched Mind::observe_wave: bit-identical to clean sequential Mind::observe.
+    let mind_wave = Mind::new(&sp, &bytes, 64).unwrap();
+    mind_wave.observe_wave(&mixed).unwrap();
+    assert_eq!(
+        mind_wave.stats().events_observed,
+        mind_clean.stats().events_observed
+    );
+    for entity in [1u64, 2, 3, 4] {
+        assert_eq!(mind_wave.p(head, entity), mind_clean.p(head, entity));
+    }
+
+    // 3. champion_rescore: 0 unread, target_only_kinds rows produce NaN, observable rows bit-identical.
+    fn to_tape<'a>(sp: &'a ProjectSpec, evs: &'a [DynEvent]) -> Vec<TapeEvent<'a>> {
+        evs.iter()
+            .map(|e| TapeEvent {
+                tenant: e.entity as u32,
+                group: None,
+                global: false,
+                event: SlotEvent {
+                    schema: &sp.events,
+                    kind: e.kind,
+                    ts_ms: e.ts_ms,
+                    features: e.features(),
+                },
+            })
+            .collect()
+    }
+    let clean_tape = to_tape(&sp, &clean);
+    let mixed_tape = to_tape(&sp, &mixed);
+    let r_clean = champion_rescore(&sp, &bytes, &sp, &clean_tape, &[]).unwrap();
+    let r_mixed = champion_rescore(&sp, &bytes, &sp, &mixed_tape, &[]).unwrap();
+    assert_eq!(r_clean.unread, 0);
+    assert_eq!(r_mixed.unread, 0);
+    let Some(HeadPreds::Value(ref vc)) = r_clean.heads[0] else {
+        panic!("expected value preds");
+    };
+    let Some(HeadPreds::Value(ref vm)) = r_mixed.heads[0] else {
+        panic!("expected value preds");
+    };
+    assert_eq!(vm.len(), clean.len() * 2);
+    for (i, &want) in vc.iter().enumerate() {
+        assert_eq!(vm[2 * i], want);
+        assert!(vm[2 * i + 1].is_nan(), "target_only row must stay NaN");
+    }
 }

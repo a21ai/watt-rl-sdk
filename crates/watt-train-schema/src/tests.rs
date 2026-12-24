@@ -4163,6 +4163,7 @@ fn simulator_acts_and_wt02_sim_acts_zero_drift_validation_and_cli() {
         scope: Scope::Entity,
         propensity: None,
         critical: None,
+        counterfactual_rewards: Vec::new(),
     });
     sp.simulator = Some(SimulatorDef {
         name: "asg-sim".into(),
@@ -4271,4 +4272,416 @@ fn simulator_acts_and_wt02_sim_acts_zero_drift_validation_and_cli() {
     assert!(no_sim
         .iter()
         .all(|p| p.job.wt02.as_ref().unwrap().sim_acts.is_none()));
+}
+
+#[test]
+fn act_counterfactual_rewards_zero_drift_validation_and_roundtrip() {
+    use crate::spec::{FieldSpec, FieldType, ProjectSpec};
+
+    let mut sp = crate::spec::tests::asg_spec();
+    // Add two `target_only: true` scalar reward columns matching the 2 choices (`Sms`, `Call`).
+    sp.events.fields.push(FieldSpec {
+        name: "cf_r_sms".into(),
+        ty: FieldType::Number,
+        slot: 3,
+        width: 1,
+        variants: Vec::new(),
+        target_only: Some(true),
+    });
+    sp.events.fields.push(FieldSpec {
+        name: "cf_r_call".into(),
+        ty: FieldType::Number,
+        slot: 4,
+        width: 1,
+        variants: Vec::new(),
+        target_only: Some(true),
+    });
+    sp.events.obs_dim = 5;
+    sp.validate().unwrap();
+
+    // 1. Empty counterfactual_rewards omitted from JSON -> 0 schema_hash & 0 version_id drift.
+    let raw_empty = sp.to_json();
+    assert!(!raw_empty.contains("counterfactual_rewards"));
+    let v_empty = sp.version_id();
+    let sh_empty = sp.events.schema_hash.clone();
+
+    // 2. Valid dense counterfactual_rewards passes validate(), preserves schema_hash, round-trips.
+    let mut dense = sp.clone();
+    dense.acts[0] = dense.acts[0]
+        .clone()
+        .counterfactual_rewards(["cf_r_sms", "cf_r_call"]);
+    dense.validate().unwrap();
+    let rt = ProjectSpec::from_json(&dense.to_json()).unwrap();
+    assert_eq!(rt.events.schema_hash, sh_empty);
+    assert_ne!(rt.version_id(), v_empty);
+    assert_eq!(
+        rt.acts[0].counterfactual_rewards,
+        vec!["cf_r_sms".to_string(), "cf_r_call".to_string()]
+    );
+
+    // 3. Empty string `""` is allowed as an always-masked choice slot.
+    let mut masked = sp.clone();
+    masked.acts[0] = masked.acts[0]
+        .clone()
+        .counterfactual_rewards(["cf_r_sms", ""]);
+    masked.validate().unwrap();
+    let rt_masked = ProjectSpec::from_json(&masked.to_json()).unwrap();
+    assert_eq!(
+        rt_masked.acts[0].counterfactual_rewards,
+        vec!["cf_r_sms".to_string(), String::new()]
+    );
+
+    // 4. Wrong length rejected loudly.
+    let mut bad_len = sp.clone();
+    bad_len.acts[0].counterfactual_rewards = vec!["cf_r_sms".into()];
+    assert!(bad_len.validate().is_err());
+
+    // 5. Non-target_only (model input) field rejected loudly to prevent label leakage!
+    let mut bad_leak = sp.clone();
+    bad_leak.acts[0].counterfactual_rewards = vec!["amount".into(), "cf_r_call".into()];
+    let err_leak = bad_leak.validate().unwrap_err();
+    assert!(
+        err_leak.message.contains("target_only"),
+        "expected target_only error, got {err_leak}"
+    );
+
+    // 6. Unknown or non-number field rejected loudly.
+    let mut bad_unk = sp.clone();
+    bad_unk.acts[0].counterfactual_rewards = vec!["missing_col".into(), "cf_r_call".into()];
+    assert!(bad_unk.validate().is_err());
+    let mut bad_cat = sp.clone();
+    bad_cat.events.fields.push(FieldSpec {
+        name: "cf_cat".into(),
+        ty: FieldType::Category,
+        slot: 5,
+        width: 2,
+        variants: vec!["A".into(), "B".into()],
+        target_only: Some(true),
+    });
+    bad_cat.acts[0].counterfactual_rewards = vec!["cf_cat".into(), "cf_r_call".into()];
+    assert!(bad_cat.validate().is_err());
+}
+
+#[test]
+fn target_only_kinds_zero_drift_validation_input_schema_and_labeling() {
+    use crate::input::ColumnMap;
+    use crate::score::{HeadLabels, SlotEvent, TapeEvent};
+    use crate::spec::{capabilities_json, unsupported_by, OutcomeDef, ProjectSpec, RankDef};
+
+    let base = crate::spec::tests::asg_spec();
+    base.validate().unwrap();
+    // 1. Empty target_only_kinds omitted from JSON -> 0 schema_hash & 0 version_id drift.
+    let base_json = base.to_json();
+    assert!(!base_json.contains("target_only_kinds"));
+    let base_vid = base.version_id();
+    let base_sh = base.events.schema_hash.clone();
+
+    // 2. Valid target_only_kinds (`JobBooked`, `Reply`) passes validate(), omits them from
+    //    InputSchema::kinds, maps them to `None` in ColumnMap, preserves schema_hash, changes version_id.
+    let mut sp = base.clone();
+    sp.events.target_only_kinds = vec!["JobBooked".into(), "Reply".into()];
+    sp.outcomes.push(OutcomeDef {
+        name: "any_booking".into(),
+        query: "occurs(JobBooked).within(7d)".into(),
+        ..OutcomeDef::default()
+    });
+    sp.validate().unwrap();
+    let json = sp.to_json();
+    assert!(json.contains("\"target_only_kinds\":[\"JobBooked\",\"Reply\"]"));
+    let rt = ProjectSpec::from_json(&json).unwrap();
+    assert_eq!(rt, sp);
+    assert_eq!(rt.events.schema_hash, base_sh);
+    assert_ne!(rt.version_id(), base_vid);
+
+    let inp = sp.input_schema();
+    assert_eq!(inp.kinds, vec!["Inbound", "Outbound", "MarkedSpam"]);
+    let cmap = ColumnMap::new(&inp, &sp.events);
+    assert_eq!(cmap.kind(0), Some(0)); // Inbound
+    assert_eq!(cmap.kind(1), Some(1)); // Outbound
+    assert_eq!(cmap.kind(2), None); // JobBooked (target_only)
+    assert_eq!(cmap.kind(3), Some(2)); // MarkedSpam
+    assert_eq!(cmap.kind(4), None); // Reply (target_only)
+
+    // 3. Capabilities gate older trainers missing `spec.events.target_only_kinds`.
+    let caps = capabilities_json();
+    assert_eq!(unsupported_by(&json, &caps), Ok(vec![]));
+    let old_caps = caps.replacen(r#","target_only_kinds""#, "", 1);
+    assert_ne!(old_caps, caps);
+    assert_eq!(
+        unsupported_by(&json, &old_caps),
+        Ok(vec!["spec.events.target_only_kinds".to_string()])
+    );
+
+    // 4. CompiledSpec::label: target-only rows STILL score future windows of observable rows,
+    //    while NEVER receiving trigger labels themselves (even for outcomes without `.at(...)`).
+    let compiled = sp.compile().unwrap();
+    let sms_feats = [1.0f32, 0.0, 10.0];
+    let rows = vec![
+        TapeEvent {
+            tenant: 1,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 0, // Inbound
+                ts_ms: 0,
+                features: &sms_feats,
+            },
+        },
+        TapeEvent {
+            tenant: 1,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 2, // JobBooked (target_only)
+                ts_ms: 1_000,
+                features: &sms_feats,
+            },
+        },
+        TapeEvent {
+            tenant: 1,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 1, // Outbound (act)
+                ts_ms: 2_000,
+                features: &sms_feats,
+            },
+        },
+        TapeEvent {
+            tenant: 1,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 4, // Reply (target_only)
+                ts_ms: 3_000,
+                features: &sms_feats,
+            },
+        },
+    ];
+    let tape_end_ms = 10 * 86_400_000;
+    let labels = compiled.tape_labels(&rows, tape_end_ms);
+    let HeadLabels::Outcome(ref measure_alert) = labels[0] else {
+        panic!("expected outcome");
+    };
+    assert_eq!(measure_alert, &[Some(1.0), None, None, None]);
+    let HeadLabels::Outcome(ref any_booking) = labels[1] else {
+        panic!("expected outcome");
+    };
+    // Row 0 (Inbound) sees JobBooked at row 1 -> Some(1.0).
+    // Row 1 (JobBooked, target_only) MUST be None even though `any_booking` has no `.at(...)`.
+    // Row 2 (Outbound) has no future JobBooked -> Some(0.0).
+    // Row 3 (Reply, target_only) MUST be None.
+    assert_eq!(any_booking, &[Some(1.0), None, Some(0.0), None]);
+    let HeadLabels::Act(ref act_lbl) = labels[2] else {
+        panic!("expected act");
+    };
+    assert!(act_lbl[0].is_none() && act_lbl[1].is_none() && act_lbl[3].is_none());
+    assert_eq!(act_lbl[2].unwrap().reward, 1.0);
+
+    // 5. Validation errors: unknown, duplicate, empty, all-excluded, outcome `.at()`, act kind, rank kind.
+    let mut bad = base.clone();
+    bad.events.target_only_kinds = vec!["NoSuchKind".into()];
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.events.target_only_kinds = vec!["JobBooked".into(), "JobBooked".into()];
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.events.target_only_kinds = vec![String::new()];
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.outcomes.clear();
+    bad.acts.clear();
+    bad.events.target_only_kinds = bad.events.kinds.clone();
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.events.target_only_kinds = vec!["Inbound".into()];
+    assert!(bad
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("cannot be a target_only kind"));
+
+    let mut bad = base.clone();
+    bad.events.target_only_kinds = vec!["Outbound".into()];
+    assert!(bad
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("act kind `Outbound` cannot be a target_only kind"));
+
+    let mut bad = base.clone();
+    bad.ranks.push(RankDef {
+        name: "r".into(),
+        decision: "Inbound".into(),
+        candidate: "MarkedSpam".into(),
+        relevance: "occurs(Reply).within(1d)".into(),
+        ..RankDef::default()
+    });
+    bad.events.target_only_kinds = vec!["MarkedSpam".into()];
+    assert!(bad
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("rank candidate kind `MarkedSpam` cannot be a target_only kind"));
+}
+
+#[test]
+fn at_trigger_inline_target_queries_and_nan_masking() {
+    use crate::outcome::{Query, ValueType};
+    use crate::score::{HeadLabels, SlotEvent, TapeEvent};
+    use crate::spec::{capabilities_json, unsupported_by, FieldSpec, FieldType, OutcomeDef};
+
+    // 1. Parse, canonical print, value_type, window_ms, and capabilities gate.
+    let q_val = Query::parse("value(inline_r).at_trigger().at(Inbound)").unwrap();
+    assert_eq!(
+        q_val.to_string(),
+        "value(inline_r).last().at_trigger().at(Inbound)"
+    );
+    assert_eq!(Query::parse(&q_val.to_string()).unwrap(), q_val);
+    assert_eq!(q_val.value_type(), ValueType::Number);
+    assert_eq!(q_val.window_ms(), Some(0));
+
+    let q_bool =
+        Query::parse("occurs(Inbound.where(agreed>0.5)).at_trigger().at(Inbound.where(agreed>-1))")
+            .unwrap();
+    assert_eq!(
+        q_bool.to_string(),
+        "occurs(Inbound.where(agreed>0.5)).at_trigger().at(Inbound.where(agreed>-1))"
+    );
+    assert_eq!(q_bool.value_type(), ValueType::Bool);
+    assert_eq!(q_bool.window_ms(), Some(0));
+    assert!(Query::parse("value(inline_r).at_trigger(1ms)").is_err());
+
+    // 2. End-to-end labeling on inline `#[watt(target)]` columns (`NaN` -> None, finite -> Some(v),
+    //    zero right-censoring even at `ts == tape_end_ms`, parity between Query::evaluate and CompiledSpec).
+    let mut sp = crate::spec::tests::asg_spec();
+    sp.events.fields.push(FieldSpec {
+        name: "agreed".into(),
+        ty: FieldType::Number,
+        slot: 3,
+        width: 1,
+        variants: Vec::new(),
+        target_only: Some(true),
+    });
+    sp.events.fields.push(FieldSpec {
+        name: "inline_r".into(),
+        ty: FieldType::Number,
+        slot: 4,
+        width: 1,
+        variants: Vec::new(),
+        target_only: Some(true),
+    });
+    sp.events.obs_dim = 5;
+    sp.outcomes = vec![
+        OutcomeDef {
+            name: "agreed_bool".into(),
+            query: "occurs(Inbound.where(agreed>0.5)).at_trigger().at(Inbound.where(agreed>-1))"
+                .into(),
+            ..OutcomeDef::default()
+        },
+        OutcomeDef {
+            name: "inline_score".into(),
+            query: "value(inline_r).at_trigger().at(Inbound)".into(),
+            ..OutcomeDef::default()
+        },
+    ];
+    sp.acts[0].reward = "value(inline_r).at_trigger()".into();
+    sp.validate().unwrap();
+
+    let caps = capabilities_json();
+    let sp_json = sp.to_json();
+    assert_eq!(unsupported_by(&sp_json, &caps), Ok(vec![]));
+    let old_caps = caps.replacen(r#""at_trigger","#, "", 1);
+    assert_ne!(old_caps, caps);
+    assert_eq!(
+        unsupported_by(&sp_json, &old_caps),
+        Ok(vec!["query_ops.at_trigger".to_string()])
+    );
+
+    let symlog = |x: f32| x.signum() * x.abs().ln_1p();
+    let f0 = [1.0f32, 0.0, 1.0, symlog(1.0), symlog(2.5)]; // Inbound: agreed=1.0, inline_r=2.5
+    let f1 = [1.0f32, 0.0, 1.0, symlog(0.0), symlog(-0.5)]; // Inbound: agreed=0.0, inline_r=-0.5
+    let f2 = [1.0f32, 0.0, 1.0, f32::NAN, f32::NAN]; // Inbound: both unobserved (NaN -> None!)
+    let f3 = [0.0f32, 1.0, 1.0, f32::NAN, symlog(3.25)]; // Outbound: act reward inline_r=3.25
+    let rows = vec![
+        TapeEvent {
+            tenant: 7,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 0,
+                ts_ms: 1000,
+                features: &f0,
+            },
+        },
+        TapeEvent {
+            tenant: 7,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 0,
+                ts_ms: 2000,
+                features: &f1,
+            },
+        },
+        TapeEvent {
+            tenant: 7,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 0,
+                ts_ms: 3000,
+                features: &f2,
+            },
+        },
+        TapeEvent {
+            tenant: 7,
+            group: None,
+            global: false,
+            event: SlotEvent {
+                schema: &sp.events,
+                kind: 1,
+                ts_ms: 3000,
+                features: &f3,
+            },
+        },
+    ];
+    let compiled = sp.compile().unwrap();
+    // tape_end_ms == last event ts_ms: zero right-censoring on `.at_trigger()`!
+    let labels = compiled.tape_labels(&rows, 3000);
+    let HeadLabels::Outcome(ref agreed_out) = labels[0] else {
+        panic!("expected outcome");
+    };
+    let HeadLabels::Outcome(ref score_out) = labels[1] else {
+        panic!("expected outcome");
+    };
+    let HeadLabels::Act(ref act_out) = labels[2] else {
+        panic!("expected act");
+    };
+    assert_eq!(agreed_out, &[Some(1.0), Some(0.0), None, None]);
+    assert!((score_out[0].unwrap() - 2.5).abs() < 1e-5, "{score_out:?}");
+    assert!((score_out[1].unwrap() + 0.5).abs() < 1e-5, "{score_out:?}");
+    assert!(score_out[2].is_none() && score_out[3].is_none());
+    assert!(act_out[0].is_none() && act_out[1].is_none() && act_out[2].is_none());
+    assert!((act_out[3].unwrap().reward - 3.25).abs() < 1e-5);
+
+    // Exact parity with uncompiled `Query::evaluate`.
+    let slots: Vec<SlotEvent<'_>> = rows.iter().map(|r| r.event).collect();
+    let mut direct_bool = vec![None; rows.len()];
+    let mut direct_val = vec![None; rows.len()];
+    q_bool.evaluate(&slots, 3000, &mut direct_bool);
+    q_val.evaluate(&slots, 3000, &mut direct_val);
+    assert_eq!(&direct_bool, agreed_out);
+    assert_eq!(&direct_val, score_out);
 }

@@ -3148,6 +3148,7 @@ mod tests {
                 emb_model: None,
                 schema_hash: String::new(),
                 ref_slots: Vec::new(),
+                target_only_kinds: Vec::new(),
             },
             outcomes: vec![
                 outcome("beats_incumbent", "heuristic_p_beats"),

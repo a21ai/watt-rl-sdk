@@ -174,6 +174,7 @@ mod tests {
             scope: Scope::Entity,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         }
     }
 

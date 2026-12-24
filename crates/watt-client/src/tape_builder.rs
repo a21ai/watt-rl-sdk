@@ -1207,6 +1207,9 @@ impl BuiltTape {
                     }
                     rec.copy_features_into(&mut feat_buf[..nf]);
                     check_feature_values(&feat_buf[..nf], &target_mask, rec.ts_ms, Some(path))?;
+                    if spec.events.is_target_kind_id(rec.stream_id) {
+                        return Ok(());
+                    }
                     if !rec.is_global() {
                         non_global_records += 1;
                     }
@@ -1451,7 +1454,7 @@ fn query_horizon_ms(q: &Query) -> i64 {
     match &q.window {
         Window::Within(d) => (*d).max(0),
         Window::Between(off, d) => off.saturating_add(*d).max(0),
-        Window::Until(_) => 0,
+        Window::Until(_) | Window::AtTrigger => 0,
     }
 }
 

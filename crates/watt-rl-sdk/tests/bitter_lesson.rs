@@ -93,6 +93,7 @@ fn test_spec() -> ProjectSpec {
         emb_model: None,
         schema_hash: "0000000000000001".into(),
         ref_slots: vec![],
+        target_only_kinds: vec![],
     };
     ProjectSpec {
         schema: 1,
@@ -117,6 +118,7 @@ fn test_spec() -> ProjectSpec {
             scope: Scope::Entity,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         }],
         ranks: vec![],
         simulator: None,

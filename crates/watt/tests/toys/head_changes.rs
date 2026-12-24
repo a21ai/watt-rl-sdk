@@ -62,6 +62,7 @@ fn gen1() -> ProjectSpec {
             emb_model: None,
             schema_hash: "0001".into(),
             ref_slots: Vec::new(),
+            target_only_kinds: Vec::new(),
         },
         outcomes: vec![
             outcome("booked", "occurs(Booked).within(7d)", None),
@@ -77,6 +78,7 @@ fn gen1() -> ProjectSpec {
             scope: Scope::Entity,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         }],
         ranks: Vec::new(),
         simulator: None,

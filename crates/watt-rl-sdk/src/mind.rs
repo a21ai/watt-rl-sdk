@@ -181,7 +181,7 @@ pub fn synthetic_champion(spec: &ProjectSpec, extra: &[(String, String)]) -> Vec
     let has_ev = extra.iter().any(|(k, v)| k == "event_tokens" && v == "1");
     let ref_dim = spec.events.ref_slots.len() * REF_CTX_DIM;
     if has_ev || ref_dim > 0 {
-        let (txt, types) = (spec.events.emb_dim as usize, spec.events.kinds.len().max(1));
+        let (txt, types) = (spec.events.emb_dim as usize, input.kinds.len().max(1));
         tensors.extend([
             t("event.type_emb".into(), vec![types, HID], 0.4, 40),
             t("event.dt.weight".into(), vec![9, HID], 0.2, 41),
@@ -825,6 +825,7 @@ fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 /// analytical SNDR propensities), and latent world-model rollout planning (`jepa.dyn.*`).
 pub struct Mind {
     tape: EventSchema,
+    target_kinds: Vec<bool>,
     emb_dim: usize,
     max_entities: usize,
     shard_cap: usize,
@@ -860,10 +861,12 @@ impl Mind {
     #[must_use]
     pub fn empty(serving: &EventSchema, max_entities: usize) -> Self {
         let tape = serving.clone();
+        let target_kinds = tape.kinds.iter().map(|k| tape.is_target_kind(k)).collect();
         let cap = max_entities.div_ceil(SHARDS).max(1);
         Self {
             emb_dim: tape.emb_dim as usize,
             tape,
+            target_kinds,
             max_entities,
             shard_cap: cap,
             registry: RwLock::new(Vec::new()),
@@ -891,6 +894,14 @@ impl Mind {
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_target_kind(&self, kind: u16) -> bool {
+        self.target_kinds
+            .get(usize::from(kind))
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -1272,7 +1283,10 @@ impl Mind {
             let ref_k = arc_ch.model_ref_slots;
             let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
             for e in events {
-                if (e.global() && ref_k == 0) || arc_ch.kind(e.kind()).is_err() {
+                if self.is_target_kind(e.kind())
+                    || (e.global() && ref_k == 0)
+                    || arc_ch.kind(e.kind()).is_err()
+                {
                     continue;
                 }
                 let entity = if e.global() {
@@ -1617,7 +1631,7 @@ impl Mind {
 
     fn observe_self<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
-        if gen == 0 {
+        if gen == 0 || self.is_target_kind(e.kind()) {
             return Ok(());
         }
         let ref_k = self.ref_slots_active.load(Ordering::Acquire);
@@ -1696,7 +1710,7 @@ impl Mind {
             let mut len = 0usize;
             while pos < events.len() && len < WAVE_BATCH {
                 let e = &events[pos];
-                if e.global() && ref_k == 0 {
+                if self.is_target_kind(e.kind()) || (e.global() && ref_k == 0) {
                     pos += 1;
                     continue;
                 }
@@ -1886,7 +1900,7 @@ impl Mind {
         ref_ctx: Option<&[f32]>,
     ) -> Result<Option<[f32; REF_CTX_DIM]>, PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
-        if gen == 0 {
+        if gen == 0 || self.is_target_kind(e.kind()) {
             return Ok(None);
         }
         let ref_k = self.ref_slots_active.load(Ordering::Acquire);

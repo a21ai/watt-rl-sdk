@@ -41,6 +41,10 @@ wire_object! {
         emb_model: Option<String>,
         schema_hash: String,
         ref_slots: Vec<String>,
+        /// Optional event kinds that exist on the tape ONLY to score `Outcome` / `Act` / `Rank`
+        /// labels and must NEVER be fed into the RNN (`Mind::observe` / `watt-train` / `dt_s`).
+        /// Omitted when empty for zero `schema_hash` / `version_id` drift.
+        target_only_kinds: Vec<String>,
     }
 }
 
@@ -60,6 +64,20 @@ fn names<'a>(xs: impl Iterator<Item = &'a str>) -> String {
 }
 
 impl EventSchema {
+    #[must_use]
+    pub fn is_target_kind(&self, kind: &str) -> bool {
+        !self.target_only_kinds.is_empty() && self.target_only_kinds.iter().any(|k| k == kind)
+    }
+
+    #[must_use]
+    pub fn is_target_kind_id(&self, kind_id: u16) -> bool {
+        !self.target_only_kinds.is_empty()
+            && self
+                .kinds
+                .get(usize::from(kind_id))
+                .is_some_and(|k| self.is_target_kind(k))
+    }
+
     pub fn check_kind(&self, k: &str) -> Result<(), String> {
         if self.kinds.iter().any(|x| x == k) {
             return Ok(());
@@ -201,6 +219,10 @@ wire_object! {
         scope: Scope,
         propensity: Option<String>,
         critical: Option<bool> [crate::field::is_false_opt],
+        /// Optional per-choice `#[watt(target)]` (`target_only: true`) scalar field names holding
+        /// dense counterfactual rewards `[f32; choices]` (`""` = always masked/`NaN`). Omitted
+        /// when empty for zero `schema_hash` / `version_id` drift.
+        counterfactual_rewards: Vec<String>,
     }
 }
 
@@ -212,6 +234,15 @@ impl ActDef {
     #[must_use]
     pub const fn is_critical(&self) -> bool {
         matches!(self.critical, Some(true))
+    }
+    /// Attach per-choice `#[watt(target)]` counterfactual reward field names (`""` = masked).
+    #[must_use]
+    pub fn counterfactual_rewards(
+        mut self,
+        fields: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.counterfactual_rewards = fields.into_iter().map(|s| s.as_ref().to_string()).collect();
+        self
     }
     #[must_use]
     pub fn joint_choices(&self) -> Option<u64> {
@@ -575,10 +606,49 @@ impl ProjectSpec {
                 )
             })
         };
+        if !self.events.target_only_kinds.is_empty() {
+            let toks: Vec<&str> = self
+                .events
+                .target_only_kinds
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if toks.iter().any(|k| k.trim().is_empty()) || has_dups(&toks) {
+                return Err(err(
+                    "events.target_only_kinds",
+                    "target_only_kinds must be non-empty and unique".into(),
+                ));
+            }
+            for k in &self.events.target_only_kinds {
+                self.events
+                    .check_kind(k)
+                    .map_err(|m| err("events.target_only_kinds", m))?;
+            }
+            if !self.events.kinds.is_empty()
+                && self
+                    .events
+                    .kinds
+                    .iter()
+                    .all(|k| self.events.is_target_kind(k))
+            {
+                return Err(err(
+                    "events.target_only_kinds",
+                    "target_only_kinds cannot exclude every event kind".into(),
+                ));
+            }
+        }
         let mut names = Vec::new();
         for o in &self.outcomes {
             let q = check_query("outcomes", &o.name, &o.query)?;
             let bad = |m: String| err(&format!("outcomes[{}]", o.name), m);
+            if let Some(at) = &q.at {
+                if self.events.is_target_kind(&at.kind) {
+                    return Err(bad(format!(
+                        "outcome trigger `.at({})` cannot be a target_only kind",
+                        at.kind
+                    )));
+                }
+            }
             let qs = &o.quantiles;
             if !qs.is_empty() && q.value_type() != ValueType::Number {
                 return Err(bad("quantiles need a number outcome".into()));
@@ -599,6 +669,15 @@ impl ProjectSpec {
         for a in &self.acts {
             check_query("acts", &a.name, &a.reward)?;
             check_kind("acts", &a.kind)?;
+            if self.events.is_target_kind(&a.kind) {
+                return Err(err(
+                    "acts",
+                    format!(
+                        "`{}`: act kind `{}` cannot be a target_only kind",
+                        a.name, a.kind
+                    ),
+                ));
+            }
             if let Some(p) = a
                 .propensity
                 .as_deref()
@@ -661,11 +740,83 @@ impl ProjectSpec {
                     ));
                 }
             }
+            if !a.counterfactual_rewards.is_empty() {
+                if !a.factors.is_empty() {
+                    return Err(err(
+                        "acts",
+                        format!(
+                            "`{}`: counterfactual_rewards is only supported on unfactored acts",
+                            a.name
+                        ),
+                    ));
+                }
+                if a.counterfactual_rewards.len() != a.choices.len() {
+                    return Err(err(
+                        "acts",
+                        format!(
+                            "`{}`: counterfactual_rewards len {} != choices len {}",
+                            a.name,
+                            a.counterfactual_rewards.len(),
+                            a.choices.len()
+                        ),
+                    ));
+                }
+                for (c, cf_name) in a.counterfactual_rewards.iter().enumerate() {
+                    if cf_name.is_empty() {
+                        continue;
+                    }
+                    let Some(fs) = field(cf_name) else {
+                        return Err(err(
+                            "acts",
+                            format!(
+                                "`{}`: counterfactual_rewards[{c}] field `{cf_name}` does not exist in spec.events",
+                                a.name
+                            ),
+                        ));
+                    };
+                    if fs.ty != FieldType::Number || fs.width != 1 {
+                        return Err(err(
+                            "acts",
+                            format!(
+                                "`{}`: counterfactual_rewards[{c}] field `{cf_name}` must be a scalar number field",
+                                a.name
+                            ),
+                        ));
+                    }
+                    if !fs.is_target() {
+                        return Err(err(
+                            "acts",
+                            format!(
+                                "`{}`: counterfactual_rewards[{c}] field `{cf_name}` must be marked #[watt(target)] (target_only: true)",
+                                a.name
+                            ),
+                        ));
+                    }
+                }
+            }
             names.push(&a.name);
         }
         for r in &self.ranks {
             check_kind("ranks", &r.decision)?;
             check_kind("ranks", &r.candidate)?;
+            if self.events.is_target_kind(&r.decision) {
+                return Err(err(
+                    "ranks",
+                    format!(
+                        "`{}`: rank decision kind `{}` cannot be a target_only kind",
+                        r.name, r.decision
+                    ),
+                ));
+            }
+            if self.events.is_target_kind(&r.candidate) {
+                return Err(err(
+                    "ranks",
+                    format!(
+                        "`{}`: rank candidate kind `{}` cannot be a target_only kind",
+                        r.name, r.candidate
+                    ),
+                ));
+            }
             check_query("ranks", &r.name, &r.relevance)?;
             let bad = |m: String| err(&format!("ranks[{}]", r.name), m);
             if let Some(c) = r.chosen.as_deref().filter(|c| !typed(c, FieldType::Bool)) {
@@ -1387,6 +1538,7 @@ pub(crate) mod tests {
                 emb_model: None,
                 schema_hash: "00ab".into(),
                 ref_slots: Vec::new(),
+                target_only_kinds: Vec::new(),
             },
             outcomes: vec![OutcomeDef {
                 name: "measure_alert".into(),
@@ -1406,6 +1558,7 @@ pub(crate) mod tests {
                 scope: Scope::Entity,
                 propensity: None,
                 critical: None,
+                counterfactual_rewards: Vec::new(),
             }],
             ranks: Vec::new(),
             simulator: None,
@@ -1689,6 +1842,7 @@ pub(crate) mod tests {
             scope: Scope::Group,
             propensity: None,
             critical: None,
+            counterfactual_rewards: Vec::new(),
         });
         s.ranks.push(RankDef {
             name: "best_reply".into(),
@@ -2174,6 +2328,7 @@ pub(crate) mod tests {
                 "over" => "value(x).sum().over(1h)".to_string(),
                 "between" => "occurs(A).between(1h,2h)".to_string(),
                 "until" => "occurs(A).until(B)".to_string(),
+                "at_trigger" => "value(x).at_trigger()".to_string(),
                 "at" => "occurs(A).within(1h).at(B)".to_string(),
                 "unless" => "occurs(A).within(1h).unless(B)".to_string(),
                 "count" => "occurs(A).count().within(1h)".to_string(),
@@ -2361,6 +2516,7 @@ pub(crate) mod tests {
                 emb_model: None,
                 schema_hash: "00".into(),
                 ref_slots: Vec::new(),
+                target_only_kinds: Vec::new(),
             },
             outcomes: vec![],
             acts: vec![ActDef {
@@ -2384,6 +2540,7 @@ pub(crate) mod tests {
                 scope: Scope::Entity,
                 propensity: act_p.map(str::to_string),
                 critical: None,
+                counterfactual_rewards: Vec::new(),
             }],
             ranks: vec![],
             simulator: None,

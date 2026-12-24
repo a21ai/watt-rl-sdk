@@ -160,8 +160,14 @@ impl EventSchema {
                 x
             })
             .collect();
+        let kinds = self
+            .kinds
+            .iter()
+            .filter(|k| !self.is_target_kind(k))
+            .cloned()
+            .collect();
         InputSchema {
-            kinds: self.kinds.clone(),
+            kinds,
             fields,
             dim: col,
             emb_dim: self.emb_dim,

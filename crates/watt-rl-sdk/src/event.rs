@@ -246,6 +246,7 @@ pub fn schema_of<E: Event>(emb_dim: usize) -> EventSchema {
         emb_model: None,
         schema_hash: format!("{h:016x}"),
         ref_slots: Vec::new(),
+        target_only_kinds: Vec::new(),
     }
 }
 

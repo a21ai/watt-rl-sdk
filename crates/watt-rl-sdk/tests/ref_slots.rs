@@ -110,6 +110,7 @@ fn make_spec(ref_slots: &[&str]) -> ProjectSpec {
             emb_model: None,
             schema_hash: "0001".into(),
             ref_slots: ref_slots.iter().map(|s| (*s).to_string()).collect(),
+            target_only_kinds: Vec::new(),
         },
         outcomes: vec![OutcomeDef {
             name: "win".into(),

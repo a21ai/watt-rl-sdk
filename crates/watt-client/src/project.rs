@@ -29,6 +29,7 @@ pub struct Project<'a, E = DynEvent> {
     explore_eps: Option<f64>,
     text: Option<(usize, String)>,
     ref_slots: Vec<String>,
+    target_only_kinds: Vec<String>,
     split_bounds: SplitBounds,
     stored: Option<ProjectSpec>,
 }
@@ -140,7 +141,7 @@ impl Outcome {
         self.push(&format!(".where({field}<{v})"))
     }
     outcome_cat!(until => "until", unless => "unless", on => "on", at => "at");
-    outcome_suffix!(count => ".count()", sum => ".sum()", mean => ".mean()", max => ".max()", min => ".min()", last => ".last()");
+    outcome_suffix!(count => ".count()", sum => ".sum()", mean => ".mean()", max => ".max()", min => ".min()", last => ".last()", at_trigger => ".at_trigger()");
 }
 
 impl fmt::Display for Outcome {
@@ -224,6 +225,17 @@ impl Act {
         self.def.critical = Some(true);
         self
     }
+    /// Attach per-choice `#[watt(target)]` (`target_only: true`) scalar field names holding
+    /// dense counterfactual rewards (`""` = always masked/`NaN` for that choice).
+    #[must_use]
+    pub fn counterfactual_rewards(
+        mut self,
+        fields: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.def.counterfactual_rewards =
+            fields.into_iter().map(|s| s.as_ref().to_string()).collect();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,6 +309,7 @@ impl<'a, E> Project<'a, E> {
             explore_eps: None,
             text: None,
             ref_slots: Vec::new(),
+            target_only_kinds: Vec::new(),
             split_bounds: SplitBounds::default(),
             stored: None,
         }
@@ -387,6 +400,13 @@ impl<'a, E> Project<'a, E> {
         self.ref_slots = slots.iter().map(|s| (*s).to_string()).collect();
         self
     }
+    /// Declare event kinds that exist on the tape ONLY to score `Outcome` / `Act` / `Rank`
+    /// labels and must NEVER be fed into the RNN (`Mind::observe` / `watt-train` / `dt_s`).
+    #[must_use]
+    pub fn target_only_kinds(mut self, kinds: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.target_only_kinds = kinds.into_iter().map(|s| s.as_ref().to_string()).collect();
+        self
+    }
     #[must_use]
     pub fn split_bounds(mut self, val_from_ms: Option<i64>, lockbox_from_ms: Option<i64>) -> Self {
         self.split_bounds = SplitBounds {
@@ -422,6 +442,7 @@ impl<E: Event> Project<'_, E> {
         };
         events.emb_model = self.text.as_ref().map(|(_, m)| m.clone());
         events.ref_slots = self.ref_slots.clone();
+        events.target_only_kinds = self.target_only_kinds.clone();
         let spec = ProjectSpec {
             schema: watt_rl_sdk::wire::WIRE_SCHEMA_VERSION,
             project: self.project.clone(),
