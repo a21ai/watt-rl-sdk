@@ -114,6 +114,8 @@ fn spec() -> ProjectSpec {
         latency_us: Some(1000),
         rows: None,
         explore_eps: None,
+        ensemble_k: None,
+        ensemble_beta: None,
     }
 }
 

@@ -131,6 +131,8 @@ pub fn spec() -> ProjectSpec {
         latency_us: Some(50),
         rows: None,
         explore_eps: None,
+        ensemble_k: None,
+        ensemble_beta: None,
     }
 }
 

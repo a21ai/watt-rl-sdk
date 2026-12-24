@@ -85,6 +85,8 @@ fn gen1() -> ProjectSpec {
         latency_us: None,
         rows: None,
         explore_eps: None,
+        ensemble_k: None,
+        ensemble_beta: None,
     }
 }
 

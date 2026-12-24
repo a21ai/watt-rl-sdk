@@ -323,6 +323,8 @@ impl SimulatorDef {
 
 pub const NDCG_K: usize = 10;
 pub const RANK_METRIC: &str = "ndcg";
+/// Maximum number of ensemble members supported on ONE `Mind` (`WTENS01`).
+pub const MAX_ENSEMBLE: u8 = 8;
 
 wire_object! {
     pub struct RowFormat ("spec.rows") {
@@ -344,6 +346,37 @@ wire_object! {
         latency_us: Option<u32>,
         rows: Option<RowFormat>,
         explore_eps: Option<f64>,
+        /// Optional target `WTENS01` ensemble size (`1..=MAX_ENSEMBLE`; `None` or `Some(1)` = single model).
+        /// Omitted when `None` for zero `schema_hash` / `version_id` drift.
+        ensemble_k: Option<u8>,
+        /// Optional LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`; `None` = `0.0`).
+        /// Omitted when `None` for zero `schema_hash` / `version_id` drift.
+        ensemble_beta: Option<f32>,
+    }
+}
+
+impl ProjectSpec {
+    /// Configure native auto-`WTENS01` ensemble size (`1..=MAX_ENSEMBLE`) and LCB uncertainty
+    /// weight (`mean - beta * std`, finite `>= 0.0`).
+    #[must_use]
+    pub const fn ensemble(mut self, k: u8, beta: f32) -> Self {
+        self.ensemble_k = Some(k);
+        self.ensemble_beta = Some(beta);
+        self
+    }
+
+    /// Set native auto-`WTENS01` ensemble size (`1..=MAX_ENSEMBLE`).
+    #[must_use]
+    pub const fn ensemble_k(mut self, k: u8) -> Self {
+        self.ensemble_k = Some(k);
+        self
+    }
+
+    /// Set LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`).
+    #[must_use]
+    pub const fn ensemble_beta(mut self, beta: f32) -> Self {
+        self.ensemble_beta = Some(beta);
+        self
     }
 }
 
@@ -903,6 +936,18 @@ impl ProjectSpec {
         }
         if let Some(e) = self.explore_eps.filter(|e| !(0.0..=1.0).contains(e)) {
             return Err(err("explore_eps", format!("{e} is not in 0..=1")));
+        }
+        if let Some(k) = self.ensemble_k.filter(|&k| k == 0 || k > MAX_ENSEMBLE) {
+            return Err(err(
+                "ensemble_k",
+                format!("{k} is not in 1..={MAX_ENSEMBLE}"),
+            ));
+        }
+        if let Some(b) = self.ensemble_beta.filter(|b| !b.is_finite() || *b < 0.0) {
+            return Err(err(
+                "ensemble_beta",
+                format!("{b} must be finite and >= 0.0"),
+            ));
         }
         if let Some(r) = &self.rows {
             let keys: Vec<&str> = r
@@ -1565,6 +1610,8 @@ pub(crate) mod tests {
             latency_us: Some(5000),
             rows: None,
             explore_eps: None,
+            ensemble_k: None,
+            ensemble_beta: None,
         }
     }
 
@@ -2547,6 +2594,8 @@ pub(crate) mod tests {
             latency_us: None,
             rows: None,
             explore_eps: None,
+            ensemble_k: None,
+            ensemble_beta: None,
         };
 
         // Act-level propensity without per-factor propensity must fail fast in validate().

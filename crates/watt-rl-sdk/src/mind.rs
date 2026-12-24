@@ -896,6 +896,18 @@ impl Mind {
         }
     }
 
+    /// Cold-start runtime constructed from a [`ProjectSpec`] (`generation == 0`), automatically
+    /// applying `serving.ensemble_beta` when set so `ChampionWatcher::attach` picks up calibrated
+    /// LCB immediately when a `WTENS01` champion hot-reloads.
+    #[must_use]
+    pub fn from_spec(serving: &ProjectSpec, max_entities: usize) -> Self {
+        let mind = Self::empty(&serving.events, max_entities);
+        if let Some(beta) = serving.ensemble_beta {
+            mind.set_ensemble_beta(beta);
+        }
+        mind
+    }
+
     #[inline]
     pub(crate) fn is_target_kind(&self, kind: u16) -> bool {
         self.target_kinds
@@ -964,6 +976,24 @@ impl Mind {
         let b = if beta.is_finite() { beta } else { 0.0 };
         self.uncertainty_beta_bits
             .store(b.to_bits(), Ordering::Release);
+    }
+
+    /// Builder alias for [`Self::with_uncertainty_beta`].
+    #[must_use]
+    pub fn with_ensemble_beta(self, beta: f32) -> Self {
+        self.with_uncertainty_beta(beta)
+    }
+
+    /// Runtime alias for [`Self::set_uncertainty_beta`].
+    pub fn set_ensemble_beta(&self, beta: f32) {
+        self.set_uncertainty_beta(beta);
+    }
+
+    /// Current LCB/UCB uncertainty weight `beta` (`0` locks, `0` allocs).
+    #[inline]
+    #[must_use]
+    pub fn ensemble_beta(&self) -> f32 {
+        self.uncertainty_beta()
     }
 
     #[inline]
@@ -1091,7 +1121,8 @@ impl Mind {
         Self::open_members(serving, &parts, max_entities)
     }
 
-    /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`].
+    /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`]. Automatically wires
+    /// `serving.ensemble_beta` when set on the spec.
     ///
     /// # Errors
     /// See [`Self::open`].
@@ -1100,7 +1131,11 @@ impl Mind {
         champion: &[u8],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
-        Self::open(&serving.events, champion, max_entities)
+        let mind = Self::open(&serving.events, champion, max_entities)?;
+        if let Some(beta) = serving.ensemble_beta {
+            mind.set_ensemble_beta(beta);
+        }
+        Ok(mind)
     }
 
     /// Open ONE unified [`Mind`] backed by `1..=MAX_ENSEMBLE` self-describing safetensors champions.
@@ -1128,7 +1163,8 @@ impl Mind {
         Ok(root)
     }
 
-    /// Convenience wrapper over [`Self::open_members`] taking a [`ProjectSpec`].
+    /// Convenience wrapper over [`Self::open_members`] taking a [`ProjectSpec`]. Automatically
+    /// wires `serving.ensemble_beta` when set on the spec.
     ///
     /// # Errors
     /// See [`Self::open_members`].
@@ -1137,7 +1173,11 @@ impl Mind {
         champions: &[&[u8]],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
-        Self::open_members(&serving.events, champions, max_entities)
+        let mind = Self::open_members(&serving.events, champions, max_entities)?;
+        if let Some(beta) = serving.ensemble_beta {
+            mind.set_ensemble_beta(beta);
+        }
+        Ok(mind)
     }
 
     /// Combine `1..=MAX_ENSEMBLE` pre-constructed [`Mind`] instances into ONE [`Mind`].
@@ -2200,21 +2240,42 @@ impl Mind {
     }
 
     #[inline]
-    fn p_self(&self, head: Head, entity: u64) -> Option<f32> {
+    fn p_self_kind(&self, head: Head, entity: u64) -> Option<(f32, bool)> {
         self.read(usize::from(head.0), entity, |p, c| {
             (!matches!(p.out, Out::Choices(_)))
-                .then(|| p.primary(c))
-                .filter(|v| v.is_finite())
+                .then(|| (p.primary(c), matches!(p.out, Out::Bool)))
+                .filter(|(v, _)| v.is_finite())
         })
     }
 
-    /// Mean outcome/rank prediction across all members (`0` allocs).
+    #[inline]
+    fn p_self(&self, head: Head, entity: u64) -> Option<f32> {
+        self.p_self_kind(head, entity).map(|(v, _)| v)
+    }
+
+    /// Outcome/rank prediction across all members (`0` allocs): returns `mean` when
+    /// `members() == 1` or `ensemble_beta == 0.0`, otherwise `mean - beta * std` (clamped to
+    /// `[0.0, 1.0]` for binary probability heads). Use [`Self::score`] for raw `(mean, std)`.
     #[must_use]
     pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
+        let (v0, is_bool) = self.p_self_kind(head, entity)?;
         if self.active_peer_count() == 0 {
-            return self.p_self(head, entity);
+            return Some(v0);
         }
-        self.score(head, entity).map(|(mean, _)| mean)
+        let mut vals = [0.0f32; MAX_ENSEMBLE];
+        vals[0] = v0;
+        let mut k = 1usize;
+        for p in self.active_peers() {
+            vals[k] = p.p_self(head, entity)?;
+            k += 1;
+        }
+        let (mean, std) = mean_std(&vals[..k])?;
+        let beta = self.uncertainty_beta();
+        if beta == 0.0 || std == 0.0 {
+            return Some(mean);
+        }
+        let v = mean - beta * std;
+        Some(if is_bool { v.clamp(0.0, 1.0) } else { v })
     }
 
     /// Return `(mean, std)` of outcome/rank prediction across all members (`0` allocs;

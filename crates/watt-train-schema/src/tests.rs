@@ -4685,3 +4685,72 @@ fn at_trigger_inline_target_queries_and_nan_masking() {
     assert_eq!(&direct_bool, agreed_out);
     assert_eq!(&direct_val, score_out);
 }
+
+#[test]
+fn project_spec_ensemble_k_and_beta_zero_drift_validation_and_capabilities() {
+    use crate::spec::{capabilities_json, unsupported_by, ProjectSpec, MAX_ENSEMBLE};
+
+    let base = crate::spec::tests::asg_spec();
+    base.validate().unwrap();
+    let base_json = base.to_json();
+    assert!(!base_json.contains("ensemble_k") && !base_json.contains("ensemble_beta"));
+    let base_vid = base.version_id();
+    let base_sh = base.events.schema_hash.clone();
+
+    // 1. Valid `.ensemble(k, beta)` round-trips cleanly, preserves schema_hash, updates version_id.
+    let ens = base.clone().ensemble(4, 0.5);
+    ens.validate().unwrap();
+    let ens_json = ens.to_json();
+    assert!(ens_json.contains("\"ensemble_k\":4") && ens_json.contains("\"ensemble_beta\":0.5"));
+    let rt = ProjectSpec::from_json(&ens_json).unwrap();
+    assert_eq!(rt, ens);
+    assert_eq!(rt.events.schema_hash, base_sh);
+    assert_ne!(rt.version_id(), base_vid);
+
+    // Boundary values: k=1, k=MAX_ENSEMBLE, beta=0.0 are valid.
+    base.clone()
+        .ensemble_k(1)
+        .ensemble_beta(0.0)
+        .validate()
+        .unwrap();
+    base.clone().ensemble(MAX_ENSEMBLE, 2.0).validate().unwrap();
+
+    // 2. Capabilities advertise `spec.ensemble_k` and `spec.ensemble_beta`.
+    let caps = capabilities_json();
+    assert_eq!(unsupported_by(&ens_json, &caps), Ok(vec![]));
+    let old_caps = caps
+        .replacen(r#","ensemble_k""#, "", 1)
+        .replacen(r#","ensemble_beta""#, "", 1);
+    assert_ne!(old_caps, caps);
+    assert_eq!(
+        unsupported_by(&ens_json, &old_caps),
+        Ok(vec![
+            "spec.ensemble_k".to_string(),
+            "spec.ensemble_beta".to_string()
+        ])
+    );
+
+    // 3. Invalid ensemble_k / ensemble_beta rejected loudly.
+    assert_eq!(
+        base.clone().ensemble_k(0).validate().unwrap_err().field,
+        "ensemble_k"
+    );
+    assert_eq!(
+        base.clone()
+            .ensemble_k(MAX_ENSEMBLE + 1)
+            .validate()
+            .unwrap_err()
+            .field,
+        "ensemble_k"
+    );
+    for bad_beta in [-0.01f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            base.clone()
+                .ensemble_beta(bad_beta)
+                .validate()
+                .unwrap_err()
+                .field,
+            "ensemble_beta"
+        );
+    }
+}

@@ -552,6 +552,8 @@ mod tests {
             latency_us: None,
             rows: None,
             explore_eps: None,
+            ensemble_k: None,
+            ensemble_beta: None,
         }
     }
 

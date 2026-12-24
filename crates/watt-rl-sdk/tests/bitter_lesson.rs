@@ -125,6 +125,8 @@ fn test_spec() -> ProjectSpec {
         latency_us: None,
         rows: None,
         explore_eps: None,
+        ensemble_k: None,
+        ensemble_beta: None,
     }
 }
 
@@ -645,4 +647,91 @@ fn wtens01_bundle_hot_reload_reset_all_and_parity_probe() {
         "expected ParityMismatch, got {err:?}"
     );
     assert_eq!(GLOBAL_ENTITY_ID, 0);
+}
+
+#[test]
+fn project_spec_ensemble_beta_auto_wiring_and_k1_k4_wtens01_hotswap() {
+    assert_installed();
+    let spec = test_spec().ensemble(4, 1.0);
+    let c0 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 0.0, None);
+    let c1 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 1.0, None);
+    let c2 = build_checkpoint(&spec, 1, [2.0, 5.4, -1.0], [0.0; 4], 0.0, -1.0, None);
+    let c3 = build_checkpoint(&spec, 1, [2.0, 0.0, -1.0], [0.0; 4], 0.0, 0.5, None);
+    let bundle_k4 = pack_ensemble(&[&c0, &c1, &c2, &c3]).unwrap();
+
+    // 1. Mind::new & Mind::new_members auto-apply `spec.ensemble_beta`.
+    let m_new = Mind::new(&spec, &bundle_k4, 16).unwrap();
+    assert_eq!(m_new.members(), 4);
+    assert!((m_new.ensemble_beta() - 1.0).abs() < 1e-6);
+    let m_mem = Mind::new_members(&spec, &[&c0, &c1, &c2, &c3], 16).unwrap();
+    assert_eq!(m_mem.members(), 4);
+    assert!((m_mem.ensemble_beta() - 1.0).abs() < 1e-6);
+
+    // 2. Cold-start Mind::from_spec auto-wires `ensemble_beta` and preserves it across
+    //    K=0 -> K=1 -> K=4 WTENS01 -> K=1 -> K=4 hot-swaps with 0 hot-path allocs!
+    let live = Mind::from_spec(&spec, 16);
+    assert_eq!(live.generation(), 0);
+    assert!((live.ensemble_beta() - 1.0).abs() < 1e-6);
+
+    // Install K=1 first.
+    live.install(&c0).unwrap();
+    assert_eq!(live.members(), 1);
+    let head = live.head("win").unwrap();
+    let act = live.act("act").unwrap();
+    live.observe(&Row {
+        entity: 77,
+        ts_ms: 1_000,
+        x: 1.0,
+    })
+    .unwrap();
+    let (m1, s1) = live.score(head, 77).unwrap();
+    assert_eq!(s1, 0.0);
+    assert!((live.p(head, 77).unwrap() - m1).abs() < 1e-6);
+
+    // Hot-swap K=1 -> K=4 WTENS01.
+    live.install(&bundle_k4).unwrap();
+    assert_eq!(live.members(), 4);
+    assert!((live.ensemble_beta() - 1.0).abs() < 1e-6);
+    assert_eq!(live.p(head, 77), None);
+
+    // Warm shard slot, then assert 0 allocs on observe, p, score, choose, decide!
+    live.observe(&Row {
+        entity: 77,
+        ts_ms: 2_000,
+        x: 1.0,
+    })
+    .unwrap();
+    let (obs_res, a_obs) = count(|| {
+        live.observe(&Row {
+            entity: 77,
+            ts_ms: 3_000,
+            x: 1.0,
+        })
+    });
+    obs_res.unwrap();
+    let (sc, a_sc) = count(|| live.score(head, 77));
+    let (p_lcb, a_p) = count(|| live.p(head, 77));
+    let mut act_scores = [0.0f32; 3];
+    let (pick, a_ch) = count(|| live.choose(act, 77, &mut act_scores));
+    let mut rng = Rng::from_seed(7);
+    let (dec, a_dec) = count(|| live.decide(act, 77, 0.0, &mut rng, &mut act_scores));
+    assert_eq!((a_obs, a_sc, a_p, a_ch, a_dec), (0, 0, 0, 0, 0));
+
+    let (mean, std) = sc.unwrap();
+    assert!(std > 0.1, "expected nonzero ensemble std, got {std}");
+    let want_p = (mean - 1.0 * std).clamp(0.0, 1.0);
+    assert!(
+        (p_lcb.unwrap() - want_p).abs() < 1e-6,
+        "p={} want_lcb={want_p} (mean={mean} std={std})",
+        p_lcb.unwrap()
+    );
+    assert_eq!(pick, Some(0));
+    assert_eq!(dec.unwrap().index, 0);
+
+    // Hot-swap K=4 -> K=1 -> K=4 seamlessly.
+    live.install(&c1).unwrap();
+    assert_eq!(live.members(), 1);
+    live.install(&bundle_k4).unwrap();
+    assert_eq!(live.members(), 4);
+    assert!((live.ensemble_beta() - 1.0).abs() < 1e-6);
 }

@@ -27,6 +27,8 @@ pub struct Project<'a, E = DynEvent> {
     latency_us: Option<u32>,
     row_entities: Option<Vec<String>>,
     explore_eps: Option<f64>,
+    ensemble_k: Option<u8>,
+    ensemble_beta: Option<f32>,
     text: Option<(usize, String)>,
     ref_slots: Vec<String>,
     target_only_kinds: Vec<String>,
@@ -307,6 +309,8 @@ impl<'a, E> Project<'a, E> {
             latency_us: None,
             row_entities: None,
             explore_eps: None,
+            ensemble_k: None,
+            ensemble_beta: None,
             text: None,
             ref_slots: Vec::new(),
             target_only_kinds: Vec::new(),
@@ -390,6 +394,26 @@ impl<'a, E> Project<'a, E> {
         self.explore_eps = Some(eps);
         self
     }
+    /// Configure native auto-`WTENS01` ensemble size (`1..=MAX_ENSEMBLE`) and LCB uncertainty
+    /// weight (`mean - beta * std`, finite `>= 0.0`).
+    #[must_use]
+    pub fn ensemble(mut self, k: u8, beta: f32) -> Self {
+        self.ensemble_k = Some(k);
+        self.ensemble_beta = Some(beta);
+        self
+    }
+    /// Set native auto-`WTENS01` ensemble size (`1..=MAX_ENSEMBLE`).
+    #[must_use]
+    pub fn ensemble_k(mut self, k: u8) -> Self {
+        self.ensemble_k = Some(k);
+        self
+    }
+    /// Set LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`).
+    #[must_use]
+    pub fn ensemble_beta(mut self, beta: f32) -> Self {
+        self.ensemble_beta = Some(beta);
+        self
+    }
     #[must_use]
     pub fn text(mut self, n: usize, model: &str) -> Self {
         self.text = Some((n, model.to_string()));
@@ -458,6 +482,8 @@ impl<E: Event> Project<'_, E> {
                 group: E::GROUP.map(str::to_string),
             }),
             explore_eps: self.explore_eps,
+            ensemble_k: self.ensemble_k,
+            ensemble_beta: self.ensemble_beta,
         };
         spec.validate().map_err(|e| e.to_string())?;
         Ok(spec)

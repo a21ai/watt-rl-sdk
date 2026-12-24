@@ -129,6 +129,8 @@ fn make_spec(ref_slots: &[&str]) -> ProjectSpec {
         simulator: None,
         rows: None,
         explore_eps: None,
+        ensemble_k: None,
+        ensemble_beta: None,
     }
 }
 

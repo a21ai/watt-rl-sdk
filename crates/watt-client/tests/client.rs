@@ -375,6 +375,8 @@ mod cli {
             latency_us: Some(1_000_000),
             rows: None,
             explore_eps: None,
+            ensemble_k: None,
+            ensemble_beta: None,
         }
     }
 
