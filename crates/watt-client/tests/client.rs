@@ -357,6 +357,7 @@ mod cli {
                 propensity: None,
                 critical: None,
                 counterfactual_rewards: Vec::new(),
+                ensemble_beta: None,
             }],
             ranks: Vec::new(),
             simulator: Some(SimulatorDef {

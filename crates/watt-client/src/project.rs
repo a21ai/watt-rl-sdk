@@ -238,6 +238,13 @@ impl Act {
             fields.into_iter().map(|s| s.as_ref().to_string()).collect();
         self
     }
+    /// Set a per-act LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`) overriding
+    /// `ProjectSpec.ensemble_beta` for this act head.
+    #[must_use]
+    pub const fn ensemble_beta(mut self, beta: f32) -> Self {
+        self.def.ensemble_beta = Some(beta);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -79,6 +79,7 @@ fn gen1() -> ProjectSpec {
             propensity: None,
             critical: None,
             counterfactual_rewards: Vec::new(),
+            ensemble_beta: None,
         }],
         ranks: Vec::new(),
         simulator: None,

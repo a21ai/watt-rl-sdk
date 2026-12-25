@@ -223,6 +223,10 @@ wire_object! {
         /// dense counterfactual rewards `[f32; choices]` (`""` = always masked/`NaN`). Omitted
         /// when empty for zero `schema_hash` / `version_id` drift.
         counterfactual_rewards: Vec<String>,
+        /// Optional per-act LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`).
+        /// Overrides `ProjectSpec.ensemble_beta` for this act head only; omitted when `None`
+        /// for zero `schema_hash` / `version_id` drift.
+        ensemble_beta: Option<f32>,
     }
 }
 
@@ -242,6 +246,13 @@ impl ActDef {
         fields: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Self {
         self.counterfactual_rewards = fields.into_iter().map(|s| s.as_ref().to_string()).collect();
+        self
+    }
+    /// Set a per-act LCB uncertainty weight (`mean - beta * std`, finite `>= 0.0`) overriding
+    /// `ProjectSpec.ensemble_beta` for this act head.
+    #[must_use]
+    pub const fn ensemble_beta(mut self, beta: f32) -> Self {
+        self.ensemble_beta = Some(beta);
         self
     }
     #[must_use]
@@ -772,6 +783,12 @@ impl ProjectSpec {
                         ),
                     ));
                 }
+            }
+            if let Some(b) = a.ensemble_beta.filter(|b| !b.is_finite() || *b < 0.0) {
+                return Err(err(
+                    "acts",
+                    format!("`{}`: ensemble_beta {b} must be finite and >= 0.0", a.name),
+                ));
             }
             if !a.counterfactual_rewards.is_empty() {
                 if !a.factors.is_empty() {
@@ -1604,6 +1621,7 @@ pub(crate) mod tests {
                 propensity: None,
                 critical: None,
                 counterfactual_rewards: Vec::new(),
+                ensemble_beta: None,
             }],
             ranks: Vec::new(),
             simulator: None,
@@ -1890,6 +1908,7 @@ pub(crate) mod tests {
             propensity: None,
             critical: None,
             counterfactual_rewards: Vec::new(),
+            ensemble_beta: None,
         });
         s.ranks.push(RankDef {
             name: "best_reply".into(),
@@ -2588,6 +2607,7 @@ pub(crate) mod tests {
                 propensity: act_p.map(str::to_string),
                 critical: None,
                 counterfactual_rewards: Vec::new(),
+                ensemble_beta: None,
             }],
             ranks: vec![],
             simulator: None,

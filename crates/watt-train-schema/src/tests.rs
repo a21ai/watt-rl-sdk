@@ -4164,6 +4164,7 @@ fn simulator_acts_and_wt02_sim_acts_zero_drift_validation_and_cli() {
         propensity: None,
         critical: None,
         counterfactual_rewards: Vec::new(),
+        ensemble_beta: None,
     });
     sp.simulator = Some(SimulatorDef {
         name: "asg-sim".into(),
@@ -4752,5 +4753,37 @@ fn project_spec_ensemble_k_and_beta_zero_drift_validation_and_capabilities() {
                 .field,
             "ensemble_beta"
         );
+    }
+
+    // 4. Per-act `ActDef.ensemble_beta`: omitted when None (0 drift), validated finite >= 0.0,
+    //    advertised in capabilities_json under `spec.act.ensemble_beta`.
+    let mut per_act = base.clone().ensemble(8, 2.5);
+    assert!(!per_act.to_json().contains("\"acts\":[{\"name\":\"missed_call_reply\",\"kind\":\"Outbound\",\"field\":\"channel\",\"choices\":[\"Sms\",\"Call\"],\"reward\":\"occurs(Reply).within(2h)\",\"ensemble_beta\""));
+    let vid_before_act_beta = per_act.version_id();
+    per_act.acts[0] = per_act.acts[0].clone().ensemble_beta(0.0);
+    per_act.validate().unwrap();
+    let per_act_json = per_act.to_json();
+    assert!(
+        per_act_json.contains("\"ensemble_beta\":0"),
+        "{per_act_json}"
+    );
+    assert_eq!(ProjectSpec::from_json(&per_act_json).unwrap(), per_act);
+    assert_eq!(per_act.events.schema_hash, base_sh);
+    assert_ne!(per_act.version_id(), vid_before_act_beta);
+    assert_eq!(unsupported_by(&per_act_json, &caps), Ok(vec![]));
+    let old_act_caps = caps.replacen(
+        r#""counterfactual_rewards","ensemble_beta"]"#,
+        r#""counterfactual_rewards"]"#,
+        1,
+    );
+    assert_ne!(old_act_caps, caps);
+    assert_eq!(
+        unsupported_by(&per_act_json, &old_act_caps),
+        Ok(vec!["spec.act.ensemble_beta".to_string()])
+    );
+    for bad_beta in [-0.5f32, f32::NAN, f32::INFINITY] {
+        let mut bad = base.clone();
+        bad.acts[0] = bad.acts[0].clone().ensemble_beta(bad_beta);
+        assert_eq!(bad.validate().unwrap_err().field, "acts");
     }
 }

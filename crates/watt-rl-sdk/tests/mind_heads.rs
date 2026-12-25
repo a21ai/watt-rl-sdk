@@ -127,6 +127,7 @@ fn spec(levels: &[f64], scope: Scope) -> ProjectSpec {
             propensity: None,
             critical: None,
             counterfactual_rewards: Vec::new(),
+            ensemble_beta: None,
         }],
         ranks: Vec::new(),
         simulator: None,

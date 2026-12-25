@@ -35,6 +35,8 @@ pub const MAX_ENSEMBLE: usize = 8;
 pub const ENSEMBLE_MAGIC: &[u8; 8] = b"WTENS01\0";
 const MAX_PLAN_DEPTH: usize = 4;
 const MAX_PLAN_ACTIONS: usize = 64;
+const MAX_ACT_HANDLES: usize = 64;
+const MAX_QUANTILES: usize = 64;
 const STAGE_CAP: usize = 64;
 
 /// Pack `1..=MAX_ENSEMBLE` self-describing safetensors champions into a single `WTENS01` bundle
@@ -1194,7 +1196,10 @@ pub struct Mind {
     adaptive_min: AtomicU8,
     adaptive_max: AtomicU8,
     adaptive_eps_bits: AtomicU32,
+    spec_beta_bits: AtomicU32,
     uncertainty_beta_bits: AtomicU32,
+    act_spec_betas: RwLock<Vec<(String, f32)>>,
+    handle_beta_bits: [AtomicU32; MAX_ACT_HANDLES],
     thompson: AtomicBool,
     plan_depth: AtomicU8,
     plan_width: AtomicU8,
@@ -1238,7 +1243,10 @@ impl Mind {
             adaptive_min: AtomicU8::new(0),
             adaptive_max: AtomicU8::new(0),
             adaptive_eps_bits: AtomicU32::new(0),
-            uncertainty_beta_bits: AtomicU32::new(0.0f32.to_bits()),
+            spec_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
+            uncertainty_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
+            act_spec_betas: RwLock::new(Vec::new()),
+            handle_beta_bits: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             thompson: AtomicBool::new(false),
             plan_depth: AtomicU8::new(0),
             plan_width: AtomicU8::new(0),
@@ -1251,15 +1259,53 @@ impl Mind {
     }
 
     /// Cold-start runtime constructed from a [`ProjectSpec`] (`generation == 0`), automatically
-    /// applying `serving.ensemble_beta` when set so `ChampionWatcher::attach` picks up calibrated
-    /// LCB immediately when a `WTENS01` champion hot-reloads.
+    /// applying `serving.ensemble_beta` and per-act `ActDef.ensemble_beta` overrides so
+    /// `ChampionWatcher::attach` picks up calibrated LCB immediately when a `WTENS01` champion
+    /// hot-reloads.
     #[must_use]
     pub fn from_spec(serving: &ProjectSpec, max_entities: usize) -> Self {
         let mind = Self::empty(&serving.events, max_entities);
-        if let Some(beta) = serving.ensemble_beta {
-            mind.set_ensemble_beta(beta);
-        }
+        mind.apply_spec_betas(serving);
         mind
+    }
+
+    fn apply_spec_betas(&self, serving: &ProjectSpec) {
+        if let Some(beta) = serving.ensemble_beta.filter(|b| b.is_finite()) {
+            self.spec_beta_bits.store(beta.to_bits(), Ordering::Release);
+        }
+        let act_betas: Vec<(String, f32)> = serving
+            .acts
+            .iter()
+            .filter_map(|a| {
+                a.ensemble_beta
+                    .filter(|b| b.is_finite())
+                    .map(|b| (a.name.clone(), b))
+            })
+            .collect();
+        if !act_betas.is_empty() {
+            *wlock(&self.act_spec_betas) = act_betas;
+            let reg = rlock(&self.registry);
+            self.sync_handle_betas(&reg);
+        }
+    }
+
+    fn sync_handle_betas(&self, reg: &[String]) {
+        let betas = rlock(&self.act_spec_betas);
+        if betas.is_empty() {
+            return;
+        }
+        for (idx, name) in reg.iter().enumerate().take(MAX_ACT_HANDLES) {
+            if let Some(&(_, b)) = betas.iter().find(|(n, _)| n == name) {
+                let slot = &self.handle_beta_bits[idx];
+                // Preserve any explicit runtime override; populate unset handle slots from spec.
+                let _ = slot.compare_exchange(
+                    f32::NAN.to_bits(),
+                    b.to_bits(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
     }
 
     #[inline]
@@ -1357,15 +1403,18 @@ impl Mind {
         }
     }
 
-    /// Set the uncertainty weight `beta` applied across ensemble members (`mean - beta * std`,
-    /// `0` allocs): `beta > 0.0` = conservative LCB, `beta < 0.0` = optimistic UCB, `0.0` = mean.
+    /// Set the uncertainty weight `beta` applied across ensemble members for action selection
+    /// (`mean - beta * std`, `0` allocs): `beta > 0.0` = conservative LCB, `beta < 0.0` =
+    /// optimistic UCB, `0.0` = mean. Does NOT affect outcome/forecast heads ([`Self::p`]).
     #[must_use]
     pub fn with_uncertainty_beta(self, beta: f32) -> Self {
         self.set_uncertainty_beta(beta);
         self
     }
 
-    /// Update the uncertainty weight `beta` atomically at runtime (`0` locks, `0` allocs).
+    /// Update the runtime uncertainty weight `beta` override atomically (`0` locks, `0` allocs).
+    /// Takes precedence over `ProjectSpec.ensemble_beta`, while per-act `ActDef.ensemble_beta`
+    /// (or [`Self::set_act_ensemble_beta`]) takes precedence over this default.
     pub fn set_uncertainty_beta(&self, beta: f32) {
         let b = if beta.is_finite() { beta } else { 0.0 };
         self.uncertainty_beta_bits
@@ -1383,7 +1432,32 @@ impl Mind {
         self.set_uncertainty_beta(beta);
     }
 
-    /// Current LCB/UCB uncertainty weight `beta` (`0` locks, `0` allocs).
+    /// Set or clear a per-act LCB/UCB uncertainty weight atomically at runtime (`0` locks, `0` allocs).
+    pub fn set_act_ensemble_beta(&self, act: Act, beta: Option<f32>) {
+        if let Some(slot) = self.handle_beta_bits.get(usize::from(act.0)) {
+            let bits = beta
+                .filter(|b| b.is_finite())
+                .map_or(f32::NAN.to_bits(), f32::to_bits);
+            slot.store(bits, Ordering::Release);
+        }
+    }
+
+    /// Effective LCB/UCB uncertainty weight `beta` for action head `act` (`0` locks, `0` allocs):
+    /// `act.ensemble_beta.or(runtime_override).or(spec.ensemble_beta).unwrap_or(0.0)`.
+    #[inline]
+    #[must_use]
+    pub fn act_ensemble_beta(&self, act: Act) -> f32 {
+        if let Some(slot) = self.handle_beta_bits.get(usize::from(act.0)) {
+            let b = f32::from_bits(slot.load(Ordering::Acquire));
+            if b.is_finite() {
+                return b;
+            }
+        }
+        self.uncertainty_beta()
+    }
+
+    /// Current default LCB/UCB uncertainty weight `beta` (`0` locks, `0` allocs):
+    /// `runtime_override.or(spec.ensemble_beta).unwrap_or(0.0)`.
     #[inline]
     #[must_use]
     pub fn ensemble_beta(&self) -> f32 {
@@ -1392,7 +1466,15 @@ impl Mind {
 
     #[inline]
     fn uncertainty_beta(&self) -> f32 {
-        f32::from_bits(self.uncertainty_beta_bits.load(Ordering::Acquire))
+        let ov = f32::from_bits(self.uncertainty_beta_bits.load(Ordering::Acquire));
+        if ov.is_finite() {
+            return ov;
+        }
+        let sp = f32::from_bits(self.spec_beta_bits.load(Ordering::Acquire));
+        if sp.is_finite() {
+            return sp;
+        }
+        0.0
     }
 
     /// Enable bootstrapped Thompson sampling in [`Self::decide`] when `members() >= 2` (`0` allocs):
@@ -1516,7 +1598,7 @@ impl Mind {
     }
 
     /// Convenience wrapper over [`Self::open`] taking a [`ProjectSpec`]. Automatically wires
-    /// `serving.ensemble_beta` when set on the spec.
+    /// `serving.ensemble_beta` and per-act `ActDef.ensemble_beta` overrides.
     ///
     /// # Errors
     /// See [`Self::open`].
@@ -1526,9 +1608,7 @@ impl Mind {
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
         let mind = Self::open(&serving.events, champion, max_entities)?;
-        if let Some(beta) = serving.ensemble_beta {
-            mind.set_ensemble_beta(beta);
-        }
+        mind.apply_spec_betas(serving);
         Ok(mind)
     }
 
@@ -1558,7 +1638,7 @@ impl Mind {
     }
 
     /// Convenience wrapper over [`Self::open_members`] taking a [`ProjectSpec`]. Automatically
-    /// wires `serving.ensemble_beta` when set on the spec.
+    /// wires `serving.ensemble_beta` and per-act `ActDef.ensemble_beta` overrides.
     ///
     /// # Errors
     /// See [`Self::open_members`].
@@ -1568,9 +1648,7 @@ impl Mind {
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
         let mind = Self::open_members(&serving.events, champions, max_entities)?;
-        if let Some(beta) = serving.ensemble_beta {
-            mind.set_ensemble_beta(beta);
-        }
+        mind.apply_spec_betas(serving);
         Ok(mind)
     }
 
@@ -1704,6 +1782,7 @@ impl Mind {
             let mut reg = wlock(&self.registry);
             register_heads(&mut reg, ch.policy.heads());
             ch.handle_map = build_handle_map(&reg, ch.policy.heads());
+            self.sync_handle_betas(&reg);
         }
         let generation = self.generation.load(Ordering::Relaxed) + 1;
         ch.generation = generation;
@@ -2498,22 +2577,25 @@ impl Mind {
         if k == 0 {
             return Ok(0);
         }
-        let denom = self.members() as f32;
         let mut one = [0.0f32; 1];
         for (i, c) in candidates[..k].iter().enumerate() {
-            let mut sum = out[i];
-            if !sum.is_finite() {
-                continue;
-            }
+            let (mut sum, mut n_fin) = if out[i].is_finite() {
+                (out[i], 1usize)
+            } else {
+                (0.0f32, 0usize)
+            };
             for p in self.active_peers() {
                 p.score_candidates_self(entity, std::slice::from_ref(c), head, &mut one)?;
-                if !one[0].is_finite() {
-                    sum = f32::NAN;
-                    break;
+                if one[0].is_finite() {
+                    sum += one[0];
+                    n_fin += 1;
                 }
-                sum += one[0];
             }
-            out[i] = sum / denom;
+            out[i] = if n_fin > 0 {
+                sum / n_fin as f32
+            } else {
+                f32::NAN
+            };
         }
         Ok(k)
     }
@@ -2689,60 +2771,47 @@ impl Mind {
     }
 
     #[inline]
-    fn p_self_kind(&self, head: Head, entity: u64) -> Option<(f32, bool)> {
+    fn p_self(&self, head: Head, entity: u64) -> Option<f32> {
         self.read(usize::from(head.0), entity, |p, c| {
             (!matches!(p.out, Out::Choices(_)))
-                .then(|| (p.primary(c), matches!(p.out, Out::Bool)))
-                .filter(|(v, _)| v.is_finite())
+                .then(|| p.primary(c))
+                .filter(|v| v.is_finite())
         })
     }
 
-    #[inline]
-    fn p_self(&self, head: Head, entity: u64) -> Option<f32> {
-        self.p_self_kind(head, entity).map(|(v, _)| v)
-    }
-
-    /// Outcome/rank prediction across all members (`0` allocs): returns `mean` when
-    /// `members() == 1` or `ensemble_beta == 0.0`, otherwise `mean - beta * std` (clamped to
-    /// `[0.0, 1.0]` for binary probability heads). Use [`Self::score`] for raw `(mean, std)`.
+    /// Calibrated mean outcome/rank prediction across all finite members (`0` allocs).
+    ///
+    /// `ensemble_beta` applies strictly to action selection ([`Self::choose`] / [`Self::decide`]),
+    /// never to forecast/outcome heads. Use [`Self::score`] to inspect `(mean, std)`.
     #[must_use]
     pub fn p(&self, head: Head, entity: u64) -> Option<f32> {
-        let (v0, is_bool) = self.p_self_kind(head, entity)?;
         if self.active_peer_count() == 0 {
-            return Some(v0);
+            return self.p_self(head, entity);
         }
-        let mut vals = [0.0f32; MAX_ENSEMBLE];
-        vals[0] = v0;
-        let mut k = 1usize;
-        for p in self.active_peers() {
-            vals[k] = p.p_self(head, entity)?;
-            k += 1;
-        }
-        let (mean, std) = mean_std(&vals[..k])?;
-        let beta = self.uncertainty_beta();
-        if beta == 0.0 || std == 0.0 {
-            return Some(mean);
-        }
-        let v = mean - beta * std;
-        Some(if is_bool { v.clamp(0.0, 1.0) } else { v })
+        self.score(head, entity).map(|(mean, _)| mean)
     }
 
-    /// Return `(mean, std)` of outcome/rank prediction across all members (`0` allocs;
-    /// returns `(p, 0.0)` when `members() == 1`).
+    /// Return `(mean, std)` of outcome/rank prediction across all finite members (`0` allocs;
+    /// returns `(p, 0.0)` when only 1 finite member is present, and `None` only when all members
+    /// are non-finite or unobserved).
     #[must_use]
     pub fn score(&self, head: Head, entity: u64) -> Option<(f32, f32)> {
-        let v0 = self.p_self(head, entity)?;
         if self.active_peer_count() == 0 {
-            return Some((v0, 0.0));
+            return self.p_self(head, entity).map(|v| (v, 0.0));
         }
         let mut vals = [0.0f32; MAX_ENSEMBLE];
-        vals[0] = v0;
-        let mut k = 1usize;
-        for p in self.active_peers() {
-            vals[k] = p.p_self(head, entity)?;
+        let mut k = 0usize;
+        if let Some(v0) = self.p_self(head, entity) {
+            vals[k] = v0;
             k += 1;
         }
-        mean_std(&vals[..k])
+        for p in self.active_peers() {
+            if let Some(vp) = p.p_self(head, entity) {
+                vals[k] = vp;
+                k += 1;
+            }
+        }
+        (k > 0).then(|| mean_std(&vals[..k])).flatten()
     }
 
     #[must_use]
@@ -2753,26 +2822,8 @@ impl Mind {
         Some(p.levels.clone())
     }
 
-    #[must_use]
-    pub fn quantile(&self, head: Head, entity: u64, q: f32) -> Option<f32> {
-        self.read(usize::from(head.0), entity, |p, c| {
-            p.quant?;
-            Some(interp(&p.levels, p.quantile_values(c), q)).filter(|v| v.is_finite())
-        })
-    }
-
-    #[must_use]
-    pub fn interval(&self, head: Head, entity: u64, lo: f32, hi: f32) -> Option<(f32, f32)> {
-        self.read(usize::from(head.0), entity, |p, c| {
-            p.quant?;
-            let vals = p.quantile_values(c);
-            let (a, b) = (interp(&p.levels, vals, lo), interp(&p.levels, vals, hi));
-            (a.is_finite() && b.is_finite()).then_some((a, b))
-        })
-    }
-
-    #[must_use]
-    pub fn quantiles(&self, head: Head, entity: u64, out: &mut [f32]) -> Option<usize> {
+    #[inline]
+    fn quantiles_self(&self, head: Head, entity: u64, out: &mut [f32]) -> Option<usize> {
         self.read(usize::from(head.0), entity, |p, c| {
             p.quant?;
             let vals = p.quantile_values(c);
@@ -2780,6 +2831,107 @@ impl Mind {
             out[..k].copy_from_slice(&vals[..k]);
             Some(vals.len())
         })
+    }
+
+    fn quantiles_ensemble(
+        &self,
+        head: Head,
+        entity: u64,
+        out: &mut [f32],
+    ) -> Option<(usize, usize)> {
+        let mut acc = [0.0f32; MAX_QUANTILES];
+        let mut tmp = [0.0f32; MAX_QUANTILES];
+        let mut total_levels = None;
+        let mut n_fin = 0usize;
+        for m in std::iter::once(self).chain(self.active_peers()) {
+            let Some(tot) = m.quantiles_self(head, entity, &mut tmp) else {
+                continue;
+            };
+            let cap = tot.min(MAX_QUANTILES);
+            if !tmp[..cap].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if let Some(prev) = total_levels {
+                if prev != tot {
+                    continue;
+                }
+            } else {
+                total_levels = Some(tot);
+            }
+            for i in 0..cap {
+                acc[i] += tmp[i];
+            }
+            n_fin += 1;
+        }
+        let tot = total_levels?;
+        if n_fin == 0 {
+            return None;
+        }
+        let cap = tot.min(MAX_QUANTILES);
+        let inv = 1.0 / (n_fin as f32);
+        for v in &mut acc[..cap] {
+            *v *= inv;
+        }
+        // Preserve non-decreasing monotonicity defensively against FP rounding.
+        for i in 1..cap {
+            if acc[i] < acc[i - 1] {
+                acc[i] = acc[i - 1];
+            }
+        }
+        let k = cap.min(out.len());
+        out[..k].copy_from_slice(&acc[..k]);
+        Some((tot, k))
+    }
+
+    #[must_use]
+    pub fn quantile(&self, head: Head, entity: u64, q: f32) -> Option<f32> {
+        if self.active_peer_count() == 0 {
+            return self.read(usize::from(head.0), entity, |p, c| {
+                p.quant?;
+                Some(interp(&p.levels, p.quantile_values(c), q)).filter(|v| v.is_finite())
+            });
+        }
+        let mut vals = [0.0f32; MAX_QUANTILES];
+        let (_, k) = self.quantiles_ensemble(head, entity, &mut vals)?;
+        self.read(usize::from(head.0), entity, |p, _| {
+            p.quant?;
+            Some(interp(&p.levels, &vals[..k], q)).filter(|v| v.is_finite())
+        })
+    }
+
+    #[must_use]
+    pub fn interval(&self, head: Head, entity: u64, lo: f32, hi: f32) -> Option<(f32, f32)> {
+        if self.active_peer_count() == 0 {
+            return self.read(usize::from(head.0), entity, |p, c| {
+                p.quant?;
+                let vals = p.quantile_values(c);
+                let (a, b) = (interp(&p.levels, vals, lo), interp(&p.levels, vals, hi));
+                (a.is_finite() && b.is_finite()).then_some((a, b))
+            });
+        }
+        let mut vals = [0.0f32; MAX_QUANTILES];
+        let (_, k) = self.quantiles_ensemble(head, entity, &mut vals)?;
+        self.read(usize::from(head.0), entity, |p, _| {
+            p.quant?;
+            let (a, b) = (
+                interp(&p.levels, &vals[..k], lo),
+                interp(&p.levels, &vals[..k], hi),
+            );
+            (a.is_finite() && b.is_finite()).then_some((a, b))
+        })
+    }
+
+    /// Ensemble-mean quantiles across all finite members (`0` allocs, maintaining sorted
+    /// monotonicity). Returns `None` only when no finite member has quantile predictions.
+    #[must_use]
+    pub fn quantiles(&self, head: Head, entity: u64, out: &mut [f32]) -> Option<usize> {
+        if self.active_peer_count() == 0 {
+            let n = self.quantiles_self(head, entity, out)?;
+            let k = n.min(out.len());
+            return out[..k].iter().all(|v| v.is_finite()).then_some(n);
+        }
+        self.quantiles_ensemble(head, entity, out)
+            .map(|(tot, _)| tot)
     }
 
     /// Select the best action for `act` (`0` allocs once warm).
@@ -2810,7 +2962,7 @@ impl Mind {
         let (per_member, k, n) = self.member_action_scores(act, entity, plan_cfg)?;
         let (mut means, mut stds) = ([0.0f32; MAX_PLAN_ACTIONS], [0.0f32; MAX_PLAN_ACTIONS]);
         aggregate_mean_std(&per_member, k, n, &mut means, &mut stds);
-        let beta = self.uncertainty_beta();
+        let beta = self.act_ensemble_beta(act);
         let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
         for i in 0..n {
             scores[i] = means[i] - beta * stds[i];
@@ -2879,7 +3031,7 @@ impl Mind {
             let propensity = (1.0 - eps) * (agree as f64 / k as f64) + eps / (n as f64);
             return Some(Decision { index, propensity });
         }
-        let beta = self.uncertainty_beta();
+        let beta = self.act_ensemble_beta(act);
         let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
         for i in 0..n {
             scores[i] = means[i] - beta * stds[i];
@@ -2963,14 +3115,22 @@ impl Mind {
         let mut n_ref = None;
         let mut k = 0usize;
         for m in std::iter::once(self).chain(self.active_peers()) {
-            let n = match use_plan {
+            let Some(n) = (match use_plan {
                 Some((depth, width)) => {
-                    m.plan_scores_into(act, entity, depth, width, &mut table[k])?
+                    m.plan_scores_into(act, entity, depth, width, &mut table[k])
                 }
                 None => m
                     .q(act, entity, &mut table[k])
-                    .or_else(|| m.probs(act, entity, &mut table[k]))?,
+                    .or_else(|| m.probs(act, entity, &mut table[k])),
+            }) else {
+                continue;
             };
+            if n == 0 || n > MAX_PLAN_ACTIONS {
+                continue;
+            }
+            if !table[k][..n].iter().all(|v| v.is_finite()) {
+                continue;
+            }
             if let Some(prev) = n_ref {
                 if prev != n {
                     return None;
@@ -2981,10 +3141,7 @@ impl Mind {
             k += 1;
         }
         let n = n_ref?;
-        if n == 0 || n > MAX_PLAN_ACTIONS {
-            return None;
-        }
-        Some((table, k, n))
+        (k > 0).then_some((table, k, n))
     }
 
     /// Internal zero-alloc helper writing `jepa.dyn.*` rollout values into `out` and returning
@@ -3088,17 +3245,30 @@ fn aggregate_mean_std(
     mean_out: &mut [f32],
     std_out: &mut [f32],
 ) {
-    let kf = k as f32;
     for a in 0..n {
         let mut sum = 0.0f32;
+        let mut n_fin = 0usize;
         for row in &per_member[..k] {
-            sum += row[a];
+            let v = row[a];
+            if v.is_finite() {
+                sum += v;
+                n_fin += 1;
+            }
         }
+        if n_fin == 0 {
+            mean_out[a] = f32::NAN;
+            std_out[a] = f32::NAN;
+            continue;
+        }
+        let kf = n_fin as f32;
         let mean = sum / kf;
         let mut sq = 0.0f32;
         for row in &per_member[..k] {
-            let d = row[a] - mean;
-            sq = d.mul_add(d, sq);
+            let v = row[a];
+            if v.is_finite() {
+                let d = v - mean;
+                sq = d.mul_add(d, sq);
+            }
         }
         mean_out[a] = mean;
         std_out[a] = (sq / kf).max(0.0).sqrt();

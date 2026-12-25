@@ -119,6 +119,7 @@ fn test_spec() -> ProjectSpec {
             propensity: None,
             critical: None,
             counterfactual_rewards: Vec::new(),
+            ensemble_beta: None,
         }],
         ranks: vec![],
         simulator: None,
@@ -719,10 +720,10 @@ fn project_spec_ensemble_beta_auto_wiring_and_k1_k4_wtens01_hotswap() {
 
     let (mean, std) = sc.unwrap();
     assert!(std > 0.1, "expected nonzero ensemble std, got {std}");
-    let want_p = (mean - 1.0 * std).clamp(0.0, 1.0);
+    // P0 #1: Mind::p MUST return calibrated ensemble mean even when ensemble_beta > 0!
     assert!(
-        (p_lcb.unwrap() - want_p).abs() < 1e-6,
-        "p={} want_lcb={want_p} (mean={mean} std={std})",
+        (p_lcb.unwrap() - mean).abs() < 1e-6,
+        "p={} must equal calibrated mean={mean} (std={std})",
         p_lcb.unwrap()
     );
     assert_eq!(pick, Some(0));
@@ -856,4 +857,185 @@ fn member_threads_persistent_pool_bit_exact_zero_alloc_k4_and_k8() {
         assert_eq!(par.member_threads(), 1);
         par.observe_wave(&wave[..16]).unwrap();
     }
+}
+
+/// P0 #1, #2, #3 regression test (`v0.12.6`):
+/// 1. `Mind::p` returns calibrated ensemble `mean` even with `ensemble_beta = 2.5` (never LCB).
+/// 2. Per-act `ActDef.ensemble_beta` overrides runtime override & `ProjectSpec.ensemble_beta`
+///    (`act.ensemble_beta.or(override).or(spec.ensemble_beta).unwrap_or(0.0)`), surviving hot-reload.
+/// 3. Finite-only member aggregation across `p`, `score`, `quantiles`, `quantile`, `interval`,
+///    `choose`, `decide` ignores a NaN-exploding member (`n_fin >= 1`), and `Mind::quantiles`
+///    averages all finite `K` members while preserving sorted monotonicity (`0` allocs).
+#[test]
+fn ensemble_p0_calibrated_p_per_act_beta_finite_only_and_quantiles() {
+    assert_installed();
+    let mut spec = test_spec().ensemble(4, 2.5);
+    // Add a quantile outcome head (`q_ret`, levels [0.1, 0.5, 0.9]) and a second act (`act_sell`)
+    // that overrides `ensemble_beta = 0.0` while `act` inherits `spec.ensemble_beta = 2.5`.
+    spec.outcomes.push(OutcomeDef {
+        name: "q_ret".into(),
+        query: "value(x).sum().within(1h)".into(),
+        quantiles: vec![0.1, 0.5, 0.9],
+        live: None,
+        scope: None,
+        critical: None,
+    });
+    let mut act_sell = spec.acts[0].clone();
+    act_sell.name = "act_sell".into();
+    act_sell.ensemble_beta = Some(0.0);
+    spec.acts.push(act_sell);
+
+    // Helper building a 4-head checkpoint (win, q_ret, act, act_sell).
+    // On both acts: action 0 has Q = [2.0, 2.0, 2.0] (mean=2.0, std=0.0);
+    // action 1 has Q = [1.0, 1.0, 5.5] (mean=2.5, std=2.1213).
+    // - With beta=0.0 (`act_sell`): action 1 wins (2.5 > 2.0)!
+    // - With beta=2.5 (`act`): action 0 wins (2.0 > 2.5 - 2.5*2.1213 = -2.80)!
+    let make_ckpt = |q_vals: [f32; 3], win_bias: f32, quant_bias: [f32; 3]| -> Vec<u8> {
+        let input = spec.input_schema();
+        let schema_esc = input.to_json().replace('\\', "\\\\").replace('"', "\\\"");
+        let tensors = vec![
+            ("enc.weight".into(), vec![1, 4], vec![0.5, -0.3, 0.2, 0.4]),
+            ("enc.bias".into(), vec![4], vec![0.1, 0.2, -0.1, 0.3]),
+            ("layers.0.mingru.weight".into(), vec![4, 12], vec![0.15; 48]),
+            ("layers.0.mingru.bias".into(), vec![12], vec![0.05; 12]),
+            // Head 0: binary `win`
+            (key::actor_weight(0), vec![4, 2], vec![0.0; 8]),
+            (key::actor_bias(0), vec![2], vec![0.0, win_bias]),
+            // Head 1: continuous quantile `q_ret` (3 levels, raw symlog outputs)
+            (key::actor_weight(1), vec![4, 3], vec![0.0; 12]),
+            (key::actor_bias(1), vec![3], quant_bias.to_vec()),
+            // Head 2: act `act` (beta inherited = 2.5)
+            (key::actor_weight(2), vec![4, 3], vec![0.0; 12]),
+            (key::actor_bias(2), vec![3], vec![0.0, 0.0, 0.0]),
+            (key::q_weight(2), vec![4, 3], vec![0.0; 12]),
+            (key::q_bias(2), vec![3], q_vals.to_vec()),
+            // Head 3: act `act_sell` (per-act beta = 0.0)
+            (key::actor_weight(3), vec![4, 3], vec![0.0; 12]),
+            (key::actor_bias(3), vec![3], vec![0.0, 0.0, 0.0]),
+            (key::q_weight(3), vec![4, 3], vec![0.0; 12]),
+            (key::q_bias(3), vec![3], q_vals.to_vec()),
+        ];
+        let hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"1\",\"hidden\":\"4\",\
+             \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"win,q_ret,act,act_sell\",\
+             \"head_kinds\":\"binary,continuous,discrete,discrete\",\
+             \"quantiles.1\":\"0.1,0.5,0.9\",\"quantiles.1.monotone\":\"sort\",\
+             \"{}\":\"{schema_esc}\"",
+            key::INPUT_SCHEMA
+        );
+        encode_safetensors(hdr, &tensors)
+    };
+
+    let c0 = make_ckpt([2.0, 1.0, -1.0], -2.0, [0.0, 0.5, 1.0]);
+    let c1 = make_ckpt([2.0, 1.0, -1.0], 0.0, [0.2, 0.7, 1.4]);
+    let c2 = make_ckpt([2.0, 5.5, -1.0], 2.0, [0.4, 0.9, 1.8]);
+    // Member 3: NaN-exploding member (simulates diverged L=8 DeltaNet)!
+    let c_nan = make_ckpt([f32::NAN; 3], f32::NAN, [f32::NAN; 3]);
+
+    let healthy_bundle = pack_ensemble(&[&c0, &c1, &c2]).unwrap();
+    let poisoned_bundle = pack_ensemble(&[&c_nan, &c0, &c1, &c2]).unwrap();
+    let all_nan_bundle = pack_ensemble(&[&c_nan, &c_nan]).unwrap();
+
+    // Test BOTH cold-start hot-reload (`from_spec` + `install`) AND `Mind::new`!
+    let healthy = Mind::new(&spec, &healthy_bundle, 16).unwrap();
+    let poisoned = Mind::from_spec(&spec, 16);
+    poisoned.install(&poisoned_bundle).unwrap();
+    let all_nan = Mind::new(&spec, &all_nan_bundle, 16).unwrap();
+
+    let ev = Row {
+        entity: 5,
+        ts_ms: 1_000,
+        x: 1.0,
+    };
+    healthy.observe(&ev).unwrap();
+    poisoned.observe(&ev).unwrap();
+    all_nan.observe(&ev).unwrap();
+
+    let h_win = poisoned.head("win").unwrap();
+    let h_q = poisoned.head("q_ret").unwrap();
+    let a_buy = poisoned.act("act").unwrap();
+    let a_sell = poisoned.act("act_sell").unwrap();
+
+    // Check P0 #2 effective beta precedence.
+    assert!((poisoned.act_ensemble_beta(a_buy) - 2.5).abs() < 1e-6);
+    assert!((poisoned.act_ensemble_beta(a_sell) - 0.0).abs() < 1e-6);
+
+    // Warm up then assert 0 allocs across all ensemble reads even with a NaN member present!
+    let mut q_buf = [0.0f32; 3];
+    let mut buy_scores = [0.0f32; 3];
+    let mut sell_scores = [0.0f32; 3];
+    let mut rng = Rng::from_seed(42);
+    let (p_val, a0) = count(|| poisoned.p(h_win, 5));
+    let (sc_val, a1) = count(|| poisoned.score(h_win, 5));
+    let (q_n, a2) = count(|| poisoned.quantiles(h_q, 5, &mut q_buf));
+    let (q50, a3) = count(|| poisoned.quantile(h_q, 5, 0.5));
+    let (q_int, a4) = count(|| poisoned.interval(h_q, 5, 0.1, 0.9));
+    let (buy_pick, a5) = count(|| poisoned.choose(a_buy, 5, &mut buy_scores));
+    let (sell_pick, a6) = count(|| poisoned.choose(a_sell, 5, &mut sell_scores));
+    let (buy_dec, a7) = count(|| poisoned.decide(a_buy, 5, 0.0, &mut rng, &mut buy_scores));
+    let (sell_dec, a8) = count(|| poisoned.decide(a_sell, 5, 0.0, &mut rng, &mut sell_scores));
+    assert_eq!(
+        (a0, a1, a2, a3, a4, a5, a6, a7, a8),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    );
+
+    // P0 #1 + #3: Poisoned (member 0 = NaN!) MUST match 3-member healthy ensemble bit-for-bit,
+    // and `p` MUST equal calibrated `mean` (0.5), NEVER clamped LCB (`0.0`)!
+    let (h_mean, h_std) = healthy.score(healthy.head("win").unwrap(), 5).unwrap();
+    let (p_mean, p_std) = sc_val.unwrap();
+    assert!((p_mean - h_mean).abs() < 1e-6 && (p_std - h_std).abs() < 1e-6);
+    assert!(
+        (p_val.unwrap() - p_mean).abs() < 1e-6 && (p_mean - 0.5).abs() < 1e-4,
+        "p={} mean={p_mean} std={p_std} (beta=2.5 must NOT crush p to 0.0)",
+        p_val.unwrap()
+    );
+
+    // P0 #2: `act` (beta=2.5) picks safe action 0; `act_sell` (beta=0.0) picks mean-best action 1!
+    assert_eq!(buy_pick, Some(0));
+    assert_eq!(buy_dec.unwrap().index, 0);
+    assert_eq!(sell_pick, Some(1));
+    assert_eq!(sell_dec.unwrap().index, 1);
+    assert!((sell_scores[1] - 2.5).abs() < 1e-4);
+    assert!(buy_scores[0] > buy_scores[1]);
+
+    // Runtime override beats spec default (`act`) while per-act spec beta (`act_sell`) still wins!
+    poisoned.set_ensemble_beta(0.0);
+    assert!((poisoned.act_ensemble_beta(a_buy) - 0.0).abs() < 1e-6);
+    assert!((poisoned.act_ensemble_beta(a_sell) - 0.0).abs() < 1e-6);
+    assert_eq!(poisoned.choose(a_buy, 5, &mut buy_scores), Some(1));
+    poisoned.set_act_ensemble_beta(a_sell, Some(2.5));
+    assert_eq!(poisoned.choose(a_sell, 5, &mut sell_scores), Some(0));
+
+    // P0 #3: `Mind::quantiles` averages all 3 healthy members (NOT member 0 only!), monotonic!
+    assert_eq!(q_n, Some(3));
+    let symexp = |v: f32| v.signum() * (v.abs().exp() - 1.0);
+    let want_q = [
+        (symexp(0.0) + symexp(0.2) + symexp(0.4)) / 3.0,
+        (symexp(0.5) + symexp(0.7) + symexp(0.9)) / 3.0,
+        (symexp(1.0) + symexp(1.4) + symexp(1.8)) / 3.0,
+    ];
+    for i in 0..3 {
+        assert!(
+            (q_buf[i] - want_q[i]).abs() < 1e-4,
+            "q[{i}]={} want={}",
+            q_buf[i],
+            want_q[i]
+        );
+    }
+    assert!(q_buf[0] <= q_buf[1] && q_buf[1] <= q_buf[2]);
+    assert!((q50.unwrap() - want_q[1]).abs() < 1e-4);
+    let (lo, hi) = q_int.unwrap();
+    assert!((lo - want_q[0]).abs() < 1e-4 && (hi - want_q[2]).abs() < 1e-4);
+
+    // When ALL members are NaN, every accessor cleanly returns None!
+    assert_eq!(all_nan.p(all_nan.head("win").unwrap(), 5), None);
+    assert_eq!(all_nan.score(all_nan.head("win").unwrap(), 5), None);
+    assert_eq!(
+        all_nan.quantiles(all_nan.head("q_ret").unwrap(), 5, &mut q_buf),
+        None
+    );
+    assert_eq!(
+        all_nan.choose(all_nan.act("act").unwrap(), 5, &mut buy_scores),
+        None
+    );
 }
