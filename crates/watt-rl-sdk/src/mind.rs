@@ -622,18 +622,23 @@ impl Shard {
         self.ctx_prev_ts.fill(i64::MIN);
     }
 
+    #[inline]
+    fn heal_slot(&mut self, s: usize) {
+        self.states[s].reset();
+        let cw = self.cw;
+        self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
+        if !self.ctx_cur_ts.is_empty() {
+            self.ctx_cur_ts[s] = i64::MIN;
+            self.ctx_prev_ts[s] = i64::MIN;
+            self.ctx_cur[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
+            self.ctx_prev[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
+        }
+    }
+
     fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
         let (s, fresh) = self.clock.slot(key);
         let dt = if fresh {
-            self.states[s].reset();
-            let cw = self.cw;
-            self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
-            if !self.ctx_cur_ts.is_empty() {
-                self.ctx_cur_ts[s] = i64::MIN;
-                self.ctx_prev_ts[s] = i64::MIN;
-                self.ctx_cur[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
-                self.ctx_prev[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
-            }
+            self.heal_slot(s);
             self.last_ts[s] = ts_ms;
             0.0
         } else {
@@ -1205,6 +1210,7 @@ pub struct Mind {
     plan_width: AtomicU8,
     last_loops: AtomicU8,
     events_observed: AtomicU64,
+    state_resets: AtomicU64,
     install_ok: AtomicU64,
     install_err: AtomicU64,
     last_install_ms: AtomicU64,
@@ -1252,6 +1258,7 @@ impl Mind {
             plan_width: AtomicU8::new(0),
             last_loops: AtomicU8::new(0),
             events_observed: AtomicU64::new(0),
+            state_resets: AtomicU64::new(0),
             install_ok: AtomicU64::new(0),
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
@@ -1830,13 +1837,15 @@ impl Mind {
                 } else {
                     None
                 };
-                let _ = Self::step_shard(
+                if let Ok((_, true)) = Self::step_shard(
                     &mut shards[Self::shard_of(entity)],
                     entity,
                     e,
                     ref_ctx,
                     self.adaptive_cfg(),
-                );
+                ) {
+                    self.state_resets.fetch_add(1, Ordering::Relaxed);
+                }
             }
             shards
         });
@@ -1987,6 +1996,18 @@ impl Mind {
         }
     }
 
+    /// Total number of per-entity non-finite state self-heals across all ensemble members
+    /// since this [`Mind`] was created (`0` locks, `0` allocs).
+    #[inline]
+    #[must_use]
+    pub fn state_resets(&self) -> u64 {
+        let mut total = self.state_resets.load(Ordering::Relaxed);
+        for p in self.active_peers() {
+            total += p.state_resets.load(Ordering::Relaxed);
+        }
+        total
+    }
+
     fn resolve(&self, name: &str, want_act: bool) -> Option<u16> {
         let ch = self.current()?;
         let plan_idx = ch.policy.heads().iter().position(|h| h.name == name)?;
@@ -2059,7 +2080,7 @@ impl Mind {
         e: &E,
         ref_ctx: Option<&[f32]>,
         adaptive: Option<AdaptiveLoops>,
-    ) -> Result<u8, PolicyError> {
+    ) -> Result<(u8, bool), PolicyError> {
         if let Some(ch) = sh.ch.as_deref() {
             ch.kind(e.kind())?;
         }
@@ -2094,14 +2115,25 @@ impl Mind {
             e,
             adaptive,
         )?;
+        let state_ok = states[s].is_finite_fast();
+        let cache_ok =
+            ch.plans.is_empty() || cache[s * cw..(s + 1) * cw].iter().all(|v| v.is_finite());
+        if !(state_ok && cache_ok) {
+            sh.heal_slot(s);
+            return Ok((ran, true));
+        }
         if ch.model_ref_slots > 0 {
             let mut z = [0.0f32; REF_CTX_DIM];
             if let Some(x) = ch.policy.features(&states[s]) {
                 pool_ref_latent(x, &mut z);
             }
+            if !z.iter().all(|v| v.is_finite()) {
+                sh.heal_slot(s);
+                return Ok((ran, true));
+            }
             sh.write_ref_ctx(s, e.ts_ms(), &z);
         }
-        Ok(ran)
+        Ok((ran, false))
     }
 
     #[inline]
@@ -2205,7 +2237,7 @@ impl Mind {
             e.entity()
         };
         let adaptive = self.adaptive_cfg();
-        let ran = {
+        let (ran, healed) = {
             let mut guard = lock(&self.shards[Self::shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
@@ -2216,6 +2248,9 @@ impl Mind {
             }
             Self::step_shard(sh, entity, e, ref_ctx, adaptive)?
         };
+        if healed {
+            self.state_resets.fetch_add(1, Ordering::Relaxed);
+        }
         self.last_loops.store(ran, Ordering::Relaxed);
         self.events_observed.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -2433,6 +2468,11 @@ impl Mind {
             let Some(slot) = sh.clock.get(ent) else {
                 continue;
             };
+            if !(x.iter().all(|v| v.is_finite()) && sh.states[slot].is_finite_fast()) {
+                sh.heal_slot(slot);
+                self.state_resets.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let cache = &mut sh.cache[slot * cw..(slot + 1) * cw];
             for (h_idx, head) in heads.iter().enumerate() {
                 let dim = head.num_actions;
@@ -2447,9 +2487,19 @@ impl Mind {
                     p.write_qv(x, cache);
                 }
             }
+            if !ch.plans.is_empty() && !cache.iter().all(|v| v.is_finite()) {
+                sh.heal_slot(slot);
+                self.state_resets.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if ch.model_ref_slots > 0 {
                 let mut z = [0.0f32; REF_CTX_DIM];
                 pool_ref_latent(x, &mut z);
+                if !z.iter().all(|v| v.is_finite()) {
+                    sh.heal_slot(slot);
+                    self.state_resets.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 sh.write_ref_ctx(slot, events[idxs[i]].ts_ms(), &z);
             }
         }
@@ -2523,13 +2573,26 @@ impl Mind {
                 e,
                 self.adaptive_cfg(),
             )?;
-            if ch.model_ref_slots > 0 {
+            let state_ok = states[s].is_finite_fast();
+            let cache_ok =
+                ch.plans.is_empty() || cache[s * cw..(s + 1) * cw].iter().all(|v| v.is_finite());
+            if !(state_ok && cache_ok) {
+                sh.heal_slot(s);
+                self.state_resets.fetch_add(1, Ordering::Relaxed);
+                None
+            } else if ch.model_ref_slots > 0 {
                 let mut z = [0.0f32; REF_CTX_DIM];
                 if let Some(x) = ch.policy.features(&states[s]) {
                     pool_ref_latent(x, &mut z);
                 }
-                sh.write_ref_ctx(s, e.ts_ms(), &z);
-                Some(z)
+                if !z.iter().all(|v| v.is_finite()) {
+                    sh.heal_slot(s);
+                    self.state_resets.fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    sh.write_ref_ctx(s, e.ts_ms(), &z);
+                    Some(z)
+                }
             } else {
                 None
             }

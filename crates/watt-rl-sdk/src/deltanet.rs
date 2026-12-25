@@ -15,6 +15,29 @@ pub const DELTANET_MAX_MOE_EXPERTS: usize = 16;
 pub const DELTANET_MAX_ATTN_WINDOW: usize = 256;
 
 #[inline]
+fn rmsnorm_inv(x: &[f32]) -> f32 {
+    let n = x.len() as f32;
+    let mut max_abs = 0.0f32;
+    for &v in x {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs > 1e15 {
+        let inv_m = 1.0 / max_abs;
+        let mut sum_sq = 0.0f32;
+        for &v in x {
+            let s = v * inv_m;
+            sum_sq = s.mul_add(s, sum_sq);
+        }
+        inv_m / (sum_sq / n + 1e-6_f32 * inv_m * inv_m).sqrt()
+    } else {
+        1.0 / (dot_f32_fma8(x, x) / n + 1e-6_f32).sqrt()
+    }
+}
+
+#[inline]
 fn sigmoid_exact(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-60.0, 60.0)).exp())
 }
@@ -127,6 +150,7 @@ impl DeltaNetState {
     pub fn reset(&mut self) {
         self.s.fill(0.0);
         self.x.fill(0.0);
+        self.o.fill(0.0);
         self.swa_pos.fill(0);
         self.swa_len.fill(0);
     }
@@ -153,6 +177,12 @@ pub struct DeltaNetPolicy {
     pub moe_experts: usize,
     pub moe_top_k: usize,
     pub moe_ff: usize,
+    /// Metadata-gated (`moe_pre_norm=1`): apply Pre-RMSNorm before MoE router & experts.
+    pub moe_pre_norm: bool,
+    /// Metadata-gated (`final_norm=1`): apply Final RMSNorm after the last layer before heads.
+    pub final_norm: bool,
+    /// Metadata-gated (`g_logit_cap=<f32>`): clamp `g_raw + 2.0` to `[-10.0, cap]` before sigmoid.
+    pub g_logit_cap: Option<f32>,
     pub enc_w: Vec<f32>,
     pub enc_b: Vec<f32>,
     pub layers: Vec<DeltaNetLayer>,
@@ -237,6 +267,23 @@ impl DeltaNetPolicy {
             (top_k, ff)
         } else {
             (0, 0)
+        };
+
+        let moe_pre_norm = parse_meta_opt(&parsed.meta, "moe_pre_norm", 0) != 0;
+        let final_norm = parse_meta_opt(&parsed.meta, "final_norm", 0) != 0;
+        let g_logit_cap = match parsed.meta.get("g_logit_cap") {
+            None => None,
+            Some(raw) => {
+                let cap = raw.trim().parse::<f32>().map_err(|_| {
+                    PolicyError::InvalidShape(format!("deltanet invalid g_logit_cap `{raw}`"))
+                })?;
+                if !(cap.is_finite() && cap > -10.0) {
+                    return Err(PolicyError::InvalidShape(format!(
+                        "deltanet g_logit_cap ({cap}) must be finite and > -10.0"
+                    )));
+                }
+                Some(cap)
+            }
         };
 
         let proj_dim = 3 * hidden + 2 * n_heads;
@@ -337,6 +384,9 @@ impl DeltaNetPolicy {
             moe_experts,
             moe_top_k,
             moe_ff,
+            moe_pre_norm,
+            final_norm,
+            g_logit_cap,
             enc_w,
             enc_b,
             layers,
@@ -407,6 +457,13 @@ impl DeltaNetPolicy {
         for l in 0..self.num_layers {
             self.run_layer(l, state);
         }
+        if self.final_norm {
+            let h_dim = self.hidden;
+            let inv_rms = rmsnorm_inv(&state.x[..h_dim]);
+            for v in &mut state.x[..h_dim] {
+                *v *= inv_rms;
+            }
+        }
     }
 
     #[inline]
@@ -415,10 +472,10 @@ impl DeltaNetPolicy {
         let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
 
-        // Parameter-free Pre-RMSNorm into scratch `state.o[..h_dim]` (0 allocs); residual stays on `state.x`.
-        let x = &state.x[..h_dim];
-        let inv_rms = 1.0 / (dot_f32_fma8(x, x) / (h_dim as f32) + 1e-6_f32).sqrt();
-        for (dst, &v) in state.o[..h_dim].iter_mut().zip(x) {
+        // Parameter-free scale-safe Pre-RMSNorm into scratch `state.o[..h_dim]` (0 allocs);
+        // residual stays on `state.x`.
+        let inv_rms = rmsnorm_inv(&state.x[..h_dim]);
+        for (dst, &v) in state.o[..h_dim].iter_mut().zip(&state.x[..h_dim]) {
             *dst = v * inv_rms;
         }
 
@@ -443,7 +500,16 @@ impl DeltaNetPolicy {
                 h_dim,
                 &mut state.proj[..pd],
             );
-            Self::deltanet_recurrence(l, h_dim, n_heads, d, s_stride, inv_sqrt_d, state);
+            Self::deltanet_recurrence(
+                l,
+                h_dim,
+                n_heads,
+                d,
+                s_stride,
+                inv_sqrt_d,
+                self.g_logit_cap,
+                state,
+            );
             (&layer.w_out, &layer.b_out)
         };
         matvec_fma4_add(
@@ -456,6 +522,15 @@ impl DeltaNetPolicy {
         );
 
         if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
+            let moe_in: &[f32] = if self.moe_pre_norm {
+                let inv_rms = rmsnorm_inv(&state.x[..h_dim]);
+                for (dst, &v) in state.o[..h_dim].iter_mut().zip(&state.x[..h_dim]) {
+                    *dst = v * inv_rms;
+                }
+                &state.o[..h_dim]
+            } else {
+                &state.x[..h_dim]
+            };
             let mut router_logits = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
             let mut router_probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
             let mut topk_idx = [0usize; DELTANET_MAX_MOE_EXPERTS];
@@ -464,7 +539,7 @@ impl DeltaNetPolicy {
             matvec_fma4(
                 &moe.router_w,
                 &moe.router_b,
-                &state.x[..h_dim],
+                moe_in,
                 e_cnt,
                 h_dim,
                 &mut router_logits[..e_cnt],
@@ -506,7 +581,7 @@ impl DeltaNetPolicy {
                 matvec_fma4(
                     &exp.w1,
                     &exp.b1,
-                    &state.x[..h_dim],
+                    moe_in,
                     ff,
                     h_dim,
                     &mut state.moe_hidden[..ff],
@@ -596,6 +671,7 @@ impl DeltaNetPolicy {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn deltanet_recurrence(
         l: usize,
         h_dim: usize,
@@ -603,6 +679,7 @@ impl DeltaNetPolicy {
         d: usize,
         s_stride: usize,
         inv_sqrt_d: f32,
+        g_logit_cap: Option<f32>,
         state: &mut DeltaNetState,
     ) {
         let (mut q_buf, mut k_buf, mut sk_buf, mut delta_buf) = (
@@ -616,7 +693,11 @@ impl DeltaNetPolicy {
             let k_raw = &state.proj[h_dim + head * d..h_dim + (head + 1) * d];
             let v = &state.proj[2 * h_dim + head * d..2 * h_dim + (head + 1) * d];
             let beta = sigmoid_exact(state.proj[3 * h_dim + head]);
-            let g = sigmoid_exact(state.proj[3 * h_dim + n_heads + head] + 2.0);
+            let g_logit = state.proj[3 * h_dim + n_heads + head] + 2.0;
+            let g = sigmoid_exact(match g_logit_cap {
+                Some(cap) => g_logit.clamp(-10.0, cap),
+                None => g_logit,
+            });
             for i in 0..d {
                 q_buf[i] = q_raw[i].tanh() * inv_sqrt_d;
                 k_buf[i] = k_raw[i].tanh() * inv_sqrt_d;
@@ -697,11 +778,11 @@ impl DeltaNetPolicy {
 
         // 2. Batched layers (DeltaNet / SWA + optional expert-grouped MoE).
         for l in 0..self.num_layers {
-            // Parameter-free Pre-RMSNorm written directly into K-major `x_t[r * n + i]`.
+            // Parameter-free scale-safe Pre-RMSNorm written directly into K-major `x_t[r * n + i]`.
             bufs.x_t[..h_dim * n].fill(0.0);
             for i in 0..batch {
                 let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
-                let inv_rms = 1.0 / (dot_f32_fma8(x, x) / (h_dim as f32) + 1e-6_f32).sqrt();
+                let inv_rms = rmsnorm_inv(x);
                 for (r, &v) in x.iter().enumerate() {
                     bufs.x_t[r * n + i] = v * inv_rms;
                 }
@@ -749,7 +830,16 @@ impl DeltaNetPolicy {
                         for r in 0..pd {
                             st.proj[r] = bufs.y_t[r * n + i];
                         }
-                        Self::deltanet_recurrence(l, h_dim, n_heads, d, s_stride, inv_sqrt_d, st);
+                        Self::deltanet_recurrence(
+                            l,
+                            h_dim,
+                            n_heads,
+                            d,
+                            s_stride,
+                            inv_sqrt_d,
+                            self.g_logit_cap,
+                            st,
+                        );
                         for r in 0..h_dim {
                             bufs.x_t[r * n + i] = st.o[r];
                         }
@@ -769,9 +859,24 @@ impl DeltaNetPolicy {
             if let Some(moe) = self.moe_layers.get(l).and_then(Option::as_ref) {
                 let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
                 let (top_k, ff) = (moe.top_k.clamp(1, e_cnt), moe.moe_ff);
+                if self.moe_pre_norm {
+                    for i in 0..batch {
+                        let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                        let inv_rms = rmsnorm_inv(x);
+                        let dst = &mut bufs.prev_x[i * h_dim..(i + 1) * h_dim];
+                        for (d_slot, &v) in dst.iter_mut().zip(x) {
+                            *d_slot = v * inv_rms;
+                        }
+                    }
+                }
+                let moe_src: &[f32] = if self.moe_pre_norm {
+                    &bufs.prev_x
+                } else {
+                    &bufs.x_batch
+                };
                 bufs.x_t[..h_dim * n].fill(0.0);
                 for i in 0..batch {
-                    let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                    let x = &moe_src[i * h_dim..(i + 1) * h_dim];
                     for (r, &v) in x.iter().enumerate() {
                         bufs.x_t[r * n + i] = v;
                     }
@@ -847,7 +952,7 @@ impl DeltaNetPolicy {
                         matvec_fma4(
                             &exp.w1,
                             &exp.b1,
-                            &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                            &moe_src[idx * h_dim..(idx + 1) * h_dim],
                             ff,
                             h_dim,
                             &mut bufs.y_t[..ff],
@@ -871,7 +976,7 @@ impl DeltaNetPolicy {
                         let mn = wave_stride(m);
                         bufs.x_t[..h_dim * mn].fill(0.0);
                         for (j, &idx) in active_idx[..m].iter().enumerate() {
-                            let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                            let x = &moe_src[idx * h_dim..(idx + 1) * h_dim];
                             for (r, &v) in x.iter().enumerate() {
                                 bufs.x_t[r * mn + j] = v;
                             }
@@ -915,7 +1020,16 @@ impl DeltaNetPolicy {
             }
         }
 
-        // 3. Mirror final latent onto each entity's `state.x` so `features()` stays exact.
+        // 3. Optional Final RMSNorm + mirror final latent onto each entity's `state.x`.
+        if self.final_norm {
+            for i in 0..batch {
+                let x = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                let inv_rms = rmsnorm_inv(x);
+                for v in x.iter_mut() {
+                    *v *= inv_rms;
+                }
+            }
+        }
         for i in 0..batch {
             let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
             states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
@@ -1509,6 +1623,15 @@ impl DeltaNetPolicy {
                 self.attn_every, self.attn_window
             );
         }
+        if self.moe_pre_norm {
+            hdr.push_str(",\"moe_pre_norm\":\"1\"");
+        }
+        if self.final_norm {
+            hdr.push_str(",\"final_norm\":\"1\"");
+        }
+        if let Some(cap) = self.g_logit_cap {
+            let _ = write!(hdr, ",\"g_logit_cap\":\"{cap}\"");
+        }
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
             push_event_meta(&mut hdr, ev);
@@ -1668,6 +1791,9 @@ mod tests {
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
+            moe_pre_norm: false,
+            final_norm: false,
+            g_logit_cap: None,
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
             layers: vec![DeltaNetLayer {
@@ -1766,6 +1892,9 @@ mod tests {
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
+            moe_pre_norm: false,
+            final_norm: false,
+            g_logit_cap: None,
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
             layers: vec![DeltaNetLayer {
@@ -1883,6 +2012,9 @@ mod tests {
             moe_experts,
             moe_top_k,
             moe_ff,
+            moe_pre_norm: false,
+            final_norm: false,
+            g_logit_cap: None,
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
             layers: vec![
@@ -1967,5 +2099,137 @@ mod tests {
         for (a, b) in l1.iter().zip(l2.iter()) {
             assert!((a - b).abs() < 1e-6, "post-reset mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn scale_safe_rmsnorm_and_stability_metadata_flags_roundtrip_and_batch_parity() {
+        // 1. Scale-safe rmsnorm_inv avoids dot(x, x) -> +Inf overflow at |x| = 1e25
+        //    and stays exact at normal scale.
+        let huge = [1e25f32; 8];
+        let inv_huge = rmsnorm_inv(&huge);
+        assert!(inv_huge.is_finite() && inv_huge > 0.0);
+        assert!((inv_huge * 1e25 - 1.0).abs() < 1e-5);
+        let normal = [1.0f32, -2.0, 3.0, -4.0];
+        let expected_normal = 1.0 / (normal.iter().map(|v| v * v).sum::<f32>() / 4.0 + 1e-6).sqrt();
+        assert_eq!(rmsnorm_inv(&normal).to_bits(), expected_normal.to_bits());
+
+        // 2. Metadata-gated moe_pre_norm=1, final_norm=1, g_logit_cap=8.0 round-trip,
+        //    unit-RMS final latent, single-vs-wave batch parity, and bounded S_t under
+        //    extreme decay bias (+50.0, which would saturate uncapped sigmoid to exact 1.0).
+        let (obs_dim, hidden, n_heads) = (4, 8, 2);
+        let pd = 3 * hidden + 2 * n_heads;
+        let mut seed = 0xfeed_beef_cafe_1234u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.5
+        };
+        let mut b_in: Vec<f32> = (0..pd).map(|_| next_f()).collect();
+        // Force extreme decay logits (+50.0) in the g slice [3*H + n_heads .. 3*H + 2*n_heads].
+        for g in &mut b_in[3 * hidden + n_heads..pd] {
+            *g = 50.0;
+        }
+        let mk_moe = |nf: &mut dyn FnMut() -> f32| MoeFfn {
+            router_w: (0..2 * hidden).map(|_| nf()).collect(),
+            router_b: (0..2).map(|_| nf()).collect(),
+            experts: (0..2)
+                .map(|_| MoeExpert {
+                    w1: (0..16 * hidden).map(|_| nf()).collect(),
+                    b1: (0..16).map(|_| nf()).collect(),
+                    w2: (0..hidden * 16).map(|_| nf()).collect(),
+                    b2: (0..hidden).map(|_| nf()).collect(),
+                })
+                .collect(),
+            top_k: 1,
+            moe_ff: 16,
+        };
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 1,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 2,
+            moe_top_k: 1,
+            moe_ff: 16,
+            moe_pre_norm: true,
+            final_norm: true,
+            g_logit_cap: Some(8.0),
+            enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
+            enc_b: (0..hidden).map(|_| next_f()).collect(),
+            layers: vec![DeltaNetLayer {
+                w_in: (0..pd * hidden).map(|_| next_f()).collect(),
+                b_in,
+                w_out: (0..hidden * hidden).map(|_| next_f()).collect(),
+                b_out: (0..hidden).map(|_| next_f()).collect(),
+            }],
+            swa_layers: vec![None],
+            moe_layers: vec![Some(mk_moe(&mut next_f))],
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                2,
+                hidden,
+                (0..2 * hidden).map(|_| next_f()).collect(),
+                (0..2).map(|_| next_f()).collect(),
+            )
+            .unwrap()],
+            critic_w: (0..hidden).map(|_| next_f()).collect(),
+            critic_b: vec![0.1],
+            event: None,
+        };
+
+        let bytes = pol.to_safetensors_bytes(&test_schema(obs_dim));
+        let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
+        assert!(loaded.moe_pre_norm);
+        assert!(loaded.final_norm);
+        assert_eq!(loaded.g_logit_cap, Some(8.0));
+
+        // Compare single-step vs wave batch path over 3 entities x 4 steps.
+        struct SliceAccess<'a>(&'a mut [DeltaNetState]);
+        impl StateAccess<DeltaNetState> for SliceAccess<'_> {
+            fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut DeltaNetState)) {
+                f(&mut self.0[idx]);
+            }
+        }
+        let (rp, _) = crate::runtime::RuntimePolicy::from_bytes(&bytes, obs_dim).unwrap();
+        let mut s_single = [loaded.new_state(), loaded.new_state(), loaded.new_state()];
+        let mut s_batch = [loaded.new_state(), loaded.new_state(), loaded.new_state()];
+        let mut bufs = WaveBufs::default();
+        bufs.ensure(&rp);
+        let ev = crate::events::EventInput::default();
+        let evs = [ev, ev, ev];
+        for step in 0..4 {
+            let obs0 = [0.2 + step as f32 * 0.1, -0.3, 0.5, -0.1];
+            let obs1 = [-0.4, 0.6, -0.2 + step as f32 * 0.05, 0.3];
+            let obs2 = [0.7, -0.5, 0.1, 0.4 - step as f32 * 0.1];
+            let obs_refs: [&[f32]; 3] = [&obs0, &obs1, &obs2];
+            let mut obs_flat = Vec::with_capacity(3 * obs_dim);
+            for (i, o) in obs_refs.iter().enumerate() {
+                loaded.step_event(o, &ev, &mut s_single[i]);
+                obs_flat.extend_from_slice(o);
+            }
+            let mut acc = SliceAccess(&mut s_batch);
+            loaded.step_events_batch(3, &obs_flat, &evs, &mut bufs, &mut acc);
+
+            for i in 0..3 {
+                // final_norm=1 -> unit RMS final latent
+                let rms = (s_single[i].x.iter().map(|v| v * v).sum::<f32>() / hidden as f32).sqrt();
+                assert!((rms - 1.0).abs() < 1e-3, "expected unit RMS, got {rms}");
+                for (a, b) in s_single[i].x.iter().zip(s_batch[i].x.iter()) {
+                    assert!((a - b).abs() < 1e-5, "single vs batch mismatch: {a} vs {b}");
+                }
+            }
+        }
+        // Check g_logit_cap prevents exact g=1.0 zero-decay accumulation over 256 constant steps.
+        let mut st_cap = loaded.new_state();
+        for _ in 0..256 {
+            loaded.step_trunk(&[1.0, -1.0, 0.5, -0.5], &mut st_cap);
+        }
+        assert!(st_cap.s.iter().all(|v| v.is_finite()));
+        assert!(st_cap.x.iter().all(|v| v.is_finite()));
     }
 }

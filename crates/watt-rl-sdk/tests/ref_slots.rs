@@ -558,6 +558,9 @@ fn deltanet_and_mingru_ref_weight_safetensors_roundtrip() {
         moe_ff: 0,
         attn_every: 0,
         attn_window: 0,
+        moe_pre_norm: false,
+        final_norm: false,
+        g_logit_cap: None,
         enc_w: vec![0.1; h * input.dim as usize],
         enc_b: vec![0.0; h],
         layers: vec![DeltaNetLayer {

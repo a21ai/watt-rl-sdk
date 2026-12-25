@@ -383,6 +383,7 @@ impl MinGruState {
     #[inline]
     pub fn reset(&mut self) {
         self.hidden.fill(0.0);
+        self.x.fill(0.0);
     }
 
     #[inline]

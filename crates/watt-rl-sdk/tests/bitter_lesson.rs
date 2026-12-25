@@ -1039,3 +1039,219 @@ fn ensemble_p0_calibrated_p_per_act_beta_finite_only_and_quantiles() {
         None
     );
 }
+
+/// P0 24/7 streaming self-healing (`v0.12.7`):
+/// When an entity (including non-evicted `GLOBAL_ENTITY_ID = 0` feeding `ref_slots`) overflows to
+/// `NaN`/`Inf` in DeltaNet `S_t`/hidden state on one member, `Mind::observe` and
+/// `Mind::observe_wave` immediately reset ONLY that entity's slot on that member (`0` allocs),
+/// increment `Mind::state_resets()`, prevent `NaN` from lodging in `GLOBAL` or propagating via
+/// `ref_slots`, and recover cleanly on the very next tick!
+#[test]
+fn non_finite_state_self_heals_without_poisoning_global_ref_slots_zero_alloc() {
+    assert_installed();
+    #[derive(Clone)]
+    struct RefRow {
+        entity: u64,
+        ts_ms: i64,
+        x: f32,
+        global: bool,
+        refs: [Option<u64>; 1],
+    }
+    impl Event for RefRow {
+        const FIELDS: &'static [FieldDesc] = &[FieldDesc {
+            name: "x",
+            ty: FieldType::Number,
+            width: 1,
+            variants: || &[],
+            target: false,
+        }];
+        const KINDS: &'static [&'static str] = &["Tick"];
+        const OBS_DIM: usize = 1;
+        fn entity(&self) -> u64 {
+            self.entity
+        }
+        fn ts_ms(&self) -> i64 {
+            self.ts_ms
+        }
+        fn kind(&self) -> u16 {
+            0
+        }
+        fn encode(&self, slot: &mut [f32]) {
+            slot[0] = self.x;
+        }
+        fn text(&self) -> Option<(f32, &[i8])> {
+            None
+        }
+        fn global(&self) -> bool {
+            self.global
+        }
+        fn refs(&self) -> &[Option<u64>] {
+            if self.global {
+                &[]
+            } else {
+                &self.refs
+            }
+        }
+    }
+
+    let mut spec = test_spec();
+    spec.events.ref_slots = vec!["global".into()];
+    spec.acts.clear();
+    let input = spec.input_schema();
+    let schema_esc = input.to_json().replace('\\', "\\\\").replace('"', "\\\"");
+
+    // Build a 1-layer H=4 DeltaNet checkpoint with `ref_slots=["global"]`.
+    // `enc_scale = 1e38` explodes to `Inf`/`NaN` ONLY when `x != 0`, staying finite at `x == 0`.
+    let make_dn = |enc_scale: f32, win_bias: f32| -> Vec<u8> {
+        let (h, nh) = (4usize, 2usize);
+        let pd = 3 * h + 2 * nh; // 16
+        let ref_dim = watt_rl_sdk::REF_CTX_DIM;
+        let tensors = vec![
+            ("enc.weight".into(), vec![1, h], vec![enc_scale; h]),
+            ("enc.bias".into(), vec![h], vec![0.1, -0.1, 0.2, -0.2]),
+            ("event.type_emb".into(), vec![1, h], vec![0.05; h]),
+            ("event.dt.weight".into(), vec![9, h], vec![0.01; 9 * h]),
+            ("event.dt.bias".into(), vec![h], vec![0.0; h]),
+            (
+                key::EVENT_REF_WEIGHT.into(),
+                vec![ref_dim, h],
+                vec![0.25; ref_dim * h],
+            ),
+            (
+                "layers.0.in_proj.weight".into(),
+                vec![h, pd],
+                vec![0.1; h * pd],
+            ),
+            ("layers.0.in_proj.bias".into(), vec![pd], vec![0.05; pd]),
+            (
+                "layers.0.out_proj.weight".into(),
+                vec![h, h],
+                vec![0.1; h * h],
+            ),
+            ("layers.0.out_proj.bias".into(), vec![h], vec![0.0; h]),
+            (key::actor_weight(0), vec![h, 2], vec![0.2; h * 2]),
+            (key::actor_bias(0), vec![2], vec![0.0, win_bias]),
+        ];
+        let hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"1\",\"hidden\":\"{h}\",\
+             \"layers\":\"1\",\"n_heads\":\"{nh}\",\"loops\":\"1\",\"head_names\":\"win\",\
+             \"head_kinds\":\"binary\",\"event_tokens\":\"1\",\"event_v_type\":\"1\",\
+             \"event_v_ent\":\"0\",\"event_txt_dim\":\"0\",\"event_dt_scales\":\"4\",\
+             \"{}\":\"{ref_dim}\",\"{}\":\"{ref_dim}\",\"{}\":\"{schema_esc}\"",
+            key::EVENT_REF_DIM,
+            key::EVENT_REF_CTX_DIM,
+            key::INPUT_SCHEMA
+        );
+        encode_safetensors(hdr, &tensors)
+    };
+
+    let c_healthy = make_dn(0.5, 0.4);
+    let c_exploding = make_dn(1e38, -0.4);
+    let bundle = pack_ensemble(&[&c_healthy, &c_exploding]).unwrap();
+
+    // 1. Sequential `Mind::observe` path: spike on GLOBAL_ENTITY_ID = 0 self-heals member 1
+    //    with 0 allocs, never poisons downstream token via ref_slots, and recovers next tick!
+    let mind = Mind::new(&spec, &bundle, 32).unwrap();
+    let head = mind.head("win").unwrap();
+    let g_ok = |ts: i64| RefRow {
+        entity: 0,
+        ts_ms: ts,
+        x: 0.0,
+        global: true,
+        refs: [None],
+    };
+    let g_spike = |ts: i64| RefRow {
+        entity: 0,
+        ts_ms: ts,
+        x: 10.0,
+        global: true,
+        refs: [None],
+    };
+    let tok = |ent: u64, ts: i64| RefRow {
+        entity: ent,
+        ts_ms: ts,
+        x: 0.0,
+        global: false,
+        refs: [Some(u64::from(GLOBAL_ENTITY_ID))],
+    };
+
+    // Warm up GLOBAL + token 101 so shard slots are allocated.
+    mind.observe(&g_ok(1_000)).unwrap();
+    mind.observe(&tok(101, 2_000)).unwrap();
+    assert_eq!(mind.state_resets(), 0);
+    assert!(mind.member(0).unwrap().p(head, 101).is_some());
+    assert!(mind.member(1).unwrap().p(head, 101).is_some());
+
+    // Spike on GLOBAL_ENTITY_ID = 0: member 1 overflows -> self-heals immediately with 0 allocs!
+    let (res, allocs) = count(|| mind.observe(&g_spike(3_000)));
+    res.unwrap();
+    assert_eq!(allocs, 0, "post-step state self-heal must be 0-alloc");
+    assert_eq!(mind.state_resets(), 1);
+    assert_eq!(mind.member(0).unwrap().state_resets(), 1); // root aggregates peers
+    assert_eq!(mind.member(1).unwrap().state_resets(), 1);
+    // Member 0 stayed healthy on GLOBAL while member 1 healed its GLOBAL slot cleanly.
+    assert!(mind.p(head, u64::from(GLOBAL_ENTITY_ID)).is_some());
+    assert_eq!(
+        mind.member(1).unwrap().p(head, u64::from(GLOBAL_ENTITY_ID)),
+        None
+    );
+
+    // Downstream token referencing GLOBAL MUST NOT receive a NaN ref_ctx!
+    let (res_tok, allocs_tok) = count(|| mind.observe(&tok(101, 4_000)));
+    res_tok.unwrap();
+    assert_eq!(allocs_tok, 0);
+    assert_eq!(mind.state_resets(), 1);
+    assert!(mind.member(0).unwrap().p(head, 101).unwrap().is_finite());
+    assert!(mind.member(1).unwrap().p(head, 101).unwrap().is_finite());
+
+    // Very next normal tick on GLOBAL: member 1 recovers completely from zero state!
+    let (res_rec, allocs_rec) = count(|| mind.observe(&g_ok(5_000)));
+    res_rec.unwrap();
+    assert_eq!(allocs_rec, 0);
+    assert_eq!(mind.state_resets(), 1);
+    assert!(mind
+        .member(1)
+        .unwrap()
+        .p(head, u64::from(GLOBAL_ENTITY_ID))
+        .unwrap()
+        .is_finite());
+    let (mean, std) = mind.score(head, u64::from(GLOBAL_ENTITY_ID)).unwrap();
+    assert!(
+        mean.is_finite() && std > 0.0,
+        "both members must be live again: mean={mean} std={std}"
+    );
+
+    // 2. Parallel `Mind::observe_wave` path (`member_threads = 2`): same guarantee, 0 allocs!
+    let wmind = Mind::new(&spec, &bundle, 32)
+        .unwrap()
+        .with_member_threads(2);
+    let whead = wmind.head("win").unwrap();
+    // Warm both shard hints (`shard_of(0)` and `shard_of(202)`) before zero-alloc assertions.
+    wmind
+        .observe_wave(&[g_ok(1_000), tok(201, 2_000), tok(202, 2_000)])
+        .unwrap();
+    wmind.observe_wave(&[tok(202, 2_500), g_ok(2_500)]).unwrap();
+    assert_eq!(wmind.state_resets(), 0);
+
+    // Wave containing exploding GLOBAL + healthy token 201 simultaneously.
+    let spike_wave = [g_spike(3_000), tok(201, 3_000)];
+    let (wres, wallocs) = count(|| wmind.observe_wave(&spike_wave));
+    wres.unwrap();
+    assert_eq!(wallocs, 0, "wave self-heal must be 0-alloc");
+    assert_eq!(wmind.state_resets(), 1);
+    assert!(wmind.member(1).unwrap().p(whead, 201).unwrap().is_finite());
+
+    // Subsequent wave: token 202 references GLOBAL (no NaN leak!) and GLOBAL recovers!
+    let rec_wave = [tok(202, 4_000), g_ok(5_000)];
+    let (wres2, wallocs2) = count(|| wmind.observe_wave(&rec_wave));
+    wres2.unwrap();
+    assert_eq!(wallocs2, 0);
+    assert_eq!(wmind.state_resets(), 1);
+    assert!(wmind.member(1).unwrap().p(whead, 202).unwrap().is_finite());
+    assert!(wmind
+        .member(1)
+        .unwrap()
+        .p(whead, u64::from(GLOBAL_ENTITY_ID))
+        .unwrap()
+        .is_finite());
+}

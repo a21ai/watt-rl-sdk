@@ -21,7 +21,7 @@ impl WaveBufs {
         let (x_rows, y_rows, z_rows, need_prev) = match policy {
             RuntimePolicy::DeltaNet(p) => {
                 let y = p.proj_dim().max(3 * h).max(p.moe_ff).max(h);
-                (obs.max(h).max(p.moe_ff), y, h.max(p.moe_ff), false)
+                (obs.max(h).max(p.moe_ff), y, h.max(p.moe_ff), p.moe_pre_norm)
             }
             RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true),
         };
@@ -76,6 +76,22 @@ impl RuntimeState {
             (Self::Recurrent(d), Self::Recurrent(s)) => d.copy_from(s),
             (Self::DeltaNet(d), Self::DeltaNet(s)) => d.copy_from(s),
             (d, _) => d.reset(),
+        }
+    }
+
+    /// O(H) L1-cache-resident finite check over the entity's post-step state (`0` allocs).
+    /// Any `NaN`/`±Inf` in DeltaNet `S_t`, SWA KV, or MinGRU `h_t` propagates immediately into
+    /// `o` / `x` / `hidden` on the same step.
+    #[inline]
+    #[must_use]
+    pub fn is_finite_fast(&self) -> bool {
+        match self {
+            Self::Recurrent(st) => {
+                st.x.iter().all(|v| v.is_finite()) && st.hidden.iter().all(|v| v.is_finite())
+            }
+            Self::DeltaNet(st) => {
+                st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
+            }
         }
     }
 }
@@ -691,6 +707,9 @@ mod tests {
             moe_experts: 0,
             moe_top_k: 0,
             moe_ff: 0,
+            moe_pre_norm: false,
+            final_norm: false,
+            g_logit_cap: None,
             enc_w: vec![0.1; hidden * obs_dim],
             enc_b: vec![0.05; hidden],
             layers: vec![DeltaNetLayer {
