@@ -234,7 +234,13 @@ pub(crate) const WAVE_BATCH: usize = 16;
 
 #[inline(always)]
 pub(crate) const fn wave_stride(batch: usize) -> usize {
-    if batch <= 8 {
+    if batch <= 1 {
+        1
+    } else if batch <= 2 {
+        2
+    } else if batch <= 4 {
+        4
+    } else if batch <= 8 {
         8
     } else {
         WAVE_BATCH
@@ -243,6 +249,8 @@ pub(crate) const fn wave_stride(batch: usize) -> usize {
 
 /// 4-row × `N`-column register-tiled GEMM (`out_t[r, j] = (ADD ? out_t[r, j] : 0) + b[r] + Σ_k w[r, k] * x_t[k, j]`).
 /// `x_t` is K-major `[cols, N]` and `out_t` is row-major `[rows, N]`.
+/// Strictly 0-ULP bit-identical across all `N` because every `(r, j)` reduces `k` in identical
+/// ascending order.
 #[inline(always)]
 fn matmat_fma4_inner<const ADD: bool, const N: usize>(
     w: &[f32],
@@ -311,7 +319,83 @@ fn matmat_fma4_inner<const ADD: bool, const N: usize>(
     }
 }
 
-/// Dispatch tiled batched GEMM (`N = 8` for `batch <= 8`, `N = 16` for `9..=16`).
+/// 8-row × `N`-column register-tiled GEMM for small `N ∈ {1, 2, 4}` (zero bounds checks in the
+/// inner `k` loop, saturating FMA pipelines while remaining 0-ULP bit-identical with 4-row).
+#[inline(always)]
+fn matmat_fma8_inner<const ADD: bool, const N: usize>(
+    w: &[f32],
+    b: &[f32],
+    x_t: &[f32],
+    rows: usize,
+    cols: usize,
+    out_t: &mut [f32],
+) {
+    let (x_rows, _) = x_t[..cols * N].as_chunks::<N>();
+    let mut r = 0usize;
+    while r + 8 <= rows {
+        let b0 = r * cols;
+        let r0 = &w[b0..b0 + cols];
+        let r1 = &w[b0 + cols..b0 + 2 * cols];
+        let r2 = &w[b0 + 2 * cols..b0 + 3 * cols];
+        let r3 = &w[b0 + 3 * cols..b0 + 4 * cols];
+        let r4 = &w[b0 + 4 * cols..b0 + 5 * cols];
+        let r5 = &w[b0 + 5 * cols..b0 + 6 * cols];
+        let r6 = &w[b0 + 6 * cols..b0 + 7 * cols];
+        let r7 = &w[b0 + 7 * cols..b0 + 8 * cols];
+        let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; N], [0.0f32; N], [0.0f32; N], [0.0f32; N]);
+        let (mut a4, mut a5, mut a6, mut a7) = ([0.0f32; N], [0.0f32; N], [0.0f32; N], [0.0f32; N]);
+        for ((((((((&w0, &w1), &w2), &w3), &w4), &w5), &w6), &w7), xv) in r0
+            .iter()
+            .zip(r1)
+            .zip(r2)
+            .zip(r3)
+            .zip(r4)
+            .zip(r5)
+            .zip(r6)
+            .zip(r7)
+            .zip(x_rows)
+        {
+            for j in 0..N {
+                a0[j] = w0.mul_add(xv[j], a0[j]);
+                a1[j] = w1.mul_add(xv[j], a1[j]);
+                a2[j] = w2.mul_add(xv[j], a2[j]);
+                a3[j] = w3.mul_add(xv[j], a3[j]);
+                a4[j] = w4.mul_add(xv[j], a4[j]);
+                a5[j] = w5.mul_add(xv[j], a5[j]);
+                a6[j] = w6.mul_add(xv[j], a6[j]);
+                a7[j] = w7.mul_add(xv[j], a7[j]);
+            }
+        }
+        for (i, acc) in [&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7]
+            .into_iter()
+            .enumerate()
+        {
+            let bi = b[r + i];
+            let dst = &mut out_t[(r + i) * N..(r + i + 1) * N];
+            for j in 0..N {
+                let v = acc[j] + bi;
+                if ADD {
+                    dst[j] += v;
+                } else {
+                    dst[j] = v;
+                }
+            }
+        }
+        r += 8;
+    }
+    if r < rows {
+        matmat_fma4_inner::<ADD, N>(
+            &w[r * cols..],
+            &b[r..],
+            x_t,
+            rows - r,
+            cols,
+            &mut out_t[r * N..],
+        );
+    }
+}
+
+/// Dispatch tiled batched GEMM (`N ∈ {1, 2, 4, 8, 16}` — 0-ULP bit-identical across all `N`).
 #[inline]
 pub(crate) fn matmat_fma4<const ADD: bool>(
     w: &[f32],
@@ -322,7 +406,13 @@ pub(crate) fn matmat_fma4<const ADD: bool>(
     batch: usize,
     out_t: &mut [f32],
 ) {
-    if batch <= 8 {
+    if batch <= 1 {
+        matmat_fma8_inner::<ADD, 1>(w, b, x_t, rows, cols, out_t);
+    } else if batch <= 2 {
+        matmat_fma8_inner::<ADD, 2>(w, b, x_t, rows, cols, out_t);
+    } else if batch <= 4 {
+        matmat_fma8_inner::<ADD, 4>(w, b, x_t, rows, cols, out_t);
+    } else if batch <= 8 {
         matmat_fma4_inner::<ADD, 8>(w, b, x_t, rows, cols, out_t);
     } else {
         matmat_fma4_inner::<ADD, WAVE_BATCH>(w, b, x_t, rows, cols, out_t);

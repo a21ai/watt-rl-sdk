@@ -947,67 +947,24 @@ impl DeltaNetPolicy {
                         continue;
                     }
                     let exp = &moe.experts[e];
-                    if m == 1 {
-                        let (idx, gate) = (active_idx[0], active_gate[0]);
-                        matvec_fma4(
-                            &exp.w1,
-                            &exp.b1,
-                            &moe_src[idx * h_dim..(idx + 1) * h_dim],
-                            ff,
-                            h_dim,
-                            &mut bufs.y_t[..ff],
-                        );
-                        for v in &mut bufs.y_t[..ff] {
-                            *v *= sigmoid_exact(*v);
+                    let mn = wave_stride(m);
+                    bufs.x_t[..h_dim * mn].fill(0.0);
+                    for (j, &idx) in active_idx[..m].iter().enumerate() {
+                        let x = &moe_src[idx * h_dim..(idx + 1) * h_dim];
+                        for (r, &v) in x.iter().enumerate() {
+                            bufs.x_t[r * mn + j] = v;
                         }
-                        matvec_fma4(
-                            &exp.w2,
-                            &exp.b2,
-                            &bufs.y_t[..ff],
-                            h_dim,
-                            ff,
-                            &mut bufs.x_t[..h_dim],
-                        );
+                    }
+                    matmat_fma4::<false>(&exp.w1, &exp.b1, &bufs.x_t, ff, h_dim, m, &mut bufs.y_t);
+                    for v in &mut bufs.y_t[..ff * mn] {
+                        *v *= sigmoid_exact(*v);
+                    }
+                    matmat_fma4::<false>(&exp.w2, &exp.b2, &bufs.y_t, h_dim, ff, m, &mut bufs.x_t);
+                    for j in 0..m {
+                        let (idx, gate) = (active_idx[j], active_gate[j]);
                         let acc = &mut bufs.z_t[idx * h_dim..(idx + 1) * h_dim];
-                        for (a, &y) in acc.iter_mut().zip(&bufs.x_t[..h_dim]) {
-                            *a = gate.mul_add(y, *a);
-                        }
-                    } else {
-                        let mn = wave_stride(m);
-                        bufs.x_t[..h_dim * mn].fill(0.0);
-                        for (j, &idx) in active_idx[..m].iter().enumerate() {
-                            let x = &moe_src[idx * h_dim..(idx + 1) * h_dim];
-                            for (r, &v) in x.iter().enumerate() {
-                                bufs.x_t[r * mn + j] = v;
-                            }
-                        }
-                        matmat_fma4::<false>(
-                            &exp.w1,
-                            &exp.b1,
-                            &bufs.x_t,
-                            ff,
-                            h_dim,
-                            m,
-                            &mut bufs.y_t,
-                        );
-                        for v in &mut bufs.y_t[..ff * mn] {
-                            *v *= sigmoid_exact(*v);
-                        }
-                        matmat_fma4::<false>(
-                            &exp.w2,
-                            &exp.b2,
-                            &bufs.y_t,
-                            h_dim,
-                            ff,
-                            m,
-                            &mut bufs.x_t,
-                        );
-                        for j in 0..m {
-                            let (idx, gate) = (active_idx[j], active_gate[j]);
-                            let acc = &mut bufs.z_t[idx * h_dim..(idx + 1) * h_dim];
-                            for (r, a) in acc.iter_mut().enumerate() {
-                                *a = gate.mul_add(bufs.x_t[r * mn + j], *a);
-                            }
+                        for (r, a) in acc.iter_mut().enumerate() {
+                            *a = gate.mul_add(bufs.x_t[r * mn + j], *a);
                         }
                     }
                 }

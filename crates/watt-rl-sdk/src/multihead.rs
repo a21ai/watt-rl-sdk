@@ -504,7 +504,13 @@ impl MultiHeadPolicy {
                     bufs.x_batch[range.clone()].copy_from_slice(&bufs.z_t[range]);
                 }
             }
-            if m <= 8 {
+            if m <= 1 {
+                self.run_layers_batch_n::<1, _>(&active[..m], bufs, states);
+            } else if m <= 2 {
+                self.run_layers_batch_n::<2, _>(&active[..m], bufs, states);
+            } else if m <= 4 {
+                self.run_layers_batch_n::<4, _>(&active[..m], bufs, states);
+            } else if m <= 8 {
                 self.run_layers_batch_n::<8, _>(&active[..m], bufs, states);
             } else {
                 self.run_layers_batch_n::<WAVE_BATCH, _>(&active[..m], bufs, states);

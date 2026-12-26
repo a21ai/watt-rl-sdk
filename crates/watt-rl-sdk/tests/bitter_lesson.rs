@@ -1255,3 +1255,87 @@ fn non_finite_state_self_heals_without_poisoning_global_ref_slots_zero_alloc() {
         .unwrap()
         .is_finite());
 }
+
+#[test]
+fn work_stealing_heterogeneous_k4_and_k1_bit_exact_and_zero_alloc() {
+    assert_installed();
+    let spec = test_spec().ensemble(4, 0.5);
+    // Heavy member 0 (loops = 4 -> 4x compute cost) + 3 light peers (loops = 1).
+    let heavy = build_checkpoint(&spec, 4, [1.2, -0.4, 0.3], [0.0; 4], 0.0, 0.25, None);
+    let lights: Vec<Vec<u8>> = (1..=3usize)
+        .map(|m| {
+            build_checkpoint(
+                &spec,
+                1,
+                [0.8 + 0.1 * m as f32, -0.2, 0.5],
+                [0.0; 4],
+                0.0,
+                -0.1 * m as f32,
+                None,
+            )
+        })
+        .collect();
+    let refs: Vec<&[u8]> = std::iter::once(heavy.as_slice())
+        .chain(lights.iter().map(Vec::as_slice))
+        .collect();
+    let bundle = pack_ensemble(&refs).unwrap();
+
+    let wave16: Vec<Row> = (1..=16u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 5_000,
+            x: (ent as f32 - 8.5) * 0.2,
+        })
+        .collect();
+
+    // 1. Heterogeneous K=4 with 12 threads (> MAX_ENSEMBLE = 8!) -> intra-member work-stealing,
+    //    0-ULP bit-exact with threads=1, and 0 hot-path heap allocs!
+    let seq4 = Mind::new(&spec, &bundle, 64).unwrap();
+    let par12 = Mind::new(&spec, &bundle, 64)
+        .unwrap()
+        .with_member_threads(12);
+    assert_eq!(par12.member_threads(), 12);
+
+    // Warm up entity slots & WaveScratch slots across concurrent chunks.
+    for _ in 0..3 {
+        seq4.observe_wave(&wave16).unwrap();
+        par12.observe_wave(&wave16).unwrap();
+    }
+    let (r4, a4) = count(|| par12.observe_wave(&wave16));
+    r4.unwrap();
+    seq4.observe_wave(&wave16).unwrap();
+    assert_eq!(
+        a4, 0,
+        "heterogeneous K=4 t=12 observe_wave must allocate 0 bytes"
+    );
+
+    let (hs4, hp12) = (seq4.head("win").unwrap(), par12.head("win").unwrap());
+    for ent in 1..=16u64 {
+        assert_eq!(
+            par12.p(hp12, ent).map(f32::to_bits),
+            seq4.p(hs4, ent).map(f32::to_bits),
+            "hetero K=4 t=12 ent={ent} mismatch"
+        );
+    }
+
+    // 2. Single-model K=1 with 4 threads -> intra-member sub-wave work-stealing, 0-ULP + 0 allocs!
+    let seq1 = Mind::new(&spec, &heavy, 64).unwrap();
+    let par1 = Mind::new(&spec, &heavy, 64).unwrap().with_member_threads(4);
+    for _ in 0..3 {
+        seq1.observe_wave(&wave16).unwrap();
+        par1.observe_wave(&wave16).unwrap();
+    }
+    let (r1, a1) = count(|| par1.observe_wave(&wave16));
+    r1.unwrap();
+    seq1.observe_wave(&wave16).unwrap();
+    assert_eq!(a1, 0, "K=1 t=4 observe_wave must allocate 0 bytes");
+
+    let (hs1, hp1) = (seq1.head("win").unwrap(), par1.head("win").unwrap());
+    for ent in 1..=16u64 {
+        assert_eq!(
+            par1.p(hp1, ent).map(f32::to_bits),
+            seq1.p(hs1, ent).map(f32::to_bits),
+            "K=1 t=4 ent={ent} mismatch"
+        );
+    }
+}

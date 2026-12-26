@@ -955,3 +955,193 @@ fn k8_deltanet_wtens01_member_threads_bit_exact_and_speedup() {
         dt1 / dt8,
     );
 }
+
+#[test]
+fn heterogeneous_k7_deltanet_moe_work_stealing_bit_exact_and_speedup() {
+    use std::time::Instant;
+    let spec = make_spec(&["market"]);
+    let light_cfg = |seed_off| DnCfg {
+        hidden: 128,
+        layers: 2,
+        n_heads: 4,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 4,
+        moe_top_k: 2,
+        moe_ff: 128,
+        seed_off,
+    };
+    let heavy_cfg = DnCfg {
+        hidden: 256,
+        layers: 4,
+        n_heads: 8,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 8,
+        moe_top_k: 2,
+        moe_ff: 256,
+        seed_off: 99,
+    };
+    let heavy = build_deltanet_champion(&spec, heavy_cfg);
+    let lights: Vec<Vec<u8>> = (0..6usize)
+        .map(|i| build_deltanet_champion(&spec, light_cfg((i + 1) * 11)))
+        .collect();
+
+    // Test BOTH heavy-at-member-0 (root) AND heavy-at-member-6 (peer) placements!
+    for heavy_at_root in [true, false] {
+        let mut members: Vec<&[u8]> = Vec::with_capacity(7);
+        if heavy_at_root {
+            members.push(&heavy);
+            members.extend(lights.iter().map(Vec::as_slice));
+        } else {
+            members.extend(lights.iter().map(Vec::as_slice));
+            members.push(&heavy);
+        }
+        let bundle = watt_rl_sdk::mind::pack_ensemble(&members).unwrap();
+
+        let seq = Mind::new(&spec, &bundle, 256).unwrap();
+        let par8 = Mind::new(&spec, &bundle, 256)
+            .unwrap()
+            .with_member_threads(8);
+        let par12 = Mind::new(&spec, &bundle, 256)
+            .unwrap()
+            .with_member_threads(12);
+        assert_eq!(par12.member_threads(), 12);
+
+        // Mixed sequence with GLOBAL tick, 16-entity conflict-free wave, mid-batch WAR/RAW
+        // GLOBAL tick, and another 16-entity wave (tests both RAW and WAR boundaries!).
+        let mut mixed = Vec::new();
+        mixed.push(make_row(0, 1_000, 1, true, &[]));
+        for i in 0..16u64 {
+            mixed.push(make_row(100 + i, 2_000, i as usize, false, &[Some(0)]));
+        }
+        mixed.push(make_row(0, 3_000, 2, true, &[]));
+        for i in 0..16u64 {
+            mixed.push(make_row(
+                100 + i,
+                4_000,
+                (i + 3) as usize,
+                false,
+                &[Some(0)],
+            ));
+        }
+
+        seq.observe_wave(&mixed).unwrap();
+        par8.observe_wave(&mixed).unwrap();
+        par12.observe_wave(&mixed).unwrap();
+
+        let (hs, h8, h12) = (
+            seq.head("win").unwrap(),
+            par8.head("win").unwrap(),
+            par12.head("win").unwrap(),
+        );
+        for i in 0..16u64 {
+            let ent = 100 + i;
+            assert_eq!(
+                par8.p(h8, ent).map(f32::to_bits),
+                seq.p(hs, ent).map(f32::to_bits),
+                "heavy_at_root={heavy_at_root} threads=8 ent={ent} mismatch"
+            );
+            assert_eq!(
+                par12.p(h12, ent).map(f32::to_bits),
+                seq.p(hs, ent).map(f32::to_bits),
+                "heavy_at_root={heavy_at_root} threads=12 ent={ent} mismatch"
+            );
+        }
+
+        if heavy_at_root {
+            let wave: Vec<_> = (0..16u64)
+                .map(|i| make_row(100 + i, 10_000, i as usize, false, &[Some(0)]))
+                .collect();
+            let waves = 10usize;
+            let t1 = Instant::now();
+            for _ in 0..waves {
+                seq.observe_wave(&wave).unwrap();
+            }
+            let dt1 = t1.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+            let t8 = Instant::now();
+            for _ in 0..waves {
+                par8.observe_wave(&wave).unwrap();
+            }
+            let dt8 = t8.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+            let t12 = Instant::now();
+            for _ in 0..waves {
+                par12.observe_wave(&wave).unwrap();
+            }
+            let dt12 = t12.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+            // Also verify K=1 single heavy model speedup + 0-ULP bit-exactness!
+            let k1_seq = Mind::new(&spec, &heavy, 256).unwrap();
+            let k1_par4 = Mind::new(&spec, &heavy, 256)
+                .unwrap()
+                .with_member_threads(4);
+            k1_seq.observe_wave(&mixed).unwrap();
+            k1_par4.observe_wave(&mixed).unwrap();
+            let (hk1s, hk1p) = (k1_seq.head("win").unwrap(), k1_par4.head("win").unwrap());
+            for i in 0..16u64 {
+                assert_eq!(
+                    k1_par4.p(hk1p, 100 + i).map(f32::to_bits),
+                    k1_seq.p(hk1s, 100 + i).map(f32::to_bits),
+                    "K=1 threads=4 ent={} mismatch",
+                    100 + i
+                );
+            }
+            let tk1_1 = Instant::now();
+            for _ in 0..waves {
+                k1_seq.observe_wave(&wave).unwrap();
+            }
+            let dk1_1 = tk1_1.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+            let tk1_4 = Instant::now();
+            for _ in 0..waves {
+                k1_par4.observe_wave(&wave).unwrap();
+            }
+            let dk1_4 = tk1_4.elapsed().as_secs_f64() * 1000.0 / waves as f64;
+
+            eprintln!(
+                "Hetero K=7 (6x H128L2MoE4 + 1x H256L4MoE8) B=16: t1={dt1:.2}ms, t8={dt8:.2}ms ({:.2}x), t12={dt12:.2}ms ({:.2}x) | K=1 heavy: t1={dk1_1:.2}ms, t4={dk1_4:.2}ms ({:.2}x)",
+                dt1 / dt8,
+                dt1 / dt12,
+                dk1_1 / dk1_4,
+            );
+
+            // Also measure B=64 conflict-free burst wave (where each heavy sub-chunk keeps N=8/16!).
+            let wave64: Vec<_> = (0..64u64)
+                .map(|i| make_row(200 + i, 20_000, i as usize, false, &[Some(0)]))
+                .collect();
+            seq.observe_wave(&wave64).unwrap();
+            par8.observe_wave(&wave64).unwrap();
+            par12.observe_wave(&wave64).unwrap();
+            for i in 0..64u64 {
+                assert_eq!(
+                    par12.p(h12, 200 + i).map(f32::to_bits),
+                    seq.p(hs, 200 + i).map(f32::to_bits),
+                    "B=64 t=12 ent={} mismatch",
+                    200 + i
+                );
+            }
+            let b64_reps = 5usize;
+            let t64_1 = Instant::now();
+            for _ in 0..b64_reps {
+                seq.observe_wave(&wave64).unwrap();
+            }
+            let d64_1 = t64_1.elapsed().as_secs_f64() * 1000.0 / b64_reps as f64;
+            let t64_8 = Instant::now();
+            for _ in 0..b64_reps {
+                par8.observe_wave(&wave64).unwrap();
+            }
+            let d64_8 = t64_8.elapsed().as_secs_f64() * 1000.0 / b64_reps as f64;
+            let t64_12 = Instant::now();
+            for _ in 0..b64_reps {
+                par12.observe_wave(&wave64).unwrap();
+            }
+            let d64_12 = t64_12.elapsed().as_secs_f64() * 1000.0 / b64_reps as f64;
+            eprintln!(
+                "Hetero K=7 (6x H128L2MoE4 + 1x H256L4MoE8) B=64: t1={d64_1:.2}ms, t8={d64_8:.2}ms ({:.2}x), t12={d64_12:.2}ms ({:.2}x)",
+                d64_1 / d64_8,
+                d64_1 / d64_12,
+            );
+        }
+    }
+}

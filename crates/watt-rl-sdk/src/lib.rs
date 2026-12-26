@@ -28,7 +28,7 @@ pub use events::{dt_features, entity_bucket, EventEmbeddings, EventInput, EVENT_
 pub use math::{binary_prob, symexp};
 pub use mind::{
     pack_ensemble, unpack_ensemble, Act, Decision, Head, Mind, MindStats, ENSEMBLE_MAGIC,
-    MAX_ENSEMBLE,
+    MAX_ENSEMBLE, MAX_MEMBER_THREADS,
 };
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
 pub use policy::PolicyError;
