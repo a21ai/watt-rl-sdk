@@ -628,3 +628,214 @@ fn deltanet_and_mingru_ref_weight_safetensors_roundtrip() {
     assert_eq!(loaded_schema.ref_slots, vec!["global", "wallet"]);
     assert_eq!(rp.ref_dim(), ref_dim);
 }
+
+fn shard_of_key(key: u64) -> usize {
+    ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % 16
+}
+
+fn keys_in_shard(target: usize, count: usize, start: u64) -> Vec<u64> {
+    let mut out = Vec::with_capacity(count);
+    let mut k = start;
+    while out.len() < count {
+        if shard_of_key(k) == target {
+            out.push(k);
+        }
+        k += 1;
+    }
+    out
+}
+
+#[test]
+fn clock_ref_ctx_touch_global_pin_and_pin_entity_eviction_safety() {
+    assert_installed();
+    let spec = make_spec(&["global", "wallet"]);
+    let champ = synthetic_champion(&spec, &[]);
+
+    // 1. shard_cap = 4 (`max_entities = 64` across 16 shards):
+    //    GLOBAL_ENTITY_ID = 0 is auto-pinned in Shard 0 when `ref_slots` is non-empty and
+    //    survives > 2 * shard_cap (12) burst insertions into Shard 0 with 0 allocs!
+    let mind = Mind::new(&spec, &champ, 64).unwrap();
+    let win = mind.head("win").unwrap();
+    let g_ev = RefRow {
+        entity: 0,
+        global: true,
+        ts: 1_000,
+        kind: Kind::Macro,
+        x: [0.9, -0.4, 0.2],
+        refs: [None, None],
+        refs_len: 0,
+    };
+    mind.observe(&g_ev).unwrap();
+    let p_global_before = mind.p(win, u64::from(GLOBAL_ENTITY_ID)).unwrap();
+
+    let s0_burst = keys_in_shard(0, 12, 1);
+    assert_eq!(shard_of_key(u64::from(GLOBAL_ENTITY_ID)), 0);
+    // Warm up Shard 0 first, then assert zero allocs during eviction churn.
+    let ((), allocs) = count_allocs(|| {
+        for (i, &ent) in s0_burst.iter().enumerate() {
+            let row = RefRow {
+                entity: ent,
+                global: false,
+                ts: 2_000 + (i as i64) * 100,
+                kind: Kind::Token,
+                x: [0.1, 0.2, 0.3],
+                refs: [Some(u64::from(GLOBAL_ENTITY_ID)), None],
+                refs_len: 1,
+            };
+            mind.observe(&row).unwrap();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "CLOCK eviction + read_ref_ctx touch must be 0-alloc"
+    );
+    assert_eq!(
+        mind.p(win, u64::from(GLOBAL_ENTITY_ID)),
+        Some(p_global_before),
+        "GLOBAL_ENTITY_ID must survive >2*shard_cap burst in Shard 0"
+    );
+
+    // 2. Non-zero `ref_slots` entity (`hot_wallet` in Shard 3, shard_cap = 4):
+    //    Fill Shard 3 with [hot_wallet, cold1, cold2, cold3].
+    //    Insert 1 new entity `n1` to sweep CLOCK pass 1 (clearing all 4 referenced bits and evicting
+    //    slot 0 = hot_wallet if untouched!). Instead, BEFORE `n1` arrives, insert `cold0` at slot 0
+    //    so pass 1 clears all 4 bits and evicts `cold0`, then query `hot_wallet` via `read_ref_ctx`
+    //    so ONLY `hot_wallet` gets `referenced = true`, and verify `cold2` is evicted before `hot_wallet`!
+    let mind2 = Mind::new(&spec, &champ, 64).unwrap();
+    let win2 = mind2.head("win").unwrap();
+    let s3 = keys_in_shard(3, 8, 1_000);
+    let (cold0, hot_wallet, cold2, cold3, n1, n2) = (s3[0], s3[1], s3[2], s3[3], s3[4], s3[5]);
+    let observer_other_shard = keys_in_shard(5, 1, 5_000)[0];
+
+    for (i, &ent) in [cold0, hot_wallet, cold2, cold3].iter().enumerate() {
+        mind2
+            .observe(&RefRow {
+                entity: ent,
+                global: false,
+                ts: 1_000 + (i as i64) * 10,
+                kind: Kind::Wallet,
+                x: [0.2 + i as f32 * 0.1, -0.1, 0.0],
+                refs: [None, None],
+                refs_len: 0,
+            })
+            .unwrap();
+    }
+    // First eviction (`n1`) sweeps hand 0..4 clearing all `referenced` bits and evicts slot 0 (`cold0`),
+    // leaving hand at slot 1 (`hot_wallet`) with `referenced = [true(n1), false(hot_wallet), false(cold2), false(cold3)]`.
+    mind2
+        .observe(&RefRow {
+            entity: n1,
+            global: false,
+            ts: 2_000,
+            kind: Kind::Token,
+            x: [0.1, 0.1, 0.0],
+            refs: [None, None],
+            refs_len: 0,
+        })
+        .unwrap();
+    assert!(mind2.p(win2, cold0).is_none());
+    assert!(mind2.p(win2, hot_wallet).is_some());
+
+    // Warm Shard 5 once before counting allocations on `read_ref_ctx` touch.
+    mind2
+        .observe(&RefRow {
+            entity: observer_other_shard,
+            global: false,
+            ts: 2_500,
+            kind: Kind::Token,
+            x: [0.1, 0.0, 0.0],
+            refs: [None, None],
+            refs_len: 0,
+        })
+        .unwrap();
+
+    // Now query `hot_wallet` via `read_ref_ctx` from another shard (never calling observe on `hot_wallet`!):
+    // this MUST set `referenced[1] = true` lock-freely with 0 allocs.
+    let (r_touch, a_touch) = count_allocs(|| {
+        mind2.observe(&RefRow {
+            entity: observer_other_shard,
+            global: false,
+            ts: 3_000,
+            kind: Kind::Token,
+            x: [0.3, 0.2, 0.0],
+            refs: [None, Some(hot_wallet)],
+            refs_len: 2,
+        })
+    });
+    r_touch.unwrap();
+    assert_eq!(a_touch, 0);
+
+    // Next insertion (`n2`) checks hand = slot 1 (`hot_wallet`) -> referenced == true -> skips it and
+    // evicts slot 2 (`cold2`) instead! Without `read_ref_ctx` touch, `hot_wallet` would have been evicted!
+    mind2
+        .observe(&RefRow {
+            entity: n2,
+            global: false,
+            ts: 4_000,
+            kind: Kind::Token,
+            x: [0.4, -0.2, 0.0],
+            refs: [None, None],
+            refs_len: 0,
+        })
+        .unwrap();
+    assert!(
+        mind2.p(win2, hot_wallet).is_some(),
+        "hot_wallet queried via read_ref_ctx must refresh CLOCK recency and survive eviction"
+    );
+    assert!(
+        mind2.p(win2, cold2).is_none(),
+        "unreferenced cold2 must be evicted ahead of ref_ctx-touched hot_wallet"
+    );
+
+    // 3. `Mind::pin_entity` pins custom entities up to `shard_cap - 1`, survives hot-reload & bursts.
+    let s7 = keys_in_shard(7, 12, 10_000);
+    assert!(mind2.pin_entity(s7[0]));
+    assert!(mind2.pin_entity(s7[0])); // idempotent
+    assert!(mind2.pin_entity(s7[1]));
+    assert!(mind2.pin_entity(s7[2]));
+    assert!(
+        !mind2.pin_entity(s7[3]),
+        "shard_cap=4 must allow at most 3 pins (leaving >=1 evictable slot)"
+    );
+    // Hot-reload preserves pins!
+    mind2.install(&champ).unwrap();
+    for (i, &ent) in s7.iter().enumerate() {
+        mind2
+            .observe(&RefRow {
+                entity: ent,
+                global: false,
+                ts: 10_000 + (i as i64) * 50,
+                kind: Kind::Token,
+                x: [0.2, 0.1, 0.0],
+                refs: [None, None],
+                refs_len: 0,
+            })
+            .unwrap();
+    }
+    for &pinned_ent in &s7[..3] {
+        assert!(
+            mind2.p(win2, pinned_ent).is_some(),
+            "pinned entity {pinned_ent} must survive burst after hot-reload"
+        );
+    }
+
+    // 4. `shard_cap == 1` (`max_entities = 16`): pin_entity returns false and CLOCK never infinite-loops!
+    let tiny = Mind::new(&spec, &champ, 16).unwrap();
+    let win_t = tiny.head("win").unwrap();
+    assert!(!tiny.pin_entity(u64::from(GLOBAL_ENTITY_ID)));
+    assert!(!tiny.pin_entity(s0_burst[0]));
+    tiny.observe(&g_ev).unwrap();
+    for (i, &ent) in s0_burst[..4].iter().enumerate() {
+        tiny.observe(&RefRow {
+            entity: ent,
+            global: false,
+            ts: 2_000 + (i as i64) * 100,
+            kind: Kind::Token,
+            x: [0.5, -0.2, 0.0],
+            refs: [Some(u64::from(GLOBAL_ENTITY_ID)), None],
+            refs_len: 1,
+        })
+        .unwrap();
+    }
+    assert!(tiny.p(win_t, s0_burst[3]).is_some());
+}

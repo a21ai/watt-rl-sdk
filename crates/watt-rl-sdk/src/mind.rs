@@ -502,7 +502,7 @@ type Slots = HashMap<u64, usize, BuildHasherDefault<U64Hasher>>;
 struct Clock {
     slots: Slots,
     keys: Vec<u64>,
-    referenced: Vec<bool>,
+    referenced: Vec<AtomicBool>,
     hand: usize,
 }
 
@@ -511,7 +511,7 @@ impl Clock {
         Self {
             slots: Slots::with_capacity_and_hasher(2 * cap, BuildHasherDefault::default()),
             keys: vec![0; cap],
-            referenced: vec![false; cap],
+            referenced: (0..cap).map(|_| AtomicBool::new(false)).collect(),
             hand: 0,
         }
     }
@@ -519,7 +519,9 @@ impl Clock {
     fn clear(&mut self) {
         self.slots.clear();
         self.keys.fill(0);
-        self.referenced.fill(false);
+        for r in &self.referenced {
+            r.store(false, Ordering::Relaxed);
+        }
         self.hand = 0;
     }
 
@@ -528,29 +530,50 @@ impl Clock {
         self.slots.get(&key).copied()
     }
 
-    fn slot(&mut self, key: u64) -> (usize, bool) {
+    /// Look up `key` and lock-freely refresh its CLOCK recency bit (`0` allocs, no lock upgrade).
+    #[inline]
+    fn touch(&self, key: u64) -> Option<usize> {
+        let s = self.slots.get(&key).copied()?;
+        self.referenced[s].store(true, Ordering::Relaxed);
+        Some(s)
+    }
+
+    fn slot(&mut self, key: u64, pinned: &[u64]) -> (usize, bool) {
         if let Some(&s) = self.slots.get(&key) {
-            self.referenced[s] = true;
+            self.referenced[s].store(true, Ordering::Relaxed);
             return (s, false);
         }
         let cap = self.keys.len();
         let s = if self.slots.len() < cap {
             self.slots.len()
         } else {
-            loop {
+            // Bounded 2-pass scan guarantees finding an unpinned victim whenever `pinned.len() < cap`
+            // (pass 1 clears `referenced`, pass 2 evicts), with a defensive fallback so CLOCK can
+            // never infinite-loop even for `cap == 1`.
+            let mut victim = None;
+            for _ in 0..2 * cap {
                 let h = self.hand;
                 self.hand = (self.hand + 1) % cap;
-                if self.referenced[h] {
-                    self.referenced[h] = false;
-                } else {
-                    self.slots.remove(&self.keys[h]);
-                    break h;
+                if cap > 1 && pinned.contains(&self.keys[h]) {
+                    continue;
                 }
+                if self.referenced[h].swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                victim = Some(h);
+                break;
             }
+            let h = victim.unwrap_or_else(|| {
+                let h = self.hand;
+                self.hand = (self.hand + 1) % cap;
+                h
+            });
+            self.slots.remove(&self.keys[h]);
+            h
         };
         self.slots.insert(key, s);
         self.keys[s] = key;
-        self.referenced[s] = true;
+        self.referenced[s].store(true, Ordering::Relaxed);
         (s, true)
     }
 }
@@ -561,6 +584,8 @@ struct Shard {
     ch: Option<Arc<Champion>>,
     cap: usize,
     cw: usize,
+    is_global_shard: bool,
+    pinned: Vec<u64>,
     clock: Clock,
     states: Vec<RuntimeState>,
     last_ts: Vec<i64>,
@@ -580,12 +605,24 @@ struct Shard {
 }
 
 impl Shard {
-    fn empty(cap: usize) -> Self {
+    fn empty(cap: usize, is_global_shard: bool) -> Self {
         Self {
             cap,
             cw: 1,
+            is_global_shard,
             ..Self::default()
         }
+    }
+
+    fn pin(&mut self, key: u64) -> bool {
+        if self.pinned.contains(&key) {
+            return true;
+        }
+        if self.pinned.len() >= self.cap.saturating_sub(1) {
+            return false;
+        }
+        self.pinned.push(key);
+        true
     }
 
     fn ensure(&mut self, ch: &Arc<Champion>, emb_dim: usize) {
@@ -602,6 +639,9 @@ impl Shard {
         self.ch = Some(Arc::clone(ch));
         self.cw = ch.cache_width;
         self.clock = Clock::new(cap);
+        if self.is_global_shard && ch.model_ref_slots > 0 && cap > 1 {
+            self.pin(u64::from(GLOBAL_ENTITY_ID));
+        }
         self.states = (0..cap).map(|_| p.new_state()).collect();
         self.last_ts = vec![0; cap];
         self.cache = vec![f32::NAN; cap * self.cw];
@@ -664,7 +704,7 @@ impl Shard {
     }
 
     fn slot(&mut self, key: u64, ts_ms: i64) -> (usize, f32) {
-        let (s, fresh) = self.clock.slot(key);
+        let (s, fresh) = self.clock.slot(key, &self.pinned);
         let dt = if fresh {
             self.heal_slot(s);
             self.last_ts[s] = ts_ms;
@@ -685,7 +725,7 @@ impl Shard {
         if self.ctx_cur_ts.is_empty() {
             return;
         }
-        let Some(s) = self.clock.get(key) else {
+        let Some(s) = self.clock.touch(key) else {
             return;
         };
         let off = s * REF_CTX_DIM;
@@ -1434,12 +1474,21 @@ struct MemberCore {
 }
 
 impl MemberCore {
-    fn new(target_kinds: Vec<bool>, emb_dim: usize, cap: usize) -> Self {
+    fn new(target_kinds: Vec<bool>, emb_dim: usize, cap: usize, has_ref_slots: bool) -> Self {
+        let shards = (0..SHARDS)
+            .map(|i| {
+                let mut sh = Shard::empty(cap, i == 0);
+                if i == 0 && has_ref_slots && cap > 1 {
+                    sh.pin(u64::from(GLOBAL_ENTITY_ID));
+                }
+                Mutex::new(sh)
+            })
+            .collect();
         Self {
             target_kinds,
             emb_dim,
             champion: RwLock::new(None),
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::empty(cap))).collect(),
+            shards,
             wave_pool: (0..SHARDS)
                 .map(|_| Mutex::new(WaveScratch::new()))
                 .collect(),
@@ -1454,6 +1503,10 @@ impl MemberCore {
             events_observed: AtomicU64::new(0),
             state_resets: AtomicU64::new(0),
         }
+    }
+
+    fn pin_entity(&self, entity: u64) -> bool {
+        lock(&self.shards[Self::shard_of(entity)]).pin(entity)
     }
 
     #[inline]
@@ -1969,6 +2022,7 @@ pub struct Mind {
     member_threads: AtomicUsize,
     pool: Mutex<Option<MemberPool>>,
     install_lock: Mutex<()>,
+    pinned_entities: RwLock<Vec<u64>>,
     spec_beta_bits: AtomicU32,
     uncertainty_beta_bits: AtomicU32,
     act_spec_betas: RwLock<Vec<(String, f32)>>,
@@ -1991,9 +2045,10 @@ impl Mind {
         let tape = serving.clone();
         let target_kinds = tape.kinds.iter().map(|k| tape.is_target_kind(k)).collect();
         let emb_dim = tape.emb_dim as usize;
+        let has_ref_slots = !tape.ref_slots.is_empty();
         let cap = max_entities.div_ceil(SHARDS).max(1);
         Self {
-            core: Arc::new(MemberCore::new(target_kinds, emb_dim, cap)),
+            core: Arc::new(MemberCore::new(target_kinds, emb_dim, cap, has_ref_slots)),
             tape,
             max_entities,
             shard_cap: cap,
@@ -2003,6 +2058,7 @@ impl Mind {
             member_threads: AtomicUsize::new(1),
             pool: Mutex::new(None),
             install_lock: Mutex::new(()),
+            pinned_entities: RwLock::new(Vec::new()),
             spec_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
             uncertainty_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
             act_spec_betas: RwLock::new(Vec::new()),
@@ -2014,6 +2070,28 @@ impl Mind {
             install_err: AtomicU64::new(0),
             last_install_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Pin `entity` in its shard across all ensemble members so CLOCK eviction skips it during
+    /// high-cardinality bursts (e.g. long-lived `ref_slots` entities such as hashed global or
+    /// geo-zone state). Up to `shard_cap - 1` entities may be pinned per shard so at least one
+    /// slot remains evictable; returns `false` if the shard is already at its pin limit (including
+    /// `shard_cap == 1`). `GLOBAL_ENTITY_ID` (`0`) is pinned automatically when `ref_slots` is
+    /// non-empty and `shard_cap > 1`. Pins survive [`Self::reset_all`] and hot-reloads.
+    pub fn pin_entity(&self, entity: u64) -> bool {
+        if !self.core.pin_entity(entity) {
+            return false;
+        }
+        {
+            let mut pins = wlock(&self.pinned_entities);
+            if !pins.contains(&entity) {
+                pins.push(entity);
+            }
+        }
+        for p in self.active_peers() {
+            p.pin_entity(entity);
+        }
+        true
     }
 
     /// Cold-start runtime constructed from a [`ProjectSpec`] (`generation == 0`), automatically
@@ -2549,8 +2627,9 @@ impl Mind {
         let arc_ch = Arc::new(ch);
         let staged = recent.map(|events| {
             let mut shards: Vec<Shard> = (0..SHARDS)
-                .map(|_| {
-                    let mut sh = Shard::empty(self.shard_cap);
+                .map(|i| {
+                    let mut sh = Shard::empty(self.shard_cap, i == 0);
+                    sh.pinned.clone_from(&lock(&self.core.shards[i]).pinned);
                     sh.ensure(&arc_ch, self.core.emb_dim);
                     sh
                 })
@@ -2646,6 +2725,7 @@ impl Mind {
         let first = iter.next().expect("non-empty");
         let n_peers = iter.len();
         let adaptive = self.adaptive_cfg();
+        let pins = rlock(&self.pinned_entities).clone();
         let peer_chs: Vec<(Arc<Mind>, Champion)> = iter
             .enumerate()
             .map(|(i, peer_ch)| {
@@ -2655,6 +2735,9 @@ impl Mind {
                 );
                 if let Some(a) = adaptive {
                     peer.set_adaptive_loops(a.min_loops, a.max_loops, a.delta_eps);
+                }
+                for &ent in &pins {
+                    peer.pin_entity(ent);
                 }
                 (peer, peer_ch)
             })
