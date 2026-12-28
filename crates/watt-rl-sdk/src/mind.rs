@@ -1674,19 +1674,34 @@ impl MemberPool {
         n_peers: usize,
         events: &[E],
     ) -> Result<(), PolicyError> {
+        self.dispatch_masked(root, n_peers, events, u64::MAX)
+    }
+
+    fn dispatch_masked<E: Event>(
+        &self,
+        root: &Mind,
+        n_peers: usize,
+        events: &[E],
+        member_mask: u64,
+    ) -> Result<(), PolicyError> {
         let n_members = (1 + n_peers).min(MAX_ENSEMBLE);
         let n_threads = 1 + self.shared.n_workers;
         let mut costs = [1u64; MAX_ENSEMBLE];
         let mut order = [0u8; MAX_ENSEMBLE];
+        let mut active_len = 0usize;
         let mut total_cost = 0u128;
         let mut max_cost = 1u64;
         let mut min_cost = u64::MAX;
         let mut ref_k_max = 0usize;
-        for m in 0..n_members {
-            order[m] = m as u8;
+        for (m, cost_slot) in costs.iter_mut().enumerate().take(n_members) {
+            if (member_mask >> m) & 1 == 0 {
+                continue;
+            }
+            order[active_len] = m as u8;
+            active_len += 1;
             if let Some(core) = pool_member_core(&self.shared, m as u8) {
                 let c = core.compute_cost.load(Ordering::Relaxed).max(1);
-                costs[m] = c;
+                *cost_slot = c;
                 max_cost = max_cost.max(c);
                 min_cost = min_cost.min(c);
                 total_cost += u128::from(c);
@@ -1696,9 +1711,12 @@ impl MemberPool {
                 total_cost += 1;
             }
         }
+        if active_len == 0 {
+            return Ok(());
+        }
         total_cost = total_cost.max(1);
-        // LPT order: schedule heaviest members first so long-pole anchors start immediately.
-        for i in 1..n_members {
+        // LPT order: schedule heaviest active members first so long-pole anchors start immediately.
+        for i in 1..active_len {
             let key = order[i];
             let key_cost = costs[usize::from(key)];
             let mut j = i;
@@ -1714,20 +1732,20 @@ impl MemberPool {
         // enough to amortize synchronization AND extra threads are (or will become) idle.
         let assist_on_single = max_cost >= ASSIST_MIN_FLOPS as u64
             && n_threads >= 2
-            && (n_threads > n_members || n_members == 1 || max_cost >= 2 * min_cost);
+            && (n_threads > active_len || active_len == 1 || max_cost >= 2 * min_cost);
 
         for chunk in events.chunks(STAGE_CAP) {
             let staged = wlock(&self.shared.stage).stage(chunk, &root.core.target_kinds);
             if staged == 0 {
                 continue;
             }
-            // Fast path for single-event dispatch (e.g. `observe(&e)`): 1 task per member + optional
-            // lock-free `RowAssist` on the heaviest anchor!
+            // Fast path for single-event dispatch (e.g. `observe(&e)`): 1 task per active member +
+            // optional lock-free `RowAssist` on the heaviest anchor!
             if staged == 1 {
                 let am = if assist_on_single { order[0] } else { u8::MAX };
                 {
                     let mut st = wlock(&self.shared.stage);
-                    for (t, &m) in order[..n_members].iter().enumerate() {
+                    for (t, &m) in order[..active_len].iter().enumerate() {
                         let flags = TASK_SINGLE_STEP
                             | if assist_on_single && t == 0 {
                                 TASK_ROW_ASSIST
@@ -1741,16 +1759,16 @@ impl MemberPool {
                             flags,
                         };
                     }
-                    st.n_tasks = n_members;
+                    st.n_tasks = active_len;
                 }
-                self.run_queued(n_members, am)?;
+                self.run_queued(active_len, am)?;
                 continue;
             }
-            // Fast path for balanced homogeneous ensemble where `T <= K` (no intra-member split needed).
-            if n_members >= 2 && max_share <= 1 {
+            // Fast path for balanced homogeneous ensemble where `T <= K_active` (no intra-member split needed).
+            if active_len >= 2 && max_share <= 1 {
                 {
                     let mut st = wlock(&self.shared.stage);
-                    for (t, &m) in order[..n_members].iter().enumerate() {
+                    for (t, &m) in order[..active_len].iter().enumerate() {
                         st.tasks[t] = WaveTask {
                             member: m,
                             start: 0,
@@ -1758,9 +1776,9 @@ impl MemberPool {
                             flags: 0,
                         };
                     }
-                    st.n_tasks = n_members;
+                    st.n_tasks = active_len;
                 }
-                self.run_queued(n_members, u8::MAX)?;
+                self.run_queued(active_len, u8::MAX)?;
                 continue;
             }
 
@@ -1822,7 +1840,7 @@ impl MemberPool {
                     let mut nt = 0usize;
                     if w_len == 1 {
                         let am = if assist_on_single { order[0] } else { u8::MAX };
-                        for (t, &m) in order[..n_members].iter().enumerate() {
+                        for (t, &m) in order[..active_len].iter().enumerate() {
                             let flags = TASK_SINGLE_STEP
                                 | if assist_on_single && t == 0 {
                                     TASK_ROW_ASSIST
@@ -1844,7 +1862,7 @@ impl MemberPool {
                         // k-SIMD) is 2.5-3.5x faster than narrow `N = 1, 2` matmat tiles AND 0-ULP
                         // bit-identical with `observe_wave_self`'s `< 4` path. Split heavy members
                         // (`share >= 2`) into 1 event per thread in LPT order!
-                        for &m in &order[..n_members] {
+                        for &m in &order[..active_len] {
                             let share = ((u128::from(n_threads as u64)
                                 * u128::from(costs[usize::from(m)]))
                             .div_ceil(total_cost)) as usize;
@@ -1868,7 +1886,7 @@ impl MemberPool {
                         (nt, u8::MAX)
                     } else {
                         let min_chunks = w_len.div_ceil(WAVE_BATCH);
-                        for &m in &order[..n_members] {
+                        for &m in &order[..active_len] {
                             let share = ((u128::from(n_threads as u64)
                                 * u128::from(costs[usize::from(m)]))
                             .div_ceil(total_cost)) as usize;
@@ -3512,25 +3530,82 @@ impl Mind {
     /// # Errors
     /// A policy step failure or an unknown event kind.
     pub fn observe_wave<E: Event>(&self, events: &[E]) -> Result<(), PolicyError> {
-        if events.is_empty() {
+        self.observe_wave_masked(events, u64::MAX)
+    }
+
+    /// Advance a slice of events in causal waves across ONLY the active ensemble members selected
+    /// by `member_mask` (bit `m` set => member `m` runs; masked-out members are skipped completely
+    /// with zero state/cache mutation and zero LPT tasks scheduled, `0` allocs once warm).
+    ///
+    /// Frees worker threads from skipped members (e.g. skipping `--no-ref-slots` members on
+    /// `ref_slots`-only entity waves) so remaining active heavy members finish faster with 0-ULP
+    /// parity vs [`Self::observe_wave`].
+    ///
+    /// # Errors
+    /// A policy step failure or an unknown event kind.
+    pub fn observe_wave_masked<E: Event>(
+        &self,
+        events: &[E],
+        member_mask: u64,
+    ) -> Result<(), PolicyError> {
+        let n_peers = self.active_peer_count().min(MAX_ENSEMBLE - 1);
+        let n_members = 1 + n_peers;
+        let active_mask = member_mask & ((1u64 << n_members) - 1);
+        if events.is_empty() || active_mask == 0 {
             return Ok(());
         }
-        let n_peers = self.active_peer_count();
-        if (n_peers > 0
-            || events.len() >= 2
-            || self.core.compute_cost.load(Ordering::Relaxed) >= ASSIST_MIN_FLOPS as u64)
-            && self.member_threads.load(Ordering::Acquire) > 1
+        if self.member_threads.load(Ordering::Acquire) > 1
             && self.core.generation.load(Ordering::Acquire) > 0
         {
-            if let Some(pool) = lock(&self.pool).as_ref() {
-                return pool.dispatch(self, n_peers, events);
+            let active_count = active_mask.count_ones() as usize;
+            let heavy_single = if active_count == 1 && events.len() == 1 {
+                let m = active_mask.trailing_zeros() as usize;
+                let cost = if m == 0 {
+                    self.core.compute_cost.load(Ordering::Relaxed)
+                } else {
+                    self.peers[m - 1]
+                        .get()
+                        .map_or(0, |p| p.core.compute_cost.load(Ordering::Relaxed))
+                };
+                cost >= ASSIST_MIN_FLOPS as u64
+            } else {
+                false
+            };
+            if active_count > 1 || events.len() >= 2 || heavy_single {
+                if let Some(pool) = lock(&self.pool).as_ref() {
+                    return pool.dispatch_masked(self, n_peers, events, active_mask);
+                }
             }
         }
-        self.core.observe_wave_self(events)?;
-        for p in self.active_peers() {
-            p.core.observe_wave_self(events)?;
+        if (active_mask & 1) != 0 {
+            self.core.observe_wave_self(events)?;
+        }
+        for (i, slot) in self.peers[..n_peers].iter().enumerate() {
+            if (active_mask >> (i + 1)) & 1 != 0 {
+                if let Some(p) = slot.get() {
+                    p.core.observe_wave_self(events)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Bitmask of currently loaded ensemble members that have `ref_slots` active (`0` locks,
+    /// `0` allocs). Pass directly to [`Self::observe_wave_masked`] on ref-entity waves so
+    /// `--no-ref-slots` members in a mixed ensemble are skipped cleanly across hot-reloads.
+    #[inline]
+    #[must_use]
+    pub fn ref_slots_mask(&self) -> u64 {
+        let mut mask = u64::from(self.core.ref_slots_active.load(Ordering::Acquire) > 0);
+        let n_peers = self.active_peer_count().min(MAX_ENSEMBLE - 1);
+        for (i, slot) in self.peers[..n_peers].iter().enumerate() {
+            if let Some(p) = slot.get() {
+                if p.core.ref_slots_active.load(Ordering::Acquire) > 0 {
+                    mask |= 1u64 << (i + 1);
+                }
+            }
+        }
+        mask
     }
 
     /// Step `e` using an explicit pre-gathered `ref_ctx` (used by 2-pass DAG `champion_rescore`)

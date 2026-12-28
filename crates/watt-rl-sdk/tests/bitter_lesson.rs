@@ -1689,3 +1689,232 @@ fn bf16_weights_parity_probe_zero_alloc_and_row_assist_bit_exact() {
         );
     }
 }
+
+#[test]
+fn observe_wave_masked_zero_alloc_bit_exact_and_skips_unmasked_members() {
+    assert_installed();
+    // Mixed K=4 ensemble: members 0,1,2 have `ref_slots = ["market"]`, member 3 has NO ref_slots.
+    let mut spec_refs = test_spec();
+    spec_refs.events.ref_slots = vec!["market".into()];
+    let spec_noref = test_spec();
+
+    let build_dn = |with_ref: bool, seed: usize| -> Vec<u8> {
+        let (h, nh, layers) = (128usize, 4usize, 2usize);
+        let pd = 3 * h + 2 * nh;
+        let ev_enc = if with_ref {
+            Some(watt_rl_sdk::EventEmbeddings {
+                hidden: h,
+                v_type: 1,
+                v_ent: 0,
+                txt_dim: 0,
+                ref_dim: watt_rl_sdk::REF_CTX_DIM,
+                type_emb: vec![0.01; h],
+                ent_emb: Vec::new(),
+                dt_w: vec![0.01; 9 * h],
+                dt_b: vec![0.0; h],
+                txt_w: Vec::new(),
+                ref_w: vec![0.02; watt_rl_sdk::REF_CTX_DIM * h],
+            })
+        } else {
+            None
+        };
+        let dn = watt_rl_sdk::deltanet::DeltaNetPolicy {
+            obs_dim: 1,
+            hidden: h,
+            n_heads: nh,
+            num_layers: layers,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: 0,
+            moe_top_k: 0,
+            moe_ff: 0,
+            moe_pre_norm: false,
+            final_norm: false,
+            g_logit_cap: None,
+            enc_w: (0..h)
+                .map(|i| (((i + seed) % 9) as f32 - 4.0) * 0.02)
+                .collect(),
+            enc_b: vec![0.01; h],
+            layers: (0..layers)
+                .map(|l| watt_rl_sdk::deltanet::DeltaNetLayer {
+                    w_in: (0..pd * h)
+                        .map(|i| (((i + l * 17 + seed) % 13) as f32 - 6.0) * 0.01)
+                        .collect(),
+                    b_in: vec![0.02; pd],
+                    w_out: (0..h * h)
+                        .map(|i| (((i + l * 31 + seed) % 11) as f32 - 5.0) * 0.01)
+                        .collect(),
+                    b_out: vec![-0.01; h],
+                })
+                .collect(),
+            swa_layers: vec![None; layers],
+            moe_layers: vec![None; layers],
+            heads: vec![
+                watt_rl_sdk::DecisionHead::with_kind(
+                    "win",
+                    watt_rl_sdk::HeadKind::BinarySigmoid,
+                    2,
+                    h,
+                    (0..2 * h)
+                        .map(|i| (((i + seed) % 7) as f32 - 3.0) * 0.02)
+                        .collect(),
+                    vec![0.0, 0.1],
+                )
+                .unwrap(),
+                watt_rl_sdk::DecisionHead::with_kind(
+                    "act",
+                    watt_rl_sdk::HeadKind::Discrete,
+                    3,
+                    h,
+                    (0..3 * h)
+                        .map(|i| (((i + seed) % 5) as f32 - 2.0) * 0.02)
+                        .collect(),
+                    vec![0.1, -0.1, 0.2],
+                )
+                .unwrap(),
+            ],
+            critic_w: Vec::new(),
+            critic_b: Vec::new(),
+            event: ev_enc,
+        };
+        let input = if with_ref {
+            spec_refs.input_schema()
+        } else {
+            spec_noref.input_schema()
+        };
+        dn.to_safetensors_bytes(&input)
+    };
+
+    let c0 = build_dn(true, 1);
+    let c1 = build_dn(true, 2);
+    let c2 = build_dn(true, 3);
+    let c3 = build_dn(false, 4); // `--no-ref-slots` peer at index 3!
+    let bundle = pack_ensemble(&[&c0, &c1, &c2, &c3]).unwrap();
+    let bundle3 = pack_ensemble(&[&c0, &c1, &c2]).unwrap();
+
+    let base_wave: Vec<Row> = (1..=16u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 1_000,
+            x: (ent as f32 - 8.5) * 0.2,
+        })
+        .collect();
+    let ref_wave: Vec<Row> = (101..=116u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 2_000,
+            x: (ent as f32 - 108.5) * 0.15,
+        })
+        .collect();
+
+    for (use_bf16, threads) in [(false, 1usize), (false, 8), (true, 1), (true, 8)] {
+        let full = Mind::from_spec(&spec_refs, 256)
+            .with_bf16_weights(use_bf16)
+            .with_member_threads(threads);
+        full.install(&bundle).unwrap();
+        let full3 = Mind::from_spec(&spec_refs, 256)
+            .with_bf16_weights(use_bf16)
+            .with_member_threads(threads);
+        full3.install(&bundle3).unwrap();
+        let masked = Mind::from_spec(&spec_refs, 256)
+            .with_bf16_weights(use_bf16)
+            .with_member_threads(threads);
+        masked.install(&bundle).unwrap();
+
+        let (rmask, a_mask) = count(|| masked.ref_slots_mask());
+        assert_eq!(a_mask, 0);
+        assert_eq!(
+            rmask, 0b0111,
+            "members 0,1,2 have ref_slots; member 3 does not"
+        );
+
+        // 1. All-bits mask is 0-ULP bit-exact with `observe_wave` across every member!
+        full.observe_wave(&base_wave).unwrap();
+        full3.observe_wave(&base_wave).unwrap();
+        masked.observe_wave_masked(&base_wave, u64::MAX).unwrap();
+        for m in 0..4 {
+            let mf = full.member(m).unwrap();
+            let mm = masked.member(m).unwrap();
+            let (hf, hm) = (mf.head("win").unwrap(), mm.head("win").unwrap());
+            for ent in 1..=16u64 {
+                assert_eq!(
+                    mm.p(hm, ent).map(f32::to_bits),
+                    mf.p(hf, ent).map(f32::to_bits),
+                    "bf16={use_bf16} t={threads} m={m} ent={ent} full-mask mismatch"
+                );
+            }
+        }
+
+        // Snapshot member 3's predictions & stats BEFORE masked ref-entity wave.
+        let m3 = masked.member(3).unwrap();
+        let h3 = m3.head("win").unwrap();
+        let m3_obs_before = m3.stats().events_observed;
+        let m3_p1_before = m3.p(h3, 1).unwrap().to_bits();
+
+        // 2. Masked ref-entity wave advances members 0,1,2 0-ULP identically to full `observe_wave`
+        //    (matching 3-member `full3` ensemble AND peers 1,2 bit-for-bit) while member 3 stays
+        //    100% untouched!
+        full.observe_wave(&ref_wave).unwrap();
+        full3.observe_wave(&ref_wave).unwrap();
+        masked.observe_wave_masked(&ref_wave, rmask).unwrap();
+        let (hf3, hm_root) = (full3.head("win").unwrap(), masked.head("win").unwrap());
+        for ent in 101..=116u64 {
+            assert_eq!(
+                masked.p(hm_root, ent).map(f32::to_bits),
+                full3.p(hf3, ent).map(f32::to_bits),
+                "bf16={use_bf16} t={threads} ent={ent} masked 3-of-4 ensemble mismatch"
+            );
+        }
+        for m in 1..3 {
+            let mf = full.member(m).unwrap();
+            let mm = masked.member(m).unwrap();
+            let (hf, hm) = (mf.head("win").unwrap(), mm.head("win").unwrap());
+            for ent in 101..=116u64 {
+                assert_eq!(
+                    mm.p(hm, ent).map(f32::to_bits),
+                    mf.p(hf, ent).map(f32::to_bits),
+                    "bf16={use_bf16} t={threads} m={m} ent={ent} masked-ref peer mismatch"
+                );
+            }
+        }
+        assert_eq!(m3.stats().events_observed, m3_obs_before);
+        assert_eq!(m3.p(h3, 1).unwrap().to_bits(), m3_p1_before);
+        assert_eq!(
+            m3.p(h3, 101),
+            None,
+            "masked-out member 3 must not see ref entity 101"
+        );
+
+        // 3. Zero-mask is a 0-alloc no-op, and warm masked waves (B=1, B=2, B=16, single-peer 1<<2)
+        //    allocate 0 bytes!
+        let m2_before = masked.member(2).unwrap().stats().events_observed;
+        let (r0, a0) = count(|| masked.observe_wave_masked(&ref_wave, 0));
+        r0.unwrap();
+        assert_eq!(a0, 0);
+        assert_eq!(masked.member(2).unwrap().stats().events_observed, m2_before);
+
+        // Warm WaveScratch slots across all concurrent chunks for both masks, then assert 0 allocs!
+        for _ in 0..3 {
+            masked.observe_wave_masked(&ref_wave, rmask).unwrap();
+            masked.observe_wave_masked(&ref_wave, 1 << 2).unwrap();
+        }
+        masked.observe_wave_masked(&ref_wave[..1], 1 << 2).unwrap();
+        for (b_len, mask) in [
+            (1usize, rmask),
+            (2, rmask),
+            (16, rmask),
+            (1, 1 << 2),
+            (16, 1 << 2),
+        ] {
+            let (res, allocs) = count(|| masked.observe_wave_masked(&ref_wave[..b_len], mask));
+            res.unwrap();
+            assert_eq!(
+                allocs, 0,
+                "bf16={use_bf16} t={threads} B={b_len} mask={mask:#x} must allocate 0 bytes"
+            );
+        }
+        // Member 3 STILL completely untouched after all masked waves!
+        assert_eq!(m3.stats().events_observed, m3_obs_before);
+        assert_eq!(m3.p(h3, 101), None);
+    }
+}

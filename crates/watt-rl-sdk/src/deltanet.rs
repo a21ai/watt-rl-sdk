@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::{
     dot_f32_fma8, matmat_fma4, matmat_weight_fma4, matvec_fma4, matvec_weight_fma4,
-    quantize_slice_bf16, wave_stride, PolicyError, WeightRef, WAVE_BATCH,
+    quantize_packed16_bf16, wave_stride, PolicyError, WeightRef, WAVE_BATCH,
 };
 use crate::runtime::{StateAccess, WaveBufs};
 
@@ -529,15 +529,18 @@ impl DeltaNetPolicy {
         );
     }
 
-    /// Quantize bulk layer/SWA/MoE weight matrices to IEEE-754 RNE `bf16` (`u16`) and drop the
-    /// original `f32` `Vec`s so memory usage halves immediately (`258 MB -> ~130 MB`).
+    /// Quantize bulk layer/SWA/MoE weight matrices to 16-row panel-packed IEEE-754 RNE `bf16`
+    /// (`u16`) and drop the original `f32` `Vec`s so memory usage halves immediately
+    /// (`258 MB -> ~130 MB`).
     pub(crate) fn quantize_bulk_bf16(&mut self) -> DeltaNetBf16 {
+        let h = self.hidden;
+        let pd = self.proj_dim();
         let layers = self
             .layers
             .iter_mut()
             .map(|l| {
-                let wi = quantize_slice_bf16(&l.w_in);
-                let wo = quantize_slice_bf16(&l.w_out);
+                let wi = quantize_packed16_bf16(&l.w_in, pd, h);
+                let wo = quantize_packed16_bf16(&l.w_out, h, h);
                 l.w_in = Vec::new();
                 l.w_out = Vec::new();
                 (wi, wo)
@@ -548,8 +551,8 @@ impl DeltaNetPolicy {
             .iter_mut()
             .map(|opt| {
                 opt.as_mut().map(|s| {
-                    let qkv = quantize_slice_bf16(&s.qkv_w);
-                    let wo = quantize_slice_bf16(&s.w_out);
+                    let qkv = quantize_packed16_bf16(&s.qkv_w, 3 * h, h);
+                    let wo = quantize_packed16_bf16(&s.w_out, h, h);
                     s.qkv_w = Vec::new();
                     s.w_out = Vec::new();
                     (qkv, wo)
@@ -561,11 +564,12 @@ impl DeltaNetPolicy {
             .iter_mut()
             .map(|opt| {
                 opt.as_mut().map(|m| {
+                    let ff = m.moe_ff;
                     m.experts
                         .iter_mut()
                         .map(|e| {
-                            let w1 = quantize_slice_bf16(&e.w1);
-                            let w2 = quantize_slice_bf16(&e.w2);
+                            let w1 = quantize_packed16_bf16(&e.w1, ff, h);
+                            let w2 = quantize_packed16_bf16(&e.w2, h, ff);
                             e.w1 = Vec::new();
                             e.w2 = Vec::new();
                             MoeExpertBf16 { w1, w2 }

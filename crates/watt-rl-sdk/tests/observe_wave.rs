@@ -1352,11 +1352,11 @@ fn bf16_hetero_k7_deltanet_swa_moe_parity_and_speedup() {
 
 #[test]
 #[ignore]
-fn bench_bf16_quant_k7_dram_scale() {
+fn bench_bf16_quant_k8_dram_scale() {
     use std::time::Instant;
     let spec = make_spec(&["market"]);
-    // Quant's exact hel009 production ensemble shape:
-    // 6x H=416 L=5 MoE4 (ff=416) + 1x H=512 L=8 MoE8 (ff=512) -> ~258 MB f32 vs ~130 MB bf16!
+    // Quant's exact hel009 K=8 production ensemble shape:
+    // 7x H=416 L=5 MoE4 (ff=416) + 1x H=512 L=8 MoE8 (ff=512).
     let light_cfg = |seed_off| DnCfg {
         hidden: 416,
         layers: 5,
@@ -1380,11 +1380,11 @@ fn bench_bf16_quant_k7_dram_scale() {
         seed_off: 99,
     };
     let heavy = build_deltanet_champion(&spec, heavy_cfg);
-    let lights: Vec<Vec<u8>> = (0..6usize)
+    let lights: Vec<Vec<u8>> = (0..7usize)
         .map(|i| build_deltanet_champion(&spec, light_cfg((i + 1) * 11)))
         .collect();
     let total_mb = (heavy.len() + lights.iter().map(Vec::len).sum::<usize>()) as f64 / 1_048_576.0;
-    let mut members: Vec<&[u8]> = Vec::with_capacity(7);
+    let mut members: Vec<&[u8]> = Vec::with_capacity(8);
     members.push(&heavy);
     members.extend(lights.iter().map(Vec::as_slice));
     let bundle = watt_rl_sdk::mind::pack_ensemble(&members).unwrap();
@@ -1403,8 +1403,8 @@ fn bench_bf16_quant_k7_dram_scale() {
     let g_ev = make_row(0, 1_000, 1, true, &[]);
     f32_m.observe(&g_ev).unwrap();
     bf16_m.observe(&g_ev).unwrap();
-    eprintln!("Quant-scale Hetero K=7 (bundle={total_mb:.1} MB f32, t=12):");
-    for (b_len, reps) in [(1usize, 15usize), (2, 15), (3, 15), (16, 10), (64, 5)] {
+    eprintln!("Quant-scale Hetero K=8 (bundle={total_mb:.1} MB f32, t=12):");
+    for (b_len, reps) in [(1usize, 15usize), (2, 15), (4, 15), (16, 10), (32, 8)] {
         let wave: Vec<_> = (0..b_len as u64)
             .map(|i| make_row(200 + i, 20_000, i as usize, false, &[Some(0)]))
             .collect();
@@ -1420,11 +1420,19 @@ fn bench_bf16_quant_k7_dram_scale() {
             bf16_m.observe_wave(&wave).unwrap();
         }
         let db = tb.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        // Also measure 7/8 masked wave (simulating skipping 1 `--no-ref-slots` member on ref waves).
+        let tm = Instant::now();
+        for _ in 0..reps {
+            bf16_m.observe_wave_masked(&wave, 0b0111_1111).unwrap();
+        }
+        let dm = tm.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         eprintln!(
-            "  B={b_len:2}: f32={df:6.2}ms ({:5.0} ev/s), bf16={db:6.2}ms ({:5.0} ev/s) -> {:.2}x",
+            "  B={b_len:2}: f32={df:6.2}ms ({:5.0} ev/s), bf16={db:6.2}ms ({:5.0} ev/s, {:.2}x vs f32), bf16_7of8={dm:6.2}ms ({:5.0} ev/s, {:.2}x vs 8/8)",
             b_len as f64 * 1000.0 / df,
             b_len as f64 * 1000.0 / db,
             df / db,
+            b_len as f64 * 1000.0 / dm,
+            db / dm,
         );
     }
 }
