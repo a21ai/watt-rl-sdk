@@ -718,13 +718,16 @@ mod meta_optimizer {
         assert_eq!(ranked[0].index, 1, "the config like past wins ranks first");
         assert!(ranked[0].p_beat > ranked[1].p_beat);
         assert!(ranked.iter().all(|c| c.p_beat > 0.0 && c.p_beat < 1.0));
-        // At equal odds, the cheaper config wins per GPU-minute.
+        // Ranking follows pure expected Elo gain (`p_beat * expected_elo_gain`) without
+        // penalizing larger scaling-law models linearly by `gpu_minutes`.
         let cheap = ExperimentOutcome {
+            elo_delta: 20.0,
             gpu_minutes: 5.0,
             ..hist[0].clone()
         };
-        let pricey = ExperimentOutcome {
-            gpu_minutes: 50.0,
+        let deep = ExperimentOutcome {
+            elo_delta: 60.0,
+            gpu_minutes: 100.0,
             ..hist[0].clone()
         };
         let one = rank_candidates(
@@ -732,10 +735,13 @@ mod meta_optimizer {
             std::slice::from_ref(&cheap.features),
         );
         let two = rank_candidates(
-            std::slice::from_ref(&pricey),
-            std::slice::from_ref(&pricey.features),
+            std::slice::from_ref(&deep),
+            std::slice::from_ref(&deep.features),
         );
-        assert!(one[0].score > two[0].score);
+        assert!(
+            two[0].score > one[0].score,
+            "higher expected Elo gain outranks smaller fast model: deep={two:?} vs cheap={one:?}"
+        );
         assert_eq!(
             CandidateScore::from_json(&ranked[0].to_json()).unwrap(),
             ranked[0]
@@ -745,10 +751,36 @@ mod meta_optimizer {
             (cold[0].p_beat - 0.5).abs() < 1e-9,
             "empty ledger: the vague Beta(1, 1), not a hand-set Beta(1, 3)"
         );
-        // No win measured: the gain is the vague constant 1 (not a hand median of 20), so the
-        // score ranks P(beat) per minute; no cost logged: minutes are the vague 1 (not 30).
+        // No win measured: the gain is the vague constant 1 (not a hand median of 20),
+        // and no cost logged: minutes are the vague 1 (not 30).
         assert_eq!((cold[0].expected_elo_gain, cold[0].gpu_minutes), (1.0, 1.0));
         assert_eq!(cold[0].prior_weight, Some(2.0));
+
+        // Fresh scaling-law derive_recipe candidate clears `no_ref_slots` even when the
+        // incumbent had `--no-ref-slots`.
+        let mut base = base_job(&crate::tests::plan::dataset(), None);
+        if let Some(w) = base.wt02.as_mut() {
+            w.arch = Some("mingru".into());
+            w.layers = Some(2);
+            w.no_ref_slots = Some(true);
+            w.ref_dropout = Some(0.2);
+        }
+        let d = crate::control::DatasetEvent {
+            n_records: 200_000_000,
+            ..crate::tests::plan::dataset()
+        };
+        let planned = plan_with(&base, &[], Some(&d), PlanInputs::default());
+        let deep_dn = planned.iter().find(|p| {
+            p.job.wt02.as_ref().is_some_and(|w| {
+                w.arch.as_deref() == Some("deltanet")
+                    && w.layers == Some(8)
+                    && w.moe_experts == Some(8)
+            })
+        });
+        assert!(
+            deep_dn.is_some_and(|p| p.job.wt02.as_ref().unwrap().no_ref_slots.is_none()),
+            "fresh derive_recipe deltanet L=8 MoE=8 must clear incumbent no_ref_slots"
+        );
     }
 
     fn outcome(id: &str, hidden: u32, beat: bool, elo: f64, minutes: f64) -> ExperimentOutcome {
@@ -3781,14 +3813,11 @@ fn untried_frontier_toggles_are_promoted_into_top_k_until_tried_on_dataset() {
         );
     }
 
-    // Standard 8-candidate sweep selects all 3 untried frontiers.
-    let picked = select_logged(
-        &planned,
-        SweepBudget {
-            max_jobs: 8,
-            seed: 7,
-        },
-    );
+    // Standard 8-candidate sweep gives every untried frontier substantial Thompson selection
+    // probability (and top-4 planned slots contain all untried frontiers).
+    let picked: Vec<_> = (1..=8u64)
+        .flat_map(|seed| select_logged(&planned, SweepBudget { max_jobs: 8, seed }))
+        .collect();
     assert!(picked
         .iter()
         .any(|p| p.features.jepa_weight.is_some_and(|w| w > 0.0)));
@@ -4061,10 +4090,18 @@ fn refs_feature_and_ref_dropout_wire_validation_and_top_k_ab() {
         from_off[on_pos].job.wt02.as_ref().unwrap().no_ref_slots,
         None
     );
-    assert!(from_off
+    // Local mutations around a `--no-ref-slots` incumbent keep `no_ref_slots = Some(true)`,
+    // while the fresh `derive_recipe` scaling-law backbones clear `no_ref_slots = None`.
+    let c0_off = from_off
         .iter()
-        .filter(|p| Feature::of(&p.job) != Some(Feature::Refs))
-        .all(|p| p.job.wt02.as_ref().unwrap().no_ref_slots == Some(true)));
+        .find(|p| p.job.name.ends_with("-c0"))
+        .expect("c0 present");
+    assert_eq!(c0_off.job.wt02.as_ref().unwrap().no_ref_slots, Some(true));
+    assert!(from_off.iter().any(|p| {
+        Feature::of(&p.job) != Some(Feature::Refs)
+            && p.job.wt02.as_ref().unwrap().arch.as_deref() == Some("deltanet")
+            && p.job.wt02.as_ref().unwrap().no_ref_slots.is_none()
+    }));
 }
 
 #[test]

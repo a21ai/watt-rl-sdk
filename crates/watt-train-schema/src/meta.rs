@@ -548,7 +548,7 @@ pub fn rank_candidates(
                 p_beat,
                 expected_elo_gain,
                 gpu_minutes,
-                score: p_beat * expected_elo_gain / gpu_minutes.max(1.0),
+                score: p_beat * expected_elo_gain,
                 evidence,
                 prior_weight: Some(p_prior.weight),
             }
@@ -796,6 +796,7 @@ pub fn plan_grid(base: &ConfigFeatures, latency_budget_us: Option<u32>) -> Vec<C
             .then(|| u32::try_from(r.backbone.moe_experts).ok())
             .flatten();
         c.attn_every = u32::try_from(r.backbone.attn_every).ok();
+        c.no_ref_slots = None;
         (c.lr, c.epochs) = (Some(r.lr), Some(r.epochs));
         push(c.clone());
         let mut m = c;
