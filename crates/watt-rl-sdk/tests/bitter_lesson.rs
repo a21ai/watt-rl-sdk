@@ -1438,3 +1438,254 @@ fn work_stealing_heterogeneous_k4_and_k1_bit_exact_and_zero_alloc() {
         "DeltaNet K=1 B=1 RowAssist must be 0-ULP bit-exact"
     );
 }
+
+#[test]
+fn bf16_weights_parity_probe_zero_alloc_and_row_assist_bit_exact() {
+    assert_installed();
+    let spec = test_spec();
+    let (h, nh, layers, experts, top_k, moe_ff) =
+        (128usize, 4usize, 2usize, 4usize, 2usize, 64usize);
+    let pd = 3 * h + 2 * nh;
+    let dn = watt_rl_sdk::deltanet::DeltaNetPolicy {
+        obs_dim: 1,
+        hidden: h,
+        n_heads: nh,
+        num_layers: layers,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: experts,
+        moe_top_k: top_k,
+        moe_ff,
+        moe_pre_norm: true,
+        final_norm: true,
+        g_logit_cap: Some(12.0),
+        enc_w: (0..h).map(|i| ((i % 9) as f32 - 4.0) * 0.02).collect(),
+        enc_b: vec![0.01; h],
+        layers: (0..layers)
+            .map(|l| watt_rl_sdk::deltanet::DeltaNetLayer {
+                w_in: (0..pd * h)
+                    .map(|i| (((i + l * 17) % 13) as f32 - 6.0) * 0.012)
+                    .collect(),
+                b_in: vec![0.02; pd],
+                w_out: (0..h * h)
+                    .map(|i| (((i + l * 31) % 11) as f32 - 5.0) * 0.012)
+                    .collect(),
+                b_out: vec![-0.01; h],
+            })
+            .collect(),
+        swa_layers: vec![None; layers],
+        moe_layers: (0..layers)
+            .map(|l| {
+                Some(watt_rl_sdk::deltanet::MoeFfn {
+                    router_w: (0..experts * h)
+                        .map(|i| (((i + l * 7) % 11) as f32 - 5.0) * 0.02)
+                        .collect(),
+                    router_b: vec![0.0; experts],
+                    top_k,
+                    moe_ff,
+                    experts: (0..experts)
+                        .map(|e| watt_rl_sdk::deltanet::MoeExpert {
+                            w1: (0..moe_ff * h)
+                                .map(|i| (((i + e * 13 + l * 5) % 15) as f32 - 7.0) * 0.01)
+                                .collect(),
+                            b1: vec![0.01; moe_ff],
+                            w2: (0..h * moe_ff)
+                                .map(|i| (((i + e * 19 + l * 3) % 15) as f32 - 7.0) * 0.01)
+                                .collect(),
+                            b2: vec![-0.005; h],
+                        })
+                        .collect(),
+                })
+            })
+            .collect(),
+        heads: vec![
+            watt_rl_sdk::DecisionHead::with_kind(
+                "win",
+                watt_rl_sdk::HeadKind::BinarySigmoid,
+                2,
+                h,
+                (0..2 * h).map(|i| ((i % 7) as f32 - 3.0) * 0.02).collect(),
+                vec![0.0, 0.1],
+            )
+            .unwrap(),
+            watt_rl_sdk::DecisionHead::with_kind(
+                "act",
+                watt_rl_sdk::HeadKind::Discrete,
+                3,
+                h,
+                (0..3 * h).map(|i| ((i % 5) as f32 - 2.0) * 0.02).collect(),
+                vec![0.1, -0.1, 0.2],
+            )
+            .unwrap(),
+        ],
+        critic_w: Vec::new(),
+        critic_b: Vec::new(),
+        event: None,
+    };
+    let raw_bytes = dn.to_safetensors_bytes(&spec.input_schema());
+
+    // Inject a golden `parity_probe` computed from exact `f32` outputs into safetensors header!
+    let (pol, _) = watt_rl_sdk::RuntimePolicy::from_bytes(&raw_bytes, 0).unwrap();
+    let mut st = pol.new_state();
+    let mut scratch = [0.0f32; 4];
+    let mut h0 = [0.0f32; 2];
+    let mut h1 = [0.0f32; 3];
+    let ev_probe = watt_rl_sdk::EventInput {
+        stream_id: 0,
+        tenant_id: 1,
+        dt_s: 0.0,
+        emb_i8: None,
+        ref_ctx: None,
+    };
+    pol.step_event(&[0.5], &ev_probe, &mut st, &mut scratch, |idx, out| {
+        if idx == 0 {
+            h0.copy_from_slice(out);
+        } else {
+            h1.copy_from_slice(out);
+        }
+    })
+    .unwrap();
+    let inject_probe = |bad_bias: f32| -> Vec<u8> {
+        let hdr_len = u64::from_le_bytes(raw_bytes[..8].try_into().unwrap()) as usize;
+        let hdr_str = std::str::from_utf8(&raw_bytes[8..8 + hdr_len]).unwrap();
+        let probe = format!(
+            "{{\"tol\":0.001,\"steps\":[{{\"obs\":[0.5],\"stream_id\":0,\"tenant_id\":1,\
+             \"dt_s\":0.0,\"heads\":[[{},{}],[{},{},{}]]}}]}}",
+            h0[0],
+            h0[1] + bad_bias,
+            h1[0],
+            h1[1],
+            h1[2]
+        );
+        let probe_esc = probe.replace('\\', "\\\\").replace('"', "\\\"");
+        let needle = "\"__metadata__\":{";
+        let pos = hdr_str.find(needle).unwrap() + needle.len();
+        let mut new_hdr = String::with_capacity(hdr_str.len() + probe_esc.len() + 32);
+        new_hdr.push_str(&hdr_str[..pos]);
+        new_hdr.push_str(&format!("\"{}\":\"{}\",", key::PARITY_PROBE, probe_esc));
+        new_hdr.push_str(&hdr_str[pos..]);
+        let mut out = Vec::with_capacity(8 + new_hdr.len() + (raw_bytes.len() - 8 - hdr_len));
+        out.extend_from_slice(&(new_hdr.len() as u64).to_le_bytes());
+        out.extend_from_slice(new_hdr.as_bytes());
+        out.extend_from_slice(&raw_bytes[8 + hdr_len..]);
+        out
+    };
+    let bytes_valid = inject_probe(0.0);
+    let bytes_tampered = inject_probe(0.05);
+
+    // 1. parity_probe validates in f32 BEFORE bf16 quantization: valid passes, tampered fails loud!
+    let bf16_install = Mind::from_spec(&spec, 64).with_bf16_weights(true);
+    assert!(bf16_install.bf16_weights());
+    bf16_install.install(&bytes_valid).unwrap();
+    let err = bf16_install
+        .install(&bytes_tampered)
+        .expect_err("tampered parity_probe must still fail under bf16_weights");
+    assert!(matches!(err, PolicyError::ParityMismatch { .. }));
+
+    // 2. Post-load in-place quantization (`Mind::new(...).with_bf16_weights(true)`) is 0-ULP
+    //    identical to `from_spec().with_bf16_weights(true)` + `install()`, and close to `f32`.
+    let f32_mind = Mind::new(&spec, &bytes_valid, 64).unwrap();
+    assert!(!f32_mind.bf16_weights());
+    let bf16_seq = Mind::new(&spec, &bytes_valid, 64)
+        .unwrap()
+        .with_bf16_weights(true);
+    let bf16_par = Mind::new(&spec, &bytes_valid, 64)
+        .unwrap()
+        .with_bf16_weights(true)
+        .with_member_threads(4);
+
+    let wave16: Vec<Row> = (1..=16u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 5_000,
+            x: (ent as f32 - 8.5) * 0.25,
+        })
+        .collect();
+
+    // Warm entity slots + WaveScratch.
+    for _ in 0..2 {
+        f32_mind.observe_wave(&wave16).unwrap();
+        bf16_install.observe_wave(&wave16).unwrap();
+        bf16_seq.observe_wave(&wave16).unwrap();
+        bf16_par.observe_wave(&wave16).unwrap();
+    }
+
+    let (hf, hi, hs, hp) = (
+        f32_mind.head("win").unwrap(),
+        bf16_install.head("win").unwrap(),
+        bf16_seq.head("win").unwrap(),
+        bf16_par.head("win").unwrap(),
+    );
+    let mut max_diff = 0.0f32;
+    for ent in 1..=16u64 {
+        let pf = f32_mind.p(hf, ent).unwrap();
+        let pi = bf16_install.p(hi, ent).unwrap();
+        let ps = bf16_seq.p(hs, ent).unwrap();
+        let pp = bf16_par.p(hp, ent).unwrap();
+        assert_eq!(
+            pi.to_bits(),
+            ps.to_bits(),
+            "install vs in-place bf16 mismatch"
+        );
+        assert_eq!(pp.to_bits(), ps.to_bits(), "bf16 t=4 vs t=1 wave mismatch");
+        max_diff = max_diff.max((pf - ps).abs());
+    }
+    assert!(
+        max_diff < 5e-3,
+        "bf16 vs f32 max probability diff too large: {max_diff}"
+    );
+
+    // 3. Zero hot-path allocations + 0-ULP parity on B=1 (RowAssist), B=2, B=3, B=16!
+    let ev1 = Row {
+        entity: 7,
+        ts_ms: 9_000,
+        x: 0.37,
+    };
+    let (r_obs, a_obs) = count(|| bf16_par.observe(&ev1));
+    r_obs.unwrap();
+    bf16_seq.observe(&ev1).unwrap();
+    assert_eq!(a_obs, 0, "bf16 RowAssist observe must allocate 0 bytes");
+    assert_eq!(
+        bf16_par.p(hp, 7).map(f32::to_bits),
+        bf16_seq.p(hs, 7).map(f32::to_bits),
+        "bf16 RowAssist B=1 must be 0-ULP bit-exact"
+    );
+
+    for b_len in [2usize, 3, 16] {
+        let (rw, aw) = count(|| bf16_par.observe_wave(&wave16[..b_len]));
+        rw.unwrap();
+        bf16_seq.observe_wave(&wave16[..b_len]).unwrap();
+        assert_eq!(aw, 0, "bf16 observe_wave B={b_len} must allocate 0 bytes");
+        for ent in 1..=b_len as u64 {
+            assert_eq!(
+                bf16_par.p(hp, ent).map(f32::to_bits),
+                bf16_seq.p(hs, ent).map(f32::to_bits),
+                "bf16 observe_wave B={b_len} ent={ent} 0-ULP mismatch"
+            );
+        }
+    }
+    let act_s = bf16_seq.act("act").unwrap();
+    let act_p = bf16_par.act("act").unwrap();
+    let (mut ss, mut sp) = ([0.0f32; 3], [0.0f32; 3]);
+    let (cp, a_ch) = count(|| bf16_par.choose(act_p, 7, &mut sp));
+    let cs = bf16_seq.choose(act_s, 7, &mut ss);
+    assert_eq!(a_ch, 0);
+    assert_eq!(cp, cs);
+    assert_eq!(sp.map(f32::to_bits), ss.map(f32::to_bits));
+
+    // 4. install_with_warmup under bf16 matches sequential bf16 bit-for-bit!
+    let w_seq = Mind::from_spec(&spec, 64).with_bf16_weights(true);
+    let w_par = Mind::from_spec(&spec, 64)
+        .with_bf16_weights(true)
+        .with_member_threads(4);
+    w_seq.install_with_warmup(&bytes_valid, &wave16).unwrap();
+    w_par.install_with_warmup(&bytes_valid, &wave16).unwrap();
+    let (hws, hwp) = (w_seq.head("win").unwrap(), w_par.head("win").unwrap());
+    for ent in 1..=16u64 {
+        assert_eq!(
+            w_par.p(hwp, ent).map(f32::to_bits),
+            w_seq.p(hws, ent).map(f32::to_bits),
+            "bf16 install_with_warmup ent={ent} 0-ULP mismatch"
+        );
+    }
+}

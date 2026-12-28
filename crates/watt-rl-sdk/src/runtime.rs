@@ -297,36 +297,7 @@ impl RuntimePolicy {
         }
     }
 
-    /// Advance `state`'s trunk by one event without projecting heads (`0` allocs).
-    #[inline]
-    pub(crate) fn step_trunk_event(
-        &self,
-        obs: &[f32],
-        ev: &crate::events::EventInput<'_>,
-        state: &mut RuntimeState,
-    ) -> Result<(), PolicyError> {
-        self.step_trunk_event_adaptive(obs, ev, state, None)
-            .map(|_| ())
-    }
-
     /// Advance `state`'s trunk with optional adaptive-depth halting (`0` allocs).
-    #[inline]
-    pub(crate) fn step_trunk_event_adaptive(
-        &self,
-        obs: &[f32],
-        ev: &crate::events::EventInput<'_>,
-        state: &mut RuntimeState,
-        adaptive: Option<AdaptiveLoops>,
-    ) -> Result<u8, PolicyError> {
-        self.step_trunk_event_adaptive_with(
-            obs,
-            ev,
-            state,
-            adaptive,
-            &crate::deltanet::SerialMatvec,
-        )
-    }
-
     #[inline]
     pub(crate) fn step_trunk_event_adaptive_with<R: crate::deltanet::MatvecRunner>(
         &self,
@@ -334,11 +305,12 @@ impl RuntimePolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut RuntimeState,
         adaptive: Option<AdaptiveLoops>,
+        bf16: Option<&crate::deltanet::DeltaNetBf16>,
         runner: &R,
     ) -> Result<u8, PolicyError> {
         let ran = match (self, state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                p.step_event_with(obs, ev, st, runner);
+                p.step_event_with(obs, ev, st, bf16, runner);
                 1
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
@@ -385,6 +357,7 @@ impl RuntimePolicy {
             state,
             scratch,
             adaptive,
+            None,
             &crate::deltanet::SerialMatvec,
             f,
         )
@@ -401,10 +374,11 @@ impl RuntimePolicy {
         state: &mut RuntimeState,
         scratch: &mut [f32],
         adaptive: Option<AdaptiveLoops>,
+        bf16: Option<&crate::deltanet::DeltaNetBf16>,
         runner: &R,
         mut f: F,
     ) -> Result<u8, PolicyError> {
-        let ran = self.step_trunk_event_adaptive_with(obs, ev, state, adaptive, runner)?;
+        let ran = self.step_trunk_event_adaptive_with(obs, ev, state, adaptive, bf16, runner)?;
         let x = self
             .features(state)
             .expect("step_trunk_event validated state");

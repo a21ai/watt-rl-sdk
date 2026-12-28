@@ -1214,3 +1214,217 @@ fn heterogeneous_k7_deltanet_moe_work_stealing_bit_exact_and_speedup() {
         }
     }
 }
+
+#[test]
+fn bf16_hetero_k7_deltanet_swa_moe_parity_and_speedup() {
+    use std::time::Instant;
+    let spec = make_spec(&["market"]);
+    let light_cfg = |seed_off| DnCfg {
+        hidden: 128,
+        layers: 2,
+        n_heads: 4,
+        attn_every: 2,
+        attn_window: 8,
+        moe_experts: 4,
+        moe_top_k: 2,
+        moe_ff: 128,
+        seed_off,
+    };
+    let heavy_cfg = DnCfg {
+        hidden: 256,
+        layers: 4,
+        n_heads: 8,
+        attn_every: 2,
+        attn_window: 8,
+        moe_experts: 8,
+        moe_top_k: 2,
+        moe_ff: 256,
+        seed_off: 99,
+    };
+    let heavy = build_deltanet_champion(&spec, heavy_cfg);
+    let lights: Vec<Vec<u8>> = (0..6usize)
+        .map(|i| build_deltanet_champion(&spec, light_cfg((i + 1) * 11)))
+        .collect();
+    let mut members: Vec<&[u8]> = Vec::with_capacity(7);
+    members.push(&heavy);
+    members.extend(lights.iter().map(Vec::as_slice));
+    let bundle = watt_rl_sdk::mind::pack_ensemble(&members).unwrap();
+
+    let f32_t12 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_member_threads(12);
+    let bf16_t1 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_bf16_weights(true);
+    let bf16_t8 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_bf16_weights(true)
+        .with_member_threads(8);
+    let bf16_t12 = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_bf16_weights(true)
+        .with_member_threads(12);
+
+    let mut mixed = Vec::new();
+    mixed.push(make_row(0, 1_000, 1, true, &[]));
+    for i in 0..16u64 {
+        mixed.push(make_row(100 + i, 2_000, i as usize, false, &[Some(0)]));
+    }
+    mixed.push(make_row(0, 3_000, 2, true, &[]));
+    for i in 0..16u64 {
+        mixed.push(make_row(
+            100 + i,
+            4_000,
+            (i + 3) as usize,
+            false,
+            &[Some(0)],
+        ));
+    }
+    f32_t12.observe_wave(&mixed).unwrap();
+    bf16_t1.observe_wave(&mixed).unwrap();
+    bf16_t8.observe_wave(&mixed).unwrap();
+    bf16_t12.observe_wave(&mixed).unwrap();
+
+    let (hf, h1, h8, h12) = (
+        f32_t12.head("win").unwrap(),
+        bf16_t1.head("win").unwrap(),
+        bf16_t8.head("win").unwrap(),
+        bf16_t12.head("win").unwrap(),
+    );
+    let mut max_diff = 0.0f32;
+    for i in 0..16u64 {
+        let ent = 100 + i;
+        let pf = f32_t12.p(hf, ent).unwrap();
+        let p1 = bf16_t1.p(h1, ent).unwrap();
+        let p8 = bf16_t8.p(h8, ent).unwrap();
+        let p12 = bf16_t12.p(h12, ent).unwrap();
+        assert_eq!(p8.to_bits(), p1.to_bits(), "bf16 t8 vs t1 ent={ent}");
+        assert_eq!(p12.to_bits(), p1.to_bits(), "bf16 t12 vs t1 ent={ent}");
+        max_diff = max_diff.max((pf - p1).abs());
+    }
+    assert!(
+        max_diff < 2.5e-2,
+        "Hetero K=7 SWA+MoE bf16 vs f32 max diff too large: {max_diff}"
+    );
+
+    // Verify 0-ULP parity across B = 1, 2, 3, 16, 64 and compare f32 vs bf16 latency at t=12!
+    for (idx, (b_len, reps)) in [(1usize, 20usize), (2, 20), (3, 20), (16, 10), (64, 5)]
+        .into_iter()
+        .enumerate()
+    {
+        let base_ent = 1_000 + (idx as u64) * 100;
+        let wave: Vec<_> = (0..b_len as u64)
+            .map(|i| make_row(base_ent + i, 20_000, i as usize, false, &[Some(0)]))
+            .collect();
+        f32_t12.observe_wave(&wave).unwrap();
+        bf16_t1.observe_wave(&wave).unwrap();
+        bf16_t8.observe_wave(&wave).unwrap();
+        bf16_t12.observe_wave(&wave).unwrap();
+        for i in 0..b_len as u64 {
+            let ent = base_ent + i;
+            assert_eq!(
+                bf16_t8.p(h8, ent).map(f32::to_bits),
+                bf16_t1.p(h1, ent).map(f32::to_bits),
+                "bf16 B={b_len} t=8 ent={ent} 0-ULP mismatch"
+            );
+            assert_eq!(
+                bf16_t12.p(h12, ent).map(f32::to_bits),
+                bf16_t1.p(h1, ent).map(f32::to_bits),
+                "bf16 B={b_len} t=12 ent={ent} 0-ULP mismatch"
+            );
+        }
+        let tf = Instant::now();
+        for _ in 0..reps {
+            f32_t12.observe_wave(&wave).unwrap();
+        }
+        let df = tf.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let tb = Instant::now();
+        for _ in 0..reps {
+            bf16_t12.observe_wave(&wave).unwrap();
+        }
+        let db = tb.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!(
+            "Hetero K=7 SWA+MoE B={b_len:2} (t=12): f32={df:.2}ms, bf16={db:.2}ms ({:.2}x), max_p_diff={max_diff:.5}",
+            df / db
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_bf16_quant_k7_dram_scale() {
+    use std::time::Instant;
+    let spec = make_spec(&["market"]);
+    // Quant's exact hel009 production ensemble shape:
+    // 6x H=416 L=5 MoE4 (ff=416) + 1x H=512 L=8 MoE8 (ff=512) -> ~258 MB f32 vs ~130 MB bf16!
+    let light_cfg = |seed_off| DnCfg {
+        hidden: 416,
+        layers: 5,
+        n_heads: 8,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 4,
+        moe_top_k: 2,
+        moe_ff: 416,
+        seed_off,
+    };
+    let heavy_cfg = DnCfg {
+        hidden: 512,
+        layers: 8,
+        n_heads: 8,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 8,
+        moe_top_k: 2,
+        moe_ff: 512,
+        seed_off: 99,
+    };
+    let heavy = build_deltanet_champion(&spec, heavy_cfg);
+    let lights: Vec<Vec<u8>> = (0..6usize)
+        .map(|i| build_deltanet_champion(&spec, light_cfg((i + 1) * 11)))
+        .collect();
+    let total_mb = (heavy.len() + lights.iter().map(Vec::len).sum::<usize>()) as f64 / 1_048_576.0;
+    let mut members: Vec<&[u8]> = Vec::with_capacity(7);
+    members.push(&heavy);
+    members.extend(lights.iter().map(Vec::as_slice));
+    let bundle = watt_rl_sdk::mind::pack_ensemble(&members).unwrap();
+    drop(heavy);
+    drop(lights);
+
+    let f32_m = Mind::new(&spec, &bundle, 256)
+        .unwrap()
+        .with_member_threads(12);
+    let bf16_m = Mind::from_spec(&spec, 256)
+        .with_bf16_weights(true)
+        .with_member_threads(12);
+    bf16_m.install(&bundle).unwrap();
+    drop(bundle);
+
+    let g_ev = make_row(0, 1_000, 1, true, &[]);
+    f32_m.observe(&g_ev).unwrap();
+    bf16_m.observe(&g_ev).unwrap();
+    eprintln!("Quant-scale Hetero K=7 (bundle={total_mb:.1} MB f32, t=12):");
+    for (b_len, reps) in [(1usize, 15usize), (2, 15), (3, 15), (16, 10), (64, 5)] {
+        let wave: Vec<_> = (0..b_len as u64)
+            .map(|i| make_row(200 + i, 20_000, i as usize, false, &[Some(0)]))
+            .collect();
+        f32_m.observe_wave(&wave).unwrap();
+        bf16_m.observe_wave(&wave).unwrap();
+        let tf = Instant::now();
+        for _ in 0..reps {
+            f32_m.observe_wave(&wave).unwrap();
+        }
+        let df = tf.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let tb = Instant::now();
+        for _ in 0..reps {
+            bf16_m.observe_wave(&wave).unwrap();
+        }
+        let db = tb.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!(
+            "  B={b_len:2}: f32={df:6.2}ms ({:5.0} ev/s), bf16={db:6.2}ms ({:5.0} ev/s) -> {:.2}x",
+            b_len as f64 * 1000.0 / df,
+            b_len as f64 * 1000.0 / db,
+            df / db,
+        );
+    }
+}

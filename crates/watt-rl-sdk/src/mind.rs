@@ -18,15 +18,15 @@ use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 
 use crate::deltanet::{
-    split_safetensors, AssistOp, DeltaNetPolicy, DeltaNetState, MatvecRunner, ParsedHeader,
-    SerialMatvec,
+    split_safetensors, AssistOp, DeltaNetBf16, DeltaNetPolicy, DeltaNetState, MatvecRunner,
+    ParsedHeader, SerialMatvec,
 };
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, JepaDynamics, Monotone};
 use crate::math::{binary_prob, symexp};
 use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{matvec_fma4, matvec_fma4_add, MinGruState, PolicyError, WAVE_BATCH};
+use crate::policy::{matvec_weight_fma4, MinGruState, PolicyError, WeightRef, WAVE_BATCH};
 use crate::rng::Rng;
 use crate::runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState, StateAccess, WaveBufs};
 
@@ -394,6 +394,7 @@ fn argmax(scores: &[f32]) -> Option<u16> {
 
 struct Champion {
     policy: RuntimePolicy,
+    bf16: Option<DeltaNetBf16>,
     compute_cost: u64,
     generation: u64,
     plans: Vec<Plan>,
@@ -1209,6 +1210,7 @@ impl RowAssist {
     fn help_active(
         &self,
         dn: &DeltaNetPolicy,
+        bf16: Option<&DeltaNetBf16>,
         last_seq: &mut u32,
         x_local: &mut [f32; MAX_ASSIST_IN],
         y_local: &mut [f32; ASSIST_STRIP],
@@ -1228,11 +1230,11 @@ impl RowAssist {
                 self.op_tag.load(Ordering::Relaxed),
                 self.op_arg.load(Ordering::Relaxed),
             ) {
-                if let Some((w, b, _, w_cols)) = dn.assist_weights(layer, op) {
+                if let Some((w, b, _, w_cols)) = dn.assist_weights(layer, op, bf16) {
                     if w_cols == cols {
                         let strip = r1 - r0;
-                        matvec_fma4(
-                            &w[r0 * cols..r1 * cols],
+                        matvec_weight_fma4::<false>(
+                            w.slice_rows(r0, r1, cols),
                             &b[r0..r1],
                             &x_local[..cols],
                             strip,
@@ -1256,7 +1258,7 @@ impl RowAssist {
         &self,
         layer: usize,
         op: AssistOp,
-        w: &[f32],
+        w: WeightRef<'_>,
         b: &[f32],
         x: &[f32],
         rows: usize,
@@ -1268,11 +1270,7 @@ impl RowAssist {
             || rows > MAX_ASSIST_OUT
             || rows <= ASSIST_STRIP
         {
-            if ADD {
-                matvec_fma4_add(w, b, x, rows, cols, out);
-            } else {
-                matvec_fma4(w, b, x, rows, cols, out);
-            }
+            matvec_weight_fma4::<ADD>(w, b, x, rows, cols, out);
             return;
         }
         // Populate immutable op metadata + input vector while `cursor == 0` (parked).
@@ -1299,8 +1297,8 @@ impl RowAssist {
         let mut own_done = 0u32;
         while let Some((_, r0, r1)) = self.claim_strip() {
             let strip = r1 - r0;
-            matvec_fma4(
-                &w[r0 * cols..r1 * cols],
+            matvec_weight_fma4::<false>(
+                w.slice_rows(r0, r1, cols),
                 &b[r0..r1],
                 &x[..cols],
                 strip,
@@ -1339,7 +1337,7 @@ impl MatvecRunner for AssistRunner<'_> {
         &self,
         layer: usize,
         op: AssistOp,
-        w: &[f32],
+        w: WeightRef<'_>,
         b: &[f32],
         x: &[f32],
         rows: usize,
@@ -1355,7 +1353,7 @@ impl MatvecRunner for AssistRunner<'_> {
         &self,
         layer: usize,
         op: AssistOp,
-        w: &[f32],
+        w: WeightRef<'_>,
         b: &[f32],
         x: &[f32],
         rows: usize,
@@ -1500,11 +1498,12 @@ impl MemberPool {
         let RuntimePolicy::DeltaNet(dn) = &ch.policy else {
             return;
         };
+        let bf16 = ch.bf16.as_ref();
         let mut last_seq = 0u32;
         while shared.active_tasks.load(Ordering::Acquire) > 0 {
             if !shared
                 .assist
-                .help_active(dn, &mut last_seq, x_local, y_local)
+                .help_active(dn, bf16, &mut last_seq, x_local, y_local)
             {
                 std::hint::spin_loop();
             }
@@ -2099,6 +2098,7 @@ impl MemberCore {
             state,
             io.scratch,
             adaptive,
+            ch.bf16.as_ref(),
             runner,
             |h, out| {
                 if let Some(p) = ch.plans.get(h) {
@@ -2441,10 +2441,11 @@ impl MemberCore {
         };
         let ran = match &ch.policy {
             RuntimePolicy::DeltaNet(p) => {
-                p.step_events_batch(
+                p.step_events_batch_with(
                     batch,
                     &ws.obs[..batch * obs_dim],
                     &ev_inputs[..batch],
+                    ch.bf16.as_ref(),
                     &mut ws.bufs,
                     &mut access,
                 );
@@ -2536,6 +2537,7 @@ pub struct Mind {
     pool: Mutex<Option<MemberPool>>,
     install_lock: Mutex<()>,
     pinned_entities: RwLock<Vec<u64>>,
+    bf16_weights: AtomicBool,
     spec_beta_bits: AtomicU32,
     uncertainty_beta_bits: AtomicU32,
     act_spec_betas: RwLock<Vec<(String, f32)>>,
@@ -2572,6 +2574,7 @@ impl Mind {
             pool: Mutex::new(None),
             install_lock: Mutex::new(()),
             pinned_entities: RwLock::new(Vec::new()),
+            bf16_weights: AtomicBool::new(false),
             spec_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
             uncertainty_beta_bits: AtomicU32::new(f32::NAN.to_bits()),
             act_spec_betas: RwLock::new(Vec::new()),
@@ -2714,6 +2717,72 @@ impl Mind {
     #[must_use]
     pub fn member_threads(&self) -> usize {
         self.member_threads.load(Ordering::Acquire)
+    }
+
+    /// Enable or disable opt-in `bf16` (`u16`, IEEE-754 round-to-nearest-even) storage for bulk
+    /// DeltaNet layer/SWA/MoE weight matrices (default `false`: exact `f32` weights).
+    ///
+    /// Halves the RAM / L3 cache footprint of DeltaNet checkpoints while keeping precision-critical
+    /// encoder, router, head, critic, event, and bias tensors in `f32`. Any `parity_probe` in
+    /// safetensors metadata is validated in `f32` before quantization. When enabled on an
+    /// already-loaded [`Mind`], quantizes all active members in-place and frees bulk `f32` buffers.
+    #[must_use]
+    pub fn with_bf16_weights(self, enable: bool) -> Self {
+        self.set_bf16_weights(enable);
+        self
+    }
+
+    /// Update opt-in `bf16` bulk weight storage at runtime (`false` by default).
+    pub fn set_bf16_weights(&self, enable: bool) {
+        self.bf16_weights.store(enable, Ordering::Release);
+        if enable {
+            self.quantize_loaded_bf16();
+        }
+        for p in self.active_peers() {
+            p.set_bf16_weights(enable);
+        }
+    }
+
+    /// Whether opt-in `bf16` bulk weight storage is enabled (`false` by default).
+    #[inline]
+    #[must_use]
+    pub fn bf16_weights(&self) -> bool {
+        self.bf16_weights.load(Ordering::Acquire)
+    }
+
+    fn quantize_loaded_bf16(&self) {
+        let _guard = lock(&self.install_lock);
+        let mut w = wlock(&self.core.champion);
+        let Some(cur) = w.take() else {
+            return;
+        };
+        if cur.bf16.is_some() || !matches!(cur.policy, RuntimePolicy::DeltaNet(_)) {
+            *w = Some(cur);
+            return;
+        }
+        let mut touched = [false; SHARDS + 1];
+        for (i, sh_m) in self.core.shards.iter().enumerate() {
+            let mut sh = lock(sh_m);
+            if sh.ch.is_some() {
+                sh.ch = None;
+                touched[i] = true;
+            }
+        }
+        let next = match Arc::try_unwrap(cur) {
+            Ok(mut ch) => {
+                if let RuntimePolicy::DeltaNet(dn) = &mut ch.policy {
+                    ch.bf16 = Some(dn.quantize_bulk_bf16());
+                }
+                Arc::new(ch)
+            }
+            Err(shared) => shared,
+        };
+        for (i, sh_m) in self.core.shards.iter().enumerate() {
+            if touched[i] {
+                lock(sh_m).ch = Some(Arc::clone(&next));
+            }
+        }
+        *w = Some(next);
     }
 
     /// Clear all per-entity recurrent states, cached predictions, and `ref_slots` latents across
@@ -2913,7 +2982,7 @@ impl Mind {
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
         let mind = Self::empty(serving, max_entities);
-        let mut first = Self::build(&mind.tape, champion)?;
+        let mut first = Self::build(&mind.tape, champion, false)?;
         {
             let mut reg = wlock(&mind.registry);
             register_heads(&mut reg, first.policy.heads());
@@ -3036,12 +3105,12 @@ impl Mind {
         Ok(root)
     }
 
-    fn build(tape: &EventSchema, bytes: &[u8]) -> Result<Champion, PolicyError> {
+    fn build(tape: &EventSchema, bytes: &[u8], bf16: bool) -> Result<Champion, PolicyError> {
         let (parsed, blob) = split_safetensors(bytes).map_err(|_| {
             PolicyError::InvalidShape("unsupported checkpoint format: expected safetensors".into())
         })?;
         let (act_mask, mask) = parse_mask(&parsed)?;
-        let (policy, input) = RuntimePolicy::from_parsed(&parsed, blob, 0)?;
+        let (mut policy, input) = RuntimePolicy::from_parsed(&parsed, blob, 0)?;
         let heads = policy.heads();
         let widths: Vec<usize> = heads.iter().map(|h| h.num_actions).collect();
         let ext = head_ext::parse(&parsed, blob, policy.hidden(), &widths)?;
@@ -3107,6 +3176,14 @@ impl Mind {
         let map = ColumnMap::new(&input, tape);
         let model_ref_slots = map.model_ref_slots();
         let compute_cost = policy_compute_cost(&policy);
+        let bf16_weights = if bf16 {
+            match &mut policy {
+                RuntimePolicy::DeltaNet(dn) => Some(dn.quantize_bulk_bf16()),
+                RuntimePolicy::MultiHead(_) => None,
+            }
+        } else {
+            None
+        };
         Ok(Champion {
             map,
             mask,
@@ -3114,6 +3191,7 @@ impl Mind {
             model_ref_slots,
             act_mask,
             qv: plans.iter().any(|p| p.q.is_some()),
+            bf16: bf16_weights,
             compute_cost,
             policy,
             generation: 0,
@@ -3229,9 +3307,10 @@ impl Mind {
                 return Err(e);
             }
         };
+        let use_bf16 = self.bf16_weights();
         let mut built = Vec::with_capacity(parts.len());
         for bytes in parts {
-            match Self::build(&self.tape, bytes) {
+            match Self::build(&self.tape, bytes, use_bf16) {
                 Ok(c) => built.push(c),
                 Err(e) => {
                     self.install_err.fetch_add(1, Ordering::Relaxed);
@@ -3252,6 +3331,7 @@ impl Mind {
                     self.peers[i]
                         .get_or_init(|| Arc::new(Self::empty(&self.tape, self.max_entities))),
                 );
+                peer.bf16_weights.store(use_bf16, Ordering::Release);
                 if let Some(a) = adaptive {
                     peer.set_adaptive_loops(a.min_loops, a.max_loops, a.delta_eps);
                 }
@@ -3325,7 +3405,7 @@ impl Mind {
                 self.members()
             )));
         };
-        let ch = match Self::build(&m.tape, champion) {
+        let ch = match Self::build(&m.tape, champion, m.bf16_weights()) {
             Ok(c) => c,
             Err(e) => {
                 m.install_err.fetch_add(1, Ordering::Relaxed);
@@ -3674,7 +3754,14 @@ impl Mind {
                     continue;
                 }
                 let ev = MemberCore::encode_ev(ch, tape, obs, emb, None, (tenant, dt_s), c)?;
-                ch.policy.step_trunk_event(obs, &ev, state)?;
+                ch.policy.step_trunk_event_adaptive_with(
+                    obs,
+                    &ev,
+                    state,
+                    None,
+                    ch.bf16.as_ref(),
+                    &SerialMatvec,
+                )?;
                 let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
                 plan.write(&scratch[..dim], cand_cache);
                 let v = plan.primary(cand_cache);
@@ -3736,7 +3823,14 @@ impl Mind {
                 continue;
             }
             let ev = MemberCore::encode_ev(ch, tape, obs, emb, ref_ctx, (tenant, dt_s), c)?;
-            ch.policy.step_trunk_event(obs, &ev, state)?;
+            ch.policy.step_trunk_event_adaptive_with(
+                obs,
+                &ev,
+                state,
+                None,
+                ch.bf16.as_ref(),
+                &SerialMatvec,
+            )?;
             let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
             plan.write(&scratch[..dim], cand_cache);
             let v = plan.primary(cand_cache);
