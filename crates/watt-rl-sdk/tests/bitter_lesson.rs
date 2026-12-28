@@ -1338,4 +1338,103 @@ fn work_stealing_heterogeneous_k4_and_k1_bit_exact_and_zero_alloc() {
             "K=1 t=4 ent={ent} mismatch"
         );
     }
+
+    // 3. Short burst waves (B=1, B=2, B=3) on K=4 t=12 stay 0-ULP bit-exact and 0-alloc!
+    for b_len in [1usize, 2, 3] {
+        let (rb, ab) = count(|| par12.observe_wave(&wave16[..b_len]));
+        rb.unwrap();
+        seq4.observe_wave(&wave16[..b_len]).unwrap();
+        assert_eq!(ab, 0, "hetero K=4 t=12 B={b_len} must allocate 0 bytes");
+        for ent in 1..=b_len as u64 {
+            assert_eq!(
+                par12.p(hp12, ent).map(f32::to_bits),
+                seq4.p(hs4, ent).map(f32::to_bits),
+                "hetero K=4 t=12 B={b_len} ent={ent} mismatch"
+            );
+        }
+    }
+
+    // 4. DeltaNet B=1 RowAssist (H=128 L=2 > ASSIST_MIN_FLOPS) is 0-ULP bit-exact and 0-alloc!
+    let dn_spec = test_spec();
+    let (h, nh, layers) = (128usize, 4usize, 2usize);
+    let pd = 3 * h + 2 * nh;
+    let dn = watt_rl_sdk::deltanet::DeltaNetPolicy {
+        obs_dim: 1,
+        hidden: h,
+        n_heads: nh,
+        num_layers: layers,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 0,
+        moe_top_k: 0,
+        moe_ff: 0,
+        moe_pre_norm: false,
+        final_norm: false,
+        g_logit_cap: None,
+        enc_w: vec![0.05; h],
+        enc_b: vec![0.01; h],
+        layers: (0..layers)
+            .map(|l| watt_rl_sdk::deltanet::DeltaNetLayer {
+                w_in: (0..pd * h)
+                    .map(|i| (((i + l * 17) % 13) as f32 - 6.0) * 0.01)
+                    .collect(),
+                b_in: vec![0.02; pd],
+                w_out: (0..h * h)
+                    .map(|i| (((i + l * 31) % 11) as f32 - 5.0) * 0.01)
+                    .collect(),
+                b_out: vec![-0.01; h],
+            })
+            .collect(),
+        swa_layers: vec![None; layers],
+        moe_layers: vec![None; layers],
+        heads: vec![
+            watt_rl_sdk::DecisionHead::with_kind(
+                "win",
+                watt_rl_sdk::HeadKind::BinarySigmoid,
+                2,
+                h,
+                vec![0.02; 2 * h],
+                vec![0.0, 0.1],
+            )
+            .unwrap(),
+            watt_rl_sdk::DecisionHead::with_kind(
+                "act",
+                watt_rl_sdk::HeadKind::Discrete,
+                3,
+                h,
+                vec![0.03; 3 * h],
+                vec![0.1, -0.1, 0.2],
+            )
+            .unwrap(),
+        ],
+        critic_w: Vec::new(),
+        critic_b: Vec::new(),
+        event: None,
+    };
+    let dn_bytes = dn.to_safetensors_bytes(&dn_spec.input_schema());
+    let dn_seq = Mind::new(&dn_spec, &dn_bytes, 64).unwrap();
+    let dn_par = Mind::new(&dn_spec, &dn_bytes, 64)
+        .unwrap()
+        .with_member_threads(4);
+    let ev_dn = Row {
+        entity: 7,
+        ts_ms: 1_000,
+        x: 0.42,
+    };
+    dn_seq.observe(&ev_dn).unwrap();
+    dn_par.observe(&ev_dn).unwrap();
+    let ev_dn2 = Row {
+        entity: 7,
+        ts_ms: 2_000,
+        x: -0.31,
+    };
+    let (rdn, adn) = count(|| dn_par.observe(&ev_dn2));
+    rdn.unwrap();
+    dn_seq.observe(&ev_dn2).unwrap();
+    assert_eq!(adn, 0, "DeltaNet K=1 B=1 RowAssist must allocate 0 bytes");
+    assert_eq!(
+        dn_par.p(dn_par.head("win").unwrap(), 7).map(f32::to_bits),
+        dn_seq.p(dn_seq.head("win").unwrap(), 7).map(f32::to_bits),
+        "DeltaNet K=1 B=1 RowAssist must be 0-ULP bit-exact"
+    );
 }

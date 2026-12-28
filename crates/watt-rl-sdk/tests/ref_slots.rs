@@ -670,9 +670,20 @@ fn clock_ref_ctx_touch_global_pin_and_pin_entity_eviction_safety() {
 
     let s0_burst = keys_in_shard(0, 12, 1);
     assert_eq!(shard_of_key(u64::from(GLOBAL_ENTITY_ID)), 0);
-    // Warm up Shard 0 first, then assert zero allocs during eviction churn.
+    // Warm Shard 0 once (`GLOBAL_ENTITY_ID` lives on its own dedicated global shard), then
+    // assert 0 allocs during >2*shard_cap eviction churn + `read_ref_ctx` touch.
+    mind.observe(&RefRow {
+        entity: s0_burst[0],
+        global: false,
+        ts: 1_900,
+        kind: Kind::Token,
+        x: [0.1, 0.2, 0.3],
+        refs: [Some(u64::from(GLOBAL_ENTITY_ID)), None],
+        refs_len: 1,
+    })
+    .unwrap();
     let ((), allocs) = count_allocs(|| {
-        for (i, &ent) in s0_burst.iter().enumerate() {
+        for (i, &ent) in s0_burst[1..].iter().enumerate() {
             let row = RefRow {
                 entity: ent,
                 global: false,

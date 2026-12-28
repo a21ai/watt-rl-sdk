@@ -166,6 +166,80 @@ impl DeltaNetState {
     }
 }
 
+/// Identifies a single heavy linear projection in [`DeltaNetPolicy::run_layer_with`] for optional
+/// lock-free row-parallel assistance on `B = 1` steps (0-ULP bit-identical with serial `matvec_fma4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssistOp {
+    SwaQkv,
+    SwaOut,
+    InProj,
+    OutProj,
+    MoeW1(u8),
+    MoeW2(u8),
+}
+
+/// Strategy for executing `B = 1` layer matvecs inside [`DeltaNetPolicy`].
+pub(crate) trait MatvecRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn matvec(
+        &self,
+        layer: usize,
+        op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_add(
+        &self,
+        layer: usize,
+        op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    );
+}
+
+pub(crate) struct SerialMatvec;
+
+impl MatvecRunner for SerialMatvec {
+    #[inline(always)]
+    fn matvec(
+        &self,
+        _layer: usize,
+        _op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        matvec_fma4(w, b, x, rows, cols, out);
+    }
+
+    #[inline(always)]
+    fn matvec_add(
+        &self,
+        _layer: usize,
+        _op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        matvec_fma4_add(w, b, x, rows, cols, out);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeltaNetPolicy {
     pub obs_dim: usize,
@@ -445,17 +519,71 @@ impl DeltaNetPolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut DeltaNetState,
     ) {
+        self.step_event_with(obs, ev, state, &SerialMatvec);
+    }
+
+    #[inline]
+    pub(crate) fn step_event_with<R: MatvecRunner>(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut DeltaNetState,
+        runner: &R,
+    ) {
         self.encode(obs, state);
         if let Some(e) = &self.event {
             e.add_into(&mut state.x, ev);
         }
-        self.run_layers(state);
+        self.run_layers_with(state, runner);
+    }
+
+    /// Look up immutable `(w, b, rows, cols)` for a layer matvec op (used by lock-free `RowAssist`).
+    #[inline]
+    pub(crate) fn assist_weights(
+        &self,
+        layer: usize,
+        op: AssistOp,
+    ) -> Option<(&[f32], &[f32], usize, usize)> {
+        let h = self.hidden;
+        match op {
+            AssistOp::SwaQkv => {
+                let swa = self.swa_layers.get(layer)?.as_ref()?;
+                Some((&swa.qkv_w, &swa.qkv_b, 3 * h, h))
+            }
+            AssistOp::SwaOut => {
+                let swa = self.swa_layers.get(layer)?.as_ref()?;
+                Some((&swa.w_out, &swa.b_out, h, h))
+            }
+            AssistOp::InProj => {
+                let blk = self.layers.get(layer)?;
+                Some((&blk.w_in, &blk.b_in, self.proj_dim(), h))
+            }
+            AssistOp::OutProj => {
+                let blk = self.layers.get(layer)?;
+                Some((&blk.w_out, &blk.b_out, h, h))
+            }
+            AssistOp::MoeW1(e) => {
+                let moe = self.moe_layers.get(layer)?.as_ref()?;
+                let exp = moe.experts.get(usize::from(e))?;
+                Some((&exp.w1, &exp.b1, moe.moe_ff, h))
+            }
+            AssistOp::MoeW2(e) => {
+                let moe = self.moe_layers.get(layer)?.as_ref()?;
+                let exp = moe.experts.get(usize::from(e))?;
+                Some((&exp.w2, &exp.b2, h, moe.moe_ff))
+            }
+        }
     }
 
     #[inline]
     fn run_layers(&self, state: &mut DeltaNetState) {
+        self.run_layers_with(state, &SerialMatvec);
+    }
+
+    #[inline]
+    fn run_layers_with<R: MatvecRunner>(&self, state: &mut DeltaNetState, runner: &R) {
         for l in 0..self.num_layers {
-            self.run_layer(l, state);
+            self.run_layer_with(l, state, runner);
         }
         if self.final_norm {
             let h_dim = self.hidden;
@@ -467,7 +595,7 @@ impl DeltaNetPolicy {
     }
 
     #[inline]
-    fn run_layer(&self, l: usize, state: &mut DeltaNetState) {
+    fn run_layer_with<R: MatvecRunner>(&self, l: usize, state: &mut DeltaNetState, runner: &R) {
         let (h_dim, n_heads, pd) = (self.hidden, self.n_heads, self.proj_dim());
         let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
@@ -479,40 +607,47 @@ impl DeltaNetPolicy {
             *dst = v * inv_rms;
         }
 
-        let (w_out, b_out) = if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
-            matvec_fma4(
-                &swa.qkv_w,
-                &swa.qkv_b,
-                &state.o[..h_dim],
-                3 * h_dim,
-                h_dim,
-                &mut state.proj[..3 * h_dim],
-            );
-            Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, state);
-            (&swa.w_out, &swa.b_out)
-        } else {
-            let layer = &self.layers[l];
-            matvec_fma4(
-                &layer.w_in,
-                &layer.b_in,
-                &state.o[..h_dim],
-                pd,
-                h_dim,
-                &mut state.proj[..pd],
-            );
-            Self::deltanet_recurrence(
-                l,
-                h_dim,
-                n_heads,
-                d,
-                s_stride,
-                inv_sqrt_d,
-                self.g_logit_cap,
-                state,
-            );
-            (&layer.w_out, &layer.b_out)
-        };
-        matvec_fma4_add(
+        let (w_out, b_out, out_op) =
+            if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
+                runner.matvec(
+                    l,
+                    AssistOp::SwaQkv,
+                    &swa.qkv_w,
+                    &swa.qkv_b,
+                    &state.o[..h_dim],
+                    3 * h_dim,
+                    h_dim,
+                    &mut state.proj[..3 * h_dim],
+                );
+                Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, state);
+                (&swa.w_out, &swa.b_out, AssistOp::SwaOut)
+            } else {
+                let layer = &self.layers[l];
+                runner.matvec(
+                    l,
+                    AssistOp::InProj,
+                    &layer.w_in,
+                    &layer.b_in,
+                    &state.o[..h_dim],
+                    pd,
+                    h_dim,
+                    &mut state.proj[..pd],
+                );
+                Self::deltanet_recurrence(
+                    l,
+                    h_dim,
+                    n_heads,
+                    d,
+                    s_stride,
+                    inv_sqrt_d,
+                    self.g_logit_cap,
+                    state,
+                );
+                (&layer.w_out, &layer.b_out, AssistOp::OutProj)
+            };
+        runner.matvec_add(
+            l,
+            out_op,
             w_out,
             b_out,
             &state.o[..h_dim],
@@ -578,7 +713,9 @@ impl DeltaNetPolicy {
             for &e in &topk_idx[..top_k] {
                 let gate = router_probs[e] * inv_topk;
                 let exp = &moe.experts[e];
-                matvec_fma4(
+                runner.matvec(
+                    l,
+                    AssistOp::MoeW1(e as u8),
                     &exp.w1,
                     &exp.b1,
                     moe_in,
@@ -589,7 +726,9 @@ impl DeltaNetPolicy {
                 for v in &mut state.moe_hidden[..ff] {
                     *v *= sigmoid_exact(*v);
                 }
-                matvec_fma4(
+                runner.matvec(
+                    l,
+                    AssistOp::MoeW2(e as u8),
                     &exp.w2,
                     &exp.b2,
                     &state.moe_hidden[..ff],

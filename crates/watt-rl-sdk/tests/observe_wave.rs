@@ -1142,6 +1142,75 @@ fn heterogeneous_k7_deltanet_moe_work_stealing_bit_exact_and_speedup() {
                 d64_1 / d64_8,
                 d64_1 / d64_12,
             );
+
+            // Verify 0-ULP parity and measure speedup on Quant's burst wave sizes B=1 (RowAssist),
+            // B=2, and B=3 (min_chunk=1 heavy sub-wave splitting)!
+            for b_len in [1usize, 2, 3] {
+                let b_wave: Vec<_> = (0..b_len as u64)
+                    .map(|i| make_row(300 + i, 30_000, i as usize, false, &[Some(0)]))
+                    .collect();
+                seq.observe_wave(&b_wave).unwrap();
+                par8.observe_wave(&b_wave).unwrap();
+                par12.observe_wave(&b_wave).unwrap();
+                for i in 0..b_len as u64 {
+                    let ent = 300 + i;
+                    assert_eq!(
+                        par8.p(h8, ent).map(f32::to_bits),
+                        seq.p(hs, ent).map(f32::to_bits),
+                        "B={b_len} t=8 ent={ent} 0-ULP mismatch"
+                    );
+                    assert_eq!(
+                        par12.p(h12, ent).map(f32::to_bits),
+                        seq.p(hs, ent).map(f32::to_bits),
+                        "B={b_len} t=12 ent={ent} 0-ULP mismatch"
+                    );
+                }
+                let reps = 20usize;
+                let tb1 = Instant::now();
+                for _ in 0..reps {
+                    seq.observe_wave(&b_wave).unwrap();
+                }
+                let db1 = tb1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+                let tb8 = Instant::now();
+                for _ in 0..reps {
+                    par8.observe_wave(&b_wave).unwrap();
+                }
+                let db8 = tb8.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+                let tb12 = Instant::now();
+                for _ in 0..reps {
+                    par12.observe_wave(&b_wave).unwrap();
+                }
+                let db12 = tb12.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+                eprintln!(
+                    "Hetero K=7 B={b_len}: t1={db1:.2}ms, t8={db8:.2}ms ({:.2}x), t12={db12:.2}ms ({:.2}x)",
+                    db1 / db8,
+                    db1 / db12,
+                );
+            }
+            // Also verify K=1 heavy B=1 RowAssist 0-ULP parity & speedup!
+            let single_ev = make_row(400, 40_000, 1, false, &[Some(0)]);
+            k1_seq.observe(&single_ev).unwrap();
+            k1_par4.observe(&single_ev).unwrap();
+            assert_eq!(
+                k1_par4.p(hk1p, 400).map(f32::to_bits),
+                k1_seq.p(hk1s, 400).map(f32::to_bits),
+                "K=1 B=1 RowAssist 0-ULP mismatch"
+            );
+            let reps = 20usize;
+            let tk1s = Instant::now();
+            for _ in 0..reps {
+                k1_seq.observe(&single_ev).unwrap();
+            }
+            let dk1s = tk1s.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            let tk1p = Instant::now();
+            for _ in 0..reps {
+                k1_par4.observe(&single_ev).unwrap();
+            }
+            let dk1p = tk1p.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            eprintln!(
+                "K=1 heavy (H256L4MoE8) B=1 RowAssist: t1={dk1s:.2}ms, t4={dk1p:.2}ms ({:.2}x)",
+                dk1s / dk1p
+            );
         }
     }
 }

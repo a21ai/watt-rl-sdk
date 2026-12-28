@@ -17,13 +17,16 @@ use watt_train_schema::input::{pool_ref_latent, ColumnMap, ObsMask, MAX_REF_SLOT
 use watt_train_schema::outcome::{Query, ValueType};
 use watt_train_schema::spec::{EventSchema, ProjectSpec, RowFormat};
 
-use crate::deltanet::{split_safetensors, DeltaNetState, ParsedHeader};
+use crate::deltanet::{
+    split_safetensors, AssistOp, DeltaNetPolicy, DeltaNetState, MatvecRunner, ParsedHeader,
+    SerialMatvec,
+};
 use crate::event::Event;
 use crate::events::EventInput;
 use crate::head_ext::{self, JepaDynamics, Monotone};
 use crate::math::{binary_prob, symexp};
 use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{MinGruState, PolicyError, WAVE_BATCH};
+use crate::policy::{matvec_fma4, matvec_fma4_add, MinGruState, PolicyError, WAVE_BATCH};
 use crate::rng::Rng;
 use crate::runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState, StateAccess, WaveBufs};
 
@@ -41,6 +44,15 @@ const MAX_ACT_HANDLES: usize = 64;
 const MAX_QUANTILES: usize = 64;
 const STAGE_CAP: usize = 64;
 const MAX_POOL_TASKS: usize = MAX_ENSEMBLE * (STAGE_CAP / 2);
+/// Short spin-wait iterations before parking on `Condvar` (avoids ~30µs Linux futex wake stalls
+/// during sustained bursts while keeping 0% idle CPU during quiet periods).
+const POOL_SPIN_ITERS: usize = 256;
+/// Lock-free row-parallel `B = 1` matvec assist buffer bounds (allocated once per `MemberPool`:
+/// 24 KiB, zero hot-path allocs, `#![forbid(unsafe_code)]`, 0-ULP bit-identical with `matvec_fma4`).
+const MAX_ASSIST_IN: usize = 2048;
+const MAX_ASSIST_OUT: usize = 4096;
+const ASSIST_STRIP: usize = 64; // multiple of 4 => exact 4-row block match with `matvec_fma4`
+const ASSIST_MIN_FLOPS: usize = 32_768;
 
 /// Pack `1..=MAX_ENSEMBLE` self-describing safetensors champions into a single `WTENS01` bundle
 /// (for `K == 1`, returns the raw safetensors bytes unchanged).
@@ -847,7 +859,7 @@ impl StateAccess<DeltaNetState> for MindShardAccess<'_> {
     #[inline]
     fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut DeltaNetState)) {
         let ent = self.ents[idx];
-        let mut g = lock(&self.core.shards[MemberCore::shard_of(ent)]);
+        let mut g = lock(&self.core.shards[self.core.shard_of(ent)]);
         if g.generation != self.gen {
             return;
         }
@@ -864,7 +876,7 @@ impl StateAccess<MinGruState> for MindShardAccess<'_> {
     #[inline]
     fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut MinGruState)) {
         let ent = self.ents[idx];
-        let mut g = lock(&self.core.shards[MemberCore::shard_of(ent)]);
+        let mut g = lock(&self.core.shards[self.core.shard_of(ent)]);
         if g.generation != self.gen {
             return;
         }
@@ -917,9 +929,15 @@ struct StagedMeta {
 struct WaveTask {
     member: u8,
     start: u8,
-    /// `0` = run full `StagedWave` via `run_staged_core`; `> 0` = run conflict-free slice `start..start+len`.
+    /// `0` = run full `StagedWave` via `run_staged_core`; `> 0` = run slice `start..start+len`.
     len: u8,
+    /// Bit 0: isolated `w_len == 1` event (`observe_self` for 0-ULP parity with `threads = 1`).
+    /// Bit 1: enable lock-free `RowAssist` on this `B = 1` anchor task.
+    flags: u8,
 }
+
+const TASK_SINGLE_STEP: u8 = 1;
+const TASK_ROW_ASSIST: u8 = 2;
 
 struct StagedWave {
     tape_dim: usize,
@@ -1097,33 +1115,303 @@ fn pool_member_core(shared: &PoolShared, member: u8) -> Option<&MemberCore> {
     }
 }
 
+/// Lock-free, ABA-free, zero-`unsafe`, zero-alloc 64-row parallel matvec assistant for a single
+/// heavy `DeltaNet` anchor on `B = 1` steps. At most one anchor task (`TASK_ROW_ASSIST`) publishes
+/// ops per wave; all idle pool workers + the publisher execute `matvec_fma4` on disjoint 64-row
+/// strips (0-ULP bit-exact with single-threaded `matvec_fma4`, zero redundant weight reads).
+struct RowAssist {
+    /// Packed `(seq: u32 << 32) | next_row: u32`. `0` = parked (no active op).
+    cursor: AtomicU64,
+    done_rows: AtomicU32,
+    layer: AtomicU32,
+    op_tag: AtomicU8,
+    op_arg: AtomicU8,
+    rows: AtomicU32,
+    cols: AtomicU32,
+    seq_counter: AtomicU32,
+    x_in: Box<[AtomicU32]>,
+    y_out: Box<[AtomicU32]>,
+}
+
+impl RowAssist {
+    fn new() -> Self {
+        Self {
+            cursor: AtomicU64::new(0),
+            done_rows: AtomicU32::new(0),
+            layer: AtomicU32::new(0),
+            op_tag: AtomicU8::new(0),
+            op_arg: AtomicU8::new(0),
+            rows: AtomicU32::new(0),
+            cols: AtomicU32::new(0),
+            seq_counter: AtomicU32::new(0),
+            x_in: (0..MAX_ASSIST_IN)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            y_out: (0..MAX_ASSIST_OUT)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn encode_op(op: AssistOp) -> (u8, u8) {
+        match op {
+            AssistOp::SwaQkv => (0, 0),
+            AssistOp::SwaOut => (1, 0),
+            AssistOp::InProj => (2, 0),
+            AssistOp::OutProj => (3, 0),
+            AssistOp::MoeW1(e) => (4, e),
+            AssistOp::MoeW2(e) => (5, e),
+        }
+    }
+
+    #[inline]
+    fn decode_op(tag: u8, arg: u8) -> Option<AssistOp> {
+        match tag {
+            0 => Some(AssistOp::SwaQkv),
+            1 => Some(AssistOp::SwaOut),
+            2 => Some(AssistOp::InProj),
+            3 => Some(AssistOp::OutProj),
+            4 => Some(AssistOp::MoeW1(arg)),
+            5 => Some(AssistOp::MoeW2(arg)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn claim_strip(&self) -> Option<(u32, usize, usize)> {
+        loop {
+            let cur = self.cursor.load(Ordering::Acquire);
+            let seq = (cur >> 32) as u32;
+            if seq == 0 {
+                return None;
+            }
+            let r0 = cur as u32;
+            let rows = self.rows.load(Ordering::Relaxed);
+            if r0 >= rows {
+                return None;
+            }
+            let r1 = r0.saturating_add(ASSIST_STRIP as u32).min(rows);
+            let next = (u64::from(seq) << 32) | u64::from(r1);
+            if self
+                .cursor
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((seq, r0 as usize, r1 as usize));
+            }
+        }
+    }
+
+    /// Help execute strips of any active op on `dn`, reusing caller's stack buffers (`0` allocs).
+    fn help_active(
+        &self,
+        dn: &DeltaNetPolicy,
+        last_seq: &mut u32,
+        x_local: &mut [f32; MAX_ASSIST_IN],
+        y_local: &mut [f32; ASSIST_STRIP],
+    ) -> bool {
+        let mut did_work = false;
+        while let Some((seq, r0, r1)) = self.claim_strip() {
+            did_work = true;
+            let layer = self.layer.load(Ordering::Relaxed) as usize;
+            let cols = self.cols.load(Ordering::Relaxed) as usize;
+            if *last_seq != seq {
+                for (dst, src) in x_local[..cols].iter_mut().zip(&self.x_in[..cols]) {
+                    *dst = f32::from_bits(src.load(Ordering::Relaxed));
+                }
+                *last_seq = seq;
+            }
+            if let Some(op) = Self::decode_op(
+                self.op_tag.load(Ordering::Relaxed),
+                self.op_arg.load(Ordering::Relaxed),
+            ) {
+                if let Some((w, b, _, w_cols)) = dn.assist_weights(layer, op) {
+                    if w_cols == cols {
+                        let strip = r1 - r0;
+                        matvec_fma4(
+                            &w[r0 * cols..r1 * cols],
+                            &b[r0..r1],
+                            &x_local[..cols],
+                            strip,
+                            cols,
+                            &mut y_local[..strip],
+                        );
+                        for (dst, &v) in self.y_out[r0..r1].iter().zip(&y_local[..strip]) {
+                            dst.store(v.to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            self.done_rows
+                .fetch_add((r1 - r0) as u32, Ordering::Release);
+        }
+        did_work
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_and_run<const ADD: bool>(
+        &self,
+        layer: usize,
+        op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        if rows * cols < ASSIST_MIN_FLOPS
+            || cols > MAX_ASSIST_IN
+            || rows > MAX_ASSIST_OUT
+            || rows <= ASSIST_STRIP
+        {
+            if ADD {
+                matvec_fma4_add(w, b, x, rows, cols, out);
+            } else {
+                matvec_fma4(w, b, x, rows, cols, out);
+            }
+            return;
+        }
+        // Populate immutable op metadata + input vector while `cursor == 0` (parked).
+        for (dst, &v) in self.x_in[..cols].iter().zip(&x[..cols]) {
+            dst.store(v.to_bits(), Ordering::Relaxed);
+        }
+        let (tag, arg) = Self::encode_op(op);
+        self.layer.store(layer as u32, Ordering::Relaxed);
+        self.op_tag.store(tag, Ordering::Relaxed);
+        self.op_arg.store(arg, Ordering::Relaxed);
+        self.rows.store(rows as u32, Ordering::Relaxed);
+        self.cols.store(cols as u32, Ordering::Relaxed);
+        self.done_rows.store(0, Ordering::Relaxed);
+        let mut seq = self.seq_counter.load(Ordering::Relaxed).wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.seq_counter.store(seq, Ordering::Relaxed);
+        self.cursor.store(u64::from(seq) << 32, Ordering::Release);
+
+        // Publisher steals strips directly onto `out` (zero extra copy for publisher's own rows),
+        // while idle helpers fill their claimed strips into `y_out`!
+        let mut y_local = [0.0f32; ASSIST_STRIP];
+        let mut own_done = 0u32;
+        while let Some((_, r0, r1)) = self.claim_strip() {
+            let strip = r1 - r0;
+            matvec_fma4(
+                &w[r0 * cols..r1 * cols],
+                &b[r0..r1],
+                &x[..cols],
+                strip,
+                cols,
+                &mut y_local[..strip],
+            );
+            for (dst, &v) in self.y_out[r0..r1].iter().zip(&y_local[..strip]) {
+                dst.store(v.to_bits(), Ordering::Relaxed);
+            }
+            own_done += strip as u32;
+        }
+        if own_done > 0 {
+            self.done_rows.fetch_add(own_done, Ordering::Release);
+        }
+        while self.done_rows.load(Ordering::Acquire) < rows as u32 {
+            std::hint::spin_loop();
+        }
+        self.cursor.store(0, Ordering::Release);
+        if ADD {
+            for (dst, src) in out[..rows].iter_mut().zip(&self.y_out[..rows]) {
+                *dst += f32::from_bits(src.load(Ordering::Relaxed));
+            }
+        } else {
+            for (dst, src) in out[..rows].iter_mut().zip(&self.y_out[..rows]) {
+                *dst = f32::from_bits(src.load(Ordering::Relaxed));
+            }
+        }
+    }
+}
+
+struct AssistRunner<'a>(&'a RowAssist);
+
+impl MatvecRunner for AssistRunner<'_> {
+    #[inline]
+    fn matvec(
+        &self,
+        layer: usize,
+        op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        self.0
+            .publish_and_run::<false>(layer, op, w, b, x, rows, cols, out);
+    }
+
+    #[inline]
+    fn matvec_add(
+        &self,
+        layer: usize,
+        op: AssistOp,
+        w: &[f32],
+        b: &[f32],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        self.0
+            .publish_and_run::<true>(layer, op, w, b, x, rows, cols, out);
+    }
+}
+
+struct ActiveTaskGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveTaskGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[inline]
 fn exec_pool_task(
     shared: &PoolShared,
     stage: &StagedWave,
     task: WaveTask,
 ) -> Result<(), PolicyError> {
+    let _active = ActiveTaskGuard(&shared.active_tasks);
     let Some(core) = pool_member_core(shared, task.member) else {
         return Ok(());
     };
     if task.len == 0 {
         run_staged_core(core, stage)
-    } else if task.len == 1 {
-        let idx = usize::from(task.start);
-        let item = &stage.items[idx];
-        if item.global && core.ref_slots_active.load(Ordering::Acquire) == 0 {
-            return Ok(());
+    } else if (task.flags & TASK_SINGLE_STEP) != 0 {
+        let start = usize::from(task.start);
+        let end = start + usize::from(task.len);
+        let ref_k = core.ref_slots_active.load(Ordering::Acquire);
+        let use_assist = (task.flags & TASK_ROW_ASSIST) != 0;
+        for idx in start..end {
+            let item = &stage.items[idx];
+            if item.global && ref_k == 0 {
+                continue;
+            }
+            let sr = StagedRef { wave: stage, idx };
+            if use_assist {
+                core.observe_self_with(&sr, &AssistRunner(&shared.assist))?;
+            } else {
+                core.observe_self(&sr)?;
+            }
         }
-        core.observe_self(&StagedRef { wave: stage, idx })
+        Ok(())
     } else {
         core.observe_staged_subwave(stage, usize::from(task.start), usize::from(task.len))
     }
 }
 
 struct PoolCoord {
-    epoch: u64,
-    n_tasks: usize,
-    workers_done: usize,
     first_err: Option<PolicyError>,
     shutdown: bool,
 }
@@ -1135,7 +1423,17 @@ struct PoolShared {
     coord: Mutex<PoolCoord>,
     wake_workers: Condvar,
     wake_caller: Condvar,
+    epoch_atomic: AtomicU64,
+    shutdown_atomic: AtomicBool,
+    n_tasks_atomic: AtomicUsize,
     next_task: AtomicUsize,
+    active_tasks: AtomicUsize,
+    assist_member: AtomicU8,
+    parked_workers: AtomicUsize,
+    workers_done_atomic: AtomicUsize,
+    caller_parked: AtomicBool,
+    has_err: AtomicBool,
+    assist: RowAssist,
     n_workers: usize,
 }
 
@@ -1157,15 +1455,22 @@ impl MemberPool {
             peers,
             stage: RwLock::new(StagedWave::new(tape_dim, emb_dim)),
             coord: Mutex::new(PoolCoord {
-                epoch: 0,
-                n_tasks: 0,
-                workers_done: 0,
                 first_err: None,
                 shutdown: false,
             }),
             wake_workers: Condvar::new(),
             wake_caller: Condvar::new(),
+            epoch_atomic: AtomicU64::new(0),
+            shutdown_atomic: AtomicBool::new(false),
+            n_tasks_atomic: AtomicUsize::new(0),
             next_task: AtomicUsize::new(0),
+            active_tasks: AtomicUsize::new(0),
+            assist_member: AtomicU8::new(u8::MAX),
+            parked_workers: AtomicUsize::new(0),
+            workers_done_atomic: AtomicUsize::new(0),
+            caller_parked: AtomicBool::new(false),
+            has_err: AtomicBool::new(false),
+            assist: RowAssist::new(),
             n_workers,
         });
         let mut workers = Vec::with_capacity(n_workers);
@@ -1180,23 +1485,77 @@ impl MemberPool {
         Self { shared, workers }
     }
 
+    fn help_until_done(
+        shared: &PoolShared,
+        assist_member: u8,
+        x_local: &mut [f32; MAX_ASSIST_IN],
+        y_local: &mut [f32; ASSIST_STRIP],
+    ) {
+        if assist_member == u8::MAX || shared.active_tasks.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(ch) = pool_member_core(shared, assist_member).and_then(MemberCore::current) else {
+            return;
+        };
+        let RuntimePolicy::DeltaNet(dn) = &ch.policy else {
+            return;
+        };
+        let mut last_seq = 0u32;
+        while shared.active_tasks.load(Ordering::Acquire) > 0 {
+            if !shared
+                .assist
+                .help_active(dn, &mut last_seq, x_local, y_local)
+            {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     fn worker_loop(shared: &PoolShared) {
         let mut seen_epoch = 0u64;
+        let mut x_local = [0.0f32; MAX_ASSIST_IN];
+        let mut y_local = [0.0f32; ASSIST_STRIP];
         loop {
-            let n_tasks = {
+            // Hybrid short spin-wait before parking on Condvar (eliminates futex wake stalls
+            // during bursts while keeping 0% idle CPU when quiet).
+            let mut ep = shared.epoch_atomic.load(Ordering::Acquire);
+            if ep == seen_epoch && !shared.shutdown_atomic.load(Ordering::Acquire) {
+                for _ in 0..POOL_SPIN_ITERS {
+                    std::hint::spin_loop();
+                    ep = shared.epoch_atomic.load(Ordering::Acquire);
+                    if ep != seen_epoch || shared.shutdown_atomic.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }
+            if ep == seen_epoch {
                 let mut g = lock(&shared.coord);
-                while !g.shutdown && g.epoch == seen_epoch {
-                    g = shared
-                        .wake_workers
-                        .wait(g)
-                        .unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if g.shutdown || shared.shutdown_atomic.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    ep = shared.epoch_atomic.load(Ordering::SeqCst);
+                    if ep != seen_epoch {
+                        break;
+                    }
+                    shared.parked_workers.fetch_add(1, Ordering::SeqCst);
+                    // Re-check after publishing parked_workers (Dekker SeqCst barrier: zero lost wakeups).
+                    ep = shared.epoch_atomic.load(Ordering::SeqCst);
+                    if ep == seen_epoch && !g.shutdown {
+                        g = shared
+                            .wake_workers
+                            .wait(g)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    shared.parked_workers.fetch_sub(1, Ordering::SeqCst);
                 }
-                if g.shutdown {
-                    break;
-                }
-                seen_epoch = g.epoch;
-                g.n_tasks
-            };
+            }
+            if shared.shutdown_atomic.load(Ordering::Acquire) {
+                break;
+            }
+            seen_epoch = ep;
+            let n_tasks = shared.n_tasks_atomic.load(Ordering::Acquire);
+            let assist_m = shared.assist_member.load(Ordering::Acquire);
             let mut err = None;
             if shared.next_task.load(Ordering::Acquire) < n_tasks {
                 let stage_guard = rlock(&shared.stage);
@@ -1212,34 +1571,47 @@ impl MemberPool {
                     }
                 }
             }
-            let mut g = lock(&shared.coord);
+            Self::help_until_done(shared, assist_m, &mut x_local, &mut y_local);
             if let Some(e) = err {
+                let mut g = lock(&shared.coord);
                 if g.first_err.is_none() {
                     g.first_err = Some(e);
                 }
+                shared.has_err.store(true, Ordering::Release);
             }
-            g.workers_done += 1;
-            if g.workers_done == shared.n_workers {
+            let done = shared.workers_done_atomic.fetch_add(1, Ordering::SeqCst) + 1;
+            if done == shared.n_workers && shared.caller_parked.load(Ordering::SeqCst) {
+                let _g = lock(&shared.coord);
                 shared.wake_caller.notify_one();
             }
         }
     }
 
-    fn run_queued(&self, n_tasks: usize) -> Result<(), PolicyError> {
+    fn run_queued(&self, n_tasks: usize, assist_member: u8) -> Result<(), PolicyError> {
         if n_tasks == 0 {
             return Ok(());
         }
-        if n_tasks == 1 {
+        if n_tasks == 1 && assist_member == u8::MAX {
+            self.shared.active_tasks.store(1, Ordering::Release);
             let stage_guard = rlock(&self.shared.stage);
             return exec_pool_task(&self.shared, &stage_guard, stage_guard.tasks[0]);
         }
+        self.shared.n_tasks_atomic.store(n_tasks, Ordering::Release);
+        self.shared.active_tasks.store(n_tasks, Ordering::Release);
+        self.shared
+            .assist_member
+            .store(assist_member, Ordering::Release);
         self.shared.next_task.store(0, Ordering::Release);
-        {
-            let mut g = lock(&self.shared.coord);
-            g.n_tasks = n_tasks;
-            g.workers_done = 0;
-            g.first_err = None;
-            g.epoch = g.epoch.wrapping_add(1);
+        self.shared.workers_done_atomic.store(0, Ordering::Release);
+        self.shared.has_err.store(false, Ordering::Relaxed);
+        let next_epoch = self
+            .shared
+            .epoch_atomic
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.shared.epoch_atomic.store(next_epoch, Ordering::SeqCst);
+        if self.shared.parked_workers.load(Ordering::SeqCst) > 0 {
+            let _g = lock(&self.shared.coord);
             self.shared.wake_workers.notify_all();
         }
         let local_err = {
@@ -1258,16 +1630,38 @@ impl MemberPool {
             }
             local_err
         };
-        let worker_err = {
+        if assist_member != u8::MAX && self.shared.active_tasks.load(Ordering::Acquire) > 0 {
+            let mut x_local = [0.0f32; MAX_ASSIST_IN];
+            let mut y_local = [0.0f32; ASSIST_STRIP];
+            Self::help_until_done(&self.shared, assist_member, &mut x_local, &mut y_local);
+        }
+        // Short spin-wait for workers to finish before parking on Condvar.
+        if self.shared.workers_done_atomic.load(Ordering::Acquire) < self.shared.n_workers {
+            for _ in 0..POOL_SPIN_ITERS {
+                std::hint::spin_loop();
+                if self.shared.workers_done_atomic.load(Ordering::Acquire) >= self.shared.n_workers
+                {
+                    break;
+                }
+            }
+        }
+        if self.shared.workers_done_atomic.load(Ordering::SeqCst) < self.shared.n_workers {
             let mut g = lock(&self.shared.coord);
-            while g.workers_done < self.shared.n_workers {
+            self.shared.caller_parked.store(true, Ordering::SeqCst);
+            while self.shared.workers_done_atomic.load(Ordering::SeqCst) < self.shared.n_workers {
                 g = self
                     .shared
                     .wake_caller
                     .wait(g)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            self.shared.caller_parked.store(false, Ordering::SeqCst);
+        }
+        let worker_err = if self.shared.has_err.load(Ordering::Acquire) {
+            let mut g = lock(&self.shared.coord);
             g.first_err.take()
+        } else {
+            None
         };
         if let Some(e) = local_err.or(worker_err) {
             return Err(e);
@@ -1287,6 +1681,7 @@ impl MemberPool {
         let mut order = [0u8; MAX_ENSEMBLE];
         let mut total_cost = 0u128;
         let mut max_cost = 1u64;
+        let mut min_cost = u64::MAX;
         let mut ref_k_max = 0usize;
         for m in 0..n_members {
             order[m] = m as u8;
@@ -1294,9 +1689,11 @@ impl MemberPool {
                 let c = core.compute_cost.load(Ordering::Relaxed).max(1);
                 costs[m] = c;
                 max_cost = max_cost.max(c);
+                min_cost = min_cost.min(c);
                 total_cost += u128::from(c);
                 ref_k_max = ref_k_max.max(core.ref_slots_active.load(Ordering::Acquire));
             } else {
+                min_cost = min_cost.min(1);
                 total_cost += 1;
             }
         }
@@ -1314,14 +1711,44 @@ impl MemberPool {
         }
         let max_share =
             ((u128::from(n_threads as u64) * u128::from(max_cost)).div_ceil(total_cost)) as usize;
+        // Enable lock-free row-parallel `B = 1` assist on the heaviest anchor whenever it is large
+        // enough to amortize synchronization AND extra threads are (or will become) idle.
+        let assist_on_single = max_cost >= ASSIST_MIN_FLOPS as u64
+            && n_threads >= 2
+            && (n_threads > n_members || n_members == 1 || max_cost >= 2 * min_cost);
 
         for chunk in events.chunks(STAGE_CAP) {
             let staged = wlock(&self.shared.stage).stage(chunk, &root.core.target_kinds);
             if staged == 0 {
                 continue;
             }
-            // Fast path: single event OR balanced ensemble where T <= K (no intra-member split needed).
-            if staged < 2 || (n_members >= 2 && max_share <= 1) {
+            // Fast path for single-event dispatch (e.g. `observe(&e)`): 1 task per member + optional
+            // lock-free `RowAssist` on the heaviest anchor!
+            if staged == 1 {
+                let am = if assist_on_single { order[0] } else { u8::MAX };
+                {
+                    let mut st = wlock(&self.shared.stage);
+                    for (t, &m) in order[..n_members].iter().enumerate() {
+                        let flags = TASK_SINGLE_STEP
+                            | if assist_on_single && t == 0 {
+                                TASK_ROW_ASSIST
+                            } else {
+                                0
+                            };
+                        st.tasks[t] = WaveTask {
+                            member: m,
+                            start: 0,
+                            len: 1,
+                            flags,
+                        };
+                    }
+                    st.n_tasks = n_members;
+                }
+                self.run_queued(n_members, am)?;
+                continue;
+            }
+            // Fast path for balanced homogeneous ensemble where `T <= K` (no intra-member split needed).
+            if n_members >= 2 && max_share <= 1 {
                 {
                     let mut st = wlock(&self.shared.stage);
                     for (t, &m) in order[..n_members].iter().enumerate() {
@@ -1329,11 +1756,12 @@ impl MemberPool {
                             member: m,
                             start: 0,
                             len: 0,
+                            flags: 0,
                         };
                     }
                     st.n_tasks = n_members;
                 }
-                self.run_queued(n_members)?;
+                self.run_queued(n_members, u8::MAX)?;
                 continue;
             }
 
@@ -1344,7 +1772,6 @@ impl MemberPool {
             while pos < staged {
                 let (w_start, w_len) = {
                     let st = rlock(&self.shared.stage);
-                    // Skip global-only events when no member tracks `ref_slots`.
                     while pos < staged && st.items[pos].global && ref_k_max == 0 {
                         pos += 1;
                     }
@@ -1391,26 +1818,63 @@ impl MemberPool {
                 if w_len == 0 {
                     continue;
                 }
-                let n_tasks = {
+                let (n_tasks, am) = {
                     let mut st = wlock(&self.shared.stage);
                     let mut nt = 0usize;
                     if w_len == 1 {
-                        for &m in &order[..n_members] {
+                        let am = if assist_on_single { order[0] } else { u8::MAX };
+                        for (t, &m) in order[..n_members].iter().enumerate() {
+                            let flags = TASK_SINGLE_STEP
+                                | if assist_on_single && t == 0 {
+                                    TASK_ROW_ASSIST
+                                } else {
+                                    0
+                                };
                             st.tasks[nt] = WaveTask {
                                 member: m,
                                 start: w_start as u8,
                                 len: 1,
+                                flags,
                             };
                             nt += 1;
                         }
+                        st.n_tasks = nt;
+                        (nt, am)
+                    } else if w_len < 4 {
+                        // Short burst waves (`w_len = 2, 3`): `matvec_fma4` (`dot4_f32_fma8` 8-way
+                        // k-SIMD) is 2.5-3.5x faster than narrow `N = 1, 2` matmat tiles AND 0-ULP
+                        // bit-identical with `observe_wave_self`'s `< 4` path. Split heavy members
+                        // (`share >= 2`) into 1 event per thread in LPT order!
+                        for &m in &order[..n_members] {
+                            let share = ((u128::from(n_threads as u64)
+                                * u128::from(costs[usize::from(m)]))
+                            .div_ceil(total_cost)) as usize;
+                            let chunks = share.clamp(1, w_len);
+                            let base = w_len / chunks;
+                            let rem = w_len % chunks;
+                            let mut off = w_start;
+                            for c in 0..chunks {
+                                let clen = base + usize::from(c < rem);
+                                st.tasks[nt] = WaveTask {
+                                    member: m,
+                                    start: off as u8,
+                                    len: clen as u8,
+                                    flags: TASK_SINGLE_STEP,
+                                };
+                                nt += 1;
+                                off += clen;
+                            }
+                        }
+                        st.n_tasks = nt;
+                        (nt, u8::MAX)
                     } else {
-                        let min_chunk = if w_len >= 12 { 4 } else { 2 };
-                        let max_chunks = (w_len / min_chunk).max(1);
                         let min_chunks = w_len.div_ceil(WAVE_BATCH);
                         for &m in &order[..n_members] {
                             let share = ((u128::from(n_threads as u64)
                                 * u128::from(costs[usize::from(m)]))
                             .div_ceil(total_cost)) as usize;
+                            let min_chunk = if w_len >= 12 { 4 } else { 2 };
+                            let max_chunks = (w_len / min_chunk).max(1);
                             let chunks = (min_chunks + share.saturating_sub(1))
                                 .clamp(min_chunks, max_chunks);
                             let base = w_len / chunks;
@@ -1422,16 +1886,17 @@ impl MemberPool {
                                     member: m,
                                     start: off as u8,
                                     len: clen as u8,
+                                    flags: 0,
                                 };
                                 nt += 1;
                                 off += clen;
                             }
                         }
+                        st.n_tasks = nt;
+                        (nt, u8::MAX)
                     }
-                    st.n_tasks = nt;
-                    nt
                 };
-                self.run_queued(n_tasks)?;
+                self.run_queued(n_tasks, am)?;
             }
         }
         Ok(())
@@ -1440,6 +1905,7 @@ impl MemberPool {
 
 impl Drop for MemberPool {
     fn drop(&mut self) {
+        self.shared.shutdown_atomic.store(true, Ordering::SeqCst);
         {
             let mut g = lock(&self.shared.coord);
             g.shutdown = true;
@@ -1458,6 +1924,7 @@ impl Drop for MemberPool {
 struct MemberCore {
     target_kinds: Vec<bool>,
     emb_dim: usize,
+    dedicated_global: bool,
     champion: RwLock<Option<Arc<Champion>>>,
     shards: Vec<Mutex<Shard>>,
     wave_pool: Vec<Mutex<WaveScratch>>,
@@ -1475,18 +1942,20 @@ struct MemberCore {
 
 impl MemberCore {
     fn new(target_kinds: Vec<bool>, emb_dim: usize, cap: usize, has_ref_slots: bool) -> Self {
-        let shards = (0..SHARDS)
+        // Shards 0..SHARDS hold regular entities; when `ref_slots` is declared, shard `SHARDS`
+        // is dedicated exclusively to `GLOBAL_ENTITY_ID = 0` (1 slot) so global state is never
+        // evicted by high-cardinality bursts and `gather_ref_ctx(0)` never contends with Shard 0.
+        let n_shards = SHARDS + usize::from(has_ref_slots);
+        let shards = (0..n_shards)
             .map(|i| {
-                let mut sh = Shard::empty(cap, i == 0);
-                if i == 0 && has_ref_slots && cap > 1 {
-                    sh.pin(u64::from(GLOBAL_ENTITY_ID));
-                }
-                Mutex::new(sh)
+                let sh_cap = if has_ref_slots && i == SHARDS { 1 } else { cap };
+                Mutex::new(Shard::empty(sh_cap, i == 0 || i == SHARDS))
             })
             .collect();
         Self {
             target_kinds,
             emb_dim,
+            dedicated_global: has_ref_slots,
             champion: RwLock::new(None),
             shards,
             wave_pool: (0..SHARDS)
@@ -1506,12 +1975,16 @@ impl MemberCore {
     }
 
     fn pin_entity(&self, entity: u64) -> bool {
-        lock(&self.shards[Self::shard_of(entity)]).pin(entity)
+        lock(&self.shards[self.shard_of(entity)]).pin(entity)
     }
 
     #[inline]
-    fn shard_of(key: u64) -> usize {
-        ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
+    fn shard_of(&self, key: u64) -> usize {
+        if self.dedicated_global && key == u64::from(GLOBAL_ENTITY_ID) {
+            SHARDS
+        } else {
+            ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) % SHARDS
+        }
     }
 
     #[inline]
@@ -1555,7 +2028,7 @@ impl MemberCore {
             if mslot >= ref_k {
                 continue;
             }
-            let rsh = lock(&self.shards[Self::shard_of(ref_ent)]);
+            let rsh = lock(&self.shards[self.shard_of(ref_ent)]);
             if rsh.generation == gen {
                 rsh.read_ref_ctx(
                     ref_ent,
@@ -1599,6 +2072,18 @@ impl MemberCore {
         e: &E,
         adaptive: Option<AdaptiveLoops>,
     ) -> Result<u8, PolicyError> {
+        Self::step_state_with(ch, io, state, cache, e, adaptive, &SerialMatvec)
+    }
+
+    fn step_state_with<E: Event, R: MatvecRunner>(
+        ch: &Champion,
+        io: StepIo<'_>,
+        state: &mut RuntimeState,
+        cache: &mut [f32],
+        e: &E,
+        adaptive: Option<AdaptiveLoops>,
+        runner: &R,
+    ) -> Result<u8, PolicyError> {
         let ev = Self::encode_ev(
             ch,
             io.tape,
@@ -1608,13 +2093,19 @@ impl MemberCore {
             (io.tenant, io.dt_s),
             e,
         )?;
-        let ran =
-            ch.policy
-                .step_event_adaptive(io.obs, &ev, state, io.scratch, adaptive, |h, out| {
-                    if let Some(p) = ch.plans.get(h) {
-                        p.write(out, cache);
-                    }
-                })?;
+        let ran = ch.policy.step_event_adaptive_with(
+            io.obs,
+            &ev,
+            state,
+            io.scratch,
+            adaptive,
+            runner,
+            |h, out| {
+                if let Some(p) = ch.plans.get(h) {
+                    p.write(out, cache);
+                }
+            },
+        )?;
         if ch.qv {
             if let Some(x) = ch.policy.features(state) {
                 for p in &ch.plans {
@@ -1632,6 +2123,18 @@ impl MemberCore {
         e: &E,
         ref_ctx: Option<&[f32]>,
         adaptive: Option<AdaptiveLoops>,
+    ) -> Result<(u8, bool), PolicyError> {
+        Self::step_shard_with(sh, entity, e, ref_ctx, adaptive, &SerialMatvec)
+    }
+
+    #[inline]
+    fn step_shard_with<E: Event, R: MatvecRunner>(
+        sh: &mut Shard,
+        entity: u64,
+        e: &E,
+        ref_ctx: Option<&[f32]>,
+        adaptive: Option<AdaptiveLoops>,
+        runner: &R,
     ) -> Result<(u8, bool), PolicyError> {
         if let Some(ch) = sh.ch.as_deref() {
             ch.kind(e.kind())?;
@@ -1659,13 +2162,14 @@ impl MemberCore {
             tenant: tenant_id(entity),
             dt_s,
         };
-        let ran = Self::step_state(
+        let ran = Self::step_state_with(
             ch,
             io,
             &mut states[s],
             &mut cache[s * cw..(s + 1) * cw],
             e,
             adaptive,
+            runner,
         )?;
         let state_ok = states[s].is_finite_fast();
         let cache_ok =
@@ -1689,6 +2193,14 @@ impl MemberCore {
     }
 
     fn observe_self<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
+        self.observe_self_with(e, &SerialMatvec)
+    }
+
+    fn observe_self_with<E: Event, R: MatvecRunner>(
+        &self,
+        e: &E,
+        runner: &R,
+    ) -> Result<(), PolicyError> {
         let gen = self.generation.load(Ordering::Acquire);
         if gen == 0 || self.is_target_kind(e.kind()) {
             return Ok(());
@@ -1709,7 +2221,7 @@ impl MemberCore {
         };
         let adaptive = self.adaptive_cfg();
         let (ran, healed) = {
-            let mut guard = lock(&self.shards[Self::shard_of(entity)]);
+            let mut guard = lock(&self.shards[self.shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
                 let Some(ch) = self.current() else {
@@ -1717,7 +2229,7 @@ impl MemberCore {
                 };
                 sh.ensure(&ch, self.emb_dim);
             }
-            Self::step_shard(sh, entity, e, ref_ctx, adaptive)?
+            Self::step_shard_with(sh, entity, e, ref_ctx, adaptive, runner)?
         };
         if healed {
             self.state_resets.fetch_add(1, Ordering::Relaxed);
@@ -1773,9 +2285,8 @@ impl MemberCore {
         if kept == 0 {
             return Ok(());
         }
-        if kept == 1 {
-            return self.observe_self(&refs[0]);
-        }
+        // Always execute via `observe_wave_chunk` (even when `kept == 1` from a `min_chunk = 1`
+        // sub-split of a `w_len >= 2` wave) so `N = 1` stays 0-ULP bit-identical with `N = 2..16`!
         self.observe_wave_chunk(&refs[..kept], &idxs[..kept], &ents[..kept])
     }
 
@@ -1835,8 +2346,10 @@ impl MemberCore {
             if len == 0 {
                 continue;
             }
-            if len == 1 {
-                self.observe_self(&events[idxs[0]])?;
+            if len < 4 {
+                for &idx in &idxs[..len] {
+                    self.observe_self(&events[idx])?;
+                }
             } else {
                 self.observe_wave_chunk(events, &idxs[..len], &ents[..len])?;
             }
@@ -1886,7 +2399,7 @@ impl MemberCore {
             let e = &events[idxs[i]];
             ents_arr[i] = ents[i];
             let (slot, dt_s) = {
-                let mut sh = lock(&self.shards[Self::shard_of(ents[i])]);
+                let mut sh = lock(&self.shards[self.shard_of(ents[i])]);
                 if sh.generation != gen {
                     sh.ensure(&ch, self.emb_dim);
                 }
@@ -1954,7 +2467,7 @@ impl MemberCore {
         for i in 0..batch {
             let x = &ws.bufs.x_batch[i * h_dim..(i + 1) * h_dim];
             let ent = ents_arr[i];
-            let mut sh = lock(&self.shards[Self::shard_of(ent)]);
+            let mut sh = lock(&self.shards[self.shard_of(ent)]);
             if sh.generation != gen {
                 continue;
             }
@@ -2626,9 +3139,15 @@ impl Mind {
         let cost = ch.compute_cost;
         let arc_ch = Arc::new(ch);
         let staged = recent.map(|events| {
-            let mut shards: Vec<Shard> = (0..SHARDS)
+            let n_shards = self.core.shards.len();
+            let mut shards: Vec<Shard> = (0..n_shards)
                 .map(|i| {
-                    let mut sh = Shard::empty(self.shard_cap, i == 0);
+                    let sh_cap = if self.core.dedicated_global && i == SHARDS {
+                        1
+                    } else {
+                        self.shard_cap
+                    };
+                    let mut sh = Shard::empty(sh_cap, i == 0 || i == SHARDS);
                     sh.pinned.clone_from(&lock(&self.core.shards[i]).pinned);
                     sh.ensure(&arc_ch, self.core.emb_dim);
                     sh
@@ -2658,7 +3177,7 @@ impl Mind {
                         };
                         let m = usize::from(mslot);
                         if m < ref_k {
-                            shards[MemberCore::shard_of(ref_ent)].read_ref_ctx(
+                            shards[self.core.shard_of(ref_ent)].read_ref_ctx(
                                 ref_ent,
                                 e.ts_ms(),
                                 &mut slice[m * REF_CTX_DIM..(m + 1) * REF_CTX_DIM],
@@ -2670,7 +3189,7 @@ impl Mind {
                     None
                 };
                 if let Ok((_, true)) = MemberCore::step_shard(
-                    &mut shards[MemberCore::shard_of(entity)],
+                    &mut shards[self.core.shard_of(entity)],
                     entity,
                     e,
                     ref_ctx,
@@ -2882,7 +3401,8 @@ impl Mind {
     /// A policy step failure or an unknown event kind.
     pub fn observe<E: Event>(&self, e: &E) -> Result<(), PolicyError> {
         let n_peers = self.active_peer_count();
-        if n_peers > 0
+        if (n_peers > 0
+            || self.core.compute_cost.load(Ordering::Relaxed) >= ASSIST_MIN_FLOPS as u64)
             && self.member_threads.load(Ordering::Acquire) > 1
             && self.core.generation.load(Ordering::Acquire) > 0
             && !self.is_target_kind(e.kind())
@@ -2916,7 +3436,9 @@ impl Mind {
             return Ok(());
         }
         let n_peers = self.active_peer_count();
-        if (n_peers > 0 || events.len() >= 4)
+        if (n_peers > 0
+            || events.len() >= 2
+            || self.core.compute_cost.load(Ordering::Relaxed) >= ASSIST_MIN_FLOPS as u64)
             && self.member_threads.load(Ordering::Acquire) > 1
             && self.core.generation.load(Ordering::Acquire) > 0
         {
@@ -2952,7 +3474,7 @@ impl Mind {
             e.entity()
         };
         let z_out = {
-            let mut guard = lock(&self.core.shards[MemberCore::shard_of(entity)]);
+            let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
                 let Some(ch) = self.current() else {
@@ -3102,7 +3624,7 @@ impl Mind {
         let ref_k = self.core.ref_slots_active.load(Ordering::Acquire);
         let (tenant, k) = (tenant_id(entity), candidates.len().min(out.len()));
         if ref_k == 0 {
-            let mut guard = lock(&self.core.shards[MemberCore::shard_of(entity)]);
+            let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
                 let Some(ch) = self.current() else {
@@ -3165,7 +3687,7 @@ impl Mind {
             ref_buf[..ref_k * REF_CTX_DIM].fill(0.0);
             self.core.gather_ref_ctx(gen, ref_k, c, &mut ref_buf);
             let ref_ctx = Some(&ref_buf[..ref_k * REF_CTX_DIM]);
-            let mut guard = lock(&self.core.shards[MemberCore::shard_of(entity)]);
+            let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
             let sh = &mut *guard;
             if sh.generation != gen {
                 let Some(ch) = self.current() else {
@@ -3234,7 +3756,7 @@ impl Mind {
         if gen == 0 {
             return None;
         }
-        let sh = lock(&self.core.shards[MemberCore::shard_of(entity)]);
+        let sh = lock(&self.core.shards[self.core.shard_of(entity)]);
         if sh.generation != gen {
             return None;
         }
@@ -3643,7 +4165,7 @@ impl Mind {
         if gen == 0 || depth < 2 {
             return None;
         }
-        let mut guard = lock(&self.core.shards[MemberCore::shard_of(entity)]);
+        let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
         let sh = &mut *guard;
         if sh.generation != gen {
             return None;

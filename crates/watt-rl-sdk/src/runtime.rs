@@ -318,9 +318,27 @@ impl RuntimePolicy {
         state: &mut RuntimeState,
         adaptive: Option<AdaptiveLoops>,
     ) -> Result<u8, PolicyError> {
+        self.step_trunk_event_adaptive_with(
+            obs,
+            ev,
+            state,
+            adaptive,
+            &crate::deltanet::SerialMatvec,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn step_trunk_event_adaptive_with<R: crate::deltanet::MatvecRunner>(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+        adaptive: Option<AdaptiveLoops>,
+        runner: &R,
+    ) -> Result<u8, PolicyError> {
         let ran = match (self, state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                p.step_event(obs, ev, st);
+                p.step_event_with(obs, ev, st, runner);
                 1
             }
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
@@ -359,9 +377,34 @@ impl RuntimePolicy {
         state: &mut RuntimeState,
         scratch: &mut [f32],
         adaptive: Option<AdaptiveLoops>,
+        f: F,
+    ) -> Result<u8, PolicyError> {
+        self.step_event_adaptive_with(
+            obs,
+            ev,
+            state,
+            scratch,
+            adaptive,
+            &crate::deltanet::SerialMatvec,
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_event_adaptive_with<
+        R: crate::deltanet::MatvecRunner,
+        F: FnMut(usize, &[f32]),
+    >(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut RuntimeState,
+        scratch: &mut [f32],
+        adaptive: Option<AdaptiveLoops>,
+        runner: &R,
         mut f: F,
     ) -> Result<u8, PolicyError> {
-        let ran = self.step_trunk_event_adaptive(obs, ev, state, adaptive)?;
+        let ran = self.step_trunk_event_adaptive_with(obs, ev, state, adaptive, runner)?;
         let x = self
             .features(state)
             .expect("step_trunk_event validated state");
