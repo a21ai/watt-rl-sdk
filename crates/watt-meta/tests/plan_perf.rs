@@ -128,6 +128,9 @@ fn meta_model(rows: &[LedgerRow]) -> (watt::ProjectSpec, Vec<u8>) {
 /// (`attn_every == 0`) alongside `mingru` (stream hash unchanged).
 /// Then from 99e0aa49e02d5240 the sweep moved only because `plan_grid` adds the `Feature::Jepa`
 /// toggle arm (`jepa_weight = 0.1`, stream hash unchanged).
+/// Then from a0da59a0fc65235d the sweep moved only because `plan_with` adds the Born-Again
+/// Closed-Loop RL candidate (`distill_sim_of`: `distill_from + sim=true`) when both
+/// `simulator_available` and `teacher_checkpoint` are present (stream hash unchanged).
 #[test]
 fn a_planned_sweep_is_pinned() {
     let rows = scaled(2);
@@ -138,7 +141,7 @@ fn a_planned_sweep_is_pinned() {
     );
     assert_eq!(
         got,
-        (0xe040_b02a_bffb_5ef1, 0xa0da_59a0_fc65_235d),
+        (0xe040_b02a_bffb_5ef1, 0xad9b_4bfb_bc40_d263),
         "{got:x?}"
     );
 }

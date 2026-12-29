@@ -1115,6 +1115,12 @@ pub fn plan_with(
             tags.push(Some(Feature::Distill));
             fixed.push((candidates.len() - 1, s));
         }
+        if inputs.simulator_available {
+            let ba = distill_sim_of(&base, ckpt, available);
+            candidates.push(features_from_job(&ba, feats.n_records));
+            tags.push(None);
+            fixed.push((candidates.len() - 1, ba));
+        }
     }
     let mut entries: Vec<(TrainJobSpec, ConfigFeatures, Option<Feature>)> =
         Vec::with_capacity(candidates.len());
@@ -1659,6 +1665,22 @@ pub fn distill_ft_of(
         if let Some(ep) = c.epochs {
             c.epochs = Some((ep / 2).clamp(2, 8));
         }
+    }
+    canonicalise(&mut s, true, available);
+    s
+}
+
+/// Born-Again Closed-Loop RL candidate: distills from `teacher_checkpoint` (e.g. a Gen N
+/// `WTENS01` ensemble) and runs closed-loop simulator PPO (`sim = Some(true)`) in one job.
+#[must_use]
+pub fn distill_sim_of(
+    base: &TrainJobSpec,
+    teacher_checkpoint: &str,
+    available: Available,
+) -> TrainJobSpec {
+    let mut s = distill_of(base, teacher_checkpoint, available);
+    if let Some(c) = s.wt02.as_mut() {
+        c.sim = Some(true);
     }
     canonicalise(&mut s, true, available);
     s

@@ -1703,6 +1703,96 @@ mod plan {
     /// Without one no candidate has `sim` (an incumbent trained with `--sim` does not pass it
     /// on). A sim job packs and keeps its root; old `-sim` names read no feature.
     #[test]
+    fn born_again_closed_loop_rl_emitted_iff_sim_and_teacher() {
+        use crate::meta::{distill_sim_of, pack, Available};
+        let (d, inc, _) = watt_meta();
+        let ckpt = "r2://blobs/sha256/gen_n_wtens01";
+        let is_born_again = |p: &PlannedJob| {
+            let c = p.job.wt02.as_ref().unwrap();
+            c.distill_from.as_deref() == Some(ckpt) && c.sim == Some(true)
+        };
+
+        // 1. Both simulator_available && teacher_checkpoint => emits Born-Again distill+sim arm!
+        let both = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some(ckpt),
+                simulator_available: true,
+                ..PlanInputs::default()
+            },
+        );
+        let ba_arms: Vec<&PlannedJob> = both.iter().filter(|p| is_born_again(p)).collect();
+        assert_eq!(
+            ba_arms.len(),
+            1,
+            "expected exactly 1 Born-Again distill+sim candidate"
+        );
+        assert!(ba_arms[0].features.sim);
+        assert_eq!(ba_arms[0].features.distill, Some(true));
+        // Packs cleanly alongside a non-distill job.
+        let non_distill = both
+            .iter()
+            .find(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none())
+            .unwrap();
+        assert!(pack(&[non_distill, ba_arms[0]]).is_some());
+
+        // 2. simulator_available=false => zero sim or Born-Again candidates.
+        let no_sim = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: Some(ckpt),
+                simulator_available: false,
+                ..PlanInputs::default()
+            },
+        );
+        assert!(no_sim
+            .iter()
+            .all(|p| !p.features.sim && p.job.wt02.as_ref().unwrap().sim.is_none()));
+
+        // 3. teacher_checkpoint=None => zero distill or Born-Again candidates.
+        let no_teacher = plan_with(
+            &inc,
+            &[],
+            Some(&d),
+            PlanInputs {
+                teacher_checkpoint: None,
+                simulator_available: true,
+                ..PlanInputs::default()
+            },
+        );
+        assert!(no_teacher
+            .iter()
+            .all(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none()));
+
+        // 4. Unhealthy or semantically incompatible teacher suppresses Born-Again too.
+        for (compat, healthy) in [(Some(false), None), (None, Some(false))] {
+            let blocked = plan_with(
+                &inc,
+                &[],
+                Some(&d),
+                PlanInputs {
+                    teacher_checkpoint: Some(ckpt),
+                    simulator_available: true,
+                    teacher_semantics_compat: compat,
+                    teacher_healthy: healthy,
+                    ..PlanInputs::default()
+                },
+            );
+            assert!(blocked.iter().all(|p| !is_born_again(p)));
+        }
+
+        // 5. distill_sim_of strips sim when Available.simulator is false.
+        let stripped = distill_sim_of(&inc, ckpt, Available::default());
+        let w = stripped.wt02.as_ref().unwrap();
+        assert_eq!(w.distill_from.as_deref(), Some(ckpt));
+        assert_eq!(w.sim, None);
+    }
+
+    #[test]
     fn sim_on_and_off_are_both_planned_and_reachable() {
         let (d, inc, without) = watt_meta();
         let sim = |p: &PlannedJob| p.job.wt02.as_ref().unwrap().sim.is_some() || p.features.sim;
@@ -1724,12 +1814,28 @@ mod plan {
             kind: None,
             acts: Vec::new(),
         });
-        // A mingru base: the sim arm is the base with `--sim`, the off arm the base as it is.
+        // A mingru base with both simulator & teacher emits:
+        //  1) the standalone `--sim` arm (off-base with `sim=true`, no `distill_from`), and
+        //  2) the Born-Again Closed-Loop RL arm (`distill_from=Some(ckpt)` + `sim=true`).
         let planned = plan_with(&inc, &[], Some(&d), inputs);
         let arms: Vec<&PlannedJob> = planned.iter().filter(|p| sim(p)).collect();
-        assert_eq!(arms.len(), 1, "exactly one sim arm");
-        let arm = arms[0];
+        assert_eq!(
+            arms.len(),
+            2,
+            "standalone sim arm + Born-Again distill+sim arm"
+        );
+        let arm = arms
+            .iter()
+            .copied()
+            .find(|p| p.job.wt02.as_ref().unwrap().distill_from.is_none())
+            .expect("standalone sim arm");
         assert!(arm.features.sim);
+        let ba = arms
+            .iter()
+            .copied()
+            .find(|p| p.job.wt02.as_ref().unwrap().distill_from.as_deref() == Some(WATT_META_CKPT))
+            .expect("Born-Again distill+sim arm");
+        assert!(ba.features.sim && ba.features.distill == Some(true));
         let off = planned
             .iter()
             .find(|p| {
@@ -1743,6 +1849,10 @@ mod plan {
         assert!(
             !trains_as(&arm.job, &off.job),
             "sim trains a different model"
+        );
+        assert!(
+            !trains_as(&ba.job, &arm.job),
+            "Born-Again distill+sim differs from standalone sim"
         );
         assert!(arm.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
         assert!(!off.job.to_cli_args().unwrap().iter().any(|a| a == "--sim"));
