@@ -1,4 +1,4 @@
-//! Optional head extensions (`quantiles.*`, `q.*`, `v.*`, `temperature.*`, `jepa.dyn.*`).
+//! Optional head extensions (`quantiles.*`, `q.*`, `q_std.*`, `v.*`, `temperature.*`, `jepa.dyn.*`).
 
 use watt_train_schema::export as key;
 
@@ -96,6 +96,7 @@ pub struct HeadExt {
     pub temperature: Option<f32>,
     pub quantiles: Option<(Vec<f64>, Monotone)>,
     pub q: Option<DecisionHead>,
+    pub q_std: Option<DecisionHead>,
     pub v: Option<DecisionHead>,
     pub dyn_model: Option<JepaDynamics>,
 }
@@ -157,6 +158,9 @@ pub fn parse(
         }
         if t.contains_key(&key::q_weight(k)) {
             e.q = Some(linear(k, &format!("q.{k}"), width)?);
+        }
+        if t.contains_key(&key::q_std_weight(k)) {
+            e.q_std = Some(linear(k, &format!("q_std.{k}"), width)?);
         }
         if t.contains_key(&key::v_weight(k)) {
             e.v = Some(linear(k, &format!("v.{k}"), 1)?);

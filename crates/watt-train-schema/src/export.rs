@@ -12,6 +12,8 @@ head_keys!(
     actor_bias => "actor.{}.bias",
     q_weight => "q.{}.weight",
     q_bias => "q.{}.bias",
+    q_std_weight => "q_std.{}.weight",
+    q_std_bias => "q_std.{}.bias",
     v_weight => "v.{}.weight",
     v_bias => "v.{}.bias",
     temperature => "temperature.{}",
@@ -44,6 +46,8 @@ mod tests {
         assert_eq!(super::actor_weight(2), "actor.2.weight");
         assert_eq!(super::q_weight(1), "q.1.weight");
         assert_eq!(super::q_bias(1), "q.1.bias");
+        assert_eq!(super::q_std_weight(1), "q_std.1.weight");
+        assert_eq!(super::q_std_bias(1), "q_std.1.bias");
         assert_eq!(super::v_weight(1), "v.1.weight");
         assert_eq!(super::v_bias(1), "v.1.bias");
         assert_eq!(super::temperature(0), "temperature.0");

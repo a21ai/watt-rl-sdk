@@ -2167,3 +2167,302 @@ fn int8_wide_deltanet_and_mingru_q_parity_zero_alloc_and_bit_exact() {
         }
     }
 }
+
+#[test]
+fn q_std_epistemic_lcb_single_and_law_of_total_variance_ensemble() {
+    assert_installed();
+    let spec = test_spec();
+    let h = 8usize;
+    let sp = |z: f32| z.max(0.0) + (-z.abs()).exp().ln_1p();
+
+    let input = spec.input_schema();
+    let schema_esc = input.to_json().replace('\\', "\\\\").replace('"', "\\\"");
+    let build_st = |tensors: &[(String, Vec<usize>, Vec<f32>)]| -> Vec<u8> {
+        let hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"1\",\"hidden\":\"{h}\",\
+             \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"win,act\",\
+             \"head_kinds\":\"binary,discrete\",\"{}\":\"{schema_esc}\"",
+            key::INPUT_SCHEMA
+        );
+        encode_safetensors(hdr, tensors)
+    };
+
+    // Helper: build MinGRU champion with constant Q and optional constant q_std (via zero weights + bias).
+    let make_mingru =
+        |q_b: Option<[f32; 3]>, q_std_b: Option<[f32; 3]>, act_b: [f32; 3]| -> Vec<u8> {
+            let mut t = vec![
+                ("enc.weight".into(), vec![1, h], vec![0.1; h]),
+                ("enc.bias".into(), vec![h], vec![0.05; h]),
+                (
+                    "layers.0.mingru.weight".into(),
+                    vec![h, 3 * h],
+                    vec![0.02; 3 * h * h],
+                ),
+                ("layers.0.mingru.bias".into(), vec![3 * h], vec![0.0; 3 * h]),
+                (key::actor_weight(0), vec![h, 2], vec![0.1; 2 * h]),
+                (key::actor_bias(0), vec![2], vec![0.0, 0.2]),
+                (key::actor_weight(1), vec![h, 3], vec![0.0; 3 * h]),
+                (key::actor_bias(1), vec![3], act_b.to_vec()),
+            ];
+            if let Some(qb) = q_b {
+                t.push((key::q_weight(1), vec![h, 3], vec![0.0; 3 * h]));
+                t.push((key::q_bias(1), vec![3], qb.to_vec()));
+            }
+            if let Some(sb) = q_std_b {
+                t.push((key::q_std_weight(1), vec![h, 3], vec![0.0; 3 * h]));
+                t.push((key::q_std_bias(1), vec![3], sb.to_vec()));
+            }
+            build_st(&t)
+        };
+
+    // 1. Validation: q_std without q fails loud; q_std on non-act head fails loud.
+    let bad_no_q = make_mingru(None, Some([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+    assert!(Mind::new(&spec, &bad_no_q, 16)
+        .err()
+        .expect("q_std without q must fail")
+        .to_string()
+        .contains("q_std without q"));
+
+    let bad_non_act_t = vec![
+        ("enc.weight".into(), vec![1, h], vec![0.1; h]),
+        ("enc.bias".into(), vec![h], vec![0.05; h]),
+        (
+            "layers.0.mingru.weight".into(),
+            vec![h, 3 * h],
+            vec![0.02; 3 * h * h],
+        ),
+        ("layers.0.mingru.bias".into(), vec![3 * h], vec![0.0; 3 * h]),
+        (key::actor_weight(0), vec![h, 2], vec![0.1; 2 * h]),
+        (key::actor_bias(0), vec![2], vec![0.0, 0.2]),
+        (key::q_std_weight(0), vec![h, 2], vec![0.0; 2 * h]),
+        (key::q_std_bias(0), vec![2], vec![0.0, 0.0]),
+        (key::actor_weight(1), vec![h, 3], vec![0.0; 3 * h]),
+        (key::actor_bias(1), vec![3], vec![0.0, 0.0, 0.0]),
+    ];
+    let bad_non_act = build_st(&bad_non_act_t);
+    assert!(Mind::new(&spec, &bad_non_act, 16)
+        .err()
+        .expect("q_std on non-act head must fail")
+        .to_string()
+        .contains("q_std"));
+
+    // 2. Backwards compatibility: single model without q_std uses actor logits and returns q_std=None.
+    let plain_bytes = make_mingru(Some([0.2, 0.9, -0.1]), None, [3.0, 1.0, 0.0]);
+    let plain = Mind::new(&spec, &plain_bytes, 16)
+        .unwrap()
+        .with_ensemble_beta(2.0);
+    let act_p = plain.act("act").unwrap();
+    let ev = Row {
+        entity: 1,
+        ts_ms: 1_000,
+        x: 0.5,
+    };
+    plain.observe(&ev).unwrap();
+    let mut buf = [0.0f32; 3];
+    assert_eq!(plain.q_std(act_p, 1, &mut buf), None);
+    assert_eq!(plain.choose(act_p, 1, &mut buf), Some(0));
+    assert!((buf[0] - 3.0).abs() < 1e-6 && (buf[1] - 1.0).abs() < 1e-6);
+
+    // 3. Single model WITH q_std: LCB = q - beta * softplus(q_std), zero allocs on hot path!
+    // Action 1 has higher mean Q (0.8 vs 0.5) but much higher epistemic uncertainty!
+    let raw_std = [-4.0f32, 0.5, -2.0];
+    let s_exp = [sp(raw_std[0]), sp(raw_std[1]), sp(raw_std[2])];
+    let q0 = [0.5f32, 0.8, 0.1];
+    let single_bytes = make_mingru(Some(q0), Some(raw_std), [0.0, 0.0, 5.0]);
+    let single = Mind::new(&spec, &single_bytes, 16)
+        .unwrap()
+        .with_ensemble_beta(0.0);
+    let act_s = single.act("act").unwrap();
+    single.observe(&ev).unwrap();
+    // Warm & check 0-alloc q_std + choose + decide.
+    let (res_qs, allocs_qs) = count(|| single.q_std(act_s, 1, &mut buf));
+    assert_eq!(res_qs, Some(3));
+    assert_eq!(allocs_qs, 0);
+    for a in 0..3 {
+        assert!((buf[a] - s_exp[a]).abs() < 1e-6 && buf[a] >= 0.0);
+    }
+    // At beta=0.0, action 1 wins (0.8 > 0.5).
+    let (ch0, allocs_ch) = count(|| single.choose(act_s, 1, &mut buf));
+    assert_eq!(allocs_ch, 0);
+    assert_eq!(ch0, Some(1));
+    for a in 0..3 {
+        assert!((buf[a] - q0[a]).abs() < 1e-6);
+    }
+    // At beta=1.0, LCB[1] = 0.8 - sp(0.5) ≈ -0.174 < LCB[0] = 0.5 - sp(-4.0) ≈ 0.482 -> action 0 wins!
+    single.set_ensemble_beta(1.0);
+    assert_eq!(single.choose(act_s, 1, &mut buf), Some(0));
+    for a in 0..3 {
+        let want = q0[a] - 1.0 * s_exp[a];
+        assert!(
+            (buf[a] - want).abs() < 1e-6,
+            "a={a}: got {} want {want}",
+            buf[a]
+        );
+    }
+    let mut rng = watt_rl_sdk::Rng::from_seed(7);
+    let (dec, allocs_dec) = count(|| single.decide(act_s, 1, 0.0, &mut rng, &mut buf));
+    assert_eq!(allocs_dec, 0);
+    assert_eq!(dec.unwrap().index, 0);
+    for a in 0..3 {
+        assert!((buf[a] - (q0[a] - s_exp[a])).abs() < 1e-6);
+    }
+
+    // 4. WTENS01 multi-member ensemble: exact Law of Total Variance!
+    //    sigma_total = sqrt(Var_m(q_m) + Mean_m(q_std_m^2)).
+    let q_m0 = [0.4f32, 1.0, 0.2];
+    let q_m1 = [0.6f32, 0.6, 0.2];
+    let raw_s0 = [-2.0f32, 0.2, -3.0];
+    let raw_s1 = [-1.0f32, 0.8, -3.0];
+    let m0 = make_mingru(Some(q_m0), Some(raw_s0), [0.0; 3]);
+    let m1 = make_mingru(Some(q_m1), Some(raw_s1), [0.0; 3]);
+    let bundle = watt_rl_sdk::pack_ensemble(&[&m0, &m1]).unwrap();
+    let beta = 1.25f32;
+    let ens = Mind::new(&spec, &bundle, 16)
+        .unwrap()
+        .with_ensemble_beta(beta);
+    let act_e = ens.act("act").unwrap();
+    ens.observe_wave(std::slice::from_ref(&ev)).unwrap();
+    let mut ens_scores = [0.0f32; 3];
+    let (ens_choice, allocs_ens) = count(|| ens.choose(act_e, 1, &mut ens_scores));
+    assert_eq!(allocs_ens, 0);
+    for a in 0..3 {
+        let mu = 0.5 * (q_m0[a] + q_m1[a]);
+        let var_between = 0.5 * ((q_m0[a] - mu).powi(2) + (q_m1[a] - mu).powi(2));
+        let var_within = 0.5 * (sp(raw_s0[a]).powi(2) + sp(raw_s1[a]).powi(2));
+        let sigma_total = (var_between + var_within).sqrt();
+        let want_lcb = mu - beta * sigma_total;
+        assert!(
+            (ens_scores[a] - want_lcb).abs() < 1e-5,
+            "WTENS01 LTV a={a}: got {} want {want_lcb}",
+            ens_scores[a]
+        );
+    }
+    // Action 2 has Var_between == 0 (q_m0 == q_m1 == 0.2) yet STILL gets penalized by q_std!
+    assert!(ens_scores[2] < 0.2 - 1e-3);
+    assert_eq!(ens_choice, Some(0));
+
+    // 5. Mixed ensemble (member 0 has q_std, member 1 lacks q_std -> sigma_1 = 0).
+    let m1_plain = make_mingru(Some(q_m1), None, [0.0; 3]);
+    let mixed_bundle = watt_rl_sdk::pack_ensemble(&[&m0, &m1_plain]).unwrap();
+    let mixed = Mind::new(&spec, &mixed_bundle, 16)
+        .unwrap()
+        .with_ensemble_beta(beta);
+    let act_mx = mixed.act("act").unwrap();
+    mixed.observe(&ev).unwrap();
+    mixed.choose(act_mx, 1, &mut ens_scores).unwrap();
+    for a in 0..3 {
+        let mu = 0.5 * (q_m0[a] + q_m1[a]);
+        let var_between = 0.5 * ((q_m0[a] - mu).powi(2) + (q_m1[a] - mu).powi(2));
+        let var_within = 0.5 * sp(raw_s0[a]).powi(2);
+        let want_lcb = mu - beta * (var_between + var_within).sqrt();
+        assert!(
+            (ens_scores[a] - want_lcb).abs() < 1e-5,
+            "Mixed WTENS01 LTV a={a}: got {} want {want_lcb}",
+            ens_scores[a]
+        );
+    }
+
+    // 6. DeltaNet with q_std via observe_wave + bf16/INT8 weights!
+    let dn = watt_rl_sdk::deltanet::DeltaNetPolicy {
+        obs_dim: 1,
+        hidden: 16,
+        n_heads: 4,
+        num_layers: 1,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 0,
+        moe_top_k: 0,
+        moe_ff: 0,
+        moe_pre_norm: false,
+        final_norm: true,
+        g_logit_cap: None,
+        enc_w: vec![0.05; 16],
+        enc_b: vec![0.01; 16],
+        layers: vec![watt_rl_sdk::deltanet::DeltaNetLayer {
+            w_in: vec![0.02; (3 * 16 + 8) * 16],
+            b_in: vec![0.0; 3 * 16 + 8],
+            w_out: vec![0.02; 16 * 16],
+            b_out: vec![0.0; 16],
+        }],
+        swa_layers: Vec::new(),
+        moe_layers: Vec::new(),
+        heads: vec![
+            watt_rl_sdk::DecisionHead::with_kind(
+                "win",
+                watt_rl_sdk::HeadKind::BinarySigmoid,
+                2,
+                16,
+                vec![0.05; 32],
+                vec![0.0, 0.1],
+            )
+            .unwrap(),
+            watt_rl_sdk::DecisionHead::with_kind(
+                "act",
+                watt_rl_sdk::HeadKind::Discrete,
+                3,
+                16,
+                vec![0.0; 48],
+                vec![0.0, 0.0, 5.0],
+            )
+            .unwrap(),
+        ],
+        critic_w: Vec::new(),
+        critic_b: Vec::new(),
+        event: None,
+    };
+    let raw_dn = dn.to_safetensors_bytes(&spec.input_schema());
+    let hdr_len = u64::from_le_bytes(raw_dn[..8].try_into().unwrap()) as usize;
+    let hdr_str = std::str::from_utf8(&raw_dn[8..8 + hdr_len]).unwrap();
+    let data = &raw_dn[8 + hdr_len..];
+    let qw = [0.0f32; 16 * 3];
+    let qb = q0;
+    let sw = [0.0f32; 16 * 3];
+    let sb = raw_std;
+    let mut off = data.len();
+    let mut next_off = |n: usize| {
+        let a = off;
+        off += n * 4;
+        (a, off)
+    };
+    let (qw0, qw1) = next_off(qw.len());
+    let (qb0, qb1) = next_off(qb.len());
+    let (sw0, sw1) = next_off(sw.len());
+    let (sb0, sb1) = next_off(sb.len());
+    let inject = format!(
+        ",\"{}\":{{\"dtype\":\"F32\",\"shape\":[16,3],\"data_offsets\":[{qw0},{qw1}]}},\
+         \"{}\":{{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[{qb0},{qb1}]}},\
+         \"{}\":{{\"dtype\":\"F32\",\"shape\":[16,3],\"data_offsets\":[{sw0},{sw1}]}},\
+         \"{}\":{{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[{sb0},{sb1}]}}}}",
+        key::q_weight(1),
+        key::q_bias(1),
+        key::q_std_weight(1),
+        key::q_std_bias(1)
+    );
+    let new_hdr = format!("{}{inject}", &hdr_str[..hdr_str.len() - 1]);
+    let mut dn_bytes = Vec::with_capacity(8 + new_hdr.len() + off);
+    dn_bytes.extend_from_slice(&(new_hdr.len() as u64).to_le_bytes());
+    dn_bytes.extend_from_slice(new_hdr.as_bytes());
+    dn_bytes.extend_from_slice(data);
+    for v in qw.iter().chain(&qb).chain(&sw).chain(&sb) {
+        dn_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let dn_mind = Mind::new(&spec, &dn_bytes, 16)
+        .unwrap()
+        .with_bf16_weights(true)
+        .with_ensemble_beta(1.0);
+    let act_dn = dn_mind.act("act").unwrap();
+    let wave4: Vec<Row> = (1..=4u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 2_000,
+            x: 0.25 * ent as f32,
+        })
+        .collect();
+    dn_mind.observe_wave(&wave4).unwrap();
+    for ent in 1..=4u64 {
+        assert_eq!(dn_mind.choose(act_dn, ent, &mut buf), Some(0));
+        for a in 0..3 {
+            assert!((buf[a] - (q0[a] - s_exp[a])).abs() < 1e-6);
+        }
+    }
+}

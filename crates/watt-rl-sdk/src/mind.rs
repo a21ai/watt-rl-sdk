@@ -267,6 +267,11 @@ enum Out {
     Score,
 }
 
+#[inline(always)]
+fn softplus(z: f32) -> f32 {
+    z.max(0.0) + (-z.abs()).exp().ln_1p()
+}
+
 #[derive(Debug)]
 struct Plan {
     out: Out,
@@ -275,6 +280,7 @@ struct Plan {
     temp: Option<f32>,
     quant: Option<Monotone>,
     q: Option<DecisionHead>,
+    q_std: Option<DecisionHead>,
     v: Option<DecisionHead>,
     dyn_model: Option<JepaDynamics>,
 }
@@ -345,6 +351,13 @@ impl Plan {
                 num / den
             }
         };
+        if let Some(q_std_head) = &self.q_std {
+            let q_stds = &mut cache[self.off + 2 * n + 1..self.off + 3 * n + 1];
+            q_std_head.project(x, q_stds);
+            for s in q_stds.iter_mut() {
+                *s = softplus(*s);
+            }
+        }
     }
 
     #[inline]
@@ -3157,8 +3170,13 @@ impl Mind {
             if e.temperature.is_some() && !(act || out == Out::Bool) {
                 return Err(bad("temperature needs a bool or act head"));
             }
-            if (e.q.is_some() || e.v.is_some() || e.dyn_model.is_some()) && !act {
-                return Err(bad("q/v/jepa.dyn need an act head"));
+            if (e.q.is_some() || e.q_std.is_some() || e.v.is_some() || e.dyn_model.is_some())
+                && !act
+            {
+                return Err(bad("q/q_std/v/jepa.dyn need an act head"));
+            }
+            if e.q_std.is_some() && e.q.is_none() {
+                return Err(bad("q_std without q"));
             }
             if e.v.is_some() && e.q.is_none() {
                 return Err(bad("v without q"));
@@ -3184,7 +3202,9 @@ impl Mind {
                 Out::Bool | Out::Score => 1,
                 Out::Number => quant.map_or(1, |_| levels.len()),
                 Out::Choices(n) => {
-                    usize::from(n) * if e.q.is_some() { 2 } else { 1 } + usize::from(e.q.is_some())
+                    let n = usize::from(n);
+                    n + if e.q.is_some() { n + 1 } else { 0 }
+                        + if e.q_std.is_some() { n } else { 0 }
                 }
             };
             plans.push(Plan {
@@ -3194,6 +3214,7 @@ impl Mind {
                 temp: e.temperature,
                 quant,
                 q: e.q,
+                q_std: e.q_std,
                 v: e.v,
                 dyn_model: e.dyn_model,
             });
@@ -4120,11 +4141,13 @@ impl Mind {
 
     /// Select the best action for `act` (`0` allocs once warm).
     ///
-    /// - Single champion (`members() == 1`): uses policy `pi` logits (matching `watt-train eval`),
-    ///   or `jepa.dyn.*` multi-step rollout scores when enabled via [`Self::with_planning`].
+    /// - Single champion (`members() == 1`): uses `jepa.dyn.*` multi-step rollout scores when
+    ///   enabled via [`Self::with_planning`], else distilled epistemic LCB `q(a) - beta * q_std(a)`
+    ///   when `q_std.{k}` is present, else policy `pi` logits (matching `watt-train eval`).
     /// - Ensemble (`members() >= 2`): aggregates per-member scores (rollout values when planning
     ///   is enabled and `has_dynamics(act)`, else `Q` falling back to `probs`) via
-    ///   `mean(a) - beta * std(a)` (`beta` configured via [`Self::with_uncertainty_beta`]).
+    ///   `mean(a) - beta * sigma_total(a)` using the exact Law of Total Variance
+    ///   `sigma_total(a) = sqrt(Var_m(q_m(a)) + Mean_m(q_std_m(a)^2))`.
     #[must_use]
     pub fn choose(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<u16> {
         let plan_cfg = self.planning_cfg();
@@ -4137,15 +4160,27 @@ impl Mind {
                     return argmax(&scores[..n_eff]);
                 }
             }
+            let beta = self.act_ensemble_beta(act);
             return self.read_act(act, entity, |p, c, n| {
+                if p.q.is_some() && p.q_std.is_some() && n <= MAX_PLAN_ACTIONS {
+                    let qs = &c[p.off + n..p.off + 2 * n];
+                    let q_stds = &c[p.off + 2 * n + 1..p.off + 3 * n + 1];
+                    let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
+                    for i in 0..n {
+                        scores[i] = qs[i] - beta * q_stds[i];
+                    }
+                    copy_prefix(&scores[..n], out);
+                    return argmax(&scores[..n]);
+                }
                 let scores = p.choice_scores(c, n);
                 copy_prefix(scores, out);
                 argmax(scores)
             });
         }
-        let (per_member, k, n) = self.member_action_scores(act, entity, plan_cfg)?;
+        let (per_member, per_member_std, k, n) =
+            self.member_action_scores(act, entity, plan_cfg)?;
         let (mut means, mut stds) = ([0.0f32; MAX_PLAN_ACTIONS], [0.0f32; MAX_PLAN_ACTIONS]);
-        aggregate_mean_std(&per_member, k, n, &mut means, &mut stds);
+        aggregate_mean_std(&per_member, &per_member_std, k, n, &mut means, &mut stds);
         let beta = self.act_ensemble_beta(act);
         let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
         for i in 0..n {
@@ -4157,11 +4192,12 @@ impl Mind {
 
     /// Select an action with exact logged propensity for unbiased SNDR OPE (`0` allocs once warm).
     ///
-    /// - Single champion (`members() == 1`): epsilon-greedy over `pi` (or `jepa.dyn.*` rollout
-    ///   values when enabled via [`Self::with_planning`]).
+    /// - Single champion (`members() == 1`): epsilon-greedy over `jepa.dyn.*` rollout values when
+    ///   enabled, else distilled epistemic LCB `q(a) - beta * q_std(a)` when `q_std.{k}` is
+    ///   present, else policy `pi`.
     /// - Ensemble (`members() >= 2`): bootstrapped Thompson sampling when [`Self::with_thompson`]
     ///   is enabled (exact propensity `(1 - eps) * (agree / K) + eps / N`), otherwise
-    ///   epsilon-greedy over `mean(a) - beta * std(a)` (LCB for `beta > 0`, UCB for `beta < 0`).
+    ///   epsilon-greedy over `mean(a) - beta * sigma_total(a)` using exact Law of Total Variance.
     #[must_use]
     pub fn decide(
         &self,
@@ -4183,7 +4219,18 @@ impl Mind {
                     return Some(Decision { index, propensity });
                 }
             }
+            let beta = self.act_ensemble_beta(act);
             let (best, n) = self.read_act(act, entity, |p, c, n| {
+                if p.q.is_some() && p.q_std.is_some() && n <= MAX_PLAN_ACTIONS {
+                    let qs = &c[p.off + n..p.off + 2 * n];
+                    let q_stds = &c[p.off + 2 * n + 1..p.off + 3 * n + 1];
+                    let mut scores = [0.0f32; MAX_PLAN_ACTIONS];
+                    for i in 0..n {
+                        scores[i] = qs[i] - beta * q_stds[i];
+                    }
+                    copy_prefix(&scores[..n], scores_out);
+                    return Some((usize::from(argmax(&scores[..n])?), n));
+                }
                 if !scores_out.is_empty() {
                     crate::multihead::listwise_probs_into(&c[p.off..p.off + n], n, scores_out);
                 }
@@ -4192,9 +4239,10 @@ impl Mind {
             let (index, propensity) = crate::rank::epsilon_greedy(best, n, eps, rng)?;
             return Some(Decision { index, propensity });
         }
-        let (per_member, k, n) = self.member_action_scores(act, entity, plan_cfg)?;
+        let (per_member, per_member_std, k, n) =
+            self.member_action_scores(act, entity, plan_cfg)?;
         let (mut means, mut stds) = ([0.0f32; MAX_PLAN_ACTIONS], [0.0f32; MAX_PLAN_ACTIONS]);
-        aggregate_mean_std(&per_member, k, n, &mut means, &mut stds);
+        aggregate_mean_std(&per_member, &per_member_std, k, n, &mut means, &mut stds);
         if self.thompson.load(Ordering::Acquire) {
             copy_prefix(&means[..n], scores_out);
             let eps = if eps.is_finite() {
@@ -4268,6 +4316,19 @@ impl Mind {
         })
     }
 
+    /// Distilled per-action epistemic standard deviation (`softplus(q_std.{k}) >= 0`, `0` allocs).
+    /// Returns `None` when the champion does not export `q_std.{k}` for `act`.
+    #[must_use]
+    pub fn q_std(&self, act: Act, entity: u64, out: &mut [f32]) -> Option<usize> {
+        self.read_act(act, entity, |p, c, n| {
+            p.q_std.as_ref()?;
+            let k = n.min(out.len());
+            let base = p.off + 2 * n + 1;
+            out[..k].copy_from_slice(&c[base..base + k]);
+            Some(n)
+        })
+    }
+
     #[must_use]
     pub fn value(&self, act: Act, entity: u64) -> Option<f32> {
         self.read_act(act, entity, |p, c, n| {
@@ -4288,26 +4349,39 @@ impl Mind {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn member_action_scores(
         &self,
         act: Act,
         entity: u64,
         plan_cfg: Option<(usize, usize)>,
-    ) -> Option<([[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE], usize, usize)> {
+    ) -> Option<(
+        [[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE],
+        [[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE],
+        usize,
+        usize,
+    )> {
         let use_plan = plan_cfg.filter(|_| self.has_dynamics(act));
         let mut table = [[f32::NAN; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE];
+        let mut std_table = [[0.0f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE];
         let mut n_ref = None;
         let mut k = 0usize;
         for m in std::iter::once(self).chain(self.active_peers()) {
-            let Some(n) = (match use_plan {
+            let (n, used_q) = match use_plan {
                 Some((depth, width)) => {
-                    m.plan_scores_into(act, entity, depth, width, &mut table[k])
+                    let Some(n) = m.plan_scores_into(act, entity, depth, width, &mut table[k])
+                    else {
+                        continue;
+                    };
+                    (n, false)
                 }
-                None => m
-                    .q(act, entity, &mut table[k])
-                    .or_else(|| m.probs(act, entity, &mut table[k])),
-            }) else {
-                continue;
+                None => match m.q(act, entity, &mut table[k]) {
+                    Some(n) => (n, true),
+                    None => match m.probs(act, entity, &mut table[k]) {
+                        Some(n) => (n, false),
+                        None => continue,
+                    },
+                },
             };
             if n == 0 || n > MAX_PLAN_ACTIONS {
                 continue;
@@ -4322,10 +4396,21 @@ impl Mind {
             } else {
                 n_ref = Some(n);
             }
+            if used_q {
+                if let Some(ns) = m.q_std(act, entity, &mut std_table[k][..n]) {
+                    if ns != n || !std_table[k][..n].iter().all(|v| v.is_finite() && *v >= 0.0) {
+                        std_table[k][..n].fill(0.0);
+                    }
+                } else {
+                    std_table[k][..n].fill(0.0);
+                }
+            } else {
+                std_table[k][..n].fill(0.0);
+            }
             k += 1;
         }
         let n = n_ref?;
-        (k > 0).then_some((table, k, n))
+        (k > 0).then_some((table, std_table, k, n))
     }
 
     /// Internal zero-alloc helper writing `jepa.dyn.*` rollout values into `out` and returning
@@ -4421,9 +4506,12 @@ fn mean_std(vals: &[f32]) -> Option<(f32, f32)> {
     Some((mean, var.max(0.0).sqrt()))
 }
 
+/// Aggregate per-member action scores and optional per-member epistemic `q_std` via exact
+/// Law of Total Variance: `sigma_total = sqrt(Var_m(q_m) + Mean_m(q_std_m^2))`.
 #[inline]
 fn aggregate_mean_std(
     per_member: &[[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE],
+    per_member_std: &[[f32; MAX_PLAN_ACTIONS]; MAX_ENSEMBLE],
     k: usize,
     n: usize,
     mean_out: &mut [f32],
@@ -4447,15 +4535,20 @@ fn aggregate_mean_std(
         let kf = n_fin as f32;
         let mean = sum / kf;
         let mut sq = 0.0f32;
-        for row in &per_member[..k] {
+        let mut within_sq = 0.0f32;
+        for (row, srow) in per_member[..k].iter().zip(&per_member_std[..k]) {
             let v = row[a];
             if v.is_finite() {
                 let d = v - mean;
                 sq = d.mul_add(d, sq);
+                let s = srow[a];
+                if s > 0.0 {
+                    within_sq = s.mul_add(s, within_sq);
+                }
             }
         }
         mean_out[a] = mean;
-        std_out[a] = (sq / kf).max(0.0).sqrt();
+        std_out[a] = ((sq + within_sq) / kf).max(0.0).sqrt();
     }
 }
 
