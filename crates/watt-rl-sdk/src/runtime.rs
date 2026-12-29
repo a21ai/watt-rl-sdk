@@ -1,8 +1,32 @@
 //! Architecture-agnostic [`RuntimePolicy`] (`MinGRU` / `DeltaNet` safetensors, `0` allocs on step).
 
-use crate::deltanet::{DeltaNetPolicy, DeltaNetState};
-use crate::multihead::{DecisionHead, MultiHeadPolicy};
+use crate::deltanet::{DeltaNetBf16, DeltaNetPolicy, DeltaNetState};
+use crate::multihead::{DecisionHead, MinGruQuant, MultiHeadPolicy};
 use crate::policy::{MinGruState, PolicyError, WAVE_BATCH};
+
+#[derive(Debug, Clone)]
+pub(crate) enum BulkQuant {
+    DeltaNet(DeltaNetBf16),
+    MinGru(MinGruQuant),
+}
+
+impl BulkQuant {
+    #[inline(always)]
+    pub(crate) fn as_deltanet(&self) -> Option<&DeltaNetBf16> {
+        match self {
+            Self::DeltaNet(b) => Some(b),
+            Self::MinGru(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mingru(&self) -> Option<&MinGruQuant> {
+        match self {
+            Self::MinGru(q) => Some(q),
+            Self::DeltaNet(_) => None,
+        }
+    }
+}
 
 /// Reusable zero-alloc scratch buffers for tiled batched wave inference (`1..=WAVE_BATCH` events).
 #[derive(Debug, Default)]
@@ -305,17 +329,21 @@ impl RuntimePolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut RuntimeState,
         adaptive: Option<AdaptiveLoops>,
-        bf16: Option<&crate::deltanet::DeltaNetBf16>,
+        quant: Option<&BulkQuant>,
         runner: &R,
     ) -> Result<u8, PolicyError> {
         let ran = match (self, state) {
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                p.step_event_with(obs, ev, st, bf16, runner);
+                p.step_event_with(obs, ev, st, quant.and_then(BulkQuant::as_deltanet), runner);
                 1
             }
-            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => {
-                p.step_event_adaptive(obs, ev, st, adaptive)
-            }
+            (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event_adaptive_with(
+                obs,
+                ev,
+                st,
+                adaptive,
+                quant.and_then(BulkQuant::as_mingru),
+            ),
             _ => {
                 return Err(PolicyError::InvalidShape(
                     "RuntimeState variant does not match RuntimePolicy architecture".into(),
@@ -374,11 +402,11 @@ impl RuntimePolicy {
         state: &mut RuntimeState,
         scratch: &mut [f32],
         adaptive: Option<AdaptiveLoops>,
-        bf16: Option<&crate::deltanet::DeltaNetBf16>,
+        quant: Option<&BulkQuant>,
         runner: &R,
         mut f: F,
     ) -> Result<u8, PolicyError> {
-        let ran = self.step_trunk_event_adaptive_with(obs, ev, state, adaptive, bf16, runner)?;
+        let ran = self.step_trunk_event_adaptive_with(obs, ev, state, adaptive, quant, runner)?;
         let x = self
             .features(state)
             .expect("step_trunk_event validated state");

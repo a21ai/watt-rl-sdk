@@ -1918,3 +1918,252 @@ fn observe_wave_masked_zero_alloc_bit_exact_and_skips_unmasked_members() {
         assert_eq!(m3.p(h3, 101), None);
     }
 }
+
+#[test]
+fn int8_wide_deltanet_and_mingru_q_parity_zero_alloc_and_bit_exact() {
+    assert_installed();
+    let spec = test_spec();
+    let h = 256usize;
+    let (nh, layers, experts, top_k, moe_ff) = (8usize, 2usize, 4usize, 2usize, 256usize);
+    let pd = 3 * h + 2 * nh;
+    let dn = watt_rl_sdk::deltanet::DeltaNetPolicy {
+        obs_dim: 1,
+        hidden: h,
+        n_heads: nh,
+        num_layers: layers,
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: experts,
+        moe_top_k: top_k,
+        moe_ff,
+        moe_pre_norm: true,
+        final_norm: true,
+        g_logit_cap: Some(12.0),
+        enc_w: (0..h).map(|i| ((i % 9) as f32 - 4.0) * 0.015).collect(),
+        enc_b: vec![0.01; h],
+        layers: (0..layers)
+            .map(|l| watt_rl_sdk::deltanet::DeltaNetLayer {
+                w_in: (0..pd * h)
+                    .map(|i| (((i + l * 17) % 13) as f32 - 6.0) * 0.008)
+                    .collect(),
+                b_in: vec![0.02; pd],
+                w_out: (0..h * h)
+                    .map(|i| (((i + l * 31) % 11) as f32 - 5.0) * 0.008)
+                    .collect(),
+                b_out: vec![-0.01; h],
+            })
+            .collect(),
+        swa_layers: vec![None; layers],
+        moe_layers: (0..layers)
+            .map(|l| {
+                Some(watt_rl_sdk::deltanet::MoeFfn {
+                    router_w: (0..experts * h)
+                        .map(|i| (((i + l * 7) % 11) as f32 - 5.0) * 0.015)
+                        .collect(),
+                    router_b: vec![0.0; experts],
+                    top_k,
+                    moe_ff,
+                    experts: (0..experts)
+                        .map(|e| watt_rl_sdk::deltanet::MoeExpert {
+                            w1: (0..moe_ff * h)
+                                .map(|i| (((i + e * 13 + l * 5) % 15) as f32 - 7.0) * 0.007)
+                                .collect(),
+                            b1: vec![0.01; moe_ff],
+                            w2: (0..h * moe_ff)
+                                .map(|i| (((i + e * 19 + l * 3) % 15) as f32 - 7.0) * 0.007)
+                                .collect(),
+                            b2: vec![-0.005; h],
+                        })
+                        .collect(),
+                })
+            })
+            .collect(),
+        heads: vec![
+            watt_rl_sdk::DecisionHead::with_kind(
+                "win",
+                watt_rl_sdk::HeadKind::BinarySigmoid,
+                2,
+                h,
+                (0..2 * h).map(|i| ((i % 7) as f32 - 3.0) * 0.015).collect(),
+                vec![0.0, 0.1],
+            )
+            .unwrap(),
+            watt_rl_sdk::DecisionHead::with_kind(
+                "act",
+                watt_rl_sdk::HeadKind::Discrete,
+                3,
+                h,
+                (0..3 * h).map(|i| ((i % 5) as f32 - 2.0) * 0.015).collect(),
+                vec![0.1, -0.1, 0.2],
+            )
+            .unwrap(),
+        ],
+        critic_w: Vec::new(),
+        critic_b: Vec::new(),
+        event: None,
+    };
+    let mut mg = watt_rl_sdk::MultiHeadPolicy::new(
+        1,
+        h,
+        layers,
+        (0..h).map(|i| ((i % 9) as f32 - 4.0) * 0.015).collect(),
+        vec![0.01; h],
+        (0..layers)
+            .map(|l| {
+                (0..3 * h * h)
+                    .map(|i| (((i + l * 23) % 13) as f32 - 6.0) * 0.008)
+                    .collect()
+            })
+            .collect(),
+        vec![vec![0.01; 3 * h]; layers],
+        dn.heads.clone(),
+        Vec::new(),
+        0.0,
+    )
+    .unwrap();
+    mg.loops = 2;
+
+    // Attach Q-head (`q.1.{weight,bias}`) to both checkpoints to verify tight Q-head parity.
+    let attach_q = |raw: Vec<u8>| -> Vec<u8> {
+        let hdr_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let hdr_str = std::str::from_utf8(&raw[8..8 + hdr_len]).unwrap();
+        let data = &raw[8 + hdr_len..];
+        let qw: Vec<f32> = (0..h * 3)
+            .map(|i| (((i * 19 + 5) % 17) as f32 - 8.0) * 0.012)
+            .collect();
+        let qb = [0.05f32, -0.02, 0.08];
+        let qw_off = data.len();
+        let qw_end = qw_off + qw.len() * 4;
+        let qb_off = qw_end;
+        let qb_end = qb_off + qb.len() * 4;
+        let inject = format!(
+            ",\"{}\":{{\"dtype\":\"F32\",\"shape\":[{h},3],\"data_offsets\":[{qw_off},{qw_end}]}},\
+             \"{}\":{{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[{qb_off},{qb_end}]}}}}",
+            key::q_weight(1),
+            key::q_bias(1)
+        );
+        let new_hdr = format!("{}{inject}", &hdr_str[..hdr_str.len() - 1]);
+        let mut out = Vec::with_capacity(8 + new_hdr.len() + qb_end);
+        out.extend_from_slice(&(new_hdr.len() as u64).to_le_bytes());
+        out.extend_from_slice(new_hdr.as_bytes());
+        out.extend_from_slice(data);
+        for v in qw.iter().chain(&qb) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let dn_bytes = attach_q(dn.to_safetensors_bytes(&spec.input_schema()));
+    let mg_bytes = attach_q(mg.to_safetensors_bytes(&spec.input_schema()));
+
+    let wave16: Vec<Row> = (1..=16u64)
+        .map(|ent| Row {
+            entity: ent,
+            ts_ms: 5_000,
+            x: (ent as f32 - 8.5) * 0.25,
+        })
+        .collect();
+
+    for (label, bytes) in [
+        ("DeltaNet+MoE H=256", &dn_bytes),
+        ("MinGRU H=256 L=2 loops=2", &mg_bytes),
+    ] {
+        let f32_m = Mind::new(&spec, bytes, 64).unwrap();
+        let q_seq = Mind::from_spec(&spec, 64).with_bf16_weights(true);
+        q_seq.install(bytes).unwrap();
+        let q_in_place = Mind::new(&spec, bytes, 64).unwrap().with_bf16_weights(true);
+        let q_par = Mind::new(&spec, bytes, 64)
+            .unwrap()
+            .with_bf16_weights(true)
+            .with_member_threads(4);
+
+        // Warm slots & scratch buffers across 2 waves.
+        for _ in 0..2 {
+            f32_m.observe_wave(&wave16).unwrap();
+            q_seq.observe_wave(&wave16).unwrap();
+            q_in_place.observe_wave(&wave16).unwrap();
+            q_par.observe_wave(&wave16).unwrap();
+        }
+
+        let (hf, hs, hi, hp) = (
+            f32_m.head("win").unwrap(),
+            q_seq.head("win").unwrap(),
+            q_in_place.head("win").unwrap(),
+            q_par.head("win").unwrap(),
+        );
+        let (af, as_, ai, ap) = (
+            f32_m.act("act").unwrap(),
+            q_seq.act("act").unwrap(),
+            q_in_place.act("act").unwrap(),
+            q_par.act("act").unwrap(),
+        );
+        let (mut max_p, mut max_q, mut max_l) = (0.0f32, 0.0f32, 0.0f32);
+        for ent in 1..=16u64 {
+            let pf = f32_m.p(hf, ent).unwrap();
+            let ps = q_seq.p(hs, ent).unwrap();
+            let pi = q_in_place.p(hi, ent).unwrap();
+            let pp = q_par.p(hp, ent).unwrap();
+            assert_eq!(
+                pi.to_bits(),
+                ps.to_bits(),
+                "{label}: install vs in-place mismatch"
+            );
+            assert_eq!(pp.to_bits(), ps.to_bits(), "{label}: t=4 vs t=1 mismatch");
+            max_p = max_p.max((pf - ps).abs());
+
+            let (mut qf, mut qs, mut qp) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+            f32_m.q(af, ent, &mut qf).unwrap();
+            q_seq.q(as_, ent, &mut qs).unwrap();
+            q_par.q(ap, ent, &mut qp).unwrap();
+            assert_eq!(
+                qp.map(f32::to_bits),
+                qs.map(f32::to_bits),
+                "{label}: Q t=4 vs t=1"
+            );
+            for k in 0..3 {
+                max_q = max_q.max((qf[k] - qs[k]).abs());
+            }
+
+            let (mut lf, mut ls, mut li) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+            f32_m.logits(af, ent, &mut lf).unwrap();
+            q_seq.logits(as_, ent, &mut ls).unwrap();
+            q_in_place.logits(ai, ent, &mut li).unwrap();
+            assert_eq!(li.map(f32::to_bits), ls.map(f32::to_bits));
+            for k in 0..3 {
+                max_l = max_l.max((lf[k] - ls[k]).abs());
+            }
+        }
+        assert!(
+            max_p < 5e-3 && max_q < 1e-2 && max_l < 1.5e-2,
+            "{label} INT8 parity too loose: max_p={max_p}, max_q={max_q}, max_l={max_l}"
+        );
+
+        // Zero hot-path allocs + 0-ULP parity on B=1 (RowAssist) and B=2, 3, 16 waves!
+        let ev1 = Row {
+            entity: 7,
+            ts_ms: 9_000,
+            x: 0.42,
+        };
+        let (r1, a1) = count(|| q_par.observe(&ev1));
+        r1.unwrap();
+        q_seq.observe(&ev1).unwrap();
+        assert_eq!(a1, 0, "{label}: B=1 observe must allocate 0 bytes");
+        assert_eq!(
+            q_par.p(hp, 7).map(f32::to_bits),
+            q_seq.p(hs, 7).map(f32::to_bits),
+            "{label}: B=1 RowAssist 0-ULP mismatch"
+        );
+        for b_len in [2usize, 3, 16] {
+            let (rw, aw) = count(|| q_par.observe_wave(&wave16[..b_len]));
+            rw.unwrap();
+            q_seq.observe_wave(&wave16[..b_len]).unwrap();
+            assert_eq!(aw, 0, "{label}: B={b_len} wave must allocate 0 bytes");
+            for ent in 1..=b_len as u64 {
+                assert_eq!(
+                    q_par.p(hp, ent).map(f32::to_bits),
+                    q_seq.p(hs, ent).map(f32::to_bits),
+                    "{label}: B={b_len} ent={ent} 0-ULP mismatch"
+                );
+            }
+        }
+    }
+}

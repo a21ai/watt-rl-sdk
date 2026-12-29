@@ -3,8 +3,8 @@
 
 use crate::deltanet::ParsedHeader;
 use crate::policy::{
-    dot3_batch_fma, dot3_f32_fma8, exp_neg, lerp, matmat_fma4, matvec_fma4, sigmoid, wave_stride,
-    MinGruState, PolicyError, WAVE_BATCH,
+    dot3_batch_fma, dot3_f32_fma8, exp_neg, lerp, matmat_fma4, matmat_weight_fma4, matvec_fma4,
+    matvec_weight_fma4, sigmoid, wave_stride, MinGruState, PolicyError, QuantMatrix, WAVE_BATCH,
 };
 use crate::runtime::{AdaptiveLoops, StateAccess, WaveBufs};
 
@@ -127,6 +127,21 @@ impl DecisionHead {
     }
 }
 
+/// Opt-in quantized storage for bulk [`MultiHeadPolicy`] MinGRU layer matrices (`[3 * H, H]`
+/// stacked `(h, gate, proj)`): per-row symmetric 16-row panel-packed `i8` when `H >= 256`
+/// (4× smaller than `f32`), 16-row panel-packed `bf16` when `H < 256`.
+#[derive(Debug, Clone)]
+pub(crate) struct MinGruQuant {
+    layers: Vec<QuantMatrix>,
+}
+
+#[cfg(test)]
+impl MinGruQuant {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.layers.iter().map(QuantMatrix::byte_len).sum()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MultiHeadPolicy {
     pub obs_dim: usize,
@@ -234,6 +249,20 @@ impl MultiHeadPolicy {
         let _ = self.step_event_adaptive(obs, ev, state, None);
     }
 
+    /// Quantize bulk recurrent layer matrices (`layers_interleaved`) into `[3 * H, H]`
+    /// 16-row panel-packed `i8` (for `H >= 256`) or `bf16` (for `H < 256`) and drop `f32` storage.
+    pub(crate) fn quantize_bulk(&mut self) -> MinGruQuant {
+        let h = self.hidden;
+        let layers = (0..self.num_layers)
+            .map(|l| {
+                let stacked = self.stacked_layer(l);
+                QuantMatrix::quantize(&stacked, 3 * h, h)
+            })
+            .collect();
+        self.layers_interleaved = Vec::new();
+        MinGruQuant { layers }
+    }
+
     /// Advance the trunk with optional adaptive-depth halting (`0` allocs).
     /// Returns the number of recurrent depth loops executed (`>= 1`).
     pub fn step_event_adaptive(
@@ -242,6 +271,17 @@ impl MultiHeadPolicy {
         ev: &crate::events::EventInput<'_>,
         state: &mut MinGruState,
         adaptive: Option<crate::runtime::AdaptiveLoops>,
+    ) -> u8 {
+        self.step_event_adaptive_with(obs, ev, state, adaptive, None)
+    }
+
+    pub(crate) fn step_event_adaptive_with(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut MinGruState,
+        adaptive: Option<crate::runtime::AdaptiveLoops>,
+        quant: Option<&MinGruQuant>,
     ) -> u8 {
         assert!(
             obs.len() >= self.obs_dim,
@@ -264,16 +304,16 @@ impl MultiHeadPolicy {
             }
         };
         if hi == 1 {
-            self.run_layers(state);
+            self.run_layers_with(state, quant);
             return 1;
         }
         let h = self.hidden;
         state.enc[..h].copy_from_slice(&state.x[..h]);
-        self.run_layers(state);
+        self.run_layers_with(state, quant);
         for step in 2..=hi {
             state.prev_x[..h].copy_from_slice(&state.x[..h]);
             state.x[..h].copy_from_slice(&state.enc[..h]);
-            self.run_layers(state);
+            self.run_layers_with(state, quant);
             if step >= lo && eps > 0.0 {
                 let mut sq = 0.0f32;
                 for (&a, &b) in state.x[..h].iter().zip(&state.prev_x[..h]) {
@@ -298,6 +338,47 @@ impl MultiHeadPolicy {
             self.obs_dim,
             &mut state.x,
         );
+    }
+
+    #[inline]
+    fn run_layers_with(&self, state: &mut MinGruState, quant: Option<&MinGruQuant>) {
+        let Some(q) = quant else {
+            self.run_layers(state);
+            return;
+        };
+        let h_dim = self.hidden;
+        let row_triple = 3 * h_dim;
+        for l in 0..self.num_layers {
+            let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
+            matvec_weight_fma4::<false>(
+                q.layers[l].as_ref(),
+                bias,
+                &state.x[..h_dim],
+                row_triple,
+                h_dim,
+                &mut state.proj[..row_triple],
+            );
+            let x_slice = &state.x[..h_dim];
+            let s_slice = &mut state.hidden[l * h_dim..(l + 1) * h_dim];
+            let next_slice = &mut state.next_x[..h_dim];
+            let vh = &state.proj[..h_dim];
+            let vg = &state.proj[h_dim..2 * h_dim];
+            let vp = &state.proj[2 * h_dim..row_triple];
+            for j in 0..h_dim {
+                let hidden = vh[j];
+                let gate_sig = sigmoid(vg[j]);
+                let hidden_tilde = if hidden >= 0.0 {
+                    hidden + 0.5
+                } else {
+                    sigmoid(hidden)
+                };
+                let s_new = lerp(s_slice[j], hidden_tilde, gate_sig);
+                s_slice[j] = s_new;
+                let proj_sig = sigmoid(vp[j]);
+                next_slice[j] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j]);
+            }
+            std::mem::swap(&mut state.x, &mut state.next_x);
+        }
     }
 
     #[inline]
@@ -375,6 +456,7 @@ impl MultiHeadPolicy {
         active: &[usize],
         bufs: &mut WaveBufs,
         states: &mut S,
+        quant: Option<&MinGruQuant>,
     ) {
         let h_dim = self.hidden;
         let row_triple = 3 * h_dim;
@@ -388,27 +470,39 @@ impl MultiHeadPolicy {
                     bufs.x_t[k * N + j] = v;
                 }
             }
-            let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
             let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
-            let (b_h, rest) = bias.split_at(h_dim);
-            let (b_g, b_p) = rest.split_at(h_dim);
-            // Project all `3 * h_dim` rows against all `m` active items in one weight pass.
             let y_stride = h_dim * N;
-            for row in 0..h_dim {
-                let w_tri = &inter[row * row_triple..(row + 1) * row_triple];
-                let (dh, dg, dp) = dot3_batch_fma::<N>(
-                    &w_tri[..h_dim],
-                    &w_tri[h_dim..2 * h_dim],
-                    &w_tri[2 * h_dim..row_triple],
+            if let Some(q) = quant {
+                matmat_weight_fma4::<false>(
+                    q.layers[l].as_ref(),
+                    bias,
                     &bufs.x_t,
+                    row_triple,
                     h_dim,
+                    m,
+                    &mut bufs.y_t,
                 );
-                let (bh, bg, bp) = (b_h[row], b_g[row], b_p[row]);
-                let off = row * N;
-                for j in 0..m {
-                    bufs.y_t[off + j] = dh[j] + bh;
-                    bufs.y_t[y_stride + off + j] = dg[j] + bg;
-                    bufs.y_t[2 * y_stride + off + j] = dp[j] + bp;
+            } else {
+                let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
+                let (b_h, rest) = bias.split_at(h_dim);
+                let (b_g, b_p) = rest.split_at(h_dim);
+                // Project all `3 * h_dim` rows against all `m` active items in one weight pass.
+                for row in 0..h_dim {
+                    let w_tri = &inter[row * row_triple..(row + 1) * row_triple];
+                    let (dh, dg, dp) = dot3_batch_fma::<N>(
+                        &w_tri[..h_dim],
+                        &w_tri[h_dim..2 * h_dim],
+                        &w_tri[2 * h_dim..row_triple],
+                        &bufs.x_t,
+                        h_dim,
+                    );
+                    let (bh, bg, bp) = (b_h[row], b_g[row], b_p[row]);
+                    let off = row * N;
+                    for j in 0..m {
+                        bufs.y_t[off + j] = dh[j] + bh;
+                        bufs.y_t[y_stride + off + j] = dg[j] + bg;
+                        bufs.y_t[2 * y_stride + off + j] = dp[j] + bp;
+                    }
                 }
             }
             for (j, &idx) in active.iter().enumerate() {
@@ -436,12 +530,14 @@ impl MultiHeadPolicy {
 
     /// Batched wave forward pass over `batch` (`1..=WAVE_BATCH`) independent entities (`0` allocs),
     /// supporting looped trunks and adaptive-depth halting. Returns the last item's loop count.
-    pub(crate) fn step_events_batch<S: StateAccess<MinGruState>>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_events_batch_with<S: StateAccess<MinGruState>>(
         &self,
         batch: usize,
         obs_flat: &[f32],
         evs: &[crate::events::EventInput<'_>],
         adaptive: Option<AdaptiveLoops>,
+        quant: Option<&MinGruQuant>,
         bufs: &mut WaveBufs,
         states: &mut S,
     ) -> u8 {
@@ -505,15 +601,15 @@ impl MultiHeadPolicy {
                 }
             }
             if m <= 1 {
-                self.run_layers_batch_n::<1, _>(&active[..m], bufs, states);
+                self.run_layers_batch_n::<1, _>(&active[..m], bufs, states, quant);
             } else if m <= 2 {
-                self.run_layers_batch_n::<2, _>(&active[..m], bufs, states);
+                self.run_layers_batch_n::<2, _>(&active[..m], bufs, states, quant);
             } else if m <= 4 {
-                self.run_layers_batch_n::<4, _>(&active[..m], bufs, states);
+                self.run_layers_batch_n::<4, _>(&active[..m], bufs, states, quant);
             } else if m <= 8 {
-                self.run_layers_batch_n::<8, _>(&active[..m], bufs, states);
+                self.run_layers_batch_n::<8, _>(&active[..m], bufs, states, quant);
             } else {
-                self.run_layers_batch_n::<WAVE_BATCH, _>(&active[..m], bufs, states);
+                self.run_layers_batch_n::<WAVE_BATCH, _>(&active[..m], bufs, states, quant);
             }
             for &idx in &active[..m] {
                 ran[idx] = step;

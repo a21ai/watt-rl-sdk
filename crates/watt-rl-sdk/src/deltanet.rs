@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::{
-    dot_f32_fma8, matmat_fma4, matmat_weight_fma4, matvec_fma4, matvec_weight_fma4,
-    quantize_packed16_bf16, wave_stride, PolicyError, WeightRef, WAVE_BATCH,
+    dot_f32_fma8, matmat_fma4, matmat_weight_fma4, matvec_fma4, matvec_weight_fma4, wave_stride,
+    PolicyError, QuantMatrix, WeightRef, WAVE_BATCH,
 };
 use crate::runtime::{StateAccess, WaveBufs};
 
@@ -181,18 +181,39 @@ pub(crate) enum AssistOp {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MoeExpertBf16 {
-    w1: Vec<u16>,
-    w2: Vec<u16>,
+    w1: QuantMatrix,
+    w2: QuantMatrix,
 }
 
-/// Opt-in `bf16` (`u16`) storage for bulk [`DeltaNetPolicy`] weight matrices (`w_in`, `w_out`,
-/// `swa.qkv_w`, `swa.w_out`, `moe.experts[*].{w1,w2}`), halving the RAM / L3 cache footprint while
-/// keeping precision-critical encoder, router, head, critic, event, and bias tensors in `f32`.
+/// Opt-in quantized storage for bulk [`DeltaNetPolicy`] weight matrices (`w_in`, `w_out`,
+/// `swa.qkv_w`, `swa.w_out`, `moe.experts[*].{w1,w2}`): per-row symmetric 16-row panel-packed
+/// `i8` for wide matrices (`in >= 256 && out >= 256`, 4× smaller than `f32`) and 16-row
+/// panel-packed `bf16` for narrower matrices, keeping encoder, router, heads, critic, event,
+/// biases, norms, and recurrent `S_t` in `f32`.
 #[derive(Debug, Clone)]
 pub(crate) struct DeltaNetBf16 {
-    layers: Vec<(Vec<u16>, Vec<u16>)>,
-    swa_layers: Vec<Option<(Vec<u16>, Vec<u16>)>>,
+    layers: Vec<(QuantMatrix, QuantMatrix)>,
+    swa_layers: Vec<Option<(QuantMatrix, QuantMatrix)>>,
     moe_layers: Vec<Option<Vec<MoeExpertBf16>>>,
+}
+
+#[cfg(test)]
+impl DeltaNetBf16 {
+    pub(crate) fn byte_len(&self) -> usize {
+        let mut total = 0usize;
+        for (wi, wo) in &self.layers {
+            total += wi.byte_len() + wo.byte_len();
+        }
+        for (qkv, wo) in self.swa_layers.iter().flatten() {
+            total += qkv.byte_len() + wo.byte_len();
+        }
+        for exps in self.moe_layers.iter().flatten() {
+            for e in exps {
+                total += e.w1.byte_len() + e.w2.byte_len();
+            }
+        }
+        total
+    }
 }
 
 /// Strategy for executing `B = 1` layer matvecs inside [`DeltaNetPolicy`].
@@ -529,9 +550,9 @@ impl DeltaNetPolicy {
         );
     }
 
-    /// Quantize bulk layer/SWA/MoE weight matrices to 16-row panel-packed IEEE-754 RNE `bf16`
-    /// (`u16`) and drop the original `f32` `Vec`s so memory usage halves immediately
-    /// (`258 MB -> ~130 MB`).
+    /// Quantize bulk layer/SWA/MoE weight matrices (per-row symmetric `i8` for wide matrices
+    /// `rows >= 256 && cols >= 256`, IEEE-754 RNE `bf16` for narrower matrices) and drop the
+    /// original `f32` `Vec`s immediately.
     pub(crate) fn quantize_bulk_bf16(&mut self) -> DeltaNetBf16 {
         let h = self.hidden;
         let pd = self.proj_dim();
@@ -539,8 +560,8 @@ impl DeltaNetPolicy {
             .layers
             .iter_mut()
             .map(|l| {
-                let wi = quantize_packed16_bf16(&l.w_in, pd, h);
-                let wo = quantize_packed16_bf16(&l.w_out, h, h);
+                let wi = QuantMatrix::quantize(&l.w_in, pd, h);
+                let wo = QuantMatrix::quantize(&l.w_out, h, h);
                 l.w_in = Vec::new();
                 l.w_out = Vec::new();
                 (wi, wo)
@@ -551,8 +572,8 @@ impl DeltaNetPolicy {
             .iter_mut()
             .map(|opt| {
                 opt.as_mut().map(|s| {
-                    let qkv = quantize_packed16_bf16(&s.qkv_w, 3 * h, h);
-                    let wo = quantize_packed16_bf16(&s.w_out, h, h);
+                    let qkv = QuantMatrix::quantize(&s.qkv_w, 3 * h, h);
+                    let wo = QuantMatrix::quantize(&s.w_out, h, h);
                     s.qkv_w = Vec::new();
                     s.w_out = Vec::new();
                     (qkv, wo)
@@ -568,8 +589,8 @@ impl DeltaNetPolicy {
                     m.experts
                         .iter_mut()
                         .map(|e| {
-                            let w1 = quantize_packed16_bf16(&e.w1, ff, h);
-                            let w2 = quantize_packed16_bf16(&e.w2, h, ff);
+                            let w1 = QuantMatrix::quantize(&e.w1, ff, h);
+                            let w2 = QuantMatrix::quantize(&e.w2, h, ff);
                             e.w1 = Vec::new();
                             e.w2 = Vec::new();
                             MoeExpertBf16 { w1, w2 }
@@ -624,7 +645,7 @@ impl DeltaNetPolicy {
             AssistOp::SwaQkv => {
                 let swa = self.swa_layers.get(layer)?.as_ref()?;
                 let w = match bf16.and_then(|b| b.swa_layers.get(layer)?.as_ref()) {
-                    Some((qkv, _)) => WeightRef::Bf16(qkv),
+                    Some((qkv, _)) => qkv.as_ref(),
                     None => WeightRef::F32(&swa.qkv_w),
                 };
                 Some((w, &swa.qkv_b, 3 * h, h))
@@ -632,7 +653,7 @@ impl DeltaNetPolicy {
             AssistOp::SwaOut => {
                 let swa = self.swa_layers.get(layer)?.as_ref()?;
                 let w = match bf16.and_then(|b| b.swa_layers.get(layer)?.as_ref()) {
-                    Some((_, wo)) => WeightRef::Bf16(wo),
+                    Some((_, wo)) => wo.as_ref(),
                     None => WeightRef::F32(&swa.w_out),
                 };
                 Some((w, &swa.b_out, h, h))
@@ -640,7 +661,7 @@ impl DeltaNetPolicy {
             AssistOp::InProj => {
                 let blk = self.layers.get(layer)?;
                 let w = match bf16.and_then(|b| b.layers.get(layer)) {
-                    Some((wi, _)) => WeightRef::Bf16(wi),
+                    Some((wi, _)) => wi.as_ref(),
                     None => WeightRef::F32(&blk.w_in),
                 };
                 Some((w, &blk.b_in, self.proj_dim(), h))
@@ -648,7 +669,7 @@ impl DeltaNetPolicy {
             AssistOp::OutProj => {
                 let blk = self.layers.get(layer)?;
                 let w = match bf16.and_then(|b| b.layers.get(layer)) {
-                    Some((_, wo)) => WeightRef::Bf16(wo),
+                    Some((_, wo)) => wo.as_ref(),
                     None => WeightRef::F32(&blk.w_out),
                 };
                 Some((w, &blk.b_out, h, h))
@@ -661,7 +682,7 @@ impl DeltaNetPolicy {
                     .and_then(|b| b.moe_layers.get(layer)?.as_ref())
                     .and_then(|exps| exps.get(ei))
                 {
-                    Some(b) => WeightRef::Bf16(&b.w1),
+                    Some(b) => b.w1.as_ref(),
                     None => WeightRef::F32(&exp.w1),
                 };
                 Some((w, &exp.b1, moe.moe_ff, h))
@@ -674,7 +695,7 @@ impl DeltaNetPolicy {
                     .and_then(|b| b.moe_layers.get(layer)?.as_ref())
                     .and_then(|exps| exps.get(ei))
                 {
-                    Some(b) => WeightRef::Bf16(&b.w2),
+                    Some(b) => b.w2.as_ref(),
                     None => WeightRef::F32(&exp.w2),
                 };
                 Some((w, &exp.b2, h, moe.moe_ff))
@@ -729,7 +750,7 @@ impl DeltaNetPolicy {
             if let Some(swa) = self.swa_layers.get(l).and_then(Option::as_ref) {
                 let (qkv_w, wo) =
                     match bf16.and_then(|b| b.swa_layers.get(l).and_then(Option::as_ref)) {
-                        Some((q, o)) => (WeightRef::Bf16(q), WeightRef::Bf16(o)),
+                        Some((q, o)) => (q.as_ref(), o.as_ref()),
                         None => (WeightRef::F32(&swa.qkv_w), WeightRef::F32(&swa.w_out)),
                     };
                 runner.matvec(
@@ -747,7 +768,7 @@ impl DeltaNetPolicy {
             } else {
                 let layer = &self.layers[l];
                 let (w_in, wo) = match bf16.and_then(|b| b.layers.get(l)) {
-                    Some((i, o)) => (WeightRef::Bf16(i), WeightRef::Bf16(o)),
+                    Some((i, o)) => (i.as_ref(), o.as_ref()),
                     None => (WeightRef::F32(&layer.w_in), WeightRef::F32(&layer.w_out)),
                 };
                 runner.matvec(
@@ -842,7 +863,7 @@ impl DeltaNetPolicy {
                 let gate = router_probs[e] * inv_topk;
                 let exp = &moe.experts[e];
                 let (w1, w2) = match moe_bf16.and_then(|v| v.get(e)) {
-                    Some(b) => (WeightRef::Bf16(&b.w1), WeightRef::Bf16(&b.w2)),
+                    Some(b) => (b.w1.as_ref(), b.w2.as_ref()),
                     None => (WeightRef::F32(&exp.w1), WeightRef::F32(&exp.w2)),
                 };
                 runner.matvec(
@@ -1076,7 +1097,7 @@ impl DeltaNetPolicy {
             {
                 let (qkv_w, wo) =
                     match bf16.and_then(|b| b.swa_layers.get(l).and_then(Option::as_ref)) {
-                        Some((q, o)) => (WeightRef::Bf16(q), WeightRef::Bf16(o)),
+                        Some((q, o)) => (q.as_ref(), o.as_ref()),
                         None => (WeightRef::F32(&swa.qkv_w), WeightRef::F32(&swa.w_out)),
                     };
                 let qkv_dim = 3 * h_dim;
@@ -1105,7 +1126,7 @@ impl DeltaNetPolicy {
             } else {
                 let layer = &self.layers[l];
                 let (w_in, wo) = match bf16.and_then(|b| b.layers.get(l)) {
-                    Some((i, o)) => (WeightRef::Bf16(i), WeightRef::Bf16(o)),
+                    Some((i, o)) => (i.as_ref(), o.as_ref()),
                     None => (WeightRef::F32(&layer.w_in), WeightRef::F32(&layer.w_out)),
                 };
                 matmat_weight_fma4::<false>(
@@ -1250,7 +1271,7 @@ impl DeltaNetPolicy {
                     }
                     let exp = &moe.experts[e];
                     let (w1, w2) = match moe_bf16.and_then(|v| v.get(e)) {
-                        Some(b) => (WeightRef::Bf16(&b.w1), WeightRef::Bf16(&b.w2)),
+                        Some(b) => (b.w1.as_ref(), b.w2.as_ref()),
                         None => (WeightRef::F32(&exp.w1), WeightRef::F32(&exp.w2)),
                     };
                     let mn = wave_stride(m);

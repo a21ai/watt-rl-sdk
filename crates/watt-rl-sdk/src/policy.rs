@@ -488,11 +488,120 @@ pub(crate) fn quantize_packed16_bf16(src: &[f32], rows: usize, cols: usize) -> V
     dst
 }
 
-/// Borrowed weight matrix storage (`F32` row-major default or opt-in `Bf16` 16-row panel-packed).
+/// Minimum `(rows, cols)` dimension for load-time per-row symmetric `i8` quantization.
+/// Wide trunk/MoE projections (`in >= 256 && out >= 256`) use 16-row panel-packed `i8`
+/// (`~1.008 B/weight`, 2× smaller than `bf16` and 4× smaller than `f32`), while narrower bulk
+/// projections use 16-row panel-packed `bf16` (`2 B/weight`).
+pub(crate) const INT8_MIN_DIM: usize = 256;
+
+/// 16-row panel-packed per-row symmetric `i8` weight matrix (`[rows / 16, cols, 16]` for full
+/// 16-row panels, followed by row-major `[rows % 16, cols]` tail) plus per-row `f32` scales.
+#[derive(Debug, Clone)]
+pub(crate) struct PackedI8 {
+    pub(crate) data: Vec<i8>,
+    pub(crate) scales: Vec<f32>,
+}
+
+/// Bulk quantized weight matrix: per-row symmetric `i8` for wide matrices (`rows >= 256 &&
+/// cols >= 256`), IEEE-754 RNE `bf16` for narrower bulk matrices.
+#[derive(Debug, Clone)]
+pub(crate) enum QuantMatrix {
+    Bf16(Vec<u16>),
+    Int8(PackedI8),
+}
+
+impl QuantMatrix {
+    #[inline]
+    pub(crate) fn quantize(src: &[f32], rows: usize, cols: usize) -> Self {
+        if rows >= INT8_MIN_DIM && cols >= INT8_MIN_DIM && !src.is_empty() {
+            Self::Int8(quantize_packed16_i8(src, rows, cols))
+        } else {
+            Self::Bf16(quantize_packed16_bf16(src, rows, cols))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_ref(&self) -> WeightRef<'_> {
+        match self {
+            Self::Bf16(w) => WeightRef::Bf16(w),
+            Self::Int8(p) => WeightRef::Int8 {
+                data: &p.data,
+                scales: &p.scales,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16(w) => w.len() * std::mem::size_of::<u16>(),
+            Self::Int8(p) => p.data.len() + p.scales.len() * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` `f32` matrix into 16-row panel-packed per-row symmetric
+/// `i8` (`scale[r] = amax_r / 127.0`, `q = round(w / scale[r]).clamp(-127, 127)`).
+#[inline]
+pub(crate) fn quantize_packed16_i8(src: &[f32], rows: usize, cols: usize) -> PackedI8 {
+    if src.is_empty() {
+        return PackedI8 {
+            data: Vec::new(),
+            scales: Vec::new(),
+        };
+    }
+    debug_assert_eq!(src.len(), rows * cols);
+    let mut scales = vec![0.0f32; rows];
+    let mut inv_scales = vec![0.0f32; rows];
+    for r in 0..rows {
+        let row = &src[r * cols..(r + 1) * cols];
+        let mut amax = 0.0f32;
+        for &v in row {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax > 0.0 && amax.is_finite() {
+            scales[r] = amax / 127.0;
+            inv_scales[r] = 127.0 / amax;
+        }
+    }
+    let mut data = vec![0i8; rows * cols];
+    let full = rows & !15;
+    let mut r = 0usize;
+    while r < full {
+        let panel = &mut data[r * cols..(r + 16) * cols];
+        for k in 0..cols {
+            let p_off = k * 16;
+            for i in 0..16 {
+                let q = (src[(r + i) * cols + k] * inv_scales[r + i])
+                    .round()
+                    .clamp(-127.0, 127.0);
+                panel[p_off + i] = q as i8;
+            }
+        }
+        r += 16;
+    }
+    while r < rows {
+        let inv = inv_scales[r];
+        let dst = &mut data[r * cols..(r + 1) * cols];
+        let row = &src[r * cols..(r + 1) * cols];
+        for (d, &s) in dst.iter_mut().zip(row) {
+            *d = (s * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        r += 1;
+    }
+    PackedI8 { data, scales }
+}
+
+/// Borrowed weight matrix storage (`F32` row-major default, `Bf16` 16-row panel-packed, or
+/// per-row symmetric `Int8` 16-row panel-packed).
 #[derive(Clone, Copy)]
 pub(crate) enum WeightRef<'a> {
     F32(&'a [f32]),
     Bf16(&'a [u16]),
+    Int8 { data: &'a [i8], scales: &'a [f32] },
 }
 
 impl<'a> WeightRef<'a> {
@@ -503,6 +612,13 @@ impl<'a> WeightRef<'a> {
             Self::Bf16(w) => {
                 debug_assert_eq!(r0 % 16, 0, "Bf16 slice_rows requires 16-row aligned r0");
                 Self::Bf16(&w[r0 * cols..r1 * cols])
+            }
+            Self::Int8 { data, scales } => {
+                debug_assert_eq!(r0 % 16, 0, "Int8 slice_rows requires 16-row aligned r0");
+                Self::Int8 {
+                    data: &data[r0 * cols..r1 * cols],
+                    scales: &scales[r0..r1],
+                }
             }
         }
     }
@@ -589,6 +705,108 @@ fn matvec_bf16_packed16_inner<const ADD: bool>(
     }
 }
 
+#[inline(always)]
+fn store_panel16_scaled<const ADD: bool>(
+    acc: &[f32; 16],
+    scales: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    for i in 0..16 {
+        let v = acc[i].mul_add(scales[i], b[i]);
+        if ADD {
+            out[i] += v;
+        } else {
+            out[i] = v;
+        }
+    }
+}
+
+/// 16-row panel-packed per-row symmetric `i8` matvec (`W8A32`, `out[r] = (ADD ? out[r] : 0) +
+/// b[r] + scales[r] * Σ_k i8_to_f32(w[r, k]) * x[k]`).
+/// Processes 64 rows (`4 × 16`) per `x` stream pass with 1 byte/weight loads and exact ascending
+/// `k = 0..cols` 0-ULP parity with `matmat_i8_packed16_inner`.
+#[inline(always)]
+fn matvec_i8_packed16_inner<const ADD: bool>(
+    w: &[i8],
+    scales: &[f32],
+    b: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    let x = &x[..cols];
+    let mut r = 0usize;
+    while r + 64 <= rows {
+        let (p0, _) = w[r * cols..(r + 16) * cols].as_chunks::<16>();
+        let (p1, _) = w[(r + 16) * cols..(r + 32) * cols].as_chunks::<16>();
+        let (p2, _) = w[(r + 32) * cols..(r + 48) * cols].as_chunks::<16>();
+        let (p3, _) = w[(r + 48) * cols..(r + 64) * cols].as_chunks::<16>();
+        let (mut a0, mut a1, mut a2, mut a3) =
+            ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+        for ((((w0, w1), w2), w3), &xv) in p0.iter().zip(p1).zip(p2).zip(p3).zip(x) {
+            for i in 0..16 {
+                a0[i] = f32::from(w0[i]).mul_add(xv, a0[i]);
+            }
+            for i in 0..16 {
+                a1[i] = f32::from(w1[i]).mul_add(xv, a1[i]);
+            }
+            for i in 0..16 {
+                a2[i] = f32::from(w2[i]).mul_add(xv, a2[i]);
+            }
+            for i in 0..16 {
+                a3[i] = f32::from(w3[i]).mul_add(xv, a3[i]);
+            }
+        }
+        store_panel16_scaled::<ADD>(&a0, &scales[r..r + 16], &b[r..r + 16], &mut out[r..r + 16]);
+        store_panel16_scaled::<ADD>(
+            &a1,
+            &scales[r + 16..r + 32],
+            &b[r + 16..r + 32],
+            &mut out[r + 16..r + 32],
+        );
+        store_panel16_scaled::<ADD>(
+            &a2,
+            &scales[r + 32..r + 48],
+            &b[r + 32..r + 48],
+            &mut out[r + 32..r + 48],
+        );
+        store_panel16_scaled::<ADD>(
+            &a3,
+            &scales[r + 48..r + 64],
+            &b[r + 48..r + 64],
+            &mut out[r + 48..r + 64],
+        );
+        r += 64;
+    }
+    while r + 16 <= rows {
+        let (p0, _) = w[r * cols..(r + 16) * cols].as_chunks::<16>();
+        let mut a0 = [0.0f32; 16];
+        for (w0, &xv) in p0.iter().zip(x) {
+            for i in 0..16 {
+                a0[i] = f32::from(w0[i]).mul_add(xv, a0[i]);
+            }
+        }
+        store_panel16_scaled::<ADD>(&a0, &scales[r..r + 16], &b[r..r + 16], &mut out[r..r + 16]);
+        r += 16;
+    }
+    while r < rows {
+        let rw = &w[r * cols..(r + 1) * cols];
+        let mut acc = 0.0f32;
+        for (&wv, &xv) in rw.iter().zip(x) {
+            acc = f32::from(wv).mul_add(xv, acc);
+        }
+        let v = acc.mul_add(scales[r], b[r]);
+        if ADD {
+            out[r] += v;
+        } else {
+            out[r] = v;
+        }
+        r += 1;
+    }
+}
+
 #[inline]
 pub(crate) fn matvec_weight_fma4<const ADD: bool>(
     w: WeightRef<'_>,
@@ -601,6 +819,9 @@ pub(crate) fn matvec_weight_fma4<const ADD: bool>(
     match w {
         WeightRef::F32(wf) => matvec_fma4_inner::<ADD>(wf, b, x, rows, cols, out),
         WeightRef::Bf16(wb) => matvec_bf16_packed16_inner::<ADD>(wb, b, x, rows, cols, out),
+        WeightRef::Int8 { data, scales } => {
+            matvec_i8_packed16_inner::<ADD>(data, scales, b, x, rows, cols, out)
+        }
     }
 }
 
@@ -811,6 +1032,308 @@ fn matmat_bf16_packed16_inner<const ADD: bool, const N: usize>(
     }
 }
 
+#[inline(always)]
+fn unpack16_i8(w16: &[i8; 16]) -> [f32; 16] {
+    let mut wf = [0.0f32; 16];
+    for i in 0..16 {
+        wf[i] = f32::from(w16[i]);
+    }
+    wf
+}
+
+#[inline(always)]
+fn store_col16_scaled<const ADD: bool, const N: usize>(
+    acc: [f32; 16],
+    scales: &[f32],
+    b: &[f32],
+    out_t: &mut [f32],
+    col: usize,
+) {
+    let mut tmp = [0.0f32; 16];
+    for i in 0..16 {
+        tmp[i] = acc[i].mul_add(scales[i], b[i]);
+    }
+    for i in 0..16 {
+        if ADD {
+            out_t[i * N + col] += tmp[i];
+        } else {
+            out_t[i * N + col] = tmp[i];
+        }
+    }
+}
+
+#[inline(always)]
+fn panel16_i8_cols4<const ADD: bool, const N: usize>(
+    panel: &[[i8; 16]],
+    x_rows: &[[f32; N]],
+    scales: &[f32],
+    b: &[f32],
+    out_t: &mut [f32],
+    c0: usize,
+) {
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    for (w16, xv) in panel.iter().zip(x_rows) {
+        let wf = unpack16_i8(w16);
+        fma16(&mut a0, &wf, xv[c0]);
+        fma16(&mut a1, &wf, xv[c0 + 1]);
+        fma16(&mut a2, &wf, xv[c0 + 2]);
+        fma16(&mut a3, &wf, xv[c0 + 3]);
+    }
+    store_col16_scaled::<ADD, N>(a0, scales, b, out_t, c0);
+    store_col16_scaled::<ADD, N>(a1, scales, b, out_t, c0 + 1);
+    store_col16_scaled::<ADD, N>(a2, scales, b, out_t, c0 + 2);
+    store_col16_scaled::<ADD, N>(a3, scales, b, out_t, c0 + 3);
+}
+
+/// 16-row × 8-column `i8` AVX-512 micro-kernel: 1 `vpmovsxbd` + 1 `vcvtdq2ps` + 8 `vfmadd231ps`
+/// with embedded `{1to16}` broadcast, 8 `zmm` accumulators, ZERO spills!
+#[inline(always)]
+fn panel16_i8_cols8<const ADD: bool, const N: usize>(
+    panel: &[[i8; 16]],
+    x_rows: &[[f32; N]],
+    scales: &[f32],
+    b: &[f32],
+    out_t: &mut [f32],
+    c0: usize,
+) {
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let (mut a4, mut a5, mut a6, mut a7) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    for (w16, xv) in panel.iter().zip(x_rows) {
+        let wf = unpack16_i8(w16);
+        fma16(&mut a0, &wf, xv[c0]);
+        fma16(&mut a1, &wf, xv[c0 + 1]);
+        fma16(&mut a2, &wf, xv[c0 + 2]);
+        fma16(&mut a3, &wf, xv[c0 + 3]);
+        fma16(&mut a4, &wf, xv[c0 + 4]);
+        fma16(&mut a5, &wf, xv[c0 + 5]);
+        fma16(&mut a6, &wf, xv[c0 + 6]);
+        fma16(&mut a7, &wf, xv[c0 + 7]);
+    }
+    store_col16_scaled::<ADD, N>(a0, scales, b, out_t, c0);
+    store_col16_scaled::<ADD, N>(a1, scales, b, out_t, c0 + 1);
+    store_col16_scaled::<ADD, N>(a2, scales, b, out_t, c0 + 2);
+    store_col16_scaled::<ADD, N>(a3, scales, b, out_t, c0 + 3);
+    store_col16_scaled::<ADD, N>(a4, scales, b, out_t, c0 + 4);
+    store_col16_scaled::<ADD, N>(a5, scales, b, out_t, c0 + 5);
+    store_col16_scaled::<ADD, N>(a6, scales, b, out_t, c0 + 6);
+    store_col16_scaled::<ADD, N>(a7, scales, b, out_t, c0 + 7);
+}
+
+/// 16-row × 16-column `i8` AVX-512 micro-kernel: 1 `vpmovsxbd` (16 B) + 1 `vcvtdq2ps` +
+/// 16 `vfmadd231ps {1to16}` = 256 FMAs in 18 instructions (89% FMA saturation, 0 spills!).
+#[inline(always)]
+fn panel16_i8_cols16<const ADD: bool>(
+    panel: &[[i8; 16]],
+    x_rows: &[[f32; 16]],
+    scales: &[f32],
+    b: &[f32],
+    out_t: &mut [f32],
+) {
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let (mut a4, mut a5, mut a6, mut a7) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let (mut a8, mut a9, mut a10, mut a11) =
+        ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let (mut a12, mut a13, mut a14, mut a15) =
+        ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    for (w16, xv) in panel.iter().zip(x_rows) {
+        let wf = unpack16_i8(w16);
+        fma16(&mut a0, &wf, xv[0]);
+        fma16(&mut a1, &wf, xv[1]);
+        fma16(&mut a2, &wf, xv[2]);
+        fma16(&mut a3, &wf, xv[3]);
+        fma16(&mut a4, &wf, xv[4]);
+        fma16(&mut a5, &wf, xv[5]);
+        fma16(&mut a6, &wf, xv[6]);
+        fma16(&mut a7, &wf, xv[7]);
+        fma16(&mut a8, &wf, xv[8]);
+        fma16(&mut a9, &wf, xv[9]);
+        fma16(&mut a10, &wf, xv[10]);
+        fma16(&mut a11, &wf, xv[11]);
+        fma16(&mut a12, &wf, xv[12]);
+        fma16(&mut a13, &wf, xv[13]);
+        fma16(&mut a14, &wf, xv[14]);
+        fma16(&mut a15, &wf, xv[15]);
+    }
+    let accs = [
+        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+    ];
+    for (col, acc) in accs.into_iter().enumerate() {
+        store_col16_scaled::<ADD, 16>(acc, scales, b, out_t, col);
+    }
+}
+
+#[inline(always)]
+fn panel16_i8_rows4<const ADD: bool, const N: usize>(
+    panel: &[[i8; 16]],
+    x_rows: &[[f32; N]],
+    scales: &[f32],
+    b: &[f32],
+    out_t: &mut [f32],
+    r_sub: usize,
+) {
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0f32; N], [0.0f32; N], [0.0f32; N], [0.0f32; N]);
+    for (w16, xv) in panel.iter().zip(x_rows) {
+        let f0 = f32::from(w16[r_sub]);
+        let f1 = f32::from(w16[r_sub + 1]);
+        let f2 = f32::from(w16[r_sub + 2]);
+        let f3 = f32::from(w16[r_sub + 3]);
+        for j in 0..N {
+            a0[j] = f0.mul_add(xv[j], a0[j]);
+        }
+        for j in 0..N {
+            a1[j] = f1.mul_add(xv[j], a1[j]);
+        }
+        for j in 0..N {
+            a2[j] = f2.mul_add(xv[j], a2[j]);
+        }
+        for j in 0..N {
+            a3[j] = f3.mul_add(xv[j], a3[j]);
+        }
+    }
+    for (k, acc) in [&a0, &a1, &a2, &a3].into_iter().enumerate() {
+        let row = r_sub + k;
+        let sc = scales[row];
+        let bi = b[row];
+        let dst = &mut out_t[row * N..(row + 1) * N];
+        for j in 0..N {
+            let v = acc[j].mul_add(sc, bi);
+            if ADD {
+                dst[j] += v;
+            } else {
+                dst[j] = v;
+            }
+        }
+    }
+}
+
+/// 16-row panel-packed per-row symmetric `i8` GEMM (`W8A32`).
+/// Strictly 0-ULP bit-identical across ALL `N ∈ {1, 2, 4, 8, 16}` AND with `matvec_i8_packed16_inner`.
+#[inline(always)]
+fn matmat_i8_packed16_inner<const ADD: bool, const N: usize>(
+    w: &[i8],
+    scales: &[f32],
+    b: &[f32],
+    x_t: &[f32],
+    rows: usize,
+    cols: usize,
+    out_t: &mut [f32],
+) {
+    let (x_rows, _) = x_t[..cols * N].as_chunks::<N>();
+    let mut r = 0usize;
+    if N == 2 {
+        while r + 32 <= rows {
+            let (p0, _) = w[r * cols..(r + 16) * cols].as_chunks::<16>();
+            let (p1, _) = w[(r + 16) * cols..(r + 32) * cols].as_chunks::<16>();
+            let (mut a00, mut a01) = ([0.0f32; 16], [0.0f32; 16]);
+            let (mut a10, mut a11) = ([0.0f32; 16], [0.0f32; 16]);
+            for ((w0, w1), xv) in p0.iter().zip(p1).zip(x_rows) {
+                let (x0, x1) = (xv[0], xv[1]);
+                let f0 = unpack16_i8(w0);
+                let f1 = unpack16_i8(w1);
+                fma16(&mut a00, &f0, x0);
+                fma16(&mut a01, &f0, x1);
+                fma16(&mut a10, &f1, x0);
+                fma16(&mut a11, &f1, x1);
+            }
+            store_col16_scaled::<ADD, 2>(
+                a00,
+                &scales[r..r + 16],
+                &b[r..r + 16],
+                &mut out_t[r * 2..(r + 16) * 2],
+                0,
+            );
+            store_col16_scaled::<ADD, 2>(
+                a01,
+                &scales[r..r + 16],
+                &b[r..r + 16],
+                &mut out_t[r * 2..(r + 16) * 2],
+                1,
+            );
+            store_col16_scaled::<ADD, 2>(
+                a10,
+                &scales[r + 16..r + 32],
+                &b[r + 16..r + 32],
+                &mut out_t[(r + 16) * 2..(r + 32) * 2],
+                0,
+            );
+            store_col16_scaled::<ADD, 2>(
+                a11,
+                &scales[r + 16..r + 32],
+                &b[r + 16..r + 32],
+                &mut out_t[(r + 16) * 2..(r + 32) * 2],
+                1,
+            );
+            r += 32;
+        }
+        while r + 16 <= rows {
+            let (panel, _) = w[r * cols..(r + 16) * cols].as_chunks::<16>();
+            let (mut a0, mut a1) = ([0.0f32; 16], [0.0f32; 16]);
+            for (w16, xv) in panel.iter().zip(x_rows) {
+                let wf = unpack16_i8(w16);
+                fma16(&mut a0, &wf, xv[0]);
+                fma16(&mut a1, &wf, xv[1]);
+            }
+            store_col16_scaled::<ADD, 2>(
+                a0,
+                &scales[r..r + 16],
+                &b[r..r + 16],
+                &mut out_t[r * 2..(r + 16) * 2],
+                0,
+            );
+            store_col16_scaled::<ADD, 2>(
+                a1,
+                &scales[r..r + 16],
+                &b[r..r + 16],
+                &mut out_t[r * 2..(r + 16) * 2],
+                1,
+            );
+            r += 16;
+        }
+    }
+    while r + 16 <= rows {
+        let (panel, _) = w[r * cols..(r + 16) * cols].as_chunks::<16>();
+        let sp = &scales[r..r + 16];
+        let bp = &b[r..r + 16];
+        let op = &mut out_t[r * N..(r + 16) * N];
+        if N == 4 {
+            panel16_i8_cols4::<ADD, N>(panel, x_rows, sp, bp, op, 0);
+        } else if N == 8 && cfg!(target_feature = "avx512f") {
+            panel16_i8_cols8::<ADD, N>(panel, x_rows, sp, bp, op, 0);
+        } else if N == 16 && cfg!(target_feature = "avx512f") {
+            let (x16, _) = x_t[..cols * 16].as_chunks::<16>();
+            panel16_i8_cols16::<ADD>(panel, x16, sp, bp, op);
+        } else {
+            panel16_i8_rows4::<ADD, N>(panel, x_rows, sp, bp, op, 0);
+            panel16_i8_rows4::<ADD, N>(panel, x_rows, sp, bp, op, 4);
+            panel16_i8_rows4::<ADD, N>(panel, x_rows, sp, bp, op, 8);
+            panel16_i8_rows4::<ADD, N>(panel, x_rows, sp, bp, op, 12);
+        }
+        r += 16;
+    }
+    while r < rows {
+        let rw = &w[r * cols..(r + 1) * cols];
+        let mut a = [0.0f32; N];
+        for (&wv, xv) in rw.iter().zip(x_rows) {
+            let fv = f32::from(wv);
+            for j in 0..N {
+                a[j] = fv.mul_add(xv[j], a[j]);
+            }
+        }
+        let sc = scales[r];
+        let bi = b[r];
+        let dst = &mut out_t[r * N..(r + 1) * N];
+        for j in 0..N {
+            let v = a[j].mul_add(sc, bi);
+            if ADD {
+                dst[j] += v;
+            } else {
+                dst[j] = v;
+            }
+        }
+        r += 1;
+    }
+}
+
 #[inline]
 pub(crate) fn matmat_weight_fma4<const ADD: bool>(
     w: WeightRef<'_>,
@@ -836,6 +1359,21 @@ pub(crate) fn matmat_weight_fma4<const ADD: bool>(
                 matmat_bf16_packed16_inner::<ADD, WAVE_BATCH>(wb, b, x_t, rows, cols, out_t);
             }
         }
+        WeightRef::Int8 { data, scales } => {
+            if batch <= 1 {
+                matvec_i8_packed16_inner::<ADD>(data, scales, b, x_t, rows, cols, out_t);
+            } else if batch <= 2 {
+                matmat_i8_packed16_inner::<ADD, 2>(data, scales, b, x_t, rows, cols, out_t);
+            } else if batch <= 4 {
+                matmat_i8_packed16_inner::<ADD, 4>(data, scales, b, x_t, rows, cols, out_t);
+            } else if batch <= 8 {
+                matmat_i8_packed16_inner::<ADD, 8>(data, scales, b, x_t, rows, cols, out_t);
+            } else {
+                matmat_i8_packed16_inner::<ADD, WAVE_BATCH>(
+                    data, scales, b, x_t, rows, cols, out_t,
+                );
+            }
+        }
     }
 }
 
@@ -846,6 +1384,7 @@ pub struct MinGruState {
     pub(crate) next_x: Vec<f32>,
     pub(crate) enc: Vec<f32>,
     pub(crate) prev_x: Vec<f32>,
+    pub(crate) proj: Vec<f32>,
 }
 
 impl MinGruState {
@@ -857,6 +1396,7 @@ impl MinGruState {
             next_x: vec![0.0; hidden],
             enc: vec![0.0; hidden],
             prev_x: vec![0.0; hidden],
+            proj: vec![0.0; 3 * hidden],
         }
     }
 
@@ -870,5 +1410,247 @@ impl MinGruState {
     pub fn copy_from(&mut self, src: &Self) {
         self.hidden.clone_from(&src.hidden);
         self.x.clone_from(&src.x);
+    }
+}
+
+#[cfg(test)]
+mod int8_tests {
+    use super::*;
+    use crate::deltanet::{DeltaNetLayer, DeltaNetPolicy, MoeExpert, MoeFfn};
+    use crate::multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
+
+    #[test]
+    fn quant_matrix_threshold_footprint_and_bit_exact_across_batch_sizes() {
+        let (rows, cols) = (272usize, 256usize); // 272 = 17*16 (tests 64-row + 16-row panels)
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 11) % 97) as f32 / 97.0 - 0.5) * 0.4)
+            .collect();
+        let b: Vec<f32> = (0..rows).map(|r| (r as f32 % 7.0 - 3.0) * 0.02).collect();
+
+        // Narrow (< 256) selects Bf16; wide (>= 256 x >= 256) selects Int8 (~2x smaller than Bf16).
+        let narrow = QuantMatrix::quantize(&w[..128 * 256], 128, 256);
+        assert!(matches!(narrow, QuantMatrix::Bf16(_)));
+        assert_eq!(narrow.byte_len(), 128 * 256 * 2);
+
+        let wide = QuantMatrix::quantize(&w, rows, cols);
+        assert!(matches!(wide, QuantMatrix::Int8(_)));
+        let f32_bytes = rows * cols * 4;
+        let bf16_bytes = rows * cols * 2;
+        assert_eq!(wide.byte_len(), rows * cols + rows * 4);
+        assert!(wide.byte_len() * 19 < bf16_bytes * 10);
+        assert!(wide.byte_len() * 38 < f32_bytes * 10);
+
+        // Non-multiple-of-16 tail (rows = 261) also exercises scalar tail cleanly.
+        let rows_odd = 261usize;
+        let w_odd = &w[..rows_odd * cols];
+        let b_odd = &b[..rows_odd];
+        let wide_odd = QuantMatrix::quantize(w_odd, rows_odd, cols);
+        assert!(matches!(wide_odd, QuantMatrix::Int8(_)));
+
+        for (qm, wf, bf, r_len) in [
+            (&wide, &w[..], &b[..], rows),
+            (&wide_odd, w_odd, b_odd, rows_odd),
+        ] {
+            let mut x_batch = vec![0.0f32; WAVE_BATCH * cols];
+            for j in 0..WAVE_BATCH {
+                for k in 0..cols {
+                    x_batch[j * cols + k] = (((j * 53 + k * 17) % 41) as f32 / 41.0 - 0.5) * 1.2;
+                }
+            }
+            // Reference via matvec_weight_fma4 (Int8) and F32 for each token.
+            let mut ref_i8 = vec![0.0f32; WAVE_BATCH * r_len];
+            let mut ref_f32 = vec![0.0f32; WAVE_BATCH * r_len];
+            for j in 0..WAVE_BATCH {
+                let x = &x_batch[j * cols..(j + 1) * cols];
+                matvec_weight_fma4::<false>(
+                    qm.as_ref(),
+                    bf,
+                    x,
+                    r_len,
+                    cols,
+                    &mut ref_i8[j * r_len..(j + 1) * r_len],
+                );
+                matvec_fma4(
+                    wf,
+                    bf,
+                    x,
+                    r_len,
+                    cols,
+                    &mut ref_f32[j * r_len..(j + 1) * r_len],
+                );
+            }
+            let max_err = ref_i8
+                .iter()
+                .zip(&ref_f32)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1.5e-2,
+                "r={r_len} Int8 vs F32 max error too large: {max_err}"
+            );
+
+            // Verify 64-row strip slicing (`RowAssist` path) is 0-ULP bit-exact with full matvec.
+            let mut strip_out = vec![0.0f32; r_len];
+            let mut r0 = 0usize;
+            while r0 < r_len {
+                let r1 = (r0 + 64).min(r_len);
+                matvec_weight_fma4::<false>(
+                    qm.as_ref().slice_rows(r0, r1, cols),
+                    &bf[r0..r1],
+                    &x_batch[..cols],
+                    r1 - r0,
+                    cols,
+                    &mut strip_out[r0..r1],
+                );
+                r0 = r1;
+            }
+            for r in 0..r_len {
+                assert_eq!(
+                    strip_out[r].to_bits(),
+                    ref_i8[r].to_bits(),
+                    "strip slice mismatch at r={r}"
+                );
+            }
+
+            // Verify batched matmat across N = 1, 2, 4, 8, 16 is 0-ULP bit-exact with matvec!
+            for batch in [1usize, 2, 3, 4, 7, 8, 13, 16] {
+                let n = wave_stride(batch);
+                let mut x_t = vec![0.0f32; cols * n];
+                for j in 0..batch {
+                    for k in 0..cols {
+                        x_t[k * n + j] = x_batch[j * cols + k];
+                    }
+                }
+                let mut out_t = vec![0.0f32; r_len * n];
+                matmat_weight_fma4::<false>(qm.as_ref(), bf, &x_t, r_len, cols, batch, &mut out_t);
+                for j in 0..batch {
+                    for r in 0..r_len {
+                        assert_eq!(
+                            out_t[r * n + j].to_bits(),
+                            ref_i8[j * r_len + r].to_bits(),
+                            "r_len={r_len} batch={batch} j={j} r={r} 0-ULP mismatch"
+                        );
+                    }
+                }
+                // Also verify ADD=true path.
+                let mut add_t = vec![1.25f32; r_len * n];
+                matmat_weight_fma4::<true>(qm.as_ref(), bf, &x_t, r_len, cols, batch, &mut add_t);
+                for j in 0..batch {
+                    for r in 0..r_len {
+                        assert_eq!(
+                            add_t[r * n + j].to_bits(),
+                            (1.25f32 + ref_i8[j * r_len + r]).to_bits(),
+                            "ADD=true r_len={r_len} batch={batch} j={j} r={r} mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deltanet_and_mingru_wide_quant_bytes_cut_4x_vs_f32() {
+        let (h, nh, layers, experts, ff) = (256usize, 8usize, 2usize, 4usize, 256usize);
+        let pd = 3 * h + 2 * nh;
+        let mut dn = DeltaNetPolicy {
+            obs_dim: 4,
+            hidden: h,
+            n_heads: nh,
+            num_layers: layers,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts: experts,
+            moe_top_k: 2,
+            moe_ff: ff,
+            moe_pre_norm: true,
+            final_norm: true,
+            g_logit_cap: None,
+            enc_w: vec![0.02; h * 4],
+            enc_b: vec![0.0; h],
+            layers: (0..layers)
+                .map(|_| DeltaNetLayer {
+                    w_in: vec![0.03; pd * h],
+                    b_in: vec![0.0; pd],
+                    w_out: vec![0.03; h * h],
+                    b_out: vec![0.0; h],
+                })
+                .collect(),
+            swa_layers: vec![None; layers],
+            moe_layers: (0..layers)
+                .map(|_| {
+                    Some(MoeFfn {
+                        router_w: vec![0.01; experts * h],
+                        router_b: vec![0.0; experts],
+                        top_k: 2,
+                        moe_ff: ff,
+                        experts: (0..experts)
+                            .map(|_| MoeExpert {
+                                w1: vec![0.02; ff * h],
+                                b1: vec![0.0; ff],
+                                w2: vec![0.02; h * ff],
+                                b2: vec![0.0; h],
+                            })
+                            .collect(),
+                    })
+                })
+                .collect(),
+            heads: vec![DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                3,
+                h,
+                vec![0.02; 3 * h],
+                vec![0.0; 3],
+            )
+            .unwrap()],
+            critic_w: Vec::new(),
+            critic_b: Vec::new(),
+            event: None,
+        };
+        let dn_f32_bulk = layers * (pd * h + h * h + experts * 2 * ff * h) * 4;
+        let dn_q = dn.quantize_bulk_bf16();
+        assert!(dn
+            .layers
+            .iter()
+            .all(|l| l.w_in.is_empty() && l.w_out.is_empty()));
+        assert!(!dn.enc_w.is_empty(), "encoder must stay f32");
+        assert!(
+            dn_q.byte_len() * 38 < dn_f32_bulk * 10,
+            "DeltaNet H=256 MoE=4 bulk bytes {} should be ~4x smaller than f32 {}",
+            dn_q.byte_len(),
+            dn_f32_bulk
+        );
+
+        let mut mg = MultiHeadPolicy::new(
+            4,
+            h,
+            layers,
+            vec![0.02; h * 4],
+            vec![0.0; h],
+            vec![vec![0.02; 3 * h * h]; layers],
+            vec![vec![0.0; 3 * h]; layers],
+            vec![DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                3,
+                h,
+                vec![0.02; 3 * h],
+                vec![0.0; 3],
+            )
+            .unwrap()],
+            Vec::new(),
+            0.0,
+        )
+        .unwrap();
+        let mg_f32_bulk = layers * 3 * h * h * 4;
+        let mg_q = mg.quantize_bulk();
+        assert!(mg.layers_interleaved.is_empty());
+        assert!(!mg.enc_w.is_empty(), "MinGRU encoder must stay f32");
+        assert!(
+            mg_q.byte_len() * 38 < mg_f32_bulk * 10,
+            "MinGRU H=256 bulk bytes {} should be ~4x smaller than f32 {}",
+            mg_q.byte_len(),
+            mg_f32_bulk
+        );
     }
 }

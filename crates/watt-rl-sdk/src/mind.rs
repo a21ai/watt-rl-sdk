@@ -28,7 +28,9 @@ use crate::math::{binary_prob, symexp};
 use crate::multihead::{DecisionHead, HeadKind};
 use crate::policy::{matvec_weight_fma4, MinGruState, PolicyError, WeightRef, WAVE_BATCH};
 use crate::rng::Rng;
-use crate::runtime::{AdaptiveLoops, RuntimePolicy, RuntimeState, StateAccess, WaveBufs};
+use crate::runtime::{
+    AdaptiveLoops, BulkQuant, RuntimePolicy, RuntimeState, StateAccess, WaveBufs,
+};
 
 pub const SHARDS: usize = 16;
 /// Maximum number of ensemble members supported on ONE [`Mind`] with zero hot-path allocations.
@@ -394,7 +396,7 @@ fn argmax(scores: &[f32]) -> Option<u16> {
 
 struct Champion {
     policy: RuntimePolicy,
-    bf16: Option<DeltaNetBf16>,
+    quant: Option<BulkQuant>,
     compute_cost: u64,
     generation: u64,
     plans: Vec<Plan>,
@@ -1498,7 +1500,7 @@ impl MemberPool {
         let RuntimePolicy::DeltaNet(dn) = &ch.policy else {
             return;
         };
-        let bf16 = ch.bf16.as_ref();
+        let bf16 = ch.quant.as_ref().and_then(BulkQuant::as_deltanet);
         let mut last_seq = 0u32;
         while shared.active_tasks.load(Ordering::Acquire) > 0 {
             if !shared
@@ -2116,7 +2118,7 @@ impl MemberCore {
             state,
             io.scratch,
             adaptive,
-            ch.bf16.as_ref(),
+            ch.quant.as_ref(),
             runner,
             |h, out| {
                 if let Some(p) = ch.plans.get(h) {
@@ -2463,17 +2465,18 @@ impl MemberCore {
                     batch,
                     &ws.obs[..batch * obs_dim],
                     &ev_inputs[..batch],
-                    ch.bf16.as_ref(),
+                    ch.quant.as_ref().and_then(BulkQuant::as_deltanet),
                     &mut ws.bufs,
                     &mut access,
                 );
                 1
             }
-            RuntimePolicy::MultiHead(p) => p.step_events_batch(
+            RuntimePolicy::MultiHead(p) => p.step_events_batch_with(
                 batch,
                 &ws.obs[..batch * obs_dim],
                 &ev_inputs[..batch],
                 adaptive,
+                ch.quant.as_ref().and_then(BulkQuant::as_mingru),
                 &mut ws.bufs,
                 &mut access,
             ),
@@ -2737,11 +2740,15 @@ impl Mind {
         self.member_threads.load(Ordering::Acquire)
     }
 
-    /// Enable or disable opt-in `bf16` (`u16`, IEEE-754 round-to-nearest-even) storage for bulk
-    /// DeltaNet layer/SWA/MoE weight matrices (default `false`: exact `f32` weights).
+    /// Enable or disable opt-in compressed storage for bulk trunk/MoE weight matrices (default
+    /// `false`: exact `f32` weights).
     ///
-    /// Halves the RAM / L3 cache footprint of DeltaNet checkpoints while keeping precision-critical
-    /// encoder, router, head, critic, event, and bias tensors in `f32`. Any `parity_probe` in
+    /// Wide trunk/MoE projections (`in >= 256 && out >= 256`) on both `DeltaNet+MoE` and `MinGRU`
+    /// are quantized at load time to per-row symmetric 16-row panel-packed `i8` (`~1.008 B/weight`,
+    /// 4× smaller than `f32` / 2× smaller than `bf16`), while narrower bulk projections use
+    /// 16-row panel-packed `bf16` (`2 B/weight`). Precision-critical encoder, router, heads
+    /// (`actor.*`, `q.*`, `q_std.*`, `v.*`, outcomes), critic, event embeddings, biases, norms,
+    /// and DeltaNet recurrent state `S_t` always remain in `f32`. Any `parity_probe` in
     /// safetensors metadata is validated in `f32` before quantization. When enabled on an
     /// already-loaded [`Mind`], quantizes all active members in-place and frees bulk `f32` buffers.
     #[must_use]
@@ -2750,7 +2757,7 @@ impl Mind {
         self
     }
 
-    /// Update opt-in `bf16` bulk weight storage at runtime (`false` by default).
+    /// Update opt-in compressed bulk weight storage at runtime (`false` by default).
     pub fn set_bf16_weights(&self, enable: bool) {
         self.bf16_weights.store(enable, Ordering::Release);
         if enable {
@@ -2761,7 +2768,7 @@ impl Mind {
         }
     }
 
-    /// Whether opt-in `bf16` bulk weight storage is enabled (`false` by default).
+    /// Whether opt-in compressed bulk weight storage is enabled (`false` by default).
     #[inline]
     #[must_use]
     pub fn bf16_weights(&self) -> bool {
@@ -2774,7 +2781,7 @@ impl Mind {
         let Some(cur) = w.take() else {
             return;
         };
-        if cur.bf16.is_some() || !matches!(cur.policy, RuntimePolicy::DeltaNet(_)) {
+        if cur.quant.is_some() {
             *w = Some(cur);
             return;
         }
@@ -2788,9 +2795,10 @@ impl Mind {
         }
         let next = match Arc::try_unwrap(cur) {
             Ok(mut ch) => {
-                if let RuntimePolicy::DeltaNet(dn) = &mut ch.policy {
-                    ch.bf16 = Some(dn.quantize_bulk_bf16());
-                }
+                ch.quant = Some(match &mut ch.policy {
+                    RuntimePolicy::DeltaNet(dn) => BulkQuant::DeltaNet(dn.quantize_bulk_bf16()),
+                    RuntimePolicy::MultiHead(mh) => BulkQuant::MinGru(mh.quantize_bulk()),
+                });
                 Arc::new(ch)
             }
             Err(shared) => shared,
@@ -3194,11 +3202,11 @@ impl Mind {
         let map = ColumnMap::new(&input, tape);
         let model_ref_slots = map.model_ref_slots();
         let compute_cost = policy_compute_cost(&policy);
-        let bf16_weights = if bf16 {
-            match &mut policy {
-                RuntimePolicy::DeltaNet(dn) => Some(dn.quantize_bulk_bf16()),
-                RuntimePolicy::MultiHead(_) => None,
-            }
+        let quant = if bf16 {
+            Some(match &mut policy {
+                RuntimePolicy::DeltaNet(dn) => BulkQuant::DeltaNet(dn.quantize_bulk_bf16()),
+                RuntimePolicy::MultiHead(mh) => BulkQuant::MinGru(mh.quantize_bulk()),
+            })
         } else {
             None
         };
@@ -3209,7 +3217,7 @@ impl Mind {
             model_ref_slots,
             act_mask,
             qv: plans.iter().any(|p| p.q.is_some()),
-            bf16: bf16_weights,
+            quant,
             compute_cost,
             policy,
             generation: 0,
@@ -3834,7 +3842,7 @@ impl Mind {
                     &ev,
                     state,
                     None,
-                    ch.bf16.as_ref(),
+                    ch.quant.as_ref(),
                     &SerialMatvec,
                 )?;
                 let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
@@ -3903,7 +3911,7 @@ impl Mind {
                 &ev,
                 state,
                 None,
-                ch.bf16.as_ref(),
+                ch.quant.as_ref(),
                 &SerialMatvec,
             )?;
             let dim = ch.policy.head_logits(plan_idx, state, scratch)?;
