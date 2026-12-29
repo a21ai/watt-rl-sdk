@@ -2466,3 +2466,186 @@ fn q_std_epistemic_lcb_single_and_law_of_total_variance_ensemble() {
         }
     }
 }
+
+#[test]
+fn wtens01_mixed_schema_head_resolution_by_name_11_and_18_heads_zero_alloc() {
+    assert_installed();
+    let spec = test_spec();
+    let input = spec.input_schema();
+    let schema_esc = input.to_json().replace('\\', "\\\\").replace('"', "\\\"");
+    let h = 8usize;
+    let sp = |z: f32| z.max(0.0) + (-z.abs()).exp().ln_1p();
+
+    // Build a MinGRU checkpoint with `n_outcomes` binary heads (`o0..o{n_outcomes-1}`) followed by
+    // `"trade"` (at index `n_outcomes`) and `"trade_sell"` (at index `n_outcomes + 1`), plus
+    // calibrated `q` and `q_std` on `"trade"`.
+    let build_member = |n_outcomes: usize,
+                        o0_bias: f32,
+                        o12_bias: f32,
+                        trade_q: [f32; 3],
+                        trade_q_std: Option<[f32; 3]>|
+     -> Vec<u8> {
+        let mut tensors = vec![
+            ("enc.weight".into(), vec![1, h], vec![0.1; h]),
+            ("enc.bias".into(), vec![h], vec![0.05; h]),
+            (
+                "layers.0.mingru.weight".into(),
+                vec![h, 3 * h],
+                vec![0.02; 3 * h * h],
+            ),
+            ("layers.0.mingru.bias".into(), vec![3 * h], vec![0.0; 3 * h]),
+        ];
+        let mut names = Vec::with_capacity(n_outcomes + 2);
+        let mut kinds = Vec::with_capacity(n_outcomes + 2);
+        for k in 0..n_outcomes {
+            names.push(format!("o{k}"));
+            kinds.push("binary");
+            let b1 = if k == 0 {
+                o0_bias
+            } else if k == 12 {
+                o12_bias
+            } else {
+                0.0
+            };
+            tensors.push((key::actor_weight(k), vec![h, 2], vec![0.0; 2 * h]));
+            tensors.push((key::actor_bias(k), vec![2], vec![0.0, b1]));
+        }
+        let trade_idx = n_outcomes;
+        let sell_idx = n_outcomes + 1;
+        names.push("trade".into());
+        kinds.push("discrete");
+        tensors.push((key::actor_weight(trade_idx), vec![h, 3], vec![0.0; 3 * h]));
+        tensors.push((key::actor_bias(trade_idx), vec![3], vec![0.0; 3]));
+        tensors.push((key::q_weight(trade_idx), vec![h, 3], vec![0.0; 3 * h]));
+        tensors.push((key::q_bias(trade_idx), vec![3], trade_q.to_vec()));
+        if let Some(sb) = trade_q_std {
+            tensors.push((key::q_std_weight(trade_idx), vec![h, 3], vec![0.0; 3 * h]));
+            tensors.push((key::q_std_bias(trade_idx), vec![3], sb.to_vec()));
+        }
+        names.push("trade_sell".into());
+        kinds.push("discrete");
+        tensors.push((key::actor_weight(sell_idx), vec![h, 2], vec![0.0; 2 * h]));
+        tensors.push((key::actor_bias(sell_idx), vec![2], vec![0.1, 0.5]));
+
+        let hdr = format!(
+            "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"1\",\"hidden\":\"{h}\",\
+             \"layers\":\"1\",\"loops\":\"1\",\"head_names\":\"{}\",\"head_kinds\":\"{}\",\
+             \"{}\":\"{schema_esc}\"",
+            names.join(","),
+            kinds.join(","),
+            key::INPUT_SCHEMA
+        );
+        encode_safetensors(hdr, &tensors)
+    };
+
+    // v15-shaped 11-head member (`trade` at idx 9) + v17-shaped 18-head member (`trade` at idx 16).
+    let q_v15 = [0.4f32, 0.9, 0.1];
+    let q_v17 = [0.6f32, 0.5, 0.1];
+    let s_v17 = [-2.0f32, 0.4, -3.0];
+    let m_v15 = build_member(9, 0.0, 0.0, q_v15, None);
+    let m_v17 = build_member(16, 1.0, 2.0, q_v17, Some(s_v17));
+
+    let beta = 1.25f32;
+    let ev = Row {
+        entity: 42,
+        ts_ms: 1_000,
+        x: 0.5,
+    };
+
+    // Verify BOTH member orderings (`[v15, v17]` and `[v17, v15]`) across WTENS01 bundle open,
+    // hot-reload install, and Mind::from_members!
+    for (label, first, second, v15_slot, v17_slot) in [
+        ("v15_first", &m_v15, &m_v17, 0usize, 1usize),
+        ("v17_first", &m_v17, &m_v15, 1usize, 0usize),
+    ] {
+        let bundle = watt_rl_sdk::pack_ensemble(&[first.as_slice(), second.as_slice()]).unwrap();
+        let m_open = Mind::new(&spec, &bundle, 16)
+            .unwrap()
+            .with_ensemble_beta(beta);
+        let m_install = Mind::from_spec(&spec, 16).with_ensemble_beta(beta);
+        m_install.install(&bundle).unwrap();
+        let m_combined = Mind::from_members(vec![
+            Mind::new(&spec, first, 16).unwrap(),
+            Mind::new(&spec, second, 16).unwrap(),
+        ])
+        .unwrap()
+        .with_ensemble_beta(beta);
+
+        for mind in [&m_open, &m_install, &m_combined] {
+            let trade = mind.act("trade").unwrap_or_else(|| {
+                panic!("{label}: Mind::act(\"trade\") must resolve across 11+18 heads")
+            });
+            let sell = mind
+                .act("trade_sell")
+                .unwrap_or_else(|| panic!("{label}: Mind::act(\"trade_sell\") must resolve"));
+            let h_o0 = mind.head("o0").expect("shared outcome o0 must resolve");
+            let h_o12 = mind
+                .head("o12")
+                .expect("additive outcome o12 (only in 18-head member) must resolve");
+            assert_eq!(
+                mind.head("trade"),
+                None,
+                "act head must not resolve as outcome"
+            );
+            assert_eq!(mind.act("o0"), None, "outcome head must not resolve as act");
+
+            mind.observe(&ev).unwrap();
+
+            // Per-member Q and q_std work with the single unified `trade` handle!
+            let (mut qb15, mut qb17, mut sb17) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+            assert_eq!(
+                mind.member(v15_slot).unwrap().q(trade, 42, &mut qb15),
+                Some(3)
+            );
+            assert_eq!(
+                mind.member(v17_slot).unwrap().q(trade, 42, &mut qb17),
+                Some(3)
+            );
+            assert_eq!(
+                mind.member(v15_slot).unwrap().q_std(trade, 42, &mut sb17),
+                None
+            );
+            assert_eq!(
+                mind.member(v17_slot).unwrap().q_std(trade, 42, &mut sb17),
+                Some(3)
+            );
+            for a in 0..3 {
+                assert!((qb15[a] - q_v15[a]).abs() < 1e-6);
+                assert!((qb17[a] - q_v17[a]).abs() < 1e-6);
+                assert!((sb17[a] - sp(s_v17[a])).abs() < 1e-6);
+            }
+
+            // Ensemble choose + Law of Total Variance LCB with 0 hot-path allocs!
+            let mut scores = [0.0f32; 3];
+            let (choice, allocs_ch) = count(|| mind.choose(trade, 42, &mut scores));
+            assert_eq!(allocs_ch, 0, "{label}: mixed-schema choose must be 0-alloc");
+            for a in 0..3 {
+                let mu = 0.5 * (q_v15[a] + q_v17[a]);
+                let var_between = 0.5 * ((q_v15[a] - mu).powi(2) + (q_v17[a] - mu).powi(2));
+                let var_within = 0.5 * sp(s_v17[a]).powi(2);
+                let want = mu - beta * (var_between + var_within).sqrt();
+                assert!(
+                    (scores[a] - want).abs() < 1e-5,
+                    "{label} a={a}: got {} want {want}",
+                    scores[a]
+                );
+            }
+            assert_eq!(choice, Some(0));
+
+            let mut sell_scores = [0.0f32; 2];
+            assert_eq!(mind.choose(sell, 42, &mut sell_scores), Some(1));
+
+            // Shared outcome o0 averages both members (sigmoid(0)=0.5 and sigmoid(1)≈0.7310586).
+            let (p0, allocs_p0) = count(|| mind.p(h_o0, 42));
+            assert_eq!(allocs_p0, 0);
+            let want_p0 = 0.5 * (0.5 + 1.0 / (1.0 + (-1.0f32).exp()));
+            assert!((p0.unwrap() - want_p0).abs() < 1e-5);
+
+            // Additive-only outcome o12 cleanly scores from the 18-head member (sigmoid(2)≈0.880797).
+            let (p12, allocs_p12) = count(|| mind.p(h_o12, 42));
+            assert_eq!(allocs_p12, 0);
+            let want_p12 = 1.0 / (1.0 + (-2.0f32).exp());
+            assert!((p12.unwrap() - want_p12).abs() < 1e-5);
+        }
+    }
+}

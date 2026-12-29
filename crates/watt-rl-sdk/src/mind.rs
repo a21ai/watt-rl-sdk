@@ -2564,7 +2564,7 @@ pub struct Mind {
     tape: EventSchema,
     max_entities: usize,
     shard_cap: usize,
-    registry: RwLock<Vec<String>>,
+    registry: Arc<RwLock<Vec<String>>>,
     peers: PeerSlots,
     active_peers: AtomicUsize,
     member_threads: AtomicUsize,
@@ -2591,6 +2591,14 @@ impl Mind {
     /// multi-member ensemble bundle) seamlessly with zero downtime.
     #[must_use]
     pub fn empty(serving: &EventSchema, max_entities: usize) -> Self {
+        Self::empty_with_registry(serving, max_entities, Arc::new(RwLock::new(Vec::new())))
+    }
+
+    fn empty_with_registry(
+        serving: &EventSchema,
+        max_entities: usize,
+        registry: Arc<RwLock<Vec<String>>>,
+    ) -> Self {
         let tape = serving.clone();
         let target_kinds = tape.kinds.iter().map(|k| tape.is_target_kind(k)).collect();
         let emb_dim = tape.emb_dim as usize;
@@ -2601,7 +2609,7 @@ impl Mind {
             tape,
             max_entities,
             shard_cap: cap,
-            registry: RwLock::new(Vec::new()),
+            registry,
             peers: Arc::new(std::array::from_fn(|_| OnceLock::new())),
             active_peers: AtomicUsize::new(0),
             member_threads: AtomicUsize::new(1),
@@ -3020,7 +3028,21 @@ impl Mind {
         champion: &[u8],
         max_entities: usize,
     ) -> Result<Self, PolicyError> {
-        let mind = Self::empty(serving, max_entities);
+        Self::open_single_with_registry(
+            serving,
+            champion,
+            max_entities,
+            Arc::new(RwLock::new(Vec::new())),
+        )
+    }
+
+    fn open_single_with_registry(
+        serving: &EventSchema,
+        champion: &[u8],
+        max_entities: usize,
+        registry: Arc<RwLock<Vec<String>>>,
+    ) -> Result<Self, PolicyError> {
+        let mind = Self::empty_with_registry(serving, max_entities, registry);
         let mut first = Self::build(&mind.tape, champion, false)?;
         {
             let mut reg = wlock(&mind.registry);
@@ -3034,6 +3056,39 @@ impl Mind {
         mind.core.compute_cost.store(cost, Ordering::Relaxed);
         mind.core.generation.store(1, Ordering::Release);
         Ok(mind)
+    }
+
+    fn rebuild_champion_handles(&self) {
+        let _guard = lock(&self.install_lock);
+        let mut w = wlock(&self.core.champion);
+        let Some(cur) = w.take() else {
+            return;
+        };
+        let mut touched = [false; SHARDS + 1];
+        for (i, sh_m) in self.core.shards.iter().enumerate() {
+            let mut sh = lock(sh_m);
+            if sh.ch.is_some() {
+                sh.ch = None;
+                touched[i] = true;
+            }
+        }
+        let next = match Arc::try_unwrap(cur) {
+            Ok(mut ch) => {
+                {
+                    let mut reg = wlock(&self.registry);
+                    register_heads(&mut reg, ch.policy.heads());
+                    ch.handle_map = build_handle_map(&reg, ch.policy.heads());
+                }
+                Arc::new(ch)
+            }
+            Err(shared) => shared,
+        };
+        for (i, sh_m) in self.core.shards.iter().enumerate() {
+            if touched[i] {
+                lock(sh_m).ch = Some(Arc::clone(&next));
+            }
+        }
+        *w = Some(next);
     }
 
     /// Open a runtime for serving `EventSchema` and either a single self-describing safetensors
@@ -3085,7 +3140,12 @@ impl Mind {
         }
         let root = Self::open_single(serving, champions[0], max_entities)?;
         for (i, bytes) in champions[1..].iter().enumerate() {
-            let peer = Self::open_single(serving, bytes, max_entities)?;
+            let peer = Self::open_single_with_registry(
+                serving,
+                bytes,
+                max_entities,
+                Arc::clone(&root.registry),
+            )?;
             let _ = root.peers[i].set(Arc::new(peer));
         }
         root.active_peers
@@ -3120,7 +3180,7 @@ impl Mind {
             )));
         };
         let mut n_peers = root.active_peers.load(Ordering::Acquire);
-        for m in iter {
+        for mut m in iter {
             let sub_n = m.active_peers.swap(0, Ordering::AcqRel);
             *lock(&m.pool) = None;
             m.member_threads.store(1, Ordering::Release);
@@ -3131,16 +3191,38 @@ impl Mind {
                     "Mind expects 1..={MAX_ENSEMBLE} members, got {total}"
                 )));
             }
+            m.registry = Arc::clone(&root.registry);
+            m.rebuild_champion_handles();
             let _ = root.peers[n_peers].set(Arc::new(m));
             n_peers += 1;
             for slot in &sub_peers[..sub_n] {
                 if let Some(p) = slot.get() {
+                    if !Arc::ptr_eq(&p.registry, &root.registry) {
+                        let names: Vec<String> = p
+                            .current()
+                            .map(|ch| ch.policy.heads().iter().map(|h| h.name.clone()).collect())
+                            .unwrap_or_default();
+                        {
+                            let mut rreg = wlock(&root.registry);
+                            for name in &names {
+                                if !rreg.iter().any(|n| n == name) {
+                                    rreg.push(name.clone());
+                                }
+                            }
+                            *wlock(&p.registry) = rreg.clone();
+                        }
+                        p.rebuild_champion_handles();
+                    }
                     let _ = root.peers[n_peers].set(Arc::clone(p));
                     n_peers += 1;
                 }
             }
         }
         root.active_peers.store(n_peers, Ordering::Release);
+        {
+            let reg = rlock(&root.registry);
+            root.sync_handle_betas(&reg);
+        }
         Ok(root)
     }
 
@@ -3374,10 +3456,13 @@ impl Mind {
         let peer_chs: Vec<(Arc<Mind>, Champion)> = iter
             .enumerate()
             .map(|(i, peer_ch)| {
-                let peer = Arc::clone(
-                    self.peers[i]
-                        .get_or_init(|| Arc::new(Self::empty(&self.tape, self.max_entities))),
-                );
+                let peer = Arc::clone(self.peers[i].get_or_init(|| {
+                    Arc::new(Self::empty_with_registry(
+                        &self.tape,
+                        self.max_entities,
+                        Arc::clone(&self.registry),
+                    ))
+                }));
                 peer.bf16_weights.store(use_bf16, Ordering::Release);
                 if let Some(a) = adaptive {
                     peer.set_adaptive_loops(a.min_loops, a.max_loops, a.delta_eps);
@@ -3417,6 +3502,10 @@ impl Mind {
                 self.install_built(first, recent)
             };
         self.active_peers.store(n_peers, Ordering::Release);
+        {
+            let reg = rlock(&self.registry);
+            self.sync_handle_betas(&reg);
+        }
         Ok(generation)
     }
 
@@ -3491,10 +3580,22 @@ impl Mind {
         total
     }
 
-    fn resolve(&self, name: &str, want_act: bool) -> Option<u16> {
+    fn resolve_kind_match(&self, name: &str, want_act: bool) -> Option<bool> {
         let ch = self.current()?;
         let plan_idx = ch.policy.heads().iter().position(|h| h.name == name)?;
-        if matches!(ch.plans.get(plan_idx)?.out, Out::Choices(_)) != want_act {
+        Some(matches!(ch.plans.get(plan_idx)?.out, Out::Choices(_)) == want_act)
+    }
+
+    fn resolve_ensemble(&self, name: &str, want_act: bool) -> Option<u16> {
+        let mut any_match = false;
+        for m in std::iter::once(self).chain(self.active_peers()) {
+            match m.resolve_kind_match(name, want_act) {
+                Some(true) => any_match = true,
+                Some(false) => return None,
+                None => {}
+            }
+        }
+        if !any_match {
             return None;
         }
         u16::try_from(rlock(&self.registry).iter().position(|n| n == name)?).ok()
@@ -3502,24 +3603,12 @@ impl Mind {
 
     #[must_use]
     pub fn head(&self, name: &str) -> Option<Head> {
-        let h = self.resolve(name, false).map(Head)?;
-        if self.active_peer_count() == 0 {
-            return Some(h);
-        }
-        self.active_peers()
-            .all(|p| p.resolve(name, false).map(Head) == Some(h))
-            .then_some(h)
+        self.resolve_ensemble(name, false).map(Head)
     }
 
     #[must_use]
     pub fn act(&self, name: &str) -> Option<Act> {
-        let a = self.resolve(name, true).map(Act)?;
-        if self.active_peer_count() == 0 {
-            return Some(a);
-        }
-        self.active_peers()
-            .all(|p| p.resolve(name, true).map(Act) == Some(a))
-            .then_some(a)
+        self.resolve_ensemble(name, true).map(Act)
     }
 
     /// Advance `e.entity()` by one step across all members and cache every head output (`0` allocs once warm).
@@ -4021,10 +4110,14 @@ impl Mind {
 
     #[must_use]
     pub fn levels(&self, head: Head) -> Option<Vec<f64>> {
-        let ch = self.current()?;
-        let p = ch.plan(usize::from(head.0))?;
-        p.quant?;
-        Some(p.levels.clone())
+        std::iter::once(self)
+            .chain(self.active_peers())
+            .find_map(|m| {
+                let ch = m.current()?;
+                let p = ch.plan(usize::from(head.0))?;
+                p.quant?;
+                Some(p.levels.clone())
+            })
     }
 
     #[inline]
@@ -4098,10 +4191,14 @@ impl Mind {
         }
         let mut vals = [0.0f32; MAX_QUANTILES];
         let (_, k) = self.quantiles_ensemble(head, entity, &mut vals)?;
-        self.read(usize::from(head.0), entity, |p, _| {
-            p.quant?;
-            Some(interp(&p.levels, &vals[..k], q)).filter(|v| v.is_finite())
-        })
+        std::iter::once(self)
+            .chain(self.active_peers())
+            .find_map(|m| {
+                m.read(usize::from(head.0), entity, |p, _| {
+                    p.quant?;
+                    Some(interp(&p.levels, &vals[..k], q)).filter(|v| v.is_finite())
+                })
+            })
     }
 
     #[must_use]
@@ -4116,14 +4213,18 @@ impl Mind {
         }
         let mut vals = [0.0f32; MAX_QUANTILES];
         let (_, k) = self.quantiles_ensemble(head, entity, &mut vals)?;
-        self.read(usize::from(head.0), entity, |p, _| {
-            p.quant?;
-            let (a, b) = (
-                interp(&p.levels, &vals[..k], lo),
-                interp(&p.levels, &vals[..k], hi),
-            );
-            (a.is_finite() && b.is_finite()).then_some((a, b))
-        })
+        std::iter::once(self)
+            .chain(self.active_peers())
+            .find_map(|m| {
+                m.read(usize::from(head.0), entity, |p, _| {
+                    p.quant?;
+                    let (a, b) = (
+                        interp(&p.levels, &vals[..k], lo),
+                        interp(&p.levels, &vals[..k], hi),
+                    );
+                    (a.is_finite() && b.is_finite()).then_some((a, b))
+                })
+            })
     }
 
     /// Ensemble-mean quantiles across all finite members (`0` allocs, maintaining sorted
