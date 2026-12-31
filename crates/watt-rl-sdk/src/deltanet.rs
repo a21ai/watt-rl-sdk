@@ -111,6 +111,17 @@ impl DeltaNetState {
 
     #[must_use]
     pub fn for_policy(policy: &DeltaNetPolicy) -> Self {
+        Self::for_policy_inner(policy, true)
+    }
+
+    /// Compact per-entity state omitting transient single-step scratch (`proj`, `moe_hidden`,
+    /// `moe_out`, `moe_acc`) so `Mind` can share one scratch buffer per shard.
+    #[must_use]
+    pub(crate) fn for_policy_compact(policy: &DeltaNetPolicy) -> Self {
+        Self::for_policy_inner(policy, false)
+    }
+
+    fn for_policy_inner(policy: &DeltaNetPolicy, alloc_scratch: bool) -> Self {
         let head_dim = policy.hidden.checked_div(policy.n_heads).unwrap_or(0);
         let mut swa_slot_map = vec![usize::MAX; policy.num_layers];
         let mut dn_slot_map = vec![usize::MAX; policy.num_layers];
@@ -128,7 +139,11 @@ impl DeltaNetState {
             s: vec![0.0; num_dn * policy.n_heads * head_dim * head_dim],
             dn_slot_map,
             x: vec![0.0; policy.hidden],
-            proj: vec![0.0; 3 * policy.hidden + 2 * policy.n_heads],
+            proj: if alloc_scratch {
+                vec![0.0; 3 * policy.hidden + 2 * policy.n_heads]
+            } else {
+                Vec::new()
+            },
             o: vec![0.0; policy.hidden],
             swa_slot_map,
             ..Self::default()
@@ -139,7 +154,7 @@ impl DeltaNetState {
             (st.swa_pos, st.swa_len, st.swa_window) =
                 (vec![0; num_swa], vec![0; num_swa], policy.attn_window);
         }
-        if policy.moe_experts > 0 && policy.moe_ff > 0 {
+        if alloc_scratch && policy.moe_experts > 0 && policy.moe_ff > 0 {
             st.moe_hidden = vec![0.0; policy.moe_ff];
             st.moe_out = vec![0.0; policy.hidden];
             st.moe_acc = vec![0.0; policy.hidden];
@@ -316,6 +331,11 @@ impl DeltaNetPolicy {
     #[must_use]
     pub fn new_state(&self) -> DeltaNetState {
         DeltaNetState::for_policy(self)
+    }
+
+    #[must_use]
+    pub(crate) fn new_state_compact(&self) -> DeltaNetState {
+        DeltaNetState::for_policy_compact(self)
     }
 
     pub fn from_safetensors_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
@@ -1113,10 +1133,12 @@ impl DeltaNetPolicy {
                 bufs.x_t[..h_dim * n].fill(0.0);
                 for i in 0..batch {
                     states.with_state(i, |st| {
+                        std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..qkv_dim {
                             st.proj[r] = bufs.y_t[r * n + i];
                         }
                         Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, st);
+                        std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..h_dim {
                             bufs.x_t[r * n + i] = st.o[r];
                         }
@@ -1141,6 +1163,7 @@ impl DeltaNetPolicy {
                 bufs.x_t[..h_dim * n].fill(0.0);
                 for i in 0..batch {
                     states.with_state(i, |st| {
+                        std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..pd {
                             st.proj[r] = bufs.y_t[r * n + i];
                         }
@@ -1154,6 +1177,7 @@ impl DeltaNetPolicy {
                             self.g_logit_cap,
                             st,
                         );
+                        std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..h_dim {
                             bufs.x_t[r * n + i] = st.o[r];
                         }

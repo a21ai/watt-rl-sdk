@@ -2649,3 +2649,121 @@ fn wtens01_mixed_schema_head_resolution_by_name_11_and_18_heads_zero_alloc() {
         }
     }
 }
+
+#[test]
+fn zero_paged_flat_mingru_slab_k8_large_capacity_zero_alloc_and_bit_exact() {
+    use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
+    assert_installed();
+    let spec = test_spec();
+    let input = spec.input_schema();
+    // Build a K=8 MinGRU (H=256, L=4) WTENS01 with `max_entities = 16_384` (1,024 slots/shard).
+    // Before flat zero-paged `ShardStates::MinGru`, `Shard::ensure` faulted 6 * 16_384 * 8 = 786k
+    // small `Vec`s (`~1.6 GiB` RSS even with 16 active entities); with one contiguous `calloc`/`mmap`
+    // slab per shard (`(L+1)*H` only, `-55%` per live slot) + zero-paged `cache`/`ctx_*`, untouched
+    // slots stay on the OS zero page while `observe(new entity)` and `observe_wave` stay 0-alloc.
+    let (h, layers) = (256usize, 4usize);
+    let heads = vec![
+        DecisionHead::with_kind(
+            "win",
+            HeadKind::BinarySigmoid,
+            1,
+            h,
+            vec![0.01; h],
+            vec![0.1],
+        )
+        .unwrap(),
+        DecisionHead::with_kind(
+            "act",
+            HeadKind::Discrete,
+            3,
+            h,
+            vec![0.01; 3 * h],
+            vec![0.0; 3],
+        )
+        .unwrap(),
+    ];
+    let mg = MultiHeadPolicy::new(
+        1,
+        h,
+        layers,
+        vec![0.02; h],
+        vec![0.0; h],
+        vec![vec![0.005; 3 * h * h]; layers],
+        vec![vec![0.01; 3 * h]; layers],
+        heads,
+        Vec::new(),
+        0.0,
+    )
+    .unwrap();
+    let single = mg.to_safetensors_bytes(&input);
+    let members: Vec<&[u8]> = vec![single.as_slice(); 8];
+    let wtens = pack_ensemble(&members).expect("pack K=8 WTENS01");
+
+    let mind = Mind::new(&spec, &wtens, 16_384).expect("install K=8 WTENS01");
+    let ref_m = Mind::new(&spec, &single, 512).expect("install K=1 ref");
+    let h_ens = mind.head("win").unwrap();
+    let h_ref = ref_m.head("win").unwrap();
+
+    // Warm up 128 entities so all 16 shards are initialized, then verify unseen entity + wave
+    // stay strictly 0-alloc and 0-ULP bit-exact.
+    for e in 1..=128u64 {
+        let ev = Row {
+            entity: e,
+            ts_ms: 1_000,
+            x: (e as f32) * 0.01,
+        };
+        mind.observe(&ev).unwrap();
+        ref_m.observe(&ev).unwrap();
+    }
+    let unseen = Row {
+        entity: 999_999,
+        ts_ms: 2_000,
+        x: 0.37,
+    };
+    let (res, allocs_new) = count(|| mind.observe(&unseen));
+    res.unwrap();
+    ref_m.observe(&unseen).unwrap();
+    assert_eq!(allocs_new, 0, "observe(new entity) must stay 0-alloc");
+    assert_eq!(
+        mind.member(1).unwrap().p(h_ens, 999_999).map(f32::to_bits),
+        ref_m.p(h_ref, 999_999).map(f32::to_bits),
+        "K=8 peer 1 flat-slab MinGRU must match K=1 reference bit-for-bit"
+    );
+    assert!(
+        (mind.p(h_ens, 999_999).unwrap() - ref_m.p(h_ref, 999_999).unwrap()).abs() < 1e-6,
+        "K=8 ensemble average must match K=1 reference"
+    );
+
+    let wave: Vec<Row> = (1..=16u64)
+        .map(|e| Row {
+            entity: e,
+            ts_ms: 3_000,
+            x: -0.25 + (e as f32) * 0.03,
+        })
+        .collect();
+    // First wave warms WaveScratch; second wave must be strictly 0-alloc and 0-ULP bit-exact.
+    mind.observe_wave(&wave).unwrap();
+    ref_m.observe_wave(&wave).unwrap();
+    let wave2: Vec<Row> = (1..=16u64)
+        .map(|e| Row {
+            entity: e,
+            ts_ms: 4_000,
+            x: 0.15 - (e as f32) * 0.02,
+        })
+        .collect();
+    let (rw, allocs_wave) = count(|| mind.observe_wave(&wave2));
+    rw.unwrap();
+    ref_m.observe_wave(&wave2).unwrap();
+    assert_eq!(allocs_wave, 0, "warm K=8 observe_wave must stay 0-alloc");
+    for e in 1..=16u64 {
+        assert_eq!(
+            mind.member(1).unwrap().p(h_ens, e).map(f32::to_bits),
+            ref_m.p(h_ref, e).map(f32::to_bits),
+            "wave entity {e} peer 1 must match K=1 reference bit-for-bit"
+        );
+        assert!(
+            (mind.p(h_ens, e).unwrap() - ref_m.p(h_ref, e).unwrap()).abs() < 1e-6,
+            "wave entity {e} ensemble average must match K=1 reference"
+        );
+    }
+}

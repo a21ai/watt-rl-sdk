@@ -36,18 +36,25 @@ pub(crate) struct WaveBufs {
     pub(crate) y_t: Vec<f32>,
     pub(crate) z_t: Vec<f32>,
     pub(crate) prev_x: Vec<f32>,
+    pub(crate) proj: Vec<f32>,
 }
 
 impl WaveBufs {
     pub(crate) fn ensure(&mut self, policy: &RuntimePolicy) {
         let h = policy.hidden();
         let obs = policy.input_dim();
-        let (x_rows, y_rows, z_rows, need_prev) = match policy {
+        let (x_rows, y_rows, z_rows, need_prev, proj_len) = match policy {
             RuntimePolicy::DeltaNet(p) => {
                 let y = p.proj_dim().max(3 * h).max(p.moe_ff).max(h);
-                (obs.max(h).max(p.moe_ff), y, h.max(p.moe_ff), p.moe_pre_norm)
+                (
+                    obs.max(h).max(p.moe_ff),
+                    y,
+                    h.max(p.moe_ff),
+                    p.moe_pre_norm,
+                    p.proj_dim(),
+                )
             }
-            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true),
+            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true, 0),
         };
         let resize = |v: &mut Vec<f32>, want: usize| {
             if v.len() < want {
@@ -61,12 +68,102 @@ impl WaveBufs {
         if need_prev {
             resize(&mut self.prev_x, WAVE_BATCH * h);
         }
+        if proj_len > 0 {
+            resize(&mut self.proj, proj_len);
+        }
+    }
+}
+
+/// Per-shard reusable single-step scratch attached to compact [`DeltaNetState`]s via zero-alloc
+/// `Vec` header swaps during single-event `step_shard`, keeping per-entity states free of
+/// transient `proj`/`moe_*` scratch (`-20 KB` RAM per `DeltaNet` entity).
+#[derive(Debug, Default)]
+pub(crate) struct StepScratch {
+    proj: Vec<f32>,
+    moe_hidden: Vec<f32>,
+    moe_out: Vec<f32>,
+    moe_acc: Vec<f32>,
+}
+
+impl StepScratch {
+    pub(crate) fn ensure(&mut self, policy: &RuntimePolicy) {
+        let resize = |v: &mut Vec<f32>, want: usize| {
+            if v.len() != want {
+                v.resize(want, 0.0);
+                v.shrink_to_fit();
+            }
+        };
+        match policy {
+            RuntimePolicy::MultiHead(_) => {
+                resize(&mut self.proj, 0);
+                resize(&mut self.moe_hidden, 0);
+                resize(&mut self.moe_out, 0);
+                resize(&mut self.moe_acc, 0);
+            }
+            RuntimePolicy::DeltaNet(p) => {
+                resize(&mut self.proj, p.proj_dim());
+                if p.moe_experts > 0 && p.moe_ff > 0 {
+                    resize(&mut self.moe_hidden, p.moe_ff);
+                    resize(&mut self.moe_out, p.hidden);
+                    resize(&mut self.moe_acc, p.hidden);
+                } else {
+                    resize(&mut self.moe_hidden, 0);
+                    resize(&mut self.moe_out, 0);
+                    resize(&mut self.moe_acc, 0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn attach_deltanet<'a>(
+        &'a mut self,
+        state: &'a mut DeltaNetState,
+    ) -> AttachedDeltaNetScratch<'a> {
+        Self::swap_dn(self, state);
+        AttachedDeltaNetScratch {
+            scratch: self,
+            state,
+        }
+    }
+
+    #[inline]
+    fn swap_dn(scratch: &mut Self, st: &mut DeltaNetState) {
+        std::mem::swap(&mut st.proj, &mut scratch.proj);
+        std::mem::swap(&mut st.moe_hidden, &mut scratch.moe_hidden);
+        std::mem::swap(&mut st.moe_out, &mut scratch.moe_out);
+        std::mem::swap(&mut st.moe_acc, &mut scratch.moe_acc);
+    }
+}
+
+pub(crate) struct AttachedDeltaNetScratch<'a> {
+    scratch: &'a mut StepScratch,
+    state: &'a mut DeltaNetState,
+}
+
+impl AttachedDeltaNetScratch<'_> {
+    #[inline]
+    pub(crate) fn state_mut(&mut self) -> &mut DeltaNetState {
+        self.state
+    }
+}
+
+impl Drop for AttachedDeltaNetScratch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        StepScratch::swap_dn(self.scratch, self.state);
     }
 }
 
 /// Safe single-entity state accessor for batched wave inference across arbitrary shard slots.
 pub(crate) trait StateAccess<S> {
     fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut S));
+}
+
+/// Zero-copy slice accessor `(hidden, x)` for flat zero-paged `MinGRU` shard slabs during
+/// batched wave inference (`0` allocs, `0` copies).
+pub(crate) trait MinGruStateAccess {
+    fn with_mingru_slices(&mut self, idx: usize, f: impl FnOnce(&mut [f32], &mut [f32]));
 }
 
 /// Adaptive-depth halting config for looped trunks (`loops > 1`): runs at least `min_loops`

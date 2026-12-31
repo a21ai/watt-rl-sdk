@@ -6,7 +6,7 @@ use crate::policy::{
     dot3_batch_fma, dot3_f32_fma8, exp_neg, lerp, matmat_fma4, matmat_weight_fma4, matvec_fma4,
     matvec_weight_fma4, sigmoid, wave_stride, MinGruState, PolicyError, QuantMatrix, WAVE_BATCH,
 };
-use crate::runtime::{AdaptiveLoops, StateAccess, WaveBufs};
+use crate::runtime::{AdaptiveLoops, MinGruStateAccess, WaveBufs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -451,7 +451,7 @@ impl MultiHeadPolicy {
         }
     }
 
-    fn run_layers_batch_n<const N: usize, S: StateAccess<MinGruState>>(
+    fn run_layers_batch_n<const N: usize, S: MinGruStateAccess>(
         &self,
         active: &[usize],
         bufs: &mut WaveBufs,
@@ -507,8 +507,8 @@ impl MultiHeadPolicy {
             }
             for (j, &idx) in active.iter().enumerate() {
                 let x_cur = &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
-                states.with_state(idx, |st| {
-                    let s_slice = &mut st.hidden[l * h_dim..(l + 1) * h_dim];
+                states.with_mingru_slices(idx, |hidden_all, _x| {
+                    let s_slice = &mut hidden_all[l * h_dim..(l + 1) * h_dim];
                     for row in 0..h_dim {
                         let off = row * N + j;
                         let hidden = bufs.y_t[off];
@@ -531,7 +531,7 @@ impl MultiHeadPolicy {
     /// Batched wave forward pass over `batch` (`1..=WAVE_BATCH`) independent entities (`0` allocs),
     /// supporting looped trunks and adaptive-depth halting. Returns the last item's loop count.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_events_batch_with<S: StateAccess<MinGruState>>(
+    pub(crate) fn step_events_batch_with<S: MinGruStateAccess>(
         &self,
         batch: usize,
         obs_flat: &[f32],
@@ -639,7 +639,7 @@ impl MultiHeadPolicy {
 
         for i in 0..batch {
             let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
-            states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
+            states.with_mingru_slices(i, |_hidden, x| x[..h_dim].copy_from_slice(src));
         }
         ran[batch - 1]
     }

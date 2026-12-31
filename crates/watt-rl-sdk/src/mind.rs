@@ -26,10 +26,11 @@ use crate::events::EventInput;
 use crate::head_ext::{self, JepaDynamics, Monotone};
 use crate::math::{binary_prob, symexp};
 use crate::multihead::{DecisionHead, HeadKind};
-use crate::policy::{matvec_weight_fma4, MinGruState, PolicyError, WeightRef, WAVE_BATCH};
+use crate::policy::{matvec_weight_fma4, PolicyError, WeightRef, WAVE_BATCH};
 use crate::rng::Rng;
 use crate::runtime::{
-    AdaptiveLoops, BulkQuant, RuntimePolicy, RuntimeState, StateAccess, WaveBufs,
+    AdaptiveLoops, BulkQuant, MinGruStateAccess, RuntimePolicy, RuntimeState, StateAccess,
+    StepScratch, WaveBufs,
 };
 
 pub const SHARDS: usize = 16;
@@ -606,22 +607,189 @@ impl Clock {
     }
 }
 
+/// Zero-paged contiguous state backing per shard:
+/// - `MinGRU`: ONE flat zero-initialized `calloc`/`mmap` slab `[cap, (L + 1) * H]` storing only
+///   persistent `hidden` + `x` (`-55%` RAM per live entity, `0` physical RSS for untouched slots
+///   via OS demand paging, `0` heap allocs on `observe(new entity)`!).
+/// - `DeltaNet`: compact per-entity states omitting transient `proj`/`moe_*` scratch (`-20 KB`
+///   per entity; `s` is already `>= 128 KB` and individually zero-paged by `calloc`/`mmap`).
+#[derive(Default)]
+enum ShardStates {
+    #[default]
+    Empty,
+    MinGru {
+        slab: Vec<f32>,
+        hidden_len: usize,
+        x_len: usize,
+    },
+    DeltaNet(Vec<DeltaNetState>),
+}
+
+impl ShardStates {
+    fn new_for(policy: &RuntimePolicy, cap: usize) -> Self {
+        match policy {
+            RuntimePolicy::MultiHead(p) => {
+                let hidden_len = p.num_layers * p.hidden;
+                let x_len = p.hidden;
+                let stride = hidden_len + x_len;
+                Self::MinGru {
+                    slab: vec![0.0; cap * stride],
+                    hidden_len,
+                    x_len,
+                }
+            }
+            RuntimePolicy::DeltaNet(p) => {
+                Self::DeltaNet((0..cap).map(|_| p.new_state_compact()).collect())
+            }
+        }
+    }
+
+    fn reset_all(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::MinGru { slab, .. } => slab.fill(0.0),
+            Self::DeltaNet(v) => {
+                for st in v {
+                    st.reset();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn reset_slot(&mut self, s: usize) {
+        match self {
+            Self::Empty => {}
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            } => {
+                let stride = *hidden_len + *x_len;
+                slab[s * stride..(s + 1) * stride].fill(0.0);
+            }
+            Self::DeltaNet(v) => v[s].reset(),
+        }
+    }
+
+    #[inline]
+    fn is_finite_fast(&self, s: usize) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            } => {
+                let stride = *hidden_len + *x_len;
+                slab[s * stride..(s + 1) * stride]
+                    .iter()
+                    .all(|v| v.is_finite())
+            }
+            Self::DeltaNet(v) => {
+                let st = &v[s];
+                st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
+            }
+        }
+    }
+
+    #[inline]
+    fn features(&self, s: usize, hidden: usize) -> Option<&[f32]> {
+        match self {
+            Self::Empty => None,
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            } => {
+                let base = s * (*hidden_len + *x_len) + *hidden_len;
+                slab.get(base..base + hidden)
+            }
+            Self::DeltaNet(v) => v.get(s)?.x.get(..hidden),
+        }
+    }
+
+    #[inline]
+    fn copy_into(&self, s: usize, dst: &mut RuntimeState) {
+        match (self, dst) {
+            (
+                Self::MinGru {
+                    slab,
+                    hidden_len,
+                    x_len,
+                },
+                RuntimeState::Recurrent(st),
+            ) => {
+                let base = s * (*hidden_len + *x_len);
+                st.hidden.copy_from_slice(&slab[base..base + *hidden_len]);
+                st.x.copy_from_slice(&slab[base + *hidden_len..base + *hidden_len + *x_len]);
+            }
+            (Self::DeltaNet(v), RuntimeState::DeltaNet(st)) => st.copy_from(&v[s]),
+            (_, d) => d.reset(),
+        }
+    }
+
+    #[inline]
+    fn store_mingru(&mut self, s: usize, src: &RuntimeState) {
+        if let (
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            },
+            RuntimeState::Recurrent(st),
+        ) = (self, src)
+        {
+            let base = s * (*hidden_len + *x_len);
+            slab[base..base + *hidden_len].copy_from_slice(&st.hidden);
+            slab[base + *hidden_len..base + *hidden_len + *x_len].copy_from_slice(&st.x);
+        }
+    }
+
+    #[inline]
+    fn mingru_slices_mut(&mut self, s: usize) -> Option<(&mut [f32], &mut [f32])> {
+        match self {
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            } => {
+                let base = s * (*hidden_len + *x_len);
+                let (h, x) = slab[base..base + *hidden_len + *x_len].split_at_mut(*hidden_len);
+                Some((h, x))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn deltanet_mut(&mut self, s: usize) -> Option<&mut DeltaNetState> {
+        match self {
+            Self::DeltaNet(v) => Some(&mut v[s]),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     generation: u64,
     ch: Option<Arc<Champion>>,
     cap: usize,
     cw: usize,
+    has_ref_ctx: bool,
     is_global_shard: bool,
     pinned: Vec<u64>,
     clock: Clock,
-    states: Vec<RuntimeState>,
+    states: ShardStates,
     last_ts: Vec<i64>,
     cache: Vec<f32>,
     ctx_cur: Vec<f32>,
     ctx_cur_ts: Vec<i64>,
     ctx_prev: Vec<f32>,
     ctx_prev_ts: Vec<i64>,
+    ctx_flags: Vec<u8>,
+    step_scratch: StepScratch,
     tape: Vec<f32>,
     obs: Vec<f32>,
     emb: Vec<u8>,
@@ -666,24 +834,31 @@ impl Shard {
         self.generation = ch.generation;
         self.ch = Some(Arc::clone(ch));
         self.cw = ch.cache_width;
+        self.has_ref_ctx = ch.model_ref_slots > 0;
         self.clock = Clock::new(cap);
         if self.is_global_shard && ch.model_ref_slots > 0 && cap > 1 {
             self.pin(u64::from(GLOBAL_ENTITY_ID));
         }
-        self.states = (0..cap).map(|_| p.new_state()).collect();
+        // Allocate flat zero-initialized `calloc` slabs so untouched slots stay on the OS zero
+        // page (`0` physical RSS until written) while preserving strictly `0` hot-path allocs on
+        // `observe(new entity)` and CLOCK eviction.
+        self.states = ShardStates::new_for(p, cap);
         self.last_ts = vec![0; cap];
-        self.cache = vec![f32::NAN; cap * self.cw];
+        self.cache = vec![0.0; cap * self.cw];
         if ch.model_ref_slots > 0 {
             self.ctx_cur = vec![0.0; cap * REF_CTX_DIM];
-            self.ctx_cur_ts = vec![i64::MIN; cap];
+            self.ctx_cur_ts = vec![0; cap];
             self.ctx_prev = vec![0.0; cap * REF_CTX_DIM];
-            self.ctx_prev_ts = vec![i64::MIN; cap];
+            self.ctx_prev_ts = vec![0; cap];
+            self.ctx_flags = vec![0; cap];
         } else {
             self.ctx_cur.clear();
             self.ctx_cur_ts.clear();
             self.ctx_prev.clear();
             self.ctx_prev_ts.clear();
+            self.ctx_flags.clear();
         }
+        self.step_scratch.ensure(p);
         self.tape = vec![0.0; ch.tape_dim];
         self.obs = vec![0.0; p.input_dim()];
         self.emb = Vec::with_capacity(emb_dim);
@@ -707,25 +882,25 @@ impl Shard {
 
     fn reset_all(&mut self) {
         self.clock.clear();
-        for st in &mut self.states {
-            st.reset();
-        }
+        self.states.reset_all();
         self.last_ts.fill(0);
-        self.cache.fill(f32::NAN);
+        self.cache.fill(0.0);
         self.ctx_cur.fill(0.0);
-        self.ctx_cur_ts.fill(i64::MIN);
+        self.ctx_cur_ts.fill(0);
         self.ctx_prev.fill(0.0);
-        self.ctx_prev_ts.fill(i64::MIN);
+        self.ctx_prev_ts.fill(0);
+        self.ctx_flags.fill(0);
     }
 
     #[inline]
     fn heal_slot(&mut self, s: usize) {
-        self.states[s].reset();
+        self.states.reset_slot(s);
         let cw = self.cw;
         self.cache[s * cw..(s + 1) * cw].fill(f32::NAN);
-        if !self.ctx_cur_ts.is_empty() {
-            self.ctx_cur_ts[s] = i64::MIN;
-            self.ctx_prev_ts[s] = i64::MIN;
+        if self.has_ref_ctx {
+            self.ctx_flags[s] = 0;
+            self.ctx_cur_ts[s] = 0;
+            self.ctx_prev_ts[s] = 0;
             self.ctx_cur[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
             self.ctx_prev[s * REF_CTX_DIM..(s + 1) * REF_CTX_DIM].fill(0.0);
         }
@@ -750,32 +925,39 @@ impl Shard {
 
     #[inline]
     fn read_ref_ctx(&self, key: u64, query_ts: i64, dst: &mut [f32]) {
-        if self.ctx_cur_ts.is_empty() {
+        if !self.has_ref_ctx {
             return;
         }
         let Some(s) = self.clock.touch(key) else {
             return;
         };
+        let fl = self.ctx_flags[s];
+        if fl == 0 {
+            return;
+        }
         let off = s * REF_CTX_DIM;
-        if self.ctx_cur_ts[s] != i64::MIN && self.ctx_cur_ts[s] < query_ts {
+        if self.ctx_cur_ts[s] < query_ts {
             dst.copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
-        } else if self.ctx_prev_ts[s] != i64::MIN && self.ctx_prev_ts[s] < query_ts {
+        } else if fl >= 2 && self.ctx_prev_ts[s] < query_ts {
             dst.copy_from_slice(&self.ctx_prev[off..off + REF_CTX_DIM]);
         }
     }
 
     #[inline]
     fn write_ref_ctx(&mut self, s: usize, ts_ms: i64, z: &[f32; REF_CTX_DIM]) {
-        if self.ctx_cur_ts.is_empty() {
+        if !self.has_ref_ctx {
             return;
         }
         let off = s * REF_CTX_DIM;
-        let cur_ts = self.ctx_cur_ts[s];
-        if cur_ts == i64::MIN || ts_ms > cur_ts {
-            if cur_ts != i64::MIN {
-                self.ctx_prev_ts[s] = cur_ts;
+        let fl = self.ctx_flags[s];
+        if fl == 0 || ts_ms > self.ctx_cur_ts[s] {
+            if fl != 0 {
+                self.ctx_prev_ts[s] = self.ctx_cur_ts[s];
                 self.ctx_prev[off..off + REF_CTX_DIM]
                     .copy_from_slice(&self.ctx_cur[off..off + REF_CTX_DIM]);
+                self.ctx_flags[s] = 2;
+            } else {
+                self.ctx_flags[s] = 1;
             }
             self.ctx_cur_ts[s] = ts_ms;
             self.ctx_cur[off..off + REF_CTX_DIM].copy_from_slice(z);
@@ -808,7 +990,7 @@ struct WaveScratch {
     tape: Vec<f32>,
     obs: Vec<f32>,
     emb: Vec<u8>,
-    ref_buf: Box<[[f32; MAX_REF_SLOTS * REF_CTX_DIM]; WAVE_BATCH]>,
+    ref_buf: Vec<[f32; MAX_REF_SLOTS * REF_CTX_DIM]>,
     head_out: Vec<f32>,
 }
 
@@ -820,7 +1002,7 @@ impl WaveScratch {
             tape: Vec::new(),
             obs: Vec::new(),
             emb: Vec::new(),
-            ref_buf: Box::new([[0.0; MAX_REF_SLOTS * REF_CTX_DIM]; WAVE_BATCH]),
+            ref_buf: Vec::new(),
             head_out: Vec::new(),
         }
     }
@@ -841,6 +1023,15 @@ impl WaveScratch {
         let emb_cap = WAVE_BATCH * emb_dim;
         if self.emb.capacity() < emb_cap {
             self.emb.reserve(emb_cap - self.emb.len());
+        }
+        if ch.model_ref_slots > 0 {
+            if self.ref_buf.len() < WAVE_BATCH {
+                self.ref_buf
+                    .resize(WAVE_BATCH, [0.0; MAX_REF_SLOTS * REF_CTX_DIM]);
+            }
+        } else {
+            self.ref_buf.clear();
+            self.ref_buf.shrink_to_fit();
         }
         let max_head = ch
             .policy
@@ -882,15 +1073,15 @@ impl StateAccess<DeltaNetState> for MindShardAccess<'_> {
         let Some(slot) = Self::resolve_slot(&g, ent, &mut self.slots[idx]) else {
             return;
         };
-        if let RuntimeState::DeltaNet(st) = &mut g.states[slot] {
+        if let Some(st) = g.states.deltanet_mut(slot) {
             f(st);
         }
     }
 }
 
-impl StateAccess<MinGruState> for MindShardAccess<'_> {
+impl MinGruStateAccess for MindShardAccess<'_> {
     #[inline]
-    fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut MinGruState)) {
+    fn with_mingru_slices(&mut self, idx: usize, f: impl FnOnce(&mut [f32], &mut [f32])) {
         let ent = self.ents[idx];
         let mut g = lock(&self.core.shards[self.core.shard_of(ent)]);
         if g.generation != self.gen {
@@ -899,8 +1090,8 @@ impl StateAccess<MinGruState> for MindShardAccess<'_> {
         let Some(slot) = Self::resolve_slot(&g, ent, &mut self.slots[idx]) else {
             return;
         };
-        if let RuntimeState::Recurrent(st) = &mut g.states[slot] {
-            f(st);
+        if let Some((h, x)) = g.states.mingru_slices_mut(slot) {
+            f(h, x);
         }
     }
 }
@@ -2096,17 +2287,6 @@ impl MemberCore {
         })
     }
 
-    fn step_state<E: Event>(
-        ch: &Champion,
-        io: StepIo<'_>,
-        state: &mut RuntimeState,
-        cache: &mut [f32],
-        e: &E,
-        adaptive: Option<AdaptiveLoops>,
-    ) -> Result<u8, PolicyError> {
-        Self::step_state_with(ch, io, state, cache, e, adaptive, &SerialMatvec)
-    }
-
     fn step_state_with<E: Event, R: MatvecRunner>(
         ch: &Champion,
         io: StepIo<'_>,
@@ -2149,6 +2329,67 @@ impl MemberCore {
         Ok(ran)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn step_slot_with<E: Event, R: MatvecRunner>(
+        ch: &Champion,
+        io: StepIo<'_>,
+        states: &mut ShardStates,
+        step_scratch: &mut StepScratch,
+        cand: &mut [RuntimeState],
+        s: usize,
+        cache: &mut [f32],
+        e: &E,
+        adaptive: Option<AdaptiveLoops>,
+        runner: &R,
+    ) -> Result<u8, PolicyError> {
+        match states {
+            ShardStates::MinGru { .. } => {
+                let work = &mut cand[0];
+                states.copy_into(s, work);
+                let r = Self::step_state_with(ch, io, work, cache, e, adaptive, runner)?;
+                states.store_mingru(s, work);
+                Ok(r)
+            }
+            ShardStates::DeltaNet(v) => {
+                let mut attached = step_scratch.attach_deltanet(&mut v[s]);
+                let ev = Self::encode_ev(
+                    ch,
+                    io.tape,
+                    io.obs,
+                    io.emb,
+                    io.ref_ctx,
+                    (io.tenant, io.dt_s),
+                    e,
+                )?;
+                let st = attached.state_mut();
+                if let RuntimePolicy::DeltaNet(p) = &ch.policy {
+                    p.step_event_with(
+                        io.obs,
+                        &ev,
+                        st,
+                        ch.quant.as_ref().and_then(BulkQuant::as_deltanet),
+                        runner,
+                    );
+                    for (h_idx, plan) in ch.plans.iter().enumerate() {
+                        if let Some(dim) = p.heads.get(h_idx).map(|h| h.num_actions) {
+                            if p.head_logits(h_idx, st, &mut io.scratch[..dim]) {
+                                plan.write(&io.scratch[..dim], cache);
+                            }
+                        }
+                    }
+                    if ch.qv {
+                        let x = &st.x[..p.hidden];
+                        for plan in &ch.plans {
+                            plan.write_qv(x, cache);
+                        }
+                    }
+                }
+                Ok(1)
+            }
+            ShardStates::Empty => Ok(0),
+        }
+    }
+
     #[inline]
     fn step_shard<E: Event>(
         sh: &mut Shard,
@@ -2181,6 +2422,8 @@ impl MemberCore {
             states,
             cache,
             scratch,
+            step_scratch,
+            cand,
             cw,
             ..
         } = sh;
@@ -2195,16 +2438,19 @@ impl MemberCore {
             tenant: tenant_id(entity),
             dt_s,
         };
-        let ran = Self::step_state_with(
+        let ran = Self::step_slot_with(
             ch,
             io,
-            &mut states[s],
+            states,
+            step_scratch,
+            cand,
+            s,
             &mut cache[s * cw..(s + 1) * cw],
             e,
             adaptive,
             runner,
         )?;
-        let state_ok = states[s].is_finite_fast();
+        let state_ok = states.is_finite_fast(s);
         let cache_ok =
             ch.plans.is_empty() || cache[s * cw..(s + 1) * cw].iter().all(|v| v.is_finite());
         if !(state_ok && cache_ok) {
@@ -2213,7 +2459,7 @@ impl MemberCore {
         }
         if ch.model_ref_slots > 0 {
             let mut z = [0.0f32; REF_CTX_DIM];
-            if let Some(x) = ch.policy.features(&states[s]) {
+            if let Some(x) = states.features(s, ch.policy.hidden()) {
                 pool_ref_latent(x, &mut z);
             }
             if !z.iter().all(|v| v.is_finite()) {
@@ -2460,7 +2706,7 @@ impl MemberCore {
                 tenant_id: tenant_id(ents[i]),
                 dt_s: dts[i],
                 emb_i8: has_emb[i].then_some((scale, &ws.emb[off..off + elen])),
-                ref_ctx: (ref_k > 0).then_some(&ws.ref_buf[i][..ref_k * REF_CTX_DIM]),
+                ref_ctx: (ref_k > 0).then(|| &ws.ref_buf[i][..ref_k * REF_CTX_DIM]),
             };
         }
 
@@ -2509,7 +2755,7 @@ impl MemberCore {
             let Some(slot) = sh.clock.get(ent) else {
                 continue;
             };
-            if !(x.iter().all(|v| v.is_finite()) && sh.states[slot].is_finite_fast()) {
+            if !(x.iter().all(|v| v.is_finite()) && sh.states.is_finite_fast(slot)) {
                 sh.heal_slot(slot);
                 self.state_resets.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -3767,6 +4013,8 @@ impl Mind {
                 states,
                 cache,
                 scratch,
+                step_scratch,
+                cand,
                 cw,
                 ..
             } = sh;
@@ -3781,15 +4029,19 @@ impl Mind {
                 tenant: tenant_id(entity),
                 dt_s,
             };
-            MemberCore::step_state(
+            MemberCore::step_slot_with(
                 ch,
                 io,
-                &mut states[s],
+                states,
+                step_scratch,
+                cand,
+                s,
                 &mut cache[s * cw..(s + 1) * cw],
                 e,
                 self.adaptive_cfg(),
+                &SerialMatvec,
             )?;
-            let state_ok = states[s].is_finite_fast();
+            let state_ok = states.is_finite_fast(s);
             let cache_ok =
                 ch.plans.is_empty() || cache[s * cw..(s + 1) * cw].iter().all(|v| v.is_finite());
             if !(state_ok && cache_ok) {
@@ -3798,7 +4050,7 @@ impl Mind {
                 None
             } else if ch.model_ref_slots > 0 {
                 let mut z = [0.0f32; REF_CTX_DIM];
-                if let Some(x) = ch.policy.features(&states[s]) {
+                if let Some(x) = states.features(s, ch.policy.hidden()) {
                     pool_ref_latent(x, &mut z);
                 }
                 if !z.iter().all(|v| v.is_finite()) {
@@ -3934,7 +4186,7 @@ impl Mind {
             for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
                 let dt_s = match slot {
                     Some(s) => {
-                        state.copy_from(&states[s]);
+                        states.copy_into(s, state);
                         gap_s(last_ts[s], c.ts_ms())
                     }
                     None => {
@@ -4003,7 +4255,7 @@ impl Mind {
             };
             let dt_s = match slot {
                 Some(s) => {
-                    state.copy_from(&states[s]);
+                    states.copy_into(s, state);
                     gap_s(last_ts[s], c.ts_ms())
                 }
                 None => {
@@ -4550,7 +4802,7 @@ impl Mind {
         let dyn_m = plan.dyn_model.as_ref()?;
         let n = usize::from(n_u16);
         let k = n.min(out.len());
-        let h0 = ch.policy.features(&states[s])?;
+        let h0 = states.features(s, ch.policy.hidden())?;
         let hid = dyn_m.hidden;
         let depth = depth.clamp(2, MAX_PLAN_DEPTH);
         let width = width.clamp(1, n.min(MAX_PLAN_ACTIONS));
