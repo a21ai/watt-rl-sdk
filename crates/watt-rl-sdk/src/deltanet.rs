@@ -79,16 +79,22 @@ pub struct MoeFfn {
 #[derive(Debug, Clone, Default)]
 pub struct DeltaNetState {
     pub s: Vec<f32>,
+    /// Target flat length of `s` (`num_dn * n_heads * head_dim * head_dim`) so compact per-entity
+    /// states (`Mind` shards) can allocate `s` lazily on first touch and reclaim it on `evict`.
+    s_len: usize,
     pub dn_slot_map: Vec<usize>,
     pub x: Vec<f32>,
     pub proj: Vec<f32>,
     pub o: Vec<f32>,
-    pub swa_k: Vec<f32>,
-    pub swa_v: Vec<f32>,
+    /// Head-contiguous `bf16` SWA key/value ring buffers `[num_swa, n_heads, swa_cap, d]` grown
+    /// lazily (`0 -> 4 -> 16 -> 64 -> swa_window`) and shrunk back to `0` on `reset`/`evict`.
+    pub swa_k: Vec<u16>,
+    pub swa_v: Vec<u16>,
     pub swa_pos: Vec<usize>,
     pub swa_len: Vec<usize>,
     pub swa_slot_map: Vec<usize>,
     pub swa_window: usize,
+    pub swa_cap: usize,
     pub moe_hidden: Vec<f32>,
     pub moe_out: Vec<f32>,
     pub moe_acc: Vec<f32>,
@@ -98,8 +104,10 @@ impl DeltaNetState {
     #[must_use]
     pub fn with_dims(num_layers: usize, hidden: usize, n_heads: usize) -> Self {
         let head_dim = hidden.checked_div(n_heads).unwrap_or(0);
+        let s_len = num_layers * n_heads * head_dim * head_dim;
         Self {
-            s: vec![0.0; num_layers * n_heads * head_dim * head_dim],
+            s: vec![0.0; s_len],
+            s_len,
             dn_slot_map: (0..num_layers).collect(),
             x: vec![0.0; hidden],
             proj: vec![0.0; 3 * hidden + 2 * n_heads],
@@ -115,7 +123,8 @@ impl DeltaNetState {
     }
 
     /// Compact per-entity state omitting transient single-step scratch (`proj`, `moe_hidden`,
-    /// `moe_out`, `moe_acc`) so `Mind` can share one scratch buffer per shard.
+    /// `moe_out`, `moe_acc`) and deferring `s` + `swa_k`/`swa_v` allocation until first touch
+    /// so untouched/evicted `Mind` slots hold ~0 bytes of RSS.
     #[must_use]
     pub(crate) fn for_policy_compact(policy: &DeltaNetPolicy) -> Self {
         Self::for_policy_inner(policy, false)
@@ -135,8 +144,14 @@ impl DeltaNetState {
                 num_dn += 1;
             }
         }
+        let s_len = num_dn * policy.n_heads * head_dim * head_dim;
         let mut st = Self {
-            s: vec![0.0; num_dn * policy.n_heads * head_dim * head_dim],
+            s: if alloc_scratch {
+                vec![0.0; s_len]
+            } else {
+                Vec::new()
+            },
+            s_len,
             dn_slot_map,
             x: vec![0.0; policy.hidden],
             proj: if alloc_scratch {
@@ -149,10 +164,10 @@ impl DeltaNetState {
             ..Self::default()
         };
         if num_swa > 0 && policy.attn_window > 0 {
-            let cap = num_swa * policy.attn_window * policy.hidden;
-            (st.swa_k, st.swa_v) = (vec![0.0; cap], vec![0.0; cap]);
-            (st.swa_pos, st.swa_len, st.swa_window) =
-                (vec![0; num_swa], vec![0; num_swa], policy.attn_window);
+            // Lazy geometric growth (`0 -> 4 -> 16 -> 64 -> swa_window`): allocate 0 bytes until
+            // this entity actually observes its first event.
+            (st.swa_pos, st.swa_len, st.swa_window, st.swa_cap) =
+                (vec![0; num_swa], vec![0; num_swa], policy.attn_window, 0);
         }
         if alloc_scratch && policy.moe_experts > 0 && policy.moe_ff > 0 {
             st.moe_hidden = vec![0.0; policy.moe_ff];
@@ -169,16 +184,43 @@ impl DeltaNetState {
         self.o.fill(0.0);
         self.swa_pos.fill(0);
         self.swa_len.fill(0);
+        // Release SWA KV buffers on CLOCK eviction/reset so a reused slot never keeps a
+        // full-window (`256`-slot) slab pinned for subsequent short-lived entities.
+        if self.swa_cap > 0 {
+            self.swa_k = Vec::new();
+            self.swa_v = Vec::new();
+            self.swa_cap = 0;
+        }
+    }
+
+    /// Reset and drop all bulk recurrent (`s`) and SWA KV (`swa_k`/`swa_v`) allocations so an
+    /// explicitly evicted or reset entity returns its memory to the OS allocator immediately.
+    #[inline]
+    pub(crate) fn release_memory(&mut self) {
+        self.reset();
+        if !self.s.is_empty() {
+            self.s = Vec::new();
+        }
     }
 
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
         self.s.clone_from(&src.s);
+        self.s_len = src.s_len;
         self.x.clone_from(&src.x);
         self.swa_k.clone_from(&src.swa_k);
         self.swa_v.clone_from(&src.swa_v);
         self.swa_pos.clone_from(&src.swa_pos);
         self.swa_len.clone_from(&src.swa_len);
+        self.swa_cap = src.swa_cap;
+        self.swa_window = src.swa_window;
+    }
+
+    /// Approximate heap bytes currently owned by this entity's persistent DeltaNet + SWA buffers.
+    #[must_use]
+    pub fn persistent_heap_bytes(&self) -> usize {
+        self.s.capacity() * std::mem::size_of::<f32>()
+            + (self.swa_k.capacity() + self.swa_v.capacity()) * std::mem::size_of::<u16>()
     }
 }
 
@@ -552,12 +594,16 @@ impl DeltaNetPolicy {
                 .take(self.num_layers)
                 .filter(|s| s.is_some())
                 .count();
+        let need_s = num_dn * self.n_heads * d * d;
+        if state.s.is_empty() && state.s_len >= need_s {
+            state.s.resize(state.s_len, 0.0);
+        }
         assert!(
             state.x.len() >= h_dim
                 && state.proj.len() >= self.proj_dim()
                 && state.o.len() >= h_dim
                 && state.dn_slot_map.len() >= self.num_layers
-                && state.s.len() >= num_dn * self.n_heads * d * d,
+                && state.s.len() >= need_s,
             "DeltaNetState dims smaller than policy dims"
         );
         matvec_fma4(
@@ -923,6 +969,74 @@ impl DeltaNetPolicy {
     }
 
     #[inline]
+    fn next_swa_cap(cur: usize, w_max: usize) -> usize {
+        let next = if cur == 0 { 4 } else { cur.saturating_mul(4) };
+        next.min(w_max)
+    }
+
+    /// Grow all SWA layers' head-contiguous `bf16` KV ring buffers geometrically
+    /// (`0 -> 4 -> 16 -> 64 -> w_max`). Only called while `swa_cap < w_max`, before any ring
+    /// wraparound has occurred (`swa_pos[s] == swa_len[s] <= old_cap`).
+    #[cold]
+    fn grow_swa_kv(
+        state: &mut DeltaNetState,
+        h_dim: usize,
+        n_heads: usize,
+        d: usize,
+        w_max: usize,
+    ) {
+        let num_swa = state.swa_len.len();
+        let old_cap = state.swa_cap;
+        let new_cap = Self::next_swa_cap(old_cap, w_max);
+        let new_total = num_swa * new_cap * h_dim;
+        let mut new_k = vec![0u16; new_total];
+        let mut new_v = vec![0u16; new_total];
+        if old_cap > 0 {
+            let old_head_stride = old_cap * d;
+            let new_head_stride = new_cap * d;
+            for s in 0..num_swa {
+                let len = state.swa_len[s].min(old_cap);
+                if len == 0 {
+                    continue;
+                }
+                let copy_elems = len * d;
+                let old_ring = s * old_cap * h_dim;
+                let new_ring = s * new_cap * h_dim;
+                for head in 0..n_heads {
+                    let src_off = old_ring + head * old_head_stride;
+                    let dst_off = new_ring + head * new_head_stride;
+                    new_k[dst_off..dst_off + copy_elems]
+                        .copy_from_slice(&state.swa_k[src_off..src_off + copy_elems]);
+                    new_v[dst_off..dst_off + copy_elems]
+                        .copy_from_slice(&state.swa_v[src_off..src_off + copy_elems]);
+                }
+            }
+        }
+        state.swa_k = new_k;
+        state.swa_v = new_v;
+        state.swa_cap = new_cap;
+    }
+
+    #[inline]
+    fn dot_f32_bf16_fma8(q: &[f32], k: &[u16]) -> f32 {
+        use crate::policy::bf16_to_f32;
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (qc, qr) = q.as_chunks::<4>();
+        let (kc, kr) = k.as_chunks::<4>();
+        for (qv, kv) in qc.iter().zip(kc) {
+            a0 = qv[0].mul_add(bf16_to_f32(kv[0]), a0);
+            a1 = qv[1].mul_add(bf16_to_f32(kv[1]), a1);
+            a2 = qv[2].mul_add(bf16_to_f32(kv[2]), a2);
+            a3 = qv[3].mul_add(bf16_to_f32(kv[3]), a3);
+        }
+        let mut sum = (a0 + a1) + (a2 + a3);
+        for (&qv, &kv) in qr.iter().zip(kr) {
+            sum = qv.mul_add(bf16_to_f32(kv), sum);
+        }
+        sum
+    }
+
+    #[inline]
     fn swa_attend(
         l: usize,
         h_dim: usize,
@@ -931,26 +1045,43 @@ impl DeltaNetPolicy {
         inv_sqrt_d: f32,
         state: &mut DeltaNetState,
     ) {
+        use crate::policy::{bf16_to_f32, f32_to_bf16_rne};
         let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
-        let (swa_idx, w_cap) = (
+        let (swa_idx, w_max) = (
             state.swa_slot_map[l],
             state.swa_window.min(DELTANET_MAX_ATTN_WINDOW),
         );
+        if state.swa_len[swa_idx] >= state.swa_cap && state.swa_cap < w_max {
+            Self::grow_swa_kv(state, h_dim, n_heads, d, w_max);
+        }
+        let w_cap = state.swa_cap;
         let q_all = &state.proj[..h_dim];
-        // Head-contiguous KV ring `[num_swa, n_heads, w_cap, d]` so each head's window
-        // scan is strictly sequential in memory instead of striding by `h_dim`.
+        // Head-contiguous bf16 KV ring `[num_swa, n_heads, w_cap, d]` so each head's window
+        // scan is strictly sequential in memory at 2x lower bandwidth than f32.
         let (ring_base, slot) = (swa_idx * w_cap * h_dim, state.swa_pos[swa_idx]);
         let head_ring_stride = w_cap * d;
         for head in 0..n_heads {
             let h_off = head * d;
             let dst_base = ring_base + head * head_ring_stride + slot * d;
-            state.swa_k[dst_base..dst_base + d]
-                .copy_from_slice(&state.proj[h_dim + h_off..h_dim + h_off + d]);
-            state.swa_v[dst_base..dst_base + d]
-                .copy_from_slice(&state.proj[2 * h_dim + h_off..2 * h_dim + h_off + d]);
+            for (dst, &src) in state.swa_k[dst_base..dst_base + d]
+                .iter_mut()
+                .zip(&state.proj[h_dim + h_off..h_dim + h_off + d])
+            {
+                *dst = f32_to_bf16_rne(src);
+            }
+            for (dst, &src) in state.swa_v[dst_base..dst_base + d]
+                .iter_mut()
+                .zip(&state.proj[2 * h_dim + h_off..2 * h_dim + h_off + d])
+            {
+                *dst = f32_to_bf16_rne(src);
+            }
         }
-        state.swa_pos[swa_idx] = (slot + 1) % w_cap;
-        let cur_len = (state.swa_len[swa_idx] + 1).min(w_cap);
+        state.swa_pos[swa_idx] = if w_cap < w_max {
+            slot + 1
+        } else {
+            (slot + 1) % w_max
+        };
+        let cur_len = (state.swa_len[swa_idx] + 1).min(w_max);
         state.swa_len[swa_idx] = cur_len;
 
         for head in 0..n_heads {
@@ -961,7 +1092,7 @@ impl DeltaNetPolicy {
             let v_head = &state.swa_v[head_base..head_base + cur_len * d];
             let mut max_s = f32::NEG_INFINITY;
             for (t, sc) in swa_scores[..cur_len].iter_mut().enumerate() {
-                let s = dot_f32_fma8(q_h, &k_head[t * d..(t + 1) * d]) * inv_sqrt_d;
+                let s = Self::dot_f32_bf16_fma8(q_h, &k_head[t * d..(t + 1) * d]) * inv_sqrt_d;
                 *sc = s;
                 max_s = max_s.max(s);
             }
@@ -975,8 +1106,8 @@ impl DeltaNetPolicy {
             o_h.fill(0.0);
             for (t, &e) in swa_scores[..cur_len].iter().enumerate() {
                 let w = e * inv_sum;
-                for (oj, &vj) in o_h.iter_mut().zip(&v_head[t * d..(t + 1) * d]) {
-                    *oj = w.mul_add(vj, *oj);
+                for (oj, &vb) in o_h.iter_mut().zip(&v_head[t * d..(t + 1) * d]) {
+                    *oj = w.mul_add(bf16_to_f32(vb), *oj);
                 }
             }
         }
@@ -994,6 +1125,9 @@ impl DeltaNetPolicy {
         g_logit_cap: Option<f32>,
         state: &mut DeltaNetState,
     ) {
+        if state.s.is_empty() && state.s_len > 0 {
+            state.s.resize(state.s_len, 0.0);
+        }
         let (mut q_buf, mut k_buf, mut sk_buf, mut delta_buf) = (
             [0.0f32; DELTANET_MAX_HEAD_DIM],
             [0.0f32; DELTANET_MAX_HEAD_DIM],

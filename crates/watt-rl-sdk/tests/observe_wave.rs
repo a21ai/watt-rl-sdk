@@ -522,7 +522,16 @@ fn deltanet_swa_moe_ref_slots_wave_matches_sequential_and_is_zero_alloc() {
             &[Some(u64::from(GLOBAL_ENTITY_ID)), Some(100)],
         );
     }
-    wave.observe_wave(&fixed).unwrap();
+    // Warm up `attn_window` (16) steps so lazy geometric SWA KV rings reach steady-state capacity,
+    // then verify strictly 0 heap allocations forever across 32 subsequent waves.
+    for w in 0..16 {
+        ts += 100;
+        for (i, slot) in fixed.iter_mut().enumerate() {
+            slot.ts = ts;
+            slot.x[0] = (w as f32) * 0.01 + (i as f32) * 0.05;
+        }
+        wave.observe_wave(&fixed).unwrap();
+    }
     for step in 0..32 {
         ts += 100;
         for (i, slot) in fixed.iter_mut().enumerate() {

@@ -532,6 +532,7 @@ struct Clock {
     slots: Slots,
     keys: Vec<u64>,
     referenced: Vec<AtomicBool>,
+    free_slots: Vec<usize>,
     hand: usize,
 }
 
@@ -541,6 +542,7 @@ impl Clock {
             slots: Slots::with_capacity_and_hasher(2 * cap, BuildHasherDefault::default()),
             keys: vec![0; cap],
             referenced: (0..cap).map(|_| AtomicBool::new(false)).collect(),
+            free_slots: Vec::new(),
             hand: 0,
         }
     }
@@ -551,7 +553,17 @@ impl Clock {
         for r in &self.referenced {
             r.store(false, Ordering::Relaxed);
         }
+        self.free_slots.clear();
         self.hand = 0;
+    }
+
+    #[inline]
+    fn evict(&mut self, key: u64) -> Option<usize> {
+        let s = self.slots.remove(&key)?;
+        self.keys[s] = 0;
+        self.referenced[s].store(false, Ordering::Relaxed);
+        self.free_slots.push(s);
+        Some(s)
     }
 
     #[inline]
@@ -573,7 +585,9 @@ impl Clock {
             return (s, false);
         }
         let cap = self.keys.len();
-        let s = if self.slots.len() < cap {
+        let s = if let Some(reused) = self.free_slots.pop() {
+            reused
+        } else if self.slots.len() < cap {
             self.slots.len()
         } else {
             // Bounded 2-pass scan guarantees finding an unpinned victim whenever `pinned.len() < cap`
@@ -650,7 +664,7 @@ impl ShardStates {
             Self::MinGru { slab, .. } => slab.fill(0.0),
             Self::DeltaNet(v) => {
                 for st in v {
-                    st.reset();
+                    st.release_memory();
                 }
             }
         }
@@ -669,6 +683,22 @@ impl ShardStates {
                 slab[s * stride..(s + 1) * stride].fill(0.0);
             }
             Self::DeltaNet(v) => v[s].reset(),
+        }
+    }
+
+    #[inline]
+    fn release_slot(&mut self, s: usize) {
+        match self {
+            Self::Empty => {}
+            Self::MinGru {
+                slab,
+                hidden_len,
+                x_len,
+            } => {
+                let stride = *hidden_len + *x_len;
+                slab[s * stride..(s + 1) * stride].fill(0.0);
+            }
+            Self::DeltaNet(v) => v[s].release_memory(),
         }
     }
 
@@ -890,6 +920,16 @@ impl Shard {
         self.ctx_prev.fill(0.0);
         self.ctx_prev_ts.fill(0);
         self.ctx_flags.fill(0);
+    }
+
+    fn evict(&mut self, key: u64) -> bool {
+        let Some(s) = self.clock.evict(key) else {
+            return false;
+        };
+        self.pinned.retain(|&k| k != key);
+        self.heal_slot(s);
+        self.states.release_slot(s);
+        true
     }
 
     #[inline]
@@ -2201,6 +2241,10 @@ impl MemberCore {
         lock(&self.shards[self.shard_of(entity)]).pin(entity)
     }
 
+    fn evict_entity(&self, entity: u64) -> bool {
+        lock(&self.shards[self.shard_of(entity)]).evict(entity)
+    }
+
     #[inline]
     fn shard_of(&self, key: u64) -> usize {
         if self.dedicated_global && key == u64::from(GLOBAL_ENTITY_ID) {
@@ -2896,6 +2940,24 @@ impl Mind {
             p.pin_entity(entity);
         }
         true
+    }
+
+    /// Explicitly evict `entity` across all ensemble members and immediately reclaim its
+    /// recurrent (`DeltaNet S`) and SWA KV-cache memory back to the OS allocator.
+    ///
+    /// Intended for long-running live traders to drop idle `ref_slots` entities (e.g. one-off
+    /// wallet addresses) without restarting or disturbing active entities. Returns `true` if
+    /// `entity` was present in at least one member.
+    pub fn evict(&self, entity: u64) -> bool {
+        let mut evicted = self.core.evict_entity(entity);
+        {
+            let mut pins = wlock(&self.pinned_entities);
+            pins.retain(|&k| k != entity);
+        }
+        for p in self.active_peers() {
+            evicted |= p.evict(entity);
+        }
+        evicted
     }
 
     /// Cold-start runtime constructed from a [`ProjectSpec`] (`generation == 0`), automatically

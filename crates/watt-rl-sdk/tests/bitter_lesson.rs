@@ -2767,3 +2767,240 @@ fn zero_paged_flat_mingru_slab_k8_large_capacity_zero_alloc_and_bit_exact() {
         );
     }
 }
+
+/// `v0.12.17`: Lazy geometric `bf16` SWA KV-cache (`0 -> 4 -> 16 -> 64 -> window`), `f32`
+/// DeltaNet `S` long-horizon stability (1,000 steps), CLOCK shrink-on-reset, and `Mind::evict`.
+#[test]
+fn deltanet_swa_lazy_bf16_kv_growth_evict_and_long_horizon_parity() {
+    use watt_rl_sdk::deltanet::{DeltaNetLayer, DeltaNetPolicy, DeltaNetState, SwaLayer};
+    use watt_rl_sdk::{DecisionHead, HeadKind};
+    assert_installed();
+
+    let (obs_dim, h, n_heads, layers, attn_every, attn_window) =
+        (4usize, 64usize, 4usize, 4usize, 2usize, 256usize);
+    let d = h / n_heads;
+    let w_in_dim = 3 * h + 2 * n_heads;
+    let mut dn_layers = Vec::with_capacity(layers);
+    let mut swa_layers = Vec::with_capacity(layers);
+    for l in 0..layers {
+        let s = (l + 1) as f32;
+        if (l + 1) % attn_every == 0 {
+            dn_layers.push(DeltaNetLayer::default());
+            let qkv_w: Vec<f32> = (0..3 * h * h)
+                .map(|i| ((i as f32 * 0.017 + s) * 0.7).sin() * 0.08)
+                .collect();
+            let w_out: Vec<f32> = (0..h * h)
+                .map(|i| ((i as f32 * 0.023 + s) * 0.9).cos() * 0.08)
+                .collect();
+            swa_layers.push(Some(SwaLayer {
+                qkv_w,
+                qkv_b: vec![0.01; 3 * h],
+                w_out,
+                b_out: vec![0.0; h],
+            }));
+        } else {
+            let w_in: Vec<f32> = (0..w_in_dim * h)
+                .map(|i| ((i as f32 * 0.013 + s) * 0.5).sin() * 0.08)
+                .collect();
+            let mut b_in = vec![0.0f32; w_in_dim];
+            // Push decay gate g = sigmoid(g_logit + 2.0) close to 0.985 so long-horizon S matters.
+            for g in &mut b_in[3 * h + n_heads..] {
+                *g = 2.2;
+            }
+            let w_out: Vec<f32> = (0..h * h)
+                .map(|i| ((i as f32 * 0.019 + s) * 0.6).cos() * 0.08)
+                .collect();
+            dn_layers.push(DeltaNetLayer {
+                w_in,
+                b_in,
+                w_out,
+                b_out: vec![0.0; h],
+            });
+            swa_layers.push(None);
+        }
+    }
+    let pol = DeltaNetPolicy {
+        obs_dim,
+        hidden: h,
+        n_heads,
+        num_layers: layers,
+        attn_every,
+        attn_window,
+        moe_experts: 0,
+        moe_top_k: 0,
+        moe_ff: 0,
+        moe_pre_norm: false,
+        final_norm: false,
+        g_logit_cap: None,
+        enc_w: (0..h * obs_dim)
+            .map(|i| ((i as f32) * 0.29).sin() * 0.2)
+            .collect(),
+        enc_b: vec![0.0; h],
+        layers: dn_layers,
+        swa_layers,
+        moe_layers: vec![None; layers],
+        heads: vec![
+            DecisionHead::with_kind(
+                "win",
+                HeadKind::BinarySigmoid,
+                1,
+                h,
+                (0..h).map(|i| ((i as f32) * 0.11).cos() * 0.25).collect(),
+                vec![0.05],
+            )
+            .unwrap(),
+            DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                3,
+                h,
+                (0..3 * h)
+                    .map(|i| ((i as f32) * 0.13).sin() * 0.2)
+                    .collect(),
+                vec![0.0; 3],
+            )
+            .unwrap(),
+        ],
+        critic_w: Vec::new(),
+        critic_b: Vec::new(),
+        event: None,
+    };
+
+    // 1. Verify exact lazy geometric SWA KV growth (`0 -> 4 -> 16 -> 64 -> 256`) and reset shrink!
+    let mut st = DeltaNetState::for_policy(&pol);
+    assert_eq!(st.swa_cap, 0);
+    assert_eq!(st.swa_k.capacity(), 0);
+    assert_eq!(st.swa_v.capacity(), 0);
+
+    let num_swa = 2usize;
+    let eager_f32_kv_bytes = 2 * num_swa * attn_window * h * std::mem::size_of::<f32>();
+    for step in 1..=270usize {
+        let obs = [
+            (step as f32 * 0.07).sin(),
+            (step as f32 * 0.11).cos(),
+            (step as f32 * 0.03).sin() * 0.5,
+            0.25,
+        ];
+        pol.step_trunk(&obs, &mut st);
+        let expected_cap = match step {
+            1..=4 => 4,
+            5..=16 => 16,
+            17..=64 => 64,
+            _ => 256,
+        };
+        assert_eq!(st.swa_cap, expected_cap, "step {step} swa_cap mismatch");
+        assert_eq!(st.swa_len[0], step.min(attn_window));
+        if step == 1 {
+            let kv_bytes = (st.swa_k.capacity() + st.swa_v.capacity()) * std::mem::size_of::<u16>();
+            // 256 -> 4 (64x) * f32 -> bf16 (2x) = 128x smaller SWA KV on event #1!
+            assert_eq!(kv_bytes * 128, eager_f32_kv_bytes);
+        }
+        if step == 256 {
+            let kv_bytes = (st.swa_k.capacity() + st.swa_v.capacity()) * std::mem::size_of::<u16>();
+            // At full window=256, bf16 SWA KV is exactly 2x smaller than f32.
+            assert_eq!(kv_bytes * 2, eager_f32_kv_bytes);
+        }
+    }
+    // `reset()` (used on CLOCK eviction) shrinks SWA KV back to 0 so 256-slot slabs aren't pinned!
+    st.reset();
+    assert_eq!(st.swa_cap, 0);
+    assert_eq!(st.swa_k.capacity(), 0);
+    assert_eq!(st.swa_v.capacity(), 0);
+
+    // 2. Long-horizon (1,000-step) DeltaNet `f32 S` vs `bf16 S` drift check:
+    //    Verify `f32 S + bf16 SWA KV` stays finite and tightly calibrated over 1,000 steps, while
+    //    quantizing recurrent `S` to `bf16` each step accumulates measurable drift under g ≈ 0.985.
+    let mut st_f32_s = DeltaNetState::for_policy(&pol);
+    let mut st_bf16_s = DeltaNetState::for_policy(&pol);
+    let mut max_s_drift = 0.0f32;
+    let to_bf16_rt = |x: f32| -> f32 {
+        let bits = x.to_bits();
+        let round = 0x7fffu32 + ((bits >> 16) & 1);
+        let b = (bits.wrapping_add(round) >> 16) as u16;
+        f32::from_bits(u32::from(b) << 16)
+    };
+    for step in 0..1_000usize {
+        let obs = [
+            (step as f32 * 0.031).sin(),
+            (step as f32 * 0.019).cos(),
+            (step as f32 * 0.007).sin() * 0.4,
+            0.15,
+        ];
+        pol.step_trunk(&obs, &mut st_f32_s);
+        pol.step_trunk(&obs, &mut st_bf16_s);
+        // Simulate storing S in bf16 at the end of each recurrent step.
+        for v in &mut st_bf16_s.s {
+            *v = to_bf16_rt(*v);
+        }
+        assert!(st_f32_s.x.iter().all(|v| v.is_finite()));
+        for (a, b) in st_f32_s.x.iter().zip(&st_bf16_s.x) {
+            max_s_drift = max_s_drift.max((a - b).abs());
+        }
+    }
+    assert!(
+        st_f32_s.s.len() == 2 * n_heads * d * d && st_f32_s.s.iter().all(|v| v.is_finite()),
+        "1000-step f32 DeltaNet S must stay finite"
+    );
+    assert!(
+        max_s_drift > 1e-5,
+        "expected measurable 1000-step bf16 S accumulation drift (got {max_s_drift}), confirming f32 S is kept for exact long-horizon recurrence"
+    );
+
+    // 3. `Mind::evict(entity)` across K=4 DeltaNet+SWA ensemble: drops evicted entity, reclaims
+    //    memory, preserves active entities bit-for-bit, and reuses freed slot cleanly!
+    let spec = test_spec();
+    let input = spec.input_schema();
+    // Build a 1-obs DeltaNet+SWA policy matching `test_spec()`.
+    let pol1 = DeltaNetPolicy {
+        obs_dim: 1,
+        enc_w: vec![0.15; h],
+        enc_b: vec![0.0; h],
+        ..pol.clone()
+    };
+    let single = pol1.to_safetensors_bytes(&input);
+    let wtens = pack_ensemble(&[&single, &single, &single, &single]).expect("pack K=4");
+    let mind = Mind::new(&spec, &wtens, 512).expect("install K=4 DeltaNet+SWA");
+    let h_win = mind.head("win").unwrap();
+
+    // Observe 1 active entity (20 events) + 64 one-off wallet entities (1 event each).
+    for t in 0..20i64 {
+        mind.observe(&Row {
+            entity: 1,
+            ts_ms: 1_000 + t * 100,
+            x: (t as f32) * 0.05,
+        })
+        .unwrap();
+    }
+    let active_p_before = mind.p(h_win, 1).unwrap();
+    for w in 100..164u64 {
+        mind.observe(&Row {
+            entity: w,
+            ts_ms: 5_000 + w as i64,
+            x: 0.2,
+        })
+        .unwrap();
+        assert!(mind.p(h_win, w).is_some());
+    }
+    // Evict all 64 one-off wallet entities.
+    for w in 100..164u64 {
+        assert!(mind.evict(w), "first evict({w}) must return true");
+        assert!(!mind.evict(w), "second evict({w}) must return false");
+        assert!(
+            mind.p(h_win, w).is_none(),
+            "evicted entity {w} must be gone"
+        );
+    }
+    // Active entity 1 is untouched bit-for-bit!
+    assert_eq!(
+        mind.p(h_win, 1).unwrap().to_bits(),
+        active_p_before.to_bits()
+    );
+    // Re-observing a previously evicted entity starts fresh on a reused slot cleanly.
+    mind.observe(&Row {
+        entity: 100,
+        ts_ms: 9_000,
+        x: 0.2,
+    })
+    .unwrap();
+    assert!(mind.p(h_win, 100).is_some());
+}
