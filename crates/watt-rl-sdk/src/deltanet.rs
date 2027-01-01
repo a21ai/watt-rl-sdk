@@ -501,39 +501,49 @@ impl DeltaNetPolicy {
                 }
             }
             if moe_experts > 0 {
-                let (router_w, router_b) = read_linear(
-                    t,
-                    blob,
-                    &format!("layers.{l}.moe.router"),
-                    hidden,
-                    moe_experts,
-                )?;
-                let mut experts = Vec::with_capacity(moe_experts);
-                for e in 0..moe_experts {
-                    let (w1, b1) = read_linear(
+                let router_key = format!("layers.{l}.moe.router.weight");
+                if t.contains_key(&router_key) {
+                    let (router_w, router_b) = read_linear(
                         t,
                         blob,
-                        &format!("layers.{l}.moe.experts.{e}.w1"),
+                        &format!("layers.{l}.moe.router"),
                         hidden,
-                        moe_ff,
+                        moe_experts,
                     )?;
-                    let (w2, b2) = read_linear(
-                        t,
-                        blob,
-                        &format!("layers.{l}.moe.experts.{e}.w2"),
+                    let mut experts = Vec::with_capacity(moe_experts);
+                    for e in 0..moe_experts {
+                        let (w1, b1) = read_linear(
+                            t,
+                            blob,
+                            &format!("layers.{l}.moe.experts.{e}.w1"),
+                            hidden,
+                            moe_ff,
+                        )?;
+                        let (w2, b2) = read_linear(
+                            t,
+                            blob,
+                            &format!("layers.{l}.moe.experts.{e}.w2"),
+                            moe_ff,
+                            hidden,
+                        )?;
+                        experts.push(MoeExpert { w1, b1, w2, b2 });
+                    }
+                    moe_layers.push(Some(MoeFfn {
+                        router_w,
+                        router_b,
+                        experts,
                         moe_ff,
-                        hidden,
-                    )?;
-                    experts.push(MoeExpert { w1, b1, w2, b2 });
+                        top_k: moe_top_k,
+                    }));
+                } else {
+                    moe_layers.push(None);
                 }
-                moe_layers.push(Some(MoeFfn {
-                    router_w,
-                    router_b,
-                    experts,
-                    moe_ff,
-                    top_k: moe_top_k,
-                }));
             }
+        }
+        if moe_experts > 0 && moe_layers.iter().all(Option::is_none) {
+            return Err(PolicyError::InvalidShape(
+                "deltanet moe_experts > 0 but no layers.*.moe.router.weight tensors found".into(),
+            ));
         }
 
         let heads = read_actor_heads(parsed, blob, hidden)?;
@@ -2556,6 +2566,115 @@ mod tests {
         loaded.head_logits(0, &st_fresh, &mut l2);
         for (a, b) in l1.iter().zip(l2.iter()) {
             assert!((a - b).abs() < 1e-6, "post-reset mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn deltanet_alternating_moe_roundtrip_and_bf16_parity() {
+        let obs_dim = 4;
+        let hidden = 8;
+        let n_heads = 2;
+        let moe_experts = 4;
+        let moe_ff = 16;
+        let proj = 3 * hidden + 2 * n_heads;
+        let mut seed = 0x5A17_A0E0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.25
+        };
+        let mk_dn = |nf: &mut dyn FnMut() -> f32| DeltaNetLayer {
+            w_in: (0..proj * hidden).map(|_| nf()).collect(),
+            b_in: (0..proj).map(|_| nf()).collect(),
+            w_out: (0..hidden * hidden).map(|_| nf()).collect(),
+            b_out: (0..hidden).map(|_| nf()).collect(),
+        };
+        let mk_moe = |nf: &mut dyn FnMut() -> f32| MoeFfn {
+            router_w: (0..moe_experts * hidden).map(|_| nf()).collect(),
+            router_b: (0..moe_experts).map(|_| nf()).collect(),
+            experts: (0..moe_experts)
+                .map(|_| MoeExpert {
+                    w1: (0..moe_ff * hidden).map(|_| nf()).collect(),
+                    b1: (0..moe_ff).map(|_| nf()).collect(),
+                    w2: (0..hidden * moe_ff).map(|_| nf()).collect(),
+                    b2: (0..hidden).map(|_| nf()).collect(),
+                })
+                .collect(),
+            moe_ff,
+            top_k: 2,
+        };
+        let pol = DeltaNetPolicy {
+            obs_dim,
+            hidden,
+            n_heads,
+            num_layers: 4,
+            attn_every: 0,
+            attn_window: 0,
+            moe_experts,
+            moe_top_k: 2,
+            moe_ff,
+            moe_pre_norm: true,
+            final_norm: true,
+            g_logit_cap: Some(8.0),
+            enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
+            enc_b: (0..hidden).map(|_| next_f()).collect(),
+            layers: vec![
+                mk_dn(&mut next_f),
+                mk_dn(&mut next_f),
+                mk_dn(&mut next_f),
+                mk_dn(&mut next_f),
+            ],
+            swa_layers: Vec::new(),
+            moe_layers: vec![
+                None,
+                Some(mk_moe(&mut next_f)),
+                None,
+                Some(mk_moe(&mut next_f)),
+            ],
+            heads: vec![DecisionHead::with_kind(
+                "act0",
+                HeadKind::Discrete,
+                3,
+                hidden,
+                (0..3 * hidden).map(|_| next_f()).collect(),
+                (0..3).map(|_| next_f()).collect(),
+            )
+            .unwrap()],
+            critic_w: (0..hidden).map(|_| next_f()).collect(),
+            critic_b: vec![0.1],
+            event: None,
+        };
+
+        let bytes = pol.to_safetensors_bytes(&test_schema(obs_dim));
+        let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
+        assert_eq!(loaded.moe_layers.len(), 4);
+        assert!(loaded.moe_layers[0].is_none());
+        assert!(loaded.moe_layers[1].is_some());
+        assert!(loaded.moe_layers[2].is_none());
+        assert!(loaded.moe_layers[3].is_some());
+
+        let mut loaded_bf16 = loaded.clone();
+        let bf16 = loaded_bf16.quantize_bulk_bf16();
+        let mut st_orig = pol.new_state();
+        let mut st_load = loaded.new_state();
+        let mut st_bf16 = loaded_bf16.new_state();
+        let mut l_orig = [0.0f32; 3];
+        let mut l_load = [0.0f32; 3];
+        let mut l_bf16 = [0.0f32; 3];
+        for step in 0..5 {
+            let obs = [(step as f32) * 0.15 - 0.3, 0.2, -0.4, 0.5];
+            pol.step_trunk(&obs, &mut st_orig);
+            loaded.step_trunk(&obs, &mut st_load);
+            loaded_bf16.encode(&obs, &mut st_bf16);
+            loaded_bf16.run_layers_with(&mut st_bf16, Some(&bf16), &SerialMatvec);
+            pol.head_logits(0, &st_orig, &mut l_orig);
+            loaded.head_logits(0, &st_load, &mut l_load);
+            loaded_bf16.head_logits(0, &st_bf16, &mut l_bf16);
+            for i in 0..3 {
+                assert!((l_orig[i] - l_load[i]).abs() < 1e-6);
+                assert!((l_orig[i] - l_bf16[i]).abs() < 2e-2);
+            }
         }
     }
 
