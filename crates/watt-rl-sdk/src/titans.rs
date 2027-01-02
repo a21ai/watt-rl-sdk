@@ -72,7 +72,24 @@ fn rmsnorm_row_inplace(x: &mut [f32]) {
 
 #[inline]
 fn qk_norm_row(raw: &[f32], out: &mut [f32]) {
-    let inv = rmsnorm_inv(raw);
+    let mut max_abs = 0.0f32;
+    for &v in raw {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let inv = if max_abs > 1e15 {
+        let inv_m = 1.0 / max_abs;
+        let mut sum_sq = 0.0f32;
+        for &v in raw {
+            let s = v * inv_m;
+            sum_sq = s.mul_add(s, sum_sq);
+        }
+        inv_m / (sum_sq + TITANS_RMS_EPS * inv_m * inv_m).sqrt()
+    } else {
+        1.0 / (dot_f32_fma8(raw, raw) + TITANS_RMS_EPS).sqrt()
+    };
     for (dst, &v) in out.iter_mut().zip(raw) {
         *dst = v * inv;
     }
@@ -784,5 +801,16 @@ mod tests {
         );
         pol_long.read_head_logits(0, &st_long, &mut logits);
         assert!(logits.iter().all(|v| v.is_finite()));
+
+        // Verify L2 QK-Norm produces unit-bounded norm (`||q||_2 <= 1.0`), matching `titans_fwd.wgsl`
+        // (not RMSNorm which would scale by `sqrt(d) = 4.0`).
+        let raw = [3.0f32; 16];
+        let mut qn = [0.0f32; 16];
+        qk_norm_row(&raw, &mut qn);
+        let l2_sq: f32 = qn.iter().map(|v| v * v).sum();
+        assert!(
+            (l2_sq - 1.0).abs() < 1e-4,
+            "qk_norm_row must be L2 unit-normalized, got ||q||_2^2={l2_sq}"
+        );
     }
 }
