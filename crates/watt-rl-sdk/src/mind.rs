@@ -410,6 +410,7 @@ fn argmax(scores: &[f32]) -> Option<u16> {
 
 struct Champion {
     policy: RuntimePolicy,
+    cross_entity: Option<crate::cross_entity::CrossEntityLayer>,
     quant: Option<BulkQuant>,
     compute_cost: u64,
     generation: u64,
@@ -852,6 +853,9 @@ struct Shard {
     cand_cache: Vec<f32>,
     plan_h: Vec<f32>,
     plan_u: Vec<f32>,
+    ce_h: Vec<f32>,
+    ce_valid: Vec<u32>,
+    ce_scratch: crate::cross_entity::CrossEntitySlateScratch,
 }
 
 impl Shard {
@@ -931,6 +935,17 @@ impl Shard {
         } else {
             self.plan_h.clear();
             self.plan_u.clear();
+        }
+        if let Some(ce) = &ch.cross_entity {
+            const CE_CAND_CAP: usize = 64;
+            self.ce_h = vec![0.0; CE_CAND_CAP * ce.d_model];
+            self.ce_valid = vec![0; CE_CAND_CAP];
+            self.ce_scratch =
+                crate::cross_entity::CrossEntitySlateScratch::new(CE_CAND_CAP, ce.d_model);
+        } else {
+            self.ce_h.clear();
+            self.ce_valid.clear();
+            self.ce_scratch = crate::cross_entity::CrossEntitySlateScratch::default();
         }
     }
 
@@ -1056,6 +1071,8 @@ struct WaveScratch {
     emb: Vec<u8>,
     ref_buf: Vec<[f32; MAX_REF_SLOTS * REF_CTX_DIM]>,
     head_out: Vec<f32>,
+    ce_h: Vec<f32>,
+    ce_scratch: crate::cross_entity::CrossEntitySlateScratch,
 }
 
 impl WaveScratch {
@@ -1068,6 +1085,8 @@ impl WaveScratch {
             emb: Vec::new(),
             ref_buf: Vec::new(),
             head_out: Vec::new(),
+            ce_h: Vec::new(),
+            ce_scratch: crate::cross_entity::CrossEntitySlateScratch::default(),
         }
     }
 
@@ -1106,6 +1125,15 @@ impl WaveScratch {
             .unwrap_or(1);
         if self.head_out.len() < max_head {
             self.head_out.resize(max_head, 0.0);
+        }
+        if let Some(ce) = &ch.cross_entity {
+            if self.ce_h.len() < WAVE_BATCH * ce.d_model {
+                self.ce_h.resize(WAVE_BATCH * ce.d_model, 0.0);
+            }
+            if self.ce_scratch.max_entities < WAVE_BATCH || self.ce_scratch.d_model != ce.d_model {
+                self.ce_scratch =
+                    crate::cross_entity::CrossEntitySlateScratch::new(WAVE_BATCH, ce.d_model);
+            }
         }
     }
 }
@@ -2865,8 +2893,51 @@ impl MemberCore {
             ),
         };
 
-        // 4. Project decision heads, optional Q/V critics, and write post-step `ref_ctx`.
+        // 3b. Optional zero-alloc Cross-Entity / Slate Attention across simultaneous same-group
+        //     wave items (`group == Some(g)` with `m >= 2`) before projecting decision heads.
         let h_dim = ch.policy.hidden();
+        if let Some(ce) = &ch.cross_entity {
+            let mut visited = [false; WAVE_BATCH];
+            let mut grp_pos = [0usize; WAVE_BATCH];
+            for i in 0..batch {
+                if visited[i] {
+                    continue;
+                }
+                let Some(gid) = events[idxs[i]].group() else {
+                    continue;
+                };
+                let mut m = 0usize;
+                for j in i..batch {
+                    if !visited[j] && events[idxs[j]].group() == Some(gid) {
+                        visited[j] = true;
+                        grp_pos[m] = j;
+                        m += 1;
+                    }
+                }
+                if m >= 2 {
+                    for (slot, &pos) in grp_pos[..m].iter().enumerate() {
+                        ws.ce_h[slot * h_dim..(slot + 1) * h_dim]
+                            .copy_from_slice(&ws.bufs.x_batch[pos * h_dim..(pos + 1) * h_dim]);
+                    }
+                    if ce
+                        .forward_slate_inplace(
+                            &mut ws.ce_h[..m * h_dim],
+                            m,
+                            None,
+                            &mut ws.ce_scratch,
+                        )
+                        .is_ok()
+                    {
+                        for (slot, &pos) in grp_pos[..m].iter().enumerate() {
+                            ws.bufs.x_batch[pos * h_dim..(pos + 1) * h_dim]
+                                .copy_from_slice(&ws.ce_h[slot * h_dim..(slot + 1) * h_dim]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Project decision heads, optional Q/V critics, and write post-step `ref_ctx`.
         let heads = ch.policy.heads();
         let cw = ch.cache_width;
         for i in 0..batch {
@@ -3691,6 +3762,17 @@ impl Mind {
             });
             off += width;
         }
+        let cross_entity =
+            crate::cross_entity::CrossEntityLayer::from_parsed_optional(&parsed, blob)?;
+        if let Some(ce) = &cross_entity {
+            if ce.d_model != policy.hidden() {
+                return Err(PolicyError::InvalidShape(format!(
+                    "cross_entity d_model ({}) != policy hidden ({})",
+                    ce.d_model,
+                    policy.hidden()
+                )));
+            }
+        }
         let map = ColumnMap::new(&input, tape);
         let model_ref_slots = map.model_ref_slots();
         let compute_cost = policy_compute_cost(&policy);
@@ -3710,6 +3792,7 @@ impl Mind {
             model_ref_slots,
             act_mask,
             qv: plans.iter().any(|p| p.q.is_some()),
+            cross_entity,
             quant,
             compute_cost,
             policy,
@@ -4313,6 +4396,9 @@ impl Mind {
                 scratch,
                 cand,
                 cand_cache,
+                ce_h,
+                ce_valid,
+                ce_scratch,
                 ..
             } = sh;
             let ch = ch.as_deref().expect("shard ensured");
@@ -4327,6 +4413,69 @@ impl Mind {
             let Some(state) = cand.first_mut() else {
                 return Ok(0);
             };
+            if let Some(ce) = ch.cross_entity.as_ref().filter(|_| k >= 2) {
+                let h_dim = ch.policy.hidden();
+                if ce_h.len() < k * h_dim {
+                    ce_h.resize(k * h_dim, 0.0);
+                }
+                if ce_valid.len() < k {
+                    ce_valid.resize(k, 0);
+                }
+                if ce_scratch.max_entities < k || ce_scratch.d_model != h_dim {
+                    *ce_scratch = crate::cross_entity::CrossEntitySlateScratch::new(k, h_dim);
+                }
+                for (ci, c) in candidates[..k].iter().enumerate() {
+                    let dt_s = match slot {
+                        Some(s) => {
+                            states.copy_into(s, state);
+                            gap_s(last_ts[s], c.ts_ms())
+                        }
+                        None => {
+                            state.reset();
+                            0.0
+                        }
+                    };
+                    if ch.map.kind(c.kind()).is_none() {
+                        ce_valid[ci] = 0;
+                        ce_h[ci * h_dim..(ci + 1) * h_dim].fill(0.0);
+                        continue;
+                    }
+                    let ev = MemberCore::encode_ev(ch, tape, obs, emb, None, (tenant, dt_s), c)?;
+                    ch.policy.step_trunk_event_adaptive_with(
+                        obs,
+                        &ev,
+                        state,
+                        None,
+                        ch.quant.as_ref(),
+                        &SerialMatvec,
+                    )?;
+                    if let Some(x) = ch.policy.features(state) {
+                        ce_h[ci * h_dim..(ci + 1) * h_dim].copy_from_slice(&x[..h_dim]);
+                        ce_valid[ci] = 1;
+                    } else {
+                        ce_valid[ci] = 0;
+                    }
+                }
+                ce.forward_slate_inplace(
+                    &mut ce_h[..k * h_dim],
+                    k,
+                    Some(&ce_valid[..k]),
+                    ce_scratch,
+                )?;
+                let head_ref = &ch.policy.heads()[plan_idx];
+                let dim = head_ref.num_actions;
+                for (ci, o) in out[..k].iter_mut().enumerate() {
+                    if ce_valid[ci] == 0 {
+                        *o = f32::NAN;
+                        continue;
+                    }
+                    head_ref.project(&ce_h[ci * h_dim..(ci + 1) * h_dim], &mut scratch[..dim]);
+                    plan.write(&scratch[..dim], cand_cache);
+                    let v = plan.primary(cand_cache);
+                    *o = if v.is_finite() { v } else { f32::NAN };
+                }
+                return Ok(k);
+            }
             for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
                 let dt_s = match slot {
                     Some(s) => {
@@ -4359,6 +4508,127 @@ impl Mind {
             return Ok(k);
         }
         let mut ref_buf = [0.0f32; MAX_REF_SLOTS * REF_CTX_DIM];
+        let has_ce = k >= 2 && self.current().is_some_and(|ch| ch.cross_entity.is_some());
+        if has_ce {
+            for (ci, c) in candidates[..k].iter().enumerate() {
+                ref_buf[..ref_k * REF_CTX_DIM].fill(0.0);
+                self.core.gather_ref_ctx(gen, ref_k, c, &mut ref_buf);
+                let ref_ctx = Some(&ref_buf[..ref_k * REF_CTX_DIM]);
+                let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
+                let sh = &mut *guard;
+                if sh.generation != gen {
+                    let Some(ch) = self.current() else {
+                        out[..k].fill(f32::NAN);
+                        return Ok(0);
+                    };
+                    sh.ensure(&ch, self.core.emb_dim);
+                }
+                let slot = sh.clock.get(entity);
+                let Shard {
+                    ch,
+                    tape,
+                    obs,
+                    emb,
+                    states,
+                    last_ts,
+                    cand,
+                    ce_h,
+                    ce_valid,
+                    ce_scratch,
+                    ..
+                } = sh;
+                let ch = ch.as_deref().expect("shard ensured");
+                let h_dim = ch.policy.hidden();
+                if ce_h.len() < k * h_dim {
+                    ce_h.resize(k * h_dim, 0.0);
+                }
+                if ce_valid.len() < k {
+                    ce_valid.resize(k, 0);
+                }
+                if ce_scratch.max_entities < k || ce_scratch.d_model != h_dim {
+                    *ce_scratch = crate::cross_entity::CrossEntitySlateScratch::new(k, h_dim);
+                }
+                let Some(state) = cand.first_mut() else {
+                    return Ok(0);
+                };
+                let dt_s = match slot {
+                    Some(s) => {
+                        states.copy_into(s, state);
+                        gap_s(last_ts[s], c.ts_ms())
+                    }
+                    None => {
+                        state.reset();
+                        0.0
+                    }
+                };
+                if ch.map.kind(c.kind()).is_none() {
+                    ce_valid[ci] = 0;
+                    ce_h[ci * h_dim..(ci + 1) * h_dim].fill(0.0);
+                    continue;
+                }
+                let ev = MemberCore::encode_ev(ch, tape, obs, emb, ref_ctx, (tenant, dt_s), c)?;
+                ch.policy.step_trunk_event_adaptive_with(
+                    obs,
+                    &ev,
+                    state,
+                    None,
+                    ch.quant.as_ref(),
+                    &SerialMatvec,
+                )?;
+                if let Some(x) = ch.policy.features(state) {
+                    ce_h[ci * h_dim..(ci + 1) * h_dim].copy_from_slice(&x[..h_dim]);
+                    ce_valid[ci] = 1;
+                } else {
+                    ce_valid[ci] = 0;
+                }
+            }
+            let mut guard = lock(&self.core.shards[self.core.shard_of(entity)]);
+            let sh = &mut *guard;
+            if sh.generation != gen {
+                out[..k].fill(f32::NAN);
+                return Ok(0);
+            }
+            let Shard {
+                ch,
+                scratch,
+                cand_cache,
+                ce_h,
+                ce_valid,
+                ce_scratch,
+                ..
+            } = sh;
+            let ch = ch.as_deref().expect("shard ensured");
+            let Some((plan_idx, plan)) = ch
+                .plan_idx(h)
+                .filter(|(_, p)| !matches!(p.out, Out::Choices(_)))
+            else {
+                return Err(PolicyError::InvalidShape(format!(
+                    "head {h} is not an outcome or rank head"
+                )));
+            };
+            let h_dim = ch.policy.hidden();
+            if let Some(ce) = &ch.cross_entity {
+                ce.forward_slate_inplace(
+                    &mut ce_h[..k * h_dim],
+                    k,
+                    Some(&ce_valid[..k]),
+                    ce_scratch,
+                )?;
+            }
+            let head_ref = &ch.policy.heads()[plan_idx];
+            let dim = head_ref.num_actions;
+            for (ci, o) in out[..k].iter_mut().enumerate() {
+                if ce_valid[ci] == 0 {
+                    *o = f32::NAN;
+                    continue;
+                }
+                head_ref.project(&ce_h[ci * h_dim..(ci + 1) * h_dim], &mut scratch[..dim]);
+                plan.write(&scratch[..dim], cand_cache);
+                let v = plan.primary(cand_cache);
+                *o = if v.is_finite() { v } else { f32::NAN };
+            }
+            return Ok(k);
+        }
         for (c, o) in candidates[..k].iter().zip(out.iter_mut()) {
             ref_buf[..ref_k * REF_CTX_DIM].fill(0.0);
             self.core.gather_ref_ctx(gen, ref_k, c, &mut ref_buf);

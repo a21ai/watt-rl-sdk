@@ -1466,9 +1466,31 @@ impl DeltaNetPolicy {
         let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         let n = wave_stride(m);
+        let use_mhc = self.mhc_params.len() == self.num_layers;
+        let mhc_stride = crate::mhc::MHC_STREAMS * h_dim;
+        if use_mhc {
+            for &idx in active {
+                crate::mhc::mhc_broadcast(
+                    &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                    &mut bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                );
+            }
+        }
 
         // Batched layers (DeltaNet / SWA + optional expert-grouped MoE) over `active[..m]`.
         for l in 0..self.num_layers {
+            if use_mhc {
+                let (_, hp, _) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                for &idx in active {
+                    crate::mhc::mhc_pre_read(
+                        &bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                        &hp,
+                        &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                    );
+                    bufs.mhc_tmp[idx * h_dim..(idx + 1) * h_dim]
+                        .copy_from_slice(&bufs.x_batch[idx * h_dim..(idx + 1) * h_dim]);
+                }
+            }
             // Parameter-free scale-safe Pre-RMSNorm written directly into K-major `x_t[r * n + pos]`.
             bufs.x_t[..h_dim * n].fill(0.0);
             for (pos, &idx) in active.iter().enumerate() {
@@ -1701,6 +1723,32 @@ impl DeltaNetPolicy {
                         *xi += ai;
                     }
                 }
+            }
+            if use_mhc {
+                let (hr, _, hpost) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                for &idx in active {
+                    let range = idx * h_dim..(idx + 1) * h_dim;
+                    for (y, &xi) in bufs.x_batch[range.clone()]
+                        .iter_mut()
+                        .zip(&bufs.mhc_tmp[range])
+                    {
+                        *y -= xi;
+                    }
+                    crate::mhc::mhc_post_merge_inplace(
+                        &mut bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                        &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                        &hr,
+                        &hpost,
+                    );
+                }
+            }
+        }
+        if use_mhc {
+            for &idx in active {
+                crate::mhc::mhc_readout(
+                    &bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                    &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                );
             }
         }
 

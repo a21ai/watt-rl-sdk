@@ -1445,3 +1445,155 @@ fn bench_bf16_quant_k8_dram_scale() {
         );
     }
 }
+
+#[test]
+fn wave_batch_mhc_matches_single_tick_and_is_zero_alloc_for_mingru_and_deltanet() {
+    use watt_rl_sdk::deltanet::{DeltaNetLayer, DeltaNetPolicy};
+    use watt_rl_sdk::{DecisionHead, HeadKind, MultiHeadPolicy};
+
+    assert_installed();
+    let spec = make_spec(&[]);
+    let input = spec.input_schema();
+    let h = 16usize;
+    let layers = 2usize;
+    // Non-symmetric mHC parameters so any silent drop of mHC diverges immediately.
+    let mhc_params: Vec<[f32; 24]> = (0..layers)
+        .map(|l| {
+            let mut p = [0.0f32; 24];
+            for r in 0..4 {
+                for c in 0..4 {
+                    p[r * 4 + c] = if r == c {
+                        3.0
+                    } else {
+                        ((r * 7 + c * 3 + l * 5) as f32 * 0.17).sin() * 0.6
+                    };
+                }
+            }
+            for s in 0..4 {
+                p[16 + s] = ((s + l) as f32 - 1.5) * 0.4;
+                p[20 + s] = ((s * 3 + l) as f32 * 0.25).cos() * 0.5;
+            }
+            p
+        })
+        .collect();
+
+    // 1. MinGRU + mHC (S=4) + loops=2
+    let mut mg = MultiHeadPolicy::new(
+        OBS,
+        h,
+        layers,
+        (0..h * OBS)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.25)
+            .collect(),
+        vec![0.05; h],
+        (0..layers)
+            .map(|l| {
+                (0..3 * h * h)
+                    .map(|i| (((i + l * 17) as f32) * 0.19).cos() * 0.2)
+                    .collect()
+            })
+            .collect(),
+        vec![vec![0.02; 3 * h]; layers],
+        vec![
+            DecisionHead::with_kind(
+                "win",
+                HeadKind::BinarySigmoid,
+                2,
+                h,
+                (0..2 * h)
+                    .map(|i| ((i as f32) * 0.31).sin() * 0.3)
+                    .collect(),
+                vec![0.0; 2],
+            )
+            .unwrap(),
+            DecisionHead::with_kind(
+                "act",
+                HeadKind::Discrete,
+                3,
+                h,
+                (0..3 * h)
+                    .map(|i| ((i as f32) * 0.23).cos() * 0.3)
+                    .collect(),
+                vec![0.0; 3],
+            )
+            .unwrap(),
+        ],
+        vec![0.01; h],
+        0.0,
+    )
+    .unwrap();
+    mg.loops = 2;
+    mg.mhc_params = mhc_params.clone();
+    let mg_bytes = mg.to_safetensors_bytes(&input);
+
+    // 2. DeltaNet + mHC (S=4) + loops=2
+    let nh = 2usize;
+    let pd = 3 * h + 2 * nh;
+    let dn = DeltaNetPolicy {
+        obs_dim: OBS,
+        hidden: h,
+        n_heads: nh,
+        num_layers: layers,
+        loops: 2,
+        enc_w: (0..h * OBS)
+            .map(|i| ((i as f32) * 0.11).sin() * 0.25)
+            .collect(),
+        enc_b: vec![0.03; h],
+        layers: (0..layers)
+            .map(|l| DeltaNetLayer {
+                w_in: (0..pd * h)
+                    .map(|i| (((i + l * 13) as f32) * 0.17).cos() * 0.2)
+                    .collect(),
+                b_in: vec![0.01; pd],
+                w_out: (0..h * h)
+                    .map(|i| (((i + l * 29) as f32) * 0.21).sin() * 0.2)
+                    .collect(),
+                b_out: vec![0.0; h],
+            })
+            .collect(),
+        swa_layers: vec![None; layers],
+        moe_layers: vec![None; layers],
+        attn_every: 0,
+        attn_window: 0,
+        moe_experts: 0,
+        moe_top_k: 0,
+        moe_ff: 0,
+        moe_pre_norm: false,
+        final_norm: true,
+        g_logit_cap: None,
+        qk_norm: false,
+        mhc_params,
+        heads: mg.heads.clone(),
+        critic_w: vec![0.01; h],
+        critic_b: vec![0.0],
+        event: None,
+    };
+    let dn_bytes = dn.to_safetensors_bytes(&input);
+
+    let entities: Vec<u64> = (10..18).collect();
+    for (tag, bytes) in [("mingru_mhc", &mg_bytes), ("deltanet_mhc", &dn_bytes)] {
+        let seq = Mind::new(&spec, bytes, 64).unwrap();
+        let wave = Mind::new(&spec, bytes, 64).unwrap();
+        for step in 0..4usize {
+            let batch: Vec<_> = entities
+                .iter()
+                .map(|&e| make_row(e, 1_000 + step as i64 * 100, step, false, &[]))
+                .collect();
+            let ((), seq_allocs) = count_allocs(|| {
+                for ev in &batch {
+                    seq.observe(ev).unwrap();
+                }
+            });
+            if step >= 1 {
+                assert_eq!(seq_allocs, 0, "{tag} single observe allocated {seq_allocs}");
+            }
+            let ((), wave_allocs) = count_allocs(|| {
+                wave.observe_wave(&batch).unwrap();
+            });
+            if step >= 1 {
+                assert_eq!(wave_allocs, 0, "{tag} observe_wave allocated {wave_allocs}");
+            }
+        }
+        assert_minds_match(&seq, &wave, &entities, 1e-5);
+    }
+}

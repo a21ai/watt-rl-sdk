@@ -41,13 +41,15 @@ pub(crate) struct WaveBufs {
     pub(crate) enc_batch: Vec<f32>,
     pub(crate) loop_prev: Vec<f32>,
     pub(crate) proj: Vec<f32>,
+    pub(crate) mhc_buf: Vec<f32>,
+    pub(crate) mhc_tmp: Vec<f32>,
 }
 
 impl WaveBufs {
     pub(crate) fn ensure(&mut self, policy: &RuntimePolicy) {
         let h = policy.hidden();
         let obs = policy.input_dim();
-        let (x_rows, y_rows, z_rows, need_prev, need_dn_loop, proj_len) = match policy {
+        let (x_rows, y_rows, z_rows, need_prev, need_dn_loop, proj_len, need_mhc) = match policy {
             RuntimePolicy::DeltaNet(p) => {
                 let y = p.proj_dim().max(3 * h).max(p.moe_ff).max(h);
                 (
@@ -57,10 +59,19 @@ impl WaveBufs {
                     p.moe_pre_norm,
                     true,
                     p.proj_dim(),
+                    !p.mhc_params.is_empty(),
                 )
             }
-            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true, false, 0),
-            RuntimePolicy::Titans(_) => (obs.max(h), h, h, false, false, 0),
+            RuntimePolicy::MultiHead(p) => (
+                obs.max(h),
+                3 * h,
+                h,
+                true,
+                false,
+                0,
+                !p.mhc_params.is_empty(),
+            ),
+            RuntimePolicy::Titans(_) => (obs.max(h), h, h, false, false, 0, false),
         };
         let resize = |v: &mut Vec<f32>, want: usize| {
             if v.len() < want {
@@ -80,6 +91,10 @@ impl WaveBufs {
         }
         if proj_len > 0 {
             resize(&mut self.proj, proj_len);
+        }
+        if need_mhc {
+            resize(&mut self.mhc_buf, WAVE_BATCH * crate::mhc::MHC_STREAMS * h);
+            resize(&mut self.mhc_tmp, WAVE_BATCH * h);
         }
     }
 }
@@ -108,7 +123,21 @@ impl StepScratch {
             }
         };
         match policy {
-            RuntimePolicy::MultiHead(_) | RuntimePolicy::Titans(_) => {
+            RuntimePolicy::MultiHead(p) => {
+                resize(&mut self.proj, 0);
+                resize(&mut self.moe_hidden, 0);
+                resize(&mut self.moe_out, 0);
+                resize(&mut self.moe_acc, 0);
+                resize(&mut self.enc, 0);
+                resize(&mut self.prev_x, 0);
+                if !p.mhc_params.is_empty() {
+                    resize(&mut self.mhc_buf, crate::mhc::MHC_STREAMS * p.hidden);
+                } else {
+                    resize(&mut self.mhc_buf, 0);
+                }
+                resize(&mut self.mhc_tmp, 0);
+            }
+            RuntimePolicy::Titans(_) => {
                 resize(&mut self.proj, 0);
                 resize(&mut self.moe_hidden, 0);
                 resize(&mut self.moe_out, 0);

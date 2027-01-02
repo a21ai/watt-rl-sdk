@@ -224,7 +224,11 @@ impl MultiHeadPolicy {
 
     #[must_use]
     pub fn new_state(&self) -> MinGruState {
-        MinGruState::with_dims(self.num_layers, self.hidden)
+        let mut st = MinGruState::with_dims(self.num_layers, self.hidden);
+        if !self.mhc_params.is_empty() {
+            st.mhc_buf = vec![0.0; crate::mhc::MHC_STREAMS * self.hidden];
+        }
+        st
     }
 
     #[inline]
@@ -516,7 +520,27 @@ impl MultiHeadPolicy {
         let row_triple = 3 * h_dim;
         let layer_w_stride = h_dim * row_triple;
         let m = active.len();
+        let use_mhc = self.mhc_params.len() == self.num_layers;
+        let mhc_stride = crate::mhc::MHC_STREAMS * h_dim;
+        if use_mhc {
+            for &idx in active {
+                crate::mhc::mhc_broadcast(
+                    &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                    &mut bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                );
+            }
+        }
         for l in 0..self.num_layers {
+            if use_mhc {
+                let (_, hp, _) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                for &idx in active {
+                    crate::mhc::mhc_pre_read(
+                        &bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                        &hp,
+                        &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                    );
+                }
+            }
             bufs.x_t[..h_dim * N].fill(0.0);
             for (j, &idx) in active.iter().enumerate() {
                 let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
@@ -575,9 +599,32 @@ impl MultiHeadPolicy {
                         let s_new = lerp(s_slice[row], hidden_tilde, gate_sig);
                         s_slice[row] = s_new;
                         let proj_sig = sigmoid(bufs.y_t[2 * y_stride + off]);
-                        x_cur[row] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_cur[row]);
+                        x_cur[row] = if use_mhc {
+                            proj_sig * (s_new - x_cur[row])
+                        } else {
+                            proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_cur[row])
+                        };
                     }
                 });
+            }
+            if use_mhc {
+                let (hr, _, hpost) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                for &idx in active {
+                    crate::mhc::mhc_post_merge_inplace(
+                        &mut bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                        &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                        &hr,
+                        &hpost,
+                    );
+                }
+            }
+        }
+        if use_mhc {
+            for &idx in active {
+                crate::mhc::mhc_readout(
+                    &bufs.mhc_buf[idx * mhc_stride..(idx + 1) * mhc_stride],
+                    &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim],
+                );
             }
         }
     }
