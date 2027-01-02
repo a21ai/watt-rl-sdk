@@ -102,6 +102,10 @@ pub struct DeltaNetState {
     pub enc: Vec<f32>,
     /// Reusable previous-loop latent `[hidden]` for adaptive-depth halting (`0` allocs).
     pub prev_x: Vec<f32>,
+    /// Reusable 4-stream `mHC` scratch `[4 * hidden]` (empty when `mhc_params` is empty).
+    pub mhc_buf: Vec<f32>,
+    /// Reusable `mHC` block-input scratch `[hidden]` (empty when `mhc_params` is empty).
+    pub mhc_tmp: Vec<f32>,
 }
 
 impl DeltaNetState {
@@ -189,6 +193,10 @@ impl DeltaNetState {
             st.moe_hidden = vec![0.0; policy.moe_ff];
             st.moe_out = vec![0.0; policy.hidden];
             st.moe_acc = vec![0.0; policy.hidden];
+        }
+        if alloc_scratch && !policy.mhc_params.is_empty() {
+            st.mhc_buf = vec![0.0; crate::mhc::MHC_STREAMS * policy.hidden];
+            st.mhc_tmp = vec![0.0; policy.hidden];
         }
         st
     }
@@ -370,6 +378,11 @@ pub struct DeltaNetPolicy {
     pub final_norm: bool,
     /// Metadata-gated (`g_logit_cap=<f32>`): clamp `g_raw + 2.0` to `[-10.0, cap]` before sigmoid.
     pub g_logit_cap: Option<f32>,
+    /// Metadata-gated (`qk_norm=1`): apply scale-safe per-head QK-RMSNorm inside SWA layers.
+    pub qk_norm: bool,
+    /// Optional DeepSeek `mHC` 4-stream Birkhoff Sinkhorn residual parameters (`[num_layers][24]`).
+    /// Empty = standard 1-stream residual (`0` overhead).
+    pub mhc_params: Vec<[f32; crate::mhc::MHC_PARAMS_PER_LAYER]>,
     pub enc_w: Vec<f32>,
     pub enc_b: Vec<f32>,
     pub layers: Vec<DeltaNetLayer>,
@@ -464,6 +477,8 @@ impl DeltaNetPolicy {
 
         let moe_pre_norm = parse_meta_opt(&parsed.meta, "moe_pre_norm", 0) != 0;
         let final_norm = parse_meta_opt(&parsed.meta, "final_norm", 0) != 0;
+        let qk_norm = parse_meta_opt(&parsed.meta, "qk_norm", 0) != 0;
+        let mhc_streams = parse_meta_opt(&parsed.meta, "mhc_streams", 1);
         let g_logit_cap = match parsed.meta.get("g_logit_cap") {
             None => None,
             Some(raw) => {
@@ -577,6 +592,21 @@ impl DeltaNetPolicy {
             (Vec::new(), Vec::new())
         };
         let event = read_event_tensors(parsed, blob, hidden)?;
+        let mut mhc_params = Vec::new();
+        if mhc_streams == crate::mhc::MHC_STREAMS {
+            mhc_params.reserve(num_layers);
+            for l in 0..num_layers {
+                let raw = read_f32_tensor(
+                    t,
+                    blob,
+                    &format!("mhc.{l}.params"),
+                    &[crate::mhc::MHC_PARAMS_PER_LAYER],
+                )?;
+                let mut arr = [0.0f32; crate::mhc::MHC_PARAMS_PER_LAYER];
+                arr.copy_from_slice(&raw);
+                mhc_params.push(arr);
+            }
+        }
         Ok(Self {
             obs_dim,
             hidden,
@@ -591,6 +621,8 @@ impl DeltaNetPolicy {
             moe_pre_norm,
             final_norm,
             g_logit_cap,
+            qk_norm,
+            mhc_params,
             enc_w,
             enc_b,
             layers,
@@ -864,11 +896,37 @@ impl DeltaNetPolicy {
         bf16: Option<&DeltaNetBf16>,
         runner: &R,
     ) {
-        for l in 0..self.num_layers {
-            self.run_layer_with(l, state, bf16, runner);
+        let h_dim = self.hidden;
+        if self.mhc_params.len() == self.num_layers {
+            if state.mhc_buf.len() < crate::mhc::MHC_STREAMS * h_dim {
+                state.mhc_buf.resize(crate::mhc::MHC_STREAMS * h_dim, 0.0);
+            }
+            if state.mhc_tmp.len() < h_dim {
+                state.mhc_tmp.resize(h_dim, 0.0);
+            }
+            crate::mhc::mhc_broadcast(&state.x[..h_dim], &mut state.mhc_buf[..4 * h_dim]);
+            for l in 0..self.num_layers {
+                let (hr, hp, hpost) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                crate::mhc::mhc_pre_read(&state.mhc_buf[..4 * h_dim], &hp, &mut state.x[..h_dim]);
+                state.mhc_tmp[..h_dim].copy_from_slice(&state.x[..h_dim]);
+                self.run_layer_with(l, state, bf16, runner);
+                for (y, &xi) in state.x[..h_dim].iter_mut().zip(&state.mhc_tmp[..h_dim]) {
+                    *y -= xi;
+                }
+                crate::mhc::mhc_post_merge_inplace(
+                    &mut state.mhc_buf[..4 * h_dim],
+                    &state.x[..h_dim],
+                    &hr,
+                    &hpost,
+                );
+            }
+            crate::mhc::mhc_readout(&state.mhc_buf[..4 * h_dim], &mut state.x[..h_dim]);
+        } else {
+            for l in 0..self.num_layers {
+                self.run_layer_with(l, state, bf16, runner);
+            }
         }
         if self.final_norm {
-            let h_dim = self.hidden;
             let inv_rms = rmsnorm_inv(&state.x[..h_dim]);
             for v in &mut state.x[..h_dim] {
                 *v *= inv_rms;
@@ -912,7 +970,7 @@ impl DeltaNetPolicy {
                     h_dim,
                     &mut state.proj[..3 * h_dim],
                 );
-                Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, state);
+                Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, self.qk_norm, state);
                 (wo, &swa.b_out, AssistOp::SwaOut)
             } else {
                 let layer = &self.layers[l];
@@ -1126,9 +1184,23 @@ impl DeltaNetPolicy {
         n_heads: usize,
         d: usize,
         inv_sqrt_d: f32,
+        qk_norm: bool,
         state: &mut DeltaNetState,
     ) {
         use crate::policy::{bf16_to_f32, f32_to_bf16_rne};
+        if qk_norm {
+            for head in 0..n_heads {
+                let h_off = head * d;
+                let inv_q = rmsnorm_inv(&state.proj[h_off..h_off + d]);
+                for v in &mut state.proj[h_off..h_off + d] {
+                    *v *= inv_q;
+                }
+                let inv_k = rmsnorm_inv(&state.proj[h_dim + h_off..h_dim + h_off + d]);
+                for v in &mut state.proj[h_dim + h_off..h_dim + h_off + d] {
+                    *v *= inv_k;
+                }
+            }
+        }
         let mut swa_scores = [0.0f32; DELTANET_MAX_ATTN_WINDOW];
         let (swa_idx, w_max) = (
             state.swa_slot_map[l],
@@ -1431,7 +1503,7 @@ impl DeltaNetPolicy {
                         for r in 0..qkv_dim {
                             st.proj[r] = bufs.y_t[r * n + pos];
                         }
-                        Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, st);
+                        Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, self.qk_norm, st);
                         std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..h_dim {
                             bufs.x_t[r * n + pos] = st.o[r];
@@ -2212,6 +2284,15 @@ impl DeltaNetPolicy {
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
+        if self.mhc_params.len() == self.num_layers {
+            for (l, mp) in self.mhc_params.iter().enumerate() {
+                tensors.push((
+                    format!("mhc.{l}.params"),
+                    vec![crate::mhc::MHC_PARAMS_PER_LAYER],
+                    mp.to_vec(),
+                ));
+            }
+        }
         let mut hdr = format!(
             "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"n_heads\":\"{}\",\"layers\":\"{}\"",
             self.obs_dim, self.n_heads, self.num_layers
@@ -2242,6 +2323,12 @@ impl DeltaNetPolicy {
         }
         if let Some(cap) = self.g_logit_cap {
             let _ = write!(hdr, ",\"g_logit_cap\":\"{cap}\"");
+        }
+        if self.qk_norm {
+            hdr.push_str(",\"qk_norm\":\"1\"");
+        }
+        if self.mhc_params.len() == self.num_layers {
+            let _ = write!(hdr, ",\"mhc_streams\":\"{}\"", crate::mhc::MHC_STREAMS);
         }
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
@@ -2406,6 +2493,8 @@ mod tests {
             moe_pre_norm: false,
             final_norm: false,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
             layers: vec![DeltaNetLayer {
@@ -2508,6 +2597,8 @@ mod tests {
             moe_pre_norm: false,
             final_norm: false,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: transpose_2d(&w_enc, obs_dim, hidden),
             enc_b: b_enc.clone(),
             layers: vec![DeltaNetLayer {
@@ -2629,6 +2720,8 @@ mod tests {
             moe_pre_norm: false,
             final_norm: false,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
             layers: vec![
@@ -2764,6 +2857,8 @@ mod tests {
             moe_pre_norm: true,
             final_norm: true,
             g_logit_cap: Some(8.0),
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
             layers: vec![
@@ -2883,6 +2978,8 @@ mod tests {
             moe_pre_norm: true,
             final_norm: true,
             g_logit_cap: Some(8.0),
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: (0..hidden * obs_dim).map(|_| next_f()).collect(),
             enc_b: (0..hidden).map(|_| next_f()).collect(),
             layers: vec![DeltaNetLayer {
@@ -3001,6 +3098,8 @@ mod tests {
                 moe_pre_norm: false,
                 final_norm: true,
                 g_logit_cap: Some(8.0),
+                qk_norm: false,
+                mhc_params: Vec::new(),
                 enc_w: enc_w.clone(),
                 enc_b: enc_b.clone(),
                 layers: base_layers.clone(),

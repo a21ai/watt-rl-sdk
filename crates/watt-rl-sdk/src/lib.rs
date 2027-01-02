@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod champion_registry;
+pub mod cross_entity;
 pub mod deltanet;
 pub mod env;
 pub mod event;
@@ -10,6 +11,7 @@ mod events;
 mod head_ext;
 mod math;
 pub mod meta_rank;
+pub mod mhc;
 pub mod mind;
 mod multihead;
 mod policy;
@@ -18,6 +20,7 @@ pub mod rescore;
 pub mod rng;
 mod runtime;
 pub mod tape;
+pub mod titans;
 
 pub use champion_registry::{ChampionManifest, CHAMPION_MANIFEST_KEY};
 pub use env::{

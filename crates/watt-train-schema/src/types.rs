@@ -73,6 +73,16 @@ pub struct Wt02TrainConfig {
     pub no_ref_slots: Option<bool>,
     pub ref_dropout: Option<f32>,
     pub init_from: Option<String>,
+    pub init_trunk: Option<String>,
+    pub lr_schedule: Option<String>,
+    pub mup: Option<bool>,
+    pub rho1_keep: Option<f32>,
+    pub mhc_streams: Option<u32>,
+    pub qk_norm: Option<bool>,
+    pub fp8: Option<bool>,
+    pub titans_mlp_dim: Option<u32>,
+    pub titans_chunk: Option<u32>,
+    pub cross_entity: Option<bool>,
     pub out: Option<String>,
     pub eval_out: Option<String>,
     pub extra_args: Vec<String>,
@@ -108,6 +118,16 @@ crate::field::wire_object! {
         muon_lr: Option<f32>,
         no_ref_slots: Option<bool>,
         ref_dropout: Option<f32>,
+        init_trunk: Option<String>,
+        lr_schedule: Option<String>,
+        mup: Option<bool>,
+        rho1_keep: Option<f32>,
+        mhc_streams: Option<u32>,
+        qk_norm: Option<bool>,
+        fp8: Option<bool>,
+        titans_mlp_dim: Option<u32>,
+        titans_chunk: Option<u32>,
+        cross_entity: Option<bool>,
     }
 }
 
@@ -206,7 +226,17 @@ knobs!(
     optimizer,
     muon_lr,
     no_ref_slots,
-    ref_dropout
+    ref_dropout,
+    init_trunk,
+    lr_schedule,
+    mup,
+    rho1_keep,
+    mhc_streams,
+    qk_norm,
+    fp8,
+    titans_mlp_dim,
+    titans_chunk,
+    cross_entity
 );
 
 impl Default for Wt02TrainConfig {

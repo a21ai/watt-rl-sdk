@@ -446,6 +446,12 @@ fn policy_compute_cost(p: &RuntimePolicy) -> u64 {
             let loops = mh.loops.max(1) as u64;
             (loops * l * 3 * h * h).max(1)
         }
+        RuntimePolicy::Titans(tp) => {
+            let h = tp.hidden as u64;
+            let l = tp.num_layers.max(1) as u64;
+            let loops = tp.loops.max(1) as u64;
+            (loops * l * 6 * h * h).max(1)
+        }
     }
 }
 
@@ -638,6 +644,7 @@ enum ShardStates {
         x_len: usize,
     },
     DeltaNet(Vec<DeltaNetState>),
+    Titans(Vec<crate::titans::TitansState>),
 }
 
 impl ShardStates {
@@ -656,6 +663,9 @@ impl ShardStates {
             RuntimePolicy::DeltaNet(p) => {
                 Self::DeltaNet((0..cap).map(|_| p.new_state_compact()).collect())
             }
+            RuntimePolicy::Titans(p) => {
+                Self::Titans((0..cap).map(|_| p.new_state_compact()).collect())
+            }
         }
     }
 
@@ -664,6 +674,11 @@ impl ShardStates {
             Self::Empty => {}
             Self::MinGru { slab, .. } => slab.fill(0.0),
             Self::DeltaNet(v) => {
+                for st in v {
+                    st.release_memory();
+                }
+            }
+            Self::Titans(v) => {
                 for st in v {
                     st.release_memory();
                 }
@@ -684,6 +699,7 @@ impl ShardStates {
                 slab[s * stride..(s + 1) * stride].fill(0.0);
             }
             Self::DeltaNet(v) => v[s].reset(),
+            Self::Titans(v) => v[s].reset(),
         }
     }
 
@@ -700,6 +716,7 @@ impl ShardStates {
                 slab[s * stride..(s + 1) * stride].fill(0.0);
             }
             Self::DeltaNet(v) => v[s].release_memory(),
+            Self::Titans(v) => v[s].release_memory(),
         }
     }
 
@@ -721,6 +738,10 @@ impl ShardStates {
                 let st = &v[s];
                 st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
             }
+            Self::Titans(v) => {
+                let st = &v[s];
+                st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
+            }
         }
     }
 
@@ -737,6 +758,7 @@ impl ShardStates {
                 slab.get(base..base + hidden)
             }
             Self::DeltaNet(v) => v.get(s)?.x.get(..hidden),
+            Self::Titans(v) => v.get(s)?.x.get(..hidden),
         }
     }
 
@@ -756,6 +778,7 @@ impl ShardStates {
                 st.x.copy_from_slice(&slab[base + *hidden_len..base + *hidden_len + *x_len]);
             }
             (Self::DeltaNet(v), RuntimeState::DeltaNet(st)) => st.copy_from(&v[s]),
+            (Self::Titans(v), RuntimeState::Titans(st)) => st.copy_from(&v[s]),
             (_, d) => d.reset(),
         }
     }
@@ -1116,6 +1139,25 @@ impl StateAccess<DeltaNetState> for MindShardAccess<'_> {
         };
         if let Some(st) = g.states.deltanet_mut(slot) {
             f(st);
+        }
+    }
+}
+
+impl StateAccess<crate::titans::TitansState> for MindShardAccess<'_> {
+    #[inline]
+    fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut crate::titans::TitansState)) {
+        let ent = self.ents[idx];
+        let mut g = lock(&self.core.shards[self.core.shard_of(ent)]);
+        if g.generation != self.gen {
+            return;
+        }
+        let Some(slot) = Self::resolve_slot(&g, ent, &mut self.slots[idx]) else {
+            return;
+        };
+        if let ShardStates::Titans(v) = &mut g.states {
+            if let Some(st) = v.get_mut(slot) {
+                f(st);
+            }
         }
     }
 }
@@ -2433,6 +2475,35 @@ impl MemberCore {
                 }
                 Ok(ran)
             }
+            ShardStates::Titans(v) => {
+                let ev = Self::encode_ev(
+                    ch,
+                    io.tape,
+                    io.obs,
+                    io.emb,
+                    io.ref_ctx,
+                    (io.tenant, io.dt_s),
+                    e,
+                )?;
+                let st = &mut v[s];
+                let mut ran = 1u8;
+                if let RuntimePolicy::Titans(p) = &ch.policy {
+                    ran = p.step_event_adaptive_with(io.obs, &ev, adaptive, st);
+                    for (h_idx, plan) in ch.plans.iter().enumerate() {
+                        if let Some(dim) = p.heads.get(h_idx).map(|h| h.num_actions) {
+                            p.read_head_logits(h_idx, st, &mut io.scratch[..dim]);
+                            plan.write(&io.scratch[..dim], cache);
+                        }
+                    }
+                    if ch.qv {
+                        let x = &st.x[..p.hidden];
+                        for plan in &ch.plans {
+                            plan.write_qv(x, cache);
+                        }
+                    }
+                }
+                Ok(ran)
+            }
             ShardStates::Empty => Ok(0),
         }
     }
@@ -2784,6 +2855,14 @@ impl MemberCore {
                 &mut ws.bufs,
                 &mut access,
             ),
+            RuntimePolicy::Titans(p) => p.step_events_batch_with(
+                batch,
+                &ws.obs[..batch * obs_dim],
+                &ev_inputs[..batch],
+                adaptive,
+                &mut ws.bufs,
+                &mut access,
+            ),
         };
 
         // 4. Project decision heads, optional Q/V critics, and write post-step `ref_ctx`.
@@ -3128,6 +3207,7 @@ impl Mind {
                 ch.quant = Some(match &mut ch.policy {
                     RuntimePolicy::DeltaNet(dn) => BulkQuant::DeltaNet(dn.quantize_bulk_bf16()),
                     RuntimePolicy::MultiHead(mh) => BulkQuant::MinGru(mh.quantize_bulk()),
+                    RuntimePolicy::Titans(_) => BulkQuant::None,
                 });
                 Arc::new(ch)
             }
@@ -3618,6 +3698,7 @@ impl Mind {
             Some(match &mut policy {
                 RuntimePolicy::DeltaNet(dn) => BulkQuant::DeltaNet(dn.quantize_bulk_bf16()),
                 RuntimePolicy::MultiHead(mh) => BulkQuant::MinGru(mh.quantize_bulk()),
+                RuntimePolicy::Titans(_) => BulkQuant::None,
             })
         } else {
             None

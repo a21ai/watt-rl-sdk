@@ -3,11 +3,13 @@
 use crate::deltanet::{DeltaNetBf16, DeltaNetPolicy, DeltaNetState};
 use crate::multihead::{DecisionHead, MinGruQuant, MultiHeadPolicy};
 use crate::policy::{MinGruState, PolicyError, WAVE_BATCH};
+use crate::titans::{TitansPolicy, TitansState};
 
 #[derive(Debug, Clone)]
 pub(crate) enum BulkQuant {
     DeltaNet(DeltaNetBf16),
     MinGru(MinGruQuant),
+    None,
 }
 
 impl BulkQuant {
@@ -15,7 +17,7 @@ impl BulkQuant {
     pub(crate) fn as_deltanet(&self) -> Option<&DeltaNetBf16> {
         match self {
             Self::DeltaNet(b) => Some(b),
-            Self::MinGru(_) => None,
+            Self::MinGru(_) | Self::None => None,
         }
     }
 
@@ -23,7 +25,7 @@ impl BulkQuant {
     pub(crate) fn as_mingru(&self) -> Option<&MinGruQuant> {
         match self {
             Self::MinGru(q) => Some(q),
-            Self::DeltaNet(_) => None,
+            Self::DeltaNet(_) | Self::None => None,
         }
     }
 }
@@ -58,6 +60,7 @@ impl WaveBufs {
                 )
             }
             RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true, false, 0),
+            RuntimePolicy::Titans(_) => (obs.max(h), h, h, false, false, 0),
         };
         let resize = |v: &mut Vec<f32>, want: usize| {
             if v.len() < want {
@@ -92,6 +95,8 @@ pub(crate) struct StepScratch {
     moe_acc: Vec<f32>,
     enc: Vec<f32>,
     prev_x: Vec<f32>,
+    mhc_buf: Vec<f32>,
+    mhc_tmp: Vec<f32>,
 }
 
 impl StepScratch {
@@ -103,13 +108,15 @@ impl StepScratch {
             }
         };
         match policy {
-            RuntimePolicy::MultiHead(_) => {
+            RuntimePolicy::MultiHead(_) | RuntimePolicy::Titans(_) => {
                 resize(&mut self.proj, 0);
                 resize(&mut self.moe_hidden, 0);
                 resize(&mut self.moe_out, 0);
                 resize(&mut self.moe_acc, 0);
                 resize(&mut self.enc, 0);
                 resize(&mut self.prev_x, 0);
+                resize(&mut self.mhc_buf, 0);
+                resize(&mut self.mhc_tmp, 0);
             }
             RuntimePolicy::DeltaNet(p) => {
                 resize(&mut self.proj, p.proj_dim());
@@ -123,6 +130,13 @@ impl StepScratch {
                     resize(&mut self.moe_hidden, 0);
                     resize(&mut self.moe_out, 0);
                     resize(&mut self.moe_acc, 0);
+                }
+                if !p.mhc_params.is_empty() {
+                    resize(&mut self.mhc_buf, crate::mhc::MHC_STREAMS * p.hidden);
+                    resize(&mut self.mhc_tmp, p.hidden);
+                } else {
+                    resize(&mut self.mhc_buf, 0);
+                    resize(&mut self.mhc_tmp, 0);
                 }
             }
         }
@@ -148,6 +162,8 @@ impl StepScratch {
         std::mem::swap(&mut st.moe_acc, &mut scratch.moe_acc);
         std::mem::swap(&mut st.enc, &mut scratch.enc);
         std::mem::swap(&mut st.prev_x, &mut scratch.prev_x);
+        std::mem::swap(&mut st.mhc_buf, &mut scratch.mhc_buf);
+        std::mem::swap(&mut st.mhc_tmp, &mut scratch.mhc_tmp);
     }
 }
 
@@ -195,6 +211,7 @@ pub struct AdaptiveLoops {
 pub enum RuntimeState {
     Recurrent(MinGruState),
     DeltaNet(DeltaNetState),
+    Titans(Box<TitansState>),
 }
 
 impl RuntimeState {
@@ -203,6 +220,7 @@ impl RuntimeState {
         match self {
             Self::Recurrent(st) => st.reset(),
             Self::DeltaNet(st) => st.reset(),
+            Self::Titans(st) => st.reset(),
         }
     }
 
@@ -211,6 +229,7 @@ impl RuntimeState {
         match (self, src) {
             (Self::Recurrent(d), Self::Recurrent(s)) => d.copy_from(s),
             (Self::DeltaNet(d), Self::DeltaNet(s)) => d.copy_from(s),
+            (Self::Titans(d), Self::Titans(s)) => d.copy_from(s),
             (d, _) => d.reset(),
         }
     }
@@ -228,6 +247,9 @@ impl RuntimeState {
             Self::DeltaNet(st) => {
                 st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
             }
+            Self::Titans(st) => {
+                st.x.iter().all(|v| v.is_finite()) && st.o.iter().all(|v| v.is_finite())
+            }
         }
     }
 }
@@ -237,6 +259,7 @@ impl RuntimeState {
 pub enum RuntimePolicy {
     MultiHead(MultiHeadPolicy),
     DeltaNet(DeltaNetPolicy),
+    Titans(Box<TitansPolicy>),
 }
 
 impl RuntimePolicy {
@@ -262,7 +285,7 @@ impl RuntimePolicy {
         use watt_train_schema::input::InputSchema;
         let bad = |e: String| PolicyError::InvalidShape(format!("checkpoint input_schema: {e}"));
         let arch = h.meta.get("arch").map(String::as_str);
-        if !matches!(arch, Some("mingru" | "deltanet")) {
+        if !matches!(arch, Some("mingru" | "deltanet" | "titans")) {
             return Err(PolicyError::InvalidShape(
                 "unsupported checkpoint format: expected safetensors".into(),
             ));
@@ -278,10 +301,10 @@ impl RuntimePolicy {
             })?;
         let schema = InputSchema::from_json(json).map_err(|e| bad(e.to_string()))?;
         schema.validate().map_err(bad)?;
-        let policy = if arch == Some("mingru") {
-            Self::MultiHead(MultiHeadPolicy::from_parsed(h, blob)?)
-        } else {
-            Self::DeltaNet(DeltaNetPolicy::from_parsed(h, blob)?)
+        let policy = match arch {
+            Some("mingru") => Self::MultiHead(MultiHeadPolicy::from_parsed(h, blob)?),
+            Some("titans") => Self::Titans(Box::new(TitansPolicy::from_parsed(h, blob)?)),
+            _ => Self::DeltaNet(DeltaNetPolicy::from_parsed(h, blob)?),
         };
         if expected_in_dim != 0 && policy.input_dim() != expected_in_dim {
             return Err(PolicyError::InvalidShape(format!(
@@ -319,6 +342,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => p.event.as_ref().map_or(0, |e| e.ref_dim),
             Self::DeltaNet(p) => p.event.as_ref().map_or(0, |e| e.ref_dim),
+            Self::Titans(p) => p.event.as_ref().map_or(0, |e| e.ref_dim),
         }
     }
 
@@ -328,6 +352,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(_) => "mingru",
             Self::DeltaNet(_) => "deltanet",
+            Self::Titans(_) => "titans",
         }
     }
 
@@ -337,6 +362,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => p.obs_dim,
             Self::DeltaNet(p) => p.obs_dim,
+            Self::Titans(p) => p.obs_dim,
         }
     }
 
@@ -345,6 +371,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => RuntimeState::Recurrent(p.new_state()),
             Self::DeltaNet(p) => RuntimeState::DeltaNet(p.new_state()),
+            Self::Titans(p) => RuntimeState::Titans(Box::new(p.new_state())),
         }
     }
 
@@ -360,6 +387,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => &p.heads,
             Self::DeltaNet(p) => &p.heads,
+            Self::Titans(p) => &p.heads,
         }
     }
 
@@ -375,6 +403,7 @@ impl RuntimePolicy {
         match self {
             Self::MultiHead(p) => p.hidden,
             Self::DeltaNet(p) => p.hidden,
+            Self::Titans(p) => p.hidden,
         }
     }
 
@@ -384,6 +413,7 @@ impl RuntimePolicy {
         match (self, state) {
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => st.x.get(..p.hidden),
             (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => st.x.get(..p.hidden),
+            (Self::Titans(p), RuntimeState::Titans(st)) => st.x.get(..p.hidden),
             _ => None,
         }
     }
@@ -436,6 +466,13 @@ impl RuntimePolicy {
                     1
                 }
             }
+            Self::Titans(p) => {
+                if p.loops > 1 {
+                    p.loops
+                } else {
+                    1
+                }
+            }
         }
     }
 
@@ -466,6 +503,9 @@ impl RuntimePolicy {
                 adaptive,
                 quant.and_then(BulkQuant::as_mingru),
             ),
+            (Self::Titans(p), RuntimeState::Titans(st)) => {
+                p.step_event_adaptive_with(obs, ev, adaptive, st)
+            }
             _ => {
                 return Err(PolicyError::InvalidShape(
                     "RuntimeState variant does not match RuntimePolicy architecture".into(),
@@ -756,6 +796,7 @@ mod tests {
             value_b: 0.2,
             event: None,
             loops: 1,
+            mhc_params: Vec::new(),
         };
         // Reference direct MultiHeadPolicy projection
         let mut ref_st = mh.new_state();
@@ -820,6 +861,7 @@ mod tests {
             value_b: 0.3,
             event: None,
             loops: 1,
+            mhc_params: Vec::new(),
         };
         let mut ref_st = mh.new_state();
         let obs = [0.4f32, 0.2, -0.1, 0.8];
@@ -878,6 +920,8 @@ mod tests {
             moe_pre_norm: false,
             final_norm: false,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: vec![0.1; hidden * obs_dim],
             enc_b: vec![0.05; hidden],
             layers: vec![DeltaNetLayer {

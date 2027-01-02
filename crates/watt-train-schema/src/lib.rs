@@ -98,6 +98,16 @@ pub const BACKBONES: &[Backbone] = &[
         reads: DELTANET_FIELDS,
     },
     Backbone {
+        arch: "titans",
+        reads: &[
+            "hidden",
+            "layers",
+            "deltanet_heads",
+            "titans_mlp_dim",
+            "titans_chunk",
+        ],
+    },
+    Backbone {
         arch: "auto",
         reads: &[],
     },
@@ -177,6 +187,16 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     group_by_tenant: Skip, Some("--group-by-tenant");
     loops: Loops, Some("--loops");
     init_from: Skip, Some("--init-from");
+    init_trunk: Skip, Some("--init-trunk");
+    lr_schedule: Skip, Some("--lr-schedule");
+    mup: Skip, Some("--mup");
+    rho1_keep: Skip, Some("--rho1-keep");
+    mhc_streams: SkipZero, Some("--mhc-streams");
+    qk_norm: Skip, Some("--qk-norm");
+    fp8: Skip, Some("--fp8");
+    titans_mlp_dim: SkipZero, Some("--titans-mlp-dim");
+    titans_chunk: SkipZero, Some("--titans-chunk");
+    cross_entity: Skip, Some("--cross-entity");
     out: Skip, Some("--out");
     eval_out: Skip, Some("--eval-out");
     extra_args: Skip, None;

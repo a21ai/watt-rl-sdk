@@ -1372,6 +1372,8 @@ fn work_stealing_heterogeneous_k4_and_k1_bit_exact_and_zero_alloc() {
         moe_pre_norm: false,
         final_norm: false,
         g_logit_cap: None,
+        qk_norm: false,
+        mhc_params: Vec::new(),
         enc_w: vec![0.05; h],
         enc_b: vec![0.01; h],
         layers: (0..layers)
@@ -1461,6 +1463,8 @@ fn bf16_weights_parity_probe_zero_alloc_and_row_assist_bit_exact() {
         moe_pre_norm: true,
         final_norm: true,
         g_logit_cap: Some(12.0),
+        qk_norm: false,
+        mhc_params: Vec::new(),
         enc_w: (0..h).map(|i| ((i % 9) as f32 - 4.0) * 0.02).collect(),
         enc_b: vec![0.01; h],
         layers: (0..layers)
@@ -1734,6 +1738,8 @@ fn observe_wave_masked_zero_alloc_bit_exact_and_skips_unmasked_members() {
             moe_pre_norm: false,
             final_norm: false,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: (0..h)
                 .map(|i| (((i + seed) % 9) as f32 - 4.0) * 0.02)
                 .collect(),
@@ -1943,6 +1949,8 @@ fn int8_wide_deltanet_and_mingru_q_parity_zero_alloc_and_bit_exact() {
         moe_pre_norm: true,
         final_norm: true,
         g_logit_cap: Some(12.0),
+        qk_norm: false,
+        mhc_params: Vec::new(),
         enc_w: (0..h).map(|i| ((i % 9) as f32 - 4.0) * 0.015).collect(),
         enc_b: vec![0.01; h],
         layers: (0..layers)
@@ -2381,6 +2389,8 @@ fn q_std_epistemic_lcb_single_and_law_of_total_variance_ensemble() {
         moe_pre_norm: false,
         final_norm: true,
         g_logit_cap: None,
+        qk_norm: false,
+        mhc_params: Vec::new(),
         enc_w: vec![0.05; 16],
         enc_b: vec![0.01; 16],
         layers: vec![watt_rl_sdk::deltanet::DeltaNetLayer {
@@ -2838,6 +2848,8 @@ fn deltanet_swa_lazy_bf16_kv_growth_evict_and_long_horizon_parity() {
         moe_pre_norm: false,
         final_norm: false,
         g_logit_cap: None,
+        qk_norm: false,
+        mhc_params: Vec::new(),
         enc_w: (0..h * obs_dim)
             .map(|i| ((i as f32) * 0.29).sin() * 0.2)
             .collect(),

@@ -1385,6 +1385,7 @@ pub struct MinGruState {
     pub(crate) enc: Vec<f32>,
     pub(crate) prev_x: Vec<f32>,
     pub(crate) proj: Vec<f32>,
+    pub(crate) mhc_buf: Vec<f32>,
 }
 
 impl MinGruState {
@@ -1397,6 +1398,7 @@ impl MinGruState {
             enc: vec![0.0; hidden],
             prev_x: vec![0.0; hidden],
             proj: vec![0.0; 3 * hidden],
+            mhc_buf: Vec::new(),
         }
     }
 
@@ -1566,6 +1568,8 @@ mod int8_tests {
             moe_pre_norm: true,
             final_norm: true,
             g_logit_cap: None,
+            qk_norm: false,
+            mhc_params: Vec::new(),
             enc_w: vec![0.02; h * 4],
             enc_b: vec![0.0; h],
             layers: (0..layers)

@@ -156,6 +156,8 @@ pub struct MultiHeadPolicy {
     pub value_b: f32,
     pub event: Option<crate::events::EventEmbeddings>,
     pub loops: u8,
+    /// Optional DeepSeek `mHC` 4-stream Birkhoff Sinkhorn residual parameters (`[num_layers][24]`).
+    pub mhc_params: Vec<[f32; crate::mhc::MHC_PARAMS_PER_LAYER]>,
 }
 
 impl MultiHeadPolicy {
@@ -216,6 +218,7 @@ impl MultiHeadPolicy {
             value_b,
             event: None,
             loops: 1,
+            mhc_params: Vec::new(),
         })
     }
 
@@ -237,7 +240,7 @@ impl MultiHeadPolicy {
             "state dims smaller than policy dims"
         );
         self.encode(&obs[..self.obs_dim], state);
-        self.run_layers(state);
+        self.run_layers_with(state, None);
     }
 
     pub fn step_event(
@@ -342,13 +345,27 @@ impl MultiHeadPolicy {
 
     #[inline]
     fn run_layers_with(&self, state: &mut MinGruState, quant: Option<&MinGruQuant>) {
+        let h_dim = self.hidden;
+        let use_mhc = self.mhc_params.len() == self.num_layers;
+        if use_mhc {
+            if state.mhc_buf.len() < crate::mhc::MHC_STREAMS * h_dim {
+                state.mhc_buf.resize(crate::mhc::MHC_STREAMS * h_dim, 0.0);
+            }
+            crate::mhc::mhc_broadcast(&state.x[..h_dim], &mut state.mhc_buf[..4 * h_dim]);
+        }
         let Some(q) = quant else {
-            self.run_layers(state);
+            self.run_layers_inner(state, use_mhc);
+            if use_mhc {
+                crate::mhc::mhc_readout(&state.mhc_buf[..4 * h_dim], &mut state.x[..h_dim]);
+            }
             return;
         };
-        let h_dim = self.hidden;
         let row_triple = 3 * h_dim;
         for l in 0..self.num_layers {
+            if use_mhc {
+                let (_, hp, _) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                crate::mhc::mhc_pre_read(&state.mhc_buf[..4 * h_dim], &hp, &mut state.x[..h_dim]);
+            }
             let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
             matvec_weight_fma4::<false>(
                 q.layers[l].as_ref(),
@@ -375,18 +392,39 @@ impl MultiHeadPolicy {
                 let s_new = lerp(s_slice[j], hidden_tilde, gate_sig);
                 s_slice[j] = s_new;
                 let proj_sig = sigmoid(vp[j]);
-                next_slice[j] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j]);
+                next_slice[j] = if use_mhc {
+                    proj_sig * (s_new - x_slice[j])
+                } else {
+                    proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j])
+                };
             }
-            std::mem::swap(&mut state.x, &mut state.next_x);
+            if use_mhc {
+                let (hr, _, hpost) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                crate::mhc::mhc_post_merge_inplace(
+                    &mut state.mhc_buf[..4 * h_dim],
+                    &state.next_x[..h_dim],
+                    &hr,
+                    &hpost,
+                );
+            } else {
+                std::mem::swap(&mut state.x, &mut state.next_x);
+            }
+        }
+        if use_mhc {
+            crate::mhc::mhc_readout(&state.mhc_buf[..4 * h_dim], &mut state.x[..h_dim]);
         }
     }
 
     #[inline]
-    fn run_layers(&self, state: &mut MinGruState) {
+    fn run_layers_inner(&self, state: &mut MinGruState, use_mhc: bool) {
         let h_dim = self.hidden;
         let row_triple = 3 * h_dim;
         let layer_w_stride = h_dim * row_triple;
         for l in 0..self.num_layers {
+            if use_mhc {
+                let (_, hp, _) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                crate::mhc::mhc_pre_read(&state.mhc_buf[..4 * h_dim], &hp, &mut state.x[..h_dim]);
+            }
             let inter = &self.layers_interleaved[l * layer_w_stride..(l + 1) * layer_w_stride];
             let bias = &self.layers_bias[l * row_triple..(l + 1) * row_triple];
             let x_slice = &state.x[..h_dim];
@@ -394,8 +432,6 @@ impl MultiHeadPolicy {
             let next_slice = &mut state.next_x[..h_dim];
             let (b_h, rest) = bias.split_at(h_dim);
             let (b_g, b_p) = rest.split_at(h_dim);
-            // Block 8 neurons at a time so dot products and branchless sigmoid/lerp
-            // auto-vectorize cleanly (4-wide NEON / 8-wide AVX2) with 0 heap allocs.
             let mut j = 0usize;
             while j + 8 <= h_dim {
                 let (mut vh, mut vg, mut vp) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
@@ -423,7 +459,11 @@ impl MultiHeadPolicy {
                     let s_new = lerp(s_slice[j + k], hidden_tilde, gate_sig);
                     s_slice[j + k] = s_new;
                     let proj_sig = sigmoid(vp[k]);
-                    next_slice[j + k] = proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j + k]);
+                    next_slice[j + k] = if use_mhc {
+                        proj_sig * (s_new - x_slice[j + k])
+                    } else {
+                        proj_sig.mul_add(s_new, (1.0 - proj_sig) * x_slice[j + k])
+                    };
                 }
                 j += 8;
             }
@@ -444,10 +484,24 @@ impl MultiHeadPolicy {
                 };
                 s_slice[j] = lerp(s_slice[j], hidden_tilde, gate_sig);
                 let proj_sig = sigmoid(dp + b_p[j]);
-                next_slice[j] = proj_sig.mul_add(s_slice[j], (1.0 - proj_sig) * x_slice[j]);
+                next_slice[j] = if use_mhc {
+                    proj_sig * (s_slice[j] - x_slice[j])
+                } else {
+                    proj_sig.mul_add(s_slice[j], (1.0 - proj_sig) * x_slice[j])
+                };
                 j += 1;
             }
-            std::mem::swap(&mut state.x, &mut state.next_x);
+            if use_mhc {
+                let (hr, _, hpost) = crate::mhc::decode_mhc_params(&self.mhc_params[l]);
+                crate::mhc::mhc_post_merge_inplace(
+                    &mut state.mhc_buf[..4 * h_dim],
+                    &state.next_x[..h_dim],
+                    &hr,
+                    &hpost,
+                );
+            } else {
+                std::mem::swap(&mut state.x, &mut state.next_x);
+            }
         }
     }
 
@@ -709,12 +763,25 @@ impl MultiHeadPolicy {
         if let Some(ev) = &self.event {
             push_event_tensors(&mut tensors, ev);
         }
+        if self.mhc_params.len() == self.num_layers {
+            for (l, mp) in self.mhc_params.iter().enumerate() {
+                tensors.push((
+                    format!("mhc.{l}.params"),
+                    vec![crate::mhc::MHC_PARAMS_PER_LAYER],
+                    mp.to_vec(),
+                ));
+            }
+        }
         let mut hdr = format!(
             "{{\"__metadata__\":{{\"arch\":\"mingru\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"layers\":\"{}\",\"loops\":\"{}\"",
             self.obs_dim,
             self.num_layers,
             self.loops.max(1)
         );
+        if self.mhc_params.len() == self.num_layers {
+            use std::fmt::Write as _;
+            let _ = write!(hdr, ",\"mhc_streams\":\"{}\"", crate::mhc::MHC_STREAMS);
+        }
         push_input_schema(&mut hdr, input_schema);
         push_head_meta(&mut hdr, &self.heads);
         if let Some(ev) = &self.event {
@@ -769,6 +836,22 @@ impl MultiHeadPolicy {
         )?;
         p.event = read_event_tensors(parsed, blob, h)?;
         p.loops = loops;
+        let mhc_streams = parse_meta_opt(&parsed.meta, "mhc_streams", 1);
+        if mhc_streams == crate::mhc::MHC_STREAMS {
+            let mut mp = Vec::with_capacity(layers);
+            for l in 0..layers {
+                let raw = read_f32_tensor(
+                    t,
+                    blob,
+                    &format!("mhc.{l}.params"),
+                    &[crate::mhc::MHC_PARAMS_PER_LAYER],
+                )?;
+                let mut arr = [0.0f32; crate::mhc::MHC_PARAMS_PER_LAYER];
+                arr.copy_from_slice(&raw);
+                mp.push(arr);
+            }
+            p.mhc_params = mp;
+        }
         Ok(p)
     }
 }
