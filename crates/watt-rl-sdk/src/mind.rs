@@ -421,6 +421,8 @@ struct Champion {
     act_mask: bool,
     map: ColumnMap,
     mask: ObsMask,
+    periodic_time: crate::periodic_time::PeriodicTimeSpec,
+    periodic_time_col: usize,
     tape_dim: usize,
     model_ref_slots: usize,
 }
@@ -472,7 +474,11 @@ impl Champion {
         obs: &mut [f32],
     ) -> Result<u16, PolicyError> {
         let kind = self.kind(e.kind())?;
-        if self.map.is_identity() && self.map.dim() == obs.len() && self.tape_dim == obs.len() {
+        if !self.periodic_time.is_enabled()
+            && self.map.is_identity()
+            && self.map.dim() == obs.len()
+            && self.tape_dim == obs.len()
+        {
             let n = E::OBS_DIM.min(obs.len());
             e.encode(&mut obs[..n]);
             obs[n..].fill(0.0);
@@ -483,6 +489,12 @@ impl Champion {
             self.map.gather(tape, obs);
         }
         self.mask.apply(obs, kind, false, self.act_mask);
+        if self.periodic_time.is_enabled() {
+            let pt_dim = self.periodic_time.dim();
+            let start = self.periodic_time_col;
+            self.periodic_time
+                .encode_into(e.ts_ms(), &mut obs[start..start + pt_dim]);
+        }
         Ok(kind)
     }
 
@@ -3773,6 +3785,34 @@ impl Mind {
                 )));
             }
         }
+        let periodic_time = crate::periodic_time::PeriodicTimeSpec::from_metadata(&parsed.meta);
+        let periodic_time_col = if periodic_time.is_enabled() {
+            let pt_dim = periodic_time.dim();
+            if pt_dim > policy.input_dim() {
+                return Err(PolicyError::InvalidShape(format!(
+                    "periodic_time dim ({pt_dim}) > policy input_dim ({})",
+                    policy.input_dim()
+                )));
+            }
+            let names = periodic_time.feature_name_strs();
+            let named_start = input
+                .fields
+                .iter()
+                .find(|f| f.name == names[0])
+                .map(|f| f.col as usize)
+                .filter(|&start| {
+                    start + pt_dim <= policy.input_dim()
+                        && names.iter().enumerate().all(|(idx, &nm)| {
+                            input
+                                .fields
+                                .iter()
+                                .any(|f| f.name == nm && f.col as usize == start + idx)
+                        })
+                });
+            named_start.unwrap_or_else(|| policy.input_dim() - pt_dim)
+        } else {
+            0
+        };
         let map = ColumnMap::new(&input, tape);
         let model_ref_slots = map.model_ref_slots();
         let compute_cost = policy_compute_cost(&policy);
@@ -3788,6 +3828,8 @@ impl Mind {
         Ok(Champion {
             map,
             mask,
+            periodic_time,
+            periodic_time_col,
             tape_dim: tape.obs_dim as usize,
             model_ref_slots,
             act_mask,

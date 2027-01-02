@@ -14,6 +14,7 @@ pub mod meta_rank;
 pub mod mhc;
 pub mod mind;
 mod multihead;
+pub mod periodic_time;
 mod policy;
 pub mod rank;
 pub mod rescore;
@@ -34,6 +35,7 @@ pub use mind::{
     MAX_ENSEMBLE, MAX_MEMBER_THREADS,
 };
 pub use multihead::{DecisionHead, HeadKind, MultiHeadPolicy};
+pub use periodic_time::PeriodicTimeSpec;
 pub use policy::PolicyError;
 pub use rank::{epsilon_greedy, rank_propose};
 pub use rescore::{
