@@ -498,7 +498,9 @@ impl TitansPolicy {
 
                 let eta = sigmoid_f32(state.proj[3 * h_dim + head]);
                 let beta = 1.0 - sigmoid_f32(state.proj[3 * h_dim + nh + head]);
-                let theta = TITANS_THETA_MAX * sigmoid_f32(state.proj[3 * h_dim + 2 * nh + head]);
+                let s_th = sigmoid_f32(state.proj[3 * h_dim + 2 * nh + head]);
+                let theta =
+                    (TITANS_THETA_MAX / (self.chunk_size.max(1) as f32)) * (1.0 - eta) * s_th;
 
                 let w1_0 = &layer.w0[w0_base..w0_base + dm_stride];
                 let w2_0 = &layer.w0[w0_base + dm_stride..w0_base + 2 * dm_stride];
@@ -518,7 +520,8 @@ impl TitansPolicy {
                     for m in 0..dm {
                         acc = state.ak_buf[m].mul_add(w2_0[m * d + j] + w2_anc[m * d + j], acc);
                     }
-                    state.e_buf[j] = acc;
+                    // Miras Pseudo-Huber inner surprise gradient: e = r / sqrt(1 + r^2) in (-1, 1).
+                    state.e_buf[j] = acc / (1.0 + acc * acc).sqrt();
                 }
                 for m in 0..dm {
                     let mut da = 0.0f32;
@@ -755,6 +758,31 @@ mod tests {
         assert_eq!(st.s.as_ptr(), s_ptr, "zero reallocations on step");
         let mut logits = [0.0f32; 3];
         loaded.read_head_logits(0, &st, &mut logits);
+        assert!(logits.iter().all(|v| v.is_finite()));
+
+        // Verify unconditional long-horizon C=16 stability under high eta/theta + shock inputs.
+        let mut pol_long = loaded;
+        pol_long.chunk_size = 16;
+        for layer in &mut pol_long.layers {
+            for h in 0..n_heads {
+                layer.b_in[3 * hidden + h] = 3.0;
+                layer.b_in[3 * hidden + 2 * n_heads + h] = 4.0;
+            }
+        }
+        let mut st_long = pol_long.new_state();
+        let s_long_ptr = st_long.s.as_ptr();
+        for t in 0..1024usize {
+            let shock: Vec<f32> = (0..obs_dim)
+                .map(|i| if (i + t) % 3 == 0 { 50.0 } else { -12.0 })
+                .collect();
+            pol_long.step_event_adaptive_with(&shock, &ev, None, &mut st_long);
+        }
+        assert_eq!(
+            st_long.s.as_ptr(),
+            s_long_ptr,
+            "zero allocs over 1024 ticks"
+        );
+        pol_long.read_head_logits(0, &st_long, &mut logits);
         assert!(logits.iter().all(|v| v.is_finite()));
     }
 }
